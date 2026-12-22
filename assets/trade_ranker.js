@@ -25,6 +25,7 @@ const stripMarkup = s => String(s || '').replace(/\[([^\]|]+)\|([^\]]+)\]/g, '$2
 const normSpace = s => String(s || '').replace(/\s+/g, ' ').trim();
 const r1 = v => Math.round(v * 10) / 10;
 const r2 = v => Math.round(v * 100) / 100;
+const posNum = v => (Number.isFinite(+v) && +v > 0 ? +v : 0);
 const qs = (el, s) => el.querySelector(s);
 const qa = (el, s) => el.querySelectorAll(s);
 
@@ -211,7 +212,7 @@ function isRuneSocket(s) {
 
 function countDomRuneSockets(row) {
   return [...qa(row, '.sockets .socket,.left .socket')]
-    .filter(s => !/jewel|abyss/i.test(typeof s.className === 'string' ? s.className : ''))
+    .filter(s => !/jewel/i.test(typeof s.className === 'string' ? s.className : ''))
     .length;
 }
 
@@ -558,15 +559,16 @@ if (!drawer) {
 }
 
 const rawSavedDiv = lsGet('pob2r_div_rate');
-const savedDiv = rawSavedDiv != null && rawSavedDiv !== '' ? +rawSavedDiv : NaN;
-const hasSavedDiv = Number.isFinite(savedDiv) && savedDiv > 0;
+const savedDiv = rawSavedDiv ? posNum(rawSavedDiv) : 0;
 const state = {
   focus: lsGet('pob2r_focus') || 'auto',
   sort: lsGet('pob2r_sort') || 'overall',
   freshOnly: false,
   q20: lsGet('pob2r_q20') === '1',
-  hasCustomDivRate: hasSavedDiv,
-  divRate: hasSavedDiv ? savedDiv : DEFAULT_DIV_RATE,
+  hasCustomDivRate: savedDiv > 0,
+  divRate: savedDiv || DEFAULT_DIV_RATE,
+  serverDivRate: DEFAULT_DIV_RATE,
+  buildRev: null,
   autoWatch: false,
   observer: null,
   watchTimer: null,
@@ -582,6 +584,8 @@ const state = {
   renderedItems: [],
   shellBuilt: false
 };
+
+const clearEval = () => { state.evaluatedById.clear(); state.availableSkills.clear(); };
 
 function stopAutoWatch() {
   state.autoWatch = false;
@@ -665,7 +669,7 @@ function scoreSlotOption(opt, raw, focusLow, sort, divRate) {
   const effPriceEx = (p.price_raw_divines != null && +p.price_raw_divines > 0)
     ? Math.round(+p.price_raw_divines * divRate * 100) / 100
     : (p.price_exalt ?? raw.price_exalt);
-  const hasPrice = effPriceEx != null && Number.isFinite(+effPriceEx) && +effPriceEx > 0;
+  const hasPrice = effPriceEx != null && posNum(effPriceEx) > 0;
   const valueScore = (unusable || !hasPrice) ? -1000
     : (score > 0 ? r2(score / Math.pow(Math.max(0.5, +effPriceEx), 0.65)) : score);
   const lifeDiff = +(opt.life_diff ?? raw.life_diff ?? 0);
@@ -697,7 +701,7 @@ function scoreSlotOption(opt, raw, focusLow, sort, divRate) {
 
 function computeRankedItems() {
   const out = [], focusLow = (state.focus || 'auto').toLowerCase(), sort = state.sort || 'overall';
-  const divRate = (Number.isFinite(state.divRate) && state.divRate > 0) ? state.divRate : DEFAULT_DIV_RATE;
+  const divRate = posNum(state.divRate) || DEFAULT_DIV_RATE;
 
   for (const raw of state.evaluatedById.values()) {
     const p0 = raw.base_score_parts || {};
@@ -826,7 +830,7 @@ function ensureShell() {
   <button class="p2r-pill" id="p2r-fresh">≤24h</button>
   <button class="p2r-pill" id="p2r-q20" title="Normalize uncrafted Q0 gear as Q20 + Iron Runes">Q20+R</button>
   <button class="p2r-pill" id="p2r-auto" title="Auto-evaluate newly scrolled trade rows">Auto</button>
-  <label class="p2r-div-wrap" title="Divine to Exalt rate for Value/Ex">1 Div=<input class="p2r-div-in" id="p2r-div-rate" type="number" min="1" max="10000" step="1" value="${esc(state.divRate)}">Ex</label>
+  <label class="p2r-div-wrap" title="Divine to Exalt rate for Value/Ex">1 Div=<input class="p2r-div-in" id="p2r-div-rate" type="number" min="1" max="10000" step="1" value="${esc(state.divRate)}" placeholder="${esc(r2(state.serverDivRate))}">Ex</label>
 </div>
 <div class="p2r-meta" id="p2r-meta"><span>Loading…</span><span></span></div>
 <div class="p2r-list" id="p2r-list"></div>`;
@@ -843,12 +847,15 @@ function ensureShell() {
   divIn.oninput = () => {
     const raw = divIn.value.trim();
     if (!raw) {
+      if (state.divTimer) { clearTimeout(state.divTimer); state.divTimer = null; }
       state.hasCustomDivRate = false;
+      state.divRate = state.serverDivRate;
       lsDel('pob2r_div_rate');
+      recomputeAndRender();
       return;
     }
-    const v = +raw;
-    if (Number.isFinite(v) && v > 0) {
+    const v = posNum(raw);
+    if (v > 0) {
       state.divRate = v;
       state.hasCustomDivRate = true;
       lsSet('pob2r_div_rate', String(v));
@@ -856,6 +863,7 @@ function ensureShell() {
       state.divTimer = setTimeout(() => { state.divTimer = null; recomputeAndRender(); }, 250);
     }
   };
+  divIn.onblur = () => { if (!divIn.value.trim()) divIn.value = String(r2(state.divRate)); };
   qs(drawer, '#p2r-list').onclick = async e => {
     const jumpBtn = e.target.closest('.p2r-jump');
     if (jumpBtn) {
@@ -925,18 +933,23 @@ ${it.res_summary ? '<div class="p2r-hi p2r-res">' + esc(it.res_summary) + '</div
 }
 
 function ingestServerResponse(data, replaceAll, totalElapsedMs) {
-  if (replaceAll) { state.evaluatedById.clear(); state.availableSkills.clear(); }
+  if (replaceAll) clearEval();
   if (data.build_name) state.meta.build_name = data.build_name;
   if (data.character_class) state.meta.character_class = data.character_class;
-  if (data.level != null) state.meta.level = data.level;
+  if (+(data.level || 0) > 0) state.meta.level = +data.level;
   if (data.main_skill) state.meta.main_skill = data.main_skill;
   if (totalElapsedMs != null) state.meta.elapsed_ms = Math.round(totalElapsedMs);
   else if (data.elapsed_ms != null) state.meta.elapsed_ms = data.elapsed_ms;
   if (data.bookmarklet_version != null) state.meta.bookmarklet_version = data.bookmarklet_version;
-  if (!state.hasCustomDivRate && Number.isFinite(+data.divine_exalt_rate) && +data.divine_exalt_rate > 0) {
-    state.divRate = +data.divine_exalt_rate;
+  const srvDiv = posNum(data.live_divine_exalt_rate) || (!state.hasCustomDivRate ? posNum(data.divine_exalt_rate) : 0);
+  if (srvDiv > 0) {
+    state.serverDivRate = srvDiv;
     const divIn = qs(drawer, '#p2r-div-rate');
-    if (divIn && document.activeElement !== divIn) divIn.value = String(r2(state.divRate));
+    if (divIn) {
+      divIn.placeholder = String(r2(srvDiv));
+      if (!state.hasCustomDivRate && document.activeElement !== divIn) divIn.value = String(r2(srvDiv));
+    }
+    if (!state.hasCustomDivRate) state.divRate = srvDiv;
   }
   for (const s of data.available_skills || []) if (s) state.availableSkills.add(s);
   for (const it of data.items || []) if (it?.id) state.evaluatedById.set(it.id, it);
@@ -966,12 +979,8 @@ async function sendRankBatches(items, seq, replaceFirst, isAuto) {
     try { data = await r.json(); } catch (_) {}
     if (seq !== state.reqSeq || (isAuto && !state.autoWatch)) return false;
     if (data?.cancelled) {
-      if (data.reason === 'build_changed') {
-        if (isAuto) return 'build_changed';
-        updateMetaLine('Build changed — click ↻ Re-scan');
-      } else {
-        updateMetaLine('Cancelled — click ↻ Re-scan');
-      }
+      if (data.reason === 'build_changed') { clearEval(); state.buildRev = null; return 'build_changed'; }
+      updateMetaLine('Cancelled — click ↻ Re-scan');
       return false;
     }
     if (!r.ok || !data?.ok) {
@@ -979,13 +988,17 @@ async function sendRankBatches(items, seq, replaceFirst, isAuto) {
       err.httpStatus = r.status;
       throw err;
     }
+    const rev = data.build_rev || null;
+    if (replaceFirst && off === 0) state.buildRev = rev;
+    else if (rev && state.buildRev && rev !== state.buildRev) { clearEval(); state.buildRev = rev; return 'build_changed'; }
+    else if (rev && !state.buildRev) state.buildRev = rev;
     elapsedSum += +(data.elapsed_ms || 0);
     ingestServerResponse(data, replaceFirst && off === 0, elapsedSum);
   }
   return true;
 }
 
-async function runFullRank() {
+async function runFullRank(reRankAttempt = 0) {
   const seq = ++state.reqSeq;
   if (state.aborter) { try { state.aborter.abort(); } catch (_) {} }
   if (state.deltaAborter) { try { state.deltaAborter.abort(); } catch (_) {} state.deltaAborter = null; }
@@ -1011,8 +1024,9 @@ async function runFullRank() {
     }
     return;
   }
+  let res = false;
   try {
-    await sendRankBatches(items, seq, true, false);
+    res = await sendRankBatches(items, seq, true, false);
   } catch (e) {
     if (e?.name === 'AbortError') return;
     if (e?.httpStatus) {
@@ -1033,6 +1047,13 @@ async function runFullRank() {
     }
   } finally {
     if (seq === state.reqSeq) state.fetchingFull = false;
+  }
+  if (res === 'build_changed' && seq === state.reqSeq) {
+    if (reRankAttempt < 2) {
+      updateMetaLine('Build changed — re-ranking…');
+      return runFullRank(reRankAttempt + 1);
+    }
+    updateMetaLine('Build changed — click ↻ Re-scan');
   }
 }
 
@@ -1059,8 +1080,7 @@ async function scanNewRows() {
     }
   }
   if (res === 'build_changed' && state.autoWatch && seq === state.reqSeq) {
-    state.evaluatedById.clear();
-    state.availableSkills.clear();
+    clearEval();
     updateMetaLine('Build changed — re-ranking…');
     runFullRank();
   }

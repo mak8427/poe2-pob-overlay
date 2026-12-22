@@ -1620,6 +1620,7 @@ pub(crate) fn build_guide_body(
 #[derive(Clone)]
 pub(crate) struct PriceDraft {
     pub(crate) filters: Vec<PriceFilterSpec>,
+    pub filters_edited: bool,
     pub(crate) same_base: bool,
     pub(crate) instant_only: bool,
     pub(crate) match_corrupted: bool,
@@ -1726,10 +1727,35 @@ fn apply_min_entry_edit(spec: &mut PriceFilterSpec, text: &str) -> Result<bool, 
     }
 }
 
-/// Recomputes each numeric filter's `min_value` proportionally from `item_value * ratio`
-/// and returns `(filter_index, formatted_entry_text)` pairs for syncing visible `Entry` widgets.
+/// Toggles filter `index` inside `draft`, marking `filters_edited = true`.
+fn apply_draft_filter_toggle(draft: &mut PriceDraft, index: usize) -> Option<bool> {
+    let f = draft.filters.get_mut(index)?;
+    f.enabled = !f.enabled;
+    draft.filters_edited = true;
+    Some(f.enabled)
+}
+
+/// Applies a user `min_entry` text edit to filter `index` inside `draft`, marking
+/// `filters_edited = true` only when the edit parses cleanly.
+fn apply_draft_min_entry_edit(
+    draft: &mut PriceDraft,
+    index: usize,
+    text: &str,
+) -> Option<Result<bool, ()>> {
+    let f = draft.filters.get_mut(index)?;
+    let res = apply_min_entry_edit(f, text);
+    if res.is_ok() {
+        draft.filters_edited = true;
+    }
+    Some(res)
+}
+
+/// Recomputes each numeric filter's `min_value` proportionally from `item_value * ratio`,
+/// marks `filters_edited = true`, and returns `(filter_index, formatted_entry_text)` pairs
+/// for syncing visible `Entry` widgets.
 fn apply_roll_ratio_to_draft(draft: &mut PriceDraft, ratio: f64) -> Vec<(usize, String)> {
     draft.min_roll_ratio = ratio;
+    draft.filters_edited = true;
     let mut updates = Vec::new();
     for (fi, spec) in draft.filters.iter_mut().enumerate() {
         if spec.min_value.is_some() && spec.item_value.is_finite() && spec.item_value > 0.0 {
@@ -1739,6 +1765,36 @@ fn apply_roll_ratio_to_draft(draft: &mut PriceDraft, ratio: f64) -> Vec<(usize, 
         }
     }
     updates
+}
+
+fn build_reprice_options(d: &PriceDraft) -> PriceQueryOptions {
+    PriceQueryOptions {
+        same_base: d.same_base,
+        instant_only: d.instant_only,
+        match_corrupted: d.match_corrupted,
+        min_roll_ratio: d.min_roll_ratio,
+        custom_filters: if d.filters_edited && !d.filters.is_empty() {
+            Some(d.filters.clone())
+        } else {
+            None
+        },
+    }
+}
+
+fn price_body_has_editable_entries(
+    price: Option<&PriceEstimate>,
+    price_only: bool,
+    compact: bool,
+    filter_count: usize,
+) -> bool {
+    let Some(p) = price else {
+        return false;
+    };
+    if p.loading {
+        return false;
+    }
+    let show_editor = !compact && (filter_count > 0 || !price_only);
+    show_editor && filter_count > 0
 }
 
 fn trigger_reprice(
@@ -1754,17 +1810,7 @@ fn trigger_reprice(
             .as_ref()
             .filter(|(stored_raw, _)| stored_raw == raw_c)
             .map_or(fallback_snap, |(_, d)| d);
-        PriceQueryOptions {
-            same_base: d.same_base,
-            instant_only: d.instant_only,
-            match_corrupted: d.match_corrupted,
-            min_roll_ratio: d.min_roll_ratio,
-            custom_filters: if d.filters.is_empty() {
-                None
-            } else {
-                Some(d.filters.clone())
-            },
-        }
+        build_reprice_options(d)
     };
     ui.request_price_item(raw_c.to_string(), options, persist_prefs);
 }
@@ -2081,6 +2127,7 @@ fn build_comps_section(container: &GtkBox, comps: &[ComparableListing], rate: f6
 
 /// Interactive `💰 Price` tab body with valuation KPIs, trust/anti-fixer banner,
 /// distribution histogram, toggleable mod filters, Re-price / Open on Trade actions, and comps.
+/// Returns `true` ONLY when editable `min_entry` widgets were actually constructed.
 pub(crate) fn build_price_body(
     body: &GtkBox,
     res: &ComparisonResult,
@@ -2088,7 +2135,7 @@ pub(crate) fn build_price_body(
     draft_store: Rc<RefCell<Option<(String, PriceDraft)>>>,
     show_headline_kpis: bool,
     compact: bool,
-) {
+) -> bool {
     let Some(p) = &res.price else {
         let box_w = GtkBox::new(Orientation::Vertical, 6);
         box_w.add_css_class("advice-box");
@@ -2109,7 +2156,7 @@ pub(crate) fn build_price_body(
         });
         box_w.append(&fetch_btn);
         body.append(&box_w);
-        return;
+        return false;
     };
 
     // 1. Clean loading state showing pre-selected mod filters being queried
@@ -2174,7 +2221,7 @@ pub(crate) fn build_price_body(
         }
 
         body.append(&inner);
-        return;
+        return false;
     }
 
     let inner = GtkBox::new(Orientation::Vertical, 4);
@@ -2428,6 +2475,7 @@ pub(crate) fn build_price_body(
                 res.candidate_raw.clone(),
                 PriceDraft {
                     filters: p.active_filters.clone(),
+                    filters_edited: false,
                     same_base: p.options.same_base,
                     instant_only: p.options.instant_only,
                     match_corrupted: p.options.match_corrupted,
@@ -2449,6 +2497,7 @@ pub(crate) fn build_price_body(
     };
 
     let show_editor = !compact && (!draft_snap.filters.is_empty() || !res.price_only);
+    let mut built_editable_entries = false;
     if show_editor {
         inner.append(&section_header("SEARCH CRITERIA"));
 
@@ -2534,10 +2583,8 @@ pub(crate) fn build_price_body(
                             let mut guard = draft_c.borrow_mut();
                             if let Some((stored_raw, d)) = guard.as_mut()
                                 && *stored_raw == raw_c
-                                && let Some(f) = d.filters.get_mut(i)
                             {
-                                f.enabled = !f.enabled;
-                                Some(f.enabled)
+                                apply_draft_filter_toggle(d, i)
                             } else {
                                 None
                             }
@@ -2587,9 +2634,8 @@ pub(crate) fn build_price_body(
                             let mut guard = draft_c.borrow_mut();
                             if let Some((stored_raw, d)) = guard.as_mut()
                                 && *stored_raw == raw_c
-                                && let Some(f) = d.filters.get_mut(i)
                             {
-                                Some(apply_min_entry_edit(f, txt.as_str()))
+                                apply_draft_min_entry_edit(d, i, txt.as_str())
                             } else {
                                 None
                             }
@@ -2628,6 +2674,7 @@ pub(crate) fn build_price_body(
 
                 filter_list.append(&row);
                 filter_entries.push(min_entry);
+                built_editable_entries = true;
             }
 
             filter_scroll.set_child(Some(&filter_list));
@@ -2877,6 +2924,11 @@ pub(crate) fn build_price_body(
     } else {
         wrap_scroll(body, &inner);
     }
+    debug_assert_eq!(
+        built_editable_entries,
+        price_body_has_editable_entries(Some(p), res.price_only, compact, draft_snap.filters.len())
+    );
+    built_editable_entries
 }
 
 #[cfg(test)]
@@ -2964,6 +3016,7 @@ mod tests {
                 spec("Cleared Filter", 100.0, None, true),
                 spec("Boolean Mod", 0.0, None, false),
             ],
+            filters_edited: false,
             same_base: false,
             instant_only: false,
             match_corrupted: false,
@@ -2972,6 +3025,7 @@ mod tests {
 
         let updates = apply_roll_ratio_to_draft(&mut draft, 0.85);
         assert_eq!(draft.min_roll_ratio, 0.85);
+        assert!(draft.filters_edited, "clicking roll ratio button marks draft dirty");
         assert_eq!(
             updates,
             vec![
@@ -2989,5 +3043,92 @@ mod tests {
         // Explicitly cleared (None) and boolean (0.0) filters stay None.
         assert_eq!(draft.filters[3].min_value, None);
         assert_eq!(draft.filters[4].min_value, None);
+    }
+
+    #[test]
+    fn price_draft_filters_edited_controls_custom_filters_on_reprice() {
+        let base_draft = PriceDraft {
+            filters: vec![
+                spec("Armour", 200.0, Some(150.0), true),
+                spec("+#% to Fire Resistance", 30.0, Some(22.0), false),
+            ],
+            filters_edited: false,
+            same_base: false,
+            instant_only: false,
+            match_corrupted: false,
+            min_roll_ratio: 0.75,
+        };
+
+        // Unedited Retry keeps custom_filters = None so auto-relaxation & fresh default filters work.
+        let opts_retry = build_reprice_options(&base_draft);
+        assert!(
+            opts_retry.custom_filters.is_none(),
+            "unedited Retry must NOT lock stale active_filters as custom_filters"
+        );
+
+        // Toggling search options (same_base / instant_only / match_corrupted) alone leaves
+        // filters_edited = false so auto-relaxation stays enabled.
+        let mut opt_only = base_draft.clone();
+        opt_only.same_base = true;
+        opt_only.instant_only = true;
+        opt_only.match_corrupted = true;
+        assert!(!opt_only.filters_edited);
+        assert!(build_reprice_options(&opt_only).custom_filters.is_none());
+
+        // Toggling a filter checkbox marks filters_edited = true and emits custom_filters.
+        let mut toggled = base_draft.clone();
+        assert_eq!(apply_draft_filter_toggle(&mut toggled, 1), Some(true));
+        assert!(toggled.filters_edited);
+        let toggled_opts = build_reprice_options(&toggled);
+        assert!(toggled_opts.custom_filters.is_some());
+        assert!(toggled_opts.custom_filters.unwrap()[1].enabled);
+
+        // Invalid min_entry edit does NOT dirty filters_edited; valid edit DOES.
+        let mut edited = base_draft.clone();
+        assert_eq!(apply_draft_min_entry_edit(&mut edited, 0, "-9"), Some(Err(())));
+        assert!(!edited.filters_edited);
+        assert!(build_reprice_options(&edited).custom_filters.is_none());
+        assert_eq!(apply_draft_min_entry_edit(&mut edited, 0, "160"), Some(Ok(false)));
+        assert!(edited.filters_edited);
+        let edited_opts = build_reprice_options(&edited);
+        assert_eq!(
+            edited_opts.custom_filters.as_ref().unwrap()[0].min_value,
+            Some(160.0)
+        );
+
+        // Clicking a ROLL ratio button marks filters_edited = true and sends scaled filters.
+        let mut rolled = base_draft;
+        apply_roll_ratio_to_draft(&mut rolled, 0.65);
+        assert!(rolled.filters_edited);
+        let rolled_opts = build_reprice_options(&rolled);
+        assert_eq!(
+            rolled_opts.custom_filters.as_ref().unwrap()[0].min_value,
+            Some(130.0)
+        );
+    }
+
+    #[test]
+    fn editable_entries_gating_matches_widget_construction() {
+        let ok_price = PriceEstimate {
+            ok: true,
+            loading: false,
+            ..Default::default()
+        };
+        let loading_price = PriceEstimate {
+            ok: false,
+            loading: true,
+            ..Default::default()
+        };
+
+        // Zero-input Currency / Unique / Loading / Compact cards NEVER request OnDemand keyboard.
+        assert!(!price_body_has_editable_entries(None, false, false, 3));
+        assert!(!price_body_has_editable_entries(Some(&loading_price), false, false, 3));
+        assert!(!price_body_has_editable_entries(Some(&ok_price), true, false, 0));
+        assert!(!price_body_has_editable_entries(Some(&ok_price), false, false, 0));
+        assert!(!price_body_has_editable_entries(Some(&ok_price), true, true, 3));
+
+        // Both Equipment Price tab and price_only Rare Jewels/Tablets with filters DO build entries.
+        assert!(price_body_has_editable_entries(Some(&ok_price), false, false, 2));
+        assert!(price_body_has_editable_entries(Some(&ok_price), true, false, 2));
     }
 }

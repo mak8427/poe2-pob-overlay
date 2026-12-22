@@ -241,7 +241,8 @@ impl ItemFeatures {
         let mut feat = Self {
             category,
             base_type,
-            is_unique: hdr.rarity.eq_ignore_ascii_case("unique"),
+            is_unique: hdr.rarity.eq_ignore_ascii_case("unique")
+                || hdr.rarity.eq_ignore_ascii_case("relic"),
             ..Default::default()
         };
 
@@ -255,6 +256,7 @@ impl ItemFeatures {
         let mut explicit_mod_count = 0usize;
         let mut adv_block_count = 0usize;
         let mut in_flavor_or_note = false;
+        let mut unidentified = false;
 
         let sections: Vec<Vec<&str>> = raw
             .split("--------")
@@ -272,10 +274,12 @@ impl ItemFeatures {
             if sec_idx == 0 {
                 continue;
             }
-            // Skip pure unique flavor-text block (lines enclosed in quotes or long prose with no digits)
-            if hdr.rarity.eq_ignore_ascii_case("unique")
+            // Skip pure unique flavor-text block (prose with no digits), but NEVER skip
+            // `Sockets:` sections (e.g. `Sockets: S S` has no digits!) or item status flags.
+            if feat.is_unique
                 && sec.iter().all(|l| {
                     !l.chars().any(|c| c.is_ascii_digit())
+                        && !l.to_ascii_lowercase().starts_with("sockets:")
                         && !l.eq_ignore_ascii_case("corrupted")
                         && !l.eq_ignore_ascii_case("twice corrupted")
                         && !l.eq_ignore_ascii_case("mirrored")
@@ -311,77 +315,81 @@ impl ItemFeatures {
                     feat.sanctified = true;
                     continue;
                 }
-                if line.starts_with("Note:") {
-                    in_flavor_or_note = true;
+                if line.eq_ignore_ascii_case("unidentified") {
+                    unidentified = true;
                     continue;
                 }
-                if let Some(rest) = line.strip_prefix("Item Level:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.ilvl = v.round() as i64;
+                if let Some((prop_key, rest)) = line.split_once(':') {
+                    match prop_key.trim().to_ascii_lowercase().as_str() {
+                        "note" => {
+                            in_flavor_or_note = true;
+                            continue;
+                        }
+                        "item level" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.ilvl = v.round() as i64;
+                            }
+                            continue;
+                        }
+                        "sockets" => {
+                            // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens;
+                            // ignore 'J' jewel sockets (matching `pob::item_parse`).
+                            let sa_count = rest
+                                .split(|c: char| c.is_whitespace() || c == '-')
+                                .filter(|tok| matches!(*tok, "S" | "A"))
+                                .count() as i64;
+                            feat.sockets = feat.sockets.max(sa_count);
+                            continue;
+                        }
+                        "armour" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.armour = v;
+                            }
+                            continue;
+                        }
+                        "evasion rating" | "evasion" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.evasion = v;
+                            }
+                            continue;
+                        }
+                        "energy shield" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                prop_es = v;
+                            }
+                            continue;
+                        }
+                        "block chance" | "chance to block" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.block = v;
+                            }
+                            continue;
+                        }
+                        "spirit" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                prop_spirit = v;
+                            }
+                            continue;
+                        }
+                        "physical damage" => {
+                            phys_avg += parse_damage_ranges_avg(rest);
+                            continue;
+                        }
+                        "elemental damage"
+                        | "fire damage"
+                        | "cold damage"
+                        | "lightning damage" => {
+                            ele_avg += parse_damage_ranges_avg(rest);
+                            continue;
+                        }
+                        "attacks per second" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                aps = v;
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Sockets:") {
-                    // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens;
-                    // ignore 'J' jewel sockets (matching `pob::item_parse`).
-                    let sa_count = rest
-                        .split(|c: char| c.is_whitespace() || c == '-')
-                        .filter(|tok| matches!(*tok, "S" | "A"))
-                        .count() as i64;
-                    feat.sockets = feat.sockets.max(sa_count);
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Armour:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.armour = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Evasion Rating:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.evasion = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Energy Shield:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        prop_es = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line
-                    .strip_prefix("Block chance:")
-                    .or_else(|| line.strip_prefix("Chance to Block:"))
-                {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.block = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Spirit:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        prop_spirit = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Physical Damage:") {
-                    phys_avg += parse_damage_ranges_avg(rest);
-                    continue;
-                }
-                if let Some(rest) = line
-                    .strip_prefix("Elemental Damage:")
-                    .or_else(|| line.strip_prefix("Fire Damage:"))
-                    .or_else(|| line.strip_prefix("Cold Damage:"))
-                    .or_else(|| line.strip_prefix("Lightning Damage:"))
-                {
-                    ele_avg += parse_damage_ranges_avg(rest);
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Attacks per Second:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        aps = v;
-                    }
-                    continue;
                 }
 
                 if in_flavor_or_note || is_property_line(line) || line == hdr.name || line == hdr.base
@@ -417,13 +425,15 @@ impl ItemFeatures {
         };
 
         let affix_cap = affix_cap_for(&hdr.rarity, &feat.category);
-        if affix_cap > 0 {
+        if affix_cap > 0 && !unidentified {
             let used = if adv_block_count > 0 {
                 adv_block_count
             } else {
                 explicit_mod_count
             };
-            feat.open_affixes = affix_cap.saturating_sub(used) as f64;
+            if used > 0 {
+                feat.open_affixes = affix_cap.saturating_sub(used) as f64;
+            }
         }
 
         feat.clamp_non_negative();
@@ -471,11 +481,14 @@ impl ItemFeatures {
             });
 
         let category = extract_trade_json_category(item, fallback_category);
-        let is_unique = item.get("frameType").and_then(Value::as_u64) == Some(3)
+        let frame_type = item.get("frameType").and_then(Value::as_u64);
+        let is_unique = matches!(frame_type, Some(3 | 9))
             || item
                 .get("rarity")
                 .and_then(Value::as_str)
-                .is_some_and(|r| r.eq_ignore_ascii_case("unique"));
+                .is_some_and(|r| {
+                    r.eq_ignore_ascii_case("unique") || r.eq_ignore_ascii_case("relic")
+                });
 
         let mut feat = Self {
             category,
@@ -505,7 +518,7 @@ impl ItemFeatures {
                     .unwrap_or("")
                     .trim();
                 let clean_name = strip_bracket_markup(raw_name);
-                let name = clean_name.trim();
+                let name_low = clean_name.trim().to_ascii_lowercase();
                 let values = prop.get("values").and_then(Value::as_array);
                 let first_val = values
                     .and_then(|arr| arr.first())
@@ -514,33 +527,33 @@ impl ItemFeatures {
                     .and_then(Value::as_str)
                     .unwrap_or("");
 
-                match name {
-                    "Armour" => {
+                match name_low.as_str() {
+                    "armour" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             feat.armour = v;
                         }
                     }
-                    "Evasion Rating" => {
+                    "evasion rating" | "evasion" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             feat.evasion = v;
                         }
                     }
-                    "Energy Shield" => {
+                    "energy shield" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             prop_es = v;
                         }
                     }
-                    "Block chance" | "Chance to Block" => {
+                    "block chance" | "chance to block" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             feat.block = v;
                         }
                     }
-                    "Spirit" => {
+                    "spirit" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             prop_spirit = v;
                         }
                     }
-                    "Physical Damage" => {
+                    "physical damage" => {
                         if let Some(arr) = values {
                             for pair in arr {
                                 if let Some(s) = pair
@@ -553,7 +566,7 @@ impl ItemFeatures {
                             }
                         }
                     }
-                    "Elemental Damage" | "Fire Damage" | "Cold Damage" | "Lightning Damage" => {
+                    "elemental damage" | "fire damage" | "cold damage" | "lightning damage" => {
                         if let Some(arr) = values {
                             for pair in arr {
                                 if let Some(s) = pair
@@ -566,7 +579,7 @@ impl ItemFeatures {
                             }
                         }
                     }
-                    "Attacks per Second" => {
+                    "attacks per second" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             aps = v;
                         }
@@ -653,15 +666,34 @@ impl ItemFeatures {
             mod_spirit
         };
 
-        let rarity_label = match item.get("frameType").and_then(Value::as_u64) {
+        let rarity_label = match frame_type {
             Some(1) => "Magic",
             Some(2) => "Rare",
-            Some(3) => "Unique",
+            Some(3 | 9) => "Unique",
             _ => item.get("rarity").and_then(Value::as_str).unwrap_or(""),
         };
+        let identified = item
+            .get("identified")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let affix_cap = affix_cap_for(rarity_label, &feat.category);
-        if affix_cap > 0 {
-            feat.open_affixes = affix_cap.saturating_sub(explicit_count) as f64;
+        if affix_cap > 0 && identified && explicit_count > 0 {
+            let ext_prefixes = item
+                .get("extended")
+                .and_then(|e| e.get("prefixes"))
+                .and_then(Value::as_u64);
+            let ext_suffixes = item
+                .get("extended")
+                .and_then(|e| e.get("suffixes"))
+                .and_then(Value::as_u64);
+            if let (Some(p), Some(s)) = (ext_prefixes, ext_suffixes) {
+                let used = p.saturating_add(s) as usize;
+                feat.open_affixes = affix_cap.saturating_sub(used) as f64;
+            } else {
+                feat.open_affixes = affix_cap.saturating_sub(explicit_count) as f64;
+            }
+        } else {
+            feat.open_affixes = 0.0;
         }
 
         feat.clamp_non_negative();
@@ -2646,9 +2678,9 @@ fn strip_bracket_markup(s: &str) -> String {
     out
 }
 
-/// Strips PoE 2 `Alt+Ctrl+C` advanced roll ranges like `(80-89)` and fixed single-value
-/// annotations like `+3(3)` / `35(35)%`, trailing tags like `(implicit)`, and PoE 2 trade2
-/// bracket markup like `[Resistances|Fire Resistance]`.
+/// Strips PoE 2 `Alt+Ctrl+C` advanced roll ranges like `(80-89)`, fixed single-value
+/// annotations like `+3(3)` / `35(35)%`, `(unscalable)` markers, trailing tags like `(implicit)`,
+/// and PoE 2 trade2 bracket markup like `[Resistances|Fire Resistance]`.
 pub(crate) fn clean_mod_line(line: &str) -> String {
     let mut s = strip_bracket_markup(line.trim());
     loop {
@@ -2661,9 +2693,12 @@ pub(crate) fn clean_mod_line(line: &str) -> String {
             "(crafted)",
             "(desecrated)",
             "(augmented)",
+            "(unscalable)",
         ] {
-            if let Some(stripped) = s.strip_suffix(tag) {
-                s = stripped.trim_end().to_string();
+            if s.len() >= tag.len()
+                && s[s.len() - tag.len()..].eq_ignore_ascii_case(tag)
+            {
+                s = s[..s.len() - tag.len()].trim_end().to_string();
                 stripped_any = true;
             }
         }
@@ -2671,8 +2706,9 @@ pub(crate) fn clean_mod_line(line: &str) -> String {
             break;
         }
     }
-    // Strip numeric range annotations such as `(80-89)` / `(-10--5)` AND fixed single-value
-    // annotations such as `+3(3)` / `35(35)%` embedded by Alt+Ctrl+C.
+    // Strip numeric range annotations such as `(80-89)` / `(-10--5)`, fixed single-value
+    // annotations such as `+3(3)` / `35(35)%`, and inline `(unscalable)` markers embedded
+    // by Alt+Ctrl+C.
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -2689,8 +2725,16 @@ pub(crate) fn clean_mod_line(line: &str) -> String {
             let is_fixed_num = !inside.is_empty()
                 && inside.bytes().any(|b| b.is_ascii_digit())
                 && inside.parse::<f64>().is_ok_and(f64::is_finite);
-            if is_range || is_fixed_num {
-                i += rel_close + 2;
+            let is_unscalable = inside.eq_ignore_ascii_case("unscalable");
+            if is_range || is_fixed_num || is_unscalable {
+                let next_i = i + rel_close + 2;
+                if is_unscalable
+                    && out.ends_with(' ')
+                    && s[next_i..].starts_with(' ')
+                {
+                    out.pop();
+                }
+                i = next_i;
                 continue;
             }
         }
@@ -3948,5 +3992,165 @@ Twice Corrupted
         f_craftable.mirrored = false;
         assert!(f_tm.feature_distance(&f_ts) < 1e-9);
         assert!(f_tm.feature_distance(&f_craftable) > 0.1);
+    }
+
+    #[test]
+    fn item_features_parity_block_evasion_ci_foil_unique_sockets_open_affixes_and_unscalable() {
+        // 1. Case-insensitive "Block Chance" / "Chance to Block" and "Evasion" / "Evasion Rating"
+        let shield_clip = "\
+Item Class: Shields
+Rarity: Rare
+Aegis Wall
+Expert Tower Shield
+--------
+Block Chance: 27%
+Evasion: 310 (augmented)
+--------
+Item Level: 81
+--------
++80 to maximum Life
+";
+        let f_shield_clip = ItemFeatures::from_clipboard(shield_clip);
+        assert!((f_shield_clip.block - 27.0).abs() < 1e-6, "block={}", f_shield_clip.block);
+        assert!((f_shield_clip.evasion - 310.0).abs() < 1e-6, "ev={}", f_shield_clip.evasion);
+
+        let shield_json = json!({
+            "baseType": "Expert Tower Shield",
+            "ilvl": 81,
+            "frameType": 2,
+            "extended": { "category": "armour", "subcategories": ["shield"] },
+            "properties": [
+                { "name": "Block Chance", "values": [["27%", 0]] },
+                { "name": "Evasion", "values": [["310", 1]] }
+            ],
+            "explicitMods": ["+80 to maximum Life"]
+        });
+        let f_shield_json = ItemFeatures::from_trade_json(&shield_json, "armour.shield");
+        assert!((f_shield_json.block - 27.0).abs() < 1e-6, "json block={}", f_shield_json.block);
+        assert!((f_shield_json.evasion - 310.0).abs() < 1e-6, "json ev={}", f_shield_json.evasion);
+
+        // 2. Foil/Relic Unique (`frameType == 9`) maps to `is_unique = true`, `open_affixes = 0.0`
+        let foil_unique = json!({
+            "baseType": "Heavy Belt",
+            "ilvl": 82,
+            "frameType": 9,
+            "extended": { "category": "accessory", "subcategories": ["belt"] },
+            "explicitMods": ["+50 to Strength"]
+        });
+        let f_foil = ItemFeatures::from_trade_json(&foil_unique, "accessory.belt");
+        assert!(f_foil.is_unique, "frameType=9 Foil/Relic Unique must set is_unique=true");
+        assert_eq!(f_foil.open_affixes, 0.0);
+
+        // 3. Unique clipboard `Sockets: S S` section (zero digits!) must NOT be skipped as flavor text
+        let unique_sockets_clip = "\
+Item Class: Body Armours
+Rarity: Unique
+Temporalis
+Silk Robe
+--------
+Energy Shield: 350
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
++40% to all Elemental Resistances
+--------
+Time bends to those who dare command it.
+";
+        let f_uniq = ItemFeatures::from_clipboard(unique_sockets_clip);
+        assert!(f_uniq.is_unique);
+        assert_eq!(
+            f_uniq.sockets, 2,
+            "Unique Sockets: S S section must not be skipped by flavor-text filter"
+        );
+
+        // 4. `from_trade_json` `open_affixes` parity:
+        //    a) `identified: false` -> 0.0
+        let unid_rare_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": false,
+            "extended": { "category": "armour", "subcategories": ["boots"] }
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&unid_rare_json, "armour.boots").open_affixes,
+            0.0
+        );
+
+        //    b) `explicit_count == 0` -> 0.0
+        let zero_mods_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "extended": { "category": "armour", "subcategories": ["boots"] },
+            "explicitMods": []
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&zero_mods_json, "armour.boots").open_affixes,
+            0.0
+        );
+
+        //    c) Prefer `extended.prefixes + extended.suffixes` when both present (even with hybrid lines)
+        let hybrid_rare_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "extended": {
+                "category": "armour",
+                "subcategories": ["boots"],
+                "prefixes": 3,
+                "suffixes": 3
+            },
+            "explicitMods": [
+                "30% increased Movement Speed",
+                "+90 to maximum Life",
+                "+35% to Fire Resistance",
+                "+35% to Cold Resistance",
+                "+20% to Chaos Resistance"
+            ]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&hybrid_rare_json, "armour.boots").open_affixes,
+            0.0,
+            "must prefer extended.prefixes + extended.suffixes (3+3=6 -> 0 open) over 5 lines"
+        );
+
+        let partial_rare_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "extended": {
+                "category": "armour",
+                "subcategories": ["boots"],
+                "prefixes": 2,
+                "suffixes": 1
+            },
+            "explicitMods": [
+                "30% increased Movement Speed",
+                "+90 to maximum Life",
+                "+35% to Fire Resistance",
+                "+15 to maximum Mana"
+            ]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&partial_rare_json, "armour.boots").open_affixes,
+            3.0,
+            "must compute 6 - (2+1) = 3 open affixes from extended.prefixes + suffixes"
+        );
+
+        // 5. `clean_mod_line` strips `(unscalable)` so Alt+Ctrl+C mods resolve cleanly
+        assert_eq!(
+            clean_mod_line("+3(3) to Level of all Minion Skills (unscalable)"),
+            "+3 to Level of all Minion Skills"
+        );
+        assert_eq!(
+            clean_mod_line("+2 to Level of all Projectile Skills (Unscalable) (fractured)"),
+            "+2 to Level of all Projectile Skills"
+        );
     }
 }

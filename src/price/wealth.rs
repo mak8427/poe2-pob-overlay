@@ -580,6 +580,8 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
     let mut implicits: Vec<String> = Vec::new();
     let mut explicits: Vec<String> = Vec::new();
     let mut corrupted = false;
+    let mut mirrored = false;
+    let mut sanctified = false;
     let mut selected_variant: Option<u32> = None;
     let mut implicits_remaining: usize = 0;
     let mut in_mods_section = false;
@@ -587,6 +589,14 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
     for &line in &lines[idx..] {
         if line.eq_ignore_ascii_case("corrupted") || line.eq_ignore_ascii_case("twice corrupted") {
             corrupted = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("mirrored") {
+            mirrored = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("sanctified") {
+            sanctified = true;
             continue;
         }
         if let Some(rest) = line.strip_prefix("Selected Variant:") {
@@ -703,6 +713,12 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
     if corrupted {
         sections.push("Corrupted".to_string());
     }
+    if mirrored {
+        sections.push("Mirrored".to_string());
+    }
+    if sanctified {
+        sections.push("Sanctified".to_string());
+    }
 
     Some(EquippedSlotItem {
         slot: slot.to_string(),
@@ -736,7 +752,9 @@ fn is_pob_base_type_line(line: &str) -> bool {
         || line.contains(':')
         || is_pob_metadata_line(line)
         || line.eq_ignore_ascii_case("corrupted")
-        || line.eq_ignore_ascii_case("twice corrupted"))
+        || line.eq_ignore_ascii_case("twice corrupted")
+        || line.eq_ignore_ascii_case("mirrored")
+        || line.eq_ignore_ascii_case("sanctified"))
 }
 
 fn is_pob_metadata_line(line: &str) -> bool {
@@ -772,8 +790,7 @@ fn is_pob_metadata_line(line: &str) -> bool {
     }
     matches!(
         line.to_ascii_lowercase().as_str(),
-        "mirrored"
-            | "split"
+        "split"
             | "unidentified"
             | "shaper item"
             | "elder item"
@@ -2255,5 +2272,65 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].slot, "Weapon 1");
         assert_eq!(items[0].name, "Primary Mace");
+    }
+
+    #[test]
+    fn pob_xml_extractor_preserves_mirrored_and_sanctified_for_uncraftable_features() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Items activeItemSet="1">
+    <Item id="1">
+      Rarity: RARE
+      Mirror Stride
+      Expert Silk Slippers
+      Energy Shield: 180
+      Item Level: 82
+      Implicits: 0
+      35% increased Movement Speed
+      +95 to maximum Life
+      Mirrored
+    </Item>
+    <Item id="2">
+      Rarity: RARE
+      Sacred Crown
+      Soldier Greathelm
+      Armour: 420
+      Item Level: 82
+      Implicits: 0
+      +110 to maximum Life
+      +40% to Fire Resistance
+      Sanctified
+    </Item>
+    <ItemSet id="1" title="Default">
+      <Slot name="Boots" itemId="1"/>
+      <Slot name="Helmet" itemId="2"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+
+        let items = extract_equipped_items_from_pob_xml(xml);
+        assert_eq!(items.len(), 2);
+
+        let boots = items.iter().find(|i| i.slot == "Boots").expect("Boots");
+        assert!(
+            boots.raw_text.contains("\n--------\nMirrored"),
+            "Mirrored must be preserved in reconstructed clipboard text: {}",
+            boots.raw_text
+        );
+        let b_feat = ItemFeatures::from_clipboard(&boots.raw_text);
+        assert!(b_feat.mirrored);
+        assert!(!b_feat.corrupted);
+        assert!(b_feat.is_uncraftable());
+
+        let helm = items.iter().find(|i| i.slot == "Helmet").expect("Helmet");
+        assert!(
+            helm.raw_text.contains("\n--------\nSanctified"),
+            "Sanctified must be preserved in reconstructed clipboard text: {}",
+            helm.raw_text
+        );
+        let h_feat = ItemFeatures::from_clipboard(&helm.raw_text);
+        assert!(h_feat.sanctified);
+        assert!(!h_feat.corrupted);
+        assert!(h_feat.is_uncraftable());
     }
 }

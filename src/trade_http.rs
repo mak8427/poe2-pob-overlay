@@ -13,16 +13,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_TRADE_HTTP_PORT: u16 = 47621;
 pub const DEFAULT_DIVINE_EXALT_RATE: f64 = 100.0;
 pub const DEFAULT_CHAOS_EXALT_RATE: f64 = 3.0;
-pub const BOOKMARKLET_VER: u32 = 7;
+pub const BOOKMARKLET_VER: u32 = 8;
 
 const MAX_RANK_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INSPECT_BODY_BYTES: usize = 64 * 1024;
@@ -1024,6 +1024,71 @@ fn round2(v: f64) -> f64 {
     }
 }
 
+fn compute_build_rev(
+    loaded_path: Option<&Path>,
+    loaded_mtime: Option<SystemTime>,
+    preset_name: &str,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    if let Some(p) = loaded_path {
+        mix(p.to_string_lossy().as_bytes());
+    } else {
+        mix(b"");
+    }
+    let (secs, nanos) = loaded_mtime
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+    mix(&secs.to_le_bytes());
+    mix(&nanos.to_le_bytes());
+    mix(preset_name.trim().to_ascii_lowercase().as_bytes());
+    format!("{hash:016x}")
+}
+
+fn latch_build_meta_from_comparison(
+    build_name: &mut String,
+    char_class: &mut String,
+    char_level: &mut i64,
+    cmp: &ComparisonResult,
+) {
+    if !cmp.ok {
+        return;
+    }
+    if build_name.is_empty() && !cmp.build_name.is_empty() {
+        *build_name = cmp.build_name.clone();
+        *char_class = cmp
+            .character
+            .ascend_class_name
+            .clone()
+            .filter(|s| !s.is_empty() && s != "None")
+            .unwrap_or_else(|| cmp.character.class_name.clone());
+        *char_level = cmp.character.level;
+    }
+}
+
+fn extract_char_meta_from_ping(ping: &Value) -> (String, i64) {
+    let ch = ping.get("character");
+    let cls = ch
+        .and_then(|c| c.get("ascendClassName"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "None")
+        .or_else(|| ch.and_then(|c| c.get("className")).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let lvl = ch
+        .and_then(|c| c.get("level"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    (cls, lvl)
+}
+
 fn handle_rank_batch(
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: &PriceService,
@@ -1064,11 +1129,21 @@ fn handle_rank_batch(
     let raw_texts: Vec<String> = valid_items.iter().map(|it| it.raw_text.clone()).collect();
 
     // Release engine lock between small chunks so in-game Ctrl+C hotkeys and /status never
-    // starve behind a large batch. Capture weights, config, league, and rates AFTER
+    // starve behind a large batch. Capture weights, config, league, rates, and build_rev AFTER
     // `ensure_build_fresh()` on chunk 0 so chunk 0 is never scored with the old build's weights!
-    let mut batch_build_snap: Option<(Option<PathBuf>, Option<SystemTime>)> = None;
+    let mut batch_build_snap: Option<(Option<PathBuf>, Option<SystemTime>, String)> = None;
     let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
-    let mut captured_meta: Option<(ScoringWeights, AppConfig, String, Option<String>)> = None;
+    struct CapturedBatchMeta {
+        weights: ScoringWeights,
+        cfg: AppConfig,
+        league: String,
+        pending_guide: Option<String>,
+        build_rev: String,
+        fallback_build_name: String,
+        fallback_char_class: String,
+        fallback_char_level: i64,
+    }
+    let mut captured_meta: Option<CapturedBatchMeta> = None;
 
     if raw_texts.is_empty() {
         let mut eng = lock_engine(engine);
@@ -1079,12 +1154,23 @@ fn handle_rank_batch(
         let _ = eng.ensure_build_fresh();
         let league = resolve_active_league(&mut eng, Some(price_svc));
         let pending = eng.pending_remote_guide_source();
-        captured_meta = Some((
-            eng.active_profile_weights(),
-            eng.config.clone(),
+        let preset_name = eng.active_profile().preset;
+        let build_rev = compute_build_rev(
+            eng.loaded_path.as_deref(),
+            eng.loaded_mtime,
+            &preset_name,
+        );
+        let (fallback_char_class, fallback_char_level) = extract_char_meta_from_ping(&eng.ping());
+        captured_meta = Some(CapturedBatchMeta {
+            weights: eng.active_profile_weights(),
+            cfg: eng.config.clone(),
             league,
-            pending,
-        ));
+            pending_guide: pending,
+            build_rev,
+            fallback_build_name: eng.active_build_name(),
+            fallback_char_class,
+            fallback_char_level,
+        });
     } else {
         for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
             if chunk_idx > 0 {
@@ -1102,8 +1188,10 @@ fn handle_rank_batch(
                     reload_config_and_notify_ui(&mut eng, Some(price_svc));
                     let _ = eng.ensure_build_fresh();
                 }
+                let pre_preset = eng.active_profile().preset;
                 if let Some(ref expected) = batch_build_snap
-                    && (&eng.loaded_path, &eng.loaded_mtime) != (&expected.0, &expected.1)
+                    && (&eng.loaded_path, &eng.loaded_mtime, &pre_preset)
+                        != (&expected.0, &expected.1, &expected.2)
                 {
                     return json!({
                         "ok": false,
@@ -1114,7 +1202,12 @@ fn handle_rank_batch(
                 let comps = eng.compare_batch_items(chunk, normalize_q20, || {
                     !is_rank_gen_current(&client_key, my_gen)
                 });
-                let cur_snap = (eng.loaded_path.clone(), eng.loaded_mtime);
+                let post_preset = eng.active_profile().preset;
+                let cur_snap = (
+                    eng.loaded_path.clone(),
+                    eng.loaded_mtime,
+                    post_preset.clone(),
+                );
                 let changed = match &batch_build_snap {
                     None => {
                         batch_build_snap = Some(cur_snap);
@@ -1135,12 +1228,27 @@ fn handle_rank_batch(
                         resolve_active_league(&mut eng, Some(price_svc))
                     };
                     let pending_g = eng.pending_remote_guide_source();
-                    captured_meta = Some((
-                        eng.active_profile_weights(),
-                        eng.config.clone(),
+                    let build_rev = compute_build_rev(
+                        eng.loaded_path.as_deref(),
+                        eng.loaded_mtime,
+                        &post_preset,
+                    );
+                    let (fallback_char_class, fallback_char_level) =
+                        if comps.iter().any(|c| c.ok) {
+                            (String::new(), 0)
+                        } else {
+                            extract_char_meta_from_ping(&eng.ping())
+                        };
+                    captured_meta = Some(CapturedBatchMeta {
+                        weights: eng.active_profile_weights(),
+                        cfg: eng.config.clone(),
                         league,
-                        None,
-                    ));
+                        pending_guide: None,
+                        build_rev,
+                        fallback_build_name: eng.active_build_name(),
+                        fallback_char_class,
+                        fallback_char_level,
+                    });
                     pending_g
                 } else {
                     None
@@ -1165,8 +1273,16 @@ fn handle_rank_batch(
         return json!({ "ok": false, "cancelled": true });
     }
 
-    let (weights, cfg_snap, league, empty_pending) =
-        captured_meta.expect("batch metadata captured on chunk 0 or empty path");
+    let CapturedBatchMeta {
+        weights,
+        cfg: cfg_snap,
+        league,
+        pending_guide: empty_pending,
+        build_rev,
+        fallback_build_name,
+        fallback_char_class,
+        fallback_char_level,
+    } = captured_meta.expect("batch metadata captured on chunk 0 or empty path");
     if let Some(src) = empty_pending {
         spawn_background_guide_fetch(engine.clone(), src, false);
     }
@@ -1199,16 +1315,7 @@ fn handle_rank_batch(
     let mut main_skill_name = String::new();
 
     for (item, cmp) in valid_items.into_iter().zip(comparisons) {
-        if build_name.is_empty() && !cmp.build_name.is_empty() {
-            build_name = cmp.build_name.clone();
-            char_class = cmp
-                .character
-                .ascend_class_name
-                .clone()
-                .filter(|s| !s.is_empty() && s != "None")
-                .unwrap_or_else(|| cmp.character.class_name.clone());
-            char_level = cmp.character.level;
-        }
+        latch_build_meta_from_comparison(&mut build_name, &mut char_class, &mut char_level, &cmp);
 
         if !cmp.ok || cmp.slots.is_empty() {
             let (age_hours, freshness) = parse_age_hours(&item.age_text, &item.online_status);
@@ -1317,14 +1424,22 @@ fn handle_rank_batch(
 
     assign_tiers(&mut ranked, &sort_by);
 
+    if build_name.is_empty() {
+        build_name = fallback_build_name;
+        char_class = fallback_char_class;
+        char_level = fallback_char_level;
+    }
+
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0).round();
     let skills_vec: Vec<String> = available_skills.into_iter().collect();
 
     json!({
         "ok": true,
         "bookmarklet_version": BOOKMARKLET_VER,
+        "build_rev": build_rev,
         "normalize_q20": normalize_q20,
         "divine_exalt_rate": div_rate,
+        "live_divine_exalt_rate": default_div_rate,
         "chaos_exalt_rate": chaos_rate,
         "elapsed_ms": elapsed_ms,
         "evaluated": ranked.len(),
@@ -3377,5 +3492,70 @@ mod tests {
             js.contains("stopAutoWatch()"),
             "must stop Auto observer on network error"
         );
+        assert_eq!(BOOKMARKLET_VER, 8);
+        assert!(js.contains("buildRev"), "must track build_rev across batches and Auto deltas");
+        assert!(js.contains("serverDivRate"), "must restore server live rate when clearing 1 Div input");
+        assert!(js.contains("live_divine_exalt_rate"), "must read live_divine_exalt_rate from /rank");
+        assert!(
+            !js.contains("jewel|abyss"),
+            "countDomRuneSockets must include Abyssal sockets to match Vue JSON and Rust"
+        );
+    }
+
+    #[test]
+    fn batch_build_meta_skips_failed_item0_and_build_rev_is_deterministic() {
+        let mut build_name = String::new();
+        let mut char_class = String::new();
+        let mut char_level = 0i64;
+
+        // Item #0 is a parse/unidentified error with ok=false and default level=0.
+        let err_item0 = ComparisonResult {
+            ok: false,
+            build_name: "Titan Shield Wall".to_string(),
+            error: Some("Unidentified item".to_string()),
+            ..Default::default()
+        };
+        latch_build_meta_from_comparison(
+            &mut build_name,
+            &mut char_class,
+            &mut char_level,
+            &err_item0,
+        );
+        assert!(
+            build_name.is_empty() && char_level == 0,
+            "failed item #0 must NOT latch build_name or level=0"
+        );
+
+        // Item #1 succeeds with real character info -> latches cleanly.
+        let mut ok_item1 = ComparisonResult {
+            ok: true,
+            build_name: "Titan Shield Wall".to_string(),
+            ..Default::default()
+        };
+        ok_item1.character.level = 92;
+        ok_item1.character.class_name = "Warrior".to_string();
+        ok_item1.character.ascend_class_name = Some("Titan".to_string());
+        latch_build_meta_from_comparison(
+            &mut build_name,
+            &mut char_class,
+            &mut char_level,
+            &ok_item1,
+        );
+        assert_eq!(build_name, "Titan Shield Wall");
+        assert_eq!(char_class, "Titan");
+        assert_eq!(char_level, 92);
+
+        // Deterministic build_rev changes whenever path, mtime, or preset changes.
+        let p1 = PathBuf::from("/tmp/build_a.xml");
+        let p2 = PathBuf::from("/tmp/build_b.xml");
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+
+        let rev_a = compute_build_rev(Some(&p1), Some(t1), "balanced");
+        assert_eq!(rev_a.len(), 16);
+        assert_eq!(rev_a, compute_build_rev(Some(&p1), Some(t1), "Balanced"));
+        assert_ne!(rev_a, compute_build_rev(Some(&p2), Some(t1), "balanced"));
+        assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t2), "balanced"));
+        assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t1), "dps"));
     }
 }

@@ -44,6 +44,17 @@ check() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  # Preserve Cargo/Rustup homes before sandboxing HOME so --frozen finds fetched crates & toolchain.
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  local _test_home="$srcdir/.test-home"
+  rm -rf "$_test_home"
+  mkdir -p "$_test_home/.config" "$_test_home/.cache" "$_test_home/.local/share"
+  HOME="$_test_home" \
+  XDG_CONFIG_HOME="$_test_home/.config" \
+  XDG_CACHE_HOME="$_test_home/.cache" \
+  XDG_DATA_HOME="$_test_home/.local/share" \
+  POE2_OVERLAY_CONFIG="" \
   cargo test --frozen
 }
 

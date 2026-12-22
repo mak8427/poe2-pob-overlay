@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 class ItemFeatures:
     category: str
     base_type: str = ""
+    is_unique: bool = False
     ilvl: int = 80
     corrupted: bool = False
     sockets: int = 0
@@ -77,6 +78,7 @@ class ItemFeatures:
         return {
             "category": self.category,
             "base_type": self.base_type,
+            "is_unique": bool(self.is_unique),
             "ilvl": max(0, int(self.ilvl)),
             "corrupted": bool(self.corrupted),
             "sockets": max(0, int(self.sockets)),
@@ -583,6 +585,7 @@ _MOD_TRAILING_TAGS = (
     "(crafted)",
     "(desecrated)",
     "(augmented)",
+    "(unscalable)",
 )
 _BENEFICIAL_REDUCTIONS = (
     "attribute requirement",
@@ -760,9 +763,19 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
             bool(fd.get(k) or item.get(k) or raw_obj.get(k))
             for k in _UNCRAFTABLE_KEYS
         )
+        if "is_unique" in fd:
+            pre_is_unique = bool(fd.get("is_unique"))
+        else:
+            pre_ft = item.get("frameType")
+            if pre_ft is None:
+                pre_ft = raw_obj.get("frameType")
+            pre_ft_int = pre_ft if isinstance(pre_ft, int) and not isinstance(pre_ft, bool) else None
+            pre_rarity = str(item.get("rarity") or raw_obj.get("rarity") or "").strip().lower()
+            pre_is_unique = (pre_ft_int in (3, 9)) or (pre_rarity == "unique")
         return ItemFeatures(
             category=_normalize_category(str(fd.get("category", "")), str(fd.get("base_type", ""))),
             base_type=str(fd.get("base_type", "")),
+            is_unique=pre_is_unique,
             ilvl=int(fd.get("ilvl", 80)),
             corrupted=pre_corrupted,
             sockets=int(fd.get("sockets", 0)),
@@ -795,12 +808,28 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
         or ""
     ).strip()
 
-    raw_cat = raw_obj.get("category") or item.get("category") or item.get("item_class") or ""
+    extended = item.get("extended") if isinstance(item.get("extended"), dict) else {}
+    if not extended and isinstance(raw_obj.get("extended"), dict):
+        extended = raw_obj["extended"]
+
+    raw_cat = raw_obj.get("category") or item.get("category") or ""
     if isinstance(raw_cat, dict):
         # Raw GGG trade API occasionally encodes category as {"armour": ["boots"]}
         k = next(iter(raw_cat.keys()), "")
         vals = raw_cat.get(k) or []
         raw_cat = f"{k}.{vals[0]}" if vals else k
+    if not raw_cat:
+        ext_cat = extended.get("category")
+        if isinstance(ext_cat, str) and ext_cat.strip():
+            ext_subs = extended.get("subcategories")
+            sub = (
+                ext_subs[0].strip()
+                if isinstance(ext_subs, list) and ext_subs and isinstance(ext_subs[0], str)
+                else ""
+            )
+            raw_cat = f"{ext_cat.strip()}.{sub}" if sub else ext_cat.strip()
+    if not raw_cat:
+        raw_cat = item.get("item_class") or raw_obj.get("item_class") or ""
     category = _normalize_category(str(raw_cat), base_type)
 
     ilvl = int(item.get("ilvl") or item.get("item_level") or raw_obj.get("ilvl") or 80)
@@ -830,7 +859,7 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
 
     def _consume_prop(name: str, vals: List[Any]) -> None:
         nonlocal phys_avg, ele_avg, aps, armour, evasion, prop_es, block, prop_spirit
-        low = name.strip().lower()
+        low = name.strip().rstrip(":").strip().lower()
         if not vals:
             return
         if "physical damage" in low:
@@ -841,11 +870,11 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
             aps = _extract_prop_number(vals[0])
         elif "armour" in low:
             armour = _extract_prop_number(vals[0])
-        elif "evasion" in low:
+        elif low in ("evasion", "evasion rating") or "evasion" in low:
             evasion = _extract_prop_number(vals[0])
         elif "energy shield" in low:
             prop_es = _extract_prop_number(vals[0])
-        elif "block" in low:
+        elif low in ("block chance", "chance to block", "block") or "block" in low:
             block = _extract_prop_number(vals[0])
         elif "spirit" in low:
             prop_spirit = _extract_prop_number(vals[0])
@@ -873,7 +902,6 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     edps = ele_avg * eff_aps if ele_avg > 0.0 else float(raw_obj.get("edps", 0.0) or 0.0)
 
     # Prefer GGG's precomputed `extended` stats when available and positive (matching Rust `from_trade_json`)
-    extended = item.get("extended") if isinstance(item.get("extended"), dict) else {}
     if extended.get("pdps") and float(extended["pdps"]) > 0.0:
         pdps = float(extended["pdps"])
     if extended.get("edps") and float(extended["edps"]) > 0.0:
@@ -1056,12 +1084,16 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     spirit = prop_spirit if prop_spirit > 0.0 else mod_spirit
 
     frame_type = item.get("frameType")
+    if frame_type is None:
+        frame_type = raw_obj.get("frameType")
+    ft_int = frame_type if isinstance(frame_type, int) and not isinstance(frame_type, bool) else None
     rarity_label = (
-        "Magic" if frame_type == 1 else
-        "Rare" if frame_type == 2 else
-        "Unique" if frame_type == 3 else
+        "Magic" if ft_int == 1 else
+        "Rare" if ft_int == 2 else
+        "Unique" if ft_int in (3, 9) else
         str(item.get("rarity") or raw_obj.get("rarity") or "Rare")
     ).strip().lower()
+    is_unique = (ft_int in (3, 9)) or (rarity_label == "unique")
     if rarity_label == "rare":
         affix_cap = 4 if category.startswith("jewel") else 6
     elif rarity_label == "magic":
@@ -1081,6 +1113,7 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     return ItemFeatures(
         category=category,
         base_type=base_type,
+        is_unique=is_unique,
         ilvl=ilvl,
         corrupted=corrupted,
         sockets=sockets,
@@ -2344,6 +2377,7 @@ def _clone_features_with_tiny_jitter(f: ItemFeatures, rng: random.Random) -> Ite
     return ItemFeatures(
         category=f.category,
         base_type=f.base_type,
+        is_unique=f.is_unique,
         ilvl=f.ilvl,
         corrupted=f.corrupted,
         sockets=f.sockets,

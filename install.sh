@@ -113,6 +113,7 @@ rustc_version_str() {
 }
 
 rustc_version_ok() {
+  command -v cargo >/dev/null 2>&1 || return 1
   local ver
   ver="$(rustc_version_str)" || return 1
   local major minor
@@ -125,10 +126,11 @@ rustc_version_ok() {
 }
 
 ensure_cargo_in_path() {
-  if ! rustc_version_ok && [[ -x "$HOME/.cargo/bin/rustc" || -x "$HOME/.cargo/bin/rustup" ]]; then
-    case ":$PATH:" in
-      *":$HOME/.cargo/bin:"*) ;;
-      *) export PATH="$HOME/.cargo/bin:$PATH" ;;
+  local cargo_bin="$HOME/.cargo/bin"
+  if ! rustc_version_ok && [[ -d "$cargo_bin" ]]; then
+    case "$PATH" in
+      "$cargo_bin"|"$cargo_bin":*|"$cargo_bin/"|"$cargo_bin/":*) ;;
+      *) export PATH="$cargo_bin:$PATH" ;;
     esac
   fi
   if ! rustc_version_ok && command -v rustup >/dev/null 2>&1; then
@@ -149,7 +151,9 @@ ensure_cargo_in_path() {
 print_rustup_hint() {
   local found=""
   found="$(rustc_version_str || true)"
-  if [[ -n "$found" ]]; then
+  if [[ -n "$found" ]] && ! command -v cargo >/dev/null 2>&1; then
+    err "rustc $found was found, but cargo is missing (install your distro's 'cargo' package or a complete Rust toolchain via rustup)."
+  elif [[ -n "$found" ]]; then
     err "rustc $found is too old (poe2-pob-overlay requires Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} for GTK4 0.11 & edition = \"2024\")."
   else
     err "Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} is required (for GTK4 0.11 & edition = \"2024\"), but rustc/cargo were not found."
@@ -210,7 +214,9 @@ maybe_bootstrap_rustup() {
   if [[ "$INSTALL_DEPS" -eq 1 ]]; then
     local found=""
     found="$(rustc_version_str || true)"
-    if [[ -n "$found" ]]; then
+    if [[ -n "$found" ]] && ! command -v cargo >/dev/null 2>&1; then
+      warn "System rustc $found was found, but cargo is missing."
+    elif [[ -n "$found" ]]; then
       warn "System rustc $found is older than ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} (required for GTK4 0.11 & edition 2024)."
     else
       warn "Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} is required (distro packages are often older)."
@@ -744,6 +750,8 @@ check_and_hint_path() {
     is_default_bin=1
   fi
   local sq_bin="${BIN_DIR//\'/\'\\\'\'}"
+  local fish_sq_bin="${BIN_DIR//\\/\\\\}"
+  fish_sq_bin="${fish_sq_bin//\'/\\\'}"
 
   local rc_file=""
   local export_cmd=""
@@ -755,8 +763,8 @@ check_and_hint_path() {
         export_cmd='fish_add_path "$HOME/.local/bin"'
         persist_line='fish_add_path -g "$HOME/.local/bin"'
       else
-        export_cmd="fish_add_path '${sq_bin}'"
-        persist_line="fish_add_path -g '${sq_bin}'"
+        export_cmd="fish_add_path '${fish_sq_bin}'"
+        persist_line="fish_add_path -g '${fish_sq_bin}'"
       fi
       ;;
     zsh)
@@ -820,6 +828,42 @@ check_and_hint_path() {
     printf '      %s%s%s\n' "$C_BOLD" "$export_cmd" "$C_RESET"
     printf '    (Or re-run with %s./install.sh --skip-build --add-path%s)\n' "$C_BOLD" "$C_RESET"
   fi
+}
+
+resolve_cargo_target_dir() {
+  local target_dir=""
+  if command -v cargo >/dev/null 2>&1; then
+    local meta=""
+    if meta="$(cd "$SCRIPT_DIR" && cargo metadata --format-version 1 --no-deps 2>/dev/null)"; then
+      if command -v python3 >/dev/null 2>&1; then
+        target_dir="$(printf '%s' "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("target_directory",""))' 2>/dev/null || true)"
+      elif command -v jq >/dev/null 2>&1; then
+        target_dir="$(printf '%s' "$meta" | jq -r '.target_directory // empty' 2>/dev/null || true)"
+      else
+        target_dir="$(printf '%s' "$meta" | awk '
+          match($0, /"target_directory":"([^"\\]|\\.)*"/) {
+            s = substr($0, RSTART + 20, RLENGTH - 21)
+            gsub(/\\"/, "\"", s)
+            gsub(/\\\\/, "\\", s)
+            print s
+            exit
+          }
+        ')"
+      fi
+    fi
+  fi
+  if [[ -z "$target_dir" ]]; then
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+      if [[ "$CARGO_TARGET_DIR" = /* ]]; then
+        target_dir="$CARGO_TARGET_DIR"
+      else
+        target_dir="$SCRIPT_DIR/$CARGO_TARGET_DIR"
+      fi
+    else
+      target_dir="$SCRIPT_DIR/target"
+    fi
+  fi
+  printf '%s' "$target_dir"
 }
 
 main() {
@@ -912,7 +956,9 @@ main() {
     info "Skipping cargo build (--skip-build)."
   fi
 
-  local bin_src="$SCRIPT_DIR/target/release/poe2-pob-overlay"
+  local target_dir
+  target_dir="$(resolve_cargo_target_dir)"
+  local bin_src="$target_dir/release/poe2-pob-overlay"
   if [[ ! -x "$bin_src" ]]; then
     err "Release binary not found at $bin_src. Run without --skip-build."
     exit 1

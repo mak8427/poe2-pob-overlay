@@ -20,13 +20,14 @@ use crate::types::*;
 use anyhow::{Context, Result, anyhow};
 use bridge::{STAT_FIELDS, f64_map, scan_newest_build_xml, spawn_state_writer};
 use item_parse::{
-    is_two_hand_type, is_unidentified_item, parse_clipboard_item_extras, parse_lightweight_item_meta,
+    is_two_hand_type, is_unidentified_item, normalize_item_potential_with_runes,
+    parse_clipboard_item_extras, parse_lightweight_item_meta,
 };
 use scoring::evaluate_slot;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -84,6 +85,10 @@ pub struct PobEngine {
     resolved_char_name: Option<String>,
     last_sync_epoch: u64,
     last_sync_status: String,
+    #[cfg(test)]
+    skip_config_reload: bool,
+    #[cfg(test)]
+    guide_cache_base: Option<PathBuf>,
 }
 
 impl PobEngine {
@@ -137,6 +142,10 @@ impl PobEngine {
             resolved_char_name: None,
             last_sync_epoch: 0,
             last_sync_status: "Not synced yet".to_string(),
+            #[cfg(test)]
+            skip_config_reload: false,
+            #[cfg(test)]
+            guide_cache_base: None,
         };
         eng.start_bridge()?;
         let _ = eng.ensure_build_fresh();
@@ -145,6 +154,10 @@ impl PobEngine {
     }
 
     pub fn reload_config_if_changed(&mut self) -> bool {
+        #[cfg(test)]
+        if self.skip_config_reload {
+            return false;
+        }
         let p = config_path();
         let mt = fs::metadata(&p).and_then(|m| m.modified()).ok();
         if mt != self.config_mtime {
@@ -555,6 +568,29 @@ impl PobEngine {
     }
 
     pub fn apply_fetched_guide(&mut self, source: &str, fetched: FetchedGuide) -> Result<()> {
+        self.apply_fetched_guide_opts(source, fetched, true)
+    }
+
+    pub fn apply_fetched_guide_opts(
+        &mut self,
+        source: &str,
+        fetched: FetchedGuide,
+        allow_stale_fallback: bool,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let cache_base = self.guide_cache_base.clone();
+        #[cfg(not(test))]
+        let cache_base: Option<PathBuf> = None;
+        self.apply_fetched_guide_inner(source, fetched, allow_stale_fallback, cache_base.as_deref())
+    }
+
+    fn apply_fetched_guide_inner(
+        &mut self,
+        source: &str,
+        fetched: FetchedGuide,
+        allow_stale_fallback: bool,
+        cache_base: Option<&Path>,
+    ) -> Result<()> {
         let trimmed = source.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("empty guide source"));
@@ -574,11 +610,23 @@ impl PobEngine {
                     });
                 match decoded_res {
                     Ok(parsed) => {
-                        cache_parsed_guide(trimmed, &parsed);
+                        if let Some(base) = cache_base {
+                            write_cached_guide_in(base, trimmed, &parsed);
+                        } else {
+                            cache_parsed_guide(trimmed, &parsed);
+                        }
                         parsed
                     }
                     Err(e) => {
-                        if let Some(cached) = read_cached_guide_fallback(trimmed) {
+                        let cached = if allow_stale_fallback {
+                            match cache_base {
+                                Some(base) => read_cached_guide_fallback_in(base, trimmed),
+                                None => read_cached_guide_fallback(trimmed),
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(cached) = cached {
                             eprintln!(
                                 "Warning: PoB code guide decode/parse failed ({e}); falling back to cached guide"
                             );
@@ -627,7 +675,10 @@ impl PobEngine {
         }
 
         if let Some(fetched) = try_load_cached_or_local_guide(&desired) {
-            let _ = self.apply_fetched_guide(&desired, fetched);
+            if let Err(e) = self.apply_fetched_guide(&desired, fetched) {
+                eprintln!("Warning: failed to apply local/cached guide '{desired}': {e}");
+                self.clear_loaded_guide();
+            }
         } else if self.loaded_guide_src.as_deref().map(str::trim) != Some(desired.as_str()) {
             // Clear any stale guide from a different source while leaving `loaded_guide_src`
             // unmatching so `pending_remote_guide_source()` triggers off-lock background fetch.
@@ -663,7 +714,7 @@ impl PobEngine {
         }
 
         let fetched = fetch_guide_unlocked(&src, force_refresh)?;
-        self.apply_fetched_guide(&src, fetched)
+        self.apply_fetched_guide_opts(&src, fetched, !force_refresh)
     }
 
     fn rebuild_guide_progress_cache(&mut self) {
@@ -840,6 +891,17 @@ impl PobEngine {
     }
 
     fn make_error_result(&self, item_text: &str, err_msg: String) -> ComparisonResult {
+        let is_loaded = self.loaded_path.is_some();
+        let build_name = if is_loaded {
+            self.active_build_name()
+        } else {
+            String::new()
+        };
+        let profile = if is_loaded {
+            self.active_profile()
+        } else {
+            self.config.profile_for_build("")
+        };
         ComparisonResult {
             ok: false,
             error: Some(err_msg),
@@ -849,8 +911,14 @@ impl PobEngine {
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
-            build_name: self.active_build_name(),
-            character: self.character.clone(),
+            build_name,
+            profile_name: profile.build_match,
+            preset_name: profile.preset,
+            character: if is_loaded {
+                self.character.clone()
+            } else {
+                CharacterInfo::default()
+            },
             item_header: parse_item_header(item_text),
             candidate_raw: item_text.to_string(),
             sync_info: self.sync_info(),
@@ -880,35 +948,14 @@ impl PobEngine {
         if items.is_empty() {
             return Vec::new();
         }
-        let make_err = |raw: &str,
-                        msg: String,
-                        build_file: &str,
-                        build_name: &str,
-                        sync_info: &SyncInfo| ComparisonResult {
-            ok: false,
-            error: Some(msg),
-            timestamp: now_epoch_f64(),
-            build_file: build_file.to_string(),
-            build_name: build_name.to_string(),
-            item_header: parse_item_header(raw),
-            candidate_raw: raw.to_string(),
-            sync_info: sync_info.clone(),
-            ..Default::default()
-        };
 
         let (xml_path, reloaded) = match self.ensure_build_fresh() {
             Ok(v) => v,
             Err(e) => {
-                let si = self.sync_info();
-                let bf = self
-                    .loaded_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let bn = self.active_build_name();
+                let msg = e.to_string();
                 return items
                     .iter()
-                    .map(|raw| make_err(raw, e.to_string(), &bf, &bn, &si))
+                    .map(|raw| self.make_error_result(raw, msg.clone()))
                     .collect();
             }
         };
@@ -933,12 +980,9 @@ impl PobEngine {
 
         for (idx, raw) in items.iter().enumerate() {
             if is_unidentified_item(raw) {
-                results[idx] = Some(make_err(
+                results[idx] = Some(self.make_error_result(
                     raw,
                     "Unidentified item — identify it in-game before comparing".to_string(),
-                    &build_file,
-                    &build_name,
-                    &sync_info,
                 ));
                 continue;
             }
@@ -1046,13 +1090,8 @@ impl PobEngine {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("batch item compare failed")
                                         .to_string();
-                                    results[*orig_idx] = Some(make_err(
-                                        &items[*orig_idx],
-                                        emsg,
-                                        &build_file,
-                                        &build_name,
-                                        &sync_info,
-                                    ));
+                                    results[*orig_idx] =
+                                        Some(self.make_error_result(&items[*orig_idx], emsg));
                                     continue;
                                 }
                                 match self.build_comparison_from_raw(
@@ -1074,13 +1113,9 @@ impl PobEngine {
                                         results[*orig_idx] = Some(res);
                                     }
                                     Err(e) => {
-                                        results[*orig_idx] = Some(make_err(
-                                            &items[*orig_idx],
-                                            e.to_string(),
-                                            &build_file,
-                                            &build_name,
-                                            &sync_info,
-                                        ));
+                                        results[*orig_idx] = Some(
+                                            self.make_error_result(&items[*orig_idx], e.to_string()),
+                                        );
                                     }
                                 }
                             }
@@ -1088,13 +1123,9 @@ impl PobEngine {
                             let emsg =
                                 "compare_batch_raw returned unexpected result count".to_string();
                             for (orig_idx, _, _) in chunk {
-                                results[*orig_idx] = Some(make_err(
-                                    &items[*orig_idx],
-                                    emsg.clone(),
-                                    &build_file,
-                                    &build_name,
-                                    &sync_info,
-                                ));
+                                results[*orig_idx] = Some(
+                                    self.make_error_result(&items[*orig_idx], emsg.clone()),
+                                );
                             }
                         }
                     }
@@ -1105,13 +1136,9 @@ impl PobEngine {
                             fallback_sequential = true;
                         } else {
                             for (orig_idx, _, _) in chunk {
-                                results[*orig_idx] = Some(make_err(
-                                    &items[*orig_idx],
-                                    emsg.clone(),
-                                    &build_file,
-                                    &build_name,
-                                    &sync_info,
-                                ));
+                                results[*orig_idx] = Some(
+                                    self.make_error_result(&items[*orig_idx], emsg.clone()),
+                                );
                             }
                         }
                     }
@@ -1149,24 +1176,15 @@ impl PobEngine {
                                     results[*orig_idx] = Some(res);
                                 }
                                 Err(e) => {
-                                    results[*orig_idx] = Some(make_err(
-                                        &items[*orig_idx],
-                                        e.to_string(),
-                                        &build_file,
-                                        &build_name,
-                                        &sync_info,
-                                    ));
+                                    results[*orig_idx] = Some(
+                                        self.make_error_result(&items[*orig_idx], e.to_string()),
+                                    );
                                 }
                             }
                         }
                         Err(e) => {
-                            results[*orig_idx] = Some(make_err(
-                                &items[*orig_idx],
-                                e.to_string(),
-                                &build_file,
-                                &build_name,
-                                &sync_info,
-                            ));
+                            results[*orig_idx] =
+                                Some(self.make_error_result(&items[*orig_idx], e.to_string()));
                         }
                     }
                 }
@@ -1177,15 +1195,7 @@ impl PobEngine {
             .into_iter()
             .enumerate()
             .map(|(i, opt)| {
-                opt.unwrap_or_else(|| {
-                    make_err(
-                        &items[i],
-                        "cancelled".to_string(),
-                        &build_file,
-                        &build_name,
-                        &sync_info,
-                    )
-                })
+                opt.unwrap_or_else(|| self.make_error_result(&items[i], "cancelled".to_string()))
             })
             .collect()
     }
@@ -1283,7 +1293,11 @@ impl PobEngine {
             // Still attach potential if single-item compare requested it and cached entry came from batch
             if compute_potential
                 && cached.slots.iter().any(|s| s.potential.is_none())
-                && self.attach_item_potentials(item_text, &mut cached.slots)
+                && self.attach_item_potentials(
+                    item_text,
+                    Some(cached.item_meta.props.rune_count),
+                    &mut cached.slots,
+                )
             {
                 self.cache_insert(key.clone(), cached.clone());
             }
@@ -1326,7 +1340,8 @@ impl PobEngine {
         )?;
 
         if compute_potential {
-            self.attach_item_potentials(item_text, &mut result.slots);
+            let known_runes = Some(result.item_meta.props.rune_count);
+            self.attach_item_potentials(item_text, known_runes, &mut result.slots);
             result.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
         }
 
@@ -1347,10 +1362,12 @@ impl PobEngine {
     fn attach_item_potentials(
         &mut self,
         item_text: &str,
+        known_used_runes: Option<i64>,
         slots: &mut [SlotEvaluation],
     ) -> bool {
         let char_level = (self.character.level > 0).then_some(self.character.level as u32);
-        let Some((norm_text, label)) = normalize_item_potential_for_level(item_text, char_level)
+        let Some((norm_text, label)) =
+            normalize_item_potential_with_runes(item_text, char_level, known_used_runes)
         else {
             return false;
         };
@@ -1456,11 +1473,8 @@ impl PobEngine {
             .and_then(|v| v.as_i64())
             .filter(|&v| v > 0)
             .unwrap_or(clip_ilvl);
-        let raw_runes = ip
-            .get("runeCount")
-            .and_then(|v| v.as_i64())
-            .map(|r| r.max(clip_runes))
-            .unwrap_or_else(|| rune_mod_count.max(clip_runes));
+        let lua_rune_count = ip.get("runeCount").and_then(|v| v.as_i64());
+        let raw_runes = lua_rune_count.unwrap_or_else(|| rune_mod_count.max(clip_runes));
         let rune_count = if total_sockets > 0 {
             raw_runes.min(total_sockets)
         } else {
@@ -1898,13 +1912,8 @@ fn guide_cache_key(source: &str) -> String {
     format!("{hash:016x}.json")
 }
 
-/// Reads any existing disk-cached guide (even if stale past the 24h TTL) matching
-/// `crate::guide::cache_parsed_guide`'s exact path & content check, so PoB code decode/parse
-/// failures (e.g. HTTP 200 Cloudflare interstitial) never wipe a working cached guide.
-fn read_cached_guide_fallback(src: &str) -> Option<ParsedGuide> {
-    let cfile = crate::config::cache_dir()
-        .join("guides")
-        .join(guide_cache_key(src));
+fn read_cached_guide_fallback_in(cache_base: &Path, src: &str) -> Option<ParsedGuide> {
+    let cfile = cache_base.join("guides").join(guide_cache_key(src));
     let raw = fs::read_to_string(&cfile).ok()?;
     let parsed = serde_json::from_str::<ParsedGuide>(&raw).ok()?;
     let has_content = parsed.stages.iter().any(|s| {
@@ -1913,19 +1922,45 @@ fn read_cached_guide_fallback(src: &str) -> Option<ParsedGuide> {
     has_content.then_some(parsed)
 }
 
+fn write_cached_guide_in(cache_base: &Path, src: &str, parsed: &ParsedGuide) {
+    let dir = cache_base.join("guides");
+    if fs::create_dir_all(&dir).is_ok()
+        && let Ok(body) = serde_json::to_string(parsed)
+    {
+        let _ = fs::write(dir.join(guide_cache_key(src)), body);
+    }
+}
+
+/// Reads any existing disk-cached guide (even if stale past the 24h TTL) matching
+/// `crate::guide::cache_parsed_guide`'s exact path & content check, so PoB code decode/parse
+/// failures (e.g. HTTP 200 Cloudflare interstitial) never wipe a working cached guide.
+fn read_cached_guide_fallback(src: &str) -> Option<ParsedGuide> {
+    read_cached_guide_fallback_in(&crate::config::cache_dir(), src)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::guide::ParsedGuideStage;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "poe2-overlay-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
 
     fn make_stub_engine(loaded_path: Option<PathBuf>, builds_dir: PathBuf) -> PobEngine {
         let (tx, _rx) = mpsc::channel();
-        let config_mtime = fs::metadata(config_path())
-            .and_then(|m| m.modified())
-            .ok();
         PobEngine {
             config: AppConfig::default(),
-            config_mtime,
+            config_mtime: None,
             pob_dir: PathBuf::from("/nonexistent/pob"),
             builds_dir,
             watched_build_dirs: Vec::new(),
@@ -1965,17 +2000,15 @@ mod tests {
             resolved_char_name: None,
             last_sync_epoch: 0,
             last_sync_status: "Not synced yet".to_string(),
+            skip_config_reload: true,
+            guide_cache_base: None,
         }
     }
 
     #[test]
     fn compare_error_result_preserves_candidate_raw_item_header_and_build_file() {
         let build_path = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
-        let empty_dir = std::env::temp_dir().join(format!(
-            "poe2-overlay-test-empty-builds-{}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&empty_dir);
+        let empty_dir = unique_test_dir("empty-builds");
         let mut eng = make_stub_engine(Some(build_path.clone()), empty_dir.clone());
 
         let unid_shield = "\
@@ -1995,6 +2028,8 @@ Unidentified";
         assert_eq!(res.item_header.base, "Barricade Tower Shield");
         assert_eq!(res.build_file, build_path.to_string_lossy());
         assert_eq!(res.build_name, "The Wall");
+        assert_eq!(res.preset_name, "balanced");
+        assert_eq!(res.character.level, 23);
         assert!(res.timestamp > 0.0);
 
         // Missing-build error path on an identified item must also preserve metadata
@@ -2014,20 +2049,36 @@ Armour: 153
         assert_eq!(res2.item_header.name, "Dusk Duty");
         assert_eq!(res2.build_file, build_path.to_string_lossy());
         assert_eq!(res2.build_name, "The Wall");
+        assert_eq!(res2.preset_name, "balanced");
+        assert_eq!(res2.character.level, 23);
         assert!(res2.timestamp > 0.0);
+
+        // Unloaded engine must emit empty build_name (never bogus "Build") and clean preset_name
+        let unloaded = make_stub_engine(None, empty_dir.clone());
+        let unloaded_err = unloaded.make_error_result(unid_shield, "no build".to_string());
+        assert_eq!(unloaded_err.build_file, "");
+        assert_eq!(unloaded_err.build_name, "");
+        assert_eq!(unloaded_err.preset_name, "balanced");
+        assert_eq!(unloaded_err.character.level, 0);
+
+        // Batch error path on a loaded engine must also retain character.level & preset_name
+        let batch_err = eng.compare_batch_items(&[unid_shield.to_string()], false, || false);
+        assert_eq!(batch_err.len(), 1);
+        assert!(!batch_err[0].ok);
+        assert_eq!(batch_err[0].build_name, "The Wall");
+        assert_eq!(batch_err[0].preset_name, "balanced");
+        assert_eq!(batch_err[0].character.level, 23);
 
         let _ = fs::remove_dir_all(&empty_dir);
     }
 
     #[test]
     fn apply_fetched_guide_pob_code_falls_back_to_cached_guide_on_decode_error() {
+        let sandbox_cache = unique_test_dir("guide-cache");
         let test_src = format!(
             "https://pobb.in/test-stale-fallback-{}",
             std::process::id()
         );
-        let cfile = crate::config::cache_dir()
-            .join("guides")
-            .join(guide_cache_key(&test_src));
 
         let cached_guide = ParsedGuide {
             title: "The Wall Warbringer".to_string(),
@@ -2043,10 +2094,27 @@ Armour: 153
                 notes: Vec::new(),
             }],
         };
-        cache_parsed_guide(&test_src, &cached_guide);
-        assert!(cfile.exists(), "cache_parsed_guide should write cache file");
+        write_cached_guide_in(&sandbox_cache, &test_src, &cached_guide);
 
         let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
+        eng.guide_cache_base = Some(sandbox_cache.clone());
+
+        // With allow_stale_fallback == false (force refresh), stale cache must NOT mask decode error
+        let forced_err = eng.apply_fetched_guide_opts(
+            &test_src,
+            FetchedGuide::PobCode {
+                source_url: test_src.clone(),
+                code: "<html>Cloudflare challenge interstitial</html>".to_string(),
+            },
+            false,
+        );
+        assert!(
+            forced_err.is_err(),
+            "force refresh (allow_stale_fallback=false) must surface decode error"
+        );
+        assert!(eng.loaded_guide_source().is_none());
+
+        // Default apply_fetched_guide (allow_stale_fallback=true) falls back to sandboxed cache
         let res = eng.apply_fetched_guide(
             &test_src,
             FetchedGuide::PobCode {
@@ -2075,6 +2143,124 @@ Armour: 153
         );
         assert!(err_res.is_err());
 
-        let _ = fs::remove_file(&cfile);
+        let _ = fs::remove_dir_all(&sandbox_cache);
+    }
+
+    #[test]
+    fn sync_local_or_cached_guide_clears_old_guide_on_broken_raw_pob_code() {
+        let sandbox_cache = unique_test_dir("guide-sync-clear");
+        let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
+        eng.guide_cache_base = Some(sandbox_cache.clone());
+
+        let old_src = "https://pobb.in/old-guide".to_string();
+        let old_guide = ParsedGuide {
+            title: "Old Guide".to_string(),
+            provider: "pobb.in".to_string(),
+            source_url: old_src.clone(),
+            stages: vec![ParsedGuideStage {
+                name: "Act 1".to_string(),
+                min_level: 1,
+                max_level: 20,
+                passive_order: vec![101],
+                skill_groups: Vec::new(),
+                slot_affixes: HashMap::new(),
+                notes: Vec::new(),
+            }],
+        };
+        eng.apply_fetched_guide(&old_src, FetchedGuide::Parsed(old_guide))
+            .expect("old guide should load");
+        assert_eq!(eng.loaded_guide_source(), Some(old_src.as_str()));
+        assert!(eng.parsed_guide.is_some());
+
+        // Switch profile guide_source to a malformed raw PoB code (>64 base64-like chars, no URL/file)
+        let broken_pob_code = "eNrtBrokenNotValidZlibPayloadAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        eng.config.default_profile.guide_source = Some(broken_pob_code.to_string());
+        eng.sync_local_or_cached_guide();
+
+        assert!(
+            eng.loaded_guide_source().is_none(),
+            "old guide must be cleared when switching to a broken raw PoB code"
+        );
+        assert!(eng.parsed_guide.is_none());
+        assert!(eng.current_guide_progress().is_none());
+
+        let _ = fs::remove_dir_all(&sandbox_cache);
+    }
+
+    #[test]
+    fn build_comparison_from_raw_trusts_exact_lua_rune_count() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        let wand_text = r#"Item Class: Wands
+Rarity: Rare
+Arcane Branch
+Attuned Wand
+--------
+Sockets: S S
+--------
+Item Level: 75
+--------
++90 to maximum Mana (rune)
++100% increased Spell Damage (rune)
+--------
++60% increased Spell Damage"#;
+        // Clipboard heuristic sees 2 (rune) lines, but PoB 2 Lua reports exact runeCount = 1
+        // (e.g. a 2-line single Soul Core). Rust must trust Lua's exact 1 rather than max(1, 2)!
+        let raw = json!({
+            "ok": true,
+            "itemName": "Arcane Branch",
+            "baseName": "Attuned Wand",
+            "itemType": "Wand",
+            "rarity": "RARE",
+            "reqLevel": 65,
+            "reqStr": 0,
+            "reqDex": 0,
+            "reqInt": 100,
+            "baseStats": { "CombinedDPS": 1000.0, "TotalEHP": 5000.0, "Life": 2000.0 },
+            "itemProps": {
+                "quality": 20,
+                "itemLevel": 75,
+                "corrupted": false,
+                "sockets": 2,
+                "runeCount": 1,
+                "mods": [
+                    { "line": "+90 to maximum Mana", "kind": "rune" },
+                    { "line": "+100% increased Spell Damage", "kind": "rune" },
+                    { "line": "+60% increased Spell Damage", "kind": "explicit" }
+                ]
+            },
+            "comparisons": [{
+                "slot": "Weapon 1",
+                "equippedItemId": 0,
+                "equippedItemName": null,
+                "reqStr": 0,
+                "reqDex": 0,
+                "reqInt": 100,
+                "newStats": { "CombinedDPS": 1200.0, "TotalEHP": 5000.0, "Life": 2000.0, "Int": 150.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let res = eng
+            .build_comparison_from_raw(
+                wand_text,
+                &raw,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("comparison should succeed");
+        assert_eq!(res.item_meta.props.sockets, 2);
+        assert_eq!(res.item_meta.props.rune_count, 1);
+        assert_eq!(res.item_meta.props.empty_sockets, 1);
     }
 }

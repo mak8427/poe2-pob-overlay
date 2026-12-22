@@ -221,6 +221,7 @@ struct UiState {
     footer_lbl: Label,
     hide_timer: Option<glib::SourceId>,
     hovered: bool,
+    has_editable_entries: bool,
     pinned: bool,
     compact: bool,
     syncing: bool,
@@ -527,6 +528,7 @@ impl OverlayUi {
                 footer_lbl,
                 hide_timer: None,
                 hovered: false,
+                has_editable_entries: false,
                 pinned: false,
                 compact: cfg.compact_default,
                 syncing: false,
@@ -590,16 +592,16 @@ impl OverlayUi {
         {
             let ui_c = ui.clone();
             sync_btn.connect_clicked(move |btn| {
-                let tx = {
+                let (tx, sync_lbl) = {
                     let mut st = ui_c.state.borrow_mut();
                     if st.syncing {
                         return;
                     }
                     st.syncing = true;
-                    st.sync_lbl.set_text("Syncing…");
-                    btn.set_sensitive(false);
-                    st.action_tx.clone()
+                    (st.action_tx.clone(), st.sync_lbl.clone())
                 };
+                sync_lbl.set_text("Syncing…");
+                btn.set_sensitive(false);
                 let _ = tx.send(UiAction::SyncNow);
             });
         }
@@ -613,29 +615,32 @@ impl OverlayUi {
             let ui_c = ui.clone();
             price_pill_btn.connect_clicked(move |_| ui_c.open_price_tab_pinned());
         }
-        // Hover to pause auto-hide (and allow on-demand keyboard input in Price tab Entries)
+        // Hover to pause auto-hide (and allow on-demand keyboard input only when Entry widgets exist)
         let motion = EventControllerMotion::new();
         {
             let ui_e = ui.clone();
             motion.connect_enter(move |_, _, _| {
-                let mut st = ui_e.state.borrow_mut();
-                st.hovered = true;
-                if let Some(id) = st.hide_timer.take() {
-                    id.remove();
-                }
-                Self::sync_layer_keyboard_mode(&st);
+                let (win, has_entries) = {
+                    let mut st = ui_e.state.borrow_mut();
+                    st.hovered = true;
+                    if let Some(id) = st.hide_timer.take() {
+                        id.remove();
+                    }
+                    (st.win.clone(), st.has_editable_entries)
+                };
+                Self::apply_layer_keyboard_mode(&win, true, has_entries);
             });
         }
         {
             let ui_l = ui.clone();
             motion.connect_leave(move |_| {
-                let visible = {
+                let (win, has_entries) = {
                     let mut st = ui_l.state.borrow_mut();
                     st.hovered = false;
-                    Self::sync_layer_keyboard_mode(&st);
-                    st.win.is_visible()
+                    (st.win.clone(), st.has_editable_entries)
                 };
-                if visible {
+                Self::apply_layer_keyboard_mode(&win, false, has_entries);
+                if win.is_visible() {
                     ui_l.reset_hide_timer();
                 }
             });
@@ -645,12 +650,17 @@ impl OverlayUi {
         ui
     }
 
-    fn sync_layer_keyboard_mode(st: &UiState) {
-        if !gtk4_layer_shell::is_supported() || !st.win.is_layer_window() {
+    fn apply_layer_keyboard_mode(
+        win: &ApplicationWindow,
+        hovered: bool,
+        has_editable_entries: bool,
+    ) {
+        if !gtk4_layer_shell::is_supported() || !win.is_layer_window() {
             return;
         }
-        let want_on_demand = st.win.is_visible() && st.hovered && st.active_tab == ActiveTab::Price;
-        st.win.set_keyboard_mode(if want_on_demand {
+        let want_on_demand =
+            should_use_on_demand_keyboard(win.is_visible(), hovered, has_editable_entries);
+        win.set_keyboard_mode(if want_on_demand {
             KeyboardMode::OnDemand
         } else {
             KeyboardMode::None
@@ -658,9 +668,19 @@ impl OverlayUi {
     }
 
     pub(crate) fn ensure_keyboard_on_demand(&self) {
-        let st = self.state.borrow();
-        if gtk4_layer_shell::is_supported() && st.win.is_layer_window() && st.win.is_visible() {
-            st.win.set_keyboard_mode(KeyboardMode::OnDemand);
+        let win = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            if gtk4_layer_shell::is_supported() && st.win.is_layer_window() && st.win.is_visible()
+            {
+                Some(st.win.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(w) = win {
+            w.set_keyboard_mode(KeyboardMode::OnDemand);
         }
     }
 
@@ -671,11 +691,11 @@ impl OverlayUi {
                 id.remove();
             }
             st.hovered = false;
-            if gtk4_layer_shell::is_supported() && st.win.is_layer_window() {
-                st.win.set_keyboard_mode(KeyboardMode::None);
-            }
             st.win.clone()
         };
+        if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+            win.set_keyboard_mode(KeyboardMode::None);
+        }
         win.set_visible(false);
     }
 
@@ -697,6 +717,7 @@ impl OverlayUi {
             let next = flip_anchor_horizontal(&st.ui_cfg.anchor).to_string();
             st.ui_cfg.anchor = next.clone();
             st.dock_btn.set_label(dock_flip_glyph(&next));
+            st.hovered = false;
             (
                 st.win.clone(),
                 st.card.clone(),
@@ -705,6 +726,9 @@ impl OverlayUi {
                 next,
             )
         };
+        if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+            win.set_keyboard_mode(KeyboardMode::None);
+        }
         apply_window_layout(&win, &card, &cfg_snap);
         let _ = tx.send(UiAction::SetAnchor(new_anchor));
         self.reset_hide_timer();
@@ -897,7 +921,6 @@ impl OverlayUi {
                 id.remove();
             }
             st.active_tab = ActiveTab::Price;
-            Self::sync_layer_keyboard_mode(&st);
             st.current_result.is_some()
         };
         if should_rerender {
@@ -1224,6 +1247,9 @@ impl OverlayUi {
                     }
                 };
                 if let Some(win) = win_to_hide {
+                    if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+                        win.set_keyboard_mode(KeyboardMode::None);
+                    }
                     win.set_visible(false);
                 }
             },
@@ -1309,7 +1335,6 @@ impl OverlayUi {
             }
             st.current_result = Some(rc);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            Self::sync_layer_keyboard_mode(st);
             st.win.clone()
         };
         self.render_selected();
@@ -1583,7 +1608,6 @@ impl OverlayUi {
         };
 
         let mut st = self.state.borrow_mut();
-        Self::sync_layer_keyboard_mode(&st);
 
         // Sync button reflects live syncing state (never clobber in-flight indicator)
         if syncing {
@@ -1703,7 +1727,7 @@ impl OverlayUi {
             build_waystone_kpis(&st.kpi_box, ws);
 
             clear_box(&st.body_box);
-            if res.price.is_some() && active_tab == ActiveTab::Price {
+            st.has_editable_entries = if res.price.is_some() && active_tab == ActiveTab::Price {
                 build_price_body(
                     &st.body_box,
                     &res,
@@ -1711,12 +1735,17 @@ impl OverlayUi {
                     Rc::clone(&price_draft),
                     true,
                     false,
-                );
+                )
             } else {
                 build_waystone_body(&st.body_box, ws, compact);
-            }
+                false
+            };
 
             Self::render_footer(&mut st, &res, status_override);
+            let (win, hovered, has_entries) =
+                (st.win.clone(), st.hovered, st.has_editable_entries);
+            drop(st);
+            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
         }
 
@@ -1859,7 +1888,7 @@ impl OverlayUi {
             }
 
             clear_box(&st.body_box);
-            build_price_body(
+            st.has_editable_entries = build_price_body(
                 &st.body_box,
                 &res,
                 self.clone(),
@@ -1869,6 +1898,10 @@ impl OverlayUi {
             );
 
             Self::render_footer(&mut st, &res, status_override);
+            let (win, hovered, has_entries) =
+                (st.win.clone(), st.hovered, st.has_editable_entries);
+            drop(st);
+            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
         }
 
@@ -1922,7 +1955,7 @@ impl OverlayUi {
             clear_box(&st.slot_tabs_box);
             st.slot_tabs_box.set_visible(false);
             clear_box(&st.body_box);
-            if res.price.is_some() && active_tab == ActiveTab::Price {
+            st.has_editable_entries = if res.price.is_some() && active_tab == ActiveTab::Price {
                 build_price_body(
                     &st.body_box,
                     &res,
@@ -1930,9 +1963,15 @@ impl OverlayUi {
                     Rc::clone(&price_draft),
                     true,
                     false,
-                );
-            }
+                )
+            } else {
+                false
+            };
             Self::render_footer(&mut st, &res, status_override);
+            let (win, hovered, has_entries) =
+                (st.win.clone(), st.hovered, st.has_editable_entries);
+            drop(st);
+            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
         }
 
@@ -2266,10 +2305,10 @@ impl OverlayUi {
                         return;
                     }
                     st_b.in_flight_equips += 1;
-                    btn.set_label("Equipping…");
-                    btn.set_sensitive(false);
                     st_b.action_tx.clone()
                 };
+                btn.set_label("Equipping…");
+                btn.set_sensitive(false);
                 let _ = tx.send(UiAction::Equip {
                     item_text: raw.clone(),
                     slot: slot_name.clone(),
@@ -2280,20 +2319,32 @@ impl OverlayUi {
 
         // ── 7. Body ──
         clear_box(&st.body_box);
-        match active_tab {
-            ActiveTab::Summary => build_summary_body(
-                &st.body_box,
-                eval,
-                raw_sell_decision,
-                res.price.as_ref(),
-                res.sell_threshold_ex.unwrap_or(30.0),
-                res.sell_hint.as_deref(),
-                compact,
-                self.clone(),
-            ),
-            ActiveTab::Breakdown => build_breakdown_body(&st.body_box, &res, eval),
-            ActiveTab::FullPob => build_full_pob_body(&st.body_box, eval),
-            ActiveTab::Guide => build_guide_body(&st.body_box, &res, eval, self.clone()),
+        st.has_editable_entries = match active_tab {
+            ActiveTab::Summary => {
+                build_summary_body(
+                    &st.body_box,
+                    eval,
+                    raw_sell_decision,
+                    res.price.as_ref(),
+                    res.sell_threshold_ex.unwrap_or(30.0),
+                    res.sell_hint.as_deref(),
+                    compact,
+                    self.clone(),
+                );
+                false
+            }
+            ActiveTab::Breakdown => {
+                build_breakdown_body(&st.body_box, &res, eval);
+                false
+            }
+            ActiveTab::FullPob => {
+                build_full_pob_body(&st.body_box, eval);
+                false
+            }
+            ActiveTab::Guide => {
+                build_guide_body(&st.body_box, &res, eval, self.clone());
+                false
+            }
             ActiveTab::Price => build_price_body(
                 &st.body_box,
                 &res,
@@ -2302,11 +2353,22 @@ impl OverlayUi {
                 true,
                 false,
             ),
-        }
+        };
 
         // ── 8. Footer: preserve live action status or show build context + timing ──
         Self::render_footer(&mut st, &res, status_override);
+        let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
+        drop(st);
+        Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
     }
+}
+
+fn should_use_on_demand_keyboard(
+    is_visible: bool,
+    hovered: bool,
+    has_editable_entries: bool,
+) -> bool {
+    is_visible && hovered && has_editable_entries
 }
 
 fn record_price_generation(gens: &mut HashMap<String, u64>, candidate_raw: &str, generation: u64) {
@@ -2375,17 +2437,7 @@ fn apply_guide_update_to_history(
     let apply_one = |rc: &mut Rc<ComparisonResult>| -> bool {
         let matches_candidate = !candidate_raw.is_empty() && rc.candidate_raw == candidate_raw;
         let differs = guide_progress_differs(rc.guide_progress.as_ref(), gp.as_ref());
-        let progress_changed = match (rc.guide_progress.as_ref(), gp.as_ref()) {
-            (None, None) => false,
-            (Some(_), None) | (None, Some(_)) => true,
-            (Some(a), Some(b)) => {
-                differs
-                    || a.allocated_in_stage != b.allocated_in_stage
-                    || a.total_in_stage != b.total_in_stage
-                    || a.next_nodes.len() != b.next_nodes.len()
-                    || a.skill_groups.len() != b.skill_groups.len()
-            }
-        };
+        let progress_changed = rc.guide_progress != gp;
         let has_stale_slot_matches =
             (gp.is_none() || differs) && rc.slots.iter().any(|s| s.guide_match.is_some());
         if !progress_changed && !has_stale_slot_matches && !matches_candidate {
@@ -2648,5 +2700,112 @@ mod tests {
         // Cancelling a non-current item clears history without marking current changed
         assert!(!cancel_loading_for_candidate(&mut history, 0, &mut current, "item_b"));
         assert!(!history[1].price.as_ref().unwrap().loading);
+    }
+
+    #[test]
+    fn on_demand_keyboard_requires_visible_hovered_and_editable_entries() {
+        assert!(should_use_on_demand_keyboard(true, true, true));
+        assert!(!should_use_on_demand_keyboard(false, true, true));
+        assert!(!should_use_on_demand_keyboard(true, false, true));
+        assert!(!should_use_on_demand_keyboard(true, true, false));
+        assert!(!should_use_on_demand_keyboard(false, false, false));
+    }
+
+    #[test]
+    fn apply_guide_update_detects_gem_equipped_flips_and_passive_node_swaps() {
+        use crate::types::{GuidePassiveNode, GuideSkillCheck, GuideSkillGroupCheck};
+
+        let base_gp = GuideProgress {
+            guide_title: "Titan Guide".to_string(),
+            source_url: "https://pobb.in/titan".to_string(),
+            active_stage_index: 0,
+            active_stage_name: "Endgame".to_string(),
+            allocated_in_stage: 50,
+            total_in_stage: 60,
+            next_nodes: vec![GuidePassiveNode {
+                id: 1001,
+                name: "Titanic Might".to_string(),
+                node_type: "Notable".to_string(),
+                stats: vec!["+10% Armour".to_string()],
+            }],
+            skill_groups: vec![GuideSkillGroupCheck {
+                active_name: "Shield Wall".to_string(),
+                active_equipped: true,
+                supports: vec![GuideSkillCheck {
+                    name: "Brutality".to_string(),
+                    is_support: true,
+                    equipped: false,
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let mut history = VecDeque::new();
+        history.push_back(Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: "item_a".to_string(),
+            guide_progress: Some(base_gp.clone()),
+            slots: vec![SlotEvaluation {
+                slot: "Helmet".to_string(),
+                guide_match: Some(GuideItemMatch {
+                    match_pct: 75,
+                    summary: "75%".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut current = Some(Rc::clone(&history[0]));
+
+        // Identical GuideProgress is a clean no-op.
+        assert!(!apply_guide_update_to_history(
+            &mut history,
+            0,
+            &mut current,
+            Some(base_gp.clone()),
+            &[],
+            "",
+        ));
+
+        // 1. Equipping a support gem (same lengths, same counts, only `equipped` flips false->true)
+        //    MUST trigger an immediate Guide tab refresh while preserving slot.guide_match!
+        let mut gp_gem_equipped = base_gp.clone();
+        gp_gem_equipped.skill_groups[0].supports[0].equipped = true;
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            0,
+            &mut current,
+            Some(gp_gem_equipped.clone()),
+            &[],
+            "",
+        ));
+        assert!(
+            current.as_ref().unwrap().guide_progress.as_ref().unwrap().skill_groups[0].supports[0]
+                .equipped
+        );
+        assert_eq!(
+            current.as_ref().unwrap().slots[0].guide_match.as_ref().unwrap().match_pct,
+            75,
+            "same-stage gem update must preserve existing slot guide_match"
+        );
+
+        // 2. Swapping a passive node (same allocated_in_stage, same next_nodes.len(), different node)
+        //    MUST also trigger an immediate Guide tab refresh!
+        let mut gp_node_swapped = gp_gem_equipped;
+        gp_node_swapped.next_nodes[0].id = 2002;
+        gp_node_swapped.next_nodes[0].name = "Juggernaut".to_string();
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            0,
+            &mut current,
+            Some(gp_node_swapped),
+            &[],
+            "",
+        ));
+        assert_eq!(
+            current.as_ref().unwrap().guide_progress.as_ref().unwrap().next_nodes[0].id,
+            2002
+        );
     }
 }

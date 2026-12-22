@@ -9,19 +9,63 @@ use std::time::SystemTime;
 
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn non_empty_env(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn absolutize_path(p: PathBuf) -> PathBuf {
-    if p.is_absolute() {
-        fs::canonicalize(&p).unwrap_or(p)
-    } else {
-        env::current_dir()
-            .map(|d| d.join(&p))
-            .map(|abs| fs::canonicalize(&abs).unwrap_or(abs))
-            .unwrap_or(p)
+fn expand_tilde_with_home(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
     }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let trimmed = rest.trim_start_matches('/');
+        return if trimmed.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(trimmed)
+        };
+    }
+    PathBuf::from(raw)
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    if (raw == "~" || raw.starts_with("~/"))
+        && let Some(home) = non_empty_env("HOME")
+    {
+        return expand_tilde_with_home(raw, Path::new(&home));
+    }
+    PathBuf::from(raw)
+}
+
+fn clean_curdir(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            out.push(comp.as_os_str());
+        }
+    }
+    if out.as_os_str().is_empty() {
+        p.to_path_buf()
+    } else {
+        out
+    }
+}
+
+fn absolutize_path(p: PathBuf) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p
+    } else {
+        env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
+    };
+    fs::canonicalize(&abs).unwrap_or_else(|_| clean_curdir(&abs))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,24 +382,24 @@ pub fn home_dir() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     if let Some(p) = non_empty_env("POE2_OVERLAY_CONFIG") {
-        return PathBuf::from(p);
+        return expand_tilde(&p);
     }
     let base = non_empty_env("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+        .map(|p| expand_tilde(&p))
         .unwrap_or_else(|| home_dir().join(".config"));
     base.join("poe2-pob-overlay/config.toml")
 }
 
 pub fn cache_dir() -> PathBuf {
     let base = non_empty_env("XDG_CACHE_HOME")
-        .map(PathBuf::from)
+        .map(|p| expand_tilde(&p))
         .unwrap_or_else(|| home_dir().join(".cache"));
     base.join("poe2-pob-overlay")
 }
 
 pub fn state_dir() -> PathBuf {
     let base = non_empty_env("XDG_DATA_HOME")
-        .map(PathBuf::from)
+        .map(|p| expand_tilde(&p))
         .unwrap_or_else(|| home_dir().join(".local/share"));
     base.join("pob-compare")
 }
@@ -573,10 +617,10 @@ impl AppConfig {
 
     pub fn resolve_pob_dir(&self) -> PathBuf {
         if let Some(v) = non_empty_env("POB_MCP_INSTALL_DIR") {
-            return PathBuf::from(v);
+            return absolutize_path(expand_tilde(&v));
         }
         if let Some(v) = self.paths.pob_install_dir.as_deref().filter(|s| !s.is_empty()) {
-            return PathBuf::from(v);
+            return absolutize_path(expand_tilde(v));
         }
         let home = home_dir();
         let candidates = [
@@ -587,18 +631,18 @@ impl AppConfig {
         ];
         for c in candidates {
             if c.is_dir() {
-                return c;
+                return absolutize_path(c);
             }
         }
-        home.join(".local/share/RustyPathOfBuilding2")
+        absolutize_path(home.join(".local/share/RustyPathOfBuilding2"))
     }
 
     pub fn resolve_builds_dir(&self) -> PathBuf {
         if let Some(v) = non_empty_env("POB_MCP_BUILDS_DIR") {
-            return PathBuf::from(v);
+            return absolutize_path(expand_tilde(&v));
         }
         if let Some(v) = self.paths.pob_builds_dir.as_deref().filter(|s| !s.is_empty()) {
-            return PathBuf::from(v);
+            return absolutize_path(expand_tilde(v));
         }
         let pob_dir = self.resolve_pob_dir();
         let candidates = [
@@ -615,7 +659,7 @@ impl AppConfig {
 
     pub fn resolve_settings_xml(&self) -> PathBuf {
         if let Some(v) = self.paths.pob_settings_xml.as_deref().filter(|s| !s.is_empty()) {
-            return PathBuf::from(v);
+            return absolutize_path(expand_tilde(v));
         }
         let pob_dir = self.resolve_pob_dir();
         let p = pob_dir.join("userdata/Path of Building (PoE2)/Settings.xml");
@@ -633,7 +677,7 @@ impl AppConfig {
 
     pub fn resolve_bridge_lua(&self) -> PathBuf {
         let env_override = non_empty_env("POB_BRIDGE_LUA");
-        let xdg_data_home = non_empty_env("XDG_DATA_HOME").map(PathBuf::from);
+        let xdg_data_home = non_empty_env("XDG_DATA_HOME").map(|p| expand_tilde(&p));
         let exe_real = env::current_exe()
             .ok()
             .map(|exe| fs::canonicalize(&exe).unwrap_or(exe));
@@ -652,10 +696,10 @@ impl AppConfig {
 
     pub fn resolve_luajit(&self) -> String {
         if let Some(v) = non_empty_env("POB_MCP_LUAJIT") {
-            return v;
+            return expand_tilde(&v).to_string_lossy().into_owned();
         }
         if let Some(v) = self.paths.luajit.as_deref().filter(|s| !s.is_empty()) {
-            return v.to_string();
+            return expand_tilde(v).to_string_lossy().into_owned();
         }
         for c in ["/usr/bin/luajit", "/usr/local/bin/luajit", "luajit"] {
             if Path::new(c).exists() || c == "luajit" {
@@ -667,10 +711,10 @@ impl AppConfig {
 
     pub fn resolve_zlib(&self) -> String {
         if let Some(v) = non_empty_env("POB_MCP_ZLIB_PATH") {
-            return v;
+            return expand_tilde(&v).to_string_lossy().into_owned();
         }
         if let Some(v) = self.paths.zlib_path.as_deref().filter(|s| !s.is_empty()) {
-            return v.to_string();
+            return expand_tilde(v).to_string_lossy().into_owned();
         }
         for c in [
             "/usr/lib/libz.so.1",
@@ -685,8 +729,13 @@ impl AppConfig {
     }
 
     pub fn resolve_client_log(&self) -> Option<PathBuf> {
-        if let Some(v) = &self.sync.client_log_path {
-            let p = PathBuf::from(v);
+        if let Some(v) = self
+            .sync
+            .client_log_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            let p = expand_tilde(v);
             if p.exists() {
                 return Some(p);
             }
@@ -710,10 +759,10 @@ fn resolve_bridge_lua_from_candidates(
     cwd: Option<&Path>,
 ) -> PathBuf {
     if let Some(v) = env_override.filter(|s| !s.is_empty()) {
-        return absolutize_path(PathBuf::from(v));
+        return absolutize_path(expand_tilde_with_home(v, home));
     }
     if let Some(v) = config_override.filter(|s| !s.is_empty()) {
-        return absolutize_path(PathBuf::from(v));
+        return absolutize_path(expand_tilde_with_home(v, home));
     }
 
     let data_base = xdg_data_home
@@ -752,30 +801,70 @@ fn resolve_bridge_lua_from_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::ffi::{OsStr, OsString};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set<V: AsRef<OsStr>>(key: &'static str, val: V) -> Self {
+            let prev = env::var_os(key);
+            // SAFETY: callers hold `test_env_lock()`.
+            unsafe {
+                env::set_var(key, val);
+            }
+            Self { key, prev }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = env::var_os(key);
+            // SAFETY: callers hold `test_env_lock()`.
+            unsafe {
+                env::remove_var(key);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold `test_env_lock()`.
+            unsafe {
+                match &self.prev {
+                    Some(v) => env::set_var(self.key, v),
+                    None => env::remove_var(self.key),
+                }
+            }
+        }
+    }
 
     struct ConfigEnvGuard {
         path: PathBuf,
+        prev: Option<OsString>,
     }
 
     impl ConfigEnvGuard {
         fn new(path: PathBuf) -> Self {
-            // SAFETY: serialized by ENV_LOCK across all tests in this module.
+            let prev = env::var_os("POE2_OVERLAY_CONFIG");
+            // SAFETY: serialized by `test_env_lock()` across all env-mutating tests in the crate.
             unsafe {
                 env::set_var("POE2_OVERLAY_CONFIG", &path);
             }
-            Self { path }
+            Self { path, prev }
         }
     }
 
     impl Drop for ConfigEnvGuard {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
-            // SAFETY: serialized by ENV_LOCK across all tests in this module.
+            // SAFETY: serialized by `test_env_lock()` across all env-mutating tests in the crate.
             unsafe {
-                env::remove_var("POE2_OVERLAY_CONFIG");
+                match &self.prev {
+                    Some(v) => env::set_var("POE2_OVERLAY_CONFIG", v),
+                    None => env::remove_var("POE2_OVERLAY_CONFIG"),
+                }
             }
         }
     }
@@ -807,7 +896,7 @@ mod tests {
 
     #[test]
     fn corrupt_config_is_not_overwritten() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = test_env_lock();
         let tmp = env::temp_dir().join(format!(
             "poe2_overlay_test_cfg_{}.toml",
             std::process::id()
@@ -857,7 +946,7 @@ league = "Dawn of the Hunt"
         assert_eq!(parsed.price.league.as_deref(), Some("Dawn of the Hunt"));
 
         // persist_price_prefs round-trip, clamping, no-op skip, and corrupt-file protection
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = test_env_lock();
         let tmp = env::temp_dir().join(format!(
             "poe2_overlay_test_price_prefs_{}.toml",
             std::process::id()
@@ -967,7 +1056,7 @@ match_corrupted_default = false
         assert!(parsed.price.max_sell_ex.is_none());
         assert!(parsed.price.fixed_sell_threshold_ex.is_none());
 
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = test_env_lock();
         let tmp = env::temp_dir().join(format!(
             "poe2_overlay_test_sell_strictness_{}.toml",
             std::process::id()
@@ -1015,20 +1104,12 @@ match_corrupted_default = false
 
     #[test]
     fn empty_xdg_env_vars_fall_back_to_home_and_bridge_is_absolute() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let old_cfg = env::var_os("XDG_CONFIG_HOME");
-        let old_cache = env::var_os("XDG_CACHE_HOME");
-        let old_data = env::var_os("XDG_DATA_HOME");
-        let old_ov = env::var_os("POE2_OVERLAY_CONFIG");
-        let old_bridge = env::var_os("POB_BRIDGE_LUA");
-        // SAFETY: serialized by ENV_LOCK across all tests in this module.
-        unsafe {
-            env::set_var("XDG_CONFIG_HOME", "");
-            env::set_var("XDG_CACHE_HOME", "");
-            env::set_var("XDG_DATA_HOME", "");
-            env::set_var("POE2_OVERLAY_CONFIG", "");
-            env::set_var("POB_BRIDGE_LUA", "");
-        }
+        let _lock = test_env_lock();
+        let _g_cfg = EnvVarGuard::set("XDG_CONFIG_HOME", "");
+        let _g_cache = EnvVarGuard::set("XDG_CACHE_HOME", "");
+        let _g_data = EnvVarGuard::set("XDG_DATA_HOME", "");
+        let _g_ov = EnvVarGuard::set("POE2_OVERLAY_CONFIG", "");
+        let _g_bridge = EnvVarGuard::set("POB_BRIDGE_LUA", "");
 
         let home = home_dir();
         assert_eq!(
@@ -1045,31 +1126,6 @@ match_corrupted_default = false
             "resolve_bridge_lua must never return a raw relative path, got {:?}",
             bridge
         );
-
-        // Restore environment
-        // SAFETY: serialized by ENV_LOCK across all tests in this module.
-        unsafe {
-            match old_cfg {
-                Some(v) => env::set_var("XDG_CONFIG_HOME", v),
-                None => env::remove_var("XDG_CONFIG_HOME"),
-            }
-            match old_cache {
-                Some(v) => env::set_var("XDG_CACHE_HOME", v),
-                None => env::remove_var("XDG_CACHE_HOME"),
-            }
-            match old_data {
-                Some(v) => env::set_var("XDG_DATA_HOME", v),
-                None => env::remove_var("XDG_DATA_HOME"),
-            }
-            match old_ov {
-                Some(v) => env::set_var("POE2_OVERLAY_CONFIG", v),
-                None => env::remove_var("POE2_OVERLAY_CONFIG"),
-            }
-            match old_bridge {
-                Some(v) => env::set_var("POB_BRIDGE_LUA", v),
-                None => env::remove_var("POB_BRIDGE_LUA"),
-            }
-        }
     }
 
     #[test]
@@ -1215,5 +1271,189 @@ match_corrupted_default = false
             pkg_bridge,
             "empty env/config overrides must fall through to sibling bundled bridge"
         );
+    }
+
+    #[test]
+    fn expand_tilde_handles_home_nested_non_tilde_and_unset_home() {
+        let _lock = test_env_lock();
+        {
+            let _home = EnvVarGuard::set("HOME", "/tmp/poe2_tilde_test_home");
+            assert_eq!(expand_tilde("~"), PathBuf::from("/tmp/poe2_tilde_test_home"));
+            assert_eq!(expand_tilde("~/"), PathBuf::from("/tmp/poe2_tilde_test_home"));
+            assert_eq!(
+                expand_tilde("~/pob2"),
+                PathBuf::from("/tmp/poe2_tilde_test_home/pob2")
+            );
+            assert_eq!(
+                expand_tilde("~//nested/dir"),
+                PathBuf::from("/tmp/poe2_tilde_test_home/nested/dir")
+            );
+            assert_eq!(
+                expand_tilde("~otheruser/pob2"),
+                PathBuf::from("~otheruser/pob2")
+            );
+            assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+            assert_eq!(expand_tilde("./rel/path"), PathBuf::from("./rel/path"));
+        }
+        {
+            let _no_home = EnvVarGuard::remove("HOME");
+            assert_eq!(expand_tilde("~/pob2"), PathBuf::from("~/pob2"));
+            assert_eq!(expand_tilde("~"), PathBuf::from("~"));
+        }
+    }
+
+    #[test]
+    fn resolve_paths_expand_tilde_and_absolutize_relative_pob_dir() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _lock = test_env_lock();
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!(
+            "poe2_overlay_path_res_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _dir_guard = TempDirGuard(root.clone());
+
+        let fake_home = root.join("home");
+        let pob_dir = fake_home.join("pob2");
+        let builds_dir = fake_home.join("builds");
+        let settings_xml = fake_home.join("Settings.xml");
+        let bridge_lua = fake_home.join("lua/pob_bridge.lua");
+        let client_log = fake_home.join("logs/Client.txt");
+
+        fs::create_dir_all(&pob_dir).unwrap();
+        fs::create_dir_all(&builds_dir).unwrap();
+        fs::create_dir_all(bridge_lua.parent().unwrap()).unwrap();
+        fs::create_dir_all(client_log.parent().unwrap()).unwrap();
+        fs::write(&settings_xml, "<PathOfBuilding/>").unwrap();
+        fs::write(&bridge_lua, "-- bridge\n").unwrap();
+        fs::write(&client_log, "log line\n").unwrap();
+
+        let _g_home = EnvVarGuard::set("HOME", &fake_home);
+        let _g_pob = EnvVarGuard::remove("POB_MCP_INSTALL_DIR");
+        let _g_builds = EnvVarGuard::remove("POB_MCP_BUILDS_DIR");
+        let _g_bridge = EnvVarGuard::remove("POB_BRIDGE_LUA");
+
+        let mut cfg = AppConfig::default();
+        cfg.paths.pob_install_dir = Some("~/pob2".to_string());
+        cfg.paths.pob_builds_dir = Some("~/builds".to_string());
+        cfg.paths.pob_settings_xml = Some("~/Settings.xml".to_string());
+        cfg.paths.bridge_lua = Some("~/lua/pob_bridge.lua".to_string());
+        cfg.sync.client_log_path = Some("~/logs/Client.txt".to_string());
+
+        assert_eq!(cfg.resolve_pob_dir(), fs::canonicalize(&pob_dir).unwrap());
+        assert_eq!(
+            cfg.resolve_builds_dir(),
+            fs::canonicalize(&builds_dir).unwrap()
+        );
+        assert_eq!(
+            cfg.resolve_settings_xml(),
+            fs::canonicalize(&settings_xml).unwrap()
+        );
+        assert_eq!(
+            cfg.resolve_bridge_lua(),
+            fs::canonicalize(&bridge_lua).unwrap()
+        );
+        assert_eq!(cfg.resolve_client_log(), Some(client_log.clone()));
+
+        // Relative pob_install_dir in config must be absolutized (and free of `.` components)
+        cfg.paths.pob_install_dir = Some("./relative_pob2_cfg_nonexistent".to_string());
+        let rel_cfg_pob = cfg.resolve_pob_dir();
+        assert!(
+            rel_cfg_pob.is_absolute(),
+            "relative config pob_install_dir must resolve to an absolute path, got {:?}",
+            rel_cfg_pob
+        );
+        assert_eq!(
+            rel_cfg_pob.file_name().and_then(|s| s.to_str()),
+            Some("relative_pob2_cfg_nonexistent")
+        );
+        assert!(
+            !rel_cfg_pob
+                .components()
+                .any(|c| matches!(c, std::path::Component::CurDir)),
+            "absolutized relative pob_dir should not contain `.` components: {:?}",
+            rel_cfg_pob
+        );
+
+        // Relative and tilde POB_MCP_INSTALL_DIR env overrides must also absolutize / expand
+        {
+            let _g_rel_env = EnvVarGuard::set("POB_MCP_INSTALL_DIR", "./relative_pob2_env");
+            let rel_env_pob = cfg.resolve_pob_dir();
+            assert!(
+                rel_env_pob.is_absolute(),
+                "relative env POB_MCP_INSTALL_DIR must resolve to an absolute path, got {:?}",
+                rel_env_pob
+            );
+            assert_eq!(
+                rel_env_pob.file_name().and_then(|s| s.to_str()),
+                Some("relative_pob2_env")
+            );
+        }
+        {
+            let _g_tilde_env = EnvVarGuard::set("POB_MCP_INSTALL_DIR", "~/pob2");
+            assert_eq!(cfg.resolve_pob_dir(), fs::canonicalize(&pob_dir).unwrap());
+        }
+    }
+
+    #[test]
+    fn config_env_guard_restores_prior_value_and_unset_state() {
+        let _lock = test_env_lock();
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sentinel = OsString::from("/tmp/poe2_overlay_outer_sentinel.toml");
+
+        // 1. When POE2_OVERLAY_CONFIG was previously set, dropping ConfigEnvGuard restores it
+        {
+            let _outer = EnvVarGuard::set("POE2_OVERLAY_CONFIG", &sentinel);
+            let tmp = env::temp_dir().join(format!(
+                "poe2_overlay_guard_restore_set_{}_{}.toml",
+                std::process::id(),
+                seq
+            ));
+            fs::write(&tmp, "# temp\n").unwrap();
+            {
+                let _guard = ConfigEnvGuard::new(tmp.clone());
+                assert_eq!(
+                    env::var_os("POE2_OVERLAY_CONFIG"),
+                    Some(tmp.as_os_str().to_os_string())
+                );
+            }
+            assert_eq!(
+                env::var_os("POE2_OVERLAY_CONFIG"),
+                Some(sentinel.clone()),
+                "ConfigEnvGuard::drop must restore prior POE2_OVERLAY_CONFIG value"
+            );
+            assert!(!tmp.exists(), "ConfigEnvGuard::drop must remove temp file");
+        }
+
+        // 2. When POE2_OVERLAY_CONFIG was previously unset, dropping ConfigEnvGuard unsets it
+        {
+            let _outer = EnvVarGuard::remove("POE2_OVERLAY_CONFIG");
+            let tmp = env::temp_dir().join(format!(
+                "poe2_overlay_guard_restore_unset_{}_{}.toml",
+                std::process::id(),
+                seq
+            ));
+            fs::write(&tmp, "# temp\n").unwrap();
+            {
+                let _guard = ConfigEnvGuard::new(tmp.clone());
+                assert_eq!(
+                    env::var_os("POE2_OVERLAY_CONFIG"),
+                    Some(tmp.as_os_str().to_os_string())
+                );
+            }
+            assert_eq!(
+                env::var_os("POE2_OVERLAY_CONFIG"),
+                None,
+                "ConfigEnvGuard::drop must restore unset POE2_OVERLAY_CONFIG state"
+            );
+            assert!(!tmp.exists(), "ConfigEnvGuard::drop must remove temp file");
+        }
     }
 }

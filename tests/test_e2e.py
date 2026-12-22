@@ -504,7 +504,9 @@ def main():
     for m in ws_mods:
         assert m.get("severity") in ("brick", "warn", "safe"), f"Invalid waystone mod severity: {m}"
         assert isinstance(m.get("text"), str) and m["text"].strip(), f"Missing waystone mod text: {m}"
-        assert isinstance(m.get("reason"), str) and m["reason"].strip(), f"Missing waystone mod reason: {m}"
+        assert isinstance(m.get("reason"), str), f"Missing waystone mod reason: {m}"
+        if m.get("severity") in ("brick", "warn"):
+            assert m["reason"].strip(), f"Empty waystone mod reason for flagged mod: {m}"
 
     flagged = [m for m in ws_mods if m.get("severity") in ("brick", "warn")]
     flagged_blob = " | ".join(

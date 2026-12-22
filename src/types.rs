@@ -327,7 +327,7 @@ pub struct GuideItemMatch {
 
 pub type GuideMatch = GuideItemMatch;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuidePassiveNode {
     pub id: i64,
     pub name: String,
@@ -335,21 +335,21 @@ pub struct GuidePassiveNode {
     pub stats: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuideSkillCheck {
     pub name: String,
     pub is_support: bool,
     pub equipped: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuideSkillGroupCheck {
     pub active_name: String,
     pub active_equipped: bool,
     pub supports: Vec<GuideSkillCheck>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuideProgress {
     pub guide_title: String,
     pub provider: String,

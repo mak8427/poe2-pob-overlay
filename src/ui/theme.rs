@@ -176,6 +176,10 @@ pub(crate) fn poe2_trade_css() -> String {
     border-color: #c8a86b;
     color: #ffffff;
 }}
+.filter-min-entry.filter-entry-invalid:focus {{
+    border-color: #e8736a;
+    color: #ff9c94;
+}}
 
 /* Instant Buyout / Online badges & primary equip */
 .equip-btn.primary {{
@@ -1172,6 +1176,10 @@ progressbar.hist-bar.hist-bar-fair progress {{
     border-color: #e8736a;
     color: #ff9c94;
 }}
+.filter-min-entry.filter-entry-invalid:focus {{
+    border-color: #e8736a;
+    color: #ff9c94;
+}}
 .price-opt-row {{
     margin-top: 3px;
 }}
@@ -1460,9 +1468,20 @@ mod tests {
                 ".filter-roll-lbl {",
                 ".filter-min-entry {",
                 ".filter-min-entry.filter-entry-invalid {",
+                ".filter-min-entry.filter-entry-invalid:focus {",
             ] {
                 assert!(css.contains(cls), "{theme} missing {cls}");
             }
+            let focus_pos = css
+                .rfind(".filter-min-entry:focus {")
+                .expect("min-entry focus rule");
+            let invalid_focus_pos = css
+                .rfind(".filter-min-entry.filter-entry-invalid:focus {")
+                .expect("invalid min-entry focus rule");
+            assert!(
+                invalid_focus_pos > focus_pos,
+                "{theme}: invalid:focus rule must come after :focus rule so red border stays visible while typing"
+            );
         }
     }
 }

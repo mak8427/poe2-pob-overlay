@@ -1534,15 +1534,82 @@ local SKILL_ACCEL = {
 	everything = true,
 }
 
-local function restoreEnvItemMods(env)
+local function modDBHasModKey(db, key)
+	while db do
+		if db.mods and db.mods[key] and #db.mods[key] > 0 then
+			return true
+		end
+		db = db.parent
+	end
+	return false
+end
+
+local function envHasSocketOrGroupMods(env)
+	if not env then
+		return false
+	end
+	return modDBHasModKey(env.modDB, "SocketProperty")
+		or modDBHasModKey(env.modDB, "GroupProperty")
+		or modDBHasModKey(env.itemModDB, "SocketProperty")
+		or modDBHasModKey(env.itemModDB, "GroupProperty")
+end
+
+local function envCannotGainSpiritFromEquipment(env)
+	if not env then
+		return false
+	end
+	if env.modDB and env.modDB:Flag(nil, "CannotGainSpiritFromEquipment") then
+		return true
+	end
+	if env.allocNodes then
+		for _, node in pairs(env.allocNodes) do
+			if node and node.type == "Keystone" and node.modList and node.modList:Flag(nil, "CannotGainSpiritFromEquipment") then
+				return true
+			end
+		end
+	end
+	local ksMap = env.spec and env.spec.tree and env.spec.tree.keystoneMap
+	if ksMap and env.modDB then
+		for _, ksName in ipairs(env.modDB:List(nil, "Keystone")) do
+			local ksNode = ksMap[ksName]
+			if ksNode and ksNode.modList and ksNode.modList:Flag(nil, "CannotGainSpiritFromEquipment") then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function envHasHollowPalm(env)
+	if not env or not env.player or not env.player.itemList then
+		return false
+	end
+	if env.player.itemList["Weapon 1"] or env.player.itemList["Weapon 2"] then
+		return false
+	end
+	if env.player.modDB and env.player.modDB.conditions and env.player.modDB.conditions["HollowPalm"] then
+		return true
+	end
+	if env.modDB then
+		for _, ksName in ipairs(env.modDB:List(nil, "Keystone")) do
+			if ksName == "Hollow Palm Technique" then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function restoreEnvItemMods(env, preCannotGainSpirit, preHollowPalm)
 	-- CalcSetup.lua adds item.charmLimit and item.spiritValue directly to env.modDB
-	-- (not env.itemModDB) inside `if not accelerate.requirementsItems then`, so wipeEnv clears
-	-- them on accelerated secondary-skill passes. Re-apply from env.player.itemList so Sceptre
-	-- Spirit and Belt Charm Slots stay exact across every secondary skill.
+	-- (not env.itemModDB) inside `if not accelerate.requirementsItems then`, and sets
+	-- `HollowPalm` inside `if not accelerate.skills then`, so wipeEnv clears them on
+	-- accelerated secondary-skill passes. Re-apply from env.player.itemList and keystones
+	-- so Sceptre Spirit, Belt Charm Slots, and Hollow Palm stay exact across every skill.
 	if not env or not env.modDB or not env.player or not env.player.itemList then
 		return
 	end
-	local noEquipSpirit = env.modDB:Flag(nil, "CannotGainSpiritFromEquipment")
+	local noEquipSpirit = preCannotGainSpirit or envCannotGainSpiritFromEquipment(env)
 	for _, item in pairs(env.player.itemList) do
 		if item then
 			if item.charmLimit then
@@ -1552,6 +1619,29 @@ local function restoreEnvItemMods(env)
 				env.modDB:NewMod("Spirit", "BASE", item.spiritValue, item.modSource)
 			end
 		end
+	end
+	if preHollowPalm or envHasHollowPalm(env) then
+		env.player.modDB.conditions["HollowPalm"] = true
+	end
+end
+
+local function captureSharedEnvAccelMeta(sharedEnv)
+	if not sharedEnv or sharedEnv._bridgeAccelCaptured then
+		return
+	end
+	sharedEnv._bridgeAccelCaptured = true
+	sharedEnv._bridgeHasSocketOrGroupMods = envHasSocketOrGroupMods(sharedEnv)
+	sharedEnv._bridgeCannotGainSpirit = envCannotGainSpiritFromEquipment(sharedEnv)
+	sharedEnv._bridgeHollowPalm = envHasHollowPalm(sharedEnv)
+	if sharedEnv.override and type(sharedEnv.override.conditions) == "table" and #sharedEnv.override.conditions > 0 then
+		local conds = { }
+		for i, flag in ipairs(sharedEnv.override.conditions) do
+			conds[i] = flag
+		end
+		sharedEnv._bridgeOverrideConditions = conds
+	end
+	if sharedEnv.override and sharedEnv.override.extraJewelFuncs then
+		sharedEnv._bridgeExtraJewelFuncs = sharedEnv.override.extraJewelFuncs
 	end
 end
 
@@ -1569,14 +1659,25 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 		weaponSet = forcedWeaponSet,
 	}
 	if sharedEnv and group and calcs then
+		captureSharedEnvAccelMeta(sharedEnv)
 		local groupSet = forcedWeaponSet or (build.skillsTab and build.skillsTab.GetSocketGroupWeaponSet and build.skillsTab:GetSocketGroupWeaponSet(group)) or sharedEnv.weaponSet
-		if groupSet == sharedEnv.weaponSet then
+		-- Bypass SKILL_ACCEL when SocketProperty/GroupProperty mods exist, because CalcSetup.lua
+		-- only injects those mods into env.player.modDB inside `if not accelerate.skills then`.
+		if groupSet == sharedEnv.weaponSet and not sharedEnv._bridgeHasSocketOrGroupMods then
 			local activeSkill = findActiveSkillForGroup(sharedEnv, group)
 			if activeSkill then
 				skOverride.weaponSet = groupSet
-				if sharedEnv.override and sharedEnv.override.extraJewelFuncs then
-					skOverride.extraJewelFuncs = sharedEnv.override.extraJewelFuncs
+				if sharedEnv._bridgeExtraJewelFuncs then
+					skOverride.extraJewelFuncs = sharedEnv._bridgeExtraJewelFuncs
 				end
+				if sharedEnv._bridgeOverrideConditions then
+					local conds = { }
+					for i, flag in ipairs(sharedEnv._bridgeOverrideConditions) do
+						conds[i] = flag
+					end
+					skOverride.conditions = conds
+				end
+				local preGemsLen = sharedEnv.requirementsTableGems and #sharedEnv.requirementsTableGems or nil
 				local ok, out = pcall(function()
 					local nextEnv = calcs.initEnv(build, "CALCULATOR", skOverride, {
 						cachedPlayerDB = cachedPlayerDB,
@@ -1586,17 +1687,26 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 						accelerate = SKILL_ACCEL,
 					})
 					nextEnv.override = skOverride
-					restoreEnvItemMods(nextEnv)
+					restoreEnvItemMods(nextEnv, sharedEnv._bridgeCannotGainSpirit, sharedEnv._bridgeHollowPalm)
 					nextEnv.player.mainSkill = activeSkill
 					nextEnv.triggerSourceCache = { }
 					calcs.perform(nextEnv, true)
 					return nextEnv.player.output
 				end)
+				-- CalcSetup.lua unconditionally t_inserts a "Support Gems" row into
+				-- env.requirementsTableGems on every initEnv; restore pre-secondary length
+				-- so rows never accumulate across secondary passes.
+				if preGemsLen and sharedEnv.requirementsTableGems then
+					for i = #sharedEnv.requirementsTableGems, preGemsLen + 1, -1 do
+						sharedEnv.requirementsTableGems[i] = nil
+					end
+				end
 				if ok and out then
 					return out
 				end
 				skOverride.weaponSet = forcedWeaponSet
 				skOverride.extraJewelFuncs = nil
+				skOverride.conditions = nil
 			end
 		end
 	end
@@ -1790,6 +1900,43 @@ local function makeWeaponSetBaselineGetter(activeWeaponSet, calcFunc, calcs, out
 	end
 end
 
+local function buildCanUseBonded()
+	local mainEnv = build and build.calcsTab and build.calcsTab.mainEnv
+	if mainEnv and mainEnv.modDB and mainEnv.modDB:Flag(nil, "CanUseBonded") then
+		return true
+	end
+	if mainEnv and mainEnv.allocNodes then
+		for _, node in pairs(mainEnv.allocNodes) do
+			if node and node.modList and node.modList:Flag(nil, "CanUseBonded") then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function countNonJewelSockets(item)
+	local count = 0
+	local sawJewel = false
+	if type(item.sockets) == "table" then
+		for _, s in pairs(item.sockets) do
+			if type(s) == "table" then
+				local st = type(s.type) == "string" and s.type:lower() or nil
+				local sc = type(s.color) == "string" and s.color:upper() or nil
+				if st == "jewel" or sc == "J" or s.group == "J" then
+					sawJewel = true
+				else
+					count = count + 1
+				end
+			end
+		end
+	end
+	if sawJewel then
+		return count
+	end
+	return math.max(count, tonumber(item.itemSocketCount) or 0)
+end
+
 local function extractItemSummary(item)
 	local runeCount = json.null
 	if type(item.runes) == "table" and #item.runes > 0 then
@@ -1818,7 +1965,7 @@ local function extractItemSummary(item)
 		eDps = 0,
 		cDps = 0,
 		totalDps = 0,
-		sockets = math.max(item.sockets and #item.sockets or 0, tonumber(item.itemSocketCount) or 0),
+		sockets = countNonJewelSockets(item),
 		mods = json.array({ }),
 	}
 	if item.armourData then
@@ -1834,6 +1981,10 @@ local function extractItemSummary(item)
 		props.cDps = tonumber(wd.ChaosDPS) or 0
 		props.totalDps = tonumber(wd.TotalDPS) or 0
 	end
+	local canUseBonded = buildCanUseBonded()
+	local defaultQuality = (main and main.defaultItemAffixQuality)
+		or (mainObject and mainObject.main and mainObject.main.defaultItemAffixQuality)
+		or 0.5
 	local kindMap = {
 		{ "implicitModLines", "implicit" },
 		{ "enchantModLines", "enchant" },
@@ -1844,24 +1995,31 @@ local function extractItemSummary(item)
 		local list = item[pair[1]]
 		if type(list) == "table" then
 			for _, m in ipairs(list) do
-				if m and m.line and m.line ~= "" and (not item.CheckModLineVariant or item:CheckModLineVariant(m)) then
-					local line = m.line:gsub("{[%a_]+:?[^}]*}", "")
-					if m.range ~= nil and itemLib and itemLib.applyRange then
-						local valueScalar = m.displayValueScalar and (m.valueScalar or 1) * m.displayValueScalar or m.valueScalar
-						local okRange, applied = pcall(itemLib.applyRange, line, m.range, valueScalar, m.corruptedRange)
-						if okRange and type(applied) == "string" and applied ~= "" then
-							line = applied
-						end
+				if m and not m.disabled and m.line and m.line ~= "" and (not item.CheckModLineVariant or item:CheckModLineVariant(m)) then
+					local bondedActive = true
+					if m.bonded then
+						bondedActive = canUseBonded
+							or (item.socketedIdolsUseBondedModifiers == true and m.augmentType == "Idol" and not m.fromIdolUnlockSource)
 					end
-					line = StripEscapes(line):match("^%s*(.-)%s*$") or ""
-					if line ~= "" then
-						local kind = pair[2]
-						if m.fractured then kind = "fractured" end
-						if m.crafted then kind = "crafted" end
-						props.mods[#props.mods + 1] = {
-							line = line,
-							kind = kind,
-						}
+					if bondedActive then
+						local line = m.line:gsub("{[%a_]+:?[^}]*}", "")
+						if (m.range ~= nil or m.displayValueScalar ~= nil) and itemLib and itemLib.applyRange then
+							local valueScalar = m.displayValueScalar and (m.valueScalar or 1) * m.displayValueScalar or m.valueScalar
+							local okRange, applied = pcall(itemLib.applyRange, line, m.range or defaultQuality, valueScalar, m.corruptedRange)
+							if okRange and type(applied) == "string" and applied ~= "" then
+								line = applied
+							end
+						end
+						line = StripEscapes(line):match("^%s*(.-)%s*$") or ""
+						if line ~= "" then
+							local kind = pair[2]
+							if m.fractured then kind = "fractured" end
+							if m.crafted then kind = "crafted" end
+							props.mods[#props.mods + 1] = {
+								line = line,
+								kind = kind,
+							}
+						end
 					end
 				end
 			end
@@ -2058,6 +2216,30 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			and newOut["DexRequirementsOn" .. reqSlot] or baseReqDex
 		local slotReqInt = (newOut and isFiniteNumber(newOut["IntRequirementsOn" .. reqSlot]))
 			and newOut["IntRequirementsOn" .. reqSlot] or baseReqInt
+		-- CalcPerform.lua writes Str/Dex/IntRequirementsOn<Slot> BEFORE checking
+		-- IgnoreAttributeRequirements and StrengthSatisfiesMeleeWeaponsAndSkills (Jarngreipr).
+		-- Mirror those flags here so builds never receive false CAN'T EQUIP / BLOCKED verdicts.
+		local reqModDB = (slotEnv and slotEnv.player and slotEnv.player.modDB)
+			or (slotEnv and slotEnv.modDB)
+			or (build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB)
+		if reqModDB then
+			if reqModDB:Flag(nil, "IgnoreAttributeRequirements") then
+				slotReqStr, slotReqDex, slotReqInt = 0, 0, 0
+			elseif reqModDB:Flag(nil, "StrengthSatisfiesMeleeWeaponsAndSkills") then
+				local wti = item.base and item.base.weapon and data and data.weaponTypeInfo and data.weaponTypeInfo[item.base.type]
+				if wti and wti.melee then
+					local playerStr = (newOut and isFiniteNumber(newOut.Str)) and newOut.Str or 0
+					if slotReqDex > 0 and playerStr >= slotReqDex then
+						slotReqStr = math.max(slotReqStr, slotReqDex)
+						slotReqDex = 0
+					end
+					if slotReqInt > 0 and playerStr >= slotReqInt then
+						slotReqStr = math.max(slotReqStr, slotReqInt)
+						slotReqInt = 0
+					end
+				end
+			end
+		end
 		if #comparisons == 0 then
 			topReqStr, topReqDex, topReqInt = slotReqStr, slotReqDex, slotReqInt
 		end

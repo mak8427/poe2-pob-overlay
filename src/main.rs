@@ -255,7 +255,7 @@ pub(crate) fn spawn_background_guide_fetch(
                         {
                             return;
                         }
-                        match eng.apply_fetched_guide(&trimmed, fetched) {
+                        match eng.apply_fetched_guide_opts(&trimmed, fetched, !force) {
                             Ok(()) => {
                                 clear_guide_fetch_failure(&trimmed);
                                 eng.current_guide_progress()
@@ -1128,6 +1128,32 @@ impl PriceDispatcher {
         generation
     }
 
+    fn enqueue_reserved_inner(
+        &self,
+        generation: u64,
+        candidate_raw: String,
+        league: String,
+        options: PriceQueryOptions,
+        debounce_ms: u64,
+    ) -> Option<(String, u64)> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation != generation {
+            let should_cancel = st.active_raw.as_deref() != Some(candidate_raw.as_str());
+            drop(st);
+            return should_cancel.then_some((candidate_raw, generation));
+        }
+        // Keep `self.state` locked across unbounded `tx.send` so channel FIFO order strictly
+        // matches monotonic `generation` ordering under concurrent producers.
+        let _ = self.tx.send(PriceJob {
+            candidate_raw,
+            league,
+            options,
+            debounce_ms,
+            generation,
+        });
+        None
+    }
+
     fn enqueue_reserved(
         &self,
         generation: u64,
@@ -1136,13 +1162,34 @@ impl PriceDispatcher {
         options: PriceQueryOptions,
         debounce_ms: u64,
     ) {
-        let still_current = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.generation == generation
-        };
-        if !still_current {
-            return;
+        if let Some((raw, gen_id)) =
+            self.enqueue_reserved_inner(generation, candidate_raw, league, options, debounce_ms)
+        {
+            dispatch_ui(UiEvent::PriceCancelled {
+                candidate_raw: raw,
+                generation: gen_id,
+            });
         }
+    }
+
+    fn enqueue_with_generation_inner(
+        &self,
+        generation: u64,
+        candidate_raw: String,
+        league: String,
+        options: PriceQueryOptions,
+        debounce_ms: u64,
+    ) -> Option<(String, u64)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if generation < st.generation {
+            let should_cancel = st.active_raw.as_deref() != Some(candidate_raw.as_str());
+            drop(st);
+            return should_cancel.then_some((candidate_raw, generation));
+        }
+        st.generation = generation;
+        st.active_raw = Some(candidate_raw.clone());
+        // Keep `self.state` locked across unbounded `tx.send` so channel FIFO order strictly
+        // matches monotonic `generation` ordering under concurrent producers.
         let _ = self.tx.send(PriceJob {
             candidate_raw,
             league,
@@ -1150,6 +1197,7 @@ impl PriceDispatcher {
             debounce_ms,
             generation,
         });
+        None
     }
 
     fn enqueue_with_generation(
@@ -1160,32 +1208,18 @@ impl PriceDispatcher {
         options: PriceQueryOptions,
         debounce_ms: u64,
     ) {
-        let should_cancel = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if generation < st.generation {
-                Some(st.active_raw.as_deref() != Some(candidate_raw.as_str()))
-            } else {
-                st.generation = generation;
-                st.active_raw = Some(candidate_raw.clone());
-                None
-            }
-        };
-        if let Some(emit_cancel) = should_cancel {
-            if emit_cancel {
-                dispatch_ui(UiEvent::PriceCancelled {
-                    candidate_raw,
-                    generation,
-                });
-            }
-            return;
-        }
-        let _ = self.tx.send(PriceJob {
+        if let Some((raw, gen_id)) = self.enqueue_with_generation_inner(
+            generation,
             candidate_raw,
             league,
             options,
             debounce_ms,
-            generation,
-        });
+        ) {
+            dispatch_ui(UiEvent::PriceCancelled {
+                candidate_raw: raw,
+                generation: gen_id,
+            });
+        }
     }
 
     pub(crate) fn cancel_pending(&self) {
@@ -1198,18 +1232,30 @@ impl PriceDispatcher {
     }
 }
 
+fn drain_latest_price_job(
+    mut job: PriceJob,
+    rx: &mpsc::Receiver<PriceJob>,
+) -> (PriceJob, Vec<(String, u64)>) {
+    let mut drained: Vec<(String, u64)> = Vec::new();
+    while let Ok(newer) = rx.try_recv() {
+        if newer.generation >= job.generation {
+            drained.push((job.candidate_raw, job.generation));
+            job = newer;
+        } else {
+            drained.push((newer.candidate_raw, newer.generation));
+        }
+    }
+    (job, drained)
+}
+
 fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
     let (tx, rx) = mpsc::channel::<PriceJob>();
     let state = Arc::new(Mutex::new(ActivePriceState::default()));
     let worker_state = state.clone();
 
     thread::spawn(move || {
-        while let Ok(mut job) = rx.recv() {
-            let mut drained: Vec<(String, u64)> = Vec::new();
-            while let Ok(newer) = rx.try_recv() {
-                drained.push((job.candidate_raw, job.generation));
-                job = newer;
-            }
+        while let Ok(first_job) = rx.recv() {
+            let (job, drained) = drain_latest_price_job(first_job, &rx);
             if !drained.is_empty() {
                 let active_raw = worker_state
                     .lock()
@@ -1591,21 +1637,33 @@ fn spawn_ui_action_worker(
                 }
                 UiAction::SetAnchor(new_anchor) => {
                     if is_valid_anchor(&new_anchor) {
-                        match persist_ui_anchor(&new_anchor) {
-                            Ok(true) => {
-                                let mut eng = lock_engine(&engine);
-                                eng.reload_config_if_changed();
-                                eng.config.ui.anchor = new_anchor;
+                        let pending_guide = {
+                            let mut eng = lock_engine(&engine);
+                            let pre_reloaded =
+                                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                            match persist_ui_anchor(&new_anchor) {
+                                Ok(true) => {
+                                    let post_reloaded = reload_config_and_notify_ui(
+                                        &mut eng,
+                                        Some(price_svc.as_ref()),
+                                    );
+                                    eng.config.ui.anchor = new_anchor;
+                                    if pre_reloaded && !post_reloaded {
+                                        dispatch_ui(UiEvent::ReloadUiConfig(eng.config.ui.clone()));
+                                    }
+                                }
+                                Ok(false) => {
+                                    eng.config.ui.anchor = new_anchor;
+                                }
+                                Err(e) => {
+                                    eprintln!("Warning: failed to persist ui.anchor: {e}");
+                                    eng.config.ui.anchor = new_anchor;
+                                }
                             }
-                            Ok(false) => {
-                                let mut eng = lock_engine(&engine);
-                                eng.config.ui.anchor = new_anchor;
-                            }
-                            Err(e) => {
-                                eprintln!("Warning: failed to persist ui.anchor: {e}");
-                                let mut eng = lock_engine(&engine);
-                                eng.config.ui.anchor = new_anchor;
-                            }
+                            eng.pending_remote_guide_source()
+                        };
+                        if let Some(src) = pending_guide {
+                            spawn_background_guide_fetch(engine.clone(), src, false);
                         }
                     }
                 }
@@ -1665,25 +1723,32 @@ fn spawn_ui_action_worker(
                         0,
                     );
                     if persist_prefs {
-                        match AppConfig::persist_price_prefs(
-                            same_base,
-                            instant_only,
-                            match_corrupted,
-                            clamped_ratio,
-                        ) {
-                            Ok(true) => {
-                                let mut eng = lock_engine(&engine);
-                                eng.reload_config_if_changed();
-                                eng.config.price.same_base_default = same_base;
-                                eng.config.price.instant_only_default = instant_only;
-                                eng.config.price.match_corrupted_default = match_corrupted;
-                                eng.config.price.default_min_roll_ratio = clamped_ratio;
-                                price_svc.update_config(&eng.config.price);
+                        let persist_pending = {
+                            let mut eng = lock_engine(&engine);
+                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                            match AppConfig::persist_price_prefs(
+                                same_base,
+                                instant_only,
+                                match_corrupted,
+                                clamped_ratio,
+                            ) {
+                                Ok(true) => {
+                                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    eprintln!("Warning: failed to persist price preferences: {e}");
+                                }
                             }
-                            Ok(false) => {}
-                            Err(e) => {
-                                eprintln!("Warning: failed to persist price preferences: {e}");
-                            }
+                            eng.config.price.same_base_default = same_base;
+                            eng.config.price.instant_only_default = instant_only;
+                            eng.config.price.match_corrupted_default = match_corrupted;
+                            eng.config.price.default_min_roll_ratio = clamped_ratio;
+                            price_svc.update_config(&eng.config.price);
+                            eng.pending_remote_guide_source()
+                        };
+                        if let Some(src) = persist_pending {
+                            spawn_background_guide_fetch(engine.clone(), src, false);
                         }
                     }
                 }
@@ -1726,8 +1791,8 @@ fn spawn_ui_action_worker(
                         ) {
                             eprintln!("Warning: failed to persist sell strictness: {e}");
                         } else {
-                            // Refresh eng.config_mtime so our own write stays in sync with disk
-                            eng.reload_config_if_changed();
+                            // Refresh eng.config_mtime & propagate any concurrent external edits
+                            reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                         }
                         eng.config.price.sell_strictness = next_preset.clone();
                         eng.config.price.sell_strictness_mult = None;
@@ -1989,7 +2054,7 @@ fn handle_control_connection(
                                     false,
                                 )
                             } else {
-                                match eng.apply_fetched_guide(&desired, fetched) {
+                                match eng.apply_fetched_guide_opts(&desired, fetched, !force) {
                                     Ok(()) => {
                                         clear_guide_fetch_failure(&desired);
                                         let gp = eng.current_guide_progress();
@@ -2547,10 +2612,10 @@ mod tests {
         };
 
         // Reserve gen1 (before Show), cancel (e.g. /inspect), then attempt enqueue_reserved(gen1):
-        // the superseded job must NOT even enter the worker queue.
+        // the superseded job must NOT enqueue AND must emit a PriceCancelled event for item_a!
         let g1 = disp.reserve_generation("item_a");
         disp.cancel_pending();
-        disp.enqueue_reserved(
+        let cancel = disp.enqueue_reserved_inner(
             g1,
             "item_a".to_string(),
             "Standard".to_string(),
@@ -2558,29 +2623,111 @@ mod tests {
             0,
         );
         assert!(rx.try_recv().is_err(), "superseded reserved job must not enqueue");
+        assert_eq!(
+            cancel,
+            Some(("item_a".to_string(), g1)),
+            "superseded enqueue_reserved must emit PriceCancelled so item_a never sticks in Pricing..."
+        );
+
+        // Superseded by a newer generation for the SAME item must NOT cancel its active spinner.
+        let g_same_1 = disp.reserve_generation("item_same");
+        let g_same_2 = disp.reserve_generation("item_same");
+        assert!(g_same_2 > g_same_1);
+        assert_eq!(
+            disp.enqueue_reserved_inner(
+                g_same_1,
+                "item_same".to_string(),
+                "Standard".to_string(),
+                PriceQueryOptions::default(),
+                0,
+            ),
+            None
+        );
+        assert!(rx.try_recv().is_err());
 
         // Fresh gen2 enqueues cleanly with its exact reserved generation.
         let g2 = disp.reserve_generation("item_b");
-        assert!(g2 > g1);
-        disp.enqueue_reserved(
-            g2,
-            "item_b".to_string(),
-            "Standard".to_string(),
-            PriceQueryOptions::default(),
-            0,
+        assert!(g2 > g_same_2);
+        assert_eq!(
+            disp.enqueue_reserved_inner(
+                g2,
+                "item_b".to_string(),
+                "Standard".to_string(),
+                PriceQueryOptions::default(),
+                0,
+            ),
+            None
         );
         let job = rx.try_recv().expect("fresh reserved job should enqueue");
         assert_eq!(job.generation, g2);
         assert_eq!(job.candidate_raw, "item_b");
 
-        // An older UI action generation (< g2) is rejected without overwriting active state.
-        disp.enqueue_with_generation(
-            g1,
-            "item_b".to_string(),
-            "Standard".to_string(),
-            PriceQueryOptions::default(),
-            0,
+        // An older UI action generation (< g2) is rejected without overwriting active state,
+        // and emits PriceCancelled when candidate_raw differs from active_raw.
+        assert_eq!(
+            disp.enqueue_with_generation_inner(
+                g1,
+                "item_b".to_string(),
+                "Standard".to_string(),
+                PriceQueryOptions::default(),
+                0,
+            ),
+            None
+        );
+        assert_eq!(
+            disp.enqueue_with_generation_inner(
+                g1,
+                "item_stale".to_string(),
+                "Standard".to_string(),
+                PriceQueryOptions::default(),
+                0,
+            ),
+            Some(("item_stale".to_string(), g1))
         );
         assert!(rx.try_recv().is_err(), "stale UI generation must not enqueue");
+    }
+
+    #[test]
+    fn drain_latest_price_job_preserves_highest_generation_against_out_of_order_stale_jobs() {
+        let (tx, rx) = mpsc::channel::<PriceJob>();
+        let mk = |raw: &str, gen_id: u64| PriceJob {
+            candidate_raw: raw.to_string(),
+            league: "Standard".to_string(),
+            options: PriceQueryOptions::default(),
+            debounce_ms: 0,
+            generation: gen_id,
+        };
+
+        tx.send(mk("item_new", 10)).unwrap();
+        tx.send(mk("item_stale_late", 5)).unwrap();
+        tx.send(mk("item_mid", 8)).unwrap();
+
+        let first = rx.recv().unwrap();
+        let (winner, drained) = drain_latest_price_job(first, &rx);
+        assert_eq!(winner.generation, 10);
+        assert_eq!(winner.candidate_raw, "item_new");
+        assert_eq!(
+            drained,
+            vec![
+                ("item_stale_late".to_string(), 5),
+                ("item_mid".to_string(), 8),
+            ]
+        );
+
+        // Strictly newer queued job replaces older first job cleanly.
+        tx.send(mk("item_old", 11)).unwrap();
+        tx.send(mk("item_newest", 15)).unwrap();
+        tx.send(mk("item_out_of_order", 12)).unwrap();
+        let first2 = rx.recv().unwrap();
+        let (winner2, drained2) = drain_latest_price_job(first2, &rx);
+        assert_eq!(winner2.generation, 15);
+        assert_eq!(winner2.candidate_raw, "item_newest");
+        assert_eq!(
+            drained2,
+            vec![
+                ("item_old".to_string(), 11),
+                ("item_out_of_order".to_string(), 12),
+            ]
+        );
     }
 }

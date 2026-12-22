@@ -81,14 +81,140 @@ fn curl_escape_cfg(s: &str) -> String {
         .replace('"', "\\\"")
 }
 
-pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
+const MAX_GUIDE_REDIRECTS: usize = 5;
+
+fn parse_curl_dump(stdout: &str) -> Result<(u16, Option<String>, String)> {
+    let (raw, code_str) = stdout
+        .rsplit_once('\n')
+        .ok_or_else(|| anyhow!("unexpected curl output"))?;
+    let fallback_code: u16 = code_str.trim().parse().unwrap_or(0);
+
+    let mut rest = raw;
+    let mut last_headers: Option<&str> = None;
+    let mut header_status: Option<u16> = None;
+
+    while rest.starts_with("HTTP/") {
+        let sep = match (rest.find("\r\n\r\n"), rest.find("\n\n")) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, 4))
+                } else {
+                    Some((b, 2))
+                }
+            }
+            (Some(a), None) => Some((a, 4)),
+            (None, Some(b)) => Some((b, 2)),
+            (None, None) => None,
+        };
+        let Some((pos, sep_len)) = sep else {
+            break;
+        };
+        let block = &rest[..pos];
+        let next_rest = &rest[pos + sep_len..];
+        let status_line = block.lines().next().unwrap_or("");
+        let blk_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok());
+        last_headers = Some(block);
+        header_status = blk_code;
+        rest = next_rest;
+
+        let is_1xx = blk_code.is_some_and(|c| (100..200).contains(&c));
+        let is_connect_tunnel = blk_code == Some(200)
+            && status_line
+                .to_ascii_lowercase()
+                .contains("connection established");
+        if !(is_1xx || (is_connect_tunnel && rest.starts_with("HTTP/"))) {
+            break;
+        }
+    }
+
+    let code = if fallback_code != 0 {
+        fallback_code
+    } else {
+        header_status.unwrap_or(0)
+    };
+    let location = last_headers.and_then(|hdrs| {
+        hdrs.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("location") {
+                let val = v.trim();
+                (!val.is_empty()).then(|| val.to_string())
+            } else {
+                None
+            }
+        })
+    });
+    Ok((code, location, rest.to_string()))
+}
+
+fn resolve_and_validate_redirect(current_url: &str, location: &str) -> Result<String> {
+    let loc = location.trim();
+    if loc.is_empty()
+        || loc
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(anyhow!("invalid redirect Location header"));
+    }
+    if !(current_url.len() >= 8 && current_url[..8].eq_ignore_ascii_case("https://")) {
+        return Err(anyhow!("invalid redirect base URL"));
+    }
+    let cur_after = &current_url[8..];
+    let cur_auth_end = cur_after.find(['/', '?', '#']).unwrap_or(cur_after.len());
+    let cur_authority = &cur_after[..cur_auth_end];
+    let origin = format!("https://{cur_authority}");
+
+    let resolved_raw = if loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://") {
+        loc.to_string()
+    } else if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://") {
+        return Err(anyhow!("blocked non-HTTPS redirect target: {loc}"));
+    } else if loc.starts_with("//") {
+        format!("https:{loc}")
+    } else if loc
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|prefix| prefix.contains(':'))
+    {
+        return Err(anyhow!("blocked unsupported redirect scheme: {loc}"));
+    } else if loc.starts_with('/') {
+        format!("{origin}{loc}")
+    } else if loc.starts_with('?') {
+        let base_no_q = current_url.split(['?', '#']).next().unwrap_or(current_url);
+        format!("{base_no_q}{loc}")
+    } else {
+        let cur_path = cur_after[cur_auth_end..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        let dir = match cur_path.rfind('/') {
+            Some(idx) => &cur_path[..=idx],
+            None => "/",
+        };
+        format!("{origin}{dir}{loc}")
+    };
+
+    let resolved = resolved_raw
+        .split('#')
+        .next()
+        .unwrap_or(&resolved_raw)
+        .to_string();
+    if !(resolved.len() >= 8 && resolved[..8].eq_ignore_ascii_case("https://")) {
+        return Err(anyhow!("blocked non-HTTPS redirect target: {resolved}"));
+    }
+    parse_allowed_url(&resolved)
+        .ok_or_else(|| anyhow!("blocked redirect to disallowed host or path: {resolved}"))?;
+    Ok(resolved)
+}
+
+fn curl_single_hop(url: &str, headers: &[(&str, &str)]) -> Result<(u16, Option<String>, String)> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
         "-g",
-        "-L",
         "--max-redirs",
-        "5",
+        "0",
         "--proto",
         "=https",
         "--proto-redir",
@@ -97,6 +223,8 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
         "12",
         "--max-filesize",
         "20971520",
+        "-D",
+        "-",
         "-A",
         OVERLAY_UA,
         "-w",
@@ -146,12 +274,54 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let (body, code_str) = text
-        .rsplit_once('\n')
-        .ok_or_else(|| anyhow!("unexpected curl output"))?;
-    let code: u16 = code_str.trim().parse().unwrap_or(0);
-    Ok((code, body.to_string()))
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_curl_dump(&text)
+}
+
+fn http_get_with<F>(
+    url: &str,
+    headers: &[(&str, &str)],
+    mut fetch_hop: F,
+) -> Result<(u16, String)>
+where
+    F: FnMut(&str, &[(&str, &str)]) -> Result<(u16, Option<String>, String)>,
+{
+    if !(url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://")) {
+        return Err(anyhow!("refusing non-HTTPS guide request: {url}"));
+    }
+    let initial = parse_allowed_url(url)
+        .ok_or_else(|| anyhow!("refusing guide request to disallowed URL: {url}"))?;
+    let orig_host = initial.host;
+    let mut current_url = url.to_string();
+
+    for hop in 0..=MAX_GUIDE_REDIRECTS {
+        let cur_host = parse_allowed_url(&current_url)
+            .map(|p| p.host)
+            .unwrap_or_default();
+        let hop_headers = if cur_host == orig_host {
+            headers
+        } else {
+            &[]
+        };
+        let (code, location, body) = fetch_hop(&current_url, hop_headers)?;
+        if matches!(code, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = location
+        {
+            if hop == MAX_GUIDE_REDIRECTS {
+                return Err(anyhow!(
+                    "too many redirects (>{MAX_GUIDE_REDIRECTS}) for {url}"
+                ));
+            }
+            current_url = resolve_and_validate_redirect(&current_url, &loc)?;
+            continue;
+        }
+        return Ok((code, body));
+    }
+    Err(anyhow!("too many redirects for {url}"))
+}
+
+pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
+    http_get_with(url, headers, curl_single_hop)
 }
 
 fn cache_key(source: &str) -> String {
@@ -304,11 +474,13 @@ fn parse_allowed_url(url: &str) -> Option<ParsedAllowedUrl> {
     let allowed = matches!(
         host.as_str(),
         "maxroll.gg"
+            | "planners.maxroll.gg"
             | "pobb.in"
             | "poe.ninja"
             | "poe2.ninja"
             | "poe2db.tw"
             | "pob.codes"
+            | "api.pob.codes"
             | "pastebin.com"
             | "mobalytics.gg"
     );
@@ -1033,10 +1205,101 @@ fn humanize_maxroll_stat_key(key: &str) -> Option<&'static str> {
     }
 }
 
-fn humanize_pob_mod_line(line: &str) -> Option<&'static str> {
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn is_enemy_or_penetration_res_line(m: &str) -> bool {
+    m.contains("penetrates")
+        || m.contains("penetrate ")
+        || m.contains("enemies have -")
+        || (m.contains("enemies ") && m.contains("resistance"))
+        || (m.contains("enemy ") && m.contains("resistance"))
+        || (m.contains("ignore ") && m.contains("resistance"))
+}
+
+fn extract_resist_tags(m: &str) -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    if !m.contains("resistance") || is_enemy_or_penetration_res_line(m) {
+        return tags;
+    }
+    if m.contains("all elemental resistance") || m.contains("all maximum elemental resistance") {
+        tags.push("Elemental Resistances");
+        return tags;
+    }
+    let mut cursor = m;
+    while let Some(pos) = cursor.find("resistance") {
+        let before = &cursor[..pos];
+        let clause = before
+            .rsplit_once(',')
+            .or_else(|| before.rsplit_once(';'))
+            .map_or(before, |(_, tail)| tail);
+        let clause = clause
+            .rsplit_once(" to ")
+            .map_or(clause, |(_, tail)| tail);
+        for (elem, label) in [
+            ("fire", "Fire Resistance"),
+            ("cold", "Cold Resistance"),
+            ("lightning", "Lightning Resistance"),
+            ("chaos", "Chaos Resistance"),
+        ] {
+            if has_word(clause, elem) && !tags.contains(&label) {
+                tags.push(label);
+            }
+        }
+        if has_word(clause, "elemental")
+            && tags.is_empty()
+            && !tags.contains(&"Elemental Resistances")
+        {
+            tags.push("Elemental Resistances");
+        }
+        cursor = &cursor[pos + "resistance".len()..];
+    }
+    tags
+}
+
+fn line_is_armour_mod(m: &str) -> bool {
+    m.contains("armour")
+        && !m.contains("armour break")
+        && !(m.contains("break") && m.contains("armour"))
+        && !m.contains("enemies ")
+        && !m.contains("enemy ")
+}
+
+fn line_is_block_chance_mod(m: &str) -> bool {
+    m.contains("block")
+        && !m.contains("stun and block recovery")
+        && !m.contains("block recovery")
+        && !m.contains("enemies ")
+        && !m.contains("enemy ")
+}
+
+fn line_is_crit_chance_mod(m: &str) -> bool {
+    (m.contains("critical hit chance")
+        || m.contains("critical strike chance")
+        || m.contains("critical spell chance"))
+        && !m.contains("enemies ")
+        && !m.contains("enemy ")
+}
+
+fn line_is_crit_damage_mod(m: &str) -> bool {
+    (m.contains("critical damage") || m.contains("critical strike multiplier"))
+        && !m.contains("damage from critical")
+        && !m.contains("enemies ")
+        && !m.contains("enemy ")
+}
+
+fn line_is_stun_mod(m: &str) -> bool {
+    m.contains("stun")
+        && !m.contains("stun and block recovery")
+        && !m.contains("block recovery")
+}
+
+fn humanize_pob_mod_lines(line: &str) -> Vec<&'static str> {
     let l = line.trim();
     if l.is_empty() || l.starts_with('-') || l.starts_with('{') {
-        return None;
+        return Vec::new();
     }
     let m = l.to_lowercase();
     if m.starts_with("rarity:")
@@ -1050,28 +1313,28 @@ fn humanize_pob_mod_line(line: &str) -> Option<&'static str> {
         || m.starts_with("unique id:")
         || m.starts_with("crafted:")
     {
-        return None;
+        return Vec::new();
     }
-    if m.contains("maximum life") {
+
+    let res_tags = extract_resist_tags(&m);
+    if !res_tags.is_empty() {
+        return res_tags;
+    }
+    // Reject enemy/penetration resistance lines cleanly so they never fall into other categories.
+    if m.contains("resistance") && is_enemy_or_penetration_res_line(&m) {
+        return Vec::new();
+    }
+
+    let tag = if m.contains("maximum life") {
         Some("Maximum Life")
-    } else if m.contains("armour") && m.contains("elemental") {
+    } else if line_is_armour_mod(&m) && m.contains("elemental") {
         Some("Armour applies to Ele")
-    } else if m.contains("armour") {
+    } else if line_is_armour_mod(&m) {
         Some("Armour")
-    } else if m.contains("block") {
+    } else if line_is_block_chance_mod(&m) {
         Some("Block Chance")
     } else if m.contains("movement speed") {
         Some("Movement Speed")
-    } else if m.contains("all elemental resistances") {
-        Some("Elemental Resistances")
-    } else if m.contains("fire resistance") {
-        Some("Fire Resistance")
-    } else if m.contains("cold resistance") {
-        Some("Cold Resistance")
-    } else if m.contains("lightning resistance") {
-        Some("Lightning Resistance")
-    } else if m.contains("chaos resistance") {
-        Some("Chaos Resistance")
     } else if m.contains("spirit") {
         Some("Spirit")
     } else if m.contains("energy shield") {
@@ -1082,9 +1345,9 @@ fn humanize_pob_mod_line(line: &str) -> Option<&'static str> {
         Some("Attack Speed")
     } else if m.contains("cast speed") {
         Some("Cast Speed")
-    } else if m.contains("critical damage") {
+    } else if line_is_crit_damage_mod(&m) {
         Some("Critical Damage")
-    } else if m.contains("critical") {
+    } else if line_is_crit_chance_mod(&m) {
         Some("Critical Chance")
     } else if m.contains("accuracy") {
         Some("Accuracy")
@@ -1120,11 +1383,12 @@ fn humanize_pob_mod_line(line: &str) -> Option<&'static str> {
         Some("Area of Effect")
     } else if m.contains("thorns") {
         Some("Thorns")
-    } else if m.contains("stun") {
+    } else if line_is_stun_mod(&m) {
         Some("Stun")
     } else {
         None
-    }
+    };
+    tag.into_iter().collect()
 }
 
 fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<ParsedGuide> {
@@ -1512,6 +1776,33 @@ fn looks_like_item_mod_line(line: &str) -> bool {
         || t.contains('%')
 }
 
+fn parse_active_weapon_set(item_set_hdr: Option<&str>, items_hdr: &str) -> u8 {
+    let from_hdr = |hdr: &str| -> Option<u8> {
+        if let Some(ws) = extract_xml_attr(hdr, "weaponSet") {
+            match ws.trim() {
+                "2" => return Some(2),
+                "3" => return Some(3),
+                "1" => return Some(1),
+                _ => {}
+            }
+        }
+        if let Some(use_second) = extract_xml_attr(hdr, "useSecondWeaponSet") {
+            let trimmed = use_second.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                return Some(2);
+            }
+            if trimmed.eq_ignore_ascii_case("false") {
+                return Some(1);
+            }
+        }
+        None
+    };
+    item_set_hdr
+        .and_then(from_hdr)
+        .or_else(|| from_hdr(items_hdr))
+        .unwrap_or(1)
+}
+
 fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
     let mut slot_affixes: HashMap<String, Vec<String>> = HashMap::new();
     let Some((_, items_part)) = xml.split_once("<Items") else {
@@ -1546,7 +1837,8 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
 
     // 2. Pick active <ItemSet> (skipping self-closing <ItemSet .../>; fallback to first, or direct <Slot>s)
     let mut slot_scope: &str = items_sec;
-    let mut first_set: Option<&str> = None;
+    let mut active_set_hdr: Option<&str> = None;
+    let mut first_set: Option<(&str, &str)> = None;
     let mut found_active = false;
     for chunk in items_sec.split("<ItemSet ").skip(1) {
         let Some((hdr, rest)) = chunk.split_once('>') else {
@@ -1557,27 +1849,49 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         }
         let body = rest.split_once("</ItemSet>").map(|(a, _)| a).unwrap_or(rest);
         if first_set.is_none() {
-            first_set = Some(body);
+            first_set = Some((hdr, body));
         }
         if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_str()) {
             slot_scope = body;
+            active_set_hdr = Some(hdr);
             found_active = true;
             break;
         }
     }
     if !found_active
-        && let Some(fs) = first_set
+        && let Some((fh, fs)) = first_set
     {
         slot_scope = fs;
+        active_set_hdr = Some(fh);
     }
 
-    // 3. Extract target affixes per equipped slot
+    let active_weapon_set = parse_active_weapon_set(active_set_hdr, items_hdr);
+
+    // 3. Extract target affixes per equipped slot (respecting active Weapon Set 1 / Swap / Set 3)
     for chunk in slot_scope.split("<Slot ").skip(1) {
         let stag = chunk.split_once('>').map(|(a, _)| a).unwrap_or(chunk);
         let Some(slot_name) = extract_xml_attr(stag, "name") else {
             continue;
         };
-        if slot_name.contains("Flask")
+        let is_weapon_slot = matches!(
+            slot_name.as_str(),
+            "Weapon 1"
+                | "Weapon 2"
+                | "Weapon 1 Swap"
+                | "Weapon 2 Swap"
+                | "Weapon 1 Set 3"
+                | "Weapon 2 Set 3"
+        );
+        if is_weapon_slot {
+            let active_weapon_match = match active_weapon_set {
+                2 => matches!(slot_name.as_str(), "Weapon 1 Swap" | "Weapon 2 Swap"),
+                3 => matches!(slot_name.as_str(), "Weapon 1 Set 3" | "Weapon 2 Set 3"),
+                _ => matches!(slot_name.as_str(), "Weapon 1" | "Weapon 2"),
+            };
+            if !active_weapon_match {
+                continue;
+            }
+        } else if slot_name.contains("Flask")
             || slot_name.contains("Charm")
             || slot_name.contains("Swap")
             || slot_name.contains("Set 3")
@@ -1660,10 +1974,10 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
             {
                 continue;
             }
-            if let Some(human) = humanize_pob_mod_line(clean)
-                && !entry.iter().any(|x| x == human)
-            {
-                entry.push(human.to_string());
+            for human in humanize_pob_mod_lines(clean) {
+                if !entry.iter().any(|x| x == human) {
+                    entry.push(human.to_string());
+                }
             }
         }
     }
@@ -2135,33 +2449,39 @@ fn item_has_affix(mods: &str, meta: &ItemMeta, target: &str) -> bool {
 
     match target {
         "Maximum Life" => pos.contains("maximum life"),
-        "Armour" => meta.props.armour > 0.0 || pos.contains("armour"),
-        "Armour applies to Ele" => any_line(|l| l.contains("armour") && l.contains("elemental")),
-        "Block Chance" => meta.props.block_chance > 0.0 || pos.contains("block"),
+        "Armour" => meta.props.armour > 0.0 || any_line(line_is_armour_mod),
+        "Armour applies to Ele" => {
+            any_line(|l| line_is_armour_mod(l) && l.contains("elemental"))
+        }
+        "Block Chance" => meta.props.block_chance > 0.0 || any_line(line_is_block_chance_mod),
         "Movement Speed" => pos.contains("movement speed"),
-        "Fire Resistance" => {
-            pos.contains("fire resistance") || pos.contains("all elemental resistances")
-        }
-        "Cold Resistance" => {
-            pos.contains("cold resistance") || pos.contains("all elemental resistances")
-        }
-        "Lightning Resistance" => {
-            pos.contains("lightning resistance") || pos.contains("all elemental resistances")
-        }
-        "Chaos Resistance" => pos.contains("chaos resistance"),
-        "Elemental Resistances" => {
-            pos.contains("elemental resistance")
-                || pos.contains("fire resistance")
-                || pos.contains("cold resistance")
-                || pos.contains("lightning resistance")
-        }
+        "Fire Resistance" => any_line(|l| {
+            let tags = extract_resist_tags(l);
+            tags.contains(&"Fire Resistance") || tags.contains(&"Elemental Resistances")
+        }),
+        "Cold Resistance" => any_line(|l| {
+            let tags = extract_resist_tags(l);
+            tags.contains(&"Cold Resistance") || tags.contains(&"Elemental Resistances")
+        }),
+        "Lightning Resistance" => any_line(|l| {
+            let tags = extract_resist_tags(l);
+            tags.contains(&"Lightning Resistance") || tags.contains(&"Elemental Resistances")
+        }),
+        "Chaos Resistance" => any_line(|l| extract_resist_tags(l).contains(&"Chaos Resistance")),
+        "Elemental Resistances" => any_line(|l| {
+            let tags = extract_resist_tags(l);
+            tags.contains(&"Elemental Resistances")
+                || tags.contains(&"Fire Resistance")
+                || tags.contains(&"Cold Resistance")
+                || tags.contains(&"Lightning Resistance")
+        }),
         "Spirit" => pos.contains("spirit"),
         "Energy Shield" => meta.props.energy_shield > 0.0 || pos.contains("energy shield"),
         "Evasion" => meta.props.evasion > 0.0 || pos.contains("evasion"),
         "Attack Speed" => pos.contains("attack speed"),
         "Cast Speed" => pos.contains("cast speed"),
-        "Critical Chance" => pos.contains("critical"),
-        "Critical Damage" => pos.contains("critical damage"),
+        "Critical Chance" => any_line(line_is_crit_chance_mod),
+        "Critical Damage" => any_line(line_is_crit_damage_mod),
         "Accuracy" => pos.contains("accuracy"),
         "Physical Damage" => meta.props.phys_dps > 0.0 || pos.contains("physical damage"),
         "Elemental Damage" => {
@@ -2183,7 +2503,7 @@ fn item_has_affix(mods: &str, meta: &ItemMeta, target: &str) -> bool {
         "Item Rarity" => pos.contains("rarity of items"),
         "Area of Effect" => pos.contains("area of effect"),
         "Thorns" => pos.contains("thorns"),
-        "Stun" => pos.contains("stun"),
+        "Stun" => any_line(line_is_stun_mod),
         other => pos.contains(&other.to_lowercase()),
     }
 }
@@ -2582,5 +2902,301 @@ Item Level: 75
         assert_eq!(normalize_maxroll_slot("Ring 1"), "Ring");
         assert_eq!(normalize_maxroll_slot("Ring 2"), "Ring");
         assert_eq!(normalize_maxroll_slot("Ring 3"), "Ring");
+    }
+
+    #[test]
+    fn http_redirect_validation_blocks_ssrf_ips_downgrades_and_disallowed_hosts() {
+        let base = "https://pobb.in/pob/abc123";
+        for evil in [
+            "https://127.0.0.1/admin",
+            "http://127.0.0.1/admin",
+            "https://10.0.0.1/internal",
+            "https://192.168.1.1/router",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/secret",
+            "https://evil.example.com/pob",
+            "https://pobb.in.evil.com/pob/abc",
+            "https://pobb.in@127.0.0.1/pob/abc",
+            "https://pobb.in:8443/pob/abc",
+            "http://pobb.in/pob/abc123",
+            "file:///etc/passwd",
+            "//127.0.0.1/secret",
+            "//evil.example.com/pob",
+            "/../../etc/passwd",
+        ] {
+            assert!(
+                resolve_and_validate_redirect(base, evil).is_err(),
+                "redirect target must be blocked: {evil}"
+            );
+        }
+
+        // Valid relative & allowlisted HTTPS redirects succeed.
+        assert_eq!(
+            resolve_and_validate_redirect(base, "/pob/xyz999").unwrap(),
+            "https://pobb.in/pob/xyz999"
+        );
+        assert_eq!(
+            resolve_and_validate_redirect(
+                "https://maxroll.gg/poe2/build-guides/old-slug",
+                "new-slug?v=2#top"
+            )
+            .unwrap(),
+            "https://maxroll.gg/poe2/build-guides/new-slug?v=2"
+        );
+        assert_eq!(
+            resolve_and_validate_redirect(base, "//www.maxroll.gg/poe2/planner/abc12345").unwrap(),
+            "https://www.maxroll.gg/poe2/planner/abc12345"
+        );
+
+        // End-to-end http_get_with MUST refuse before requesting a blocked redirect hop.
+        let mut requested = Vec::new();
+        let err = http_get_with(base, &[], |u, _| {
+            requested.push(u.to_string());
+            Ok((302, Some("https://127.0.0.1/steal".to_string()), String::new()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("blocked redirect"));
+        assert_eq!(requested, vec![base.to_string()]);
+
+        // Valid multi-hop relative + allowlisted redirect chain succeeds.
+        let mut hops = Vec::new();
+        let (code, body) = http_get_with(
+            "https://maxroll.gg/poe2/build-guides/start",
+            &[("X-Test", "1")],
+            |u, hdrs| {
+                hops.push((u.to_string(), hdrs.len()));
+                if hops.len() == 1 {
+                    Ok((301, Some("/poe2/planner/abc12345".to_string()), String::new()))
+                } else if hops.len() == 2 {
+                    Ok((
+                        302,
+                        Some("https://planners.maxroll.gg/profiles/poe2/abc12345".to_string()),
+                        String::new(),
+                    ))
+                } else {
+                    Ok((200, None, "ok-payload".to_string()))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, "ok-payload");
+        assert_eq!(
+            hops,
+            vec![
+                ("https://maxroll.gg/poe2/build-guides/start".to_string(), 1),
+                ("https://maxroll.gg/poe2/planner/abc12345".to_string(), 1),
+                (
+                    "https://planners.maxroll.gg/profiles/poe2/abc12345".to_string(),
+                    0
+                ),
+            ]
+        );
+
+        // Exceeding 5 redirects fails cleanly.
+        let loop_err = http_get_with(base, &[], |_, _| {
+            Ok((302, Some("/pob/abc123".to_string()), String::new()))
+        })
+        .unwrap_err();
+        assert!(loop_err.to_string().contains("too many redirects"));
+
+        // parse_curl_dump handles 100 Continue, proxy CONNECT tunnel, HTTP/2, and HTTP/-prefixed body.
+        let dump_100 = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 302 \r\nLocation: /pob/next\r\n\r\n\n302";
+        assert_eq!(
+            parse_curl_dump(dump_100).unwrap(),
+            (302, Some("/pob/next".to_string()), String::new())
+        );
+        let dump_proxy = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nHTTP/not-a-header-body\n200";
+        assert_eq!(
+            parse_curl_dump(dump_proxy).unwrap(),
+            (200, None, "HTTP/not-a-header-body".to_string())
+        );
+    }
+
+    #[test]
+    fn dual_resist_and_false_positive_hardening() {
+        // Dual-resist humanization returns BOTH elements.
+        assert_eq!(
+            humanize_pob_mod_lines("+20% to Fire and Cold Resistances"),
+            vec!["Fire Resistance", "Cold Resistance"]
+        );
+        assert_eq!(
+            humanize_pob_mod_lines("+18% to Fire and Chaos Resistances"),
+            vec!["Fire Resistance", "Chaos Resistance"]
+        );
+        assert_eq!(
+            humanize_pob_mod_lines("+15% to Cold and Lightning Resistances"),
+            vec!["Cold Resistance", "Lightning Resistance"]
+        );
+
+        // False-positive rejection in humanize_pob_mod_lines.
+        for fp in [
+            "25% increased Armour Break",
+            "Hits Break 30% more Armour",
+            "20% increased Stun and Block Recovery",
+            "Damage Penetrates 15% Fire Resistance",
+            "Enemies have -15% to Fire Resistance",
+            "Nearby Enemies have -10% to Cold and Lightning Resistances",
+            "20% reduced Extra Damage from Critical Hits",
+        ] {
+            assert!(
+                humanize_pob_mod_lines(fp).is_empty(),
+                "false positive mod must not produce guide affix tags: {fp}"
+            );
+        }
+        assert_eq!(
+            humanize_pob_mod_lines("+25% to Critical Damage Bonus"),
+            vec!["Critical Damage"]
+        );
+        assert_eq!(
+            humanize_pob_mod_lines("30% increased Critical Hit Chance"),
+            vec!["Critical Chance"]
+        );
+        assert_eq!(
+            humanize_pob_mod_lines("25% increased Critical Spell Chance"),
+            vec!["Critical Chance"]
+        );
+
+        // item_has_affix: dual-resist matches both elements + Elemental Resistances.
+        let meta = ItemMeta::default();
+        let fc = "+20% to Fire and Cold Resistances";
+        assert!(item_has_affix(fc, &meta, "Fire Resistance"));
+        assert!(item_has_affix(fc, &meta, "Cold Resistance"));
+        assert!(!item_has_affix(fc, &meta, "Lightning Resistance"));
+        assert!(item_has_affix(fc, &meta, "Elemental Resistances"));
+
+        let fch = "+18% to Fire and Chaos Resistances";
+        assert!(item_has_affix(fch, &meta, "Fire Resistance"));
+        assert!(item_has_affix(fch, &meta, "Chaos Resistance"));
+        assert!(item_has_affix(fch, &meta, "Elemental Resistances"));
+
+        // item_has_affix: reject enemy/penetration/break/recovery and Crit Damage -> Crit Chance.
+        assert!(!item_has_affix("25% increased Armour Break", &meta, "Armour"));
+        assert!(!item_has_affix(
+            "20% increased Stun and Block Recovery",
+            &meta,
+            "Block Chance"
+        ));
+        assert!(!item_has_affix(
+            "20% increased Stun and Block Recovery",
+            &meta,
+            "Stun"
+        ));
+        assert!(!item_has_affix(
+            "Damage Penetrates 15% Fire Resistance",
+            &meta,
+            "Fire Resistance"
+        ));
+        assert!(!item_has_affix(
+            "Damage Penetrates 15% Fire Resistance",
+            &meta,
+            "Elemental Resistances"
+        ));
+        assert!(!item_has_affix(
+            "Enemies have -15% to Fire Resistance",
+            &meta,
+            "Fire Resistance"
+        ));
+        assert!(!item_has_affix(
+            "Nearby Enemies have -12% to Cold and Lightning Resistances",
+            &meta,
+            "Cold Resistance"
+        ));
+        assert!(!item_has_affix(
+            "+25% to Critical Damage Bonus",
+            &meta,
+            "Critical Chance"
+        ));
+        assert!(item_has_affix(
+            "+25% to Critical Damage Bonus",
+            &meta,
+            "Critical Damage"
+        ));
+        assert!(item_has_affix(
+            "+3.5% to Critical Hit Chance",
+            &meta,
+            "Critical Chance"
+        ));
+        assert!(item_has_affix(
+            "25% increased Critical Strike Chance",
+            &meta,
+            "Critical Chance"
+        ));
+        assert!(item_has_affix(
+            "25% increased Critical Spell Chance",
+            &meta,
+            "Critical Chance"
+        ));
+    }
+
+    #[test]
+    fn pob_xml_slot_affixes_respects_active_weapon_set() {
+        let mk_xml = |items_attr: &str, set_attr: &str| {
+            format!(
+                r#"
+<PathOfBuilding2>
+  <Build className="Mercenary" ascendClassName="Witchhunter"/>
+  <Items activeItemSet="1"{items_attr}>
+    <Item id="1">
+Rarity: RARE
+Set One Mace
+Warpick
+80% increased Physical Damage
+15% increased Attack Speed
+    </Item>
+    <Item id="2">
+Rarity: RARE
+Set Two Staff
+Quarterstaff
+20% increased Cast Speed
++20% to Fire and Cold Resistances
+    </Item>
+    <Item id="3">
+Rarity: RARE
+Set Three Crossbow
+Crossbow
+30% increased Critical Hit Chance
+    </Item>
+    <ItemSet id="1"{set_attr}>
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 1 Swap" itemId="2"/>
+      <Slot name="Weapon 1 Set 3" itemId="3"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#
+            )
+        };
+
+        // Default (Set 1): picks Weapon 1, skips Swap & Set 3.
+        let aff1 = extract_pob_xml_slot_affixes(&mk_xml("", ""));
+        let w1 = aff1.get("Weapon 1").unwrap();
+        assert!(w1.contains(&"Physical Damage".to_string()));
+        assert!(w1.contains(&"Attack Speed".to_string()));
+        assert!(!w1.contains(&"Cast Speed".to_string()));
+        assert!(!w1.contains(&"Critical Chance".to_string()));
+
+        // <ItemSet useSecondWeaponSet="true">: picks Weapon 1 Swap (normalized to Weapon 1), skips Set 1.
+        let aff2 = extract_pob_xml_slot_affixes(&mk_xml("", r#" useSecondWeaponSet="true""#));
+        let w2 = aff2.get("Weapon 1").unwrap();
+        assert!(w2.contains(&"Cast Speed".to_string()));
+        assert!(w2.contains(&"Fire Resistance".to_string()));
+        assert!(w2.contains(&"Cold Resistance".to_string()));
+        assert!(!w2.contains(&"Physical Damage".to_string()));
+        assert!(!w2.contains(&"Attack Speed".to_string()));
+
+        // Explicit <ItemSet useSecondWeaponSet="false"> overrides <Items useSecondWeaponSet="true">.
+        let aff_override = extract_pob_xml_slot_affixes(
+            &mk_xml(r#" useSecondWeaponSet="true""#, r#" useSecondWeaponSet="false""#),
+        );
+        let w_ov = aff_override.get("Weapon 1").unwrap();
+        assert!(w_ov.contains(&"Physical Damage".to_string()));
+        assert!(!w_ov.contains(&"Cast Speed".to_string()));
+
+        // <ItemSet weaponSet="3">: picks Weapon 1 Set 3, skips Set 1 & Swap.
+        let aff3 = extract_pob_xml_slot_affixes(&mk_xml("", r#" weaponSet="3""#));
+        let w3 = aff3.get("Weapon 1").unwrap();
+        assert!(w3.contains(&"Critical Chance".to_string()));
+        assert!(!w3.contains(&"Physical Damage".to_string()));
+        assert!(!w3.contains(&"Cast Speed".to_string()));
     }
 }

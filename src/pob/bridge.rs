@@ -195,6 +195,25 @@ fn is_file_mutating_method(method: &str) -> bool {
     matches!(method, "equip_and_save" | "import_character_json")
 }
 
+fn resolve_abs_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    fs::canonicalize(&abs).unwrap_or(abs)
+}
+
+pub(crate) fn bridge_lua_env(pob_dir: &Path) -> (PathBuf, String, String) {
+    let abs_pob_dir = resolve_abs_path(pob_dir);
+    let runtime = abs_pob_dir.to_string_lossy();
+    let lua_path = format!("{runtime}/lua/?.lua;{runtime}/lua/?/init.lua;;");
+    let lua_cpath = format!("{runtime}/?.so;{runtime}/?.dll;;");
+    (abs_pob_dir, lua_path, lua_cpath)
+}
+
 impl PobEngine {
     pub(crate) fn recent_stderr_summary(&self) -> String {
         let Ok(buf) = self.stderr_ring.lock() else {
@@ -222,13 +241,12 @@ impl PobEngine {
 
     pub(crate) fn start_bridge(&mut self) -> Result<()> {
         self.kill_bridge();
-        let runtime = self.pob_dir.to_string_lossy();
-        let lua_path = format!("{runtime}/lua/?.lua;{runtime}/lua/?/init.lua;;");
-        let lua_cpath = format!("{runtime}/?.so;{runtime}/?.dll;;");
+        let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
+        let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
 
         let mut child = Command::new(&self.luajit)
-            .arg(&self.bridge_lua)
-            .current_dir(&self.pob_dir)
+            .arg(&abs_bridge_lua)
+            .current_dir(&abs_pob_dir)
             .env("LUA_PATH", lua_path)
             .env("LUA_CPATH", lua_cpath)
             .env("POB_MCP_ZLIB_PATH", &self.zlib_path)
@@ -236,7 +254,7 @@ impl PobEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("failed to start luajit bridge at {:?}", self.bridge_lua))?;
+            .with_context(|| format!("failed to start luajit bridge at {:?}", abs_bridge_lua))?;
 
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
         if let Some(stderr) = child.stderr.take() {
@@ -446,5 +464,29 @@ impl PobEngine {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_lua_env_absolutizes_relative_pob_dir() {
+        let rel = Path::new("./relative-pob-install-dir");
+        let (abs_dir, lua_path, lua_cpath) = bridge_lua_env(rel);
+        assert!(
+            abs_dir.is_absolute(),
+            "expected absolute pob_dir, got {:?}",
+            abs_dir
+        );
+        let dir_str = abs_dir.to_string_lossy();
+        assert_eq!(
+            lua_path,
+            format!("{dir_str}/lua/?.lua;{dir_str}/lua/?/init.lua;;")
+        );
+        assert_eq!(lua_cpath, format!("{dir_str}/?.so;{dir_str}/?.dll;;"));
+        assert!(!lua_path.starts_with("./"));
+        assert!(!lua_cpath.starts_with("./"));
     }
 }
