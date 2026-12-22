@@ -31,13 +31,15 @@ def _extract_meta_by_id(raw_snap: dict) -> dict:
     raw_items = raw_snap.get("items", [])
     meta_by_id = {}
     if isinstance(raw_items, dict):
+        idx = 0
         for cat_key, cat_list in raw_items.items():
             if not isinstance(cat_list, list):
                 continue
-            for idx, entry in enumerate(cat_list):
+            for entry in cat_list:
                 if isinstance(entry, dict):
                     item_id = str(entry.get("id") or f"snap_{idx:05d}")
                     meta_by_id[item_id] = entry.get("meta_tag", f"base_{entry.get('category', cat_key)}")
+                    idx += 1
     elif isinstance(raw_items, list):
         for idx, entry in enumerate(raw_items):
             if isinstance(entry, dict):

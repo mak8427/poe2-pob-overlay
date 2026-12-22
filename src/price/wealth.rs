@@ -5,11 +5,9 @@ use crate::types::PriceEstimate;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// The 10 primary active PoE 2 character equipment slots evaluated for build gear wealth.
-/// Weapon swaps, flasks, charms, and empty slots are excluded.
-const ACTIVE_EQUIP_SLOTS: &[&str] = &[
-    "Weapon 1",
-    "Weapon 2",
+/// Non-weapon PoE 2 character equipment slots evaluated for build gear wealth (including
+/// Ritualist's `"Ring 3"`). Flasks, charms, inactive weapon sets, and empty slots are excluded.
+const GEAR_SLOTS: &[&str] = &[
     "Helmet",
     "Body Armour",
     "Gloves",
@@ -17,6 +15,7 @@ const ACTIVE_EQUIP_SLOTS: &[&str] = &[
     "Amulet",
     "Ring 1",
     "Ring 2",
+    "Ring 3",
     "Belt",
 ];
 
@@ -165,8 +164,8 @@ pub struct SellDecision {
 // 1. Lightweight PoB 2 Build XML Equipped Gear Extractor (Zero extra crates)
 // =============================================================================
 
-/// Extracts the active equipped gear items (up to the 10 core equipment slots) from a
-/// Path of Building 2 `.xml` build document, converting each `<Item>` into clipboard-style
+/// Extracts the active equipped gear items (active weapon set + gear slots including `"Ring 3"`)
+/// from a Path of Building 2 `.xml` build document, converting each `<Item>` into clipboard-style
 /// text ready for [`ItemFeatures::from_clipboard`] and economy lookup.
 pub fn extract_equipped_items_from_pob_xml(xml: &str) -> Vec<EquippedSlotItem> {
     let Some((items_open_attrs, items_body)) = find_first_element(xml, "Items") else {
@@ -191,7 +190,7 @@ pub fn extract_equipped_items_from_pob_xml(xml: &str) -> Vec<EquippedSlotItem> {
 
     // 2. Locate active <ItemSet id="..."> (falling back to first <ItemSet>, or direct <Slot> children)
     let item_sets = collect_elements(items_body, "ItemSet");
-    let slot_scope: &str = if !item_sets.is_empty() {
+    let (active_set_attrs, slot_scope): (Option<&str>, &str) = if !item_sets.is_empty() {
         item_sets
             .iter()
             .find(|(attrs, _)| {
@@ -200,20 +199,21 @@ pub fn extract_equipped_items_from_pob_xml(xml: &str) -> Vec<EquippedSlotItem> {
                         .is_some_and(|id| id.trim() == active_set_id.trim())
             })
             .or_else(|| item_sets.first())
-            .map(|(_, body)| *body)
-            .unwrap_or("")
+            .map(|(attrs, body)| (Some(*attrs), *body))
+            .unwrap_or((None, ""))
     } else {
-        items_body
+        (None, items_body)
     };
+    let active_weapon_set = parse_active_weapon_set(active_set_attrs, items_open_attrs);
 
-    // 3. Read <Slot name="..." itemId="..."/> entries for the 10 active equipment slots
+    // 3. Read <Slot name="..." itemId="..."/> entries for GEAR_SLOTS + active weapon set slots
     let mut seen_slots: HashSet<&'static str> = HashSet::new();
     let mut out = Vec::new();
     for attrs in collect_opening_tags(slot_scope, "Slot") {
         let Some(slot_raw) = parse_xml_attr(attrs, "name") else {
             continue;
         };
-        let Some(canonical_slot) = canonical_active_slot(&slot_raw) else {
+        let Some(canonical_slot) = canonical_active_slot(&slot_raw, active_weapon_set) else {
             continue;
         };
         let Some(item_id_raw) = parse_xml_attr(attrs, "itemId") else {
@@ -233,9 +233,44 @@ pub fn extract_equipped_items_from_pob_xml(xml: &str) -> Vec<EquippedSlotItem> {
     out
 }
 
-fn canonical_active_slot(name: &str) -> Option<&'static str> {
+fn active_weapon_slots(weapon_set: u8) -> [&'static str; 2] {
+    match weapon_set {
+        2 => ["Weapon 1 Swap", "Weapon 2 Swap"],
+        3 => ["Weapon 1 Set 3", "Weapon 2 Set 3"],
+        _ => ["Weapon 1", "Weapon 2"],
+    }
+}
+
+fn parse_active_weapon_set(item_set_attrs: Option<&str>, items_attrs: &str) -> u8 {
+    let from_attrs = |attrs: &str| -> Option<u8> {
+        if let Some(ws) = parse_xml_attr(attrs, "weaponSet") {
+            match ws.trim() {
+                "2" => return Some(2),
+                "3" => return Some(3),
+                "1" => return Some(1),
+                _ => {}
+            }
+        }
+        if parse_xml_attr(attrs, "useSecondWeaponSet")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        {
+            return Some(2);
+        }
+        None
+    };
+    item_set_attrs
+        .and_then(from_attrs)
+        .or_else(|| from_attrs(items_attrs))
+        .unwrap_or(1)
+}
+
+fn canonical_active_slot(name: &str, active_weapon_set: u8) -> Option<&'static str> {
     let trimmed = name.trim();
-    ACTIVE_EQUIP_SLOTS
+    if let Some(&slot) = GEAR_SLOTS.iter().find(|s| s.eq_ignore_ascii_case(trimmed)) {
+        return Some(slot);
+    }
+    let weapon_slots = active_weapon_slots(active_weapon_set);
+    weapon_slots
         .iter()
         .copied()
         .find(|s| s.eq_ignore_ascii_case(trimmed))
@@ -865,7 +900,7 @@ fn infer_item_class(slot: &str, base: &str, has_defense_props: bool) -> &'static
         "Gloves" => "Gloves",
         "Boots" => "Boots",
         "Amulet" => "Amulets",
-        "Ring 1" | "Ring 2" => "Rings",
+        "Ring 1" | "Ring 2" | "Ring 3" => "Rings",
         "Belt" => "Belts",
         _ => {
             let low = base.to_ascii_lowercase();
@@ -934,7 +969,8 @@ fn infer_item_class(slot: &str, base: &str, has_defense_props: bool) -> &'static
                 || low.contains("crest")
                 || low.contains("aegis")
                 || low.contains("bulwark")
-                || (slot == "Weapon 2" && has_defense_props)
+                || (matches!(slot, "Weapon 2" | "Weapon 2 Swap" | "Weapon 2 Set 3")
+                    && has_defense_props)
             {
                 "Shields"
             } else {
@@ -2076,5 +2112,87 @@ mod tests {
             assert_eq!(wealth_stage_label(3_000.0 * scale, div_rate), "Endgame");
             assert_eq!(wealth_stage_label(15_000.0 * scale, div_rate), "Pinnacle");
         }
+    }
+
+    #[test]
+    fn pob_xml_extractor_supports_ring_3_and_active_weapon_sets_2_and_3() {
+        let xml_ws2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Items activeItemSet="1" weaponSet="1">
+    <Item id="1">
+      Rarity: RARE
+      Set One Mace
+      Warpick
+      Item Level: 75
+      Implicits: 0
+      80% increased Physical Damage
+    </Item>
+    <Item id="2">
+      Rarity: RARE
+      Set Two Bow
+      Dualstring Bow
+      Item Level: 80
+      Implicits: 0
+      120% increased Physical Damage
+    </Item>
+    <Item id="3">
+      Rarity: RARE
+      Set Two Offhand
+      Unknown Bastion
+      Armour: 320
+      Block: 28
+      Item Level: 80
+      Implicits: 0
+      +75 to maximum Life
+    </Item>
+    <Item id="4">
+      Rarity: RARE
+      Ritualist Third Band
+      Breach Ring
+      Item Level: 82
+      Implicits: 0
+      +85 to maximum Life
+      +35% to Fire Resistance
+    </Item>
+    <Item id="5">
+      Rarity: RARE
+      Set Three Staff
+      Gothic Quarterstaff
+      Item Level: 82
+      Implicits: 0
+      140% increased Physical Damage
+    </Item>
+    <ItemSet id="1" title="Weapon Set 2" weaponSet="2">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 1 Swap" itemId="2"/>
+      <Slot name="Weapon 2 Swap" itemId="3"/>
+      <Slot name="Weapon 1 Set 3" itemId="5"/>
+      <Slot name="Ring 3" itemId="4"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+
+        let items = extract_equipped_items_from_pob_xml(xml_ws2);
+        assert_eq!(items.len(), 3, "expected Weapon 1 Swap + Weapon 2 Swap + Ring 3");
+        assert!(items.iter().all(|i| i.slot != "Weapon 1" && i.slot != "Weapon 1 Set 3"));
+
+        let w1 = items.iter().find(|i| i.slot == "Weapon 1 Swap").expect("Weapon 1 Swap");
+        assert_eq!(w1.name, "Set Two Bow");
+        assert_eq!(w1.item_class, "Bows");
+
+        let w2 = items.iter().find(|i| i.slot == "Weapon 2 Swap").expect("Weapon 2 Swap");
+        assert_eq!(w2.name, "Set Two Offhand");
+        assert_eq!(w2.item_class, "Shields");
+
+        let r3 = items.iter().find(|i| i.slot == "Ring 3").expect("Ring 3");
+        assert_eq!(r3.name, "Ritualist Third Band");
+        assert_eq!(r3.item_class, "Rings");
+
+        // Weapon Set 3 in <ItemSet weaponSet="3"> picks Weapon 1 Set 3 and ignores Set 1 / Swap
+        let xml_ws3 = xml_ws2.replace(r#"weaponSet="2""#, r#"weaponSet="3""#);
+        let items3 = extract_equipped_items_from_pob_xml(&xml_ws3);
+        assert_eq!(items3.len(), 2, "expected Weapon 1 Set 3 + Ring 3");
+        assert!(items3.iter().any(|i| i.slot == "Weapon 1 Set 3" && i.name == "Set Three Staff"));
+        assert!(items3.iter().any(|i| i.slot == "Ring 3"));
     }
 }

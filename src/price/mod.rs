@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
@@ -79,7 +79,7 @@ struct WealthCacheEntry {
 /// Internally split across fine-grained mutexes so `<1 ms` economy lookups never block
 /// while a background thread runs a live Trade2 search or economy refresh.
 pub struct PriceService {
-    cfg: PriceConfig,
+    cfg: RwLock<PriceConfig>,
     economy: Arc<Mutex<EconomyStore>>,
     trade_stats: Mutex<Option<CachedTradeStats>>,
     rate_limiter: Mutex<TradeRateLimiter>,
@@ -102,7 +102,7 @@ impl PriceService {
             }
         });
         Self {
-            cfg: cfg.clone(),
+            cfg: RwLock::new(cfg.clone()),
             economy: Arc::new(Mutex::new(EconomyStore {
                 snapshots: HashMap::new(),
                 refreshing: HashSet::new(),
@@ -114,6 +114,13 @@ impl PriceService {
             live_cache: Mutex::new(HashMap::with_capacity(LIVE_CACHE_CAP)),
             wealth_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Updates the live [`PriceConfig`] used by query defaults, league resolution, and
+    /// `SELL!` evaluation whenever `config.toml` reloads or UI preferences change.
+    pub fn update_config(&self, cfg: &PriceConfig) {
+        let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        *guard = cfg.clone();
     }
 
     /// Returns `true` for ANY valid PoE 2 clipboard item (`Item Class:` + `Rarity:`):
@@ -272,8 +279,12 @@ impl PriceService {
         wealth: Option<&CharacterWealth>,
         cfg_override: Option<&PriceConfig>,
     ) -> SellDecision {
-        let cfg = cfg_override.unwrap_or(&self.cfg);
-        wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, cfg, None)
+        if let Some(cfg) = cfg_override {
+            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, cfg, None)
+        } else {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, &cfg, None)
+        }
     }
 
     /// `<1 ms` local lookup for Currency, Runes, Soul Cores, Essences, Fragments, Uncut Gems,
@@ -598,20 +609,25 @@ impl PriceService {
     }
 
     fn default_query_options(&self) -> PriceQueryOptions {
-        Self::default_query_options_for(&self.cfg)
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        Self::default_query_options_for(&cfg)
     }
 
     fn resolve_league(&self, requested: &str, allow_network_detect: bool) -> String {
-        // Prefer non-empty caller-supplied `requested` over startup `self.cfg.league` so
-        // hot-reloaded config.toml league edits and explicit RPC leagues take effect immediately.
+        // Prefer non-empty caller-supplied `requested` over live `self.cfg.league` so explicit
+        // RPC/UI league overrides take effect immediately; fall back to live config override,
+        // then auto-detected current league -> disk cache -> "Standard".
         let req = requested.trim();
         if !req.is_empty() {
             return req.to_string();
         }
-        if let Some(ref cfg_league) = self.cfg.league {
-            let trimmed = cfg_league.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
+        {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cfg_league) = cfg.league {
+                let trimmed = cfg_league.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
             }
         }
         {
@@ -697,6 +713,11 @@ impl PriceService {
                 self.spawn_background_economy_refresh(league, &key);
             }
             return Some(arc);
+        }
+        // Cold cache miss (e.g. daemon booted offline or user switched leagues): trigger
+        // single-flight + 60s cooldown-protected background refresh so the cache self-heals.
+        if !league.trim().is_empty() {
+            self.spawn_background_economy_refresh(league, &key);
         }
         None
     }
@@ -958,6 +979,8 @@ mod tests {
         assert_eq!(format_price_ex(0.45, 100.0), "0.45 Ex");
         assert_eq!(format_price_ex(4.5, 100.0), "4.5 Ex");
         assert_eq!(format_price_ex(45.0, 100.0), "45 Ex");
+        assert_eq!(format_price_ex(96.0, 100.0), "96 Ex");
+        assert_eq!(format_price_ex(100.0, 100.0), "1 Div");
         assert_eq!(format_price_ex(150.0, 100.0), "1.5 Div");
         assert_eq!(format_price_ex(200.0, 100.0), "2 Div");
         assert_eq!(format_price_ex(12500.0, 100.0), "125 Div");
@@ -1065,9 +1088,70 @@ Energy Shield: 150 (augmented)
 
         // No cached snapshot for a nonexistent test league -> try_live_rates returns None
         assert!(svc.try_live_rates("__nonexistent_test_league_xyz__").is_none());
+        // Cold cache miss schedules a cooldown-tracked background refresh attempt
+        {
+            let store = svc.economy.lock().unwrap();
+            assert!(store
+                .last_refresh_attempt
+                .contains_key("__nonexistent_test_league_xyz__"));
+        }
         assert_eq!(
             svc.live_rates("__nonexistent_test_league_xyz__"),
             (100.0, 3.0)
         );
+    }
+
+    #[test]
+    fn update_config_updates_query_options_and_clears_league_override() {
+        let initial = PriceConfig {
+            league: Some("Pinned Override League".to_string()),
+            same_base_default: false,
+            instant_only_default: false,
+            match_corrupted_default: false,
+            default_min_roll_ratio: 0.70,
+            sell_strictness: "relaxed".to_string(),
+            ..Default::default()
+        };
+        let svc = PriceService::new(&initial);
+        assert_eq!(svc.resolve_league("", false), "Pinned Override League");
+        let opts0 = svc.default_query_options();
+        assert!(!opts0.same_base);
+        assert!(!opts0.instant_only);
+        assert!(!opts0.match_corrupted);
+        assert!((opts0.min_roll_ratio - 0.70).abs() < 1e-9);
+
+        let updated = PriceConfig {
+            league: None,
+            same_base_default: true,
+            instant_only_default: true,
+            match_corrupted_default: true,
+            default_min_roll_ratio: 0.85,
+            sell_strictness: "uber_strict".to_string(),
+            ..Default::default()
+        };
+        svc.update_config(&updated);
+
+        let opts1 = svc.default_query_options();
+        assert!(opts1.same_base);
+        assert!(opts1.instant_only);
+        assert!(opts1.match_corrupted);
+        assert!((opts1.min_roll_ratio - 0.85).abs() < 1e-9);
+
+        // Clearing `league` override removes the stale pinned league immediately
+        let resolved = svc.resolve_league("", false);
+        assert_ne!(resolved, "Pinned Override League");
+        assert!(!resolved.is_empty());
+
+        // `evaluate_sell` without override picks up the live `uber_strict` setting
+        let est = PriceEstimate {
+            ok: true,
+            loading: false,
+            fair_ex: 50.0,
+            divine_ex_rate: 100.0,
+            ..Default::default()
+        };
+        let sd = svc.evaluate_sell(false, Some("bad"), &est, None, None);
+        assert_eq!(sd.strictness_label, "Uber Strict");
+        assert!(!sd.should_sell);
     }
 }

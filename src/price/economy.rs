@@ -10,7 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ECONOMY_TTL_SECS: u64 = 15 * 60;
-const ECONOMY_UA: &str = "poe2-pob-overlay/0.5.0 (https://github.com/mak8427/poe2-pob-overlay)";
+const ECONOMY_UA: &str = concat!(
+    "poe2-pob-overlay/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/mak8427/poe2-pob-overlay)"
+);
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const POE_NINJA_CATEGORIES: &[&str] = &[

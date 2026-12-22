@@ -7,7 +7,7 @@ use crate::price::estimator::{
 };
 use crate::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -556,25 +556,9 @@ pub fn build_default_filters(
         }
     }
 
-    // Spirit anchor: Body Armour uses `equip.spirit` (equipment property), Amulet uses explicit stat
-    if is_chest
-        && features.spirit >= 25.0
-        && anchor_count < 2
-        && push_filter(
-            &mut filters,
-            &mut used_ids,
-            PriceFilterSpec {
-                id: "equip.spirit".to_string(),
-                label: "Spirit".to_string(),
-                item_value: features.spirit.round(),
-                min_value: Some((features.spirit * ratio).floor().max(10.0)),
-                enabled: true,
-                is_anchor: true,
-            },
-        )
-    {
-        anchor_count += 1;
-    } else if cat == "accessory.amulet"
+    // Spirit anchor: Body Armour and Amulet have no innate `Spirit:` equipment property in PoE 2
+    // (`equipment_filters.filters.spirit` only exists on Sceptres), so both resolve via stat filter.
+    if (is_chest || cat == "accessory.amulet")
         && features.spirit >= 25.0
         && anchor_count < 2
         && let Some((sp_id, _)) = stats_idx.lookup_mod("+30 to Spirit")
@@ -584,7 +568,7 @@ pub fn build_default_filters(
             PriceFilterSpec {
                 id: sp_id,
                 label: "+Spirit".to_string(),
-                item_value: features.spirit,
+                item_value: features.spirit.round(),
                 min_value: Some((features.spirit * ratio).floor().max(10.0)),
                 enabled: true,
                 is_anchor: true,
@@ -1062,47 +1046,37 @@ pub fn build_trade_web_url(league: &str, query_id: Option<&str>) -> String {
 }
 
 // =============================================================================
-// Strict Sliding-Window Rate Limiter (`search`, `fetch`, `static`)
+// Strict Per-(Scope, Period) Sliding-Window Rate Limiter (`search`, `fetch`, `static`)
 // =============================================================================
 
-#[derive(Debug, Clone, Copy)]
-struct RateRule {
-    max_hits: u32,
-    period_secs: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum RateScope {
+    Ip,
+    Account,
 }
 
 #[derive(Debug, Clone)]
-struct BucketState {
-    rules: Vec<RateRule>,
+struct WindowState {
+    scope: RateScope,
+    max_hits: u32,
+    period_secs: u64,
     hits: VecDeque<Instant>,
-    cooldown_until: Option<Instant>,
 }
 
-impl BucketState {
-    fn new(default_rules: &[(u32, u64)]) -> Self {
+impl WindowState {
+    fn new(scope: RateScope, max_hits: u32, period_secs: u64) -> Self {
         Self {
-            rules: default_rules
-                .iter()
-                .map(|&(max_hits, period_secs)| RateRule {
-                    max_hits,
-                    period_secs,
-                })
-                .collect(),
+            scope,
+            max_hits,
+            period_secs: period_secs.clamp(1, 3600),
             hits: VecDeque::new(),
-            cooldown_until: None,
         }
     }
 
     fn prune(&mut self, now: Instant) {
-        let max_period = self
-            .rules
-            .iter()
-            .map(|r| r.period_secs.min(3600))
-            .max()
-            .unwrap_or(60);
-        let cutoff = Duration::from_secs(max_period.saturating_add(2));
+        let window = Duration::from_secs(self.period_secs);
         while let Some(&front) = self.hits.front() {
-            if now.saturating_duration_since(front) > cutoff {
+            if now.saturating_duration_since(front) >= window {
                 self.hits.pop_front();
             } else {
                 break;
@@ -1111,8 +1085,38 @@ impl BucketState {
     }
 }
 
-/// Strict per-bucket sliding-window rate limiter obeying GGG's `X-Rate-Limit-Ip`,
-/// `X-Rate-Limit-Ip-State`, and `Retry-After` headers with a `>= 2` token safety buffer.
+#[derive(Debug, Clone)]
+struct BucketState {
+    windows: BTreeMap<(RateScope, u64), WindowState>,
+    cooldown_until: Option<Instant>,
+}
+
+impl BucketState {
+    fn new(default_rules: &[(u32, u64)]) -> Self {
+        let mut windows = BTreeMap::new();
+        for &(max_hits, period_secs) in default_rules {
+            let p = period_secs.clamp(1, 3600);
+            windows.insert(
+                (RateScope::Ip, p),
+                WindowState::new(RateScope::Ip, max_hits, p),
+            );
+        }
+        Self {
+            windows,
+            cooldown_until: None,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        for win in self.windows.values_mut() {
+            win.prune(now);
+        }
+    }
+}
+
+/// Strict per-bucket, per-`(scope, period)` sliding-window rate limiter obeying GGG's
+/// `X-Rate-Limit-Ip`, `X-Rate-Limit-Ip-State`, `X-Rate-Limit-Account`,
+/// `X-Rate-Limit-Account-State`, and `Retry-After` headers with a `>= 2` token safety buffer.
 #[derive(Debug)]
 pub struct TradeRateLimiter {
     buckets: HashMap<String, BucketState>,
@@ -1155,30 +1159,33 @@ impl TradeRateLimiter {
             st.cooldown_until = None;
         }
 
-        // Check local sliding windows with >= 2 tokens safety buffer
-        for rule in &st.rules {
-            let window = Duration::from_secs(rule.period_secs);
-            let safe_limit = rule.max_hits.saturating_sub(2).max(1) as usize;
-            let recent: Vec<Instant> = st
-                .hits
-                .iter()
-                .copied()
-                .filter(|t| now.saturating_duration_since(*t) < window)
-                .collect();
-            if recent.len() >= safe_limit {
-                let oldest = recent[0];
+        // Check every per-(scope, period) sliding window with >= 2 tokens safety buffer
+        let mut max_wait: Option<Duration> = None;
+        for win in st.windows.values() {
+            let window = Duration::from_secs(win.period_secs);
+            let safe_limit = win.max_hits.saturating_sub(2).max(1) as usize;
+            if win.hits.len() >= safe_limit
+                && let Some(&oldest) = win.hits.front()
+            {
                 let wait_dur = window
                     .saturating_sub(now.saturating_duration_since(oldest))
                     .max(Duration::from_secs(1))
                     .min(Duration::from_secs(3600));
-                if let Some(until) = now.checked_add(wait_dur) {
-                    st.cooldown_until = Some(until);
-                }
-                let wait = wait_dur.as_secs().max(1);
-                return Err(format!(
-                    "GGG Trade rate-limited — retry in {wait}s (use Open on Trade)"
-                ));
+                max_wait = Some(match max_wait {
+                    Some(prev) => prev.max(wait_dur),
+                    None => wait_dur,
+                });
             }
+        }
+
+        if let Some(wait_dur) = max_wait {
+            if let Some(until) = now.checked_add(wait_dur) {
+                st.cooldown_until = Some(until);
+            }
+            let wait = wait_dur.as_secs().max(1);
+            return Err(format!(
+                "GGG Trade rate-limited — retry in {wait}s (use Open on Trade)"
+            ));
         }
 
         Ok(())
@@ -1190,8 +1197,10 @@ impl TradeRateLimiter {
 
     pub(crate) fn record_request_at(&mut self, bucket: &str, now: Instant) {
         let st = self.bucket_mut(bucket);
-        st.hits.push_back(now);
-        st.prune(now);
+        for win in st.windows.values_mut() {
+            win.hits.push_back(now);
+            win.prune(now);
+        }
     }
 
     /// Updates bucket rules, observed usage, and cooldown state from HTTP response headers.
@@ -1224,9 +1233,10 @@ impl TradeRateLimiter {
             .filter(|&s| s > 0)
             .map(|s| s.min(3600));
 
-        // Inspect BOTH X-Rate-Limit-Ip and X-Rate-Limit-Account rules & state headers.
-        let mut all_rules: Vec<RateRule> = Vec::new();
-        let mut synced_window_hits: Vec<(u64, u32)> = Vec::new();
+        // Inspect X-Rate-Limit-Ip and X-Rate-Limit-Account rules & state completely independently
+        // so long-window usage (e.g. 10/30 over 60s) never poisons short burst windows (1/10 over 5s).
+        type WindowTuple = (u32, u64, Option<u32>);
+        let mut scope_updates: Vec<(RateScope, Vec<WindowTuple>)> = Vec::new();
         let mut max_cooldown = Duration::ZERO;
 
         if status == 429 {
@@ -1236,9 +1246,13 @@ impl TradeRateLimiter {
             max_cooldown = max_cooldown.max(Duration::from_secs(ra.min(3600).saturating_add(1)));
         }
 
-        for (rule_hdr_name, state_hdr_name) in [
-            ("x-rate-limit-ip", "x-rate-limit-ip-state"),
-            ("x-rate-limit-account", "x-rate-limit-account-state"),
+        for (scope, rule_hdr_name, state_hdr_name) in [
+            (RateScope::Ip, "x-rate-limit-ip", "x-rate-limit-ip-state"),
+            (
+                RateScope::Account,
+                "x-rate-limit-account",
+                "x-rate-limit-account-state",
+            ),
         ] {
             let rules_hdr = find_header(rule_hdr_name)
                 .map(parse_rate_tuples)
@@ -1247,56 +1261,83 @@ impl TradeRateLimiter {
                 .map(parse_rate_tuples)
                 .unwrap_or_default();
 
-            for &(max_hits, period_secs, _) in &rules_hdr {
-                all_rules.push(RateRule {
-                    max_hits,
-                    period_secs: period_secs.min(3600),
-                });
-            }
-
-            // Enforce >= 2 spare token safety buffer on every reported IP and Account window
-            for (rule, state) in rules_hdr.iter().zip(state_hdr.iter()) {
-                let (max_hits, period_secs, _penalty_secs) = *rule;
-                let period_secs = period_secs.min(3600);
-                let (cur_hits, _st_period, active_penalty) = *state;
+            for &(_, _, active_penalty) in &state_hdr {
                 if active_penalty > 0 {
                     let pen = active_penalty.min(3600).saturating_add(1);
                     max_cooldown = max_cooldown.max(Duration::from_secs(pen));
-                    continue;
-                }
-                synced_window_hits.push((period_secs, cur_hits));
-                let safe_limit = max_hits.saturating_sub(2).max(1);
-                if cur_hits >= safe_limit {
-                    // Don't cap long-window cooldowns at 15s when saturated
-                    let cool = if cur_hits >= max_hits {
-                        period_secs.clamp(2, 3600)
-                    } else {
-                        (period_secs / 2).clamp(2, 3600)
-                    };
-                    max_cooldown = max_cooldown.max(Duration::from_secs(cool));
                 }
             }
+
+            if rules_hdr.is_empty() {
+                continue;
+            }
+
+            let mut entries: Vec<(u32, u64, Option<u32>)> = Vec::with_capacity(rules_hdr.len());
+            for (idx, &(max_hits, raw_period, _penalty_secs)) in rules_hdr.iter().enumerate() {
+                let period_secs = raw_period.clamp(1, 3600);
+                let matched_state = state_hdr
+                    .get(idx)
+                    .filter(|&&(_, sp, _)| sp.clamp(1, 3600) == period_secs)
+                    .or_else(|| {
+                        state_hdr
+                            .iter()
+                            .find(|&&(_, sp, _)| sp.clamp(1, 3600) == period_secs)
+                    })
+                    .or_else(|| state_hdr.get(idx));
+
+                let cur_hits_opt = matched_state.map(|&(cur_hits, _st_period, active_penalty)| {
+                    if active_penalty > 0 {
+                        let pen = active_penalty.min(3600).saturating_add(1);
+                        max_cooldown = max_cooldown.max(Duration::from_secs(pen));
+                    } else {
+                        let safe_limit = max_hits.saturating_sub(2).max(1);
+                        if cur_hits >= safe_limit {
+                            // Don't cap long-window cooldowns at 15s when saturated
+                            let cool = if cur_hits >= max_hits {
+                                period_secs.clamp(2, 3600)
+                            } else {
+                                (period_secs / 2).clamp(2, 3600)
+                            };
+                            max_cooldown = max_cooldown.max(Duration::from_secs(cool));
+                        }
+                    }
+                    cur_hits
+                });
+                entries.push((max_hits, period_secs, cur_hits_opt));
+            }
+            scope_updates.push((scope, entries));
         }
 
         let st = self.bucket_mut(bucket);
-        if !all_rules.is_empty() {
-            st.rules = all_rules;
-        }
-
-        // Sync local sliding-window hit count UP to server-reported cur_hits
-        for (period_secs, cur_hits) in synced_window_hits {
-            let window = Duration::from_secs(period_secs);
-            let local_hits = st
-                .hits
-                .iter()
-                .filter(|t| now.saturating_duration_since(**t) < window)
-                .count();
-            let target_hits = (cur_hits as usize).min(256);
-            if target_hits > local_hits {
-                for _ in 0..(target_hits - local_hits) {
-                    st.hits.push_back(now);
+        for (scope, entries) in scope_updates {
+            let mut seen_periods: HashSet<u64> = HashSet::with_capacity(entries.len());
+            for (max_hits, period_secs, cur_hits_opt) in entries {
+                let first_in_pass = seen_periods.insert(period_secs);
+                let win = st
+                    .windows
+                    .entry((scope, period_secs))
+                    .or_insert_with(|| WindowState::new(scope, max_hits, period_secs));
+                if first_in_pass {
+                    win.max_hits = max_hits;
+                } else {
+                    win.max_hits = win.max_hits.min(max_hits);
+                }
+                win.prune(now);
+                if let Some(cur_hits) = cur_hits_opt {
+                    let target_hits = (cur_hits as usize).min(256);
+                    if target_hits > win.hits.len() {
+                        for _ in 0..(target_hits - win.hits.len()) {
+                            win.hits.push_back(now);
+                        }
+                    } else if target_hits < win.hits.len() {
+                        while win.hits.len() > target_hits {
+                            win.hits.pop_front();
+                        }
+                    }
                 }
             }
+            st.windows
+                .retain(|_, w| w.scope != scope || seen_periods.contains(&w.period_secs));
         }
         st.prune(now);
 
@@ -2263,7 +2304,70 @@ Item Level: 82
     }
 
     #[test]
-    fn unidentified_unique_uses_type_and_body_armour_spirit_uses_equip_filter() {
+    fn rate_limiter_isolates_per_window_hits_for_batch_fetch_and_enforces_saturated_60s() {
+        let mut lim = TradeRateLimiter::default();
+        let t0 = Instant::now();
+
+        // Batch 1 request succeeds and records 1 hit into both (Ip, 5s) and (Ip, 60s)
+        assert!(lim.check_allowed_at("fetch", t0).is_ok());
+        lim.record_request_at("fetch", t0);
+
+        // Server reports 1/10 hits in 5s window and 10/30 hits in 60s window.
+        // Synthesizing 9 hits into the 60s window MUST NOT poison the 5s window!
+        lim.update_from_headers_at(
+            "fetch",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "1:5:0,10:60:0".to_string()),
+            ],
+            t0,
+        );
+
+        // Batch 2 immediately (10ms later) MUST be permitted!
+        let t_batch2 = t0 + Duration::from_millis(10);
+        assert!(
+            lim.check_allowed_at("fetch", t_batch2).is_ok(),
+            "batch 2 fetch must not be poisoned by 60s window hit synthesis"
+        );
+
+        // Excess local hits are trimmed cleanly when server reports fewer hits for that window
+        lim.record_request_at("fetch", t_batch2);
+        lim.record_request_at("fetch", t_batch2);
+        lim.record_request_at("fetch", t_batch2);
+        lim.update_from_headers_at(
+            "fetch",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "2:5:0,12:60:0".to_string()),
+            ],
+            t_batch2,
+        );
+        {
+            let st = lim.buckets.get("fetch").expect("fetch bucket");
+            assert_eq!(st.windows[&(RateScope::Ip, 5)].hits.len(), 2);
+            assert_eq!(st.windows[&(RateScope::Ip, 60)].hits.len(), 12);
+        }
+
+        // Saturated 60s window (28/30 -> safe_limit=28) MUST STILL enforce cooldown properly!
+        let t_sat = t0 + Duration::from_millis(50);
+        lim.update_from_headers_at(
+            "fetch",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "1:5:0,28:60:0".to_string()),
+            ],
+            t_sat,
+        );
+        assert!(lim.check_allowed_at("fetch", t_sat + Duration::from_millis(10)).is_err());
+        assert!(lim.check_allowed_at("fetch", t_sat + Duration::from_secs(20)).is_err());
+        assert!(lim.check_allowed_at("fetch", t_sat + Duration::from_secs(61)).is_ok());
+    }
+
+    #[test]
+    fn unidentified_unique_uses_type_and_spirit_anchor_matches_chest_vs_sceptre() {
         let unid_unique = "Item Class: Belts\nRarity: Unique\nHeavy Belt\n--------\nUnidentified\n";
         let hdr = parse_item_header(unid_unique);
         let feat = ItemFeatures::from_clipboard(unid_unique);
@@ -2272,6 +2376,8 @@ Item Level: 82
         assert_eq!(q["query"]["type"], "Heavy Belt");
         assert_eq!(q["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
 
+        // Spirit Body Armour has NO innate equipment Spirit property in PoE 2:
+        // must emit a `query.stats` filter and NEVER `equipment_filters.filters.spirit`.
         let chest = "\
 Item Class: Body Armours
 Rarity: Rare
@@ -2279,23 +2385,80 @@ Spirit Shroud
 Expert Hexer's Robe
 --------
 Energy Shield: 120
-Spirit: 45
 --------
 Item Level: 80
 --------
-+45 to Spirit (implicit)
 +10% to Fire Resistance (rune)
 Bonded: +40 to maximum Life
++45 to Spirit
 +90 to maximum Life
 ";
         let c_hdr = parse_item_header(chest);
         let c_feat = ItemFeatures::from_clipboard(chest);
         let idx = TradeStatsIndex::builtin_fallback();
-        let filters = build_default_filters(chest, &c_hdr, &c_feat, &idx, &PriceQueryOptions::default());
-        assert!(filters.iter().any(|f| f.id == "equip.spirit" && f.is_anchor));
+        let c_filters =
+            build_default_filters(chest, &c_hdr, &c_feat, &idx, &PriceQueryOptions::default());
+        assert!(
+            !c_filters.iter().any(|f| f.id == "equip.spirit"),
+            "Body Armour must never emit equip.spirit"
+        );
+        assert!(
+            c_filters
+                .iter()
+                .any(|f| f.id == "explicit.stat_3981240776" && f.is_anchor),
+            "Spirit Body Armour must anchor via explicit Spirit stat filter"
+        );
+        let c_query = build_trade_query(&c_hdr, &c_feat, &c_filters, &PriceQueryOptions::default(), 0);
+        assert!(
+            c_query["query"]["filters"]
+                .get("equipment_filters")
+                .and_then(|ef| ef.get("filters"))
+                .and_then(|f| f.get("spirit"))
+                .is_none(),
+            "Body Armour query must never emit equipment_filters.filters.spirit"
+        );
+        let chest_stats_has_spirit = c_query["query"]["stats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.get("filters").and_then(Value::as_array))
+            .flatten()
+            .any(|f| f.get("id").and_then(Value::as_str) == Some("explicit.stat_3981240776"));
+        assert!(
+            chest_stats_has_spirit,
+            "Body Armour query must include Spirit stat in query.stats"
+        );
+
         // Rune / Bonded mods excluded from explicit stat filters
         let mod_lines = extract_clipboard_mod_lines(chest, &c_hdr);
         assert!(!mod_lines.iter().any(|m| m.contains("Bonded") || m.contains("Fire Resistance")));
+
+        // Spirit Sceptre DOES have an innate Spirit equipment property -> emits `equipment_filters.filters.spirit`
+        let sceptre = "\
+Item Class: Sceptres
+Rarity: Rare
+Rattling Sceptre of Command
+Rattling Sceptre
+--------
+Spirit: 165 (augmented)
+--------
+Item Level: 81
+--------
++3 to Level of all Minion Skills
+42% increased Spirit
+";
+        let s_hdr = parse_item_header(sceptre);
+        let s_feat = ItemFeatures::from_clipboard(sceptre);
+        let s_filters =
+            build_default_filters(sceptre, &s_hdr, &s_feat, &idx, &PriceQueryOptions::default());
+        assert!(s_filters.iter().any(|f| f.id == "equip.spirit" && f.is_anchor));
+        let s_query = build_trade_query(&s_hdr, &s_feat, &s_filters, &PriceQueryOptions::default(), 0);
+        assert!(
+            s_query["query"]["filters"]["equipment_filters"]["filters"]["spirit"]["min"]
+                .as_f64()
+                .is_some_and(|v| v >= 100.0),
+            "Spirit Sceptre must emit equipment_filters.filters.spirit"
+        );
     }
 
     #[test]

@@ -196,6 +196,7 @@ struct UiState {
     blockers_box: GtkBox,
     kpi_box: GtkBox,
     nav_row: GtkBox,
+    price_tab_btn: Option<Button>,
     body_box: GtkBox,
     footer_lbl: Label,
     hide_timer: Option<glib::SourceId>,
@@ -491,6 +492,7 @@ impl OverlayUi {
                 blockers_box,
                 kpi_box,
                 nav_row,
+                price_tab_btn: None,
                 body_box,
                 footer_lbl,
                 hide_timer: None,
@@ -830,6 +832,7 @@ impl OverlayUi {
         let (tx, should_rerender) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            clear_other_history_loading(&mut st.history, &candidate_raw);
             let h_idx = st.history_index;
             let mut updated = false;
 
@@ -973,6 +976,7 @@ impl OverlayUi {
                     };
 
                 Self::update_price_pill(st, &res, active_decision);
+                Self::update_price_tab_sell_class(st, &res, active_decision);
 
                 res.price_only
                     || st.active_tab == ActiveTab::Price
@@ -980,6 +984,43 @@ impl OverlayUi {
             }
         };
 
+        if should_rerender {
+            self.render_selected();
+        }
+    }
+
+    pub fn cancel_price_loading(&self, candidate_raw: &str) {
+        if candidate_raw.is_empty() {
+            return;
+        }
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+            let changed_current = cancel_loading_for_candidate(
+                &mut st.history,
+                st.history_index,
+                &mut st.current_result,
+                candidate_raw,
+            );
+            if !changed_current {
+                false
+            } else if let Some(res) = st.current_result.as_ref().cloned() {
+                let active_decision =
+                    if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
+                        let idx = st.selected_slot.min(res.slots.len() - 1);
+                        sell_decision_of(&res.slots[idx])
+                    } else {
+                        None
+                    };
+                Self::update_price_pill(st, &res, active_decision);
+                Self::update_price_tab_sell_class(st, &res, active_decision);
+                res.price_only
+                    || st.active_tab == ActiveTab::Price
+                    || (st.active_tab == ActiveTab::Summary && res.waystone.is_none())
+            } else {
+                false
+            }
+        };
         if should_rerender {
             self.render_selected();
         }
@@ -1153,6 +1194,7 @@ impl OverlayUi {
                     *draft = None;
                 }
             }
+            clear_other_history_loading(&mut st.history, &rc.candidate_raw);
             let same_as_latest = st
                 .history
                 .back()
@@ -1266,6 +1308,25 @@ impl OverlayUi {
         };
         st.endcap_l.set_pixel_size(px);
         st.endcap_r.set_pixel_size(px);
+    }
+
+    fn update_price_tab_sell_class(
+        st: &UiState,
+        res: &ComparisonResult,
+        active_decision: Option<&str>,
+    ) {
+        let Some(btn) = &st.price_tab_btn else {
+            return;
+        };
+        let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
+        let is_sell = res.price.as_ref().is_some_and(|p| {
+            is_sell_callout_threshold(res.price_only, active_decision, p, sell_thresh)
+        });
+        if is_sell {
+            btn.add_css_class("tab-price-sell");
+        } else {
+            btn.remove_css_class("tab-price-sell");
+        }
     }
 
     fn update_price_pill(
@@ -1520,6 +1581,7 @@ impl OverlayUi {
             st.slot_tabs_box.set_visible(false);
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
+            st.price_tab_btn = None;
             clear_box(&st.nav_row);
             if res.price.is_some() {
                 st.nav_row.set_visible(true);
@@ -1693,6 +1755,7 @@ impl OverlayUi {
             }
 
             // Hide PoB-only tabs (Breakdown, Full PoB, Guide) & Equip button cleanly
+            st.price_tab_btn = None;
             clear_box(&st.nav_row);
             let show_nav = res.price.as_ref().is_some_and(|p| {
                 !p.histogram.is_empty() || !p.comps.is_empty() || !p.active_filters.is_empty()
@@ -1737,6 +1800,7 @@ impl OverlayUi {
             st.sub_lbl
                 .set_text(res.error.as_deref().unwrap_or("Unknown error"));
             clear_box(&st.kpi_box);
+            st.price_tab_btn = None;
             clear_box(&st.nav_row);
             if res.price.is_some() {
                 st.nav_row.set_visible(true);
@@ -2035,6 +2099,7 @@ impl OverlayUi {
         build_hero_kpis(&st.kpi_box, eval);
 
         // ── 6. Tabs + Equip ──
+        st.price_tab_btn = None;
         clear_box(&st.nav_row);
         let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
         let is_sell = res.price.as_ref().is_some_and(|p| {
@@ -2064,8 +2129,11 @@ impl OverlayUi {
             if active_tab == tab_id {
                 b.add_css_class("active");
             }
-            if tab_id == ActiveTab::Price && is_sell {
-                b.add_css_class("tab-price-sell");
+            if tab_id == ActiveTab::Price {
+                if is_sell {
+                    b.add_css_class("tab-price-sell");
+                }
+                st.price_tab_btn = Some(b.clone());
             }
             let ui_c = self.clone();
             b.connect_clicked(move |_| {
@@ -2150,5 +2218,109 @@ impl OverlayUi {
 
         // ── 8. Footer: preserve live action status or show build context + timing ──
         Self::render_footer(&mut st, &res, status_override);
+    }
+}
+
+/// Clears `price.loading` on any *other* history entry whose `candidate_raw` differs from
+/// `keep_candidate_raw` whenever a new single-flight price request or shown item supersedes it.
+fn clear_other_history_loading(
+    history: &mut VecDeque<Rc<ComparisonResult>>,
+    keep_candidate_raw: &str,
+) {
+    for hist_rc in history.iter_mut() {
+        if hist_rc.candidate_raw != keep_candidate_raw
+            && hist_rc.price.as_ref().is_some_and(|p| p.loading)
+            && let Some(p) = Rc::make_mut(hist_rc).price.as_mut()
+        {
+            p.loading = false;
+        }
+    }
+}
+
+/// Clears `price.loading` on matching `candidate_raw` entries in `history` and `current_result`.
+/// Returns `true` when `current_result` was actively loading and changed.
+fn cancel_loading_for_candidate(
+    history: &mut VecDeque<Rc<ComparisonResult>>,
+    history_index: usize,
+    current_result: &mut Option<Rc<ComparisonResult>>,
+    candidate_raw: &str,
+) -> bool {
+    for hist_rc in history.iter_mut() {
+        if hist_rc.candidate_raw == candidate_raw
+            && hist_rc.price.as_ref().is_some_and(|p| p.loading)
+            && let Some(p) = Rc::make_mut(hist_rc).price.as_mut()
+        {
+            p.loading = false;
+        }
+    }
+    if let Some(cur_rc) = current_result.as_mut()
+        && cur_rc.candidate_raw == candidate_raw
+        && cur_rc.price.as_ref().is_some_and(|p| p.loading)
+    {
+        if let Some(h_rc) = history.get(history_index)
+            && h_rc.candidate_raw == candidate_raw
+        {
+            *cur_rc = Rc::clone(h_rc);
+        } else if let Some(p) = Rc::make_mut(cur_rc).price.as_mut() {
+            p.loading = false;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_hist_item(raw: &str, ok: bool, loading: bool, fair_ex: f64) -> Rc<ComparisonResult> {
+        Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: raw.to_string(),
+            price: Some(PriceEstimate {
+                ok,
+                loading,
+                fair_ex,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn clear_other_history_loading_clears_superseded_spinners_only() {
+        let mut history = VecDeque::new();
+        history.push_back(make_hist_item("item_a", false, true, 0.0));
+        history.push_back(make_hist_item("item_b", true, true, 42.0));
+        history.push_back(make_hist_item("item_c", false, true, 0.0));
+
+        clear_other_history_loading(&mut history, "item_c");
+
+        assert!(!history[0].price.as_ref().unwrap().loading);
+        assert!(!history[0].price.as_ref().unwrap().ok);
+        // Existing priced item keeps its prior ok=true & fair_ex when loading is cleared
+        assert!(!history[1].price.as_ref().unwrap().loading);
+        assert!(history[1].price.as_ref().unwrap().ok);
+        assert_eq!(history[1].price.as_ref().unwrap().fair_ex, 42.0);
+        // Active item_c stays loading
+        assert!(history[2].price.as_ref().unwrap().loading);
+    }
+
+    #[test]
+    fn cancel_loading_for_candidate_updates_matching_history_and_current() {
+        let mut history = VecDeque::new();
+        history.push_back(make_hist_item("item_a", false, true, 0.0));
+        history.push_back(make_hist_item("item_b", false, true, 0.0));
+        let mut current = Some(Rc::clone(&history[0]));
+
+        assert!(cancel_loading_for_candidate(&mut history, 0, &mut current, "item_a"));
+        assert!(!history[0].price.as_ref().unwrap().loading);
+        assert!(!current.as_ref().unwrap().price.as_ref().unwrap().loading);
+        // Unrelated item_b remains untouched
+        assert!(history[1].price.as_ref().unwrap().loading);
+
+        // Cancelling a non-current item clears history without marking current changed
+        assert!(!cancel_loading_for_candidate(&mut history, 0, &mut current, "item_b"));
+        assert!(!history[1].price.as_ref().unwrap().loading);
     }
 }

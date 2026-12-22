@@ -99,12 +99,19 @@ pub(crate) fn slot_family(slot: &str) -> &str {
     let s = slot.trim();
     if s.eq_ignore_ascii_case("Ring 1")
         || s.eq_ignore_ascii_case("Ring 2")
+        || s.eq_ignore_ascii_case("Ring 3")
         || s.eq_ignore_ascii_case("Ring")
     {
         "Ring"
-    } else if s.eq_ignore_ascii_case("Weapon 1") || s.eq_ignore_ascii_case("Weapon 1 Swap") {
+    } else if s.eq_ignore_ascii_case("Weapon 1")
+        || s.eq_ignore_ascii_case("Weapon 1 Swap")
+        || s.eq_ignore_ascii_case("Weapon 1 Set 3")
+    {
         "Weapon 1"
-    } else if s.eq_ignore_ascii_case("Weapon 2") || s.eq_ignore_ascii_case("Weapon 2 Swap") {
+    } else if s.eq_ignore_ascii_case("Weapon 2")
+        || s.eq_ignore_ascii_case("Weapon 2 Swap")
+        || s.eq_ignore_ascii_case("Weapon 2 Set 3")
+    {
         "Weapon 2"
     } else if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("charm ")) {
         "Charm"
@@ -1050,10 +1057,17 @@ mod tests {
         assert!(slots_compatible("Helmet", "Helmet"));
         assert!(slots_compatible("Ring 1", "Ring 2"));
         assert!(slots_compatible("Ring 2", "Ring 1"));
+        assert!(slots_compatible("Ring 1", "Ring 3"));
+        assert!(slots_compatible("Ring 2", "Ring 3"));
         assert!(slots_compatible("Weapon 1", "Weapon 1 Swap"));
+        assert!(slots_compatible("Weapon 1", "Weapon 1 Set 3"));
+        assert!(slots_compatible("Weapon 1 Swap", "Weapon 1 Set 3"));
         assert!(slots_compatible("Weapon 2", "Weapon 2 Swap"));
+        assert!(slots_compatible("Weapon 2", "Weapon 2 Set 3"));
+        assert!(slots_compatible("Weapon 2 Swap", "Weapon 2 Set 3"));
         assert!(!slots_compatible("Weapon 1", "Weapon 2"));
         assert!(!slots_compatible("Weapon 1 Swap", "Weapon 2 Swap"));
+        assert!(!slots_compatible("Weapon 1 Set 3", "Weapon 2 Set 3"));
         assert!(!slots_compatible("Flask 1", "Flask 2"));
         assert!(slots_compatible("Flask 1", "Flask 1"));
         assert!(slots_compatible("Charm 1", "Charm 2"));
@@ -1061,8 +1075,11 @@ mod tests {
         assert!(!slots_compatible("Helmet", "Gloves"));
         assert!(!slots_compatible("Weapon 1", "Body Armour"));
         assert_eq!(slot_family("Ring 2"), "Ring");
+        assert_eq!(slot_family("Ring 3"), "Ring");
         assert_eq!(slot_family("Weapon 1"), "Weapon 1");
+        assert_eq!(slot_family("Weapon 1 Set 3"), "Weapon 1");
         assert_eq!(slot_family("Weapon 2"), "Weapon 2");
+        assert_eq!(slot_family("Weapon 2 Set 3"), "Weapon 2");
         assert_eq!(slot_family("Flask 1"), "Flask 1");
         assert_eq!(slot_family("Flask 2"), "Flask 2");
         assert_eq!(slot_family("Boots"), "Boots");

@@ -1,10 +1,11 @@
 use crate::config::{AppConfig, ScoringWeights};
 use crate::pob::{PobEngine, is_poe_item};
-use crate::price::{PriceService, SellStrictness};
-use crate::types::{ComparisonResult, PriceEstimate, SlotEvaluation};
+use crate::price::PriceService;
+use crate::types::{ComparisonResult, SlotEvaluation};
 use crate::{
-    UiEvent, default_price_options, dispatch_ui, lock_engine, resolve_active_league,
-    resolve_league_with_hint,
+    UiEvent, attach_sell_policy, default_price_options, dispatch_ui, lock_engine,
+    reload_config_and_notify_ui, resolve_active_league, resolve_league_with_hint,
+    spawn_background_guide_fetch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -480,12 +481,16 @@ fn handle_connection(
 
     match (hdrs.method.as_str(), clean_path) {
         ("GET", "/") | ("GET", "/setup") => {
-            let (summary, cfg, league) = {
+            let (summary, cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng);
-                (summary, eng.config.clone(), league)
+                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                let pending = eng.pending_remote_guide_source();
+                (summary, eng.config.clone(), league, pending)
             };
+            if let Some(src) = pending_guide {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
             let (div_rate, _) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
             let html = render_setup_html(port, div_rate, &summary);
             write_http_response(
@@ -498,12 +503,16 @@ fn handle_connection(
             );
         }
         ("GET", "/status") => {
-            let (mut summary, cfg, league) = {
+            let (mut summary, cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng);
-                (summary, eng.config.clone(), league)
+                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                let pending = eng.pending_remote_guide_source();
+                (summary, eng.config.clone(), league, pending)
             };
+            if let Some(src) = pending_guide {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
             let (div_rate, chaos_rate) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
             if let Some(obj) = summary.as_object_mut() {
                 obj.insert("league".to_string(), json!(league));
@@ -636,55 +645,24 @@ fn handle_connection(
                 );
                 return;
             }
-            let (mut res, price_cfg, league) = {
+            let (mut res, price_cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
-                if eng.reload_config_if_changed() {
-                    dispatch_ui(UiEvent::ReloadUiConfig(eng.config.ui.clone()));
-                }
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let res = eng.compare(&parsed.raw_text);
                 let price_cfg = eng.config.price.clone();
                 let league = if !res.character.last_league.trim().is_empty() {
                     resolve_league_with_hint(&price_cfg, &res.character.last_league)
                 } else {
-                    resolve_active_league(&mut eng)
+                    resolve_active_league(&mut eng, Some(price_svc.as_ref()))
                 };
-                (res, price_cfg, league)
+                let pending = eng.pending_remote_guide_source();
+                (res, price_cfg, league, pending)
             };
+            if let Some(src) = pending_guide {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
             if price_cfg.enabled {
-                let wealth = if !res.build_file.is_empty() {
-                    Some(price_svc.estimate_build_wealth(Path::new(&res.build_file), &league))
-                } else {
-                    None
-                };
-                let div_rate = wealth
-                    .as_ref()
-                    .map(|w| w.divine_ex_rate)
-                    .unwrap_or_else(|| price_svc.live_rates(&league).0);
-                let dummy_est = PriceEstimate {
-                    ok: true,
-                    divine_ex_rate: div_rate,
-                    ..Default::default()
-                };
-                let sd = price_svc.evaluate_sell(
-                    false,
-                    Some("bad"),
-                    &dummy_est,
-                    wealth.as_ref(),
-                    Some(&price_cfg),
-                );
-                res.sell_threshold_ex = Some(sd.threshold_ex);
-                res.sell_hint = Some(crate::ui::format::format_sell_threshold_hint(
-                    &sd,
-                    div_rate,
-                ));
-                res.sell_strictness = Some(
-                    SellStrictness::from_config(
-                        &price_cfg.sell_strictness,
-                        price_cfg.sell_strictness_mult,
-                    )
-                    .preset_key()
-                    .to_string(),
-                );
+                attach_sell_policy(&mut res, &price_svc, &price_cfg, &league);
 
                 if let Some(est) = price_svc.try_instant_economy_price(&parsed.raw_text, &league) {
                     res.price = Some(est);
@@ -1075,14 +1053,18 @@ fn handle_rank_batch(
 
     // Acquire engine lock briefly for profile weights & league/config, then release between
     // small chunks so in-game Ctrl+C hotkeys and /status requests never starve behind a large batch.
-    let (weights, cfg_snap, league) = {
+    let (weights, cfg_snap, league, pending_guide) = {
         let mut eng = lock_engine(engine);
         if !is_rank_gen_current(&client_key, my_gen) {
             return json!({ "ok": false, "cancelled": true });
         }
-        let league = resolve_active_league(&mut eng);
-        (eng.active_profile_weights(), eng.config.clone(), league)
+        let league = resolve_active_league(&mut eng, Some(price_svc));
+        let pending = eng.pending_remote_guide_source();
+        (eng.active_profile_weights(), eng.config.clone(), league, pending)
     };
+    if let Some(src) = pending_guide {
+        spawn_background_guide_fetch(engine.clone(), src, false);
+    }
     let (default_div_rate, chaos_rate) =
         resolve_live_or_config_rates(&cfg_snap, price_svc, &league);
 

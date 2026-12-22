@@ -485,6 +485,7 @@ local build = mainObject.main.modes["BUILD"]
 -- Cached base skill snapshots, base ModDBs & gem lookup table
 local cachedSkillBuild = nil
 local cachedSkillBaseRev = nil
+local cachedSkillWeaponSet = nil
 local cachedSkillBases = nil
 local cachedBaseBuild = nil
 local cachedBaseRev = nil
@@ -500,6 +501,7 @@ local gemLookupByLower = nil
 local function invalidateSkillBaseCache()
 	cachedSkillBuild = nil
 	cachedSkillBaseRev = nil
+	cachedSkillWeaponSet = nil
 	cachedSkillBases = nil
 	cachedBaseBuild = nil
 	cachedBaseRev = nil
@@ -662,18 +664,19 @@ local RESIST_MAX_ELEM = {
 	ChaosResistMax = "Chaos",
 }
 
-local MINION_OFFENCE_KEYS = {
+local MINION_ADDITIVE_KEYS = {
 	CombinedDPS = true,
 	TotalDPS = true,
-	FullDPS = true,
 	WithIgniteDPS = true,
 	TotalDotDPS = true,
-	AverageDamage = true,
 	IgniteDPS = true,
 	BleedDPS = true,
 	PoisonDPS = true,
+	AverageDamage = true,
+}
+
+local MINION_RATE_KEYS = {
 	Speed = true,
-	ActionSpeedMod = true,
 	HitChance = true,
 	CritChance = true,
 	CritMultiplier = true,
@@ -682,14 +685,68 @@ local MINION_OFFENCE_KEYS = {
 	HeavyStunBuildupAvg = true,
 }
 
-local function hasTopLevelSkillOffence(out)
-	if not out then return false end
-	for _, k in ipairs({ "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }) do
-		if finitePosOrZero(out[k]) > 0 then
-			return true
+local PRIMARY_OFFENCE_KEYS = { "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }
+
+local function primaryActorOffence(tbl)
+	if type(tbl) ~= "table" then
+		return 0
+	end
+	for _, k in ipairs(PRIMARY_OFFENCE_KEYS) do
+		local v = finitePosOrZero(tbl[k])
+		if v > 0 then
+			return v
 		end
 	end
+	return 0
+end
+
+local function hasPrimaryOffence(out)
+	if type(out) ~= "table" then
+		return false
+	end
+	if primaryActorOffence(out) > 0 then
+		return true
+	end
+	if type(out.Minion) == "table" and primaryActorOffence(out.Minion) > 0 then
+		return true
+	end
 	return false
+end
+
+local function isMinionDominant(out)
+	if type(out) ~= "table" or type(out.Minion) ~= "table" then
+		return false
+	end
+	return primaryActorOffence(out.Minion) > primaryActorOffence(out)
+end
+
+local function getActiveWeaponSet()
+	return (build and build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.weaponSet)
+		or (build and build.itemsTab and build.itemsTab.activeItemSet and build.itemsTab.activeItemSet.weaponSet)
+		or 1
+end
+
+local function isSlotActiveForWeaponSet(slot, activeWeaponSet)
+	if not slot then
+		return false
+	end
+	if slot.weaponSet ~= nil then
+		if slot.inactive then
+			return false
+		end
+		return slot.weaponSet == activeWeaponSet
+	end
+	return (not slot.IsShown) or slot:IsShown()
+end
+
+local function normalizeReqSlotName(sname)
+	if type(sname) ~= "string" then
+		return ""
+	end
+	if type(baseWeaponSlotName) == "function" then
+		return baseWeaponSlotName(sname)
+	end
+	return (sname:gsub(" Swap$", ""):gsub(" Set %d+$", ""))
 end
 
 local function synthResistMax(out, elem)
@@ -709,34 +766,61 @@ local function synthResistMax(out, elem)
 	return nil
 end
 
-local function resolveOutputStat(out, key, useMinionOffence)
+local function resolveOutputStat(out, key, preferMinion)
+	if type(out) ~= "table" then
+		return nil
+	end
 	local elem = RESIST_MAX_ELEM[key]
 	if elem then
 		return synthResistMax(out, elem)
 	end
 	local val = out[key]
-	if useMinionOffence and MINION_OFFENCE_KEYS[key] and type(out.Minion) == "table" then
-		if key == "FullDPS" then
-			if finitePosOrZero(val) > 0 then
-				return val
-			end
-			if out.Minion[key] ~= nil then
-				return out.Minion[key]
-			end
-		elseif out.Minion[key] ~= nil then
-			return out.Minion[key]
+	local minion = type(out.Minion) == "table" and out.Minion or nil
+	if not minion then
+		return val
+	end
+	-- Mirror PoB 2 Modules/Data.lua:205-217: sum player + minion for additive damage/DPS stats
+	-- while keeping FullDPS non-additive (calcFullDPS already aggregates both actors).
+	if MINION_ADDITIVE_KEYS[key] then
+		local mval = minion[key]
+		if val == nil and mval == nil then
+			return nil
 		end
+		return finitePosOrZero(val) + finitePosOrZero(mval)
+	end
+	if key == "FullDPS" then
+		if finitePosOrZero(val) > 0 then
+			return val
+		end
+		if minion.FullDPS ~= nil then
+			return minion.FullDPS
+		end
+		return val
+	end
+	if MINION_RATE_KEYS[key] then
+		local useMinion = preferMinion
+		if useMinion == nil then
+			useMinion = isMinionDominant(out)
+		end
+		if useMinion and minion[key] ~= nil then
+			return minion[key]
+		end
+		return val
 	end
 	return val
 end
 
-local function extractStatsForFields(out, fields)
+local function extractStatsForFields(out, fields, lockedPreferMinion)
 	local res = { }
-	if not out then return res end
-	local useMinionOffence = (not hasTopLevelSkillOffence(out)) and (type(out.Minion) == "table")
+	if type(out) ~= "table" then return res end
+	local hasMinion = type(out.Minion) == "table"
+	local preferMinion = lockedPreferMinion
+	if preferMinion == nil then
+		preferMinion = isMinionDominant(out)
+	end
 	if type(fields) == "table" and fields ~= json.null and #fields > 0 then
 		for _, k in ipairs(fields) do
-			res[k] = cleanStatValue(resolveOutputStat(out, k, useMinionOffence))
+			res[k] = cleanStatValue(resolveOutputStat(out, k, preferMinion))
 		end
 	else
 		for k, v in pairs(out) do
@@ -744,12 +828,23 @@ local function extractStatsForFields(out, fields)
 				res[k] = cleanStatValue(v)
 			end
 		end
-		if useMinionOffence then
-			for k, _ in pairs(MINION_OFFENCE_KEYS) do
-				local mv = resolveOutputStat(out, k, true)
+		if hasMinion then
+			for k, _ in pairs(MINION_ADDITIVE_KEYS) do
+				local mv = resolveOutputStat(out, k, preferMinion)
 				if isScalar(mv) then
 					res[k] = cleanStatValue(mv)
 				end
+			end
+			if preferMinion then
+				for k, _ in pairs(MINION_RATE_KEYS) do
+					local mv = resolveOutputStat(out, k, true)
+					if isScalar(mv) then
+						res[k] = cleanStatValue(mv)
+					end
+				end
+			end
+			if finitePosOrZero(out.FullDPS) == 0 and isScalar(out.Minion.FullDPS) then
+				res.FullDPS = cleanStatValue(out.Minion.FullDPS)
 			end
 		end
 		for maxKey, elem in pairs(RESIST_MAX_ELEM) do
@@ -1286,8 +1381,9 @@ methods.equip_item_raw = function(params)
 			error("unknown slot: " .. tostring(slotName), 0)
 		end
 	else
+		local activeWeaponSet = getActiveWeaponSet()
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
-			local shown = (not slot.IsShown) or slot:IsShown()
+			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
 			if shown and build.itemsTab:IsItemValidForSlot(item, slot.slotName) then
 				slotName = slot.slotName
 				break
@@ -1344,59 +1440,68 @@ local function getSkillGroupLabel(group)
 	return "Skill"
 end
 
-local function pickPrimaryDps(out, lockedKey, useMinion)
-	if not out then return 0, lockedKey, (useMinion == true) end
-	if lockedKey then
-		local src = (useMinion and type(out.Minion) == "table") and out.Minion or out
-		return finitePosOrZero(src[lockedKey]), lockedKey, (useMinion == true)
+local function resolveDpsKey(out, key, preferMinion)
+	if type(out) ~= "table" or not key then
+		return 0
 	end
-	local keys = { "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }
-	for _, k in ipairs(keys) do
-		local v = finitePosOrZero(out[k])
-		if v > 0 then
-			return v, k, false
-		end
-	end
-	if type(out.Minion) == "table" then
-		for _, k in ipairs(keys) do
-			local v = finitePosOrZero(out.Minion[k])
-			if v > 0 then
-				return v, k, true
+	if key == "FullDPS" then
+		if preferMinion == true then
+			if type(out.Minion) == "table" and out.Minion.FullDPS ~= nil then
+				return finitePosOrZero(out.Minion.FullDPS)
 			end
+			return 0
+		elseif preferMinion == false then
+			return finitePosOrZero(out.FullDPS)
 		end
 	end
-	return 0, nil, false
+	return finitePosOrZero(resolveOutputStat(out, key, preferMinion))
 end
 
-local function extractSkillMetrics(out, lockedKey, useMinion)
-	if not out then
+local function pickPrimaryDps(out, lockedKey, lockedPreferMinion)
+	if type(out) ~= "table" then
+		return 0, lockedKey, lockedPreferMinion
+	end
+	if lockedKey then
+		local prefer = lockedPreferMinion
+		if prefer == nil then
+			prefer = isMinionDominant(out)
+		end
+		return resolveDpsKey(out, lockedKey, prefer), lockedKey, prefer
+	end
+	local prefer = isMinionDominant(out)
+	for _, k in ipairs(PRIMARY_OFFENCE_KEYS) do
+		local v = resolveDpsKey(out, k, prefer)
+		if v > 0 then
+			return v, k, prefer
+		end
+	end
+	return 0, nil, prefer
+end
+
+local function extractSkillMetrics(out, lockedKey, lockedPreferMinion)
+	if type(out) ~= "table" then
 		return {
-			dps = 0, dpsKey = lockedKey, dpsUseMinion = (useMinion == true),
+			dps = 0, dpsKey = lockedKey, dpsUseMinion = lockedPreferMinion,
 			avg = 0, ign = 0, bld = 0, psn = 0, dot = 0,
 			spd = 0, hit = 0, crit = 0, critMul = 0, manaCost = 0, aoe = 1,
 		}
 	end
-	local dps, chosenKey, chosenMinion = pickPrimaryDps(out, lockedKey, useMinion)
-	local off = out
-	if (chosenMinion or (not hasTopLevelSkillOffence(out))) and type(out.Minion) == "table" then
-		off = out.Minion
-	end
-	local ign = tonumber(off.IgniteDPS) or 0
+	local dps, chosenKey, preferMinion = pickPrimaryDps(out, lockedKey, lockedPreferMinion)
 	return {
 		dps = dps,
 		dpsKey = chosenKey,
-		dpsUseMinion = chosenMinion,
-		avg = tonumber(off.AverageDamage) or 0,
-		ign = ign,
-		bld = tonumber(off.BleedDPS) or 0,
-		psn = tonumber(off.PoisonDPS) or 0,
-		dot = tonumber(off.TotalDotDPS) or 0,
-		spd = tonumber(off.Speed) or 0,
-		hit = tonumber(off.HitChance) or 0,
-		crit = tonumber(off.CritChance) or 0,
-		critMul = tonumber(off.CritMultiplier) or 0,
+		dpsUseMinion = preferMinion,
+		avg = finitePosOrZero(resolveOutputStat(out, "AverageDamage", preferMinion)),
+		ign = finitePosOrZero(resolveOutputStat(out, "IgniteDPS", preferMinion)),
+		bld = finitePosOrZero(resolveOutputStat(out, "BleedDPS", preferMinion)),
+		psn = finitePosOrZero(resolveOutputStat(out, "PoisonDPS", preferMinion)),
+		dot = finitePosOrZero(resolveOutputStat(out, "TotalDotDPS", preferMinion)),
+		spd = tonumber(resolveOutputStat(out, "Speed", preferMinion)) or 0,
+		hit = tonumber(resolveOutputStat(out, "HitChance", preferMinion)) or 0,
+		crit = tonumber(resolveOutputStat(out, "CritChance", preferMinion)) or 0,
+		critMul = tonumber(resolveOutputStat(out, "CritMultiplier", preferMinion)) or 0,
 		manaCost = tonumber(out.ManaCost) or 0,
-		aoe = tonumber(off.AreaOfEffectMod) or 1,
+		aoe = tonumber(resolveOutputStat(out, "AreaOfEffectMod", preferMinion)) or 1,
 	}
 end
 
@@ -1408,7 +1513,7 @@ local function findActiveSkillForGroup(env, group)
 	local matchCount = 0
 	local firstMatch = nil
 	for _, activeSkill in ipairs(env.player.activeSkillList) do
-		if activeSkill.socketGroup == group then
+		if activeSkill.socketGroup == group and (not activeSkill.actor or activeSkill.actor == env.player) then
 			matchCount = matchCount + 1
 			if matchCount == 1 then
 				firstMatch = activeSkill
@@ -1429,15 +1534,20 @@ local SKILL_ACCEL = {
 }
 
 local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB, baseOverride, skIdx, group)
+	local forcedWeaponSet = nil
+	if baseOverride and baseOverride.weaponSet and (not group or group["set" .. baseOverride.weaponSet] ~= false) then
+		forcedWeaponSet = baseOverride.weaponSet
+	end
 	local skOverride = {
-		repSlotName = baseOverride.repSlotName,
-		repItem = baseOverride.repItem,
-		toggleFlask = baseOverride.toggleFlask,
-		toggleCharm = baseOverride.toggleCharm,
+		repSlotName = baseOverride and baseOverride.repSlotName or nil,
+		repItem = baseOverride and baseOverride.repItem or nil,
+		toggleFlask = baseOverride and baseOverride.toggleFlask or nil,
+		toggleCharm = baseOverride and baseOverride.toggleCharm or nil,
 		mainSocketGroup = skIdx,
+		weaponSet = forcedWeaponSet,
 	}
 	if sharedEnv and group and calcs then
-		local groupSet = build.skillsTab.GetSocketGroupWeaponSet and build.skillsTab:GetSocketGroupWeaponSet(group) or sharedEnv.weaponSet
+		local groupSet = forcedWeaponSet or (build.skillsTab and build.skillsTab.GetSocketGroupWeaponSet and build.skillsTab:GetSocketGroupWeaponSet(group)) or sharedEnv.weaponSet
 		if groupSet == sharedEnv.weaponSet then
 			local activeSkill = findActiveSkillForGroup(sharedEnv, group)
 			if activeSkill then
@@ -1458,7 +1568,7 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 				if ok and out then
 					return out
 				end
-				skOverride.weaponSet = nil
+				skOverride.weaponSet = forcedWeaponSet
 			end
 		end
 	end
@@ -1469,28 +1579,25 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 	return nil
 end
 
-local function getBaseSkillSnapshots(calcFunc, outputBase)
-	local rev = build.outputRevision or 0
-	if cachedSkillBuild == build and cachedSkillBaseRev == rev and cachedSkillBases then
-		return cachedSkillBases
-	end
+local function computeSkillSnapshots(calcFunc, outputBase, baseOverride, baseEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB)
 	local list = { }
 	local mainIdx = build.mainSocketGroup or 1
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
 	local calcs = build.calcsTab and build.calcsTab.calcs
-	local baseEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB
-	local emptyOverride = { }
+	local ov = baseOverride or { }
+	-- Extract main skill metrics BEFORE baseEnv can be reused/mutated by secondary passes.
+	local mainOutMetrics = outputBase and extractSkillMetrics(outputBase) or nil
 	for idx, group in ipairs(groups) do
 		if group.enabled ~= false and group.gemList and #group.gemList > 0 then
 			local label = getSkillGroupLabel(group)
 			if label ~= "Thorns" or idx == mainIdx then
-				local out
-				if idx == mainIdx and outputBase then
-					out = outputBase
+				local m
+				if idx == mainIdx and mainOutMetrics then
+					m = mainOutMetrics
 				else
 					if not baseEnv and calcs then
 						local specEnv = getBaseDBSpecEnv()
-						local okInit, e, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", emptyOverride, specEnv)
+						local okInit, e, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", ov, specEnv)
 						if okInit and e then
 							baseEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = e, cp, ce, cm
 							if not specEnv then
@@ -1498,32 +1605,32 @@ local function getBaseSkillSnapshots(calcFunc, outputBase)
 							end
 						end
 					end
-					out = runSecondarySkillCalc(calcs, calcFunc, baseEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB, emptyOverride, idx, group)
-				end
-				if out then
-					local m = extractSkillMetrics(out)
-					if m.dps > 0 or m.avg > 0 or idx == mainIdx then
-						list[#list + 1] = {
-							index = idx,
-							name = label,
-							isMain = (idx == mainIdx),
-							includeInFullDPS = (group.includeInFullDPS == true),
-							dpsKey = m.dpsKey,
-							dpsUseMinion = m.dpsUseMinion,
-							baseDps = m.dps,
-							baseAvgHit = m.avg,
-							baseIgniteDps = m.ign,
-							baseBleedDps = m.bld,
-							basePoisonDps = m.psn,
-							baseDotDps = m.dot,
-							baseSpeed = m.spd,
-							baseHitChance = m.hit,
-							baseCritChance = m.crit,
-							baseCritMulti = m.critMul,
-							baseManaCost = m.manaCost,
-							baseAoeMod = m.aoe,
-						}
+					local out = runSecondarySkillCalc(calcs, calcFunc, baseEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB, ov, idx, group)
+					if out then
+						m = extractSkillMetrics(out)
 					end
+				end
+				if m and (m.dps > 0 or m.avg > 0 or idx == mainIdx) then
+					list[#list + 1] = {
+						index = idx,
+						name = label,
+						isMain = (idx == mainIdx),
+						includeInFullDPS = (group.includeInFullDPS == true),
+						dpsKey = m.dpsKey,
+						dpsUseMinion = m.dpsUseMinion,
+						baseDps = m.dps,
+						baseAvgHit = m.avg,
+						baseIgniteDps = m.ign,
+						baseBleedDps = m.bld,
+						basePoisonDps = m.psn,
+						baseDotDps = m.dot,
+						baseSpeed = m.spd,
+						baseHitChance = m.hit,
+						baseCritChance = m.crit,
+						baseCritMulti = m.critMul,
+						baseManaCost = m.manaCost,
+						baseAoeMod = m.aoe,
+					}
 				end
 			end
 		end
@@ -1537,10 +1644,122 @@ local function getBaseSkillSnapshots(calcFunc, outputBase)
 	while #list > 10 do
 		list[#list] = nil
 	end
+	return list
+end
+
+local function getBaseSkillSnapshots(calcFunc, outputBase, activeWeaponSet)
+	local rev = build.outputRevision or 0
+	local ws = activeWeaponSet or getActiveWeaponSet()
+	if cachedSkillBuild == build and cachedSkillBaseRev == rev and cachedSkillWeaponSet == ws and cachedSkillBases then
+		return cachedSkillBases
+	end
+	local list = computeSkillSnapshots(calcFunc, outputBase, { weaponSet = ws })
 	cachedSkillBuild = build
 	cachedSkillBaseRev = rev
+	cachedSkillWeaponSet = ws
 	cachedSkillBases = list
 	return list
+end
+
+local function computeWeaponSetOutput(calcs, calcFunc, ws, usedFullDPS)
+	local wsOverride = { weaponSet = ws }
+	local wsEnv, cp, ce, cm
+	local wsOut = nil
+	if calcs then
+		local specEnv = getBaseDBSpecEnv()
+		local okInit, e, c1, c2, c3 = pcall(calcs.initEnv, build, "CALCULATOR", wsOverride, specEnv)
+		if okInit and e then
+			wsEnv, cp, ce, cm = e, c1, c2, c3
+			if not specEnv then
+				storeBaseDBCache(cp, ce, cm)
+			end
+			wsEnv.triggerSourceCache = { }
+			local okPerf = pcall(calcs.perform, wsEnv)
+			if okPerf and wsEnv.player and wsEnv.player.output then
+				wsOut = wsEnv.player.output
+				if usedFullDPS then
+					local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", wsOverride, {
+						cachedPlayerDB = cp,
+						cachedEnemyDB = ce,
+						cachedMinionDB = cm,
+						env = nil,
+						triggerSourceCache = wsEnv.triggerSourceCache,
+					})
+					if okFull and fullDPS then
+						wsOut.SkillDPS = fullDPS.skills
+						wsOut.FullDPS = fullDPS.combinedDPS
+						wsOut.FullDotDPS = fullDPS.TotalDotDPS
+					else
+						wsOut = nil
+						wsEnv = nil
+					end
+				end
+			else
+				wsEnv = nil
+			end
+		end
+	end
+	if not wsOut and calcFunc then
+		local okCalc, out = pcall(calcFunc, wsOverride, true)
+		if okCalc and out then
+			wsOut = out
+		end
+	end
+	return wsOut, wsEnv, cp, ce, cm
+end
+
+local function findMainBaseSkill(skills)
+	if type(skills) ~= "table" then
+		return nil
+	end
+	for _, sk in ipairs(skills) do
+		if sk.isMain then
+			return sk
+		end
+	end
+	return nil
+end
+
+local function makeWeaponSetBaselineGetter(activeWeaponSet, calcFunc, calcs, outputBase, baseStats, baseSkills, fields, usedFullDPS)
+	local defaultBaseline = {
+		weaponSet = activeWeaponSet,
+		output = outputBase,
+		stats = baseStats,
+		skills = baseSkills,
+		mainBase = findMainBaseSkill(baseSkills),
+		preferMinion = isMinionDominant(outputBase),
+		hasPrimaryOffence = hasPrimaryOffence(outputBase),
+		isDefault = true,
+	}
+	local cache = { }
+	return function(ws)
+		if ws == nil or ws == activeWeaponSet then
+			return defaultBaseline
+		end
+		if cache[ws] then
+			return cache[ws]
+		end
+		local wsOut, wsEnv, cp, ce, cm = computeWeaponSetOutput(calcs, calcFunc, ws, usedFullDPS)
+		if not wsOut then
+			return defaultBaseline
+		end
+		local wsPreferMinion = isMinionDominant(wsOut)
+		local wsHasOffence = hasPrimaryOffence(wsOut)
+		local wsStats = extractStatsForFields(wsOut, fields, wsPreferMinion)
+		local wsSkills = computeSkillSnapshots(calcFunc, wsOut, { weaponSet = ws }, wsEnv, cp, ce, cm)
+		local entry = {
+			weaponSet = ws,
+			output = wsOut,
+			stats = wsStats,
+			skills = wsSkills,
+			mainBase = findMainBaseSkill(wsSkills),
+			preferMinion = wsPreferMinion,
+			hasPrimaryOffence = wsHasOffence,
+			isDefault = false,
+		}
+		cache[ws] = entry
+		return entry
+	end
 end
 
 local function extractItemSummary(item)
@@ -1657,14 +1876,14 @@ local function isWeapon2BlockedByTwoHand(sname)
 	return (mainWti and not mainWti.oneHand) and true or false
 end
 
-local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, baseSkills, groups)
+local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups)
 	local item = new("Item"):Item(itemText)
 	if not item.base then
 		error("could not parse item text (unrecognised base type or format)", 0)
 	end
 
-	-- Collect all compatible active/shown slots (supports Weapon Set 2, Ring 3,
-	-- all allocated Jewel sockets, and all shown Flask/Charm slots).
+	-- Collect all compatible active/shown slots for the active calculation weapon set
+	-- (supports Weapon Set 1/2/3, Ring 3, allocated Jewel sockets, and active Flask/Charm slots).
 	local candidateSlots = { }
 	local seen = { }
 	if explicitSlot and explicitSlot ~= "" then
@@ -1677,7 +1896,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 	else
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
 			local sname = slot.slotName
-			local shown = (not slot.IsShown) or slot:IsShown()
+			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
 			if shown and not seen[sname] and build.itemsTab:IsItemValidForSlot(item, sname) then
 				seen[sname] = true
 				candidateSlots[#candidateSlots + 1] = sname
@@ -1693,7 +1912,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			if isOffhandCandidate then
 				for _, slot in ipairs(build.itemsTab.orderedSlots) do
 					local sname = slot.slotName
-					local shown = (not slot.IsShown) or slot:IsShown()
+					local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
 					if shown and isWeapon2BlockedByTwoHand(sname) then
 						error("Requires 1H weapon (currently using 2H weapon)", 0)
 					end
@@ -1710,13 +1929,6 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 	local baseReqDex = (item.requirements and (item.requirements.dexMod or item.requirements.dex)) or 0
 	local baseReqInt = (item.requirements and (item.requirements.intMod or item.requirements.int)) or 0
 	local topReqStr, topReqDex, topReqInt = baseReqStr, baseReqDex, baseReqInt
-	local mainBase = nil
-	for _, sk in ipairs(baseSkills) do
-		if sk.isMain then
-			mainBase = sk
-			break
-		end
-	end
 
 	for _, sname in ipairs(candidateSlots) do
 		local slotObj = build.itemsTab.slots[sname]
@@ -1727,10 +1939,15 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			eqName = build.itemsTab.items[eqId].name
 		end
 
+		local slotWeaponSet = slotObj and slotObj.weaponSet or nil
+		local wsBaseline = getWeaponSetBaseline(slotWeaponSet)
+		local wsSkills = wsBaseline.skills
+		local mainBase = wsBaseline.mainBase
+
 		local slotOverride = {
 			repSlotName = sname,
 			repItem = item,
-			weaponSet = slotObj and slotObj.weaponSet or nil,
+			weaponSet = slotWeaponSet or activeWeaponSet,
 		}
 		if item.type == "Flask" and slotObj and not slotObj.active then
 			slotOverride.toggleFlask = item
@@ -1781,24 +1998,33 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		end
 
 		-- Extract newStats and main-skill metrics BEFORE secondary skill passes reuse slotEnv.
-		local newStats = extractStatsForFields(newOut, fields)
+		local lockedStatPrefer = nil
+		if wsBaseline.hasPrimaryOffence then
+			lockedStatPrefer = wsBaseline.preferMinion
+		end
+		local newStats = extractStatsForFields(newOut, fields, lockedStatPrefer)
+		local mainLockedPrefer = nil
+		if mainBase and mainBase.dpsKey ~= nil then
+			mainLockedPrefer = mainBase.dpsUseMinion
+		end
 		local mainMetrics = extractSkillMetrics(
 			newOut,
 			mainBase and mainBase.dpsKey or nil,
-			mainBase and mainBase.dpsUseMinion or false
+			mainLockedPrefer
 		)
-		local slotReqStr = (newOut and isFiniteNumber(newOut["StrRequirementsOn" .. sname]))
-			and newOut["StrRequirementsOn" .. sname] or baseReqStr
-		local slotReqDex = (newOut and isFiniteNumber(newOut["DexRequirementsOn" .. sname]))
-			and newOut["DexRequirementsOn" .. sname] or baseReqDex
-		local slotReqInt = (newOut and isFiniteNumber(newOut["IntRequirementsOn" .. sname]))
-			and newOut["IntRequirementsOn" .. sname] or baseReqInt
+		local reqSlot = normalizeReqSlotName(sname)
+		local slotReqStr = (newOut and isFiniteNumber(newOut["StrRequirementsOn" .. reqSlot]))
+			and newOut["StrRequirementsOn" .. reqSlot] or baseReqStr
+		local slotReqDex = (newOut and isFiniteNumber(newOut["DexRequirementsOn" .. reqSlot]))
+			and newOut["DexRequirementsOn" .. reqSlot] or baseReqDex
+		local slotReqInt = (newOut and isFiniteNumber(newOut["IntRequirementsOn" .. reqSlot]))
+			and newOut["IntRequirementsOn" .. reqSlot] or baseReqInt
 		if #comparisons == 0 then
 			topReqStr, topReqDex, topReqInt = slotReqStr, slotReqDex, slotReqInt
 		end
 
 		local skillChanges = json.array({ })
-		for _, sk in ipairs(baseSkills) do
+		for _, sk in ipairs(wsSkills) do
 			local m
 			if sk.isMain then
 				m = mainMetrics
@@ -1807,7 +2033,11 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 					calcs, calcFunc, slotEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB,
 					slotOverride, sk.index, groups[sk.index]
 				)
-				m = extractSkillMetrics(skOut, sk.dpsKey, sk.dpsUseMinion)
+				local skLockedPrefer = nil
+				if sk.dpsKey ~= nil then
+					skLockedPrefer = sk.dpsUseMinion
+				end
+				m = extractSkillMetrics(skOut, sk.dpsKey, skLockedPrefer)
 			end
 			skillChanges[#skillChanges + 1] = {
 				index = sk.index,
@@ -1842,7 +2072,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		end
 
 		local unequipOff = checkUnequipsOffhand(item, sname)
-		comparisons[#comparisons + 1] = {
+		local compEntry = {
 			slot = sname,
 			equippedItemId = eqId,
 			equippedItemName = eqName,
@@ -1853,6 +2083,10 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			skills = skillChanges,
 			unequipsOffhand = unequipOff or "",
 		}
+		if not wsBaseline.isDefault then
+			compEntry.baseStats = wsBaseline.stats
+		end
+		comparisons[#comparisons + 1] = compEntry
 	end
 
 	return {
@@ -1878,10 +2112,16 @@ methods.compare_item_raw = function(params)
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
 	local usedFullDPS = (outputBase and outputBase.FullDPS ~= nil)
+	local activeWeaponSet = getActiveWeaponSet()
 	local baseStats = extractStatsForFields(outputBase, fields)
-	local baseSkills = getBaseSkillSnapshots(calcFunc, outputBase)
+	local baseSkills = getBaseSkillSnapshots(calcFunc, outputBase, activeWeaponSet)
+	local getWeaponSetBaseline = makeWeaponSetBaselineGetter(
+		activeWeaponSet, calcFunc, calcs, outputBase, baseStats, baseSkills, fields, usedFullDPS
+	)
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
-	local res = compareSingleItem(text, optStr(params.slot), fields, calcFunc, calcs, usedFullDPS, baseSkills, groups)
+	local res = compareSingleItem(
+		text, optStr(params.slot), fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups
+	)
 	res.baseStats = baseStats
 	return res
 end
@@ -1895,8 +2135,12 @@ methods.compare_batch_raw = function(params)
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
 	local usedFullDPS = (outputBase and outputBase.FullDPS ~= nil)
+	local activeWeaponSet = getActiveWeaponSet()
 	local baseStats = extractStatsForFields(outputBase, fields)
-	local baseSkills = getBaseSkillSnapshots(calcFunc, outputBase)
+	local baseSkills = getBaseSkillSnapshots(calcFunc, outputBase, activeWeaponSet)
+	local getWeaponSetBaseline = makeWeaponSetBaselineGetter(
+		activeWeaponSet, calcFunc, calcs, outputBase, baseStats, baseSkills, fields, usedFullDPS
+	)
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
 	local results = json.array({ })
 	for i = 1, #params.items do
@@ -1906,7 +2150,7 @@ methods.compare_batch_raw = function(params)
 		else
 			local ok, resOrErr = pcall(
 				compareSingleItem,
-				itemText, nil, fields, calcFunc, calcs, usedFullDPS, baseSkills, groups
+				itemText, nil, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups
 			)
 			if ok then
 				results[i] = resOrErr
@@ -1943,9 +2187,10 @@ methods.equip_and_save = function(params)
 			error("item is not compatible with slot: " .. tostring(slotName), 0)
 		end
 	else
+		local activeWeaponSet = getActiveWeaponSet()
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
 			local sname = slot.slotName
-			local shown = (not slot.IsShown) or slot:IsShown()
+			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
 			if shown and build.itemsTab:IsItemValidForSlot(item, sname) then
 				slotName = sname
 				break
@@ -2106,6 +2351,8 @@ local LEVERAGE_SLOTS = {
 	"Weapon 2",
 	"Weapon 1 Swap",
 	"Weapon 2 Swap",
+	"Weapon 1 Set 3",
+	"Weapon 2 Set 3",
 	"Body Armour",
 	"Helmet",
 	"Gloves",
@@ -2126,28 +2373,35 @@ local function clampNum(v, lo, hi)
 	return v
 end
 
-local function pickLeverageDps(out, lockedKey, useMinion)
-	if not out then return 0, lockedKey, (useMinion == true) end
-	if lockedKey then
-		local src = (useMinion and type(out.Minion) == "table") and out.Minion or out
-		return finitePosOrZero(src[lockedKey]), lockedKey, (useMinion == true)
+local function pickLeverageDps(out, lockedKey, lockedPreferMinion)
+	if type(out) ~= "table" then
+		return 0, lockedKey, lockedPreferMinion
 	end
-	local keys = { "FullDPS", "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }
-	for _, k in ipairs(keys) do
-		local v = finitePosOrZero(out[k])
-		if v > 0 then
-			return v, k, false
+	if lockedKey then
+		local prefer = lockedPreferMinion
+		if prefer == nil then
+			prefer = isMinionDominant(out)
 		end
+		return resolveDpsKey(out, lockedKey, prefer), lockedKey, prefer
+	end
+	local prefer = isMinionDominant(out)
+	local fullTop = finitePosOrZero(out.FullDPS)
+	if fullTop > 0 then
+		return fullTop, "FullDPS", false
 	end
 	if type(out.Minion) == "table" then
-		for _, k in ipairs(keys) do
-			local v = finitePosOrZero(out.Minion[k])
-			if v > 0 then
-				return v, k, true
-			end
+		local fullMinion = finitePosOrZero(out.Minion.FullDPS)
+		if fullMinion > 0 then
+			return fullMinion, "FullDPS", true
 		end
 	end
-	return 0, nil, false
+	for _, k in ipairs(PRIMARY_OFFENCE_KEYS) do
+		local v = resolveDpsKey(out, k, prefer)
+		if v > 0 then
+			return v, k, prefer
+		end
+	end
+	return 0, nil, prefer
 end
 
 local function computeWorstMaxHitForLeverage(out)
@@ -2234,13 +2488,38 @@ local function computeSlotLeverage()
 		return leverage
 	end
 
-	local baseDps, dpsKey, dpsUseMinion = pickLeverageDps(outputBase)
-	local rawBaseEhp = tonumber(outputBase.TotalEHP) or 0
-	local baseEhpInf = (rawBaseEhp == math.huge or rawBaseEhp >= 1e14)
-	local baseEhp = baseEhpInf and 0 or finitePosOrZero(rawBaseEhp)
-	local baseMaxHit = computeWorstMaxHitForLeverage(outputBase)
-	local baseSustain = computeSustainForLeverage(outputBase)
-	local usedFullDPS = (dpsKey == "FullDPS" and not dpsUseMinion)
+	local activeWeaponSet = getActiveWeaponSet()
+	local function makeLeverageBaselineFromOutput(out)
+		local baseDps, dpsKey, dpsPreferMinion = pickLeverageDps(out)
+		local rawBaseEhp = tonumber(out.TotalEHP) or 0
+		local baseEhpInf = (rawBaseEhp == math.huge or rawBaseEhp >= 1e14)
+		local baseEhp = baseEhpInf and 0 or finitePosOrZero(rawBaseEhp)
+		return {
+			baseDps = baseDps,
+			dpsKey = dpsKey,
+			dpsPreferMinion = dpsPreferMinion,
+			baseEhpInf = baseEhpInf,
+			baseEhp = baseEhp,
+			baseMaxHit = computeWorstMaxHitForLeverage(out),
+			baseSustain = computeSustainForLeverage(out),
+			usedFullDPS = (dpsKey == "FullDPS" and dpsPreferMinion == false),
+		}
+	end
+
+	local defaultBaseline = makeLeverageBaselineFromOutput(outputBase)
+	local wsBaselineCache = { }
+	local function getWeaponSetBaseline(ws)
+		if ws == nil or ws == activeWeaponSet then
+			return defaultBaseline
+		end
+		if wsBaselineCache[ws] then
+			return wsBaselineCache[ws]
+		end
+		local wsOut = computeWeaponSetOutput(calcs, nil, ws, defaultBaseline.usedFullDPS)
+		local entry = wsOut and makeLeverageBaselineFromOutput(wsOut) or defaultBaseline
+		wsBaselineCache[ws] = entry
+		return entry
+	end
 
 	-- Guard: compute Leave-One-Out sensitivity using PoB's non-mutating override
 	-- (`{ repSlotName = sname, repItem = nil }`) + cached base ModDBs, wrapped in pcall
@@ -2252,16 +2531,17 @@ local function computeSlotLeverage()
 			break
 		end
 		local slotObj = build.itemsTab.slots[sname]
-		local shown = slotObj and ((not slotObj.IsShown) or slotObj:IsShown())
+		local shown = isSlotActiveForWeaponSet(slotObj, activeWeaponSet)
 		local itemId = slotObj and slotObj.selItemId or 0
 		if shown and itemId ~= 0 and build.itemsTab.items[itemId] then
+			local wsBase = getWeaponSetBaseline(slotObj.weaponSet)
 			local unOut = nil
 			local okProbe = pcall(function()
 				if calcs then
 					local override = {
 						repSlotName = sname,
 						repItem = nil,
-						weaponSet = slotObj and slotObj.weaponSet or nil,
+						weaponSet = slotObj.weaponSet or activeWeaponSet,
 					}
 					local specEnv = getBaseDBSpecEnv()
 					local okInit, slotEnv, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", override, specEnv)
@@ -2273,7 +2553,7 @@ local function computeSlotLeverage()
 						local okPerf = pcall(calcs.perform, slotEnv)
 						if okPerf and slotEnv.player and slotEnv.player.output then
 							unOut = slotEnv.player.output
-							if usedFullDPS then
+							if wsBase.usedFullDPS then
 								local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", override, {
 									cachedPlayerDB = cp,
 									cachedEnemyDB = ce,
@@ -2291,27 +2571,32 @@ local function computeSlotLeverage()
 			end)
 
 			if okProbe and unOut then
-				local unDps = dpsKey and pickLeverageDps(unOut, dpsKey, dpsUseMinion) or pickLeverageDps(unOut)
+				local unDps
+				if wsBase.dpsKey then
+					unDps = pickLeverageDps(unOut, wsBase.dpsKey, wsBase.dpsPreferMinion)
+				else
+					unDps = pickLeverageDps(unOut)
+				end
 				local rawUnEhp = tonumber(unOut.TotalEHP) or 0
 				local unEhpInf = (rawUnEhp == math.huge or rawUnEhp >= 1e14)
 				local unEhp = unEhpInf and 0 or finitePosOrZero(rawUnEhp)
 				local unMaxHit = computeWorstMaxHitForLeverage(unOut)
 				local unSustain = computeSustainForLeverage(unOut)
 
-				local dpsShare = (baseDps > 0) and clampNum(1.0 - (unDps / baseDps), 0.05, 1.0) or 0.05
+				local dpsShare = (wsBase.baseDps > 0) and clampNum(1.0 - (unDps / wsBase.baseDps), 0.05, 1.0) or 0.05
 				local ehpShare
-				if baseEhpInf then
+				if wsBase.baseEhpInf then
 					ehpShare = unEhpInf and 0.15 or 1.0
 				elseif unEhpInf then
 					-- Unequipping turned finite EHP infinite (removing a drawback item): do not invert to 1.0!
 					ehpShare = 0.05
-				elseif baseEhp > 0 then
-					ehpShare = clampNum(1.0 - (unEhp / baseEhp), 0.05, 1.0)
+				elseif wsBase.baseEhp > 0 then
+					ehpShare = clampNum(1.0 - (unEhp / wsBase.baseEhp), 0.05, 1.0)
 				else
 					ehpShare = 0.05
 				end
-				local maxHitShare = (baseMaxHit > 0) and clampNum(1.0 - (unMaxHit / baseMaxHit), 0.05, 1.0) or 0.05
-				local sustainShare = (baseSustain > 0) and clampNum(1.0 - (unSustain / baseSustain), 0.05, 1.0) or 0.05
+				local maxHitShare = (wsBase.baseMaxHit > 0) and clampNum(1.0 - (unMaxHit / wsBase.baseMaxHit), 0.05, 1.0) or 0.05
+				local sustainShare = (wsBase.baseSustain > 0) and clampNum(1.0 - (unSustain / wsBase.baseSustain), 0.05, 1.0) or 0.05
 
 				leverage[sname] = {
 					dps_share = dpsShare,
@@ -2394,9 +2679,10 @@ methods.get_build_snapshot = function(params)
 
 	local items = { }
 	if build.itemsTab and build.itemsTab.orderedSlots then
+		local activeWeaponSet = getActiveWeaponSet()
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
 			local sname = slot.slotName
-			local shown = (not slot.IsShown) or slot:IsShown()
+			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
 			if shown and not sname:match("Socket") then
 				if slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
 					local it = build.itemsTab.items[slot.selItemId]

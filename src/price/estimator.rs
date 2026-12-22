@@ -31,7 +31,7 @@ pub fn format_price_ex(ex: f64, div_rate: f64) -> String {
     if !ex.is_finite() || ex <= 0.0 {
         return "0 Ex".to_string();
     }
-    if div_rate.is_finite() && div_rate > 1.0 && ex >= div_rate * 0.95 {
+    if div_rate.is_finite() && div_rate > 1.0 && ex >= div_rate {
         let div = ex / div_rate;
         if div >= 100.0 {
             format!("{div:.0} Div")
@@ -269,6 +269,8 @@ impl ItemFeatures {
                     !l.chars().any(|c| c.is_ascii_digit())
                         && !l.eq_ignore_ascii_case("corrupted")
                         && !l.eq_ignore_ascii_case("twice corrupted")
+                        && !l.eq_ignore_ascii_case("mirrored")
+                        && !l.eq_ignore_ascii_case("sanctified")
                 })
             {
                 continue;
@@ -288,6 +290,8 @@ impl ItemFeatures {
                 }
                 if line.eq_ignore_ascii_case("corrupted")
                     || line.eq_ignore_ascii_case("twice corrupted")
+                    || line.eq_ignore_ascii_case("mirrored")
+                    || line.eq_ignore_ascii_case("sanctified")
                 {
                     feat.corrupted = true;
                     continue;
@@ -303,11 +307,13 @@ impl ItemFeatures {
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("Sockets:") {
-                    let s_count = rest.chars().filter(|&c| c == 'S').count() as i64;
-                    let tok_count = rest.split_whitespace().count() as i64;
-                    feat.sockets = feat
-                        .sockets
-                        .max(if s_count > 0 { s_count } else { tok_count });
+                    // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens;
+                    // ignore 'J' jewel sockets (matching `pob::item_parse`).
+                    let sa_count = rest
+                        .split(|c: char| c.is_whitespace() || c == '-')
+                        .filter(|tok| matches!(*tok, "S" | "A"))
+                        .count() as i64;
+                    feat.sockets = feat.sockets.max(sa_count);
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("Armour:") {
@@ -3726,5 +3732,50 @@ Allies in your Presence have +30% to Fire Resistance
         assert!((f.total_ele_res - 36.0).abs() < 1e-6, "res={}", f.total_ele_res);
         assert!((f.total_attrs - 28.0).abs() < 1e-6, "attrs={}", f.total_attrs);
         assert!((f.rarity_pct - 18.0).abs() < 1e-6, "rarity={}", f.rarity_pct);
+    }
+
+    #[test]
+    fn format_price_ex_switches_at_exact_div_rate_and_clipboard_parses_sockets_mirrored_sanctified() {
+        assert_eq!(format_price_ex(96.0, 100.0), "96 Ex");
+        assert_eq!(format_price_ex(99.0, 100.0), "99 Ex");
+        assert_eq!(format_price_ex(100.0, 100.0), "1 Div");
+
+        let clip_sa_j = "\
+Item Class: Body Armours
+Rarity: Rare
+Mirror Plate
+Expert Vaal Cuirass
+--------
+Armour: 620
+--------
+Sockets: S A J
+--------
+Item Level: 82
+--------
++100 to maximum Life
+--------
+Mirrored
+";
+        let f1 = ItemFeatures::from_clipboard(clip_sa_j);
+        assert_eq!(f1.sockets, 2, "must count S and A tokens while ignoring J");
+        assert!(f1.corrupted, "Mirrored must set corrupted=true");
+
+        let clip_jewels_only = "\
+Item Class: Belts
+Rarity: Unique
+Darkness Enthroned
+Fine Belt
+--------
+Sockets: J J
+--------
+Item Level: 80
+--------
+50% increased effect of Socketed Items
+--------
+Sanctified
+";
+        let f2 = ItemFeatures::from_clipboard(clip_jewels_only);
+        assert_eq!(f2.sockets, 0, "jewel-only J sockets must not be counted");
+        assert!(f2.corrupted, "Sanctified unique must set corrupted=true");
     }
 }

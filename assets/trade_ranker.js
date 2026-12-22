@@ -490,12 +490,15 @@ function extractRows() {
     if (!priceText) priceText = extractPrice(row);
     const seller = normSpace(qs(row, '.profile-link')?.textContent) || String(vueRec?.listing?.account?.name || '').trim();
     const ageM = normSpace(qs(row, '.info')?.textContent || row.textContent).match(/listed\s+[^|\n]{2,32}/i);
-    const hasInstant = Boolean(vueRec?.listing?.method === 'instant' || vueRec?.listing?.fee != null)
-      || /instant\s+buyout|travel\s+to\s+hideout|fee:/i.test(row.textContent || '');
+    const hasInstant = Boolean(
+      vueRec?.listing?.method === 'securable'
+      || vueRec?.listing?.method === 'instant'
+      || Number(vueRec?.listing?.fee || 0) > 0
+    ) || /instant\s+buyout|travel\s+to\s+hideout|\bfee:\s*[1-9]/i.test(row.textContent || '');
     const domStatus = normSpace(qs(row, '.status')?.textContent);
     const vueOnline = vueRec?.listing?.account?.online;
     const statusTxt = hasInstant ? 'Instant Buyout'
-      : (domStatus || (vueOnline ? (vueOnline.status === 'afk' ? 'AFK' : 'Online') : 'Online'));
+      : (domStatus || (vueOnline === null ? 'Offline' : (vueOnline ? (vueOnline.status === 'afk' ? 'AFK' : 'Online') : 'Online')));
     rowMap.set(id, { row, raw_text: rawText });
     out.push({ id, name, base, price_text: priceText, seller, age_text: ageM ? ageM[0].trim() : '', online_status: statusTxt, raw_text: rawText });
   }

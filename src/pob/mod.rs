@@ -10,8 +10,10 @@ pub use scoring::render_markdown;
 use crate::affix::{count_open_affixes, is_property_line, rank_item_affixes};
 use crate::config::{AppConfig, BuildProfile, ScoringWeights, config_path, state_dir};
 use crate::guide::{
-    BuildSnapshotLite, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta, compute_guide_progress,
-    evaluate_item_against_guide, load_guide, normalize_pob_slot, pick_stage_index,
+    BuildSnapshotLite, FetchedGuide, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta,
+    cache_parsed_guide, compute_guide_progress, evaluate_item_against_guide, fetch_guide_unlocked,
+    normalize_pob_slot, parse_pob_xml_guide, pick_stage_index, provider_for_pob_source,
+    try_load_cached_or_local_guide,
 };
 use crate::sync::{FetchedCharacter, SyncRequest};
 use crate::types::*;
@@ -68,7 +70,7 @@ pub struct PobEngine {
     encounter_bench: EncounterBench,
     slot_leverage: HashMap<String, SlotLeverage>,
     // Guide state
-    loaded_guide_source: Option<String>,
+    loaded_guide_src: Option<String>,
     parsed_guide: Option<ParsedGuide>,
     guide_meta_resolved: bool,
     guide_node_meta: HashMap<i64, ResolvedNodeMeta>,
@@ -123,7 +125,7 @@ impl PobEngine {
             last_base_stats: HashMap::new(),
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
-            loaded_guide_source: None,
+            loaded_guide_src: None,
             parsed_guide: None,
             guide_meta_resolved: false,
             guide_node_meta: HashMap::new(),
@@ -138,7 +140,7 @@ impl PobEngine {
         };
         eng.start_bridge()?;
         let _ = eng.ensure_build_fresh();
-        let _ = eng.ensure_guide_loaded(false);
+        eng.sync_local_or_cached_guide();
         Ok(eng)
     }
 
@@ -173,7 +175,7 @@ impl PobEngine {
                         self.kill_bridge();
                     }
                     self.compare_cache.clear();
-                    let _ = self.ensure_guide_loaded(false);
+                    self.sync_local_or_cached_guide();
                     self.rebuild_guide_progress_cache();
                     return true;
                 }
@@ -428,7 +430,7 @@ impl PobEngine {
             self.loaded_mtime = Some(mtime);
             self.compare_cache.clear();
             self.refresh_snapshot()?;
-            let _ = self.ensure_guide_loaded(false);
+            self.sync_local_or_cached_guide();
         }
         Ok((xml_path, needs_reload))
     }
@@ -519,21 +521,118 @@ impl PobEngine {
         }
     }
 
+    pub fn loaded_guide_source(&self) -> Option<&str> {
+        self.loaded_guide_src.as_deref()
+    }
+
+    pub fn pending_remote_guide_source(&self) -> Option<String> {
+        let desired = self
+            .active_profile()
+            .guide_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        if self.loaded_guide_src.as_deref().map(str::trim) == Some(desired.as_str())
+            && self.parsed_guide.is_some()
+        {
+            return None;
+        }
+        Some(desired)
+    }
+
+    fn clear_loaded_guide(&mut self) {
+        let had_guide = self.loaded_guide_src.is_some() || self.parsed_guide.is_some();
+        self.loaded_guide_src = None;
+        self.parsed_guide = None;
+        self.guide_meta_resolved = false;
+        self.guide_node_meta.clear();
+        self.guide_gem_meta.clear();
+        self.cached_guide_progress = None;
+        if had_guide {
+            self.compare_cache.clear();
+        }
+    }
+
+    pub fn apply_fetched_guide(&mut self, source: &str, fetched: FetchedGuide) -> Result<()> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("empty guide source"));
+        }
+        let parsed = match fetched {
+            FetchedGuide::Parsed(g) => g,
+            FetchedGuide::PobCode { source_url, code } => {
+                let res = self.rpc("decode_pob_code", json!({ "code": code }))?;
+                let xml = res
+                    .get("xml")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))?;
+                let provider = provider_for_pob_source(&source_url);
+                let parsed = parse_pob_xml_guide(xml, &source_url, provider)?;
+                cache_parsed_guide(trimmed, &parsed);
+                parsed
+            }
+        };
+
+        self.guide_meta_resolved = false;
+        self.resolve_guide_metadata_for(&parsed);
+        self.loaded_guide_src = Some(trimmed.to_string());
+        self.parsed_guide = Some(parsed);
+        self.compare_cache.clear();
+        self.rebuild_guide_progress_cache();
+        Ok(())
+    }
+
+    fn sync_local_or_cached_guide(&mut self) {
+        let profile = self.active_profile();
+        let Some(desired) = profile
+            .guide_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.clear_loaded_guide();
+            return;
+        };
+
+        if self.loaded_guide_src.as_deref().map(str::trim) == Some(desired.as_str())
+            && self.parsed_guide.is_some()
+        {
+            if !self.guide_meta_resolved
+                && self.loaded_path.is_some()
+                && let Some(parsed) = self.parsed_guide.clone()
+            {
+                self.resolve_guide_metadata_for(&parsed);
+                self.rebuild_guide_progress_cache();
+            }
+            return;
+        }
+
+        if let Some(fetched) = try_load_cached_or_local_guide(&desired) {
+            let _ = self.apply_fetched_guide(&desired, fetched);
+        } else if self.loaded_guide_src.as_deref().map(str::trim) != Some(desired.as_str()) {
+            // Clear any stale guide from a different source while leaving `loaded_guide_src`
+            // unmatching so `pending_remote_guide_source()` triggers off-lock background fetch.
+            self.clear_loaded_guide();
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn ensure_guide_loaded(&mut self, force_refresh: bool) -> Result<()> {
         let profile = self.active_profile();
         let Some(src) = profile
             .guide_source
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
         else {
-            self.loaded_guide_source = None;
-            self.parsed_guide = None;
-            self.guide_meta_resolved = false;
-            self.cached_guide_progress = None;
+            self.clear_loaded_guide();
             return Ok(());
         };
         if !force_refresh
-            && self.loaded_guide_source.as_deref() == Some(src.as_str())
+            && self.loaded_guide_src.as_deref().map(str::trim) == Some(src.as_str())
             && self.parsed_guide.is_some()
         {
             if !self.guide_meta_resolved
@@ -546,21 +645,8 @@ impl PobEngine {
             return Ok(());
         }
 
-        let parsed = load_guide(&src, force_refresh, |code| {
-            let res = self.rpc("decode_pob_code", json!({ "code": code }))?;
-            res.get("xml")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))
-        })?;
-
-        self.guide_meta_resolved = false;
-        self.resolve_guide_metadata_for(&parsed);
-        self.loaded_guide_source = Some(src);
-        self.parsed_guide = Some(parsed);
-        self.compare_cache.clear();
-        self.rebuild_guide_progress_cache();
-        Ok(())
+        let fetched = fetch_guide_unlocked(&src, force_refresh)?;
+        self.apply_fetched_guide(&src, fetched)
     }
 
     fn rebuild_guide_progress_cache(&mut self) {
@@ -1506,6 +1592,14 @@ impl PobEngine {
                 }
             }
 
+            let comp_base_stats_owned = comp
+                .get("baseStats")
+                .filter(|v| v.is_object())
+                .map(f64_map)
+                .filter(|m| !m.is_empty());
+            let slot_base_stats: &HashMap<String, f64> =
+                comp_base_stats_owned.as_ref().unwrap_or(&base_stats);
+
             let norm_slot = normalize_pob_slot(&slot_name);
             let guide_match = guide_match_cache
                 .entry(norm_slot.clone())
@@ -1517,19 +1611,30 @@ impl PobEngine {
                 })
                 .clone();
 
-            let ranked_affixes = affix_cache
-                .entry(norm_slot)
-                .or_insert_with(|| {
-                    rank_item_affixes(
-                        &slot_name,
-                        &item_meta,
-                        &base_stats,
-                        &profile.pinned_stats,
-                        guide_match.as_ref(),
-                        item_text,
-                    )
-                })
-                .clone();
+            let ranked_affixes = if comp_base_stats_owned.is_some() {
+                rank_item_affixes(
+                    &slot_name,
+                    &item_meta,
+                    slot_base_stats,
+                    &profile.pinned_stats,
+                    guide_match.as_ref(),
+                    item_text,
+                )
+            } else {
+                affix_cache
+                    .entry(norm_slot)
+                    .or_insert_with(|| {
+                        rank_item_affixes(
+                            &slot_name,
+                            &item_meta,
+                            slot_base_stats,
+                            &profile.pinned_stats,
+                            guide_match.as_ref(),
+                            item_text,
+                        )
+                    })
+                    .clone()
+            };
 
             // Fill open_prefixes / open_suffixes from classified affixes if Lua didn't provide them
             if item_meta.props.open_prefixes.is_none() && item_meta.props.open_suffixes.is_none() {
@@ -1580,7 +1685,7 @@ impl PobEngine {
                 slot_name,
                 equipped_name,
                 unequips_offhand,
-                &base_stats,
+                slot_base_stats,
                 new_stats,
                 skills,
             );
@@ -1595,7 +1700,7 @@ impl PobEngine {
                 &profile.preset,
                 Some(&self.encounter_bench),
                 &self.slot_leverage,
-                Some(&base_stats),
+                Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
             slots.push(eval);
