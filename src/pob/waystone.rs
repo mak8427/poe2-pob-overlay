@@ -642,6 +642,8 @@ pub(crate) fn build_waystone_comparison(
         guide_progress: None,
         sync_info,
         waystone: Some(report),
+        price: None,
+        price_only: false,
     }
 }
 

@@ -1,7 +1,11 @@
 use crate::config::{AppConfig, ScoringWeights};
 use crate::pob::{PobEngine, is_poe_item};
+use crate::price::PriceService;
 use crate::types::{ComparisonResult, SlotEvaluation};
-use crate::{UiEvent, dispatch_ui, lock_engine};
+use crate::{
+    UiEvent, default_price_options, dispatch_ui, lock_engine, resolve_active_league,
+    resolve_league_with_hint,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -67,6 +71,25 @@ pub fn resolve_chaos_exalt_rate(cfg: &AppConfig) -> f64 {
     } else {
         DEFAULT_CHAOS_EXALT_RATE
     }
+}
+
+fn resolve_live_or_config_rates(
+    cfg: &AppConfig,
+    price_svc: &PriceService,
+    league: &str,
+) -> (f64, f64) {
+    let (live_div, live_chaos) = price_svc.live_rates(league);
+    let div_rate = if live_div.is_finite() && live_div > 0.0 {
+        live_div
+    } else {
+        resolve_divine_exalt_rate(cfg)
+    };
+    let chaos_rate = if live_chaos.is_finite() && live_chaos > 0.0 {
+        live_chaos
+    } else {
+        resolve_chaos_exalt_rate(cfg)
+    };
+    (div_rate, chaos_rate)
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,7 +248,11 @@ struct RankContext<'a> {
     chaos_rate: f64,
 }
 
-pub fn spawn_trade_http_server(engine: Arc<Mutex<PobEngine>>, port: u16) {
+pub fn spawn_trade_http_server(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    port: u16,
+) {
     let addr = format!("127.0.0.1:{port}");
     thread::spawn(move || {
         let listener = match TcpListener::bind(&addr) {
@@ -251,9 +278,10 @@ pub fn spawn_trade_http_server(engine: Arc<Mutex<PobEngine>>, port: u16) {
                 continue;
             }
             let eng = engine.clone();
+            let psvc = price_svc.clone();
             thread::spawn(move || {
                 let _guard = ConnGuard;
-                handle_connection(stream, eng, port);
+                handle_connection(stream, eng, psvc, port);
             });
         }
     });
@@ -277,7 +305,12 @@ fn is_allowed_origin(origin: &str, port: u16) -> bool {
         || o.eq_ignore_ascii_case(&format!("http://localhost:{port}"))
 }
 
-fn handle_connection(mut stream: TcpStream, engine: Arc<Mutex<PobEngine>>, port: u16) {
+fn handle_connection(
+    mut stream: TcpStream,
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    port: u16,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
@@ -342,11 +375,13 @@ fn handle_connection(mut stream: TcpStream, engine: Arc<Mutex<PobEngine>>, port:
 
     match (req.method.as_str(), clean_path) {
         ("GET", "/") | ("GET", "/setup") => {
-            let (summary, div_rate) = {
+            let (summary, cfg, league) = {
                 let mut eng = lock_engine(&engine);
-                let rate = resolve_divine_exalt_rate(&eng.config);
-                (eng.build_summary_for_trade(), rate)
+                let summary = eng.build_summary_for_trade();
+                let league = resolve_active_league(&mut eng);
+                (summary, eng.config.clone(), league)
             };
+            let (div_rate, _) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
             let html = render_setup_html(port, div_rate, &summary);
             write_http_response(
                 &mut stream,
@@ -358,10 +393,18 @@ fn handle_connection(mut stream: TcpStream, engine: Arc<Mutex<PobEngine>>, port:
             );
         }
         ("GET", "/status") => {
-            let summary = {
+            let (mut summary, cfg, league) = {
                 let mut eng = lock_engine(&engine);
-                eng.build_summary_for_trade()
+                let summary = eng.build_summary_for_trade();
+                let league = resolve_active_league(&mut eng);
+                (summary, eng.config.clone(), league)
             };
+            let (div_rate, chaos_rate) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
+            if let Some(obj) = summary.as_object_mut() {
+                obj.insert("league".to_string(), json!(league));
+                obj.insert("divine_exalt_rate".to_string(), json!(div_rate));
+                obj.insert("chaos_exalt_rate".to_string(), json!(chaos_rate));
+            }
             let bytes = serde_json::to_vec(&summary).unwrap_or_default();
             write_http_response(
                 &mut stream,
@@ -403,7 +446,7 @@ fn handle_connection(mut stream: TcpStream, engine: Arc<Mutex<PobEngine>>, port:
                     return;
                 }
             };
-            let resp = handle_rank_batch(&engine, parsed);
+            let resp = handle_rank_batch(&engine, &price_svc, parsed);
             let bytes = serde_json::to_vec(&resp).unwrap_or_default();
             write_http_response(
                 &mut stream,
@@ -456,10 +499,29 @@ fn handle_connection(mut stream: TcpStream, engine: Arc<Mutex<PobEngine>>, port:
                 );
                 return;
             }
-            let res = {
+            let (mut res, price_cfg, league) = {
                 let mut eng = lock_engine(&engine);
-                eng.compare(&parsed.raw_text)
+                let res = eng.compare(&parsed.raw_text);
+                let price_cfg = eng.config.price.clone();
+                let league = if !res.character.last_league.trim().is_empty() {
+                    resolve_league_with_hint(&price_cfg, &res.character.last_league)
+                } else {
+                    resolve_active_league(&mut eng)
+                };
+                (res, price_cfg, league)
             };
+            if price_cfg.enabled {
+                if let Some(est) = price_svc.try_instant_economy_price(&parsed.raw_text, &league) {
+                    res.price = Some(est);
+                } else if res.waystone.is_none() {
+                    let opts = default_price_options(&price_cfg);
+                    let mut placeholder =
+                        price_svc.build_loading_placeholder(&parsed.raw_text, &league, &opts);
+                    placeholder.loading = false;
+                    placeholder.ok = false;
+                    res.price = Some(placeholder);
+                }
+            }
             let ok = res.ok;
             let err = res.error.clone();
             dispatch_ui(UiEvent::Show(Box::new(res)));
@@ -674,7 +736,11 @@ fn round2(v: f64) -> f64 {
     }
 }
 
-fn handle_rank_batch(engine: &Arc<Mutex<PobEngine>>, req: RankRequest) -> Value {
+fn handle_rank_batch(
+    engine: &Arc<Mutex<PobEngine>>,
+    price_svc: &PriceService,
+    req: RankRequest,
+) -> Value {
     let t0 = Instant::now();
     // Single-flight cancellation generation: supersedes any earlier in-flight /rank batch
     let my_gen = RANK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
@@ -702,19 +768,18 @@ fn handle_rank_batch(engine: &Arc<Mutex<PobEngine>>, req: RankRequest) -> Value 
     let valid_items: Vec<TradeItemInput> = non_empty.into_iter().take(MAX_BATCH_ITEMS).collect();
     let raw_texts: Vec<String> = valid_items.iter().map(|it| it.raw_text.clone()).collect();
 
-    // Acquire engine lock briefly for profile weights & currency rates, then release between
+    // Acquire engine lock briefly for profile weights & league/config, then release between
     // small chunks so in-game Ctrl+C hotkeys and /status requests never starve behind a large batch.
-    let (weights, default_div_rate, chaos_rate) = {
-        let eng = lock_engine(engine);
+    let (weights, cfg_snap, league) = {
+        let mut eng = lock_engine(engine);
         if RANK_GEN.load(Ordering::Acquire) != my_gen {
             return json!({ "ok": false, "cancelled": true });
         }
-        (
-            eng.active_profile_weights(),
-            resolve_divine_exalt_rate(&eng.config),
-            resolve_chaos_exalt_rate(&eng.config),
-        )
+        let league = resolve_active_league(&mut eng);
+        (eng.active_profile_weights(), eng.config.clone(), league)
     };
+    let (default_div_rate, chaos_rate) =
+        resolve_live_or_config_rates(&cfg_snap, price_svc, &league);
 
     let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
     for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
@@ -891,6 +956,7 @@ fn handle_rank_batch(engine: &Arc<Mutex<PobEngine>>, req: RankRequest) -> Value 
         "bookmarklet_version": BOOKMARKLET_VER,
         "normalize_q20": normalize_q20,
         "divine_exalt_rate": div_rate,
+        "chaos_exalt_rate": chaos_rate,
         "elapsed_ms": elapsed_ms,
         "evaluated": ranked.len(),
         "total_submitted": total_submitted,

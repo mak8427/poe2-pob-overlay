@@ -1,4 +1,4 @@
-use crate::types::{ComparisonResult, SkillDelta, SlotEvaluation, StatDeltas};
+use crate::types::{ComparisonResult, PriceEstimate, SkillDelta, SlotEvaluation, StatDeltas};
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Grid, Label, Orientation, PolicyType, ScrolledWindow};
 
@@ -128,6 +128,128 @@ pub(crate) fn item_display_name(res: &ComparisonResult) -> String {
         title = format!("{title} · {}", res.item_header.base);
     }
     title
+}
+
+/// Format an Exalt-denominated market value cleanly (e.g. `18 Ex`, `3.5 Ex`, `0.25 Ex`, `2.4 Div`, `120 Div`).
+/// Switches to Divines when `divine_ex_rate > 0` and `ex >= divine_ex_rate`.
+pub(crate) fn format_price_ex(ex: f64, divine_ex_rate: f64) -> String {
+    if !ex.is_finite() || ex <= 0.0 {
+        return "0 Ex".to_string();
+    }
+    if divine_ex_rate.is_finite() && divine_ex_rate > 0.0 && ex >= divine_ex_rate {
+        let divs = ex / divine_ex_rate;
+        return if divs >= 100.0 || (divs - divs.round()).abs() < 0.05 {
+            format!("{:.0} Div", divs.round())
+        } else {
+            format!("{divs:.1} Div")
+        };
+    }
+    if ex < 0.01 {
+        "<0.01 Ex".to_string()
+    } else if ex < 1.0 {
+        if (ex * 10.0 - (ex * 10.0).round()).abs() < 0.05 {
+            format!("{ex:.1} Ex")
+        } else {
+            format!("{ex:.2} Ex")
+        }
+    } else if ex < 10.0 {
+        if (ex - ex.round()).abs() < 0.05 {
+            format!("{:.0} Ex", ex.round())
+        } else {
+            format!("{ex:.1} Ex")
+        }
+    } else if ex >= 10_000.0 {
+        format!("{:.1}k Ex", ex / 1000.0)
+    } else {
+        format!("{:.0} Ex", ex.round())
+    }
+}
+
+/// Secondary currency conversion string paired with `format_price_ex`
+/// (e.g. `0.06 Div` when primary is Exalts, or `715 Ex` when primary is Divines).
+pub(crate) fn format_price_alt(ex: f64, divine_ex_rate: f64) -> String {
+    if !ex.is_finite() || ex <= 0.0 || !divine_ex_rate.is_finite() || divine_ex_rate <= 0.0 {
+        return String::new();
+    }
+    if ex >= divine_ex_rate {
+        if ex >= 10_000.0 {
+            format!("{:.1}k Ex", ex / 1000.0)
+        } else {
+            format!("{:.0} Ex", ex.round())
+        }
+    } else {
+        let divs = ex / divine_ex_rate;
+        if divs >= 0.01 {
+            format!("{divs:.2} Div")
+        } else {
+            "<0.01 Div".to_string()
+        }
+    }
+}
+
+/// Returns true when quick-sell (Q25) and patient (Q75) prices differ meaningfully enough
+/// to display a range alongside the fair value.
+pub(crate) fn has_price_spread(
+    quick_ex: f64,
+    fair_ex: f64,
+    patient_ex: f64,
+    divine_ex_rate: f64,
+) -> bool {
+    if !quick_ex.is_finite()
+        || !fair_ex.is_finite()
+        || !patient_ex.is_finite()
+        || quick_ex <= 0.0
+        || patient_ex <= quick_ex
+    {
+        return false;
+    }
+    let rel_spread = (patient_ex - quick_ex) / fair_ex.max(1.0);
+    rel_spread >= 0.15
+        && format_price_ex(quick_ex, divine_ex_rate) != format_price_ex(patient_ex, divine_ex_rate)
+}
+
+/// Format a compact Q25–Q75 price range (e.g. `12–28 Ex`, `1.8–3.2 Div`, or `240 Ex–1.2 Div`).
+pub(crate) fn format_price_range(quick_ex: f64, patient_ex: f64, divine_ex_rate: f64) -> String {
+    let lo = format_price_ex(quick_ex, divine_ex_rate);
+    let hi = format_price_ex(patient_ex, divine_ex_rate);
+    if lo == hi {
+        return lo;
+    }
+    if let (Some(lo_num), Some(_)) = (lo.strip_suffix(" Ex"), hi.strip_suffix(" Ex")) {
+        format!("{lo_num}–{hi}")
+    } else if let (Some(lo_num), Some(_)) = (lo.strip_suffix(" Div"), hi.strip_suffix(" Div")) {
+        format!("{lo_num}–{hi}")
+    } else {
+        format!("{lo}–{hi}")
+    }
+}
+
+/// True when an equippable item is bad/unusable for the user's build yet valuable (`>= 30 Ex`),
+/// triggering the prominent `💰 SELL!` callout so it isn't accidentally vendored.
+pub(crate) fn is_sell_callout(
+    price_only: bool,
+    decision: Option<&str>,
+    p: &PriceEstimate,
+) -> bool {
+    !price_only
+        && matches!(decision, Some("bad" | "unusable"))
+        && p.ok
+        && !p.loading
+        && p.fair_ex >= 30.0
+}
+
+pub(crate) fn format_age_hours(age_hours: f64) -> String {
+    if !age_hours.is_finite() || age_hours < 0.0 {
+        return String::new();
+    }
+    if age_hours < 1.0 {
+        let mins = (age_hours * 60.0).round().max(1.0) as u64;
+        format!("{mins}m")
+    } else if age_hours < 48.0 {
+        format!("{}h", age_hours.round().max(1.0) as u64)
+    } else {
+        format!("{}d", (age_hours / 24.0).round().max(1.0) as u64)
+    }
 }
 
 pub(crate) fn decision_of(eval: &SlotEvaluation) -> &'static str {
@@ -911,5 +1033,72 @@ mod tests {
         assert!(!ff.deltas.old_ehp_inf && !ff.deltas.new_ehp_inf);
         assert!((ff.deltas.ehp - 2_000.0).abs() < 1e-6);
         assert!((ff.deltas.ehp_pct - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn format_price_ex_handles_exalts_divines_and_edge_cases() {
+        // Non-finite and non-positive
+        assert_eq!(format_price_ex(0.0, 300.0), "0 Ex");
+        assert_eq!(format_price_ex(-10.0, 300.0), "0 Ex");
+        assert_eq!(format_price_ex(f64::NAN, 300.0), "0 Ex");
+        assert_eq!(format_price_ex(f64::INFINITY, 300.0), "0 Ex");
+
+        // Sub-1 Exalt
+        assert_eq!(format_price_ex(0.004, 300.0), "<0.01 Ex");
+        assert_eq!(format_price_ex(0.25, 300.0), "0.25 Ex");
+        assert_eq!(format_price_ex(0.5, 300.0), "0.5 Ex");
+
+        // Single-digit & mid Exalts
+        assert_eq!(format_price_ex(3.5, 300.0), "3.5 Ex");
+        assert_eq!(format_price_ex(5.0, 300.0), "5 Ex");
+        assert_eq!(format_price_ex(18.0, 300.0), "18 Ex");
+        assert_eq!(format_price_ex(250.4, 300.0), "250 Ex");
+
+        // Divines when >= divine_ex_rate
+        assert_eq!(format_price_ex(300.0, 300.0), "1 Div");
+        assert_eq!(format_price_ex(720.0, 300.0), "2.4 Div");
+        assert_eq!(format_price_ex(600.0, 300.0), "2 Div");
+        assert_eq!(format_price_ex(3_750.0, 300.0), "12.5 Div");
+        assert_eq!(format_price_ex(36_000.0, 300.0), "120 Div");
+
+        // Unknown / zero divine rate stays in Exalts
+        assert_eq!(format_price_ex(715.0, 0.0), "715 Ex");
+        assert_eq!(format_price_ex(15_000.0, 0.0), "15.0k Ex");
+    }
+
+    #[test]
+    fn format_price_alt_and_range_and_sell_callout() {
+        assert_eq!(format_price_alt(18.0, 300.0), "0.06 Div");
+        assert_eq!(format_price_alt(715.0, 300.0), "715 Ex");
+        assert_eq!(format_price_alt(1.0, 300.0), "<0.01 Div");
+        assert_eq!(format_price_alt(18.0, 0.0), "");
+
+        assert!(has_price_spread(12.0, 18.0, 28.0, 300.0));
+        assert!(!has_price_spread(18.0, 18.0, 18.0, 300.0));
+        assert!(!has_price_spread(17.5, 18.0, 18.5, 300.0));
+
+        assert_eq!(format_price_range(12.0, 28.0, 300.0), "12–28 Ex");
+        assert_eq!(format_price_range(540.0, 960.0, 300.0), "1.8–3.2 Div");
+        assert_eq!(format_price_range(240.0, 360.0, 300.0), "240 Ex–1.2 Div");
+
+        let valuable = PriceEstimate {
+            ok: true,
+            loading: false,
+            fair_ex: 45.0,
+            ..Default::default()
+        };
+        assert!(is_sell_callout(false, Some("bad"), &valuable));
+        assert!(is_sell_callout(false, Some("unusable"), &valuable));
+        assert!(!is_sell_callout(false, Some("good"), &valuable));
+        assert!(!is_sell_callout(false, Some("analyze"), &valuable));
+        assert!(!is_sell_callout(true, Some("bad"), &valuable));
+
+        let cheap = PriceEstimate {
+            ok: true,
+            loading: false,
+            fair_ex: 15.0,
+            ..Default::default()
+        };
+        assert!(!is_sell_callout(false, Some("bad"), &cheap));
     }
 }

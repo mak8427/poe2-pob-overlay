@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=PoE 2 Trade Ranker Setup
+GenericName=Path of Exile 2 Trade Bookmarklet Setup
+Comment=Open the 1-click Firefox Trade Batch Ranker setup page for poe2-pob-overlay
+Exec=poe2-pob-overlay trade-setup
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=poe2;path of exile;pob;trade;overlay;
+StartupNotify=false

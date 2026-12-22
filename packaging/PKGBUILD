@@ -1,0 +1,86 @@
+# Maintainer: mak8427 <https://github.com/mak8427/poe2-pob-overlay>
+pkgname=poe2-pob-overlay
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Fullscreen Wayland overlay HUD for Path of Exile 2 powered by Path of Building 2"
+arch=('x86_64' 'aarch64')
+url="https://github.com/mak8427/poe2-pob-overlay"
+license=('MIT')
+depends=(
+  'luajit'
+  'gtk4'
+  'gtk4-layer-shell'
+  'wl-clipboard'
+  'curl'
+  'zlib'
+  'gawk'
+)
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+  'rusty-path-of-building-2-bin: Native Linux Path of Building 2 calculation engine (AUR)'
+  'xdg-utils: Open Trade Ranker setup and GGG Trade links in your browser'
+)
+# Cargo release profile enables Rust LTO; disable makepkg C-LTO to avoid -sys build issues.
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Run 'updpkgsums' after tagging v0.5.0 on GitHub.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+
+  # Install binary under /usr/lib and wrap /usr/bin so POB_BRIDGE_LUA defaults
+  # cleanly to the system-installed Lua bridge even outside systemd --user.
+  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/lib/$pkgname/$pkgname"
+  install -dm755 "$pkgdir/usr/bin"
+  cat > "$pkgdir/usr/bin/$pkgname" <<'EOF'
+#!/bin/sh
+export POB_BRIDGE_LUA="${POB_BRIDGE_LUA:-/usr/share/poe2-pob-overlay/lua/pob_bridge.lua}"
+exec /usr/lib/poe2-pob-overlay/poe2-pob-overlay "$@"
+EOF
+  chmod 755 "$pkgdir/usr/bin/$pkgname"
+
+  # Vendored standalone PoB 2 LuaJIT bridge
+  install -Dm644 lua/pob_bridge.lua "$pkgdir/usr/share/$pkgname/lua/pob_bridge.lua"
+  install -Dm644 lua/json.lua       "$pkgdir/usr/share/$pkgname/lua/json.lua"
+
+  # Systemd user service pointing at system-installed binary & Lua bridge
+  install -dm755 "$pkgdir/usr/lib/systemd/user"
+  awk '
+    /^Environment=POB_BRIDGE_LUA=/ { print "Environment=POB_BRIDGE_LUA=/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"; next }
+    /^ExecStart=/                  { print "ExecStart=/usr/bin/poe2-pob-overlay"; next }
+    { print }
+  ' "packaging/$pkgname.service" > "$pkgdir/usr/lib/systemd/user/$pkgname.service"
+  chmod 644 "$pkgdir/usr/lib/systemd/user/$pkgname.service"
+
+  # App launcher entry for 1-click Firefox Trade Ranker setup
+  install -dm755 "$pkgdir/usr/share/applications"
+  sed 's|^Exec=.*|Exec=/usr/bin/poe2-pob-overlay trade-setup|' \
+    "packaging/$pkgname-trade.desktop" \
+    > "$pkgdir/usr/share/applications/$pkgname-trade.desktop"
+  chmod 644 "$pkgdir/usr/share/applications/$pkgname-trade.desktop"
+
+  # License & documentation
+  install -Dm644 LICENSE   "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

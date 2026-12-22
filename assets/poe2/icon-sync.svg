@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Sync glyph · twin circular forge arrows (120° arcs, open gaps so it reads at 12-14px) -->
+  <defs>
+    <linearGradient id="iron" gradientUnits="userSpaceOnUse" x1="0" y1="2" x2="0" y2="14">
+      <stop offset="0" stop-color="#f3eee2"/>
+      <stop offset="0.55" stop-color="#cfc6b0"/>
+      <stop offset="1" stop-color="#8e8572"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-linecap="butt">
+    <path d="M3.3 6.29 A5 5 0 0 1 11.83 4.79" stroke="#14110c" stroke-width="2.7"/>
+    <path d="M12.7 9.71 A5 5 0 0 1 4.17 11.21" stroke="#14110c" stroke-width="2.7"/>
+    <path d="M3.3 6.29 A5 5 0 0 1 11.83 4.79" stroke="url(#iron)" stroke-width="1.8"/>
+    <path d="M12.7 9.71 A5 5 0 0 1 4.17 11.21" stroke="url(#iron)" stroke-width="1.8"/>
+  </g>
+  <g fill="url(#iron)" stroke="#14110c" stroke-width="0.45" stroke-linejoin="round">
+    <path d="M13.67 3.24 L13.76 7.08 L9.99 6.33 Z"/>
+    <path d="M2.33 12.76 L2.24 8.92 L6.01 9.67 Z"/>
+  </g>
+</svg>

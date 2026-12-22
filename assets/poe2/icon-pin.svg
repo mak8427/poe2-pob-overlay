@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Pin glyph · engraved forged-iron nail set at an angle -->
+  <defs>
+    <linearGradient id="iron" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f3eee2"/>
+      <stop offset="0.5" stop-color="#cfc6b0"/>
+      <stop offset="1" stop-color="#7d7462"/>
+    </linearGradient>
+  </defs>
+  <g transform="rotate(35 8 8)" stroke="#14110c" stroke-width="0.45" stroke-linejoin="round">
+    <rect x="4.3" y="1.6" width="7.4" height="2" rx="0.9" fill="url(#iron)"/>
+    <path d="M6.2 3.6 L9.8 3.6 L9.2 5 L6.8 5 Z" fill="url(#iron)"/>
+    <path d="M6.9 5 L9.1 5 L8.7 12.2 L8 14.6 L7.3 12.2 Z" fill="url(#iron)"/>
+    <path d="M7.05 6.6 L8.95 6.6 M7.15 8.4 L8.85 8.4" fill="none" stroke-width="0.4"/>
+  </g>
+</svg>

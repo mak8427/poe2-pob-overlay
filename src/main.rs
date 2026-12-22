@@ -2,14 +2,18 @@ mod affix;
 mod config;
 mod guide;
 mod pob;
+mod price;
 mod sync;
 mod trade_http;
 mod types;
 mod ui;
 
-use crate::config::{AppConfig, BuildProfile, UiConfig, config_path};
-use crate::pob::{PobEngine, is_poe_item};
-use crate::types::{ComparisonResult, GuideItemMatch, GuideProgress};
+use crate::config::{AppConfig, BuildProfile, PriceConfig, UiConfig, config_path};
+use crate::pob::{PobEngine, is_poe_item, parse_item_header};
+use crate::price::PriceService;
+use crate::types::{
+    ComparisonResult, GuideItemMatch, GuideProgress, ItemMeta, PriceEstimate, PriceQueryOptions,
+};
 use crate::ui::{OverlayUi, UiAction};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -18,15 +22,17 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_POE2_LEAGUE: &str = "Conquerors of Wraeclast";
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLIPBOARD_BYTES: usize = 128 * 1024;
@@ -60,6 +66,10 @@ pub(crate) enum UiEvent {
         guide_progress: GuideProgress,
         slot_matches: Vec<(String, Option<GuideItemMatch>)>,
         candidate_raw: String,
+    },
+    PriceUpdate {
+        candidate_raw: String,
+        estimate: Box<PriceEstimate>,
     },
     ReloadUiConfig(UiConfig),
     TogglePin,
@@ -99,6 +109,10 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 slot_matches,
                 candidate_raw,
             } => ui.show_guide_update(guide_progress, slot_matches, &candidate_raw),
+            UiEvent::PriceUpdate {
+                candidate_raw,
+                estimate,
+            } => ui.show_price_update(&candidate_raw, *estimate),
             UiEvent::ReloadUiConfig(cfg) => ui.reload_ui_config(&cfg),
             UiEvent::TogglePin => ui.toggle_pin(),
             UiEvent::ToggleCompact => ui.toggle_compact(),
@@ -121,6 +135,52 @@ fn reload_config_and_notify_ui(eng: &mut PobEngine) -> bool {
     } else {
         false
     }
+}
+
+pub(crate) fn resolve_league_with_hint(price_cfg: &PriceConfig, char_league: &str) -> String {
+    if let Some(ref l) = price_cfg.league {
+        let trimmed = l.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let trimmed = char_league.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    DEFAULT_POE2_LEAGUE.to_string()
+}
+
+pub(crate) fn resolve_active_league(eng: &mut PobEngine) -> String {
+    reload_config_and_notify_ui(eng);
+    if let Some(ref l) = eng.config.price.league {
+        let trimmed = l.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let ping = eng.ping();
+    let char_league = ping
+        .get("character")
+        .and_then(|c| c.get("lastLeague"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    resolve_league_with_hint(&eng.config.price, char_league)
+}
+
+pub(crate) fn default_price_options(cfg: &PriceConfig) -> PriceQueryOptions {
+    PriceQueryOptions {
+        same_base: cfg.same_base_default,
+        instant_only: cfg.instant_only_default,
+        match_corrupted: cfg.match_corrupted_default,
+        min_roll_ratio: PriceConfig::clamp_min_roll_ratio(cfg.default_min_roll_ratio),
+        custom_filters: None,
+    }
+}
+
+fn is_safe_trade_url(url: &str) -> bool {
+    url.starts_with("https://www.pathofexile.com/trade2/")
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn run_sync_unlocked(engine: &Arc<Mutex<PobEngine>>, reason: &str) -> Result<Value, String> {
@@ -264,11 +324,13 @@ fn handle_cli(args: &[String]) -> Option<i32> {
     match args[1].as_str() {
         "help" | "-h" | "--help" => {
             println!(
-                "poe2-pob-overlay v{VERSION} — Fullscreen PoE 2 PoB HUD with live sync & guides\n\n\
+                "poe2-pob-overlay v{VERSION} — Fullscreen PoE 2 PoB HUD with live sync, market pricing & guides\n\n\
 Usage:\n  \
   poe2-pob-overlay                          Start background daemon + Wayland overlay\n  \
   poe2-pob-overlay status                   Show active build, profile, guide & sync status\n  \
   poe2-pob-overlay sync                     Sync live character from GGG API right now\n  \
+  poe2-pob-overlay price [item|file|-]      Price check clipboard item (or arg/file/stdin) as JSON\n  \
+  poe2-pob-overlay validate-pricing <json>  Run offline Rust pricing estimator on a JSON snapshot\n  \
   poe2-pob-overlay set-guide <url|path> [build_match]  Attach Maxroll / pobb.in / poe.ninja / .build / .xml guide\n  \
   poe2-pob-overlay preset <balanced|tank|dps|speed> [build_match]  Change scoring preset\n  \
   poe2-pob-overlay theme <poe2|noctalia|obsidian>  Change overlay visual theme (live hot-reload)\n  \
@@ -574,6 +636,77 @@ Usage:\n  \
             }
             Some(0)
         }
+        "price" => {
+            let item_text = match read_price_cli_input(args.get(2).map(String::as_str)) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return Some(1);
+                }
+            };
+            if item_text.trim().is_empty() {
+                eprintln!("No item text provided (clipboard is empty).");
+                return Some(1);
+            }
+            match send_daemon_rpc(json!({
+                "action": "price",
+                "item_text": item_text,
+            })) {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+                    Some(if ok { 0 } else { 1 })
+                }
+                Err(_) => {
+                    let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
+                    let league = resolve_league_with_hint(&cfg.price, "");
+                    let svc = PriceService::new(&cfg.price);
+                    let opts = default_price_options(&cfg.price);
+                    let est = svc
+                        .try_instant_economy_price(&item_text, &league)
+                        .unwrap_or_else(|| svc.price_item_live(&item_text, &league, opts));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&est).unwrap_or_default()
+                    );
+                    Some(if est.ok { 0 } else { 1 })
+                }
+            }
+        }
+        "validate-pricing" => {
+            let Some(path) = args.get(2) else {
+                eprintln!("Usage: poe2-pob-overlay validate-pricing <json_path>");
+                return Some(2);
+            };
+            let raw = if path == "-" {
+                let mut buf = String::new();
+                match std::io::stdin().read_to_string(&mut buf) {
+                    Ok(_) => buf,
+                    Err(e) => {
+                        eprintln!("Failed to read stdin: {e}");
+                        return Some(1);
+                    }
+                }
+            } else {
+                match fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Failed to read {path}: {e}");
+                        return Some(1);
+                    }
+                }
+            };
+            match crate::price::estimate_from_json_snapshot(&raw) {
+                Ok(out_json) => {
+                    println!("{out_json}");
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    Some(1)
+                }
+            }
+        }
         other => {
             eprintln!("Unknown command '{other}'. Run `poe2-pob-overlay --help`.");
             Some(2)
@@ -581,7 +714,249 @@ Usage:\n  \
     }
 }
 
-fn spawn_clipboard_watcher(engine: Arc<Mutex<PobEngine>>) {
+fn read_price_cli_input(arg: Option<&str>) -> Result<String, String> {
+    if let Some(a) = arg {
+        if a == "-" {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("Failed to read stdin: {e}"))?;
+            return Ok(buf);
+        }
+        if !a.contains('\n') && Path::new(a).is_file() {
+            return fs::read_to_string(a).map_err(|e| format!("Failed to read {a}: {e}"));
+        }
+        return Ok(a.to_string());
+    }
+
+    if !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        if std::io::stdin().read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
+            return Ok(buf);
+        }
+    }
+
+    let out = match Command::new("wl-paste")
+        .args(["--type", "text/plain"])
+        .output()
+    {
+        Ok(o) if o.status.success() && !o.stdout.is_empty() => o,
+        _ => Command::new("wl-paste").output().map_err(|e| {
+            format!(
+                "Failed to run wl-paste ({e}); pass item text, a file path, or pipe via stdin"
+            )
+        })?,
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "wl-paste exited with status {}: {}",
+            out.status,
+            stderr.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+struct PriceJob {
+    candidate_raw: String,
+    league: String,
+    options: PriceQueryOptions,
+    debounce_ms: u64,
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct PriceDispatcher {
+    tx: mpsc::Sender<PriceJob>,
+    generation: Arc<AtomicU64>,
+}
+
+impl PriceDispatcher {
+    fn enqueue(
+        &self,
+        candidate_raw: String,
+        league: String,
+        options: PriceQueryOptions,
+        debounce_ms: u64,
+    ) {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(PriceJob {
+            candidate_raw,
+            league,
+            options,
+            debounce_ms,
+            generation,
+        });
+    }
+
+    fn cancel_pending(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
+    let (tx, rx) = mpsc::channel::<PriceJob>();
+    let gen_counter = Arc::new(AtomicU64::new(0));
+    let worker_gen = gen_counter.clone();
+
+    thread::spawn(move || {
+        while let Ok(mut job) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                job = newer;
+            }
+            if worker_gen.load(Ordering::Acquire) != job.generation {
+                continue;
+            }
+            if job.debounce_ms > 0 {
+                let deadline = Instant::now() + Duration::from_millis(job.debounce_ms);
+                let mut superseded = false;
+                while Instant::now() < deadline {
+                    if worker_gen.load(Ordering::Acquire) != job.generation {
+                        superseded = true;
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                if superseded || worker_gen.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+            }
+            let est = price_svc.price_item_live(&job.candidate_raw, &job.league, job.options);
+            dispatch_ui(UiEvent::PriceUpdate {
+                candidate_raw: job.candidate_raw,
+                estimate: Box::new(est),
+            });
+        }
+    });
+
+    PriceDispatcher {
+        tx,
+        generation: gen_counter,
+    }
+}
+
+fn process_clipboard_text(
+    raw: &str,
+    last_text: &mut String,
+    last_time: &mut Option<Instant>,
+    engine: &Arc<Mutex<PobEngine>>,
+    price_svc: &Arc<PriceService>,
+    price_dispatcher: &PriceDispatcher,
+) {
+    let is_gear = is_poe_item(raw);
+    if !is_gear && !PriceService::is_priceable_clipboard(raw) {
+        return;
+    }
+
+    let now = Instant::now();
+    let is_dup = raw == last_text.as_str()
+        && last_time.is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+    if is_dup {
+        return;
+    }
+    *last_text = raw.to_string();
+    *last_time = Some(now);
+
+    if is_gear {
+        let (mut res, price_cfg, league) = {
+            let mut eng = lock_engine(engine);
+            reload_config_and_notify_ui(&mut eng);
+            let res = eng.compare(raw);
+            let price_cfg = eng.config.price.clone();
+            let league = if !res.character.last_league.trim().is_empty() {
+                resolve_league_with_hint(&price_cfg, &res.character.last_league)
+            } else {
+                resolve_active_league(&mut eng)
+            };
+            (res, price_cfg, league)
+        };
+
+        if price_cfg.enabled {
+            if let Some(est) = price_svc.try_instant_economy_price(raw, &league) {
+                price_dispatcher.cancel_pending();
+                res.price = Some(est);
+            } else if res.waystone.is_none() {
+                let default_opts = default_price_options(&price_cfg);
+                let mut placeholder =
+                    price_svc.build_loading_placeholder(raw, &league, &default_opts);
+                let is_unidentified = raw.lines().any(|l| l.trim() == "Unidentified");
+                if price_cfg.auto_price_rares && !is_unidentified {
+                    res.price = Some(placeholder);
+                    price_dispatcher.enqueue(
+                        raw.to_string(),
+                        league,
+                        default_opts,
+                        price_cfg.rare_debounce_ms,
+                    );
+                } else {
+                    price_dispatcher.cancel_pending();
+                    placeholder.loading = false;
+                    placeholder.ok = false;
+                    res.price = Some(placeholder);
+                }
+            } else {
+                price_dispatcher.cancel_pending();
+            }
+        }
+
+        dispatch_ui(UiEvent::Show(Box::new(res)));
+    } else {
+        let t0 = Instant::now();
+        let (price_cfg, league, sync_info, build_name) = {
+            let mut eng = lock_engine(engine);
+            reload_config_and_notify_ui(&mut eng);
+            let price_cfg = eng.config.price.clone();
+            let league = resolve_active_league(&mut eng);
+            let sync_info = eng.sync_info();
+            let build_name = eng.active_build_name();
+            (price_cfg, league, sync_info, build_name)
+        };
+        if price_cfg.enabled
+            && let Some(est) = price_svc.try_instant_economy_price(raw, &league)
+        {
+            price_dispatcher.cancel_pending();
+            let header = parse_item_header(raw);
+            let item_meta = ItemMeta {
+                item_name: header.name.clone(),
+                base_name: if header.base.is_empty() {
+                    header.name.clone()
+                } else {
+                    header.base.clone()
+                },
+                item_type: header.item_class.clone(),
+                rarity: header.rarity.clone(),
+                ..Default::default()
+            };
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let elapsed_ms = (t0.elapsed().as_secs_f64() * 10_000.0).round() / 10.0;
+            let res = ComparisonResult {
+                ok: true,
+                timestamp,
+                elapsed_ms,
+                build_name,
+                item_header: header,
+                item_meta,
+                candidate_raw: raw.to_string(),
+                sync_info,
+                price: Some(est),
+                price_only: true,
+                ..Default::default()
+            };
+            dispatch_ui(UiEvent::Show(Box::new(res)));
+        }
+    }
+}
+
+fn spawn_clipboard_watcher(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    price_dispatcher: PriceDispatcher,
+) {
     thread::spawn(move || {
         let mut last_text = String::new();
         let mut last_time: Option<Instant> = None;
@@ -645,24 +1020,14 @@ fn spawn_clipboard_watcher(engine: Arc<Mutex<PobEngine>>) {
                                         if buf.capacity() > 65536 {
                                             buf.shrink_to(8192);
                                         }
-                                        if is_poe_item(&raw) {
-                                            let now = Instant::now();
-                                            let is_dup = raw == last_text
-                                                && last_time.is_some_and(|t| {
-                                                    now.duration_since(t)
-                                                        < Duration::from_millis(500)
-                                                });
-                                            if !is_dup {
-                                                last_text = raw.clone();
-                                                last_time = Some(now);
-                                                let res = {
-                                                    let mut eng = lock_engine(&engine);
-                                                    reload_config_and_notify_ui(&mut eng);
-                                                    eng.compare(&raw)
-                                                };
-                                                dispatch_ui(UiEvent::Show(Box::new(res)));
-                                            }
-                                        }
+                                        process_clipboard_text(
+                                            &raw,
+                                            &mut last_text,
+                                            &mut last_time,
+                                            &engine,
+                                            &price_svc,
+                                            &price_dispatcher,
+                                        );
                                     } else {
                                         buf.clear();
                                         if buf.capacity() > 65536 {
@@ -695,7 +1060,11 @@ fn spawn_clipboard_watcher(engine: Arc<Mutex<PobEngine>>) {
     });
 }
 
-fn spawn_ui_action_worker(engine: Arc<Mutex<PobEngine>>, action_rx: mpsc::Receiver<UiAction>) {
+fn spawn_ui_action_worker(
+    engine: Arc<Mutex<PobEngine>>,
+    action_rx: mpsc::Receiver<UiAction>,
+    price_dispatcher: PriceDispatcher,
+) {
     thread::spawn(move || {
         while let Ok(act) = action_rx.recv() {
             match act {
@@ -763,12 +1132,60 @@ fn spawn_ui_action_worker(engine: Arc<Mutex<PobEngine>>, action_rx: mpsc::Receiv
                         });
                     }
                 }
+                UiAction::PriceItem {
+                    candidate_raw,
+                    options,
+                } => {
+                    let same_base = options.same_base;
+                    let instant_only = options.instant_only;
+                    let match_corrupted = options.match_corrupted;
+                    let clamped_ratio = PriceConfig::clamp_min_roll_ratio(options.min_roll_ratio);
+                    let league = {
+                        let mut eng = lock_engine(&engine);
+                        let league = resolve_active_league(&mut eng);
+                        eng.config.price.same_base_default = same_base;
+                        eng.config.price.instant_only_default = instant_only;
+                        eng.config.price.match_corrupted_default = match_corrupted;
+                        eng.config.price.default_min_roll_ratio = clamped_ratio;
+                        league
+                    };
+                    price_dispatcher.enqueue(candidate_raw, league, options, 0);
+                    if let Err(e) = AppConfig::persist_price_prefs(
+                        same_base,
+                        instant_only,
+                        match_corrupted,
+                        clamped_ratio,
+                    ) {
+                        eprintln!("Warning: failed to persist price preferences: {e}");
+                    }
+                }
+                UiAction::OpenUrl(url) => {
+                    if is_safe_trade_url(&url) {
+                        if let Ok(mut child) = Command::new("xdg-open")
+                            .arg(&url)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                        }
+                    } else {
+                        eprintln!("Refusing to open non-trade URL: {url}");
+                    }
+                }
             }
         }
     });
 }
 
-fn handle_control_connection(mut stream: UnixStream, engine: Arc<Mutex<PobEngine>>) {
+fn handle_control_connection(
+    mut stream: UnixStream,
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut raw = String::new();
@@ -890,6 +1307,48 @@ fn handle_control_connection(mut stream: UnixStream, engine: Arc<Mutex<PobEngine
             };
             serde_json::to_vec(&v).unwrap_or_default()
         }
+        "price" => {
+            let item_text = req
+                .get("item_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if item_text.trim().is_empty() {
+                br#"{"ok":false,"error":"missing item_text"}"#.to_vec()
+            } else {
+                let (price_cfg, league) = {
+                    let mut eng = lock_engine(&engine);
+                    reload_config_and_notify_ui(&mut eng);
+                    let cfg = eng.config.price.clone();
+                    let league = req
+                        .get("league")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| resolve_active_league(&mut eng));
+                    (cfg, league)
+                };
+                let opts: PriceQueryOptions = req
+                    .get("options")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(|| default_price_options(&price_cfg));
+                let est = if opts.custom_filters.is_none()
+                    && !opts.same_base
+                    && !opts.instant_only
+                    && !opts.match_corrupted
+                {
+                    price_svc
+                        .try_instant_economy_price(item_text, &league)
+                        .unwrap_or_else(|| price_svc.price_item_live(item_text, &league, opts))
+                } else {
+                    price_svc.price_item_live(item_text, &league, opts)
+                };
+                serde_json::to_vec(&est).unwrap_or_else(|e| {
+                    serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
+                        .unwrap_or_default()
+                })
+            }
+        }
         _ => {
             let item_text = req
                 .get("item_text")
@@ -902,11 +1361,30 @@ fn handle_control_connection(mut stream: UnixStream, engine: Arc<Mutex<PobEngine
             if !is_poe_item(item_text) {
                 br#"{"ok":false,"ignored":true}"#.to_vec()
             } else {
-                let res = {
+                let (mut res, price_cfg, league) = {
                     let mut eng = lock_engine(&engine);
                     reload_config_and_notify_ui(&mut eng);
-                    eng.compare(item_text)
+                    let res = eng.compare(item_text);
+                    let price_cfg = eng.config.price.clone();
+                    let league = if !res.character.last_league.trim().is_empty() {
+                        resolve_league_with_hint(&price_cfg, &res.character.last_league)
+                    } else {
+                        resolve_active_league(&mut eng)
+                    };
+                    (res, price_cfg, league)
                 };
+                if price_cfg.enabled {
+                    if let Some(est) = price_svc.try_instant_economy_price(item_text, &league) {
+                        res.price = Some(est);
+                    } else if res.waystone.is_none() {
+                        let opts = default_price_options(&price_cfg);
+                        let mut placeholder =
+                            price_svc.build_loading_placeholder(item_text, &league, &opts);
+                        placeholder.loading = false;
+                        placeholder.ok = false;
+                        res.price = Some(placeholder);
+                    }
+                }
                 let bytes = serde_json::to_vec(&res).unwrap_or_else(|e| {
                     serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
                         .unwrap_or_default()
@@ -922,7 +1400,7 @@ fn handle_control_connection(mut stream: UnixStream, engine: Arc<Mutex<PobEngine
     let _ = stream.write_all(&out_bytes);
 }
 
-fn spawn_control_socket(engine: Arc<Mutex<PobEngine>>) {
+fn spawn_control_socket(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceService>) {
     let sock_path = runtime_sock_path();
     thread::spawn(move || {
         if let Err(e) = prepare_sock_dir(&sock_path) {
@@ -952,9 +1430,10 @@ fn spawn_control_socket(engine: Arc<Mutex<PobEngine>>) {
                 continue;
             }
             let eng = engine.clone();
+            let psvc = price_svc.clone();
             thread::spawn(move || {
                 let _guard = SocketConnGuard;
-                handle_control_connection(stream, eng);
+                handle_control_connection(stream, eng, psvc);
             });
         }
     });
@@ -1033,15 +1512,24 @@ fn main() {
             }
         };
 
-        let (ui_cfg, sync_cfg, client_log, trade_port) = {
-            let eng = lock_engine(&engine);
+        let (ui_cfg, sync_cfg, price_cfg, active_league, client_log, trade_port) = {
+            let mut eng = lock_engine(&engine);
+            let league = resolve_active_league(&mut eng);
             (
                 eng.config.ui.clone(),
                 eng.config.sync.clone(),
+                eng.config.price.clone(),
+                league,
                 eng.config.resolve_client_log(),
                 trade_http::resolve_port(&eng.config),
             )
         };
+
+        let price_svc = Arc::new(PriceService::new(&price_cfg));
+        if price_cfg.enabled {
+            PriceService::warm_cache_async(price_svc.clone(), active_league);
+        }
+        let price_dispatcher = spawn_price_worker(price_svc.clone());
 
         let (action_tx, action_rx) = mpsc::channel::<UiAction>();
         let ui = OverlayUi::build(app, &ui_cfg, action_tx);
@@ -1108,10 +1596,14 @@ fn main() {
         }
 
         spawn_config_watcher(engine.clone());
-        spawn_clipboard_watcher(engine.clone());
-        spawn_ui_action_worker(engine.clone(), action_rx);
-        trade_http::spawn_trade_http_server(engine.clone(), trade_port);
-        spawn_control_socket(engine);
+        spawn_clipboard_watcher(
+            engine.clone(),
+            price_svc.clone(),
+            price_dispatcher.clone(),
+        );
+        spawn_ui_action_worker(engine.clone(), action_rx, price_dispatcher);
+        trade_http::spawn_trade_http_server(engine.clone(), price_svc.clone(), trade_port);
+        spawn_control_socket(engine, price_svc);
     });
 
     let prog = args.first().map(String::as_str).unwrap_or("poe2-pob-overlay");

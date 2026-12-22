@@ -1,16 +1,16 @@
 [Unit]
 Description=Path of Exile 2 fullscreen Wayland overlay HUD (Rust + PoB 2)
-Documentation=https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2
+Documentation=https://github.com/mak8427/poe2-pob-overlay
 After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
 Type=simple
 
-# Standalone vendored PoB 2 LuaJIT bridge installed by ./install.sh
+# Standalone vendored PoB 2 LuaJIT bridge installed by ./install.sh (or distro package)
 Environment=POB_BRIDGE_LUA=%h/.local/share/poe2-pob-overlay/lua/pob_bridge.lua
 
-# Auto-detected by poe2-pob-overlay on Arch, Fedora, Ubuntu/Debian, and Flatpak.
+# Auto-detected by poe2-pob-overlay on Arch, Fedora, Ubuntu/Debian, openSUSE, NixOS, and Flatpak.
 # Uncomment and adjust only if you use a custom install path:
 #
 # Path of Building 2 runtime directory (default checks ~/.local/share/RustyPathOfBuilding2,

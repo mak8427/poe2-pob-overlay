@@ -1,0 +1,127 @@
+{
+  description = "Fullscreen Wayland overlay HUD for Path of Exile 2 powered by Path of Building 2";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+
+  outputs = { self, nixpkgs }:
+    let
+      supportedSystems = [ "x86_64-linux" "aarch64-linux" ];
+      forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
+      pkgsFor = system: nixpkgs.legacyPackages.${system};
+    in
+    {
+      packages = forAllSystems (system:
+        let
+          pkgs = pkgsFor system;
+          runtimeDeps = with pkgs; [
+            luajit
+            wl-clipboard
+            curl
+            gawk
+            xdg-utils
+          ];
+          poe2-pob-overlay = pkgs.rustPlatform.buildRustPackage {
+            pname = "poe2-pob-overlay";
+            version = "0.5.0";
+
+            src = pkgs.lib.cleanSource ./.;
+
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+
+            nativeBuildInputs = with pkgs; [
+              pkg-config
+              wrapGAppsHook4
+            ];
+
+            buildInputs = with pkgs; [
+              gtk4
+              gtk4-layer-shell
+              luajit
+              zlib
+            ];
+
+            postInstall = ''
+              install -Dm644 lua/pob_bridge.lua "$out/share/poe2-pob-overlay/lua/pob_bridge.lua"
+              install -Dm644 lua/json.lua       "$out/share/poe2-pob-overlay/lua/json.lua"
+              install -Dm644 LICENSE            "$out/share/licenses/poe2-pob-overlay/LICENSE"
+
+              mkdir -p "$out/share/applications" "$out/share/systemd/user"
+              sed "s|^Exec=.*|Exec=$out/bin/poe2-pob-overlay trade-setup|" \
+                packaging/poe2-pob-overlay-trade.desktop \
+                > "$out/share/applications/poe2-pob-overlay-trade.desktop"
+
+              sed \
+                -e "s|^Environment=POB_BRIDGE_LUA=.*|Environment=POB_BRIDGE_LUA=$out/share/poe2-pob-overlay/lua/pob_bridge.lua|" \
+                -e "s|^ExecStart=.*|ExecStart=$out/bin/poe2-pob-overlay|" \
+                packaging/poe2-pob-overlay.service \
+                > "$out/share/systemd/user/poe2-pob-overlay.service"
+            '';
+
+            preFixup = ''
+              gappsWrapperArgs+=(
+                --set-default POB_BRIDGE_LUA "$out/share/poe2-pob-overlay/lua/pob_bridge.lua"
+                --set-default POB_MCP_LUAJIT "${pkgs.luajit}/bin/luajit"
+                --set-default POB_MCP_ZLIB_PATH "${pkgs.zlib}/lib/libz.so.1"
+                --prefix PATH : "${pkgs.lib.makeBinPath runtimeDeps}"
+              )
+            '';
+
+            meta = with pkgs.lib; {
+              description = "Fullscreen Wayland overlay HUD for Path of Exile 2 powered by Path of Building 2";
+              homepage = "https://github.com/mak8427/poe2-pob-overlay";
+              license = licenses.mit;
+              platforms = platforms.linux;
+              mainProgram = "poe2-pob-overlay";
+            };
+          };
+        in
+        {
+          inherit poe2-pob-overlay;
+          default = poe2-pob-overlay;
+        });
+
+      apps = forAllSystems (system: {
+        default = {
+          type = "app";
+          program = "${self.packages.${system}.default}/bin/poe2-pob-overlay";
+        };
+      });
+
+      devShells = forAllSystems (system:
+        let
+          pkgs = pkgsFor system;
+        in
+        {
+          default = pkgs.mkShell {
+            inputsFrom = [ self.packages.${system}.default ];
+
+            packages = with pkgs; [
+              cargo
+              rustc
+              rustfmt
+              clippy
+              pkg-config
+              gtk4
+              gtk4-layer-shell
+              luajit
+              wl-clipboard
+              zlib
+              curl
+              gawk
+              xdg-utils
+            ];
+
+            POB_MCP_LUAJIT = "${pkgs.luajit}/bin/luajit";
+            POB_MCP_ZLIB_PATH = "${pkgs.zlib}/lib/libz.so.1";
+
+            shellHook = ''
+              export POB_BRIDGE_LUA="$PWD/lua/pob_bridge.lua"
+            '';
+          };
+        });
+    };
+}

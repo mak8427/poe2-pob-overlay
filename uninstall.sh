@@ -2,11 +2,13 @@
 set -euo pipefail
 
 # poe2-pob-overlay uninstaller
-# Safely stops and removes the service, binary, and standalone Lua bridge.
+# Safely stops and removes the service, binary, desktop launcher, and standalone Lua bridge.
 # Preserves ~/.config/poe2-pob-overlay unless --purge is passed.
 
 BIN_PATH="${XDG_BIN_HOME:-$HOME/.local/bin}/poe2-pob-overlay"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/poe2-pob-overlay"
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+DESKTOP_PATH="$APPS_DIR/poe2-pob-overlay-trade.desktop"
 STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pob-compare"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/poe2-pob-overlay"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/poe2-pob-overlay"
@@ -40,7 +42,7 @@ usage() {
   cat <<EOF
 Usage: ./uninstall.sh [OPTIONS]
 
-Remove poe2-pob-overlay binary, standalone Lua bridge, and systemd user service.
+Remove poe2-pob-overlay binary, standalone Lua bridge, desktop launcher, and systemd user service.
 
 Options:
   --purge     Also delete user config (~/.config/poe2-pob-overlay),
@@ -83,6 +85,14 @@ if [[ -f "$SERVICE_PATH" ]]; then
   fi
 fi
 
+if [[ -f "$DESKTOP_PATH" ]]; then
+  rm -f "$DESKTOP_PATH"
+  ok "Removed $DESKTOP_PATH"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+  fi
+fi
+
 if [[ -f "$BIN_PATH" ]]; then
   rm -f "$BIN_PATH"
   ok "Removed $BIN_PATH"
@@ -113,9 +123,9 @@ if [[ "$PURGE" -eq 1 ]]; then
 else
   printf '\n'
   note "Kept user configuration and cache (pass --purge to remove them too):"
-  [[ -d "$CONFIG_DIR" ]] && printf '    %s\n' "$CONFIG_DIR"
-  [[ -d "$CACHE_DIR"  ]] && printf '    %s\n' "$CACHE_DIR"
-  [[ -d "$STATE_DIR"  ]] && printf '    %s\n' "$STATE_DIR"
+  [[ -d "$CONFIG_DIR" ]] && printf '    %s\n' "$CONFIG_DIR" || true
+  [[ -d "$CACHE_DIR"  ]] && printf '    %s\n' "$CACHE_DIR" || true
+  [[ -d "$STATE_DIR"  ]] && printf '    %s\n' "$STATE_DIR" || true
 fi
 
 printf '\n%s%sUninstall complete.%s\n' "$C_GREEN" "$C_BOLD" "$C_RESET"

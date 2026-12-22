@@ -1523,6 +1523,8 @@ impl PobEngine {
             guide_progress: self.current_guide_progress(),
             sync_info: self.sync_info(),
             waystone: None,
+            price: None,
+            price_only: false,
         })
     }
 }

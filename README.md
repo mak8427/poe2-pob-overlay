@@ -1,14 +1,15 @@
 # ⚡ poe2-pob-overlay
 
-A **0.5-second fullscreen Wayland HUD** for **Path of Exile 2** powered by your real **Path of Building 2** calculation engine — with live GGG character auto-sync, build guide progression tracking, and a 1-click Firefox Trade Batch Ranker.
+A **0.5-second fullscreen Wayland HUD** for **Path of Exile 2** powered by your real **Path of Building 2** calculation engine — with live GGG character auto-sync, an anti-price-fixer **In-Game Market Price Checker**, build guide progression tracking, and a 1-click Firefox Trade Batch Ranker.
 
-Hover any item in-game, press **`Ctrl+C`** (or **`Alt+Ctrl+C`** for mod tiers), and immediately see exact DPS, EHP, Max Hit, resist cap, and guide-fit deltas right on top of your fullscreen game without alt-tabbing.
+Hover any item in-game, press **`Ctrl+C`** (or **`Alt+Ctrl+C`** for mod tiers), and immediately see exact DPS, EHP, Max Hit, resist cap, guide-fit deltas, and live market fair value right on top of your fullscreen game without alt-tabbing.
 
 ---
 
 ## What It Does
 
-- **Instant Fullscreen Wayland Overlay (`gtk4-layer-shell`)** — Renders above fullscreen Path of Exile 2 on Wayland compositors (Niri, Hyprland, Sway, River, etc.) using your real Path of Building 2 LuaJIT engine.
+- **Instant Fullscreen Wayland Overlay (`gtk4-layer-shell`)** — Renders above fullscreen Path of Exile 2 on Wayland compositors (Niri, Hyprland, Sway, River, KDE Plasma Wayland, etc.) using your real Path of Building 2 LuaJIT engine.
+- **In-Game Market Price Checker (v0.5.0)** — Instant **`<1 ms`** economy pricing for Currency, Uniques, Runes, Soul Cores, Essences, Fragments, and Uncut Gems (`poe.ninja` + `poe2scout`) with auto-synced live Divine/Chaos rates, plus non-blocking two-phase async rare pricing on `Ctrl+C` (`💰 Pricing…` pill → live Quick-Sell / Fair Value / Patient range + **`💰 SELL!`** callout on valuable downgrades) and an anti-price-fixer estimator in the **`💰 Price`** tab.
 - **Live GGG Character Auto-Sync** — Reads your PoB 2 OAuth session once and automatically refreshes your gear, gems, and passive tree from the official PoE 2 API every time you change zones or level up (`Client.txt` watcher).
 - **Multi-Provider Build Guide Tracking** — Attach any **Maxroll**, **`pobb.in`**, **`poe.ninja`**, **`poe2db.tw`**, **Mobalytics `.build`**, or local PoB **`.xml`** guide. Tracks passive tree progression, gem links, and slot affix fit across leveling/endgame stages.
 - **1-Click Firefox PoE 2 Trade Batch Ranker** — Evaluates all loaded listings on `pathofexile.com/trade2` against your live PoB 2 character in chunked LuaJIT passes, stamps inline **`★ GOD / S / A / B / C / SKIP`** badges onto the page, and opens a floating Tier List drawer with instant (<5 ms) client-side re-sorting, multi-slot Focus Skill switching, `Q20+R` normalization, and `Auto` scroll-watch (100% ToS-safe: reads only already-loaded page DOM, zero extra requests to GGG).
@@ -18,47 +19,36 @@ Hover any item in-game, press **`Ctrl+C`** (or **`Alt+Ctrl+C`** for mod tiers), 
 
 ---
 
-## Quick Start (5-Minute Setup)
+## Quick Start (1-Command Install)
 
-### Step 1: Prerequisites
-
-You need:
-1. A **Wayland compositor** supporting `wlr-layer-shell` (Niri, Hyprland, Sway, River, Wayfire, etc.).
-2. **Path of Building 2 for Linux** (native [Rusty Path of Building 2](https://github.com/meehl/rusty-path-of-building/releases)):
-   - **Arch / CachyOS / Omarchy (AUR):** `yay -S rusty-path-of-building-2-bin`
-   - **Flatpak (any distro):** `flatpak install flathub community.pathofbuilding.PathOfBuilding2`
-3. **System packages** (installed automatically if you run `./install.sh --install-deps`):
-
-| Distro | Packages |
-|---|---|
-| **Arch / CachyOS / Omarchy** | `sudo pacman -S --needed luajit gtk4 gtk4-layer-shell wl-clipboard curl zlib pkgconf rust` |
-| **Fedora** | `sudo dnf install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc cargo rust` |
-| **Ubuntu / Debian** | `sudo apt-get update && sudo apt-get install -y luajit libgtk-4-dev libgtk4-layer-shell-dev wl-clipboard curl zlib1g-dev pkg-config build-essential` + **Rust >= 1.85** via [rustup](https://rustup.rs) |
-
-> **Note (Rust >= 1.85):** `poe2-pob-overlay` uses Rust edition 2024 (`rustc >= 1.85`). On **Ubuntu 24.04** and **Debian 12**, the distro `rustc` package is older than 1.85 — install an up-to-date toolchain with `rustup` (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`) before running `./install.sh`.
-
----
-
-### Step 2: One-Command Install
-
-Clone the repository and run the installer:
+### One-Liner (Arch, Fedora, Ubuntu/Debian, openSUSE)
 
 ```bash
-git clone https://github.com/mak8427/poe2-pob-overlay.git
-cd poe2-pob-overlay
-./install.sh --install-deps
+git clone https://github.com/mak8427/poe2-pob-overlay.git && cd poe2-pob-overlay && ./install.sh --install-deps
 ```
 
-*(Already have the dependencies installed? Just run `./install.sh`.)*
+*(Unattended / scripted install: append `--yes --install-rustup --add-path`. Already have dependencies installed? Run `./install.sh`.)*
 
-What `./install.sh` does:
-1. Verifies required packages and detects your PoB 2 installation.
-2. Compiles an optimized release binary (`cargo build --release`).
-3. Installs the binary to `~/.local/bin/poe2-pob-overlay`.
-4. Installs the standalone PoB 2 LuaJIT bridge to `~/.local/share/poe2-pob-overlay/lua/`.
-5. Installs, enables, and starts `~/.config/systemd/user/poe2-pob-overlay.service`.
+### Platform & Distro Matrix
 
-Verify everything is running:
+| Platform / Distro | Recommended Install | Path of Building 2 | Notes |
+|---|---|---|---|
+| **Arch / CachyOS / Omarchy** | `./install.sh --install-deps` *(or `packaging/PKGBUILD` via `makepkg -si`)* | `yay -S rusty-path-of-building-2-bin` | Native `pacman` packages + AUR-ready `PKGBUILD` |
+| **Fedora / Bazzite (Atomic)** | Fedora: `./install.sh --install-deps`<br>Bazzite: `nix run` or Fedora Distrobox | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Uses `dnf` on Fedora; detects `rpm-ostree` on Atomic/Bazzite |
+| **Ubuntu / Debian / Pop!_OS / Mint** | `./install.sh --install-deps` *(auto-offers `rustup` >= 1.85; add `--yes` for unattended)* | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Auto-bootstraps Rust >= 1.85 (`edition = "2024"`) via `rustup` |
+| **openSUSE (Tumbleweed / Leap)** | `./install.sh --install-deps` | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Uses `zypper` + auto-`rustup` on Leap if `rustc < 1.85` |
+| **NixOS** | `nix run github:mak8427/poe2-pob-overlay` *(or `nix profile install` / `nix develop`)* | Flatpak or local PoB 2 checkout | Ships first-class [`flake.nix`](flake.nix) with GTK4 + LuaJIT wrapped |
+| **Windows 10 / 11** | **Not native yet in v0.5.0** — see [`docs/WINDOWS.md`](docs/WINDOWS.md) | Official Windows PoB 2 | WSL2 Trade Ranker/CLI guide & `v0.6.0` native Windows blueprint |
+
+> **Wayland requirement:** The fullscreen in-game HUD uses `wlr-layer-shell` (**Niri, Hyprland, Sway, River, Wayfire, KDE Plasma Wayland**). `./install.sh` detects your compositor upfront — GNOME (Mutter) and X11 sessions are warned before compiling, while CLI pricing and the Firefox Trade Ranker still work there.
+
+### What `./install.sh --install-deps` Automates
+
+1. **Compositor & dependency check** — Detects your Wayland compositor upfront, installs system packages (`pacman`/`dnf`/`apt`/`zypper`), and offers/bootstraps **Rust >= 1.85** via `rustup` when needed.
+2. **PoB 2 & Steam `Client.txt` auto-discovery** — Detects native & Flatpak PoB 2, parses Steam's **`libraryfolders.vdf`**, and checks Flatpak Steam, Lutris, Heroic, and secondary mounts (`/mnt/*`, `/run/media/*/*`), automatically writing `[sync] client_log_path` to `~/.config/poe2-pob-overlay/config.toml` when PoE 2 lives on a secondary drive.
+3. **Build, service & launcher setup** — Compiles `cargo build --release`, installs `~/.local/bin/poe2-pob-overlay`, `~/.local/share/poe2-pob-overlay/lua/`, enables & starts `poe2-pob-overlay.service`, installs the **`PoE 2 Trade Ranker Setup`** app launcher entry (`~/.local/share/applications/poe2-pob-overlay-trade.desktop`), and checks your shell `$PATH`.
+
+Verify everything is green:
 
 ```bash
 poe2-pob-overlay doctor
@@ -67,7 +57,7 @@ poe2-pob-overlay status
 
 ---
 
-### Step 3: Connect Your PoE 2 Character (One-Time)
+### Step 2: Connect Your PoE 2 Character (One-Time)
 
 1. Open **Path of Building 2**.
 2. Go to **Import/Export Build** → click **Authorize with Path of Exile** and sign in.
@@ -79,7 +69,7 @@ poe2-pob-overlay status
 
 ---
 
-### Step 4: Attach a Build Guide (Optional)
+### Step 3: Attach a Build Guide (Optional)
 
 Attach any build guide URL or local file to your active build (or to a specific build name):
 
@@ -101,9 +91,9 @@ The guide hot-reloads immediately into the running daemon and auto-selects the s
 
 ---
 
-### Step 5: Install the 1-Click Firefox Trade Ranker
+### Step 4: Install the 1-Click Firefox Trade Ranker
 
-Open the built-in setup page:
+Launch **`PoE 2 Trade Ranker Setup`** straight from your desktop app launcher, or run:
 
 ```bash
 poe2-pob-overlay trade-setup
@@ -123,7 +113,7 @@ poe2-pob-overlay trade-setup
 
 | Keybind in PoE 2 | What You Get |
 |---|---|
-| **`Ctrl+C`** | Standard PoE 2 item or **Waystone** copy — instant PoB 2 DPS, EHP, Max Hit, Q20 potential, resist caps, or Waystone risk card |
+| **`Ctrl+C`** | Standard PoE 2 item, currency/economy item, or **Waystone** copy — instant PoB 2 DPS, EHP, Max Hit, Q20 potential, `<1 ms` economy pricing (Currency, Uniques, Runes, Soul Cores, Essences, Fragments, Gems), debounced live rare pricing, or Waystone risk card |
 | **`Alt+Ctrl+C`** | Advanced PoE 2 item copy — includes exact **mod tiers (`T1`/`T2`)**, roll `%`, and affix breakdown |
 
 ### HUD Controls & Glance Language
@@ -145,7 +135,8 @@ Header controls (left to right):
 
 Action button & tabs:
 - **`Equip`** — Equips the candidate item directly into your active PoB 2 `.xml` build and saves it, so the very next drop you check compares against your newly equipped item!
-- **`Summary`** — Headline DPS, EHP, Max Hit, resist cap changes, blockers, **`✦ Potential (Q20 + Iron Rune)`** callout on uncrafted gear, top ranked affixes, and single-line guide fit.
+- **`Summary`** — Headline DPS, EHP, Max Hit, resist cap changes, blockers, **`✦ Potential (Q20 + Iron Rune)`** callout on uncrafted gear, top ranked affixes, single-line guide fit, live market price pill (`💰 Pricing…` → live fair value), and a **`💰 SELL!`** callout whenever a PoB downgrade is still worth selling on Trade.
+- **`💰 Price`** — Live market pricing dashboard with Quick-Sell / Fair Value / Patient price bands, visual price distribution histogram, anti-price-fixer detection (**seller account dedup**, binding **Instant Buyout vs In-Person** weighting, **survival age decay**, **Log-MAD outlier rejection**, and **similarity-weighted k-NN + Theil-Sen regression adjustment**), toggleable mod filters, **`Same Base`** / **`Instant Only`** / **`Corrupted`** / roll `%` switches (remembered automatically when you click **`↻ Re-price`**), and **`↗ Open on Trade`**.
 - **`Breakdown`** — Per-skill DPS breakdown, all ranked affixes, defense & resist deltas, and pinned build stats.
 - **`Full PoB`** — Deep PoB 2 stat comparison table.
 - **`Guide` / `Guide ★`** — Current build guide stage (with wrapping stage selector pills), slot affix fit, passive tree progress, and gem setup check.
@@ -155,7 +146,7 @@ Action button & tabs:
 When you click **`⚡ PoB Rank`** on a PoE 2 Trade search page:
 - Every loaded listing gets an inline **`★ GOD / S / A / B / C / SKIP`** badge with DPS/EHP delta, resist summary, and listing freshness (`INSTANT`, `HOT`, `FRESH`, `RECENT`, `STALE`, `AFK`). **`★ GOD`** (prismatic violet-gold) fires only for genuine dominant outliers or massive blocker-free upgrades.
 - **Skill Focus Dropdown** — Rank by `Main Skill`, any specific skill on your build (e.g. `Shield Wall`), `Combo Total DPS`, or `Tank / EHP` — re-ranks instantaneously (<5 ms) client-side.
-- **Sort Pills & `1 Div = N Ex`** — Switch between `Overall`, `DPS`, `EHP`, and `Value/Ex`, or adjust your live Divine→Exalt exchange rate with zero extra HTTP requests.
+- **Sort Pills & `1 Div = N Ex`** — Switch between `Overall`, `DPS`, `EHP`, and `Value/Ex`. Divine and Chaos→Exalt rates auto-sync from live league economy data (`poe.ninja` / `poe2scout`, falling back to `config.toml` when offline), and you can still override `1 Div = N Ex` client-side with zero extra HTTP requests.
 - **`Q20+R` Pill** — Simulates Q20 + Iron Runes on uncrafted trade items before ranking.
 - **`Auto` Pill** — Watches the Trade page as you scroll and automatically ranks newly loaded rows live.
 - **`≤24h` Pill** — Filter out AFK sellers and stale listings older than 24 hours.
@@ -171,6 +162,8 @@ When you click **`⚡ PoB Rank`** on a PoE 2 Trade search page:
 poe2-pob-overlay                                      # Run daemon + Wayland HUD in foreground
 poe2-pob-overlay status                               # Show active build, profile, guide & sync status
 poe2-pob-overlay sync                                 # Sync live character from GGG API right now
+poe2-pob-overlay price [item|file|-]                  # Price check clipboard item (or arg/file/stdin) as JSON
+poe2-pob-overlay validate-pricing <json_path>         # Run offline Rust pricing estimator on a JSON snapshot
 poe2-pob-overlay set-guide <url|path> [build_match]   # Attach a build guide (hot-reloads)
 poe2-pob-overlay preset <balanced|tank|dps|speed> [build_match]  # Change scoring preset
 poe2-pob-overlay theme <poe2|noctalia|obsidian>       # Change HUD visual theme (live hot-reload)
@@ -224,13 +217,25 @@ auto_sync = true
 sync_on_startup = true
 cooldown_secs = 20
 zone_settle_ms = 2500
-# Uncomment if Steam/PoE 2 is on a secondary drive:
+# Auto-populated by ./install.sh when PoE 2 is on a secondary Steam SSD, Lutris, or Heroic:
 # client_log_path = "/mnt/games/SteamLibrary/steamapps/common/Path of Exile 2/logs/Client.txt"
 
 [trade]
 port = 47621
-divine_exalt_rate = 100.0
-chaos_exalt_rate = 3.0
+divine_exalt_rate = 100.0   # Offline fallback (auto-synced live when online)
+chaos_exalt_rate = 3.0      # Offline fallback (auto-synced live when online)
+
+[price]
+enabled = true
+auto_price_rares = true         # Debounced live Trade comps on rare Ctrl+C
+rare_debounce_ms = 900          # Wait before querying GGG Trade API (superseded by rapid Ctrl+C)
+default_min_roll_ratio = 0.75   # Default minimum roll filter ratio for rare comps (0.50..=0.95)
+instant_only_default = false    # false = Instant Buyout + In-Person; true = Instant Buyout only
+same_base_default = false       # Restrict rare comparables to the exact same base item by default
+match_corrupted_default = false # Match item's corrupted state in Trade queries by default
+# Toggling Same Base / Instant Only / Corrupted / roll % and clicking Re-price remembers these automatically.
+# Optional explicit league override (auto-detected from active PoB build when omitted):
+# league = "Conquerors of Wraeclast"
 
 [waystone]
 # Optional extra Waystone mod substrings to always flag as BRICK:
@@ -287,7 +292,7 @@ bind = SUPER ALT, S, exec, poe2-pob-overlay sync
 ## Troubleshooting FAQ
 
 ### The overlay doesn't appear or shows behind Path of Exile 2
-- **Wayland vs. X11:** `poe2-pob-overlay` uses `gtk4-layer-shell` on the `Overlay` layer, which requires a Wayland compositor supporting `wlr-layer-shell` (Niri, Hyprland, Sway, River). GNOME (Mutter) and X11 sessions do not support `wlr-layer-shell`.
+- **Wayland vs. X11:** `poe2-pob-overlay` uses `gtk4-layer-shell` on the `Overlay` layer, which requires a Wayland compositor supporting `wlr-layer-shell` (Niri, Hyprland, Sway, River, KDE Plasma Wayland). GNOME (Mutter) and X11 sessions do not support `wlr-layer-shell`.
 - **Multi-monitor setups:** If the HUD appears on the wrong screen, find your game monitor's connector name (`niri msg outputs`, `hyprctl monitors`, or `wlr-randr`) and set `monitor = "DP-1"` under `[ui]` in `~/.config/poe2-pob-overlay/config.toml`, then run `poe2-pob-overlay reload-ui`.
 - **Gamescope:** If you launch PoE 2 inside nested `gamescope -f`, make sure Gamescope isn't capturing the overlay or run PoE 2 in Borderless Windowed / native Wayland fullscreen on your compositor.
 - **Clipboard watcher:** Make sure `wl-clipboard` is installed (`which wl-paste`). Test by pressing `Ctrl+C` on an item and running `wl-paste` in a terminal — it should print `Item Class: ...`.
@@ -298,12 +303,9 @@ bind = SUPER ALT, S, exec, poe2-pob-overlay sync
 - If you have multiple characters in the same league and the wrong one matches, set `character_name = "ExactCharName"` under `[default_profile]` or `[[profiles]]` in `config.toml`.
 
 ### Auto-sync doesn't trigger when changing zones (Custom Steam Library)
-By default, `poe2-pob-overlay` searches:
-- `~/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt`
-- `~/.steam/steam/steamapps/common/Path of Exile 2/logs/Client.txt`
-- `~/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt`
+`./install.sh` automatically parses Steam's `libraryfolders.vdf` and scans Flatpak Steam, Lutris, Heroic, and `/mnt/*` / `/run/media/*/*`, saving `[sync] client_log_path` into `~/.config/poe2-pob-overlay/config.toml` whenever PoE 2 is on a secondary drive.
 
-If PoE 2 is installed in a custom Steam library (e.g. a second SSD), set it explicitly in `~/.config/poe2-pob-overlay/config.toml`:
+If your drive was unmounted during installation (or PoE 2 hadn't been launched once yet to create `Client.txt`), set it explicitly in `~/.config/poe2-pob-overlay/config.toml`:
 
 ```toml
 [sync]
@@ -348,6 +350,7 @@ src/
 ├── guide.rs           # Maxroll, pobb.in, poe.ninja, poe2db.tw, Mobalytics & XML guides
 ├── sync.rs            # GGG OAuth token refresh & live character XML sync
 ├── trade_http.rs      # Localhost Trade Ranker HTTP server & bookmarklet builder
+├── price/             # Economy cache (poe.ninja/poe2scout), trade2 comps & anti-fixer estimator
 ├── pob/               # LuaJIT bridge, item/rune normalizer, scoring & Waystone scanner
 └── ui/                # GTK4 + gtk4-layer-shell Wayland HUD, themes & [VS] diffing
 assets/
@@ -357,7 +360,14 @@ lua/
 ├── pob_bridge.lua     # Standalone headless Path of Building 2 LuaJIT RPC bridge
 └── json.lua           # Bundled LuaJIT 5.1 JSON encoder/decoder
 packaging/
-└── poe2-pob-overlay.service
+├── poe2-pob-overlay.service       # systemd --user service unit
+├── poe2-pob-overlay-trade.desktop # Desktop launcher for 1-click Trade Ranker setup
+└── PKGBUILD                       # Arch Linux / AUR package recipe (v0.5.0)
+docs/
+└── WINDOWS.md         # Honest Windows status, WSL2 guide & v0.6.0 native porting blueprint
+flake.nix              # NixOS package + devShell flake
+install.sh             # Cross-distro zero-friction installer
+uninstall.sh           # Clean uninstaller (--purge optional)
 ```
 
 ## License & Credits

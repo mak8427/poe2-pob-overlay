@@ -224,6 +224,52 @@ pub struct WaystoneConfig {
     pub danger_mods: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PriceConfig {
+    pub enabled: bool,
+    /// Auto-query live Trade comps on Ctrl+C for rare items (debounced & rate-limited).
+    /// Currency, Uniques, Runes, Essences, etc. are always priced locally in <1 ms.
+    pub auto_price_rares: bool,
+    /// Debounce delay in ms before querying GGG Trade API on rare Ctrl+C.
+    pub rare_debounce_ms: u64,
+    /// Default min-roll ratio for rare mod filters (e.g. 0.75 = 75% of item's roll).
+    pub default_min_roll_ratio: f64,
+    /// Prefer Instant Buyout only by default (false = Instant Buyout + In-Person).
+    pub instant_only_default: bool,
+    /// Restrict rare comparables to the exact same base item by default.
+    pub same_base_default: bool,
+    /// Match item's corrupted state in Trade queries by default.
+    pub match_corrupted_default: bool,
+    /// Optional explicit league override (None = auto-detect from PoB build / live league).
+    pub league: Option<String>,
+}
+
+impl Default for PriceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_price_rares: true,
+            rare_debounce_ms: 900,
+            default_min_roll_ratio: 0.75,
+            instant_only_default: false,
+            same_base_default: false,
+            match_corrupted_default: false,
+            league: None,
+        }
+    }
+}
+
+impl PriceConfig {
+    pub fn clamp_min_roll_ratio(ratio: f64) -> f64 {
+        if ratio.is_finite() {
+            ratio.clamp(0.50, 0.95)
+        } else {
+            0.75
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -234,6 +280,8 @@ pub struct AppConfig {
     pub trade: TradeConfig,
     #[serde(default)]
     pub waystone: WaystoneConfig,
+    #[serde(default)]
+    pub price: PriceConfig,
     pub default_profile: BuildProfile,
     #[serde(default)]
     pub profiles: Vec<BuildProfile>,
@@ -326,6 +374,43 @@ impl AppConfig {
         fs::write(&tmp_path, format!("{header}{body}"))?;
         fs::rename(&tmp_path, &path)?;
         Ok(())
+    }
+
+    /// Safely persist the user's price-check filter preferences into `config.toml`.
+    /// Returns `Ok(true)` if the file was written, `Ok(false)` if unchanged, or `Err`
+    /// if an existing `config.toml` cannot be parsed (never overwriting malformed config).
+    pub fn persist_price_prefs(
+        same_base: bool,
+        instant_only: bool,
+        match_corrupted: bool,
+        min_roll_ratio: f64,
+    ) -> Result<bool> {
+        let (mut cfg, existed) = match Self::try_load() {
+            Ok((cfg, _)) => (cfg, true),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                (Self::default(), false)
+            }
+            Err(e) => return Err(e),
+        };
+
+        let clamped_ratio = PriceConfig::clamp_min_roll_ratio(min_roll_ratio);
+        let unchanged = cfg.price.same_base_default == same_base
+            && cfg.price.instant_only_default == instant_only
+            && cfg.price.match_corrupted_default == match_corrupted
+            && (cfg.price.default_min_roll_ratio - clamped_ratio).abs() < 1e-6;
+        if existed && unchanged {
+            return Ok(false);
+        }
+
+        cfg.price.same_base_default = same_base;
+        cfg.price.instant_only_default = instant_only;
+        cfg.price.match_corrupted_default = match_corrupted;
+        cfg.price.default_min_roll_ratio = clamped_ratio;
+        cfg.save()?;
+        Ok(true)
     }
 
     pub fn profile_for_build(&self, build_name: &str) -> BuildProfile {
@@ -499,6 +584,33 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ConfigEnvGuard {
+        path: PathBuf,
+    }
+
+    impl ConfigEnvGuard {
+        fn new(path: PathBuf) -> Self {
+            // SAFETY: serialized by ENV_LOCK across all tests in this module.
+            unsafe {
+                env::set_var("POE2_OVERLAY_CONFIG", &path);
+            }
+            Self { path }
+        }
+    }
+
+    impl Drop for ConfigEnvGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+            // SAFETY: serialized by ENV_LOCK across all tests in this module.
+            unsafe {
+                env::remove_var("POE2_OVERLAY_CONFIG");
+            }
+        }
+    }
 
     #[test]
     fn profile_prefers_exact_then_longest_substring() {
@@ -527,24 +639,102 @@ mod tests {
 
     #[test]
     fn corrupt_config_is_not_overwritten() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = env::temp_dir().join(format!(
             "poe2_overlay_test_cfg_{}.toml",
             std::process::id()
         ));
         let bad = "this is [not valid toml ===\n";
         fs::write(&tmp, bad).unwrap();
-        // SAFETY: isolated test key; restored immediately
-        unsafe {
-            env::set_var("POE2_OVERLAY_CONFIG", &tmp);
-        }
+        let _env = ConfigEnvGuard::new(tmp.clone());
         let (cfg, _) = AppConfig::load_or_create();
         assert_eq!(cfg.ui.theme, "noctalia");
         let after = fs::read_to_string(&tmp).unwrap();
         assert_eq!(after, bad, "corrupt config.toml must not be overwritten");
+    }
+
+    #[test]
+    fn price_config_defaults_backcompat_and_persist_round_trip() {
+        let def = PriceConfig::default();
+        assert!(def.enabled);
+        assert!(def.auto_price_rares);
+        assert_eq!(def.rare_debounce_ms, 900);
+        assert!((def.default_min_roll_ratio - 0.75).abs() < 1e-9);
+        assert!(!def.instant_only_default);
+        assert!(!def.same_base_default);
+        assert!(!def.match_corrupted_default);
+        assert!(def.league.is_none());
+
+        // Legacy config.toml without same_base_default / match_corrupted_default
+        let legacy_toml = r#"
+[ui]
+theme = "poe2"
+
+[price]
+enabled = true
+auto_price_rares = false
+rare_debounce_ms = 1200
+default_min_roll_ratio = 0.85
+instant_only_default = true
+league = "Dawn of the Hunt"
+"#;
+        let parsed: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(parsed.price.enabled);
+        assert!(!parsed.price.auto_price_rares);
+        assert_eq!(parsed.price.rare_debounce_ms, 1200);
+        assert!((parsed.price.default_min_roll_ratio - 0.85).abs() < 1e-9);
+        assert!(parsed.price.instant_only_default);
+        assert!(!parsed.price.same_base_default);
+        assert!(!parsed.price.match_corrupted_default);
+        assert_eq!(parsed.price.league.as_deref(), Some("Dawn of the Hunt"));
+
+        // persist_price_prefs round-trip, clamping, no-op skip, and corrupt-file protection
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!(
+            "poe2_overlay_test_price_prefs_{}.toml",
+            std::process::id()
+        ));
         let _ = fs::remove_file(&tmp);
-        unsafe {
-            env::remove_var("POE2_OVERLAY_CONFIG");
-        }
+        let _env = ConfigEnvGuard::new(tmp.clone());
+
+        assert!(AppConfig::persist_price_prefs(true, true, true, 0.85).unwrap());
+        let (reloaded, _) = AppConfig::try_load().unwrap();
+        assert!(reloaded.price.same_base_default);
+        assert!(reloaded.price.instant_only_default);
+        assert!(reloaded.price.match_corrupted_default);
+        assert!((reloaded.price.default_min_roll_ratio - 0.85).abs() < 1e-9);
+
+        // No-op when unchanged -> avoids pointless disk writes
+        assert!(!AppConfig::persist_price_prefs(true, true, true, 0.85).unwrap());
+
+        // Preserves unrelated fields and clamps min_roll_ratio to 0.50..=0.95
+        let mut custom = reloaded;
+        custom.ui.theme = "poe2".to_string();
+        custom.price.league = Some("Dawn of the Hunt".to_string());
+        custom.save().unwrap();
+
+        assert!(AppConfig::persist_price_prefs(false, true, false, 1.40).unwrap());
+        let (reloaded2, _) = AppConfig::try_load().unwrap();
+        assert_eq!(reloaded2.ui.theme, "poe2");
+        assert_eq!(reloaded2.price.league.as_deref(), Some("Dawn of the Hunt"));
+        assert!(!reloaded2.price.same_base_default);
+        assert!(reloaded2.price.instant_only_default);
+        assert!(!reloaded2.price.match_corrupted_default);
+        assert!((reloaded2.price.default_min_roll_ratio - 0.95).abs() < 1e-9);
+
+        assert!(AppConfig::persist_price_prefs(false, false, true, 0.10).unwrap());
+        let (reloaded3, _) = AppConfig::try_load().unwrap();
+        assert!(!reloaded3.price.same_base_default);
+        assert!(!reloaded3.price.instant_only_default);
+        assert!(reloaded3.price.match_corrupted_default);
+        assert!((reloaded3.price.default_min_roll_ratio - 0.50).abs() < 1e-9);
+
+        // Malformed config.toml must never be overwritten
+        let bad = "this is [not valid toml ===\n";
+        fs::write(&tmp, bad).unwrap();
+        assert!(AppConfig::persist_price_prefs(true, true, true, 0.75).is_err());
+        let after = fs::read_to_string(&tmp).unwrap();
+        assert_eq!(after, bad, "corrupt config.toml must not be overwritten");
     }
 
     #[test]

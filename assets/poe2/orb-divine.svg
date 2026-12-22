@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+  <!-- Divine Orb emblem · antique silver orb, gilt rim, twin-profile medallion (silver | gold) -->
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4e2ae"/>
+      <stop offset="0.5" stop-color="#c9a35a"/>
+      <stop offset="1" stop-color="#5e4520"/>
+    </linearGradient>
+    <radialGradient id="silver" cx="0.36" cy="0.3" r="0.78">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.3" stop-color="#d9dee4"/>
+      <stop offset="0.72" stop-color="#7f8994"/>
+      <stop offset="1" stop-color="#363b43"/>
+    </radialGradient>
+    <linearGradient id="faceL" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2f4f7"/>
+      <stop offset="1" stop-color="#8e98a4"/>
+    </linearGradient>
+    <linearGradient id="faceR" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6dc98"/>
+      <stop offset="1" stop-color="#a27a33"/>
+    </linearGradient>
+  </defs>
+  <circle cx="10" cy="10" r="9.2" fill="url(#rim)" stroke="#0e0b08" stroke-width="0.6"/>
+  <circle cx="10" cy="10" r="7.7" fill="url(#silver)" stroke="#2a2418" stroke-width="0.4"/>
+  <circle cx="10" cy="10" r="5.6" fill="#16181d"/>
+  <path d="M9.4 4.75 L9.5 6 L9.62 7 L9.4 7.45 L9.9 8.6 L9.5 9 L9.7 9.7 L9.45 10.05 L9.65 10.6 L9.35 11.2 L9.6 12 L9.2 12.8 L9.4 15.25 A5.3 5.3 0 0 1 9.4 4.75 Z" fill="url(#faceL)"/>
+  <path transform="matrix(-1 0 0 1 20 0)" d="M9.4 4.75 L9.5 6 L9.62 7 L9.4 7.45 L9.9 8.6 L9.5 9 L9.7 9.7 L9.45 10.05 L9.65 10.6 L9.35 11.2 L9.6 12 L9.2 12.8 L9.4 15.25 A5.3 5.3 0 0 1 9.4 4.75 Z" fill="url(#faceR)"/>
+  <circle cx="10" cy="10" r="5.6" fill="none" stroke="#d8b66c" stroke-width="0.7"/>
+  <ellipse cx="5.3" cy="5.3" rx="1.6" ry="0.7" transform="rotate(-45 5.3 5.3)" fill="#ffffff" fill-opacity="0.6"/>
+</svg>

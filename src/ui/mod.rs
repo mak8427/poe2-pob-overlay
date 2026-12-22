@@ -1,16 +1,26 @@
+mod assets;
 mod format;
 mod tabs;
 mod theme;
 
 use crate::config::UiConfig;
-use crate::types::{ComparisonResult, GuideItemMatch, GuideProgress, SlotEvaluation};
+use crate::types::{
+    ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, PriceQueryOptions,
+    SlotEvaluation,
+};
 use crate::ui::format::{
-    clear_box, decision_of, diff_eval_vs_baseline, fmt_pct, item_display_name, pct_delta, rule,
-    slot_family, slots_compatible,
+    clear_box, decision_of, diff_eval_vs_baseline, fmt_pct, format_price_ex, format_price_range,
+    has_price_spread, is_sell_callout, item_display_name, pct_delta, rule, slot_family,
+    slots_compatible,
 };
 use crate::ui::tabs::{
     build_breakdown_body, build_full_pob_body, build_guide_body, build_hero_kpis,
-    build_summary_body, build_waystone_body, build_waystone_kpis,
+    build_price_body, build_price_kpis, build_summary_body, build_waystone_body,
+    build_waystone_kpis,
+};
+use crate::ui::assets::{
+    ICON_FIXER_WARN, ICON_PIN, ICON_PRICE, ICON_SYNC, ICON_VS, currency_orb_for,
+    header_endcaps, icon_button, icon_label, icon_widget, plate_variant, set_icon,
 };
 use crate::ui::theme::build_css;
 use gtk4::gdk;
@@ -18,7 +28,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
-    EventControllerMotion, Label, Orientation,
+    EventControllerMotion, Image, Label, Orientation, Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
@@ -36,15 +46,35 @@ pub enum UiAction {
         slots: Vec<String>,
         candidate_raw: String,
     },
+    PriceItem {
+        candidate_raw: String,
+        options: PriceQueryOptions,
+    },
+    OpenUrl(String),
 }
 
 const HISTORY_CAP: usize = 8;
+const PLATE_VARIANTS: [&str; 5] = ["rare", "unique", "magic", "currency", "waystone"];
+
+/// Engraved PoE 2 divider (vector `divider-ornate.svg`, 260×9) or the plain CSS hairline when the
+/// asset cache is unavailable.
+fn ornate_divider() -> Widget {
+    if assets::asset_path(assets::DIVIDER_ORNATE).is_some() {
+        let pic = assets::picture_widget(assets::DIVIDER_ORNATE, 260, 9);
+        pic.add_css_class("rule-ornate");
+        pic.set_halign(Align::Center);
+        pic.upcast()
+    } else {
+        rule().upcast()
+    }
+}
 const DECISIONS: [&str; 4] = ["d-good", "d-analyze", "d-bad", "d-unusable"];
-const ALL_TABS: [ActiveTab; 4] = [
+const ALL_TABS: [ActiveTab; 5] = [
     ActiveTab::Summary,
     ActiveTab::Breakdown,
     ActiveTab::FullPob,
     ActiveTab::Guide,
+    ActiveTab::Price,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +87,8 @@ pub(crate) enum ActiveTab {
     FullPob,
     /// Build-guide progression
     Guide,
+    /// Market price estimate, distribution histogram, mod filters & comps
+    Price,
 }
 
 fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
@@ -134,10 +166,20 @@ struct UiState {
     hist_lbl: Label,
     hist_next_btn: Button,
     vs_btn: Button,
+    vs_lbl: Label,
     pin_btn: Button,
     sync_btn: Button,
+    sync_lbl: Label,
     compact_btn: Button,
+    plate: GtkBox,
+    endcap_l: Image,
+    endcap_r: Image,
+    current_plate: &'static str,
     title_lbl: Label,
+    price_pill_btn: Button,
+    price_pill_icon: Image,
+    price_pill_lbl: Label,
+    price_pill_warn: Image,
     props_lbl: Label,
     sub_lbl: Label,
     slot_tabs_box: GtkBox,
@@ -197,9 +239,10 @@ impl OverlayUi {
 
         let card = GtkBox::new(Orientation::Vertical, 4);
         card.add_css_class("card");
+        card.add_css_class("hud-card");
         apply_window_layout(&win, &card, cfg);
 
-        // 1. Verdict band: [VERDICT  hint] ... [‹ 1/3 ›] [Slot] [VS] [📌] [↻ Sync] [⊟] [×]
+        // 1. Verdict band: [VERDICT  hint] ... [‹ 1/3 ›] [Slot] [⚔ VS] [pin] [⟳ Sync] [⊟] [×]
         let band = GtkBox::new(Orientation::Horizontal, 5);
         band.add_css_class("verdict-band");
         let badge_lbl = Label::new(Some("PoB 2"));
@@ -231,19 +274,25 @@ impl OverlayUi {
         let slot_lbl = Label::new(Some(""));
         slot_lbl.add_css_class("slot-name");
 
-        let vs_btn = Button::with_label("VS");
+        let vs_btn = Button::new();
+        let (vs_row, vs_lbl) = icon_label(ICON_VS, 13, "VS");
+        vs_btn.set_child(Some(&vs_row));
         vs_btn.add_css_class("hdr-btn");
         vs_btn.set_valign(Align::Center);
         vs_btn.set_tooltip_text(Some(
             "Lock current item as Baseline A to diff against the next Ctrl+C item",
         ));
 
-        let pin_btn = Button::with_label("📌");
+        let pin_btn = Button::new();
+        pin_btn.set_child(Some(&icon_widget(ICON_PIN, 14)));
         pin_btn.add_css_class("hdr-btn");
+        pin_btn.add_css_class("icon-only");
         pin_btn.set_valign(Align::Center);
         pin_btn.set_tooltip_text(Some("Pin HUD open (disable auto-hide & keep active tab)"));
 
-        let sync_btn = Button::with_label("↻ Sync");
+        let sync_btn = Button::new();
+        let (sync_row, sync_lbl) = icon_label(ICON_SYNC, 13, "Sync");
+        sync_btn.set_child(Some(&sync_row));
         sync_btn.add_css_class("hdr-btn");
         sync_btn.set_valign(Align::Center);
         sync_btn.set_tooltip_text(Some("Sync live gear, gems & passives from PoE 2"));
@@ -271,14 +320,53 @@ impl OverlayUi {
         band.append(&close_btn);
         card.append(&band);
 
-        // 2. Item identity: title on its own line, compact props line directly below
+        // 2. Item identity: PoE 2 ornate header plate [endcap  Item Name  endcap] + clickable
+        //    async price pill on one row, compact props line directly below
+        let title_row = GtkBox::new(Orientation::Horizontal, 6);
+        let plate = GtkBox::new(Orientation::Horizontal, 2);
+        plate.add_css_class("header-plate");
+        plate.add_css_class("plate-currency");
+        plate.set_hexpand(true);
+        let (cap_l, cap_r) = header_endcaps("currency");
+        let endcap_l = icon_widget(cap_l, 22);
+        endcap_l.add_css_class("plate-endcap");
+        endcap_l.set_valign(Align::Center);
+        let endcap_r = icon_widget(cap_r, 22);
+        endcap_r.add_css_class("plate-endcap");
+        endcap_r.set_valign(Align::Center);
+
         let title_lbl = Label::new(None);
-        title_lbl.set_xalign(0.0);
+        title_lbl.set_xalign(0.5);
+        title_lbl.set_justify(gtk4::Justification::Center);
         title_lbl.set_hexpand(true);
         title_lbl.set_wrap(true);
-        title_lbl.set_max_width_chars(46);
+        title_lbl.set_max_width_chars(44);
         title_lbl.add_css_class("item-title");
-        card.append(&title_lbl);
+        plate.append(&endcap_l);
+        plate.append(&title_lbl);
+        plate.append(&endcap_r);
+        title_row.append(&plate);
+
+        let price_pill_btn = Button::new();
+        let pill_row = GtkBox::new(Orientation::Horizontal, 4);
+        let price_pill_icon = icon_widget(ICON_PRICE, 14);
+        price_pill_icon.set_valign(Align::Center);
+        let price_pill_lbl = Label::new(None);
+        price_pill_lbl.set_valign(Align::Center);
+        let price_pill_warn = icon_widget(ICON_FIXER_WARN, 12);
+        price_pill_warn.set_valign(Align::Center);
+        price_pill_warn.set_visible(false);
+        pill_row.append(&price_pill_icon);
+        pill_row.append(&price_pill_lbl);
+        pill_row.append(&price_pill_warn);
+        price_pill_btn.set_child(Some(&pill_row));
+        price_pill_btn.add_css_class("price-pill");
+        price_pill_btn.set_hexpand(false);
+        price_pill_btn.set_halign(Align::End);
+        price_pill_btn.set_valign(Align::Center);
+        price_pill_btn.set_visible(false);
+        title_row.append(&price_pill_btn);
+        card.append(&title_row);
 
         let props_lbl = Label::new(None);
         props_lbl.set_xalign(0.0);
@@ -305,7 +393,7 @@ impl OverlayUi {
         blockers_box.set_visible(false);
         card.append(&blockers_box);
 
-        card.append(&rule());
+        card.append(&ornate_divider());
 
         // 5. KPI strip (always visible)
         let kpi_box = GtkBox::new(Orientation::Horizontal, 0);
@@ -345,10 +433,20 @@ impl OverlayUi {
                 hist_lbl,
                 hist_next_btn: hist_next_btn.clone(),
                 vs_btn: vs_btn.clone(),
+                vs_lbl,
                 pin_btn: pin_btn.clone(),
                 sync_btn: sync_btn.clone(),
+                sync_lbl,
                 compact_btn: compact_btn.clone(),
+                plate,
+                endcap_l,
+                endcap_r,
+                current_plate: "currency",
                 title_lbl,
+                price_pill_btn: price_pill_btn.clone(),
+                price_pill_icon,
+                price_pill_lbl,
+                price_pill_warn,
                 props_lbl,
                 sub_lbl,
                 slot_tabs_box,
@@ -412,7 +510,7 @@ impl OverlayUi {
                         return;
                     }
                     st.syncing = true;
-                    btn.set_label("↻ …");
+                    st.sync_lbl.set_text("Syncing…");
                     btn.set_sensitive(false);
                     st.action_tx.clone()
                 };
@@ -423,6 +521,11 @@ impl OverlayUi {
         {
             let ui_c = ui.clone();
             compact_btn.connect_clicked(move |_| ui_c.toggle_compact());
+        }
+        // Clickable async Price Pill: auto-pin HUD & jump to Price tab
+        {
+            let ui_c = ui.clone();
+            price_pill_btn.connect_clicked(move |_| ui_c.open_price_tab_pinned());
         }
         // Hover to pause auto-hide
         let motion = EventControllerMotion::new();
@@ -503,7 +606,7 @@ impl OverlayUi {
     fn clear_baseline_a(st: &mut UiState) -> bool {
         if st.baseline_a.take().is_some() {
             st.vs_btn.remove_css_class("vs-active");
-            st.vs_btn.set_label("VS");
+            st.vs_lbl.set_text("VS");
             true
         } else {
             false
@@ -525,7 +628,7 @@ impl OverlayUi {
                 let name = item_display_name(&cur);
                 st.baseline_a = Some((cur, slot_idx));
                 st.vs_btn.add_css_class("vs-active");
-                st.vs_btn.set_label("VS ★");
+                st.vs_lbl.set_text("VS ★");
                 st.status_override = Some((
                     format!("Baseline A locked: {name} — Ctrl+C another item to compare"),
                     false,
@@ -544,12 +647,22 @@ impl OverlayUi {
     pub fn step_tab(&self, delta: i32) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
-            let is_waystone = st
+            let Some((is_price_only, is_waystone, has_price)) = st
                 .current_result
                 .as_ref()
-                .is_some_and(|r| r.waystone.is_some());
-            if is_waystone {
+                .map(|r| (r.price_only, r.waystone.is_some(), r.price.is_some()))
+            else {
+                return;
+            };
+            if is_price_only || (is_waystone && !has_price) {
                 false
+            } else if is_waystone {
+                st.active_tab = if st.active_tab == ActiveTab::Price {
+                    ActiveTab::Summary
+                } else {
+                    ActiveTab::Price
+                };
+                true
             } else {
                 let cur = ALL_TABS
                     .iter()
@@ -557,7 +670,7 @@ impl OverlayUi {
                     .unwrap_or(0) as i32;
                 let next = (cur + delta).rem_euclid(ALL_TABS.len() as i32) as usize;
                 st.active_tab = ALL_TABS[next];
-                st.current_result.is_some()
+                true
             }
         };
         if should_rerender {
@@ -610,11 +723,150 @@ impl OverlayUi {
         self.reset_hide_timer();
     }
 
+    pub(crate) fn open_price_tab_pinned(&self) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            st.pinned = true;
+            st.pin_btn.add_css_class("active");
+            if let Some(id) = st.hide_timer.take() {
+                id.remove();
+            }
+            st.active_tab = ActiveTab::Price;
+            st.current_result.is_some()
+        };
+        if should_rerender {
+            self.render_selected();
+        }
+    }
+
+    pub(crate) fn request_price_item(&self, candidate_raw: String, options: PriceQueryOptions) {
+        let (tx, should_rerender) = {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+            let h_idx = st.history_index;
+            let mut updated = false;
+
+            if let Some(res_rc) = st.current_result.as_mut()
+                && res_rc.candidate_raw == candidate_raw
+            {
+                let res_mut = Rc::make_mut(res_rc);
+                let mut loading_est = res_mut.price.clone().unwrap_or_default();
+                loading_est.loading = true;
+                loading_est.error = None;
+                loading_est.options = options.clone();
+                if let Some(cf) = &options.custom_filters {
+                    loading_est.active_filters = cf.clone();
+                }
+                res_mut.price = Some(loading_est);
+                if let Some(slot_h) = st.history.get_mut(h_idx) {
+                    *slot_h = Rc::clone(res_rc);
+                }
+                updated = true;
+            }
+
+            (st.action_tx.clone(), updated)
+        };
+        let _ = tx.send(UiAction::PriceItem {
+            candidate_raw,
+            options,
+        });
+        if should_rerender {
+            self.render_selected();
+        }
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_open_url(&self, url: String) {
+        let tx = self.state.borrow().action_tx.clone();
+        let _ = tx.send(UiAction::OpenUrl(url));
+        self.reset_hide_timer();
+    }
+
+    pub fn show_price_update(&self, candidate_raw: &str, estimate: PriceEstimate) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+
+            if !candidate_raw.is_empty() {
+                for hist_rc in st.history.iter_mut() {
+                    if hist_rc.candidate_raw == candidate_raw {
+                        Rc::make_mut(hist_rc).price = Some(estimate.clone());
+                    }
+                }
+            }
+
+            let h_idx = st.history_index;
+            let matches_hist_cur = !candidate_raw.is_empty()
+                && st
+                    .history
+                    .get(h_idx)
+                    .is_some_and(|r| r.candidate_raw == candidate_raw);
+            let matches_cur = !candidate_raw.is_empty()
+                && st
+                    .current_result
+                    .as_ref()
+                    .is_some_and(|r| r.candidate_raw == candidate_raw);
+
+            if !matches_hist_cur && !matches_cur {
+                false
+            } else {
+                if let Some(cur_rc) = st.current_result.as_mut() {
+                    if matches_hist_cur
+                        && let Some(h_rc) = st.history.get(h_idx)
+                    {
+                        *cur_rc = Rc::clone(h_rc);
+                    } else {
+                        Rc::make_mut(cur_rc).price = Some(estimate);
+                    }
+                }
+
+                let Some(res) = st.current_result.as_ref().cloned() else {
+                    return;
+                };
+
+                let active_decision =
+                    if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
+                        let idx = st.selected_slot.min(res.slots.len() - 1);
+                        let raw_eval = &res.slots[idx];
+                        let eff_dec = if let Some((a_res, a_slot_idx)) = st.baseline_a.as_ref()
+                            && !res.candidate_raw.is_empty()
+                            && res.candidate_raw != a_res.candidate_raw
+                            && !a_res.slots.is_empty()
+                        {
+                            let eval_a = &a_res.slots[(*a_slot_idx).min(a_res.slots.len() - 1)];
+                            if slots_compatible(&eval_a.slot, &raw_eval.slot) {
+                                let a_name = item_display_name(a_res);
+                                let diff = diff_eval_vs_baseline(raw_eval, eval_a, &a_name);
+                                decision_of(&diff)
+                            } else {
+                                decision_of(raw_eval)
+                            }
+                        } else {
+                            decision_of(raw_eval)
+                        };
+                        Some(eff_dec)
+                    } else {
+                        None
+                    };
+
+                Self::update_price_pill(st, &res, active_decision);
+
+                res.price_only
+                    || st.active_tab == ActiveTab::Price
+                    || (st.active_tab == ActiveTab::Summary && res.waystone.is_none())
+            }
+        };
+
+        if should_rerender {
+            self.render_selected();
+        }
+    }
+
     pub fn notify_sync_done(&self, ok: bool, msg: &str, guide_progress: Option<GuideProgress>) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             st.syncing = false;
-            st.sync_btn.set_label("↻ Sync");
+            st.sync_lbl.set_text("Sync");
             st.sync_btn.set_sensitive(true);
             let cleared_baseline = if ok {
                 Self::clear_baseline_a(&mut st)
@@ -775,10 +1027,14 @@ impl OverlayUi {
             st.equipped_slot = None;
             st.equipping = false;
             st.status_override = None;
-            // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide
+            // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price
             // can Ctrl+C multiple items without getting bounced back to Summary.
             if !st.pinned {
-                st.active_tab = ActiveTab::Summary;
+                st.active_tab = if rc.price_only {
+                    ActiveTab::Price
+                } else {
+                    ActiveTab::Summary
+                };
             }
             st.current_result = Some(rc);
             st.win.clone()
@@ -806,23 +1062,121 @@ impl OverlayUi {
         st.current_decision = decision;
     }
 
-    fn set_rarity_class(st: &mut UiState, rarity: &str) {
+    /// Swaps the ornate header plate accent (rarity-tinted band + matching endcap SVGs).
+    fn set_plate_variant(st: &mut UiState, variant: &'static str) {
+        if st.current_plate == variant {
+            return;
+        }
+        for v in PLATE_VARIANTS {
+            st.plate.remove_css_class(&format!("plate-{v}"));
+        }
+        st.plate.add_css_class(&format!("plate-{variant}"));
+        let (l, r) = header_endcaps(variant);
+        set_icon(&st.endcap_l, l);
+        set_icon(&st.endcap_r, r);
+        st.current_plate = variant;
+    }
+
+    /// Rarity-colored title + header plate accent (`plate_override` e.g. `waystone`).
+    fn set_rarity_class(st: &mut UiState, rarity: &str, plate_override: Option<&'static str>) {
+        Self::set_plate_variant(st, plate_override.unwrap_or_else(|| plate_variant(rarity)));
         let norm = match rarity.to_lowercase().as_str() {
             "unique" => Some("unique"),
             "rare" => Some("rare"),
             "magic" => Some("magic"),
+            "currency" => Some("currency"),
+            "gem" => Some("gem"),
             _ => None,
         };
         if st.current_rarity.as_deref() == norm {
             return;
         }
-        for c in ["unique", "rare", "magic"] {
+        for c in ["unique", "rare", "magic", "currency", "gem"] {
             st.title_lbl.remove_css_class(c);
         }
         if let Some(cls) = norm {
             st.title_lbl.add_css_class(cls);
         }
         st.current_rarity = norm.map(str::to_string);
+    }
+
+    fn update_price_pill(
+        st: &mut UiState,
+        res: &ComparisonResult,
+        active_decision: Option<&str>,
+    ) {
+        let Some(p) = &res.price else {
+            st.price_pill_btn.set_visible(false);
+            return;
+        };
+
+        st.price_pill_btn.set_visible(true);
+        st.price_pill_btn.remove_css_class("price-sell");
+        st.price_pill_btn.remove_css_class("price-loading");
+        st.price_pill_btn.remove_css_class("price-miss");
+        st.price_pill_warn.set_visible(false);
+
+        if p.loading {
+            st.price_pill_btn.add_css_class("price-loading");
+            set_icon(&st.price_pill_icon, ICON_PRICE);
+            st.price_pill_lbl.set_text("Pricing…");
+            st.price_pill_btn.set_tooltip_text(Some(
+                "Fetching PoE 2 Market valuation — click to pin & open Price tab",
+            ));
+            return;
+        }
+
+        if p.ok {
+            let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+            let has_warn = p
+                .fixer_warning
+                .as_deref()
+                .is_some_and(|w| !w.trim().is_empty());
+            st.price_pill_warn.set_visible(has_warn);
+            set_icon(
+                &st.price_pill_icon,
+                currency_orb_for(p.fair_ex, p.divine_ex_rate),
+            );
+
+            if is_sell_callout(res.price_only, active_decision, p) {
+                st.price_pill_btn.add_css_class("price-sell");
+                st.price_pill_lbl.set_text(&format!("SELL! ~{fair}"));
+                st.price_pill_btn.set_tooltip_text(Some(
+                    "Valuable item that doesn't fit your build — click to pin & inspect comps before vendoring!",
+                ));
+            } else if has_price_spread(p.quick_sell_ex, p.fair_ex, p.patient_ex, p.divine_ex_rate)
+            {
+                let range = format_price_range(p.quick_sell_ex, p.patient_ex, p.divine_ex_rate);
+                st.price_pill_lbl.set_text(&format!("{fair} ({range})"));
+                st.price_pill_btn.set_tooltip_text(Some(
+                    "Fair value (Q25–Q75 range) — click to pin & inspect distribution, filters & comps",
+                ));
+            } else if let Some(stack) = p.stack_size
+                && stack > 1
+            {
+                let total = format_price_ex(p.fair_ex * stack as f64, p.divine_ex_rate);
+                st.price_pill_lbl
+                    .set_text(&format!("{fair} · {stack}× ≈ {total}"));
+                st.price_pill_btn.set_tooltip_text(Some(
+                    "Unit & stack market price — click to pin & inspect details",
+                ));
+            } else {
+                st.price_pill_lbl.set_text(&fair);
+                st.price_pill_btn.set_tooltip_text(Some(
+                    "Estimated market value — click to pin & inspect distribution, filters & comps",
+                ));
+            }
+        } else {
+            st.price_pill_btn.add_css_class("price-miss");
+            set_icon(&st.price_pill_icon, ICON_PRICE);
+            st.price_pill_lbl.set_text("Price ?");
+            st.price_pill_btn.set_tooltip_text(Some(
+                p.error
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("No exact match — click to tweak filters or open on Trade"),
+            ));
+        }
     }
 
     fn render_footer(
@@ -836,6 +1190,18 @@ impl OverlayUi {
             st.footer_lbl
                 .add_css_class(if is_err { "err" } else { "ok" });
             st.footer_lbl.set_text(&msg);
+        } else if res.price_only {
+            let mut parts: Vec<String> = vec!["Market Check".to_string()];
+            if let Some(p) = &res.price {
+                if !p.league.is_empty() {
+                    parts.push(p.league.clone());
+                }
+                if p.divine_ex_rate.is_finite() && p.divine_ex_rate > 0.0 {
+                    parts.push(format!("1 Div ≈ {:.0} Ex", p.divine_ex_rate.round()));
+                }
+            }
+            parts.push("Hover to pause · × to close".to_string());
+            st.footer_lbl.set_text(&parts.join(" · "));
         } else if res.build_name.is_empty() && res.character.level == 0 {
             let sync_txt = if res.sync_info.last_sync_status.is_empty() {
                 String::new()
@@ -900,20 +1266,20 @@ impl OverlayUi {
 
         // Sync button reflects live syncing state (never clobber in-flight indicator)
         if syncing {
-            st.sync_btn.set_label("↻ …");
+            st.sync_lbl.set_text("Syncing…");
             st.sync_btn.set_sensitive(false);
         } else {
-            st.sync_btn.set_label("↻ Sync");
+            st.sync_lbl.set_text("Sync");
             st.sync_btn.set_sensitive(true);
         }
 
         // VS baseline button state
         if baseline_a.is_some() {
             st.vs_btn.add_css_class("vs-active");
-            st.vs_btn.set_label("VS ★");
+            st.vs_lbl.set_text("VS ★");
         } else {
             st.vs_btn.remove_css_class("vs-active");
-            st.vs_btn.set_label("VS");
+            st.vs_lbl.set_text("VS");
         }
 
         // History steppers
@@ -964,7 +1330,8 @@ impl OverlayUi {
                 item_display_name(&res)
             };
             st.title_lbl.set_text(&ws_title);
-            Self::set_rarity_class(&mut st, &res.item_header.rarity);
+            Self::set_rarity_class(&mut st, &res.item_header.rarity, Some("waystone"));
+            Self::update_price_pill(&mut st, &res, None);
 
             st.props_lbl.set_visible(true);
             st.props_lbl.set_text(&format!(
@@ -982,13 +1349,187 @@ impl OverlayUi {
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
             clear_box(&st.nav_row);
-            st.nav_row.set_visible(false);
+            if res.price.is_some() {
+                st.nav_row.set_visible(true);
+                let ws_tab_active = active_tab != ActiveTab::Price;
+                for (tab_id, label, is_active) in [
+                    (ActiveTab::Summary, "Waystone", ws_tab_active),
+                    (ActiveTab::Price, "Price", !ws_tab_active),
+                ] {
+                    let b = if tab_id == ActiveTab::Price {
+                        icon_button(ICON_PRICE, 12, label)
+                    } else {
+                        Button::with_label(label)
+                    };
+                    b.add_css_class("tab-btn");
+                    if is_active {
+                        b.add_css_class("active");
+                    }
+                    let ui_c = self.clone();
+                    b.connect_clicked(move |_| {
+                        ui_c.state.borrow_mut().active_tab = tab_id;
+                        ui_c.render_selected();
+                        ui_c.reset_hide_timer();
+                    });
+                    st.nav_row.append(&b);
+                }
+            } else {
+                st.nav_row.set_visible(false);
+            }
 
             clear_box(&st.kpi_box);
             build_waystone_kpis(&st.kpi_box, ws);
 
             clear_box(&st.body_box);
-            build_waystone_body(&st.body_box, ws, compact);
+            if res.price.is_some() && active_tab == ActiveTab::Price {
+                build_price_body(&st.body_box, &res, self.clone(), true, false);
+            } else {
+                build_waystone_body(&st.body_box, ws, compact);
+            }
+
+            Self::render_footer(&mut st, &res, status_override);
+            return;
+        }
+
+        // ── Price-Only Market Card (Currency / Runes / Essences / Gems / Uniques) ──
+        if res.price_only {
+            let valuable = res.price.as_ref().is_some_and(|p| {
+                p.ok && !p.loading
+                    && (p.fair_ex >= 20.0
+                        || p.stack_size
+                            .is_some_and(|s| s > 1 && p.fair_ex * s as f64 >= 20.0))
+            });
+            Self::set_decision_class(&mut st, Some(if valuable { "good" } else { "analyze" }));
+            st.badge_lbl.set_text("MARKET");
+            let hint_txt = match &res.price {
+                Some(p) if p.loading => "pricing…",
+                Some(p) if p.ok && valuable => "valuable",
+                Some(p) if p.ok => "market price",
+                Some(_) => "check trade",
+                None => "market",
+            };
+            st.hint_lbl.set_text(hint_txt);
+
+            let cat = if !res.item_header.item_class.trim().is_empty() {
+                res.item_header.item_class.trim().to_uppercase()
+            } else if !res.item_header.rarity.trim().is_empty() {
+                res.item_header.rarity.trim().to_uppercase()
+            } else if let Some(p) = &res.price
+                && !p.rarity.trim().is_empty()
+            {
+                p.rarity.trim().to_uppercase()
+            } else {
+                "MARKET".to_string()
+            };
+            st.slot_lbl.set_visible(true);
+            st.slot_lbl.set_text(&cat);
+            st.vs_btn.set_visible(baseline_a.is_some());
+
+            let disp_name = item_display_name(&res);
+            let title = if !disp_name.trim().is_empty() {
+                disp_name
+            } else if let Some(p) = &res.price
+                && !p.item_name.trim().is_empty()
+            {
+                p.item_name.clone()
+            } else {
+                "Market Item".to_string()
+            };
+            st.title_lbl.set_text(&title);
+
+            let rarity_str = if !res.item_header.rarity.is_empty() {
+                res.item_header.rarity.as_str()
+            } else {
+                res.price.as_ref().map_or("", |p| p.rarity.as_str())
+            };
+            Self::set_rarity_class(&mut st, rarity_str, None);
+            Self::update_price_pill(&mut st, &res, None);
+
+            let mut prop_parts: Vec<String> = Vec::new();
+            if !rarity_str.is_empty() {
+                prop_parts.push(rarity_str.to_string());
+            }
+            if !res.item_header.item_class.is_empty()
+                && !res
+                    .item_header
+                    .item_class
+                    .eq_ignore_ascii_case(rarity_str)
+            {
+                prop_parts.push(res.item_header.item_class.clone());
+            }
+            if let Some(p) = &res.price {
+                if let Some(stack) = p.stack_size
+                    && stack > 1
+                {
+                    prop_parts.push(format!("Stack: {stack}×"));
+                }
+                if !p.league.is_empty() {
+                    prop_parts.push(p.league.clone());
+                }
+            }
+            if res.item_meta.props.item_level > 0 {
+                prop_parts.push(format!("iLv {}", res.item_meta.props.item_level));
+            }
+            if res.item_meta.props.corrupted {
+                prop_parts.push("Corrupted".to_string());
+            }
+            st.props_lbl.set_visible(!prop_parts.is_empty());
+            st.props_lbl.set_text(&prop_parts.join(" · "));
+
+            st.sub_lbl.remove_css_class("vs-diff");
+            let sub_txt = match &res.price {
+                Some(p) if p.loading => "Checking live PoE 2 Market rates…".to_string(),
+                Some(p) if p.ok => {
+                    let mut sp = Vec::new();
+                    if !p.source.is_empty() {
+                        sp.push(format!("Source: {}", p.source));
+                    }
+                    if let Some(trend) = p.trend_7d_pct
+                        && trend.is_finite()
+                    {
+                        sp.push(format!("7d {}", fmt_pct(trend)));
+                    }
+                    if p.divine_ex_rate.is_finite() && p.divine_ex_rate > 0.0 {
+                        sp.push(format!("1 Div ≈ {:.0} Ex", p.divine_ex_rate.round()));
+                    }
+                    sp.join(" · ")
+                }
+                Some(p) => p
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "No direct market quote found".to_string()),
+                None => "Price-only market item".to_string(),
+            };
+            st.sub_lbl.set_visible(!sub_txt.is_empty());
+            st.sub_lbl.set_text(&sub_txt);
+
+            clear_box(&st.slot_tabs_box);
+            st.slot_tabs_box.set_visible(false);
+            clear_box(&st.blockers_box);
+            st.blockers_box.set_visible(false);
+
+            clear_box(&st.kpi_box);
+            if let Some(p) = &res.price {
+                build_price_kpis(&st.kpi_box, p);
+            }
+
+            // Hide PoB-only tabs (Breakdown, Full PoB, Guide) & Equip button cleanly
+            clear_box(&st.nav_row);
+            let show_nav = res.price.as_ref().is_some_and(|p| {
+                !p.histogram.is_empty() || !p.comps.is_empty() || !p.active_filters.is_empty()
+            });
+            if show_nav {
+                st.nav_row.set_visible(true);
+                let pb = icon_button(ICON_PRICE, 12, "Price");
+                pb.add_css_class("tab-btn");
+                pb.add_css_class("active");
+                st.nav_row.append(&pb);
+            } else {
+                st.nav_row.set_visible(false);
+            }
+
+            clear_box(&st.body_box);
+            build_price_body(&st.body_box, &res, self.clone(), false, compact);
 
             Self::render_footer(&mut st, &res, status_override);
             return;
@@ -997,7 +1538,8 @@ impl OverlayUi {
         // ── Error fallback ──
         if !res.ok || res.slots.is_empty() {
             Self::set_decision_class(&mut st, Some("unusable"));
-            Self::set_rarity_class(&mut st, "");
+            Self::set_rarity_class(&mut st, "", None);
+            Self::update_price_pill(&mut st, &res, None);
             st.badge_lbl.set_text("PoB 2 ERROR");
             st.hint_lbl.set_text("");
             st.slot_lbl.set_visible(false);
@@ -1089,7 +1631,8 @@ impl OverlayUi {
 
         // ── 2. Item identity (rarity colored, PoE tooltip style) ──
         st.title_lbl.set_text(&item_display_name(&res));
-        Self::set_rarity_class(&mut st, &res.item_header.rarity);
+        Self::set_rarity_class(&mut st, &res.item_header.rarity, None);
+        Self::update_price_pill(&mut st, &res, Some(decision));
 
         let mut prop_parts = Vec::new();
         let p = &res.item_meta.props;
@@ -1231,6 +1774,10 @@ impl OverlayUi {
 
         // ── 6. Tabs + Equip ──
         clear_box(&st.nav_row);
+        let is_sell = res
+            .price
+            .as_ref()
+            .is_some_and(|p| is_sell_callout(false, Some(decision), p));
         let tabs = [
             (ActiveTab::Summary, "Summary"),
             (ActiveTab::Breakdown, "Breakdown"),
@@ -1243,12 +1790,20 @@ impl OverlayUi {
                     "Guide"
                 },
             ),
+            (ActiveTab::Price, "Price"),
         ];
         for (tab_id, label) in tabs {
-            let b = Button::with_label(label);
+            let b = if tab_id == ActiveTab::Price {
+                icon_button(ICON_PRICE, 12, label)
+            } else {
+                Button::with_label(label)
+            };
             b.add_css_class("tab-btn");
             if active_tab == tab_id {
                 b.add_css_class("active");
+            }
+            if tab_id == ActiveTab::Price && is_sell {
+                b.add_css_class("tab-price-sell");
             }
             let ui_c = self.clone();
             b.connect_clicked(move |_| {
@@ -1308,10 +1863,13 @@ impl OverlayUi {
         // ── 7. Body ──
         clear_box(&st.body_box);
         match active_tab {
-            ActiveTab::Summary => build_summary_body(&st.body_box, eval, compact),
+            ActiveTab::Summary => {
+                build_summary_body(&st.body_box, eval, res.price.as_ref(), compact, self.clone())
+            }
             ActiveTab::Breakdown => build_breakdown_body(&st.body_box, &res, eval),
             ActiveTab::FullPob => build_full_pob_body(&st.body_box, eval),
             ActiveTab::Guide => build_guide_body(&st.body_box, &res, eval, self.clone()),
+            ActiveTab::Price => build_price_body(&st.body_box, &res, self.clone(), true, false),
         }
 
         // ── 8. Footer: preserve live action status or show build context + timing ──

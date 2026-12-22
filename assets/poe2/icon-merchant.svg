@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Instant Buyout merchant crest · gilt heater shield with verdant lightning bolt -->
+  <defs>
+    <linearGradient id="gilt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f3dea4"/>
+      <stop offset="0.5" stop-color="#c9a35a"/>
+      <stop offset="1" stop-color="#6a4f22"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e4f8d2"/>
+      <stop offset="1" stop-color="#78bd66"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 1.2 L13.6 2.8 L13.6 7.4 C13.6 10.8 11.2 13.3 8 14.8 C4.8 13.3 2.4 10.8 2.4 7.4 L2.4 2.8 Z" fill="#1b1913" stroke="url(#gilt)" stroke-width="1.1" stroke-linejoin="round"/>
+  <path d="M9.3 3.2 L5.3 8.5 L7.6 8.5 L6.5 12.9 L10.7 7.2 L8.4 7.2 Z" fill="url(#bolt)" stroke="#10200b" stroke-width="0.45" stroke-linejoin="round"/>
+</svg>

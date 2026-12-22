@@ -431,6 +431,108 @@ pub struct SyncInfo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PriceBucket {
+    pub label: String,
+    pub min_ex: f64,
+    pub max_ex: f64,
+    pub count: usize,
+    pub instant_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComparableListing {
+    pub price_ex: f64,
+    pub price_display: String,
+    pub similarity_pct: u8,
+    pub is_instant: bool,
+    pub is_afk: bool,
+    pub age_label: String,
+    pub age_hours: f64,
+    pub seller_hash: String,
+    pub base_type: String,
+    pub summary: String,
+    #[serde(default)]
+    pub rejected_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PriceFilterSpec {
+    pub id: String,
+    pub label: String,
+    pub item_value: f64,
+    pub min_value: Option<f64>,
+    pub enabled: bool,
+    pub is_anchor: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriceQueryOptions {
+    pub same_base: bool,
+    pub instant_only: bool,
+    pub match_corrupted: bool,
+    pub min_roll_ratio: f64,
+    #[serde(default)]
+    pub custom_filters: Option<Vec<PriceFilterSpec>>,
+}
+
+impl Default for PriceQueryOptions {
+    fn default() -> Self {
+        Self {
+            same_base: false,
+            instant_only: false,
+            match_corrupted: false,
+            min_roll_ratio: 0.75,
+            custom_filters: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PriceEstimate {
+    pub ok: bool,
+    pub loading: bool,
+    /// "poe.ninja" | "poe2scout" | "trade2-comps" | "cache"
+    pub source: String,
+    pub league: String,
+    pub item_name: String,
+    pub base_name: String,
+    pub rarity: String,
+    pub divine_ex_rate: f64,
+    pub chaos_ex_rate: f64,
+    pub quick_sell_ex: f64,
+    pub fair_ex: f64,
+    pub patient_ex: f64,
+    /// "HIGH" | "MEDIUM" | "LOW"
+    pub confidence: String,
+    pub confidence_pct: u8,
+    pub total_matches: u64,
+    pub comp_count: usize,
+    pub instant_count: usize,
+    pub in_person_count: usize,
+    pub filtered_outliers: usize,
+    #[serde(default)]
+    pub fixer_warning: Option<String>,
+    #[serde(default)]
+    pub trend_7d_pct: Option<f64>,
+    #[serde(default)]
+    pub stack_size: Option<u64>,
+    #[serde(default)]
+    pub trade_url: Option<String>,
+    #[serde(default)]
+    pub relaxation_note: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub histogram: Vec<PriceBucket>,
+    #[serde(default)]
+    pub comps: Vec<ComparableListing>,
+    #[serde(default)]
+    pub active_filters: Vec<PriceFilterSpec>,
+    #[serde(default)]
+    pub options: PriceQueryOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ComparisonResult {
     pub ok: bool,
     pub error: Option<String>,
@@ -453,4 +555,8 @@ pub struct ComparisonResult {
     pub sync_info: SyncInfo,
     #[serde(default)]
     pub waystone: Option<WaystoneReport>,
+    #[serde(default)]
+    pub price: Option<PriceEstimate>,
+    #[serde(default)]
+    pub price_only: bool,
 }

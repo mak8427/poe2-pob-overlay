@@ -1,0 +1,2049 @@
+use crate::affix::{is_downside_mod, is_property_line};
+use crate::config::cache_dir;
+use crate::price::economy::{atomic_write_file, percent_encode_component};
+use crate::price::estimator::{
+    ItemFeatures, MarketListing, clean_mod_line, first_signed_number, format_age_hours,
+    format_price_ex,
+};
+use crate::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const STATS_CACHE_TTL_SECS: u64 = 24 * 3600;
+const TRADE_UA: &str = "poe2-pob-overlay/0.5.0 (https://github.com/mak8427/poe2-pob-overlay)";
+const TRADE_API_BASE: &str = "https://www.pathofexile.com/api/trade2";
+const TRADE_WEB_BASE: &str = "https://www.pathofexile.com/trade2/search/poe2";
+
+/// Indexed lookup table built from GGG's `/api/trade2/data/stats` payload.
+#[derive(Debug, Clone)]
+pub struct TradeStatsIndex {
+    /// Normalized mod text (with `#` placeholders) -> `(stat_id, canonical_label)`.
+    by_norm_text: HashMap<String, (String, String)>,
+    /// Sign-stripped normalized mod text (`+` removed) -> `(stat_id, canonical_label)`.
+    by_unsigned_text: HashMap<String, (String, String)>,
+    pub pseudo_life: Option<String>,
+    pub pseudo_ele_res: Option<String>,
+    pub pseudo_chaos_res: Option<String>,
+    pub pseudo_attrs: Option<String>,
+    pub loaded_from_api: bool,
+}
+
+impl Default for TradeStatsIndex {
+    fn default() -> Self {
+        Self::builtin_fallback()
+    }
+}
+
+impl TradeStatsIndex {
+    /// Built-in PoE 2 stat IDs so filter construction & offline tests always work cleanly even
+    /// before `/api/trade2/data/stats` has been downloaded.
+    pub fn builtin_fallback() -> Self {
+        let mut idx = Self {
+            by_norm_text: HashMap::new(),
+            by_unsigned_text: HashMap::new(),
+            pseudo_life: Some("pseudo.pseudo_total_life".to_string()),
+            pseudo_ele_res: Some("pseudo.pseudo_total_elemental_resistance".to_string()),
+            pseudo_chaos_res: Some("pseudo.pseudo_total_chaos_resistance".to_string()),
+            pseudo_attrs: Some("pseudo.pseudo_total_attributes".to_string()),
+            loaded_from_api: false,
+        };
+
+        const BUILTINS: &[(&str, &str)] = &[
+            ("explicit.stat_2250533757", "#% increased Movement Speed"),
+            ("explicit.stat_3299347043", "+# to maximum Life"),
+            ("explicit.stat_1050105434", "+# to maximum Mana"),
+            ("explicit.stat_3981240776", "+# to Spirit"),
+            ("explicit.stat_2901986750", "+#% to all Elemental Resistances"),
+            ("explicit.stat_3372524247", "+#% to Fire Resistance"),
+            ("explicit.stat_4220027924", "+#% to Cold Resistance"),
+            ("explicit.stat_1671376347", "+#% to Lightning Resistance"),
+            ("explicit.stat_2923486259", "+#% to Chaos Resistance"),
+            ("explicit.stat_4080418644", "+# to Strength"),
+            ("explicit.stat_3261801346", "+# to Dexterity"),
+            ("explicit.stat_328541901", "+# to Intelligence"),
+            ("explicit.stat_1379411836", "+# to all Attributes"),
+            ("explicit.stat_3917489142", "#% increased Rarity of Items found"),
+            ("explicit.stat_210067635", "#% increased Attack Speed"),
+            ("explicit.stat_2891184298", "#% increased Cast Speed"),
+            ("explicit.stat_587431675", "#% increased Critical Hit Chance"),
+            ("explicit.stat_3556824919", "#% increased Critical Damage Bonus"),
+            ("explicit.stat_124131830", "+# to Level of all Spell Skills"),
+            ("explicit.stat_9187492", "+# to Level of all Melee Skills"),
+            ("explicit.stat_2422708892", "+# to Level of all Projectile Skills"),
+            ("explicit.stat_4283407333", "+# to Level of all Minion Skills"),
+            ("explicit.stat_591105508", "+# to Level of all Fire Spell Skills"),
+            ("explicit.stat_2254480358", "+# to Level of all Cold Spell Skills"),
+            ("explicit.stat_2231156303", "+# to Level of all Lightning Spell Skills"),
+            ("explicit.stat_3885634897", "+# to Level of all Chaos Spell Skills"),
+            ("explicit.stat_4095671657", "+# to Level of all Physical Spell Skills"),
+            ("explicit.stat_2974417149", "#% increased Spell Damage"),
+            ("explicit.stat_1509134228", "#% increased Physical Damage"),
+            ("explicit.stat_387439868", "#% increased Elemental Damage with Attacks"),
+        ];
+
+        for &(id, text) in BUILTINS {
+            idx.insert_entry(id, text, false);
+        }
+        idx
+    }
+
+    /// Parses GGG's `/api/trade2/data/stats` JSON into an indexed lookup table.
+    pub fn from_stats_json(val: &Value) -> Option<Self> {
+        let groups = val.get("result").and_then(Value::as_array)?;
+        if groups.is_empty() {
+            return None;
+        }
+        let mut idx = Self::builtin_fallback();
+        idx.loaded_from_api = true;
+
+        // First pass: index non-explicit groups (implicit/enchant/rune/fractured) as lower priority
+        for group in groups {
+            let group_id = group.get("id").and_then(Value::as_str).unwrap_or("");
+            if group_id == "explicit" || group_id == "pseudo" {
+                continue;
+            }
+            if let Some(entries) = group.get("entries").and_then(Value::as_array) {
+                for entry in entries {
+                    if let (Some(id), Some(text)) = (
+                        entry.get("id").and_then(Value::as_str),
+                        entry.get("text").and_then(Value::as_str),
+                    ) {
+                        idx.insert_entry(id, text, false);
+                    }
+                }
+            }
+        }
+
+        // Second pass: index `explicit` with overwrite priority so clipboard mods prefer explicit IDs
+        for group in groups {
+            let group_id = group.get("id").and_then(Value::as_str).unwrap_or("");
+            if group_id != "explicit" {
+                continue;
+            }
+            if let Some(entries) = group.get("entries").and_then(Value::as_array) {
+                for entry in entries {
+                    if let (Some(id), Some(text)) = (
+                        entry.get("id").and_then(Value::as_str),
+                        entry.get("text").and_then(Value::as_str),
+                    ) {
+                        idx.insert_entry(id, text, true);
+                    }
+                }
+            }
+        }
+
+        // Third pass: resolve exact pseudo stat IDs from the `pseudo` group
+        for group in groups {
+            let group_id = group.get("id").and_then(Value::as_str).unwrap_or("");
+            if group_id != "pseudo" {
+                continue;
+            }
+            if let Some(entries) = group.get("entries").and_then(Value::as_array) {
+                for entry in entries {
+                    let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let text_low = strip_bracket_markup(
+                        entry.get("text").and_then(Value::as_str).unwrap_or(""),
+                    )
+                    .to_lowercase();
+                    if id == "pseudo.pseudo_total_life"
+                        || text_low.contains("total maximum life")
+                        || text_low.contains("total to maximum life")
+                    {
+                        idx.pseudo_life = Some(id.to_string());
+                    } else if id == "pseudo.pseudo_total_elemental_resistance"
+                        || text_low.contains("total elemental resistance")
+                    {
+                        idx.pseudo_ele_res = Some(id.to_string());
+                    } else if id == "pseudo.pseudo_total_chaos_resistance"
+                        || text_low.contains("total chaos resistance")
+                        || text_low.contains("total to chaos resistance")
+                    {
+                        idx.pseudo_chaos_res = Some(id.to_string());
+                    } else if id == "pseudo.pseudo_total_attributes"
+                        || text_low.contains("total attributes")
+                        || text_low.contains("total to all attributes")
+                    {
+                        idx.pseudo_attrs = Some(id.to_string());
+                    }
+                }
+            }
+        }
+
+        Some(idx)
+    }
+
+    fn insert_entry(&mut self, id: &str, raw_text: &str, overwrite: bool) {
+        let display = strip_bracket_markup(raw_text);
+        let norm = normalize_mod_template(&display);
+        if norm.is_empty() {
+            return;
+        }
+        let unsigned = norm.trim_start_matches('+').to_string();
+        let entry = (id.to_string(), display);
+        if overwrite {
+            self.by_norm_text.insert(norm, entry.clone());
+            self.by_unsigned_text.insert(unsigned, entry);
+        } else {
+            self.by_norm_text.entry(norm).or_insert_with(|| entry.clone());
+            self.by_unsigned_text.entry(unsigned).or_insert(entry);
+        }
+    }
+
+    /// Maps any raw PoE 2 clipboard modifier line to `(stat_id, display_template)`.
+    pub fn lookup_mod(&self, raw_mod_line: &str) -> Option<(String, String)> {
+        let cleaned = clean_mod_line(raw_mod_line);
+        let norm = normalize_mod_template(&cleaned);
+        if norm.is_empty() {
+            return None;
+        }
+        self.by_norm_text
+            .get(&norm)
+            .or_else(|| self.by_unsigned_text.get(norm.trim_start_matches('+')))
+            .cloned()
+    }
+}
+
+/// Strips PoE 2 trade stat bracket markup: `[Fire|Fire]` -> `Fire`, `[Attack]` -> `Attack`.
+pub(crate) fn strip_bracket_markup(s: &str) -> String {
+    if !s.contains('[') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find(']') {
+            let inside = &after_open[..close];
+            let display = inside.rsplit('|').next().unwrap_or(inside);
+            out.push_str(display);
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('[');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Normalizes a PoE 2 mod line by replacing numeric values with `#` and lowercasing.
+pub fn normalize_mod_template(line: &str) -> String {
+    let cleaned = strip_bracket_markup(&clean_mod_line(line));
+    let mut out = String::with_capacity(cleaned.len());
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    let mut prev_space = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || (bytes[i] == b'.'
+                        && i + 1 < bytes.len()
+                        && bytes[i + 1].is_ascii_digit()))
+            {
+                i += 1;
+            }
+            out.push('#');
+            prev_space = false;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = cleaned[i..].chars().next().unwrap_or(' ');
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+        prev_space = false;
+        i += ch.len_utf8();
+    }
+    out.trim().to_string()
+}
+
+/// Extracts numeric value for a mod filter: returns midpoint `(a + b) / 2` for `"Adds A to B ..."`
+/// flat damage mods, or the first numeric roll otherwise.
+fn extract_mod_filter_value(line: &str) -> Option<f64> {
+    let cleaned = clean_mod_line(line);
+    let low = cleaned.to_lowercase();
+    if low.starts_with("adds ")
+        && let Some((left, right)) = low.split_once(" to ")
+        && let (Some(a), Some(b)) = (first_signed_number(left), first_signed_number(right))
+    {
+        return Some(0.5 * (a + b));
+    }
+    first_signed_number(&cleaned)
+}
+
+fn trade_stats_cache_path() -> PathBuf {
+    cache_dir().join("trade2_stats.json")
+}
+
+/// Loads `trade2_stats.json` from local disk cache without making any network requests.
+/// Returns `(index, is_fresh)`.
+pub fn load_cached_trade_stats() -> Option<(TradeStatsIndex, bool)> {
+    let path = trade_stats_cache_path();
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let idx = TradeStatsIndex::from_stats_json(&val)?;
+    let fresh = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+        .is_some_and(|age| age < Duration::from_secs(STATS_CACHE_TTL_SECS));
+    Some((idx, fresh))
+}
+
+/// Builds smart, non-over-restricted default Trade2 filters for an item:
+/// - 1–2 Anchors (`is_anchor: true`) in `equipment_filters` / `AND` stat group
+/// - Up to 5 flexible filters (`is_anchor: false`) in a `COUNT (K of N)` group over valuable
+///   pseudos + top explicit mods with generous `min_roll_ratio` (default `0.75`).
+pub fn build_default_filters(
+    raw_text: &str,
+    hdr: &ItemHeader,
+    features: &ItemFeatures,
+    stats_idx: &TradeStatsIndex,
+    opts: &PriceQueryOptions,
+) -> Vec<PriceFilterSpec> {
+    // Unique items search directly by name + base type unless custom filters are provided.
+    if hdr.rarity.eq_ignore_ascii_case("unique") {
+        return Vec::new();
+    }
+
+    let ratio = opts.min_roll_ratio.clamp(0.30, 1.0);
+    let mut filters: Vec<PriceFilterSpec> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut anchor_count = 0usize;
+
+    let push_filter = |list: &mut Vec<PriceFilterSpec>,
+                       seen: &mut HashSet<String>,
+                       spec: PriceFilterSpec| {
+        if !spec.id.is_empty() && seen.insert(spec.id.clone()) {
+            list.push(spec);
+        }
+    };
+
+    let cat = features.category.as_str();
+    let is_boots = cat == "armour.boots";
+    let is_chest = cat == "armour.chest";
+    let is_helm = cat == "armour.helmet";
+    let is_shield_or_focus = matches!(cat, "armour.shield" | "armour.buckler" | "armour.focus");
+    let is_sceptre = cat == "weapon.sceptre";
+    let is_caster_weapon = matches!(cat, "weapon.wand" | "weapon.staff" | "weapon.sceptre");
+    let is_martial_weapon = cat.starts_with("weapon") && !is_caster_weapon;
+
+    // -------------------------------------------------------------------------
+    // 1. Anchors (1–2 core value drivers)
+    // -------------------------------------------------------------------------
+    if is_martial_weapon {
+        if features.pdps >= 80.0 && features.pdps >= features.edps * 0.5 && anchor_count < 2 {
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.pdps".to_string(),
+                    label: "Physical DPS".to_string(),
+                    item_value: features.pdps.round(),
+                    min_value: Some((features.pdps * ratio).floor().max(1.0)),
+                    enabled: true,
+                    is_anchor: true,
+                },
+            );
+            anchor_count += 1;
+        }
+        if features.edps >= 80.0 && features.edps >= features.pdps * 0.5 && anchor_count < 2 {
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.edps".to_string(),
+                    label: "Elemental DPS".to_string(),
+                    item_value: features.edps.round(),
+                    min_value: Some((features.edps * ratio).floor().max(1.0)),
+                    enabled: true,
+                    is_anchor: true,
+                },
+            );
+            anchor_count += 1;
+        }
+    }
+
+    if is_sceptre && features.spirit >= 100.0 && anchor_count < 2 {
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: "equip.spirit".to_string(),
+                label: "Spirit".to_string(),
+                item_value: features.spirit.round(),
+                min_value: Some((features.spirit * ratio).floor().max(1.0)),
+                enabled: true,
+                is_anchor: true,
+            },
+        );
+        anchor_count += 1;
+    }
+
+    if (is_chest || is_helm || is_shield_or_focus) && anchor_count < 2 {
+        let es_min = if is_chest { 220.0 } else { 130.0 };
+        let ar_ev_min = if is_chest { 450.0 } else { 240.0 };
+        // Pick the single strongest defense anchor on armour pieces
+        if features.es >= es_min && features.es * 2.0 >= features.armour.max(features.evasion) {
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.es".to_string(),
+                    label: "Energy Shield".to_string(),
+                    item_value: features.es.round(),
+                    min_value: Some((features.es * ratio).floor().max(1.0)),
+                    enabled: true,
+                    is_anchor: true,
+                },
+            );
+            anchor_count += 1;
+        } else if features.armour >= ar_ev_min && features.armour >= features.evasion {
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.ar".to_string(),
+                    label: "Armour".to_string(),
+                    item_value: features.armour.round(),
+                    min_value: Some((features.armour * ratio).floor().max(1.0)),
+                    enabled: true,
+                    is_anchor: true,
+                },
+            );
+            anchor_count += 1;
+        } else if features.evasion >= ar_ev_min {
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.ev".to_string(),
+                    label: "Evasion Rating".to_string(),
+                    item_value: features.evasion.round(),
+                    min_value: Some((features.evasion * ratio).floor().max(1.0)),
+                    enabled: true,
+                    is_anchor: true,
+                },
+            );
+            anchor_count += 1;
+        }
+    }
+
+    if is_boots
+        && features.move_speed >= 15.0
+        && anchor_count < 2
+        && let Some((ms_id, _)) = stats_idx.lookup_mod("30% increased Movement Speed")
+    {
+        let min_ms = (features.move_speed * ratio).floor().max(10.0);
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: ms_id,
+                label: "Movement Speed".to_string(),
+                item_value: features.move_speed,
+                min_value: Some(min_ms),
+                enabled: true,
+                is_anchor: true,
+            },
+        );
+        anchor_count += 1;
+    }
+
+    // Collect parsed explicit mod lines from clipboard for +Skills anchor and flexible mods
+    let mod_lines = extract_clipboard_mod_lines(raw_text, hdr);
+
+    // +Level of all ... Skills anchor on Weapons / Amulets / Gloves / Shields / Focus / Quivers / Helms
+    if anchor_count < 2 {
+        for line in &mod_lines {
+            let low = line.to_lowercase();
+            if low.contains("to level of all")
+                && (low.contains("skill") || low.contains("gem"))
+                && !is_downside_mod(&low)
+                && let Some(val) = extract_mod_filter_value(line)
+                && val >= 1.0
+                && let Some((stat_id, label)) = stats_idx.lookup_mod(line)
+            {
+                let min_s = if val <= 2.0 {
+                    val
+                } else {
+                    (val * ratio).ceil().clamp(1.0, val)
+                };
+                push_filter(
+                    &mut filters,
+                    &mut used_ids,
+                    PriceFilterSpec {
+                        id: stat_id,
+                        label,
+                        item_value: val,
+                        min_value: Some(min_s),
+                        enabled: true,
+                        is_anchor: true,
+                    },
+                );
+                anchor_count += 1;
+                if anchor_count >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Spirit anchor on Amulets / Body Armour
+    if (cat == "accessory.amulet" || is_chest)
+        && features.spirit >= 25.0
+        && anchor_count < 2
+        && let Some((sp_id, _)) = stats_idx.lookup_mod("+30 to Spirit")
+    {
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: sp_id,
+                label: "+Spirit".to_string(),
+                item_value: features.spirit,
+                min_value: Some((features.spirit * ratio).floor().max(10.0)),
+                enabled: true,
+                is_anchor: true,
+            },
+        );
+        anchor_count += 1;
+    }
+    let _ = anchor_count;
+
+    // -------------------------------------------------------------------------
+    // 2. Flexible COUNT (K of N) Group: Pseudos + Top Explicit Mods
+    // -------------------------------------------------------------------------
+    let mut flex_count = 0usize;
+    let mut covered_life = false;
+    let mut covered_ele_res = false;
+    let mut covered_chaos_res = false;
+    let mut covered_attrs = false;
+
+    if features.life >= 35.0
+        && let Some(ref id) = stats_idx.pseudo_life
+    {
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: id.clone(),
+                label: "Total Maximum Life".to_string(),
+                item_value: features.life.round(),
+                min_value: Some((features.life * ratio).floor().max(15.0)),
+                enabled: true,
+                is_anchor: false,
+            },
+        );
+        covered_life = true;
+        flex_count += 1;
+    }
+
+    if features.total_ele_res >= 25.0
+        && let Some(ref id) = stats_idx.pseudo_ele_res
+    {
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: id.clone(),
+                label: "Total Elemental Resistance".to_string(),
+                item_value: features.total_ele_res.round(),
+                min_value: Some((features.total_ele_res * ratio).floor().max(15.0)),
+                enabled: true,
+                is_anchor: false,
+            },
+        );
+        covered_ele_res = true;
+        flex_count += 1;
+    }
+
+    if features.chaos_res >= 12.0
+        && let Some(ref id) = stats_idx.pseudo_chaos_res
+    {
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: id.clone(),
+                label: "Total Chaos Resistance".to_string(),
+                item_value: features.chaos_res.round(),
+                min_value: Some((features.chaos_res * ratio).floor().max(8.0)),
+                enabled: true,
+                is_anchor: false,
+            },
+        );
+        covered_chaos_res = true;
+        flex_count += 1;
+    }
+
+    if features.total_attrs >= 25.0
+        && let Some(ref id) = stats_idx.pseudo_attrs
+    {
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: id.clone(),
+                label: "Total Attributes".to_string(),
+                item_value: features.total_attrs.round(),
+                min_value: Some((features.total_attrs * ratio).floor().max(15.0)),
+                enabled: true,
+                is_anchor: false,
+            },
+        );
+        covered_attrs = true;
+        flex_count += 1;
+    }
+
+    // Score remaining explicit mods and add top ones not already covered by anchors/pseudos
+    let mut scored_mods: Vec<(i32, String, String, f64)> = Vec::new();
+    for line in &mod_lines {
+        let low = line.to_lowercase();
+        if is_downside_mod(&low) {
+            continue;
+        }
+        if covered_life && low.contains("to maximum life") {
+            continue;
+        }
+        if covered_ele_res
+            && low.contains("resistance")
+            && !low.contains("chaos")
+            && !low.contains("maximum")
+        {
+            continue;
+        }
+        if covered_chaos_res && low.contains("chaos resistance") {
+            continue;
+        }
+        if covered_attrs
+            && !low.contains("requirement")
+            && (low.contains("to strength")
+                || low.contains("to dexterity")
+                || low.contains("to intelligence")
+                || low.contains("to all attributes"))
+        {
+            continue;
+        }
+        // Skip local weapon damage mods already anchored via equip.pdps / equip.edps
+        if is_martial_weapon
+            && (used_ids.contains("equip.pdps") || used_ids.contains("equip.edps"))
+            && (low.contains("increased physical damage")
+                || (low.starts_with("adds ") && low.contains("damage")))
+        {
+            continue;
+        }
+
+        let Some(val) = extract_mod_filter_value(line) else {
+            continue;
+        };
+        if val <= 0.0 {
+            continue;
+        }
+        let Some((stat_id, label)) = stats_idx.lookup_mod(line) else {
+            continue;
+        };
+        if used_ids.contains(&stat_id) {
+            continue;
+        }
+
+        let score = explicit_mod_market_priority(&low);
+        if score >= 50 {
+            scored_mods.push((score, stat_id, label, val));
+        }
+    }
+
+    scored_mods.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_score, stat_id, label, val) in scored_mods {
+        if flex_count >= 5 {
+            break;
+        }
+        let min_v = if val >= 5.0 {
+            (val * ratio).floor().max(1.0)
+        } else {
+            ((val * ratio) * 10.0).floor().max(1.0) / 10.0
+        };
+        let enabled = flex_count < 4;
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: stat_id,
+                label,
+                item_value: val,
+                min_value: Some(min_v),
+                enabled,
+                is_anchor: false,
+            },
+        );
+        flex_count += 1;
+    }
+
+    filters
+}
+
+fn explicit_mod_market_priority(low: &str) -> i32 {
+    if low.contains("to level of all") {
+        98
+    } else if low.contains("movement speed") {
+        95
+    } else if low.contains("to spirit") {
+        92
+    } else if low.contains("attack speed") || low.contains("cast speed") {
+        86
+    } else if low.contains("critical hit chance")
+        || low.contains("critical strike chance")
+        || low.contains("critical damage bonus")
+    {
+        84
+    } else if low.contains("rarity of items found") {
+        80
+    } else if low.contains("spell damage")
+        || low.contains("elemental damage with attacks")
+        || low.contains("additional arrow")
+    {
+        78
+    } else if low.contains("to maximum mana") {
+        66
+    } else if low.contains("to maximum energy shield") || low.contains("increased energy shield") {
+        64
+    } else if low.contains("block") {
+        62
+    } else if low.contains("leech") || low.contains("gain") && low.contains("as extra") {
+        60
+    } else if low.contains("to maximum life") || low.contains("resistance") {
+        70
+    } else {
+        35
+    }
+}
+
+fn extract_clipboard_mod_lines(raw_text: &str, hdr: &ItemHeader) -> Vec<String> {
+    let mut lines = Vec::new();
+    let sections: Vec<Vec<&str>> = raw_text
+        .split("--------")
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    for (sec_idx, sec) in sections.iter().enumerate() {
+        if sec_idx == 0 {
+            continue;
+        }
+        for &l in sec {
+            if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
+                continue;
+            }
+            if is_property_line(l) || l == hdr.name || l == hdr.base {
+                continue;
+            }
+            let cleaned = clean_mod_line(l);
+            if !cleaned.is_empty() {
+                lines.push(cleaned);
+            }
+        }
+    }
+    lines
+}
+
+/// Builds a rate-limit-friendly GGG Trade2 JSON search payload.
+/// - Always uses `status: "available"` (Instant Buyout + In-Person) unless `opts.instant_only` (`"securable"`).
+/// - Always sets `trade_filters.filters.collapse = {"option": "true"}`.
+/// - NEVER emits `type: "weight"`.
+/// - Supports `relax_step > 0`: drops `same_base`, lowers `min` thresholds by 20%, and lowers `COUNT` `K` by 1.
+pub fn build_trade_query(
+    hdr: &ItemHeader,
+    features: &ItemFeatures,
+    filters: &[PriceFilterSpec],
+    opts: &PriceQueryOptions,
+    relax_step: u8,
+) -> Value {
+    let status_opt = if opts.instant_only {
+        "securable"
+    } else {
+        "available"
+    };
+
+    let mut query_obj = Map::new();
+    query_obj.insert("status".to_string(), json!({ "option": status_opt }));
+
+    let is_unique = hdr.rarity.eq_ignore_ascii_case("unique");
+    if is_unique {
+        if !hdr.name.is_empty() {
+            query_obj.insert("name".to_string(), json!(hdr.name));
+        }
+        if !features.base_type.is_empty() && features.base_type != hdr.name {
+            query_obj.insert("type".to_string(), json!(features.base_type));
+        }
+    } else if opts.same_base && relax_step == 0 && !features.base_type.is_empty() {
+        query_obj.insert("type".to_string(), json!(features.base_type));
+    }
+
+    // Build filter groups
+    let mut filters_obj = Map::new();
+
+    // Type filters (category + optional unique rarity)
+    let mut type_f = Map::new();
+    if !features.category.is_empty() {
+        type_f.insert("category".to_string(), json!({ "option": features.category }));
+    }
+    if is_unique {
+        type_f.insert("rarity".to_string(), json!({ "option": "unique" }));
+    }
+    if !type_f.is_empty() {
+        filters_obj.insert("type_filters".to_string(), json!({ "filters": type_f }));
+    }
+
+    // Trade filters: ALWAYS enable server-side 1-per-account dedup (`collapse: true`)
+    filters_obj.insert(
+        "trade_filters".to_string(),
+        json!({
+            "filters": {
+                "collapse": { "option": "true" }
+            }
+        }),
+    );
+
+    // Optional corrupted matching
+    if opts.match_corrupted {
+        filters_obj.insert(
+            "misc_filters".to_string(),
+            json!({
+                "filters": {
+                    "corrupted": { "option": if features.corrupted { "true" } else { "false" } }
+                }
+            }),
+        );
+    }
+
+    // Separate enabled filters into equipment_filters, AND anchors, and COUNT flexible filters
+    let relax_mult = if relax_step > 0 { 0.80 } else { 1.0 };
+    let mut equip_f = Map::new();
+    let mut and_stats: Vec<Value> = Vec::new();
+    let mut count_stats: Vec<Value> = Vec::new();
+
+    for spec in filters.iter().filter(|f| f.enabled) {
+        if let Some(equip_key) = spec.id.strip_prefix("equip.") {
+            let mut val_obj = Map::new();
+            if let Some(min_v) = spec.min_value {
+                let adj = (min_v * relax_mult).floor().max(1.0);
+                val_obj.insert("min".to_string(), json!(adj));
+            }
+            equip_f.insert(equip_key.to_string(), Value::Object(val_obj));
+            continue;
+        }
+
+        let mut stat_val = Map::new();
+        if let Some(min_v) = spec.min_value {
+            let adj = if relax_step > 0 {
+                if spec.label.to_lowercase().contains("level of all") {
+                    (min_v - 1.0).max(1.0)
+                } else if min_v >= 5.0 {
+                    (min_v * relax_mult).floor().max(1.0)
+                } else {
+                    ((min_v * relax_mult) * 10.0).floor().max(1.0) / 10.0
+                }
+            } else {
+                min_v
+            };
+            stat_val.insert("min".to_string(), json!(adj));
+        }
+
+        let entry = json!({
+            "id": spec.id,
+            "value": Value::Object(stat_val)
+        });
+
+        if spec.is_anchor {
+            and_stats.push(entry);
+        } else {
+            count_stats.push(entry);
+        }
+    }
+
+    if !equip_f.is_empty() {
+        filters_obj.insert(
+            "equipment_filters".to_string(),
+            json!({ "filters": equip_f }),
+        );
+    }
+
+    query_obj.insert("filters".to_string(), Value::Object(filters_obj));
+
+    let mut stats_groups: Vec<Value> = Vec::new();
+    if !and_stats.is_empty() {
+        stats_groups.push(json!({
+            "type": "and",
+            "filters": and_stats
+        }));
+    }
+    if !count_stats.is_empty() {
+        let n = count_stats.len();
+        let base_k = n.saturating_sub(1).max(1);
+        let k = if relax_step > 0 {
+            base_k.saturating_sub(1).max(1)
+        } else {
+            base_k
+        };
+        stats_groups.push(json!({
+            "type": "count",
+            "value": { "min": k },
+            "filters": count_stats
+        }));
+    }
+    if stats_groups.is_empty() {
+        stats_groups.push(json!({
+            "type": "and",
+            "filters": []
+        }));
+    }
+    query_obj.insert("stats".to_string(), Value::Array(stats_groups));
+
+    json!({
+        "query": Value::Object(query_obj),
+        "sort": { "price": "asc" }
+    })
+}
+
+pub fn build_trade_web_url(league: &str, query_id: Option<&str>) -> String {
+    let enc = percent_encode_component(league);
+    match query_id.filter(|s| !s.is_empty()) {
+        Some(qid) => format!("{TRADE_WEB_BASE}/{enc}/{qid}"),
+        None => format!("{TRADE_WEB_BASE}/{enc}"),
+    }
+}
+
+// =============================================================================
+// Strict Sliding-Window Rate Limiter (`search`, `fetch`, `static`)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct RateRule {
+    max_hits: u32,
+    period_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct BucketState {
+    rules: Vec<RateRule>,
+    hits: VecDeque<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl BucketState {
+    fn new(default_rules: &[(u32, u64)]) -> Self {
+        Self {
+            rules: default_rules
+                .iter()
+                .map(|&(max_hits, period_secs)| RateRule {
+                    max_hits,
+                    period_secs,
+                })
+                .collect(),
+            hits: VecDeque::new(),
+            cooldown_until: None,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let max_period = self
+            .rules
+            .iter()
+            .map(|r| r.period_secs)
+            .max()
+            .unwrap_or(60);
+        let cutoff = Duration::from_secs(max_period + 2);
+        while let Some(&front) = self.hits.front() {
+            if now.saturating_duration_since(front) > cutoff {
+                self.hits.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Strict per-bucket sliding-window rate limiter obeying GGG's `X-Rate-Limit-Ip`,
+/// `X-Rate-Limit-Ip-State`, and `Retry-After` headers with a `>= 2` token safety buffer.
+#[derive(Debug)]
+pub struct TradeRateLimiter {
+    buckets: HashMap<String, BucketState>,
+}
+
+impl Default for TradeRateLimiter {
+    fn default() -> Self {
+        let mut buckets = HashMap::new();
+        buckets.insert("search".to_string(), BucketState::new(&[(5, 10), (15, 60)]));
+        buckets.insert("fetch".to_string(), BucketState::new(&[(10, 5), (30, 60)]));
+        buckets.insert("static".to_string(), BucketState::new(&[(5, 10), (15, 60)]));
+        Self { buckets }
+    }
+}
+
+impl TradeRateLimiter {
+    fn bucket_mut(&mut self, name: &str) -> &mut BucketState {
+        self.buckets
+            .entry(name.to_string())
+            .or_insert_with(|| BucketState::new(&[(5, 10), (15, 60)]))
+    }
+
+    /// Checks whether a request in `bucket` is permitted right now.
+    /// If blocked, immediately returns a friendly user-facing error WITHOUT making a request.
+    pub fn check_allowed(&mut self, bucket: &str) -> Result<(), String> {
+        self.check_allowed_at(bucket, Instant::now())
+    }
+
+    pub(crate) fn check_allowed_at(&mut self, bucket: &str, now: Instant) -> Result<(), String> {
+        let st = self.bucket_mut(bucket);
+        st.prune(now);
+
+        if let Some(until) = st.cooldown_until {
+            if until > now {
+                let wait = until.saturating_duration_since(now).as_secs().max(1);
+                return Err(format!(
+                    "GGG Trade rate-limited — retry in {wait}s (use Open on Trade)"
+                ));
+            }
+            st.cooldown_until = None;
+        }
+
+        // Check local sliding windows with >= 2 tokens safety buffer
+        for rule in &st.rules {
+            let window = Duration::from_secs(rule.period_secs);
+            let safe_limit = rule.max_hits.saturating_sub(2).max(1) as usize;
+            let recent: Vec<Instant> = st
+                .hits
+                .iter()
+                .copied()
+                .filter(|t| now.saturating_duration_since(*t) < window)
+                .collect();
+            if recent.len() >= safe_limit {
+                let oldest = recent[0];
+                let wait_dur = window
+                    .saturating_sub(now.saturating_duration_since(oldest))
+                    .max(Duration::from_secs(1));
+                let until = now + wait_dur;
+                st.cooldown_until = Some(until);
+                let wait = wait_dur.as_secs().max(1);
+                return Err(format!(
+                    "GGG Trade rate-limited — retry in {wait}s (use Open on Trade)"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn record_request(&mut self, bucket: &str) {
+        self.record_request_at(bucket, Instant::now());
+    }
+
+    pub(crate) fn record_request_at(&mut self, bucket: &str, now: Instant) {
+        let st = self.bucket_mut(bucket);
+        st.hits.push_back(now);
+        st.prune(now);
+    }
+
+    /// Updates bucket rules, observed usage, and cooldown state from HTTP response headers.
+    pub fn update_from_headers(
+        &mut self,
+        bucket: &str,
+        status: u16,
+        headers: &[(String, String)],
+    ) {
+        self.update_from_headers_at(bucket, status, headers, Instant::now());
+    }
+
+    pub(crate) fn update_from_headers_at(
+        &mut self,
+        bucket: &str,
+        status: u16,
+        headers: &[(String, String)],
+        now: Instant,
+    ) {
+        let find_header = |name: &str| -> Option<&str> {
+            headers
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+        };
+
+        let retry_after_secs = find_header("retry-after")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&s| s > 0);
+
+        let rules_hdr = find_header("x-rate-limit-ip")
+            .or_else(|| find_header("x-rate-limit-account"))
+            .map(parse_rate_tuples)
+            .unwrap_or_default();
+        let state_hdr = find_header("x-rate-limit-ip-state")
+            .or_else(|| find_header("x-rate-limit-account-state"))
+            .map(parse_rate_tuples)
+            .unwrap_or_default();
+
+        let st = self.bucket_mut(bucket);
+
+        if !rules_hdr.is_empty() {
+            st.rules = rules_hdr
+                .iter()
+                .map(|&(max_hits, period_secs, _)| RateRule {
+                    max_hits,
+                    period_secs,
+                })
+                .collect();
+        }
+
+        let mut max_cooldown = Duration::ZERO;
+
+        if status == 429 {
+            let wait = retry_after_secs.unwrap_or(15);
+            max_cooldown = max_cooldown.max(Duration::from_secs(wait + 1));
+        } else if let Some(ra) = retry_after_secs {
+            max_cooldown = max_cooldown.max(Duration::from_secs(ra + 1));
+        }
+
+        // Enforce >= 2 spare token safety buffer on every reported IP window
+        for (rule, state) in rules_hdr.iter().zip(state_hdr.iter()) {
+            let (max_hits, period_secs, _penalty_secs) = *rule;
+            let (cur_hits, _st_period, active_penalty) = *state;
+            if active_penalty > 0 {
+                max_cooldown = max_cooldown.max(Duration::from_secs(active_penalty + 1));
+                continue;
+            }
+            let safe_limit = max_hits.saturating_sub(2).max(1);
+            if cur_hits >= safe_limit {
+                // Pause for at least part of the window (capped so recovery is smooth)
+                let cool = (period_secs / 2).clamp(2, 15);
+                max_cooldown = max_cooldown.max(Duration::from_secs(cool));
+            }
+        }
+
+        if !max_cooldown.is_zero() {
+            let new_until = now + max_cooldown;
+            st.cooldown_until = Some(match st.cooldown_until {
+                Some(prev) if prev > new_until => prev,
+                _ => new_until,
+            });
+        }
+    }
+}
+
+fn parse_rate_tuples(raw: &str) -> Vec<(u32, u64, u64)> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let mut nums = part.trim().split(':');
+        if let (Some(a), Some(b), Some(c)) = (nums.next(), nums.next(), nums.next())
+            && let (Ok(hits), Ok(period), Ok(penalty)) = (
+                a.trim().parse::<u32>(),
+                b.trim().parse::<u64>(),
+                c.trim().parse::<u64>(),
+            )
+            && period > 0
+        {
+            out.push((hits, period, penalty));
+        }
+    }
+    out
+}
+
+// =============================================================================
+// HTTP Transport (`curl -sS -D -`) + Header Parser
+// =============================================================================
+
+pub(crate) struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn trade_http_request(
+    limiter: &Mutex<TradeRateLimiter>,
+    bucket: &str,
+    method: &str,
+    url: &str,
+    json_body: Option<&str>,
+) -> Result<HttpResponse, String> {
+    {
+        let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
+        lim.check_allowed(bucket)?;
+        lim.record_request(bucket);
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-D",
+        "-",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "10",
+        "--max-filesize",
+        "10485760",
+        "-A",
+        TRADE_UA,
+        "-H",
+        "Accept: application/json",
+    ]);
+
+    if method == "POST" {
+        cmd.args([
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    }
+    cmd.arg("--").arg(url);
+
+    let out = if let Some(payload) = json_body {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to launch curl for Trade API: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes());
+        }
+        child
+            .wait_with_output()
+            .map_err(|e| format!("Trade API request failed: {e}"))?
+    } else {
+        cmd.output()
+            .map_err(|e| format!("Trade API request failed: {e}"))?
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("GGG Trade request failed: {}", stderr.trim()));
+    }
+
+    let parsed = parse_curl_http_response(&out.stdout)?;
+    {
+        let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
+        lim.update_from_headers(bucket, parsed.status, &parsed.headers);
+    }
+
+    if parsed.status == 429 {
+        let retry = parsed
+            .headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+            .unwrap_or(15);
+        return Err(format!(
+            "GGG Trade rate-limited — retry in {retry}s (use Open on Trade)"
+        ));
+    }
+
+    Ok(parsed)
+}
+
+/// Parses raw `curl -sS -D -` output containing one or more HTTP header blocks followed by body.
+pub(crate) fn parse_curl_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut rest = text.as_ref();
+    let mut final_status = 0u16;
+    let mut final_headers: Vec<(String, String)> = Vec::new();
+
+    loop {
+        if !rest.starts_with("HTTP/") {
+            break;
+        }
+        let split_pos = rest
+            .find("\r\n\r\n")
+            .map(|p| (p, 4usize))
+            .or_else(|| rest.find("\n\n").map(|p| (p, 2usize)));
+
+        let Some((hdr_end, sep_len)) = split_pos else {
+            return Err("Malformed HTTP response from GGG Trade API".to_string());
+        };
+        let hdr_block = &rest[..hdr_end];
+        rest = &rest[hdr_end + sep_len..];
+
+        let mut lines = hdr_block.lines();
+        let status_line = lines.next().unwrap_or("");
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+
+        let mut headers = Vec::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        final_status = code;
+        final_headers = headers;
+
+        // Continue skipping intermediate 1xx or CONNECT proxy header blocks
+        if !(100..200).contains(&code) && !rest.starts_with("HTTP/") {
+            break;
+        }
+    }
+
+    if final_status == 0 {
+        return Err("Unable to read HTTP status from GGG Trade API".to_string());
+    }
+    Ok(HttpResponse {
+        status: final_status,
+        headers: final_headers,
+        body: rest.to_string(),
+    })
+}
+
+/// Loads `/api/trade2/data/stats` from cache (24h TTL) or fetches it live under rate limiting.
+pub fn fetch_or_load_trade_stats(limiter: &Mutex<TradeRateLimiter>) -> TradeStatsIndex {
+    let stale_fallback = if let Some((idx, fresh)) = load_cached_trade_stats() {
+        if fresh {
+            return idx;
+        }
+        Some(idx)
+    } else {
+        None
+    };
+
+    let url = format!("{TRADE_API_BASE}/data/stats");
+    if let Ok(resp) = trade_http_request(limiter, "static", "GET", &url, None)
+        && resp.status == 200
+        && let Ok(val) = serde_json::from_str::<Value>(&resp.body)
+        && let Some(idx) = TradeStatsIndex::from_stats_json(&val)
+    {
+        let _ = atomic_write_file(&trade_stats_cache_path(), &resp.body);
+        return idx;
+    }
+
+    stale_fallback.unwrap_or_else(TradeStatsIndex::builtin_fallback)
+}
+
+// =============================================================================
+// Live Search + Auto-Relaxation + Stratified 20-Item Fetch
+// =============================================================================
+
+pub struct TradeSearchContext<'a> {
+    pub league: &'a str,
+    pub rates_in_ex: &'a HashMap<String, f64>,
+    pub divine_ex: f64,
+    pub stats_idx: &'a TradeStatsIndex,
+    pub limiter: &'a Mutex<TradeRateLimiter>,
+}
+
+pub struct LiveTradeComps {
+    pub total_matches: u64,
+    pub listings: Vec<MarketListing>,
+    pub trade_url: String,
+    pub relaxation_note: Option<String>,
+    pub active_filters: Vec<PriceFilterSpec>,
+}
+
+/// Runs a rate-limit-safe GGG Trade2 search + 1-step automatic relaxation (if `< 5` results and
+/// no strict `custom_filters`) + stratified 2-batch `/fetch` (up to 20 listings).
+pub fn fetch_live_comps(
+    raw_text: &str,
+    hdr: &ItemHeader,
+    target_features: &ItemFeatures,
+    opts: &PriceQueryOptions,
+    ctx: &TradeSearchContext<'_>,
+) -> Result<LiveTradeComps, String> {
+    let active_filters = match &opts.custom_filters {
+        Some(custom) => custom.clone(),
+        None => build_default_filters(raw_text, hdr, target_features, ctx.stats_idx, opts),
+    };
+
+    let enc_league = percent_encode_component(ctx.league);
+    let search_url = format!("{TRADE_API_BASE}/search/poe2/{enc_league}");
+
+    let payload_0 = build_trade_query(hdr, target_features, &active_filters, opts, 0);
+    let payload_0_str = serde_json::to_string(&payload_0)
+        .map_err(|e| format!("Failed to serialize Trade2 query: {e}"))?;
+
+    let resp_0 = trade_http_request(
+        ctx.limiter,
+        "search",
+        "POST",
+        &search_url,
+        Some(&payload_0_str),
+    )?;
+    if resp_0.status != 200 {
+        return Err(format!(
+            "GGG Trade search failed (HTTP {}) — try Open on Trade",
+            resp_0.status
+        ));
+    }
+
+    let search_val_0: Value = serde_json::from_str(&resp_0.body)
+        .map_err(|e| format!("Invalid JSON from GGG Trade search: {e}"))?;
+
+    let mut query_id = search_val_0
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut ids: Vec<String> = extract_string_array(search_val_0.get("result"));
+    let mut total_matches = search_val_0
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(ids.len() as u64);
+    let mut relaxation_note: Option<String> = None;
+
+    // 1-Step Automatic Relaxation when < 5 matches and user didn't lock custom filters
+    let can_relax = opts.custom_filters.is_none()
+        && ids.len() < 5
+        && !hdr.rarity.eq_ignore_ascii_case("unique")
+        && (opts.same_base || active_filters.iter().any(|f| f.enabled));
+
+    if can_relax {
+        let initial_count = ids.len();
+        let payload_1 = build_trade_query(hdr, target_features, &active_filters, opts, 1);
+        if let Ok(payload_1_str) = serde_json::to_string(&payload_1)
+            && let Ok(resp_1) = trade_http_request(
+                ctx.limiter,
+                "search",
+                "POST",
+                &search_url,
+                Some(&payload_1_str),
+            )
+            && resp_1.status == 200
+            && let Ok(search_val_1) = serde_json::from_str::<Value>(&resp_1.body)
+        {
+            let ids_1 = extract_string_array(search_val_1.get("result"));
+            if ids_1.len() > initial_count {
+                query_id = search_val_1
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&query_id)
+                    .to_string();
+                total_matches = search_val_1
+                    .get("total")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(ids_1.len() as u64);
+                relaxation_note = Some(format!(
+                    "Auto-relaxed filters ({initial_count} -> {} matches)",
+                    ids_1.len()
+                ));
+                ids = ids_1;
+            }
+        }
+    }
+
+    let trade_url = build_trade_web_url(ctx.league, Some(&query_id));
+    if ids.is_empty() || query_id.is_empty() {
+        return Ok(LiveTradeComps {
+            total_matches,
+            listings: Vec::new(),
+            trade_url,
+            relaxation_note,
+            active_filters,
+        });
+    }
+
+    // Stratified fetch of up to 20 items (2 batches of 10):
+    // Batch 1 = [0..min(10, n)] (floor); Batch 2 = [10..n] if n <= 20, else stratified middle of top 50!
+    let batches = select_stratified_batches(&ids);
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+
+    let mut listings: Vec<MarketListing> = Vec::with_capacity(20);
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        if batch.is_empty() {
+            continue;
+        }
+        let joined = batch.join(",");
+        let fetch_url = format!("{TRADE_API_BASE}/fetch/{joined}?query={query_id}&realm=poe2");
+        match trade_http_request(ctx.limiter, "fetch", "GET", &fetch_url, None) {
+            Ok(resp) if resp.status == 200 => {
+                if let Ok(val) = serde_json::from_str::<Value>(&resp.body)
+                    && let Some(arr) = val.get("result").and_then(Value::as_array)
+                {
+                    for entry in arr {
+                        if let Some(m) = parse_trade_listing(
+                            entry,
+                            &target_features.category,
+                            ctx.rates_in_ex,
+                            ctx.divine_ex,
+                            now_epoch,
+                        ) {
+                            listings.push(m);
+                        }
+                    }
+                }
+            }
+            Ok(resp) => {
+                if batch_idx == 0 {
+                    return Err(format!("GGG Trade fetch failed (HTTP {})", resp.status));
+                }
+            }
+            Err(e) => {
+                // If batch 2 hits rate limit after batch 1 already succeeded, return batch 1 gracefully!
+                if batch_idx == 0 {
+                    return Err(e);
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(LiveTradeComps {
+        total_matches,
+        listings,
+        trade_url,
+        relaxation_note,
+        active_filters,
+    })
+}
+
+pub(crate) fn select_stratified_batches(ids: &[String]) -> Vec<Vec<String>> {
+    let n = ids.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let b1 = ids[..n.min(10)].to_vec();
+    if n <= 10 {
+        return vec![b1];
+    }
+    let b2 = if n <= 20 {
+        ids[10..n].to_vec()
+    } else {
+        let cap = n.min(50);
+        let mid = ((cap - 10) / 2).max(10);
+        let end = (mid + 10).min(n);
+        ids[mid..end].to_vec()
+    };
+    vec![b1, b2]
+}
+
+fn extract_string_array(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Converts a single GGG Trade2 `/fetch` result entry into a normalized [`MarketListing`].
+pub fn parse_trade_listing(
+    entry: &Value,
+    fallback_category: &str,
+    rates_in_ex: &HashMap<String, f64>,
+    divine_ex: f64,
+    now_epoch_secs: i64,
+) -> Option<MarketListing> {
+    let listing = entry.get("listing")?;
+    let item = entry.get("item")?;
+
+    let price_obj = listing.get("price")?;
+    let amount = price_obj.get("amount").and_then(Value::as_f64)?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return None;
+    }
+    let currency = price_obj
+        .get("currency")
+        .and_then(Value::as_str)
+        .unwrap_or("exalted")
+        .trim()
+        .to_lowercase();
+
+    let unit_ex = currency_to_exalted(&currency, rates_in_ex, divine_ex)?;
+    let price_ex = amount * unit_ex;
+    if !price_ex.is_finite() || price_ex <= 0.0 {
+        return None;
+    }
+    let price_display = format_raw_trade_price(amount, &currency, price_ex, divine_ex);
+
+    // Instant Buyout (securable / merchant gold fee) detection
+    let has_gold_fee = listing
+        .get("fee")
+        .and_then(Value::as_u64)
+        .is_some_and(|f| f > 0);
+    let is_securable_method = listing
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("securable") || m.eq_ignore_ascii_case("instant"));
+    let is_instant_flag = listing
+        .get("instant_buyout")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_instant = has_gold_fee || is_securable_method || is_instant_flag;
+
+    let account = listing.get("account");
+    let account_name = account
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let seller_hash = if account_name.is_empty() {
+        String::new()
+    } else {
+        sha256_hex(account_name.as_bytes())[..16].to_string()
+    };
+
+    let online_val = account.and_then(|a| a.get("online"));
+    let is_online = online_val.is_some_and(|v| !v.is_null());
+    let is_afk = online_val
+        .and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("afk") || s.eq_ignore_ascii_case("dnd"));
+
+    let age_hours = listing
+        .get("indexed")
+        .and_then(Value::as_str)
+        .and_then(parse_iso8601_utc_epoch)
+        .map_or(1.0, |idx_ep| {
+            ((now_epoch_secs - idx_ep).max(0) as f64) / 3600.0
+        });
+    let age_label = format_age_hours(age_hours);
+
+    let features = ItemFeatures::from_trade_json(item, fallback_category);
+    let summary = features.summarize();
+
+    Some(MarketListing {
+        price_ex,
+        price_display,
+        seller_hash,
+        is_instant,
+        is_online,
+        is_afk,
+        age_hours,
+        age_label,
+        features,
+        summary,
+    })
+}
+
+fn currency_to_exalted(
+    currency_id: &str,
+    rates_in_ex: &HashMap<String, f64>,
+    divine_ex: f64,
+) -> Option<f64> {
+    if let Some(&r) = rates_in_ex.get(currency_id)
+        && r.is_finite()
+        && r > 0.0
+    {
+        return Some(r);
+    }
+    let div = if divine_ex.is_finite() && divine_ex > 0.0 {
+        divine_ex
+    } else {
+        100.0
+    };
+    match currency_id {
+        "exalted" | "exalt" | "ex" => Some(1.0),
+        "divine" | "div" => Some(div),
+        "chaos" | "c" => Some(rates_in_ex.get("chaos").copied().unwrap_or(3.0)),
+        "alch" => Some(1.0),
+        "regal" => Some(0.5),
+        "vaal" => Some(1.5),
+        "annul" => Some(div * 0.15),
+        "chance" => Some(2.0),
+        "mirror" => Some(div * 1000.0),
+        _ => None,
+    }
+}
+
+fn format_raw_trade_price(amount: f64, currency: &str, price_ex: f64, divine_ex: f64) -> String {
+    let unit = match currency {
+        "exalted" | "exalt" | "ex" => "Ex",
+        "divine" | "div" => "Div",
+        "chaos" | "c" => "Chaos",
+        "alch" => "Alch",
+        "vaal" => "Vaal",
+        "annul" => "Annul",
+        "mirror" => "Mirror",
+        _ => return format_price_ex(price_ex, divine_ex),
+    };
+    if (amount - amount.round()).abs() < 1e-6 {
+        format!("{} {unit}", amount.round() as i64)
+    } else {
+        format!("{amount:.1} {unit}")
+    }
+}
+
+// =============================================================================
+// Pure-Rust ISO-8601 UTC Parser & FIPS 180-4 SHA-256 (zero extra crates!)
+// =============================================================================
+
+/// Parses an ISO-8601 UTC timestamp (e.g. `"2026-12-22T12:34:56Z"` or with fractional seconds /
+/// timezone offset) into Unix epoch seconds.
+pub fn parse_iso8601_utc_epoch(ts: &str) -> Option<i64> {
+    let s = ts.trim();
+    if !s.is_ascii() || s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    // Parse optional fractional seconds and timezone offset (`Z`, `+HH:MM`, `+HHMM`)
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        rest = &after_dot[frac_len..];
+    }
+
+    let tz_offset_secs: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 5 {
+        let sign = if rest.starts_with('+') { 1 } else { -1 };
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = if rest.as_bytes().get(3) == Some(&b':') && rest.len() >= 6 {
+            rest[4..6].parse().ok()?
+        } else {
+            rest[3..5].parse().ok()?
+        };
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        0
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs)
+}
+
+/// Howard Hinnant's civil-to-days algorithm (`1970-01-01` -> `0`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 returning a 64-char lowercase hex digest.
+pub fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (slot, word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for (&ki, &wi) in K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pob::parse_item_header;
+
+    #[test]
+    fn sha256_matches_fips_test_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn iso8601_utc_parsing_is_exact() {
+        assert_eq!(parse_iso8601_utc_epoch("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso8601_utc_epoch("1970-01-02T01:02:03Z"), Some(90_123));
+        assert_eq!(
+            parse_iso8601_utc_epoch("2026-12-22T12:00:00.500Z"),
+            parse_iso8601_utc_epoch("2026-12-22T12:00:00Z")
+        );
+        assert_eq!(
+            parse_iso8601_utc_epoch("2026-12-22T14:00:00+02:00"),
+            parse_iso8601_utc_epoch("2026-12-22T12:00:00Z")
+        );
+    }
+
+    #[test]
+    fn stats_index_normalizes_and_maps_mods() {
+        let sample = json!({
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        { "id": "explicit.stat_3299347043", "text": "+# to maximum [Life|Life]" },
+                        { "id": "explicit.stat_2250533757", "text": "#% increased Movement Speed" }
+                    ]
+                },
+                {
+                    "id": "pseudo",
+                    "entries": [
+                        { "id": "pseudo.pseudo_total_life", "text": "+# total maximum Life" },
+                        { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance" }
+                    ]
+                }
+            ]
+        });
+        let idx = TradeStatsIndex::from_stats_json(&sample).expect("parse stats json");
+        let (id, _) = idx
+            .lookup_mod("+92(85-95) to maximum Life (implicit)")
+            .expect("lookup life mod");
+        assert_eq!(id, "explicit.stat_3299347043");
+        assert_eq!(
+            idx.pseudo_ele_res.as_deref(),
+            Some("pseudo.pseudo_total_elemental_resistance")
+        );
+    }
+
+    #[test]
+    fn query_builder_never_uses_weight_and_always_collapses() {
+        let clip = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Expert Silk Slippers
+--------
+Energy Shield: 140 (augmented)
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
++92 to maximum Life
++35% to Fire Resistance
++40% to Cold Resistance
++20% to Chaos Resistance
++24 to Intelligence
+";
+        let hdr = parse_item_header(clip);
+        let feat = ItemFeatures::from_clipboard(clip);
+        let idx = TradeStatsIndex::builtin_fallback();
+        let opts = PriceQueryOptions {
+            same_base: true,
+            instant_only: false,
+            match_corrupted: false,
+            min_roll_ratio: 0.75,
+            custom_filters: None,
+        };
+        let filters = build_default_filters(clip, &hdr, &feat, &idx, &opts);
+        let q0 = build_trade_query(&hdr, &feat, &filters, &opts, 0);
+        let q0_str = q0.to_string();
+
+        assert!(!q0_str.contains("\"weight\""), "must NEVER emit weight group");
+        assert_eq!(q0["query"]["status"]["option"], "available");
+        assert_eq!(
+            q0["query"]["filters"]["trade_filters"]["filters"]["collapse"]["option"],
+            "true"
+        );
+        assert_eq!(q0["query"]["type"], "Expert Silk Slippers");
+
+        // Relax step 1 drops same_base and loosens COUNT K
+        let q1 = build_trade_query(&hdr, &feat, &filters, &opts, 1);
+        assert!(q1["query"].get("type").is_none());
+
+        // instant_only switches status to securable
+        let opts_inst = PriceQueryOptions {
+            instant_only: true,
+            ..opts
+        };
+        let q_inst = build_trade_query(&hdr, &feat, &filters, &opts_inst, 0);
+        assert_eq!(q_inst["query"]["status"]["option"], "securable");
+    }
+
+    #[test]
+    fn rate_limiter_enforces_spare_buffer_and_429_cooldown() {
+        let mut lim = TradeRateLimiter::default();
+        let t0 = Instant::now();
+        assert!(lim.check_allowed_at("search", t0).is_ok());
+
+        // Server reports 3/5 hits used in 10s window -> only 2 spare left -> safe cap reached!
+        lim.update_from_headers_at(
+            "search",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "5:10:60,15:60:120".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "3:10:0,3:60:0".to_string()),
+            ],
+            t0,
+        );
+        let err = lim.check_allowed_at("search", t0).unwrap_err();
+        assert!(err.contains("rate-limited"));
+
+        // HTTP 429 with Retry-After sets cooldown on fetch bucket
+        lim.update_from_headers_at(
+            "fetch",
+            429,
+            &[("retry-after".to_string(), "12".to_string())],
+            t0,
+        );
+        let err_429 = lim.check_allowed_at("fetch", t0).unwrap_err();
+        assert!(err_429.contains("retry in"));
+        assert!(lim.check_allowed_at("fetch", t0 + Duration::from_secs(14)).is_ok());
+    }
+
+    #[test]
+    fn parses_curl_headers_across_100_continue_and_listing_json() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200 \r\nx-rate-limit-ip: 5:10:60\r\ncontent-type: application/json\r\n\r\n{\"ok\":true}";
+        let resp = parse_curl_http_response(raw).expect("parse http response");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "{\"ok\":true}");
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-rate-limit-ip") && v == "5:10:60"));
+
+        let entry = json!({
+            "listing": {
+                "indexed": "2026-12-22T10:00:00Z",
+                "fee": 4500,
+                "price": { "amount": 1.5, "currency": "divine", "type": "~b/o" },
+                "account": {
+                    "name": "ExileTrader#1234",
+                    "online": { "league": "Standard", "status": "afk" }
+                }
+            },
+            "item": {
+                "baseType": "Expert Silk Slippers",
+                "ilvl": 82,
+                "frameType": 2,
+                "explicitMods": ["30% increased Movement Speed", "+90 to maximum Life"]
+            }
+        });
+        let now_ep = parse_iso8601_utc_epoch("2026-12-22T12:00:00Z").unwrap();
+        let mut rates = HashMap::new();
+        rates.insert("divine".to_string(), 200.0);
+        let parsed = parse_trade_listing(&entry, "armour.boots", &rates, 200.0, now_ep)
+            .expect("parse trade listing");
+        assert!((parsed.price_ex - 300.0).abs() < 1e-6);
+        assert_eq!(parsed.price_display, "1.5 Div");
+        assert!(parsed.is_instant);
+        assert!(parsed.is_online);
+        assert!(parsed.is_afk);
+        assert!((parsed.age_hours - 2.0).abs() < 1e-6);
+        assert_eq!(parsed.seller_hash.len(), 16);
+    }
+
+    #[test]
+    fn stratified_batches_cover_floor_and_middle_of_top_50() {
+        let ids: Vec<String> = (0..40).map(|i| format!("id_{i}")).collect();
+        let batches = select_stratified_batches(&ids);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 10);
+        assert_eq!(batches[0][0], "id_0");
+        assert_eq!(batches[1].len(), 10);
+        assert_eq!(batches[1][0], "id_15");
+    }
+}

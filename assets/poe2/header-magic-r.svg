@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- PoE2 tooltip header endcap · Magic · arcane silver-sapphire · right (mirror of left) -->
+  <defs>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c3caff"/>
+      <stop offset="0.42" stop-color="#7c89e6"/>
+      <stop offset="1" stop-color="#2c356e"/>
+    </linearGradient>
+    <linearGradient id="spur" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c89e6" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#7c89e6" stop-opacity="0.1"/>
+    </linearGradient>
+  </defs>
+  <g transform="matrix(-1 0 0 1 24 0)">
+  <g stroke="#0d0a07" stroke-width="0.5" stroke-linejoin="round">
+    <path d="M14 11.25 L23.6 12 L14 12.75 Z" fill="url(#spur)" stroke="none"/>
+    <path d="M19.5 6.6 C15.8 7 14.1 9.3 13.2 12 C14.1 14.7 15.8 17 19.5 17.4" fill="none" stroke="#7c89e6" stroke-width="0.7" stroke-opacity="0.55" stroke-linecap="round"/>
+    <path d="M21 3 C14 3 11 7 9.2 12 C11 17 14 21 21 21 L21 19.6 C15.6 19.6 13.3 16.4 11.7 12 C13.3 7.6 15.6 4.4 21 4.4 Z" fill="url(#metal)"/>
+    <circle cx="22.2" cy="3.7" r="1.2" fill="url(#metal)"/>
+    <circle cx="22.2" cy="20.3" r="1.2" fill="url(#metal)"/>
+    <path d="M4.6 7.2 L8 12 L1.2 12 Z" fill="url(#metal)" stroke="none"/>
+    <path d="M1.2 12 L8 12 L4.6 16.8 Z" fill="#2c356e" stroke="none"/>
+    <path d="M4.6 7.2 L8 12 L4.6 16.8 L1.2 12 Z" fill="none"/>
+    <path d="M4.6 10.3 L5.8 12 L4.6 13.7 L3.4 12 Z" fill="#0d0a07" stroke="none"/>
+    <circle cx="4.25" cy="11.55" r="0.38" fill="#c3caff" stroke="none"/>
+  </g>
+  </g>
+</svg>

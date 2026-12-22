@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Price glyph · balanced gilt trade scales -->
+  <defs>
+    <linearGradient id="gilt" gradientUnits="userSpaceOnUse" x1="0" y1="1" x2="0" y2="15">
+      <stop offset="0" stop-color="#f6e3ad"/>
+      <stop offset="0.5" stop-color="#d2ad62"/>
+      <stop offset="1" stop-color="#7a5a26"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="#d2ad62" stroke-width="0.6" stroke-linecap="round">
+    <path d="M3.1 4.6 L1.2 9.2 M3.1 4.6 L5 9.2"/>
+    <path d="M12.9 4.6 L11 9.2 M12.9 4.6 L14.8 9.2"/>
+  </g>
+  <g fill="url(#gilt)" stroke="#14110c" stroke-width="0.45" stroke-linejoin="round">
+    <path d="M7.4 3.2 L8.6 3.2 L8.8 12.6 L7.2 12.6 Z"/>
+    <path d="M4.6 14.4 L11.4 14.4 L10.4 12.6 L5.6 12.6 Z"/>
+    <path d="M2 4.3 L8 3.6 L14 4.3 L8 5 Z"/>
+    <circle cx="8" cy="2.3" r="1.1"/>
+    <circle cx="3.1" cy="4.35" r="0.55"/>
+    <circle cx="12.9" cy="4.35" r="0.55"/>
+    <path d="M0.8 9.2 L5.4 9.2 Q5 11.4 3.1 11.4 Q1.2 11.4 0.8 9.2 Z"/>
+    <path d="M10.6 9.2 L15.2 9.2 Q14.8 11.4 12.9 11.4 Q11 11.4 10.6 9.2 Z"/>
+  </g>
+</svg>

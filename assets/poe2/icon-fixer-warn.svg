@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Price-fixer warning sigil · amber gothic lancet with engraved exclamation -->
+  <defs>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffd98a"/>
+      <stop offset="1" stop-color="#c4862a"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 1.2 Q12.6 5.6 14.6 14.2 L1.4 14.2 Q3.4 5.6 8 1.2 Z" fill="#33220a" stroke="url(#amber)" stroke-width="1.1" stroke-linejoin="round"/>
+  <path d="M7.25 5.4 L8.75 5.4 L8.35 10.1 L7.65 10.1 Z" fill="#ffd98a"/>
+  <circle cx="8" cy="11.75" r="0.85" fill="#ffd98a"/>
+</svg>

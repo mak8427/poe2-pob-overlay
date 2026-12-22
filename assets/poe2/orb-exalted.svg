@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+  <!-- Exalted Orb emblem · warm burnished gold orb with engraved ring and radiant gilded crest -->
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f0cf86"/>
+      <stop offset="0.5" stop-color="#b07f2c"/>
+      <stop offset="1" stop-color="#4d3410"/>
+    </linearGradient>
+    <radialGradient id="gold" cx="0.36" cy="0.3" r="0.78">
+      <stop offset="0" stop-color="#fff3c8"/>
+      <stop offset="0.32" stop-color="#f2c660"/>
+      <stop offset="0.72" stop-color="#b8822b"/>
+      <stop offset="1" stop-color="#4f330e"/>
+    </radialGradient>
+    <linearGradient id="crest" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff8dc"/>
+      <stop offset="1" stop-color="#d4a142"/>
+    </linearGradient>
+  </defs>
+  <circle cx="10" cy="10" r="9.2" fill="url(#rim)" stroke="#0e0b08" stroke-width="0.6"/>
+  <circle cx="10" cy="10" r="7.7" fill="url(#gold)" stroke="#2c1d08" stroke-width="0.4"/>
+  <circle cx="10" cy="10" r="6.4" fill="none" stroke="#5a3c10" stroke-width="0.45" stroke-opacity="0.75"/>
+  <path d="M10 4 L10.52 8.75 L12.76 7.24 L11.25 9.48 L16 10 L11.25 10.52 L12.76 12.76 L10.52 11.25 L10 16 L9.48 11.25 L7.24 12.76 L8.75 10.52 L4 10 L8.75 9.48 L7.24 7.24 L9.48 8.75 Z" fill="url(#crest)" stroke="#3e2808" stroke-width="0.4" stroke-linejoin="miter"/>
+  <circle cx="10" cy="10" r="1.45" fill="#3a250a" stroke="#f6dc98" stroke-width="0.35"/>
+  <circle cx="9.6" cy="9.6" r="0.35" fill="#fff3c8"/>
+  <ellipse cx="5.3" cy="5.3" rx="1.6" ry="0.7" transform="rotate(-45 5.3 5.3)" fill="#ffffff" fill-opacity="0.55"/>
+</svg>

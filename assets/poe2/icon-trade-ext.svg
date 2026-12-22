@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Open-on-Trade glyph · iron frame with external arrow -->
+  <defs>
+    <linearGradient id="iron" gradientUnits="userSpaceOnUse" x1="0" y1="1" x2="0" y2="15">
+      <stop offset="0" stop-color="#f3eee2"/>
+      <stop offset="0.55" stop-color="#cfc6b0"/>
+      <stop offset="1" stop-color="#8e8572"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-linejoin="round">
+    <path d="M9.5 2.5 L3.2 2.5 Q2.5 2.5 2.5 3.2 L2.5 12.8 Q2.5 13.5 3.2 13.5 L12.8 13.5 Q13.5 13.5 13.5 12.8 L13.5 6.5" stroke="#14110c" stroke-width="2.4"/>
+    <path d="M7.2 8.8 L11.9 4.1" stroke="#14110c" stroke-width="2.5"/>
+    <path d="M9.5 2.5 L3.2 2.5 Q2.5 2.5 2.5 3.2 L2.5 12.8 Q2.5 13.5 3.2 13.5 L12.8 13.5 Q13.5 13.5 13.5 12.8 L13.5 6.5" stroke="url(#iron)" stroke-width="1.4"/>
+    <path d="M7.2 8.8 L11.9 4.1" stroke="url(#iron)" stroke-width="1.5"/>
+  </g>
+  <path d="M14.2 1.8 L14.2 6.8 L9.2 1.8 Z" fill="url(#iron)" stroke="#14110c" stroke-width="0.45" stroke-linejoin="round"/>
+</svg>
