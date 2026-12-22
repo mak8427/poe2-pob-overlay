@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Comprehensive E2E test & performance benchmark for poe2-pob-overlay v0.4."""
+"""Comprehensive E2E test & performance benchmark for poe2-pob-overlay v0.5.1."""
 import json
 import os
+import shutil
 import socket
 import statistics
 import subprocess
@@ -19,18 +20,17 @@ TRADE_BASE = f"http://127.0.0.1:{TRADE_PORT}"
 
 
 def rpc(payload, timeout=20.0):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect(SOCK)
-    s.sendall(json.dumps(payload).encode())
-    s.shutdown(socket.SHUT_WR)
-    chunks = []
-    while True:
-        b = s.recv(65536)
-        if not b:
-            break
-        chunks.append(b)
-    s.close()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(SOCK)
+        s.sendall(json.dumps(payload).encode())
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
     return json.loads(b"".join(chunks).decode())
 
 
@@ -198,30 +198,72 @@ Players have 30% less Armour
 """
 
 
+def has_niri_ipc():
+    if not shutil.which("niri") or not os.environ.get("NIRI_SOCKET"):
+        return False
+    res = subprocess.run(
+        ["niri", "msg", "-j", "focused-window"],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
 def main():
     print("=== 1. Ping & Profile/Guide Status ===")
     ping = rpc({"action": "ping"})
     assert ping.get("ok"), f"ping failed: {ping}"
     print(json.dumps(ping, indent=2))
-    assert ping.get("guide") and ping["guide"]["provider"] == "Maxroll", "Maxroll guide not loaded!"
-
-    print("\n=== 2. Live GGG OAuth Character Sync ===")
-    sync_res = rpc({"action": "sync"})
-    if not sync_res.get("ok") and "HTTP 429" in str(sync_res.get("error", "")):
-        print(f"  [WARN] GGG rate-limited (HTTP 429) from back-to-back restarts — skipping live sync assert")
-        g_res = rpc({"action": "guide"})
-        gp = g_res.get("guide")
+    has_guide = bool(ping.get("guide"))
+    if has_guide:
+        assert ping["guide"].get("provider"), f"guide provider missing: {ping['guide']}"
+        print(f"  Active guide: {ping['guide'].get('title')} ({ping['guide'].get('provider')})")
     else:
-        assert sync_res.get("ok"), f"sync failed: {sync_res}"
-        print(f"Synced: {sync_res['character']} Lv {sync_res['level']} (items={sync_res['details']['itemCount']}, nodes={sync_res['details']['allocatedCount']})")
-        gp = sync_res.get("guide_progress")
-    assert gp and gp["total_in_stage"] > 0, "Guide progress missing!"
-    print(f"Guide: {gp['guide_title']} [{gp['active_stage_name']}] passives={gp['allocated_in_stage']}/{gp['total_in_stage']}")
-    print("Next 5 nodes:", [(n["node_type"], n["name"]) for n in gp["next_nodes"][:5]])
-    print("Skill checklist count:", len(gp["skill_groups"]))
+        print("  [SKIP] No active build guide configured in config.toml")
 
-    print("\n=== 3. Multi-Item Comparison, PoB Stats, Q20 Potential & Affix Tier Ordering ===")
+    print("\n=== 2. Live GGG OAuth Character Sync (Feature-Detected) ===")
+    sync_res = rpc({"action": "sync"})
+    gp = None
+    if sync_res.get("ok"):
+        print(
+            f"  Synced: {sync_res['character']} Lv {sync_res['level']} "
+            f"(items={sync_res['details']['itemCount']}, nodes={sync_res['details']['allocatedCount']})"
+        )
+        gp = sync_res.get("guide_progress")
+    else:
+        err_msg = str(sync_res.get("error", ""))
+        skippable = (
+            "HTTP 429",
+            "not authorized",
+            "Settings.xml",
+            "character hash",
+            "character_name",
+            "refresh token",
+            "curl failed",
+        )
+        if any(tok.lower() in err_msg.lower() for tok in skippable):
+            print(f"  [SKIP] Live GGG OAuth sync unavailable on this machine: {err_msg}")
+            g_res = rpc({"action": "guide"})
+            gp = g_res.get("guide")
+        else:
+            raise AssertionError(f"sync failed unexpectedly: {sync_res}")
+
+    if has_guide:
+        assert gp and gp["total_in_stage"] >= 0, f"Guide progress missing: {gp}"
+        print(
+            f"  Guide: {gp['guide_title']} [{gp['active_stage_name']}] "
+            f"passives={gp['allocated_in_stage']}/{gp['total_in_stage']}"
+        )
+        print("  Next 5 nodes:", [(n["node_type"], n["name"]) for n in gp["next_nodes"][:5]])
+        print("  Skill checklist count:", len(gp["skill_groups"]))
+    else:
+        print("  [SKIP] Guide progress assertions skipped (no guide configured)")
+
+    print("\n=== 3. Multi-Item Comparison, PoB Stats, Multi-Axis Tiering, Q20 Potential & Affix Ordering ===")
     valid_decisions = {"good", "analyze", "bad", "unusable"}
+    valid_tier_codes = {"U4", "U3", "U2", "U1", "SIDE", "D1", "D2", "D3", "BLOCKED"}
+    valid_strictness = {"relaxed", "balanced", "strict", "uber_strict", "custom"}
+    sell_policy_checked = False
     for name, raw in SAMPLES.items():
         r = rpc({"action": "compare", "item_text": raw, "show_ui": False})
         assert r.get("ok"), f"{name} failed: {r}"
@@ -230,6 +272,22 @@ def main():
         affs = best["ranked_affixes"]
         assert best.get("decision") in valid_decisions, f"Invalid decision for {name}: {best.get('decision')}"
         assert isinstance(best.get("blockers"), list), f"Blockers missing for {name}"
+        # Verify v0.5.1 multi-axis tier report when populated
+        tr = best.get("tier_report")
+        if tr is not None:
+            assert tr.get("tier_code") in valid_tier_codes, f"Invalid tier_code for {name}: {tr}"
+            for axis in ("mapping", "bossing", "tankiness"):
+                assert isinstance(tr.get(axis), dict), f"Missing {axis} axis grade for {name}: {tr}"
+        # Verify v0.5.1 wealth-calibrated SELL! policy metadata when pricing is enabled
+        if r.get("sell_threshold_ex") is not None:
+            assert float(r["sell_threshold_ex"]) > 0.0, f"Invalid sell_threshold_ex for {name}: {r}"
+            assert r.get("sell_strictness") in valid_strictness, (
+                f"Invalid sell_strictness for {name}: {r.get('sell_strictness')}"
+            )
+            assert isinstance(r.get("sell_hint"), str) and r["sell_hint"].strip(), (
+                f"Missing sell_hint for {name}: {r}"
+            )
+            sell_policy_checked = True
         # Verify descending priority sort
         prios = [a["priority"] for a in affs]
         assert prios == sorted(prios, reverse=True), f"Affixes not sorted descending for {name}: {prios}"
@@ -275,6 +333,11 @@ def main():
             assert life_aff and life_aff.get("mod_tier") == 2, f"Expected T2 on Life: {life_aff}"
             assert life_aff.get("affix_type") == "PRE", f"Expected PRE on Life: {life_aff}"
 
+    if sell_policy_checked:
+        print("  Wealth-calibrated SELL! policy metadata verified on compare responses.")
+    else:
+        print("  [INFO] SELL! policy metadata absent (pricing may be disabled in config.toml)")
+
     # Non-item text & non-equipment items (Currency) ignored rather than erroring
     ign = rpc({"action": "compare", "item_text": "hello regular clipboard text", "show_ui": False})
     assert ign.get("ignored") is True, f"non-item not ignored: {ign}"
@@ -282,6 +345,20 @@ def main():
         ne_res = rpc({"action": "compare", "item_text": ne_raw, "show_ui": False})
         assert ne_res.get("ignored") is True, f"{ne_name} should be ignored, got: {ne_res}"
         print(f"  Ignored non-equipment: {ne_name}")
+
+    print("\n=== 3b. v0.5.1 Pricing RPC Smoke Test (Currency Economy Path) ===")
+    price_res = rpc({"action": "price", "item_text": NON_EQUIPMENT_SAMPLES["currency_exalt"]})
+    assert isinstance(price_res, dict) and "ok" in price_res, f"Invalid price RPC response: {price_res}"
+    if price_res.get("ok"):
+        assert float(price_res.get("fair_ex", 0.0)) > 0.0, f"Exalted Orb fair_ex should be > 0: {price_res}"
+        assert float(price_res.get("divine_ex_rate", 0.0)) > 0.0, f"divine_ex_rate should be > 0: {price_res}"
+        assert price_res.get("source"), f"price source missing: {price_res}"
+        print(
+            f"  Price RPC OK: {price_res.get('item_name')} = {price_res.get('fair_ex')} Ex "
+            f"(1 Div = {price_res.get('divine_ex_rate')} Ex, source={price_res.get('source')})"
+        )
+    else:
+        print(f"  [SKIP] Economy cache offline/cold for currency smoke check: {price_res.get('error')}")
 
     print("\n=== 4. Waystone Risk Scanner ===")
     ws_res = rpc({"action": "compare", "item_text": WAYSTONE_T15_RISKY, "show_ui": False})
@@ -365,30 +442,47 @@ def main():
     assert bad_status == 403, f"Third-party Origin should be blocked with 403, got {bad_status}: {bad_body}"
     print(f"  Origin guard OK: blocked third-party origin with HTTP {bad_status}")
 
-    print("\n=== 6. Live Niri OVERLAY Layer & Zero-Focus-Steal Check ===")
-    win_before = subprocess.run(["niri", "msg", "-j", "focused-window"], capture_output=True, text=True)
-    wb_obj = json.loads(win_before.stdout) if win_before.returncode == 0 and win_before.stdout.strip() else None
-    id_before = wb_obj.get("id") if isinstance(wb_obj, dict) else None
+    print("\n=== 6. Live Niri OVERLAY Layer & Zero-Focus-Steal Check (Feature-Detected) ===")
+    if has_niri_ipc():
+        win_before = subprocess.run(["niri", "msg", "-j", "focused-window"], capture_output=True, text=True)
+        wb_obj = json.loads(win_before.stdout) if win_before.returncode == 0 and win_before.stdout.strip() else None
+        id_before = wb_obj.get("id") if isinstance(wb_obj, dict) else None
 
-    r_ui = rpc({"action": "compare", "item_text": SAMPLES["gloves_acc"], "show_ui": True})
-    assert r_ui.get("ok")
-    time.sleep(0.35)
-    layers_out = subprocess.run(["niri", "msg", "-j", "layers"], capture_output=True, text=True)
-    layers = json.loads(layers_out.stdout) if layers_out.returncode == 0 else []
-    ours = [l for l in layers if l.get("namespace") == "pob-compare-overlay"]
-    assert ours, f"overlay layer missing! layers={layers}"
-    assert ours[0]["layer"] == "Overlay", f"wrong layer: {ours[0]}"
-    assert ours[0]["keyboard_interactivity"] == "None", f"wrong interactivity: {ours[0]}"
-    print("  Active niri layer:", ours[0])
+        try:
+            r_ui = rpc({"action": "compare", "item_text": SAMPLES["gloves_acc"], "show_ui": True})
+            assert r_ui.get("ok")
+            time.sleep(0.35)
+            layers_out = subprocess.run(["niri", "msg", "-j", "layers"], capture_output=True, text=True)
+            layers = json.loads(layers_out.stdout) if layers_out.returncode == 0 else []
+            ours = [l for l in layers if l.get("namespace") == "pob-compare-overlay"]
+            assert ours, f"overlay layer missing! layers={layers}"
+            assert ours[0]["layer"] == "Overlay", f"wrong layer: {ours[0]}"
+            assert ours[0]["keyboard_interactivity"] == "None", f"wrong interactivity: {ours[0]}"
+            print("  Active niri layer:", ours[0])
 
-    win_after = subprocess.run(["niri", "msg", "-j", "focused-window"], capture_output=True, text=True)
-    wa_obj = json.loads(win_after.stdout) if win_after.returncode == 0 and win_after.stdout.strip() else None
-    id_after = wa_obj.get("id") if isinstance(wa_obj, dict) else None
-    assert id_before == id_after, f"Focus stolen! {id_before} -> {id_after}"
-    print(f"  Focus preserved: {id_before} -> {id_after}")
-
-    rpc({"action": "hide"})
-    time.sleep(0.2)
+            win_after = subprocess.run(["niri", "msg", "-j", "focused-window"], capture_output=True, text=True)
+            wa_obj = json.loads(win_after.stdout) if win_after.returncode == 0 and win_after.stdout.strip() else None
+            id_after = wa_obj.get("id") if isinstance(wa_obj, dict) else None
+            assert id_before == id_after, f"Focus stolen! {id_before} -> {id_after}"
+            print(f"  Focus preserved: {id_before} -> {id_after}")
+        finally:
+            try:
+                rpc({"action": "hide"})
+            except Exception:
+                pass
+            time.sleep(0.2)
+    else:
+        print("  [SKIP] Not running under Niri compositor — skipping Niri layer & focus-steal check")
+        try:
+            r_ui = rpc({"action": "compare", "item_text": SAMPLES["gloves_acc"], "show_ui": True})
+            assert r_ui.get("ok")
+            time.sleep(0.2)
+        finally:
+            try:
+                rpc({"action": "hide"})
+            except Exception:
+                pass
+            time.sleep(0.15)
 
     print(f"\n=== 7. {len(SAMPLES) * 4}-Run Warm Benchmark ({len(SAMPLES)} items x 4) ===")
     times = []

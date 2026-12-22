@@ -11,9 +11,9 @@
 -- installs exclude that file (manifest.cfg's [program] exclude-files).
 -- Differences from the original:
 --   * stdout is reserved for JSON-RPC frames; ConPrintf/print go to stderr.
---   * Deflate/Inflate are real (LuaJIT FFI + zlib, raw deflate/wbits=-15)
---     instead of no-op stubs -- Timeless Jewel data and build import/export
---     codes both depend on them.
+--   * Deflate/Inflate are real (LuaJIT FFI + zlib, standard zlib/gzip framing
+--     with raw deflate fallback) instead of no-op stubs -- Timeless Jewel data
+--     and build import/export codes both depend on them.
 --   * continuousIntegrationMode is left off, so ModCache.lua loads normally
 --     (the original skips it for mod-parsing test isolation).
 --   * Adds the JSON-RPC request loop and RPC method table at the bottom.
@@ -39,9 +39,20 @@ local function stderrPrint(...)
 	io.stderr:write(table.concat(parts, "\t"), "\n")
 end
 _G.print = stderrPrint
+pcall(io.output, io.stderr)
 
 local function writeFrame(obj)
-	io.stdout:write(json.encode(obj) .. "\n")
+	local ok, encoded = pcall(json.encode, obj)
+	if not ok then
+		stderrPrint("[pob-mcp] json.encode failed: " .. tostring(encoded))
+		local fallbackId = (type(obj) == "table" and obj.id ~= nil) and obj.id or json.null
+		local okFallback, errFrame = pcall(json.encode, {
+			id = fallbackId,
+			error = { message = "response JSON encode failed: " .. tostring(encoded) },
+		})
+		encoded = okFallback and errFrame or '{"id":null,"error":{"message":"response JSON encode failed"}}'
+	end
+	io.stdout:write(encoded .. "\n")
 	io.stdout:flush()
 end
 
@@ -245,15 +256,13 @@ function require(name)
 end
 
 -- ===========================================================================
--- Real Deflate/Inflate via LuaJIT FFI + zlib (raw deflate, wbits=-15).
+-- Real Deflate/Inflate via LuaJIT FFI + zlib.
 --
--- Needed for: build import/export codes (paste-code and share-code flows)
--- and Timeless Jewel lookup tables (src/Modules/DataLegionLookUpTableHelper.lua),
--- both of which use the host Deflate/Inflate functions PoB expects the native
--- runtime to provide. Falls back to a no-op ("") on failure, same as the
--- stubbed original, so startup never crashes if zlib can't be found --
--- callers that need it (load_build_code/save_build_code) check for an empty
--- result and raise a clear RPC error instead.
+-- Standard zlib (wbits=15) / gzip (wbits=31 when isGzip=true) framing for
+-- Deflate; Inflate auto-detects zlib/gzip (wbits=47) first and falls back to
+-- raw deflate (wbits=-15) only on Z_DATA_ERROR (-3). Returns (nil, err) on
+-- failure (never "") so PoB's DataLegionLookUpTableHelper.lua never overwrites
+-- .bin files with 0 bytes.
 -- ===========================================================================
 
 local ffiOk, ffi = pcall(require, "ffi")
@@ -289,7 +298,7 @@ if ffiOk then
 	local function loadZlib()
 		local candidates = { }
 		local explicit = os.getenv("POB_MCP_ZLIB_PATH")
-		if explicit then
+		if explicit and explicit ~= "" then
 			candidates[#candidates + 1] = explicit
 		end
 		-- Bundled with every Windows PoB install/checkout, relative to CWD == <pob-install>/src
@@ -310,16 +319,27 @@ if ffiOk then
 end
 
 local Z_OK, Z_STREAM_END, Z_NO_FLUSH, Z_FINISH, Z_DEFLATED = 0, 1, 0, 4, 8
+local Z_DATA_ERROR = -3
 local ZLIB_VERSION = "1.2.11" -- only the major digit is actually checked by zlib
+local MAX_INFLATE_BYTES = 32 * 1024 * 1024 -- 32 MiB zip-bomb guard
 
-local function ffiDeflate(data)
-	if not zlib then error("zlib is not available on this system", 0) end
+local function ffiDeflate(data, isGzip)
+	if not zlib then return nil, "zlib is not available on this system" end
+	if type(data) ~= "string" or #data == 0 then
+		return nil, "empty input"
+	end
 	local strm = ffi.new("pob_mcp_z_stream")
-	local ret = zlib.deflateInit2_(strm, 9, Z_DEFLATED, -15, 8, 0, ZLIB_VERSION, ffi.sizeof(strm))
-	if ret ~= Z_OK then error("deflateInit2_ failed: code " .. ret, 0) end
-	local inBuf = ffi.new("uint8_t[?]", #data, data)
+	local wbits = isGzip and 31 or 15
+	local ret = zlib.deflateInit2_(strm, 9, Z_DEFLATED, wbits, 8, 0, ZLIB_VERSION, ffi.sizeof(strm))
+	if ret ~= Z_OK then
+		return nil, "deflateInit2_ failed: code " .. tostring(ret)
+	end
+	ffi.gc(strm, zlib.deflateEnd)
+	local len = #data
+	local inBuf = ffi.new("uint8_t[?]", len + 1)
+	ffi.copy(inBuf, data, len)
 	strm.next_in = inBuf
-	strm.avail_in = #data
+	strm.avail_in = len
 	local bufSize = 65536
 	local outBuf = ffi.new("uint8_t[?]", bufSize)
 	local chunks = { }
@@ -328,29 +348,36 @@ local function ffiDeflate(data)
 		strm.avail_out = bufSize
 		ret = zlib.deflate(strm, Z_FINISH)
 		if ret < Z_OK then
+			ffi.gc(strm, nil)
 			zlib.deflateEnd(strm)
-			error("deflate failed: code " .. ret, 0)
+			return nil, "deflate failed: code " .. tostring(ret)
 		end
 		local have = bufSize - strm.avail_out
 		if have > 0 then
 			chunks[#chunks + 1] = ffi.string(outBuf, have)
 		end
 	until ret == Z_STREAM_END
+	ffi.gc(strm, nil)
 	zlib.deflateEnd(strm)
 	return table.concat(chunks)
 end
 
-local function ffiInflate(data)
-	if not zlib then error("zlib is not available on this system", 0) end
+local function ffiInflateWithWbits(data, wbits)
 	local strm = ffi.new("pob_mcp_z_stream")
-	local ret = zlib.inflateInit2_(strm, -15, ZLIB_VERSION, ffi.sizeof(strm))
-	if ret ~= Z_OK then error("inflateInit2_ failed: code " .. ret, 0) end
-	local inBuf = ffi.new("uint8_t[?]", #data, data)
+	local ret = zlib.inflateInit2_(strm, wbits, ZLIB_VERSION, ffi.sizeof(strm))
+	if ret ~= Z_OK then
+		return nil, "inflateInit2_ failed: code " .. tostring(ret), ret
+	end
+	ffi.gc(strm, zlib.inflateEnd)
+	local len = #data
+	local inBuf = ffi.new("uint8_t[?]", len + 1)
+	ffi.copy(inBuf, data, len)
 	strm.next_in = inBuf
-	strm.avail_in = #data
+	strm.avail_in = len
 	local bufSize = 65536
 	local outBuf = ffi.new("uint8_t[?]", bufSize)
 	local chunks = { }
+	local totalOut = 0
 	local have = 0
 	local iterations = 0
 	repeat
@@ -358,38 +385,73 @@ local function ffiInflate(data)
 		strm.avail_out = bufSize
 		ret = zlib.inflate(strm, Z_NO_FLUSH)
 		if ret ~= Z_OK and ret ~= Z_STREAM_END then
+			ffi.gc(strm, nil)
 			zlib.inflateEnd(strm)
-			error("inflate failed: code " .. ret, 0)
+			return nil, "inflate failed: code " .. tostring(ret), ret
 		end
 		have = bufSize - strm.avail_out
 		if have > 0 then
+			totalOut = totalOut + have
+			if totalOut > MAX_INFLATE_BYTES then
+				ffi.gc(strm, nil)
+				zlib.inflateEnd(strm)
+				return nil, "decompressed size exceeds limit", -1
+			end
 			chunks[#chunks + 1] = ffi.string(outBuf, have)
 		end
 		iterations = iterations + 1
 		if iterations > 100000 then
+			ffi.gc(strm, nil)
 			zlib.inflateEnd(strm)
-			error("inflate: too many iterations, aborting (likely corrupt input)", 0)
+			return nil, "inflate: too many iterations, aborting (likely corrupt input)", -1
 		end
 	until ret == Z_STREAM_END or (strm.avail_in == 0 and have == 0)
+	ffi.gc(strm, nil)
 	zlib.inflateEnd(strm)
-	return table.concat(chunks)
+	if ret ~= Z_STREAM_END then
+		return nil, "inflate failed: truncated or incomplete stream (code " .. tostring(ret) .. ")", ret
+	end
+	return table.concat(chunks), nil, ret
 end
 
-function Deflate(data)
-	local ok, result = pcall(ffiDeflate, data)
-	if ok then
+local function ffiInflate(data)
+	if not zlib then return nil, "zlib is not available on this system" end
+	if type(data) ~= "string" or #data == 0 then
+		return nil, "empty input"
+	end
+	-- Auto-detect standard zlib (15) and gzip (31) via 15 + 32 = 47 first.
+	local out, err, code = ffiInflateWithWbits(data, 47)
+	if out ~= nil then
+		return out
+	end
+	-- Fall back to raw deflate (-15) only on Z_DATA_ERROR (-3) for legacy streams.
+	if code == Z_DATA_ERROR then
+		local rawOut, rawErr = ffiInflateWithWbits(data, -15)
+		if rawOut ~= nil then
+			return rawOut
+		end
+		return nil, rawErr
+	end
+	return nil, err
+end
+
+function Deflate(data, isGzip)
+	local ok, result, err = pcall(ffiDeflate, data, isGzip)
+	if ok and result ~= nil then
 		return result
 	end
-	stderrPrint("[pob-mcp] Deflate unavailable: " .. tostring(result))
-	return ""
+	local msg = ok and err or result
+	stderrPrint("[pob-mcp] Deflate failed: " .. tostring(msg))
+	return nil, tostring(msg)
 end
 function Inflate(data)
-	local ok, result = pcall(ffiInflate, data)
-	if ok then
+	local ok, result, err = pcall(ffiInflate, data)
+	if ok and result ~= nil then
 		return result
 	end
-	stderrPrint("[pob-mcp] Inflate unavailable: " .. tostring(result))
-	return ""
+	local msg = ok and err or result
+	stderrPrint("[pob-mcp] Inflate failed: " .. tostring(msg))
+	return nil, tostring(msg)
 end
 
 -- ===========================================================================
@@ -430,6 +492,9 @@ local cachedBasePlayerDB = nil
 local cachedBaseEnemyDB = nil
 local cachedBaseMinionDB = nil
 local cachedBaseDBChecked = false
+local cachedProfileBuild = nil
+local cachedProfileRev = nil
+local cachedProfileMetrics = nil
 local gemLookupByLower = nil
 
 local function invalidateSkillBaseCache()
@@ -442,11 +507,14 @@ local function invalidateSkillBaseCache()
 	cachedBaseEnemyDB = nil
 	cachedBaseMinionDB = nil
 	cachedBaseDBChecked = false
+	cachedProfileBuild = nil
+	cachedProfileRev = nil
+	cachedProfileMetrics = nil
 end
 
 local function isBaseDBMutable(playerDB, enemyDB)
-	-- CalcOffence/CalcPerform/CalcDefence call ReplaceMod on Config/recoup mods,
-	-- which walks into modDB.parent. Only cache base DBs when none of those keys
+	-- CalcOffence/CalcPerform/CalcDefence call ReplaceMod/ReplaceModInternal or mutate tags
+	-- in place, walking into modDB.parent. Only cache base DBs when none of those mutable keys
 	-- exist on the base layer, guaranteeing strict read-only reuse across item swaps.
 	if playerDB and playerDB.mods then
 		if playerDB.mods["Multiplier:MomentumStacks"]
@@ -456,8 +524,17 @@ local function isBaseDBMutable(playerDB, enemyDB)
 			or playerDB.mods["ColdEnergyShieldRecoup"]
 			or playerDB.mods["FireEnergyShieldRecoup"]
 			or playerDB.mods["ChaosEnergyShieldRecoup"]
+			or playerDB.mods["CrossbowBoltCount"]
+			or playerDB.mods["ReloadSpeed"]
+			or playerDB.mods["SkillAttackTime"]
+			or playerDB.mods["SpellDamageAppliesToAttacks"]
 		then
 			return true
+		end
+		for modName, _ in pairs(playerDB.mods) do
+			if type(modName) == "string" and modName:match("Leech$") then
+				return true
+			end
 		end
 	end
 	if enemyDB and enemyDB.mods and enemyDB.mods["Multiplier:ImpaleStacks"] then
@@ -533,6 +610,24 @@ local function ensureBuildLoaded()
 	end
 end
 
+local function optStr(v)
+	if type(v) == "string" and v ~= "" then
+		return v
+	end
+	return nil
+end
+
+local function isFiniteNumber(v)
+	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function finitePosOrZero(v)
+	if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge or v >= 1e14 or v <= 0 then
+		return 0
+	end
+	return v
+end
+
 local function scalarOrNull(v)
 	local t = type(v)
 	if t == "number" or t == "string" or t == "boolean" then
@@ -546,6 +641,129 @@ local function isScalar(v)
 	return t == "number" or t == "string" or t == "boolean"
 end
 
+local function cleanStatValue(v)
+	if type(v) == "number" then
+		if v ~= v then
+			return 0
+		elseif v == math.huge or v > 1e14 then
+			return 1e15
+		elseif v == -math.huge or v < -1e14 then
+			return -1e15
+		end
+		return v
+	end
+	return scalarOrNull(v)
+end
+
+local RESIST_MAX_ELEM = {
+	FireResistMax = "Fire",
+	ColdResistMax = "Cold",
+	LightningResistMax = "Lightning",
+	ChaosResistMax = "Chaos",
+}
+
+local MINION_OFFENCE_KEYS = {
+	CombinedDPS = true,
+	TotalDPS = true,
+	FullDPS = true,
+	WithIgniteDPS = true,
+	TotalDotDPS = true,
+	AverageDamage = true,
+	IgniteDPS = true,
+	BleedDPS = true,
+	PoisonDPS = true,
+	Speed = true,
+	ActionSpeedMod = true,
+	HitChance = true,
+	CritChance = true,
+	CritMultiplier = true,
+	AreaOfEffectMod = true,
+	ArmourBreakPerHit = true,
+	HeavyStunBuildupAvg = true,
+}
+
+local function hasTopLevelSkillOffence(out)
+	if not out then return false end
+	for _, k in ipairs({ "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }) do
+		if finitePosOrZero(out[k]) > 0 then
+			return true
+		end
+	end
+	return false
+end
+
+local function synthResistMax(out, elem)
+	if not out then return nil end
+	local existing = out[elem .. "ResistMax"]
+	if isFiniteNumber(existing) then
+		return existing
+	end
+	local res = out[elem .. "Resist"]
+	local missing = out["Missing" .. elem .. "Resist"]
+	if isFiniteNumber(res) and isFiniteNumber(missing) then
+		if elem == "Chaos" and (res >= 100 or out.ChaosInoculation) then
+			return nil
+		end
+		return res + missing
+	end
+	return nil
+end
+
+local function resolveOutputStat(out, key, useMinionOffence)
+	local elem = RESIST_MAX_ELEM[key]
+	if elem then
+		return synthResistMax(out, elem)
+	end
+	local val = out[key]
+	if useMinionOffence and MINION_OFFENCE_KEYS[key] and type(out.Minion) == "table" then
+		if key == "FullDPS" then
+			if finitePosOrZero(val) > 0 then
+				return val
+			end
+			if out.Minion[key] ~= nil then
+				return out.Minion[key]
+			end
+		elseif out.Minion[key] ~= nil then
+			return out.Minion[key]
+		end
+	end
+	return val
+end
+
+local function extractStatsForFields(out, fields)
+	local res = { }
+	if not out then return res end
+	local useMinionOffence = (not hasTopLevelSkillOffence(out)) and (type(out.Minion) == "table")
+	if type(fields) == "table" and fields ~= json.null and #fields > 0 then
+		for _, k in ipairs(fields) do
+			res[k] = cleanStatValue(resolveOutputStat(out, k, useMinionOffence))
+		end
+	else
+		for k, v in pairs(out) do
+			if type(k) == "string" and isScalar(v) then
+				res[k] = cleanStatValue(v)
+			end
+		end
+		if useMinionOffence then
+			for k, _ in pairs(MINION_OFFENCE_KEYS) do
+				local mv = resolveOutputStat(out, k, true)
+				if isScalar(mv) then
+					res[k] = cleanStatValue(mv)
+				end
+			end
+		end
+		for maxKey, elem in pairs(RESIST_MAX_ELEM) do
+			if res[maxKey] == nil then
+				local synth = synthResistMax(out, elem)
+				if synth ~= nil then
+					res[maxKey] = cleanStatValue(synth)
+				end
+			end
+		end
+	end
+	return res
+end
+
 -- ===========================================================================
 -- RPC methods
 -- ===========================================================================
@@ -554,8 +772,9 @@ local methods = { }
 
 methods.list_gems = function(params)
 	params = params or { }
-	local query = params.query and tostring(params.query):lower() or nil
-	local onlySupports = params.onlySupports
+	local q = optStr(params.query)
+	local query = q and q:lower() or nil
+	local onlySupports = (params.onlySupports ~= nil and params.onlySupports ~= json.null) and params.onlySupports or nil
 	local limit = tonumber(params.limit) or 50
 	local out = json.array({ })
 	local total = 0
@@ -586,18 +805,19 @@ end
 
 methods.new_build = function(params)
 	invalidateSkillBaseCache()
-	mainObject.main:SetMode("BUILD", false, (params and params.name) or "New Build")
+	mainObject.main:SetMode("BUILD", false, optStr(params and params.name) or "New Build")
 	runCallback("OnFrame")
 	build = mainObject.main.modes["BUILD"]
 	return { ok = true }
 end
 
 methods.load_build_xml = function(params)
-	if not params or not params.xml or params.xml == "" then
+	local xml = optStr(params and params.xml)
+	if not xml then
 		error("params.xml is required", 0)
 	end
 	invalidateSkillBaseCache()
-	mainObject.main:SetMode("BUILD", false, params.name or "", params.xml)
+	mainObject.main:SetMode("BUILD", false, optStr(params and params.name) or "", xml)
 	runCallback("OnFrame")
 	build = mainObject.main.modes["BUILD"]
 	ensureBuildLoaded()
@@ -606,19 +826,20 @@ methods.load_build_xml = function(params)
 end
 
 methods.load_build_code = function(params)
-	if not params or not params.code or params.code == "" then
+	local rawCode = optStr(params and params.code)
+	if not rawCode then
 		error("params.code is required", 0)
 	end
-	local code = params.code:gsub("%s+", ""):gsub("-", "+"):gsub("_", "/")
+	local code = rawCode:gsub("%s+", ""):gsub("-", "+"):gsub("_", "/")
 	local ok, decoded = pcall(common.base64.decode, code)
 	if not ok or not decoded then
 		error("failed to base64-decode build code: " .. tostring(decoded), 0)
 	end
-	local xmlText = Inflate(decoded)
+	local xmlText, inflateErr = Inflate(decoded)
 	if not xmlText or xmlText == "" then
-		error("failed to decode build code: zlib inflate produced no output (see stderr for the underlying zlib error, or pass raw XML via load_build_xml instead)", 0)
+		error("failed to decode build code: " .. tostring(inflateErr or "zlib inflate produced no output"), 0)
 	end
-	return methods.load_build_xml({ xml = xmlText, name = params.name })
+	return methods.load_build_xml({ xml = xmlText, name = optStr(params and params.name) })
 end
 
 methods.save_build_xml = function()
@@ -629,9 +850,9 @@ end
 methods.save_build_code = function()
 	ensureBuildLoaded()
 	local xmlText = build:SaveDB("code")
-	local deflated = Deflate(xmlText)
+	local deflated, defErr = Deflate(xmlText)
 	if not deflated or deflated == "" then
-		error("zlib is not available: cannot produce a share code; use save_build_xml instead", 0)
+		error("zlib deflate failed: " .. tostring(defErr or "cannot produce share code; use save_build_xml instead"), 0)
 	end
 	local code = common.base64.encode(deflated):gsub("+", "-"):gsub("/", "_")
 	return { code = code }
@@ -640,19 +861,8 @@ end
 methods.get_stats = function(params)
 	ensureBuildLoaded()
 	local output = build.calcsTab.mainOutput
-	local stats = { }
-	if params and params.fields then
-		for _, key in ipairs(params.fields) do
-			stats[key] = scalarOrNull(output[key])
-		end
-	else
-		for key, value in pairs(output) do
-			if isScalar(value) then
-				stats[key] = value
-			end
-		end
-	end
-	return { stats = stats }
+	local fields = (params and type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
+	return { stats = extractStatsForFields(output, fields) }
 end
 
 methods.list_stat_keys = function()
@@ -728,9 +938,10 @@ end
 methods.search_tree = function(params)
 	ensureBuildLoaded()
 	params = params or { }
-	local query = params.query and tostring(params.query):lower() or nil
-	local wantType = params.type
-	local ascendFilter = params.ascendancyName -- nil = no filter; false/"" = main tree only; a name = just that ascendancy
+	local q = optStr(params.query)
+	local query = q and q:lower() or nil
+	local wantType = optStr(params.type)
+	local ascendFilter = (params.ascendancyName ~= nil and params.ascendancyName ~= json.null) and params.ascendancyName or nil -- nil = no filter; false/"" = main tree only; a name = just that ascendancy
 	local limit = tonumber(params.limit) or 200
 	local results = json.array({ })
 	for id, node in pairs(build.spec.nodes) do
@@ -842,13 +1053,13 @@ methods.select_class = function(params)
 	-- callers should never see a partially-applied class change.
 	local snapshot = build:SaveDB("select_class_snapshot")
 	local ok, err = pcall(function()
-		if params.classId ~= nil then
+		if params.classId ~= nil and params.classId ~= json.null then
 			build.spec:SelectClass(tonumber(params.classId))
 		end
-		if params.ascendClassId ~= nil then
+		if params.ascendClassId ~= nil and params.ascendClassId ~= json.null then
 			build.spec:SelectAscendClass(tonumber(params.ascendClassId))
 		end
-		if params.secondaryAscendClassId ~= nil then
+		if params.secondaryAscendClassId ~= nil and params.secondaryAscendClassId ~= json.null then
 			build.spec:SelectSecondaryAscendClass(tonumber(params.secondaryAscendClassId))
 		end
 	end)
@@ -906,7 +1117,7 @@ end
 methods.create_spec = function(params)
 	ensureBuildLoaded()
 	local newSpec = new("PassiveSpec"):PassiveSpec(build, build.spec.treeVersion)
-	newSpec.title = (params and params.title) or "New Tree"
+	newSpec.title = optStr(params and params.title) or "New Tree"
 	newSpec:SelectClass(build.spec.curClassId)
 	newSpec:SelectAscendClass(build.spec.curAscendClassId)
 	newSpec:SelectSecondaryAscendClass(build.spec.curSecondaryAscendClassId)
@@ -923,7 +1134,7 @@ methods.copy_spec = function(params)
 	ensureBuildLoaded()
 	local sourceIndex = tonumber(params and params.sourceIndex) or build.treeTab.activeSpec
 	if not build.treeTab.specList[sourceIndex] then error("unknown spec index " .. tostring(sourceIndex), 0) end
-	build.treeTab:CopyTree(sourceIndex, params and params.title)
+	build.treeTab:CopyTree(sourceIndex, optStr(params and params.title))
 	local newIndex = #build.treeTab.specList
 	if not params or params.activate ~= false then
 		build.treeTab:SetActiveSpec(newIndex)
@@ -938,8 +1149,9 @@ methods.rename_spec = function(params)
 	if not index then error("params.index is required", 0) end
 	local spec = build.treeTab.specList[index]
 	if not spec then error("unknown spec index " .. tostring(params.index), 0) end
-	if not params.title then error("params.title is required", 0) end
-	spec.title = params.title
+	local title = optStr(params and params.title)
+	if not title then error("params.title is required", 0) end
+	spec.title = title
 	return { ok = true }
 end
 
@@ -949,9 +1161,12 @@ methods.delete_spec = function(params)
 	if not index then error("params.index is required", 0) end
 	if not build.treeTab.specList[index] then error("unknown spec index " .. tostring(params.index), 0) end
 	if #build.treeTab.specList <= 1 then error("cannot delete the only remaining tree spec", 0) end
+	local prevActive = build.treeTab.activeSpec or 1
 	table.remove(build.treeTab.specList, index)
-	if index == build.treeTab.activeSpec or build.treeTab.activeSpec > #build.treeTab.specList then
-		build.treeTab:SetActiveSpec(math.max(1, index - 1))
+	if index < prevActive then
+		build.treeTab:SetActiveSpec(math.max(1, prevActive - 1))
+	elseif index == prevActive or build.treeTab.activeSpec > #build.treeTab.specList then
+		build.treeTab:SetActiveSpec(math.max(1, math.min(index - 1, #build.treeTab.specList)))
 	end
 	refreshBuild()
 	return { ok = true }
@@ -1005,7 +1220,7 @@ end
 
 methods.create_item_set = function(params)
 	ensureBuildLoaded()
-	local newSet = build.itemsTab:NewItemSet(nil, (params and params.title) or "New Set")
+	local newSet = build.itemsTab:NewItemSet(nil, optStr(params and params.title) or "New Set")
 	if not params or params.activate ~= false then
 		build.itemsTab:SetActiveItemSet(newSet.id)
 	end
@@ -1017,7 +1232,7 @@ methods.copy_item_set = function(params)
 	ensureBuildLoaded()
 	local sourceId = tonumber(params and params.sourceId) or build.itemsTab.activeItemSetId
 	if not build.itemsTab.itemSets[sourceId] then error("unknown item set id " .. tostring(sourceId), 0) end
-	local newSet = build.itemsTab:CopyItemSet(sourceId, params and params.title)
+	local newSet = build.itemsTab:CopyItemSet(sourceId, optStr(params and params.title))
 	if not params or params.activate ~= false then
 		build.itemsTab:SetActiveItemSet(newSet.id)
 	end
@@ -1030,8 +1245,9 @@ methods.rename_item_set = function(params)
 	local id = tonumber(params and params.id)
 	if not id then error("params.id is required", 0) end
 	if not build.itemsTab.itemSets[id] then error("unknown item set id " .. tostring(params.id), 0) end
-	if not params.title then error("params.title is required", 0) end
-	build.itemsTab:RenameItemSet(id, params.title)
+	local title = optStr(params and params.title)
+	if not title then error("params.title is required", 0) end
+	build.itemsTab:RenameItemSet(id, title)
 	return { ok = true }
 end
 
@@ -1058,14 +1274,18 @@ end
 
 methods.equip_item_raw = function(params)
 	ensureBuildLoaded()
-	if not params or not params.text then error("params.text (raw item text) is required", 0) end
-	local item = new("Item"):Item(params.text)
+	local text = optStr(params and params.text)
+	if not text then error("params.text (raw item text) is required", 0) end
+	local item = new("Item"):Item(text)
 	if not item.base then
 		error("could not parse item text (unrecognised base type or format)", 0)
 	end
-	build.itemsTab:AddItem(item, true)
-	local slotName = params.slot
-	if not slotName then
+	local slotName = optStr(params and params.slot)
+	if slotName then
+		if not build.itemsTab.slots[slotName] then
+			error("unknown slot: " .. tostring(slotName), 0)
+		end
+	else
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
 			local shown = (not slot.IsShown) or slot:IsShown()
 			if shown and build.itemsTab:IsItemValidForSlot(item, slot.slotName) then
@@ -1077,6 +1297,7 @@ methods.equip_item_raw = function(params)
 	if not slotName or not build.itemsTab.slots[slotName] then
 		error("no compatible slot found for this item; pass params.slot explicitly", 0)
 	end
+	build.itemsTab:AddItem(item, true)
 	build.itemsTab.slots[slotName]:SetSelItemId(item.id)
 	build.itemsTab:PopulateSlots()
 	invalidateSkillBaseCache()
@@ -1086,9 +1307,10 @@ end
 
 methods.unequip_item = function(params)
 	ensureBuildLoaded()
-	if not params or not params.slot then error("params.slot is required", 0) end
-	local slot = build.itemsTab.slots[params.slot]
-	if not slot then error("unknown slot " .. tostring(params.slot), 0) end
+	local slotName = optStr(params and params.slot)
+	if not slotName then error("params.slot is required", 0) end
+	local slot = build.itemsTab.slots[slotName]
+	if not slot then error("unknown slot " .. tostring(slotName), 0) end
 	slot:SetSelItemId(0)
 	invalidateSkillBaseCache()
 	refreshBuild()
@@ -1097,9 +1319,10 @@ end
 
 methods.select_slot_item = function(params)
 	ensureBuildLoaded()
-	if not params or not params.slot then error("params.slot is required", 0) end
-	local slot = build.itemsTab.slots[params.slot]
-	if not slot then error("unknown slot " .. tostring(params.slot), 0) end
+	local slotName = optStr(params and params.slot)
+	if not slotName then error("params.slot is required", 0) end
+	local slot = build.itemsTab.slots[slotName]
+	if not slot then error("unknown slot " .. tostring(slotName), 0) end
 	slot:SetSelItemId(tonumber(params.itemId) or 0)
 	invalidateSkillBaseCache()
 	refreshBuild()
@@ -1121,39 +1344,59 @@ local function getSkillGroupLabel(group)
 	return "Skill"
 end
 
-local function pickPrimaryDps(out)
-	if not out then return 0 end
-	for _, k in ipairs({ "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }) do
-		local v = out[k]
-		if type(v) == "number" and v == v and v > 0 then
-			return v
+local function pickPrimaryDps(out, lockedKey, useMinion)
+	if not out then return 0, lockedKey, (useMinion == true) end
+	if lockedKey then
+		local src = (useMinion and type(out.Minion) == "table") and out.Minion or out
+		return finitePosOrZero(src[lockedKey]), lockedKey, (useMinion == true)
+	end
+	local keys = { "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }
+	for _, k in ipairs(keys) do
+		local v = finitePosOrZero(out[k])
+		if v > 0 then
+			return v, k, false
 		end
 	end
-	return 0
+	if type(out.Minion) == "table" then
+		for _, k in ipairs(keys) do
+			local v = finitePosOrZero(out.Minion[k])
+			if v > 0 then
+				return v, k, true
+			end
+		end
+	end
+	return 0, nil, false
 end
 
-local function extractSkillMetrics(out)
+local function extractSkillMetrics(out, lockedKey, useMinion)
 	if not out then
 		return {
-			dps = 0, avg = 0, ign = 0, bld = 0, psn = 0, dot = 0,
+			dps = 0, dpsKey = lockedKey, dpsUseMinion = (useMinion == true),
+			avg = 0, ign = 0, bld = 0, psn = 0, dot = 0,
 			spd = 0, hit = 0, crit = 0, critMul = 0, manaCost = 0, aoe = 1,
 		}
 	end
-	local dps = pickPrimaryDps(out)
-	local ign = tonumber(out.IgniteDPS) or 0
+	local dps, chosenKey, chosenMinion = pickPrimaryDps(out, lockedKey, useMinion)
+	local off = out
+	if (chosenMinion or (not hasTopLevelSkillOffence(out))) and type(out.Minion) == "table" then
+		off = out.Minion
+	end
+	local ign = tonumber(off.IgniteDPS) or 0
 	return {
 		dps = dps,
-		avg = tonumber(out.AverageDamage) or 0,
+		dpsKey = chosenKey,
+		dpsUseMinion = chosenMinion,
+		avg = tonumber(off.AverageDamage) or 0,
 		ign = ign,
-		bld = tonumber(out.BleedDPS) or 0,
-		psn = tonumber(out.PoisonDPS) or 0,
-		dot = tonumber(out.TotalDotDPS) or 0,
-		spd = tonumber(out.Speed) or 0,
-		hit = tonumber(out.HitChance) or 0,
-		crit = tonumber(out.CritChance) or 0,
-		critMul = tonumber(out.CritMultiplier) or 0,
+		bld = tonumber(off.BleedDPS) or 0,
+		psn = tonumber(off.PoisonDPS) or 0,
+		dot = tonumber(off.TotalDotDPS) or 0,
+		spd = tonumber(off.Speed) or 0,
+		hit = tonumber(off.HitChance) or 0,
+		crit = tonumber(off.CritChance) or 0,
+		critMul = tonumber(off.CritMultiplier) or 0,
 		manaCost = tonumber(out.ManaCost) or 0,
-		aoe = tonumber(out.AreaOfEffectMod) or 1,
+		aoe = tonumber(off.AreaOfEffectMod) or 1,
 	}
 end
 
@@ -1180,7 +1423,6 @@ end
 
 local SKILL_ACCEL = {
 	nodeAlloc = true,
-	requirementsItems = true,
 	requirementsGems = true,
 	skills = true,
 	everything = true,
@@ -1199,6 +1441,7 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 		if groupSet == sharedEnv.weaponSet then
 			local activeSkill = findActiveSkillForGroup(sharedEnv, group)
 			if activeSkill then
+				skOverride.weaponSet = groupSet
 				local ok, out = pcall(function()
 					local nextEnv = calcs.initEnv(build, "CALCULATOR", skOverride, {
 						cachedPlayerDB = cachedPlayerDB,
@@ -1215,6 +1458,7 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 				if ok and out then
 					return out
 				end
+				skOverride.weaponSet = nil
 			end
 		end
 	end
@@ -1264,6 +1508,8 @@ local function getBaseSkillSnapshots(calcFunc, outputBase)
 							name = label,
 							isMain = (idx == mainIdx),
 							includeInFullDPS = (group.includeInFullDPS == true),
+							dpsKey = m.dpsKey,
+							dpsUseMinion = m.dpsUseMinion,
 							baseDps = m.dps,
 							baseAvgHit = m.avg,
 							baseIgniteDps = m.ign,
@@ -1298,23 +1544,24 @@ local function getBaseSkillSnapshots(calcFunc, outputBase)
 end
 
 local function extractItemSummary(item)
-	local runeCount = 0
-	local hasRunesTable = false
+	local runeCount = json.null
 	if type(item.runes) == "table" and #item.runes > 0 then
-		hasRunesTable = true
+		local count = 0
 		for _, r in ipairs(item.runes) do
-			if r and r ~= "" and r ~= "None" then
-				runeCount = runeCount + 1
+			if type(r) == "string" and r ~= "" and r ~= "None" then
+				count = count + 1
 			end
 		end
-	end
-	if not hasRunesTable or (runeCount == 0 and item.runeModLines and #item.runeModLines > 0) then
-		runeCount = (item.runeModLines and #item.runeModLines) or 0
+		if count > 0 or not (item.runeModLines and #item.runeModLines > 0) then
+			runeCount = count
+		end
 	end
 	local props = {
 		quality = tonumber(item.quality) or 0,
 		itemLevel = tonumber(item.itemLevel) or 0,
-		corrupted = item.corrupted == true,
+		corrupted = (item.corrupted == true) or (item.mirrored == true) or (item.sanctified == true),
+		mirrored = item.mirrored == true,
+		sanctified = item.sanctified == true,
 		runeCount = runeCount,
 		armour = 0,
 		evasion = 0,
@@ -1365,20 +1612,6 @@ local function extractItemSummary(item)
 	return props
 end
 
-local function cleanStatValue(v)
-	if type(v) == "number" then
-		if v ~= v then
-			return 0
-		elseif v == math.huge or v > 1e14 then
-			return 1e15
-		elseif v == -math.huge or v < -1e14 then
-			return -1e15
-		end
-		return v
-	end
-	return scalarOrNull(v)
-end
-
 local function checkUnequipsOffhand(item, sname)
 	if not sname or not sname:match("^Weapon 1") or not item or not item.base or not item.base.type then
 		return nil
@@ -1411,23 +1644,6 @@ local function checkUnequipsOffhand(item, sname)
 		return offItem.name or offItem.baseName or "Offhand"
 	end
 	return nil
-end
-
-local function extractStatsForFields(out, fields)
-	local res = { }
-	if not out then return res end
-	if fields and #fields > 0 then
-		for _, k in ipairs(fields) do
-			res[k] = cleanStatValue(out[k])
-		end
-	else
-		for k, v in pairs(out) do
-			if type(k) == "string" and isScalar(v) then
-				res[k] = cleanStatValue(v)
-			end
-		end
-	end
-	return res
 end
 
 local function isWeapon2BlockedByTwoHand(sname)
@@ -1490,6 +1706,17 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 	end
 
 	local comparisons = json.array({ })
+	local baseReqStr = (item.requirements and (item.requirements.strMod or item.requirements.str)) or 0
+	local baseReqDex = (item.requirements and (item.requirements.dexMod or item.requirements.dex)) or 0
+	local baseReqInt = (item.requirements and (item.requirements.intMod or item.requirements.int)) or 0
+	local topReqStr, topReqDex, topReqInt = baseReqStr, baseReqDex, baseReqInt
+	local mainBase = nil
+	for _, sk in ipairs(baseSkills) do
+		if sk.isMain then
+			mainBase = sk
+			break
+		end
+	end
 
 	for _, sname in ipairs(candidateSlots) do
 		local slotObj = build.itemsTab.slots[sname]
@@ -1500,7 +1727,11 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			eqName = build.itemsTab.items[eqId].name
 		end
 
-		local slotOverride = { repSlotName = sname, repItem = item }
+		local slotOverride = {
+			repSlotName = sname,
+			repItem = item,
+			weaponSet = slotObj and slotObj.weaponSet or nil,
+		}
 		if item.type == "Flask" and slotObj and not slotObj.active then
 			slotOverride.toggleFlask = item
 		elseif item.type == "Charm" and slotObj and not slotObj.active then
@@ -1551,7 +1782,20 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 
 		-- Extract newStats and main-skill metrics BEFORE secondary skill passes reuse slotEnv.
 		local newStats = extractStatsForFields(newOut, fields)
-		local mainMetrics = extractSkillMetrics(newOut)
+		local mainMetrics = extractSkillMetrics(
+			newOut,
+			mainBase and mainBase.dpsKey or nil,
+			mainBase and mainBase.dpsUseMinion or false
+		)
+		local slotReqStr = (newOut and isFiniteNumber(newOut["StrRequirementsOn" .. sname]))
+			and newOut["StrRequirementsOn" .. sname] or baseReqStr
+		local slotReqDex = (newOut and isFiniteNumber(newOut["DexRequirementsOn" .. sname]))
+			and newOut["DexRequirementsOn" .. sname] or baseReqDex
+		local slotReqInt = (newOut and isFiniteNumber(newOut["IntRequirementsOn" .. sname]))
+			and newOut["IntRequirementsOn" .. sname] or baseReqInt
+		if #comparisons == 0 then
+			topReqStr, topReqDex, topReqInt = slotReqStr, slotReqDex, slotReqInt
+		end
 
 		local skillChanges = json.array({ })
 		for _, sk in ipairs(baseSkills) do
@@ -1563,7 +1807,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 					calcs, calcFunc, slotEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB,
 					slotOverride, sk.index, groups[sk.index]
 				)
-				m = extractSkillMetrics(skOut)
+				m = extractSkillMetrics(skOut, sk.dpsKey, sk.dpsUseMinion)
 			end
 			skillChanges[#skillChanges + 1] = {
 				index = sk.index,
@@ -1602,6 +1846,9 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			slot = sname,
 			equippedItemId = eqId,
 			equippedItemName = eqName,
+			reqStr = slotReqStr,
+			reqDex = slotReqDex,
+			reqInt = slotReqInt,
 			newStats = newStats,
 			skills = skillChanges,
 			unequipsOffhand = unequipOff or "",
@@ -1615,9 +1862,9 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		itemType = item.type or "",
 		rarity = item.rarity or "",
 		reqLevel = item.requirements and item.requirements.level or 0,
-		reqStr = item.requirements and item.requirements.str or 0,
-		reqDex = item.requirements and item.requirements.dex or 0,
-		reqInt = item.requirements and item.requirements.int or 0,
+		reqStr = topReqStr,
+		reqDex = topReqDex,
+		reqInt = topReqInt,
 		itemProps = extractItemSummary(item),
 		comparisons = comparisons,
 	}
@@ -1625,25 +1872,26 @@ end
 
 methods.compare_item_raw = function(params)
 	ensureBuildLoaded()
-	if not params or not params.text then error("params.text (raw item text) is required", 0) end
-	local fields = params.fields
+	local text = optStr(params and params.text)
+	if not text then error("params.text (raw item text) is required", 0) end
+	local fields = (type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
 	local usedFullDPS = (outputBase and outputBase.FullDPS ~= nil)
 	local baseStats = extractStatsForFields(outputBase, fields)
 	local baseSkills = getBaseSkillSnapshots(calcFunc, outputBase)
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
-	local res = compareSingleItem(params.text, params.slot, fields, calcFunc, calcs, usedFullDPS, baseSkills, groups)
+	local res = compareSingleItem(text, optStr(params.slot), fields, calcFunc, calcs, usedFullDPS, baseSkills, groups)
 	res.baseStats = baseStats
 	return res
 end
 
 methods.compare_batch_raw = function(params)
 	ensureBuildLoaded()
-	if not params or type(params.items) ~= "table" then
+	if not params or type(params.items) ~= "table" or params.items == json.null then
 		error("params.items (array of raw item strings) is required", 0)
 	end
-	local fields = params.fields
+	local fields = (type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
 	local usedFullDPS = (outputBase and outputBase.FullDPS ~= nil)
@@ -1676,13 +1924,18 @@ end
 
 methods.equip_and_save = function(params)
 	ensureBuildLoaded()
-	if not params or not params.text then error("params.text is required", 0) end
-	local item = new("Item"):Item(params.text)
+	local text = optStr(params and params.text)
+	if not text then error("params.text is required", 0) end
+	local savePath = optStr(params and params.path)
+	if savePath and not savePath:lower():match("%.xml$") then
+		error("params.path must end in .xml", 0)
+	end
+	local item = new("Item"):Item(text)
 	if not item.base then
 		error("could not parse item text", 0)
 	end
-	local slotName = params.slot
-	if slotName and slotName ~= "" then
+	local slotName = optStr(params and params.slot)
+	if slotName then
 		if not build.itemsTab.slots[slotName] then
 			error("unknown slot: " .. tostring(slotName), 0)
 		end
@@ -1702,30 +1955,59 @@ methods.equip_and_save = function(params)
 	if not slotName or not build.itemsTab.slots[slotName] then
 		error("invalid or incompatible slot: " .. tostring(slotName), 0)
 	end
-	build.itemsTab:AddItem(item, true)
-	build.itemsTab.slots[slotName]:SetSelItemId(item.id)
-	build.itemsTab:PopulateSlots()
-	invalidateSkillBaseCache()
-	refreshBuild()
 
-	local xmlText = build:SaveDB("code")
-	local savedPath = nil
-	if params.path and params.path ~= "" then
-		savedPath = atomicWriteFile(params.path, xmlText)
+	local prevXml = build:SaveDB("equip_rollback")
+	local prevName = build.buildName or "equip_rollback"
+
+	local okEquip, savedPathOrErr = pcall(function()
+		build.itemsTab:AddItem(item, true)
+		local slotObj = build.itemsTab.slots[slotName]
+		slotObj:SetSelItemId(item.id)
+		if item.type == "Flask" or item.type == "Charm" then
+			slotObj.active = true
+			if build.itemsTab.activeItemSet and build.itemsTab.activeItemSet[slotName] then
+				build.itemsTab.activeItemSet[slotName].active = true
+			end
+		end
+		build.itemsTab:PopulateSlots()
+		invalidateSkillBaseCache()
+		refreshBuild()
+
+		local xmlText = build:SaveDB("code")
+		if type(xmlText) ~= "string" or #xmlText == 0 then
+			error("SaveDB produced empty XML", 0)
+		end
+		if savePath then
+			return atomicWriteFile(savePath, xmlText)
+		end
+		return nil
+	end)
+
+	if not okEquip then
+		if type(prevXml) == "string" and #prevXml > 0 then
+			pcall(methods.load_build_xml, { xml = prevXml, name = prevName })
+		end
+		error("equip_and_save failed and was rolled back: " .. tostring(savedPathOrErr), 0)
 	end
+
 	return {
 		ok = true,
 		slot = slotName,
 		itemName = item.name or "",
-		savedPath = savedPath,
+		savedPath = savedPathOrErr,
 	}
 end
 
 methods.import_character_json = function(params)
 	ensureBuildLoaded()
-	if not params or not params.charJson then error("params.charJson is required", 0) end
+	local charJson = optStr(params and params.charJson)
+	if not charJson then error("params.charJson is required", 0) end
+	local savePath = optStr(params and params.path)
+	if savePath and not savePath:lower():match("%.xml$") then
+		error("params.path must end in .xml", 0)
+	end
 	local dkjson = require("dkjson")
-	local decoded, _, errParse = dkjson.decode(params.charJson)
+	local decoded, _, errParse = dkjson.decode(charJson)
 	if errParse or type(decoded) ~= "table" then
 		error("failed to decode character JSON: " .. tostring(errParse), 0)
 	end
@@ -1739,11 +2021,11 @@ methods.import_character_json = function(params)
 		error("build.importTab unavailable", 0)
 	end
 
-	-- Snapshot current build XML for rollback on partial import failure
+	-- Snapshot current build XML for rollback on partial import or save failure
 	local prevXml = build:SaveDB("import_rollback")
 	local prevName = build.buildName or "import_rollback"
 
-	local okImport, importErr = pcall(function()
+	local okImport, savedPathOrErr = pcall(function()
 		-- Ensure clear flags are enabled for clean re-import
 		if importTab.controls then
 			if importTab.controls.charImportTreeClearJewels then
@@ -1770,24 +2052,29 @@ methods.import_character_json = function(params)
 		if charData.equipment or charData.skills then
 			importTab:ImportItemsAndSkills(charData)
 		end
+
+		invalidateSkillBaseCache()
+		refreshBuild()
+		collectgarbage("collect")
+
+		local xmlText = build:SaveDB("code")
+		if type(xmlText) ~= "string" or #xmlText == 0 then
+			error("SaveDB produced empty XML", 0)
+		end
+		if savePath then
+			return atomicWriteFile(savePath, xmlText)
+		end
+		return nil
 	end)
 
 	if not okImport then
-		if prevXml and #prevXml > 0 then
+		if type(prevXml) == "string" and #prevXml > 0 then
 			pcall(methods.load_build_xml, { xml = prevXml, name = prevName })
 		end
-		error("character import failed and was rolled back: " .. tostring(importErr), 0)
+		error("character import failed and was rolled back: " .. tostring(savedPathOrErr), 0)
 	end
 
-	invalidateSkillBaseCache()
-	refreshBuild()
-	collectgarbage("collect")
-
-	local xmlText = build:SaveDB("code")
-	local savedPath = nil
-	if params.path and params.path ~= "" then
-		savedPath = atomicWriteFile(params.path, xmlText)
-	end
+	local savedPath = savedPathOrErr
 
 	local allocCount = 0
 	if build.spec and build.spec.allocNodes then
@@ -1812,6 +2099,253 @@ methods.import_character_json = function(params)
 		skillGroupCount = build.skillsTab and #build.skillsTab.socketGroupList or 0,
 		savedPath = savedPath,
 	}
+end
+
+local LEVERAGE_SLOTS = {
+	"Weapon 1",
+	"Weapon 2",
+	"Weapon 1 Swap",
+	"Weapon 2 Swap",
+	"Body Armour",
+	"Helmet",
+	"Gloves",
+	"Boots",
+	"Amulet",
+	"Ring 1",
+	"Ring 2",
+	"Ring 3",
+	"Belt",
+}
+
+local function clampNum(v, lo, hi)
+	if type(v) ~= "number" or v ~= v then
+		return lo
+	end
+	if v < lo then return lo end
+	if v > hi then return hi end
+	return v
+end
+
+local function pickLeverageDps(out, lockedKey, useMinion)
+	if not out then return 0, lockedKey, (useMinion == true) end
+	if lockedKey then
+		local src = (useMinion and type(out.Minion) == "table") and out.Minion or out
+		return finitePosOrZero(src[lockedKey]), lockedKey, (useMinion == true)
+	end
+	local keys = { "FullDPS", "CombinedDPS", "TotalDPS", "WithIgniteDPS", "TotalDotDPS", "AverageDamage" }
+	for _, k in ipairs(keys) do
+		local v = finitePosOrZero(out[k])
+		if v > 0 then
+			return v, k, false
+		end
+	end
+	if type(out.Minion) == "table" then
+		for _, k in ipairs(keys) do
+			local v = finitePosOrZero(out.Minion[k])
+			if v > 0 then
+				return v, k, true
+			end
+		end
+	end
+	return 0, nil, false
+end
+
+local function computeWorstMaxHitForLeverage(out)
+	if not out then return 0 end
+	local worst = nil
+	for _, k in ipairs({
+		"PhysicalMaximumHitTaken",
+		"FireMaximumHitTaken",
+		"ColdMaximumHitTaken",
+		"LightningMaximumHitTaken",
+		"ChaosMaximumHitTaken",
+	}) do
+		local v = finitePosOrZero(out[k])
+		if v > 0 and (worst == nil or v < worst) then
+			worst = v
+		end
+	end
+	return worst or 0
+end
+
+local function computeSustainForLeverage(out)
+	if not out then return 0 end
+	local total = 0
+	total = total + finitePosOrZero(out.LifeRegenRecovery)
+	total = total + finitePosOrZero(out.LifeLeechRateTotal)
+	total = total + finitePosOrZero(out.LifeOnHitRate)
+	total = total + finitePosOrZero(out.EnergyShieldRegenRecovery)
+	total = total + finitePosOrZero(out.EnergyShieldRecharge) * 0.45
+	total = total + finitePosOrZero(out.ManaRegenRecovery) * 0.5
+	total = total + finitePosOrZero(out.ManaLeechRateTotal) * 0.5
+	total = total + finitePosOrZero(out.ManaOnHitRate) * 0.5
+	return total
+end
+
+local function buildEncounterBench()
+	local charLevel = clampNum(math.floor(tonumber(build and build.characterLevel) or 1), 1, 100)
+	local mapLevel = clampNum(charLevel, 1, 82)
+	local bossLevel = math.max(mapLevel, math.min(82, charLevel + 2))
+	local pinnacleLevel = 82
+
+	local lifeTbl = data and data.monsterLifeTable or { }
+	local dmgTbl = data and data.monsterDamageTable or { }
+	local armTbl = data and data.monsterArmourTable or { }
+	local poiseTbl = data and data.monsterPoiseThresholdTable or { }
+	local ailTbl = data and data.monsterAilmentThresholdTable or { }
+	local misc = data and data.misc or { }
+
+	-- PoB 2 stores data.misc.*DPSMult divided by 4.40 (4 damage types + 0.4 chaos; see
+	-- Modules/Data.lua enemyIsBossTooltip). Reconstruct single-type total hit scale cleanly.
+	local normalRaw = tonumber(misc.normalEnemyDPSMult) or (1 / 4.40)
+	local stdBossRaw = tonumber(misc.stdBossDPSMult) or (4 / 4.40)
+	local pinnacleRaw = tonumber(misc.pinnacleBossDPSMult) or (8 / 4.40)
+	local typeSplit = (normalRaw > 0 and normalRaw < 0.5) and (1.0 / normalRaw) or 1.0
+	local normalTotal = normalRaw * typeSplit
+	local stdBossTotal = stdBossRaw * typeSplit
+	local pinnacleTotal = pinnacleRaw * typeSplit
+
+	local mapDmgBase = tonumber(dmgTbl[mapLevel]) or 100
+	local bossDmgBase = tonumber(dmgTbl[bossLevel]) or mapDmgBase
+	local pinnacleDmgBase = tonumber(dmgTbl[pinnacleLevel]) or bossDmgBase
+
+	return {
+		char_level = charLevel,
+		map_level = mapLevel,
+		boss_level = bossLevel,
+		pinnacle_level = pinnacleLevel,
+		map_mob_hp = tonumber(lifeTbl[mapLevel]) or 1000,
+		map_hit_dmg = mapDmgBase * 1.5 * normalTotal,
+		map_mob_armour = tonumber(armTbl[mapLevel]) or 0,
+		boss_slam_dmg = bossDmgBase * 1.5 * stdBossTotal * 2.5,
+		pinnacle_slam_dmg = pinnacleDmgBase * 1.5 * pinnacleTotal * 2.0,
+		boss_armour = tonumber(armTbl[bossLevel]) or 0,
+		boss_poise_thresh = (tonumber(poiseTbl[bossLevel]) or 1000) * 6.0,
+		map_ailment_thresh = tonumber(ailTbl[mapLevel]) or 1000,
+	}
+end
+
+local function computeSlotLeverage()
+	local leverage = { }
+	local t0 = os.clock()
+	local calcs = build.calcsTab and build.calcsTab.calcs
+	local outputBase = build.calcsTab and build.calcsTab.mainOutput
+	if not outputBase or not build.itemsTab or not build.itemsTab.slots then
+		return leverage
+	end
+
+	local baseDps, dpsKey, dpsUseMinion = pickLeverageDps(outputBase)
+	local rawBaseEhp = tonumber(outputBase.TotalEHP) or 0
+	local baseEhpInf = (rawBaseEhp == math.huge or rawBaseEhp >= 1e14)
+	local baseEhp = baseEhpInf and 0 or finitePosOrZero(rawBaseEhp)
+	local baseMaxHit = computeWorstMaxHitForLeverage(outputBase)
+	local baseSustain = computeSustainForLeverage(outputBase)
+	local usedFullDPS = (dpsKey == "FullDPS" and not dpsUseMinion)
+
+	-- Guard: compute Leave-One-Out sensitivity using PoB's non-mutating override
+	-- (`{ repSlotName = sname, repItem = nil }`) + cached base ModDBs, wrapped in pcall
+	-- so build state can NEVER corrupt and total cost stays fast once per build load.
+	local timeBudgetSec = 0.60
+
+	for _, sname in ipairs(LEVERAGE_SLOTS) do
+		if (os.clock() - t0) > timeBudgetSec then
+			break
+		end
+		local slotObj = build.itemsTab.slots[sname]
+		local shown = slotObj and ((not slotObj.IsShown) or slotObj:IsShown())
+		local itemId = slotObj and slotObj.selItemId or 0
+		if shown and itemId ~= 0 and build.itemsTab.items[itemId] then
+			local unOut = nil
+			local okProbe = pcall(function()
+				if calcs then
+					local override = {
+						repSlotName = sname,
+						repItem = nil,
+						weaponSet = slotObj and slotObj.weaponSet or nil,
+					}
+					local specEnv = getBaseDBSpecEnv()
+					local okInit, slotEnv, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", override, specEnv)
+					if okInit and slotEnv then
+						if not specEnv then
+							storeBaseDBCache(cp, ce, cm)
+						end
+						slotEnv.triggerSourceCache = { }
+						local okPerf = pcall(calcs.perform, slotEnv)
+						if okPerf and slotEnv.player and slotEnv.player.output then
+							unOut = slotEnv.player.output
+							if usedFullDPS then
+								local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", override, {
+									cachedPlayerDB = cp,
+									cachedEnemyDB = ce,
+									cachedMinionDB = cm,
+									env = nil,
+									triggerSourceCache = slotEnv.triggerSourceCache,
+								})
+								if okFull and fullDPS and type(fullDPS.combinedDPS) == "number" then
+									unOut.FullDPS = fullDPS.combinedDPS
+								end
+							end
+						end
+					end
+				end
+			end)
+
+			if okProbe and unOut then
+				local unDps = dpsKey and pickLeverageDps(unOut, dpsKey, dpsUseMinion) or pickLeverageDps(unOut)
+				local rawUnEhp = tonumber(unOut.TotalEHP) or 0
+				local unEhpInf = (rawUnEhp == math.huge or rawUnEhp >= 1e14)
+				local unEhp = unEhpInf and 0 or finitePosOrZero(rawUnEhp)
+				local unMaxHit = computeWorstMaxHitForLeverage(unOut)
+				local unSustain = computeSustainForLeverage(unOut)
+
+				local dpsShare = (baseDps > 0) and clampNum(1.0 - (unDps / baseDps), 0.05, 1.0) or 0.05
+				local ehpShare
+				if baseEhpInf then
+					ehpShare = unEhpInf and 0.15 or 1.0
+				elseif unEhpInf then
+					-- Unequipping turned finite EHP infinite (removing a drawback item): do not invert to 1.0!
+					ehpShare = 0.05
+				elseif baseEhp > 0 then
+					ehpShare = clampNum(1.0 - (unEhp / baseEhp), 0.05, 1.0)
+				else
+					ehpShare = 0.05
+				end
+				local maxHitShare = (baseMaxHit > 0) and clampNum(1.0 - (unMaxHit / baseMaxHit), 0.05, 1.0) or 0.05
+				local sustainShare = (baseSustain > 0) and clampNum(1.0 - (unSustain / baseSustain), 0.05, 1.0) or 0.05
+
+				leverage[sname] = {
+					dps_share = dpsShare,
+					ehp_share = ehpShare,
+					max_hit_share = maxHitShare,
+					sustain_share = sustainShare,
+				}
+			end
+		end
+	end
+
+	return leverage
+end
+
+methods.build_profile_metrics = function()
+	ensureBuildLoaded()
+	local rev = build.outputRevision or 0
+	if cachedProfileBuild == build and cachedProfileRev == rev and cachedProfileMetrics then
+		return cachedProfileMetrics
+	end
+	local t0 = os.clock()
+	local bench = buildEncounterBench()
+	local leverage = computeSlotLeverage()
+	local elapsedMs = math.floor((os.clock() - t0) * 10000 + 0.5) / 10
+	local res = {
+		ok = true,
+		encounter_bench = bench,
+		slot_leverage = leverage,
+		elapsed_ms = elapsedMs,
+	}
+	cachedProfileBuild = build
+	cachedProfileRev = rev
+	cachedProfileMetrics = res
+	return res
 end
 
 methods.get_build_snapshot = function(params)
@@ -1863,7 +2397,7 @@ methods.get_build_snapshot = function(params)
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
 			local sname = slot.slotName
 			local shown = (not slot.IsShown) or slot:IsShown()
-			if shown and not sname:match("Swap") and not sname:match("Socket") then
+			if shown and not sname:match("Socket") then
 				if slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
 					local it = build.itemsTab.items[slot.selItemId]
 					items[sname] = {
@@ -1877,9 +2411,10 @@ methods.get_build_snapshot = function(params)
 		end
 	end
 
+	local snapFields = (params and type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
 	local baseStats = extractStatsForFields(
 		build.calcsTab and build.calcsTab.mainOutput,
-		params and params.fields
+		snapFields
 	)
 
 	return {
@@ -1960,15 +2495,16 @@ methods.resolve_guide_metadata = function(params)
 end
 
 methods.decode_pob_code = function(params)
-	if not params or not params.code then error("params.code is required", 0) end
-	local code = params.code:gsub("%s+", ""):gsub("-", "+"):gsub("_", "/")
+	local rawCode = optStr(params and params.code)
+	if not rawCode then error("params.code is required", 0) end
+	local code = rawCode:gsub("%s+", ""):gsub("-", "+"):gsub("_", "/")
 	local ok, decoded = pcall(common.base64.decode, code)
 	if not ok or not decoded then
 		error("base64 decode failed", 0)
 	end
-	local xmlText = Inflate(decoded)
+	local xmlText, inflateErr = Inflate(decoded)
 	if not xmlText or xmlText == "" then
-		error("zlib inflate failed", 0)
+		error("zlib inflate failed: " .. tostring(inflateErr or "empty output"), 0)
 	end
 	return { ok = true, xml = xmlText }
 end
@@ -2004,12 +2540,13 @@ end
 methods.add_socket_group = function(params)
 	ensureBuildLoaded()
 	local newGroup = {
-		label = (params and params.label) or "",
+		label = optStr(params and params.label) or "",
 		enabled = true,
 		gemList = { },
 	}
-	if params and params.slot then
-		newGroup.slot = params.slot
+	local slotName = optStr(params and params.slot)
+	if slotName then
+		newGroup.slot = slotName
 	end
 	table.insert(build.skillsTab.socketGroupList, newGroup)
 	if not build.mainSocketGroup or build.mainSocketGroup == 0 then
@@ -2036,15 +2573,15 @@ end
 
 methods.set_gem = function(params)
 	ensureBuildLoaded()
-	if not params or not params.groupIndex or not params.gemIndex then
+	if not params or not tonumber(params.groupIndex) or not tonumber(params.gemIndex) then
 		error("params.groupIndex and params.gemIndex are required", 0)
 	end
 	local group = requireGroup(params.groupIndex)
 	local gem = group.gemList[tonumber(params.gemIndex)]
 	if not gem then error("unknown gem index " .. tostring(params.gemIndex), 0) end
-	if params.level ~= nil then gem.level = tonumber(params.level) end
-	if params.quality ~= nil then gem.quality = tonumber(params.quality) end
-	if params.enabled ~= nil then gem.enabled = params.enabled end
+	if params.level ~= nil and params.level ~= json.null then gem.level = tonumber(params.level) end
+	if params.quality ~= nil and params.quality ~= json.null then gem.quality = tonumber(params.quality) end
+	if params.enabled ~= nil and params.enabled ~= json.null then gem.enabled = params.enabled end
 	build.skillsTab:ProcessSocketGroup(group)
 	refreshBuild()
 	return { ok = true }
@@ -2052,14 +2589,16 @@ end
 
 methods.add_gem = function(params)
 	ensureBuildLoaded()
-	if not params or not params.groupIndex or not (params.gemId or params.skillId) then
+	local gemId = optStr(params and params.gemId)
+	local skillId = optStr(params and params.skillId)
+	if not params or not tonumber(params.groupIndex) or not (gemId or skillId) then
 		error("params.groupIndex and params.gemId (or params.skillId) are required", 0)
 	end
 	local group = requireGroup(params.groupIndex)
 	local gemInstance = {
-		nameSpec = params.nameSpec or "",
-		gemId = params.gemId,
-		skillId = params.skillId,
+		nameSpec = optStr(params.nameSpec) or "",
+		gemId = gemId,
+		skillId = skillId,
 		level = tonumber(params.level) or 1,
 		quality = tonumber(params.quality) or 0,
 		enabled = true,
@@ -2136,8 +2675,9 @@ end
 
 methods.list_uniques_for_slot = function(params)
 	ensureBuildLoaded()
-	if not params or not params.slot then error("params.slot is required", 0) end
-	local matches = getUniquesForSlot(params.slot)
+	local slotName = optStr(params and params.slot)
+	if not slotName then error("params.slot is required", 0) end
+	local matches = getUniquesForSlot(slotName)
 	local limit = tonumber(params.limit) or 60
 	local out = json.array({ })
 	for i = 1, math.min(limit, #matches) do
@@ -2180,13 +2720,14 @@ end
 
 methods.set_config = function(params)
 	ensureBuildLoaded()
-	if not params or not params.var then error("params.var is required", 0) end
+	local var = optStr(params and params.var)
+	if not var then error("params.var is required", 0) end
 	local configTab = build.configTab
 	local input = configTab.configSets[configTab.activeConfigSetId].input
 	if params.value == nil or params.value == json.null then
-		input[params.var] = nil
+		input[var] = nil
 	else
-		input[params.var] = params.value
+		input[var] = params.value
 	end
 	configTab:BuildModList()
 	refreshBuild()

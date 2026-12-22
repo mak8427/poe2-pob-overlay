@@ -1,12 +1,12 @@
 # Windows Support Status & Native Porting Plan
 
-> **Straight answer (`v0.5.0`):** `poe2-pob-overlay` **does not have a native Windows binary yet**. The `v0.5.0` release targets **Linux Wayland** (`gtk4-layer-shell`, Unix domain sockets, `wl-paste`, and `systemd --user`). We intentionally do **not** ship a placeholder `install.ps1` or broken `.exe` until native Windows support lands in **`v0.6.0`**.
+> **Straight answer (`v0.5.1`):** `poe2-pob-overlay` **does not have a native Windows binary yet**. The `v0.5.1` release targets **Linux Wayland** (`gtk4-layer-shell`, Unix domain sockets, `wl-paste`, and `systemd --user`). We intentionally do **not** ship a placeholder `install.ps1` or broken `.exe` until native Windows support lands in **`v0.6.0`**.
 
 ---
 
 ## 1. What Works vs. What Doesn't Today (Windows 10 / 11)
 
-| Feature | Native Windows (`v0.5.0`) | Via WSL2 + WSLg (`v0.5.0`) | Planned Native Windows (`v0.6.0`) |
+| Feature | Native Windows (`v0.5.1`) | Via WSL2 + WSLg (`v0.5.1`) | Planned Native Windows (`v0.6.0`) |
 |---|---|---|---|
 | **Fullscreen in-game HUD overlay (`Ctrl+C`)** | Not yet supported | **No** (see why below) | **Yes** (Windowed Fullscreen / Borderless) |
 | **Firefox Trade Batch Ranker (`127.0.0.1:47621`)** | Not yet supported | **Yes** (localhost auto-forwarded to Windows Firefox) | **Yes** |
@@ -23,7 +23,9 @@ Even though Windows 11 WSL2 includes **WSLg** (a Wayland compositor inside the L
 
 ### What *Does* Work Today Under WSL2 (Trade Ranker + CLI Pricing)
 
-If you want to use the **Firefox Trade Batch Ranker**, **live GGG auto-sync**, or **CLI price checker** on Windows today via WSL2 (Ubuntu 24.04 or Arch WSL):
+If you want to use the **Firefox Trade Batch Ranker**, **live GGG auto-sync**, or **CLI price checker** on Windows today via WSL2 (Ubuntu 25.04+, Arch WSL, or Ubuntu 24.04 with `gtk4-layer-shell` built from source):
+
+> **Ubuntu 24.04 LTS note:** Ubuntu 24.04's `apt` repositories do not package `libgtk4-layer-shell-dev`. Either use **Ubuntu 25.04+ / Arch WSL / Nix (`flake.nix`)**, or build `gtk4-layer-shell` from source via `meson`/`ninja` (exact commands are printed automatically by `./install.sh --install-deps` if the apt package is absent).
 
 1. Inside WSL2, clone and build without systemd start:
    ```bash
@@ -45,10 +47,10 @@ If you want to use the **Firefox Trade Batch Ranker**, **live GGG auto-sync**, o
    # Steam default (or C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2\logs\Client.txt)
    client_log_path = "/mnt/c/Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt"
    ```
-3. Start the daemon inside WSL2 (`poe2-pob-overlay` — requires WSLg so GTK4 initializes its display), then open **`http://127.0.0.1:47621/`** in **Windows Firefox**. WSL2 forwards `127.0.0.1:47621` directly to Windows, so the **`⚡ PoB Rank`** bookmarklet works seamlessly on `https://www.pathofexile.com/trade2`!
-4. For one-off CLI price checks from Windows PowerShell via WSL:
+3. Start the daemon inside WSL2 (`~/.local/bin/poe2-pob-overlay` — requires WSLg so GTK4 initializes its display), then open **`http://127.0.0.1:47621/`** in **Windows Firefox**. WSL2 forwards `127.0.0.1:47621` directly to Windows, so the **`⚡ PoB Rank`** bookmarklet works seamlessly on `https://www.pathofexile.com/trade2`!
+4. For one-off CLI price checks from Windows PowerShell via WSL (invoking `~/.local/bin/poe2-pob-overlay` directly since non-interactive `wsl` does not source `~/.bashrc`):
    ```powershell
-   Get-Clipboard -Raw | wsl poe2-pob-overlay price -
+   Get-Clipboard -Raw | wsl ~/.local/bin/poe2-pob-overlay price -
    ```
 
 ---

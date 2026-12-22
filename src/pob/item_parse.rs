@@ -89,6 +89,12 @@ pub fn parse_item_header(item_text: &str) -> ItemHeader {
     header
 }
 
+fn count_rune_sockets(rest: &str) -> i64 {
+    rest.split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|tok| matches!(*tok, "S" | "A"))
+        .count() as i64
+}
+
 pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> (bool, i64, i64, i64) {
     let mut corrupted = false;
     let mut item_level = 0i64;
@@ -97,19 +103,19 @@ pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> (bool, i64, i64, i
 
     for raw in item_text.lines() {
         let l = raw.trim();
-        if l.eq_ignore_ascii_case("corrupted") || l.eq_ignore_ascii_case("twice corrupted") {
+        if l.eq_ignore_ascii_case("corrupted")
+            || l.eq_ignore_ascii_case("twice corrupted")
+            || l.eq_ignore_ascii_case("mirrored")
+            || l.eq_ignore_ascii_case("sanctified")
+        {
             corrupted = true;
         } else if let Some(rest) = l.strip_prefix("Item Level:")
             && let Ok(ilvl) = rest.trim().parse::<i64>()
         {
             item_level = ilvl;
         } else if let Some(rest) = l.strip_prefix("Sockets:") {
-            let s_count = rest.chars().filter(|&c| c == 'S').count() as i64;
-            let tok_count = rest
-                .split_whitespace()
-                .filter(|tok| !tok.is_empty())
-                .count() as i64;
-            sockets = sockets.max(if s_count > 0 { s_count } else { tok_count });
+            // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens; never count 'J' jewel sockets!
+            sockets = sockets.max(count_rune_sockets(rest));
         } else if l.ends_with("(rune)") && !l.starts_with("Bonded:") {
             rune_lines += 1;
         }
@@ -244,65 +250,175 @@ fn classify_potential_item(item_class_low: &str) -> Option<PotentialClass> {
     None
 }
 
+fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<PotentialClass> {
+    if !header.item_class.is_empty() {
+        return classify_potential_item(&header.item_class.to_lowercase());
+    }
+
+    // Fallback when `Item Class:` is absent (e.g., Trade Page Ranker scrapes):
+    // inspect base name and native property lines.
+    let base_low = if !header.base.is_empty() {
+        header.base.to_lowercase()
+    } else {
+        header.name.to_lowercase()
+    };
+    let is_caster_staff = base_low.contains("staff")
+        && !base_low.contains("quarterstaff")
+        && !base_low.contains("warstaff");
+    if is_caster_staff
+        || base_low.contains("ring")
+        || base_low.contains("amulet")
+        || base_low.contains("belt")
+        || base_low.contains("wand")
+        || base_low.contains("sceptre")
+        || base_low.contains("quiver")
+        || base_low.contains("flask")
+        || base_low.contains("charm")
+        || base_low.contains("jewel")
+        || base_low.contains("waystone")
+        || base_low.contains("tablet")
+        || base_low.contains("rune")
+        || base_low.contains("soul core")
+        || base_low.contains("idol")
+    {
+        return None;
+    }
+
+    if let Some(cls) = classify_potential_item(&base_low) {
+        return Some(cls);
+    }
+
+    let mut has_phys_dmg = false;
+    let mut has_weapon_prop = false;
+    let mut has_armour_prop = false;
+    for raw in raw_text.lines() {
+        let l = raw.trim();
+        if l.starts_with("Physical Damage:") {
+            has_phys_dmg = true;
+        } else if l.starts_with("Attacks per Second:")
+            || l.starts_with("Critical Hit Chance:")
+            || l.starts_with("Weapon Range:")
+        {
+            has_weapon_prop = true;
+        } else if l.starts_with("Armour:")
+            || l.starts_with("Evasion Rating:")
+            || l.starts_with("Energy Shield:")
+            || l.starts_with("Block chance:")
+            || l.starts_with("Chance to Block:")
+        {
+            has_armour_prop = true;
+        }
+    }
+    if has_phys_dmg && has_weapon_prop {
+        return Some(PotentialClass::MartialWeapon);
+    }
+    if has_armour_prop {
+        return Some(PotentialClass::ArmourOrOffhand);
+    }
+
+    if base_low.contains("hammer")
+        || base_low.contains("maul")
+        || base_low.contains("club")
+        || base_low.contains("cleaver")
+        || base_low.contains("blade")
+        || base_low.contains("sabre")
+        || base_low.contains("rapier")
+        || base_low.contains("pike")
+        || base_low.contains("lance")
+    {
+        return Some(PotentialClass::MartialWeapon);
+    }
+    if base_low.contains("plate")
+        || base_low.contains("mail")
+        || base_low.contains("vestment")
+        || base_low.contains("robe")
+        || base_low.contains("brigandine")
+        || base_low.contains("garb")
+        || base_low.contains("jacket")
+        || base_low.contains("helm")
+        || base_low.contains("crown")
+        || base_low.contains("mask")
+        || base_low.contains("hood")
+        || base_low.contains("cap")
+        || base_low.contains("circlet")
+        || base_low.contains("gauntlets")
+        || base_low.contains("mitts")
+        || base_low.contains("bracers")
+        || base_low.contains("wraps")
+        || base_low.contains("greaves")
+        || base_low.contains("sabatons")
+        || base_low.contains("shoes")
+        || base_low.contains("slippers")
+        || base_low.contains("sandals")
+    {
+        return Some(PotentialClass::ArmourOrOffhand);
+    }
+    None
+}
+
 fn parse_range_upper_f64(s: &str) -> Option<f64> {
     let (_, rest) = s.split_once(" to ")?;
     parse_leading_f64(rest)
 }
 
 /// Returns `(single_rune_max, use_upper_range)` for common PoE 2 socketable runes / soul cores
-/// so identical runes summed onto a single `(rune)` clipboard line are counted accurately.
+/// matching current PoB 2 `Data/ModRunes.lua` maximums so identical runes summed onto a single
+/// `(rune)` clipboard line are counted accurately.
 fn single_rune_cap(low: &str) -> Option<(f64, bool)> {
     if low.contains("increased physical damage")
         || low.contains("increased armour, evasion and energy shield")
     {
-        return Some((25.0, false));
+        return Some((20.0, false));
     }
     if low.contains("to all elemental resistances") {
-        return Some((10.0, false));
+        return Some((14.0, false));
     }
     if low.contains("to fire resistance")
         || low.contains("to cold resistance")
         || low.contains("to lightning resistance")
     {
-        return Some((15.0, false));
+        return Some((22.0, false));
     }
     if low.contains("to chaos resistance") {
-        return Some((10.0, false));
+        return Some((15.0, false));
     }
     if low.contains("increased maximum life") || low.contains("increased maximum mana") {
-        return Some((3.0, false));
+        return Some((5.0, false));
     }
-    if low.contains("to maximum life") || low.contains("to maximum mana") {
-        return Some((30.0, false));
+    if low.contains("to maximum life") {
+        return Some((90.0, false));
+    }
+    if low.contains("to maximum mana") {
+        return Some((60.0, false));
     }
     if low.contains("increased maximum energy shield") {
         return Some((20.0, false));
     }
     if low.contains("to maximum energy shield") {
-        return Some((25.0, false));
+        return Some((75.0, false));
     }
     if low.contains("adds ") && low.contains("damage") {
-        let cap = if low.contains("lightning") { 30.0 } else { 20.0 };
+        let cap = if low.contains("lightning") { 40.0 } else { 20.0 };
         return Some((cap, true));
     }
     if low.contains("increased attack speed") || low.contains("increased cast speed") {
-        return Some((8.0, false));
+        return Some((10.0, false));
     }
     if low.contains("increased critical") {
-        let cap = if low.contains("damage") { 15.0 } else { 20.0 };
+        let cap = if low.contains("damage") { 20.0 } else { 28.0 };
         return Some((cap, false));
     }
     if low.contains("increased rarity") {
         return Some((12.0, false));
     }
     if low.contains("to all attributes") {
-        return Some((6.0, false));
+        return Some((10.0, false));
     }
     if low.contains("to strength")
         || low.contains("to dexterity")
         || low.contains("to intelligence")
     {
-        return Some((12.0, false));
+        return Some((15.0, false));
     }
     if low.contains("increased movement speed") {
         return Some((5.0, false));
@@ -311,7 +427,7 @@ fn single_rune_cap(low: &str) -> Option<(f64, bool)> {
         || low.contains("increased evasion")
         || low.contains("increased energy shield")
     {
-        return Some((25.0, false));
+        return Some((20.0, false));
     }
     None
 }
@@ -352,17 +468,24 @@ fn estimate_used_rune_sockets(raw_text: &str, total_sockets: i64) -> i64 {
 }
 
 /// Normalizes an uncorrupted weapon, shield, buckler, focus, or armour piece to its
-/// Q20 + Iron Rune potential (20% Quality + 1 Perfect Iron Rune per empty rune socket).
+/// Q20 + level-appropriate Iron Rune potential (20% Quality + 1 Iron Rune per empty rune socket).
+///
+/// Scales Iron Rune tier by `char_level` (`<15 -> 14%` Lesser, `15..30 -> 16%` Iron,
+/// `30..50 -> 18%` Greater, `>=50 -> 20%` Perfect; `None -> 16%` safe default) so builds
+/// below Lv 50 never hit a spurious `Req Lv 50` blocker from Perfect Iron Runes.
 ///
 /// Returns `Some((normalized_raw_text, label))` (e.g. `"Q20 + 2× Iron Rune"` or `"Q20"`),
-/// or `None` if the item is corrupted/mirrored/unidentified, not an eligible equipment class,
-/// or already at `>= 20%` quality with `0` empty sockets.
-pub fn normalize_item_potential(raw_text: &str) -> Option<(String, String)> {
+/// or `None` if the item is corrupted/mirrored/sanctified/unidentified, not an eligible
+/// equipment class, or already at `>= 20%` quality with `0` empty sockets.
+pub fn normalize_item_potential_for_level(
+    raw_text: &str,
+    char_level: Option<u32>,
+) -> Option<(String, String)> {
     if is_unidentified_item(raw_text) {
         return None;
     }
     let header = parse_item_header(raw_text);
-    let pot_class = classify_potential_item(&header.item_class.to_lowercase())?;
+    let pot_class = infer_potential_class(raw_text, &header)?;
 
     let mut corrupted = false;
     let mut quality: i64 = 0;
@@ -373,6 +496,7 @@ pub fn normalize_item_potential(raw_text: &str) -> Option<(String, String)> {
         if l.eq_ignore_ascii_case("corrupted")
             || l.eq_ignore_ascii_case("twice corrupted")
             || l.eq_ignore_ascii_case("mirrored")
+            || l.eq_ignore_ascii_case("sanctified")
         {
             corrupted = true;
         } else if let Some(rest) = l.strip_prefix("Quality:")
@@ -380,8 +504,7 @@ pub fn normalize_item_potential(raw_text: &str) -> Option<(String, String)> {
         {
             quality = q.round() as i64;
         } else if let Some(rest) = l.strip_prefix("Sockets:") {
-            let s_count = rest.chars().filter(|&c| c == 'S').count() as i64;
-            sockets = sockets.max(s_count);
+            sockets = sockets.max(count_rune_sockets(rest));
         }
     }
 
@@ -417,10 +540,10 @@ pub fn normalize_item_potential(raw_text: &str) -> Option<(String, String)> {
         }
     }
 
-    // 2. Fill empty sockets with Perfect Iron Runes (+20% local phys or +20% local defences).
-    // PoB 2's Item:ParseRaw infers socketed runes by matching each summed `(rune)` line
-    // against data.itemMods.Runes via findRuneCombination(), so we combine identical Iron Rune
-    // lines into a single summed percentage line just like PoE 2's in-game clipboard format.
+    // 2. Fill empty sockets with level-appropriate Iron Runes (+14%/+16%/+18%/+20% local phys
+    // or local defences). PoB 2's Item:ParseRaw infers socketed runes by matching each summed
+    // `(rune)` line against data.itemMods.Runes via findRuneCombination(), so we combine
+    // identical Iron Rune lines into a single summed percentage line just like PoE 2's clipboard.
     if empty_sockets > 0 {
         let (rune_stat_needle, rune_stat_text) = match pot_class {
             PotentialClass::MartialWeapon => (
@@ -432,7 +555,14 @@ pub fn normalize_item_potential(raw_text: &str) -> Option<(String, String)> {
                 "increased Armour, Evasion and Energy Shield",
             ),
         };
-        let bonus_pct = empty_sockets * 20;
+        let iron_pct: i64 = match char_level {
+            Some(lv) if lv < 15 => 14,
+            Some(lv) if lv < 30 => 16,
+            Some(lv) if lv < 50 => 18,
+            Some(_) => 20,
+            None => 16,
+        };
+        let bonus_pct = empty_sockets * iron_pct;
 
         // If an Iron Rune line already exists, add bonus_pct into it in-place
         let existing_idx = lines.iter().position(|l| {
@@ -480,6 +610,11 @@ pub fn normalize_item_potential(raw_text: &str) -> Option<(String, String)> {
 }
 
 #[cfg(test)]
+pub fn normalize_item_potential(raw_text: &str) -> Option<(String, String)> {
+    normalize_item_potential_for_level(raw_text, None)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -523,7 +658,8 @@ Item Level: 75
 120% increased Physical Damage
 +30 to Strength"#;
 
-        let (norm, label) = normalize_item_potential(raw).expect("should normalize");
+        let (norm, label) =
+            normalize_item_potential_for_level(raw, Some(65)).expect("should normalize");
         assert_eq!(label, "Q20 + 2× Iron Rune");
         assert!(norm.contains("Quality: +20% (augmented)"));
         assert!(norm.contains("40% increased Physical Damage (rune)"));
@@ -532,6 +668,10 @@ Item Level: 75
         let rune_pos = norm.find("40% increased Physical Damage (rune)").unwrap();
         let exp_pos = norm.find("120% increased Physical Damage").unwrap();
         assert!(ilvl_pos < rune_pos && rune_pos < exp_pos);
+
+        // Default (None level) uses safe 16% Iron Runes -> 32% across 2 sockets
+        let (norm_default, _) = normalize_item_potential(raw).expect("default normalize");
+        assert!(norm_default.contains("32% increased Physical Damage (rune)"));
     }
 
     #[test]
@@ -552,11 +692,12 @@ Item Level: 70
 --------
 80% increased Physical Damage"#;
 
-        let (norm, label) = normalize_item_potential(one_rune).expect("should fill 1 empty socket");
+        let (norm, label) =
+            normalize_item_potential_for_level(one_rune, Some(70)).expect("should fill 1 empty socket");
         assert_eq!(label, "+1× Iron Rune");
         assert!(norm.contains("40% increased Physical Damage (rune)"));
         // Re-running on already Q20 + 2x Iron Rune returns None
-        assert!(normalize_item_potential(&norm).is_none());
+        assert!(normalize_item_potential_for_level(&norm, Some(70)).is_none());
     }
 
     #[test]
@@ -616,15 +757,61 @@ Item Level: 75
         assert_eq!(label, "Q20");
         assert!(!norm.contains("increased Armour, Evasion and Energy Shield (rune)"));
 
-        // Summed life/chaos/flat damage runes also count as 2 sockets
-        let two_life = "Sockets: S S\n+50 to maximum Life (rune)";
+        // Summed life/chaos/flat damage runes (PoE 2 ModRunes.lua maximums) count as 2 sockets
+        let two_life = "Sockets: S S\n+120 to maximum Life (rune)";
         assert_eq!(estimate_used_rune_sockets(two_life, 2), 2);
-        let two_chaos = "Sockets: S S\n+14% to Chaos Resistance (rune)";
+        let one_perfect_life = "Sockets: S S\n+90 to maximum Life (rune)";
+        assert_eq!(estimate_used_rune_sockets(one_perfect_life, 2), 1);
+        let two_chaos = "Sockets: S S\n+26% to Chaos Resistance (rune)";
         assert_eq!(estimate_used_rune_sockets(two_chaos, 2), 2);
         let two_fire_dmg = "Sockets: S S\nAdds 14 to 22 Fire Damage (rune)";
         assert_eq!(estimate_used_rune_sockets(two_fire_dmg, 2), 2);
-        // Single 12% Fire Res rune only occupies 1 socket
-        let one_fire = "Sockets: S S\n+12% to Fire Resistance (rune)";
+        // Single 22% Fire Res Perfect Desert Rune only occupies 1 socket
+        let one_fire = "Sockets: S S\n+22% to Fire Resistance (rune)";
         assert_eq!(estimate_used_rune_sockets(one_fire, 2), 1);
+    }
+
+    #[test]
+    fn jewel_sockets_not_counted_as_runes_sanctified_excluded_and_iron_rune_scales_by_level() {
+        // Darkness Enthroned-style 'J' jewel sockets must NOT count as rune sockets!
+        let jewel_belt = "Item Class: Belts\nRarity: Unique\nDarkness Enthroned\nFine Belt\n--------\nSockets: J J\n--------\nItem Level: 75";
+        let (_, _, socks, runes) = parse_clipboard_item_extras(jewel_belt);
+        assert_eq!(socks, 0);
+        assert_eq!(runes, 0);
+
+        // 'S' and 'A' tokens ARE counted as rune/augment sockets
+        let mix_socks = "Sockets: S A J";
+        let (_, _, mix_count, _) = parse_clipboard_item_extras(mix_socks);
+        assert_eq!(mix_count, 2);
+
+        // Sanctified and Mirrored items are excluded from potential normalization
+        let base_weapon = r#"Rarity: Rare
+Doom Maul
+Cultist Greathammer
+--------
+Physical Damage: 120-210
+Attacks per Second: 1.15
+--------
+Sockets: S
+--------
+Item Level: 60
+--------
+100% increased Physical Damage"#;
+        // Also tests fallback PotentialClass inference when `Item Class:` is absent!
+        assert!(normalize_item_potential(&format!("{base_weapon}\n--------\nSanctified")).is_none());
+        assert!(normalize_item_potential(&format!("{base_weapon}\n--------\nMirrored")).is_none());
+        let (corr_flag, _, _, _) =
+            parse_clipboard_item_extras(&format!("{base_weapon}\n--------\nSanctified"));
+        assert!(corr_flag);
+
+        // Iron Rune scaling across character level brackets
+        let (lv10, _) = normalize_item_potential_for_level(base_weapon, Some(10)).unwrap();
+        assert!(lv10.contains("14% increased Physical Damage (rune)"));
+        let (lv20, _) = normalize_item_potential_for_level(base_weapon, Some(20)).unwrap();
+        assert!(lv20.contains("16% increased Physical Damage (rune)"));
+        let (lv40, _) = normalize_item_potential_for_level(base_weapon, Some(40)).unwrap();
+        assert!(lv40.contains("18% increased Physical Damage (rune)"));
+        let (lv55, _) = normalize_item_potential_for_level(base_weapon, Some(55)).unwrap();
+        assert!(lv55.contains("20% increased Physical Damage (rune)"));
     }
 }

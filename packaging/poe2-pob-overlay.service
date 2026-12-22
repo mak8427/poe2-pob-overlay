@@ -7,11 +7,13 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 
-# Standalone vendored PoB 2 LuaJIT bridge installed by ./install.sh (or distro package)
-Environment=POB_BRIDGE_LUA=%h/.local/share/poe2-pob-overlay/lua/pob_bridge.lua
-
-# Auto-detected by poe2-pob-overlay on Arch, Fedora, Ubuntu/Debian, openSUSE, NixOS, and Flatpak.
-# Uncomment and adjust only if you use a custom install path:
+# Auto-detected by poe2-pob-overlay on Arch, Fedora, Ubuntu/Debian, openSUSE, NixOS, and Flatpak
+# (checks ~/.local/share/poe2-pob-overlay/lua/pob_bridge.lua, executable-relative share/, and
+# /usr/share/poe2-pob-overlay/lua/pob_bridge.lua without overriding [paths] in config.toml).
+# Uncomment and adjust only if you want an environment override:
+#
+# Standalone vendored PoB 2 LuaJIT bridge:
+#Environment=POB_BRIDGE_LUA=%h/.local/share/poe2-pob-overlay/lua/pob_bridge.lua
 #
 # Path of Building 2 runtime directory (default checks ~/.local/share/RustyPathOfBuilding2,
 # ~/.local/share/PathOfBuilding2, and Flatpak community.pathofbuilding.PathOfBuilding2):

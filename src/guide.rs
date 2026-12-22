@@ -7,13 +7,17 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 const GUIDE_CACHE_TTL_SECS: u64 = 24 * 3600;
+const MAX_LOCAL_GUIDE_BYTES: u64 = 20 * 1024 * 1024;
+static GUIDE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const OVERLAY_UA: &str = concat!(
     "poe2-pob-overlay/",
     env!("CARGO_PKG_VERSION"),
@@ -81,11 +85,14 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
+        "-g",
         "-L",
+        "--max-redirs",
+        "5",
         "--proto",
-        "=http,https",
+        "=https",
         "--proto-redir",
-        "=http,https",
+        "=https",
         "--max-time",
         "12",
         "--max-filesize",
@@ -107,7 +114,7 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
 
     let out = if use_stdin_cfg {
         let mut child = cmd.spawn().context("failed to run curl")?;
-        if let Some(mut stdin) = child.stdin.take() {
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
             let mut cfg = String::new();
             for (k, v) in headers {
                 cfg.push_str(&format!(
@@ -116,7 +123,17 @@ pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
                     curl_escape_cfg(v)
                 ));
             }
-            let _ = stdin.write_all(cfg.as_bytes());
+            stdin.write_all(cfg.as_bytes())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "curl stdin unavailable",
+            ))
+        };
+        if let Err(e) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e).context("failed to write curl header config");
         }
         child.wait_with_output().context("failed to run curl")?
     } else {
@@ -153,26 +170,187 @@ fn guide_has_content(guide: &ParsedGuide) -> bool {
 }
 
 fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
+    let seq = GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("guide.json"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, content)?;
-    fs::rename(&tmp_path, path)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 
 fn expand_tilde(src: &str) -> PathBuf {
     if let Some(rest) = src.strip_prefix("~/")
         && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
     {
         return Path::new(&home).join(rest);
     }
     PathBuf::from(src)
+}
+
+fn read_local_guide_file(local_path: &Path) -> Result<Option<String>> {
+    let meta = match fs::metadata(local_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Cannot inspect guide file: {}", local_path.display()));
+        }
+    };
+    if !meta.is_file() {
+        return Err(anyhow!(
+            "Guide path is not a regular file: {}",
+            local_path.display()
+        ));
+    }
+    if meta.len() > MAX_LOCAL_GUIDE_BYTES {
+        return Err(anyhow!(
+            "Guide file exceeds 20 MiB limit ({} bytes): {}",
+            meta.len(),
+            local_path.display()
+        ));
+    }
+    let f = File::open(local_path)
+        .with_context(|| format!("Cannot open guide file: {}", local_path.display()))?;
+    if !f.metadata()?.is_file() {
+        return Err(anyhow!(
+            "Guide path is not a regular file: {}",
+            local_path.display()
+        ));
+    }
+    let mut raw = String::new();
+    f.take(MAX_LOCAL_GUIDE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .with_context(|| format!("Cannot read guide file: {}", local_path.display()))?;
+    if raw.len() as u64 > MAX_LOCAL_GUIDE_BYTES {
+        return Err(anyhow!(
+            "Guide file exceeds 20 MiB limit: {}",
+            local_path.display()
+        ));
+    }
+    Ok(Some(raw))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAllowedUrl {
+    host: String,
+    path: String,
+}
+
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Strictly validates a guide URL against the exact host allowlist.
+/// Rejects whitespace/control chars, userinfo (`@`), ports/IPv6 (`:`), IP literals,
+/// non-HTTP(S) schemes, and path traversal (`..` / `%` / `\`).
+fn parse_allowed_url(url: &str) -> Option<ParsedAllowedUrl> {
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+
+    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
+        return None;
+    };
+
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('[')
+        || authority.contains(']')
+        || authority.parse::<IpAddr>().is_ok()
+    {
+        return None;
+    }
+
+    let host_low = authority.to_ascii_lowercase();
+    let host = host_low
+        .strip_prefix("www.")
+        .unwrap_or(&host_low)
+        .to_string();
+    let allowed = matches!(
+        host.as_str(),
+        "maxroll.gg"
+            | "pobb.in"
+            | "poe.ninja"
+            | "poe2.ninja"
+            | "poe2db.tw"
+            | "pob.codes"
+            | "pastebin.com"
+            | "mobalytics.gg"
+    );
+    if !allowed {
+        return None;
+    }
+
+    let tail = &rest[auth_end..];
+    let path_raw = tail.split(['?', '#']).next().unwrap_or("");
+    let path = path_raw.trim_end_matches('/');
+    if !path.is_empty() {
+        if !path.starts_with('/') {
+            return None;
+        }
+        for seg in path.split('/').skip(1) {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(ParsedAllowedUrl {
+        host,
+        path: path.to_string(),
+    })
+}
+
+/// Returns `true` when `source` is a remote guide URL (Maxroll or Mobalytics) that can be
+/// fetched and cached on disk without invoking the LuaJIT PoB decoder under the engine mutex.
+pub fn can_prefetch_without_pob(source: &str) -> bool {
+    let Some(u) = parse_allowed_url(source.trim()) else {
+        return false;
+    };
+    (u.host == "maxroll.gg"
+        && (u.path.starts_with("/poe2/planner/") || u.path.starts_with("/poe2/build-guides/")))
+        || u.host == "mobalytics.gg"
 }
 
 pub fn load_guide<F>(source: &str, force_refresh: bool, mut decode_pob: F) -> Result<ParsedGuide>
@@ -184,15 +362,16 @@ where
         return Err(anyhow!("empty guide source"));
     }
 
-    // Check local files first (no HTTP caching needed; expands leading ~/)
+    // Check local files first (no HTTP caching needed; expands leading ~/, rejects special files & >20 MiB)
     let local_path = expand_tilde(src);
-    if local_path.exists() {
+    if !src.contains("://")
+        && let Some(raw) = read_local_guide_file(&local_path)?
+    {
         let ext = local_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_lowercase();
-        let raw = fs::read_to_string(&local_path)?;
         return if ext == "build" || raw.trim_start().starts_with('{') {
             parse_poe2_build_file(&raw, src)
         } else {
@@ -212,42 +391,48 @@ where
             .is_some_and(|age| age < Duration::from_secs(GUIDE_CACHE_TTL_SECS));
         if let Ok(raw) = fs::read_to_string(&cfile)
             && let Ok(parsed) = serde_json::from_str::<ParsedGuide>(&raw)
-                && guide_has_content(&parsed) {
-                    if fresh {
-                        return Ok(parsed);
-                    }
-                    stale_fallback = Some(parsed);
-                }
+            && guide_has_content(&parsed)
+        {
+            if fresh {
+                return Ok(parsed);
+            }
+            stale_fallback = Some(parsed);
+        }
     }
 
-    let fetch_res: Result<ParsedGuide> = if src.contains("maxroll.gg/poe2/planner/")
-        || src.contains("maxroll.gg/poe2/build-guides/")
-    {
-        fetch_maxroll_guide(src)
-    } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url(src) {
-        http_get(&raw_url, &[]).and_then(|(code, body)| {
-            if code != 200 || body.trim().is_empty() {
-                return Err(anyhow!("Failed to fetch {provider} build (HTTP {code})"));
-            }
-            let xml = decode_pob(body.trim())?;
-            parse_pob_xml_guide(&xml, src, &provider)
-        })
-    } else if src.contains("mobalytics.gg") {
-        http_get(src, &[]).and_then(|(code, body)| {
-            if code == 200 {
-                try_parse_mobalytics_html(&body, src).ok_or_else(|| {
-                    anyhow!(
-                        "Mobalytics page could not be parsed directly. Click 'Download Build File' (.build) or Export PoB on Mobalytics and set guide_source to that file/code."
-                    )
-                })
-            } else {
-                Err(anyhow!(
-                    "Mobalytics returned HTTP {code} (protected page). On Mobalytics, click 'Download Build File' (.build) or export a PoB code and point guide_source to it."
-                ))
-            }
-        })
-    } else if !src.starts_with("http://")
-        && !src.starts_with("https://")
+    let fetch_res: Result<ParsedGuide> = if let Some(parsed_url) = parse_allowed_url(src) {
+        if parsed_url.host == "maxroll.gg"
+            && (parsed_url.path.starts_with("/poe2/planner/")
+                || parsed_url.path.starts_with("/poe2/build-guides/"))
+        {
+            fetch_maxroll_guide(&parsed_url, src)
+        } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url_parsed(&parsed_url) {
+            http_get(&raw_url, &[]).and_then(|(code, body)| {
+                if code != 200 || body.trim().is_empty() {
+                    return Err(anyhow!("Failed to fetch {provider} build (HTTP {code})"));
+                }
+                let xml = decode_pob(body.trim())?;
+                parse_pob_xml_guide(&xml, src, &provider)
+            })
+        } else if parsed_url.host == "mobalytics.gg" {
+            let safe_url = format!("https://mobalytics.gg{}", parsed_url.path);
+            http_get(&safe_url, &[]).and_then(|(code, body)| {
+                if code == 200 {
+                    try_parse_mobalytics_html(&body, src).ok_or_else(|| {
+                        anyhow!(
+                            "Mobalytics page could not be parsed directly. Click 'Download Build File' (.build) or Export PoB on Mobalytics and set guide_source to that file/code."
+                        )
+                    })
+                } else {
+                    Err(anyhow!(
+                        "Mobalytics returned HTTP {code} (protected page). On Mobalytics, click 'Download Build File' (.build) or export a PoB code and point guide_source to it."
+                    ))
+                }
+            })
+        } else {
+            Err(anyhow!("Unsupported guide source URL: {src}"))
+        }
+    } else if !src.contains("://")
         && !src.starts_with("~/")
         && !src.starts_with('/')
         && src.len() > 60
@@ -280,65 +465,79 @@ where
     Ok(parsed)
 }
 
-fn normalize_url_base(url: &str) -> String {
-    let no_frag = url.trim().split('#').next().unwrap_or("");
-    let no_query = no_frag.split('?').next().unwrap_or("");
-    let trimmed = no_query.trim_end_matches('/');
-    let https = if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("https://{rest}")
-    } else {
-        trimmed.to_string()
-    };
-    if let Some(rest) = https.strip_prefix("https://www.") {
-        format!("https://{rest}")
-    } else {
-        https
+fn resolve_pob_site_raw_url_parsed(u: &ParsedAllowedUrl) -> Option<(String, String)> {
+    match u.host.as_str() {
+        "pobb.in" => {
+            let rest = u.path.strip_prefix('/')?;
+            let rest = rest.strip_prefix("pob/").unwrap_or(rest);
+            let id = rest.split('/').next()?;
+            if !is_safe_id(id) {
+                return None;
+            }
+            Some(("pobb.in".into(), format!("https://pobb.in/pob/{id}")))
+        }
+        "maxroll.gg" => {
+            let rest = u.path.strip_prefix("/poe2/pob/")?;
+            let id = rest.split('/').next()?;
+            if !is_safe_id(id) {
+                return None;
+            }
+            Some((
+                "Maxroll PoB".into(),
+                format!("https://maxroll.gg/poe2/api/pob/{id}"),
+            ))
+        }
+        "poe.ninja" | "poe2.ninja" => {
+            let (_, tail) = u.path.split_once("/pob/")?;
+            let tail = tail.strip_prefix("raw/").unwrap_or(tail);
+            let id = tail.split('/').next()?;
+            if !is_safe_id(id) {
+                return None;
+            }
+            Some((
+                "poe.ninja".into(),
+                format!("https://poe.ninja/poe2/pob/raw/{id}"),
+            ))
+        }
+        "poe2db.tw" => {
+            let rest = u.path.strip_prefix("/pob/")?;
+            let id = rest.split('/').next()?;
+            if !is_safe_id(id) {
+                return None;
+            }
+            Some((
+                "poe2db.tw".into(),
+                format!("https://poe2db.tw/pob/{id}/raw"),
+            ))
+        }
+        "pob.codes" => {
+            let rest = u.path.strip_prefix("/b/")?;
+            let id = rest.split('/').next()?;
+            if !is_safe_id(id) {
+                return None;
+            }
+            Some(("pob.codes".into(), format!("https://api.pob.codes/{id}/raw")))
+        }
+        "pastebin.com" => {
+            let rest = u.path.strip_prefix('/')?;
+            let rest = rest.strip_prefix("raw/").unwrap_or(rest);
+            let id = rest.split('/').next()?;
+            if !is_safe_id(id) {
+                return None;
+            }
+            Some((
+                "Pastebin".into(),
+                format!("https://pastebin.com/raw/{id}"),
+            ))
+        }
+        _ => None,
     }
 }
 
+#[cfg(test)]
 fn resolve_pob_site_raw_url(url: &str) -> Option<(String, String)> {
-    let norm = normalize_url_base(url);
-    if let Some(rest) = norm.strip_prefix("https://pobb.in/") {
-        let rest = rest.strip_prefix("pob/").unwrap_or(rest);
-        let id = rest.split('/').next().filter(|s| !s.is_empty())?;
-        return Some(("pobb.in".into(), format!("https://pobb.in/pob/{id}")));
-    }
-    if let Some(rest) = norm.strip_prefix("https://maxroll.gg/poe2/pob/") {
-        let id = rest.split('/').next().filter(|s| !s.is_empty())?;
-        return Some((
-            "Maxroll PoB".into(),
-            format!("https://maxroll.gg/poe2/api/pob/{id}"),
-        ));
-    }
-    if (norm.contains("poe.ninja") || norm.contains("poe2.ninja"))
-        && let Some((_, tail)) = norm.split_once("/pob/") {
-            let tail = tail.strip_prefix("raw/").unwrap_or(tail);
-            let id = tail.split('/').next().filter(|s| !s.is_empty())?;
-            return Some((
-                "poe.ninja".into(),
-                format!("https://poe.ninja/poe2/pob/raw/{id}"),
-            ));
-        }
-    if let Some(rest) = norm.strip_prefix("https://poe2db.tw/pob/") {
-        let id = rest.split('/').next().filter(|s| !s.is_empty())?;
-        return Some((
-            "poe2db.tw".into(),
-            format!("https://poe2db.tw/pob/{id}/raw"),
-        ));
-    }
-    if let Some(rest) = norm.strip_prefix("https://pob.codes/b/") {
-        let id = rest.split('/').next().filter(|s| !s.is_empty())?;
-        return Some(("pob.codes".into(), format!("https://api.pob.codes/{id}/raw")));
-    }
-    if let Some(rest) = norm.strip_prefix("https://pastebin.com/") {
-        let rest = rest.strip_prefix("raw/").unwrap_or(rest);
-        let id = rest.split('/').next().filter(|s| !s.is_empty())?;
-        return Some((
-            "Pastebin".into(),
-            format!("https://pastebin.com/raw/{id}"),
-        ));
-    }
-    None
+    let parsed = parse_allowed_url(url.trim())?;
+    resolve_pob_site_raw_url_parsed(&parsed)
 }
 
 fn is_generic_planner_slug(id: &str) -> bool {
@@ -356,7 +555,7 @@ fn extract_maxroll_planner_id_from_html(html: &str) -> Option<String> {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                 .collect();
-            if id.len() >= 5 && !is_generic_planner_slug(&id) {
+            if id.len() >= 5 && is_safe_id(&id) && !is_generic_planner_slug(&id) {
                 return Some(id);
             }
             cursor = rest;
@@ -365,46 +564,168 @@ fn extract_maxroll_planner_id_from_html(html: &str) -> Option<String> {
     None
 }
 
-fn extract_maxroll_planner_id(url: &str) -> Result<String> {
-    if let Some((_, tail)) = url.split_once("/planner/") {
-        let id = tail
-            .split(['/', '#', '?'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if !id.is_empty() && !is_generic_planner_slug(id) {
+fn extract_maxroll_planner_id(parsed_url: &ParsedAllowedUrl) -> Result<String> {
+    if let Some(tail) = parsed_url.path.strip_prefix("/poe2/planner/") {
+        let id = tail.split('/').next().unwrap_or("").trim();
+        if is_safe_id(id) && !is_generic_planner_slug(id) {
             return Ok(id.to_string());
         }
+        return Err(anyhow!("Invalid Maxroll planner ID in URL"));
     }
-    let (code, html) = http_get(url, &[])?;
+    if !parsed_url.path.starts_with("/poe2/build-guides/") {
+        return Err(anyhow!("Unsupported Maxroll guide URL path"));
+    }
+    let safe_url = format!("https://maxroll.gg{}", parsed_url.path);
+    let (code, html) = http_get(&safe_url, &[])?;
     if code != 200 {
         return Err(anyhow!("Failed to load Maxroll guide page (HTTP {code})"));
     }
     extract_maxroll_planner_id_from_html(&html)
-        .ok_or_else(|| anyhow!("Could not find embedded Maxroll planner ID on {url}"))
+        .filter(|id| is_safe_id(id))
+        .ok_or_else(|| anyhow!("Could not find embedded Maxroll planner ID on {safe_url}"))
+}
+
+fn parse_explicit_level_range(low: &str) -> Option<(i64, i64)> {
+    let norm = low.replace(['\u{2013}', '\u{2014}'], "-");
+    let bytes = norm.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start_a = i;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let end_a = i;
+
+        // Ignore decimal / patch numbers like "0.2" or "0.2.1"
+        if start_a >= 2 && bytes[start_a - 1] == b'.' && bytes[start_a - 2].is_ascii_digit() {
+            continue;
+        }
+        if end_a < len && bytes[end_a] == b'.' && end_a + 1 < len && bytes[end_a + 1].is_ascii_digit()
+        {
+            continue;
+        }
+
+        // Check immediately attached word (e.g. "lv22", "t1", "v2")
+        let mut explicit_level = false;
+        let mut excluded = false;
+        if start_a > 0 && bytes[start_a - 1].is_ascii_alphabetic() {
+            let mut w_start = start_a;
+            while w_start > 0 && bytes[w_start - 1].is_ascii_alphabetic() {
+                w_start -= 1;
+            }
+            let attached = &norm[w_start..start_a];
+            if matches!(attached, "lv" | "lvl" | "level" | "levels") {
+                explicit_level = true;
+            } else {
+                // Rejects "t1-15", "t1-t15", "v1-2", "a1-3", etc.
+                continue;
+            }
+        } else {
+            // Inspect preceding word (skipping spaces, brackets, colons, trailing dots like "lv.")
+            let mut p = start_a;
+            while p > 0
+                && (bytes[p - 1].is_ascii_whitespace()
+                    || matches!(bytes[p - 1], b'(' | b'[' | b':' | b'.'))
+            {
+                p -= 1;
+            }
+            let w_end = p;
+            while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+                p -= 1;
+            }
+            let prev_word = &norm[p..w_end];
+            if matches!(prev_word, "lv" | "lvl" | "level" | "levels") {
+                explicit_level = true;
+            } else if matches!(
+                prev_word,
+                "act"
+                    | "acts"
+                    | "tier"
+                    | "tiers"
+                    | "t"
+                    | "patch"
+                    | "v"
+                    | "ver"
+                    | "version"
+                    | "poe"
+                    | "stage"
+                    | "phase"
+                    | "step"
+                    | "part"
+                    | "chapter"
+                    | "set"
+                    | "waystone"
+                    | "waystones"
+                    | "map"
+                    | "maps"
+            ) {
+                excluded = true;
+            }
+        }
+        if excluded {
+            continue;
+        }
+
+        // Separator between num1 and num2: "-" (with optional spaces) or " to " with explicit level prefix
+        let mut sep = end_a;
+        while sep < len && bytes[sep].is_ascii_whitespace() {
+            sep += 1;
+        }
+        let start_b = if sep < len && bytes[sep] == b'-' {
+            sep += 1;
+            while sep < len && bytes[sep].is_ascii_whitespace() {
+                sep += 1;
+            }
+            sep
+        } else if explicit_level
+            && norm[sep..].starts_with("to")
+            && sep + 2 < len
+            && bytes[sep + 2].is_ascii_whitespace()
+        {
+            sep += 2;
+            while sep < len && bytes[sep].is_ascii_whitespace() {
+                sep += 1;
+            }
+            sep
+        } else {
+            continue;
+        };
+
+        if start_b >= len || !bytes[start_b].is_ascii_digit() {
+            continue;
+        }
+        let mut end_b = start_b;
+        while end_b < len && bytes[end_b].is_ascii_digit() {
+            end_b += 1;
+        }
+        if end_b < len
+            && ((bytes[end_b] == b'.' && end_b + 1 < len && bytes[end_b + 1].is_ascii_digit())
+                || bytes[end_b].is_ascii_alphabetic())
+        {
+            continue;
+        }
+
+        if let (Ok(a), Ok(b)) = (norm[start_a..end_a].parse::<i64>(), norm[start_b..end_b].parse::<i64>())
+            && (1..=100).contains(&a)
+            && a < b
+            && b <= 100
+        {
+            return Some((a, b));
+        }
+    }
+    None
 }
 
 fn infer_stage_level_range(name: &str, idx: usize, total: usize) -> (i64, i64) {
     let low = name.to_lowercase();
-    // Parse explicit ranges like "1-22" or "22-65"
-    let mut nums = Vec::new();
-    let mut cur = String::new();
-    for ch in low.chars() {
-        if ch.is_ascii_digit() {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            if let Ok(v) = cur.parse::<i64>() {
-                nums.push(v);
-            }
-            cur.clear();
-        }
-    }
-    if !cur.is_empty()
-        && let Ok(v) = cur.parse::<i64>() {
-            nums.push(v);
-        }
-    if nums.len() >= 2 && nums[0] < nums[1] && nums[1] <= 100 {
-        return (nums[0], nums[1]);
+    if let Some(range) = parse_explicit_level_range(&low) {
+        return range;
     }
     if low.contains("endgame") || low.contains("t15") || low.contains("pinnacle") {
         return (65, 100);
@@ -624,8 +945,8 @@ fn humanize_pob_mod_line(line: &str) -> Option<&'static str> {
     }
 }
 
-fn fetch_maxroll_guide(url: &str) -> Result<ParsedGuide> {
-    let planner_id = extract_maxroll_planner_id(url)?;
+fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<ParsedGuide> {
+    let planner_id = extract_maxroll_planner_id(parsed_url)?;
     let api_url = format!("https://planners.maxroll.gg/profiles/poe2/{planner_id}");
     let (code, body) = http_get(&api_url, &[])?;
     if code != 200 {
@@ -809,7 +1130,7 @@ fn fetch_maxroll_guide(url: &str) -> Result<ParsedGuide> {
     Ok(ParsedGuide {
         title,
         provider: "Maxroll".to_string(),
-        source_url: url.to_string(),
+        source_url: orig_url.to_string(),
         stages,
     })
 }
@@ -881,11 +1202,132 @@ fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
     })
 }
 
-fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!("{attr}=\"");
-    let (_, rest) = tag.split_once(&needle)?;
-    let (val, _) = rest.split_once('"')?;
-    Some(val)
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&#39;") {
+            out.push('\'');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&#x27;") {
+            out.push('\'');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses an XML attribute from an opening tag header with strict attribute-name boundaries
+/// (so `id=` never matches `guid=`, and quoted values are skipped cleanly) and XML-unescapes it.
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let prev_i = i;
+        while i < len
+            && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'<')
+        {
+            i += 1;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < len {
+                    let val = &tag[val_start..i];
+                    i += 1;
+                    if name == attr {
+                        return Some(xml_unescape(val));
+                    }
+                }
+            }
+        } else if i < len && bytes[i] == b'>' {
+            i += 1;
+        }
+        if i == prev_i {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_pob_xml_meta_line(line: &str) -> bool {
+    let m = line.to_lowercase();
+    m.starts_with("prefix:")
+        || m.starts_with("suffix:")
+        || m.starts_with("variant:")
+        || m.starts_with("selected variant:")
+        || m.starts_with("has alt variant:")
+        || m.starts_with("alt variant:")
+        || m.starts_with("league:")
+        || m.starts_with("source:")
+        || m.starts_with("armourbasepercentile:")
+        || m.starts_with("evasionbasepercentile:")
+        || m.starts_with("energyshieldbasepercentile:")
+        || m.starts_with("wardbasepercentile:")
+        || m.starts_with("catalystquality:")
+        || m.starts_with("crafted:")
+        || m.starts_with("unique id:")
+        || m.starts_with("levelreq:")
+        || m.starts_with("implicits:")
+        || matches!(
+            m.as_str(),
+            "fractured item" | "synthesised item" | "shaper item" | "elder item"
+        )
+}
+
+fn looks_like_item_mod_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('+')
+        || t.starts_with('-')
+        || t.starts_with('{')
+        || t.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+        || t.contains('%')
 }
 
 fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
@@ -898,14 +1340,18 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         .map(|(a, _)| a)
         .unwrap_or(items_part);
     let items_hdr = items_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
-    let active_set_id = extract_xml_attr(items_hdr, "activeItemSet").unwrap_or("1");
+    let active_set_id = extract_xml_attr(items_hdr, "activeItemSet")
+        .unwrap_or_else(|| "1".to_string());
 
-    // 1. Collect all <Item id="N">raw text</Item>
-    let mut items_by_id: HashMap<&str, &str> = HashMap::new();
+    // 1. Collect all <Item id="N">raw text</Item> (skipping self-closing <Item .../>)
+    let mut items_by_id: HashMap<String, &str> = HashMap::new();
     for chunk in items_sec.split("<Item ").skip(1) {
         let Some((hdr, rest)) = chunk.split_once('>') else {
             continue;
         };
+        if hdr.trim_end().ends_with('/') {
+            continue;
+        }
         let Some(id) = extract_xml_attr(hdr, "id") else {
             continue;
         };
@@ -916,7 +1362,7 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         return slot_affixes;
     }
 
-    // 2. Pick active <ItemSet> (fallback to first <ItemSet>, or direct <Slot>s)
+    // 2. Pick active <ItemSet> (skipping self-closing <ItemSet .../>; fallback to first, or direct <Slot>s)
     let mut slot_scope: &str = items_sec;
     let mut first_set: Option<&str> = None;
     let mut found_active = false;
@@ -924,20 +1370,24 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         let Some((hdr, rest)) = chunk.split_once('>') else {
             continue;
         };
+        if hdr.trim_end().ends_with('/') {
+            continue;
+        }
         let body = rest.split_once("</ItemSet>").map(|(a, _)| a).unwrap_or(rest);
         if first_set.is_none() {
             first_set = Some(body);
         }
-        if extract_xml_attr(hdr, "id") == Some(active_set_id) {
+        if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_str()) {
             slot_scope = body;
             found_active = true;
             break;
         }
     }
     if !found_active
-        && let Some(fs) = first_set {
-            slot_scope = fs;
-        }
+        && let Some(fs) = first_set
+    {
+        slot_scope = fs;
+    }
 
     // 3. Extract target affixes per equipped slot
     for chunk in slot_scope.split("<Slot ").skip(1) {
@@ -960,48 +1410,79 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         if item_id == "0" || item_id.is_empty() {
             continue;
         }
-        let Some(raw_item) = items_by_id.get(item_id) else {
+        let Some(raw_item) = items_by_id.get(&item_id) else {
             continue;
         };
 
-        let norm_slot = normalize_pob_slot(slot_name);
+        let norm_slot = normalize_pob_slot(&slot_name);
         let entry = slot_affixes.entry(norm_slot).or_default();
 
-        let lines: Vec<&str> = raw_item
+        let unescaped = xml_unescape(raw_item);
+        let lines: Vec<&str> = unescaped
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect();
         let mut is_unique = false;
         let mut name_line: Option<&str> = None;
+        let mut skip_header_until: usize = 0;
         for (i, line) in lines.iter().enumerate() {
-            if let Some(r) = line.strip_prefix("Rarity:")
-                && r.trim().eq_ignore_ascii_case("unique") {
+            if let Some(r) = line.strip_prefix("Rarity:") {
+                let r_low = r.trim().to_ascii_lowercase();
+                let expected_titles = if r_low == "unique" || r_low == "rare" {
+                    2usize
+                } else {
+                    1usize
+                };
+                if r_low == "unique"
+                    && let Some(next) = lines.get(i + 1)
+                {
                     is_unique = true;
-                    if let Some(next) = lines.get(i + 1) {
-                        name_line = Some(next);
-                    }
+                    name_line = Some(next);
                 }
+                let mut end = i + 1;
+                while end < lines.len()
+                    && end <= i + expected_titles
+                    && !lines[end].contains(':')
+                    && !looks_like_item_mod_line(lines[end])
+                {
+                    end += 1;
+                }
+                skip_header_until = end;
+                break;
+            }
         }
         if is_unique
-            && let Some(uname) = name_line {
-                let tag = format!("Unique: {uname}");
-                if !entry.contains(&tag) {
-                    entry.push(tag);
+            && let Some(uname) = name_line
+        {
+            let tag = format!("Unique: {uname}");
+            if !entry.contains(&tag) {
+                entry.push(tag);
+            }
+        }
+
+        for line in lines.into_iter().skip(skip_header_until) {
+            // Strip leading PoB XML tag prefixes like "{tags:life}{range:0.5}"
+            let mut clean = line;
+            while clean.starts_with('{') {
+                if let Some((_, rest)) = clean.split_once('}') {
+                    clean = rest.trim();
+                } else {
+                    break;
                 }
             }
-
-        for line in lines {
-            // Strip PoB XML tag prefixes like "{tags:life}{range:0.5}"
-            let clean = if line.starts_with('{') {
-                line.rsplit_once('}').map(|(_, r)| r.trim()).unwrap_or(line)
-            } else {
-                line
-            };
+            if clean.is_empty()
+                || crate::affix::is_property_line(clean)
+                || is_pob_xml_meta_line(clean)
+                || crate::affix::is_downside_mod(&clean.to_lowercase())
+            {
+                continue;
+            }
             if let Some(human) = humanize_pob_mod_line(clean)
-                && !entry.iter().any(|x| x == human) {
-                    entry.push(human.to_string());
-                }
+                && !entry.iter().any(|x| x == human)
+            {
+                entry.push(human.to_string());
+            }
         }
     }
 
@@ -1009,13 +1490,18 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
 }
 
 fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGuide> {
-    let title = extract_xml_attr(xml, "className")
+    let build_hdr = xml
+        .split_once("<Build ")
+        .and_then(|(_, r)| r.split_once('>'))
+        .map(|(h, _)| h)
+        .unwrap_or(xml);
+    let title = extract_xml_attr(build_hdr, "className")
         .map(|c| {
-            let asc = extract_xml_attr(xml, "ascendClassName").unwrap_or("");
+            let asc = extract_xml_attr(build_hdr, "ascendClassName").unwrap_or_default();
             if !asc.is_empty() && asc != "None" {
                 format!("{c} ({asc})")
             } else {
-                c.to_string()
+                c
             }
         })
         .unwrap_or_else(|| format!("{provider} Guide"));
@@ -1028,7 +1514,8 @@ fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGui
             .map(|(a, _)| a)
             .unwrap_or(skills_part);
         let skills_hdr = skills_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
-        let active_set_id = extract_xml_attr(skills_hdr, "activeSkillSet").unwrap_or("1");
+        let active_set_id = extract_xml_attr(skills_hdr, "activeSkillSet")
+            .unwrap_or_else(|| "1".to_string());
 
         let mut skill_scope: &str = skills_sec;
         let mut first_set: Option<&str> = None;
@@ -1037,6 +1524,9 @@ fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGui
             let Some((hdr, rest)) = chunk.split_once('>') else {
                 continue;
             };
+            if hdr.trim_end().ends_with('/') {
+                continue;
+            }
             let body = rest
                 .split_once("</SkillSet>")
                 .map(|(a, _)| a)
@@ -1044,27 +1534,30 @@ fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGui
             if first_set.is_none() {
                 first_set = Some(body);
             }
-            if extract_xml_attr(hdr, "id") == Some(active_set_id) {
+            if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_str()) {
                 skill_scope = body;
                 found_active = true;
                 break;
             }
         }
         if !found_active
-            && let Some(fs) = first_set {
-                skill_scope = fs;
-            }
+            && let Some(fs) = first_set
+        {
+            skill_scope = fs;
+        }
 
         for chunk in skill_scope.split("<Skill ").skip(1) {
-            let block = chunk
-                .split_once("</Skill>")
-                .map(|(a, _)| a)
-                .unwrap_or(chunk);
-            // Check enabled="false" ONLY on the opening <Skill ...> tag, not inner <Gem/> elements!
-            let (skill_tag, skill_body) = block.split_once('>').unwrap_or((block, ""));
-            if skill_tag.contains("enabled=\"false\"") {
+            let Some((skill_tag, rest)) = chunk.split_once('>') else {
+                continue;
+            };
+            if skill_tag.trim_end().ends_with('/') {
                 continue;
             }
+            // Check enabled="false" ONLY on the opening <Skill ...> tag, not inner <Gem/> elements!
+            if extract_xml_attr(skill_tag, "enabled").as_deref() == Some("false") {
+                continue;
+            }
+            let skill_body = rest.split_once("</Skill>").map(|(a, _)| a).unwrap_or(rest);
             let mut active = String::new();
             let mut supports = Vec::new();
             for gem_chunk in skill_body.split("<Gem ").skip(1) {
@@ -1072,13 +1565,12 @@ fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGui
                     .split_once('>')
                     .map(|(a, _)| a)
                     .unwrap_or(gem_chunk);
-                if gtag.contains("enabled=\"false\"") {
+                if extract_xml_attr(gtag, "enabled").as_deref() == Some("false") {
                     continue;
                 }
                 let gname = extract_xml_attr(gtag, "nameSpec")
                     .or_else(|| extract_xml_attr(gtag, "gemId"))
-                    .unwrap_or("")
-                    .to_string();
+                    .unwrap_or_default();
                 if gname.is_empty() {
                     continue;
                 }
@@ -1109,9 +1601,8 @@ fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGui
         let stag = chunk.split_once('>').map(|(a, _)| a).unwrap_or(chunk);
         let sname = extract_xml_attr(stag, "title")
             .filter(|s| !s.is_empty())
-            .unwrap_or("Main Tree")
-            .to_string();
-        let nodes_str = extract_xml_attr(stag, "nodes").unwrap_or("");
+            .unwrap_or_else(|| "Main Tree".to_string());
+        let nodes_str = extract_xml_attr(stag, "nodes").unwrap_or_default();
         let passive_order: Vec<i64> = nodes_str
             .split(',')
             .filter_map(|s| s.trim().parse::<i64>().ok())
@@ -1667,5 +2158,93 @@ Iron Greaves
     fn mobalytics_html_without_build_data_returns_none() {
         let html = r#"<html><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"title":"Empty Build"}}}</script></html>"#;
         assert!(try_parse_mobalytics_html(html, "https://mobalytics.gg/poe-2/builds/x").is_none());
+    }
+
+    #[test]
+    fn url_allowlist_blocks_ssrf_userinfo_ips_and_traversal() {
+        assert!(parse_allowed_url("https://evil.com/?maxroll.gg/poe2/planner/abc12345").is_none());
+        assert!(parse_allowed_url("https://maxroll.gg@evil.com/poe2/planner/abc12345").is_none());
+        assert!(parse_allowed_url("https://maxroll.gg.evil.com/poe2/planner/abc12345").is_none());
+        assert!(parse_allowed_url("https://127.0.0.1/poe2/planner/abc12345").is_none());
+        assert!(parse_allowed_url("https://[::1]/poe2/planner/abc12345").is_none());
+        assert!(parse_allowed_url("file:///etc/passwd").is_none());
+        assert!(parse_allowed_url("https://maxroll.gg/poe2/planner/../../etc").is_none());
+        assert!(parse_allowed_url("https://pobb.in/%2e%2e/secret").is_none());
+        assert!(parse_allowed_url("https://pobb.in/abc 123").is_none());
+        assert!(resolve_pob_site_raw_url("https://pobb.in/bad.id").is_none());
+
+        assert!(parse_allowed_url("https://www.maxroll.gg/poe2/planner/abc12345").is_some());
+        assert!(parse_allowed_url("https://mobalytics.gg/poe-2/builds/test-build").is_some());
+    }
+
+    #[test]
+    fn local_guide_loader_rejects_special_files() {
+        let err = read_local_guide_file(Path::new("/dev/null")).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"));
+    }
+
+    #[test]
+    fn stage_level_range_ignores_patches_acts_and_map_tiers() {
+        assert_eq!(infer_stage_level_range("0.2 Endgame", 1, 2), (65, 100));
+        assert_eq!(infer_stage_level_range("0.3.1 Pinnacle Boss", 1, 2), (65, 100));
+        assert_eq!(infer_stage_level_range("PoE 2 Act 3", 0, 2), (22, 64));
+        assert_eq!(infer_stage_level_range("Act 1-3 Campaign", 0, 2), (22, 64));
+        assert_eq!(infer_stage_level_range("Endgame T1-T15", 1, 2), (65, 100));
+        assert_eq!(infer_stage_level_range("Lv 22-35", 0, 3), (22, 35));
+        assert_eq!(infer_stage_level_range("Lv. 1 - 20", 0, 3), (1, 20));
+        assert_eq!(infer_stage_level_range("Level 1-20", 0, 3), (1, 20));
+        assert_eq!(infer_stage_level_range("Level 22 to 65", 1, 3), (22, 65));
+        assert_eq!(infer_stage_level_range("0.2 Midgame 20-40", 1, 3), (20, 40));
+    }
+
+    #[test]
+    fn pob_xml_handles_self_closing_tags_attr_boundaries_entities_and_downsides() {
+        let xml = r#"
+<PathOfBuilding2>
+  <Build className="Witch" ascendClassName="Blood Mage"/>
+  <Tree>
+    <Spec title="Act 1-3 &amp; Bosses" nodes="10,20"/>
+  </Tree>
+  <Skills activeSkillSet="2">
+    <SkillSet guid="2" id="1"/>
+    <SkillSet guid="99" id="2">
+      <Skill enabled="true"/>
+      <Skill enabled="true">
+        <Gem nameSpec="Atziri&apos;s Nova" enabled="true"/>
+        <Gem nameSpec="Arcane &amp; Surge" gemId="SupportGemArcaneSurge" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="2">
+    <Item guid="99" id="1">
+Rarity: RARE
+Spirit Crest
+Iron Greaves
+Armour: 120
+Item Level: 75
+-15% to Fire Resistance
+10% reduced Movement Speed
++65 to maximum Life
++30% to Cold Resistance
+    </Item>
+    <ItemSet guid="2" id="1"/>
+    <ItemSet guid="10" id="2">
+      <Slot name="Boots" itemId="1"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+        let g = parse_pob_xml_guide(xml, "hardened.xml", "PoB XML").unwrap();
+        assert_eq!(g.stages[0].name, "Act 1-3 & Bosses");
+        assert_eq!(g.stages[0].skill_groups.len(), 1);
+        assert_eq!(g.stages[0].skill_groups[0].active_id, "Atziri's Nova");
+        assert_eq!(g.stages[0].skill_groups[0].support_ids, vec!["Arcane & Surge"]);
+
+        let boots = g.stages[0].slot_affixes.get("Boots").unwrap();
+        assert!(boots.contains(&"Maximum Life".to_string()));
+        assert!(boots.contains(&"Cold Resistance".to_string()));
+        assert!(!boots.contains(&"Spirit".to_string()), "item name 'Spirit Crest' must not become an affix");
+        assert!(!boots.contains(&"Armour".to_string()), "property line 'Armour: 120' must not become an affix");
+        assert!(!boots.contains(&"Fire Resistance".to_string()), "downside '-15% Fire Res' must be skipped");
+        assert!(!boots.contains(&"Movement Speed".to_string()), "downside '10% reduced MS' must be skipped");
     }
 }

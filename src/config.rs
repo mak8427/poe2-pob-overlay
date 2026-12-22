@@ -1,9 +1,28 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn non_empty_env(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn absolutize_path(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        fs::canonicalize(&p).unwrap_or(p)
+    } else {
+        env::current_dir()
+            .map(|d| d.join(&p))
+            .map(|abs| fs::canonicalize(&abs).unwrap_or(abs))
+            .unwrap_or(p)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -154,7 +173,7 @@ pub struct BuildProfile {
     /// Optional custom weight overrides
     pub weights: Option<ScoringWeights>,
     /// Stats pinned prominently for this build:
-    /// e.g. ["shield_armour", "block", "ele_armour", "spirit", "light_radius", "es", "crit", "leech", "rarity"]
+    /// e.g. ["armour", "block", "ele_armour", "spirit", "light_radius", "es", "crit", "leech", "rarity", "thorns"]
     pub pinned_stats: Vec<String>,
 }
 
@@ -224,6 +243,10 @@ pub struct WaystoneConfig {
     pub danger_mods: Vec<String>,
 }
 
+fn default_sell_strictness() -> String {
+    "balanced".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PriceConfig {
@@ -243,6 +266,21 @@ pub struct PriceConfig {
     pub match_corrupted_default: bool,
     /// Optional explicit league override (None = auto-detect from PoB build / live league).
     pub league: Option<String>,
+    /// Dynamic `SELL!` callout strictness preset: `"relaxed"`, `"balanced"`, `"strict"`, `"uber_strict"`, or `"custom"`.
+    #[serde(default = "default_sell_strictness")]
+    pub sell_strictness: String,
+    /// Optional custom strictness multiplier (`0.15..=20.0`) overriding the preset curve multiplier.
+    #[serde(default)]
+    pub sell_strictness_mult: Option<f64>,
+    /// Optional minimum floor (in Exalts) for the dynamic `SELL!` threshold (`None` = no floor).
+    #[serde(default)]
+    pub min_sell_ex: Option<f64>,
+    /// Optional maximum cap (in Exalts) for the dynamic `SELL!` threshold (`None` = uncapped).
+    #[serde(default)]
+    pub max_sell_ex: Option<f64>,
+    /// Optional manual fixed `SELL!` threshold in Exalts (`Some(v)` bypasses wealth scaling).
+    #[serde(default)]
+    pub fixed_sell_threshold_ex: Option<f64>,
 }
 
 impl Default for PriceConfig {
@@ -256,6 +294,11 @@ impl Default for PriceConfig {
             same_base_default: false,
             match_corrupted_default: false,
             league: None,
+            sell_strictness: default_sell_strictness(),
+            sell_strictness_mult: None,
+            min_sell_ex: None,
+            max_sell_ex: None,
+            fixed_sell_threshold_ex: None,
         }
     }
 }
@@ -288,32 +331,32 @@ pub struct AppConfig {
 }
 
 pub fn home_dir() -> PathBuf {
-    env::var("HOME")
+    non_empty_env("HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn config_path() -> PathBuf {
-    if let Ok(p) = env::var("POE2_OVERLAY_CONFIG") {
+    if let Some(p) = non_empty_env("POE2_OVERLAY_CONFIG") {
         return PathBuf::from(p);
     }
-    let base = env::var("XDG_CONFIG_HOME")
+    let base = non_empty_env("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".config"));
+        .unwrap_or_else(|| home_dir().join(".config"));
     base.join("poe2-pob-overlay/config.toml")
 }
 
 pub fn cache_dir() -> PathBuf {
-    let base = env::var("XDG_CACHE_HOME")
+    let base = non_empty_env("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".cache"));
+        .unwrap_or_else(|| home_dir().join(".cache"));
     base.join("poe2-pob-overlay")
 }
 
 pub fn state_dir() -> PathBuf {
-    let base = env::var("XDG_DATA_HOME")
+    let base = non_empty_env("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".local/share"));
+        .unwrap_or_else(|| home_dir().join(".local/share"));
     base.join("pob-compare")
 }
 
@@ -351,7 +394,9 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<()> {
         let path = config_path();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(self)?;
@@ -363,16 +408,31 @@ impl AppConfig {
 #   - Local Path of Building 2 .xml reference file path\n\
 # Presets: \"balanced\", \"tank\", \"dps\", \"speed\"\n\
 # Themes:  \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\n";
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.tmp.{}",
+            ".{}.tmp.{}.{}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("config.toml"),
-            std::process::id()
+            std::process::id(),
+            seq
         );
         let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, format!("{header}{body}"))?;
-        fs::rename(&tmp_path, &path)?;
+        let content = format!("{header}{body}");
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -413,6 +473,71 @@ impl AppConfig {
         Ok(true)
     }
 
+    /// Safely persist the user's dynamic `SELL!` threshold strictness and optional bounds
+    /// into `config.toml` atomically without clobbering unrelated settings or malformed files.
+    pub fn persist_sell_strictness(
+        &self,
+        preset: &str,
+        custom_mult: Option<f64>,
+        min_sell_ex: Option<f64>,
+        max_sell_ex: Option<f64>,
+        fixed_sell_threshold_ex: Option<f64>,
+    ) -> Result<()> {
+        let (mut cfg, existed) = match Self::try_load() {
+            Ok((cfg, _)) => (cfg, true),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                (self.clone(), false)
+            }
+            Err(e) => return Err(e),
+        };
+
+        let norm_preset = match preset.trim().to_ascii_lowercase().as_str() {
+            "relaxed" | "loose" | "low" => "relaxed".to_string(),
+            "strict" | "high" => "strict".to_string(),
+            "uber_strict" | "uber-strict" | "uber strict" | "uberstrict" | "uber" => {
+                "uber_strict".to_string()
+            }
+            "custom" => "custom".to_string(),
+            _ => "balanced".to_string(),
+        };
+        let norm_mult = custom_mult
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.15, 20.0));
+        let mut norm_min = min_sell_ex.filter(|v| v.is_finite() && *v > 0.0);
+        let mut norm_max = max_sell_ex.filter(|v| v.is_finite() && *v > 0.0);
+        if let (Some(lo), Some(hi)) = (norm_min, norm_max)
+            && lo > hi
+        {
+            norm_min = Some(hi);
+            norm_max = Some(lo);
+        }
+        let norm_fixed = fixed_sell_threshold_ex.filter(|v| v.is_finite() && *v > 0.0);
+
+        let opt_eq = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => (x - y).abs() < 1e-6,
+            _ => false,
+        };
+        let unchanged = cfg.price.sell_strictness == norm_preset
+            && opt_eq(cfg.price.sell_strictness_mult, norm_mult)
+            && opt_eq(cfg.price.min_sell_ex, norm_min)
+            && opt_eq(cfg.price.max_sell_ex, norm_max)
+            && opt_eq(cfg.price.fixed_sell_threshold_ex, norm_fixed);
+        if existed && unchanged {
+            return Ok(());
+        }
+
+        cfg.price.sell_strictness = norm_preset;
+        cfg.price.sell_strictness_mult = norm_mult;
+        cfg.price.min_sell_ex = norm_min;
+        cfg.price.max_sell_ex = norm_max;
+        cfg.price.fixed_sell_threshold_ex = norm_fixed;
+        cfg.save()
+    }
+
     pub fn profile_for_build(&self, build_name: &str) -> BuildProfile {
         let low = build_name.to_lowercase();
         // 1. Exact case-insensitive match (excluding "*")
@@ -447,10 +572,10 @@ impl AppConfig {
     }
 
     pub fn resolve_pob_dir(&self) -> PathBuf {
-        if let Ok(v) = env::var("POB_MCP_INSTALL_DIR") {
+        if let Some(v) = non_empty_env("POB_MCP_INSTALL_DIR") {
             return PathBuf::from(v);
         }
-        if let Some(v) = &self.paths.pob_install_dir {
+        if let Some(v) = self.paths.pob_install_dir.as_deref().filter(|s| !s.is_empty()) {
             return PathBuf::from(v);
         }
         let home = home_dir();
@@ -469,10 +594,10 @@ impl AppConfig {
     }
 
     pub fn resolve_builds_dir(&self) -> PathBuf {
-        if let Ok(v) = env::var("POB_MCP_BUILDS_DIR") {
+        if let Some(v) = non_empty_env("POB_MCP_BUILDS_DIR") {
             return PathBuf::from(v);
         }
-        if let Some(v) = &self.paths.pob_builds_dir {
+        if let Some(v) = self.paths.pob_builds_dir.as_deref().filter(|s| !s.is_empty()) {
             return PathBuf::from(v);
         }
         let pob_dir = self.resolve_pob_dir();
@@ -489,7 +614,7 @@ impl AppConfig {
     }
 
     pub fn resolve_settings_xml(&self) -> PathBuf {
-        if let Some(v) = &self.paths.pob_settings_xml {
+        if let Some(v) = self.paths.pob_settings_xml.as_deref().filter(|s| !s.is_empty()) {
             return PathBuf::from(v);
         }
         let pob_dir = self.resolve_pob_dir();
@@ -507,35 +632,47 @@ impl AppConfig {
     }
 
     pub fn resolve_bridge_lua(&self) -> PathBuf {
-        if let Ok(v) = env::var("POB_BRIDGE_LUA") {
-            return PathBuf::from(v);
+        if let Some(v) = non_empty_env("POB_BRIDGE_LUA") {
+            return absolutize_path(PathBuf::from(v));
         }
-        if let Some(v) = &self.paths.bridge_lua {
-            return PathBuf::from(v);
+        if let Some(v) = self.paths.bridge_lua.as_deref().filter(|s| !s.is_empty()) {
+            return absolutize_path(PathBuf::from(v));
         }
-        let data_base = env::var("XDG_DATA_HOME")
+        let data_base = non_empty_env("XDG_DATA_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| home_dir().join(".local/share"));
-        let candidates = [
+            .unwrap_or_else(|| home_dir().join(".local/share"));
+        let mut candidates = vec![
             data_base.join("poe2-pob-overlay/lua/pob_bridge.lua"),
             home_dir().join(".local/share/poe2-pob-overlay/lua/pob_bridge.lua"),
-            PathBuf::from("lua/pob_bridge.lua"),
-            home_dir().join(".local/share/pob-mcp/lua/pob_bridge.lua"),
         ];
-        for c in &candidates {
-            if c.exists() {
-                return c.clone();
+        if let Ok(exe) = env::current_exe() {
+            let exe_real = fs::canonicalize(&exe).unwrap_or(exe);
+            if let Some(exe_dir) = exe_real.parent() {
+                candidates.push(exe_dir.join("../share/poe2-pob-overlay/lua/pob_bridge.lua"));
+                candidates.push(exe_dir.join("lua/pob_bridge.lua"));
+                candidates.push(exe_dir.join("../../lua/pob_bridge.lua"));
             }
         }
-        candidates[0].clone()
+        candidates.push(PathBuf::from("/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"));
+        if let Ok(cwd) = env::current_dir() {
+            candidates.push(cwd.join("lua/pob_bridge.lua"));
+        }
+        candidates.push(home_dir().join(".local/share/pob-mcp/lua/pob_bridge.lua"));
+
+        for c in &candidates {
+            if c.is_file() {
+                return fs::canonicalize(c).unwrap_or_else(|_| absolutize_path(c.clone()));
+            }
+        }
+        absolutize_path(candidates[0].clone())
     }
 
     pub fn resolve_luajit(&self) -> String {
-        if let Ok(v) = env::var("POB_MCP_LUAJIT") {
+        if let Some(v) = non_empty_env("POB_MCP_LUAJIT") {
             return v;
         }
-        if let Some(v) = &self.paths.luajit {
-            return v.clone();
+        if let Some(v) = self.paths.luajit.as_deref().filter(|s| !s.is_empty()) {
+            return v.to_string();
         }
         for c in ["/usr/bin/luajit", "/usr/local/bin/luajit", "luajit"] {
             if Path::new(c).exists() || c == "luajit" {
@@ -546,11 +683,11 @@ impl AppConfig {
     }
 
     pub fn resolve_zlib(&self) -> String {
-        if let Ok(v) = env::var("POB_MCP_ZLIB_PATH") {
+        if let Some(v) = non_empty_env("POB_MCP_ZLIB_PATH") {
             return v;
         }
-        if let Some(v) = &self.paths.zlib_path {
-            return v.clone();
+        if let Some(v) = self.paths.zlib_path.as_deref().filter(|s| !s.is_empty()) {
+            return v.to_string();
         }
         for c in [
             "/usr/lib/libz.so.1",
@@ -774,5 +911,133 @@ danger_mods = ["temporal chains", "burning ground"]
             parsed2.waystone.danger_mods,
             vec!["temporal chains", "burning ground"]
         );
+    }
+
+    #[test]
+    fn sell_strictness_backcompat_and_persist_round_trip() {
+        // Old v0.5.0 config.toml without any sell_strictness / bound fields must load defaults
+        let v050_toml = r#"
+[ui]
+theme = "poe2"
+
+[price]
+enabled = true
+auto_price_rares = true
+rare_debounce_ms = 900
+default_min_roll_ratio = 0.75
+instant_only_default = false
+same_base_default = true
+match_corrupted_default = false
+"#;
+        let parsed: AppConfig = toml::from_str(v050_toml).unwrap();
+        assert_eq!(parsed.price.sell_strictness, "balanced");
+        assert!(parsed.price.sell_strictness_mult.is_none());
+        assert!(parsed.price.min_sell_ex.is_none());
+        assert!(parsed.price.max_sell_ex.is_none());
+        assert!(parsed.price.fixed_sell_threshold_ex.is_none());
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!(
+            "poe2_overlay_test_sell_strictness_{}.toml",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let _env = ConfigEnvGuard::new(tmp.clone());
+
+        // Persist when config doesn't exist yet -> preserves caller fields & writes strictness
+        let mut base_cfg = AppConfig::default();
+        base_cfg.ui.theme = "poe2".to_string();
+        base_cfg
+            .persist_sell_strictness("strict", None, Some(10.0), None, None)
+            .unwrap();
+        let (reloaded, _) = AppConfig::try_load().unwrap();
+        assert_eq!(reloaded.ui.theme, "poe2");
+        assert_eq!(reloaded.price.sell_strictness, "strict");
+        assert!(reloaded.price.sell_strictness_mult.is_none());
+        assert_eq!(reloaded.price.min_sell_ex, Some(10.0));
+        assert!(reloaded.price.max_sell_ex.is_none());
+        assert!(reloaded.price.fixed_sell_threshold_ex.is_none());
+
+        // Inverted bounds are swapped cleanly; custom mult is clamped; unrelated settings preserved
+        reloaded
+            .persist_sell_strictness("custom", Some(50.0), Some(200.0), Some(25.0), Some(80.0))
+            .unwrap();
+        let (reloaded2, _) = AppConfig::try_load().unwrap();
+        assert_eq!(reloaded2.ui.theme, "poe2");
+        assert_eq!(reloaded2.price.sell_strictness, "custom");
+        assert_eq!(reloaded2.price.sell_strictness_mult, Some(20.0));
+        assert_eq!(reloaded2.price.min_sell_ex, Some(25.0));
+        assert_eq!(reloaded2.price.max_sell_ex, Some(200.0));
+        assert_eq!(reloaded2.price.fixed_sell_threshold_ex, Some(80.0));
+
+        // Malformed config.toml must never be overwritten
+        let bad = "this is [not valid toml ===\n";
+        fs::write(&tmp, bad).unwrap();
+        assert!(
+            reloaded2
+                .persist_sell_strictness("uber_strict", None, None, None, None)
+                .is_err()
+        );
+        let after = fs::read_to_string(&tmp).unwrap();
+        assert_eq!(after, bad, "corrupt config.toml must not be overwritten");
+    }
+
+    #[test]
+    fn empty_xdg_env_vars_fall_back_to_home_and_bridge_is_absolute() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_cfg = env::var_os("XDG_CONFIG_HOME");
+        let old_cache = env::var_os("XDG_CACHE_HOME");
+        let old_data = env::var_os("XDG_DATA_HOME");
+        let old_ov = env::var_os("POE2_OVERLAY_CONFIG");
+        let old_bridge = env::var_os("POB_BRIDGE_LUA");
+        // SAFETY: serialized by ENV_LOCK across all tests in this module.
+        unsafe {
+            env::set_var("XDG_CONFIG_HOME", "");
+            env::set_var("XDG_CACHE_HOME", "");
+            env::set_var("XDG_DATA_HOME", "");
+            env::set_var("POE2_OVERLAY_CONFIG", "");
+            env::set_var("POB_BRIDGE_LUA", "");
+        }
+
+        let home = home_dir();
+        assert_eq!(
+            config_path(),
+            home.join(".config/poe2-pob-overlay/config.toml")
+        );
+        assert_eq!(cache_dir(), home.join(".cache/poe2-pob-overlay"));
+        assert_eq!(state_dir(), home.join(".local/share/pob-compare"));
+
+        let cfg = AppConfig::default();
+        let bridge = cfg.resolve_bridge_lua();
+        assert!(
+            bridge.is_absolute(),
+            "resolve_bridge_lua must never return a raw relative path, got {:?}",
+            bridge
+        );
+
+        // Restore environment
+        // SAFETY: serialized by ENV_LOCK across all tests in this module.
+        unsafe {
+            match old_cfg {
+                Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+                None => env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match old_cache {
+                Some(v) => env::set_var("XDG_CACHE_HOME", v),
+                None => env::remove_var("XDG_CACHE_HOME"),
+            }
+            match old_data {
+                Some(v) => env::set_var("XDG_DATA_HOME", v),
+                None => env::remove_var("XDG_DATA_HOME"),
+            }
+            match old_ov {
+                Some(v) => env::set_var("POE2_OVERLAY_CONFIG", v),
+                None => env::remove_var("POE2_OVERLAY_CONFIG"),
+            }
+            match old_bridge {
+                Some(v) => env::set_var("POB_BRIDGE_LUA", v),
+                None => env::remove_var("POB_BRIDGE_LUA"),
+            }
+        }
     }
 }

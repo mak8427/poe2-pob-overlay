@@ -4,16 +4,20 @@ use crate::types::{
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
-    ICON_FIXER_WARN, ICON_MERCHANT, ICON_PRICE, ICON_SYNC, ICON_TRADE_EXT, currency_orb_for,
+    ICON_FIXER_WARN, ICON_MERCHANT, ICON_PRICE, ICON_SYNC, ICON_TRADE_EXT, currency_orb_widget,
     icon_button, icon_widget,
 };
 use crate::ui::format::{
-    add_table_row, clean_zero, decision_of, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num,
-    fmt_pct, format_age_hours, format_price_alt, format_price_ex, has_price_spread,
-    is_sell_callout, key_changes, make_kpi, new_table_grid, res_cap, section_header, wrap_scroll,
+    add_table_row, clean_zero, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num, fmt_pct,
+    fmt_signed, format_age_hours, format_price_alt, format_price_ex, has_price_spread,
+    is_sell_callout_threshold, key_changes, make_kpi, new_table_grid, res_cap, section_header,
+    wrap_scroll,
 };
+use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, FlowBox, Grid, Label, Orientation, SelectionMode};
+use gtk4::{
+    Align, Box as GtkBox, Button, FlowBox, Grid, Label, Orientation, ProgressBar, SelectionMode,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -194,6 +198,15 @@ fn append_affix_rows(abox: &GtkBox, affixes: &[RankedAffix], limit: Option<usize
 
         let kind_l = Label::new(Some(&af.affix_type));
         kind_l.add_css_class("affix-kind");
+        // Trade-style prefix / suffix tint (P# red, S# blue in the `poe2` theme).
+        let side_cls = match af.affix_type.as_str() {
+            "PRE" => Some("affix-pre"),
+            "SUF" => Some("affix-suf"),
+            _ => None,
+        };
+        if let Some(c) = side_cls {
+            kind_l.add_css_class(c);
+        }
         kind_l.set_xalign(0.0);
         kind_l.set_valign(Align::Center);
         row_w.append(&kind_l);
@@ -202,6 +215,9 @@ fn append_affix_rows(abox: &GtkBox, affixes: &[RankedAffix], limit: Option<usize
             let tier_l = Label::new(Some(&format!("T{t}")));
             tier_l.add_css_class("affix-tier");
             tier_l.add_css_class(&tier_cls);
+            if let Some(c) = side_cls {
+                tier_l.add_css_class(c);
+            }
             tier_l.set_xalign(0.0);
             tier_l.set_valign(Align::Center);
             row_w.append(&tier_l);
@@ -233,10 +249,14 @@ fn append_affix_rows(abox: &GtkBox, affixes: &[RankedAffix], limit: Option<usize
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_summary_body(
     body: &GtkBox,
     eval: &SlotEvaluation,
+    sell_decision: Option<&str>,
     price: Option<&PriceEstimate>,
+    sell_threshold_ex: f64,
+    sell_hint: Option<&str>,
     compact: bool,
     ui: OverlayUi,
 ) {
@@ -248,6 +268,69 @@ pub(crate) fn build_summary_body(
         l.set_max_width_chars(64);
         l.add_css_class("takeaway");
         body.append(&l);
+    }
+
+    // 1b. PoB-Mechanics Multi-Axis Strip (Mapping · Bossing · Tankiness + Weakest Vector)
+    if let Some(tr) = &eval.tier_report {
+        let astrip = GtkBox::new(Orientation::Vertical, 1);
+        astrip.add_css_class("axis-strip");
+
+        let arow = GtkBox::new(Orientation::Horizontal, 8);
+        let axis_cls = |sym: &str| {
+            if sym.contains('▲') {
+                "axis-up"
+            } else if sym.contains('▼') {
+                "axis-down"
+            } else {
+                "axis-mid"
+            }
+        };
+        for (name, ax) in [
+            ("Map", &tr.mapping),
+            ("Boss", &tr.bossing),
+            ("Tank", &tr.tankiness),
+        ] {
+            let chip = Label::new(Some(&format!("{name} {}", ax.symbol)));
+            chip.add_css_class("axis-chip");
+            chip.add_css_class(axis_cls(&ax.symbol));
+            chip.set_tooltip_text(Some(&format!(
+                "{name} ({}, {}): {}",
+                ax.grade,
+                fmt_signed(ax.score, 1, 0.05, ""),
+                ax.summary
+            )));
+            arow.append(&chip);
+        }
+
+        let sp = GtkBox::new(Orientation::Horizontal, 0);
+        sp.set_hexpand(true);
+        arow.append(&sp);
+
+        let meta_txt = if !tr.weakest_vector.is_empty() {
+            format!("{} · {}", tr.archetype, tr.weakest_vector)
+        } else {
+            tr.archetype.clone()
+        };
+        if !meta_txt.is_empty() {
+            let ml = Label::new(Some(&meta_txt));
+            ml.add_css_class("axis-meta");
+            ml.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            ml.set_max_width_chars(30);
+            ml.set_tooltip_text(Some(&format!(
+                "Build archetype: {} | Slot leverage: {:.0}% | Weakest vector: {}",
+                tr.archetype, tr.slot_leverage_pct, tr.weakest_vector
+            )));
+            arow.append(&ml);
+        }
+        astrip.append(&arow);
+
+        if tr.mana_warning {
+            let mw = Label::new(Some("⚠ Mana loop deficit: skill mana cost exceeds regen+leech"));
+            mw.add_css_class("axis-mana-warn");
+            mw.set_xalign(0.0);
+            astrip.append(&mw);
+        }
+        body.append(&astrip);
     }
 
     // 2. Q20 + Iron Rune Potential Callout (antique-gold banner)
@@ -262,10 +345,16 @@ pub(crate) fn build_summary_body(
         if pot.armour_new > 0.0 {
             parts.push(format!("Armour {}", fmt_num(pot.armour_new)));
         }
+        let tier_bump = eval
+            .tier_report
+            .as_ref()
+            .and_then(|tr| tr.potential_tier_label.as_deref())
+            .map(|s| format!("  ({s})"))
+            .unwrap_or_default();
         let pbox = GtkBox::new(Orientation::Horizontal, 4);
         pbox.add_css_class("potential-box");
         let pl = Label::new(Some(&format!(
-            "✦ Potential ({}): {}",
+            "✦ Potential ({}): {}{tier_bump}",
             pot.label,
             parts.join(" · ")
         )));
@@ -277,10 +366,15 @@ pub(crate) fn build_summary_body(
         body.append(&pbox);
     }
 
-    // 2b. Smart Economic Callout: valuable item that doesn't fit this build
-    let decision = decision_of(eval);
-    if let Some(p) = price
-        && is_sell_callout(false, Some(decision), p)
+    // 2b. Smart Economic Callout: wealth-calibrated valuable item that doesn't fit this build
+    // Never flag locked future upgrades (🔒) as SELL!.
+    let not_locked = eval
+        .tier_report
+        .as_ref()
+        .is_none_or(|t| !t.label.starts_with('🔒'));
+    if not_locked
+        && let Some(p) = price
+        && is_sell_callout_threshold(false, sell_decision, p, sell_threshold_ex)
     {
         let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
         let alt = format_price_alt(p.fair_ex, p.divine_ex_rate);
@@ -296,8 +390,12 @@ pub(crate) fn build_summary_body(
 
         let sbox = GtkBox::new(Orientation::Horizontal, 6);
         sbox.add_css_class("price-sell-box");
+        sbox.add_css_class("price-plate");
+        if let Some(h) = sell_hint.filter(|s| !s.is_empty()) {
+            sbox.set_tooltip_text(Some(h));
+        }
 
-        let orb = icon_widget(currency_orb_for(p.fair_ex, p.divine_ex_rate), 16);
+        let orb = currency_orb_widget(p.fair_ex, p.divine_ex_rate, 20);
         orb.set_valign(Align::Center);
         sbox.append(&orb);
         if has_warn {
@@ -619,7 +717,7 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
                 "",
                 &format!("{:.2}/s", d.old_speed),
                 &format!("{:.2}/s", d.new_speed),
-                &format!("{spd_d:+.2}/s"),
+                &fmt_signed(spd_d, 2, 0.005, "/s"),
                 diff_cls(spd_d, 0.01),
             );
             row += 1;
@@ -633,7 +731,7 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
                 "",
                 &format!("{:.1}%", d.old_crit),
                 &format!("{:.1}%", d.new_crit),
-                &format!("{crit_d:+.1}%"),
+                &fmt_signed(crit_d, 1, 0.05, "%"),
                 diff_cls(crit_d, 0.1),
             );
             row += 1;
@@ -647,7 +745,7 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
                 "",
                 &format!("{:.0}%", d.old_crit_multi),
                 &format!("{:.0}%", d.new_crit_multi),
-                &format!("{cm_d:+.0}%"),
+                &fmt_signed(cm_d, 0, 0.5, "%"),
                 diff_cls(cm_d, 0.5),
             );
         }
@@ -860,8 +958,8 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
             r,
             "Move Speed",
             "poe-unique",
-            &format!("{:+.0}%", d.old_ms_pct),
-            &format!("{:+.0}%", d.new_ms_pct),
+            &fmt_signed(d.old_ms_pct, 0, 0.5, "%"),
+            &fmt_signed(d.new_ms_pct, 0, 0.5, "%"),
             &fmt_diff(d.move_speed_pct, "%", None),
             diff_cls(d.move_speed_pct, 0.5),
         );
@@ -909,7 +1007,7 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
             "poe-magic",
             &format!("{:.1}/s", d.old_life_regen),
             &format!("{:.1}/s", d.new_life_regen),
-            &format!("{lr_d:+.1}/s"),
+            &fmt_signed(lr_d, 1, 0.05, "/s"),
             diff_cls(lr_d, 0.5),
         );
         r += 1;
@@ -923,7 +1021,7 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
             "poe-magic",
             &format!("{:.1}/s", d.old_life_leech),
             &format!("{:.1}/s", d.new_life_leech),
-            &format!("{ll_d:+.1}/s"),
+            &fmt_signed(ll_d, 1, 0.05, "/s"),
             diff_cls(ll_d, 0.5),
         );
         r += 1;
@@ -1015,14 +1113,14 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             "Attack / Cast Rate".into(),
             format!("{:.2}/s", d.old_speed),
             format!("{:.2}/s", d.new_speed),
-            format!("{:+.2}/s", d.new_speed - d.old_speed),
+            fmt_signed(d.new_speed - d.old_speed, 2, 0.005, "/s"),
             diff_cls(d.new_speed - d.old_speed, 0.01),
         ),
         (
             "Hit Chance".into(),
             format!("{:.1}%", d.old_hit_chance),
             format!("{:.1}%", d.new_hit_chance),
-            format!("{:+.1}%", d.new_hit_chance - d.old_hit_chance),
+            fmt_signed(d.new_hit_chance - d.old_hit_chance, 1, 0.05, "%"),
             diff_cls(d.new_hit_chance - d.old_hit_chance, 0.1),
         ),
         (
@@ -1030,9 +1128,9 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             format!("{:.1}% / {:.0}%", d.old_crit, d.old_crit_multi),
             format!("{:.1}% / {:.0}%", d.new_crit, d.new_crit_multi),
             format!(
-                "{:+.1}% / {:+.0}%",
-                d.new_crit - d.old_crit,
-                d.new_crit_multi - d.old_crit_multi
+                "{} / {}",
+                fmt_signed(d.new_crit - d.old_crit, 1, 0.05, "%"),
+                fmt_signed(d.new_crit_multi - d.old_crit_multi, 0, 0.5, "%")
             ),
             diff_cls(
                 (d.new_crit - d.old_crit) + (d.new_crit_multi - d.old_crit_multi) * 0.1,
@@ -1043,14 +1141,14 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             "Area of Effect".into(),
             format!("{:.0}%", d.old_aoe_mod),
             format!("{:.0}%", d.new_aoe_mod),
-            format!("{:+.0}%", d.new_aoe_mod - d.old_aoe_mod),
+            fmt_signed(d.new_aoe_mod - d.old_aoe_mod, 0, 0.5, "%"),
             diff_cls(d.new_aoe_mod - d.old_aoe_mod, 0.5),
         ),
         (
             "Mana Cost".into(),
             format!("{:.0}", d.old_mana_cost),
             format!("{:.0}", d.new_mana_cost),
-            format!("{:+.0}", d.new_mana_cost - d.old_mana_cost),
+            fmt_signed(d.new_mana_cost - d.old_mana_cost, 0, 0.5, ""),
             diff_cls(d.old_mana_cost - d.new_mana_cost, 0.5),
         ),
     ];
@@ -1182,9 +1280,9 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             format!("{:.0}% / {:.0}%", d.old_block, d.old_deflect_chance),
             format!("{:.0}% / {:.0}%", d.new_block, d.new_deflect_chance),
             format!(
-                "{:+.0}% / {:+.0}%",
-                d.block,
-                d.new_deflect_chance - d.old_deflect_chance
+                "{} / {}",
+                fmt_signed(d.block, 0, 0.5, "%"),
+                fmt_signed(d.new_deflect_chance - d.old_deflect_chance, 0, 0.5, "%")
             ),
             diff_cls(d.block + (d.new_deflect_chance - d.old_deflect_chance), 0.5),
         ),
@@ -1240,9 +1338,11 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             "Life Regen / Leech".into(),
             format!("{:.1} / {:.1}", d.old_life_regen, d.old_life_leech),
             format!("{:.1} / {:.1}", d.new_life_regen, d.new_life_leech),
-            format!(
-                "{:+.1}/s",
-                (d.new_life_regen - d.old_life_regen) + (d.new_life_leech - d.old_life_leech)
+            fmt_signed(
+                (d.new_life_regen - d.old_life_regen) + (d.new_life_leech - d.old_life_leech),
+                1,
+                0.05,
+                "/s",
             ),
             diff_cls(
                 (d.new_life_regen - d.old_life_regen) + (d.new_life_leech - d.old_life_leech),
@@ -1253,16 +1353,18 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             "Life On Hit / Recoup".into(),
             format!("{:.1} / {:.0}%", d.old_life_on_hit, d.old_life_recoup),
             format!("{:.1} / {:.0}%", d.new_life_on_hit, d.new_life_recoup),
-            format!("{:+.1}", d.new_life_on_hit - d.old_life_on_hit),
+            fmt_signed(d.new_life_on_hit - d.old_life_on_hit, 1, 0.05, ""),
             diff_cls(d.new_life_on_hit - d.old_life_on_hit, 0.2),
         ),
         (
             "Mana Regen / Leech".into(),
             format!("{:.1} / {:.1}", d.old_mana_regen, d.old_mana_leech),
             format!("{:.1} / {:.1}", d.new_mana_regen, d.new_mana_leech),
-            format!(
-                "{:+.1}/s",
-                (d.new_mana_regen - d.old_mana_regen) + (d.new_mana_leech - d.old_mana_leech)
+            fmt_signed(
+                (d.new_mana_regen - d.old_mana_regen) + (d.new_mana_leech - d.old_mana_leech),
+                1,
+                0.05,
+                "/s",
             ),
             diff_cls(
                 (d.new_mana_regen - d.old_mana_regen) + (d.new_mana_leech - d.old_mana_leech),
@@ -1309,8 +1411,8 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
         ),
         (
             "Move Speed".into(),
-            format!("{:+.0}%", d.old_ms_pct),
-            format!("{:+.0}%", d.new_ms_pct),
+            fmt_signed(d.old_ms_pct, 0, 0.5, "%"),
+            fmt_signed(d.new_ms_pct, 0, 0.5, "%"),
             fmt_diff(d.move_speed_pct, "%", None),
             diff_cls(d.move_speed_pct, 0.5),
         ),
@@ -1332,7 +1434,7 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             "Presence Radius".into(),
             format!("{:.1}m", d.old_presence_m),
             format!("{:.1}m", d.new_presence_m),
-            format!("{:+.1}m", d.new_presence_m - d.old_presence_m),
+            fmt_signed(d.new_presence_m - d.old_presence_m, 1, 0.05, "m"),
             diff_cls(d.new_presence_m - d.old_presence_m, 0.1),
         ),
     ];
@@ -1514,12 +1616,13 @@ pub(crate) fn build_guide_body(
     wrap_scroll(body, &inner);
 }
 
-struct PriceDraft {
-    filters: Vec<PriceFilterSpec>,
-    same_base: bool,
-    instant_only: bool,
-    match_corrupted: bool,
-    min_roll_ratio: f64,
+#[derive(Clone)]
+pub(crate) struct PriceDraft {
+    pub(crate) filters: Vec<PriceFilterSpec>,
+    pub(crate) same_base: bool,
+    pub(crate) instant_only: bool,
+    pub(crate) match_corrupted: bool,
+    pub(crate) min_roll_ratio: f64,
 }
 
 fn short_confidence(conf: &str) -> &'static str {
@@ -1581,19 +1684,25 @@ fn price_alt_or_fallback(ex: f64, rate: f64, fallback: &str) -> String {
     }
 }
 
-/// Prefixes a KPI's caption (first child label of a `make_kpi` box) with a small vector emblem.
-fn kpi_with_icon(kpi: &GtkBox, icon: &str) {
+/// Turns a `make_kpi` box into the smoky Trade-style price hero: caption on top, then
+/// `[official orb artwork] value` (cached Divine / Exalted art, SVG fallback).
+fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64) {
+    kpi.add_css_class("price-plate");
     let Some(caption) = kpi.first_child() else {
         return;
     };
-    kpi.remove(&caption);
-    let row = GtkBox::new(Orientation::Horizontal, 3);
+    let Some(value) = caption.next_sibling() else {
+        return;
+    };
+    kpi.remove(&value);
+    let row = GtkBox::new(Orientation::Horizontal, 4);
     row.add_css_class("kpi-icon-row");
-    let img = icon_widget(icon, 11);
+    row.add_css_class("price-hero-row");
+    let img = currency_orb_widget(ex, divine_ex_rate, 20);
     img.set_valign(Align::Center);
     row.append(&img);
-    row.append(&caption);
-    kpi.prepend(&row);
+    row.append(&value);
+    kpi.insert_child_after(&row, Some(&caption));
 }
 
 /// Compact top KPI strip used on Price-Only Market Cards (Currency / Runes / Essences / Uniques).
@@ -1640,7 +1749,7 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
             false,
         );
         fair_box.add_css_class("price-kpi-fair");
-        kpi_with_icon(&fair_box, currency_orb_for(p.fair_ex, rate));
+        kpi_with_orb(&fair_box, p.fair_ex, rate);
         container.append(&fair_box);
         container.append(&make_kpi(
             "PATIENT",
@@ -1659,7 +1768,7 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
             true,
         );
         fair_box.add_css_class("price-kpi-fair");
-        kpi_with_icon(&fair_box, currency_orb_for(p.fair_ex, rate));
+        kpi_with_orb(&fair_box, p.fair_ex, rate);
         container.append(&fair_box);
 
         if let Some(stack) = p.stack_size
@@ -1872,6 +1981,7 @@ pub(crate) fn build_price_body(
     body: &GtkBox,
     res: &ComparisonResult,
     ui: OverlayUi,
+    draft_store: Rc<RefCell<Option<(String, PriceDraft)>>>,
     show_headline_kpis: bool,
     compact: bool,
 ) {
@@ -1887,10 +1997,11 @@ pub(crate) fn build_price_body(
         let fetch_btn = icon_button(ICON_SYNC, 12, "Check Price");
         fetch_btn.add_css_class("equip-btn");
         fetch_btn.add_css_class("price-action-btn");
+        fetch_btn.add_css_class("trade-btn");
         fetch_btn.set_halign(Align::Start);
         let raw_c = res.candidate_raw.clone();
         fetch_btn.connect_clicked(move |_| {
-            ui.request_price_item(raw_c.clone(), PriceQueryOptions::default());
+            ui.request_price_item(raw_c.clone(), PriceQueryOptions::default(), false);
         });
         box_w.append(&fetch_btn);
         body.append(&box_w);
@@ -1951,6 +2062,7 @@ pub(crate) fn build_price_body(
             let trade_btn = icon_button(ICON_TRADE_EXT, 12, "Open on Trade");
             trade_btn.add_css_class("equip-btn");
             trade_btn.add_css_class("price-trade-btn");
+            trade_btn.add_css_class("trade-btn");
             let url_owned = url.to_string();
             trade_btn.connect_clicked(move |_| ui.request_open_url(url_owned.clone()));
             row.append(&trade_btn);
@@ -1996,7 +2108,7 @@ pub(crate) fn build_price_body(
             false,
         );
         fair_kpi.add_css_class("price-kpi-fair");
-        kpi_with_icon(&fair_kpi, currency_orb_for(p.fair_ex, rate));
+        kpi_with_orb(&fair_kpi, p.fair_ex, rate);
         kpi_row.append(&fair_kpi);
         kpi_row.append(&make_kpi(
             "PATIENT (Q75)",
@@ -2167,29 +2279,21 @@ pub(crate) fn build_price_body(
             lbl.set_valign(Align::Center);
             row.append(&lbl);
 
-            let track = GtkBox::new(Orientation::Horizontal, 0);
-            track.add_css_class("hist-bar-track");
-            track.set_hexpand(true);
-            track.set_valign(Align::Center);
-            track.set_size_request(160, 9);
-
-            let fill = GtkBox::new(Orientation::Horizontal, 0);
-            fill.add_css_class("hist-bar-fill");
-            fill.set_halign(Align::Start);
-            fill.set_valign(Align::Fill);
+            let bar = ProgressBar::new();
+            bar.add_css_class("hist-bar");
+            bar.set_hexpand(true);
+            bar.set_valign(Align::Center);
+            bar.set_show_text(false);
             if p.ok && p.fair_ex > 0.0 && (bucket.min_ex..=bucket.max_ex).contains(&p.fair_ex) {
-                fill.add_css_class("hist-bar-fair");
+                bar.add_css_class("hist-bar-fair");
             }
-            let bar_px = if bucket.count == 0 {
-                0
+            let frac = if bucket.count == 0 {
+                0.0
             } else {
-                ((bucket.count as f64 / max_count as f64) * 160.0)
-                    .round()
-                    .clamp(4.0, 160.0) as i32
+                (bucket.count as f64 / max_count as f64).clamp(0.03, 1.0)
             };
-            fill.set_size_request(bar_px, 9);
-            track.append(&fill);
-            row.append(&track);
+            bar.set_fraction(frac);
+            row.append(&bar);
 
             let cnt_txt = if bucket.instant_count > 0 {
                 format!("{} ({}⚡)", bucket.count, bucket.instant_count)
@@ -2208,24 +2312,44 @@ pub(crate) fn build_price_body(
     }
 
     // 5. Interactive Search Criteria Editor (mod filter pills + option toggles + roll floor)
-    let draft = Rc::new(RefCell::new(PriceDraft {
-        filters: p.active_filters.clone(),
-        same_base: p.options.same_base,
-        instant_only: p.options.instant_only,
-        match_corrupted: p.options.match_corrupted,
-        min_roll_ratio: if p.options.min_roll_ratio > 0.0 {
-            p.options.min_roll_ratio
-        } else {
-            0.75
-        },
-    }));
+    // Persist unsaved edits across re-renders (Sell: strictness click, Ring 1/2 switch, SyncDone)
+    // as long as the displayed candidate_raw has not changed.
+    let draft_snap: PriceDraft = {
+        let mut store = draft_store.borrow_mut();
+        let reuse = store.as_ref().is_some_and(|(raw, d)| {
+            *raw == res.candidate_raw && d.filters.len() == p.active_filters.len()
+        });
+        if !reuse {
+            *store = Some((
+                res.candidate_raw.clone(),
+                PriceDraft {
+                    filters: p.active_filters.clone(),
+                    same_base: p.options.same_base,
+                    instant_only: p.options.instant_only,
+                    match_corrupted: p.options.match_corrupted,
+                    min_roll_ratio: if p.options.min_roll_ratio.is_finite()
+                        && p.options.min_roll_ratio > 0.0
+                    {
+                        p.options.min_roll_ratio
+                    } else {
+                        0.75
+                    },
+                },
+            ));
+        }
+        store
+            .as_ref()
+            .expect("draft just initialized")
+            .1
+            .clone()
+    };
 
-    let show_editor = !compact && (!p.active_filters.is_empty() || !res.price_only);
+    let show_editor = !compact && (!draft_snap.filters.is_empty() || !res.price_only);
     if show_editor {
         inner.append(&section_header("SEARCH CRITERIA"));
 
-        let mut filter_btns: Vec<Button> = Vec::with_capacity(p.active_filters.len());
-        if !p.active_filters.is_empty() {
+        let mut filter_btns: Vec<Button> = Vec::with_capacity(draft_snap.filters.len());
+        if !draft_snap.filters.is_empty() {
             let flow = FlowBox::new();
             flow.add_css_class("filter-flow");
             flow.set_selection_mode(SelectionMode::None);
@@ -2235,7 +2359,7 @@ pub(crate) fn build_price_body(
             flow.set_min_children_per_line(1);
             flow.set_max_children_per_line(4);
 
-            for (i, spec) in p.active_filters.iter().enumerate() {
+            for (i, spec) in draft_snap.filters.iter().enumerate() {
                 let btn = Button::with_label(&format_filter_pill_label(spec));
                 btn.add_css_class("filter-pill");
                 if spec.enabled {
@@ -2247,10 +2371,14 @@ pub(crate) fn build_price_body(
                         fmt_num(spec.item_value)
                     )));
                 }
-                let draft_c = Rc::clone(&draft);
+                let draft_c = Rc::clone(&draft_store);
+                let raw_c = res.candidate_raw.clone();
                 btn.connect_clicked(move |b| {
-                    let mut d = draft_c.borrow_mut();
-                    if let Some(f) = d.filters.get_mut(i) {
+                    let mut guard = draft_c.borrow_mut();
+                    if let Some((stored_raw, d)) = guard.as_mut()
+                        && *stored_raw == raw_c
+                        && let Some(f) = d.filters.get_mut(i)
+                    {
                         f.enabled = !f.enabled;
                         b.set_label(&format_filter_pill_label(f));
                         if f.enabled {
@@ -2272,19 +2400,24 @@ pub(crate) fn build_price_body(
 
         let base_btn = Button::with_label("Same Base");
         base_btn.add_css_class("filter-pill");
-        if p.options.same_base {
+        if draft_snap.same_base {
             base_btn.add_css_class("filter-pill-on");
         }
         base_btn.set_tooltip_text(Some("Restrict comparables to the exact same base item"));
         {
-            let draft_c = Rc::clone(&draft);
+            let draft_c = Rc::clone(&draft_store);
+            let raw_c = res.candidate_raw.clone();
             base_btn.connect_clicked(move |b| {
-                let mut d = draft_c.borrow_mut();
-                d.same_base = !d.same_base;
-                if d.same_base {
-                    b.add_css_class("filter-pill-on");
-                } else {
-                    b.remove_css_class("filter-pill-on");
+                let mut guard = draft_c.borrow_mut();
+                if let Some((stored_raw, d)) = guard.as_mut()
+                    && *stored_raw == raw_c
+                {
+                    d.same_base = !d.same_base;
+                    if d.same_base {
+                        b.add_css_class("filter-pill-on");
+                    } else {
+                        b.remove_css_class("filter-pill-on");
+                    }
                 }
             });
         }
@@ -2292,19 +2425,24 @@ pub(crate) fn build_price_body(
 
         let inst_btn = Button::with_label("Instant Only");
         inst_btn.add_css_class("filter-pill");
-        if p.options.instant_only {
+        if draft_snap.instant_only {
             inst_btn.add_css_class("filter-pill-on");
         }
         inst_btn.set_tooltip_text(Some("Only include Instant Buyout (⚡) listings"));
         {
-            let draft_c = Rc::clone(&draft);
+            let draft_c = Rc::clone(&draft_store);
+            let raw_c = res.candidate_raw.clone();
             inst_btn.connect_clicked(move |b| {
-                let mut d = draft_c.borrow_mut();
-                d.instant_only = !d.instant_only;
-                if d.instant_only {
-                    b.add_css_class("filter-pill-on");
-                } else {
-                    b.remove_css_class("filter-pill-on");
+                let mut guard = draft_c.borrow_mut();
+                if let Some((stored_raw, d)) = guard.as_mut()
+                    && *stored_raw == raw_c
+                {
+                    d.instant_only = !d.instant_only;
+                    if d.instant_only {
+                        b.add_css_class("filter-pill-on");
+                    } else {
+                        b.remove_css_class("filter-pill-on");
+                    }
                 }
             });
         }
@@ -2312,19 +2450,24 @@ pub(crate) fn build_price_body(
 
         let corr_btn = Button::with_label("Corrupted");
         corr_btn.add_css_class("filter-pill");
-        if p.options.match_corrupted {
+        if draft_snap.match_corrupted {
             corr_btn.add_css_class("filter-pill-on");
         }
         corr_btn.set_tooltip_text(Some("Match item's corrupted state in Trade query"));
         {
-            let draft_c = Rc::clone(&draft);
+            let draft_c = Rc::clone(&draft_store);
+            let raw_c = res.candidate_raw.clone();
             corr_btn.connect_clicked(move |b| {
-                let mut d = draft_c.borrow_mut();
-                d.match_corrupted = !d.match_corrupted;
-                if d.match_corrupted {
-                    b.add_css_class("filter-pill-on");
-                } else {
-                    b.remove_css_class("filter-pill-on");
+                let mut guard = draft_c.borrow_mut();
+                if let Some((stored_raw, d)) = guard.as_mut()
+                    && *stored_raw == raw_c
+                {
+                    d.match_corrupted = !d.match_corrupted;
+                    if d.match_corrupted {
+                        b.add_css_class("filter-pill-on");
+                    } else {
+                        b.remove_css_class("filter-pill-on");
+                    }
                 }
             });
         }
@@ -2340,7 +2483,7 @@ pub(crate) fn build_price_body(
         opt_row.append(&roll_lbl);
 
         const ROLL_STEPS: [(f64, &str); 3] = [(0.65, "65%"), (0.75, "75%"), (0.85, "85%")];
-        let init_ratio = draft.borrow().min_roll_ratio;
+        let init_ratio = draft_snap.min_roll_ratio;
         let active_roll_idx = ROLL_STEPS
             .iter()
             .copied()
@@ -2364,28 +2507,42 @@ pub(crate) fn build_price_body(
             roll_btns.push((ratio, rb));
         }
 
-        let all_rbtns: Vec<Button> = roll_btns.iter().map(|(_, b)| b.clone()).collect();
+        // Downgrade widget handles to WeakRef before moving into signal closures so buttons
+        // never create GObject strong reference cycles across Price tab re-renders.
+        let weak_fbtns: Vec<glib::WeakRef<Button>> =
+            filter_btns.iter().map(ObjectExt::downgrade).collect();
+        let weak_rbtns: Vec<glib::WeakRef<Button>> =
+            roll_btns.iter().map(|(_, b)| b.downgrade()).collect();
         for (idx, (ratio, rb)) in roll_btns.iter().enumerate() {
             let ratio = *ratio;
-            let draft_c = Rc::clone(&draft);
-            let fbtns_c = filter_btns.clone();
-            let rbtns_c = all_rbtns.clone();
+            let draft_c = Rc::clone(&draft_store);
+            let raw_c = res.candidate_raw.clone();
+            let fbtns_c = weak_fbtns.clone();
+            let rbtns_c = weak_rbtns.clone();
             rb.connect_clicked(move |_| {
-                let mut d = draft_c.borrow_mut();
+                let mut guard = draft_c.borrow_mut();
+                let Some((stored_raw, d)) = guard.as_mut() else {
+                    return;
+                };
+                if *stored_raw != raw_c {
+                    return;
+                }
                 d.min_roll_ratio = ratio;
                 for (fi, spec) in d.filters.iter_mut().enumerate() {
                     if spec.min_value.is_some() && spec.item_value > 0.0 {
                         spec.min_value = Some(scaled_min_value(spec.item_value, ratio));
                     }
-                    if let Some(fb) = fbtns_c.get(fi) {
+                    if let Some(fb) = fbtns_c.get(fi).and_then(glib::WeakRef::upgrade) {
                         fb.set_label(&format_filter_pill_label(spec));
                     }
                 }
-                for (ri, b) in rbtns_c.iter().enumerate() {
-                    if ri == idx {
-                        b.add_css_class("filter-pill-on");
-                    } else {
-                        b.remove_css_class("filter-pill-on");
+                for (ri, wb) in rbtns_c.iter().enumerate() {
+                    if let Some(b) = wb.upgrade() {
+                        if ri == idx {
+                            b.add_css_class("filter-pill-on");
+                        } else {
+                            b.remove_css_class("filter-pill-on");
+                        }
                     }
                 }
             });
@@ -2406,13 +2563,20 @@ pub(crate) fn build_price_body(
     let reprice_btn = icon_button(ICON_SYNC, 12, reprice_lbl);
     reprice_btn.add_css_class("equip-btn");
     reprice_btn.add_css_class("price-action-btn");
+    reprice_btn.add_css_class("trade-btn");
     reprice_btn.set_tooltip_text(Some("Re-query PoE 2 Trade using the selected filters & options"));
     {
         let ui_c = ui.clone();
         let raw_c = res.candidate_raw.clone();
+        let draft_c = Rc::clone(&draft_store);
+        let fallback_snap = draft_snap.clone();
         reprice_btn.connect_clicked(move |_| {
             let options = {
-                let d = draft.borrow();
+                let guard = draft_c.borrow();
+                let d = guard
+                    .as_ref()
+                    .filter(|(stored_raw, _)| *stored_raw == raw_c)
+                    .map_or(&fallback_snap, |(_, d)| d);
                 PriceQueryOptions {
                     same_base: d.same_base,
                     instant_only: d.instant_only,
@@ -2425,7 +2589,7 @@ pub(crate) fn build_price_body(
                     },
                 }
             };
-            ui_c.request_price_item(raw_c.clone(), options);
+            ui_c.request_price_item(raw_c.clone(), options, show_editor);
         });
     }
     act_row.append(&reprice_btn);
@@ -2439,10 +2603,40 @@ pub(crate) fn build_price_body(
         let trade_btn = icon_button(ICON_TRADE_EXT, 12, "Open on Trade");
         trade_btn.add_css_class("equip-btn");
         trade_btn.add_css_class("price-trade-btn");
+        trade_btn.add_css_class("trade-btn");
         trade_btn.set_tooltip_text(Some("Open this search on pathofexile.com/trade2"));
         let url_owned = url.to_string();
-        trade_btn.connect_clicked(move |_| ui.request_open_url(url_owned.clone()));
+        let ui_open = ui.clone();
+        trade_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
         act_row.append(&trade_btn);
+    }
+
+    // Wealth-calibrated SELL! strictness quick-cycle toggle (right-aligned, gear only)
+    if !res.price_only && let Some(thresh) = res.sell_threshold_ex {
+        let sp_act = GtkBox::new(Orientation::Horizontal, 0);
+        sp_act.set_hexpand(true);
+        act_row.append(&sp_act);
+
+        let strict_lbl = match res.sell_strictness.as_deref() {
+            Some("relaxed") => "Relaxed",
+            Some("strict") => "Strict",
+            Some("uber_strict") => "Uber",
+            Some("custom") => "Custom",
+            _ => "Balanced",
+        };
+        let thresh_txt = format_price_ex(thresh, rate);
+        let strict_btn = Button::with_label(&format!("Sell: {strict_lbl} ≥{thresh_txt}"));
+        strict_btn.add_css_class("sell-strict-btn");
+        strict_btn.set_valign(Align::Center);
+        let tip = match res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
+            Some(h) => format!(
+                "{h} — click to cycle SELL! strictness (Relaxed → Balanced → Strict → Uber)"
+            ),
+            None => "Click to cycle wealth-calibrated SELL! strictness (Relaxed → Balanced → Strict → Uber)".to_string(),
+        };
+        strict_btn.set_tooltip_text(Some(&tip));
+        strict_btn.connect_clicked(move |_| ui.request_cycle_sell_strictness());
+        act_row.append(&strict_btn);
     }
     inner.append(&act_row);
 

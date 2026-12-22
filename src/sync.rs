@@ -1,4 +1,3 @@
-use crate::guide::http_get;
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
@@ -6,8 +5,8 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +14,8 @@ static SYNC_LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const GGG_UA: &str = "OAuth pob/0.27.0 (contact: pob@pathofbuilding.community)";
+const MAX_GGG_API_BYTES: &str = "2097152";
+const MAX_BACKUP_XML_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PobOAuthTokens {
@@ -175,7 +176,127 @@ fn curl_escape_cfg(s: &str) -> String {
         .replace('"', "\\\"")
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<()> {
+fn sanitize_error_snippet(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn sanitize_oauth_error(code: u16, body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(err) = val.get("error").and_then(|v| v.as_str())
+    {
+        let err_clean = sanitize_error_snippet(err, 80);
+        if let Some(desc) = val.get("error_description").and_then(|v| v.as_str()) {
+            let desc_clean = sanitize_error_snippet(desc, 160);
+            if !desc_clean.is_empty() {
+                return format!("HTTP {code}: {err_clean} ({desc_clean})");
+            }
+        }
+        if !err_clean.is_empty() {
+            return format!("HTTP {code}: {err_clean}");
+        }
+    }
+    format!("HTTP {code} (invalid or unexpected OAuth response; re-authorize in PoB 2)")
+}
+
+/// Dedicated HTTPS-only, no-redirect `curl` transport for GGG OAuth token refresh
+/// and authenticated character API calls. Credentials are passed strictly via stdin
+/// (`-K -`) and never exposed in process arguments or redirected to third parties.
+fn ggg_curl_request(cfg_stdin: &str, op: &str) -> Result<(u16, String)> {
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--max-time",
+            "12",
+            "--max-filesize",
+            MAX_GGG_API_BYTES,
+            "-g",
+            "-w",
+            "\n%{http_code}",
+            "-K",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn curl for {op}"))?;
+
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(cfg_stdin.as_bytes())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "curl stdin unavailable",
+        ))
+    };
+    if let Err(e) = write_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e).with_context(|| format!("failed to write request config for {op}"));
+    }
+
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("failed during {op}"))?;
+    if !out.status.success() {
+        let stderr = sanitize_error_snippet(&String::from_utf8_lossy(&out.stderr), 160);
+        return Err(anyhow!("{op} curl failed: {stderr}"));
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body, code_str) = text
+        .rsplit_once('\n')
+        .ok_or_else(|| anyhow!("{op} returned unexpected curl output"))?;
+    let code: u16 = code_str
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&c| c > 0)
+        .ok_or_else(|| anyhow!("{op} returned invalid HTTP status"))?;
+    Ok((code, body.to_string()))
+}
+
+fn ggg_api_get(url: &str, access_token: &str) -> Result<(u16, String)> {
+    if !url.starts_with("https://api.pathofexile.com/") {
+        return Err(anyhow!(
+            "Refusing to send GGG OAuth Bearer token to untrusted URL"
+        ));
+    }
+    let cfg_stdin = format!(
+        "user-agent = \"{}\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/json\"\nurl = \"{}\"\n",
+        curl_escape_cfg(GGG_UA),
+        curl_escape_cfg(access_token),
+        curl_escape_cfg(url),
+    );
+    ggg_curl_request(&cfg_stdin, "GGG character API")
+}
+
+fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<()> {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         ".{}.tmp.{}.{}",
@@ -191,7 +312,7 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp_path)?;
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+    if let Err(e) = f.write_all(content).and_then(|_| f.sync_all()) {
         drop(f);
         let _ = fs::remove_file(&tmp_path);
         return Err(e.into());
@@ -202,6 +323,36 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    atomic_write_bytes(path, content.as_bytes())
+}
+
+/// Keeps a `.xml.bak` backup copy of an existing PoB 2 build XML before a destructive sync overwrite.
+pub fn backup_build_xml(xml_path: &Path) -> Result<Option<PathBuf>> {
+    let meta = match fs::metadata(xml_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if meta.len() > MAX_BACKUP_XML_BYTES {
+        return Err(anyhow!(
+            "Build XML exceeds backup size limit ({} bytes)",
+            meta.len()
+        ));
+    }
+    let bytes = fs::read(xml_path)
+        .with_context(|| format!("Cannot read build XML {:?} for backup", xml_path))?;
+    let mut bak_os = xml_path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak_path = PathBuf::from(bak_os);
+    atomic_write_bytes(&bak_path, &bytes)
+        .with_context(|| format!("Cannot write build XML backup {:?}", bak_path))?;
+    Ok(Some(bak_path))
 }
 
 pub fn read_pob_tokens(settings_xml: &Path) -> Result<PobOAuthTokens> {
@@ -236,43 +387,31 @@ fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAu
         url_encode_segment(refresh_token)
     );
     let cfg_stdin = format!(
-        "user-agent = \"{}\"\nrequest = \"POST\"\ndata = \"{}\"\nurl = \"https://www.pathofexile.com/oauth/token\"\n",
+        "user-agent = \"{}\"\nrequest = \"POST\"\nheader = \"Accept: application/json\"\ndata = \"{}\"\nurl = \"https://www.pathofexile.com/oauth/token\"\n",
         curl_escape_cfg(GGG_UA),
         curl_escape_cfg(&form),
     );
 
-    let mut child = Command::new("curl")
-        .args(["-sS", "--max-time", "12", "-K", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to spawn curl for PoE OAuth token refresh")?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg_stdin.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .context("failed to refresh PoE OAuth token")?;
-    if !out.status.success() {
+    let (code, body) = ggg_curl_request(&cfg_stdin, "OAuth token refresh")?;
+    if code != 200 {
         return Err(anyhow!(
-            "OAuth token refresh curl failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "OAuth refresh failed: {}",
+            sanitize_oauth_error(code, &body)
         ));
     }
 
-    let body = String::from_utf8_lossy(&out.stdout);
     let val: Value = serde_json::from_str(&body)
-        .with_context(|| format!("OAuth token refresh returned invalid JSON: {body}"))?;
+        .map_err(|_| anyhow!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)))?;
     let access = val
         .get("access_token")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("OAuth refresh failed: {body}"))?
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)))?
         .to_string();
     let new_refresh = val
         .get("refresh_token")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or(refresh_token)
         .to_string();
     let expires_in = val
@@ -283,7 +422,7 @@ fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAu
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let expiry = now + expires_in;
+    let expiry = now.saturating_add(expires_in);
 
     // Atomically persist refreshed tokens back into PoB 2 Settings.xml so PoB 2 stays signed in
     if let Ok(mut xml) = fs::read_to_string(settings_xml) {
@@ -311,7 +450,7 @@ fn ensure_valid_token(settings_xml: &Path) -> Result<PobOAuthTokens> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if tok.expiry > 0 && tok.expiry <= now + 60 {
+    if tok.expiry > 0 && tok.expiry <= now.saturating_add(60) {
         refresh_pob_tokens(settings_xml, &tok.refresh_token)
     } else {
         Ok(tok)
@@ -330,76 +469,68 @@ fn url_encode_segment(s: &str) -> String {
     out
 }
 
+fn match_character_by_hash(
+    chars: &[Value],
+    expected_hash: &str,
+    expected_league: &str,
+) -> Result<String> {
+    let hash = expected_hash.trim();
+    if hash.is_empty() {
+        return Err(anyhow!(
+            "Refusing to auto-sync: active PoB 2 build has no linked character hash (theorycraft or guide XML?). Import & save your character once in PoB 2, or set `character_name` in config.toml."
+        ));
+    }
+
+    for c in chars {
+        if let Some(name) = c.get("name").and_then(|v| v.as_str())
+            && sha1_hex(name.as_bytes()).eq_ignore_ascii_case(hash)
+        {
+            return Ok(name.to_string());
+        }
+    }
+
+    let league_note = if expected_league.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" (league '{}')", expected_league.trim())
+    };
+    Err(anyhow!(
+        "Refusing to auto-sync: no PoE 2 character on your account matches this PoB build's character hash{league_note}. Import & save your character once in PoB 2, or set `character_name` in config.toml."
+    ))
+}
+
 fn resolve_character_name_with_token(
     settings_xml: &Path,
     tok: &mut PobOAuthTokens,
     expected_hash: &str,
     expected_league: &str,
 ) -> Result<String> {
-    let auth = format!("Bearer {}", tok.access_token);
-    let (mut code, mut body) = http_get(
-        "https://api.pathofexile.com/character/poe2",
-        &[
-            ("Authorization", &auth),
-            ("User-Agent", GGG_UA),
-            ("Accept", "application/json"),
-        ],
-    )?;
+    if expected_hash.trim().is_empty() {
+        return match_character_by_hash(&[], expected_hash, expected_league);
+    }
+
+    let (mut code, mut body) =
+        ggg_api_get("https://api.pathofexile.com/character/poe2", &tok.access_token)?;
     if code == 401 {
         *tok = refresh_pob_tokens(settings_xml, &tok.refresh_token)?;
-        let auth2 = format!("Bearer {}", tok.access_token);
-        let res = http_get(
-            "https://api.pathofexile.com/character/poe2",
-            &[
-                ("Authorization", &auth2),
-                ("User-Agent", GGG_UA),
-                ("Accept", "application/json"),
-            ],
-        )?;
+        let res = ggg_api_get("https://api.pathofexile.com/character/poe2", &tok.access_token)?;
         code = res.0;
         body = res.1;
+    }
+    if code == 429 {
+        return Err(anyhow!("GGG API rate-limited (HTTP 429); retrying later"));
     }
     if code != 200 {
         return Err(anyhow!("GGG character list API returned HTTP {code}"));
     }
-    let val: Value = serde_json::from_str(&body)?;
+    let val: Value = serde_json::from_str(&body)
+        .map_err(|_| anyhow!("GGG character list API returned invalid JSON"))?;
     let chars = val
         .get("characters")
         .and_then(|v| v.as_array())
         .ok_or_else(|| anyhow!("No characters in GGG API response"))?;
 
-    // 1. Exact SHA-1 hash match against PoB build's lastCharacterHash
-    if !expected_hash.is_empty() {
-        for c in chars {
-            if let Some(name) = c.get("name").and_then(|v| v.as_str())
-                && sha1_hex(name.as_bytes()).eq_ignore_ascii_case(expected_hash)
-            {
-                return Ok(name.to_string());
-            }
-        }
-    }
-    // 2. Highest-level character in the same league
-    if !expected_league.is_empty()
-        && let Some(best) = chars
-            .iter()
-            .filter(|c| {
-                c.get("league")
-                    .and_then(|v| v.as_str())
-                    .map(|l| l.eq_ignore_ascii_case(expected_league))
-                    .unwrap_or(false)
-            })
-            .max_by_key(|c| c.get("level").and_then(|v| v.as_i64()).unwrap_or(0))
-        && let Some(name) = best.get("name").and_then(|v| v.as_str())
-    {
-        return Ok(name.to_string());
-    }
-    // 3. Fallback: highest-level character overall
-    chars
-        .iter()
-        .max_by_key(|c| c.get("level").and_then(|v| v.as_i64()).unwrap_or(0))
-        .and_then(|c| c.get("name").and_then(|v| v.as_str()))
-        .map(|s| s.to_string())
-        .ok_or_else(|| anyhow!("No PoE 2 characters found on account"))
+    match_character_by_hash(chars, expected_hash, expected_league)
 }
 
 fn fetch_character_json_with_token(
@@ -411,26 +542,10 @@ fn fetch_character_json_with_token(
         "https://api.pathofexile.com/character/poe2/{}",
         url_encode_segment(char_name)
     );
-    let auth = format!("Bearer {}", tok.access_token);
-    let (mut code, mut body) = http_get(
-        &url,
-        &[
-            ("Authorization", &auth),
-            ("User-Agent", GGG_UA),
-            ("Accept", "application/json"),
-        ],
-    )?;
+    let (mut code, mut body) = ggg_api_get(&url, &tok.access_token)?;
     if code == 401 {
         *tok = refresh_pob_tokens(settings_xml, &tok.refresh_token)?;
-        let auth2 = format!("Bearer {}", tok.access_token);
-        let res = http_get(
-            &url,
-            &[
-                ("Authorization", &auth2),
-                ("User-Agent", GGG_UA),
-                ("Accept", "application/json"),
-            ],
-        )?;
+        let res = ggg_api_get(&url, &tok.access_token)?;
         code = res.0;
         body = res.1;
     }
@@ -482,6 +597,76 @@ fn classify_client_log_line(line: &str) -> Option<&'static str> {
     }
 }
 
+fn drain_client_log_lines(
+    log_path: &Path,
+    pos: &mut u64,
+    open_reader: &mut Option<(u64, BufReader<File>)>,
+    byte_buf: &mut Vec<u8>,
+) -> Option<&'static str> {
+    let Ok(meta) = fs::metadata(log_path) else {
+        *open_reader = None;
+        return None;
+    };
+    let len = meta.len();
+    let ino = meta.ino();
+
+    // Reopen on first poll, inode replacement (log rotation), or truncation
+    let needs_reopen = match open_reader.as_ref() {
+        None => true,
+        Some((open_ino, _)) => *open_ino != ino || len < *pos,
+    };
+    if needs_reopen {
+        if open_reader.as_ref().is_some_and(|(open_ino, _)| *open_ino != ino) || len < *pos {
+            *pos = 0;
+        }
+        match File::open(log_path) {
+            Ok(mut f) => {
+                if f.seek(SeekFrom::Start(*pos)).is_ok() {
+                    *open_reader = Some((ino, BufReader::new(f)));
+                } else {
+                    *open_reader = None;
+                    return None;
+                }
+            }
+            Err(_) => {
+                *open_reader = None;
+                return None;
+            }
+        }
+    }
+
+    let mut trigger_reason: Option<&'static str> = None;
+    if let Some((_, reader)) = open_reader.as_mut()
+        && len > *pos
+    {
+        loop {
+            byte_buf.clear();
+            match reader.read_until(b'\n', byte_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if !byte_buf.ends_with(b"\n") {
+                        // Incomplete line mid-write; rewind so we read it cleanly next poll
+                        let _ = reader.seek(SeekFrom::Start(*pos));
+                        break;
+                    }
+                    *pos += n as u64;
+                    let line = String::from_utf8_lossy(byte_buf);
+                    if let Some(reason) = classify_client_log_line(&line)
+                        && trigger_reason != Some("level up")
+                    {
+                        trigger_reason = Some(reason);
+                    }
+                }
+                Err(_) => {
+                    *open_reader = None;
+                    break;
+                }
+            }
+        }
+    }
+    trigger_reason
+}
+
 /// Watches PoE 2's Client.txt for zone changes and level-ups and invokes `on_trigger`
 /// with cooldown + settle delay so GGG's character API has flushed the latest gear/passives.
 pub fn spawn_client_log_watcher<F>(
@@ -501,67 +686,10 @@ pub fn spawn_client_log_watcher<F>(
 
         loop {
             thread::sleep(Duration::from_millis(800));
-            let Ok(meta) = fs::metadata(&log_path) else {
-                open_reader = None;
-                continue;
-            };
-            let len = meta.len();
-            let ino = meta.ino();
-
-            // Reopen on first poll, inode replacement (log rotation), or truncation
-            let needs_reopen = match &open_reader {
-                None => true,
-                Some((open_ino, _)) => *open_ino != ino || len < pos,
-            };
-            if needs_reopen {
-                if open_reader.as_ref().is_some_and(|(open_ino, _)| *open_ino != ino) || len < pos {
-                    pos = 0;
-                }
-                match File::open(&log_path) {
-                    Ok(mut f) => {
-                        if f.seek(SeekFrom::Start(pos)).is_ok() {
-                            open_reader = Some((ino, BufReader::new(f)));
-                        } else {
-                            open_reader = None;
-                            continue;
-                        }
-                    }
-                    Err(_) => {
-                        open_reader = None;
-                        continue;
-                    }
-                }
-            }
-
-            let mut trigger_reason: Option<&'static str> = None;
-            if let Some((_, reader)) = open_reader.as_mut()
-                && len > pos
+            if let Some(reason) =
+                drain_client_log_lines(&log_path, &mut pos, &mut open_reader, &mut byte_buf)
+                && pending_reason != Some("level up")
             {
-                loop {
-                    byte_buf.clear();
-                    match reader.read_until(b'\n', &mut byte_buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if !byte_buf.ends_with(b"\n") {
-                                // Incomplete line mid-write; rewind so we read it cleanly next poll
-                                let _ = reader.seek(SeekFrom::Start(pos));
-                                break;
-                            }
-                            pos += n as u64;
-                            let line = String::from_utf8_lossy(&byte_buf);
-                            if let Some(reason) = classify_client_log_line(&line) {
-                                trigger_reason = Some(reason);
-                            }
-                        }
-                        Err(_) => {
-                            open_reader = None;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if let Some(reason) = trigger_reason {
                 pending_reason = Some(reason);
             }
 
@@ -572,8 +700,19 @@ pub fn spawn_client_log_watcher<F>(
                     pending_reason = None;
                     // Wait briefly for GGG backend to commit the character snapshot
                     thread::sleep(Duration::from_millis(settle_ms));
+                    // Drain any follow-up zone-load lines emitted during settle_ms so a single
+                    // zone transition does not re-trigger another sync immediately after cooldown.
+                    let effective_reason = match drain_client_log_lines(
+                        &log_path,
+                        &mut pos,
+                        &mut open_reader,
+                        &mut byte_buf,
+                    ) {
+                        Some("level up") => "level up",
+                        _ => reason,
+                    };
+                    on_trigger(effective_reason);
                     last_sync = Some(Instant::now());
-                    on_trigger(reason);
                 }
             }
         }
@@ -633,5 +772,67 @@ mod tests {
             classify_client_log_line("2026/01/01 Hero is now level 42"),
             Some("level up")
         );
+    }
+
+    #[test]
+    fn character_resolution_never_guesses_without_exact_hash_match() {
+        let chars = vec![
+            serde_json::json!({ "name": "HighLevelMain", "league": "Standard", "level": 95 }),
+            serde_json::json!({ "name": "LeagueAlt", "league": "Dawn", "level": 80 }),
+        ];
+
+        // Exact hash matches cleanly
+        let expected = sha1_hex(b"LeagueAlt");
+        assert_eq!(
+            match_character_by_hash(&chars, &expected, "Dawn").unwrap(),
+            "LeagueAlt"
+        );
+
+        // Empty hash (theorycraft / guide XML) must error rather than overwriting with highest level
+        let err_empty = match_character_by_hash(&chars, "", "Dawn").unwrap_err();
+        assert!(err_empty.to_string().contains("character_name"));
+
+        // Unmatched hash must error even when same-league characters exist
+        let err_miss = match_character_by_hash(&chars, "0000000000000000000000000000000000000000", "Dawn")
+            .unwrap_err();
+        assert!(err_miss.to_string().contains("character_name"));
+    }
+
+    #[test]
+    fn sanitize_oauth_error_never_leaks_html_or_tokens() {
+        let json_err = r#"{"error":"invalid_grant","error_description":"Refresh token expired","access_token":"SECRET_TOK"}"#;
+        let msg = sanitize_oauth_error(400, json_err);
+        assert!(msg.contains("invalid_grant"));
+        assert!(msg.contains("Refresh token expired"));
+        assert!(!msg.contains("SECRET_TOK"));
+
+        let html_err = "<html><body><h1>502 Bad Gateway</h1> secret_cookie=xyz</body></html>";
+        let msg2 = sanitize_oauth_error(502, html_err);
+        assert!(msg2.contains("HTTP 502"));
+        assert!(!msg2.contains("<html>"));
+        assert!(!msg2.contains("secret_cookie"));
+    }
+
+    #[test]
+    fn backup_build_xml_creates_bak_and_skips_missing() {
+        let dir = std::env::temp_dir().join(format!("poe2_sync_bak_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let xml_path = dir.join("MyBuild.xml");
+        let missing_path = dir.join("Missing.xml");
+        let _ = fs::remove_file(&missing_path);
+
+        assert!(backup_build_xml(&missing_path).unwrap().is_none());
+
+        fs::write(&xml_path, "<PathOfBuilding2><Build level=\"50\"/></PathOfBuilding2>").unwrap();
+        let bak = backup_build_xml(&xml_path).unwrap().unwrap();
+        assert_eq!(bak, dir.join("MyBuild.xml.bak"));
+        assert_eq!(
+            fs::read_to_string(&bak).unwrap(),
+            "<PathOfBuilding2><Build level=\"50\"/></PathOfBuilding2>"
+        );
+
+        let _ = fs::remove_file(&xml_path);
+        let _ = fs::remove_file(&bak);
+        let _ = fs::remove_dir(&dir);
     }
 }

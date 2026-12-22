@@ -26,17 +26,43 @@ def price_tier(price_ex: float) -> str:
 TIER_ORDER = ["<5 Ex (Budget)", "5–25 Ex (Mid)", "25–150 Ex (High)", "150+ Ex (Div+)"]
 
 
+def _extract_meta_by_id(raw_snap: dict) -> dict:
+    """Handle both list and dict `items` snapshot formats without crashing."""
+    raw_items = raw_snap.get("items", [])
+    meta_by_id = {}
+    if isinstance(raw_items, dict):
+        for cat_key, cat_list in raw_items.items():
+            if not isinstance(cat_list, list):
+                continue
+            for idx, entry in enumerate(cat_list):
+                if isinstance(entry, dict):
+                    item_id = str(entry.get("id") or f"snap_{idx:05d}")
+                    meta_by_id[item_id] = entry.get("meta_tag", f"base_{entry.get('category', cat_key)}")
+    elif isinstance(raw_items, list):
+        for idx, entry in enumerate(raw_items):
+            if isinstance(entry, dict):
+                item_id = str(entry.get("id") or f"snap_{idx:05d}")
+                meta_by_id[item_id] = entry.get("meta_tag", f"base_{entry.get('category', '')}")
+    return meta_by_id
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--snapshot", required=True)
     ap.add_argument("--rust-bin", required=True)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--tune-frac", type=float, default=0.70)
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
 
     items, div_ex, chaos_ex = vp.load_snapshot(args.snapshot)
     with open(args.snapshot, "r", encoding="utf-8") as f:
         raw_snap = json.load(f)
-    meta_by_id = {x.get("id"): x.get("meta_tag", f"base_{x.get('category','')}") for x in raw_snap.get("items", [])}
+    meta_by_id = _extract_meta_by_id(raw_snap)
+
+    # Strictly evaluate on the untouched account-grouped held-out test split (ZERO seller overlap!)
+    tune_items, test_items = vp.split_by_account(items, tune_frac=args.tune_frac, seed=args.seed)
+    assert {x.acct for x in tune_items}.isdisjoint({x.acct for x in test_items}), "Account split leaked sellers!"
 
     by_cat = defaultdict(list)
     for it in items:
@@ -45,7 +71,9 @@ def main():
     cases = []
     valid_targets = []
     plain_medians = []
-    for it in items:
+    for it in test_items:
+        if it.is_organic_outlier:
+            continue
         pool = vp.build_comparable_pool(it, by_cat[it.features.category], max_comps=20)
         if len(pool) < 4:
             continue
@@ -73,7 +101,11 @@ def main():
         cat_summary[it.features.category].append(rec)
         meta_stats[meta_by_id.get(it.item_id, it.features.category)].append(rec)
 
-    print(f"=== REAL MARKET BENCHMARK MATRICES (N={len(valid_targets)} items, Div={div_ex:.1f} Ex, Chaos={chaos_ex:.2f} Ex) ===")
+    print(
+        f"=== REAL MARKET HELD-OUT BENCHMARK MATRICES "
+        f"(N={len(valid_targets)} held-out test items / {len(items)} total, seed={args.seed}, "
+        f"Div={div_ex:.1f} Ex, Chaos={chaos_ex:.2f} Ex) ==="
+    )
     print("\n1. CATEGORY x PRICE-TIER MATRIX (Rust SOTA Log-MAE | Cov50 | N)")
     hdr = f"{'Category':<18} | " + " | ".join(f"{t:<19}" for t in TIER_ORDER) + " | Rust vs Med (Cov50)"
     print(hdr)

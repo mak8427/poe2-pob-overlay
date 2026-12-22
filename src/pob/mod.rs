@@ -1,9 +1,10 @@
 mod bridge;
 mod item_parse;
 mod scoring;
+pub mod tiering;
 pub mod waystone;
 
-pub use item_parse::{is_poe_item, normalize_item_potential, parse_item_header};
+pub use item_parse::{is_poe_item, normalize_item_potential_for_level, parse_item_header};
 pub use scoring::render_markdown;
 
 use crate::affix::{count_open_affixes, is_property_line, rank_item_affixes};
@@ -64,6 +65,8 @@ pub struct PobEngine {
     snapshot: BuildSnapshotLite,
     equipped_items: HashMap<String, (String, String)>, // slot -> (name, type)
     last_base_stats: HashMap<String, f64>,
+    encounter_bench: EncounterBench,
+    slot_leverage: HashMap<String, SlotLeverage>,
     // Guide state
     loaded_guide_source: Option<String>,
     parsed_guide: Option<ParsedGuide>,
@@ -118,6 +121,8 @@ impl PobEngine {
             snapshot: BuildSnapshotLite::default(),
             equipped_items: HashMap::new(),
             last_base_stats: HashMap::new(),
+            encounter_bench: EncounterBench::default(),
+            slot_leverage: HashMap::new(),
             loaded_guide_source: None,
             parsed_guide: None,
             guide_meta_resolved: false,
@@ -191,6 +196,10 @@ impl PobEngine {
             .and_then(|s| s.to_str())
             .unwrap_or("Build")
             .to_string()
+    }
+
+    pub fn active_build_path(&self) -> Option<PathBuf> {
+        self.loaded_path.clone()
     }
 
     pub fn active_profile(&self) -> BuildProfile {
@@ -328,8 +337,34 @@ impl PobEngine {
             equipped_gem_names_lower: gem_names,
             equipped_gem_ids_lower: gem_ids,
         };
+        self.refresh_profile_metrics();
         self.rebuild_guide_progress_cache();
         Ok(())
+    }
+
+    /// Queries Lua once per build load/reload for PoB 2's live encounter scaling tables
+    /// (`Data/Misc.lua`) and Leave-One-Out slot leverage map, caching both on `PobEngine`.
+    /// Falls back gracefully to embedded PoE 2 level tables if the RPC is unavailable.
+    fn refresh_profile_metrics(&mut self) {
+        let fallback_bench = tiering::encounter_bench_for_level(self.character.level.max(1));
+        self.encounter_bench = fallback_bench;
+        self.slot_leverage.clear();
+
+        if let Ok(resp) = self.rpc("build_profile_metrics", json!({})) {
+            if let Some(bench_val) = resp.get("encounter_bench")
+                && let Ok(parsed_bench) = serde_json::from_value::<EncounterBench>(bench_val.clone())
+                && parsed_bench.map_mob_hp > 0.0
+                && parsed_bench.boss_slam_dmg > 0.0
+            {
+                self.encounter_bench = parsed_bench;
+            }
+            if let Some(lev_val) = resp.get("slot_leverage")
+                && let Ok(parsed_lev) =
+                    serde_json::from_value::<HashMap<String, SlotLeverage>>(lev_val.clone())
+            {
+                self.slot_leverage = parsed_lev;
+            }
+        }
     }
 
     fn build_dirs_unchanged(&self) -> bool {
@@ -600,17 +635,27 @@ impl PobEngine {
     pub fn equip_item(&mut self, item_text: &str, slot: &str) -> Result<Value> {
         let (xml_path, _) = self.ensure_build_fresh()?;
         let path_str = xml_path.to_string_lossy().to_string();
-        let res = self.rpc(
+        let res = match self.rpc(
             "equip_and_save",
             json!({
                 "text": item_text,
                 "slot": slot,
                 "path": path_str,
             }),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.loaded_mtime = None;
+                self.compare_cache.clear();
+                return Err(e);
+            }
+        };
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
         self.compare_cache.clear();
-        self.refresh_snapshot()?;
+        if let Err(e) = self.refresh_snapshot() {
+            self.loaded_mtime = None;
+            return Err(e);
+        }
         self.last_sync_status = format!(
             "Equipped {} in {}",
             res.get("itemName").and_then(|v| v.as_str()).unwrap_or("item"),
@@ -647,7 +692,7 @@ impl PobEngine {
         }
 
         let path_str = xml_path.to_string_lossy().to_string();
-        let res = self.rpc(
+        let res = match self.rpc(
             "import_character_json",
             json!({
                 "charJson": fetched.json_str,
@@ -656,11 +701,21 @@ impl PobEngine {
                 "clearSkills": true,
                 "clearJewels": true,
             }),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.loaded_mtime = None;
+                self.compare_cache.clear();
+                return Err(e);
+            }
+        };
         self.resolved_char_name = Some(fetched.char_name.clone());
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
         self.compare_cache.clear();
-        self.refresh_snapshot()?;
+        if let Err(e) = self.refresh_snapshot() {
+            self.loaded_mtime = None;
+            return Err(e);
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -781,8 +836,9 @@ impl PobEngine {
                 continue;
             }
 
+            let char_level = (self.character.level > 0).then_some(self.character.level as u32);
             let eval_text = if normalize_q20 {
-                normalize_item_potential(raw)
+                normalize_item_potential_for_level(raw, char_level)
                     .map(|(n, _)| n)
                     .unwrap_or_else(|| raw.clone())
             } else {
@@ -818,7 +874,7 @@ impl PobEngine {
                 break;
             }
             let chunk_t0 = Instant::now();
-            let mut handled_via_batch = false;
+            let mut fallback_sequential = !use_batch_rpc;
 
             if use_batch_rpc {
                 let texts: Vec<&str> = chunk.iter().map(|(_, t, _)| t.as_str()).collect();
@@ -842,7 +898,6 @@ impl PobEngine {
                             .and_then(|v| v.as_array());
 
                         if let Some(arr) = entries.filter(|a| a.len() == chunk.len()) {
-                            handled_via_batch = true;
                             let per_item_ms = ((chunk_t0.elapsed().as_secs_f64() * 10000.0)
                                 / (chunk.len().max(1) as f64))
                                 .round()
@@ -883,17 +938,29 @@ impl PobEngine {
                                     }
                                 }
                             }
+                        } else {
+                            let emsg =
+                                "compare_batch_raw returned unexpected result count".to_string();
+                            for (orig_idx, _, _) in chunk {
+                                results[*orig_idx] = Some(make_err(emsg.clone(), &sync_info));
+                            }
                         }
                     }
                     Err(e) => {
-                        if e.to_string().contains("unknown method") {
+                        let emsg = e.to_string();
+                        if emsg.contains("unknown method") {
                             use_batch_rpc = false;
+                            fallback_sequential = true;
+                        } else {
+                            for (orig_idx, _, _) in chunk {
+                                results[*orig_idx] = Some(make_err(emsg.clone(), &sync_info));
+                            }
                         }
                     }
                 }
             }
 
-            if !handled_via_batch {
+            if fallback_sequential {
                 for (orig_idx, eval_text, cache_key) in chunk {
                     if cancel_check() {
                         break;
@@ -966,6 +1033,15 @@ impl PobEngine {
         compute_potential: bool,
     ) -> Result<ComparisonResult> {
         let t0 = Instant::now();
+
+        // Check unidentified BEFORE the Waystone fast-path so unidentified Waystones
+        // never report "SAFE TO RUN".
+        if is_unidentified_item(item_text) {
+            return Err(anyhow!(
+                "Unidentified item — identify it in-game before comparing"
+            ));
+        }
+
         let header = parse_item_header(item_text);
 
         // Instant pure-Rust Waystone Risk Scanner (< 1 ms, zero LuaJIT calls)
@@ -1003,12 +1079,6 @@ impl PobEngine {
                 self.persist_comparison(&result);
             }
             return Ok(result);
-        }
-
-        if is_unidentified_item(item_text) {
-            return Err(anyhow!(
-                "Unidentified item — identify it in-game before comparing"
-            ));
         }
 
         let (xml_path, reloaded) = self.ensure_build_fresh()?;
@@ -1098,7 +1168,9 @@ impl PobEngine {
         item_text: &str,
         slots: &mut [SlotEvaluation],
     ) -> bool {
-        let Some((norm_text, label)) = normalize_item_potential(item_text) else {
+        let char_level = (self.character.level > 0).then_some(self.character.level as u32);
+        let Some((norm_text, label)) = normalize_item_potential_for_level(item_text, char_level)
+        else {
             return false;
         };
         let Ok(pot_res) = self.compare_inner(&norm_text, false, false) else {
@@ -1114,6 +1186,12 @@ impl PobEngine {
                     armour_new: pot_res.item_meta.props.armour,
                     phys_dps_new: pot_res.item_meta.props.phys_dps,
                 });
+                if let (Some(base_tr), Some(pot_tr)) =
+                    (slot_mut.tier_report.as_mut(), pot_slot.tier_report.as_ref())
+                {
+                    base_tr.potential_tier_label =
+                        tiering::compute_potential_tier_label(base_tr, pot_tr, &label);
+                }
                 attached = true;
             }
         }
@@ -1188,22 +1266,29 @@ impl PobEngine {
             parse_clipboard_item_extras(item_text);
         let lua_sockets = ip.get("sockets").and_then(|v| v.as_i64()).unwrap_or(0);
         let total_sockets = lua_sockets.max(clip_sockets);
-        let corrupted = ip
-            .get("corrupted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(clip_corrupted);
+        let lua_corrupted = ip.get("corrupted").and_then(|v| v.as_bool()).unwrap_or(false)
+            || ip.get("mirrored").and_then(|v| v.as_bool()).unwrap_or(false)
+            || ip.get("sanctified").and_then(|v| v.as_bool()).unwrap_or(false);
+        let corrupted = lua_corrupted || clip_corrupted;
         let item_level = ip
             .get("itemLevel")
             .and_then(|v| v.as_i64())
             .filter(|&v| v > 0)
             .unwrap_or(clip_ilvl);
-        let rune_count = ip
+        let raw_runes = ip
             .get("runeCount")
             .and_then(|v| v.as_i64())
+            .map(|r| r.max(clip_runes))
             .unwrap_or_else(|| rune_mod_count.max(clip_runes));
+        let rune_count = if total_sockets > 0 {
+            raw_runes.min(total_sockets)
+        } else {
+            raw_runes
+        };
         let empty_sockets = ip
             .get("emptySockets")
             .and_then(|v| v.as_i64())
+            .map(|e| e.min((total_sockets - rune_count).max(0)))
             .unwrap_or_else(|| (total_sockets - rune_count).max(0));
 
         let item_props = ItemProps {
@@ -1458,9 +1543,37 @@ impl PobEngine {
                 item_meta.props.open_suffixes = os;
             }
 
-            let eval = evaluate_slot(
+            let slot_req_str = comp
+                .get("reqStr")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_str);
+            let slot_req_dex = comp
+                .get("reqDex")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_dex);
+            let slot_req_int = comp
+                .get("reqInt")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_int);
+            let slot_meta_owned;
+            let slot_meta = if slot_req_str != item_meta.req_str
+                || slot_req_dex != item_meta.req_dex
+                || slot_req_int != item_meta.req_int
+            {
+                slot_meta_owned = ItemMeta {
+                    req_str: slot_req_str,
+                    req_dex: slot_req_dex,
+                    req_int: slot_req_int,
+                    ..item_meta.clone()
+                };
+                &slot_meta_owned
+            } else {
+                &item_meta
+            };
+
+            let mut eval = evaluate_slot(
                 &self.character,
-                &item_meta,
+                slot_meta,
                 weights,
                 guide_match,
                 ranked_affixes,
@@ -1471,6 +1584,20 @@ impl PobEngine {
                 new_stats,
                 skills,
             );
+            eval.tier_report = Some(tiering::evaluate_upgrade_tier_with_stats(
+                &self.character,
+                slot_meta,
+                &eval.slot,
+                &eval.deltas,
+                &eval.skills,
+                &eval.blockers,
+                eval.potential.as_ref(),
+                &profile.preset,
+                Some(&self.encounter_bench),
+                &self.slot_leverage,
+                Some(&base_stats),
+                Some(&eval.new_stats),
+            ));
             slots.push(eval);
         }
 
@@ -1478,21 +1605,38 @@ impl PobEngine {
             return Err(anyhow!("no compatible equipment slot found"));
         }
 
-        // Prefer usable slots over unusable slots, and guard against NaN scores
+        // Prefer usable slots over unusable slots, ranking by tier_report.net_score when present
+        // (falling back to legacy score) and guarding against NaN/Inf.
         let best_slot_index = slots
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| {
-                let a_usable = a.decision != "unusable";
-                let b_usable = b.decision != "unusable";
+                let a_usable = a.decision != "unusable"
+                    && a.tier_report
+                        .as_ref()
+                        .is_none_or(|tr| tr.tier_code != "BLOCKED");
+                let b_usable = b.decision != "unusable"
+                    && b.tier_report
+                        .as_ref()
+                        .is_none_or(|tr| tr.tier_code != "BLOCKED");
                 a_usable.cmp(&b_usable).then_with(|| {
-                    let sa = if a.score.is_finite() {
-                        a.score
+                    let raw_a = a
+                        .tier_report
+                        .as_ref()
+                        .map(|tr| tr.net_score)
+                        .unwrap_or(a.score);
+                    let raw_b = b
+                        .tier_report
+                        .as_ref()
+                        .map(|tr| tr.net_score)
+                        .unwrap_or(b.score);
+                    let sa = if raw_a.is_finite() {
+                        raw_a
                     } else {
                         f64::NEG_INFINITY
                     };
-                    let sb = if b.score.is_finite() {
-                        b.score
+                    let sb = if raw_b.is_finite() {
+                        raw_b
                     } else {
                         f64::NEG_INFINITY
                     };
@@ -1525,6 +1669,9 @@ impl PobEngine {
             waystone: None,
             price: None,
             price_only: false,
+            sell_threshold_ex: None,
+            sell_hint: None,
+            sell_strictness: None,
         })
     }
 }

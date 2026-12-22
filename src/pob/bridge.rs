@@ -27,6 +27,7 @@ pub(crate) const STAT_FIELDS: &[&str] = &[
     "ArmourBreakPerHit",
     "HeavyStunBuildupAvg",
     "ManaCost",
+    "ManaPerSecondCost",
     // Pools & Resources
     "TotalEHP",
     "Life",
@@ -62,6 +63,7 @@ pub(crate) const STAT_FIELDS: &[&str] = &[
     "EnergyShieldRecharge",
     "ManaRegenRecovery",
     "ManaLeechRateTotal",
+    "ManaOnHitRate",
     // Resists, Overcaps & Dynamic Caps
     "FireResist",
     "FireResistOverCap",
@@ -182,6 +184,17 @@ const STDERR_RING_CAP: usize = 30;
 const RPC_TIMEOUT_SECS: u64 = 30;
 const LOAD_BUILD_TIMEOUT_SECS: u64 = 45;
 
+fn is_no_build_method(method: &str) -> bool {
+    matches!(
+        method,
+        "load_build_xml" | "load_build_code" | "decode_pob_code" | "ping"
+    )
+}
+
+fn is_file_mutating_method(method: &str) -> bool {
+    matches!(method, "equip_and_save" | "import_character_json")
+}
+
 impl PobEngine {
     pub(crate) fn recent_stderr_summary(&self) -> String {
         let Ok(buf) = self.stderr_ring.lock() else {
@@ -230,12 +243,13 @@ impl PobEngine {
             let ring = Arc::clone(&stderr_ring);
             thread::spawn(move || {
                 let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
+                let mut raw_buf = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
+                    raw_buf.clear();
+                    match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&raw_buf);
                             let trimmed = line.trim();
                             if !trimmed.is_empty() {
                                 eprintln!("[pob-lua] {trimmed}");
@@ -256,11 +270,13 @@ impl PobEngine {
         if let Some(stdout) = child.stdout.take() {
             thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
+                let mut raw_buf = Vec::new();
                 loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
+                    raw_buf.clear();
+                    match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) => break,
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&raw_buf).into_owned();
                             if stdout_tx.send(Ok(line)).is_err() {
                                 break;
                             }
@@ -286,6 +302,9 @@ impl PobEngine {
     pub(crate) fn rpc_raw(&mut self, method: &str, params: Value) -> Result<(Value, bool)> {
         let mut restarted = false;
         if self.child.is_none() {
+            if !is_no_build_method(method) {
+                return Err(anyhow!("__BRIDGE_RESTARTED__"));
+            }
             self.start_bridge()?;
             restarted = true;
         }
@@ -306,7 +325,7 @@ impl PobEngine {
         if write_ok.is_err() {
             // If caller needs a build loaded, kill the dead bridge and let rpc() boot + reload ONCE
             // instead of booting LuaJIT twice.
-            if method != "load_build_xml" && method != "decode_pob_code" && method != "ping" {
+            if !is_no_build_method(method) {
                 self.kill_bridge();
                 return Err(anyhow!("__BRIDGE_RESTARTED__"));
             }
@@ -367,11 +386,15 @@ impl PobEngine {
                 continue;
             };
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                let msg = err
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("unknown bridge error");
-                return Err(anyhow!("{msg}"));
+                let frame_id = v.get("id").and_then(|x| x.as_u64());
+                if frame_id.is_none() || frame_id == Some(id) {
+                    let msg = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unknown bridge error");
+                    return Err(anyhow!("{msg}"));
+                }
+                continue;
             }
             if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
                 return Ok((v.get("result").cloned().unwrap_or(Value::Null), restarted));
@@ -385,6 +408,13 @@ impl PobEngine {
             Err(e) => {
                 let msg = e.to_string();
                 if msg == "__BRIDGE_RESTARTED__" || msg == "__BRIDGE_EXITED__" {
+                    if is_file_mutating_method(method) {
+                        self.kill_bridge();
+                        let detail = self.recent_stderr_summary();
+                        return Err(anyhow!(
+                            "PoB 2 LuaJIT bridge exited during '{method}'; refusing to auto-retry file mutation — re-verify active build and retry{detail}"
+                        ));
+                    }
                     if self.in_rpc_recovery {
                         let detail = self.recent_stderr_summary();
                         return Err(anyhow!(
@@ -393,10 +423,7 @@ impl PobEngine {
                     }
                     self.in_rpc_recovery = true;
                     let res = (|| -> Result<Value> {
-                        if method == "load_build_xml"
-                            || method == "decode_pob_code"
-                            || method == "ping"
-                        {
+                        if is_no_build_method(method) {
                             self.start_bridge()?;
                             return self.rpc_raw(method, params).map(|(v, _)| v);
                         }

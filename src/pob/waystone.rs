@@ -1,4 +1,4 @@
-use crate::pob::item_parse::parse_leading_f64;
+use crate::pob::item_parse::{is_unidentified_item, parse_leading_f64};
 use crate::pob::scoring::stat;
 use crate::types::{
     CharacterInfo, ComparisonResult, ItemHeader, ItemMeta, ItemProps, SlotEvaluation, SyncInfo,
@@ -39,7 +39,11 @@ fn parse_first_number(s: &str) -> f64 {
 }
 
 fn is_waystone_metadata_line(l: &str, header: &ItemHeader) -> bool {
-    if l.is_empty() || l.starts_with("--------") || l.starts_with("{ ") {
+    if l.is_empty()
+        || l.starts_with("--------")
+        || l.starts_with("{ ")
+        || (l.starts_with('(') && l.ends_with(')'))
+    {
         return true;
     }
     if l == header.name || l == header.base {
@@ -48,7 +52,7 @@ fn is_waystone_metadata_line(l: &str, header: &ItemHeader) -> bool {
     let low = l.to_lowercase();
     matches!(
         low.as_str(),
-        "corrupted" | "twice corrupted" | "mirrored" | "unidentified" | "split"
+        "corrupted" | "twice corrupted" | "mirrored" | "sanctified" | "unidentified" | "split"
     ) || low.starts_with("item class:")
         || low.starts_with("rarity:")
         || low.starts_with("waystone tier:")
@@ -65,19 +69,67 @@ fn is_waystone_metadata_line(l: &str, header: &ItemHeader) -> bool {
         || low.starts_with("place in a map device")
 }
 
+fn strip_trailing_mod_tags(line: &str) -> String {
+    let mut s = line.trim();
+    loop {
+        let low = s.to_ascii_lowercase();
+        let mut stripped = false;
+        for tag in [
+            "(implicit)",
+            "(enchant)",
+            "(fractured)",
+            "(desecrated)",
+            "(mutated)",
+            "(crafted)",
+            "(augmented)",
+        ] {
+            if low.ends_with(tag) {
+                s = s[..s.len() - tag.len()].trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+fn strip_numeric_ranges(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'('
+            && let Some(rel_end) = line[i + 1..].find(')')
+        {
+            let inner = line[i + 1..i + 1 + rel_end].trim();
+            let is_num_or_range = !inner.is_empty()
+                && inner.chars().any(|c| c.is_ascii_digit())
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-' || c == '.' || c == ' ');
+            if is_num_or_range {
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn classify_waystone_mod(
     mod_line: &str,
     base_stats: &HashMap<String, f64>,
     danger_mods: &[String],
 ) -> WaystoneModRisk {
-    let clean = mod_line
-        .trim()
-        .trim_end_matches("(implicit)")
-        .trim_end_matches("(enchant)")
-        .trim_end_matches("(fractured)")
-        .trim()
-        .to_string();
-    let m = clean.to_lowercase();
+    let clean = strip_trailing_mod_tags(mod_line);
+    let m = strip_numeric_ranges(&clean).to_lowercase();
 
     // 1. User-configured danger_mods always brick
     for pat in danger_mods {
@@ -110,10 +162,11 @@ fn classify_waystone_mod(
     let block = stat(base_stats, "EffectiveBlockChance").max(stat(base_stats, "BlockChance"));
 
     // 2. Brick checks
-    if m.contains("maximum player resistance")
-        || (m.contains("maximum")
-            && m.contains("resistances")
-            && (m.contains('-') || m.contains("reduced")))
+    if !m.contains("monster")
+        && (m.contains("maximum player resistance")
+            || (m.contains("maximum")
+                && m.contains("resistance")
+                && (m.contains('-') || m.contains("reduced") || m.contains("less"))))
     {
         let val = parse_first_number(&m).abs();
         if val >= 8.0 {
@@ -172,7 +225,38 @@ fn classify_waystone_mod(
         };
     }
 
-    if m.contains("less armour") {
+    if m.contains("less defences") && !m.contains("monster") {
+        let armour_heavy = has_stats
+            && armour > 0.0
+            && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45);
+        let evasion_heavy =
+            has_stats && evasion > 0.0 && (evasion >= 1500.0 || evasion / pool >= 0.6);
+        let es_heavy = has_stats && es > 0.0 && (es >= 1500.0 || es / pool >= 0.25);
+        if armour_heavy || evasion_heavy || es_heavy {
+            let mut parts = Vec::new();
+            if armour_heavy {
+                parts.push(format!("{armour:.0} Armour"));
+            }
+            if evasion_heavy {
+                parts.push(format!("{evasion:.0} Evasion"));
+            }
+            if es_heavy {
+                parts.push(format!("{es:.0} ES"));
+            }
+            return WaystoneModRisk {
+                text: clean,
+                severity: "brick".to_string(),
+                reason: format!("Shreds all Player Defences ({})", parts.join(", ")),
+            };
+        }
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Reduces Armour, Evasion, and Energy Shield".to_string(),
+        };
+    }
+
+    if m.contains("less armour") && !m.contains("monster") {
         let armour_heavy = has_stats
             && armour > 0.0
             && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45);
@@ -201,7 +285,7 @@ fn classify_waystone_mod(
         };
     }
 
-    if m.contains("less evasion") {
+    if m.contains("less evasion") && !m.contains("monster") {
         let evasion_heavy =
             has_stats && evasion > 0.0 && (evasion >= 1500.0 || evasion / pool >= 0.6);
         if evasion_heavy {
@@ -229,7 +313,9 @@ fn classify_waystone_mod(
         };
     }
 
-    if m.contains("less energy shield") || (m.contains("energy shield") && m.contains("less recharge"))
+    if !m.contains("monster")
+        && ((m.contains("less") && m.contains("energy shield"))
+            || (m.contains("energy shield") && m.contains("less recharge")))
     {
         let es_heavy = has_stats && es > 0.0 && (es >= 1500.0 || es / pool >= 0.25);
         if es_heavy {
@@ -265,9 +351,22 @@ fn classify_waystone_mod(
         };
     }
 
-    if (m.contains("critical strike") || m.contains("critical hit"))
-        && (m.contains("monster") || m.contains("extra damage") || m.contains("crit"))
-    {
+    let is_defensive_crit = m.contains("monsters take")
+        || m.contains("reduced extra damage from critical")
+        || m.contains("less extra damage from critical");
+    let is_monster_offensive_crit = !is_defensive_crit
+        && (m.contains("critical strike")
+            || m.contains("critical hit")
+            || m.contains("critical damage bonus"))
+        && (m.contains("monsters have")
+            || m.contains("monster critical")
+            || m.contains("monsters gain")
+            || m.contains("monsters deal")
+            || m.contains("critical hit chance")
+            || m.contains("critical strike chance")
+            || m.contains("critical damage bonus")
+            || m.contains("critical strike multiplier"));
+    if is_monster_offensive_crit {
         if !has_stats || crit_dr < 50.0 {
             return WaystoneModRisk {
                 text: clean,
@@ -282,12 +381,25 @@ fn classify_waystone_mod(
         };
     }
 
-    if (m.contains("less block") || m.contains("reduced block")) && has_stats && block >= 25.0 {
-        return WaystoneModRisk {
-            text: clean,
-            severity: "brick".to_string(),
-            reason: format!("Weakens Block defense (build has {block:.0}% Block)"),
-        };
+    if (m.contains("less block") || m.contains("reduced block")) && !m.contains("monster") {
+        if has_stats && block >= 25.0 {
+            return WaystoneModRisk {
+                text: clean,
+                severity: "brick".to_string(),
+                reason: format!("Weakens Block defense (build has {block:.0}% Block)"),
+            };
+        }
+        if !has_stats || block >= 10.0 {
+            return WaystoneModRisk {
+                text: clean,
+                severity: "warn".to_string(),
+                reason: if has_stats {
+                    format!("Reduces Block chance (build has {block:.0}% Block)")
+                } else {
+                    "Reduces Player Block chance".to_string()
+                },
+            };
+        }
     }
 
     // 3. Warn checks
@@ -493,10 +605,17 @@ pub fn evaluate_waystone(
         _ => 2,
     });
 
+    let unidentified = is_unidentified_item(raw_text);
     let brick_count = mods.iter().filter(|m| m.severity == "brick").count();
     let warn_count = mods.iter().filter(|m| m.severity == "warn").count();
 
-    let (decision, verdict, summary) = if brick_count > 0 {
+    let (decision, verdict, summary) = if unidentified {
+        (
+            "analyze".to_string(),
+            "UNIDENTIFIED".to_string(),
+            "Unidentified waystone — identify before running (mods hidden)".to_string(),
+        )
+    } else if brick_count > 0 {
         (
             "unusable".to_string(),
             "BRICK / REROLL".to_string(),
@@ -567,10 +686,14 @@ pub(crate) fn build_waystone_comparison(
     timestamp: f64,
     elapsed_ms: f64,
 ) -> ComparisonResult {
-    let (score, badge) = match report.decision.as_str() {
-        "good" => (100.0, "✓ SAFE TO RUN".to_string()),
-        "analyze" => (0.0, "◆ CAUTION".to_string()),
-        _ => (-100.0, "✕ BRICK / REROLL".to_string()),
+    let (score, badge) = if report.verdict == "UNIDENTIFIED" {
+        (0.0, "◆ UNIDENTIFIED".to_string())
+    } else {
+        match report.decision.as_str() {
+            "good" => (100.0, "✓ SAFE TO RUN".to_string()),
+            "analyze" => (0.0, "◆ CAUTION".to_string()),
+            _ => (-100.0, "✕ BRICK / REROLL".to_string()),
+        }
     };
 
     let mut blockers = Vec::new();
@@ -644,6 +767,9 @@ pub(crate) fn build_waystone_comparison(
         waystone: Some(report),
         price: None,
         price_only: false,
+        sell_threshold_ex: None,
+        sell_hint: None,
+        sell_strictness: None,
     }
 }
 
@@ -798,5 +924,80 @@ Monsters Penetrate 25% Elemental Resistances"#;
         let rep_war = evaluate_waystone(armour_ws, &parse_item_header(armour_ws), &low_war, &[]);
         assert_eq!(rep_war.decision, "unusable");
         assert_eq!(rep_war.verdict, "BRICK / REROLL");
+    }
+
+    #[test]
+    fn waystone_unidentified_is_never_safe_to_run() {
+        let raw = r#"Item Class: Waystones
+Rarity: Rare
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+--------
+Unidentified"#;
+        let hdr = parse_item_header(raw);
+        let rep = evaluate_waystone(raw, &hdr, &armour_build_stats(), &[]);
+        assert_eq!(rep.decision, "analyze");
+        assert_eq!(rep.verdict, "UNIDENTIFIED");
+        assert_ne!(rep.verdict, "SAFE TO RUN");
+
+        let cmp = build_waystone_comparison(
+            raw,
+            hdr,
+            rep,
+            HashMap::new(),
+            CharacterInfo::default(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            SyncInfo::default(),
+            0.0,
+            0.0,
+        );
+        assert_eq!(cmp.slots[0].decision, "analyze");
+        assert!(cmp.slots[0].badge.contains("UNIDENTIFIED"));
+    }
+
+    #[test]
+    fn waystone_defensive_crit_not_bricked_and_new_mod_variants_handled() {
+        let raw = r#"Item Class: Waystones
+Rarity: Rare
+Stone Bastion
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+--------
+Monsters take 35(30-40)% reduced Extra Damage from Critical Hits (desecrated)
+Monsters have +30(25-35)% to Maximum Elemental Resistances (mutated)
+(Monster Damage and Life are scaled by Waystone Tier)"#;
+        let hdr = parse_item_header(raw);
+        let rep = evaluate_waystone(raw, &hdr, &armour_build_stats(), &[]);
+        assert_eq!(rep.decision, "good", "defensive crit and monster max res should not brick");
+        assert_eq!(rep.mods.len(), 2, "reminder line in parens should be skipped");
+        assert!(!rep.mods[0].text.contains("(desecrated)"));
+        assert!(!rep.mods[1].text.contains("(mutated)"));
+
+        // Offensive monster crit still bricks when Crit DR < 50%
+        let crit_ws = "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nMonsters have 300% increased Critical Hit Chance";
+        let rep_crit = evaluate_waystone(crit_ws, &parse_item_header(crit_ws), &armour_build_stats(), &[]);
+        assert_eq!(rep_crit.decision, "unusable");
+        assert_eq!(rep_crit.mods[0].severity, "brick");
+
+        // Less maximum energy shield & less defences
+        let mut es_stats = HashMap::new();
+        es_stats.insert("Life".into(), 1.0);
+        es_stats.insert("EnergyShield".into(), 6000.0);
+        let es_ws = "Item Class: Waystones\nRarity: Rare\nWaystone (Tier 15)\n--------\nPlayers have 40% less Maximum Energy Shield\nPlayers have 30% less Defences";
+        let rep_es = evaluate_waystone(es_ws, &parse_item_header(es_ws), &es_stats, &[]);
+        assert_eq!(rep_es.decision, "unusable");
+        assert_eq!(rep_es.mods.iter().filter(|m| m.severity == "brick").count(), 2);
+
+        // Less block warns even when base_stats is empty
+        let block_ws = "Item Class: Waystones\nRarity: Magic\nWaystone (Tier 15)\n--------\nPlayers have 40% less Block Chance";
+        let rep_block = evaluate_waystone(block_ws, &parse_item_header(block_ws), &HashMap::new(), &[]);
+        assert_eq!(rep_block.decision, "analyze");
+        assert_eq!(rep_block.mods[0].severity, "warn");
     }
 }

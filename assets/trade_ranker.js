@@ -5,20 +5,26 @@ const DEFAULT_DIV_RATE = __DIV_RATE__;
 const DID = 'pob2-rank-drawer';
 const SID = 'pob2-rank-style';
 const BATCH_SIZE = 80;
+const CLIENT_ID = window.__pob2rClientId || (window.__pob2rClientId = 'p2r_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8));
 
 if (window.__pob2rCleanup) {
   try { window.__pob2rCleanup(); } catch (_) {}
 }
 
+const lsGet = k => { try { return localStorage.getItem(k); } catch (_) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+const lsDel = k => { try { localStorage.removeItem(k); } catch (_) {} };
+
 const esc = s => String(s ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const safeTier = t => /^(?:GOD|[SABC]|SKIP)$/.test(t) ? t : 'C';
-const safeFresh = f => /^(?:INSTANT|HOT|FRESH|RECENT|STALE|AFK)$/.test(f) ? f : 'RECENT';
+const safeFresh = f => /^(?:INSTANT|HOT|FRESH|RECENT|STALE|AFK|OFFLINE)$/.test(f) ? f : 'RECENT';
 const fmtPct = v => (+(v || 0) >= 0 ? '+' : '') + (+(v || 0)).toFixed(1) + '%';
 const stripMarkup = s => String(s || '').replace(/\[([^\]|]+)\|([^\]]+)\]/g, '$2').replace(/\[([^\]]+)\]/g, '$1');
 const normSpace = s => String(s || '').replace(/\s+/g, ' ').trim();
 const r1 = v => Math.round(v * 10) / 10;
+const r2 = v => Math.round(v * 100) / 100;
 const qs = (el, s) => el.querySelector(s);
 const qa = (el, s) => el.querySelectorAll(s);
 
@@ -78,7 +84,7 @@ st.textContent = `
 .p2r-fresh.HOT,.p2r-fresh.INSTANT{background:#14532d;color:#86efac}
 .p2r-fresh.FRESH{background:#1e3a5f;color:#93c5fd}
 .p2r-fresh.RECENT{background:#27242b;color:#c7bba4}
-.p2r-fresh.STALE,.p2r-fresh.AFK{background:#451a03;color:#fdba74}
+.p2r-fresh.STALE,.p2r-fresh.AFK,.p2r-fresh.OFFLINE{background:#451a03;color:#fdba74}
 .p2r-hi,.p2r-blk{margin-top:3px;font-size:10.5px}
 .p2r-hi{color:#c7bba4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .p2r-res{color:#fcd34d}
@@ -109,18 +115,58 @@ function cleanModLines(el) {
 }
 
 const CLASS_MAP = (
-  'one hand mace:One Hand Maces;two hand mace:Two Hand Maces;one hand sword:One Hand Swords;' +
-  'two hand sword:Two Hand Swords;one hand axe:One Hand Axes;two hand axe:Two Hand Axes;' +
-  'dagger:Daggers;claw:Claws;talisman:Talismans;tower shield|crest shield|targe|shield:Shields;' +
-  'buckler:Bucklers;focus|foci:Foci;quiver:Quivers;crossbow:Crossbows;quarterstaff:Quarterstaves;' +
+  'one hand maces?:One Hand Maces;two hand maces?:Two Hand Maces;one hand swords?:One Hand Swords;' +
+  'two hand swords?:Two Hand Swords;one hand axes?:One Hand Axes;two hand axes?:Two Hand Axes;' +
+  'body armours?:Body Armours;daggers?:Daggers;claws?:Claws;talismans?:Talismans;' +
+  'tower shields?|crest shields?|targes?|shields?:Shields;bucklers?:Bucklers;focuses|focus|foci:Foci;' +
+  'quivers?:Quivers;crossbows?:Crossbows;quarterstaff|quarterstaves|warstaff|warstaves:Quarterstaves;' +
+  'bows?|shortbow|longbow:Bows;wands?:Wands;staff|staves:Staves;sceptres?:Sceptres;spears?:Spears;flails?:Flails;' +
+  'amulets?:Amulets;rings?:Rings;belts?|sash:Belts;charms?:Charms;jewels?:Jewels;waystones?:Waystones;' +
+  'gloves?|gauntlets?|mitts?|wraps?|bracers?|cuffs?:Gloves;' +
+  'boots?|greaves?|shoes?|slippers?|sandals?|sabatons?|leggings?:Boots;' +
+  'helmets?|greathelm|helm|crown|hood|circlet|tiara|mask|cap|visage|casque|sallet|bascinet|coif|tricorne|burgonet|barbute:Helmets;' +
+  'cuirass|brigandine|doublet|jacket|garb|vestment|vest|robe|mantle|raiment|coat|tunic|jerkin|regalia|hauberk|lamellar|scalemail|chainmail|ringmail|plate|mail:Body Armours'
+).split(';').map(s => { const i = s.lastIndexOf(':'); return [new RegExp('\\b(?:' + s.slice(0, i) + ')\\b'), s.slice(i + 1)]; });
+
+const EXACT_CLASS_MAP = { warstaves: 'Quarterstaves' };
+for (const [k, c] of (
+  'one hand mace:One Hand Maces;two hand mace:Two Hand Maces;one hand sword:One Hand Swords;two hand sword:Two Hand Swords;' +
+  'one hand axe:One Hand Axes;two hand axe:Two Hand Axes;dagger:Daggers;claw:Claws;talisman:Talismans;' +
+  'shield:Shields;buckler:Bucklers;focus:Foci;quiver:Quivers;crossbow:Crossbows;quarterstaff:Quarterstaves;warstaff:Quarterstaves;' +
   'bow:Bows;wand:Wands;staff:Staves;sceptre:Sceptres;spear:Spears;flail:Flails;body armour:Body Armours;' +
-  'helmet:Helmets;gloves:Gloves;boots:Boots;amulet:Amulets;ring:Rings;belt:Belts;charm:Charms;jewel:Jewels;waystone:Waystones'
-).split(';').map(s => { const [p, c] = s.split(':'); return [new RegExp('\\b(?:' + p + ')\\b'), c]; });
+  'helmet:Helmets;glove:Gloves;boot:Boots;amulet:Amulets;ring:Rings;belt:Belts;charm:Charms;jewel:Jewels;waystone:Waystones'
+).split(';').map(s => s.split(':'))) { EXACT_CLASS_MAP[k] = c; EXACT_CLASS_MAP[c.toLowerCase()] = c; }
+
+const EXT_CAT_MAP = {
+  onemace: 'One Hand Maces', twomace: 'Two Hand Maces', onesword: 'One Hand Swords', twosword: 'Two Hand Swords',
+  oneaxe: 'One Hand Axes', twoaxe: 'Two Hand Axes', dagger: 'Daggers', claw: 'Claws', talisman: 'Talismans',
+  bow: 'Bows', crossbow: 'Crossbows', wand: 'Wands', staff: 'Staves', warstaff: 'Quarterstaves', quarterstaff: 'Quarterstaves',
+  sceptre: 'Sceptres', spear: 'Spears', flail: 'Flails', chest: 'Body Armours', helmet: 'Helmets',
+  gloves: 'Gloves', boots: 'Boots', shield: 'Shields', buckler: 'Bucklers', focus: 'Foci', quiver: 'Quivers',
+  amulet: 'Amulets', ring: 'Rings', belt: 'Belts', charm: 'Charms', jewel: 'Jewels', jewels: 'Jewels',
+  waystone: 'Waystones', life: 'Life Flasks', mana: 'Mana Flasks'
+};
 
 function mapClass(txt) {
   const t = (txt || '').toLowerCase();
   for (const [re, cls] of CLASS_MAP) if (re.test(t)) return cls;
   return '';
+}
+
+function mapExactClass(txt) {
+  return EXACT_CLASS_MAP[normSpace(txt).toLowerCase()] || '';
+}
+
+function mapExtendedCategory(ext) {
+  if (!ext || typeof ext !== 'object') return '';
+  if (Array.isArray(ext.subcategories)) {
+    for (const sc of ext.subcategories) {
+      const k = String(sc || '').toLowerCase();
+      if (EXT_CAT_MAP[k]) return EXT_CAT_MAP[k];
+    }
+  }
+  const cat = String(ext.category || '').toLowerCase();
+  return EXT_CAT_MAP[cat] || '';
 }
 
 function extractReqLines(t) {
@@ -149,6 +195,7 @@ function buildItemText(o) {
   for (const g of o.groups) if (g.length) lines.push('--------', ...g);
   if (o.unid) lines.push('--------', 'Unidentified');
   if (o.corr) lines.push('--------', 'Corrupted');
+  if (o.mirrored) lines.push('--------', 'Mirrored');
   return lines.join('\n');
 }
 
@@ -165,11 +212,16 @@ function extractPrice(row) {
 }
 
 const rowMap = new Map();
-let synthIdx = 0;
+let synthIdx = Number.isFinite(window.__pob2rSynthIdx) ? window.__pob2rSynthIdx : 0;
 let stamping = false;
 
-const isOwnNode = n => Boolean(
-  n && n.nodeType === 1 && (n.classList.contains('p2r-inline-badge') || n.id === DID || n.closest?.('#' + DID))
+const isInsideDrawer = n => {
+  if (!n) return false;
+  const el = n.nodeType === 1 ? n : n.parentElement;
+  return Boolean(el && (el.id === DID || el.closest?.('#' + DID)));
+};
+const isRelevantMutationNode = n => Boolean(
+  n && n.nodeType === 1 && !n.classList.contains('p2r-inline-badge') && !isInsideDrawer(n)
 );
 
 function discoverCandidateRows() {
@@ -234,12 +286,12 @@ function rawTextFromVueItem(item) {
   const rarity = ({ 0: 'Normal', 1: 'Magic', 2: 'Rare', 3: 'Unique', 9: 'Unique' })[item.frameType] || 'Rare';
   const name = (item.name || '').trim();
   const base = (item.baseType || item.typeLine || '').trim();
-  let cls = '';
+  let cls = mapExtendedCategory(item.extended);
   const props = [];
   for (const p of (Array.isArray(item.properties) ? item.properties : [])) {
     if (!p?.name) continue;
     const vals = Array.isArray(p.values) ? p.values.map(v => Array.isArray(v) ? String(v[0] || '') : String(v || '')).filter(Boolean) : [];
-    if (vals.length) props.push(stripMarkup(p.name) + ': ' + vals.join(', '));
+    if (vals.length) props.push(normalizePropLine(stripMarkup(p.name) + ': ' + vals.join(', ')));
     else if (!cls) cls = mapClass(p.name);
   }
   if (!cls) cls = mapClass(base);
@@ -257,11 +309,27 @@ function rawTextFromVueItem(item) {
     }
     return g;
   });
+  if (Array.isArray(item.grantedSkills) && item.grantedSkills.length) {
+    const gs = [];
+    for (const s of item.grantedSkills) {
+      if (typeof s === 'string') {
+        const clean = stripMarkup(s).trim();
+        if (clean) gs.push(/^Grants Skill\s*:/i.test(clean) ? clean : 'Grants Skill: ' + clean);
+      } else if (s && typeof s === 'object') {
+        const vals = Array.isArray(s.values) ? s.values.map(v => Array.isArray(v) ? String(v[0] || '') : String(v || '')).filter(Boolean) : [];
+        const nm = stripMarkup(s.name || '').trim();
+        if (vals.length) gs.push((nm || 'Grants Skill') + ': ' + vals.join(', '));
+        else if (nm) gs.push(/^Grants Skill\s*:/i.test(nm) ? nm : 'Grants Skill: ' + nm);
+      }
+    }
+    if (gs.length) groups[2].unshift(...gs.map(g => /\(implicit\)$/i.test(g) ? g : g + ' (implicit)'));
+  }
   return buildItemText({
     cls, rarity, name, base, props, reqs,
     socks: Array.isArray(item.sockets) ? item.sockets.length : 0,
     ilvl: item.ilvl ? 'Item Level: ' + item.ilvl : '',
-    groups, unid: item.identified === false, corr: Boolean(item.corrupted)
+    groups, unid: item.identified === false, corr: Boolean(item.corrupted),
+    mirrored: Boolean(item.duplicated || item.mirrored)
   });
 }
 
@@ -311,20 +379,21 @@ function parseUniversalRowDom(row) {
   }
 
   const hdr = [], props = [], reqs = [], groups = [[], [], [], [], [], [], []];
-  let cls = '', ilvl = '', corr = false, unid = false, inBody = false;
+  let cls = '', ilvl = '', corr = false, unid = false, mirrored = false, inBody = false;
 
   for (const ent of rawEntries) {
     const t = ent.text, c = ent.cls || '';
-    if (/^(?:Sum\s*:|~(?:b\/o|price)\b|(?:Exact|Asking) Price|(?:(?:Physical|Elemental) )?DPS\s*\d)/i.test(t)) break;
+    if (/^(?:Sum\s*:|~(?:b\/o|price)\b|(?:Exact|Asking) Price|(?:(?:Physical|Elemental|Total)\s+)?DPS\s*:?\s*\d)/i.test(t)) break;
     if (/^\+?\d+%?\s+total\s+(?:to\s+|maximum\s+)/i.test(t) || /^[PS]\d{1,2}$/.test(t)) continue;
     if (/^Item Level\s*:/i.test(t)) { ilvl = t; inBody = true; continue; }
     if (/^Requires\b/i.test(t)) { inBody = true; reqs.push(...extractReqLines(t)); continue; }
     if (isPropLineText(t)) { inBody = true; props.push(normalizePropLine(t)); continue; }
     if (/^Unidentified$/i.test(t)) { unid = true; inBody = true; continue; }
     if (/^(?:Twice\s+)?Corrupted$/i.test(t)) { corr = true; inBody = true; continue; }
+    if (/^Mirrored$/i.test(t)) { mirrored = true; inBody = true; continue; }
     if (!inBody) {
-      const mc = mapClass(t);
-      if (mc && hdr.length >= 1 && !/\d/.test(t) && t.length <= 32) { cls = mc; inBody = true; continue; }
+      const exactCls = mapExactClass(t);
+      if (exactCls && hdr.length >= 1) { cls = exactCls; inBody = true; continue; }
       if (hdr.length < 2 && !/^[+-]?\d/.test(t) && !/^(?:Adds|Gain|Grants|Causes|Leeches|Leech|Bonded|Allocates)\b/i.test(t)) { hdr.push(t); continue; }
       inBody = true;
     }
@@ -343,7 +412,7 @@ function parseUniversalRowDom(row) {
   if (!rarity) rarity = hdr.length >= 2 ? 'Rare' : (groups[4].length || groups[2].length) ? 'Magic' : 'Normal';
   return {
     name, base,
-    rawText: buildItemText({ cls, rarity, name, base, props, reqs, socks: qa(row, '.sockets .socket,.left .socket').length, ilvl, groups, unid, corr })
+    rawText: buildItemText({ cls, rarity, name, base, props, reqs, socks: qa(row, '.sockets .socket,.left .socket').length, ilvl, groups, unid, corr, mirrored })
   };
 }
 
@@ -363,7 +432,7 @@ function extractRows() {
     let id = row.getAttribute('data-id') || qs(row, '[data-id]')?.getAttribute('data-id') || row.dataset.pob2rId || '';
     const vueRec = getVueItemRecord(row);
     if (!id && vueRec?.id) id = String(vueRec.id);
-    if (!id) { id = 'p2r_' + (++synthIdx); row.dataset.pob2rId = id; }
+    if (!id) { id = 'p2r_' + (++synthIdx); window.__pob2rSynthIdx = synthIdx; row.dataset.pob2rId = id; }
     let name = '', base = '', rawText = '';
     if (vueRec?.item) {
       name = (vueRec.item.name || vueRec.item.typeLine || vueRec.item.baseType || '').trim();
@@ -402,7 +471,9 @@ function extractRows() {
             ilvl: ilvlEl ? normSpace(ilvlEl.textContent) : '',
             groups,
             unid: Boolean(qs(body, '.unidentified') || qs(row, '.unidentified')),
-            corr: [...qa(body, '.corrupted,.unmet')].some(e => /^(twice\s+)?corrupted$/i.test((e.textContent || '').trim()))
+            corr: [...qa(body, '.corrupted,.unmet')].some(e => /^(twice\s+)?corrupted$/i.test((e.textContent || '').trim())),
+            mirrored: Boolean(qs(body, '.mirrored') || qs(row, '.mirrored'))
+              || [...qa(body, '.unmet,.property,.lc')].some(e => /^mirrored$/i.test((e.textContent || '').trim()))
           });
         }
       }
@@ -412,15 +483,19 @@ function extractRows() {
       if (uni) { name = uni.name; base = uni.base; rawText = uni.rawText; }
     }
     if (!rawText) continue;
-    let priceText = extractPrice(row);
-    if (!priceText && vueRec?.listing?.price) {
-      const vp = vueRec.listing.price;
-      priceText = `${vp.amount || ''} ${vp.currency || ''}`.trim();
+    let priceText = '';
+    if (vueRec?.listing?.price && vueRec.listing.price.amount != null && vueRec.listing.price.currency) {
+      priceText = `${vueRec.listing.price.amount} ${vueRec.listing.price.currency}`.trim();
     }
+    if (!priceText) priceText = extractPrice(row);
     const seller = normSpace(qs(row, '.profile-link')?.textContent) || String(vueRec?.listing?.account?.name || '').trim();
     const ageM = normSpace(qs(row, '.info')?.textContent || row.textContent).match(/listed\s+[^|\n]{2,32}/i);
-    const hasInstant = /instant\s+buyout|travel\s+to\s+hideout|fee:/i.test(row.textContent || '');
-    const statusTxt = normSpace(qs(row, '.status')?.textContent || (hasInstant ? 'Instant Buyout' : 'Online'));
+    const hasInstant = Boolean(vueRec?.listing?.method === 'instant' || vueRec?.listing?.fee != null)
+      || /instant\s+buyout|travel\s+to\s+hideout|fee:/i.test(row.textContent || '');
+    const domStatus = normSpace(qs(row, '.status')?.textContent);
+    const vueOnline = vueRec?.listing?.account?.online;
+    const statusTxt = hasInstant ? 'Instant Buyout'
+      : (domStatus || (vueOnline ? (vueOnline.status === 'afk' ? 'AFK' : 'Online') : 'Online'));
     rowMap.set(id, { row, raw_text: rawText });
     out.push({ id, name, base, price_text: priceText, seller, age_text: ageM ? ageM[0].trim() : '', online_status: statusTxt, raw_text: rawText });
   }
@@ -434,19 +509,23 @@ if (!drawer) {
   document.body.appendChild(drawer);
 }
 
-const savedDiv = +localStorage.getItem('pob2r_div_rate');
+const rawSavedDiv = lsGet('pob2r_div_rate');
+const savedDiv = rawSavedDiv != null && rawSavedDiv !== '' ? +rawSavedDiv : NaN;
+const hasSavedDiv = Number.isFinite(savedDiv) && savedDiv > 0;
 const state = {
-  focus: localStorage.getItem('pob2r_focus') || 'auto',
-  sort: localStorage.getItem('pob2r_sort') || 'overall',
+  focus: lsGet('pob2r_focus') || 'auto',
+  sort: lsGet('pob2r_sort') || 'overall',
   freshOnly: false,
-  q20: localStorage.getItem('pob2r_q20') === '1',
-  divRate: (Number.isFinite(savedDiv) && savedDiv > 0) ? savedDiv : DEFAULT_DIV_RATE,
+  q20: lsGet('pob2r_q20') === '1',
+  hasCustomDivRate: hasSavedDiv,
+  divRate: hasSavedDiv ? savedDiv : DEFAULT_DIV_RATE,
   autoWatch: false,
   observer: null,
   watchTimer: null,
   divTimer: null,
   reqSeq: 0,
   aborter: null,
+  deltaAborter: null,
   fetchingFull: false,
   fetchingDelta: false,
   evaluatedById: new Map(),
@@ -460,12 +539,16 @@ function stopAutoWatch() {
   state.autoWatch = false;
   if (state.watchTimer) { clearTimeout(state.watchTimer); state.watchTimer = null; }
   if (state.observer) { state.observer.disconnect(); state.observer = null; }
+  if (state.deltaAborter) { try { state.deltaAborter.abort(); } catch (_) {} state.deltaAborter = null; }
+  state.fetchingDelta = false;
 }
 
 function cleanup() {
+  state.reqSeq++;
   stopAutoWatch();
   if (state.divTimer) { clearTimeout(state.divTimer); state.divTimer = null; }
   if (state.aborter) { try { state.aborter.abort(); } catch (_) {} state.aborter = null; }
+  state.fetchingFull = false;
 }
 window.__pob2rCleanup = cleanup;
 
@@ -534,8 +617,9 @@ function scoreSlotOption(opt, raw, focusLow, sort, divRate) {
   const effPriceEx = (p.price_raw_divines != null && +p.price_raw_divines > 0)
     ? Math.round(+p.price_raw_divines * divRate * 100) / 100
     : (p.price_exalt ?? raw.price_exalt);
-  const valueScore = unusable ? -1000
-    : (score > 0 ? r1(score / Math.pow(Math.max(0.5, effPriceEx != null ? +effPriceEx : 1), 0.65)) : score);
+  const hasPrice = effPriceEx != null && Number.isFinite(+effPriceEx) && +effPriceEx > 0;
+  const valueScore = (unusable || !hasPrice) ? -1000
+    : (score > 0 ? r2(score / Math.pow(Math.max(0.5, +effPriceEx), 0.65)) : score);
   const lifeDiff = +(opt.life_diff ?? raw.life_diff ?? 0);
 
   let tk, skey;
@@ -571,7 +655,7 @@ function computeRankedItems() {
     const p0 = raw.base_score_parts || {};
     const freshness = safeFresh(p0.freshness || raw.freshness);
     const ageHours = p0.age_hours ?? raw.age_hours;
-    if (state.freshOnly && (freshness === 'AFK' || (ageHours != null && ageHours > 24.5 && freshness !== 'INSTANT'))) continue;
+    if (state.freshOnly && (freshness === 'AFK' || freshness === 'OFFLINE' || (ageHours != null && ageHours > 24.5 && freshness !== 'INSTANT'))) continue;
 
     const cands = (Array.isArray(raw.slot_options) && raw.slot_options.length > 1) ? raw.slot_options : [raw];
     let best = null;
@@ -593,16 +677,21 @@ function computeRankedItems() {
   const vc = viable.length;
   const topKey = vc ? viable[0]._tierKey : -Infinity;
   let ruKey = null;
-  for (let i = 1; i < vc; i++) if (viable[i]._tierKey < topKey * 0.95) { ruKey = viable[i]._tierKey; break; }
+  if (topKey > 0) {
+    for (let i = 1; i < vc; i++) if (viable[i]._tierKey < topKey * 0.95) { ruKey = viable[i]._tierKey; break; }
+  }
   if (ruKey == null && vc > 1) ruKey = viable[1]._tierKey;
 
   const sCap = Math.min(5, Math.max(1, Math.ceil(vc * 0.16)));
   const aCap = sCap + Math.min(10, Math.max(1, Math.ceil(vc * 0.25)));
   const bCap = aCap + Math.min(18, Math.max(1, Math.ceil(vc * 0.35)));
-  const sBand = Math.max(Math.abs(Number.isFinite(topKey) ? topKey : 0) * 0.20, 10);
+  const sBand = (topKey > 0 && topKey < 1)
+    ? Math.max(topKey * 0.25, 0.01)
+    : Math.max(Math.abs(Number.isFinite(topKey) ? topKey : 0) * 0.20, 10);
+  const sFloor = topKey <= 0 ? Infinity : (topKey < 1 ? Math.max(topKey - sBand, topKey * 0.5) : Math.max(topKey - sBand, 1));
 
   const isGod = (it, pi, k) => {
-    if (pi > 2 || +(it.base_score_parts?.blocker_penalty || 0) > 0) return false;
+    if (pi > 2 || +(it.base_score_parts?.blocker_penalty || 0) > 0 || it.score <= 0 || k <= 0) return false;
     if (pi === 2 && k < topKey * 0.95) return false;
     const strong = sort === 'dps' ? it.dps_pct >= 20
       : sort === 'ehp' ? (it.ehp_inf || it.ehp_pct >= 22)
@@ -618,7 +707,7 @@ function computeRankedItems() {
   for (let i = 0; i < vc; i++) {
     const it = viable[i], pi = i + 1;
     it.tier = isGod(it, pi, it._tierKey) ? 'GOD'
-      : (pi <= sCap && it._tierKey >= Math.max(topKey - sBand, 1)) ? 'S'
+      : (pi <= sCap && it._tierKey >= sFloor) ? 'S'
       : (pi <= aCap && it._tierKey >= 0) ? 'A'
       : pi <= bCap ? 'B' : 'C';
   }
@@ -648,6 +737,10 @@ function stampInlineBadges(items) {
 function syncFocusOptions() {
   const sel = qs(drawer, '#p2r-focus');
   if (!sel) return;
+  if (state.focus !== 'auto' && state.focus !== 'combo' && state.focus !== 'ehp' && !state.availableSkills.has(state.focus)) {
+    state.focus = 'auto';
+    lsSet('pob2r_focus', 'auto');
+  }
   const opts = [`<option value="auto"${state.focus === 'auto' ? ' selected' : ''}>Focus: Main (${esc(state.meta.main_skill || 'Auto')})</option>`];
   for (const s of [...state.availableSkills].sort((a, b) => a.localeCompare(b))) {
     opts.push(`<option value="${esc(s)}"${state.focus === s ? ' selected' : ''}>Skill: ${esc(s)}</option>`);
@@ -693,17 +786,24 @@ function ensureShell() {
 
   qs(drawer, '#p2r-close').onclick = () => { cleanup(); drawer.remove(); qa(document, '.p2r-inline-badge').forEach(n => n.remove()); };
   qs(drawer, '#p2r-rescan').onclick = () => runFullRank();
-  qs(drawer, '#p2r-focus').onchange = e => { state.focus = e.target.value; localStorage.setItem('pob2r_focus', state.focus); recomputeAndRender(); };
-  qa(drawer, '.p2r-pill[data-s]').forEach(b => { b.onclick = () => { state.sort = b.dataset.s; localStorage.setItem('pob2r_sort', state.sort); recomputeAndRender(); }; });
+  qs(drawer, '#p2r-focus').onchange = e => { state.focus = e.target.value; lsSet('pob2r_focus', state.focus); recomputeAndRender(); };
+  qa(drawer, '.p2r-pill[data-s]').forEach(b => { b.onclick = () => { state.sort = b.dataset.s; lsSet('pob2r_sort', state.sort); recomputeAndRender(); }; });
   qs(drawer, '#p2r-fresh').onclick = () => { state.freshOnly = !state.freshOnly; recomputeAndRender(); };
-  qs(drawer, '#p2r-q20').onclick = () => { state.q20 = !state.q20; localStorage.setItem('pob2r_q20', state.q20 ? '1' : '0'); syncControlStates(); runFullRank(); };
+  qs(drawer, '#p2r-q20').onclick = () => { state.q20 = !state.q20; lsSet('pob2r_q20', state.q20 ? '1' : '0'); syncControlStates(); runFullRank(); };
   qs(drawer, '#p2r-auto').onclick = () => { state.autoWatch ? stopAutoWatch() : startAutoWatch(); syncControlStates(); updateMetaLine(); };
   const divIn = qs(drawer, '#p2r-div-rate');
   divIn.oninput = () => {
-    const v = +divIn.value;
+    const raw = divIn.value.trim();
+    if (!raw) {
+      state.hasCustomDivRate = false;
+      lsDel('pob2r_div_rate');
+      return;
+    }
+    const v = +raw;
     if (Number.isFinite(v) && v > 0) {
       state.divRate = v;
-      localStorage.setItem('pob2r_div_rate', String(v));
+      state.hasCustomDivRate = true;
+      lsSet('pob2r_div_rate', String(v));
       if (state.divTimer) clearTimeout(state.divTimer);
       state.divTimer = setTimeout(() => { state.divTimer = null; recomputeAndRender(); }, 250);
     }
@@ -785,6 +885,11 @@ function ingestServerResponse(data, replaceAll, totalElapsedMs) {
   if (totalElapsedMs != null) state.meta.elapsed_ms = Math.round(totalElapsedMs);
   else if (data.elapsed_ms != null) state.meta.elapsed_ms = data.elapsed_ms;
   if (data.bookmarklet_version != null) state.meta.bookmarklet_version = data.bookmarklet_version;
+  if (!state.hasCustomDivRate && Number.isFinite(+data.divine_exalt_rate) && +data.divine_exalt_rate > 0) {
+    state.divRate = +data.divine_exalt_rate;
+    const divIn = qs(drawer, '#p2r-div-rate');
+    if (divIn && document.activeElement !== divIn) divIn.value = String(r2(state.divRate));
+  }
   for (const s of data.available_skills || []) if (s) state.availableSkills.add(s);
   for (const it of data.items || []) if (it?.id) state.evaluatedById.set(it.id, it);
   syncFocusOptions();
@@ -800,16 +905,22 @@ async function sendRankBatches(items, seq, replaceFirst, isAuto) {
     updateMetaLine(isAuto
       ? (items.length > BATCH_SIZE ? `+${done}/${items.length} new…` : `+${items.length} new…`)
       : `Evaluating ${items.length > BATCH_SIZE ? done + '/' : ''}${items.length} listings${state.q20 ? ' (Q20+R)' : ''}…`);
+    const payload = { client_id: CLIENT_ID, focus_skill: state.focus, sort_by: state.sort, fresh_only: false, normalize_q20: state.q20, items: chunk };
+    if (state.hasCustomDivRate) payload.divine_exalt_rate = state.divRate;
+    const sig = isAuto ? state.deltaAborter?.signal : state.aborter?.signal;
     const r = await fetch(API + '/rank', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: state.aborter?.signal,
-      body: JSON.stringify({ focus_skill: state.focus, sort_by: state.sort, fresh_only: false, normalize_q20: state.q20, divine_exalt_rate: state.divRate, items: chunk })
+      signal: sig,
+      body: JSON.stringify(payload)
     });
     let data = null;
     try { data = await r.json(); } catch (_) {}
     if (seq !== state.reqSeq || (isAuto && !state.autoWatch)) return false;
-    if (data?.cancelled) return false;
+    if (data?.cancelled) {
+      updateMetaLine(data.reason === 'build_changed' ? 'Build changed — click ↻ Re-scan' : 'Cancelled — click ↻ Re-scan');
+      return false;
+    }
     if (!r.ok || !data?.ok) {
       const err = new Error(data?.error || ('HTTP ' + r.status));
       err.httpStatus = r.status;
@@ -824,6 +935,7 @@ async function sendRankBatches(items, seq, replaceFirst, isAuto) {
 async function runFullRank() {
   const seq = ++state.reqSeq;
   if (state.aborter) { try { state.aborter.abort(); } catch (_) {} }
+  if (state.deltaAborter) { try { state.deltaAborter.abort(); } catch (_) {} state.deltaAborter = null; }
   state.aborter = new AbortController();
   state.fetchingFull = true;
   state.fetchingDelta = false;
@@ -877,23 +989,33 @@ async function scanNewRows() {
   const delta = extractRows().filter(it => !state.evaluatedById.has(it.id));
   if (!delta.length) { if (pruned) recomputeAndRender(); return; }
   const seq = state.reqSeq;
+  if (state.deltaAborter) { try { state.deltaAborter.abort(); } catch (_) {} }
+  const aborter = new AbortController();
+  state.deltaAborter = aborter;
   state.fetchingDelta = true;
   try {
     await sendRankBatches(delta, seq, false, true);
   } catch (e) {
     if (e?.name !== 'AbortError') updateMetaLine(e?.httpStatus ? ('Auto-scan HTTP ' + e.httpStatus) : 'Auto-scan error');
   } finally {
-    state.fetchingDelta = false;
+    if (state.deltaAborter === aborter) {
+      state.deltaAborter = null;
+      state.fetchingDelta = false;
+    }
   }
 }
 
 function startAutoWatch() {
   stopAutoWatch();
   state.autoWatch = true;
-  const root = qs(document, '.resultset,.results') || document.body;
+  const root = qs(document, '#trade,.trade-app') || document.body;
   state.observer = new MutationObserver(muts => {
     if (!state.autoWatch || stamping) return;
-    if (!muts.some(m => [...m.addedNodes, ...m.removedNodes].some(n => !isOwnNode(n)))) return;
+    const relevant = muts.some(m =>
+      !isInsideDrawer(m.target)
+      && [...m.addedNodes, ...m.removedNodes].some(isRelevantMutationNode)
+    );
+    if (!relevant) return;
     if (state.watchTimer) clearTimeout(state.watchTimer);
     state.watchTimer = setTimeout(scanNewRows, 450);
   });

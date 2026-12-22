@@ -38,21 +38,32 @@ pub(crate) fn pick_dps(m: &HashMap<String, f64>) -> (String, f64) {
 }
 
 pub(crate) fn min_ele_max_hit(m: &HashMap<String, f64>) -> f64 {
-    let f = stat(m, "FireMaximumHitTaken");
-    let c = stat(m, "ColdMaximumHitTaken");
-    let l = stat(m, "LightningMaximumHitTaken");
-    f.min(c).min(l)
+    let mut best: Option<f64> = None;
+    for k in [
+        "FireMaximumHitTaken",
+        "ColdMaximumHitTaken",
+        "LightningMaximumHitTaken",
+    ] {
+        let v = stat(m, k);
+        if v > 0.0 && v < INF_SENTINEL {
+            best = Some(best.map_or(v, |b| b.min(v)));
+        }
+    }
+    best.unwrap_or(0.0)
 }
 
 pub(crate) fn worst_max_hit(m: &HashMap<String, f64>) -> f64 {
-    let p = stat(m, "PhysicalMaximumHitTaken");
-    let e = min_ele_max_hit(m);
-    let ch = stat(m, "ChaosMaximumHitTaken");
-    let mut w = p.min(e);
-    if ch > 0.0 && ch < INF_SENTINEL {
-        w = w.min(ch);
+    let mut best: Option<f64> = None;
+    for v in [
+        stat(m, "PhysicalMaximumHitTaken"),
+        min_ele_max_hit(m),
+        stat(m, "ChaosMaximumHitTaken"),
+    ] {
+        if v > 0.0 && v < INF_SENTINEL {
+            best = Some(best.map_or(v, |b| b.min(v)));
+        }
     }
-    w
+    best.unwrap_or(0.0)
 }
 
 pub(crate) fn avg_ele_armour(m: &HashMap<String, f64>) -> f64 {
@@ -109,8 +120,8 @@ pub(crate) fn evaluate_slot(
         0.0
     };
 
-    // Only sum genuine DPS skills (prefer FullDPS-flagged if multiple are marked, else non-travel DPS skills)
-    let has_full_dps_skills = skills.iter().filter(|s| s.include_in_full_dps).count() > 1;
+    // Only sum genuine DPS skills (prefer FullDPS-flagged if any are marked, else non-travel DPS skills)
+    let has_full_dps_skills = skills.iter().any(|s| s.include_in_full_dps);
     let rot_skills: Vec<&SkillDelta> = skills
         .iter()
         .filter(|s| {
@@ -484,6 +495,7 @@ pub(crate) fn evaluate_slot(
         new_stats: new,
         unequips_offhand,
         potential: None,
+        tier_report: None,
     }
 }
 
@@ -917,9 +929,14 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
     let Some(best) = res.slots.get(res.best_slot_index) else {
         return String::new();
     };
+    let headline_badge = best
+        .tier_report
+        .as_ref()
+        .map(|tr| tr.label.as_str())
+        .unwrap_or(best.badge.as_str());
     let mut md = format!(
         "# {} [{}] — {}\n\n_{:.1} ms · {} (Lv {} {}) vs {} · Preset: {}_\n\n",
-        best.badge,
+        headline_badge,
         best.slot,
         if res.item_header.name.is_empty() {
             &res.item_meta.item_name
@@ -933,6 +950,34 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
         best.equipped_name,
         res.preset_name,
     );
+    if let Some(tr) = &best.tier_report {
+        md.push_str(&format!(
+            "**Tier:** {} (`{}` · net {:+.1} · slot share {:.0}% · {})\n",
+            tr.label, tr.tier_code, tr.net_score, tr.slot_leverage_pct, tr.archetype
+        ));
+        md.push_str(&format!(
+            "- **Mapping:** {} {} ({:+.1}) — {}\n- **Bossing:** {} {} ({:+.1}) — {}\n- **Tankiness:** {} {} ({:+.1}) — {}\n",
+            tr.mapping.symbol,
+            tr.mapping.grade,
+            tr.mapping.score,
+            tr.mapping.summary,
+            tr.bossing.symbol,
+            tr.bossing.grade,
+            tr.bossing.score,
+            tr.bossing.summary,
+            tr.tankiness.symbol,
+            tr.tankiness.grade,
+            tr.tankiness.score,
+            tr.tankiness.summary,
+        ));
+        if let Some(note) = &tr.tradeoff_note {
+            md.push_str(&format!("- **Trade-off:** {note}\n"));
+        }
+        if let Some(pot_lbl) = &tr.potential_tier_label {
+            md.push_str(&format!("- **Potential Tier:** {pot_lbl}\n"));
+        }
+        md.push('\n');
+    }
     if let Some(pot) = &best.potential {
         md.push_str(&format!(
             "**Potential ({}):** DPS {:+.1}% · EHP {:+.1}%\n\n",
@@ -1040,5 +1085,58 @@ mod tests {
             .blockers
             .iter()
             .any(|b| b.contains("Uncaps resist") && b.contains("Fire 77%/80%")));
+    }
+
+    #[test]
+    fn min_ele_max_hit_ignores_zero_and_inf_sentinel_and_markdown_renders_tier() {
+        let mut m = HashMap::new();
+        m.insert("FireMaximumHitTaken".into(), 1e15);
+        m.insert("ColdMaximumHitTaken".into(), 0.0);
+        m.insert("LightningMaximumHitTaken".into(), 9200.0);
+        assert_eq!(min_ele_max_hit(&m), 9200.0);
+        assert_eq!(worst_max_hit(&m), 9200.0);
+
+        let slot = SlotEvaluation {
+            slot: "Ring 1".into(),
+            equipped_name: "Old Ring".into(),
+            badge: "▲ UPGRADE".into(),
+            tier_report: Some(UpgradeTierReport {
+                tier_code: "U3".into(),
+                label: "▲▲ MAJOR UPGRADE".into(),
+                net_score: 15.2,
+                archetype: "Armour".into(),
+                slot_leverage_pct: 24.0,
+                mapping: AxisGrade {
+                    score: 12.0,
+                    grade: "Up".into(),
+                    symbol: "▲▲".into(),
+                    summary: "+15% Clear DPS".into(),
+                },
+                bossing: AxisGrade {
+                    score: 18.0,
+                    grade: "Major+".into(),
+                    symbol: "▲▲▲".into(),
+                    summary: "+18% ST DPS".into(),
+                },
+                tankiness: AxisGrade {
+                    score: 4.0,
+                    grade: "Slight+".into(),
+                    symbol: "▲".into(),
+                    summary: "+5% Max Hit".into(),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let res = ComparisonResult {
+            ok: true,
+            best_slot_index: 0,
+            slots: vec![slot],
+            ..Default::default()
+        };
+        let md = render_markdown(&res);
+        assert!(md.contains("▲▲ MAJOR UPGRADE"));
+        assert!(md.contains("**Mapping:**"));
+        assert!(md.contains("`U3`"));
     }
 }

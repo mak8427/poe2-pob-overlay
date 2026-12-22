@@ -66,7 +66,7 @@ done
 printf '\n%spoe2-pob-overlay uninstaller%s\n\n' "$C_BOLD" "$C_RESET"
 
 # 1. Stop and disable systemd user service
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   if systemctl --user is-active --quiet "$SERVICE_NAME" 2>/dev/null \
      || systemctl --user is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
     info "Stopping and disabling $SERVICE_NAME..."
@@ -80,7 +80,7 @@ info "Removing installed files..."
 if [[ -f "$SERVICE_PATH" ]]; then
   rm -f "$SERVICE_PATH"
   ok "Removed $SERVICE_PATH"
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     systemctl --user daemon-reload >/dev/null 2>&1 || true
   fi
 fi

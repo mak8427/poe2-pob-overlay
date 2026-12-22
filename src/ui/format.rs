@@ -1,3 +1,4 @@
+use crate::price::SellDecision;
 use crate::types::{ComparisonResult, PriceEstimate, SkillDelta, SlotEvaluation, StatDeltas};
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Grid, Label, Orientation, PolicyType, ScrolledWindow};
@@ -44,10 +45,23 @@ pub(crate) fn fmt_pct(v: f64) -> String {
     }
 }
 
+pub(crate) fn fmt_signed(delta: f64, decimals: usize, eps: f64, suffix: &str) -> String {
+    let v = clean_zero(delta, eps);
+    if v > 0.0 {
+        format!("+{v:.decimals$}{suffix}")
+    } else if v < 0.0 {
+        format!("{v:.decimals$}{suffix}")
+    } else {
+        format!("{:.decimals$}{suffix}", 0.0)
+    }
+}
+
 pub(crate) fn fmt_diff(delta: f64, suffix: &str, pct: Option<f64>) -> String {
     let delta = clean_zero(delta, 0.05);
     let sign = if delta > 0.0 { "+" } else { "" };
-    let base = if delta.abs() >= 10_000.0 {
+    let base = if delta.abs() >= 1_000_000.0 {
+        format!("{sign}{:.2}M{suffix}", delta / 1_000_000.0)
+    } else if delta.abs() >= 10_000.0 {
         format!("{sign}{:.1}k{suffix}", delta / 1000.0)
     } else if delta.abs() >= 10.0 || (delta - delta.round()).abs() < 0.05 {
         format!("{sign}{:.0}{suffix}", delta)
@@ -88,16 +102,12 @@ pub(crate) fn slot_family(slot: &str) -> &str {
         || s.eq_ignore_ascii_case("Ring")
     {
         "Ring"
-    } else if s.eq_ignore_ascii_case("Weapon 1")
-        || s.eq_ignore_ascii_case("Weapon 2")
-        || s.eq_ignore_ascii_case("Weapon 1 Swap")
-        || s.eq_ignore_ascii_case("Weapon 2 Swap")
-    {
-        "Weapon"
+    } else if s.eq_ignore_ascii_case("Weapon 1") || s.eq_ignore_ascii_case("Weapon 1 Swap") {
+        "Weapon 1"
+    } else if s.eq_ignore_ascii_case("Weapon 2") || s.eq_ignore_ascii_case("Weapon 2 Swap") {
+        "Weapon 2"
     } else if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("charm ")) {
         "Charm"
-    } else if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("flask ")) {
-        "Flask"
     } else {
         s
     }
@@ -128,6 +138,25 @@ pub(crate) fn item_display_name(res: &ComparisonResult) -> String {
         title = format!("{title} · {}", res.item_header.base);
     }
     title
+}
+
+/// PoE 2 Trade tooltip header lines: `(item name, Some(base type))` for named Rare / Unique
+/// items (two-line stacked plate), or `(name, None)` when the base is empty, identical, or
+/// already part of the name (Magic / Currency / Normal → single centered line).
+pub(crate) fn item_title_lines(res: &ComparisonResult) -> (String, Option<String>) {
+    let name = if !res.item_header.name.trim().is_empty() {
+        res.item_header.name.trim().to_string()
+    } else {
+        res.item_meta.item_name.trim().to_string()
+    };
+    let base = res.item_header.base.trim();
+    if base.is_empty() || name.to_lowercase().contains(&base.to_lowercase()) {
+        return (name, None);
+    }
+    if name.is_empty() {
+        return (base.to_string(), None);
+    }
+    (name, Some(base.to_string()))
 }
 
 /// Format an Exalt-denominated market value cleanly (e.g. `18 Ex`, `3.5 Ex`, `0.25 Ex`, `2.4 Div`, `120 Div`).
@@ -226,16 +255,46 @@ pub(crate) fn format_price_range(quick_ex: f64, patient_ex: f64, divine_ex_rate:
 
 /// True when an equippable item is bad/unusable for the user's build yet valuable (`>= 30 Ex`),
 /// triggering the prominent `💰 SELL!` callout so it isn't accidentally vendored.
+#[cfg(test)]
 pub(crate) fn is_sell_callout(
     price_only: bool,
     decision: Option<&str>,
     p: &PriceEstimate,
 ) -> bool {
+    is_sell_callout_threshold(price_only, decision, p, 30.0)
+}
+
+/// True when an equippable item is bad/unusable for the user's build yet valuable
+/// (`>= threshold_ex`), triggering the prominent `💰 SELL!` callout.
+pub(crate) fn is_sell_callout_threshold(
+    price_only: bool,
+    decision: Option<&str>,
+    p: &PriceEstimate,
+    threshold_ex: f64,
+) -> bool {
+    let thresh = if threshold_ex.is_finite() && threshold_ex > 0.0 {
+        threshold_ex
+    } else {
+        30.0
+    };
     !price_only
         && matches!(decision, Some("bad" | "unusable"))
         && p.ok
         && !p.loading
-        && p.fair_ex >= 30.0
+        && p.fair_ex.is_finite()
+        && p.fair_ex >= thresh
+}
+
+/// Concise UI hint explaining the active dynamic `SELL!` threshold
+/// (e.g. `"Gear ~12 Div · Balanced ≥115 Ex"` or `"Manual ≥50 Ex"`).
+pub(crate) fn format_sell_threshold_hint(sd: &SellDecision, divine_ex_rate: f64) -> String {
+    let thresh_str = format_price_ex(sd.threshold_ex, divine_ex_rate);
+    if sd.wealth_ex.is_finite() && sd.wealth_ex > 0.0 {
+        let gear_str = format_price_ex(sd.wealth_ex, divine_ex_rate);
+        format!("Gear ~{gear_str} · {} ≥{thresh_str}", sd.strictness_label)
+    } else {
+        format!("{} ≥{thresh_str}", sd.strictness_label)
+    }
 }
 
 pub(crate) fn format_age_hours(age_hours: f64) -> String {
@@ -263,6 +322,54 @@ pub(crate) fn decision_of(eval: &SlotEvaluation) -> &'static str {
             "DOWNGRADE" | "MIXED_DOWN" => "bad",
             _ => "analyze",
         },
+    }
+}
+
+/// True when the item is a locked future upgrade (`🔒`, e.g. higher required level) that should be
+/// stashed for later rather than vendored or flagged `SELL!`.
+pub(crate) fn is_locked_future_upgrade(eval: &SlotEvaluation) -> bool {
+    eval.tier_report
+        .as_ref()
+        .is_some_and(|t| t.label.starts_with('🔒'))
+}
+
+/// Canonical UI decision derived from `tier_report` when present (single source of truth across
+/// verdict band colors, `Equip` highlight, and `SELL!` eligibility), falling back to
+/// `decision_of(eval)` when `tier_report` is absent (e.g. `[VS]` diff mode).
+pub(crate) fn canonical_decision(eval: &SlotEvaluation) -> &'static str {
+    if let Some(tr) = &eval.tier_report {
+        if tr.label.starts_with('🔒') {
+            return "massive";
+        }
+        return match tr.tier_code.as_str() {
+            "U4" | "U3" | "U2" => "good",
+            "U1" | "SIDE" => "analyze",
+            "D1" | "D2" | "D3" => "bad",
+            "BLOCKED" => "unusable",
+            _ => decision_of(eval),
+        };
+    }
+    decision_of(eval)
+}
+
+/// Visual CSS decision class suffix for the verdict band (`U4` and locked future upgrades `🔒`
+/// get antique-gold `massive`; all other tiers follow `canonical_decision`).
+pub(crate) fn visual_decision(eval: &SlotEvaluation) -> &'static str {
+    if let Some(tr) = &eval.tier_report
+        && (tr.label.starts_with('🔒') || tr.tier_code == "U4")
+    {
+        return "massive";
+    }
+    canonical_decision(eval)
+}
+
+/// Decision passed into `SELL!` callout checks: always derived from the item's own `raw_eval`
+/// (never from a `[VS]` diff), and suppressed (`None`) on locked future upgrades (`🔒`).
+pub(crate) fn sell_decision_of(raw_eval: &SlotEvaluation) -> Option<&'static str> {
+    if is_locked_future_upgrade(raw_eval) {
+        None
+    } else {
+        Some(canonical_decision(raw_eval))
     }
 }
 
@@ -331,7 +438,7 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
     }
     let spd_d = d.new_speed - d.old_speed;
     if spd_d.abs() >= 0.02 {
-        v.push((70, "Atk/Cast Rate".into(), format!("{spd_d:+.2}/s"), tone(spd_d)));
+        v.push((70, "Atk/Cast Rate".into(), fmt_signed(spd_d, 2, 0.005, "/s"), tone(spd_d)));
     }
     if d.block.abs() >= 0.5 {
         v.push((66, "Block".into(), fmt_diff(d.block, "%", None), tone(d.block)));
@@ -344,11 +451,11 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
     }
     let crit_d = d.new_crit - d.old_crit;
     if crit_d.abs() >= 0.2 {
-        v.push((52, "Crit Chance".into(), format!("{crit_d:+.1}%"), tone(crit_d)));
+        v.push((52, "Crit Chance".into(), fmt_signed(crit_d, 1, 0.05, "%"), tone(crit_d)));
     }
     let cm_d = d.new_crit_multi - d.old_crit_multi;
     if cm_d.abs() >= 1.0 {
-        v.push((48, "Crit Damage".into(), format!("{cm_d:+.0}%"), tone(cm_d)));
+        v.push((48, "Crit Damage".into(), fmt_signed(cm_d, 0, 0.5, "%"), tone(cm_d)));
     }
     for (lbl, nv, dv, breq) in [
         ("Strength", d.new_str, d.str_delta, d.build_req_str),
@@ -364,7 +471,7 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
     }
     let lr_d = d.new_life_regen - d.old_life_regen;
     if lr_d.abs() >= 1.0 {
-        v.push((36, "Life Regen".into(), format!("{lr_d:+.1}/s"), tone(lr_d)));
+        v.push((36, "Life Regen".into(), fmt_signed(lr_d, 1, 0.05, "/s"), tone(lr_d)));
     }
     if d.light_radius_pct.abs() >= 0.5 {
         v.push((26, "Light Radius".into(), fmt_diff(d.light_radius_pct, "%", None), tone(d.light_radius_pct)));
@@ -628,13 +735,15 @@ pub(crate) fn diff_eval_vs_baseline(
         .collect();
 
     let score_diff = eval_b.score - eval_a.score;
-    let (decision, verdict, badge) = if decision_of(eval_b) == "unusable" {
+    let a_unusable = decision_of(eval_a) == "unusable" || canonical_decision(eval_a) == "unusable";
+    let b_unusable = decision_of(eval_b) == "unusable" || canonical_decision(eval_b) == "unusable";
+    let (decision, verdict, badge) = if b_unusable {
         (
             "unusable".to_string(),
             eval_b.verdict.clone(),
             eval_b.badge.clone(),
         )
-    } else if score_diff > 1.5 {
+    } else if a_unusable || score_diff > 1.5 {
         (
             "good".to_string(),
             "UPGRADE".to_string(),
@@ -689,7 +798,17 @@ pub(crate) fn diff_eval_vs_baseline(
         }
     }
     let takeaway = match decision.as_str() {
+        "unusable" if a_unusable => {
+            format!("Neither B nor A ({a_label}) can be equipped")
+        }
         "unusable" => format!("B cannot be used — keep {a_label}"),
+        "good" if a_unusable => {
+            if parts.is_empty() {
+                format!("B beats A ({a_label} is unusable)")
+            } else {
+                format!("B beats A ({a_label} is unusable): {}", parts.join(", "))
+            }
+        }
         "good" => {
             if parts.is_empty() {
                 format!("B beats A ({a_label})")
@@ -722,6 +841,8 @@ pub(crate) fn diff_eval_vs_baseline(
     out.skills = skills;
     out.advice = vec![takeaway];
     out.potential = None;
+    out.tier_report = None;
+    out.blockers.retain(|b| b.starts_with('!'));
     out
 }
 
@@ -841,6 +962,42 @@ pub(crate) fn make_kpi(label: &str, value: &str, sub: &str, tone: &str, first: b
 mod tests {
     use super::*;
 
+    fn header_res(name: &str, base: &str) -> ComparisonResult {
+        let mut r = ComparisonResult::default();
+        r.item_header.name = name.to_string();
+        r.item_header.base = base.to_string();
+        r
+    }
+
+    #[test]
+    fn title_lines_stack_name_over_base_like_trade_tooltips() {
+        assert_eq!(
+            item_title_lines(&header_res("Storm Emblem", "Effigial Tower Shield")),
+            ("Storm Emblem".to_string(), Some("Effigial Tower Shield".to_string()))
+        );
+        assert_eq!(
+            item_title_lines(&header_res("Divine Orb", "Divine Orb")),
+            ("Divine Orb".to_string(), None)
+        );
+        assert_eq!(
+            item_title_lines(&header_res("Shocking Ruby Ring of the Fox", "Ruby Ring")),
+            ("Shocking Ruby Ring of the Fox".to_string(), None)
+        );
+        assert_eq!(
+            item_title_lines(&header_res("Exalted Orb", "")),
+            ("Exalted Orb".to_string(), None)
+        );
+        assert_eq!(
+            item_title_lines(&header_res("", "Gold Ring")),
+            ("Gold Ring".to_string(), None)
+        );
+        // Flat display name keeps the legacy "Name · Base" form for history / VS labels.
+        assert_eq!(
+            item_display_name(&header_res("Storm Emblem", "Effigial Tower Shield")),
+            "Storm Emblem · Effigial Tower Shield"
+        );
+    }
+
     #[test]
     fn clean_zero_clamps_eps_and_non_finite() {
         assert_eq!(clean_zero(0.04, 0.05), 0.0);
@@ -859,6 +1016,13 @@ mod tests {
         assert_eq!(fmt_diff(12_500.0, "", Some(15.2)), "+12.5k (+15.2%)");
         assert_eq!(fmt_diff(-1_200.0, "", Some(-4.5)), "-1200 (-4.5%)");
         assert_eq!(fmt_diff(2.5, "%", None), "+2.5%");
+        assert_eq!(fmt_diff(1_500_000.0, "", None), "+1.50M");
+        assert_eq!(fmt_diff(-2_350_000.0, "", Some(-12.5)), "-2.35M (-12.5%)");
+        assert_eq!(fmt_signed(0.0, 1, 0.05, "%"), "0.0%");
+        assert_eq!(fmt_signed(-0.02, 1, 0.05, "%"), "0.0%");
+        assert_eq!(fmt_signed(0.004, 2, 0.005, "/s"), "0.00/s");
+        assert_eq!(fmt_signed(0.25, 2, 0.005, "/s"), "+0.25/s");
+        assert_eq!(fmt_signed(-3.0, 0, 0.5, ""), "-3");
     }
 
     #[test]
@@ -886,14 +1050,101 @@ mod tests {
         assert!(slots_compatible("Helmet", "Helmet"));
         assert!(slots_compatible("Ring 1", "Ring 2"));
         assert!(slots_compatible("Ring 2", "Ring 1"));
-        assert!(slots_compatible("Weapon 1", "Weapon 2"));
         assert!(slots_compatible("Weapon 1", "Weapon 1 Swap"));
+        assert!(slots_compatible("Weapon 2", "Weapon 2 Swap"));
+        assert!(!slots_compatible("Weapon 1", "Weapon 2"));
+        assert!(!slots_compatible("Weapon 1 Swap", "Weapon 2 Swap"));
+        assert!(!slots_compatible("Flask 1", "Flask 2"));
+        assert!(slots_compatible("Flask 1", "Flask 1"));
+        assert!(slots_compatible("Charm 1", "Charm 2"));
         assert!(!slots_compatible("Ring 2", "Boots"));
         assert!(!slots_compatible("Helmet", "Gloves"));
         assert!(!slots_compatible("Weapon 1", "Body Armour"));
         assert_eq!(slot_family("Ring 2"), "Ring");
-        assert_eq!(slot_family("Weapon 1"), "Weapon");
+        assert_eq!(slot_family("Weapon 1"), "Weapon 1");
+        assert_eq!(slot_family("Weapon 2"), "Weapon 2");
+        assert_eq!(slot_family("Flask 1"), "Flask 1");
+        assert_eq!(slot_family("Flask 2"), "Flask 2");
         assert_eq!(slot_family("Boots"), "Boots");
+    }
+
+    #[test]
+    fn canonical_decision_and_sell_eligibility_follow_tier_report() {
+        use crate::types::UpgradeTierReport;
+        let mk = |legacy: &str, code: &str, label: &str| SlotEvaluation {
+            decision: legacy.into(),
+            tier_report: Some(UpgradeTierReport {
+                tier_code: code.into(),
+                label: label.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let u4 = mk("bad", "U4", "★ MASSIVE UPGRADE");
+        assert_eq!(canonical_decision(&u4), "good");
+        assert_eq!(visual_decision(&u4), "massive");
+        assert_eq!(sell_decision_of(&u4), Some("good"));
+
+        let u2 = mk("bad", "U2", "▲ UPGRADE");
+        assert_eq!(canonical_decision(&u2), "good");
+        assert_eq!(visual_decision(&u2), "good");
+
+        let side = mk("good", "SIDE", "◆ SIDEGRADE");
+        assert_eq!(canonical_decision(&side), "analyze");
+        assert_eq!(visual_decision(&side), "analyze");
+
+        let d1 = mk("good", "D1", "▼ DOWNGRADE");
+        assert_eq!(canonical_decision(&d1), "bad");
+        assert_eq!(visual_decision(&d1), "bad");
+        assert_eq!(sell_decision_of(&d1), Some("bad"));
+
+        let locked = mk("unusable", "BLOCKED", "🔒 MAJOR · Req Lv 78");
+        assert_eq!(canonical_decision(&locked), "massive");
+        assert_eq!(visual_decision(&locked), "massive");
+        assert!(is_locked_future_upgrade(&locked));
+        assert_eq!(sell_decision_of(&locked), None);
+
+        let blocked = mk("bad", "BLOCKED", "✕ UNUSABLE");
+        assert_eq!(canonical_decision(&blocked), "unusable");
+        assert_eq!(visual_decision(&blocked), "unusable");
+        assert_eq!(sell_decision_of(&blocked), Some("unusable"));
+    }
+
+    #[test]
+    fn diff_eval_vs_baseline_clears_tier_soft_blockers_and_handles_unusable_a() {
+        use crate::types::UpgradeTierReport;
+        let eval_a = SlotEvaluation {
+            slot: "Ring 1".into(),
+            score: 50.0,
+            decision: "unusable".into(),
+            verdict: "UNUSABLE".into(),
+            badge: "✕ UNUSABLE".into(),
+            blockers: vec!["!Needs Lv 85".into()],
+            ..Default::default()
+        };
+        let eval_b = SlotEvaluation {
+            slot: "Ring 1".into(),
+            score: 5.0,
+            decision: "good".into(),
+            verdict: "UPGRADE".into(),
+            badge: "▲ UPGRADE".into(),
+            blockers: vec![
+                "!Needs 100 Str".into(),
+                "Drops Fire Res below cap".into(),
+            ],
+            tier_report: Some(UpgradeTierReport {
+                tier_code: "U2".into(),
+                label: "▲ UPGRADE".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let diff = diff_eval_vs_baseline(&eval_b, &eval_a, "High-Lv Ring");
+        assert_eq!(diff.decision, "good", "unusable A cannot beat usable B");
+        assert_eq!(diff.badge, "▲ B WINS");
+        assert!(diff.advice[0].contains("High-Lv Ring is unusable"));
+        assert!(diff.tier_report.is_none());
+        assert_eq!(diff.blockers, vec!["!Needs 100 Str".to_string()]);
     }
 
     #[test]
@@ -1100,5 +1351,34 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_sell_callout(false, Some("bad"), &cheap));
+        assert!(is_sell_callout_threshold(false, Some("bad"), &cheap, 10.0));
+        assert!(!is_sell_callout_threshold(false, Some("bad"), &cheap, 20.0));
+
+        let hint = format_sell_threshold_hint(
+            &SellDecision {
+                should_sell: true,
+                threshold_ex: 115.0,
+                item_fair_ex: 150.0,
+                wealth_ex: 3_600.0,
+                wealth_share_pct: 4.17,
+                strictness_label: "Balanced".to_string(),
+                is_manual: false,
+                reason: String::new(),
+            },
+            300.0,
+        );
+        assert_eq!(hint, "Gear ~12 Div · Balanced ≥115 Ex");
+
+        let manual_hint = format_sell_threshold_hint(
+            &SellDecision {
+                threshold_ex: 50.0,
+                wealth_ex: 0.0,
+                strictness_label: "Manual".to_string(),
+                is_manual: true,
+                ..Default::default()
+            },
+            300.0,
+        );
+        assert_eq!(manual_hint, "Manual ≥50 Ex");
     }
 }

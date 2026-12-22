@@ -1,10 +1,13 @@
 pub mod economy;
 pub mod estimator;
 pub mod trade_api;
+pub mod wealth;
 
 pub use estimator::{
     CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, estimate_market_price,
 };
+#[allow(unused_imports)]
+pub use wealth::{CharacterWealth, SellDecision, SellStrictness};
 
 use crate::config::PriceConfig;
 use crate::pob::parse_item_header;
@@ -14,28 +17,60 @@ use economy::{
     load_cached_detected_league, load_cached_economy,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
-    TradeRateLimiter, TradeSearchContext, TradeStatsIndex, build_default_filters,
-    build_trade_web_url, fetch_live_comps, fetch_or_load_trade_stats, load_cached_trade_stats,
-    sha256_hex,
+    STATS_CACHE_TTL_SECS, TradeRateLimiter, TradeSearchContext, TradeStatsIndex,
+    build_default_filters, build_trade_web_url, fetch_live_comps, fetch_or_load_trade_stats,
+    load_cached_trade_stats_with_age, sha256_hex,
 };
 
 const LIVE_CACHE_TTL_SECS: u64 = 10 * 60;
 const LIVE_CACHE_CAP: usize = 128;
 const LEAGUE_DETECT_TTL_SECS: u64 = 15 * 60;
+const WEALTH_CACHE_CAP: usize = 32;
+const ECONOMY_REFRESH_RETRY_SECS: u64 = 60;
+const STATS_RETRY_BACKOFF_SECS: u64 = 5 * 60;
 
 struct EconomyStore {
-    snapshots: HashMap<String, EconomySnapshot>,
+    snapshots: HashMap<String, Arc<EconomySnapshot>>,
+    refreshing: HashSet<String>,
+    last_refresh_attempt: HashMap<String, Instant>,
     detected_league: Option<(String, Instant)>,
+}
+
+struct CachedTradeStats {
+    index: TradeStatsIndex,
+    next_refresh_after: Instant,
+}
+
+struct RefreshGuard {
+    economy: Arc<Mutex<EconomyStore>>,
+    key: String,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+        store.refreshing.remove(&self.key);
+    }
 }
 
 struct LiveCacheEntry {
     inserted_at: Instant,
     estimate: PriceEstimate,
+}
+
+struct WealthCacheEntry {
+    mtime: Option<SystemTime>,
+    file_len: u64,
+    league: String,
+    economy_epoch: u64,
+    wealth: CharacterWealth,
 }
 
 /// Thread-safe PoE 2 Market Pricing Engine combining `<1 ms` local economy lookups
@@ -45,24 +80,39 @@ struct LiveCacheEntry {
 /// while a background thread runs a live Trade2 search or economy refresh.
 pub struct PriceService {
     cfg: PriceConfig,
-    economy: Mutex<EconomyStore>,
-    trade_stats: Mutex<Option<TradeStatsIndex>>,
+    economy: Arc<Mutex<EconomyStore>>,
+    trade_stats: Mutex<Option<CachedTradeStats>>,
     rate_limiter: Mutex<TradeRateLimiter>,
     live_cache: Mutex<HashMap<String, LiveCacheEntry>>,
+    wealth_cache: Mutex<HashMap<PathBuf, WealthCacheEntry>>,
 }
 
 impl PriceService {
     pub fn new(cfg: &PriceConfig) -> Self {
-        let initial_stats = load_cached_trade_stats().map(|(idx, _)| idx);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(STATS_CACHE_TTL_SECS);
+        let initial_stats = load_cached_trade_stats_with_age().map(|(index, age_opt)| {
+            let remaining = age_opt
+                .and_then(|age| ttl.checked_sub(age))
+                .unwrap_or(Duration::ZERO);
+            let next_refresh_after = now.checked_add(remaining).unwrap_or(now);
+            CachedTradeStats {
+                index,
+                next_refresh_after,
+            }
+        });
         Self {
             cfg: cfg.clone(),
-            economy: Mutex::new(EconomyStore {
+            economy: Arc::new(Mutex::new(EconomyStore {
                 snapshots: HashMap::new(),
+                refreshing: HashSet::new(),
+                last_refresh_attempt: HashMap::new(),
                 detected_league: None,
-            }),
+            })),
             trade_stats: Mutex::new(initial_stats),
             rate_limiter: Mutex::new(TradeRateLimiter::default()),
             live_cache: Mutex::new(HashMap::with_capacity(LIVE_CACHE_CAP)),
+            wealth_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -105,9 +155,27 @@ impl PriceService {
                     let mut store = svc.economy.lock().unwrap_or_else(|e| e.into_inner());
                     store
                         .snapshots
-                        .insert(effective_league.to_lowercase(), snap);
+                        .insert(effective_league.to_lowercase(), Arc::new(snap));
                 }
             });
+    }
+
+    /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
+    /// (`<1 ms`, no blocking network I/O), or `None` when no valid cached/fetched rate
+    /// is available yet.
+    pub fn try_live_rates(&self, league: &str) -> Option<(f64, f64)> {
+        let effective = self.resolve_league(league, false);
+        let snap = self.get_cached_snapshot(&effective)?;
+        if snap.fetched_epoch == 0 {
+            return None;
+        }
+        let div = snap.divine_ex_rate;
+        let chaos = snap.chaos_ex_rate;
+        if div.is_finite() && div > 0.0 && chaos.is_finite() && chaos > 0.0 {
+            Some((div, chaos))
+        } else {
+            None
+        }
     }
 
     /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
@@ -128,6 +196,84 @@ impl PriceService {
             return (div, chaos);
         }
         (100.0, 3.0)
+    }
+
+    /// Estimates the active character's equipped gear wealth from a PoB 2 build `.xml` file
+    /// in `<1 ms` using only local cached economy snapshots (zero blocking network I/O).
+    /// Cached in-memory by `(xml_path, mtime, file_len, league, economy_epoch)` so repeated
+    /// Ctrl+C checks are `O(1)`.
+    pub fn estimate_build_wealth(&self, xml_path: &Path, league: &str) -> CharacterWealth {
+        let effective_league = self.resolve_league(league, false);
+        let snap = self.get_cached_snapshot(&effective_league);
+        let fallback_div_ex = snap
+            .as_ref()
+            .map(|s| s.divine_ex_rate)
+            .filter(|&r| r.is_finite() && r > 0.0)
+            .unwrap_or(100.0);
+        let economy_epoch = snap.as_ref().map(|s| s.fetched_epoch).unwrap_or(0);
+
+        let Ok(meta) = fs::metadata(xml_path) else {
+            return CharacterWealth {
+                divine_ex_rate: fallback_div_ex,
+                ..Default::default()
+            };
+        };
+        let mtime = meta.modified().ok();
+        let file_len = meta.len();
+
+        {
+            let cache = self.wealth_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(xml_path)
+                && entry.mtime == mtime
+                && entry.file_len == file_len
+                && entry.league.eq_ignore_ascii_case(&effective_league)
+                && entry.economy_epoch == economy_epoch
+            {
+                return entry.wealth.clone();
+            }
+        }
+
+        let Ok(xml) = fs::read_to_string(xml_path) else {
+            return CharacterWealth {
+                divine_ex_rate: fallback_div_ex,
+                ..Default::default()
+            };
+        };
+        let items = wealth::extract_equipped_items_from_pob_xml(&xml);
+        let computed = wealth::estimate_character_wealth(&items, snap.as_deref(), fallback_div_ex);
+
+        {
+            let mut cache = self.wealth_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= WEALTH_CACHE_CAP && !cache.contains_key(xml_path) {
+                cache.clear();
+            }
+            cache.insert(
+                xml_path.to_path_buf(),
+                WealthCacheEntry {
+                    mtime,
+                    file_len,
+                    league: effective_league,
+                    economy_epoch,
+                    wealth: computed.clone(),
+                },
+            );
+        }
+
+        computed
+    }
+
+    /// Evaluates the wealth-calibrated dynamic `SELL!` decision for a priced item using
+    /// `cfg_override` (if provided) or this service's [`PriceConfig`].
+    pub fn evaluate_sell(
+        &self,
+        price_only: bool,
+        decision: Option<&str>,
+        estimate: &PriceEstimate,
+        wealth: Option<&CharacterWealth>,
+        cfg_override: Option<&PriceConfig>,
+    ) -> SellDecision {
+        let cfg = cfg_override.unwrap_or(&self.cfg);
+        wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, cfg, None)
     }
 
     /// `<1 ms` local lookup for Currency, Runes, Soul Cores, Essences, Fragments, Uncut Gems,
@@ -241,11 +387,14 @@ impl PriceService {
         let effective_league = self.resolve_league(league, false);
         let (divine_ex_rate, chaos_ex_rate) = self.live_rates(&effective_league);
 
-        let active_filters: Vec<PriceFilterSpec> = match &opts.custom_filters {
+        let mut clean_opts = opts.clone();
+        clean_opts.min_roll_ratio = sanitize_roll_ratio(clean_opts.min_roll_ratio);
+
+        let active_filters: Vec<PriceFilterSpec> = match &clean_opts.custom_filters {
             Some(custom) => custom.clone(),
             None => {
                 let stats_idx = self.current_stats_index_nonblocking();
-                build_default_filters(raw_text, &hdr, &features, &stats_idx, opts)
+                build_default_filters(raw_text, &hdr, &features, &stats_idx, &clean_opts)
             }
         };
 
@@ -284,7 +433,7 @@ impl PriceService {
             histogram: Vec::new(),
             comps: Vec::new(),
             active_filters,
-            options: opts.clone(),
+            options: clean_opts,
         }
     }
 
@@ -294,8 +443,9 @@ impl PriceService {
         &self,
         raw_text: &str,
         league: &str,
-        opts: PriceQueryOptions,
+        mut opts: PriceQueryOptions,
     ) -> PriceEstimate {
+        opts.min_roll_ratio = sanitize_roll_ratio(opts.min_roll_ratio);
         let hdr = parse_item_header(raw_text);
         let base_name = if !hdr.base.is_empty() {
             hdr.base.clone()
@@ -314,21 +464,18 @@ impl PriceService {
         // 2. Ensure economy snapshot is available for accurate currency conversion
         let snap = self.ensure_economy_snapshot(&effective_league);
 
-        // If the cache was cold on first invocation for a currency/rune/fragment/uncut-gem
-        // (or a Unique with default query options), serve the fresh economy price directly
-        // without burning a GGG Trade2 search token.
-        let is_default_unique_or_exchange = opts.custom_filters.is_none()
-            && !opts.instant_only
-            && !opts.same_base
-            && !opts.match_corrupted;
-        if is_default_unique_or_exchange
-            && let Some(hit) = snap.lookup_item_with_text(
-                &hdr.name,
-                &hdr.base,
-                &hdr.rarity,
-                &hdr.item_class,
-                raw_text,
-            )
+        // Always route non-Unique stackable exchange items (Currency, Runes, Soul Cores,
+        // Essences, Fragments, Uncut Gems, Omens, Tablets, etc.) to `<1 ms` instant economy
+        // lookup regardless of rare query toggles (`same_base`/`instant_only`/`match_corrupted`).
+        // Explicit `price_item_live` calls on Uniques proceed to live GGG Trade2 comps so
+        // manual Re-price queries live roll-aware Unique listings instead of static poe2scout.
+        if let Some(hit) = snap.lookup_item_with_text(
+            &hdr.name,
+            &hdr.base,
+            &hdr.rarity,
+            &hdr.item_class,
+            raw_text,
+        ) && !hit.is_unique
             && let Some(est) = self.build_economy_estimate(&hdr, &effective_league, &snap, &hit)
         {
             return est;
@@ -440,26 +587,32 @@ impl PriceService {
         }
     }
 
-    fn default_query_options(&self) -> PriceQueryOptions {
+    pub fn default_query_options_for(cfg: &PriceConfig) -> PriceQueryOptions {
         PriceQueryOptions {
-            same_base: false,
-            instant_only: self.cfg.instant_only_default,
-            match_corrupted: false,
-            min_roll_ratio: self.cfg.default_min_roll_ratio.clamp(0.30, 1.0),
+            same_base: cfg.same_base_default,
+            instant_only: cfg.instant_only_default,
+            match_corrupted: cfg.match_corrupted_default,
+            min_roll_ratio: PriceConfig::clamp_min_roll_ratio(cfg.default_min_roll_ratio),
             custom_filters: None,
         }
     }
 
+    fn default_query_options(&self) -> PriceQueryOptions {
+        Self::default_query_options_for(&self.cfg)
+    }
+
     fn resolve_league(&self, requested: &str, allow_network_detect: bool) -> String {
+        // Prefer non-empty caller-supplied `requested` over startup `self.cfg.league` so
+        // hot-reloaded config.toml league edits and explicit RPC leagues take effect immediately.
+        let req = requested.trim();
+        if !req.is_empty() {
+            return req.to_string();
+        }
         if let Some(ref cfg_league) = self.cfg.league {
             let trimmed = cfg_league.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_string();
             }
-        }
-        let req = requested.trim();
-        if !req.is_empty() {
-            return req.to_string();
         }
         {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
@@ -482,66 +635,135 @@ impl PriceService {
         "Standard".to_string()
     }
 
-    fn get_cached_snapshot(&self, league: &str) -> Option<EconomySnapshot> {
-        let key = league.to_lowercase();
-        {
-            let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(snap) = store.snapshots.get(&key) {
-                return Some(snap.clone());
-            }
-        }
-        if let Some((disk_snap, _fresh)) = load_cached_economy(league) {
+    fn spawn_background_economy_refresh(&self, league: &str, key: &str) {
+        let should_spawn = {
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.snapshots.insert(key, disk_snap.clone());
-            return Some(disk_snap);
+            let cooled = store
+                .last_refresh_attempt
+                .get(key)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS));
+            if cooled && store.refreshing.insert(key.to_string()) {
+                store
+                    .last_refresh_attempt
+                    .insert(key.to_string(), Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let eco_arc = Arc::clone(&self.economy);
+        let league_owned = league.to_string();
+        let key_owned = key.to_string();
+        let spawned = thread::Builder::new()
+            .name("price-econ-refresh".to_string())
+            .spawn(move || {
+                let _guard = RefreshGuard {
+                    economy: Arc::clone(&eco_arc),
+                    key: key_owned.clone(),
+                };
+                if let Ok(fresh) = fetch_or_load_economy(&league_owned, false) {
+                    let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    store.snapshots.insert(key_owned, Arc::new(fresh));
+                }
+            });
+        if spawned.is_err() {
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.refreshing.remove(key);
+        }
+    }
+
+    fn get_cached_snapshot(&self, league: &str) -> Option<Arc<EconomySnapshot>> {
+        let key = league.to_lowercase();
+        let cached = {
+            let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.snapshots.get(&key).map(Arc::clone)
+        };
+        if let Some(snap) = cached {
+            if !snap.is_fresh() {
+                self.spawn_background_economy_refresh(league, &key);
+            }
+            return Some(snap);
+        }
+        if let Some((disk_snap, fresh)) = load_cached_economy(league) {
+            let arc = Arc::new(disk_snap);
+            {
+                let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                store.snapshots.insert(key.clone(), Arc::clone(&arc));
+            }
+            if !fresh || !arc.is_fresh() {
+                self.spawn_background_economy_refresh(league, &key);
+            }
+            return Some(arc);
         }
         None
     }
 
-    fn ensure_economy_snapshot(&self, league: &str) -> EconomySnapshot {
+    fn ensure_economy_snapshot(&self, league: &str) -> Arc<EconomySnapshot> {
         let key = league.to_lowercase();
         {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(snap) = store.snapshots.get(&key)
                 && snap.is_fresh()
             {
-                return snap.clone();
+                return Arc::clone(snap);
             }
         }
         match fetch_or_load_economy(league, false) {
             Ok(snap) => {
+                let arc = Arc::new(snap);
                 let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-                store.snapshots.insert(key, snap.clone());
-                snap
+                store.snapshots.insert(key, Arc::clone(&arc));
+                arc
             }
-            Err(_) => self
-                .get_cached_snapshot(league)
-                .unwrap_or_else(|| EconomySnapshot {
+            Err(_) => self.get_cached_snapshot(league).unwrap_or_else(|| {
+                Arc::new(EconomySnapshot {
                     league: league.to_string(),
                     ..Default::default()
-                }),
+                })
+            }),
         }
     }
 
     fn current_stats_index_nonblocking(&self) -> TradeStatsIndex {
         let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
         guard
-            .clone()
+            .as_ref()
+            .map(|c| c.index.clone())
             .unwrap_or_else(TradeStatsIndex::builtin_fallback)
     }
 
     fn ensure_trade_stats(&self) -> TradeStatsIndex {
+        let now = Instant::now();
         {
             let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref idx) = *guard
-                && idx.loaded_from_api
+            if let Some(ref cached) = *guard
+                && cached.index.loaded_from_api
+                && now < cached.next_refresh_after
             {
-                return idx.clone();
+                return cached.index.clone();
             }
         }
         let fetched = fetch_or_load_trade_stats(&self.rate_limiter);
+        let refreshed_now = Instant::now();
+        let ttl = if fetched.loaded_from_api {
+            // Check whether disk cache is actually fresh (live fetch wrote a brand-new file)
+            load_cached_trade_stats_with_age()
+                .and_then(|(_, age_opt)| age_opt)
+                .and_then(|age| Duration::from_secs(STATS_CACHE_TTL_SECS).checked_sub(age))
+                .filter(|rem| !rem.is_zero())
+                .unwrap_or_else(|| Duration::from_secs(STATS_RETRY_BACKOFF_SECS))
+        } else {
+            Duration::from_secs(STATS_RETRY_BACKOFF_SECS)
+        };
+        let next_refresh_after = refreshed_now.checked_add(ttl).unwrap_or(refreshed_now);
         let mut guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(fetched.clone());
+        *guard = Some(CachedTradeStats {
+            index: fetched.clone(),
+            next_refresh_after,
+        });
         fetched
     }
 
@@ -576,6 +798,14 @@ impl PriceService {
                 estimate,
             },
         );
+    }
+}
+
+fn sanitize_roll_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(0.30, 1.0)
+    } else {
+        0.75
     }
 }
 
@@ -754,5 +984,90 @@ Energy Shield: 150 (augmented)
         assert_eq!(est.source, "trade2-comps");
         assert!(!est.active_filters.is_empty());
         assert!(est.active_filters.iter().any(|f| f.is_anchor));
+    }
+
+    #[test]
+    fn price_service_build_wealth_cache_and_evaluate_sell() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let tmp = std::env::temp_dir().join(format!(
+            "poe2_overlay_test_build_wealth_{}.xml",
+            std::process::id()
+        ));
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Items activeItemSet="1">
+    <Item id="1">
+      Rarity: RARE
+      Rust Tread
+      Bronze Greaves
+      Armour: 48
+      Item Level: 22
+      Implicits: 0
+      10% increased Movement Speed
+      +28 to maximum Life
+      +14% to Fire Resistance
+    </Item>
+    <ItemSet id="1" title="Default">
+      <Slot name="Boots" itemId="1"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+        fs::write(&tmp, xml).unwrap();
+
+        let w1 = svc.estimate_build_wealth(&tmp, "Standard");
+        let w2 = svc.estimate_build_wealth(&tmp, "Standard");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(w1.valued_slots, 1);
+        assert!((w1.effective_wealth_ex - w2.effective_wealth_ex).abs() < 1e-9);
+        assert_eq!(w1.stage_label, "Campaign");
+
+        let est = PriceEstimate {
+            ok: true,
+            loading: false,
+            fair_ex: 2.0,
+            divine_ex_rate: 100.0,
+            ..Default::default()
+        };
+        let sd_bal = svc.evaluate_sell(false, Some("bad"), &est, Some(&w1), None);
+        assert!(sd_bal.should_sell);
+
+        let uber_cfg = PriceConfig {
+            sell_strictness: "uber_strict".to_string(),
+            ..Default::default()
+        };
+        let sd_uber = svc.evaluate_sell(false, Some("bad"), &est, Some(&w1), Some(&uber_cfg));
+        assert!(!sd_uber.should_sell);
+    }
+
+    #[test]
+    fn resolve_league_prefers_explicit_caller_and_try_live_rates_handles_missing_cache() {
+        let cfg = PriceConfig {
+            league: Some("Old Startup League".to_string()),
+            same_base_default: true,
+            instant_only_default: true,
+            match_corrupted_default: true,
+            default_min_roll_ratio: 0.85,
+            ..Default::default()
+        };
+        let svc = PriceService::new(&cfg);
+        assert_eq!(
+            svc.resolve_league("Hot Reloaded League", false),
+            "Hot Reloaded League"
+        );
+        assert_eq!(svc.resolve_league("", false), "Old Startup League");
+
+        let d_opts = svc.default_query_options();
+        assert!(d_opts.same_base);
+        assert!(d_opts.instant_only);
+        assert!(d_opts.match_corrupted);
+        assert!((d_opts.min_roll_ratio - 0.85).abs() < 1e-9);
+
+        // No cached snapshot for a nonexistent test league -> try_live_rates returns None
+        assert!(svc.try_live_rates("__nonexistent_test_league_xyz__").is_none());
+        assert_eq!(
+            svc.live_rates("__nonexistent_test_league_xyz__"),
+            (100.0, 3.0)
+        );
     }
 }

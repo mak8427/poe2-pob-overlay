@@ -60,6 +60,7 @@ pub fn is_property_line(line: &str) -> bool {
     }
     if low.ends_with(':')
         || low.starts_with("requires ")
+        || low.starts_with("requires:")
         || low.starts_with("requirements")
         || low.starts_with("item level")
         || low.starts_with("item class")
@@ -116,11 +117,17 @@ pub(crate) fn is_downside_mod(m: &str) -> bool {
         return true;
     }
     if m.contains("reduced ") || m.contains("less ") {
+        let explicit_downside = m.contains("cooldown recovery")
+            || ((m.contains("enemy") || m.contains("enemies")) && m.contains("against "));
+        if explicit_downside {
+            return true;
+        }
         let beneficial = m.contains("attribute requirement")
             || m.contains("requirements")
             || m.contains("mana cost")
             || m.contains("life cost")
             || m.contains("cost of skills")
+            || m.contains("charges used")
             || m.contains("spirit reservation")
             || m.contains("reservation")
             || m.contains("damage taken")
@@ -154,6 +161,11 @@ fn classify_affix_type(kind: &str, m: &str) -> &'static str {
         "fractured" => return "FRAC",
         "crafted" => return "CRAFT",
         _ => {}
+    }
+
+    // Stun and Block Recovery is always a utility Suffix, never a Shield Block Prefix
+    if m.contains("stun and block recovery") || m.contains("block recovery") {
+        return "SUF";
     }
 
     // Check PoE 2 Prefixes that could otherwise collide with suffix substrings
@@ -204,10 +216,14 @@ fn classify_affix_type(kind: &str, m: &str) -> &'static str {
         || m.contains("adds ")
         || m.contains("increased elemental damage")
         || m.contains("increased spell damage")
-        || m.contains("increased armour")
+        || m.contains("increased fire damage")
+        || m.contains("increased cold damage")
+        || m.contains("increased lightning damage")
+        || m.contains("increased chaos damage")
+        || (m.contains("increased armour") && !m.contains("armour break"))
         || m.contains("increased evasion")
         || m.contains("increased energy shield")
-        || m.contains("to armour")
+        || (m.contains("to armour") && !m.contains("armour break"))
         || m.contains("to evasion")
         || m.contains("to energy shield")
         || m.contains("rarity of items")
@@ -538,6 +554,7 @@ pub fn rank_item_affixes(
     let is_belt = slot == "Belt";
     let is_unique_item = item_meta.rarity.eq_ignore_ascii_case("unique");
 
+    let has_base_stats = !base_stats.is_empty();
     let hit_chance = stat_val(base_stats, "HitChance");
     let fire_res = stat_val(base_stats, "FireResist");
     let cold_res = stat_val(base_stats, "ColdResist");
@@ -601,6 +618,9 @@ pub fn rank_item_affixes(
         let mod_tier = adv.and_then(|a| a.mod_tier);
         let roll_pct = adv.and_then(|a| a.roll_pct);
 
+        let is_block_recovery =
+            m.contains("stun and block recovery") || m.contains("block recovery");
+        let is_armour_break = m.contains("armour break") || m.contains("break armour");
         let downside = is_downside_mod(&m);
         let mut tag = String::new();
         let mut score: i32;
@@ -620,7 +640,7 @@ pub fn rank_item_affixes(
             if is_boots {
                 tag = "Mandatory".into();
             }
-        } else if m.contains("armour") && m.contains("elemental") {
+        } else if m.contains("armour") && m.contains("elemental") && !is_armour_break {
             score = 94;
             tag = "Chase".into();
         } else if m.contains("spirit") && !m.contains("spirit reservation") {
@@ -639,6 +659,24 @@ pub fn rank_item_affixes(
         } else if m.contains("increased physical damage") && is_weapon {
             score = if val >= 80.0 { 96 } else { 88 };
             tag = "Weapon Core".into();
+        } else if m.contains("increased spell damage")
+            || m.contains("increased elemental damage")
+            || m.contains("increased fire damage")
+            || m.contains("increased cold damage")
+            || m.contains("increased lightning damage")
+            || m.contains("increased chaos damage")
+        {
+            let is_caster_offhand = slot.starts_with("Weapon 2")
+                && (item_type_low.contains("focus") || item_type_low.contains("foci"));
+            if is_weapon || is_caster_offhand {
+                score = if val >= 60.0 { 92 } else { 85 };
+                tag = "Weapon Core".into();
+            } else if is_ring || is_amulet || is_gloves {
+                score = if val >= 25.0 { 84 } else { 78 };
+                tag = "DPS Core".into();
+            } else {
+                score = 74;
+            }
         } else if m.contains("adds ") && m.contains("damage") {
             if is_weapon {
                 score = 93;
@@ -673,12 +711,14 @@ pub fn rank_item_affixes(
             } else {
                 74
             };
+        } else if is_block_recovery {
+            score = 38;
         } else if m.contains("block") {
             score = if is_shield { 93 } else { 82 };
             if is_shield {
                 tag = "Shield Core".into();
             }
-        } else if m.contains("increased armour") || m.contains("to armour") {
+        } else if (m.contains("increased armour") || m.contains("to armour")) && !is_armour_break {
             score = if is_shield {
                 92
             } else if is_body || is_helm {
@@ -708,16 +748,25 @@ pub fn rank_item_affixes(
                 78
             };
             // Boost if player is uncapped in this exact element (using dynamic PoB max res!)
-            let uncapped = (m.contains("fire") && fire_res < fire_cap)
-                || (m.contains("cold") && cold_res < cold_cap)
-                || (m.contains("lightning") && light_res < light_cap);
+            let uncapped = has_base_stats
+                && ((m.contains("fire") && fire_res < fire_cap)
+                    || (m.contains("cold") && cold_res < cold_cap)
+                    || (m.contains("lightning") && light_res < light_cap));
             if uncapped && !m.contains("penetrates") && !m.contains("enemies") {
                 score += if val >= 25.0 { 12 } else { 7 };
                 tag = "Fixes Res".into();
             }
         } else if m.contains("chaos resistance") {
-            score = if chaos_res < 0.0 { 86 } else { 78 };
-            if chaos_res < 0.0 && !m.contains("penetrates") && !m.contains("enemies") {
+            score = if has_base_stats && chaos_res < 0.0 {
+                86
+            } else {
+                78
+            };
+            if has_base_stats
+                && chaos_res < 0.0
+                && !m.contains("penetrates")
+                && !m.contains("enemies")
+            {
                 tag = "Fixes Chaos".into();
             }
         } else if m.contains("attack speed") || m.contains("cast speed") {
@@ -782,9 +831,12 @@ pub fn rank_item_affixes(
             // 2. Player-pinned build stats promotion
             if (is_pinned("light_radius") && m.contains("light radius"))
                 || (is_pinned("spirit") && m.contains("spirit"))
-                || (is_pinned("armour") && m.contains("armour"))
-                || (is_pinned("ele_armour") && m.contains("armour") && m.contains("elemental"))
-                || (is_pinned("block") && m.contains("block"))
+                || (is_pinned("armour") && m.contains("armour") && !is_armour_break)
+                || (is_pinned("ele_armour")
+                    && m.contains("armour")
+                    && m.contains("elemental")
+                    && !is_armour_break)
+                || (is_pinned("block") && m.contains("block") && !is_block_recovery)
                 || (is_pinned("es") && m.contains("energy shield"))
                 || (is_pinned("crit") && m.contains("critical"))
                 || (is_pinned("leech") && m.contains("leech"))
@@ -807,8 +859,8 @@ pub fn rank_item_affixes(
                     && !m.contains("enemies");
                 let hits_guide = guide_matched_low.iter().any(|gl| {
                     (gl.contains("life") && m.contains("maximum life"))
-                        || (gl.contains("armour") && m.contains("armour"))
-                        || (gl.contains("block") && m.contains("block"))
+                        || (gl.contains("armour") && m.contains("armour") && !is_armour_break)
+                        || (gl.contains("block") && m.contains("block") && !is_block_recovery)
                         || (gl.contains("movement") && m.contains("movement speed"))
                         || (gl.contains("fire")
                             && m.contains("fire resistance")
@@ -1062,5 +1114,88 @@ Cultist Greathammer
             "PRE"
         );
         assert_eq!(classify_affix_type("crafted", "+20% to fire resistance"), "CRAFT");
+        assert_eq!(
+            classify_affix_type("explicit", "22% increased stun and block recovery"),
+            "SUF"
+        );
+    }
+
+    #[test]
+    fn stun_and_block_recovery_armour_break_and_downside_refinements() {
+        let shield_meta = ItemMeta {
+            rarity: "Rare".into(),
+            item_type: "Shield".into(),
+            props: ItemProps {
+                block_chance: 26.0,
+                raw_mods: vec![
+                    RawMod {
+                        line: "22% increased Stun and Block Recovery".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "25% increased Armour Break".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "+40% to Fire Resistance".into(),
+                        kind: "explicit".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Empty base_stats must NOT falsely tag "Fixes Res", and pinned block/armour must not promote
+        // Stun & Block Recovery or Armour Break.
+        let pinned = vec!["block".to_string(), "armour".to_string()];
+        let ranked = rank_item_affixes("Weapon 2", &shield_meta, &HashMap::new(), &pinned, None, "");
+
+        let sbr = ranked
+            .iter()
+            .find(|r| r.text.contains("Stun and Block Recovery"))
+            .unwrap();
+        assert_eq!(sbr.affix_type, "SUF");
+        assert_eq!(sbr.priority, 38);
+        assert_ne!(sbr.tag, "Shield Core");
+
+        let ab = ranked
+            .iter()
+            .find(|r| r.text.contains("Armour Break"))
+            .unwrap();
+        assert_ne!(ab.tag, "Shield Core");
+        assert!(ab.priority < 70);
+
+        let fire = ranked
+            .iter()
+            .find(|r| r.text.contains("Fire Resistance"))
+            .unwrap();
+        assert_ne!(fire.tag, "Fixes Res");
+
+        // Spell / Elemental damage scoring & Requires: property line
+        assert!(is_property_line("Requires: Level 65, 120 Str"));
+        let wand_meta = ItemMeta {
+            rarity: "Rare".into(),
+            item_type: "Wand".into(),
+            props: ItemProps {
+                raw_mods: vec![RawMod {
+                    line: "85% increased Spell Damage".into(),
+                    kind: "explicit".into(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wand_ranked = rank_item_affixes("Weapon 1", &wand_meta, &HashMap::new(), &[], None, "");
+        assert_eq!(wand_ranked[0].affix_type, "PRE");
+        assert!(wand_ranked[0].priority >= 90);
+        assert_eq!(wand_ranked[0].tag, "Weapon Core");
+
+        // Tightened downside detection
+        assert!(!is_downside_mod("15% reduced flask charges used"));
+        assert!(!is_downside_mod("20% reduced charm charges used"));
+        assert!(is_downside_mod("15% reduced cooldown recovery rate"));
+        assert!(is_downside_mod(
+            "25% less damage against rare and unique enemies"
+        ));
     }
 }
