@@ -1,0 +1,40 @@
+[Unit]
+Description=Path of Exile 2 fullscreen Wayland overlay HUD (Rust + PoB 2)
+Documentation=https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+
+# Standalone vendored PoB 2 LuaJIT bridge installed by ./install.sh
+Environment=POB_BRIDGE_LUA=%h/.local/share/poe2-pob-overlay/lua/pob_bridge.lua
+
+# Auto-detected by poe2-pob-overlay on Arch, Fedora, Ubuntu/Debian, and Flatpak.
+# Uncomment and adjust only if you use a custom install path:
+#
+# Path of Building 2 runtime directory (default checks ~/.local/share/RustyPathOfBuilding2,
+# ~/.local/share/PathOfBuilding2, and Flatpak community.pathofbuilding.PathOfBuilding2):
+#Environment=POB_MCP_INSTALL_DIR=%h/.local/share/RustyPathOfBuilding2
+#
+# Path of Building 2 saved builds directory:
+#Environment="POB_MCP_BUILDS_DIR=%h/.local/share/RustyPathOfBuilding2/userdata/Path of Building (PoE2)/Builds"
+#
+# LuaJIT binary (default checks /usr/bin/luajit, /usr/local/bin/luajit, $PATH):
+#Environment=POB_MCP_LUAJIT=/usr/bin/luajit
+#
+# zlib shared library for PoB 2 Deflate/Inflate:
+#   Arch / CachyOS / Omarchy: /usr/lib/libz.so.1
+#   Fedora / RHEL / openSUSE: /usr/lib64/libz.so.1
+#   Ubuntu / Debian:          /lib/x86_64-linux-gnu/libz.so.1
+#Environment=POB_MCP_ZLIB_PATH=/usr/lib/libz.so.1
+#
+# Optional: override local Trade Ranker HTTP port (default: 47621):
+#Environment=POE2_OVERLAY_HTTP_PORT=47621
+
+ExecStart=%h/.local/bin/poe2-pob-overlay
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

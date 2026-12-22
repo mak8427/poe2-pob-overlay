@@ -1,0 +1,1541 @@
+mod bridge;
+mod item_parse;
+mod scoring;
+pub mod waystone;
+
+pub use item_parse::{is_poe_item, normalize_item_potential, parse_item_header};
+pub use scoring::render_markdown;
+
+use crate::affix::{count_open_affixes, is_property_line, rank_item_affixes};
+use crate::config::{AppConfig, BuildProfile, ScoringWeights, config_path, state_dir};
+use crate::guide::{
+    BuildSnapshotLite, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta, compute_guide_progress,
+    evaluate_item_against_guide, load_guide, normalize_pob_slot, pick_stage_index,
+};
+use crate::sync::{FetchedCharacter, SyncRequest};
+use crate::types::*;
+use anyhow::{Context, Result, anyhow};
+use bridge::{STAT_FIELDS, f64_map, scan_newest_build_xml, spawn_state_writer};
+use item_parse::{
+    is_two_hand_type, is_unidentified_item, parse_clipboard_item_extras, parse_lightweight_item_meta,
+};
+use scoring::evaluate_slot;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use waystone::{build_waystone_comparison, evaluate_waystone};
+
+const COMPARE_CACHE_CAP: usize = 512;
+const BATCH_CHUNK_SIZE: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CompareCacheKey {
+    loaded_path: PathBuf,
+    loaded_mtime: SystemTime,
+    stage_override: Option<usize>,
+    item_text: String,
+}
+
+pub struct PobEngine {
+    pub config: AppConfig,
+    config_mtime: Option<SystemTime>,
+    pub(crate) pob_dir: PathBuf,
+    builds_dir: PathBuf,
+    watched_build_dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    last_dir_scan: Option<Instant>,
+    settings_xml: PathBuf,
+    pub(crate) bridge_lua: PathBuf,
+    pub(crate) luajit: String,
+    pub(crate) zlib_path: String,
+    state_writer: mpsc::Sender<(String, String)>,
+    pub(crate) child: Option<Child>,
+    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) stdout_rx: Option<mpsc::Receiver<std::io::Result<String>>>,
+    pub(crate) stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    pub(crate) in_rpc_recovery: bool,
+    pub(crate) next_id: u64,
+    pub(crate) loaded_path: Option<PathBuf>,
+    pub(crate) loaded_mtime: Option<SystemTime>,
+    character: CharacterInfo,
+    snapshot: BuildSnapshotLite,
+    equipped_items: HashMap<String, (String, String)>, // slot -> (name, type)
+    last_base_stats: HashMap<String, f64>,
+    // Guide state
+    loaded_guide_source: Option<String>,
+    parsed_guide: Option<ParsedGuide>,
+    guide_meta_resolved: bool,
+    guide_node_meta: HashMap<i64, ResolvedNodeMeta>,
+    guide_gem_meta: HashMap<String, ResolvedGemMeta>,
+    stage_override: Option<usize>,
+    cached_guide_progress: Option<GuideProgress>,
+    // O(1) comparison LRU cache (key -> (monotonic tick, Arc<ComparisonResult>))
+    pub(crate) compare_cache: HashMap<CompareCacheKey, (u64, Arc<ComparisonResult>)>,
+    cache_tick: u64,
+    // Sync state
+    resolved_char_name: Option<String>,
+    last_sync_epoch: u64,
+    last_sync_status: String,
+}
+
+impl PobEngine {
+    pub fn new() -> Result<Self> {
+        let (config, config_mtime) = AppConfig::load_or_create();
+        let pob_dir = config.resolve_pob_dir();
+        let builds_dir = config.resolve_builds_dir();
+        let settings_xml = config.resolve_settings_xml();
+        let bridge_lua = config.resolve_bridge_lua();
+        let luajit = config.resolve_luajit();
+        let zlib_path = config.resolve_zlib();
+        let sdir = state_dir();
+        let _ = fs::create_dir_all(&sdir);
+        let state_writer = spawn_state_writer(sdir);
+
+        let mut eng = Self {
+            config,
+            config_mtime,
+            pob_dir,
+            builds_dir,
+            watched_build_dirs: Vec::new(),
+            last_dir_scan: None,
+            settings_xml,
+            bridge_lua,
+            luajit,
+            zlib_path,
+            state_writer,
+            child: None,
+            stdin: None,
+            stdout_rx: None,
+            stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
+            in_rpc_recovery: false,
+            next_id: 1,
+            loaded_path: None,
+            loaded_mtime: None,
+            character: CharacterInfo::default(),
+            snapshot: BuildSnapshotLite::default(),
+            equipped_items: HashMap::new(),
+            last_base_stats: HashMap::new(),
+            loaded_guide_source: None,
+            parsed_guide: None,
+            guide_meta_resolved: false,
+            guide_node_meta: HashMap::new(),
+            guide_gem_meta: HashMap::new(),
+            stage_override: None,
+            cached_guide_progress: None,
+            compare_cache: HashMap::with_capacity(COMPARE_CACHE_CAP),
+            cache_tick: 0,
+            resolved_char_name: None,
+            last_sync_epoch: 0,
+            last_sync_status: "Not synced yet".to_string(),
+        };
+        eng.start_bridge()?;
+        let _ = eng.ensure_build_fresh();
+        let _ = eng.ensure_guide_loaded(false);
+        Ok(eng)
+    }
+
+    pub fn reload_config_if_changed(&mut self) -> bool {
+        let p = config_path();
+        let mt = fs::metadata(&p).and_then(|m| m.modified()).ok();
+        if mt != self.config_mtime {
+            match AppConfig::try_load() {
+                Ok((cfg, new_mt)) => {
+                    self.config = cfg;
+                    self.config_mtime = new_mt;
+                    let new_builds_dir = self.config.resolve_builds_dir();
+                    if new_builds_dir != self.builds_dir {
+                        self.builds_dir = new_builds_dir;
+                        self.watched_build_dirs.clear();
+                        self.last_dir_scan = None;
+                    }
+                    self.settings_xml = self.config.resolve_settings_xml();
+                    let new_pob_dir = self.config.resolve_pob_dir();
+                    let new_bridge_lua = self.config.resolve_bridge_lua();
+                    let new_luajit = self.config.resolve_luajit();
+                    let new_zlib_path = self.config.resolve_zlib();
+                    if new_pob_dir != self.pob_dir
+                        || new_bridge_lua != self.bridge_lua
+                        || new_luajit != self.luajit
+                        || new_zlib_path != self.zlib_path
+                    {
+                        self.pob_dir = new_pob_dir;
+                        self.bridge_lua = new_bridge_lua;
+                        self.luajit = new_luajit;
+                        self.zlib_path = new_zlib_path;
+                        self.kill_bridge();
+                    }
+                    self.compare_cache.clear();
+                    let _ = self.ensure_guide_loaded(false);
+                    self.rebuild_guide_progress_cache();
+                    return true;
+                }
+                Err(e) => {
+                    // Never overwrite user's config.toml on syntax error or partial save!
+                    eprintln!(
+                        "Warning: ignoring invalid config.toml reload ({e}); keeping previous config"
+                    );
+                    self.config_mtime = mt;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn active_build_name(&self) -> String {
+        self.loaded_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Build")
+            .to_string()
+    }
+
+    pub fn active_profile(&self) -> BuildProfile {
+        self.config.profile_for_build(&self.active_build_name())
+    }
+
+    pub fn active_profile_weights(&self) -> ScoringWeights {
+        self.active_profile().effective_weights()
+    }
+
+    pub fn sync_info(&self) -> SyncInfo {
+        SyncInfo {
+            character_name: self
+                .resolved_char_name
+                .clone()
+                .unwrap_or_else(|| self.active_build_name()),
+            last_sync_epoch: self.last_sync_epoch,
+            last_sync_status: self.last_sync_status.clone(),
+            auto_sync_enabled: self.config.sync.auto_sync,
+        }
+    }
+
+    pub fn record_sync_error(&mut self, err: &str) {
+        self.last_sync_status = format!("Sync failed: {err}");
+    }
+
+    fn cache_get(&mut self, key: &CompareCacheKey) -> Option<Arc<ComparisonResult>> {
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        let tick = self.cache_tick;
+        if let Some(entry) = self.compare_cache.get_mut(key) {
+            entry.0 = tick;
+            return Some(Arc::clone(&entry.1));
+        }
+        None
+    }
+
+    fn cache_insert(&mut self, key: CompareCacheKey, res: ComparisonResult) {
+        if self.compare_cache.len() >= COMPARE_CACHE_CAP
+            && !self.compare_cache.contains_key(&key)
+            && let Some(oldest_key) = self
+                .compare_cache
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(k, _)| k.clone())
+        {
+            self.compare_cache.remove(&oldest_key);
+        }
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        self.compare_cache
+            .insert(key, (self.cache_tick, Arc::new(res)));
+    }
+
+    fn persist_comparison(&self, result: &ComparisonResult) {
+        if let Ok(json_str) = serde_json::to_string(result) {
+            let md_str = render_markdown(result);
+            let _ = self.state_writer.send((json_str, md_str));
+        }
+    }
+
+    fn refresh_snapshot(&mut self) -> Result<()> {
+        let snap = self.rpc("get_build_snapshot", json!({ "fields": STAT_FIELDS }))?;
+        if let Some(ch) = snap.get("character") {
+            self.character = serde_json::from_value(ch.clone()).unwrap_or_default();
+        }
+        let mut alloc = HashSet::new();
+        if let Some(arr) = snap.get("allocatedNodeIds").and_then(|v| v.as_array()) {
+            for x in arr {
+                if let Some(id) = x.as_i64() {
+                    alloc.insert(id);
+                }
+            }
+        }
+        let mut gem_names = HashSet::new();
+        let mut gem_ids = HashSet::new();
+        if let Some(groups) = snap.get("skills").and_then(|v| v.as_array()) {
+            for grp in groups {
+                // Skip disabled skill groups so unequipped/disabled skills aren't ticked in Guide
+                if grp.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                    continue;
+                }
+                if let Some(gems) = grp.get("gems").and_then(|v| v.as_array()) {
+                    for g in gems {
+                        if g.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                            continue;
+                        }
+                        if let Some(n) = g.get("name").and_then(|v| v.as_str())
+                            && !n.is_empty()
+                        {
+                            gem_names.insert(n.to_lowercase());
+                        }
+                        if let Some(id) = g.get("gemId").and_then(|v| v.as_str())
+                            && !id.is_empty()
+                        {
+                            gem_ids.insert(id.to_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        self.equipped_items.clear();
+        if let Some(items_obj) = snap.get("items").and_then(|v| v.as_object()) {
+            for (sname, info) in items_obj {
+                let name = info
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let itype = info
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.equipped_items.insert(sname.clone(), (name, itype));
+            }
+        }
+        let mut got_base_stats = false;
+        if let Some(bs) = snap.get("baseStats") {
+            let parsed = f64_map(bs);
+            if !parsed.is_empty() {
+                self.last_base_stats = parsed;
+                got_base_stats = true;
+            }
+        }
+        if !got_base_stats
+            && let Ok(st) = self.rpc("get_stats", json!({ "fields": STAT_FIELDS }))
+        {
+            let parsed = f64_map(st.get("stats").unwrap_or(&Value::Null));
+            if !parsed.is_empty() {
+                self.last_base_stats = parsed;
+            }
+        }
+        self.snapshot = BuildSnapshotLite {
+            level: self.character.level,
+            allocated_node_ids: alloc,
+            equipped_gem_names_lower: gem_names,
+            equipped_gem_ids_lower: gem_ids,
+        };
+        self.rebuild_guide_progress_cache();
+        Ok(())
+    }
+
+    fn build_dirs_unchanged(&self) -> bool {
+        if self.watched_build_dirs.is_empty() {
+            return false;
+        }
+        if self
+            .last_dir_scan
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.watched_build_dirs.iter().all(|(d, old_mt)| {
+            let cur_mt = fs::metadata(d).and_then(|m| m.modified()).ok();
+            cur_mt == *old_mt && cur_mt.is_some()
+        })
+    }
+
+    pub fn ensure_build_fresh(&mut self) -> Result<(PathBuf, bool)> {
+        self.reload_config_if_changed();
+
+        // Fast path: if watched build directories haven't changed (within 2s) and loaded_path
+        // still exists, skip recursive directory walking and just stat `loaded_path`.
+        let xml_path = if let Some(ref lp) = self.loaded_path {
+            if lp.exists() && self.build_dirs_unchanged() {
+                lp.clone()
+            } else {
+                let (newest, dirs) = scan_newest_build_xml(&self.builds_dir);
+                self.watched_build_dirs = dirs;
+                self.last_dir_scan = Some(Instant::now());
+                newest.with_context(|| {
+                    format!("No saved PoB 2 build (.xml) found in {:?}", self.builds_dir)
+                })?
+            }
+        } else {
+            let (newest, dirs) = scan_newest_build_xml(&self.builds_dir);
+            self.watched_build_dirs = dirs;
+            self.last_dir_scan = Some(Instant::now());
+            newest.with_context(|| {
+                format!("No saved PoB 2 build (.xml) found in {:?}", self.builds_dir)
+            })?
+        };
+
+        let mtime = fs::metadata(&xml_path)?.modified()?;
+        let path_changed = self.loaded_path.as_ref() != Some(&xml_path);
+        let needs_reload = path_changed || self.loaded_mtime != Some(mtime);
+        if needs_reload {
+            let xml_text = fs::read_to_string(&xml_path)?;
+            let stem = xml_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Build");
+            self.rpc("load_build_xml", json!({ "xml": xml_text, "name": stem }))?;
+            if path_changed {
+                // Switching builds resets cached character name & stage override so auto-sync
+                // never overwrites Build B with Character A.
+                self.resolved_char_name = None;
+                self.stage_override = None;
+            }
+            self.loaded_path = Some(xml_path.clone());
+            self.loaded_mtime = Some(mtime);
+            self.compare_cache.clear();
+            self.refresh_snapshot()?;
+            let _ = self.ensure_guide_loaded(false);
+        }
+        Ok((xml_path, needs_reload))
+    }
+
+    fn resolve_guide_metadata_for(&mut self, parsed: &ParsedGuide) {
+        if self.loaded_path.is_none() {
+            return;
+        }
+        let mut all_nodes = Vec::new();
+        let mut node_seen = HashSet::new();
+        let mut all_gems = Vec::new();
+        let mut gem_seen = HashSet::new();
+        for st in &parsed.stages {
+            for &nid in &st.passive_order {
+                if node_seen.insert(nid) {
+                    all_nodes.push(nid);
+                }
+            }
+            for grp in &st.skill_groups {
+                if gem_seen.insert(grp.active_id.clone()) {
+                    all_gems.push(grp.active_id.clone());
+                }
+                for sid in &grp.support_ids {
+                    if gem_seen.insert(sid.clone()) {
+                        all_gems.push(sid.clone());
+                    }
+                }
+            }
+        }
+
+        if let Ok(meta) = self.rpc(
+            "resolve_guide_metadata",
+            json!({ "nodeIds": all_nodes, "gemIds": all_gems }),
+        ) {
+            self.guide_node_meta.clear();
+            if let Some(nmap) = meta.get("nodes").and_then(|v| v.as_object()) {
+                for (k, v) in nmap {
+                    if let Ok(id) = k.parse::<i64>() {
+                        let stats = v
+                            .get("stats")
+                            .and_then(|s| s.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.guide_node_meta.insert(
+                            id,
+                            ResolvedNodeMeta {
+                                id,
+                                name: v
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("Passive")
+                                    .to_string(),
+                                node_type: v
+                                    .get("nodeType")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("Small")
+                                    .to_string(),
+                                stats,
+                            },
+                        );
+                    }
+                }
+            }
+            self.guide_gem_meta.clear();
+            if let Some(gmap) = meta.get("gems").and_then(|v| v.as_object()) {
+                for (k, v) in gmap {
+                    self.guide_gem_meta.insert(
+                        k.clone(),
+                        ResolvedGemMeta {
+                            name: v
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(k)
+                                .to_string(),
+                            is_support: v
+                                .get("isSupport")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                        },
+                    );
+                }
+            }
+            self.guide_meta_resolved = true;
+        }
+    }
+
+    pub fn ensure_guide_loaded(&mut self, force_refresh: bool) -> Result<()> {
+        let profile = self.active_profile();
+        let Some(src) = profile
+            .guide_source
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            self.loaded_guide_source = None;
+            self.parsed_guide = None;
+            self.guide_meta_resolved = false;
+            self.cached_guide_progress = None;
+            return Ok(());
+        };
+        if !force_refresh
+            && self.loaded_guide_source.as_deref() == Some(src.as_str())
+            && self.parsed_guide.is_some()
+        {
+            if !self.guide_meta_resolved
+                && self.loaded_path.is_some()
+                && let Some(parsed) = self.parsed_guide.clone()
+            {
+                self.resolve_guide_metadata_for(&parsed);
+                self.rebuild_guide_progress_cache();
+            }
+            return Ok(());
+        }
+
+        let parsed = load_guide(&src, force_refresh, |code| {
+            let res = self.rpc("decode_pob_code", json!({ "code": code }))?;
+            res.get("xml")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))
+        })?;
+
+        self.guide_meta_resolved = false;
+        self.resolve_guide_metadata_for(&parsed);
+        self.loaded_guide_source = Some(src);
+        self.parsed_guide = Some(parsed);
+        self.compare_cache.clear();
+        self.rebuild_guide_progress_cache();
+        Ok(())
+    }
+
+    fn rebuild_guide_progress_cache(&mut self) {
+        let Some(guide) = self.parsed_guide.as_ref() else {
+            self.cached_guide_progress = None;
+            return;
+        };
+        let profile = self.active_profile();
+        let idx = pick_stage_index(
+            guide,
+            self.character.level,
+            self.stage_override.or(profile.guide_stage),
+        );
+        self.cached_guide_progress = Some(compute_guide_progress(
+            guide,
+            &self.snapshot,
+            idx,
+            &self.guide_node_meta,
+            &self.guide_gem_meta,
+        ));
+    }
+
+    pub fn set_stage_override(&mut self, idx: Option<usize>) {
+        self.stage_override = idx;
+        self.rebuild_guide_progress_cache();
+    }
+
+    pub fn current_guide_progress(&self) -> Option<GuideProgress> {
+        self.cached_guide_progress.clone()
+    }
+
+    /// Re-evaluates how `raw_item` fits the currently selected guide stage for `slot`,
+    /// without invoking LuaJIT (used when switching Guide stages in the HUD).
+    pub fn evaluate_slot_guide_match(&self, slot: &str, raw_item: &str) -> Option<GuideMatch> {
+        let guide = self.parsed_guide.as_ref()?;
+        let profile = self.active_profile();
+        let idx = pick_stage_index(
+            guide,
+            self.character.level,
+            self.stage_override.or(profile.guide_stage),
+        );
+        let meta = parse_lightweight_item_meta(raw_item);
+        evaluate_item_against_guide(guide, idx, slot, &meta)
+    }
+
+    pub fn ping(&mut self) -> Value {
+        self.reload_config_if_changed();
+        let build = self
+            .loaded_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let profile = self.active_profile();
+        json!({
+            "ok": true,
+            "engine": concat!("rust-poe2-pob-overlay-v", env!("CARGO_PKG_VERSION")),
+            "build": build,
+            "profile": profile.build_match,
+            "preset": profile.preset,
+            "theme": self.config.ui.theme,
+            "character": self.character,
+            "sync": self.sync_info(),
+            "guide": self.parsed_guide.as_ref().map(|g| json!({
+                "title": g.title,
+                "provider": g.provider,
+                "stages": g.stages.len(),
+            })),
+        })
+    }
+
+    /// Instantly equips the candidate item into `slot` in PoB 2 and atomically saves the `.xml`.
+    pub fn equip_item(&mut self, item_text: &str, slot: &str) -> Result<Value> {
+        let (xml_path, _) = self.ensure_build_fresh()?;
+        let path_str = xml_path.to_string_lossy().to_string();
+        let res = self.rpc(
+            "equip_and_save",
+            json!({
+                "text": item_text,
+                "slot": slot,
+                "path": path_str,
+            }),
+        )?;
+        self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
+        self.compare_cache.clear();
+        self.refresh_snapshot()?;
+        self.last_sync_status = format!(
+            "Equipped {} in {}",
+            res.get("itemName").and_then(|v| v.as_str()).unwrap_or("item"),
+            slot
+        );
+        Ok(res)
+    }
+
+    /// Snapshots sync metadata while holding the engine lock so network calls can run lock-free.
+    pub fn prepare_sync_request(&mut self) -> Result<SyncRequest> {
+        let (xml_path, _) = self.ensure_build_fresh()?;
+        let profile = self.active_profile();
+        let char_name_hint = profile
+            .character_name
+            .clone()
+            .or_else(|| self.resolved_char_name.clone());
+        Ok(SyncRequest {
+            settings_xml: self.settings_xml.clone(),
+            char_name_hint,
+            expected_hash: self.character.last_character_hash.clone(),
+            expected_league: self.character.last_league.clone(),
+            loaded_path: xml_path,
+        })
+    }
+
+    /// Imports an already-fetched character payload into PoB 2 and atomically saves its `.xml`.
+    pub fn apply_sync_result(&mut self, fetched: FetchedCharacter, reason: &str) -> Result<Value> {
+        let (xml_path, _) = self.ensure_build_fresh()?;
+        if xml_path != fetched.target_xml {
+            return Err(anyhow!(
+                "Active build changed during sync; skipping stale import for {}",
+                fetched.char_name
+            ));
+        }
+
+        let path_str = xml_path.to_string_lossy().to_string();
+        let res = self.rpc(
+            "import_character_json",
+            json!({
+                "charJson": fetched.json_str,
+                "path": path_str,
+                "clearItems": true,
+                "clearSkills": true,
+                "clearJewels": true,
+            }),
+        )?;
+        self.resolved_char_name = Some(fetched.char_name.clone());
+        self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
+        self.compare_cache.clear();
+        self.refresh_snapshot()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.last_sync_epoch = now;
+        let lvl = res
+            .get("level")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(self.character.level);
+        self.last_sync_status = format!("Synced {} (Lv {lvl}) via {reason}", fetched.char_name);
+        Ok(json!({
+            "ok": true,
+            "character": fetched.char_name,
+            "level": lvl,
+            "reason": reason,
+            "details": res,
+            "guide_progress": self.current_guide_progress(),
+        }))
+    }
+
+    pub fn compare(&mut self, item_text: &str) -> ComparisonResult {
+        match self.compare_inner(item_text, true, true) {
+            Ok(res) => res,
+            Err(e) => ComparisonResult {
+                ok: false,
+                error: Some(e.to_string()),
+                sync_info: self.sync_info(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Fast batch evaluation for the Trade Page Ranker:
+    /// - Hoists build freshness check, profile, weights, and guide stage ONCE for the whole batch.
+    /// - Resolves cached hits in O(1).
+    /// - Evaluates uncached items (optionally Q20 + Iron Rune normalized) in chunks of 16 via
+    ///   Lua `compare_batch_raw` (with automatic fallback to `compare_item_raw`), checking
+    ///   `cancel_check()` between chunks.
+    pub fn compare_batch_items(
+        &mut self,
+        items: &[String],
+        normalize_q20: bool,
+        cancel_check: impl Fn() -> bool,
+    ) -> Vec<ComparisonResult> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let make_err = |msg: String, sync_info: &SyncInfo| ComparisonResult {
+            ok: false,
+            error: Some(msg),
+            sync_info: sync_info.clone(),
+            ..Default::default()
+        };
+
+        let (xml_path, reloaded) = match self.ensure_build_fresh() {
+            Ok(v) => v,
+            Err(e) => {
+                let si = self.sync_info();
+                return items
+                    .iter()
+                    .map(|_| make_err(e.to_string(), &si))
+                    .collect();
+            }
+        };
+
+        let loaded_mtime = self.loaded_mtime;
+        let profile = self.active_profile();
+        let weights = profile.effective_weights();
+        let guide_stage_idx = self.parsed_guide.as_ref().map(|g| {
+            pick_stage_index(
+                g,
+                self.character.level,
+                self.stage_override.or(profile.guide_stage),
+            )
+        });
+        let build_file = xml_path.to_string_lossy().to_string();
+        let build_name = self.active_build_name();
+        let sync_info = self.sync_info();
+        let guide_progress = self.current_guide_progress();
+
+        let mut results: Vec<Option<ComparisonResult>> = vec![None; items.len()];
+        let mut uncached: Vec<(usize, String, Option<CompareCacheKey>)> = Vec::new();
+
+        for (idx, raw) in items.iter().enumerate() {
+            if is_unidentified_item(raw) {
+                results[idx] = Some(make_err(
+                    "Unidentified item — identify it in-game before comparing".to_string(),
+                    &sync_info,
+                ));
+                continue;
+            }
+            let header = parse_item_header(raw);
+            if header.item_class.to_lowercase().contains("waystone") {
+                let t0 = Instant::now();
+                let report = evaluate_waystone(
+                    raw,
+                    &header,
+                    &self.last_base_stats,
+                    &self.config.waystone.danger_mods,
+                );
+                let ts = now_epoch_f64();
+                let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+                results[idx] = Some(build_waystone_comparison(
+                    raw,
+                    header,
+                    report,
+                    self.last_base_stats.clone(),
+                    self.character.clone(),
+                    build_file.clone(),
+                    build_name.clone(),
+                    profile.build_match.clone(),
+                    profile.preset.clone(),
+                    profile.pinned_stats.clone(),
+                    sync_info.clone(),
+                    ts,
+                    elapsed_ms,
+                ));
+                continue;
+            }
+
+            let eval_text = if normalize_q20 {
+                normalize_item_potential(raw)
+                    .map(|(n, _)| n)
+                    .unwrap_or_else(|| raw.clone())
+            } else {
+                raw.clone()
+            };
+
+            let cache_key = loaded_mtime.map(|mt| CompareCacheKey {
+                loaded_path: xml_path.clone(),
+                loaded_mtime: mt,
+                stage_override: self.stage_override,
+                item_text: eval_text.clone(),
+            });
+
+            if let Some(ref key) = cache_key
+                && let Some(arc_res) = self.cache_get(key)
+            {
+                let mut cached = (*arc_res).clone();
+                cached.reloaded_build = false;
+                cached.elapsed_ms = 0.0;
+                cached.timestamp = now_epoch_f64();
+                cached.sync_info = sync_info.clone();
+                cached.guide_progress = guide_progress.clone();
+                results[idx] = Some(cached);
+                continue;
+            }
+
+            uncached.push((idx, eval_text, cache_key));
+        }
+
+        let mut use_batch_rpc = true;
+        for chunk in uncached.chunks(BATCH_CHUNK_SIZE) {
+            if cancel_check() {
+                break;
+            }
+            let chunk_t0 = Instant::now();
+            let mut handled_via_batch = false;
+
+            if use_batch_rpc {
+                let texts: Vec<&str> = chunk.iter().map(|(_, t, _)| t.as_str()).collect();
+                match self.rpc(
+                    "compare_batch_raw",
+                    json!({
+                        "items": texts,
+                        "fields": STAT_FIELDS,
+                    }),
+                ) {
+                    Ok(batch_val) => {
+                        let shared_base = batch_val.get("baseStats").map(f64_map);
+                        if let Some(ref sb) = shared_base
+                            && !sb.is_empty()
+                        {
+                            self.last_base_stats = sb.clone();
+                        }
+                        let entries = batch_val
+                            .get("results")
+                            .or_else(|| batch_val.get("items"))
+                            .and_then(|v| v.as_array());
+
+                        if let Some(arr) = entries.filter(|a| a.len() == chunk.len()) {
+                            handled_via_batch = true;
+                            let per_item_ms = ((chunk_t0.elapsed().as_secs_f64() * 10000.0)
+                                / (chunk.len().max(1) as f64))
+                                .round()
+                                / 10.0;
+                            for ((orig_idx, eval_text, cache_key), raw_entry) in
+                                chunk.iter().zip(arr.iter())
+                            {
+                                if raw_entry.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                                    let emsg = raw_entry
+                                        .get("error")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("batch item compare failed")
+                                        .to_string();
+                                    results[*orig_idx] = Some(make_err(emsg, &sync_info));
+                                    continue;
+                                }
+                                match self.build_comparison_from_raw(
+                                    eval_text,
+                                    raw_entry,
+                                    shared_base.as_ref(),
+                                    &profile,
+                                    &weights,
+                                    guide_stage_idx,
+                                    &build_file,
+                                    &build_name,
+                                    reloaded && *orig_idx == 0,
+                                    per_item_ms,
+                                ) {
+                                    Ok(res) => {
+                                        if let Some(key) = cache_key.clone() {
+                                            self.cache_insert(key, res.clone());
+                                        }
+                                        results[*orig_idx] = Some(res);
+                                    }
+                                    Err(e) => {
+                                        results[*orig_idx] =
+                                            Some(make_err(e.to_string(), &sync_info));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e.to_string().contains("unknown method") {
+                            use_batch_rpc = false;
+                        }
+                    }
+                }
+            }
+
+            if !handled_via_batch {
+                for (orig_idx, eval_text, cache_key) in chunk {
+                    if cancel_check() {
+                        break;
+                    }
+                    let t0 = Instant::now();
+                    match self.rpc(
+                        "compare_item_raw",
+                        json!({ "text": eval_text, "fields": STAT_FIELDS }),
+                    ) {
+                        Ok(raw_entry) => {
+                            let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+                            match self.build_comparison_from_raw(
+                                eval_text,
+                                &raw_entry,
+                                None,
+                                &profile,
+                                &weights,
+                                guide_stage_idx,
+                                &build_file,
+                                &build_name,
+                                reloaded && *orig_idx == 0,
+                                elapsed_ms,
+                            ) {
+                                Ok(res) => {
+                                    if let Some(key) = cache_key.clone() {
+                                        self.cache_insert(key, res.clone());
+                                    }
+                                    results[*orig_idx] = Some(res);
+                                }
+                                Err(e) => {
+                                    results[*orig_idx] = Some(make_err(e.to_string(), &sync_info));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            results[*orig_idx] = Some(make_err(e.to_string(), &sync_info));
+                        }
+                    }
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|opt| opt.unwrap_or_else(|| make_err("cancelled".to_string(), &sync_info)))
+            .collect()
+    }
+
+    pub fn build_summary_for_trade(&mut self) -> Value {
+        self.reload_config_if_changed();
+        let _ = self.ensure_build_fresh();
+        let profile = self.active_profile();
+        json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "build_name": self.active_build_name(),
+            "class_name": self.character.class_name,
+            "ascend_class_name": self.character.ascend_class_name,
+            "level": self.character.level,
+            "preset": profile.preset,
+            "profile": profile.build_match,
+            "sync_status": self.last_sync_status,
+        })
+    }
+
+    fn compare_inner(
+        &mut self,
+        item_text: &str,
+        persist_state: bool,
+        compute_potential: bool,
+    ) -> Result<ComparisonResult> {
+        let t0 = Instant::now();
+        let header = parse_item_header(item_text);
+
+        // Instant pure-Rust Waystone Risk Scanner (< 1 ms, zero LuaJIT calls)
+        if header.item_class.to_lowercase().contains("waystone") {
+            let _ = self.ensure_build_fresh();
+            let report = evaluate_waystone(
+                item_text,
+                &header,
+                &self.last_base_stats,
+                &self.config.waystone.danger_mods,
+            );
+            let profile = self.active_profile();
+            let build_file = self
+                .loaded_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+            let result = build_waystone_comparison(
+                item_text,
+                header,
+                report,
+                self.last_base_stats.clone(),
+                self.character.clone(),
+                build_file,
+                self.active_build_name(),
+                profile.build_match.clone(),
+                profile.preset.clone(),
+                profile.pinned_stats.clone(),
+                self.sync_info(),
+                now_epoch_f64(),
+                elapsed_ms,
+            );
+            if persist_state {
+                self.persist_comparison(&result);
+            }
+            return Ok(result);
+        }
+
+        if is_unidentified_item(item_text) {
+            return Err(anyhow!(
+                "Unidentified item — identify it in-game before comparing"
+            ));
+        }
+
+        let (xml_path, reloaded) = self.ensure_build_fresh()?;
+        let cache_key = self.loaded_mtime.map(|mt| CompareCacheKey {
+            loaded_path: xml_path.clone(),
+            loaded_mtime: mt,
+            stage_override: self.stage_override,
+            item_text: item_text.to_string(),
+        });
+
+        // O(1) LRU cache check
+        if let Some(ref key) = cache_key
+            && let Some(arc_cached) = self.cache_get(key)
+        {
+            let mut cached = (*arc_cached).clone();
+            cached.reloaded_build = false;
+            cached.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+            cached.timestamp = now_epoch_f64();
+            cached.sync_info = self.sync_info();
+            cached.guide_progress = self.current_guide_progress();
+            // Still attach potential if single-item compare requested it and cached entry came from batch
+            if compute_potential
+                && cached.slots.iter().any(|s| s.potential.is_none())
+                && self.attach_item_potentials(item_text, &mut cached.slots)
+            {
+                self.cache_insert(key.clone(), cached.clone());
+            }
+            if persist_state {
+                self.persist_comparison(&cached);
+            }
+            return Ok(cached);
+        }
+
+        let profile = self.active_profile();
+        let weights = profile.effective_weights();
+        let guide_stage_idx = self.parsed_guide.as_ref().map(|g| {
+            pick_stage_index(
+                g,
+                self.character.level,
+                self.stage_override.or(profile.guide_stage),
+            )
+        });
+
+        let raw = self.rpc(
+            "compare_item_raw",
+            json!({ "text": item_text, "fields": STAT_FIELDS }),
+        )?;
+
+        let build_file = xml_path.to_string_lossy().to_string();
+        let build_name = self.active_build_name();
+        let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+
+        let mut result = self.build_comparison_from_raw(
+            item_text,
+            &raw,
+            None,
+            &profile,
+            &weights,
+            guide_stage_idx,
+            &build_file,
+            &build_name,
+            reloaded,
+            elapsed_ms,
+        )?;
+
+        if compute_potential {
+            self.attach_item_potentials(item_text, &mut result.slots);
+            result.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+        }
+
+        if let Some(key) = cache_key {
+            self.cache_insert(key, result.clone());
+        }
+
+        if persist_state {
+            self.persist_comparison(&result);
+        }
+
+        Ok(result)
+    }
+
+    /// Evaluates the Q20 + Iron Rune normalized potential of `item_text` once and attaches it to
+    /// every matching compatible slot in `slots` (zero extra Lua calls across multi-slot items).
+    /// Cached in `compare_cache` via `compare_inner(..., false, false)` (no disk I/O, no recursion).
+    fn attach_item_potentials(
+        &mut self,
+        item_text: &str,
+        slots: &mut [SlotEvaluation],
+    ) -> bool {
+        let Some((norm_text, label)) = normalize_item_potential(item_text) else {
+            return false;
+        };
+        let Ok(pot_res) = self.compare_inner(&norm_text, false, false) else {
+            return false;
+        };
+        let mut attached = false;
+        for slot_mut in slots.iter_mut() {
+            if let Some(pot_slot) = pot_res.slots.iter().find(|s| s.slot == slot_mut.slot) {
+                slot_mut.potential = Some(PotentialSummary {
+                    label: label.clone(),
+                    dps_pct: pot_slot.deltas.dps_pct,
+                    ehp_pct: pot_slot.deltas.ehp_pct,
+                    armour_new: pot_res.item_meta.props.armour,
+                    phys_dps_new: pot_res.item_meta.props.phys_dps,
+                });
+                attached = true;
+            }
+        }
+        attached
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_comparison_from_raw(
+        &mut self,
+        item_text: &str,
+        raw: &Value,
+        shared_base_stats: Option<&HashMap<String, f64>>,
+        profile: &BuildProfile,
+        weights: &ScoringWeights,
+        guide_stage_idx: Option<usize>,
+        build_file: &str,
+        build_name: &str,
+        reloaded: bool,
+        elapsed_ms: f64,
+    ) -> Result<ComparisonResult> {
+        let header = parse_item_header(item_text);
+        let base_stats = if let Some(bs) = raw.get("baseStats").filter(|v| v.is_object()) {
+            let parsed = f64_map(bs);
+            if !parsed.is_empty() {
+                self.last_base_stats = parsed.clone();
+            }
+            parsed
+        } else if let Some(sb) = shared_base_stats {
+            sb.clone()
+        } else {
+            self.last_base_stats.clone()
+        };
+
+        let ip = raw.get("itemProps").unwrap_or(&Value::Null);
+        let mut raw_mods = Vec::new();
+        let mut flat_mods = Vec::new();
+        let mut rune_mod_count = 0i64;
+        if let Some(arr) = ip.get("mods").and_then(|v| v.as_array()) {
+            for x in arr {
+                if let Some(s) = x.as_str() {
+                    if is_property_line(s) {
+                        continue;
+                    }
+                    flat_mods.push(s.to_string());
+                    raw_mods.push(RawMod {
+                        line: s.to_string(),
+                        kind: "explicit".to_string(),
+                    });
+                } else if let Some(obj) = x.as_object() {
+                    let line = obj
+                        .get("line")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let kind = obj
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("explicit")
+                        .to_string();
+                    if kind == "rune" {
+                        rune_mod_count += 1;
+                    }
+                    if !line.is_empty() && !is_property_line(&line) {
+                        flat_mods.push(line.clone());
+                        raw_mods.push(RawMod { line, kind });
+                    }
+                }
+            }
+        }
+
+        let (clip_corrupted, clip_ilvl, clip_sockets, clip_runes) =
+            parse_clipboard_item_extras(item_text);
+        let lua_sockets = ip.get("sockets").and_then(|v| v.as_i64()).unwrap_or(0);
+        let total_sockets = lua_sockets.max(clip_sockets);
+        let corrupted = ip
+            .get("corrupted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(clip_corrupted);
+        let item_level = ip
+            .get("itemLevel")
+            .and_then(|v| v.as_i64())
+            .filter(|&v| v > 0)
+            .unwrap_or(clip_ilvl);
+        let rune_count = ip
+            .get("runeCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| rune_mod_count.max(clip_runes));
+        let empty_sockets = ip
+            .get("emptySockets")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| (total_sockets - rune_count).max(0));
+
+        let item_props = ItemProps {
+            quality: ip.get("quality").and_then(|v| v.as_i64()).unwrap_or(0),
+            armour: ip.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            evasion: ip.get("evasion").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            energy_shield: ip
+                .get("energyShield")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            block_chance: ip
+                .get("blockChance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            phys_dps: ip.get("pDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            ele_dps: ip.get("eDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            chaos_dps: ip.get("cDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            total_dps: ip.get("totalDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            sockets: total_sockets,
+            mods: flat_mods,
+            raw_mods,
+            corrupted,
+            item_level,
+            rune_count,
+            open_prefixes: ip
+                .get("openPrefixes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u8),
+            open_suffixes: ip
+                .get("openSuffixes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u8),
+            empty_sockets,
+        };
+
+        let mut item_meta = ItemMeta {
+            item_name: raw
+                .get("itemName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            base_name: raw
+                .get("baseName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            item_type: raw
+                .get("itemType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            rarity: raw
+                .get("rarity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            req_level: raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_str: raw.get("reqStr").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_dex: raw.get("reqDex").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_int: raw.get("reqInt").and_then(|v| v.as_i64()).unwrap_or(0),
+            props: item_props,
+        };
+
+        let comps = raw
+            .get("comparisons")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        // Deduplicate guide_match and ranked_affixes across symmetric slots (e.g. Ring 1 & Ring 2)
+        let mut guide_match_cache: HashMap<String, Option<GuideItemMatch>> = HashMap::new();
+        let mut affix_cache: HashMap<String, Vec<RankedAffix>> = HashMap::new();
+        let item_type_low = item_meta.item_type.to_lowercase();
+
+        let mut slots = Vec::with_capacity(comps.len());
+        for comp in comps {
+            let slot_name = comp
+                .get("slot")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Slot")
+                .to_string();
+            let equipped_name = comp
+                .get("equippedItemName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(empty)")
+                .to_string();
+            let new_stats = f64_map(comp.get("newStats").unwrap_or(&Value::Null));
+
+            // Respect Lua's explicit `"unequipsOffhand": ""` (key present, empty string) so
+            // keystones like Giant's Blood / Instruments of Power aren't overridden by Rust's fallback.
+            let unequips_offhand = match comp.get("unequipsOffhand") {
+                Some(v) if v.is_string() => {
+                    let s = v.as_str().unwrap_or("");
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                }
+                Some(v) if v.is_null() => None,
+                _ => {
+                    if slot_name == "Weapon 1" && is_two_hand_type(&item_type_low) {
+                        if let Some((oh_name, oh_type)) = self.equipped_items.get("Weapon 2") {
+                            let bow_quiver = item_type_low.contains("bow")
+                                && !item_type_low.contains("crossbow")
+                                && oh_type.eq_ignore_ascii_case("quiver");
+                            if !oh_name.is_empty() && !bow_quiver {
+                                Some(oh_name.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let mut skills = Vec::new();
+            if let Some(arr) = comp.get("skills").and_then(|v| v.as_array()) {
+                for sk in arr {
+                    let base_dps = sk.get("baseDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let new_dps = sk.get("newDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let delta = new_dps - base_dps;
+                    let pct = if base_dps > 0.0 {
+                        delta / base_dps * 100.0
+                    } else if new_dps > 0.0 {
+                        100.0
+                    } else {
+                        0.0
+                    };
+                    skills.push(SkillDelta {
+                        index: sk.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
+                        name: sk
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Skill")
+                            .to_string(),
+                        is_main: sk.get("isMain").and_then(|v| v.as_bool()).unwrap_or(false),
+                        include_in_full_dps: sk
+                            .get("includeInFullDPS")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        base_dps,
+                        new_dps,
+                        dps_delta: delta,
+                        dps_pct: pct,
+                        base_avg_hit: sk.get("baseAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        new_avg_hit: sk.get("newAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        base_ignite_dps: sk
+                            .get("baseIgniteDps")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        new_ignite_dps: sk
+                            .get("newIgniteDps")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        base_bleed_dps: sk
+                            .get("baseBleedDps")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        new_bleed_dps: sk
+                            .get("newBleedDps")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        base_poison_dps: sk
+                            .get("basePoisonDps")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        new_poison_dps: sk
+                            .get("newPoisonDps")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        base_dot_dps: sk.get("baseDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        new_dot_dps: sk.get("newDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        base_speed: sk.get("baseSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        new_speed: sk.get("newSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        base_hit_chance: sk
+                            .get("baseHitChance")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        new_hit_chance: sk
+                            .get("newHitChance")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        base_crit_chance: sk
+                            .get("baseCritChance")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        new_crit_chance: sk
+                            .get("newCritChance")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        base_crit_multi: sk
+                            .get("baseCritMulti")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        new_crit_multi: sk
+                            .get("newCritMulti")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        base_mana_cost: sk
+                            .get("baseManaCost")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        new_mana_cost: sk
+                            .get("newManaCost")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                        base_aoe_mod: sk.get("baseAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                        new_aoe_mod: sk.get("newAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                    });
+                }
+            }
+
+            let norm_slot = normalize_pob_slot(&slot_name);
+            let guide_match = guide_match_cache
+                .entry(norm_slot.clone())
+                .or_insert_with(|| match (&self.parsed_guide, guide_stage_idx) {
+                    (Some(g), Some(st_i)) => {
+                        evaluate_item_against_guide(g, st_i, &slot_name, &item_meta)
+                    }
+                    _ => None,
+                })
+                .clone();
+
+            let ranked_affixes = affix_cache
+                .entry(norm_slot)
+                .or_insert_with(|| {
+                    rank_item_affixes(
+                        &slot_name,
+                        &item_meta,
+                        &base_stats,
+                        &profile.pinned_stats,
+                        guide_match.as_ref(),
+                        item_text,
+                    )
+                })
+                .clone();
+
+            // Fill open_prefixes / open_suffixes from classified affixes if Lua didn't provide them
+            if item_meta.props.open_prefixes.is_none() && item_meta.props.open_suffixes.is_none() {
+                let (op, os) = count_open_affixes(
+                    &item_meta.rarity,
+                    &item_meta.item_type,
+                    &ranked_affixes,
+                    item_text,
+                );
+                item_meta.props.open_prefixes = op;
+                item_meta.props.open_suffixes = os;
+            }
+
+            let eval = evaluate_slot(
+                &self.character,
+                &item_meta,
+                weights,
+                guide_match,
+                ranked_affixes,
+                slot_name,
+                equipped_name,
+                unequips_offhand,
+                &base_stats,
+                new_stats,
+                skills,
+            );
+            slots.push(eval);
+        }
+
+        if slots.is_empty() {
+            return Err(anyhow!("no compatible equipment slot found"));
+        }
+
+        // Prefer usable slots over unusable slots, and guard against NaN scores
+        let best_slot_index = slots
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let a_usable = a.decision != "unusable";
+                let b_usable = b.decision != "unusable";
+                a_usable.cmp(&b_usable).then_with(|| {
+                    let sa = if a.score.is_finite() {
+                        a.score
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    let sb = if b.score.is_finite() {
+                        b.score
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    sa.total_cmp(&sb)
+                })
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        Ok(ComparisonResult {
+            ok: true,
+            error: None,
+            timestamp: now_epoch_f64(),
+            elapsed_ms,
+            reloaded_build: reloaded,
+            build_file: build_file.to_string(),
+            build_name: build_name.to_string(),
+            profile_name: profile.build_match.clone(),
+            preset_name: profile.preset.clone(),
+            pinned_stats: profile.pinned_stats.clone(),
+            character: self.character.clone(),
+            item_header: header,
+            item_meta,
+            candidate_raw: item_text.to_string(),
+            best_slot_index,
+            slots,
+            base_stats,
+            guide_progress: self.current_guide_progress(),
+            sync_info: self.sync_info(),
+            waystone: None,
+        })
+    }
+}
+
+impl Drop for PobEngine {
+    fn drop(&mut self) {
+        self.kill_bridge();
+    }
+}
+
+fn now_epoch_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}

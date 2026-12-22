@@ -1,0 +1,423 @@
+use super::PobEngine;
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+pub(crate) const STAT_FIELDS: &[&str] = &[
+    // Offense
+    "FullDPS",
+    "CombinedDPS",
+    "TotalDPS",
+    "TotalDotDPS",
+    "WithIgniteDPS",
+    "AverageDamage",
+    "Speed",
+    "ActionSpeedMod",
+    "CritChance",
+    "CritMultiplier",
+    "HitChance",
+    "AreaOfEffectMod",
+    "ArmourBreakPerHit",
+    "HeavyStunBuildupAvg",
+    "ManaCost",
+    // Pools & Resources
+    "TotalEHP",
+    "Life",
+    "EnergyShield",
+    "Mana",
+    "Spirit",
+    "SpiritUnreserved",
+    // Max Hits
+    "PhysicalMaximumHitTaken",
+    "FireMaximumHitTaken",
+    "ColdMaximumHitTaken",
+    "LightningMaximumHitTaken",
+    "ChaosMaximumHitTaken",
+    // Mitigation
+    "Armour",
+    "PhysicalDamageReduction",
+    "FireEffectiveAppliedArmour",
+    "ColdEffectiveAppliedArmour",
+    "LightningEffectiveAppliedArmour",
+    "Evasion",
+    "EvadeChance",
+    "DeflectChance",
+    "BlockChance",
+    "EffectiveBlockChance",
+    "EffectiveSpellBlockChance",
+    // Sustain & Recovery
+    "LifeRegenRecovery",
+    "LifeLeechRateTotal",
+    "LifeOnHitRate",
+    "LifeOnBlock",
+    "LifeRecoup",
+    "EnergyShieldRegenRecovery",
+    "EnergyShieldRecharge",
+    "ManaRegenRecovery",
+    "ManaLeechRateTotal",
+    // Resists, Overcaps & Dynamic Caps
+    "FireResist",
+    "FireResistOverCap",
+    "FireResistMax",
+    "ColdResist",
+    "ColdResistOverCap",
+    "ColdResistMax",
+    "LightningResist",
+    "LightningResistOverCap",
+    "LightningResistMax",
+    "ChaosResist",
+    "ChaosResistOverCap",
+    "ChaosResistMax",
+    // Thresholds & Avoidance
+    "StunThreshold",
+    "AilmentThreshold",
+    "CritExtraDamageReduction",
+    // Attributes & Build Global Reqs (numeric!)
+    "Str",
+    "Dex",
+    "Int",
+    "ReqStr",
+    "ReqDex",
+    "ReqInt",
+    // Utility
+    "EffectiveMovementSpeedMod",
+    "LightRadiusMod",
+    "EffectiveLootRarityMod",
+    "PresenceRadiusMetres",
+];
+
+pub(crate) fn scan_newest_build_xml(
+    dir: &Path,
+) -> (Option<PathBuf>, Vec<(PathBuf, Option<SystemTime>)>) {
+    let mut watched_dirs = Vec::new();
+    if !dir.is_dir() {
+        return (None, watched_dirs);
+    }
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let dir_mt = fs::metadata(&d).and_then(|m| m.modified()).ok();
+        watched_dirs.push((d.clone(), dir_mt));
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("xml")
+                && let Ok(md) = entry.metadata()
+                && let Ok(mt) = md.modified()
+                && best.as_ref().is_none_or(|(b, _)| mt > *b)
+            {
+                best = Some((mt, p));
+            }
+        }
+    }
+    (best.map(|(_, p)| p), watched_dirs)
+}
+
+pub(crate) fn f64_map(val: &Value) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(n) = v.as_f64() {
+                if n.is_finite() {
+                    out.insert(k.clone(), n);
+                }
+            } else if let Some(s) = v.as_str() {
+                let t = s.trim();
+                if t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity") {
+                    out.insert(k.clone(), 1e15);
+                } else if let Ok(n) = t.parse::<f64>()
+                    && n.is_finite()
+                {
+                    out.insert(k.clone(), n);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn spawn_state_writer(state_dir: PathBuf) -> mpsc::Sender<(String, String)> {
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    thread::spawn(move || {
+        let json_path = state_dir.join("last_comparison.json");
+        let md_path = state_dir.join("last_comparison.md");
+        let json_tmp = state_dir.join(".last_comparison.json.tmp");
+        let md_tmp = state_dir.join(".last_comparison.md.tmp");
+        while let Ok((mut json_str, mut md_str)) = rx.recv() {
+            // Drain any queued older writes so rapid Ctrl+C only persists the latest
+            while let Ok(newer) = rx.try_recv() {
+                json_str = newer.0;
+                md_str = newer.1;
+            }
+            if fs::write(&json_tmp, &json_str).is_ok() {
+                let _ = fs::rename(&json_tmp, &json_path);
+            }
+            if fs::write(&md_tmp, &md_str).is_ok() {
+                let _ = fs::rename(&md_tmp, &md_path);
+            }
+        }
+    });
+    tx
+}
+
+const STDERR_RING_CAP: usize = 30;
+const RPC_TIMEOUT_SECS: u64 = 30;
+const LOAD_BUILD_TIMEOUT_SECS: u64 = 45;
+
+impl PobEngine {
+    pub(crate) fn recent_stderr_summary(&self) -> String {
+        let Ok(buf) = self.stderr_ring.lock() else {
+            return String::new();
+        };
+        if buf.is_empty() {
+            return String::new();
+        }
+        let start = buf.len().saturating_sub(5);
+        let tail: Vec<&str> = buf.iter().skip(start).map(|s| s.as_str()).collect();
+        format!(" [stderr: {}]", tail.join(" | "))
+    }
+
+    pub(crate) fn kill_bridge(&mut self) {
+        self.stdin = None;
+        self.stdout_rx = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.loaded_path = None;
+        self.loaded_mtime = None;
+        self.compare_cache.clear();
+    }
+
+    pub(crate) fn start_bridge(&mut self) -> Result<()> {
+        self.kill_bridge();
+        let runtime = self.pob_dir.to_string_lossy();
+        let lua_path = format!("{runtime}/lua/?.lua;{runtime}/lua/?/init.lua;;");
+        let lua_cpath = format!("{runtime}/?.so;{runtime}/?.dll;;");
+
+        let mut child = Command::new(&self.luajit)
+            .arg(&self.bridge_lua)
+            .current_dir(&self.pob_dir)
+            .env("LUA_PATH", lua_path)
+            .env("LUA_CPATH", lua_cpath)
+            .env("POB_MCP_ZLIB_PATH", &self.zlib_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("failed to start luajit bridge at {:?}", self.bridge_lua))?;
+
+        let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
+        if let Some(stderr) = child.stderr.take() {
+            let ring = Arc::clone(&stderr_ring);
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                eprintln!("[pob-lua] {trimmed}");
+                                if let Ok(mut buf) = ring.lock() {
+                                    if buf.len() >= STDERR_RING_CAP {
+                                        buf.pop_front();
+                                    }
+                                    buf.push_back(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let (stdout_tx, stdout_rx) = mpsc::channel::<std::io::Result<String>>();
+        if let Some(stdout) = child.stdout.take() {
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if stdout_tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = stdout_tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        self.stderr_ring = stderr_ring;
+        self.stdin = child.stdin.take();
+        self.stdout_rx = Some(stdout_rx);
+        self.child = Some(child);
+        Ok(())
+    }
+
+    /// Low-level RPC over the LuaJIT bridge. Enforces a per-RPC timeout and cleans up
+    /// dead or hung bridge state on timeout/pipe/EOF errors.
+    pub(crate) fn rpc_raw(&mut self, method: &str, params: Value) -> Result<(Value, bool)> {
+        let mut restarted = false;
+        if self.child.is_none() {
+            self.start_bridge()?;
+            restarted = true;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({ "id": id, "method": method, "params": params });
+        let line = serde_json::to_string(&frame)? + "\n";
+
+        let write_ok = if let Some(stdin) = self.stdin.as_mut() {
+            stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "no stdin",
+            ))
+        };
+
+        if write_ok.is_err() {
+            // If caller needs a build loaded, kill the dead bridge and let rpc() boot + reload ONCE
+            // instead of booting LuaJIT twice.
+            if method != "load_build_xml" && method != "decode_pob_code" && method != "ping" {
+                self.kill_bridge();
+                return Err(anyhow!("__BRIDGE_RESTARTED__"));
+            }
+            self.start_bridge()?;
+            restarted = true;
+            let stdin = self.stdin.as_mut().context("bridge stdin missing")?;
+            stdin.write_all(line.as_bytes())?;
+            stdin.flush()?;
+        }
+
+        let timeout = if method == "load_build_xml" || method == "load_build_code" {
+            Duration::from_secs(LOAD_BUILD_TIMEOUT_SECS)
+        } else {
+            Duration::from_secs(RPC_TIMEOUT_SECS)
+        };
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.kill_bridge();
+                let detail = self.recent_stderr_summary();
+                return Err(anyhow!(
+                    "PoB 2 LuaJIT bridge timed out after {}s on '{method}'{detail}",
+                    timeout.as_secs()
+                ));
+            }
+
+            let resp_line = {
+                let rx = self.stdout_rx.as_ref().context("bridge stdout missing")?;
+                match rx.recv_timeout(remaining) {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        self.kill_bridge();
+                        let detail = self.recent_stderr_summary();
+                        return Err(anyhow!("PoB 2 LuaJIT bridge read failed: {e}{detail}"));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.kill_bridge();
+                        let detail = self.recent_stderr_summary();
+                        return Err(anyhow!(
+                            "PoB 2 LuaJIT bridge timed out after {}s on '{method}'{detail}",
+                            timeout.as_secs()
+                        ));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        self.kill_bridge();
+                        return Err(anyhow!("__BRIDGE_EXITED__"));
+                    }
+                }
+            };
+
+            let trimmed = resp_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown bridge error");
+                return Err(anyhow!("{msg}"));
+            }
+            if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                return Ok((v.get("result").cloned().unwrap_or(Value::Null), restarted));
+            }
+        }
+    }
+
+    pub(crate) fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        match self.rpc_raw(method, params.clone()) {
+            Ok((v, _)) => Ok(v),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg == "__BRIDGE_RESTARTED__" || msg == "__BRIDGE_EXITED__" {
+                    if self.in_rpc_recovery {
+                        let detail = self.recent_stderr_summary();
+                        return Err(anyhow!(
+                            "PoB 2 LuaJIT bridge exited repeatedly during recovery on '{method}'{detail}"
+                        ));
+                    }
+                    self.in_rpc_recovery = true;
+                    let res = (|| -> Result<Value> {
+                        if method == "load_build_xml"
+                            || method == "decode_pob_code"
+                            || method == "ping"
+                        {
+                            self.start_bridge()?;
+                            return self.rpc_raw(method, params).map(|(v, _)| v);
+                        }
+                        // Restart bridge, reload the build XML, then retry the RPC once
+                        self.start_bridge()?;
+                        self.ensure_build_fresh()?;
+                        self.rpc_raw(method, params).map(|(v, _)| v)
+                    })();
+                    self.in_rpc_recovery = false;
+                    return res.map_err(|e2| {
+                        let s = e2.to_string();
+                        if s.contains("[stderr:") {
+                            anyhow!("PoB 2 LuaJIT bridge exited unexpectedly ({s})")
+                        } else {
+                            let detail = self.recent_stderr_summary();
+                            anyhow!("PoB 2 LuaJIT bridge exited unexpectedly ({s}){detail}")
+                        }
+                    });
+                }
+                Err(e)
+            }
+        }
+    }
+}

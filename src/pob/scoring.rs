@@ -1,0 +1,1044 @@
+use crate::types::*;
+use std::collections::HashMap;
+
+pub(crate) const INF_SENTINEL: f64 = 1e14;
+
+pub(crate) fn stat(m: &HashMap<String, f64>, key: &str) -> f64 {
+    m.get(key).copied().filter(|v| v.is_finite()).unwrap_or(0.0)
+}
+
+pub(crate) fn stat_or(m: &HashMap<String, f64>, key: &str, default: f64) -> f64 {
+    m.get(key)
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+pub(crate) fn stat_pos_or(m: &HashMap<String, f64>, key: &str, default: f64) -> f64 {
+    m.get(key)
+        .copied()
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(default)
+}
+
+pub(crate) fn pick_dps(m: &HashMap<String, f64>) -> (String, f64) {
+    for k in [
+        "FullDPS",
+        "CombinedDPS",
+        "TotalDPS",
+        "WithIgniteDPS",
+        "TotalDotDPS",
+    ] {
+        let v = stat(m, k);
+        if v > 0.0 {
+            return (k.to_string(), v);
+        }
+    }
+    ("CombinedDPS".to_string(), stat(m, "CombinedDPS"))
+}
+
+pub(crate) fn min_ele_max_hit(m: &HashMap<String, f64>) -> f64 {
+    let f = stat(m, "FireMaximumHitTaken");
+    let c = stat(m, "ColdMaximumHitTaken");
+    let l = stat(m, "LightningMaximumHitTaken");
+    f.min(c).min(l)
+}
+
+pub(crate) fn worst_max_hit(m: &HashMap<String, f64>) -> f64 {
+    let p = stat(m, "PhysicalMaximumHitTaken");
+    let e = min_ele_max_hit(m);
+    let ch = stat(m, "ChaosMaximumHitTaken");
+    let mut w = p.min(e);
+    if ch > 0.0 && ch < INF_SENTINEL {
+        w = w.min(ch);
+    }
+    w
+}
+
+pub(crate) fn avg_ele_armour(m: &HashMap<String, f64>) -> f64 {
+    (stat(m, "FireEffectiveAppliedArmour")
+        + stat(m, "ColdEffectiveAppliedArmour")
+        + stat(m, "LightningEffectiveAppliedArmour"))
+        / 3.0
+}
+
+fn is_dps_rotation_skill(sk: &SkillDelta) -> bool {
+    // Exclude AverageDamage-only / non-rate skills (speed == 0 and dot == 0) unless main or FullDPS
+    if sk.is_main || sk.include_in_full_dps {
+        return true;
+    }
+    let low = sk.name.to_lowercase();
+    if low == "default attack"
+        || low.contains("leap slam")
+        || low.contains("shield charge")
+        || low.contains("blink")
+        || low.contains("dodge")
+    {
+        return false;
+    }
+    sk.base_speed > 0.0 || sk.base_dot_dps > 0.0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_slot(
+    character: &CharacterInfo,
+    item_meta: &ItemMeta,
+    weights: &crate::config::ScoringWeights,
+    guide_match: Option<GuideItemMatch>,
+    ranked_affixes: Vec<RankedAffix>,
+    slot: String,
+    equipped_name: String,
+    unequips_offhand: Option<String>,
+    old: &HashMap<String, f64>,
+    new: HashMap<String, f64>,
+    skills: Vec<SkillDelta>,
+) -> SlotEvaluation {
+    // Compare `new_dps` using the EXACT same metric key as `old_dps` when `old_dps > 0.0`!
+    let (dps_key, old_dps) = pick_dps(old);
+    let new_dps = if old_dps > 0.0 {
+        stat(&new, &dps_key)
+    } else {
+        pick_dps(&new).1
+    };
+    let dps_delta = new_dps - old_dps;
+    let dps_pct = if old_dps > 0.0 {
+        dps_delta / old_dps * 100.0
+    } else if new_dps > 0.0 {
+        100.0
+    } else {
+        0.0
+    };
+
+    // Only sum genuine DPS skills (prefer FullDPS-flagged if multiple are marked, else non-travel DPS skills)
+    let has_full_dps_skills = skills.iter().filter(|s| s.include_in_full_dps).count() > 1;
+    let rot_skills: Vec<&SkillDelta> = skills
+        .iter()
+        .filter(|s| {
+            if has_full_dps_skills {
+                s.include_in_full_dps
+            } else {
+                is_dps_rotation_skill(s)
+            }
+        })
+        .collect();
+    let rotation_old_dps: f64 = rot_skills.iter().map(|s| s.base_dps).sum();
+    let rotation_new_dps: f64 = rot_skills.iter().map(|s| s.new_dps).sum();
+    let rotation_dps_delta = rotation_new_dps - rotation_old_dps;
+    let rotation_dps_pct = if rotation_old_dps > 0.0 {
+        rotation_dps_delta / rotation_old_dps * 100.0
+    } else {
+        0.0
+    };
+
+    let raw_old_ehp = stat(old, "TotalEHP");
+    let raw_new_ehp = stat(&new, "TotalEHP");
+    let old_ehp_inf = raw_old_ehp >= INF_SENTINEL;
+    let new_ehp_inf = raw_new_ehp >= INF_SENTINEL;
+    let old_ehp = if old_ehp_inf { 0.0 } else { raw_old_ehp };
+    let new_ehp = if new_ehp_inf { 0.0 } else { raw_new_ehp };
+    let (ehp, ehp_pct) = match (old_ehp_inf, new_ehp_inf) {
+        (false, true) => (0.0, 100.0), // finite -> infinite EHP: massive defensive upgrade!
+        (true, false) => (0.0, -50.0), // infinite -> finite EHP: major defensive drop
+        (true, true) => (0.0, 0.0),
+        (false, false) => {
+            let diff = new_ehp - old_ehp;
+            let pct = if old_ehp > 0.0 {
+                diff / old_ehp * 100.0
+            } else {
+                0.0
+            };
+            (diff, pct)
+        }
+    };
+
+    let raw_old_chaos_max = stat(old, "ChaosMaximumHitTaken");
+    let raw_new_chaos_max = stat(&new, "ChaosMaximumHitTaken");
+    let old_chaos_max_hit_inf = raw_old_chaos_max >= INF_SENTINEL;
+    let new_chaos_max_hit_inf = raw_new_chaos_max >= INF_SENTINEL;
+
+    let old_worst = worst_max_hit(old);
+    let new_worst = worst_max_hit(&new);
+    let worst_pct = if old_worst > 0.0 && old_worst < INF_SENTINEL && new_worst < INF_SENTINEL {
+        (new_worst - old_worst) / old_worst * 100.0
+    } else {
+        0.0
+    };
+
+    let old_life = stat(old, "Life");
+    let new_life = stat(&new, "Life");
+    let old_es = stat(old, "EnergyShield");
+    let new_es = stat(&new, "EnergyShield");
+    let old_mana = stat(old, "Mana");
+    let new_mana = stat(&new, "Mana");
+    let old_spirit = stat(old, "Spirit");
+    let new_spirit = stat(&new, "Spirit");
+    let old_armour = stat(old, "Armour");
+    let new_armour = stat(&new, "Armour");
+    let old_evasion = stat(old, "Evasion");
+    let new_evasion = stat(&new, "Evasion");
+    let old_block = stat(old, "EffectiveBlockChance").max(stat(old, "BlockChance"));
+    let new_block = stat(&new, "EffectiveBlockChance").max(stat(&new, "BlockChance"));
+
+    let old_fire = stat(old, "FireResist");
+    let new_fire = stat(&new, "FireResist");
+    let old_cold = stat(old, "ColdResist");
+    let new_cold = stat(&new, "ColdResist");
+    let old_light = stat(old, "LightningResist");
+    let new_light = stat(&new, "LightningResist");
+    let old_chaos = stat(old, "ChaosResist");
+    let new_chaos = stat(&new, "ChaosResist");
+
+    let fire_cap_old = stat_pos_or(old, "FireResistMax", 75.0);
+    let cold_cap_old = stat_pos_or(old, "ColdResistMax", 75.0);
+    let light_cap_old = stat_pos_or(old, "LightningResistMax", 75.0);
+    let chaos_cap_old = stat_pos_or(old, "ChaosResistMax", 75.0);
+    let fire_cap_new = stat_pos_or(&new, "FireResistMax", 75.0);
+    let cold_cap_new = stat_pos_or(&new, "ColdResistMax", 75.0);
+    let light_cap_new = stat_pos_or(&new, "LightningResistMax", 75.0);
+    let chaos_cap_new = stat_pos_or(&new, "ChaosResistMax", 75.0);
+
+    // Multiplicative modifiers default to 1.0 when omitted by PoB so missing stats never show -100%
+    let old_ms = (stat_or(old, "EffectiveMovementSpeedMod", 1.0) - 1.0) * 100.0;
+    let new_ms = (stat_or(&new, "EffectiveMovementSpeedMod", 1.0) - 1.0) * 100.0;
+    let old_lr = stat_or(old, "LightRadiusMod", 1.0) * 100.0;
+    let new_lr = stat_or(&new, "LightRadiusMod", 1.0) * 100.0;
+    let old_rar = (stat_or(old, "EffectiveLootRarityMod", 1.0) - 1.0) * 100.0;
+    let new_rar = (stat_or(&new, "EffectiveLootRarityMod", 1.0) - 1.0) * 100.0;
+
+    let old_str = stat(old, "Str");
+    let new_str = stat(&new, "Str");
+    let old_dex = stat(old, "Dex");
+    let new_dex = stat(&new, "Dex");
+    let old_int = stat(old, "Int");
+    let new_int = stat(&new, "Int");
+
+    let build_req_str = stat(&new, "ReqStr").max(stat(&new, "ReqStrString"));
+    let build_req_dex = stat(&new, "ReqDex").max(stat(&new, "ReqDexString"));
+    let build_req_int = stat(&new, "ReqInt").max(stat(&new, "ReqIntString"));
+
+    let d = StatDeltas {
+        dps_key,
+        old_dps,
+        new_dps,
+        dps_delta,
+        dps_pct,
+        rotation_old_dps,
+        rotation_new_dps,
+        rotation_dps_delta,
+        rotation_dps_pct,
+        old_avg_hit: stat(old, "AverageDamage"),
+        new_avg_hit: stat(&new, "AverageDamage"),
+        old_dot_dps: stat(old, "TotalDotDPS"),
+        new_dot_dps: stat(&new, "TotalDotDPS"),
+        old_hit_chance: stat(old, "HitChance"),
+        new_hit_chance: stat(&new, "HitChance"),
+        old_speed: stat(old, "Speed"),
+        new_speed: stat(&new, "Speed"),
+        old_action_speed: stat_or(old, "ActionSpeedMod", 1.0) * 100.0,
+        new_action_speed: stat_or(&new, "ActionSpeedMod", 1.0) * 100.0,
+        old_crit: stat(old, "CritChance"),
+        new_crit: stat(&new, "CritChance"),
+        old_crit_multi: stat(old, "CritMultiplier") * 100.0,
+        new_crit_multi: stat(&new, "CritMultiplier") * 100.0,
+        old_aoe_mod: stat_or(old, "AreaOfEffectMod", 1.0) * 100.0,
+        new_aoe_mod: stat_or(&new, "AreaOfEffectMod", 1.0) * 100.0,
+        old_armour_break: stat(old, "ArmourBreakPerHit"),
+        new_armour_break: stat(&new, "ArmourBreakPerHit"),
+        old_stun_buildup: stat(old, "HeavyStunBuildupAvg"),
+        new_stun_buildup: stat(&new, "HeavyStunBuildupAvg"),
+        old_mana_cost: stat(old, "ManaCost"),
+        new_mana_cost: stat(&new, "ManaCost"),
+
+        old_ehp,
+        new_ehp,
+        ehp,
+        ehp_pct,
+        old_phys_max: stat(old, "PhysicalMaximumHitTaken"),
+        new_phys_max: stat(&new, "PhysicalMaximumHitTaken"),
+        old_fire_max: stat(old, "FireMaximumHitTaken"),
+        new_fire_max: stat(&new, "FireMaximumHitTaken"),
+        old_cold_max: stat(old, "ColdMaximumHitTaken"),
+        new_cold_max: stat(&new, "ColdMaximumHitTaken"),
+        old_light_max: stat(old, "LightningMaximumHitTaken"),
+        new_light_max: stat(&new, "LightningMaximumHitTaken"),
+        old_ele_max: min_ele_max_hit(old),
+        new_ele_max: min_ele_max_hit(&new),
+        old_chaos_max: if old_chaos_max_hit_inf {
+            0.0
+        } else {
+            raw_old_chaos_max
+        },
+        new_chaos_max: if new_chaos_max_hit_inf {
+            0.0
+        } else {
+            raw_new_chaos_max
+        },
+        old_worst_max_hit: old_worst,
+        new_worst_max_hit: new_worst,
+
+        old_life,
+        new_life,
+        life: new_life - old_life,
+        old_es,
+        new_es,
+        es: new_es - old_es,
+        old_mana,
+        new_mana,
+        mana: new_mana - old_mana,
+        old_spirit,
+        new_spirit,
+        spirit: new_spirit - old_spirit,
+        old_spirit_unreserved: stat(old, "SpiritUnreserved"),
+        new_spirit_unreserved: stat(&new, "SpiritUnreserved"),
+
+        old_armour,
+        new_armour,
+        armour: new_armour - old_armour,
+        old_pdr: stat(old, "PhysicalDamageReduction"),
+        new_pdr: stat(&new, "PhysicalDamageReduction"),
+        old_ele_armour: avg_ele_armour(old),
+        new_ele_armour: avg_ele_armour(&new),
+        old_evasion,
+        new_evasion,
+        evasion: new_evasion - old_evasion,
+        old_evade_chance: stat(old, "EvadeChance"),
+        new_evade_chance: stat(&new, "EvadeChance"),
+        old_deflect_chance: stat(old, "DeflectChance"),
+        new_deflect_chance: stat(&new, "DeflectChance"),
+        old_block,
+        new_block,
+        block: new_block - old_block,
+        old_spell_block: stat(old, "EffectiveSpellBlockChance"),
+        new_spell_block: stat(&new, "EffectiveSpellBlockChance"),
+
+        old_life_regen: stat(old, "LifeRegenRecovery"),
+        new_life_regen: stat(&new, "LifeRegenRecovery"),
+        old_life_leech: stat(old, "LifeLeechRateTotal"),
+        new_life_leech: stat(&new, "LifeLeechRateTotal"),
+        old_life_on_hit: stat(old, "LifeOnHitRate"),
+        new_life_on_hit: stat(&new, "LifeOnHitRate"),
+        old_life_on_block: stat(old, "LifeOnBlock"),
+        new_life_on_block: stat(&new, "LifeOnBlock"),
+        old_life_recoup: stat(old, "LifeRecoup"),
+        new_life_recoup: stat(&new, "LifeRecoup"),
+        old_es_regen: stat(old, "EnergyShieldRegenRecovery"),
+        new_es_regen: stat(&new, "EnergyShieldRegenRecovery"),
+        old_es_recharge: stat(old, "EnergyShieldRecharge"),
+        new_es_recharge: stat(&new, "EnergyShieldRecharge"),
+        old_mana_regen: stat(old, "ManaRegenRecovery"),
+        new_mana_regen: stat(&new, "ManaRegenRecovery"),
+        old_mana_leech: stat(old, "ManaLeechRateTotal"),
+        new_mana_leech: stat(&new, "ManaLeechRateTotal"),
+
+        old_fire_res: old_fire,
+        new_fire_res: new_fire,
+        fire_res: new_fire - old_fire,
+        new_fire_overcap: stat(&new, "FireResistOverCap"),
+        old_cold_res: old_cold,
+        new_cold_res: new_cold,
+        cold_res: new_cold - old_cold,
+        new_cold_overcap: stat(&new, "ColdResistOverCap"),
+        old_light_res: old_light,
+        new_light_res: new_light,
+        light_res: new_light - old_light,
+        new_light_overcap: stat(&new, "LightningResistOverCap"),
+        old_chaos_res: old_chaos,
+        new_chaos_res: new_chaos,
+        chaos_res: new_chaos - old_chaos,
+        new_chaos_overcap: stat(&new, "ChaosResistOverCap"),
+
+        old_stun_thresh: stat(old, "StunThreshold"),
+        new_stun_thresh: stat(&new, "StunThreshold"),
+        old_ailment_thresh: stat(old, "AilmentThreshold"),
+        new_ailment_thresh: stat(&new, "AilmentThreshold"),
+        old_crit_dr: stat(old, "CritExtraDamageReduction"),
+        new_crit_dr: stat(&new, "CritExtraDamageReduction"),
+
+        old_ms_pct: old_ms,
+        new_ms_pct: new_ms,
+        move_speed_pct: new_ms - old_ms,
+        old_light_radius_pct: old_lr,
+        new_light_radius_pct: new_lr,
+        light_radius_pct: new_lr - old_lr,
+        old_rarity_pct: old_rar,
+        new_rarity_pct: new_rar,
+        old_presence_m: stat(old, "PresenceRadiusMetres"),
+        new_presence_m: stat(&new, "PresenceRadiusMetres"),
+
+        old_str,
+        new_str,
+        str_delta: new_str - old_str,
+        old_dex,
+        new_dex,
+        dex_delta: new_dex - old_dex,
+        old_int,
+        new_int,
+        int_delta: new_int - old_int,
+        build_req_str,
+        build_req_dex,
+        build_req_int,
+
+        fire_res_max_old: fire_cap_old,
+        cold_res_max_old: cold_cap_old,
+        light_res_max_old: light_cap_old,
+        chaos_res_max_old: chaos_cap_old,
+        fire_res_max_new: fire_cap_new,
+        cold_res_max_new: cold_cap_new,
+        light_res_max_new: light_cap_new,
+        chaos_res_max_new: chaos_cap_new,
+        old_ehp_inf,
+        new_ehp_inf,
+        old_chaos_max_hit_inf,
+        new_chaos_max_hit_inf,
+    };
+
+    let eff_dps_pct = if rot_skills.len() > 1 && rotation_old_dps > 0.0 {
+        (dps_pct + rotation_dps_pct) * 0.5
+    } else {
+        dps_pct
+    };
+
+    let mut res_cap_pen = 0.0;
+    for (ov, nv, old_cap, new_cap) in [
+        (d.old_fire_res, d.new_fire_res, fire_cap_old, fire_cap_new),
+        (d.old_cold_res, d.new_cold_res, cold_cap_old, cold_cap_new),
+        (d.old_light_res, d.new_light_res, light_cap_old, light_cap_new),
+    ] {
+        if ov >= old_cap && nv < ov && nv < new_cap {
+            res_cap_pen += weights.resist_cap_penalty;
+        }
+    }
+
+    let res_bonus = (d.fire_res + d.cold_res + d.light_res) * weights.resist
+        + d.chaos_res * weights.chaos_resist
+        - res_cap_pen;
+    let guide_bonus = guide_match
+        .as_ref()
+        .map(|g| (g.match_pct as f64 - 50.0) * 0.15 * weights.guide_match)
+        .unwrap_or(0.0);
+
+    let mut score = eff_dps_pct * weights.dps
+        + ehp_pct * weights.ehp
+        + worst_pct * weights.max_hit
+        + d.move_speed_pct * weights.move_speed
+        + d.spirit * weights.spirit
+        + d.light_radius_pct * weights.light_radius
+        + res_bonus
+        + guide_bonus;
+    if !score.is_finite() {
+        score = 0.0;
+    }
+
+    let (verdict, badge) = if old_dps > 0.0 && new_dps == 0.0 {
+        score = -999.0;
+        ("DOWNGRADE", "✕ INCOMPATIBLE")
+    } else if score >= 3.5 && eff_dps_pct >= -1.5 && ehp_pct >= -3.0 {
+        ("UPGRADE", "▲ UPGRADE")
+    } else if score <= -3.5 && eff_dps_pct <= 1.5 && ehp_pct <= 3.0 {
+        ("DOWNGRADE", "▼ DOWNGRADE")
+    } else if score.abs() < 2.5 {
+        ("SIDEGRADE", "◆ SIDEGRADE")
+    } else if score > 0.0 {
+        ("MIXED_UP", "▲ TRADE-OFF UP")
+    } else {
+        ("MIXED_DOWN", "▼ TRADE-OFF DOWN")
+    };
+
+    let advice = build_advice(
+        character,
+        item_meta,
+        guide_match.as_ref(),
+        &slot,
+        &equipped_name,
+        unequips_offhand.as_deref(),
+        &d,
+        (fire_cap_old, cold_cap_old, light_cap_old),
+        &skills,
+        verdict,
+    );
+
+    let (decision, badge, blockers) = classify_decision(
+        character,
+        item_meta,
+        &slot,
+        &d,
+        (fire_cap_old, cold_cap_old, light_cap_old),
+        &skills,
+        verdict,
+        badge,
+    );
+
+    SlotEvaluation {
+        slot,
+        equipped_name,
+        score,
+        verdict: verdict.to_string(),
+        badge,
+        decision: decision.to_string(),
+        blockers,
+        deltas: d,
+        skills,
+        advice,
+        guide_match,
+        ranked_affixes,
+        new_stats: new,
+        unequips_offhand,
+        potential: None,
+    }
+}
+
+/// Maps the raw PoB verdict + hard/soft blockers into the four 0.5-second loot decisions:
+/// - `good`     : clean upgrade with zero caveats  -> "equip now"
+/// - `analyze`  : trade-off / sidegrade / upgrade-with-caveats -> "worth a look"
+/// - `bad`      : net downgrade -> "vendor"
+/// - `unusable` : can't equip (level/attributes) or disables the main skill -> "skip"
+///
+/// Hard blockers are prefixed with `!` so the UI can render them in red.
+#[allow(clippy::too_many_arguments)]
+fn classify_decision(
+    character: &CharacterInfo,
+    item_meta: &ItemMeta,
+    slot: &str,
+    d: &StatDeltas,
+    old_caps: (f64, f64, f64),
+    skills: &[SkillDelta],
+    verdict: &str,
+    raw_badge: &str,
+) -> (&'static str, String, Vec<String>) {
+    let mut hard: Vec<String> = Vec::new();
+    let mut soft: Vec<String> = Vec::new();
+
+    let incompatible = d.old_dps > 0.0 && d.new_dps == 0.0;
+    if incompatible {
+        let main = skills
+            .iter()
+            .find(|s| s.is_main)
+            .map(|s| s.name.as_str())
+            .unwrap_or("main skill");
+        hard.push(format!("!Disables {main} (DPS → 0)"));
+    }
+    let too_low = item_meta.req_level > character.level && character.level > 0;
+    if too_low {
+        hard.push(format!(
+            "!Needs Lv {} (you are Lv {})",
+            item_meta.req_level, character.level
+        ));
+    }
+    let mut cant_attr = Vec::new();
+    for (lbl, req, have) in [
+        ("Str", item_meta.req_str, d.new_str as i64),
+        ("Dex", item_meta.req_dex, d.new_dex as i64),
+        ("Int", item_meta.req_int, d.new_int as i64),
+    ] {
+        if req > 0 && have < req {
+            cant_attr.push(format!("{req} {lbl} (have {have})"));
+        }
+    }
+    if !cant_attr.is_empty() {
+        hard.push(format!("!Can't equip: needs {}", cant_attr.join(", ")));
+    }
+
+    // Soft cautions: never allow a clean "UPGRADE" with one of these
+    let mut short = Vec::new();
+    for (lbl, req, have) in [
+        ("Str", d.build_req_str, d.new_str),
+        ("Dex", d.build_req_dex, d.new_dex),
+        ("Int", d.build_req_int, d.new_int),
+    ] {
+        if req > 0.0 && have < req {
+            short.push(format!("{:.0} {lbl}", req - have));
+        }
+    }
+    if !short.is_empty() && cant_attr.is_empty() {
+        soft.push(format!("Gem/gear reqs short by {}", short.join(", ")));
+    }
+    if d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0 {
+        soft.push(format!(
+            "Spirit overflows ({:.0}) — a persistent buff turns off",
+            d.new_spirit_unreserved
+        ));
+    }
+    let mut capdrops = Vec::new();
+    for (lbl, ov, nv, old_cap, new_cap) in [
+        (
+            "Fire",
+            d.old_fire_res,
+            d.new_fire_res,
+            old_caps.0,
+            d.fire_res_max_new,
+        ),
+        (
+            "Cold",
+            d.old_cold_res,
+            d.new_cold_res,
+            old_caps.1,
+            d.cold_res_max_new,
+        ),
+        (
+            "Lightning",
+            d.old_light_res,
+            d.new_light_res,
+            old_caps.2,
+            d.light_res_max_new,
+        ),
+    ] {
+        if ov >= old_cap && nv < ov && nv < new_cap {
+            capdrops.push(format!("{lbl} {nv:.0}%/{new_cap:.0}%"));
+        }
+    }
+    if !capdrops.is_empty() {
+        soft.push(format!("Uncaps resist: {}", capdrops.join(", ")));
+    }
+    if d.move_speed_pct <= -5.0 {
+        soft.push(format!(
+            "Loses {:.0}% movement speed",
+            d.move_speed_pct.abs()
+        ));
+    }
+    let _ = slot;
+
+    let (decision, badge) = if incompatible {
+        ("unusable", "✕ INCOMPATIBLE".to_string())
+    } else if !hard.is_empty() {
+        ("unusable", "✕ CAN'T EQUIP".to_string())
+    } else {
+        match verdict {
+            "UPGRADE" if soft.is_empty() => ("good", "▲ UPGRADE".to_string()),
+            "UPGRADE" => ("analyze", "◆ UPGRADE · CHECK".to_string()),
+            "MIXED_UP" => ("analyze", "◆ TRADE-OFF".to_string()),
+            "SIDEGRADE" => ("analyze", "◆ SIDEGRADE".to_string()),
+            "MIXED_DOWN" => ("bad", "▼ MOSTLY WORSE".to_string()),
+            "DOWNGRADE" => ("bad", "▼ DOWNGRADE".to_string()),
+            _ => ("analyze", raw_badge.to_string()),
+        }
+    };
+
+    hard.extend(soft);
+    (decision, badge, hard)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_advice(
+    character: &CharacterInfo,
+    item_meta: &ItemMeta,
+    guide_match: Option<&GuideItemMatch>,
+    slot: &str,
+    equipped_name: &str,
+    unequips_offhand: Option<&str>,
+    d: &StatDeltas,
+    old_caps: (f64, f64, f64),
+    skills: &[SkillDelta],
+    verdict: &str,
+) -> Vec<String> {
+    let mut tips = Vec::new();
+    let main_skill = skills
+        .iter()
+        .find(|s| s.is_main)
+        .map(|s| s.name.as_str())
+        .unwrap_or("your main skill");
+
+    if d.old_dps > 0.0 && d.new_dps == 0.0 {
+        tips.push(format!(
+            "Skip: equipping this {} disables {} (DPS drops to 0).",
+            if item_meta.item_type.is_empty() {
+                "item"
+            } else {
+                &item_meta.item_type
+            },
+            main_skill
+        ));
+    }
+
+    if let Some(oh) = unequips_offhand {
+        tips.push(format!(
+            "2H swap: equipping this also unequips {oh} (already factored into PoB stats)."
+        ));
+    }
+
+    if item_meta.req_level > character.level && character.level > 0 {
+        tips.push(format!(
+            "Requires Lv {} (you are Lv {} — {} lvls away).",
+            item_meta.req_level,
+            character.level,
+            item_meta.req_level - character.level
+        ));
+    }
+
+    // Check BOTH candidate item requirements AND build-wide gem/gear requirements!
+    let mut missing = Vec::new();
+    for (lbl, item_req, build_req, have) in [
+        (
+            "Str",
+            item_meta.req_str,
+            d.build_req_str as i64,
+            d.new_str as i64,
+        ),
+        (
+            "Dex",
+            item_meta.req_dex,
+            d.build_req_dex as i64,
+            d.new_dex as i64,
+        ),
+        (
+            "Int",
+            item_meta.req_int,
+            d.build_req_int as i64,
+            d.new_int as i64,
+        ),
+    ] {
+        let req = item_req.max(build_req);
+        if req > 0 && have < req {
+            missing.push(format!("{} {lbl}", req - have));
+        }
+    }
+    if !missing.is_empty() {
+        tips.push(format!(
+            "Breaks attribute reqs after swap: short {}.",
+            missing.join(", ")
+        ));
+    }
+
+    // Spirit reservation check (critical in PoE 2!)
+    if d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0 {
+        tips.push(format!(
+            "Caution: drops unreserved Spirit below 0 ({:.0}) — a persistent buff will turn off!",
+            d.new_spirit_unreserved
+        ));
+    } else if d.spirit >= 10.0 {
+        tips.push(format!(
+            "+{:.0} Spirit opens room for extra persistent buffs/supports.",
+            d.spirit
+        ));
+    }
+
+    // Resistances check (using dynamic PoB max resists)
+    let mut uncapped = Vec::new();
+    let mut fixed_neg = Vec::new();
+    for (lbl, ov, nv, dv, old_cap, new_cap) in [
+        (
+            "Fire",
+            d.old_fire_res,
+            d.new_fire_res,
+            d.fire_res,
+            old_caps.0,
+            d.fire_res_max_new,
+        ),
+        (
+            "Cold",
+            d.old_cold_res,
+            d.new_cold_res,
+            d.cold_res,
+            old_caps.1,
+            d.cold_res_max_new,
+        ),
+        (
+            "Light",
+            d.old_light_res,
+            d.new_light_res,
+            d.light_res,
+            old_caps.2,
+            d.light_res_max_new,
+        ),
+    ] {
+        if ov >= old_cap && nv < ov && nv < new_cap {
+            uncapped.push(format!("{lbl} ({nv:.0}%/{new_cap:.0}%)"));
+        } else if ov < 0.0 && dv >= 10.0 {
+            fixed_neg.push(format!("{lbl} ({ov:.0}%→{nv:.0}%)"));
+        }
+    }
+    if !uncapped.is_empty() {
+        tips.push(format!(
+            "Drops {} below cap — cover it elsewhere first.",
+            uncapped.join(", ")
+        ));
+    } else if !fixed_neg.is_empty() {
+        tips.push(format!("Patches weak resist: {}.", fixed_neg.join(", ")));
+    }
+
+    // Headline verdict summary
+    if !(d.old_dps > 0.0 && d.new_dps == 0.0) {
+        match verdict {
+            "UPGRADE" => {
+                let mut reasons = Vec::new();
+                if d.rotation_dps_pct >= 2.0 && skills.len() > 1 {
+                    reasons.push(format!("+{:.1}% combo DPS", d.rotation_dps_pct));
+                } else if d.dps_pct >= 2.0 {
+                    reasons.push(format!("+{:.1}% DPS", d.dps_pct));
+                }
+                if d.new_ehp_inf && !d.old_ehp_inf {
+                    reasons.push("∞ EHP".to_string());
+                } else if d.ehp_pct >= 3.0 {
+                    reasons.push(format!("+{:.1}% EHP", d.ehp_pct));
+                }
+                if d.life >= 15.0 {
+                    reasons.push(format!("+{:.0} Life", d.life));
+                }
+                if d.move_speed_pct >= 5.0 {
+                    reasons.push(format!("+{:.0}% MS", d.move_speed_pct));
+                }
+                if d.new_hit_chance - d.old_hit_chance >= 3.0 {
+                    reasons.push(format!(
+                        "Hit {:.0}%→{:.0}%",
+                        d.old_hit_chance, d.new_hit_chance
+                    ));
+                }
+                let why = if reasons.is_empty() {
+                    "better overall stats".to_string()
+                } else {
+                    reasons.into_iter().take(3).collect::<Vec<_>>().join(", ")
+                };
+                let target = if equipped_name.is_empty() || equipped_name == "(empty)" {
+                    format!("into empty {slot}")
+                } else {
+                    format!("over {equipped_name}")
+                };
+                tips.insert(0, format!("Equip {target}: clear upgrade ({why})."));
+            }
+            "MIXED_UP" => {
+                tips.insert(
+                    0,
+                    format!(
+                        "Trade-off upgrade for {slot}: DPS {:+.1}%, EHP {:+.1}%.",
+                        d.dps_pct, d.ehp_pct
+                    ),
+                );
+            }
+            "SIDEGRADE" => {
+                tips.insert(
+                    0,
+                    format!(
+                        "Sidegrade for {slot} — swap only for resists/utility/guide affixes."
+                    ),
+                );
+            }
+            _ => {
+                tips.insert(
+                    0,
+                    format!(
+                        "Keep {equipped_name}: swapping changes DPS {:+.1}%, EHP {:+.1}%.",
+                        d.dps_pct, d.ehp_pct
+                    ),
+                );
+            }
+        }
+    }
+
+    // Crafting potential tip for uncorrupted viable items with open affixes or empty sockets
+    if !item_meta.props.corrupted && matches!(verdict, "UPGRADE" | "MIXED_UP" | "SIDEGRADE") {
+        let mut craft_parts = Vec::new();
+        if let Some(op) = item_meta.props.open_prefixes.filter(|&n| n > 0) {
+            craft_parts.push(format!(
+                "{op} open {}",
+                if op == 1 { "prefix" } else { "prefixes" }
+            ));
+        }
+        if let Some(os) = item_meta.props.open_suffixes.filter(|&n| n > 0) {
+            craft_parts.push(format!(
+                "{os} open {}",
+                if os == 1 { "suffix" } else { "suffixes" }
+            ));
+        }
+        if item_meta.props.empty_sockets > 0 {
+            let es = item_meta.props.empty_sockets;
+            craft_parts.push(format!(
+                "{es} empty {}",
+                if es == 1 { "rune socket" } else { "rune sockets" }
+            ));
+        }
+        if !craft_parts.is_empty() {
+            tips.push(format!("Craft potential: {}.", craft_parts.join(", ")));
+        }
+    }
+
+    // Guide insight
+    if let Some(gm) = guide_match {
+        tips.push(format!("Guide ({}): {}", gm.stage_name, gm.summary));
+    }
+
+    if d.move_speed_pct <= -5.0 {
+        tips.push(format!(
+            "Loses {:.0}% Move Speed — will feel slower.",
+            d.move_speed_pct.abs()
+        ));
+    }
+
+    // Shield armour awareness (only mention Shield Wall if the character runs it)
+    if slot.starts_with("Weapon 2")
+        && item_meta.item_type.to_lowercase().contains("shield")
+        && item_meta.props.armour >= 100.0
+    {
+        let uses_shield_wall = skills
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case("shield wall"));
+        let note = if uses_shield_wall {
+            "high Armour scales Shield Wall"
+        } else {
+            "high Armour shield"
+        };
+        tips.push(format!(
+            "Shield has {:.0} base Armour & {:.0}% Block ({note}).",
+            item_meta.props.armour, item_meta.props.block_chance
+        ));
+    }
+
+    tips.truncate(4);
+    tips
+}
+
+pub fn render_markdown(res: &ComparisonResult) -> String {
+    if let Some(ws) = &res.waystone {
+        let mut md = format!(
+            "# {} — {}\n\n_{:.1} ms · Tier {} (Area {}) · Rarity +{}% · Pack +{}% · Waystone +{}%_\n\n{}\n\n## Mod Risks\n",
+            ws.verdict,
+            ws.name,
+            res.elapsed_ms,
+            ws.tier,
+            ws.area_level,
+            ws.item_rarity_pct,
+            ws.pack_size_pct,
+            ws.waystone_drop_pct,
+            ws.summary,
+        );
+        for m in &ws.mods {
+            let tag = match m.severity.as_str() {
+                "brick" => "[BRICK]",
+                "warn" => "[WARN]",
+                _ => "[SAFE]",
+            };
+            if m.reason.is_empty() {
+                md.push_str(&format!("- {tag} {}\n", m.text));
+            } else {
+                md.push_str(&format!("- {tag} {} — {}\n", m.text, m.reason));
+            }
+        }
+        return md;
+    }
+
+    let Some(best) = res.slots.get(res.best_slot_index) else {
+        return String::new();
+    };
+    let mut md = format!(
+        "# {} [{}] — {}\n\n_{:.1} ms · {} (Lv {} {}) vs {} · Preset: {}_\n\n",
+        best.badge,
+        best.slot,
+        if res.item_header.name.is_empty() {
+            &res.item_meta.item_name
+        } else {
+            &res.item_header.name
+        },
+        res.elapsed_ms,
+        res.build_name,
+        res.character.level,
+        res.character.class_name,
+        best.equipped_name,
+        res.preset_name,
+    );
+    if let Some(pot) = &best.potential {
+        md.push_str(&format!(
+            "**Potential ({}):** DPS {:+.1}% · EHP {:+.1}%\n\n",
+            pot.label, pot.dps_pct, pot.ehp_pct
+        ));
+    }
+    if !best.skills.is_empty() {
+        md.push_str("## Skills & Combo\n| Skill | Now | New | Diff |\n|---|---:|---:|---:|\n");
+        for sk in &best.skills {
+            md.push_str(&format!(
+                "| {}{} | {:.1} | {:.1} | {:+.1} ({:+.1}%) |\n",
+                sk.name,
+                if sk.is_main { " ★" } else { "" },
+                sk.base_dps,
+                sk.new_dps,
+                sk.dps_delta,
+                sk.dps_pct
+            ));
+        }
+        md.push('\n');
+    }
+    md.push_str("## Advice\n");
+    for tip in &best.advice {
+        md.push_str(&format!("- {tip}\n"));
+    }
+    md.push_str(&format!(
+        "\n## Copied Item\n```\n{}\n```\n",
+        res.candidate_raw.trim()
+    ));
+    md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infinite_ehp_scores_as_upgrade_not_minus_100() {
+        let mut old = HashMap::new();
+        old.insert("CombinedDPS".into(), 1000.0);
+        old.insert("TotalEHP".into(), 20_000.0);
+        old.insert("PhysicalMaximumHitTaken".into(), 5000.0);
+        old.insert("FireMaximumHitTaken".into(), 5000.0);
+        old.insert("ColdMaximumHitTaken".into(), 5000.0);
+        old.insert("LightningMaximumHitTaken".into(), 5000.0);
+        old.insert("FireResist".into(), 75.0);
+        old.insert("ColdResist".into(), 75.0);
+        old.insert("LightningResist".into(), 75.0);
+
+        let mut new = old.clone();
+        new.insert("TotalEHP".into(), 1e15);
+
+        let eval = evaluate_slot(
+            &CharacterInfo::default(),
+            &ItemMeta::default(),
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Helmet".into(),
+            "Old Helm".into(),
+            None,
+            &old,
+            new,
+            Vec::new(),
+        );
+        assert!(eval.deltas.new_ehp_inf);
+        assert!(!eval.deltas.old_ehp_inf);
+        assert_eq!(eval.deltas.ehp_pct, 100.0);
+        assert_eq!(eval.verdict, "UPGRADE");
+    }
+
+    #[test]
+    fn dynamic_max_res_detects_drop_below_80_cap_and_populates_old_caps() {
+        let mut old = HashMap::new();
+        old.insert("CombinedDPS".into(), 1000.0);
+        old.insert("TotalEHP".into(), 20_000.0);
+        old.insert("FireResist".into(), 80.0);
+        old.insert("FireResistMax".into(), 80.0);
+        old.insert("ColdResist".into(), 75.0);
+        old.insert("ColdResistMax".into(), 76.0);
+        old.insert("LightningResist".into(), 75.0);
+        old.insert("ChaosResistMax".into(), 75.0);
+
+        let mut new = old.clone();
+        new.insert("FireResist".into(), 77.0);
+
+        let eval = evaluate_slot(
+            &CharacterInfo::default(),
+            &ItemMeta::default(),
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Ring 1".into(),
+            "Old Ring".into(),
+            None,
+            &old,
+            new,
+            Vec::new(),
+        );
+        assert_eq!(eval.deltas.fire_res_max_old, 80.0);
+        assert_eq!(eval.deltas.cold_res_max_old, 76.0);
+        assert_eq!(eval.deltas.light_res_max_old, 75.0);
+        assert_eq!(eval.deltas.chaos_res_max_old, 75.0);
+        assert!(eval
+            .blockers
+            .iter()
+            .any(|b| b.contains("Uncaps resist") && b.contains("Fire 77%/80%")));
+    }
+}

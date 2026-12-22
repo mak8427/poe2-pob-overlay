@@ -1,0 +1,2384 @@
+use crate::config::{AppConfig, ScoringWeights};
+use crate::pob::{PobEngine, is_poe_item};
+use crate::types::{ComparisonResult, SlotEvaluation};
+use crate::{UiEvent, dispatch_ui, lock_engine};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::env;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_TRADE_HTTP_PORT: u16 = 47621;
+pub const DEFAULT_DIVINE_EXALT_RATE: f64 = 100.0;
+pub const DEFAULT_CHAOS_EXALT_RATE: f64 = 3.0;
+pub const BOOKMARKLET_VER: u32 = 6;
+
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_BATCH_ITEMS: usize = 100;
+const ENGINE_LOCK_CHUNK_SIZE: usize = 8;
+
+const TRADE_RANKER_JS_TEMPLATE: &str = include_str!("../assets/trade_ranker.js");
+const TRADE_SETUP_HTML_TEMPLATE: &str = include_str!("../assets/trade_setup.html");
+
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+static RANK_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct ConnGuard;
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn resolve_port(cfg: &AppConfig) -> u16 {
+    if let Some(p) = env::var("POE2_OVERLAY_HTTP_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 1024)
+    {
+        return p;
+    }
+    if cfg.trade.port > 1024 {
+        cfg.trade.port
+    } else {
+        DEFAULT_TRADE_HTTP_PORT
+    }
+}
+
+pub fn resolve_divine_exalt_rate(cfg: &AppConfig) -> f64 {
+    if cfg.trade.divine_exalt_rate.is_finite() && cfg.trade.divine_exalt_rate > 0.0 {
+        cfg.trade.divine_exalt_rate
+    } else {
+        DEFAULT_DIVINE_EXALT_RATE
+    }
+}
+
+pub fn resolve_chaos_exalt_rate(cfg: &AppConfig) -> f64 {
+    if cfg.trade.chaos_exalt_rate.is_finite() && cfg.trade.chaos_exalt_rate > 0.0 {
+        cfg.trade.chaos_exalt_rate
+    } else {
+        DEFAULT_CHAOS_EXALT_RATE
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RankRequest {
+    #[serde(default)]
+    focus_skill: Option<String>,
+    #[serde(default)]
+    sort_by: Option<String>,
+    #[serde(default)]
+    fresh_only: bool,
+    #[serde(default)]
+    normalize_q20: bool,
+    #[serde(default)]
+    divine_exalt_rate: Option<f64>,
+    #[serde(default)]
+    items: Vec<TradeItemInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TradeItemInput {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    base: String,
+    #[serde(default)]
+    price_text: String,
+    #[serde(default)]
+    seller: String,
+    #[serde(default)]
+    age_text: String,
+    #[serde(default)]
+    online_status: String,
+    #[serde(default)]
+    raw_text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TradeSkillSnap {
+    name: String,
+    is_main: bool,
+    dps_old: f64,
+    dps_new: f64,
+    dps_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ScoreWeightsSnap {
+    dps: f64,
+    ehp: f64,
+    max_hit: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BaseScoreParts {
+    ehp_pct: f64,
+    ehp_inf: bool,
+    max_hit_pct: f64,
+    res_bonus: f64,
+    qol_bonus: f64,
+    guide_bonus: f64,
+    fresh_bonus: f64,
+    blocker_penalty: f64,
+    price_exalt: Option<f64>,
+    price_raw_divines: Option<f64>,
+    weights: ScoreWeightsSnap,
+    unusable: bool,
+    hard_equip_blocked: bool,
+    freshness: String,
+    age_hours: Option<f64>,
+    main_label: String,
+    main_dps_old: f64,
+    main_dps_new: f64,
+    main_dps_pct: f64,
+    combo_dps_old: f64,
+    combo_dps_new: f64,
+    combo_dps_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TradeSlotOption {
+    slot: String,
+    decision: String,
+    verdict: String,
+    life_diff: f64,
+    res_summary: String,
+    guide_pct: Option<f64>,
+    highlights: Vec<String>,
+    blockers: Vec<String>,
+    skills: Vec<TradeSkillSnap>,
+    base_score_parts: BaseScoreParts,
+}
+
+#[derive(Debug, Serialize)]
+struct RankedTradeItem {
+    id: String,
+    rank: usize,
+    tier: String,
+    score: f64,
+    value_score: f64,
+    name: String,
+    base: String,
+    rarity: String,
+    slot: String,
+    price_text: String,
+    price_exalt: Option<f64>,
+    seller: String,
+    age_text: String,
+    age_hours: Option<f64>,
+    freshness: String,
+    online_status: String,
+    decision: String,
+    verdict: String,
+    focus_label: String,
+    dps_old: f64,
+    dps_new: f64,
+    dps_pct: f64,
+    ehp_pct: f64,
+    ehp_inf: bool,
+    max_hit_pct: f64,
+    life_diff: f64,
+    armour_item: f64,
+    res_summary: String,
+    guide_pct: Option<f64>,
+    highlights: Vec<String>,
+    blockers: Vec<String>,
+    skills: Vec<TradeSkillSnap>,
+    base_score_parts: BaseScoreParts,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    slot_options: Vec<TradeSlotOption>,
+    ok: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InspectRequest {
+    #[serde(default)]
+    raw_text: String,
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+struct RankContext<'a> {
+    focus_skill: Option<&'a str>,
+    sort_by: &'a str,
+    weights: &'a ScoringWeights,
+    div_rate: f64,
+    chaos_rate: f64,
+}
+
+pub fn spawn_trade_http_server(engine: Arc<Mutex<PobEngine>>, port: u16) {
+    let addr = format!("127.0.0.1:{port}");
+    thread::spawn(move || {
+        let listener = match TcpListener::bind(&addr) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("trade_http: failed to bind http://{addr}: {e}");
+                return;
+            }
+        };
+        println!("poe2-pob-overlay trade ranker listening on http://{addr}/");
+        for mut stream in listener.incoming().flatten() {
+            let prev = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_CONNS {
+                ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+                write_http_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    None,
+                    br#"{"ok":false,"error":"too many concurrent requests"}"#,
+                );
+                continue;
+            }
+            let eng = engine.clone();
+            thread::spawn(move || {
+                let _guard = ConnGuard;
+                handle_connection(stream, eng, port);
+            });
+        }
+    });
+}
+
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case("127.0.0.1")
+        || h.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
+        || h.eq_ignore_ascii_case("localhost")
+        || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
+        || h.eq_ignore_ascii_case("[::1]")
+        || h.eq_ignore_ascii_case(&format!("[::1]:{port}"))
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let o = origin.trim();
+    o.eq_ignore_ascii_case("https://www.pathofexile.com")
+        || o.eq_ignore_ascii_case("https://pathofexile.com")
+        || o.eq_ignore_ascii_case(&format!("http://127.0.0.1:{port}"))
+        || o.eq_ignore_ascii_case(&format!("http://localhost:{port}"))
+}
+
+fn handle_connection(mut stream: TcpStream, engine: Arc<Mutex<PobEngine>>, port: u16) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+
+    let req = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err((status, reason, msg)) => {
+            if status != 0 {
+                let body = serde_json::to_vec(&json!({ "ok": false, "error": msg }))
+                    .unwrap_or_default();
+                write_http_response(&mut stream, status, reason, "application/json", None, &body);
+            }
+            return;
+        }
+    };
+
+    // Enforce strict Host allowlist (blocks DNS rebinding attacks against localhost)
+    match req.host.as_deref() {
+        Some(h) if is_allowed_host(h, port) => {}
+        _ => {
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json",
+                None,
+                br#"{"ok":false,"error":"host not allowed"}"#,
+            );
+            return;
+        }
+    }
+
+    // Enforce strict Origin allowlist when Origin header is present (blocks random websites from CSRF/exfil)
+    let allowed_origin = match req.origin.as_deref() {
+        Some(o) if is_allowed_origin(o, port) => Some(o),
+        Some(_) => {
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json",
+                None,
+                br#"{"ok":false,"error":"origin not allowed"}"#,
+            );
+            return;
+        }
+        None => None,
+    };
+
+    if req.method == "OPTIONS" {
+        write_http_response(
+            &mut stream,
+            204,
+            "No Content",
+            "text/plain",
+            allowed_origin,
+            b"",
+        );
+        return;
+    }
+
+    let clean_path = req.path.split('?').next().unwrap_or(&req.path);
+
+    match (req.method.as_str(), clean_path) {
+        ("GET", "/") | ("GET", "/setup") => {
+            let (summary, div_rate) = {
+                let mut eng = lock_engine(&engine);
+                let rate = resolve_divine_exalt_rate(&eng.config);
+                (eng.build_summary_for_trade(), rate)
+            };
+            let html = render_setup_html(port, div_rate, &summary);
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                allowed_origin,
+                html.as_bytes(),
+            );
+        }
+        ("GET", "/status") => {
+            let summary = {
+                let mut eng = lock_engine(&engine);
+                eng.build_summary_for_trade()
+            };
+            let bytes = serde_json::to_vec(&summary).unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                allowed_origin,
+                &bytes,
+            );
+        }
+        ("POST", "/rank") => {
+            if !is_json_content_type(req.content_type.as_deref()) {
+                write_http_response(
+                    &mut stream,
+                    415,
+                    "Unsupported Media Type",
+                    "application/json",
+                    allowed_origin,
+                    br#"{"ok":false,"error":"Content-Type must be application/json"}"#,
+                );
+                return;
+            }
+            let parsed: RankRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = serde_json::to_vec(&json!({
+                        "ok": false,
+                        "error": format!("Invalid JSON body: {e}")
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        allowed_origin,
+                        &err,
+                    );
+                    return;
+                }
+            };
+            let resp = handle_rank_batch(&engine, parsed);
+            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                allowed_origin,
+                &bytes,
+            );
+        }
+        ("POST", "/inspect") => {
+            if !is_json_content_type(req.content_type.as_deref()) {
+                write_http_response(
+                    &mut stream,
+                    415,
+                    "Unsupported Media Type",
+                    "application/json",
+                    allowed_origin,
+                    br#"{"ok":false,"error":"Content-Type must be application/json"}"#,
+                );
+                return;
+            }
+            let parsed: InspectRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = serde_json::to_vec(&json!({
+                        "ok": false,
+                        "error": format!("Invalid JSON body: {e}")
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        allowed_origin,
+                        &err,
+                    );
+                    return;
+                }
+            };
+            if parsed.raw_text.trim().is_empty() || !is_poe_item(&parsed.raw_text) {
+                write_http_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    allowed_origin,
+                    br#"{"ok":false,"error":"not a valid equippable PoE 2 item"}"#,
+                );
+                return;
+            }
+            let res = {
+                let mut eng = lock_engine(&engine);
+                eng.compare(&parsed.raw_text)
+            };
+            let ok = res.ok;
+            let err = res.error.clone();
+            dispatch_ui(UiEvent::Show(Box::new(res)));
+            let bytes =
+                serde_json::to_vec(&json!({ "ok": ok, "error": err })).unwrap_or_default();
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                allowed_origin,
+                &bytes,
+            );
+        }
+        _ => {
+            write_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                "application/json",
+                allowed_origin,
+                br#"{"ok":false,"error":"not found"}"#,
+            );
+        }
+    }
+}
+
+fn is_json_content_type(ct: Option<&str>) -> bool {
+    ct.is_some_and(|v| {
+        v.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    })
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, ()> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return Err(()),
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(()); // premature EOF before CRLF
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                return Err(());
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = avail.len();
+        if total + len > max_bytes {
+            return Err(());
+        }
+        buf.extend_from_slice(avail);
+        total += len;
+        reader.consume(len);
+    }
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<HttpRequest, (u16, &'static str, &'static str)> {
+    let mut reader = BufReader::new(stream);
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Err((0, "", "")),
+        Err(()) => return Err((400, "Bad Request", "malformed request line")),
+    };
+    let mut parts = request_line.split_whitespace();
+    let Some(method) = parts.next().map(str::to_string) else {
+        return Err((400, "Bad Request", "missing method"));
+    };
+    let Some(path) = parts.next().map(str::to_string) else {
+        return Err((400, "Bad Request", "missing path"));
+    };
+
+    let mut content_len: Option<usize> = None;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut chunked = false;
+    let mut expect_continue = false;
+
+    for _ in 0..MAX_HEADER_COUNT {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            _ => return Err((400, "Bad Request", "truncated or oversized headers")),
+        };
+        if line == "\r\n" || line == "\n" {
+            if chunked {
+                return Err((501, "Not Implemented", "chunked transfer encoding not supported"));
+            }
+            let len = content_len.unwrap_or(0);
+            if len > MAX_HTTP_BODY_BYTES {
+                return Err((413, "Payload Too Large", "request body exceeds 2 MB limit"));
+            }
+            if expect_continue {
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = reader.get_mut().flush();
+            }
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| (400, "Bad Request", "incomplete request body"))?;
+            }
+            return Ok(HttpRequest {
+                method,
+                path,
+                host,
+                origin,
+                content_type,
+                body,
+            });
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| (400, "Bad Request", "invalid Content-Length"))?;
+                if let Some(prev) = content_len
+                    && prev != parsed
+                {
+                    return Err((400, "Bad Request", "conflicting Content-Length"));
+                }
+                content_len = Some(parsed);
+            } else if key.eq_ignore_ascii_case("host") {
+                if host.is_some() {
+                    return Err((400, "Bad Request", "duplicate Host header"));
+                }
+                host = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if key.eq_ignore_ascii_case("expect")
+                && val.eq_ignore_ascii_case("100-continue")
+            {
+                expect_continue = true;
+            }
+        }
+    }
+    Err((431, "Request Header Fields Too Large", "too many headers"))
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    allowed_origin: Option<&str>,
+    body: &[u8],
+) {
+    let cors_origin = match allowed_origin {
+        Some(o) => format!(
+            "Access-Control-Allow-Origin: {o}\r\n\
+             Vary: Origin\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type\r\n\
+             Access-Control-Allow-Private-Network: true\r\n"
+        ),
+        None => String::new(),
+    };
+    let hdr = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         {cors_origin}\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn round1(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+fn handle_rank_batch(engine: &Arc<Mutex<PobEngine>>, req: RankRequest) -> Value {
+    let t0 = Instant::now();
+    // Single-flight cancellation generation: supersedes any earlier in-flight /rank batch
+    let my_gen = RANK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+
+    let focus_skill = req
+        .focus_skill
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_string);
+    let sort_by = req
+        .sort_by
+        .as_deref()
+        .unwrap_or("overall")
+        .to_lowercase();
+    let normalize_q20 = req.normalize_q20;
+
+    let non_empty: Vec<TradeItemInput> = req
+        .items
+        .into_iter()
+        .filter(|it| !it.raw_text.trim().is_empty())
+        .collect();
+    let total_submitted = non_empty.len();
+    let truncated = total_submitted > MAX_BATCH_ITEMS;
+    let valid_items: Vec<TradeItemInput> = non_empty.into_iter().take(MAX_BATCH_ITEMS).collect();
+    let raw_texts: Vec<String> = valid_items.iter().map(|it| it.raw_text.clone()).collect();
+
+    // Acquire engine lock briefly for profile weights & currency rates, then release between
+    // small chunks so in-game Ctrl+C hotkeys and /status requests never starve behind a large batch.
+    let (weights, default_div_rate, chaos_rate) = {
+        let eng = lock_engine(engine);
+        if RANK_GEN.load(Ordering::Acquire) != my_gen {
+            return json!({ "ok": false, "cancelled": true });
+        }
+        (
+            eng.active_profile_weights(),
+            resolve_divine_exalt_rate(&eng.config),
+            resolve_chaos_exalt_rate(&eng.config),
+        )
+    };
+
+    let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
+    for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
+        if chunk_idx > 0 {
+            thread::yield_now();
+        }
+        if RANK_GEN.load(Ordering::Acquire) != my_gen {
+            return json!({ "ok": false, "cancelled": true });
+        }
+        let chunk_comps = {
+            let mut eng = lock_engine(engine);
+            if RANK_GEN.load(Ordering::Acquire) != my_gen {
+                return json!({ "ok": false, "cancelled": true });
+            }
+            eng.compare_batch_items(chunk, normalize_q20, || {
+                RANK_GEN.load(Ordering::Acquire) != my_gen
+            })
+        };
+        comparisons.extend(chunk_comps);
+    }
+
+    if RANK_GEN.load(Ordering::Acquire) != my_gen {
+        return json!({ "ok": false, "cancelled": true });
+    }
+
+    let div_rate = req
+        .divine_exalt_rate
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_div_rate);
+
+    let weights_snap = ScoreWeightsSnap {
+        dps: weights.dps.max(0.1),
+        ehp: weights.ehp.max(0.1),
+        max_hit: weights.max_hit.max(0.1),
+    };
+    let rank_ctx = RankContext {
+        focus_skill: focus_skill.as_deref(),
+        sort_by: &sort_by,
+        weights: &weights,
+        div_rate,
+        chaos_rate,
+    };
+
+    let mut available_skills: BTreeSet<String> = BTreeSet::new();
+    let mut ranked: Vec<RankedTradeItem> = Vec::with_capacity(valid_items.len());
+    let mut build_name = String::new();
+    let mut char_class = String::new();
+    let mut char_level = 0i64;
+    let mut main_skill_name = String::new();
+
+    for (item, cmp) in valid_items.into_iter().zip(comparisons) {
+        if build_name.is_empty() && !cmp.build_name.is_empty() {
+            build_name = cmp.build_name.clone();
+            char_class = cmp
+                .character
+                .ascend_class_name
+                .clone()
+                .filter(|s| !s.is_empty() && s != "None")
+                .unwrap_or_else(|| cmp.character.class_name.clone());
+            char_level = cmp.character.level;
+        }
+
+        if !cmp.ok || cmp.slots.is_empty() {
+            let (age_hours, freshness) = parse_age_hours(&item.age_text, &item.online_status);
+            let fresh_bonus = freshness_bonus(&freshness);
+            let (price_exalt, price_raw_divines) =
+                parse_price_exalt_with_rates(&item.price_text, div_rate, chaos_rate);
+            let focus_label = focus_skill.clone().unwrap_or_else(|| "Main".to_string());
+            ranked.push(RankedTradeItem {
+                id: item.id,
+                rank: 0,
+                tier: "SKIP".to_string(),
+                score: -1000.0,
+                value_score: -1000.0,
+                name: item.name,
+                base: item.base,
+                rarity: String::new(),
+                slot: String::new(),
+                price_exalt,
+                price_text: item.price_text,
+                seller: item.seller,
+                age_text: item.age_text,
+                age_hours,
+                freshness: freshness.clone(),
+                online_status: item.online_status,
+                decision: "unusable".to_string(),
+                verdict: "PARSE ERROR".to_string(),
+                focus_label: focus_label.clone(),
+                dps_old: 0.0,
+                dps_new: 0.0,
+                dps_pct: 0.0,
+                ehp_pct: 0.0,
+                ehp_inf: false,
+                max_hit_pct: 0.0,
+                life_diff: 0.0,
+                armour_item: 0.0,
+                res_summary: String::new(),
+                guide_pct: None,
+                highlights: Vec::new(),
+                blockers: cmp.error.clone().into_iter().collect(),
+                skills: Vec::new(),
+                base_score_parts: BaseScoreParts {
+                    ehp_pct: 0.0,
+                    ehp_inf: false,
+                    max_hit_pct: 0.0,
+                    res_bonus: 0.0,
+                    qol_bonus: 0.0,
+                    guide_bonus: 0.0,
+                    fresh_bonus,
+                    blocker_penalty: 0.0,
+                    price_exalt,
+                    price_raw_divines,
+                    weights: weights_snap.clone(),
+                    unusable: true,
+                    hard_equip_blocked: true,
+                    freshness,
+                    age_hours,
+                    main_label: focus_label,
+                    main_dps_old: 0.0,
+                    main_dps_new: 0.0,
+                    main_dps_pct: 0.0,
+                    combo_dps_old: 0.0,
+                    combo_dps_new: 0.0,
+                    combo_dps_pct: 0.0,
+                },
+                slot_options: Vec::new(),
+                ok: false,
+                error: cmp.error,
+            });
+            continue;
+        }
+
+        for ev in &cmp.slots {
+            for sk in &ev.skills {
+                if !sk.name.is_empty() {
+                    available_skills.insert(sk.name.clone());
+                    if sk.is_main && main_skill_name.is_empty() {
+                        main_skill_name = sk.name.clone();
+                    }
+                }
+            }
+        }
+
+        ranked.push(score_trade_item(&item, &cmp, &rank_ctx));
+    }
+
+    if req.fresh_only {
+        ranked.retain(|it| {
+            let fresh_age = it.age_hours.is_none_or(|h| h <= 24.5);
+            it.freshness != "AFK" && (fresh_age || it.freshness == "INSTANT")
+        });
+    }
+
+    // Display order uses pure power score + gentle freshness tiebreaker
+    ranked.sort_by(|a, b| {
+        let a_ok = a.ok && a.decision != "unusable";
+        let b_ok = b.ok && b.decision != "unusable";
+        b_ok.cmp(&a_ok).then_with(|| {
+            let key_a = sort_key(a, &sort_by);
+            let key_b = sort_key(b, &sort_by);
+            key_b
+                .total_cmp(&key_a)
+                .then_with(|| b.score.total_cmp(&a.score))
+        })
+    });
+
+    assign_tiers(&mut ranked, &sort_by);
+
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0).round();
+    let skills_vec: Vec<String> = available_skills.into_iter().collect();
+
+    json!({
+        "ok": true,
+        "bookmarklet_version": BOOKMARKLET_VER,
+        "normalize_q20": normalize_q20,
+        "divine_exalt_rate": div_rate,
+        "elapsed_ms": elapsed_ms,
+        "evaluated": ranked.len(),
+        "total_submitted": total_submitted,
+        "truncated": truncated,
+        "build_name": build_name,
+        "character_class": char_class,
+        "level": char_level,
+        "main_skill": main_skill_name,
+        "active_focus": focus_skill.unwrap_or_else(|| "auto".to_string()),
+        "sort_by": sort_by,
+        "available_skills": skills_vec,
+        "items": ranked,
+    })
+}
+
+fn freshness_bonus(freshness: &str) -> f64 {
+    match freshness {
+        "INSTANT" => 5.0,
+        "HOT" => 4.0,
+        "FRESH" => 2.0,
+        "RECENT" => 0.0,
+        "AFK" => -5.0,
+        _ => -2.5,
+    }
+}
+
+/// Pure power tier key (excludes freshness tiebreaker so an AFK BiS item keeps its S/GOD tier).
+fn tier_key(it: &RankedTradeItem, sort_by: &str) -> f64 {
+    tier_key_parts(
+        sort_by,
+        it.score,
+        it.value_score,
+        it.dps_pct,
+        it.ehp_pct,
+        it.ehp_inf,
+        it.max_hit_pct,
+        it.life_diff,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tier_key_parts(
+    sort_by: &str,
+    score: f64,
+    value_score: f64,
+    dps_pct: f64,
+    ehp_pct: f64,
+    ehp_inf: bool,
+    max_hit_pct: f64,
+    life_diff: f64,
+) -> f64 {
+    match sort_by {
+        "dps" => dps_pct * 10.0 + score * 0.05,
+        "value" => value_score,
+        "ehp" => {
+            let ehp = if ehp_inf { 500.0 } else { ehp_pct };
+            ehp * 2.0 + max_hit_pct + life_diff * 0.15
+        }
+        _ => score,
+    }
+}
+
+/// Sort key = pure power tier key + gentle freshness tiebreaker.
+fn sort_key(it: &RankedTradeItem, sort_by: &str) -> f64 {
+    let base = tier_key(it, sort_by);
+    let fb = it.base_score_parts.fresh_bonus;
+    match sort_by {
+        "dps" | "value" => base + fb * 0.05,
+        "ehp" => base + fb * 0.1,
+        _ => base + fb * 0.2,
+    }
+}
+
+fn is_hard_equip_blocker(b: &str) -> bool {
+    b.starts_with("!Needs Lv") || b.starts_with("!Can't equip") || b.contains("Spirit")
+}
+
+fn slot_usable_for_focus(ev: &SlotEvaluation, focus_skill: Option<&str>) -> bool {
+    if ev.decision != "unusable" {
+        return true;
+    }
+    if focus_skill.is_some() {
+        let (_, _, dps_pct, dps_new) = extract_focus_dps(ev, focus_skill);
+        if dps_new > 0.0
+            && dps_pct >= 0.0
+            && !ev.blockers.iter().any(|b| is_hard_equip_blocker(b))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_focus_dps(ev: &SlotEvaluation, focus_skill: Option<&str>) -> (String, f64, f64, f64) {
+    if let Some(focus) = focus_skill {
+        if focus.eq_ignore_ascii_case("combo") {
+            return (
+                "Combo".to_string(),
+                ev.deltas.rotation_old_dps,
+                ev.deltas.rotation_dps_pct,
+                ev.deltas.rotation_new_dps,
+            );
+        }
+        if focus.eq_ignore_ascii_case("ehp") {
+            let main_name = ev
+                .skills
+                .iter()
+                .find(|s| s.is_main)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Main".to_string());
+            return (
+                main_name,
+                ev.deltas.old_dps,
+                ev.deltas.dps_pct,
+                ev.deltas.new_dps,
+            );
+        }
+        let f_low = focus.to_lowercase();
+        if let Some(sk) = ev
+            .skills
+            .iter()
+            .find(|s| s.name.to_lowercase() == f_low)
+            .or_else(|| {
+                ev.skills
+                    .iter()
+                    .find(|s| s.name.to_lowercase().contains(&f_low))
+            })
+        {
+            return (sk.name.clone(), sk.base_dps, sk.dps_pct, sk.new_dps);
+        }
+    }
+    let main_name = ev
+        .skills
+        .iter()
+        .find(|s| s.is_main)
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "Main".to_string());
+    (
+        main_name,
+        ev.deltas.old_dps,
+        ev.deltas.dps_pct,
+        ev.deltas.new_dps,
+    )
+}
+
+struct ScoredSlotCandidate {
+    option: TradeSlotOption,
+    effective_decision: String,
+    focus_label: String,
+    dps_old: f64,
+    dps_new: f64,
+    dps_pct: f64,
+    ehp_pct: f64,
+    ehp_inf: bool,
+    max_hit_pct: f64,
+    score: f64,
+    value_score: f64,
+    usable: bool,
+    tier_key: f64,
+}
+
+fn score_slot_candidate(
+    item: &TradeItemInput,
+    cmp: &ComparisonResult,
+    ev: &SlotEvaluation,
+    ctx: &RankContext<'_>,
+) -> ScoredSlotCandidate {
+    let (focus_label, dps_old, dps_pct, dps_new) = extract_focus_dps(ev, ctx.focus_skill);
+    let main_label = ev
+        .skills
+        .iter()
+        .find(|s| s.is_main)
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "Main".to_string());
+    let d = &ev.deltas;
+    let ehp_pct = if d.new_ehp_inf && !d.old_ehp_inf {
+        150.0
+    } else if d.old_ehp_inf && !d.new_ehp_inf {
+        -100.0
+    } else {
+        d.ehp_pct
+    };
+    let max_hit_pct = if d.old_worst_max_hit > 1.0 {
+        (d.new_worst_max_hit - d.old_worst_max_hit) / d.old_worst_max_hit * 100.0
+    } else {
+        0.0
+    };
+
+    // Resist cap progress (fixing uncapped resists is huge in PoE 2 campaign & endgame)
+    let mut res_bonus = 0.0;
+    let mut res_parts = Vec::new();
+    for (label, old_r, new_r, cap_raw) in [
+        ("Fire", d.old_fire_res, d.new_fire_res, d.fire_res_max_new),
+        ("Cold", d.old_cold_res, d.new_cold_res, d.cold_res_max_new),
+        ("Light", d.old_light_res, d.new_light_res, d.light_res_max_new),
+        ("Chaos", d.old_chaos_res, d.new_chaos_res, d.chaos_res_max_new),
+    ] {
+        let cap = if cap_raw > 1.0 { cap_raw } else { 75.0 };
+        let diff = new_r - old_r;
+        if diff.abs() >= 1.0 {
+            res_parts.push(format!("{diff:+.0}% {label}"));
+            let old_eff = old_r.min(cap);
+            let new_eff = new_r.min(cap);
+            res_bonus += (new_eff - old_eff) * if label == "Chaos" { 0.35 } else { 0.45 };
+        }
+    }
+
+    // Build-agnostic utility & QoL tiebreakers
+    let mut qol_bonus = 0.0;
+    let mut highlights: Vec<String> = Vec::new();
+    let raw_low = item.raw_text.to_lowercase();
+    if d.life >= 10.0 {
+        qol_bonus += (d.life * 0.14).min(12.0);
+    }
+    let max_attr_delta = d.str_delta.max(d.dex_delta).max(d.int_delta);
+    if max_attr_delta >= 4.0 {
+        qol_bonus += (max_attr_delta * 0.25).min(5.0);
+    }
+    if d.move_speed_pct.abs() >= 1.0 {
+        qol_bonus += d.move_speed_pct * 0.9;
+    }
+    if d.spirit.abs() >= 1.0 {
+        qol_bonus += d.spirit * 0.5;
+    }
+    if raw_low.contains("mana per enemy killed")
+        || (raw_low.contains("leech") && raw_low.contains("mana"))
+    {
+        qol_bonus += 4.0;
+        highlights.push(if raw_low.contains("mana per enemy killed") {
+            "Mana on kill".to_string()
+        } else {
+            "Mana leech".to_string()
+        });
+    }
+    if raw_low.contains("life per enemy killed")
+        || (raw_low.contains("leech") && raw_low.contains("life"))
+    {
+        qol_bonus += 2.0;
+    }
+    if d.old_armour > 500.0 && raw_low.contains("applies to elemental damage") {
+        qol_bonus += 6.0;
+        highlights.push("Armour->Ele".to_string());
+    }
+    // Only credit empty sockets (filled rune sockets are already included in PoB DPS/EHP)
+    if cmp.item_meta.props.empty_sockets > 0 {
+        qol_bonus += (cmp.item_meta.props.empty_sockets as f64) * 3.5;
+        highlights.push(format!("{} empty sock", cmp.item_meta.props.empty_sockets));
+    }
+
+    // Add top ranked affixes as concise highlights
+    for a in ev.ranked_affixes.iter().take(2) {
+        if a.priority >= 70 && highlights.len() < 3 {
+            let short = if a.text.len() > 36 {
+                format!("{}…", &a.text[..a.text.floor_char_boundary(35)])
+            } else {
+                a.text.clone()
+            };
+            highlights.push(short);
+        }
+    }
+
+    let (age_hours, freshness) = parse_age_hours(&item.age_text, &item.online_status);
+    let fresh_bonus = freshness_bonus(&freshness);
+
+    let mut blockers: Vec<String> = ev
+        .blockers
+        .iter()
+        .map(|b| b.trim_start_matches('!').trim().to_string())
+        .collect();
+    let hard_equip_blocked = ev.blockers.iter().any(|b| is_hard_equip_blocker(b));
+    let hard_unusable = !slot_usable_for_focus(ev, ctx.focus_skill);
+    let blocker_penalty = if !ev.blockers.is_empty() {
+        (ev.blockers.len() as f64) * 6.0
+    } else {
+        0.0
+    };
+
+    let guide_bonus = ev
+        .guide_match
+        .as_ref()
+        .map(|gm| (gm.match_pct as f64 - 50.0) * 0.06)
+        .unwrap_or(0.0);
+
+    let w_dps = ctx.weights.dps.max(0.1);
+    let w_ehp = ctx.weights.ehp.max(0.1);
+    let w_max_hit = ctx.weights.max_hit.max(0.1);
+
+    // Pure power score (excludes fresh_bonus so AFK BiS items keep their S/GOD tier)
+    let mut score = if hard_unusable {
+        -1000.0
+    } else if ctx
+        .focus_skill
+        .is_some_and(|f| f.eq_ignore_ascii_case("ehp"))
+        || ctx.sort_by == "ehp"
+    {
+        ehp_pct * 1.6
+            + max_hit_pct * 1.1
+            + dps_pct * 0.4
+            + res_bonus
+            + qol_bonus
+            + guide_bonus
+            - blocker_penalty
+    } else {
+        dps_pct * w_dps
+            + ehp_pct * w_ehp
+            + max_hit_pct * w_max_hit
+            + res_bonus
+            + qol_bonus
+            + guide_bonus
+            - blocker_penalty
+    };
+
+    if !score.is_finite() {
+        score = 0.0;
+    }
+    let score_r1 = round1(score);
+
+    let (price_exalt, price_raw_divines) =
+        parse_price_exalt_with_rates(&item.price_text, ctx.div_rate, ctx.chaos_rate);
+    let value_score = if hard_unusable {
+        -1000.0
+    } else {
+        let denom = price_exalt.unwrap_or(1.0).max(0.5);
+        if score_r1 > 0.0 {
+            round1(score_r1 / denom.powf(0.65))
+        } else {
+            score_r1
+        }
+    };
+
+    if blockers.is_empty() && freshness == "STALE" {
+        blockers.push("Stale listing".to_string());
+    }
+
+    let effective_decision = if hard_unusable {
+        "unusable".to_string()
+    } else if ev.decision == "unusable" {
+        "analyze".to_string()
+    } else {
+        ev.decision.clone()
+    };
+
+    let skills: Vec<TradeSkillSnap> = ev
+        .skills
+        .iter()
+        .filter(|s| !s.name.is_empty())
+        .map(|s| TradeSkillSnap {
+            name: s.name.clone(),
+            is_main: s.is_main,
+            dps_old: round1(s.base_dps),
+            dps_new: round1(s.new_dps),
+            dps_pct: round1(s.dps_pct),
+        })
+        .collect();
+
+    let base_score_parts = BaseScoreParts {
+        ehp_pct: round1(ehp_pct),
+        ehp_inf: d.new_ehp_inf,
+        max_hit_pct: round1(max_hit_pct),
+        res_bonus: round2(res_bonus),
+        qol_bonus: round2(qol_bonus),
+        guide_bonus: round2(guide_bonus),
+        fresh_bonus: round2(fresh_bonus),
+        blocker_penalty: round2(blocker_penalty),
+        price_exalt,
+        price_raw_divines,
+        weights: ScoreWeightsSnap {
+            dps: w_dps,
+            ehp: w_ehp,
+            max_hit: w_max_hit,
+        },
+        unusable: ev.decision == "unusable",
+        hard_equip_blocked,
+        freshness,
+        age_hours,
+        main_label,
+        main_dps_old: round1(d.old_dps),
+        main_dps_new: round1(d.new_dps),
+        main_dps_pct: round1(d.dps_pct),
+        combo_dps_old: round1(d.rotation_old_dps),
+        combo_dps_new: round1(d.rotation_new_dps),
+        combo_dps_pct: round1(d.rotation_dps_pct),
+    };
+
+    let life_diff = d.life.round();
+    let dps_pct_r1 = round1(dps_pct);
+    let ehp_pct_r1 = round1(ehp_pct);
+    let max_hit_pct_r1 = round1(max_hit_pct);
+    let tk = tier_key_parts(
+        ctx.sort_by,
+        score_r1,
+        value_score,
+        dps_pct_r1,
+        ehp_pct_r1,
+        d.new_ehp_inf,
+        max_hit_pct_r1,
+        life_diff,
+    );
+
+    let option = TradeSlotOption {
+        slot: ev.slot.clone(),
+        decision: ev.decision.clone(),
+        verdict: ev.verdict.clone(),
+        life_diff,
+        res_summary: res_parts.join(" · "),
+        guide_pct: ev.guide_match.as_ref().map(|g| g.match_pct as f64),
+        highlights,
+        blockers,
+        skills,
+        base_score_parts,
+    };
+
+    ScoredSlotCandidate {
+        option,
+        effective_decision,
+        focus_label,
+        dps_old: round1(dps_old),
+        dps_new: round1(dps_new),
+        dps_pct: dps_pct_r1,
+        ehp_pct: ehp_pct_r1,
+        ehp_inf: d.new_ehp_inf,
+        max_hit_pct: max_hit_pct_r1,
+        score: score_r1,
+        value_score,
+        usable: !hard_unusable,
+        tier_key: tk,
+    }
+}
+
+fn score_trade_item(
+    item: &TradeItemInput,
+    cmp: &ComparisonResult,
+    ctx: &RankContext<'_>,
+) -> RankedTradeItem {
+    let mut candidates: Vec<ScoredSlotCandidate> = cmp
+        .slots
+        .iter()
+        .map(|ev| score_slot_candidate(item, cmp, ev, ctx))
+        .collect();
+
+    let best_idx = candidates
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            a.usable
+                .cmp(&b.usable)
+                .then_with(|| a.tier_key.total_cmp(&b.tier_key))
+                .then_with(|| a.score.total_cmp(&b.score))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    let slot_options: Vec<TradeSlotOption> = if candidates.len() > 1 {
+        candidates.iter().map(|c| c.option.clone()).collect()
+    } else {
+        Vec::new()
+    };
+
+    let best = candidates.swap_remove(best_idx);
+    let display_name = if !item.name.is_empty() {
+        item.name.clone()
+    } else if !cmp.item_meta.item_name.is_empty() {
+        cmp.item_meta.item_name.clone()
+    } else {
+        item.base.clone()
+    };
+
+    let price_exalt = best.option.base_score_parts.price_exalt;
+    let age_hours = best.option.base_score_parts.age_hours;
+    let freshness = best.option.base_score_parts.freshness.clone();
+
+    RankedTradeItem {
+        id: item.id.clone(),
+        rank: 0,
+        tier: String::new(),
+        score: best.score,
+        value_score: best.value_score,
+        name: display_name,
+        base: if !item.base.is_empty() {
+            item.base.clone()
+        } else {
+            cmp.item_meta.base_name.clone()
+        },
+        rarity: cmp.item_meta.rarity.clone(),
+        slot: best.option.slot,
+        price_text: item.price_text.clone(),
+        price_exalt,
+        seller: item.seller.clone(),
+        age_text: item.age_text.clone(),
+        age_hours,
+        freshness,
+        online_status: item.online_status.clone(),
+        decision: best.effective_decision,
+        verdict: best.option.verdict,
+        focus_label: best.focus_label,
+        dps_old: best.dps_old,
+        dps_new: best.dps_new,
+        dps_pct: best.dps_pct,
+        ehp_pct: best.ehp_pct,
+        ehp_inf: best.ehp_inf,
+        max_hit_pct: best.max_hit_pct,
+        life_diff: best.option.life_diff,
+        armour_item: cmp.item_meta.props.armour.round(),
+        res_summary: best.option.res_summary,
+        guide_pct: best.option.guide_pct,
+        highlights: best.option.highlights,
+        blockers: best.option.blockers,
+        skills: best.option.skills,
+        base_score_parts: best.option.base_score_parts,
+        slot_options,
+        ok: true,
+        error: None,
+    }
+}
+
+fn qualifies_god_tier(
+    it: &RankedTradeItem,
+    power_idx: usize,
+    k: f64,
+    top_key: f64,
+    runner_up_key: Option<f64>,
+    sort_by: &str,
+) -> bool {
+    if power_idx > 2 || it.base_score_parts.blocker_penalty > 0.0 {
+        return false;
+    }
+    if power_idx == 2 && k < top_key * 0.95 {
+        return false;
+    }
+    let strong_upgrade = match sort_by {
+        "dps" => it.dps_pct >= 20.0,
+        "ehp" => it.ehp_inf || it.ehp_pct >= 22.0,
+        _ => {
+            it.score >= 35.0
+                || it.dps_pct >= 20.0
+                || it.ehp_pct >= 20.0
+                || it.ehp_inf
+                || (it.dps_pct >= 12.0 && it.ehp_pct >= 10.0)
+        }
+    };
+    if !strong_upgrade {
+        return false;
+    }
+    let dominant_outlier = match runner_up_key {
+        Some(ru) if ru > 0.0 => k >= ru * 1.25 && (k - ru) >= 10.0,
+        Some(ru) => k >= 35.0 && (k - ru) >= 15.0,
+        None => false,
+    };
+    let massive_upgrade = match sort_by {
+        "dps" => it.dps_pct >= 35.0,
+        "ehp" => it.ehp_inf || it.ehp_pct >= 30.0,
+        _ => {
+            it.score >= 55.0
+                || it.ehp_inf
+                || it.dps_pct >= 35.0
+                || it.ehp_pct >= 30.0
+                || (it.dps_pct >= 25.0 && it.ehp_pct >= 12.0)
+        }
+    };
+    dominant_outlier || massive_upgrade
+}
+
+fn assign_tiers(items: &mut [RankedTradeItem], sort_by: &str) {
+    let min_viable_key = match sort_by {
+        "dps" => -15.0,
+        "ehp" => -10.0,
+        _ => -5.0,
+    };
+
+    // Preserve display rank from sort_key order, defaulting all items to SKIP
+    let mut viable: Vec<(usize, f64)> = Vec::new();
+    for (i, it) in items.iter_mut().enumerate() {
+        it.rank = i + 1;
+        it.tier = "SKIP".to_string();
+        let k = tier_key(it, sort_by);
+        if it.ok && it.decision != "unusable" && k > min_viable_key {
+            viable.push((i, k));
+        }
+    }
+
+    // Compute top_key, runner_up_key, and GOD/S/A/B/C eligibility from pure tier_key descending
+    // (excluding fresh_bonus so an AFK #1 power outlier is never demoted or compared against itself)
+    viable.sort_by(|&(ia, ka), &(ib, kb)| {
+        kb.total_cmp(&ka)
+            .then_with(|| items[ib].score.total_cmp(&items[ia].score))
+            .then_with(|| ia.cmp(&ib))
+    });
+
+    let viable_count = viable.len();
+    if viable_count == 0 {
+        return;
+    }
+
+    let s_cap = (((viable_count as f64) * 0.16).ceil() as usize).clamp(1, 5);
+    let a_cap = s_cap + (((viable_count as f64) * 0.25).ceil() as usize).clamp(1, 10);
+    let b_cap = a_cap + (((viable_count as f64) * 0.35).ceil() as usize).clamp(1, 18);
+
+    let top_key = viable[0].1;
+    // Compare #1 against #2 (or next lower item if #1 and #2 are near-tied) for outlier dominance
+    let runner_up_key = viable
+        .iter()
+        .skip(1)
+        .map(|&(_, k)| k)
+        .find(|&v| v < top_key * 0.95)
+        .or_else(|| viable.get(1).map(|&(_, k)| k));
+    let s_band = (top_key.abs() * 0.20).max(10.0);
+
+    for (pos, &(idx, k)) in viable.iter().enumerate() {
+        let power_idx = pos + 1;
+        let it = &mut items[idx];
+        if qualifies_god_tier(it, power_idx, k, top_key, runner_up_key, sort_by) {
+            it.tier = "GOD".to_string();
+        } else if power_idx <= s_cap && k >= (top_key - s_band).max(1.0) {
+            it.tier = "S".to_string();
+        } else if power_idx <= a_cap && k >= 0.0 {
+            it.tier = "A".to_string();
+        } else if power_idx <= b_cap {
+            it.tier = "B".to_string();
+        } else {
+            it.tier = "C".to_string();
+        }
+    }
+}
+
+pub fn parse_price_exalt_with_rates(
+    price_text: &str,
+    div_rate: f64,
+    chaos_rate: f64,
+) -> (Option<f64>, Option<f64>) {
+    let low = price_text.to_lowercase();
+    let chars: Vec<char> = low.chars().collect();
+    let mut i = 0;
+    while i < chars.len() && !chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return (None, None);
+    }
+    // Extract first number, stripping thousands commas (e.g. "1,200 Exalted Orb")
+    let mut num_str = String::new();
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_digit() || ch == '.' {
+            num_str.push(ch);
+        } else if ch == ',' {
+            // thousands separator
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let Ok(mut val) = num_str.parse::<f64>() else {
+        return (None, None);
+    };
+    // Support fractional prices such as "1/2 divine" or "3 / 4 div"
+    let mut j = i;
+    while j < chars.len() && chars[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j < chars.len() && chars[j] == '/' {
+        j += 1;
+        while j < chars.len() && chars[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let mut den_str = String::new();
+        while j < chars.len() {
+            let ch = chars[j];
+            if ch.is_ascii_digit() || ch == '.' {
+                den_str.push(ch);
+            } else if ch == ',' {
+                // thousands separator
+            } else {
+                break;
+            }
+            j += 1;
+        }
+        if let Ok(den) = den_str.parse::<f64>()
+            && den.is_finite()
+            && den > 0.0
+        {
+            val /= den;
+        }
+    }
+    if !val.is_finite() {
+        return (None, None);
+    }
+
+    let d_rate = if div_rate.is_finite() && div_rate > 0.0 {
+        div_rate
+    } else {
+        DEFAULT_DIVINE_EXALT_RATE
+    };
+    let c_rate = if chaos_rate.is_finite() && chaos_rate > 0.0 {
+        chaos_rate
+    } else {
+        DEFAULT_CHAOS_EXALT_RATE
+    };
+
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_word = |target: &str| words.contains(&target);
+    if has_word("divine") || has_word("divines") || has_word("div") {
+        let raw_div = (val * 10_000.0).round() / 10_000.0;
+        return (Some((val * d_rate * 100.0).round() / 100.0), Some(raw_div));
+    }
+    let mult = if has_word("mirror") || has_word("mirrors") {
+        50000.0
+    } else if has_word("annul") || has_word("annulment") {
+        15.0
+    } else if has_word("exalted") || has_word("exalt") || has_word("ex") {
+        1.0
+    } else if has_word("chaos") {
+        c_rate
+    } else if has_word("chance") {
+        0.4
+    } else if has_word("vaal") {
+        0.35
+    } else if has_word("regal") || has_word("regals") {
+        0.25
+    } else if has_word("alchemy") || has_word("alch") {
+        0.2
+    } else if has_word("augmentation") || has_word("transmutation") || has_word("aug") {
+        0.05
+    } else {
+        1.0
+    };
+    (Some((val * mult * 100.0).round() / 100.0), None)
+}
+
+pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, String) {
+    let status_low = online_status.to_lowercase();
+    if status_low.contains("afk") {
+        return (extract_hours_only(age_text), "AFK".to_string());
+    }
+    let hours = extract_hours_only(age_text);
+    if status_low.contains("instant") {
+        return (hours, "INSTANT".to_string());
+    }
+    let tag = match hours {
+        Some(h) if h <= 3.0 => "HOT",
+        Some(h) if h <= 24.5 => "FRESH",
+        Some(h) if h <= 72.5 => "RECENT",
+        Some(_) => "STALE",
+        None => "RECENT",
+    };
+    (hours, tag.to_string())
+}
+
+fn extract_hours_only(age_text: &str) -> Option<f64> {
+    let low = age_text.to_lowercase();
+    if low.contains("just now") || low.contains("second") || low.contains("few moments") {
+        return Some(0.05);
+    }
+    if low.contains("a minute") || low.contains("1 minute") {
+        return Some(1.0 / 60.0);
+    }
+    if low.contains("an hour") || low.contains("1 hour") {
+        return Some(1.0);
+    }
+    if low.contains("yesterday") || low.contains("a day") {
+        return Some(24.0);
+    }
+    if low.contains("last week") || low.contains("a week") {
+        return Some(168.0);
+    }
+    if low.contains("last month") || low.contains("a month") {
+        return Some(720.0);
+    }
+    let tokens: Vec<&str> = low.split_whitespace().collect();
+    for w in tokens.windows(2) {
+        if let Ok(n) = w[0].parse::<f64>() {
+            if w[1].starts_with("sec") {
+                return Some(n / 3600.0);
+            } else if w[1].starts_with("min") {
+                return Some(n / 60.0);
+            } else if w[1].starts_with("hour") || w[1].starts_with("hr") {
+                return Some(n);
+            } else if w[1].starts_with("day") {
+                return Some(n * 24.0);
+            } else if w[1].starts_with("week") {
+                return Some(n * 168.0);
+            } else if w[1].starts_with("month") {
+                return Some(n * 720.0);
+            }
+        }
+    }
+    None
+}
+
+fn format_div_rate(div_rate: f64) -> String {
+    let r = if div_rate.is_finite() && div_rate > 0.0 {
+        div_rate
+    } else {
+        DEFAULT_DIVINE_EXALT_RATE
+    };
+    if (r - r.round()).abs() < 1e-6 {
+        format!("{}", r.round() as i64)
+    } else {
+        format!("{r:.2}")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrevTok {
+    Start,
+    Word,
+    PrefixKeyword,
+    AsiKeyword,
+    CloseExpr,
+    CloseBrace,
+    StringLike,
+    Regex,
+    NoAsiPunct,
+    IncDec,
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_asi_keyword(w: &str) -> bool {
+    matches!(w, "return" | "throw" | "break" | "continue" | "yield")
+}
+
+fn is_prefix_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "case"
+            | "in"
+            | "instanceof"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "of"
+            | "else"
+            | "do"
+            | "await"
+            | "const"
+            | "let"
+            | "var"
+            | "function"
+            | "async"
+    )
+}
+
+fn emit_min_sep(
+    out: &mut String,
+    prev_kind: PrevTok,
+    next_first: u8,
+    next_word: &str,
+    pending_space: bool,
+    pending_newline: bool,
+) {
+    if !pending_space && !pending_newline {
+        return;
+    }
+    let Some(&prev_last) = out.as_bytes().last() else {
+        return;
+    };
+    if pending_newline {
+        let keep_nl = match prev_kind {
+            PrevTok::AsiKeyword => !matches!(next_first, b';' | b'}'),
+            PrevTok::IncDec => !matches!(next_first, b';' | b',' | b')' | b']' | b'}'),
+            PrevTok::Word | PrevTok::CloseExpr | PrevTok::StringLike | PrevTok::Regex | PrevTok::CloseBrace => {
+                !matches!(
+                    next_first,
+                    b';' | b',' | b')' | b']' | b'}' | b'.' | b'?' | b':' | b'&' | b'|' | b'='
+                        | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%'
+                ) && !matches!(next_word, "else" | "catch" | "finally" | "in" | "of" | "instanceof")
+            }
+            _ => false,
+        };
+        if keep_nl {
+            out.push('\n');
+            return;
+        }
+    }
+    let need_space = (is_word_byte(prev_last) && is_word_byte(next_first))
+        || (prev_last == b'+' && next_first == b'+')
+        || (prev_last == b'-' && next_first == b'-')
+        || (prev_last == b'/' && (next_first == b'/' || next_first == b'*'))
+        || (prev_kind == PrevTok::Regex && next_first == b'/');
+    if need_space {
+        out.push(' ');
+    }
+}
+
+/// Deterministic, syntax-safe JS compactor for bookmarklet URLs.
+/// Preserves string literals, regex literals, template literal interpolations,
+/// and ASI-sensitive line breaks while stripping comments, indentation,
+/// redundant spaces/newlines, and multiline CSS/HTML whitespace inside templates.
+fn minify_bookmarklet_js(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut prev_kind = PrevTok::Start;
+    let mut pending_space = false;
+    let mut pending_newline = false;
+    let mut tpl_braces: Vec<usize> = Vec::new();
+    let mut in_tpl_text = false;
+
+    while i < len {
+        if in_tpl_text {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < len {
+                out.push('\\');
+                i += 1;
+                let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&src[i..i + ch_len]);
+                i += ch_len;
+                continue;
+            }
+            if b == b'`' {
+                out.push('`');
+                i += 1;
+                in_tpl_text = false;
+                prev_kind = PrevTok::StringLike;
+                continue;
+            }
+            if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                out.push_str("${");
+                i += 2;
+                in_tpl_text = false;
+                tpl_braces.push(0);
+                prev_kind = PrevTok::Start;
+                pending_space = false;
+                pending_newline = false;
+                continue;
+            }
+            if b == b'\r' || b == b'\n' {
+                let prev_ch = out.as_bytes().last().copied().unwrap_or(b'`');
+                while i < len && matches!(bytes[i], b'\r' | b'\n' | b' ' | b'\t') {
+                    i += 1;
+                }
+                let next_ch = bytes.get(i).copied().unwrap_or(b'`');
+                if prev_ch != b'`'
+                    && next_ch != b'`'
+                    && !matches!(prev_ch, b'>' | b'}' | b';' | b'{')
+                    && !matches!(next_ch, b'<' | b'.' | b'#')
+                {
+                    out.push(' ');
+                }
+                continue;
+            }
+            let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&src[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+
+        let b = bytes[i];
+
+        // Whitespace
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            if b == b'\n' || b == b'\r' {
+                pending_newline = true;
+            } else {
+                pending_space = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Line comments: // ...
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            pending_newline = true;
+            continue;
+        }
+
+        // Block comments: /* ... */
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut saw_nl = false;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    saw_nl = true;
+                }
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            if saw_nl {
+                pending_newline = true;
+            } else {
+                pending_space = true;
+            }
+            continue;
+        }
+
+        // Quoted strings: '...' or "..."
+        if b == b'\'' || b == b'"' {
+            emit_min_sep(&mut out, prev_kind, b, "", pending_space, pending_newline);
+            pending_space = false;
+            pending_newline = false;
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if c == quote {
+                    break;
+                }
+            }
+            out.push_str(&src[start..i]);
+            prev_kind = PrevTok::StringLike;
+            continue;
+        }
+
+        // Template literal start: `...`
+        if b == b'`' {
+            emit_min_sep(&mut out, prev_kind, b'`', "", pending_space, pending_newline);
+            pending_space = false;
+            pending_newline = false;
+            out.push('`');
+            i += 1;
+            in_tpl_text = true;
+            continue;
+        }
+
+        // Regex literal vs division operator
+        if b == b'/'
+            && matches!(
+                prev_kind,
+                PrevTok::Start
+                    | PrevTok::PrefixKeyword
+                    | PrevTok::AsiKeyword
+                    | PrevTok::NoAsiPunct
+                    | PrevTok::CloseBrace
+            )
+        {
+            emit_min_sep(&mut out, prev_kind, b'/', "", pending_space, pending_newline);
+            pending_space = false;
+            pending_newline = false;
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if c == b'[' {
+                    in_class = true;
+                } else if c == b']' {
+                    in_class = false;
+                } else if c == b'/' && !in_class {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            while i < len && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            prev_kind = PrevTok::Regex;
+            continue;
+        }
+
+        // Identifiers, keywords, and numbers
+        if is_word_byte(b) {
+            let start = i;
+            let is_num = b.is_ascii_digit();
+            while i < len && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            if is_num && i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let tok = &src[start..i];
+            emit_min_sep(&mut out, prev_kind, b, tok, pending_space, pending_newline);
+            pending_space = false;
+            pending_newline = false;
+            out.push_str(tok);
+            prev_kind = if is_asi_keyword(tok) {
+                PrevTok::AsiKeyword
+            } else if is_prefix_keyword(tok) {
+                PrevTok::PrefixKeyword
+            } else {
+                PrevTok::Word
+            };
+            continue;
+        }
+
+        // Closing brace of a template literal ${...} expression
+        if b == b'}'
+            && let Some(depth) = tpl_braces.last_mut()
+        {
+            if *depth == 0 {
+                tpl_braces.pop();
+                out.push('}');
+                i += 1;
+                in_tpl_text = true;
+                pending_space = false;
+                pending_newline = false;
+                continue;
+            }
+            *depth -= 1;
+        } else if b == b'{'
+            && let Some(depth) = tpl_braces.last_mut()
+        {
+            *depth += 1;
+        }
+
+        // Multi-character operators (++, --, ===, !==, =>, &&, ||, ??, ?., etc.)
+        if (b == b'+' || b == b'-') && i + 1 < len && bytes[i + 1] == b {
+            emit_min_sep(&mut out, prev_kind, b, "", pending_space, pending_newline);
+            pending_space = false;
+            pending_newline = false;
+            out.push_str(&src[i..i + 2]);
+            i += 2;
+            prev_kind = PrevTok::IncDec;
+            continue;
+        }
+
+        emit_min_sep(&mut out, prev_kind, b, "", pending_space, pending_newline);
+        pending_space = false;
+        pending_newline = false;
+
+        let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&src[i..i + ch_len]);
+        i += ch_len;
+        prev_kind = match b {
+            b')' | b']' => PrevTok::CloseExpr,
+            b'}' => PrevTok::CloseBrace,
+            _ => PrevTok::NoAsiPunct,
+        };
+    }
+
+    out
+}
+
+fn build_bookmarklet_js(port: u16, div_rate: f64) -> String {
+    let div_str = format_div_rate(div_rate);
+    let filled = TRADE_RANKER_JS_TEMPLATE
+        .replace("__PORT__", &port.to_string())
+        .replace("__BOOKMARKLET_VER__", &BOOKMARKLET_VER.to_string())
+        .replace("__DIV_RATE__", &div_str);
+    minify_bookmarklet_js(&filled)
+}
+
+fn percent_encode_bookmarklet(js: &str) -> String {
+    let mut out = String::with_capacity(js.len() * 2);
+    out.push_str("javascript:");
+    for &b in js.as_bytes() {
+        if !(0x20..0x7F).contains(&b)
+            || matches!(b, b' ' | b'"' | b'\'' | b'<' | b'>' | b'#' | b'%' | b'&' | b'\\')
+        {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
+    let js = build_bookmarklet_js(port, div_rate);
+    let href = percent_encode_bookmarklet(&js);
+    let build_name = summary
+        .get("build_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("No build loaded");
+    let class_name = summary
+        .get("ascend_class_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "None")
+        .or_else(|| summary.get("class_name").and_then(|v| v.as_str()))
+        .unwrap_or("Exile");
+    let level = summary.get("level").and_then(|v| v.as_i64()).unwrap_or(0);
+    let sync_status = summary
+        .get("sync_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let div_str = format_div_rate(div_rate);
+
+    TRADE_SETUP_HTML_TEMPLATE
+        .replace("__PORT__", &port.to_string())
+        .replace("__BUILD__", &html_escape(build_name))
+        .replace("__LEVEL__", &level.to_string())
+        .replace("__CLASS__", &html_escape(class_name))
+        .replace("__HREF__", &html_escape(&href))
+        .replace("__SYNC__", &html_escape(sync_status))
+        .replace("__BOOKMARKLET_VER__", &BOOKMARKLET_VER.to_string())
+        .replace("__DIV_RATE__", &div_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_price_exalt(price_text: &str) -> Option<f64> {
+        parse_price_exalt_with_rates(
+            price_text,
+            DEFAULT_DIVINE_EXALT_RATE,
+            DEFAULT_CHAOS_EXALT_RATE,
+        )
+        .0
+    }
+
+    #[test]
+    fn parses_poe2_trade_prices_to_exalts() {
+        assert_eq!(parse_price_exalt("1× Exalted Orb"), Some(1.0));
+        assert_eq!(parse_price_exalt("1,200 Exalted Orb"), Some(1200.0));
+        assert_eq!(parse_price_exalt("~b/o 2 exalted"), Some(2.0));
+        assert_eq!(parse_price_exalt("4× Regal Orb"), Some(1.0));
+        assert_eq!(parse_price_exalt("1× Divine Orb"), Some(100.0));
+        assert_eq!(parse_price_exalt("2× Chaos Orb"), Some(6.0));
+        assert_eq!(parse_price_exalt("1× Mirror of Kalandra"), Some(50000.0));
+        assert_eq!(parse_price_exalt("no price"), None);
+    }
+
+    #[test]
+    fn parses_poe2_trade_prices_with_custom_divine_and_chaos_rates_and_fractions() {
+        assert_eq!(
+            parse_price_exalt_with_rates("2× Divine Orb", 175.0, 3.0),
+            (Some(350.0), Some(2.0))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("1.5 div", 120.0, 3.0),
+            (Some(180.0), Some(1.5))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("1/2 divine", 120.0, 3.0),
+            (Some(60.0), Some(0.5))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("~b/o 3/4 Divine Orb", 100.0, 3.0),
+            (Some(75.0), Some(0.75))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("1 / 2 Chaos Orb", 100.0, 4.0),
+            (Some(2.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("2× Chaos Orb", 100.0, 4.5),
+            (Some(9.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("15× Exalted Orb", 175.0, 3.0),
+            (Some(15.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("no price", 175.0, 3.0),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn parses_listing_ages_and_freshness() {
+        let (h1, t1) = parse_age_hours("listed 43 minutes ago", "Online");
+        assert!(h1.unwrap() < 1.0);
+        assert_eq!(t1, "HOT");
+
+        let (h2, t2) = parse_age_hours("listed 12 hours ago", "Online");
+        assert_eq!(h2, Some(12.0));
+        assert_eq!(t2, "FRESH");
+
+        let (h3, t3) = parse_age_hours("listed last week", "Online");
+        assert_eq!(h3, Some(168.0));
+        assert_eq!(t3, "STALE");
+
+        let (_, t4) = parse_age_hours("listed 5 hours ago", "Online (AFK)");
+        assert_eq!(t4, "AFK");
+
+        let (_, t5) = parse_age_hours("listed 3 days ago", "Instant Buyout");
+        assert_eq!(t5, "INSTANT");
+    }
+
+    #[test]
+    fn bookmarklet_is_pure_ascii_utf8_encoded_and_xss_escaped() {
+        let js = build_bookmarklet_js(47621, 125.0);
+        assert!(js.contains("http://127.0.0.1:47621"));
+        assert!(js.contains(&format!("const BOOKMARKLET_VER={BOOKMARKLET_VER};")));
+        assert!(js.contains("const DEFAULT_DIV_RATE=125;"));
+        assert!(js.contains("const esc="));
+        assert!(!js.contains("cloneNode"), "must use zero-clone childNodes walker");
+        assert!(js.contains("MutationObserver"), "must support Auto scroll-watch");
+        assert!(js.contains("normalize_q20"), "must support Q20+R normalization");
+        assert!(!js.lines().any(|l| l.trim_start().starts_with("//")));
+        assert!(!js.contains("__PORT__"));
+        assert!(!js.contains("__BOOKMARKLET_VER__"));
+        assert!(!js.contains("__DIV_RATE__"));
+        let href = percent_encode_bookmarklet(&js);
+        assert!(href.starts_with("javascript:"));
+        assert!(
+            href.is_ascii(),
+            "bookmarklet href must be pure ASCII to avoid UTF-8 mojibake"
+        );
+        assert!(
+            href.contains("%E2%9A%A1"),
+            "lightning glyph must be UTF-8 percent-encoded"
+        );
+        assert!(!href.contains('"'));
+        assert!(!href.contains('\n'));
+        assert!(
+            href.len() < 55_000,
+            "Bookmarklet href too close to Firefox 64KiB limit: {} bytes",
+            href.len()
+        );
+    }
+
+    #[test]
+    fn setup_html_replaces_all_placeholders_and_escapes_xss() {
+        let summary = json!({
+            "build_name": "Titan <script>alert(1)</script>",
+            "ascend_class_name": "Titan",
+            "level": 82,
+            "sync_status": "ok & fresh"
+        });
+        let html = render_setup_html(47621, 140.0, &summary);
+        assert!(!html.contains("__PORT__"));
+        assert!(!html.contains("__BUILD__"));
+        assert!(!html.contains("__LEVEL__"));
+        assert!(!html.contains("__CLASS__"));
+        assert!(!html.contains("__HREF__"));
+        assert!(!html.contains("__SYNC__"));
+        assert!(!html.contains("__BOOKMARKLET_VER__"));
+        assert!(!html.contains("__DIV_RATE__"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("1 Div = 140 Ex"));
+        assert!(html.contains(&format!(">v{BOOKMARKLET_VER}<")));
+    }
+
+    #[test]
+    fn origin_allowlist_blocks_third_party_sites() {
+        assert!(is_allowed_origin("https://www.pathofexile.com", 47621));
+        assert!(is_allowed_origin("https://pathofexile.com", 47621));
+        assert!(is_allowed_origin("http://127.0.0.1:47621", 47621));
+        assert!(is_allowed_origin("http://localhost:47621", 47621));
+        assert!(!is_allowed_origin("http://127.0.0.1:9999", 47621));
+        assert!(!is_allowed_origin("https://evil.example.com", 47621));
+        assert!(!is_allowed_origin(
+            "https://www.pathofexile.com.evil.com",
+            47621
+        ));
+    }
+
+    #[test]
+    fn host_allowlist_blocks_dns_rebinding() {
+        assert!(is_allowed_host("127.0.0.1", 47621));
+        assert!(is_allowed_host("127.0.0.1:47621", 47621));
+        assert!(is_allowed_host("localhost", 47621));
+        assert!(is_allowed_host("LOCALHOST:47621", 47621));
+        assert!(is_allowed_host("[::1]", 47621));
+        assert!(is_allowed_host("[::1]:47621", 47621));
+        assert!(!is_allowed_host("evil.example.com", 47621));
+        assert!(!is_allowed_host("evil.example.com:47621", 47621));
+        assert!(!is_allowed_host("127.0.0.1.evil.com:47621", 47621));
+        assert!(!is_allowed_host("localhost.evil.com:47621", 47621));
+        assert!(!is_allowed_host("127.0.0.1:9999", 47621));
+        assert!(!is_allowed_host("[::1]:9999", 47621));
+        assert!(!is_allowed_host("", 47621));
+    }
+
+    #[test]
+    fn afk_bis_item_keeps_god_and_s_tier_regardless_of_freshness_ordering() {
+        let make_item = |id: &str, score: f64, freshness: &str| RankedTradeItem {
+            id: id.to_string(),
+            rank: 0,
+            tier: String::new(),
+            score,
+            value_score: score,
+            name: id.to_string(),
+            base: "Ring".to_string(),
+            rarity: "Rare".to_string(),
+            slot: "Ring 1".to_string(),
+            price_text: "1 Exalted Orb".to_string(),
+            price_exalt: Some(1.0),
+            seller: "s".to_string(),
+            age_text: String::new(),
+            age_hours: Some(1.0),
+            freshness: freshness.to_string(),
+            online_status: "Online".to_string(),
+            decision: "good".to_string(),
+            verdict: "UPGRADE".to_string(),
+            focus_label: "Main".to_string(),
+            dps_old: 100.0,
+            dps_new: 150.0,
+            dps_pct: score,
+            ehp_pct: 5.0,
+            ehp_inf: false,
+            max_hit_pct: 2.0,
+            life_diff: 30.0,
+            armour_item: 0.0,
+            res_summary: String::new(),
+            guide_pct: None,
+            highlights: Vec::new(),
+            blockers: Vec::new(),
+            skills: Vec::new(),
+            base_score_parts: BaseScoreParts {
+                ehp_pct: 5.0,
+                ehp_inf: false,
+                max_hit_pct: 2.0,
+                res_bonus: 0.0,
+                qol_bonus: 0.0,
+                guide_bonus: 0.0,
+                fresh_bonus: freshness_bonus(freshness),
+                blocker_penalty: 0.0,
+                price_exalt: Some(1.0),
+                price_raw_divines: None,
+                weights: ScoreWeightsSnap {
+                    dps: 1.2,
+                    ehp: 0.95,
+                    max_hit: 0.65,
+                },
+                unusable: false,
+                hard_equip_blocked: false,
+                freshness: freshness.to_string(),
+                age_hours: Some(1.0),
+                main_label: "Main".to_string(),
+                main_dps_old: 100.0,
+                main_dps_new: 150.0,
+                main_dps_pct: score,
+                combo_dps_old: 100.0,
+                combo_dps_new: 150.0,
+                combo_dps_pct: score,
+            },
+            slot_options: Vec::new(),
+            ok: true,
+            error: None,
+        };
+        let mut items = vec![
+            make_item("afk_bis", 80.0, "AFK"),
+            make_item("hot_mid", 45.0, "HOT"),
+            make_item("fresh_low", 10.0, "FRESH"),
+        ];
+        items.sort_by(|a, b| sort_key(b, "overall").total_cmp(&sort_key(a, "overall")));
+        assign_tiers(&mut items, "overall");
+        assert_eq!(items[0].id, "afk_bis");
+        assert_eq!(
+            items[0].tier, "GOD",
+            "dominant 80-score BiS outlier earns GOD tier"
+        );
+
+        // AFK #1 pure-power item pushed past display index 3 by INSTANT fresh_bonus must
+        // STILL evaluate at power_idx = 1 and earn GOD tier without comparing against itself!
+        let mut pushed_afk = vec![
+            make_item("inst_1", 58.0, "INSTANT"),
+            make_item("inst_2", 57.5, "INSTANT"),
+            make_item("inst_3", 57.2, "INSTANT"),
+            make_item("afk_top", 58.5, "AFK"),
+            make_item("mid", 20.0, "FRESH"),
+        ];
+        pushed_afk.sort_by(|a, b| sort_key(b, "overall").total_cmp(&sort_key(a, "overall")));
+        assign_tiers(&mut pushed_afk, "overall");
+        let afk_entry = pushed_afk.iter().find(|it| it.id == "afk_top").unwrap();
+        assert!(
+            afk_entry.rank > 3,
+            "freshness tiebreak puts AFK item after slightly lower INSTANT items in display order"
+        );
+        assert_eq!(
+            afk_entry.tier, "GOD",
+            "AFK #1 pure-power item must keep GOD tier even when display rank > 2"
+        );
+
+        // Flat / modest upgrade list should top out at S, never spam GOD
+        let mut modest = vec![
+            make_item("m1", 18.0, "HOT"),
+            make_item("m2", 16.0, "FRESH"),
+            make_item("m3", 12.0, "RECENT"),
+        ];
+        modest.sort_by(|a, b| sort_key(b, "overall").total_cmp(&sort_key(a, "overall")));
+        assign_tiers(&mut modest, "overall");
+        assert_eq!(modest[0].tier, "S");
+        assert!(modest.iter().all(|it| it.tier != "GOD"));
+    }
+}

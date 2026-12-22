@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+
+# Python test caches
+tests/__pycache__/
+__pycache__/
+*.pyc
+*.py[cod]
+
+# Local backups and editor swap files
+.src_backup*
+*.swp
+*.swo
+*~
+.DS_Store

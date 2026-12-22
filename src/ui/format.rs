@@ -1,0 +1,915 @@
+use crate::types::{ComparisonResult, SkillDelta, SlotEvaluation, StatDeltas};
+use gtk4::prelude::*;
+use gtk4::{Align, Box as GtkBox, Grid, Label, Orientation, PolicyType, ScrolledWindow};
+
+/// Body area of every deep tab scrolls inside this height so the HUD never
+/// reaches the skill bar / mana globe.
+pub(crate) const DEEP_TAB_MAX_H: i32 = 380;
+
+pub(crate) fn clean_zero(v: f64, eps: f64) -> f64 {
+    if !v.is_finite() || v.abs() < eps {
+        0.0
+    } else {
+        v
+    }
+}
+
+pub(crate) fn fmt_num(v: f64) -> String {
+    let v = clean_zero(v, 0.05);
+    if v.abs() >= 1_000_000.0 {
+        format!("{:.2}M", v / 1_000_000.0)
+    } else if v.abs() >= 10_000.0 {
+        format!("{:.1}k", v / 1000.0)
+    } else if v.abs() >= 100.0 || (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.1}", v)
+    }
+}
+
+pub(crate) fn fmt_inf(v: f64, is_inf: bool) -> String {
+    if is_inf || !v.is_finite() {
+        "∞".to_string()
+    } else {
+        fmt_num(v)
+    }
+}
+
+pub(crate) fn fmt_pct(v: f64) -> String {
+    let v = clean_zero(v, 0.05);
+    if v == 0.0 {
+        "0.0%".to_string()
+    } else {
+        format!("{v:+.1}%")
+    }
+}
+
+pub(crate) fn fmt_diff(delta: f64, suffix: &str, pct: Option<f64>) -> String {
+    let delta = clean_zero(delta, 0.05);
+    let sign = if delta > 0.0 { "+" } else { "" };
+    let base = if delta.abs() >= 10_000.0 {
+        format!("{sign}{:.1}k{suffix}", delta / 1000.0)
+    } else if delta.abs() >= 10.0 || (delta - delta.round()).abs() < 0.05 {
+        format!("{sign}{:.0}{suffix}", delta)
+    } else {
+        format!("{sign}{:.1}{suffix}", delta)
+    };
+    if let Some(p) = pct {
+        let p = clean_zero(p, 0.05);
+        let psign = if p > 0.0 { "+" } else { "" };
+        format!("{base} ({psign}{p:.1}%)")
+    } else {
+        base
+    }
+}
+
+pub(crate) fn diff_cls(delta: f64, eps: f64) -> &'static str {
+    if delta > eps {
+        "diff-pos"
+    } else if delta < -eps {
+        "diff-neg"
+    } else {
+        "diff-zero"
+    }
+}
+
+pub(crate) fn res_cap(v: f64) -> f64 {
+    if v > 0.0 { v } else { 75.0 }
+}
+
+pub(crate) fn drops_res_cap(old_res: f64, old_max: f64, new_res: f64, new_max: f64) -> bool {
+    old_res >= res_cap(old_max) && new_res + 0.05 < old_res && new_res < res_cap(new_max)
+}
+
+pub(crate) fn slot_family(slot: &str) -> &str {
+    let s = slot.trim();
+    if s.eq_ignore_ascii_case("Ring 1")
+        || s.eq_ignore_ascii_case("Ring 2")
+        || s.eq_ignore_ascii_case("Ring")
+    {
+        "Ring"
+    } else if s.eq_ignore_ascii_case("Weapon 1")
+        || s.eq_ignore_ascii_case("Weapon 2")
+        || s.eq_ignore_ascii_case("Weapon 1 Swap")
+        || s.eq_ignore_ascii_case("Weapon 2 Swap")
+    {
+        "Weapon"
+    } else if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("charm ")) {
+        "Charm"
+    } else if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("flask ")) {
+        "Flask"
+    } else {
+        s
+    }
+}
+
+pub(crate) fn slots_compatible(slot_a: &str, slot_b: &str) -> bool {
+    slot_a.eq_ignore_ascii_case(slot_b)
+        || slot_family(slot_a).eq_ignore_ascii_case(slot_family(slot_b))
+}
+
+pub(crate) fn pct_delta(old_v: f64, new_v: f64) -> f64 {
+    if old_v > 0.0 {
+        ((new_v - old_v) / old_v) * 100.0
+    } else if new_v > 0.0 {
+        100.0
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn item_display_name(res: &ComparisonResult) -> String {
+    let mut title = if !res.item_header.name.is_empty() {
+        res.item_header.name.clone()
+    } else {
+        res.item_meta.item_name.clone()
+    };
+    if !res.item_header.base.is_empty() && res.item_header.base != title {
+        title = format!("{title} · {}", res.item_header.base);
+    }
+    title
+}
+
+pub(crate) fn decision_of(eval: &SlotEvaluation) -> &'static str {
+    match eval.decision.as_str() {
+        "good" => "good",
+        "analyze" => "analyze",
+        "bad" => "bad",
+        "unusable" => "unusable",
+        _ => match eval.verdict.as_str() {
+            "UPGRADE" => "good",
+            "DOWNGRADE" | "MIXED_DOWN" => "bad",
+            _ => "analyze",
+        },
+    }
+}
+
+/// The few stat changes (beyond the 4 KPIs) that matter for a loot decision,
+/// ordered by how much a PoE 2 player cares: blockers > move speed > life > resists > ...
+pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)> {
+    let tone = |dv: f64| if dv > 0.0 { "pos" } else { "neg" };
+    let mut v: Vec<(i32, String, String, &'static str)> = Vec::new();
+
+    for (lbl, ov, nv, dv, ele, old_max, new_max) in [
+        ("Fire Res", d.old_fire_res, d.new_fire_res, d.fire_res, true, d.fire_res_max_old, d.fire_res_max_new),
+        ("Cold Res", d.old_cold_res, d.new_cold_res, d.cold_res, true, d.cold_res_max_old, d.cold_res_max_new),
+        ("Light Res", d.old_light_res, d.new_light_res, d.light_res, true, d.light_res_max_old, d.light_res_max_new),
+        ("Chaos Res", d.old_chaos_res, d.new_chaos_res, d.chaos_res, false, d.chaos_res_max_old, d.chaos_res_max_new),
+    ] {
+        if dv.abs() >= 0.5 {
+            let drops = ele && drops_res_cap(ov, old_max, nv, new_max);
+            let old_cap = res_cap(old_max);
+            let prio = if drops {
+                100
+            } else if ele && ov < old_cap && dv > 0.0 {
+                80
+            } else {
+                60
+            };
+            v.push((
+                prio,
+                lbl.into(),
+                format!("{ov:.0} → {nv:.0}%"),
+                if drops { "warn" } else { tone(dv) },
+            ));
+        }
+    }
+    let spirit_break = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
+    if d.spirit.abs() >= 1.0 || spirit_break {
+        v.push((
+            if spirit_break { 99 } else { 82 },
+            "Spirit".into(),
+            fmt_diff(d.spirit, "", None),
+            if spirit_break { "warn" } else { tone(d.spirit) },
+        ));
+    }
+    if d.move_speed_pct.abs() >= 0.5 {
+        v.push((90, "Move Speed".into(), fmt_diff(d.move_speed_pct, "%", None), tone(d.move_speed_pct)));
+    }
+    if d.life.abs() >= 1.0 {
+        v.push((85, "Life".into(), fmt_diff(d.life, "", None), tone(d.life)));
+    }
+    if d.es.abs() >= 1.0 {
+        v.push((84, "Energy Shield".into(), fmt_diff(d.es, "", None), tone(d.es)));
+    }
+    let hit_d = d.new_hit_chance - d.old_hit_chance;
+    if hit_d.abs() >= 0.5 {
+        v.push((
+            72,
+            "Hit Chance".into(),
+            format!("{:.0} → {:.0}%", d.old_hit_chance, d.new_hit_chance),
+            if hit_d < -0.5 {
+                "neg"
+            } else if d.new_hit_chance < 80.0 && hit_d <= 0.0 {
+                "warn"
+            } else {
+                tone(hit_d)
+            },
+        ));
+    }
+    let spd_d = d.new_speed - d.old_speed;
+    if spd_d.abs() >= 0.02 {
+        v.push((70, "Atk/Cast Rate".into(), format!("{spd_d:+.2}/s"), tone(spd_d)));
+    }
+    if d.block.abs() >= 0.5 {
+        v.push((66, "Block".into(), fmt_diff(d.block, "%", None), tone(d.block)));
+    }
+    if d.armour.abs() >= 1.0 {
+        v.push((62, "Armour".into(), fmt_diff(d.armour, "", None), tone(d.armour)));
+    }
+    if d.evasion.abs() >= 1.0 {
+        v.push((61, "Evasion".into(), fmt_diff(d.evasion, "", None), tone(d.evasion)));
+    }
+    let crit_d = d.new_crit - d.old_crit;
+    if crit_d.abs() >= 0.2 {
+        v.push((52, "Crit Chance".into(), format!("{crit_d:+.1}%"), tone(crit_d)));
+    }
+    let cm_d = d.new_crit_multi - d.old_crit_multi;
+    if cm_d.abs() >= 1.0 {
+        v.push((48, "Crit Damage".into(), format!("{cm_d:+.0}%"), tone(cm_d)));
+    }
+    for (lbl, nv, dv, breq) in [
+        ("Strength", d.new_str, d.str_delta, d.build_req_str),
+        ("Dexterity", d.new_dex, d.dex_delta, d.build_req_dex),
+        ("Intelligence", d.new_int, d.int_delta, d.build_req_int),
+    ] {
+        let breaks = breq > 0.0 && nv < breq;
+        if breaks {
+            v.push((98, lbl.into(), format!("{nv:.0} / {breq:.0}"), "warn"));
+        } else if dv.abs() >= 1.0 {
+            v.push((30, lbl.into(), fmt_diff(dv, "", None), tone(dv)));
+        }
+    }
+    let lr_d = d.new_life_regen - d.old_life_regen;
+    if lr_d.abs() >= 1.0 {
+        v.push((36, "Life Regen".into(), format!("{lr_d:+.1}/s"), tone(lr_d)));
+    }
+    if d.light_radius_pct.abs() >= 0.5 {
+        v.push((26, "Light Radius".into(), fmt_diff(d.light_radius_pct, "%", None), tone(d.light_radius_pct)));
+    }
+    let rar_d = d.new_rarity_pct - d.old_rarity_pct;
+    if rar_d.abs() >= 1.0 {
+        v.push((26, "Item Rarity".into(), fmt_diff(rar_d, "%", None), tone(rar_d)));
+    }
+    if d.mana.abs() >= 5.0 {
+        v.push((20, "Mana".into(), fmt_diff(d.mana, "", None), tone(d.mana)));
+    }
+
+    v.sort_by_key(|a| std::cmp::Reverse(a.0));
+    v.into_iter().map(|(_, n, val, t)| (n, val, t)).collect()
+}
+
+/// Pure-Rust synthetic diff comparing Item B directly against pinned Baseline A (`B − A`),
+/// with zero extra Lua calls. `old_*` comes from `eval_a.deltas.new_*` and `new_*` from `eval_b.deltas.new_*`.
+pub(crate) fn diff_eval_vs_baseline(
+    eval_b: &SlotEvaluation,
+    eval_a: &SlotEvaluation,
+    a_name: &str,
+) -> SlotEvaluation {
+    let a = &eval_a.deltas;
+    let b = &eval_b.deltas;
+
+    let dps_delta = b.new_dps - a.new_dps;
+    let dps_pct = pct_delta(a.new_dps, b.new_dps);
+    let rotation_dps_delta = b.rotation_new_dps - a.rotation_new_dps;
+    let rotation_dps_pct = pct_delta(a.rotation_new_dps, b.rotation_new_dps);
+    let (ehp, ehp_pct) = match (a.new_ehp_inf, b.new_ehp_inf) {
+        (true, true) => (0.0, 0.0),
+        (true, false) => (-1.0, -100.0),
+        (false, true) => (f64::INFINITY, 100.0),
+        (false, false) => (b.new_ehp - a.new_ehp, pct_delta(a.new_ehp, b.new_ehp)),
+    };
+
+    let deltas = StatDeltas {
+        // Primary & Combo Offense
+        dps_key: b.dps_key.clone(),
+        old_dps: a.new_dps,
+        new_dps: b.new_dps,
+        dps_delta,
+        dps_pct,
+        rotation_old_dps: a.rotation_new_dps,
+        rotation_new_dps: b.rotation_new_dps,
+        rotation_dps_delta,
+        rotation_dps_pct,
+        old_avg_hit: a.new_avg_hit,
+        new_avg_hit: b.new_avg_hit,
+        old_dot_dps: a.new_dot_dps,
+        new_dot_dps: b.new_dot_dps,
+        old_hit_chance: a.new_hit_chance,
+        new_hit_chance: b.new_hit_chance,
+        old_speed: a.new_speed,
+        new_speed: b.new_speed,
+        old_action_speed: a.new_action_speed,
+        new_action_speed: b.new_action_speed,
+        old_crit: a.new_crit,
+        new_crit: b.new_crit,
+        old_crit_multi: a.new_crit_multi,
+        new_crit_multi: b.new_crit_multi,
+        old_aoe_mod: a.new_aoe_mod,
+        new_aoe_mod: b.new_aoe_mod,
+        old_armour_break: a.new_armour_break,
+        new_armour_break: b.new_armour_break,
+        old_stun_buildup: a.new_stun_buildup,
+        new_stun_buildup: b.new_stun_buildup,
+        old_mana_cost: a.new_mana_cost,
+        new_mana_cost: b.new_mana_cost,
+
+        // EHP & All 5 Max Hits
+        old_ehp: a.new_ehp,
+        new_ehp: b.new_ehp,
+        ehp,
+        ehp_pct,
+        old_phys_max: a.new_phys_max,
+        new_phys_max: b.new_phys_max,
+        old_fire_max: a.new_fire_max,
+        new_fire_max: b.new_fire_max,
+        old_cold_max: a.new_cold_max,
+        new_cold_max: b.new_cold_max,
+        old_light_max: a.new_light_max,
+        new_light_max: b.new_light_max,
+        old_ele_max: a.new_ele_max,
+        new_ele_max: b.new_ele_max,
+        old_chaos_max: a.new_chaos_max,
+        new_chaos_max: b.new_chaos_max,
+        old_worst_max_hit: a.new_worst_max_hit,
+        new_worst_max_hit: b.new_worst_max_hit,
+
+        // Pools & Resources
+        old_life: a.new_life,
+        new_life: b.new_life,
+        life: b.new_life - a.new_life,
+        old_es: a.new_es,
+        new_es: b.new_es,
+        es: b.new_es - a.new_es,
+        old_mana: a.new_mana,
+        new_mana: b.new_mana,
+        mana: b.new_mana - a.new_mana,
+        old_spirit: a.new_spirit,
+        new_spirit: b.new_spirit,
+        spirit: b.new_spirit - a.new_spirit,
+        old_spirit_unreserved: a.new_spirit_unreserved,
+        new_spirit_unreserved: b.new_spirit_unreserved,
+
+        // Mitigation
+        old_armour: a.new_armour,
+        new_armour: b.new_armour,
+        armour: b.new_armour - a.new_armour,
+        old_pdr: a.new_pdr,
+        new_pdr: b.new_pdr,
+        old_ele_armour: a.new_ele_armour,
+        new_ele_armour: b.new_ele_armour,
+        old_evasion: a.new_evasion,
+        new_evasion: b.new_evasion,
+        evasion: b.new_evasion - a.new_evasion,
+        old_evade_chance: a.new_evade_chance,
+        new_evade_chance: b.new_evade_chance,
+        old_deflect_chance: a.new_deflect_chance,
+        new_deflect_chance: b.new_deflect_chance,
+        old_block: a.new_block,
+        new_block: b.new_block,
+        block: b.new_block - a.new_block,
+        old_spell_block: a.new_spell_block,
+        new_spell_block: b.new_spell_block,
+
+        // Sustain & Recovery
+        old_life_regen: a.new_life_regen,
+        new_life_regen: b.new_life_regen,
+        old_life_leech: a.new_life_leech,
+        new_life_leech: b.new_life_leech,
+        old_life_on_hit: a.new_life_on_hit,
+        new_life_on_hit: b.new_life_on_hit,
+        old_life_on_block: a.new_life_on_block,
+        new_life_on_block: b.new_life_on_block,
+        old_life_recoup: a.new_life_recoup,
+        new_life_recoup: b.new_life_recoup,
+        old_es_regen: a.new_es_regen,
+        new_es_regen: b.new_es_regen,
+        old_es_recharge: a.new_es_recharge,
+        new_es_recharge: b.new_es_recharge,
+        old_mana_regen: a.new_mana_regen,
+        new_mana_regen: b.new_mana_regen,
+        old_mana_leech: a.new_mana_leech,
+        new_mana_leech: b.new_mana_leech,
+
+        // Resistances + Overcaps
+        old_fire_res: a.new_fire_res,
+        new_fire_res: b.new_fire_res,
+        fire_res: b.new_fire_res - a.new_fire_res,
+        new_fire_overcap: b.new_fire_overcap,
+        old_cold_res: a.new_cold_res,
+        new_cold_res: b.new_cold_res,
+        cold_res: b.new_cold_res - a.new_cold_res,
+        new_cold_overcap: b.new_cold_overcap,
+        old_light_res: a.new_light_res,
+        new_light_res: b.new_light_res,
+        light_res: b.new_light_res - a.new_light_res,
+        new_light_overcap: b.new_light_overcap,
+        old_chaos_res: a.new_chaos_res,
+        new_chaos_res: b.new_chaos_res,
+        chaos_res: b.new_chaos_res - a.new_chaos_res,
+        new_chaos_overcap: b.new_chaos_overcap,
+
+        // Thresholds & Avoidance
+        old_stun_thresh: a.new_stun_thresh,
+        new_stun_thresh: b.new_stun_thresh,
+        old_ailment_thresh: a.new_ailment_thresh,
+        new_ailment_thresh: b.new_ailment_thresh,
+        old_crit_dr: a.new_crit_dr,
+        new_crit_dr: b.new_crit_dr,
+
+        // Utility & Attributes + Global Build Reqs
+        old_ms_pct: a.new_ms_pct,
+        new_ms_pct: b.new_ms_pct,
+        move_speed_pct: b.new_ms_pct - a.new_ms_pct,
+        old_light_radius_pct: a.new_light_radius_pct,
+        new_light_radius_pct: b.new_light_radius_pct,
+        light_radius_pct: b.new_light_radius_pct - a.new_light_radius_pct,
+        old_rarity_pct: a.new_rarity_pct,
+        new_rarity_pct: b.new_rarity_pct,
+        old_presence_m: a.new_presence_m,
+        new_presence_m: b.new_presence_m,
+        old_str: a.new_str,
+        new_str: b.new_str,
+        str_delta: b.new_str - a.new_str,
+        old_dex: a.new_dex,
+        new_dex: b.new_dex,
+        dex_delta: b.new_dex - a.new_dex,
+        old_int: a.new_int,
+        new_int: b.new_int,
+        int_delta: b.new_int - a.new_int,
+        build_req_str: b.build_req_str,
+        build_req_dex: b.build_req_dex,
+        build_req_int: b.build_req_int,
+
+        // Dynamic resistance caps & infinite-stat flags
+        fire_res_max_old: a.fire_res_max_new,
+        cold_res_max_old: a.cold_res_max_new,
+        light_res_max_old: a.light_res_max_new,
+        chaos_res_max_old: a.chaos_res_max_new,
+        fire_res_max_new: b.fire_res_max_new,
+        cold_res_max_new: b.cold_res_max_new,
+        light_res_max_new: b.light_res_max_new,
+        chaos_res_max_new: b.chaos_res_max_new,
+        old_ehp_inf: a.new_ehp_inf,
+        new_ehp_inf: b.new_ehp_inf,
+        old_chaos_max_hit_inf: a.new_chaos_max_hit_inf,
+        new_chaos_max_hit_inf: b.new_chaos_max_hit_inf,
+    };
+
+    let skills: Vec<SkillDelta> = eval_b
+        .skills
+        .iter()
+        .map(|sb| {
+            let matching_a = eval_a
+                .skills
+                .iter()
+                .find(|sa| sa.index == sb.index && sa.name == sb.name)
+                .or_else(|| eval_a.skills.iter().find(|sa| sa.name == sb.name))
+                .or_else(|| eval_a.skills.iter().find(|sa| sa.index == sb.index));
+            if let Some(sa) = matching_a {
+                SkillDelta {
+                    index: sb.index,
+                    name: sb.name.clone(),
+                    is_main: sb.is_main,
+                    include_in_full_dps: sb.include_in_full_dps,
+                    base_dps: sa.new_dps,
+                    new_dps: sb.new_dps,
+                    dps_delta: sb.new_dps - sa.new_dps,
+                    dps_pct: pct_delta(sa.new_dps, sb.new_dps),
+                    base_avg_hit: sa.new_avg_hit,
+                    new_avg_hit: sb.new_avg_hit,
+                    base_ignite_dps: sa.new_ignite_dps,
+                    new_ignite_dps: sb.new_ignite_dps,
+                    base_bleed_dps: sa.new_bleed_dps,
+                    new_bleed_dps: sb.new_bleed_dps,
+                    base_poison_dps: sa.new_poison_dps,
+                    new_poison_dps: sb.new_poison_dps,
+                    base_dot_dps: sa.new_dot_dps,
+                    new_dot_dps: sb.new_dot_dps,
+                    base_speed: sa.new_speed,
+                    new_speed: sb.new_speed,
+                    base_hit_chance: sa.new_hit_chance,
+                    new_hit_chance: sb.new_hit_chance,
+                    base_crit_chance: sa.new_crit_chance,
+                    new_crit_chance: sb.new_crit_chance,
+                    base_crit_multi: sa.new_crit_multi,
+                    new_crit_multi: sb.new_crit_multi,
+                    base_mana_cost: sa.new_mana_cost,
+                    new_mana_cost: sb.new_mana_cost,
+                    base_aoe_mod: sa.new_aoe_mod,
+                    new_aoe_mod: sb.new_aoe_mod,
+                }
+            } else {
+                sb.clone()
+            }
+        })
+        .collect();
+
+    let score_diff = eval_b.score - eval_a.score;
+    let (decision, verdict, badge) = if decision_of(eval_b) == "unusable" {
+        (
+            "unusable".to_string(),
+            eval_b.verdict.clone(),
+            eval_b.badge.clone(),
+        )
+    } else if score_diff > 1.5 {
+        (
+            "good".to_string(),
+            "UPGRADE".to_string(),
+            "▲ B WINS".to_string(),
+        )
+    } else if score_diff < -1.5 {
+        (
+            "bad".to_string(),
+            "DOWNGRADE".to_string(),
+            "▼ A WINS".to_string(),
+        )
+    } else {
+        (
+            "analyze".to_string(),
+            "SIDEGRADE".to_string(),
+            "◆ EVEN / TRADE".to_string(),
+        )
+    };
+
+    let a_label = if a_name.trim().is_empty() {
+        "Baseline A"
+    } else {
+        a_name.trim()
+    };
+    let eff_dps_pct = if skills.len() > 1 && deltas.rotation_old_dps > 0.0 {
+        deltas.rotation_dps_pct
+    } else {
+        deltas.dps_pct
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if deltas.old_dps > 0.0 && deltas.new_dps == 0.0 {
+        parts.push("DPS OFF".to_string());
+    } else if eff_dps_pct.abs() >= 0.5 {
+        parts.push(format!("DPS {}", fmt_pct(eff_dps_pct)));
+    }
+    match (deltas.old_ehp_inf, deltas.new_ehp_inf) {
+        (false, true) => parts.push("EHP → ∞".to_string()),
+        (true, false) => parts.push("EHP ∞ → finite".to_string()),
+        (true, true) => {}
+        (false, false) if deltas.ehp_pct.abs() >= 0.5 => {
+            parts.push(format!("EHP {}", fmt_pct(deltas.ehp_pct)));
+        }
+        (false, false) => {}
+    }
+    if deltas.move_speed_pct.abs() >= 1.0 {
+        parts.push(format!("MS {}", fmt_diff(deltas.move_speed_pct, "%", None)));
+    }
+    if parts.is_empty() {
+        let res_sum = deltas.fire_res + deltas.cold_res + deltas.light_res;
+        if res_sum.abs() >= 5.0 {
+            parts.push(format!("Res {}", fmt_diff(res_sum, "%", None)));
+        }
+    }
+    let takeaway = match decision.as_str() {
+        "unusable" => format!("B cannot be used — keep {a_label}"),
+        "good" => {
+            if parts.is_empty() {
+                format!("B beats A ({a_label})")
+            } else {
+                format!("B beats A ({a_label}): {}", parts.join(", "))
+            }
+        }
+        "bad" => {
+            if parts.is_empty() {
+                format!("A beats B: keep {a_label}")
+            } else {
+                format!("A beats B: keep {a_label} ({})", parts.join(", "))
+            }
+        }
+        _ => {
+            if parts.is_empty() {
+                format!("Even with {a_label} — minimal stat difference")
+            } else {
+                format!("Close vs {a_label}: {}", parts.join(", "))
+            }
+        }
+    };
+
+    let mut out = eval_b.clone();
+    out.score = score_diff;
+    out.decision = decision;
+    out.verdict = verdict;
+    out.badge = badge;
+    out.deltas = deltas;
+    out.skills = skills;
+    out.advice = vec![takeaway];
+    out.potential = None;
+    out
+}
+
+pub(crate) fn clear_box(b: &GtkBox) {
+    while let Some(child) = b.first_child() {
+        b.remove(&child);
+    }
+}
+
+pub(crate) fn rule() -> GtkBox {
+    let r = GtkBox::new(Orientation::Horizontal, 0);
+    r.add_css_class("rule");
+    r
+}
+
+pub(crate) fn section_header(txt: &str) -> Label {
+    let l = Label::new(Some(txt));
+    l.set_xalign(0.0);
+    l.add_css_class("section-header");
+    l
+}
+
+pub(crate) fn wrap_scroll(body: &GtkBox, inner: &GtkBox) {
+    let sc = ScrolledWindow::new();
+    sc.set_policy(PolicyType::Never, PolicyType::Automatic);
+    sc.set_max_content_height(DEEP_TAB_MAX_H);
+    sc.set_propagate_natural_height(true);
+    sc.set_child(Some(inner));
+    body.append(&sc);
+}
+
+pub(crate) fn new_table_grid() -> Grid {
+    let g = Grid::new();
+    g.set_column_spacing(10);
+    g.set_row_spacing(3);
+    g.set_hexpand(true);
+    for (col, (txt, align)) in [
+        ("Metric", Align::Start),
+        ("Now", Align::End),
+        ("New", Align::End),
+        ("Change", Align::End),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let l = Label::new(Some(txt));
+        l.add_css_class("tbl-hdr");
+        l.set_halign(*align);
+        if col == 0 {
+            l.set_hexpand(true);
+        }
+        g.attach(&l, col as i32, 0, 1, 1);
+    }
+    g
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_table_row(
+    grid: &Grid,
+    row: i32,
+    name: &str,
+    name_class: &str,
+    now_str: &str,
+    new_str: &str,
+    diff_str: &str,
+    diff_class: &str,
+) {
+    let n = Label::new(Some(name));
+    n.add_css_class("tbl-name");
+    if !name_class.is_empty() {
+        n.add_css_class(name_class);
+    }
+    n.set_halign(Align::Start);
+    n.set_hexpand(true);
+
+    let o = Label::new(Some(now_str));
+    o.add_css_class("tbl-num");
+    o.set_halign(Align::End);
+
+    let nw = Label::new(Some(new_str));
+    nw.add_css_class("tbl-new");
+    nw.set_halign(Align::End);
+
+    let df = Label::new(Some(diff_str));
+    df.add_css_class(diff_class);
+    df.set_halign(Align::End);
+
+    grid.attach(&n, 0, row, 1, 1);
+    grid.attach(&o, 1, row, 1, 1);
+    grid.attach(&nw, 2, row, 1, 1);
+    grid.attach(&df, 3, row, 1, 1);
+}
+
+pub(crate) fn make_kpi(label: &str, value: &str, sub: &str, tone: &str, first: bool) -> GtkBox {
+    let k = GtkBox::new(Orientation::Vertical, 0);
+    k.add_css_class("kpi");
+    k.add_css_class(if first { "first" } else { "sep" });
+    let l = Label::new(Some(label));
+    l.set_xalign(0.0);
+    l.add_css_class("kpi-label");
+    let v = Label::new(Some(value));
+    v.set_xalign(0.0);
+    v.add_css_class("kpi-val");
+    if !tone.is_empty() {
+        v.add_css_class(tone);
+    }
+    let s = Label::new(Some(sub));
+    s.set_xalign(0.0);
+    s.add_css_class("kpi-sub");
+    k.append(&l);
+    k.append(&v);
+    k.append(&s);
+    k
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_zero_clamps_eps_and_non_finite() {
+        assert_eq!(clean_zero(0.04, 0.05), 0.0);
+        assert_eq!(clean_zero(-0.04, 0.05), 0.0);
+        assert_eq!(clean_zero(f64::NAN, 0.05), 0.0);
+        assert_eq!(clean_zero(f64::INFINITY, 0.05), 0.0);
+        assert_eq!(clean_zero(12.5, 0.05), 12.5);
+        assert_eq!(clean_zero(-12.5, 0.05), -12.5);
+    }
+
+    #[test]
+    fn fmt_diff_formats_signs_units_and_pct() {
+        assert_eq!(fmt_diff(0.01, "", None), "0");
+        assert_eq!(fmt_diff(125.0, "", None), "+125");
+        assert_eq!(fmt_diff(-42.0, "%", None), "-42%");
+        assert_eq!(fmt_diff(12_500.0, "", Some(15.2)), "+12.5k (+15.2%)");
+        assert_eq!(fmt_diff(-1_200.0, "", Some(-4.5)), "-1200 (-4.5%)");
+        assert_eq!(fmt_diff(2.5, "%", None), "+2.5%");
+    }
+
+    #[test]
+    fn res_cap_defaults_and_uncap_uses_old_vs_new_caps() {
+        assert_eq!(res_cap(0.0), 75.0);
+        assert_eq!(res_cap(-10.0), 75.0);
+        assert_eq!(res_cap(80.0), 80.0);
+
+        // Raising max cap from 75 to 77 while resist stays at 75 does NOT uncap (matches scoring.rs)
+        assert!(!drops_res_cap(75.0, 75.0, 75.0, 77.0));
+        // Tiny floating-point noise below old_res does NOT false-trigger uncap
+        assert!(!drops_res_cap(75.0, 75.0, 74.98, 77.0));
+        // Was already uncapped at 76/77, new cap lowered to 75 and res 74 -> NOT newly uncapped
+        assert!(!drops_res_cap(76.0, 77.0, 74.0, 75.0));
+        // Normal cap drop from 75/75 to 70/75
+        assert!(drops_res_cap(75.0, 75.0, 70.0, 75.0));
+        assert!(drops_res_cap(75.0, 0.0, 70.0, 0.0));
+        // Stays capped at 80/80 or at lowered cap 75/75
+        assert!(!drops_res_cap(80.0, 80.0, 80.0, 80.0));
+        assert!(!drops_res_cap(77.0, 77.0, 75.0, 75.0));
+    }
+
+    #[test]
+    fn slots_compatible_checks_same_and_paired_slots() {
+        assert!(slots_compatible("Helmet", "Helmet"));
+        assert!(slots_compatible("Ring 1", "Ring 2"));
+        assert!(slots_compatible("Ring 2", "Ring 1"));
+        assert!(slots_compatible("Weapon 1", "Weapon 2"));
+        assert!(slots_compatible("Weapon 1", "Weapon 1 Swap"));
+        assert!(!slots_compatible("Ring 2", "Boots"));
+        assert!(!slots_compatible("Helmet", "Gloves"));
+        assert!(!slots_compatible("Weapon 1", "Body Armour"));
+        assert_eq!(slot_family("Ring 2"), "Ring");
+        assert_eq!(slot_family("Weapon 1"), "Weapon");
+        assert_eq!(slot_family("Boots"), "Boots");
+    }
+
+    #[test]
+    fn diff_eval_vs_baseline_compares_b_against_a() {
+        let mut eval_a = SlotEvaluation {
+            slot: "Weapon 1".into(),
+            score: 10.0,
+            decision: "good".into(),
+            verdict: "UPGRADE".into(),
+            badge: "▲ UPGRADE".into(),
+            ..Default::default()
+        };
+        eval_a.deltas.new_dps = 10_000.0;
+        eval_a.deltas.new_ehp = 20_000.0;
+        eval_a.deltas.new_life = 2_000.0;
+        eval_a.deltas.new_armour = 5_000.0;
+        eval_a.deltas.new_evasion = 1_000.0;
+        eval_a.deltas.new_es = 500.0;
+        eval_a.deltas.new_fire_res = 75.0;
+        eval_a.deltas.fire_res_max_new = 75.0;
+        eval_a.skills.push(SkillDelta {
+            index: 1,
+            name: "Earthshatter".into(),
+            is_main: true,
+            new_dps: 10_000.0,
+            ..Default::default()
+        });
+
+        let mut eval_b = SlotEvaluation {
+            slot: "Weapon 1".into(),
+            score: 18.0,
+            decision: "good".into(),
+            verdict: "UPGRADE".into(),
+            badge: "▲ UPGRADE".into(),
+            advice: vec!["Downgrade vs currently equipped weapon".into()],
+            potential: Some(crate::types::PotentialSummary {
+                label: "Q20".into(),
+                dps_pct: 5.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        eval_b.deltas.new_dps = 12_000.0;
+        eval_b.deltas.new_ehp = 22_000.0;
+        eval_b.deltas.new_life = 2_150.0;
+        eval_b.deltas.new_armour = 4_500.0;
+        eval_b.deltas.new_evasion = 1_200.0;
+        eval_b.deltas.new_es = 400.0;
+        eval_b.deltas.new_fire_res = 70.0;
+        eval_b.deltas.fire_res_max_new = 77.0;
+        eval_b.skills.push(SkillDelta {
+            index: 1,
+            name: "Earthshatter".into(),
+            is_main: true,
+            new_dps: 12_000.0,
+            ..Default::default()
+        });
+
+        let diff = diff_eval_vs_baseline(&eval_b, &eval_a, "Iron Cleaver");
+        assert_eq!(diff.decision, "good");
+        assert_eq!(diff.badge, "▲ B WINS");
+        assert!(diff.potential.is_none());
+        assert_eq!(diff.advice.len(), 1);
+        assert!(diff.advice[0].contains("B beats A (Iron Cleaver)"));
+        assert!(diff.advice[0].contains("DPS +20.0%"));
+        assert!(diff.advice[0].contains("EHP +10.0%"));
+        assert!(!diff.advice[0].contains("currently equipped"));
+        assert!((diff.deltas.old_dps - 10_000.0).abs() < 1e-6);
+        assert!((diff.deltas.new_dps - 12_000.0).abs() < 1e-6);
+        assert!((diff.deltas.dps_delta - 2_000.0).abs() < 1e-6);
+        assert!((diff.deltas.dps_pct - 20.0).abs() < 1e-6);
+        assert!((diff.deltas.ehp_pct - 10.0).abs() < 1e-6);
+        assert!((diff.deltas.life - 150.0).abs() < 1e-6);
+        assert!((diff.deltas.armour - (-500.0)).abs() < 1e-6);
+        assert!((diff.deltas.evasion - 200.0).abs() < 1e-6);
+        assert!((diff.deltas.es - (-100.0)).abs() < 1e-6);
+        assert!((diff.deltas.fire_res - (-5.0)).abs() < 1e-6);
+        assert!((diff.deltas.fire_res_max_old - 75.0).abs() < 1e-6);
+        assert!((diff.deltas.fire_res_max_new - 77.0).abs() < 1e-6);
+        assert_eq!(diff.skills.len(), 1);
+        assert!((diff.skills[0].dps_delta - 2_000.0).abs() < 1e-6);
+        assert!((diff.skills[0].dps_pct - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn diff_eval_vs_baseline_handles_infinite_ehp_all_four_cases() {
+        let make_eval = |ehp: f64, inf: bool, score: f64| {
+            let mut ev = SlotEvaluation {
+                slot: "Body Armour".into(),
+                score,
+                decision: "good".into(),
+                ..Default::default()
+            };
+            ev.deltas.new_ehp = ehp;
+            ev.deltas.new_ehp_inf = inf;
+            ev
+        };
+
+        // (true, true): both infinite -> 0 delta, 0%
+        let tt = diff_eval_vs_baseline(
+            &make_eval(0.0, true, 10.0),
+            &make_eval(0.0, true, 10.0),
+            "Item A",
+        );
+        assert!(tt.deltas.old_ehp_inf && tt.deltas.new_ehp_inf);
+        assert_eq!(tt.deltas.ehp, 0.0);
+        assert_eq!(tt.deltas.ehp_pct, 0.0);
+
+        // (true, false): losing infinite EHP -> -1.0 delta, -100%
+        let tf = diff_eval_vs_baseline(
+            &make_eval(25_000.0, false, 5.0),
+            &make_eval(0.0, true, 15.0),
+            "Item A",
+        );
+        assert!(tf.deltas.old_ehp_inf && !tf.deltas.new_ehp_inf);
+        assert_eq!(tf.deltas.ehp, -1.0);
+        assert_eq!(tf.deltas.ehp_pct, -100.0);
+        assert!(tf.advice[0].contains("EHP ∞ → finite"));
+
+        // (false, true): gaining infinite EHP -> +inf delta, +100%
+        let ft = diff_eval_vs_baseline(
+            &make_eval(0.0, true, 15.0),
+            &make_eval(25_000.0, false, 5.0),
+            "Item A",
+        );
+        assert!(!ft.deltas.old_ehp_inf && ft.deltas.new_ehp_inf);
+        assert!(ft.deltas.ehp.is_infinite() && ft.deltas.ehp.is_sign_positive());
+        assert_eq!(ft.deltas.ehp_pct, 100.0);
+        assert!(ft.advice[0].contains("EHP → ∞"));
+
+        // (false, false): finite vs finite -> normal pct_delta
+        let ff = diff_eval_vs_baseline(
+            &make_eval(22_000.0, false, 12.0),
+            &make_eval(20_000.0, false, 10.0),
+            "Item A",
+        );
+        assert!(!ff.deltas.old_ehp_inf && !ff.deltas.new_ehp_inf);
+        assert!((ff.deltas.ehp - 2_000.0).abs() < 1e-6);
+        assert!((ff.deltas.ehp_pct - 10.0).abs() < 1e-6);
+    }
+}

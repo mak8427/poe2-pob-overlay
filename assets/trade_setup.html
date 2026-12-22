@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PoE 2 PoB Trade Ranker — Bookmarklet Setup</title>
+<style>
+  body { margin:0; padding:36px 20px; background:#0b0a0d; color:#dfd6c3; font:14px/1.55 system-ui,-apple-system,sans-serif; }
+  .wrap { max-width:680px; margin:0 auto; background:#141217; border:1px solid #6b5230; border-radius:4px; padding:28px 30px; box-shadow:0 18px 48px rgba(0,0,0,0.75); }
+  h1 { margin:0 0 6px; font-size:22px; color:#e9c787; letter-spacing:.5px; display:flex; align-items:center; gap:10px; }
+  .ver { font-size:11px; font-weight:700; padding:2px 7px; border-radius:2px; background:#2a2115; border:1px solid #7d623b; color:#f5d593; letter-spacing:.4px; }
+  .sub { color:#a29682; margin:0 0 22px; font-size:13px; }
+  .status { display:flex; align-items:center; justify-content:space-between; background:#1b181f; border:1px solid #3c3126; border-left:3px solid #34d399; padding:10px 14px; border-radius:3px; margin-bottom:22px; gap:12px; }
+  .bm-box { text-align:center; padding:24px 16px; background:linear-gradient(180deg,#1d1712,#131014); border:1px dashed #9d7946; border-radius:4px; margin-bottom:22px; }
+  .bm-btn { display:inline-block; padding:12px 24px; background:linear-gradient(180deg,#c89a4b,#8a6225); color:#120e08; font-weight:800; font-size:15px; text-decoration:none; border-radius:3px; border:1px solid #f2d399; box-shadow:0 6px 20px rgba(200,154,75,0.3); cursor:grab; }
+  .bm-btn:hover { filter:brightness(1.08); }
+  .hint { margin-top:10px; color:#b8ac98; font-size:12.5px; }
+  ol { padding-left:20px; color:#cfc5b2; }
+  li { margin-bottom:8px; }
+  code { background:#1f1c24; padding:2px 6px; border-radius:2px; color:#f3d293; }
+  .copy-row { display:flex; gap:8px; margin-top:16px; }
+  .copy-btn { background:#251f18; color:#e9c787; border:1px solid #6b5230; padding:7px 14px; border-radius:3px; cursor:pointer; font-weight:600; }
+  .copy-btn:hover { background:#342b20; }
+  #msg { color:#4ade80; font-size:12.5px; align-self:center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>⚡ PoE 2 PoB Trade Ranker <span class="ver">v__BOOKMARKLET_VER__</span></h1>
+  <p class="sub">1-click Firefox bookmarklet — ranks every loaded Path of Exile 2 Trade listing against your live Path of Building 2 character with instant client-side re-ranking, Q20+R normalization, and Auto scroll-watch.</p>
+  <div class="status">
+    <div><strong>Live Build:</strong> __BUILD__ · Lv __LEVEL__ __CLASS__</div>
+    <div style="color:#4ade80;font-weight:700">● Daemon Online (:__PORT__)</div>
+  </div>
+  <div class="bm-box">
+    <a class="bm-btn" href="__HREF__">⚡ PoB Rank</a>
+    <div class="hint">Drag this golden button onto your <strong>Firefox Bookmarks Bar</strong> (press <code>Ctrl+Shift+B</code> if hidden). Default rate: <code>1 Div = __DIV_RATE__ Ex</code>.</div>
+  </div>
+  <ol>
+    <li>Open any <strong>Path of Exile 2 Trade</strong> search tab and scroll down to load listings (or toggle <code>Auto</code> to rank new rows as you scroll).</li>
+    <li>Click <strong>⚡ PoB Rank</strong> on your Bookmarks Bar.</li>
+    <li>Every listing gets an inline <code>★ GOD / S / A / B / C</code> badge + DPS/EHP delta, and a floating <strong>Tier List</strong> opens on the right.</li>
+    <li>Switch <strong>Focus Skill</strong>, sort by <code>Overall</code> / <code>DPS</code> / <code>EHP</code> / <code>Value/Ex</code>, filter <code>≤24h</code>, or adjust <code>1 Div = N Ex</code> instantaneously (&lt;5 ms, zero HTTP requests). Toggle <code>Q20+R</code> to compare uncrafted Q0 gear at Q20 + Iron Runes!</li>
+  </ol>
+  <div class="copy-row">
+    <button class="copy-btn" id="copy-bm">Copy Bookmarklet URL</button>
+    <span id="msg">__SYNC__</span>
+  </div>
+</div>
+<script>
+const bmHref = document.querySelector('.bm-btn').getAttribute('href');
+document.getElementById('copy-bm').onclick = async () => {
+  const m = document.getElementById('msg');
+  try {
+    await navigator.clipboard.writeText(bmHref);
+    m.style.color = '#4ade80';
+    m.textContent = '✓ Copied! Right-click Bookmarks Bar → Add Bookmark → paste into URL.';
+  } catch (e) {
+    m.style.color = '#fca5a5';
+    m.textContent = 'Clipboard blocked — drag the golden button above directly onto your Bookmarks Bar.';
+  }
+};
+</script>
+</body>
+</html>
