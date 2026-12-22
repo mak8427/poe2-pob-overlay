@@ -142,6 +142,41 @@ pub(crate) fn poe2_trade_css() -> String {
 }}
 .filter-pill-on:hover {{ background-color: #6e5020; border-color: #b08540; color: #ffffff; }}
 
+/* Interactive modifier filter editor (PoE 2 obsidian & burnished gold) */
+.filter-scroll {{
+    background-color: rgba(14, 14, 18, 0.72);
+    border-color: #3a352c;
+}}
+.filter-row.filter-row-on {{
+    border-left-color: #c8a86b;
+    background-color: rgba(94, 68, 25, 0.24);
+}}
+.filter-toggle.filter-toggle-on {{
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}}
+.filter-toggle.filter-toggle-on:hover {{
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}}
+.filter-mod-lbl {{
+    color: #e6dfd0;
+}}
+.filter-row-off .filter-mod-lbl {{
+    color: #9e9689;
+}}
+.filter-min-entry {{
+    background-color: rgba(12, 12, 16, 0.92);
+    border-color: #47443d;
+    color: #f0e6d2;
+}}
+.filter-min-entry:focus {{
+    border-color: #c8a86b;
+    color: #ffffff;
+}}
+
 /* Instant Buyout / Online badges & primary equip */
 .equip-btn.primary {{
     background-color: #2a8f3e;
@@ -418,6 +453,10 @@ window {{
 }}
 .hdr-btn:disabled, .equip-btn:disabled {{
     opacity: 0.48;
+}}
+.dock-btn {{
+    font-size: 12px;
+    padding: 0 5px;
 }}
 .hist-btn {{
     background: none;
@@ -1042,6 +1081,97 @@ progressbar.hist-bar.hist-bar-fair progress {{
     background-color: rgba(200, 168, 107, 0.22);
     color: #fff3cf;
 }}
+
+/* ── Interactive Scrollable Modifier Filter List ── */
+.filter-scroll {{
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    background-color: rgba(0, 0, 0, 0.16);
+    padding: 2px;
+}}
+.filter-list {{
+    padding: 1px 2px;
+}}
+.filter-row {{
+    padding: 1px 4px;
+    border-radius: 2px;
+    border-left: 2px solid transparent;
+    background-color: transparent;
+}}
+.filter-row.filter-row-on {{
+    border-left-color: {accent};
+    background-color: {accent_bg};
+}}
+.filter-row.filter-row-off {{
+    border-left-color: transparent;
+    opacity: 0.72;
+}}
+.filter-row.filter-row-off:hover {{
+    opacity: 0.96;
+}}
+.filter-toggle {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0 3px;
+    font-size: 10px;
+    font-weight: 800;
+    color: {muted};
+}}
+.filter-toggle:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.filter-toggle.filter-toggle-on {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: {accent};
+}}
+.filter-mod-lbl {{
+    font-size: 10.5px;
+    font-weight: 600;
+    color: {text};
+}}
+.filter-row-off .filter-mod-lbl {{
+    color: {soft};
+    font-weight: 500;
+}}
+.filter-roll-lbl {{
+    font-size: 9.5px;
+    font-feature-settings: "tnum";
+    color: {muted};
+}}
+.filter-ge-lbl {{
+    font-size: 10px;
+    font-weight: 700;
+    color: {muted};
+}}
+.filter-min-entry {{
+    background-color: rgba(0, 0, 0, 0.30);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    color: {text};
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    min-height: 19px;
+    padding: 0 4px;
+}}
+.filter-min-entry:focus {{
+    border-color: {accent};
+    background-color: rgba(0, 0, 0, 0.48);
+}}
+.filter-min-entry.filter-entry-invalid {{
+    border-color: #e8736a;
+    color: #ff9c94;
+}}
 .price-opt-row {{
     margin-top: 3px;
 }}
@@ -1309,5 +1439,30 @@ mod tests {
         let mut high = cfg("poe2");
         high.opacity = 2.0;
         assert!(build_css(&high).contains("rgba(6, 6, 8, 1.00)"));
+    }
+
+    #[test]
+    fn modifier_filter_editor_and_dock_btn_styled_across_all_themes() {
+        for theme in ["poe2", "noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            assert_eq!(
+                css.matches('{').count(),
+                css.matches('}').count(),
+                "{theme}: unbalanced braces"
+            );
+            for cls in [
+                ".dock-btn {",
+                ".filter-scroll {",
+                ".filter-row.filter-row-on {",
+                ".filter-row.filter-row-off {",
+                ".filter-toggle.filter-toggle-on {",
+                ".filter-mod-lbl {",
+                ".filter-roll-lbl {",
+                ".filter-min-entry {",
+                ".filter-min-entry.filter-entry-invalid {",
+            ] {
+                assert!(css.contains(cls), "{theme} missing {cls}");
+            }
+        }
     }
 }

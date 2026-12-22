@@ -25,6 +25,16 @@ def price_tier(price_ex: float) -> str:
 
 TIER_ORDER = ["<5 Ex (Budget)", "5–25 Ex (Mid)", "25–150 Ex (High)", "150+ Ex (Div+)"]
 
+# Match Rust's real production EstimatorParams::default() (src/price/estimator.rs)
+# so benchmark runs never override Rust with stale Python defaults.
+PROD_ESTIMATOR_PARAMS = vp.PricingParams(
+    sim_sigma=0.55,
+    instant_age_decay=0.12,
+    in_person_weight=0.65,
+    mad_z_low=2.5,
+    theil_sen_max_slope=2.5,
+)
+
 
 def _extract_meta_by_id(raw_snap: dict) -> dict:
     """Handle both list and dict `items` snapshot formats without crashing."""
@@ -83,7 +93,9 @@ def main():
         plain_medians.append(vp.plain_median([c.price_ex for c in pool]))
         cases.append((it, pool))
 
-    rust_preds = vp.run_rust_validate_batch(args.rust_bin, vp.PricingParams(), cases, div_ex, chaos_ex)
+    rust_preds = vp.run_rust_validate_batch(
+        args.rust_bin, PROD_ESTIMATOR_PARAMS, cases, div_ex, chaos_ex
+    )
     assert len(rust_preds) == len(valid_targets)
 
     cat_tier = defaultdict(lambda: defaultdict(list))

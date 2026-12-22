@@ -180,6 +180,10 @@ pub struct ItemFeatures {
     pub is_unique: bool,
     pub ilvl: i64,
     pub corrupted: bool,
+    #[serde(default)]
+    pub mirrored: bool,
+    #[serde(default)]
+    pub sanctified: bool,
     pub sockets: i64,
     pub pdps: f64,
     pub edps: f64,
@@ -219,6 +223,11 @@ enum ItemArchetype {
 }
 
 impl ItemFeatures {
+    /// Returns `true` for any uncraftable item state (`Corrupted`, `Mirrored`, or `Sanctified`).
+    pub fn is_uncraftable(&self) -> bool {
+        self.corrupted || self.mirrored || self.sanctified
+    }
+
     /// Extracts normalized features from raw PoE 2 clipboard item text.
     pub fn from_clipboard(raw: &str) -> Self {
         let hdr = parse_item_header(raw);
@@ -290,10 +299,16 @@ impl ItemFeatures {
                 }
                 if line.eq_ignore_ascii_case("corrupted")
                     || line.eq_ignore_ascii_case("twice corrupted")
-                    || line.eq_ignore_ascii_case("mirrored")
-                    || line.eq_ignore_ascii_case("sanctified")
                 {
                     feat.corrupted = true;
+                    continue;
+                }
+                if line.eq_ignore_ascii_case("mirrored") {
+                    feat.mirrored = true;
+                    continue;
+                }
+                if line.eq_ignore_ascii_case("sanctified") {
+                    feat.sanctified = true;
                     continue;
                 }
                 if line.starts_with("Note:") {
@@ -373,6 +388,9 @@ impl ItemFeatures {
                 {
                     continue;
                 }
+                if is_ignored_special_mod(line) {
+                    continue;
+                }
 
                 let is_non_explicit = line.ends_with("(implicit)")
                     || line.ends_with("(rune)")
@@ -426,11 +444,31 @@ impl ItemFeatures {
         let corrupted = item
             .get("corrupted")
             .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("doubleCorrupted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let mirrored = item
+            .get("duplicated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("mirrored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let sanctified = item
+            .get("sanctified")
+            .and_then(Value::as_bool)
             .unwrap_or(false);
         let sockets = item
             .get("sockets")
             .and_then(Value::as_array)
-            .map_or(0, |a| a.len() as i64);
+            .map_or(0, |arr| {
+                arr.iter()
+                    .filter(|s| !is_jewel_socket_json(s))
+                    .count() as i64
+            });
 
         let category = extract_trade_json_category(item, fallback_category);
         let is_unique = item.get("frameType").and_then(Value::as_u64) == Some(3)
@@ -445,6 +483,8 @@ impl ItemFeatures {
             is_unique,
             ilvl,
             corrupted,
+            mirrored,
+            sanctified,
             sockets,
             ..Default::default()
         };
@@ -584,18 +624,22 @@ impl ItemFeatures {
             "desecratedMods",
         ] {
             if let Some(arr) = item.get(key).and_then(Value::as_array) {
-                if matches!(
+                let is_explicit_key = matches!(
                     key,
                     "explicitMods" | "fracturedMods" | "craftedMods" | "desecratedMods"
-                ) {
-                    explicit_count += arr.len();
-                }
+                );
                 for m in arr {
                     let mod_str = m
                         .as_str()
                         .or_else(|| m.get("description").and_then(Value::as_str))
                         .or_else(|| m.get("text").and_then(Value::as_str));
                     if let Some(line) = mod_str {
+                        if is_ignored_special_mod(line) {
+                            continue;
+                        }
+                        if is_explicit_key {
+                            explicit_count += 1;
+                        }
                         accumulate_mod_line(&mut feat, line, &mut mod_spirit, &mut mod_es);
                     }
                 }
@@ -894,8 +938,8 @@ impl ItemFeatures {
                 active_w += weight;
             }
         }
-        // Mild structural penalty for corrupted mismatch or base-type mismatch on defense/weapon bases
-        if self.corrupted != other.corrupted {
+        // Mild structural penalty for uncraftable mismatch or base-type mismatch on defense/weapon bases
+        if self.is_uncraftable() != other.is_uncraftable() {
             sq_sum += 0.25;
             active_w += 0.5;
         }
@@ -945,7 +989,7 @@ impl ItemFeatures {
         let rar = non_neg_finite(self.rarity_pct);
         let open_af = non_neg_finite(self.open_affixes);
         let full6 = if open_af <= 0.5 { 1.0 } else { 0.0 };
-        let corr = if self.corrupted { 1.0 } else { 0.0 };
+        let corr = if self.is_uncraftable() { 1.0 } else { 0.0 };
         let qual = non_neg_finite(self.quality_score());
         let blk_19 = (blk - 19.0).max(0.0);
 
@@ -1071,6 +1115,10 @@ impl ItemFeatures {
         }
         if self.corrupted && parts.len() < 5 {
             parts.push("Corrupted".to_string());
+        } else if self.mirrored && parts.len() < 5 {
+            parts.push("Mirrored".to_string());
+        } else if self.sanctified && parts.len() < 5 {
+            parts.push("Sanctified".to_string());
         }
         if parts.is_empty() {
             if !self.base_type.is_empty() {
@@ -2734,6 +2782,30 @@ fn parse_damage_ranges_avg(s: &str) -> f64 {
     total
 }
 
+fn is_jewel_socket_json(sock: &Value) -> bool {
+    let is_jewel_type = sock
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("jewel"));
+    let is_jewel_attr = sock
+        .get("attr")
+        .and_then(Value::as_str)
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("J"));
+    let is_jewel_colour = sock
+        .get("sColour")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("J"));
+    is_jewel_type || is_jewel_attr || is_jewel_colour
+}
+
+/// Returns `true` for PoE 2 `Bonded:` and `Grants Skill:` mod lines (case-insensitive after
+/// stripping Trade2 bracket markup and trailing tags).
+pub(crate) fn is_ignored_special_mod(raw_line: &str) -> bool {
+    let cleaned = clean_mod_line(raw_line);
+    let low = cleaned.to_lowercase();
+    low.starts_with("bonded:") || low.starts_with("grants skill:")
+}
+
 /// Extracts and accumulates normalized PoE 2 modifier contributions into `feat`.
 /// Shared identically by `ItemFeatures::from_clipboard`, `ItemFeatures::from_trade_json`,
 /// and Python `tests/validate_pricing.py::extract_features_from_trade_item`.
@@ -2748,6 +2820,9 @@ fn accumulate_mod_line(
         return;
     }
     let low = cleaned.to_lowercase();
+    if low.starts_with("bonded:") || low.starts_with("grants skill:") {
+        return;
+    }
     let Some(val) = first_signed_number(&cleaned) else {
         return;
     };
@@ -3758,7 +3833,11 @@ Mirrored
 ";
         let f1 = ItemFeatures::from_clipboard(clip_sa_j);
         assert_eq!(f1.sockets, 2, "must count S and A tokens while ignoring J");
-        assert!(f1.corrupted, "Mirrored must set corrupted=true");
+        assert!(!f1.corrupted, "Mirrored must NOT set corrupted=true");
+        assert!(f1.mirrored, "Mirrored must set mirrored=true");
+        assert!(!f1.sanctified);
+        assert!(f1.is_uncraftable(), "Mirrored must be uncraftable");
+        assert!((f1.nonlinear_features()[23] - 1.0).abs() < 1e-12);
 
         let clip_jewels_only = "\
 Item Class: Belts
@@ -3776,6 +3855,98 @@ Sanctified
 ";
         let f2 = ItemFeatures::from_clipboard(clip_jewels_only);
         assert_eq!(f2.sockets, 0, "jewel-only J sockets must not be counted");
-        assert!(f2.corrupted, "Sanctified unique must set corrupted=true");
+        assert!(!f2.corrupted, "Sanctified must NOT set corrupted=true");
+        assert!(f2.sanctified, "Sanctified must set sanctified=true");
+        assert!(!f2.mirrored);
+        assert!(f2.is_uncraftable(), "Sanctified must be uncraftable");
+        assert!((f2.nonlinear_features()[23] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trade_json_and_clipboard_parity_for_uncraftable_jewel_sockets_and_bonded_mods() {
+        // 1. Bonded: and Grants Skill: lines must never inflate life or reduce open_affixes
+        let bonded_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Bonded Vest
+Expert Hexer's Robe
+--------
+Energy Shield: 200
+--------
+Item Level: 82
+--------
+Bonded: +40 to maximum Life
+[Grants|Grants] Skill: Level 12 Blink
++90 to maximum Life
+--------
+Twice Corrupted
+";
+        let f_clip = ItemFeatures::from_clipboard(bonded_clip);
+        assert!((f_clip.life - 90.0).abs() < 1e-6, "Bonded life must be skipped, got {}", f_clip.life);
+        assert_eq!(f_clip.open_affixes, 5.0, "Bonded & Grants Skill must not consume explicit affix count");
+        assert!(f_clip.corrupted);
+        assert!(!f_clip.mirrored && !f_clip.sanctified);
+        assert!(f_clip.is_uncraftable());
+
+        // 2. Trade2 JSON doubleCorrupted + Bonded/Grants Skill + jewel socket exclusion
+        let trade_double_corr = json!({
+            "baseType": "Expert Hexer's Robe",
+            "ilvl": 82,
+            "frameType": 2,
+            "doubleCorrupted": true,
+            "sockets": [
+                { "group": 0, "type": "rune", "attr": "S" },
+                { "group": 1, "type": "jewel", "attr": "J", "sColour": "J" },
+                { "group": 2, "attr": "J" },
+                { "group": 3, "sColour": "J" },
+                { "group": 4, "attr": "A", "sColour": "A" }
+            ],
+            "extended": { "category": "armour", "subcategories": ["chest"], "es": 200.0 },
+            "explicitMods": [
+                "Bonded: +40 to maximum Life",
+                "Grants Skill: Level 12 Blink",
+                "+90 to maximum Life"
+            ]
+        });
+        let f_json = ItemFeatures::from_trade_json(&trade_double_corr, "armour.chest");
+        assert!(f_json.corrupted, "doubleCorrupted must set corrupted=true");
+        assert!(f_json.is_uncraftable());
+        assert_eq!(f_json.sockets, 2, "jewel sockets (type/attr/sColour) must be excluded");
+        assert!((f_json.life - 90.0).abs() < 1e-6, "Bonded life must be skipped in trade JSON");
+        assert_eq!(f_json.open_affixes, 5.0);
+
+        // 3. Trade2 JSON duplicated/mirrored and sanctified parity with clipboard
+        let trade_mirrored = json!({
+            "baseType": "Expert Vaal Cuirass",
+            "ilvl": 82,
+            "frameType": 2,
+            "duplicated": true,
+            "extended": { "category": "armour", "subcategories": ["chest"], "ar": 620.0 },
+            "sockets": [{ "type": "rune" }, { "attr": "A" }, { "type": "jewel" }],
+            "explicitMods": ["+100 to maximum Life"]
+        });
+        let f_tm = ItemFeatures::from_trade_json(&trade_mirrored, "armour.chest");
+        assert!(!f_tm.corrupted && f_tm.mirrored && f_tm.is_uncraftable());
+        assert_eq!(f_tm.sockets, 2);
+        assert!((f_tm.nonlinear_features()[23] - 1.0).abs() < 1e-12);
+
+        let trade_sanctified = json!({
+            "baseType": "Expert Vaal Cuirass",
+            "ilvl": 82,
+            "frameType": 2,
+            "sanctified": true,
+            "extended": { "category": "armour", "subcategories": ["chest"], "ar": 620.0 },
+            "sockets": [{ "type": "rune" }, { "attr": "A" }],
+            "explicitMods": ["+100 to maximum Life"]
+        });
+        let f_ts = ItemFeatures::from_trade_json(&trade_sanctified, "armour.chest");
+        assert!(!f_ts.corrupted && f_ts.sanctified && f_ts.is_uncraftable());
+        assert!((f_ts.nonlinear_features()[23] - 1.0).abs() < 1e-12);
+
+        // Distance between mirrored and sanctified (both uncraftable) vs craftable
+        let mut f_craftable = f_tm.clone();
+        f_craftable.mirrored = false;
+        assert!(f_tm.feature_distance(&f_ts) < 1e-9);
+        assert!(f_tm.feature_distance(&f_craftable) > 0.1);
     }
 }

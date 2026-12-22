@@ -38,6 +38,11 @@ const MAX_SOCKET_REQ_BYTES: u64 = 256 * 1024;
 const MAX_SOCKET_CONNS: usize = 16;
 
 static ACTIVE_SOCKET_CONNS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_PRICE_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_price_generation() -> u64 {
+    NEXT_PRICE_GEN.fetch_add(1, Ordering::AcqRel).max(1)
+}
 
 struct SocketConnGuard;
 impl Drop for SocketConnGuard {
@@ -47,7 +52,10 @@ impl Drop for SocketConnGuard {
 }
 
 pub(crate) enum UiEvent {
-    Show(Box<ComparisonResult>),
+    Show {
+        result: Box<ComparisonResult>,
+        price_gen: Option<u64>,
+    },
     Hide,
     SyncDone {
         ok: bool,
@@ -61,16 +69,18 @@ pub(crate) enum UiEvent {
         slot: String,
     },
     GuideUpdate {
-        guide_progress: GuideProgress,
+        guide_progress: Option<GuideProgress>,
         slot_matches: Vec<(String, Option<GuideItemMatch>)>,
         candidate_raw: String,
     },
     PriceUpdate {
         candidate_raw: String,
         estimate: Box<PriceEstimate>,
+        generation: u64,
     },
     PriceCancelled {
         candidate_raw: String,
+        generation: u64,
     },
     SellPolicyUpdate {
         threshold_ex: f64,
@@ -97,7 +107,7 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
             return;
         };
         match ev {
-            UiEvent::Show(res) => ui.show_result(*res),
+            UiEvent::Show { result, price_gen } => ui.show_result(*result, price_gen),
             UiEvent::Hide => ui.hide(),
             UiEvent::SyncDone {
                 ok,
@@ -118,8 +128,12 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
             UiEvent::PriceUpdate {
                 candidate_raw,
                 estimate,
-            } => ui.show_price_update(&candidate_raw, *estimate),
-            UiEvent::PriceCancelled { candidate_raw } => ui.cancel_price_loading(&candidate_raw),
+                generation,
+            } => ui.show_price_update(&candidate_raw, *estimate, generation),
+            UiEvent::PriceCancelled {
+                candidate_raw,
+                generation,
+            } => ui.cancel_price_loading(&candidate_raw, generation),
             UiEvent::SellPolicyUpdate {
                 threshold_ex,
                 hint,
@@ -257,7 +271,7 @@ pub(crate) fn spawn_background_guide_fetch(
                     };
                     if let Some(gp) = applied_gp {
                         dispatch_ui(UiEvent::GuideUpdate {
-                            guide_progress: gp,
+                            guide_progress: Some(gp),
                             slot_matches: Vec::new(),
                             candidate_raw: String::new(),
                         });
@@ -282,15 +296,66 @@ pub(crate) fn reload_config_and_notify_ui(
     eng: &mut PobEngine,
     price_svc: Option<&PriceService>,
 ) -> bool {
+    let prev_src = eng.loaded_guide_source().map(str::to_string);
+    let prev_stage = eng.current_guide_progress().map(|g| g.active_stage_index);
     if eng.reload_config_if_changed() {
         if let Some(svc) = price_svc {
             svc.update_config(&eng.config.price);
         }
         dispatch_ui(UiEvent::ReloadUiConfig(eng.config.ui.clone()));
+        let new_src = eng.loaded_guide_source().map(str::to_string);
+        let new_gp = eng.current_guide_progress();
+        let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
+        if new_src != prev_src || new_stage != prev_stage {
+            dispatch_ui(UiEvent::GuideUpdate {
+                guide_progress: new_gp,
+                slot_matches: Vec::new(),
+                candidate_raw: String::new(),
+            });
+        }
         true
     } else {
         false
     }
+}
+
+fn resolve_cli_price_league(
+    price_cfg: &PriceConfig,
+    detect_live: impl FnOnce() -> anyhow::Result<String>,
+) -> String {
+    let configured = resolve_league_with_hint(price_cfg, "");
+    if !configured.is_empty() {
+        return configured;
+    }
+    if let Ok(detected) = detect_live() {
+        let trimmed = detected.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
+fn persist_ui_anchor(anchor: &str) -> Result<bool, String> {
+    if !is_valid_anchor(anchor) {
+        return Err(format!("invalid anchor '{anchor}'"));
+    }
+    let (mut cfg, existed) = match AppConfig::try_load() {
+        Ok((cfg, _)) => (cfg, true),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            (AppConfig::default(), false)
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if existed && cfg.ui.anchor == anchor {
+        return Ok(false);
+    }
+    cfg.ui.anchor = anchor.to_string();
+    cfg.save().map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 pub(crate) fn resolve_league_with_hint(price_cfg: &PriceConfig, char_league: &str) -> String {
@@ -914,7 +979,10 @@ Usage:\n  \
                 }
                 Err(_) => {
                     let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
-                    let league = resolve_league_with_hint(&cfg.price, "");
+                    let league = resolve_cli_price_league(
+                        &cfg.price,
+                        crate::price::economy::detect_current_league,
+                    );
                     let svc = PriceService::new(&cfg.price);
                     let opts = default_price_options(&cfg.price);
                     let est = svc
@@ -1044,25 +1112,37 @@ fn check_price_superseded(
 }
 
 #[derive(Clone)]
-struct PriceDispatcher {
+pub(crate) struct PriceDispatcher {
     tx: mpsc::Sender<PriceJob>,
     state: Arc<Mutex<ActivePriceState>>,
 }
 
 impl PriceDispatcher {
-    fn enqueue(
+    fn reserve_generation(&self, candidate_raw: &str) -> u64 {
+        let generation = next_price_generation();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if generation > st.generation {
+            st.generation = generation;
+            st.active_raw = Some(candidate_raw.to_string());
+        }
+        generation
+    }
+
+    fn enqueue_reserved(
         &self,
+        generation: u64,
         candidate_raw: String,
         league: String,
         options: PriceQueryOptions,
         debounce_ms: u64,
     ) {
-        let generation = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.generation = st.generation.wrapping_add(1).max(1);
-            st.active_raw = Some(candidate_raw.clone());
-            st.generation
+        let still_current = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation == generation
         };
+        if !still_current {
+            return;
+        }
         let _ = self.tx.send(PriceJob {
             candidate_raw,
             league,
@@ -1072,10 +1152,49 @@ impl PriceDispatcher {
         });
     }
 
-    fn cancel_pending(&self) {
+    fn enqueue_with_generation(
+        &self,
+        generation: u64,
+        candidate_raw: String,
+        league: String,
+        options: PriceQueryOptions,
+        debounce_ms: u64,
+    ) {
+        let should_cancel = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if generation < st.generation {
+                Some(st.active_raw.as_deref() != Some(candidate_raw.as_str()))
+            } else {
+                st.generation = generation;
+                st.active_raw = Some(candidate_raw.clone());
+                None
+            }
+        };
+        if let Some(emit_cancel) = should_cancel {
+            if emit_cancel {
+                dispatch_ui(UiEvent::PriceCancelled {
+                    candidate_raw,
+                    generation,
+                });
+            }
+            return;
+        }
+        let _ = self.tx.send(PriceJob {
+            candidate_raw,
+            league,
+            options,
+            debounce_ms,
+            generation,
+        });
+    }
+
+    pub(crate) fn cancel_pending(&self) {
+        let generation = next_price_generation();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.wrapping_add(1).max(1);
-        st.active_raw = None;
+        if generation > st.generation {
+            st.generation = generation;
+            st.active_raw = None;
+        }
     }
 }
 
@@ -1086,23 +1205,24 @@ fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
 
     thread::spawn(move || {
         while let Ok(mut job) = rx.recv() {
-            let mut drained_raws: Vec<String> = Vec::new();
+            let mut drained: Vec<(String, u64)> = Vec::new();
             while let Ok(newer) = rx.try_recv() {
-                drained_raws.push(job.candidate_raw);
+                drained.push((job.candidate_raw, job.generation));
                 job = newer;
             }
-            if !drained_raws.is_empty() {
+            if !drained.is_empty() {
                 let active_raw = worker_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .active_raw
                     .clone();
-                for dropped_raw in drained_raws {
+                for (dropped_raw, dropped_gen) in drained {
                     if dropped_raw != job.candidate_raw
                         && active_raw.as_deref() != Some(dropped_raw.as_str())
                     {
                         dispatch_ui(UiEvent::PriceCancelled {
                             candidate_raw: dropped_raw,
+                            generation: dropped_gen,
                         });
                     }
                 }
@@ -1114,6 +1234,7 @@ fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
                 if should_cancel {
                     dispatch_ui(UiEvent::PriceCancelled {
                         candidate_raw: job.candidate_raw,
+                        generation: job.generation,
                     });
                 }
                 continue;
@@ -1139,6 +1260,7 @@ fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
                     if should_cancel {
                         dispatch_ui(UiEvent::PriceCancelled {
                             candidate_raw: job.candidate_raw,
+                            generation: job.generation,
                         });
                     }
                     continue;
@@ -1151,6 +1273,7 @@ fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
                 if should_cancel {
                     dispatch_ui(UiEvent::PriceCancelled {
                         candidate_raw: job.candidate_raw,
+                        generation: job.generation,
                     });
                 }
                 continue;
@@ -1158,6 +1281,7 @@ fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
             dispatch_ui(UiEvent::PriceUpdate {
                 candidate_raw: job.candidate_raw,
                 estimate: Box::new(est),
+                generation: job.generation,
             });
         }
     });
@@ -1205,6 +1329,7 @@ fn process_clipboard_text(
             spawn_background_guide_fetch(engine.clone(), src, false);
         }
 
+        let mut pending_price_job: Option<(u64, String, String, PriceQueryOptions, u64)> = None;
         if price_cfg.enabled {
             attach_sell_policy(&mut res, price_svc, &price_cfg, &league);
 
@@ -1217,13 +1342,15 @@ fn process_clipboard_text(
                     price_svc.build_loading_placeholder(raw, &league, &default_opts);
                 let is_unidentified = raw.lines().any(|l| l.trim() == "Unidentified");
                 if price_cfg.auto_price_rares && !is_unidentified {
+                    let req_gen = price_dispatcher.reserve_generation(raw);
                     res.price = Some(placeholder);
-                    price_dispatcher.enqueue(
+                    pending_price_job = Some((
+                        req_gen,
                         raw.to_string(),
                         league,
                         default_opts,
                         price_cfg.rare_debounce_ms,
-                    );
+                    ));
                 } else {
                     price_dispatcher.cancel_pending();
                     placeholder.loading = false;
@@ -1233,9 +1360,20 @@ fn process_clipboard_text(
             } else {
                 price_dispatcher.cancel_pending();
             }
+        } else {
+            price_dispatcher.cancel_pending();
         }
 
-        dispatch_ui(UiEvent::Show(Box::new(res)));
+        let price_gen = pending_price_job.as_ref().map(|(g, _, _, _, _)| *g);
+        // Dispatch Show strictly BEFORE enqueuing the worker job so even 0 ms debounce or
+        // <10 µs cache hits can NEVER deliver PriceUpdate/PriceCancelled ahead of Show.
+        dispatch_ui(UiEvent::Show {
+            result: Box::new(res),
+            price_gen,
+        });
+        if let Some((req_gen, candidate_raw, job_league, opts, debounce_ms)) = pending_price_job {
+            price_dispatcher.enqueue_reserved(req_gen, candidate_raw, job_league, opts, debounce_ms);
+        }
     } else {
         let t0 = Instant::now();
         let (price_cfg, league, sync_info, build_name, pending_guide) = {
@@ -1285,7 +1423,10 @@ fn process_clipboard_text(
                 price_only: true,
                 ..Default::default()
             };
-            dispatch_ui(UiEvent::Show(Box::new(res)));
+            dispatch_ui(UiEvent::Show {
+                result: Box::new(res),
+                price_gen: None,
+            });
         }
     }
 }
@@ -1448,6 +1589,26 @@ fn spawn_ui_action_worker(
                         guide_progress: gp,
                     });
                 }
+                UiAction::SetAnchor(new_anchor) => {
+                    if is_valid_anchor(&new_anchor) {
+                        match persist_ui_anchor(&new_anchor) {
+                            Ok(true) => {
+                                let mut eng = lock_engine(&engine);
+                                eng.reload_config_if_changed();
+                                eng.config.ui.anchor = new_anchor;
+                            }
+                            Ok(false) => {
+                                let mut eng = lock_engine(&engine);
+                                eng.config.ui.anchor = new_anchor;
+                            }
+                            Err(e) => {
+                                eprintln!("Warning: failed to persist ui.anchor: {e}");
+                                let mut eng = lock_engine(&engine);
+                                eng.config.ui.anchor = new_anchor;
+                            }
+                        }
+                    }
+                }
                 UiAction::SetGuideStage {
                     index,
                     slots,
@@ -1463,18 +1624,17 @@ fn spawn_ui_action_worker(
                             .collect();
                         (gp, matches)
                     };
-                    if let Some(gp) = gp {
-                        dispatch_ui(UiEvent::GuideUpdate {
-                            guide_progress: gp,
-                            slot_matches,
-                            candidate_raw,
-                        });
-                    }
+                    dispatch_ui(UiEvent::GuideUpdate {
+                        guide_progress: gp,
+                        slot_matches,
+                        candidate_raw,
+                    });
                 }
                 UiAction::PriceItem {
                     candidate_raw,
                     options,
                     persist_prefs,
+                    generation,
                 } => {
                     let same_base = options.same_base;
                     let instant_only = options.instant_only;
@@ -1497,7 +1657,13 @@ fn spawn_ui_action_worker(
                     if let Some(src) = pending_guide {
                         spawn_background_guide_fetch(engine.clone(), src, false);
                     }
-                    price_dispatcher.enqueue(candidate_raw, league, opts, 0);
+                    price_dispatcher.enqueue_with_generation(
+                        generation,
+                        candidate_raw,
+                        league,
+                        opts,
+                        0,
+                    );
                     if persist_prefs {
                         match AppConfig::persist_price_prefs(
                             same_base,
@@ -1673,13 +1839,19 @@ fn handle_control_connection(
             br#"{"ok":true}"#.to_vec()
         }
         "reload_ui" => {
-            let (ui_cfg, pending_guide) = {
+            let (ui_cfg, reloaded, pending_guide) = {
                 let mut eng = lock_engine(&engine);
-                eng.reload_config_if_changed();
+                let reloaded = reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 price_svc.update_config(&eng.config.price);
-                (eng.config.ui.clone(), eng.pending_remote_guide_source())
+                (
+                    eng.config.ui.clone(),
+                    reloaded,
+                    eng.pending_remote_guide_source(),
+                )
             };
-            dispatch_ui(UiEvent::ReloadUiConfig(ui_cfg));
+            if !reloaded {
+                dispatch_ui(UiEvent::ReloadUiConfig(ui_cfg));
+            }
             if let Some(src) = pending_guide {
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
@@ -1787,12 +1959,13 @@ fn handle_control_connection(
                 }
             };
 
-            let (v, updated_gp) = match plan {
+            let (v, updated_gp, should_dispatch_guide) = match plan {
                 ReloadPlan::AlreadyUpToDate(gp) => {
                     let gp = *gp;
-                    (json!({ "ok": true, "guide": gp }), gp)
+                    let dispatch = gp.is_some();
+                    (json!({ "ok": true, "guide": gp }), gp, dispatch)
                 }
-                ReloadPlan::Cleared => (json!({ "ok": true, "guide": Value::Null }), None),
+                ReloadPlan::Cleared => (json!({ "ok": true, "guide": Value::Null }), None, true),
                 ReloadPlan::Fetch { desired, force } => {
                     // Perform ALL network HTTP and file I/O completely unlocked!
                     match crate::guide::fetch_guide_unlocked(&desired, force) {
@@ -1813,28 +1986,36 @@ fn handle_control_connection(
                                         "guide": gp,
                                     }),
                                     None,
+                                    false,
                                 )
                             } else {
                                 match eng.apply_fetched_guide(&desired, fetched) {
                                     Ok(()) => {
                                         clear_guide_fetch_failure(&desired);
                                         let gp = eng.current_guide_progress();
-                                        (json!({ "ok": true, "guide": gp }), gp)
+                                        let dispatch = gp.is_some();
+                                        (json!({ "ok": true, "guide": gp }), gp, dispatch)
                                     }
-                                    Err(e) => {
-                                        (json!({ "ok": false, "error": e.to_string() }), None)
-                                    }
+                                    Err(e) => (
+                                        json!({ "ok": false, "error": e.to_string() }),
+                                        None,
+                                        false,
+                                    ),
                                 }
                             }
                         }
-                        Err(e) => (json!({ "ok": false, "error": e.to_string() }), None),
+                        Err(e) => (
+                            json!({ "ok": false, "error": e.to_string() }),
+                            None,
+                            false,
+                        ),
                     }
                 }
             };
 
-            if let Some(gp) = updated_gp {
+            if should_dispatch_guide {
                 dispatch_ui(UiEvent::GuideUpdate {
-                    guide_progress: gp,
+                    guide_progress: updated_gp,
                     slot_matches: Vec::new(),
                     candidate_raw: String::new(),
                 });
@@ -1950,7 +2131,10 @@ fn handle_control_connection(
                         .unwrap_or_default()
                 });
                 if show_ui {
-                    dispatch_ui(UiEvent::Show(Box::new(res)));
+                    dispatch_ui(UiEvent::Show {
+                        result: Box::new(res),
+                        price_gen: None,
+                    });
                 }
                 bytes
             }
@@ -2008,13 +2192,11 @@ fn spawn_config_watcher(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceServi
             let cur_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
             if cur_mtime != last_mtime {
                 last_mtime = cur_mtime;
-                let (ui_cfg, pending_guide) = {
+                let pending_guide = {
                     let mut eng = lock_engine(&engine);
-                    eng.reload_config_if_changed();
-                    price_svc.update_config(&eng.config.price);
-                    (eng.config.ui.clone(), eng.pending_remote_guide_source())
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                    eng.pending_remote_guide_source()
                 };
-                dispatch_ui(UiEvent::ReloadUiConfig(ui_cfg));
                 if let Some(src) = pending_guide {
                     spawn_background_guide_fetch(engine.clone(), src, false);
                 }
@@ -2213,9 +2395,14 @@ fn main() {
                 engine.clone(),
                 price_svc.clone(),
                 action_rx,
-                price_dispatcher,
+                price_dispatcher.clone(),
             );
-            trade_http::spawn_trade_http_server(engine.clone(), price_svc.clone(), trade_port);
+            trade_http::spawn_trade_http_server(
+                engine.clone(),
+                price_svc.clone(),
+                price_dispatcher,
+                trade_port,
+            );
             spawn_control_socket(engine, price_svc);
         });
     });
@@ -2314,9 +2501,86 @@ mod tests {
         let svc = PriceService::new(&cfg);
         let mut res = ComparisonResult::default();
 
-        attach_sell_policy(&mut res, &svc, &cfg, "Standard");
+        // Use an uncached league name so live_rates falls back deterministically to 100 Ex/Div.
+        attach_sell_policy(&mut res, &svc, &cfg, "__test_uncached_sell_policy__");
         assert_eq!(res.sell_threshold_ex, Some(75.0));
         assert_eq!(res.sell_strictness.as_deref(), Some("custom"));
-        assert!(res.sell_hint.as_deref().is_some_and(|h| h.contains("75")));
+        assert!(res.sell_hint.as_deref().is_some_and(|h| h.contains("75 Ex")));
+    }
+
+    #[test]
+    fn resolve_cli_price_league_uses_live_detection_when_config_unset() {
+        let cfg_unset = PriceConfig {
+            league: None,
+            ..Default::default()
+        };
+        let mut called = false;
+        let detected = resolve_cli_price_league(&cfg_unset, || {
+            called = true;
+            Ok("  Dawn of the Hunt ".to_string())
+        });
+        assert!(called, "CLI price must invoke live league detection when unset");
+        assert_eq!(detected, "Dawn of the Hunt");
+
+        // Explicit config league bypasses network detection cleanly.
+        let cfg_pinned = PriceConfig {
+            league: Some("Fate of the Vaal".to_string()),
+            ..Default::default()
+        };
+        let pinned = resolve_cli_price_league(&cfg_pinned, || {
+            panic!("configured league must not call live detection");
+        });
+        assert_eq!(pinned, "Fate of the Vaal");
+
+        // Network detection failure falls back cleanly to empty string.
+        let fallback =
+            resolve_cli_price_league(&cfg_unset, || Err(anyhow::anyhow!("offline")));
+        assert_eq!(fallback, "");
+    }
+
+    #[test]
+    fn price_dispatcher_generation_reservation_and_stale_rejection() {
+        let (tx, rx) = mpsc::channel::<PriceJob>();
+        let disp = PriceDispatcher {
+            tx,
+            state: Arc::new(Mutex::new(ActivePriceState::default())),
+        };
+
+        // Reserve gen1 (before Show), cancel (e.g. /inspect), then attempt enqueue_reserved(gen1):
+        // the superseded job must NOT even enter the worker queue.
+        let g1 = disp.reserve_generation("item_a");
+        disp.cancel_pending();
+        disp.enqueue_reserved(
+            g1,
+            "item_a".to_string(),
+            "Standard".to_string(),
+            PriceQueryOptions::default(),
+            0,
+        );
+        assert!(rx.try_recv().is_err(), "superseded reserved job must not enqueue");
+
+        // Fresh gen2 enqueues cleanly with its exact reserved generation.
+        let g2 = disp.reserve_generation("item_b");
+        assert!(g2 > g1);
+        disp.enqueue_reserved(
+            g2,
+            "item_b".to_string(),
+            "Standard".to_string(),
+            PriceQueryOptions::default(),
+            0,
+        );
+        let job = rx.try_recv().expect("fresh reserved job should enqueue");
+        assert_eq!(job.generation, g2);
+        assert_eq!(job.candidate_raw, "item_b");
+
+        // An older UI action generation (< g2) is rejected without overwriting active state.
+        disp.enqueue_with_generation(
+            g1,
+            "item_b".to_string(),
+            "Standard".to_string(),
+            PriceQueryOptions::default(),
+            0,
+        );
+        assert!(rx.try_recv().is_err(), "stale UI generation must not enqueue");
     }
 }

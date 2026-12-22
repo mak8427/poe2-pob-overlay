@@ -635,7 +635,9 @@ pub fn compute_potential_tier_label(
     }
     let (base_raw_code, _) = score_to_tier(base_report.net_score);
     let (pot_raw_code, _) = score_to_tier(pot_report.net_score);
-    if tier_rank(pot_raw_code) > tier_rank(base_raw_code) {
+    if tier_rank(pot_raw_code) >= tier_rank("SIDE")
+        && tier_rank(pot_raw_code) > tier_rank(base_raw_code)
+    {
         let target = short_tier_name(pot_raw_code);
         let tag = concise_potential_tag(pot_label);
         return Some(format!("→ {target} w/ {tag}"));
@@ -1881,5 +1883,113 @@ mod tests {
             "total rotation collapse should heavily penalize bossing, got {}",
             rep_rot.bossing.score
         );
+    }
+
+    #[test]
+    fn average_damage_only_build_collapse_triggers_blocked_tier() {
+        let bench = encounter_bench_for_level(75);
+        let ch = CharacterInfo {
+            level: 75,
+            ..Default::default()
+        };
+        let meta = ItemMeta::default();
+        let lev = HashMap::new();
+
+        let mut old = HashMap::new();
+        old.insert("AverageDamage".into(), 45_000.0);
+        old.insert("TotalEHP".into(), 22_000.0);
+        old.insert("PhysicalMaximumHitTaken".into(), bench.boss_slam_dmg * 1.4);
+        old.insert("FireMaximumHitTaken".into(), bench.boss_slam_dmg * 1.6);
+        old.insert("ColdMaximumHitTaken".into(), bench.boss_slam_dmg * 1.6);
+        old.insert("LightningMaximumHitTaken".into(), bench.boss_slam_dmg * 1.6);
+        old.insert("ChaosMaximumHitTaken".into(), bench.boss_slam_dmg * 1.4);
+
+        let mut disabled = old.clone();
+        disabled.insert("AverageDamage".into(), 0.0);
+
+        let eval = crate::pob::scoring::evaluate_slot(
+            &ch,
+            &meta,
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Weapon 1".into(),
+            "Old Mace".into(),
+            None,
+            &old,
+            disabled,
+            vec![SkillDelta {
+                name: "Hammer of the Gods".into(),
+                is_main: true,
+                base_dps: 45_000.0,
+                new_dps: 0.0,
+                ..Default::default()
+            }],
+        );
+        let rep = evaluate_upgrade_tier_with_stats(
+            &ch,
+            &meta,
+            &eval.slot,
+            &eval.deltas,
+            &eval.skills,
+            &eval.blockers,
+            None,
+            "balanced",
+            Some(&bench),
+            &lev,
+            Some(&old),
+            Some(&eval.new_stats),
+        );
+        assert_eq!(rep.tier_code, "BLOCKED");
+        assert_eq!(rep.label, "✕ UNUSABLE");
+        assert!(rep.net_score <= -50.0);
+    }
+
+    #[test]
+    fn compute_potential_tier_label_never_emits_downgrade_promotions() {
+        // D3 (-18.0) -> D2 (-8.0): still a downgrade -> MUST return None!
+        let d3 = UpgradeTierReport {
+            tier_code: "D3".into(),
+            label: "▼▼ MAJOR DOWNGRADE".into(),
+            net_score: -18.0,
+            ..Default::default()
+        };
+        let d2 = UpgradeTierReport {
+            tier_code: "D2".into(),
+            label: "▼ DOWNGRADE".into(),
+            net_score: -8.0,
+            ..Default::default()
+        };
+        let d1 = UpgradeTierReport {
+            tier_code: "D1".into(),
+            label: "↘ SLIGHT DOWNGRADE".into(),
+            net_score: -3.5,
+            ..Default::default()
+        };
+        let side = UpgradeTierReport {
+            tier_code: "SIDE".into(),
+            label: "⇄ SIDEGRADE".into(),
+            net_score: 0.0,
+            ..Default::default()
+        };
+        let u2 = UpgradeTierReport {
+            tier_code: "U2".into(),
+            label: "▲ UPGRADE".into(),
+            net_score: 8.0,
+            ..Default::default()
+        };
+
+        assert!(compute_potential_tier_label(&d3, &d2, "Q20 + 2× Iron Rune").is_none());
+        assert!(compute_potential_tier_label(&d3, &d1, "Q20 + 2× Iron Rune").is_none());
+        assert!(compute_potential_tier_label(&d2, &d1, "Q20 + 2× Iron Rune").is_none());
+        assert_eq!(
+            compute_potential_tier_label(&d2, &side, "Q20 + 2× Iron Rune").as_deref(),
+            Some("→ SIDEGRADE w/ Q20+Runes")
+        );
+        assert_eq!(
+            compute_potential_tier_label(&d1, &u2, "Q20 + 2× Iron Rune").as_deref(),
+            Some("→ UPGRADE w/ Q20+Runes")
+        );
+        assert!(compute_potential_tier_label(&side, &side, "Q20").is_none());
     }
 }

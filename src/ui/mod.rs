@@ -34,7 +34,7 @@ use gtk4::{
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -42,6 +42,7 @@ use std::sync::mpsc;
 pub enum UiAction {
     Equip { item_text: String, slot: String },
     SyncNow,
+    SetAnchor(String),
     SetGuideStage {
         index: usize,
         slots: Vec<String>,
@@ -51,9 +52,26 @@ pub enum UiAction {
         candidate_raw: String,
         options: PriceQueryOptions,
         persist_prefs: bool,
+        generation: u64,
     },
     CycleSellStrictness,
     OpenUrl(String),
+}
+
+fn flip_anchor_horizontal(anchor: &str) -> &'static str {
+    match anchor.trim() {
+        "top-left" => "top-right",
+        "bottom-left" => "bottom-right",
+        "bottom-right" => "bottom-left",
+        _ => "top-left",
+    }
+}
+
+fn dock_flip_glyph(anchor: &str) -> &'static str {
+    match anchor.trim() {
+        "top-left" | "bottom-left" => "◨",
+        _ => "◧",
+    }
 }
 
 const HISTORY_CAP: usize = 8;
@@ -165,6 +183,7 @@ fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
 
 struct UiState {
     css_provider: CssProvider,
+    ui_cfg: UiConfig,
     win: ApplicationWindow,
     card: GtkBox,
     band: GtkBox,
@@ -176,6 +195,7 @@ struct UiState {
     hist_next_btn: Button,
     vs_btn: Button,
     vs_lbl: Label,
+    dock_btn: Button,
     pin_btn: Button,
     sync_btn: Button,
     sync_lbl: Label,
@@ -217,6 +237,7 @@ struct UiState {
     current_decision: Option<&'static str>,
     current_rarity: Option<String>,
     price_draft: Rc<RefCell<Option<(String, PriceDraft)>>>,
+    price_generations: HashMap<String, u64>,
     action_tx: mpsc::Sender<UiAction>,
 }
 
@@ -306,6 +327,12 @@ impl OverlayUi {
             "Lock current item as Baseline A to diff against the next Ctrl+C item",
         ));
 
+        let dock_btn = Button::with_label(dock_flip_glyph(&cfg.anchor));
+        dock_btn.add_css_class("hdr-btn");
+        dock_btn.add_css_class("dock-btn");
+        dock_btn.set_valign(Align::Center);
+        dock_btn.set_tooltip_text(Some("Flip HUD Left / Right (clear of Inventory or Stash)"));
+
         let pin_btn = Button::new();
         pin_btn.set_child(Some(&icon_widget(ICON_PIN, 14)));
         pin_btn.add_css_class("hdr-btn");
@@ -337,6 +364,7 @@ impl OverlayUi {
         band.append(&hist_next_btn);
         band.append(&slot_lbl);
         band.append(&vs_btn);
+        band.append(&dock_btn);
         band.append(&pin_btn);
         band.append(&sync_btn);
         band.append(&compact_btn);
@@ -461,6 +489,7 @@ impl OverlayUi {
         let ui = Self {
             state: Rc::new(RefCell::new(UiState {
                 css_provider: provider,
+                ui_cfg: cfg.clone(),
                 win: win.clone(),
                 card,
                 band,
@@ -472,6 +501,7 @@ impl OverlayUi {
                 hist_next_btn: hist_next_btn.clone(),
                 vs_btn: vs_btn.clone(),
                 vs_lbl,
+                dock_btn: dock_btn.clone(),
                 pin_btn: pin_btn.clone(),
                 sync_btn: sync_btn.clone(),
                 sync_lbl,
@@ -513,6 +543,7 @@ impl OverlayUi {
                 current_decision: None,
                 current_rarity: None,
                 price_draft: Rc::new(RefCell::new(None)),
+                price_generations: HashMap::new(),
                 action_tx,
             })),
         };
@@ -544,6 +575,11 @@ impl OverlayUi {
         {
             let ui_c = ui.clone();
             vs_btn.connect_clicked(move |_| ui_c.toggle_baseline_a());
+        }
+        // 1-click Dock Position Flip (Left <-> Right)
+        {
+            let ui_c = ui.clone();
+            dock_btn.connect_clicked(move |_| ui_c.flip_dock());
         }
         // Pin toggle
         {
@@ -577,7 +613,7 @@ impl OverlayUi {
             let ui_c = ui.clone();
             price_pill_btn.connect_clicked(move |_| ui_c.open_price_tab_pinned());
         }
-        // Hover to pause auto-hide
+        // Hover to pause auto-hide (and allow on-demand keyboard input in Price tab Entries)
         let motion = EventControllerMotion::new();
         {
             let ui_e = ui.clone();
@@ -587,6 +623,7 @@ impl OverlayUi {
                 if let Some(id) = st.hide_timer.take() {
                     id.remove();
                 }
+                Self::sync_layer_keyboard_mode(&st);
             });
         }
         {
@@ -595,6 +632,7 @@ impl OverlayUi {
                 let visible = {
                     let mut st = ui_l.state.borrow_mut();
                     st.hovered = false;
+                    Self::sync_layer_keyboard_mode(&st);
                     st.win.is_visible()
                 };
                 if visible {
@@ -607,6 +645,25 @@ impl OverlayUi {
         ui
     }
 
+    fn sync_layer_keyboard_mode(st: &UiState) {
+        if !gtk4_layer_shell::is_supported() || !st.win.is_layer_window() {
+            return;
+        }
+        let want_on_demand = st.win.is_visible() && st.hovered && st.active_tab == ActiveTab::Price;
+        st.win.set_keyboard_mode(if want_on_demand {
+            KeyboardMode::OnDemand
+        } else {
+            KeyboardMode::None
+        });
+    }
+
+    pub(crate) fn ensure_keyboard_on_demand(&self) {
+        let st = self.state.borrow();
+        if gtk4_layer_shell::is_supported() && st.win.is_layer_window() && st.win.is_visible() {
+            st.win.set_keyboard_mode(KeyboardMode::OnDemand);
+        }
+    }
+
     pub fn hide(&self) {
         let win = {
             let mut st = self.state.borrow_mut();
@@ -614,6 +671,9 @@ impl OverlayUi {
                 id.remove();
             }
             st.hovered = false;
+            if gtk4_layer_shell::is_supported() && st.win.is_layer_window() {
+                st.win.set_keyboard_mode(KeyboardMode::None);
+            }
             st.win.clone()
         };
         win.set_visible(false);
@@ -622,11 +682,32 @@ impl OverlayUi {
     pub fn reload_ui_config(&self, cfg: &UiConfig) {
         let (win, card) = {
             let mut st = self.state.borrow_mut();
+            st.ui_cfg = cfg.clone();
             st.css_provider.load_from_data(&build_css(cfg));
             st.auto_hide_ms = cfg.auto_hide_ms.max(4000);
+            st.dock_btn.set_label(dock_flip_glyph(&cfg.anchor));
             (st.win.clone(), st.card.clone())
         };
         apply_window_layout(&win, &card, cfg);
+    }
+
+    pub fn flip_dock(&self) {
+        let (win, card, cfg_snap, tx, new_anchor) = {
+            let mut st = self.state.borrow_mut();
+            let next = flip_anchor_horizontal(&st.ui_cfg.anchor).to_string();
+            st.ui_cfg.anchor = next.clone();
+            st.dock_btn.set_label(dock_flip_glyph(&next));
+            (
+                st.win.clone(),
+                st.card.clone(),
+                st.ui_cfg.clone(),
+                st.action_tx.clone(),
+                next,
+            )
+        };
+        apply_window_layout(&win, &card, &cfg_snap);
+        let _ = tx.send(UiAction::SetAnchor(new_anchor));
+        self.reset_hide_timer();
     }
 
     pub fn toggle_pin(&self) {
@@ -816,6 +897,7 @@ impl OverlayUi {
                 id.remove();
             }
             st.active_tab = ActiveTab::Price;
+            Self::sync_layer_keyboard_mode(&st);
             st.current_result.is_some()
         };
         if should_rerender {
@@ -829,10 +911,13 @@ impl OverlayUi {
         options: PriceQueryOptions,
         persist_prefs: bool,
     ) {
+        let generation = crate::next_price_generation();
         let (tx, should_rerender) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
-            clear_other_history_loading(&mut st.history, &candidate_raw);
+            record_price_generation(&mut st.price_generations, &candidate_raw, generation);
+            prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
+            clear_other_history_loading(&mut st.history, Some(&candidate_raw));
             let h_idx = st.history_index;
             let mut updated = false;
 
@@ -860,6 +945,7 @@ impl OverlayUi {
             candidate_raw,
             options,
             persist_prefs,
+            generation,
         });
         if should_rerender {
             self.render_selected();
@@ -913,10 +999,18 @@ impl OverlayUi {
         }
     }
 
-    pub fn show_price_update(&self, candidate_raw: &str, estimate: PriceEstimate) {
+    pub fn show_price_update(&self, candidate_raw: &str, estimate: PriceEstimate, generation: u64) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            if !candidate_raw.is_empty()
+                && !should_accept_price_event(&st.price_generations, candidate_raw, generation)
+            {
+                return;
+            }
+            if !candidate_raw.is_empty() {
+                record_price_generation(&mut st.price_generations, candidate_raw, generation);
+            }
             let is_fresh_final = !estimate.loading;
 
             if !candidate_raw.is_empty() {
@@ -989,13 +1083,16 @@ impl OverlayUi {
         }
     }
 
-    pub fn cancel_price_loading(&self, candidate_raw: &str) {
+    pub fn cancel_price_loading(&self, candidate_raw: &str, generation: u64) {
         if candidate_raw.is_empty() {
             return;
         }
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            if !should_accept_price_event(&st.price_generations, candidate_raw, generation) {
+                return;
+            }
             let changed_current = cancel_loading_for_candidate(
                 &mut st.history,
                 st.history_index,
@@ -1029,11 +1126,12 @@ impl OverlayUi {
     pub fn notify_sync_done(&self, ok: bool, msg: &str, guide_progress: Option<GuideProgress>) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
+            let st = &mut *st;
             st.syncing = false;
             st.sync_lbl.set_text("Sync");
             st.sync_btn.set_sensitive(true);
             let cleared_baseline = if ok {
-                Self::clear_baseline_a(&mut st)
+                Self::clear_baseline_a(st)
             } else {
                 false
             };
@@ -1042,17 +1140,16 @@ impl OverlayUi {
             st.footer_lbl.remove_css_class("err");
             st.footer_lbl.add_css_class(if ok { "ok" } else { "err" });
             st.footer_lbl.set_text(msg);
-            if let Some(gp) = guide_progress {
-                let st = &mut *st;
-                let h_idx = st.history_index;
-                if let Some(res_rc) = st.current_result.as_mut() {
-                    Rc::make_mut(res_rc).guide_progress = Some(gp);
-                    if let Some(slot_h) = st.history.get_mut(h_idx) {
-                        *slot_h = Rc::clone(res_rc);
-                    }
-                }
-            }
-            st.current_result.is_some() && (st.active_tab == ActiveTab::Guide || cleared_baseline)
+            let guide_changed = apply_guide_update_to_history(
+                &mut st.history,
+                st.history_index,
+                &mut st.current_result,
+                guide_progress,
+                &[],
+                "",
+            );
+            st.current_result.is_some()
+                && (st.active_tab == ActiveTab::Guide || guide_changed || cleared_baseline)
         };
         if should_rerender {
             self.render_selected();
@@ -1080,58 +1177,27 @@ impl OverlayUi {
 
     pub fn show_guide_update(
         &self,
-        gp: GuideProgress,
+        gp: Option<GuideProgress>,
         slot_matches: Vec<(String, Option<GuideItemMatch>)>,
         candidate_raw: &str,
     ) {
-        {
+        let has_current = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
-            let h_idx = st.history_index;
-
-            if let Some(res_rc) = st.current_result.as_mut() {
-                let res_mut = Rc::make_mut(res_rc);
-                res_mut.guide_progress = Some(gp.clone());
-
-                // Stale guide-update guard: only apply slot_matches when the displayed item
-                // matches the candidate_raw that originated this request.
-                if !candidate_raw.is_empty() && res_mut.candidate_raw == candidate_raw {
-                    for (slot_name, gm) in &slot_matches {
-                        if let Some(slot_eval) =
-                            res_mut.slots.iter_mut().find(|s| s.slot == *slot_name)
-                        {
-                            slot_eval.guide_match = gm.clone();
-                        }
-                    }
-                }
-                if let Some(slot_h) = st.history.get_mut(h_idx) {
-                    *slot_h = Rc::clone(res_rc);
-                }
-            }
-
-            // If user already moved to another item, still apply the stage match to the
-            // matching history entry if present.
-            if !candidate_raw.is_empty() {
-                for (i, hist_rc) in st.history.iter_mut().enumerate() {
-                    if i == h_idx && st.current_result.is_some() {
-                        continue;
-                    }
-                    if hist_rc.candidate_raw == candidate_raw {
-                        let h_mut = Rc::make_mut(hist_rc);
-                        h_mut.guide_progress = Some(gp.clone());
-                        for (slot_name, gm) in &slot_matches {
-                            if let Some(slot_eval) =
-                                h_mut.slots.iter_mut().find(|s| s.slot == *slot_name)
-                            {
-                                slot_eval.guide_match = gm.clone();
-                            }
-                        }
-                    }
-                }
-            }
+            apply_guide_update_to_history(
+                &mut st.history,
+                st.history_index,
+                &mut st.current_result,
+                gp,
+                &slot_matches,
+                candidate_raw,
+            );
+            st.current_result.is_some()
+        };
+        if has_current {
+            self.render_selected();
+            self.reset_hide_timer();
         }
-        self.render_selected();
-        self.reset_hide_timer();
     }
 
     fn reset_hide_timer(&self) {
@@ -1165,9 +1231,10 @@ impl OverlayUi {
         st.hide_timer = Some(id);
     }
 
-    pub fn show_result(&self, res: ComparisonResult) {
+    pub fn show_result(&self, res: ComparisonResult, price_gen: Option<u64>) {
         let win = {
             let mut st = self.state.borrow_mut();
+            let st = &mut *st;
             if !st.win.is_visible() {
                 st.hovered = false;
             }
@@ -1181,7 +1248,7 @@ impl OverlayUi {
                         && rc.build_file != a_res.build_file)
             });
             if clear_vs {
-                Self::clear_baseline_a(&mut st);
+                Self::clear_baseline_a(st);
             }
             // Clear PriceDraft when showing a different item or a fresh non-loading price.
             {
@@ -1194,7 +1261,25 @@ impl OverlayUi {
                     *draft = None;
                 }
             }
-            clear_other_history_loading(&mut st.history, &rc.candidate_raw);
+            if !rc.candidate_raw.is_empty() {
+                if let Some(req_gen) = price_gen {
+                    record_price_generation(&mut st.price_generations, &rc.candidate_raw, req_gen);
+                } else if rc.price.as_ref().is_some_and(|p| p.ok && !p.loading) {
+                    record_price_generation(
+                        &mut st.price_generations,
+                        &rc.candidate_raw,
+                        crate::next_price_generation(),
+                    );
+                }
+            }
+            // Only keep loading spinners for `rc.candidate_raw` when this Show actually carries
+            // an active `loading == true` request; otherwise clear all stale duplicate spinners.
+            let keep_loading_raw = rc
+                .price
+                .as_ref()
+                .is_some_and(|p| p.loading)
+                .then_some(rc.candidate_raw.as_str());
+            clear_other_history_loading(&mut st.history, keep_loading_raw);
             let same_as_latest = st
                 .history
                 .back()
@@ -1223,6 +1308,8 @@ impl OverlayUi {
                 };
             }
             st.current_result = Some(rc);
+            prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
+            Self::sync_layer_keyboard_mode(st);
             st.win.clone()
         };
         self.render_selected();
@@ -1496,6 +1583,7 @@ impl OverlayUi {
         };
 
         let mut st = self.state.borrow_mut();
+        Self::sync_layer_keyboard_mode(&st);
 
         // Sync button reflects live syncing state (never clobber in-flight indicator)
         if syncing {
@@ -2221,14 +2309,137 @@ impl OverlayUi {
     }
 }
 
-/// Clears `price.loading` on any *other* history entry whose `candidate_raw` differs from
-/// `keep_candidate_raw` whenever a new single-flight price request or shown item supersedes it.
+fn record_price_generation(gens: &mut HashMap<String, u64>, candidate_raw: &str, generation: u64) {
+    if candidate_raw.is_empty() || generation == 0 {
+        return;
+    }
+    let entry = gens.entry(candidate_raw.to_string()).or_insert(0);
+    if generation > *entry {
+        *entry = generation;
+    }
+}
+
+fn should_accept_price_event(
+    gens: &HashMap<String, u64>,
+    candidate_raw: &str,
+    generation: u64,
+) -> bool {
+    if generation == 0 {
+        return true;
+    }
+    gens.get(candidate_raw)
+        .is_none_or(|&latest| generation >= latest)
+}
+
+fn prune_price_generations(
+    gens: &mut HashMap<String, u64>,
+    history: &VecDeque<Rc<ComparisonResult>>,
+    current_result: &Option<Rc<ComparisonResult>>,
+) {
+    if gens.len() <= HISTORY_CAP * 4 {
+        return;
+    }
+    gens.retain(|raw, _| {
+        history.iter().any(|h| h.candidate_raw == *raw)
+            || current_result
+                .as_ref()
+                .is_some_and(|c| c.candidate_raw == *raw)
+    });
+}
+
+fn guide_progress_differs(old: Option<&GuideProgress>, new: Option<&GuideProgress>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            a.source_url != b.source_url
+                || a.guide_title != b.guide_title
+                || a.active_stage_index != b.active_stage_index
+                || a.active_stage_name != b.active_stage_name
+        }
+    }
+}
+
+/// Applies a guide update or guide removal (`gp = None`) consistently across `history` and
+/// `current_result`, clearing stale `slot.guide_match` entries whenever the guide is removed
+/// or switches to a different guide/stage.
+/// Returns `true` if `current_result` was modified.
+fn apply_guide_update_to_history(
+    history: &mut VecDeque<Rc<ComparisonResult>>,
+    history_index: usize,
+    current_result: &mut Option<Rc<ComparisonResult>>,
+    gp: Option<GuideProgress>,
+    slot_matches: &[(String, Option<GuideItemMatch>)],
+    candidate_raw: &str,
+) -> bool {
+    let apply_one = |rc: &mut Rc<ComparisonResult>| -> bool {
+        let matches_candidate = !candidate_raw.is_empty() && rc.candidate_raw == candidate_raw;
+        let differs = guide_progress_differs(rc.guide_progress.as_ref(), gp.as_ref());
+        let progress_changed = match (rc.guide_progress.as_ref(), gp.as_ref()) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(a), Some(b)) => {
+                differs
+                    || a.allocated_in_stage != b.allocated_in_stage
+                    || a.total_in_stage != b.total_in_stage
+                    || a.next_nodes.len() != b.next_nodes.len()
+                    || a.skill_groups.len() != b.skill_groups.len()
+            }
+        };
+        let has_stale_slot_matches =
+            (gp.is_none() || differs) && rc.slots.iter().any(|s| s.guide_match.is_some());
+        if !progress_changed && !has_stale_slot_matches && !matches_candidate {
+            return false;
+        }
+        let m = Rc::make_mut(rc);
+        m.guide_progress = gp.clone();
+        if gp.is_none() {
+            for slot_eval in &mut m.slots {
+                slot_eval.guide_match = None;
+            }
+        } else if matches_candidate {
+            for (slot_name, gm) in slot_matches {
+                if let Some(slot_eval) = m.slots.iter_mut().find(|s| s.slot == *slot_name) {
+                    slot_eval.guide_match = gm.clone();
+                }
+            }
+        } else if differs {
+            for slot_eval in &mut m.slots {
+                slot_eval.guide_match = None;
+            }
+        }
+        true
+    };
+
+    let mut hist_cur_changed = false;
+    for (i, hist_rc) in history.iter_mut().enumerate() {
+        let changed = apply_one(hist_rc);
+        if i == history_index && changed {
+            hist_cur_changed = true;
+        }
+    }
+
+    if let Some(cur_rc) = current_result.as_mut() {
+        if let Some(h_rc) = history.get(history_index)
+            && h_rc.candidate_raw == cur_rc.candidate_raw
+        {
+            *cur_rc = Rc::clone(h_rc);
+            return hist_cur_changed;
+        }
+        return apply_one(cur_rc);
+    }
+    false
+}
+
+/// Clears `price.loading` on any history entry whose `candidate_raw` does not match
+/// `keep_candidate_raw` (or ALL history entries when `keep_candidate_raw` is `None`).
 fn clear_other_history_loading(
     history: &mut VecDeque<Rc<ComparisonResult>>,
-    keep_candidate_raw: &str,
+    keep_candidate_raw: Option<&str>,
 ) {
     for hist_rc in history.iter_mut() {
-        if hist_rc.candidate_raw != keep_candidate_raw
+        let keep = keep_candidate_raw.is_some_and(|raw| hist_rc.candidate_raw == raw);
+        if !keep
             && hist_rc.price.as_ref().is_some_and(|p| p.loading)
             && let Some(p) = Rc::make_mut(hist_rc).price.as_mut()
         {
@@ -2294,7 +2505,7 @@ mod tests {
         history.push_back(make_hist_item("item_b", true, true, 42.0));
         history.push_back(make_hist_item("item_c", false, true, 0.0));
 
-        clear_other_history_loading(&mut history, "item_c");
+        clear_other_history_loading(&mut history, Some("item_c"));
 
         assert!(!history[0].price.as_ref().unwrap().loading);
         assert!(!history[0].price.as_ref().unwrap().ok);
@@ -2304,6 +2515,121 @@ mod tests {
         assert_eq!(history[1].price.as_ref().unwrap().fair_ex, 42.0);
         // Active item_c stays loading
         assert!(history[2].price.as_ref().unwrap().loading);
+
+        // Passing None (e.g., show_result with loading=false for a duplicate item_c) clears ALL
+        // stale spinners including older duplicates of item_c.
+        clear_other_history_loading(&mut history, None);
+        assert!(!history[2].price.as_ref().unwrap().loading);
+    }
+
+    #[test]
+    fn dock_flip_toggles_horizontal_edges_and_glyphs() {
+        assert_eq!(flip_anchor_horizontal("top-right"), "top-left");
+        assert_eq!(flip_anchor_horizontal("top-left"), "top-right");
+        assert_eq!(flip_anchor_horizontal("bottom-right"), "bottom-left");
+        assert_eq!(flip_anchor_horizontal("bottom-left"), "bottom-right");
+        assert_eq!(dock_flip_glyph("top-right"), "◧");
+        assert_eq!(dock_flip_glyph("bottom-right"), "◧");
+        assert_eq!(dock_flip_glyph("top-left"), "◨");
+        assert_eq!(dock_flip_glyph("bottom-left"), "◨");
+    }
+
+    #[test]
+    fn generation_guard_rejects_stale_cancel_after_fresh_retry() {
+        let mut gens = HashMap::new();
+        record_price_generation(&mut gens, "item_a", 1);
+        assert!(should_accept_price_event(&gens, "item_a", 1));
+
+        // User clicks Retry -> UI bumps generation to 2 for item_a.
+        record_price_generation(&mut gens, "item_a", 2);
+        // Delayed PriceCancelled or PriceUpdate from Job 1 MUST be rejected!
+        assert!(!should_accept_price_event(&gens, "item_a", 1));
+        // Job 2 events are accepted.
+        assert!(should_accept_price_event(&gens, "item_a", 2));
+        // Unrelated item_b is unaffected.
+        assert!(should_accept_price_event(&gens, "item_b", 1));
+    }
+
+    #[test]
+    fn apply_guide_update_clears_and_syncs_across_history_and_removes_stale_matches() {
+        let make_gp = |src: &str, stage_idx: usize, stage_name: &str| GuideProgress {
+            guide_title: format!("Guide {src}"),
+            source_url: src.to_string(),
+            active_stage_index: stage_idx,
+            active_stage_name: stage_name.to_string(),
+            ..Default::default()
+        };
+        let make_item = |raw: &str, gp: Option<GuideProgress>, match_pct: i64| {
+            Rc::new(ComparisonResult {
+                ok: true,
+                candidate_raw: raw.to_string(),
+                guide_progress: gp,
+                slots: vec![SlotEvaluation {
+                    slot: "Helmet".to_string(),
+                    guide_match: Some(GuideItemMatch {
+                        match_pct,
+                        summary: format!("{match_pct}%"),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let gp1 = make_gp("https://pobb.in/guide1", 0, "Act 1");
+        let mut history = VecDeque::new();
+        history.push_back(make_item("item_a", Some(gp1.clone()), 80));
+        history.push_back(make_item("item_b", Some(gp1.clone()), 60));
+        let mut current = Some(Rc::clone(&history[1]));
+
+        // Switching stage on item_b updates item_b's guide_match AND clears stale match on item_a.
+        let gp1_s2 = make_gp("https://pobb.in/guide1", 1, "Endgame");
+        let new_match = GuideItemMatch {
+            match_pct: 95,
+            summary: "95%".to_string(),
+            ..Default::default()
+        };
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            1,
+            &mut current,
+            Some(gp1_s2.clone()),
+            &[("Helmet".to_string(), Some(new_match))],
+            "item_b",
+        ));
+        assert_eq!(history[1].slots[0].guide_match.as_ref().unwrap().match_pct, 95);
+        assert_eq!(
+            current.as_ref().unwrap().slots[0]
+                .guide_match
+                .as_ref()
+                .unwrap()
+                .match_pct,
+            95
+        );
+        assert_eq!(
+            history[0].guide_progress.as_ref().unwrap().active_stage_index,
+            1
+        );
+        assert!(
+            history[0].slots[0].guide_match.is_none(),
+            "stale guide_match on non-target history entry must be cleared on stage switch"
+        );
+
+        // Clearing the guide (None) wipes guide_progress AND slot.guide_match across ALL entries.
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            1,
+            &mut current,
+            None,
+            &[],
+            "",
+        ));
+        assert!(history[0].guide_progress.is_none());
+        assert!(history[1].guide_progress.is_none());
+        assert!(current.as_ref().unwrap().guide_progress.is_none());
+        assert!(history[1].slots[0].guide_match.is_none());
+        assert!(current.as_ref().unwrap().slots[0].guide_match.is_none());
     }
 
     #[test]

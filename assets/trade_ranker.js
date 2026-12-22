@@ -19,7 +19,7 @@ const esc = s => String(s ?? '')
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 const safeTier = t => /^(?:GOD|[SABC]|SKIP)$/.test(t) ? t : 'C';
-const safeFresh = f => /^(?:INSTANT|HOT|FRESH|RECENT|STALE|AFK|OFFLINE)$/.test(f) ? f : 'RECENT';
+const safeFresh = f => /^(?:INSTANT|HOT|FRESH|RECENT|STALE|AFK|DND|OFFLINE)$/.test(f) ? f : 'RECENT';
 const fmtPct = v => (+(v || 0) >= 0 ? '+' : '') + (+(v || 0)).toFixed(1) + '%';
 const stripMarkup = s => String(s || '').replace(/\[([^\]|]+)\|([^\]]+)\]/g, '$2').replace(/\[([^\]]+)\]/g, '$1');
 const normSpace = s => String(s || '').replace(/\s+/g, ' ').trim();
@@ -84,7 +84,7 @@ st.textContent = `
 .p2r-fresh.HOT,.p2r-fresh.INSTANT{background:#14532d;color:#86efac}
 .p2r-fresh.FRESH{background:#1e3a5f;color:#93c5fd}
 .p2r-fresh.RECENT{background:#27242b;color:#c7bba4}
-.p2r-fresh.STALE,.p2r-fresh.AFK,.p2r-fresh.OFFLINE{background:#451a03;color:#fdba74}
+.p2r-fresh.STALE,.p2r-fresh.AFK,.p2r-fresh.DND,.p2r-fresh.OFFLINE{background:#451a03;color:#fdba74}
 .p2r-hi,.p2r-blk{margin-top:3px;font-size:10.5px}
 .p2r-hi{color:#c7bba4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .p2r-res{color:#fcd34d}
@@ -194,9 +194,25 @@ function buildItemText(o) {
   if (o.ilvl) lines.push('--------', o.ilvl);
   for (const g of o.groups) if (g.length) lines.push('--------', ...g);
   if (o.unid) lines.push('--------', 'Unidentified');
-  if (o.corr) lines.push('--------', 'Corrupted');
+  if (o.doubleCorr) lines.push('--------', 'Twice Corrupted');
+  else if (o.corr) lines.push('--------', 'Corrupted');
+  if (o.sanctified) lines.push('--------', 'Sanctified');
   if (o.mirrored) lines.push('--------', 'Mirrored');
   return lines.join('\n');
+}
+
+function isRuneSocket(s) {
+  if (!s || typeof s !== 'object') return true;
+  const t = String(s.type || '').toLowerCase();
+  const a = String(s.attr || '').toUpperCase();
+  const c = String(s.sColour || '').toUpperCase();
+  return t !== 'jewel' && a !== 'J' && c !== 'J';
+}
+
+function countDomRuneSockets(row) {
+  return [...qa(row, '.sockets .socket,.left .socket')]
+    .filter(s => !/jewel|abyss/i.test(typeof s.className === 'string' ? s.className : ''))
+    .length;
 }
 
 function extractPrice(row) {
@@ -290,9 +306,17 @@ function rawTextFromVueItem(item) {
   const props = [];
   for (const p of (Array.isArray(item.properties) ? item.properties : [])) {
     if (!p?.name) continue;
-    const vals = Array.isArray(p.values) ? p.values.map(v => Array.isArray(v) ? String(v[0] || '') : String(v || '')).filter(Boolean) : [];
-    if (vals.length) props.push(normalizePropLine(stripMarkup(p.name) + ': ' + vals.join(', ')));
-    else if (!cls) cls = mapClass(p.name);
+    const nm = stripMarkup(p.name);
+    const rawVals = Array.isArray(p.values) ? p.values.map(v => Array.isArray(v) ? String(v[0] ?? '') : String(v ?? '')) : [];
+    const vals = rawVals.filter(Boolean);
+    if (p.displayMode === 3) {
+      const interp = nm.replace(/\{(\d+)\}/g, (m, idx) => (rawVals[+idx] !== undefined ? rawVals[+idx] : m));
+      props.push(normalizePropLine(interp));
+    } else if (vals.length) {
+      props.push(normalizePropLine(nm + ': ' + vals.join(', ')));
+    } else if (!cls) {
+      cls = mapClass(nm);
+    }
   }
   if (!cls) cls = mapClass(base);
   const reqs = [];
@@ -326,9 +350,12 @@ function rawTextFromVueItem(item) {
   }
   return buildItemText({
     cls, rarity, name, base, props, reqs,
-    socks: Array.isArray(item.sockets) ? item.sockets.length : 0,
+    socks: Array.isArray(item.sockets) ? item.sockets.filter(isRuneSocket).length : 0,
     ilvl: item.ilvl ? 'Item Level: ' + item.ilvl : '',
-    groups, unid: item.identified === false, corr: Boolean(item.corrupted),
+    groups, unid: item.identified === false,
+    doubleCorr: Boolean(item.doubleCorrupted),
+    corr: Boolean(item.corrupted || item.doubleCorrupted),
+    sanctified: Boolean(item.sanctified),
     mirrored: Boolean(item.duplicated || item.mirrored)
   });
 }
@@ -379,7 +406,7 @@ function parseUniversalRowDom(row) {
   }
 
   const hdr = [], props = [], reqs = [], groups = [[], [], [], [], [], [], []];
-  let cls = '', ilvl = '', corr = false, unid = false, mirrored = false, inBody = false;
+  let cls = '', ilvl = '', corr = false, doubleCorr = false, sanctified = false, unid = false, mirrored = false, inBody = false;
 
   for (const ent of rawEntries) {
     const t = ent.text, c = ent.cls || '';
@@ -389,7 +416,9 @@ function parseUniversalRowDom(row) {
     if (/^Requires\b/i.test(t)) { inBody = true; reqs.push(...extractReqLines(t)); continue; }
     if (isPropLineText(t)) { inBody = true; props.push(normalizePropLine(t)); continue; }
     if (/^Unidentified$/i.test(t)) { unid = true; inBody = true; continue; }
-    if (/^(?:Twice\s+)?Corrupted$/i.test(t)) { corr = true; inBody = true; continue; }
+    if (/^Twice\s+Corrupted$/i.test(t)) { doubleCorr = true; corr = true; inBody = true; continue; }
+    if (/^Corrupted$/i.test(t)) { corr = true; inBody = true; continue; }
+    if (/^Sanctified$/i.test(t)) { sanctified = true; inBody = true; continue; }
     if (/^Mirrored$/i.test(t)) { mirrored = true; inBody = true; continue; }
     if (!inBody) {
       const exactCls = mapExactClass(t);
@@ -412,7 +441,7 @@ function parseUniversalRowDom(row) {
   if (!rarity) rarity = hdr.length >= 2 ? 'Rare' : (groups[4].length || groups[2].length) ? 'Magic' : 'Normal';
   return {
     name, base,
-    rawText: buildItemText({ cls, rarity, name, base, props, reqs, socks: qa(row, '.sockets .socket,.left .socket').length, ilvl, groups, unid, corr, mirrored })
+    rawText: buildItemText({ cls, rarity, name, base, props, reqs, socks: countDomRuneSockets(row), ilvl, groups, unid, doubleCorr, corr, sanctified, mirrored })
   };
 }
 
@@ -461,17 +490,23 @@ function extractRows() {
           const ilvlEl = qs(body, '.itemLevel') || qs(row, '.itemLevel');
           const groups = MOD_KEYS.map(([, sel, suf]) => {
             const ms = [];
-            for (const el of qa(body, sel)) for (const m of cleanModLines(el)) ms.push(suf ? m + ' ' + suf : m);
+            for (const el of qa(body, sel)) for (const m of cleanModLines(el)) {
+              if (/^(?:(?:twice\s+)?corrupted|sanctified|mirrored|unidentified)$/i.test(m)) continue;
+              ms.push(suf ? m + ' ' + suf : m);
+            }
             return ms;
           });
           rawText = buildItemText({
             cls, rarity, name, base, props,
             reqs: reqEl ? extractReqLines(normSpace(reqEl.textContent)) : [],
-            socks: qa(row, '.sockets .socket,.left .socket').length,
+            socks: countDomRuneSockets(row),
             ilvl: ilvlEl ? normSpace(ilvlEl.textContent) : '',
             groups,
             unid: Boolean(qs(body, '.unidentified') || qs(row, '.unidentified')),
-            corr: [...qa(body, '.corrupted,.unmet')].some(e => /^(twice\s+)?corrupted$/i.test((e.textContent || '').trim())),
+            doubleCorr: [...qa(body, '.corrupted,.unmet,.property,.lc')].some(e => /^twice\s+corrupted$/i.test((e.textContent || '').trim())),
+            corr: [...qa(body, '.corrupted,.unmet')].some(e => /^(?:twice\s+)?corrupted$/i.test((e.textContent || '').trim())),
+            sanctified: Boolean(qs(body, '.sanctified') || qs(row, '.sanctified'))
+              || [...qa(body, '.unmet,.property,.lc,.explicitMod')].some(e => /^sanctified$/i.test((e.textContent || '').trim())),
             mirrored: Boolean(qs(body, '.mirrored') || qs(row, '.mirrored'))
               || [...qa(body, '.unmet,.property,.lc')].some(e => /^mirrored$/i.test((e.textContent || '').trim()))
           });
@@ -493,12 +528,22 @@ function extractRows() {
     const hasInstant = Boolean(
       vueRec?.listing?.method === 'securable'
       || vueRec?.listing?.method === 'instant'
+      || vueRec?.listing?.instant_buyout
       || Number(vueRec?.listing?.fee || 0) > 0
     ) || /instant\s+buyout|travel\s+to\s+hideout|\bfee:\s*[1-9]/i.test(row.textContent || '');
     const domStatus = normSpace(qs(row, '.status')?.textContent);
     const vueOnline = vueRec?.listing?.account?.online;
-    const statusTxt = hasInstant ? 'Instant Buyout'
-      : (domStatus || (vueOnline === null ? 'Offline' : (vueOnline ? (vueOnline.status === 'afk' ? 'AFK' : 'Online') : 'Online')));
+    let statusTxt;
+    if (hasInstant) {
+      statusTxt = 'Instant Buyout';
+    } else if (vueOnline === null || vueOnline === false) {
+      statusTxt = 'Offline';
+    } else if (vueOnline && typeof vueOnline === 'object') {
+      const vs = String(vueOnline.status || '').toLowerCase();
+      statusTxt = vs === 'afk' ? 'AFK' : vs === 'dnd' ? 'DND' : (domStatus || 'Online');
+    } else {
+      statusTxt = domStatus || 'Online';
+    }
     rowMap.set(id, { row, raw_text: rawText });
     out.push({ id, name, base, price_text: priceText, seller, age_text: ageM ? ageM[0].trim() : '', online_status: statusTxt, raw_text: rawText });
   }
@@ -658,7 +703,7 @@ function computeRankedItems() {
     const p0 = raw.base_score_parts || {};
     const freshness = safeFresh(p0.freshness || raw.freshness);
     const ageHours = p0.age_hours ?? raw.age_hours;
-    if (state.freshOnly && (freshness === 'AFK' || freshness === 'OFFLINE' || (ageHours != null && ageHours > 24.5 && freshness !== 'INSTANT'))) continue;
+    if (state.freshOnly && (freshness === 'AFK' || freshness === 'DND' || freshness === 'OFFLINE' || (ageHours != null && ageHours > 24.5 && freshness !== 'INSTANT'))) continue;
 
     const cands = (Array.isArray(raw.slot_options) && raw.slot_options.length > 1) ? raw.slot_options : [raw];
     let best = null;
@@ -921,7 +966,12 @@ async function sendRankBatches(items, seq, replaceFirst, isAuto) {
     try { data = await r.json(); } catch (_) {}
     if (seq !== state.reqSeq || (isAuto && !state.autoWatch)) return false;
     if (data?.cancelled) {
-      updateMetaLine(data.reason === 'build_changed' ? 'Build changed — click ↻ Re-scan' : 'Cancelled — click ↻ Re-scan');
+      if (data.reason === 'build_changed') {
+        if (isAuto) return 'build_changed';
+        updateMetaLine('Build changed — click ↻ Re-scan');
+      } else {
+        updateMetaLine('Cancelled — click ↻ Re-scan');
+      }
       return false;
     }
     if (!r.ok || !data?.ok) {
@@ -975,6 +1025,7 @@ async function runFullRank() {
         if (rb) rb.onclick = () => runFullRank();
       }
     } else {
+      stopAutoWatch();
       state.shellBuilt = false;
       drawer.innerHTML = `<div class="p2r-hdr"><span class="p2r-title">⚡ PoB 2 Trade Ranker</span><button class="p2r-btn" id="p2r-rescan">↻ Re-scan</button><button class="p2r-btn" id="p2r-close">×</button></div><div class="p2r-err">Could not reach local PoB 2 daemon at ${esc(API)}.<br><br>Error: ${esc(e?.message || e)}<br><br>Check <code>systemctl --user status poe2-pob-overlay.service</code>.</div>`;
       qs(drawer, '#p2r-close').onclick = () => { cleanup(); drawer.remove(); };
@@ -996,8 +1047,9 @@ async function scanNewRows() {
   const aborter = new AbortController();
   state.deltaAborter = aborter;
   state.fetchingDelta = true;
+  let res = false;
   try {
-    await sendRankBatches(delta, seq, false, true);
+    res = await sendRankBatches(delta, seq, false, true);
   } catch (e) {
     if (e?.name !== 'AbortError') updateMetaLine(e?.httpStatus ? ('Auto-scan HTTP ' + e.httpStatus) : 'Auto-scan error');
   } finally {
@@ -1005,6 +1057,12 @@ async function scanNewRows() {
       state.deltaAborter = null;
       state.fetchingDelta = false;
     }
+  }
+  if (res === 'build_changed' && state.autoWatch && seq === state.reqSeq) {
+    state.evaluatedById.clear();
+    state.availableSkills.clear();
+    updateMetaLine('Build changed — re-ranking…');
+    runFullRank();
   }
 }
 

@@ -135,11 +135,11 @@ class MarketItem:
 
 @dataclass(frozen=True)
 class PricingParams:
-    sim_sigma: float = 0.70
-    instant_age_decay: float = 0.06
-    in_person_weight: float = 0.45
-    mad_z_low: float = 2.0
-    theil_sen_max_slope: float = 1.5
+    sim_sigma: float = 0.55
+    instant_age_decay: float = 0.12
+    in_person_weight: float = 0.65
+    mad_z_low: float = 2.5
+    theil_sen_max_slope: float = 2.5
 
     def to_rust_dict(self) -> Dict[str, float]:
         return {
@@ -590,6 +590,7 @@ _BENEFICIAL_REDUCTIONS = (
     "mana cost",
     "life cost",
     "cost of skills",
+    "charges used",
     "spirit reservation",
     "reservation",
     "damage taken",
@@ -608,6 +609,14 @@ _BENEFICIAL_REDUCTIONS = (
     "delay",
 )
 _NON_PLAYER_TARGETS = ("minion", "allies", "ally", "totem", "enemy", "enemies")
+_UNCRAFTABLE_KEYS = (
+    "corrupted",
+    "doubleCorrupted",
+    "double_corrupted",
+    "duplicated",
+    "mirrored",
+    "sanctified",
+)
 
 
 def _strip_poe2_markup(s: str) -> str:
@@ -634,14 +643,39 @@ def _clean_mod_line(line: str) -> str:
 
 
 def _is_downside_mod(low: str) -> bool:
-    """Mirror Rust `affix::is_downside_mod`."""
+    """Mirror Rust `affix::is_downside_mod` (src/affix.rs:116-152)."""
     t = low.lstrip()
     if t.startswith("-"):
         return True
+    if "cooldown recovery" in low and ("reduced " in low or "less " in low or "slower" in low):
+        return True
     if "reduced " in low or "less " in low:
+        explicit_downside = (
+            "cooldown recovery" in low
+            or (("enemy" in low or "enemies" in low) and "against " in low)
+        )
+        if explicit_downside:
+            return True
         if not any(b in low for b in _BENEFICIAL_REDUCTIONS):
             return True
     return False
+
+
+def _is_jewel_socket(sock: Any) -> bool:
+    """Exclude jewel sockets (`type == 'jewel'` / `attr == 'J'` / `sColour == 'J'`), matching Rust."""
+    if isinstance(sock, dict):
+        stype = str(sock.get("type") or "").strip().lower()
+        attr = str(sock.get("attr") or "").strip().upper()
+        scolour = str(sock.get("sColour") or sock.get("s_colour") or "").strip().upper()
+        return stype == "jewel" or attr == "J" or scolour == "J"
+    if isinstance(sock, str):
+        return sock.strip().lower() in ("j", "jewel")
+    return False
+
+
+def _is_skipped_non_stat_mod(low: str) -> bool:
+    """Skip PoE 2 `Bonded:` and `Grants Skill:` lines, matching Rust `estimator.rs`."""
+    return low.startswith("bonded:") or low.startswith("grants skill:")
 
 
 def _first_signed_number(s: str) -> Optional[float]:
@@ -722,11 +756,15 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     # If pre-extracted `features` dict is already present, hydrate from it cleanly.
     if isinstance(raw_obj.get("features"), dict) and "category" in raw_obj["features"]:
         fd = raw_obj["features"]
+        pre_corrupted = any(
+            bool(fd.get(k) or item.get(k) or raw_obj.get(k))
+            for k in _UNCRAFTABLE_KEYS
+        )
         return ItemFeatures(
             category=_normalize_category(str(fd.get("category", "")), str(fd.get("base_type", ""))),
             base_type=str(fd.get("base_type", "")),
             ilvl=int(fd.get("ilvl", 80)),
-            corrupted=bool(fd.get("corrupted", False)),
+            corrupted=pre_corrupted,
             sockets=int(fd.get("sockets", 0)),
             pdps=float(fd.get("pdps", 0.0)),
             edps=float(fd.get("edps", 0.0)),
@@ -766,13 +804,16 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     category = _normalize_category(str(raw_cat), base_type)
 
     ilvl = int(item.get("ilvl") or item.get("item_level") or raw_obj.get("ilvl") or 80)
-    corrupted = bool(item.get("corrupted") or raw_obj.get("corrupted") or False)
+    corrupted = any(
+        bool(item.get(k) or raw_obj.get(k))
+        for k in _UNCRAFTABLE_KEYS
+    )
 
     raw_sockets = item.get("sockets")
     if raw_sockets is None:
         raw_sockets = raw_obj.get("sockets", 0)
     if isinstance(raw_sockets, list):
-        sockets = len(raw_sockets)
+        sockets = sum(1 for s in raw_sockets if not _is_jewel_socket(s))
     else:
         sockets = int(raw_sockets or 0)
 
@@ -878,7 +919,9 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
                     strs.append(cleaned_txt)
             all_mods.extend(strs)
             if key in ("explicit_mods", "explicitMods", "fractured_mods", "fracturedMods", "crafted_mods", "craftedMods", "desecrated_mods", "desecratedMods"):
-                explicit_count += len(strs)
+                explicit_count += sum(
+                    1 for s in strs if not _is_skipped_non_stat_mod(_clean_mod_line(s).lower())
+                )
 
     life = 0.0
     mana = 0.0
@@ -899,6 +942,8 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
         if not cleaned:
             continue
         low = cleaned.lower()
+        if _is_skipped_non_stat_mod(low):
+            continue
         val = _first_signed_number(cleaned)
         if val is None:
             continue
@@ -2602,13 +2647,12 @@ def _rust_obj_to_estimate(obj: Dict[str, Any], listings: Sequence[MarketItem]) -
 
 def run_rust_validate_batch(
     rust_bin: str,
-    params: PricingParams,
+    params: Optional[PricingParams],
     cases: Sequence[Tuple[MarketItem, Sequence[MarketItem]]],
     divine_ex: float,
     chaos_ex: float,
 ) -> List[EstimateResult]:
-    payload = {
-        "params": params.to_rust_dict(),
+    payload: Dict[str, Any] = {
         "cases": [
             {
                 "target": target.features.to_rust_dict(),
@@ -2619,6 +2663,8 @@ def run_rust_validate_batch(
             for target, pool in cases
         ],
     }
+    if params is not None:
+        payload["params"] = params.to_rust_dict()
 
     with tempfile.TemporaryDirectory(prefix="poe2_validate_") as tmpdir:
         tmp_path = os.path.join(tmpdir, "validate_cases.json")

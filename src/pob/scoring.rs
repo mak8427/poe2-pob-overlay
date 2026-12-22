@@ -28,6 +28,7 @@ pub(crate) fn pick_dps(m: &HashMap<String, f64>) -> (String, f64) {
         "TotalDPS",
         "WithIgniteDPS",
         "TotalDotDPS",
+        "AverageDamage",
     ] {
         let v = stat(m, k);
         if v > 0.0 {
@@ -1138,5 +1139,72 @@ mod tests {
         assert!(md.contains("▲▲ MAJOR UPGRADE"));
         assert!(md.contains("**Mapping:**"));
         assert!(md.contains("`U3`"));
+    }
+
+    #[test]
+    fn average_damage_only_skill_detects_incompatibility_and_upgrades() {
+        let mut old = HashMap::new();
+        old.insert("AverageDamage".into(), 45_000.0);
+        old.insert("TotalEHP".into(), 20_000.0);
+        old.insert("PhysicalMaximumHitTaken".into(), 6000.0);
+        old.insert("FireMaximumHitTaken".into(), 6000.0);
+        old.insert("ColdMaximumHitTaken".into(), 6000.0);
+        old.insert("LightningMaximumHitTaken".into(), 6000.0);
+
+        let (k, v) = pick_dps(&old);
+        assert_eq!(k, "AverageDamage");
+        assert_eq!(v, 45_000.0);
+
+        // Weapon that disables the cooldown/one-shot skill: AverageDamage 45000 -> 0
+        let mut disabled = old.clone();
+        disabled.insert("AverageDamage".into(), 0.0);
+        let eval_bad = evaluate_slot(
+            &CharacterInfo::default(),
+            &ItemMeta {
+                item_type: "Two Hand Sword".into(),
+                ..Default::default()
+            },
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Weapon 1".into(),
+            "Old Mace".into(),
+            None,
+            &old,
+            disabled,
+            vec![SkillDelta {
+                name: "Hammer of the Gods".into(),
+                is_main: true,
+                base_dps: 45_000.0,
+                new_dps: 0.0,
+                ..Default::default()
+            }],
+        );
+        assert_eq!(eval_bad.deltas.dps_key, "AverageDamage");
+        assert_eq!(eval_bad.deltas.old_dps, 45_000.0);
+        assert_eq!(eval_bad.deltas.new_dps, 0.0);
+        assert_eq!(eval_bad.verdict, "DOWNGRADE");
+        assert_eq!(eval_bad.decision, "unusable");
+        assert_eq!(eval_bad.badge, "✕ INCOMPATIBLE");
+        assert!(eval_bad.blockers.iter().any(|b| b.contains("Disables")));
+
+        // Upgrade weapon: AverageDamage 45000 -> 54000 (+20%)
+        let mut upgraded = old.clone();
+        upgraded.insert("AverageDamage".into(), 54_000.0);
+        let eval_up = evaluate_slot(
+            &CharacterInfo::default(),
+            &ItemMeta::default(),
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Weapon 1".into(),
+            "Old Mace".into(),
+            None,
+            &old,
+            upgraded,
+            Vec::new(),
+        );
+        assert!((eval_up.deltas.dps_pct - 20.0).abs() < 1e-6);
+        assert_eq!(eval_up.verdict, "UPGRADE");
     }
 }

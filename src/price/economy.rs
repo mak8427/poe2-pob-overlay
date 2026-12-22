@@ -80,6 +80,10 @@ pub const KNOWN_CURRENCY_ICONS: &[(&str, &str)] = &[
     ),
 ];
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EconomySnapshot {
@@ -87,6 +91,10 @@ pub struct EconomySnapshot {
     pub fetched_epoch: u64,
     pub divine_ex_rate: f64,
     pub chaos_ex_rate: f64,
+    /// `true` when `divine_ex_rate` and `chaos_ex_rate` came from live or cached `poe.ninja`
+    /// Currency data rather than fabricated `100.0 / 3.0` offline defaults.
+    #[serde(default = "default_true")]
+    pub currency_rates_live: bool,
     /// Currency API ID (e.g. `"exalted"`, `"divine"`, `"chaos"`, `"alch"`) -> value in Exalted Orbs.
     pub rates_in_ex: HashMap<String, f64>,
     /// Lowercase exchange item name -> entry.
@@ -109,6 +117,7 @@ impl Default for EconomySnapshot {
             fetched_epoch: 0,
             divine_ex_rate: 100.0,
             chaos_ex_rate: 3.0,
+            currency_rates_live: false,
             rates_in_ex,
             exchange_items: HashMap::new(),
             uniques: HashMap::new(),
@@ -901,6 +910,7 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         fetched_epoch: now_epoch_secs(),
         divine_ex_rate: 0.0,
         chaos_ex_rate: 0.0,
+        currency_rates_live: false,
         rates_in_ex: HashMap::from([("exalted".to_string(), 1.0)]),
         exchange_items: HashMap::new(),
         uniques: HashMap::new(),
@@ -978,18 +988,49 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
     }
 
     // Merge partial upstream outages with stale_fallback per data source so a poe.ninja
-    // or poe2scout hiccup never wipes the healthy cached table!
+    // or poe2scout hiccup never wipes the healthy cached table, and finalize rate liveness.
+    finalize_snapshot_rates_and_merge(
+        &mut snap,
+        stale_fallback.as_ref(),
+        currency_loaded,
+        ninja_loaded,
+        &refreshed_ninja_cats,
+        scout_loaded,
+        scout_failures,
+    );
+
+    save_cached_economy(&snap);
+    Ok(snap)
+}
+
+fn finalize_snapshot_rates_and_merge(
+    snap: &mut EconomySnapshot,
+    stale_fallback: Option<&EconomySnapshot>,
+    currency_loaded: bool,
+    ninja_loaded: usize,
+    refreshed_ninja_cats: &std::collections::HashSet<&'static str>,
+    scout_loaded: usize,
+    scout_failures: usize,
+) {
     if let Some(stale) = stale_fallback {
         merge_partial_stale_fallback(
-            &mut snap,
-            &stale,
+            snap,
+            stale,
             currency_loaded,
             ninja_loaded,
-            &refreshed_ninja_cats,
+            refreshed_ninja_cats,
             scout_loaded,
             scout_failures,
         );
     }
+
+    let has_valid_rates_before_fallback = snap.divine_ex_rate.is_finite()
+        && snap.divine_ex_rate > 0.0
+        && snap.chaos_ex_rate.is_finite()
+        && snap.chaos_ex_rate > 0.0;
+    let stale_had_live_rates = stale_fallback.is_some_and(|s| s.currency_rates_live);
+    snap.currency_rates_live =
+        (currency_loaded || stale_had_live_rates) && has_valid_rates_before_fallback;
 
     // Ensure valid final fallback rates if Currency & stale cache were both unavailable
     if !snap.divine_ex_rate.is_finite() || snap.divine_ex_rate <= 0.0 {
@@ -1005,9 +1046,6 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
     snap.rates_in_ex
         .entry("chaos".to_string())
         .or_insert(snap.chaos_ex_rate);
-
-    save_cached_economy(&snap);
-    Ok(snap)
 }
 
 fn merge_partial_stale_fallback(
@@ -1019,8 +1057,8 @@ fn merge_partial_stale_fallback(
     scout_loaded: usize,
     scout_failures: usize,
 ) {
-    // 1. Preserve currency rates if poe.ninja Currency endpoint failed
-    if !currency_loaded {
+    // 1. Preserve currency rates if poe.ninja Currency endpoint failed (only if stale had live rates)
+    if !currency_loaded && stale.currency_rates_live {
         if (!snap.divine_ex_rate.is_finite() || snap.divine_ex_rate <= 0.0)
             && stale.divine_ex_rate.is_finite()
             && stale.divine_ex_rate > 0.0
@@ -1297,6 +1335,7 @@ mod tests {
             }
         }"#;
         let snap: EconomySnapshot = serde_json::from_str(legacy).expect("legacy cache");
+        assert!(snap.currency_rates_live, "legacy snapshots default currency_rates_live=true");
         assert!(snap.currency_icons.is_empty());
         assert!(snap.exchange_items["divine orb"].image_url.is_none());
         assert!(snap.uniques["headhunter"][0].image_url.is_none());
@@ -1370,6 +1409,7 @@ mod tests {
             fetched_epoch: 1000,
             divine_ex_rate: 280.0,
             chaos_ex_rate: 9.5,
+            currency_rates_live: true,
             ..Default::default()
         };
         stale.exchange_items.insert(
@@ -1415,8 +1455,85 @@ mod tests {
             },
         );
         let refreshed = std::collections::HashSet::from(["Currency"]);
-        merge_partial_stale_fallback(&mut snap_ninja_only, &stale, true, 1, &refreshed, 0, 5);
+        finalize_snapshot_rates_and_merge(
+            &mut snap_ninja_only,
+            Some(&stale),
+            true,
+            1,
+            &refreshed,
+            0,
+            5,
+        );
+        assert!(snap_ninja_only.currency_rates_live);
         assert!((snap_ninja_only.divine_ex_rate - 300.0).abs() < 1e-9);
         assert!(snap_ninja_only.uniques.contains_key("headhunter"));
+
+        // Simulate poe.ninja Currency outage with NO stale fallback -> fabricated 100/3 marked NOT live
+        let mut snap_no_currency = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 3000,
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        let empty_refreshed = std::collections::HashSet::new();
+        finalize_snapshot_rates_and_merge(
+            &mut snap_no_currency,
+            None,
+            false,
+            0,
+            &empty_refreshed,
+            10,
+            0,
+        );
+        assert!(!snap_no_currency.currency_rates_live);
+        assert!((snap_no_currency.divine_ex_rate - 100.0).abs() < 1e-9);
+        assert!((snap_no_currency.chaos_ex_rate - 3.0).abs() < 1e-9);
+
+        // Second consecutive poe.ninja outage with non-live stale fallback MUST stay non-live
+        let mut snap_still_no_currency = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 4000,
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        finalize_snapshot_rates_and_merge(
+            &mut snap_still_no_currency,
+            Some(&snap_no_currency),
+            false,
+            0,
+            &empty_refreshed,
+            10,
+            0,
+        );
+        assert!(!snap_still_no_currency.currency_rates_live);
+
+        // poe.ninja outage WITH a live stale fallback preserves real rates and stays live
+        let mut snap_from_live_stale = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 5000,
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        finalize_snapshot_rates_and_merge(
+            &mut snap_from_live_stale,
+            Some(&stale),
+            false,
+            0,
+            &empty_refreshed,
+            10,
+            0,
+        );
+        assert!(snap_from_live_stale.currency_rates_live);
+        assert!((snap_from_live_stale.divine_ex_rate - 280.0).abs() < 1e-9);
+        assert!((snap_from_live_stale.chaos_ex_rate - 9.5).abs() < 1e-9);
     }
 }

@@ -348,8 +348,8 @@ pub enum FetchedGuide {
     PobCode { source_url: String, code: String },
 }
 
-fn read_cached_guide(src: &str) -> Option<(ParsedGuide, bool)> {
-    let cfile = cache_dir().join("guides").join(cache_key(src));
+fn read_cached_guide_in(base_cache_dir: &Path, src: &str) -> Option<(ParsedGuide, bool)> {
+    let cfile = base_cache_dir.join("guides").join(cache_key(src));
     if !cfile.exists() {
         return None;
     }
@@ -367,17 +367,21 @@ fn read_cached_guide(src: &str) -> Option<(ParsedGuide, bool)> {
     }
 }
 
-pub fn cache_parsed_guide(source: &str, parsed: &ParsedGuide) {
+fn cache_parsed_guide_in(base_cache_dir: &Path, source: &str, parsed: &ParsedGuide) {
     let src = source.trim();
     if src.is_empty() || !guide_has_content(parsed) {
         return;
     }
-    let cdir = cache_dir().join("guides");
+    let cdir = base_cache_dir.join("guides");
     let cfile = cdir.join(cache_key(src));
     let _ = fs::create_dir_all(&cdir);
     if let Ok(s) = serde_json::to_string(parsed) {
         let _ = atomic_write_file(&cfile, &s);
     }
+}
+
+pub fn cache_parsed_guide(source: &str, parsed: &ParsedGuide) {
+    cache_parsed_guide_in(&cache_dir(), source, parsed);
 }
 
 #[allow(dead_code)]
@@ -398,12 +402,53 @@ pub fn provider_for_pob_source(source_url: &str) -> &'static str {
 }
 
 fn is_raw_pob_share_code(src: &str) -> bool {
-    !src.contains("://") && !src.starts_with("~/") && !src.starts_with('/') && src.len() > 60
+    let trimmed = src.trim();
+    if trimmed.contains("://")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('<')
+        || trimmed.starts_with('{')
+    {
+        return false;
+    }
+    let mut b64_len = 0usize;
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'=') {
+            b64_len += 1;
+        } else if matches!(b, b'\r' | b'\n') {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    b64_len > 60
 }
 
-/// Checks ONLY local files, fresh disk cache, or raw PoB share codes — NEVER calls `curl`.
-/// Returns `None` whenever a remote HTTP download (or stale-cache refresh) is required.
-pub fn try_load_cached_or_local_guide(source: &str) -> Option<FetchedGuide> {
+fn parse_pob_site_response(
+    src: &str,
+    provider: &str,
+    code: u16,
+    body: &str,
+) -> Result<FetchedGuide> {
+    let trimmed = body.trim();
+    if code != 200 || trimmed.is_empty() {
+        return Err(anyhow!("Failed to fetch {provider} build (HTTP {code})"));
+    }
+    if trimmed.starts_with("<?xml") || trimmed.starts_with("<PathOfBuilding") {
+        parse_pob_xml_guide(trimmed, src, provider).map(FetchedGuide::Parsed)
+    } else if is_raw_pob_share_code(trimmed) {
+        Ok(FetchedGuide::PobCode {
+            source_url: src.to_string(),
+            code: trimmed.to_string(),
+        })
+    } else {
+        Err(anyhow!(
+            "{provider} returned non-PoB content (possible HTML/Cloudflare interstitial)"
+        ))
+    }
+}
+
+fn try_load_cached_or_local_guide_in(base_cache_dir: &Path, source: &str) -> Option<FetchedGuide> {
     let src = source.trim();
     if src.is_empty() {
         return None;
@@ -428,7 +473,7 @@ pub fn try_load_cached_or_local_guide(source: &str) -> Option<FetchedGuide> {
     }
 
     // 2. Fresh disk cache (< 24h TTL)
-    if let Some((parsed, true)) = read_cached_guide(src) {
+    if let Some((parsed, true)) = read_cached_guide_in(base_cache_dir, src) {
         return Some(FetchedGuide::Parsed(parsed));
     }
 
@@ -443,12 +488,21 @@ pub fn try_load_cached_or_local_guide(source: &str) -> Option<FetchedGuide> {
     None
 }
 
-/// Performs ALL network HTTP (`curl`) and local file I/O completely unlocked for EVERY guide
-/// provider (Maxroll, Mobalytics, pobb.in, poe.ninja, poe2db.tw, pob.codes, pastebin.com,
-/// local `.xml`/`.build`, raw PoB share codes).
-/// Returns `Parsed(g)` when parsed directly or `PobCode { source_url, code }` when a fast
-/// `<5 ms` LuaJIT `decode_pob_code` step is required.
-pub fn fetch_guide_unlocked(source: &str, force_refresh: bool) -> Result<FetchedGuide> {
+/// Checks ONLY local files, fresh disk cache, or raw PoB share codes — NEVER calls `curl`.
+/// Returns `None` whenever a remote HTTP download (or stale-cache refresh) is required.
+pub fn try_load_cached_or_local_guide(source: &str) -> Option<FetchedGuide> {
+    try_load_cached_or_local_guide_in(&cache_dir(), source)
+}
+
+fn fetch_guide_unlocked_with<H>(
+    base_cache_dir: &Path,
+    source: &str,
+    force_refresh: bool,
+    mut http_fetch: H,
+) -> Result<FetchedGuide>
+where
+    H: FnMut(&str) -> Result<(u16, String)>,
+{
     let src = source.trim();
     if src.is_empty() {
         return Err(anyhow!("empty guide source"));
@@ -475,7 +529,7 @@ pub fn fetch_guide_unlocked(source: &str, force_refresh: bool) -> Result<Fetched
     // Check disk cache for remote URLs / cached codes (24h TTL, fallback to stale on offline error)
     let mut stale_fallback: Option<ParsedGuide> = None;
     if !force_refresh
-        && let Some((parsed, fresh)) = read_cached_guide(src)
+        && let Some((parsed, fresh)) = read_cached_guide_in(base_cache_dir, src)
     {
         if fresh {
             return Ok(FetchedGuide::Parsed(parsed));
@@ -490,23 +544,11 @@ pub fn fetch_guide_unlocked(source: &str, force_refresh: bool) -> Result<Fetched
         {
             fetch_maxroll_guide(&parsed_url, src).map(FetchedGuide::Parsed)
         } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url_parsed(&parsed_url) {
-            http_get(&raw_url, &[]).and_then(|(code, body)| {
-                let trimmed = body.trim();
-                if code != 200 || trimmed.is_empty() {
-                    return Err(anyhow!("Failed to fetch {provider} build (HTTP {code})"));
-                }
-                if trimmed.starts_with("<?xml") || trimmed.starts_with("<PathOfBuilding") {
-                    parse_pob_xml_guide(trimmed, src, &provider).map(FetchedGuide::Parsed)
-                } else {
-                    Ok(FetchedGuide::PobCode {
-                        source_url: src.to_string(),
-                        code: trimmed.to_string(),
-                    })
-                }
-            })
+            http_fetch(&raw_url)
+                .and_then(|(code, body)| parse_pob_site_response(src, &provider, code, &body))
         } else if parsed_url.host == "mobalytics.gg" {
             let safe_url = format!("https://mobalytics.gg{}", parsed_url.path);
-            http_get(&safe_url, &[]).and_then(|(code, body)| {
+            http_fetch(&safe_url).and_then(|(code, body)| {
                 if code == 200 {
                     try_parse_mobalytics_html(&body, src)
                         .map(FetchedGuide::Parsed)
@@ -547,30 +589,45 @@ pub fn fetch_guide_unlocked(source: &str, force_refresh: bool) -> Result<Fetched
     };
 
     if let FetchedGuide::Parsed(ref parsed) = fetched {
-        cache_parsed_guide(src, parsed);
+        cache_parsed_guide_in(base_cache_dir, src, parsed);
     }
     Ok(fetched)
 }
 
+/// Performs ALL network HTTP (`curl`) and local file I/O completely unlocked for EVERY guide
+/// provider (Maxroll, Mobalytics, pobb.in, poe.ninja, poe2db.tw, pob.codes, pastebin.com,
+/// local `.xml`/`.build`, raw PoB share codes).
+/// Returns `Parsed(g)` when parsed directly or `PobCode { source_url, code }` when a fast
+/// `<5 ms` LuaJIT `decode_pob_code` step is required.
+pub fn fetch_guide_unlocked(source: &str, force_refresh: bool) -> Result<FetchedGuide> {
+    fetch_guide_unlocked_with(&cache_dir(), source, force_refresh, |url| http_get(url, &[]))
+}
+
 #[allow(dead_code)]
-pub fn load_guide<F>(source: &str, force_refresh: bool, mut decode_pob: F) -> Result<ParsedGuide>
+fn load_guide_in<F>(
+    base_cache_dir: &Path,
+    source: &str,
+    force_refresh: bool,
+    mut decode_pob: F,
+) -> Result<ParsedGuide>
 where
     F: FnMut(&str) -> Result<String>,
 {
     let src = source.trim();
-    match fetch_guide_unlocked(src, force_refresh)? {
+    match fetch_guide_unlocked_with(base_cache_dir, src, force_refresh, |url| http_get(url, &[]))?
+    {
         FetchedGuide::Parsed(parsed) => Ok(parsed),
         FetchedGuide::PobCode { source_url, code } => {
             let provider = provider_for_pob_source(&source_url);
             match decode_pob(&code).and_then(|xml| parse_pob_xml_guide(&xml, &source_url, provider))
             {
                 Ok(parsed) => {
-                    cache_parsed_guide(src, &parsed);
+                    cache_parsed_guide_in(base_cache_dir, src, &parsed);
                     Ok(parsed)
                 }
                 Err(e) => {
                     if !force_refresh
-                        && let Some((stale, _)) = read_cached_guide(src)
+                        && let Some((stale, _)) = read_cached_guide_in(base_cache_dir, src)
                     {
                         eprintln!("Warning: guide refresh failed ({e}); using cached guide");
                         return Ok(stale);
@@ -580,6 +637,14 @@ where
             }
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn load_guide<F>(source: &str, force_refresh: bool, decode_pob: F) -> Result<ParsedGuide>
+where
+    F: FnMut(&str) -> Result<String>,
+{
+    load_guide_in(&cache_dir(), source, force_refresh, decode_pob)
 }
 
 fn resolve_pob_site_raw_url_parsed(u: &ParsedAllowedUrl) -> Option<(String, String)> {
@@ -869,7 +934,7 @@ fn normalize_maxroll_slot(slot: &str) -> String {
         "BodyArmour" | "Body Armour" => "Body Armour",
         "Weapon" | "Weapon1" | "Weapon 1" => "Weapon 1",
         "Offhand" | "Weapon2" | "Weapon 2" => "Weapon 2",
-        "Ring" | "Ring1" | "Ring2" | "Ring 1" | "Ring 2" => "Ring",
+        "Ring" | "Ring1" | "Ring2" | "Ring3" | "Ring 1" | "Ring 2" | "Ring 3" => "Ring",
         "Amulet" => "Amulet",
         "Belt" => "Belt",
         "Gloves" => "Gloves",
@@ -2367,23 +2432,34 @@ Item Level: 75
 
     #[test]
     fn try_load_cached_or_local_guide_never_fetches_remote_and_handles_local_and_pob_code() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "poe2_wave3_guide_cache_{}_{}",
+            std::process::id(),
+            GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_cache);
+
         // Uncached remote URLs must immediately return None without hitting the network.
-        assert!(try_load_cached_or_local_guide("https://pobb.in/uncached_wave2_test_id").is_none());
         assert!(
-            try_load_cached_or_local_guide("https://maxroll.gg/poe2/planner/uncachedwave2test")
+            try_load_cached_or_local_guide_in(&tmp_cache, "https://pobb.in/uncached_wave2_test_id")
                 .is_none()
         );
-        assert!(try_load_cached_or_local_guide("   ").is_none());
+        assert!(
+            try_load_cached_or_local_guide_in(
+                &tmp_cache,
+                "https://maxroll.gg/poe2/planner/uncachedwave2test"
+            )
+            .is_none()
+        );
+        assert!(try_load_cached_or_local_guide_in(&tmp_cache, "   ").is_none());
 
         // Raw PoB share codes (>60 chars) return FetchedGuide::PobCode without any network I/O.
         let fake_code = format!(
             "eNrtW21v2zYQ_wave2_test_{}_fake_poe2_pob_share_code_longer_than_sixty_chars",
             std::process::id()
         );
-        let fake_cache_file = cache_dir().join("guides").join(cache_key(&fake_code));
-        let _ = fs::remove_file(&fake_cache_file);
 
-        match try_load_cached_or_local_guide(&fake_code) {
+        match try_load_cached_or_local_guide_in(&tmp_cache, &fake_code) {
             Some(FetchedGuide::PobCode { source_url, code }) => {
                 assert_eq!(source_url, "pob-code");
                 assert_eq!(code, fake_code);
@@ -2392,29 +2468,30 @@ Item Level: 75
         }
 
         // Local XML file loads directly as FetchedGuide::Parsed via both helpers.
-        let tmp = std::env::temp_dir().join(format!(
-            "poe2_wave2_local_guide_{}.xml",
-            std::process::id()
-        ));
+        let tmp = tmp_cache.join("local_guide.xml");
         let xml = r#"<PathOfBuilding2><Build className="Monk" ascendClassName="Invoker"/><Tree><Spec title="Endgame" nodes="1,2,3"/></Tree></PathOfBuilding2>"#;
         fs::write(&tmp, xml).unwrap();
         let path_str = tmp.to_string_lossy().to_string();
 
-        match try_load_cached_or_local_guide(&path_str) {
+        match try_load_cached_or_local_guide_in(&tmp_cache, &path_str) {
             Some(FetchedGuide::Parsed(g)) => {
                 assert_eq!(g.title, "Monk (Invoker)");
                 assert_eq!(g.stages[0].passive_order, vec![1, 2, 3]);
             }
             other => panic!("expected FetchedGuide::Parsed from local file, got {other:?}"),
         }
-        match fetch_guide_unlocked(&path_str, true).unwrap() {
+        match fetch_guide_unlocked_with(&tmp_cache, &path_str, true, |_| {
+            panic!("local file must not invoke http_fetch")
+        })
+        .unwrap()
+        {
             FetchedGuide::Parsed(g) => assert_eq!(g.title, "Monk (Invoker)"),
             other => panic!("expected FetchedGuide::Parsed from fetch_guide_unlocked, got {other:?}"),
         }
-        let _ = fs::remove_file(&tmp);
 
-        // Thin load_guide wrapper decodes raw PoB codes via callback and caches the result.
-        let decoded = load_guide(&fake_code, true, |c| {
+        // Thin load_guide wrapper decodes raw PoB codes via callback and caches the result
+        // in the isolated temp cache dir (safe in read-only HOME Nix sandboxes).
+        let decoded = load_guide_in(&tmp_cache, &fake_code, true, |c| {
             assert_eq!(c, fake_code);
             Ok(xml.to_string())
         })
@@ -2424,10 +2501,86 @@ Item Level: 75
         assert_eq!(decoded.provider, "PoB Code");
 
         // Fresh disk cache hit returns FetchedGuide::Parsed immediately without curl or decode.
-        match try_load_cached_or_local_guide(&fake_code) {
+        match try_load_cached_or_local_guide_in(&tmp_cache, &fake_code) {
             Some(FetchedGuide::Parsed(g)) => assert_eq!(g.title, "Monk (Invoker)"),
             other => panic!("expected fresh cached FetchedGuide::Parsed, got {other:?}"),
         }
-        let _ = fs::remove_file(&fake_cache_file);
+        let _ = fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[test]
+    fn pob_site_interstitial_html_rejected_and_falls_back_to_stale_cache() {
+        let cf_html = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Checking your browser before accessing pobb.in...</body></html>";
+        assert!(!is_raw_pob_share_code(cf_html));
+        assert!(!is_raw_pob_share_code(
+            r#"{"error":"rate limit exceeded, please retry later in a few minutes"}"#
+        ));
+        let valid_code =
+            "eNrtW21v2zYQ_valid_base64_url_safe_code_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_==";
+        assert!(is_raw_pob_share_code(valid_code));
+
+        let url = "https://pobb.in/abc123XYZ";
+        // Direct interstitial response fails validation instead of returning PobCode.
+        assert!(parse_pob_site_response(url, "pobb.in", 200, cf_html).is_err());
+        match parse_pob_site_response(url, "pobb.in", 200, valid_code).unwrap() {
+            FetchedGuide::PobCode { source_url, code } => {
+                assert_eq!(source_url, url);
+                assert_eq!(code, valid_code);
+            }
+            other => panic!("expected PobCode, got {other:?}"),
+        }
+
+        // With a stale disk cache entry, an HTTP 200 Cloudflare interstitial falls back cleanly
+        // to the stale cached guide!
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "poe2_wave3_stale_cf_{}_{}",
+            std::process::id(),
+            GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_cache);
+        let stale_guide = ParsedGuide {
+            title: "Cached Stale Titan".to_string(),
+            provider: "pobb.in".to_string(),
+            source_url: url.to_string(),
+            stages: vec![ParsedGuideStage {
+                name: "Endgame".to_string(),
+                min_level: 65,
+                max_level: 100,
+                passive_order: vec![101, 202],
+                skill_groups: Vec::new(),
+                slot_affixes: HashMap::new(),
+                notes: Vec::new(),
+            }],
+        };
+        cache_parsed_guide_in(&tmp_cache, url, &stale_guide);
+        // Backdate cache file by 48 hours so it is stale (> 24h TTL).
+        let cfile = tmp_cache.join("guides").join(cache_key(url));
+        let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+        File::options()
+            .write(true)
+            .open(&cfile)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let fetched = fetch_guide_unlocked_with(&tmp_cache, url, false, |_raw_url| {
+            Ok((200, cf_html.to_string()))
+        })
+        .unwrap();
+        match fetched {
+            FetchedGuide::Parsed(g) => assert_eq!(g.title, "Cached Stale Titan"),
+            other => panic!("expected stale fallback ParsedGuide, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[test]
+    fn normalize_maxroll_slot_maps_ring3_to_ring() {
+        assert_eq!(normalize_maxroll_slot("Ring1"), "Ring");
+        assert_eq!(normalize_maxroll_slot("Ring2"), "Ring");
+        assert_eq!(normalize_maxroll_slot("Ring3"), "Ring");
+        assert_eq!(normalize_maxroll_slot("Ring 1"), "Ring");
+        assert_eq!(normalize_maxroll_slot("Ring 2"), "Ring");
+        assert_eq!(normalize_maxroll_slot("Ring 3"), "Ring");
     }
 }

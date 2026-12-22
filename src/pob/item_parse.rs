@@ -250,36 +250,75 @@ fn classify_potential_item(item_class_low: &str) -> Option<PotentialClass> {
     None
 }
 
+fn has_whole_phrase(haystack: &str, phrase: &str) -> bool {
+    let h = haystack.as_bytes();
+    let plen = phrase.len();
+    if plen == 0 || plen > h.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !h[idx - 1].is_ascii_alphanumeric();
+        let right_idx = idx + plen;
+        let right_ok = right_idx == h.len() || !h[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<PotentialClass> {
     if !header.item_class.is_empty() {
         return classify_potential_item(&header.item_class.to_lowercase());
     }
 
     // Fallback when `Item Class:` is absent (e.g., Trade Page Ranker scrapes):
-    // inspect base name and native property lines.
+    // inspect base name and native property lines using whole-word exclusion matching
+    // so names like "Dualstring Bow", "Ringmail", "Flaring", or "Wandering" are never
+    // falsely rejected as Rings/Wands.
     let base_low = if !header.base.is_empty() {
         header.base.to_lowercase()
     } else {
         header.name.to_lowercase()
     };
-    let is_caster_staff = base_low.contains("staff")
-        && !base_low.contains("quarterstaff")
-        && !base_low.contains("warstaff");
-    if is_caster_staff
-        || base_low.contains("ring")
-        || base_low.contains("amulet")
-        || base_low.contains("belt")
-        || base_low.contains("wand")
-        || base_low.contains("sceptre")
-        || base_low.contains("quiver")
-        || base_low.contains("flask")
-        || base_low.contains("charm")
-        || base_low.contains("jewel")
-        || base_low.contains("waystone")
-        || base_low.contains("tablet")
-        || base_low.contains("rune")
-        || base_low.contains("soul core")
-        || base_low.contains("idol")
+    const EXCLUDED_BASE_PHRASES: &[&str] = &[
+        "staff",
+        "staves",
+        "ring",
+        "rings",
+        "amulet",
+        "amulets",
+        "belt",
+        "belts",
+        "wand",
+        "wands",
+        "sceptre",
+        "sceptres",
+        "quiver",
+        "quivers",
+        "flask",
+        "flasks",
+        "charm",
+        "charms",
+        "jewel",
+        "jewels",
+        "waystone",
+        "waystones",
+        "tablet",
+        "tablets",
+        "rune",
+        "runes",
+        "soul core",
+        "soul cores",
+        "idol",
+        "idols",
+    ];
+    if EXCLUDED_BASE_PHRASES
+        .iter()
+        .any(|p| has_whole_phrase(&base_low, p))
     {
         return None;
     }
@@ -813,5 +852,63 @@ Item Level: 60
         assert!(lv40.contains("18% increased Physical Damage (rune)"));
         let (lv55, _) = normalize_item_potential_for_level(base_weapon, Some(55)).unwrap();
         assert!(lv55.contains("20% increased Physical Damage (rune)"));
+    }
+
+    #[test]
+    fn infer_potential_class_whole_word_does_not_exclude_dualstring_bow_or_ringmail() {
+        let dualstring = r#"Rarity: Rare
+Storm Volley
+Dualstring Bow
+--------
+Physical Damage: 85-160
+Attacks per Second: 1.20
+--------
+Sockets: S S
+--------
+Item Level: 70
+--------
+110% increased Physical Damage"#;
+        let (norm_bow, label_bow) =
+            normalize_item_potential_for_level(dualstring, Some(70)).expect("Dualstring Bow must normalize");
+        assert_eq!(label_bow, "Q20 + 2× Iron Rune");
+        assert!(norm_bow.contains("Quality: +20% (augmented)"));
+        assert!(norm_bow.contains("40% increased Physical Damage (rune)"));
+
+        let ringmail = r#"Rarity: Rare
+Iron Guard
+Ringmail Armour
+--------
+Armour: 240
+--------
+Sockets: S
+--------
+Item Level: 60
+--------
++85 to maximum Life"#;
+        let (norm_arm, label_arm) =
+            normalize_item_potential_for_level(ringmail, Some(60)).expect("Ringmail must normalize");
+        assert_eq!(label_arm, "Q20 + 1× Iron Rune");
+        assert!(norm_arm.contains("20% increased Armour, Evasion and Energy Shield (rune)"));
+
+        let wandering_plate = r#"Rarity: Rare
+Wandering Shell
+Flaring Plate
+--------
+Armour: 300
+--------
+Item Level: 65
+--------
++90 to maximum Life"#;
+        let (_, label_plate) = normalize_item_potential_for_level(wandering_plate, Some(65))
+            .expect("Wandering/Flaring armour must normalize");
+        assert_eq!(label_plate, "Q20");
+
+        // Actual Rings, Wands, and Caster Staves without Item Class must still be excluded
+        let real_ring = "Rarity: Rare\nDoom Band\nIron Ring\n--------\n+50 to maximum Life";
+        assert!(normalize_item_potential(real_ring).is_none());
+        let real_wand = "Rarity: Rare\nBlight Branch\nAttuned Wand\n--------\n+50% increased Spell Damage";
+        assert!(normalize_item_potential(real_wand).is_none());
+        let caster_staff = "Rarity: Rare\nRuin Pillar\nChiming Staff\n--------\n+80% increased Spell Damage";
+        assert!(normalize_item_potential(caster_staff).is_none());
     }
 }

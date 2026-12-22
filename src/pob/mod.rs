@@ -562,15 +562,32 @@ impl PobEngine {
         let parsed = match fetched {
             FetchedGuide::Parsed(g) => g,
             FetchedGuide::PobCode { source_url, code } => {
-                let res = self.rpc("decode_pob_code", json!({ "code": code }))?;
-                let xml = res
-                    .get("xml")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))?;
-                let provider = provider_for_pob_source(&source_url);
-                let parsed = parse_pob_xml_guide(xml, &source_url, provider)?;
-                cache_parsed_guide(trimmed, &parsed);
-                parsed
+                let decoded_res = self
+                    .rpc("decode_pob_code", json!({ "code": code }))
+                    .and_then(|res| {
+                        let xml = res
+                            .get("xml")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))?;
+                        let provider = provider_for_pob_source(&source_url);
+                        parse_pob_xml_guide(xml, &source_url, provider)
+                    });
+                match decoded_res {
+                    Ok(parsed) => {
+                        cache_parsed_guide(trimmed, &parsed);
+                        parsed
+                    }
+                    Err(e) => {
+                        if let Some(cached) = read_cached_guide_fallback(trimmed) {
+                            eprintln!(
+                                "Warning: PoB code guide decode/parse failed ({e}); falling back to cached guide"
+                            );
+                            cached
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
             }
         };
 
@@ -822,15 +839,29 @@ impl PobEngine {
         }))
     }
 
+    fn make_error_result(&self, item_text: &str, err_msg: String) -> ComparisonResult {
+        ComparisonResult {
+            ok: false,
+            error: Some(err_msg),
+            timestamp: now_epoch_f64(),
+            build_file: self
+                .loaded_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            build_name: self.active_build_name(),
+            character: self.character.clone(),
+            item_header: parse_item_header(item_text),
+            candidate_raw: item_text.to_string(),
+            sync_info: self.sync_info(),
+            ..Default::default()
+        }
+    }
+
     pub fn compare(&mut self, item_text: &str) -> ComparisonResult {
         match self.compare_inner(item_text, true, true) {
             Ok(res) => res,
-            Err(e) => ComparisonResult {
-                ok: false,
-                error: Some(e.to_string()),
-                sync_info: self.sync_info(),
-                ..Default::default()
-            },
+            Err(e) => self.make_error_result(item_text, e.to_string()),
         }
     }
 
@@ -849,9 +880,18 @@ impl PobEngine {
         if items.is_empty() {
             return Vec::new();
         }
-        let make_err = |msg: String, sync_info: &SyncInfo| ComparisonResult {
+        let make_err = |raw: &str,
+                        msg: String,
+                        build_file: &str,
+                        build_name: &str,
+                        sync_info: &SyncInfo| ComparisonResult {
             ok: false,
             error: Some(msg),
+            timestamp: now_epoch_f64(),
+            build_file: build_file.to_string(),
+            build_name: build_name.to_string(),
+            item_header: parse_item_header(raw),
+            candidate_raw: raw.to_string(),
             sync_info: sync_info.clone(),
             ..Default::default()
         };
@@ -860,9 +900,15 @@ impl PobEngine {
             Ok(v) => v,
             Err(e) => {
                 let si = self.sync_info();
+                let bf = self
+                    .loaded_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let bn = self.active_build_name();
                 return items
                     .iter()
-                    .map(|_| make_err(e.to_string(), &si))
+                    .map(|raw| make_err(raw, e.to_string(), &bf, &bn, &si))
                     .collect();
             }
         };
@@ -888,7 +934,10 @@ impl PobEngine {
         for (idx, raw) in items.iter().enumerate() {
             if is_unidentified_item(raw) {
                 results[idx] = Some(make_err(
+                    raw,
                     "Unidentified item — identify it in-game before comparing".to_string(),
+                    &build_file,
+                    &build_name,
                     &sync_info,
                 ));
                 continue;
@@ -997,7 +1046,13 @@ impl PobEngine {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("batch item compare failed")
                                         .to_string();
-                                    results[*orig_idx] = Some(make_err(emsg, &sync_info));
+                                    results[*orig_idx] = Some(make_err(
+                                        &items[*orig_idx],
+                                        emsg,
+                                        &build_file,
+                                        &build_name,
+                                        &sync_info,
+                                    ));
                                     continue;
                                 }
                                 match self.build_comparison_from_raw(
@@ -1019,8 +1074,13 @@ impl PobEngine {
                                         results[*orig_idx] = Some(res);
                                     }
                                     Err(e) => {
-                                        results[*orig_idx] =
-                                            Some(make_err(e.to_string(), &sync_info));
+                                        results[*orig_idx] = Some(make_err(
+                                            &items[*orig_idx],
+                                            e.to_string(),
+                                            &build_file,
+                                            &build_name,
+                                            &sync_info,
+                                        ));
                                     }
                                 }
                             }
@@ -1028,7 +1088,13 @@ impl PobEngine {
                             let emsg =
                                 "compare_batch_raw returned unexpected result count".to_string();
                             for (orig_idx, _, _) in chunk {
-                                results[*orig_idx] = Some(make_err(emsg.clone(), &sync_info));
+                                results[*orig_idx] = Some(make_err(
+                                    &items[*orig_idx],
+                                    emsg.clone(),
+                                    &build_file,
+                                    &build_name,
+                                    &sync_info,
+                                ));
                             }
                         }
                     }
@@ -1039,7 +1105,13 @@ impl PobEngine {
                             fallback_sequential = true;
                         } else {
                             for (orig_idx, _, _) in chunk {
-                                results[*orig_idx] = Some(make_err(emsg.clone(), &sync_info));
+                                results[*orig_idx] = Some(make_err(
+                                    &items[*orig_idx],
+                                    emsg.clone(),
+                                    &build_file,
+                                    &build_name,
+                                    &sync_info,
+                                ));
                             }
                         }
                     }
@@ -1077,12 +1149,24 @@ impl PobEngine {
                                     results[*orig_idx] = Some(res);
                                 }
                                 Err(e) => {
-                                    results[*orig_idx] = Some(make_err(e.to_string(), &sync_info));
+                                    results[*orig_idx] = Some(make_err(
+                                        &items[*orig_idx],
+                                        e.to_string(),
+                                        &build_file,
+                                        &build_name,
+                                        &sync_info,
+                                    ));
                                 }
                             }
                         }
                         Err(e) => {
-                            results[*orig_idx] = Some(make_err(e.to_string(), &sync_info));
+                            results[*orig_idx] = Some(make_err(
+                                &items[*orig_idx],
+                                e.to_string(),
+                                &build_file,
+                                &build_name,
+                                &sync_info,
+                            ));
                         }
                     }
                 }
@@ -1091,7 +1175,18 @@ impl PobEngine {
 
         results
             .into_iter()
-            .map(|opt| opt.unwrap_or_else(|| make_err("cancelled".to_string(), &sync_info)))
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.unwrap_or_else(|| {
+                    make_err(
+                        &items[i],
+                        "cancelled".to_string(),
+                        &build_file,
+                        &build_name,
+                        &sync_info,
+                    )
+                })
+            })
             .collect()
     }
 
@@ -1792,4 +1887,194 @@ fn now_epoch_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn guide_cache_key(source: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in source.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}.json")
+}
+
+/// Reads any existing disk-cached guide (even if stale past the 24h TTL) matching
+/// `crate::guide::cache_parsed_guide`'s exact path & content check, so PoB code decode/parse
+/// failures (e.g. HTTP 200 Cloudflare interstitial) never wipe a working cached guide.
+fn read_cached_guide_fallback(src: &str) -> Option<ParsedGuide> {
+    let cfile = crate::config::cache_dir()
+        .join("guides")
+        .join(guide_cache_key(src));
+    let raw = fs::read_to_string(&cfile).ok()?;
+    let parsed = serde_json::from_str::<ParsedGuide>(&raw).ok()?;
+    let has_content = parsed.stages.iter().any(|s| {
+        !s.passive_order.is_empty() || !s.skill_groups.is_empty() || !s.slot_affixes.is_empty()
+    });
+    has_content.then_some(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guide::ParsedGuideStage;
+
+    fn make_stub_engine(loaded_path: Option<PathBuf>, builds_dir: PathBuf) -> PobEngine {
+        let (tx, _rx) = mpsc::channel();
+        let config_mtime = fs::metadata(config_path())
+            .and_then(|m| m.modified())
+            .ok();
+        PobEngine {
+            config: AppConfig::default(),
+            config_mtime,
+            pob_dir: PathBuf::from("/nonexistent/pob"),
+            builds_dir,
+            watched_build_dirs: Vec::new(),
+            last_dir_scan: None,
+            settings_xml: PathBuf::from("/nonexistent/Settings.xml"),
+            bridge_lua: PathBuf::from("/nonexistent/pob_bridge.lua"),
+            luajit: "/nonexistent/luajit-test-stub".to_string(),
+            zlib_path: String::new(),
+            state_writer: tx,
+            child: None,
+            stdin: None,
+            stdout_rx: None,
+            stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
+            in_rpc_recovery: false,
+            next_id: 1,
+            loaded_path,
+            loaded_mtime: None,
+            character: CharacterInfo {
+                level: 23,
+                class_name: "Warrior".to_string(),
+                ..Default::default()
+            },
+            snapshot: BuildSnapshotLite::default(),
+            equipped_items: HashMap::new(),
+            last_base_stats: HashMap::new(),
+            encounter_bench: EncounterBench::default(),
+            slot_leverage: HashMap::new(),
+            loaded_guide_src: None,
+            parsed_guide: None,
+            guide_meta_resolved: false,
+            guide_node_meta: HashMap::new(),
+            guide_gem_meta: HashMap::new(),
+            stage_override: None,
+            cached_guide_progress: None,
+            compare_cache: HashMap::new(),
+            cache_tick: 0,
+            resolved_char_name: None,
+            last_sync_epoch: 0,
+            last_sync_status: "Not synced yet".to_string(),
+        }
+    }
+
+    #[test]
+    fn compare_error_result_preserves_candidate_raw_item_header_and_build_file() {
+        let build_path = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
+        let empty_dir = std::env::temp_dir().join(format!(
+            "poe2-overlay-test-empty-builds-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&empty_dir);
+        let mut eng = make_stub_engine(Some(build_path.clone()), empty_dir.clone());
+
+        let unid_shield = "\
+Item Class: Shields
+Rarity: Rare
+Dusk Duty
+Barricade Tower Shield
+--------
+Unidentified";
+        let res = eng.compare(unid_shield);
+        assert!(!res.ok);
+        assert!(res.error.as_deref().unwrap_or("").contains("Unidentified"));
+        assert_eq!(res.candidate_raw, unid_shield);
+        assert_eq!(res.item_header.item_class, "Shields");
+        assert_eq!(res.item_header.rarity, "Rare");
+        assert_eq!(res.item_header.name, "Dusk Duty");
+        assert_eq!(res.item_header.base, "Barricade Tower Shield");
+        assert_eq!(res.build_file, build_path.to_string_lossy());
+        assert_eq!(res.build_name, "The Wall");
+        assert!(res.timestamp > 0.0);
+
+        // Missing-build error path on an identified item must also preserve metadata
+        let id_item = "\
+Item Class: Shields
+Rarity: Rare
+Dusk Duty
+Barricade Tower Shield
+--------
+Armour: 153
+--------
++80 to Armour";
+        let res2 = eng.compare(id_item);
+        assert!(!res2.ok);
+        assert!(res2.error.is_some());
+        assert_eq!(res2.candidate_raw, id_item);
+        assert_eq!(res2.item_header.name, "Dusk Duty");
+        assert_eq!(res2.build_file, build_path.to_string_lossy());
+        assert_eq!(res2.build_name, "The Wall");
+        assert!(res2.timestamp > 0.0);
+
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn apply_fetched_guide_pob_code_falls_back_to_cached_guide_on_decode_error() {
+        let test_src = format!(
+            "https://pobb.in/test-stale-fallback-{}",
+            std::process::id()
+        );
+        let cfile = crate::config::cache_dir()
+            .join("guides")
+            .join(guide_cache_key(&test_src));
+
+        let cached_guide = ParsedGuide {
+            title: "The Wall Warbringer".to_string(),
+            provider: "pobb.in".to_string(),
+            source_url: test_src.clone(),
+            stages: vec![ParsedGuideStage {
+                name: "Act 2".to_string(),
+                min_level: 15,
+                max_level: 30,
+                passive_order: vec![3936, 5710],
+                skill_groups: Vec::new(),
+                slot_affixes: HashMap::new(),
+                notes: Vec::new(),
+            }],
+        };
+        cache_parsed_guide(&test_src, &cached_guide);
+        assert!(cfile.exists(), "cache_parsed_guide should write cache file");
+
+        let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
+        let res = eng.apply_fetched_guide(
+            &test_src,
+            FetchedGuide::PobCode {
+                source_url: test_src.clone(),
+                code: "<html>Cloudflare challenge interstitial</html>".to_string(),
+            },
+        );
+        assert!(
+            res.is_ok(),
+            "expected stale-cache fallback on PobCode decode failure, got: {res:?}"
+        );
+        assert_eq!(eng.loaded_guide_source(), Some(test_src.as_str()));
+        assert_eq!(
+            eng.parsed_guide.as_ref().map(|g| g.title.as_str()),
+            Some("The Wall Warbringer")
+        );
+
+        // Uncached URL with invalid PoB code must still fail
+        let uncached_src = format!("https://pobb.in/test-uncached-{}", std::process::id());
+        let err_res = eng.apply_fetched_guide(
+            &uncached_src,
+            FetchedGuide::PobCode {
+                source_url: uncached_src.clone(),
+                code: "<html>Cloudflare</html>".to_string(),
+            },
+        );
+        assert!(err_res.is_err());
+
+        let _ = fs::remove_file(&cfile);
+    }
 }

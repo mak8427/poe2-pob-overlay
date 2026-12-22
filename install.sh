@@ -125,8 +125,11 @@ rustc_version_ok() {
 }
 
 ensure_cargo_in_path() {
-  if ! rustc_version_ok && [[ -x "$HOME/.cargo/bin/rustc" ]]; then
-    export PATH="$HOME/.cargo/bin:$PATH"
+  if ! rustc_version_ok && [[ -x "$HOME/.cargo/bin/rustc" || -x "$HOME/.cargo/bin/rustup" ]]; then
+    case ":$PATH:" in
+      *":$HOME/.cargo/bin:"*) ;;
+      *) export PATH="$HOME/.cargo/bin:$PATH" ;;
+    esac
   fi
   if ! rustc_version_ok && command -v rustup >/dev/null 2>&1; then
     if RUSTUP_TOOLCHAIN=stable rustc --version >/dev/null 2>&1; then
@@ -247,14 +250,36 @@ detect_pkg_mgr() {
   fi
 }
 
+should_install_distro_rust() {
+  if [[ "$INSTALL_RUSTUP" -eq 1 || "$SKIP_BUILD" -eq 1 ]]; then
+    return 1
+  fi
+  if command -v rustup >/dev/null 2>&1 || [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+    return 1
+  fi
+  ! rustc_version_ok
+}
+
 distro_install_cmd() {
   local mgr="$1"
+  local need_distro_rust=0
+  if should_install_distro_rust; then
+    need_distro_rust=1
+  fi
   case "$mgr" in
     pacman)
-      echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk rust"
+      if [[ "$need_distro_rust" -eq 1 ]]; then
+        echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk rust"
+      else
+        echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk"
+      fi
       ;;
     dnf)
-      echo "sudo dnf install -y luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc cargo rust"
+      if [[ "$need_distro_rust" -eq 1 ]]; then
+        echo "sudo dnf install -y luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc cargo rust"
+      else
+        echo "sudo dnf install -y luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc"
+      fi
       ;;
     rpm-ostree)
       echo "rpm-ostree install luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc  # then reboot, or build inside distrobox/nix"
@@ -263,7 +288,11 @@ distro_install_cmd() {
       echo "sudo apt-get update && sudo apt-get install -y luajit libgtk-4-dev libgtk4-layer-shell-dev wl-clipboard curl zlib1g-dev pkg-config build-essential  # Ubuntu 25.04+/Debian 13; plus Rust >= 1.92 via rustup"
       ;;
     zypper)
-      echo "sudo zypper install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc cargo rust"
+      if [[ "$need_distro_rust" -eq 1 ]]; then
+        echo "sudo zypper install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc cargo rust"
+      else
+        echo "sudo zypper install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc"
+      fi
       ;;
     nix)
       echo "nix run .   # or: nix profile install .  /  nix develop (uses flake.nix)"
@@ -280,7 +309,7 @@ install_system_deps() {
     pacman)
       info "Installing dependencies via pacman..."
       local pkgs=(luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk)
-      if ! rustc_version_ok; then
+      if should_install_distro_rust; then
         pkgs+=(rust)
       fi
       local flags=(--needed)
@@ -300,7 +329,7 @@ install_system_deps() {
       else
         pkgs+=(zlib-devel)
       fi
-      if ! rustc_version_ok; then
+      if should_install_distro_rust; then
         pkgs+=(cargo rust)
       fi
       sudo dnf install -y "${pkgs[@]}"
@@ -342,7 +371,7 @@ install_system_deps() {
     zypper)
       info "Installing dependencies via zypper (openSUSE)..."
       local pkgs=(luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc)
-      if ! rustc_version_ok; then
+      if should_install_distro_rust; then
         pkgs+=(cargo rust)
       fi
       sudo zypper --non-interactive install "${pkgs[@]}"

@@ -16,9 +16,10 @@ use crate::ui::format::{
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, FlowBox, Grid, Label, Orientation, ProgressBar, SelectionMode,
+    Align, Box as GtkBox, Button, Entry, EventControllerFocus, FlowBox, Grid, Label, Orientation,
+    PolicyType, ProgressBar, ScrolledWindow, SelectionMode,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation) {
@@ -1661,15 +1662,118 @@ fn scaled_min_value(item_value: f64, ratio: f64) -> f64 {
     }
 }
 
+fn format_filter_number(v: f64) -> String {
+    if !v.is_finite() || v < 0.0 {
+        return String::new();
+    }
+    if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn format_min_entry_value(min_value: Option<f64>) -> String {
+    match min_value {
+        Some(v) if v.is_finite() && v >= 0.0 => format_filter_number(v),
+        _ => String::new(),
+    }
+}
+
+fn format_item_roll_suffix(spec: &PriceFilterSpec) -> Option<String> {
+    if !spec.item_value.is_finite() || spec.item_value <= 0.0 {
+        return None;
+    }
+    let num = format_filter_number(spec.item_value);
+    if spec.label.contains('%') {
+        Some(format!("({num}%)"))
+    } else {
+        Some(format!("({num})"))
+    }
+}
+
+fn parse_min_entry_text(text: &str) -> Result<Option<f64>, ()> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('+') || trimmed.starts_with('-') {
+        return Err(());
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+        _ => Err(()),
+    }
+}
+
+/// Applies an editable min-value `Entry` text change into `spec`.
+/// Returns `Ok(true)` when typing a valid number into a disabled row auto-enabled it,
+/// `Ok(false)` on valid update/clear without changing enabled state, or `Err(())` on invalid input.
+fn apply_min_entry_edit(spec: &mut PriceFilterSpec, text: &str) -> Result<bool, ()> {
+    match parse_min_entry_text(text)? {
+        Some(v) => {
+            spec.min_value = Some(v);
+            let auto_enabled = !spec.enabled;
+            if auto_enabled {
+                spec.enabled = true;
+            }
+            Ok(auto_enabled)
+        }
+        None => {
+            spec.min_value = None;
+            Ok(false)
+        }
+    }
+}
+
+/// Recomputes each numeric filter's `min_value` proportionally from `item_value * ratio`
+/// and returns `(filter_index, formatted_entry_text)` pairs for syncing visible `Entry` widgets.
+fn apply_roll_ratio_to_draft(draft: &mut PriceDraft, ratio: f64) -> Vec<(usize, String)> {
+    draft.min_roll_ratio = ratio;
+    let mut updates = Vec::new();
+    for (fi, spec) in draft.filters.iter_mut().enumerate() {
+        if spec.min_value.is_some() && spec.item_value.is_finite() && spec.item_value > 0.0 {
+            let scaled = scaled_min_value(spec.item_value, ratio);
+            spec.min_value = Some(scaled);
+            updates.push((fi, format_min_entry_value(spec.min_value)));
+        }
+    }
+    updates
+}
+
+fn trigger_reprice(
+    ui: &OverlayUi,
+    raw_c: &str,
+    draft_store: &Rc<RefCell<Option<(String, PriceDraft)>>>,
+    fallback_snap: &PriceDraft,
+    persist_prefs: bool,
+) {
+    let options = {
+        let guard = draft_store.borrow();
+        let d = guard
+            .as_ref()
+            .filter(|(stored_raw, _)| stored_raw == raw_c)
+            .map_or(fallback_snap, |(_, d)| d);
+        PriceQueryOptions {
+            same_base: d.same_base,
+            instant_only: d.instant_only,
+            match_corrupted: d.match_corrupted,
+            min_roll_ratio: d.min_roll_ratio,
+            custom_filters: if d.filters.is_empty() {
+                None
+            } else {
+                Some(d.filters.clone())
+            },
+        }
+    };
+    ui.request_price_item(raw_c.to_string(), options, persist_prefs);
+}
+
 fn format_filter_pill_label(f: &PriceFilterSpec) -> String {
     let mark = if f.enabled { "✓" } else { "○" };
     match f.min_value {
         Some(mv) if mv.is_finite() && mv > 0.0 => {
-            if (mv - mv.round()).abs() < 0.05 {
-                format!("{mark} {} ≥ {:.0}", f.label, mv.round())
-            } else {
-                format!("{mark} {} ≥ {mv:.1}", f.label)
-            }
+            format!("{mark} {} ≥ {}", f.label, format_filter_number(mv))
         }
         _ => format!("{mark} {}", f.label),
     }
@@ -2030,7 +2134,9 @@ pub(crate) fn build_price_body(
         }
         inner.append(&lbox);
 
-        if !p.active_filters.is_empty() {
+        let enabled_filters: Vec<&PriceFilterSpec> =
+            p.active_filters.iter().filter(|f| f.enabled).collect();
+        if !enabled_filters.is_empty() {
             inner.append(&section_header("QUERYING MOD FILTERS"));
             let flow = FlowBox::new();
             flow.add_css_class("filter-flow");
@@ -2040,12 +2146,10 @@ pub(crate) fn build_price_body(
             flow.set_column_spacing(4);
             flow.set_min_children_per_line(1);
             flow.set_max_children_per_line(4);
-            for f in &p.active_filters {
+            for f in enabled_filters {
                 let chip = Label::new(Some(&format_filter_pill_label(f)));
                 chip.add_css_class("filter-pill");
-                if f.enabled {
-                    chip.add_css_class("filter-pill-on");
-                }
+                chip.add_css_class("filter-pill-on");
                 flow.insert(&chip, -1);
             }
             inner.append(&flow);
@@ -2348,50 +2452,186 @@ pub(crate) fn build_price_body(
     if show_editor {
         inner.append(&section_header("SEARCH CRITERIA"));
 
-        let mut filter_btns: Vec<Button> = Vec::with_capacity(draft_snap.filters.len());
+        let syncing_entries = Rc::new(Cell::new(false));
+        let mut filter_entries: Vec<Entry> = Vec::with_capacity(draft_snap.filters.len());
         if !draft_snap.filters.is_empty() {
-            let flow = FlowBox::new();
-            flow.add_css_class("filter-flow");
-            flow.set_selection_mode(SelectionMode::None);
-            flow.set_homogeneous(false);
-            flow.set_row_spacing(4);
-            flow.set_column_spacing(4);
-            flow.set_min_children_per_line(1);
-            flow.set_max_children_per_line(4);
+            let filter_scroll = ScrolledWindow::new();
+            filter_scroll.add_css_class("filter-scroll");
+            filter_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+            filter_scroll.set_propagate_natural_height(true);
+            filter_scroll.set_max_content_height(170);
+
+            let filter_list = GtkBox::new(Orientation::Vertical, 2);
+            filter_list.add_css_class("filter-list");
 
             for (i, spec) in draft_snap.filters.iter().enumerate() {
-                let btn = Button::with_label(&format_filter_pill_label(spec));
-                btn.add_css_class("filter-pill");
-                if spec.enabled {
-                    btn.add_css_class("filter-pill-on");
-                }
-                if spec.item_value > 0.0 {
-                    btn.set_tooltip_text(Some(&format!(
-                        "Item value: {} — click to toggle filter",
-                        fmt_num(spec.item_value)
-                    )));
-                }
-                let draft_c = Rc::clone(&draft_store);
-                let raw_c = res.candidate_raw.clone();
-                btn.connect_clicked(move |b| {
-                    let mut guard = draft_c.borrow_mut();
-                    if let Some((stored_raw, d)) = guard.as_mut()
-                        && *stored_raw == raw_c
-                        && let Some(f) = d.filters.get_mut(i)
-                    {
-                        f.enabled = !f.enabled;
-                        b.set_label(&format_filter_pill_label(f));
-                        if f.enabled {
-                            b.add_css_class("filter-pill-on");
-                        } else {
-                            b.remove_css_class("filter-pill-on");
-                        }
-                    }
+                let row = GtkBox::new(Orientation::Horizontal, 5);
+                row.add_css_class("filter-row");
+                row.add_css_class(if spec.enabled {
+                    "filter-row-on"
+                } else {
+                    "filter-row-off"
                 });
-                flow.insert(&btn, -1);
-                filter_btns.push(btn);
+
+                let toggle_btn = Button::with_label(if spec.enabled { "✓" } else { "○" });
+                toggle_btn.add_css_class("filter-toggle");
+                if spec.enabled {
+                    toggle_btn.add_css_class("filter-toggle-on");
+                }
+                toggle_btn.set_valign(Align::Center);
+                toggle_btn.set_tooltip_text(Some("Toggle modifier in Trade search"));
+
+                let mod_lbl = Label::new(Some(&spec.label));
+                mod_lbl.add_css_class("filter-mod-lbl");
+                mod_lbl.set_xalign(0.0);
+                mod_lbl.set_hexpand(true);
+                mod_lbl.set_valign(Align::Center);
+                mod_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                mod_lbl.set_max_width_chars(34);
+                let row_tip = match format_item_roll_suffix(spec) {
+                    Some(roll) => format!("{} {roll} — toggle or edit min roll", spec.label),
+                    None => format!("{} — toggle modifier in Trade search", spec.label),
+                };
+                mod_lbl.set_tooltip_text(Some(&row_tip));
+
+                row.append(&toggle_btn);
+                row.append(&mod_lbl);
+
+                if let Some(roll_txt) = format_item_roll_suffix(spec) {
+                    let roll_lbl = Label::new(Some(&roll_txt));
+                    roll_lbl.add_css_class("filter-roll-lbl");
+                    roll_lbl.set_valign(Align::Center);
+                    row.append(&roll_lbl);
+                }
+
+                let ge_lbl = Label::new(Some("≥"));
+                ge_lbl.add_css_class("filter-ge-lbl");
+                ge_lbl.set_valign(Align::Center);
+                row.append(&ge_lbl);
+
+                let min_entry = Entry::new();
+                min_entry.add_css_class("filter-min-entry");
+                min_entry.set_width_chars(5);
+                min_entry.set_max_width_chars(7);
+                min_entry.set_valign(Align::Center);
+                gtk4::prelude::EntryExt::set_alignment(&min_entry, 1.0);
+                min_entry.set_placeholder_text(Some("any"));
+                min_entry.set_text(&format_min_entry_value(spec.min_value));
+                min_entry.set_tooltip_text(Some(
+                    "Minimum roll value (blank = any roll; press Enter to Re-price)",
+                ));
+                row.append(&min_entry);
+
+                // Downgrade sibling/ancestor widget handles to WeakRef to guarantee zero
+                // GObject reference cycles across Price tab re-renders.
+                let weak_row = row.downgrade();
+                {
+                    let draft_c = Rc::clone(&draft_store);
+                    let raw_c = res.candidate_raw.clone();
+                    let row_w = weak_row.clone();
+                    toggle_btn.connect_clicked(move |b| {
+                        let new_enabled = {
+                            let mut guard = draft_c.borrow_mut();
+                            if let Some((stored_raw, d)) = guard.as_mut()
+                                && *stored_raw == raw_c
+                                && let Some(f) = d.filters.get_mut(i)
+                            {
+                                f.enabled = !f.enabled;
+                                Some(f.enabled)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(enabled) = new_enabled {
+                            b.set_label(if enabled { "✓" } else { "○" });
+                            if enabled {
+                                b.add_css_class("filter-toggle-on");
+                            } else {
+                                b.remove_css_class("filter-toggle-on");
+                            }
+                            if let Some(r) = row_w.upgrade() {
+                                if enabled {
+                                    r.add_css_class("filter-row-on");
+                                    r.remove_css_class("filter-row-off");
+                                } else {
+                                    r.add_css_class("filter-row-off");
+                                    r.remove_css_class("filter-row-on");
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Ensure Wayland layer-shell grants on-demand keyboard input when an Entry focuses.
+                {
+                    let focus_ctrl = EventControllerFocus::new();
+                    let ui_focus = ui.clone();
+                    focus_ctrl.connect_enter(move |_| {
+                        ui_focus.ensure_keyboard_on_demand();
+                    });
+                    min_entry.add_controller(focus_ctrl);
+                }
+
+                {
+                    let draft_c = Rc::clone(&draft_store);
+                    let raw_c = res.candidate_raw.clone();
+                    let sync_flag = Rc::clone(&syncing_entries);
+                    let row_w = weak_row;
+                    let toggle_w = toggle_btn.downgrade();
+                    min_entry.connect_changed(move |entry| {
+                        if sync_flag.get() {
+                            return;
+                        }
+                        let txt = entry.text();
+                        let edit_res = {
+                            let mut guard = draft_c.borrow_mut();
+                            if let Some((stored_raw, d)) = guard.as_mut()
+                                && *stored_raw == raw_c
+                                && let Some(f) = d.filters.get_mut(i)
+                            {
+                                Some(apply_min_entry_edit(f, txt.as_str()))
+                            } else {
+                                None
+                            }
+                        };
+                        match edit_res {
+                            Some(Ok(auto_enabled)) => {
+                                entry.remove_css_class("filter-entry-invalid");
+                                if auto_enabled {
+                                    if let Some(tb) = toggle_w.upgrade() {
+                                        tb.set_label("✓");
+                                        tb.add_css_class("filter-toggle-on");
+                                    }
+                                    if let Some(r) = row_w.upgrade() {
+                                        r.add_css_class("filter-row-on");
+                                        r.remove_css_class("filter-row-off");
+                                    }
+                                }
+                            }
+                            Some(Err(())) => {
+                                entry.add_css_class("filter-entry-invalid");
+                            }
+                            None => {}
+                        }
+                    });
+                }
+
+                {
+                    let ui_c = ui.clone();
+                    let raw_c = res.candidate_raw.clone();
+                    let draft_c = Rc::clone(&draft_store);
+                    let fallback_snap = draft_snap.clone();
+                    min_entry.connect_activate(move |_| {
+                        trigger_reprice(&ui_c, &raw_c, &draft_c, &fallback_snap, show_editor);
+                    });
+                }
+
+                filter_list.append(&row);
+                filter_entries.push(min_entry);
             }
-            inner.append(&flow);
+
+            filter_scroll.set_child(Some(&filter_list));
+            inner.append(&filter_scroll);
         }
 
         // Compact option toggles row: Same Base · Instant Only · Corrupted · Roll 65%/75%/85%
@@ -2509,33 +2749,38 @@ pub(crate) fn build_price_body(
 
         // Downgrade widget handles to WeakRef before moving into signal closures so buttons
         // never create GObject strong reference cycles across Price tab re-renders.
-        let weak_fbtns: Vec<glib::WeakRef<Button>> =
-            filter_btns.iter().map(ObjectExt::downgrade).collect();
+        let weak_entries: Vec<glib::WeakRef<Entry>> =
+            filter_entries.iter().map(ObjectExt::downgrade).collect();
         let weak_rbtns: Vec<glib::WeakRef<Button>> =
             roll_btns.iter().map(|(_, b)| b.downgrade()).collect();
         for (idx, (ratio, rb)) in roll_btns.iter().enumerate() {
             let ratio = *ratio;
             let draft_c = Rc::clone(&draft_store);
             let raw_c = res.candidate_raw.clone();
-            let fbtns_c = weak_fbtns.clone();
+            let entries_c = weak_entries.clone();
             let rbtns_c = weak_rbtns.clone();
+            let sync_flag = Rc::clone(&syncing_entries);
             rb.connect_clicked(move |_| {
-                let mut guard = draft_c.borrow_mut();
-                let Some((stored_raw, d)) = guard.as_mut() else {
-                    return;
+                let updates = {
+                    let mut guard = draft_c.borrow_mut();
+                    let Some((stored_raw, d)) = guard.as_mut() else {
+                        return;
+                    };
+                    if *stored_raw != raw_c {
+                        return;
+                    }
+                    apply_roll_ratio_to_draft(d, ratio)
                 };
-                if *stored_raw != raw_c {
-                    return;
-                }
-                d.min_roll_ratio = ratio;
-                for (fi, spec) in d.filters.iter_mut().enumerate() {
-                    if spec.min_value.is_some() && spec.item_value > 0.0 {
-                        spec.min_value = Some(scaled_min_value(spec.item_value, ratio));
-                    }
-                    if let Some(fb) = fbtns_c.get(fi).and_then(glib::WeakRef::upgrade) {
-                        fb.set_label(&format_filter_pill_label(spec));
+                // Update visible Entry widgets AFTER dropping draft_store borrow and under
+                // sync_flag so connect_changed never recurses or auto-enables disabled rows.
+                sync_flag.set(true);
+                for (fi, txt) in updates {
+                    if let Some(entry) = entries_c.get(fi).and_then(glib::WeakRef::upgrade) {
+                        entry.remove_css_class("filter-entry-invalid");
+                        entry.set_text(&txt);
                     }
                 }
+                sync_flag.set(false);
                 for (ri, wb) in rbtns_c.iter().enumerate() {
                     if let Some(b) = wb.upgrade() {
                         if ri == idx {
@@ -2571,25 +2816,7 @@ pub(crate) fn build_price_body(
         let draft_c = Rc::clone(&draft_store);
         let fallback_snap = draft_snap.clone();
         reprice_btn.connect_clicked(move |_| {
-            let options = {
-                let guard = draft_c.borrow();
-                let d = guard
-                    .as_ref()
-                    .filter(|(stored_raw, _)| *stored_raw == raw_c)
-                    .map_or(&fallback_snap, |(_, d)| d);
-                PriceQueryOptions {
-                    same_base: d.same_base,
-                    instant_only: d.instant_only,
-                    match_corrupted: d.match_corrupted,
-                    min_roll_ratio: d.min_roll_ratio,
-                    custom_filters: if d.filters.is_empty() {
-                        None
-                    } else {
-                        Some(d.filters.clone())
-                    },
-                }
-            };
-            ui_c.request_price_item(raw_c.clone(), options, show_editor);
+            trigger_reprice(&ui_c, &raw_c, &draft_c, &fallback_snap, show_editor);
         });
     }
     act_row.append(&reprice_btn);
@@ -2649,5 +2876,118 @@ pub(crate) fn build_price_body(
         body.append(&inner);
     } else {
         wrap_scroll(body, &inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(label: &str, item_value: f64, min_value: Option<f64>, enabled: bool) -> PriceFilterSpec {
+        PriceFilterSpec {
+            id: format!("stat.{label}"),
+            label: label.to_string(),
+            item_value,
+            min_value,
+            enabled,
+            is_anchor: false,
+        }
+    }
+
+    #[test]
+    fn filter_number_and_roll_suffix_formatting() {
+        assert_eq!(format_min_entry_value(Some(153.0)), "153");
+        assert_eq!(format_min_entry_value(Some(12.5)), "12.5");
+        assert_eq!(format_min_entry_value(Some(0.0)), "0");
+        assert_eq!(format_min_entry_value(None), "");
+        assert_eq!(format_min_entry_value(Some(f64::NAN)), "");
+
+        assert_eq!(
+            format_item_roll_suffix(&spec("Armour", 153.0, Some(114.0), true)).as_deref(),
+            Some("(153)")
+        );
+        assert_eq!(
+            format_item_roll_suffix(&spec("+#% to Cold Resistance", 12.0, Some(9.0), false))
+                .as_deref(),
+            Some("(12%)")
+        );
+        assert_eq!(
+            format_item_roll_suffix(&spec("Attacks per Second", 1.5, Some(1.1), true)).as_deref(),
+            Some("(1.5)")
+        );
+        assert_eq!(
+            format_item_roll_suffix(&spec("Hits cannot be Evaded", 0.0, None, false)),
+            None
+        );
+    }
+
+    #[test]
+    fn min_entry_edit_parses_clears_rejects_bad_and_auto_enables_disabled_rows() {
+        let mut s = spec("+#% to Cold Resistance", 24.0, Some(18.0), false);
+
+        // Typing a valid number into a disabled row auto-enables it and updates min_value.
+        assert_eq!(apply_min_entry_edit(&mut s, "20"), Ok(true));
+        assert!(s.enabled);
+        assert_eq!(s.min_value, Some(20.0));
+
+        // Typing another valid decimal on an already-enabled row keeps enabled without re-flagging.
+        assert_eq!(apply_min_entry_edit(&mut s, "18.5"), Ok(false));
+        assert!(s.enabled);
+        assert_eq!(s.min_value, Some(18.5));
+
+        // Blank clears min_value to None without toggling enabled state.
+        assert_eq!(apply_min_entry_edit(&mut s, "   "), Ok(false));
+        assert!(s.enabled);
+        assert_eq!(s.min_value, None);
+
+        // Invalid / negative / NaN / inf inputs fail and preserve prior min_value.
+        s.min_value = Some(15.0);
+        for bad in ["-5", "+5", "abc", "NaN", "inf"] {
+            assert_eq!(apply_min_entry_edit(&mut s, bad), Err(()), "bad={bad}");
+            assert_eq!(s.min_value, Some(15.0));
+        }
+
+        // Blank on a disabled row keeps it disabled.
+        let mut off = spec("Armour", 153.0, Some(114.0), false);
+        assert_eq!(apply_min_entry_edit(&mut off, ""), Ok(false));
+        assert!(!off.enabled);
+        assert_eq!(off.min_value, None);
+    }
+
+    #[test]
+    fn roll_ratio_recomputes_min_values_without_changing_enabled_state() {
+        let mut draft = PriceDraft {
+            filters: vec![
+                spec("Armour", 200.0, Some(150.0), true),
+                spec("+#% to Cold Resistance", 40.0, Some(30.0), false),
+                spec("Attacks per Second", 1.6, Some(1.2), true),
+                spec("Cleared Filter", 100.0, None, true),
+                spec("Boolean Mod", 0.0, None, false),
+            ],
+            same_base: false,
+            instant_only: false,
+            match_corrupted: false,
+            min_roll_ratio: 0.75,
+        };
+
+        let updates = apply_roll_ratio_to_draft(&mut draft, 0.85);
+        assert_eq!(draft.min_roll_ratio, 0.85);
+        assert_eq!(
+            updates,
+            vec![
+                (0, "170".to_string()),
+                (1, "34".to_string()),
+                (2, "1.3".to_string()),
+            ]
+        );
+        assert_eq!(draft.filters[0].min_value, Some(170.0));
+        assert!(draft.filters[0].enabled);
+        // Disabled row's min_value is updated proportionally while remaining disabled!
+        assert_eq!(draft.filters[1].min_value, Some(34.0));
+        assert!(!draft.filters[1].enabled);
+        assert_eq!(draft.filters[2].min_value, Some(1.3));
+        // Explicitly cleared (None) and boolean (0.0) filters stay None.
+        assert_eq!(draft.filters[3].min_value, None);
+        assert_eq!(draft.filters[4].min_value, None);
     }
 }

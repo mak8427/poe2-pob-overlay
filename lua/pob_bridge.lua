@@ -1528,10 +1528,32 @@ end
 
 local SKILL_ACCEL = {
 	nodeAlloc = true,
+	requirementsItems = true,
 	requirementsGems = true,
 	skills = true,
 	everything = true,
 }
+
+local function restoreEnvItemMods(env)
+	-- CalcSetup.lua adds item.charmLimit and item.spiritValue directly to env.modDB
+	-- (not env.itemModDB) inside `if not accelerate.requirementsItems then`, so wipeEnv clears
+	-- them on accelerated secondary-skill passes. Re-apply from env.player.itemList so Sceptre
+	-- Spirit and Belt Charm Slots stay exact across every secondary skill.
+	if not env or not env.modDB or not env.player or not env.player.itemList then
+		return
+	end
+	local noEquipSpirit = env.modDB:Flag(nil, "CannotGainSpiritFromEquipment")
+	for _, item in pairs(env.player.itemList) do
+		if item then
+			if item.charmLimit then
+				env.modDB:NewMod("CharmLimit", "BASE", item.charmLimit, item.modSource)
+			end
+			if item.spiritValue and not noEquipSpirit then
+				env.modDB:NewMod("Spirit", "BASE", item.spiritValue, item.modSource)
+			end
+		end
+	end
+end
 
 local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB, baseOverride, skIdx, group)
 	local forcedWeaponSet = nil
@@ -1552,6 +1574,9 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 			local activeSkill = findActiveSkillForGroup(sharedEnv, group)
 			if activeSkill then
 				skOverride.weaponSet = groupSet
+				if sharedEnv.override and sharedEnv.override.extraJewelFuncs then
+					skOverride.extraJewelFuncs = sharedEnv.override.extraJewelFuncs
+				end
 				local ok, out = pcall(function()
 					local nextEnv = calcs.initEnv(build, "CALCULATOR", skOverride, {
 						cachedPlayerDB = cachedPlayerDB,
@@ -1560,6 +1585,8 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 						env = sharedEnv,
 						accelerate = SKILL_ACCEL,
 					})
+					nextEnv.override = skOverride
+					restoreEnvItemMods(nextEnv)
 					nextEnv.player.mainSkill = activeSkill
 					nextEnv.triggerSourceCache = { }
 					calcs.perform(nextEnv, true)
@@ -1569,6 +1596,7 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 					return out
 				end
 				skOverride.weaponSet = forcedWeaponSet
+				skOverride.extraJewelFuncs = nil
 			end
 		end
 	end
@@ -1816,14 +1844,25 @@ local function extractItemSummary(item)
 		local list = item[pair[1]]
 		if type(list) == "table" then
 			for _, m in ipairs(list) do
-				if m and m.line and m.line ~= "" then
-					local kind = pair[2]
-					if m.fractured then kind = "fractured" end
-					if m.crafted then kind = "crafted" end
-					props.mods[#props.mods + 1] = {
-						line = m.line,
-						kind = kind,
-					}
+				if m and m.line and m.line ~= "" and (not item.CheckModLineVariant or item:CheckModLineVariant(m)) then
+					local line = m.line:gsub("{[%a_]+:?[^}]*}", "")
+					if m.range ~= nil and itemLib and itemLib.applyRange then
+						local valueScalar = m.displayValueScalar and (m.valueScalar or 1) * m.displayValueScalar or m.valueScalar
+						local okRange, applied = pcall(itemLib.applyRange, line, m.range, valueScalar, m.corruptedRange)
+						if okRange and type(applied) == "string" and applied ~= "" then
+							line = applied
+						end
+					end
+					line = StripEscapes(line):match("^%s*(.-)%s*$") or ""
+					if line ~= "" then
+						local kind = pair[2]
+						if m.fractured then kind = "fractured" end
+						if m.crafted then kind = "crafted" end
+						props.mods[#props.mods + 1] = {
+							line = line,
+							kind = kind,
+						}
+					end
 				end
 			end
 		end
@@ -2563,6 +2602,8 @@ local function computeSlotLeverage()
 								})
 								if okFull and fullDPS and type(fullDPS.combinedDPS) == "number" then
 									unOut.FullDPS = fullDPS.combinedDPS
+								else
+									unOut = nil
 								end
 							end
 						end

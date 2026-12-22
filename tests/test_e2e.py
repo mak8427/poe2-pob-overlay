@@ -198,6 +198,87 @@ Players have 30% less Armour
 """
 
 
+def build_adapted_waystone(extra_defense_mod: str) -> str:
+    return f"""Item Class: Waystones
+Rarity: Rare
+Shattered Horizon
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+--------
++40% Waystone Drop Chance
+Players have -12% to all maximum Resistances
+{extra_defense_mod}
+"""
+
+
+def is_expected_2h_shield_error(res: dict) -> bool:
+    """True when a shield compare returns the expected structured 2H-weapon incompatibility error."""
+    if not isinstance(res, dict) or res.get("ok") is not False:
+        return False
+    err = str(res.get("error") or "").lower()
+    return any(
+        tok in err
+        for tok in ("requires 1h", "2h weapon", "no compatible slot", "two-hand", "two hand")
+    )
+
+
+def expected_unusable_from_eval(res: dict, best: dict) -> tuple[bool, bool, bool]:
+    """Derive exact (should_be_unusable, disables_main, fails_reqs) from the active build's stats."""
+    d = best["deltas"]
+    disables_main = float(d.get("old_dps", 0.0) or 0.0) > 0.0 and float(d.get("new_dps", 0.0) or 0.0) == 0.0
+    char = res.get("character") or {}
+    meta = res.get("item_meta") or {}
+    char_level = int(char.get("level") or 0)
+    req_level = int(meta.get("req_level") or 0)
+    req_str = int(meta.get("req_str") or 0)
+    req_dex = int(meta.get("req_dex") or 0)
+    req_int = int(meta.get("req_int") or 0)
+
+    def _trunc_nonneg(v) -> int:
+        fv = float(v or 0.0)
+        return int(fv) if fv > 0.0 else 0
+
+    fails_reqs = (
+        (char_level > 0 and req_level > char_level)
+        or (req_str > 0 and _trunc_nonneg(d.get("new_str")) < req_str)
+        or (req_dex > 0 and _trunc_nonneg(d.get("new_dex")) < req_dex)
+        or (req_int > 0 and _trunc_nonneg(d.get("new_int")) < req_int)
+    )
+    return (disables_main or fails_reqs), disables_main, fails_reqs
+
+
+def expected_waystone_defense_severity(base_stats: dict, defense_kind: str) -> str:
+    """Mirror `src/pob/waystone.rs` build-aware defense risk classification."""
+    has_stats = bool(base_stats)
+    life = float(base_stats.get("Life", 0.0) or 0.0)
+    es = float(base_stats.get("EnergyShield", 0.0) or 0.0)
+    pool = max(life + es, 1.0)
+
+    if defense_kind == "armour":
+        armour = float(base_stats.get("Armour", 0.0) or 0.0)
+        pdr = float(base_stats.get("PhysicalDamageReduction", 0.0) or 0.0)
+        if has_stats and armour > 0.0 and (armour >= 1500.0 or pdr >= 15.0 or armour / pool >= 0.45):
+            return "brick"
+        if (not has_stats) or armour >= 400.0 or (armour >= 100.0 and armour / pool >= 0.15):
+            return "warn"
+        return "safe"
+    if defense_kind == "evasion":
+        evasion = float(base_stats.get("Evasion", 0.0) or 0.0)
+        if has_stats and evasion > 0.0 and (evasion >= 1500.0 or evasion / pool >= 0.60):
+            return "brick"
+        if (not has_stats) or evasion >= 400.0 or (evasion >= 100.0 and evasion / pool >= 0.20):
+            return "warn"
+        return "safe"
+    if defense_kind == "es":
+        if has_stats and es > 0.0 and (es >= 1500.0 or es / pool >= 0.25):
+            return "brick"
+        if (not has_stats) or (es >= 200.0 and es / pool >= 0.10):
+            return "warn"
+        return "safe"
+    raise ValueError(f"unknown defense_kind: {defense_kind}")
+
+
 def has_niri_ipc():
     if not shutil.which("niri") or not os.environ.get("NIRI_SOCKET"):
         return False
@@ -264,9 +345,29 @@ def main():
     valid_tier_codes = {"U4", "U3", "U2", "U1", "SIDE", "D1", "D2", "D3", "BLOCKED"}
     valid_strictness = {"relaxed", "balanced", "strict", "uber_strict", "custom"}
     sell_policy_checked = False
+    active_base_stats = {}
+    build_incompat_samples = set()
+    q20_potential_verified = False
     for name, raw in SAMPLES.items():
         r = rpc({"action": "compare", "item_text": raw, "show_ui": False})
+        assert isinstance(r, dict) and "ok" in r, f"Malformed compare response for {name}: {r}"
+        if r.get("base_stats") and isinstance(r["base_stats"], dict) and not active_base_stats:
+            active_base_stats = dict(r["base_stats"])
+
+        # On 2H builds (Crossbow / Bow / Staff / 2H Mace / Quarterstaff without Giant's Blood),
+        # comparing an offhand shield legitimately returns a structured 2H-incompatibility error.
+        if name == "shield_wall_shield" and not r.get("ok"):
+            assert is_expected_2h_shield_error(r), (
+                f"shield_wall_shield failed with unexpected error (expected 2H/1H offhand blocker): {r}"
+            )
+            assert isinstance(r.get("item_header"), dict), f"Missing item_header on 2H shield error: {r}"
+            assert isinstance(r.get("elapsed_ms"), (int, float)), f"Missing elapsed_ms on 2H shield error: {r}"
+            build_incompat_samples.add(name)
+            print(f"  {name:18s} -> [2H BUILD ADAPTED] structured offhand block: {r.get('error')}")
+            continue
+
         assert r.get("ok"), f"{name} failed: {r}"
+        assert isinstance(r.get("slots"), list) and r["slots"], f"Empty slots for {name}: {r}"
         best = r["slots"][r["best_slot_index"]]
         d = best["deltas"]
         affs = best["ranked_affixes"]
@@ -291,6 +392,24 @@ def main():
         # Verify descending priority sort
         prios = [a["priority"] for a in affs]
         assert prios == sorted(prios, reverse=True), f"Affixes not sorted descending for {name}: {prios}"
+
+        # Universal biconditional invariant: unusable <=> (disables main skill OR fails level/attr reqs)
+        should_be_unusable, disables_main, fails_reqs = expected_unusable_from_eval(r, best)
+        has_hard_blocker = any(str(b).startswith("!") for b in best["blockers"])
+        if should_be_unusable:
+            assert best["decision"] == "unusable", (
+                f"{name}: expected unusable (disables_main={disables_main}, fails_reqs={fails_reqs}), "
+                f"got {best['decision']} / blockers={best['blockers']}"
+            )
+            assert has_hard_blocker, f"{name}: unusable item missing '!' hard blocker: {best['blockers']}"
+        else:
+            assert best["decision"] != "unusable", (
+                f"{name}: unexpectedly marked unusable despite meeting reqs and non-zero DPS: {best}"
+            )
+            assert not has_hard_blocker, (
+                f"{name}: usable item has spurious '!' hard blocker: {best['blockers']}"
+            )
+
         print(
             f"  {name:18s} -> {best['badge']:16s} [{best['decision']:8s}] [{best['slot']:8s}] "
             f"({r['elapsed_ms']:5.1f} ms) DPS:{d['dps_pct']:+6.1f}% EHP:{d['ehp_pct']:+6.1f}% "
@@ -301,19 +420,26 @@ def main():
         if best.get("guide_match"):
             print(f"     Guide match: {best['guide_match']['match_pct']}% — {best['guide_match']['summary']}")
 
-        if name == "shield_wall_shield":
+        if name in ("boots_ms", "shield_wall_shield"):
             pot = best.get("potential")
-            assert pot is not None, f"Q0 uncorrupted shield should populate potential, got: {best}"
+            assert pot is not None, f"Q0 uncorrupted {name} should populate potential, got: {best}"
             assert "Q20" in str(pot.get("label", "")).upper(), f"Expected Q20 potential label, got: {pot}"
+            q20_potential_verified = True
             print(
                 f"     Potential: {pot['label']} DPS:{pot['dps_pct']:+.1f}% "
                 f"EHP:{pot['ehp_pct']:+.1f}% Arm:{pot['armour_new']:.0f}"
             )
         elif name == "crossbow_incompat":
-            assert best["decision"] == "unusable", f"crossbow_incompat should be unusable, got {best['decision']}"
-            assert any(b.startswith("!") for b in best["blockers"]), (
-                f"crossbow_incompat should have a hard '!' blocker, got {best['blockers']}"
-            )
+            assert best["slot"].startswith("Weapon 1"), f"Crossbow should compare in Weapon 1, got {best['slot']}"
+            if disables_main:
+                assert "INCOMPATIBLE" in str(best.get("badge", "")).upper(), (
+                    f"Skill-disabling crossbow should show INCOMPATIBLE badge, got {best['badge']}"
+                )
+            elif not fails_reqs:
+                print(
+                    f"     [BUILD ADAPTED] Active build can equip & deal DPS with Crossbow "
+                    f"(new_dps={d['new_dps']:.1f}, decision={best['decision']})"
+                )
         elif name == "ring_negative_mod":
             neg_fire = [a for a in affs if "fire resistance" in a["text"].lower()]
             assert neg_fire, f"Missing negative fire res affix in {affs}"
@@ -332,6 +458,8 @@ def main():
             life_aff = next((a for a in affs if "maximum life" in a["text"].lower()), None)
             assert life_aff and life_aff.get("mod_tier") == 2, f"Expected T2 on Life: {life_aff}"
             assert life_aff.get("affix_type") == "PRE", f"Expected PRE on Life: {life_aff}"
+
+    assert q20_potential_verified, "Expected Q20 potential to be verified on at least one Q0 uncorrupted armour item"
 
     if sell_policy_checked:
         print("  Wealth-calibrated SELL! policy metadata verified on compare responses.")
@@ -360,25 +488,79 @@ def main():
     else:
         print(f"  [SKIP] Economy cache offline/cold for currency smoke check: {price_res.get('error')}")
 
-    print("\n=== 4. Waystone Risk Scanner ===")
+    print("\n=== 4. Waystone Risk Scanner (Build-Adapted Defense Profile) ===")
     ws_res = rpc({"action": "compare", "item_text": WAYSTONE_T15_RISKY, "show_ui": False})
     assert ws_res.get("ok"), f"waystone compare failed: {ws_res}"
     ws = ws_res.get("waystone")
-    assert ws is not None, f"waystone report missing from response: {ws_res}"
+    assert isinstance(ws, dict), f"waystone report missing from response: {ws_res}"
+    assert ws.get("tier") == 15, f"Expected Tier 15 waystone, got: {ws}"
     assert ws.get("decision") in ("analyze", "unusable"), (
         f"risky waystone decision should be analyze/unusable, got: {ws}"
     )
-    flagged = [m for m in ws.get("mods", []) if m.get("severity") in ("brick", "warn")]
+    assert isinstance(ws.get("verdict"), str) and ws["verdict"].strip(), f"Missing waystone verdict: {ws}"
+    assert isinstance(ws.get("summary"), str) and ws["summary"].strip(), f"Missing waystone summary: {ws}"
+    ws_mods = ws.get("mods")
+    assert isinstance(ws_mods, list) and len(ws_mods) >= 2, f"Waystone mods missing: {ws}"
+    for m in ws_mods:
+        assert m.get("severity") in ("brick", "warn", "safe"), f"Invalid waystone mod severity: {m}"
+        assert isinstance(m.get("text"), str) and m["text"].strip(), f"Missing waystone mod text: {m}"
+        assert isinstance(m.get("reason"), str) and m["reason"].strip(), f"Missing waystone mod reason: {m}"
+
+    flagged = [m for m in ws_mods if m.get("severity") in ("brick", "warn")]
     flagged_blob = " | ".join(
         f"{m.get('text', '')} ({m.get('reason', '')})" for m in flagged
     ).lower()
     assert ("maximum resist" in flagged_blob or "max res" in flagged_blob), (
         f"waystone scanner missed -max res: {flagged}"
     )
-    assert "armour" in flagged_blob, (
-        f"waystone scanner missed less armour: {flagged}"
+
+    armour_mod = next((m for m in ws_mods if "less armour" in m.get("text", "").lower()), None)
+    assert armour_mod is not None, f"waystone scanner omitted less armour mod: {ws_mods}"
+    ws_base_stats = ws_res.get("base_stats") or active_base_stats or {}
+    expected_arm_sev = expected_waystone_defense_severity(ws_base_stats, "armour")
+    if expected_arm_sev in ("brick", "warn"):
+        assert armour_mod["severity"] == expected_arm_sev, (
+            f"Armour-relevant build expected less armour={expected_arm_sev}, got {armour_mod} "
+            f"(Armour={ws_base_stats.get('Armour')}, PDR={ws_base_stats.get('PhysicalDamageReduction')})"
+        )
+    else:
+        assert armour_mod["severity"] == "safe", (
+            f"Non-Armour build (ES/Evasion) expected less armour=safe, got {armour_mod} "
+            f"(Armour={ws_base_stats.get('Armour')}, Evasion={ws_base_stats.get('Evasion')}, "
+            f"ES={ws_base_stats.get('EnergyShield')})"
+        )
+        # Actively verify defense-shred detection against this build's actual ES or Evasion pool
+        for def_kind, mod_line in (
+            ("es", "Players have 30% less Energy Shield"),
+            ("evasion", "Players have 30% less Evasion"),
+        ):
+            exp_sev = expected_waystone_defense_severity(ws_base_stats, def_kind)
+            if exp_sev in ("brick", "warn"):
+                ws_alt_res = rpc(
+                    {"action": "compare", "item_text": build_adapted_waystone(mod_line), "show_ui": False}
+                )
+                assert ws_alt_res.get("ok") and isinstance(ws_alt_res.get("waystone"), dict), (
+                    f"adapted {def_kind} waystone compare failed: {ws_alt_res}"
+                )
+                alt_mod = next(
+                    (
+                        m
+                        for m in ws_alt_res["waystone"].get("mods", [])
+                        if mod_line.lower() in m.get("text", "").lower()
+                    ),
+                    None,
+                )
+                assert alt_mod and alt_mod.get("severity") == exp_sev, (
+                    f"Expected {def_kind} defense mod severity={exp_sev}, got {alt_mod}"
+                )
+                print(
+                    f"  Adapted {def_kind.upper()} defense waystone verified: "
+                    f"'{alt_mod['text']}' -> {alt_mod['severity']} ({alt_mod['reason']})"
+                )
+    print(
+        f"  Waystone T{ws.get('tier')} -> {ws.get('verdict')} [{ws.get('decision')}] "
+        f"({len(flagged)} flagged mods, less-armour={armour_mod['severity']})"
     )
-    print(f"  Waystone T{ws.get('tier')} -> {ws.get('verdict')} [{ws.get('decision')}] ({len(flagged)} flagged mods)")
 
     print("\n=== 5. Trade Ranker HTTP API (Q20+R, Skills, Omitted raw_text & Origin Guard) ===")
     rank_payload = {
@@ -487,10 +669,13 @@ def main():
     print(f"\n=== 7. {len(SAMPLES) * 4}-Run Warm Benchmark ({len(SAMPLES)} items x 4) ===")
     times = []
     for _ in range(4):
-        for raw in SAMPLES.values():
+        for name, raw in SAMPLES.items():
             t0 = time.perf_counter()
             r = rpc({"action": "compare", "item_text": raw, "show_ui": False})
-            assert r.get("ok")
+            if name in build_incompat_samples:
+                assert is_expected_2h_shield_error(r), f"Unexpected 2H shield benchmark result: {r}"
+            else:
+                assert r.get("ok"), f"Warm benchmark failed for {name}: {r}"
             times.append((time.perf_counter() - t0) * 1000.0)
     times.sort()
     p50 = statistics.median(times)

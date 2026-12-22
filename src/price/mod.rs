@@ -32,6 +32,7 @@ use trade_api::{
 const LIVE_CACHE_TTL_SECS: u64 = 10 * 60;
 const LIVE_CACHE_CAP: usize = 128;
 const LEAGUE_DETECT_TTL_SECS: u64 = 15 * 60;
+const LEAGUE_DETECT_RETRY_SECS: u64 = 60;
 const WEALTH_CACHE_CAP: usize = 32;
 const ECONOMY_REFRESH_RETRY_SECS: u64 = 60;
 const STATS_RETRY_BACKOFF_SECS: u64 = 5 * 60;
@@ -40,7 +41,22 @@ struct EconomyStore {
     snapshots: HashMap<String, Arc<EconomySnapshot>>,
     refreshing: HashSet<String>,
     last_refresh_attempt: HashMap<String, Instant>,
-    detected_league: Option<(String, Instant)>,
+    /// `(league_name, cached_at, verified_live)` — unverified disk fallbacks (`verified_live == false`)
+    /// never suppress live `detect_current_league()` when network detection is allowed.
+    detected_league: Option<(String, Instant, bool)>,
+    detecting_league: bool,
+    last_league_detect_attempt: Option<Instant>,
+}
+
+struct LeagueDetectGuard {
+    economy: Arc<Mutex<EconomyStore>>,
+}
+
+impl Drop for LeagueDetectGuard {
+    fn drop(&mut self) {
+        let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+        store.detecting_league = false;
+    }
 }
 
 struct CachedTradeStats {
@@ -108,6 +124,8 @@ impl PriceService {
                 refreshing: HashSet::new(),
                 last_refresh_attempt: HashMap::new(),
                 detected_league: None,
+                detecting_league: false,
+                last_league_detect_attempt: None,
             })),
             trade_stats: Mutex::new(initial_stats),
             rate_limiter: Mutex::new(TradeRateLimiter::default()),
@@ -167,13 +185,21 @@ impl PriceService {
             });
     }
 
+    /// Returns the best resolved non-empty PoE 2 league name without blocking on network I/O.
+    /// Precedence: explicit `requested` -> live `PriceConfig.league` -> live-verified detected
+    /// league -> disk-cached detected league -> `"Standard"` (scheduling single-flight,
+    /// cooldown-throttled background league detection whenever no fresh live league is verified).
+    pub fn effective_league(&self, requested: &str) -> String {
+        self.resolve_league(requested, false)
+    }
+
     /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
-    /// (`<1 ms`, no blocking network I/O), or `None` when no valid cached/fetched rate
-    /// is available yet.
+    /// (`<1 ms`, no blocking network I/O), or `None` when no valid cached/fetched live rate
+    /// is available yet (never returning fabricated `100.0 / 3.0` fallback defaults).
     pub fn try_live_rates(&self, league: &str) -> Option<(f64, f64)> {
         let effective = self.resolve_league(league, false);
         let snap = self.get_cached_snapshot(&effective)?;
-        if snap.fetched_epoch == 0 {
+        if snap.fetched_epoch == 0 || !snap.currency_rates_live {
             return None;
         }
         let div = snap.divine_ex_rate;
@@ -614,9 +640,22 @@ impl PriceService {
     }
 
     fn resolve_league(&self, requested: &str, allow_network_detect: bool) -> String {
+        self.resolve_league_inner(requested, allow_network_detect, detect_current_league, true)
+    }
+
+    fn resolve_league_inner<F>(
+        &self,
+        requested: &str,
+        allow_network_detect: bool,
+        detect_fn: F,
+        spawn_bg_detect: bool,
+    ) -> String
+    where
+        F: FnOnce() -> anyhow::Result<String>,
+    {
         // Prefer non-empty caller-supplied `requested` over live `self.cfg.league` so explicit
         // RPC/UI league overrides take effect immediately; fall back to live config override,
-        // then auto-detected current league -> disk cache -> "Standard".
+        // then live-verified detected league -> disk cache -> "Standard".
         let req = requested.trim();
         if !req.is_empty() {
             return req.to_string();
@@ -630,25 +669,115 @@ impl PriceService {
                 }
             }
         }
-        {
+        let cached_in_mem: Option<(String, bool)> = {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ref name, ts)) = store.detected_league
-                && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS)
-            {
-                return name.clone();
-            }
+            store.detected_league.as_ref().and_then(|(name, ts, verified_live)| {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let fresh_live =
+                    *verified_live && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS);
+                Some((trimmed.to_string(), fresh_live))
+            })
+        };
+        if let Some((name, true)) = cached_in_mem {
+            return name;
         }
-        if allow_network_detect && let Ok(detected) = detect_current_league() {
-            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.detected_league = Some((detected.clone(), Instant::now()));
-            return detected;
+        if allow_network_detect {
+            match detect_fn() {
+                Ok(detected) if !detected.trim().is_empty() => {
+                    let clean = detected.trim().to_string();
+                    let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                    store.detected_league = Some((clean.clone(), Instant::now(), true));
+                    return clean;
+                }
+                _ => {
+                    let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                    store.last_league_detect_attempt = Some(Instant::now());
+                }
+            }
+        } else if spawn_bg_detect {
+            // No fresh live-verified league (e.g. daemon booted offline or disk cache is stale):
+            // trigger single-flight, 60s cooldown-throttled background detection so we never stay
+            // pinned to `"Standard"` or a stale last-league disk file forever.
+            self.spawn_background_league_detect();
+        }
+        if let Some((name, false)) = cached_in_mem {
+            return name;
         }
         if let Some(cached) = load_cached_detected_league() {
+            // Store as unverified (`verified_live = false`) so an old `economy_current_league.txt`
+            // NEVER blocks `detect_current_league()` when `allow_network_detect == true` runs.
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.detected_league = Some((cached.clone(), Instant::now()));
+            if store.detected_league.is_none() {
+                store.detected_league = Some((cached.clone(), Instant::now(), false));
+            }
             return cached;
         }
         "Standard".to_string()
+    }
+
+    fn spawn_background_league_detect(&self) {
+        self.spawn_background_league_detect_with(detect_current_league, true);
+    }
+
+    fn spawn_background_league_detect_with<F>(&self, detect_fn: F, warm_economy: bool) -> bool
+    where
+        F: FnOnce() -> anyhow::Result<String> + Send + 'static,
+    {
+        let should_spawn = {
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            let has_fresh_live = store.detected_league.as_ref().is_some_and(|(_, ts, live)| {
+                *live && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS)
+            });
+            let cooled = store
+                .last_league_detect_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(LEAGUE_DETECT_RETRY_SECS));
+            if !has_fresh_live && !store.detecting_league && cooled {
+                store.detecting_league = true;
+                store.last_league_detect_attempt = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !should_spawn {
+            return false;
+        }
+        let eco_arc = Arc::clone(&self.economy);
+        let spawned = thread::Builder::new()
+            .name("price-league-detect".to_string())
+            .spawn(move || {
+                let _guard = LeagueDetectGuard {
+                    economy: Arc::clone(&eco_arc),
+                };
+                if let Ok(detected) = detect_fn() {
+                    let clean = detected.trim().to_string();
+                    if clean.is_empty() {
+                        return;
+                    }
+                    let key = clean.to_lowercase();
+                    let needs_snap = {
+                        let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        store.detected_league = Some((clean.clone(), Instant::now(), true));
+                        warm_economy
+                            && store.snapshots.get(&key).is_none_or(|s| !s.is_fresh())
+                    };
+                    if needs_snap
+                        && let Ok(snap) = fetch_or_load_economy(&clean, false)
+                    {
+                        let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        store.snapshots.insert(key, Arc::new(snap));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.detecting_league = false;
+            return false;
+        }
+        true
     }
 
     fn spawn_background_economy_refresh(&self, league: &str, key: &str) {
@@ -757,18 +886,27 @@ impl PriceService {
     }
 
     fn ensure_trade_stats(&self) -> TradeStatsIndex {
-        let now = Instant::now();
+        self.ensure_trade_stats_with(Instant::now(), || {
+            fetch_or_load_trade_stats(&self.rate_limiter)
+        })
+    }
+
+    fn ensure_trade_stats_with<F>(&self, now: Instant, fetch_fn: F) -> TradeStatsIndex
+    where
+        F: FnOnce() -> TradeStatsIndex,
+    {
         {
             let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
+            // Honor `next_refresh_after` even when `!cached.index.loaded_from_api` so a 5-minute
+            // cold-start retry backoff prevents hammering a failing `/data/stats` endpoint.
             if let Some(ref cached) = *guard
-                && cached.index.loaded_from_api
                 && now < cached.next_refresh_after
             {
                 return cached.index.clone();
             }
         }
-        let fetched = fetch_or_load_trade_stats(&self.rate_limiter);
-        let refreshed_now = Instant::now();
+        let fetched = fetch_fn();
+        let refreshed_now = Instant::now().max(now);
         let ttl = if fetched.loaded_from_api {
             // Check whether disk cache is actually fresh (live fetch wrote a brand-new file)
             load_cached_trade_stats_with_age()
@@ -1153,5 +1291,158 @@ Energy Shield: 150 (augmented)
         let sd = svc.evaluate_sell(false, Some("bad"), &est, None, None);
         assert_eq!(sd.strictness_label, "Uber Strict");
         assert!(!sd.should_sell);
+    }
+
+    #[test]
+    fn resolve_league_unverified_disk_never_blocks_live_detect_and_effective_league_works() {
+        let svc = PriceService::new(&PriceConfig::default());
+
+        // Simulate unverified disk fallback (`verified_live = false`) stored earlier during a
+        // non-blocking call: MUST NOT block live detection when `allow_network_detect == true`.
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.detected_league = Some(("Stale Last League".to_string(), Instant::now(), false));
+        }
+        assert_eq!(
+            svc.resolve_league_inner("", false, || panic!("must not call sync detect"), false),
+            "Stale Last League"
+        );
+        assert_eq!(
+            svc.resolve_league_inner("", true, || Ok("Live New League".to_string()), false),
+            "Live New League"
+        );
+        // Once verified live, fresh TTL short-circuits without calling detect again
+        assert_eq!(
+            svc.resolve_league_inner("", true, || panic!("fresh live league should cache"), false),
+            "Live New League"
+        );
+        assert_eq!(svc.effective_league(""), "Live New League");
+        assert_eq!(svc.effective_league("Explicit Override"), "Explicit Override");
+    }
+
+    #[test]
+    fn offline_boot_background_league_detect_recovers_with_cooldown_and_single_flight() {
+        let svc = PriceService::new(&PriceConfig::default());
+        // Simulate failed offline boot detect (records cooldown, does NOT mark verified_live)
+        let _ = svc.resolve_league_inner(
+            "",
+            true,
+            || Err(anyhow::anyhow!("offline at boot")),
+            false,
+        );
+        {
+            let store = svc.economy.lock().unwrap();
+            assert!(
+                store
+                    .detected_league
+                    .as_ref()
+                    .is_none_or(|(_, _, live)| !*live),
+                "failed offline detect must not pin verified_live=true"
+            );
+            assert!(store.last_league_detect_attempt.is_some());
+        }
+
+        // Immediately within 60s cooldown -> background spawn is throttled
+        assert!(!svc.spawn_background_league_detect_with(|| Ok("Should Not Run".into()), false));
+
+        // After 60s cooldown elapses -> single-flight background detect recovers live league!
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.last_league_detect_attempt =
+                Some(Instant::now() - Duration::from_secs(LEAGUE_DETECT_RETRY_SECS + 1));
+        }
+        assert!(svc.spawn_background_league_detect_with(
+            || Ok("Recovered Live League".to_string()),
+            false
+        ));
+        // Poll briefly for deterministic mock closure to complete (no network I/O)
+        for _ in 0..50 {
+            if svc.effective_league("") == "Recovered Live League" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(svc.effective_league(""), "Recovered Live League");
+    }
+
+    #[test]
+    fn ensure_trade_stats_honors_backoff_after_cold_start_failure() {
+        let svc = PriceService::new(&PriceConfig::default());
+        {
+            let mut guard = svc.trade_stats.lock().unwrap();
+            *guard = None;
+        }
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        // Cold start fails -> returns builtin fallback (`loaded_from_api == false`) with 5m backoff
+        let idx1 = svc.ensure_trade_stats_with(t0, || {
+            calls += 1;
+            TradeStatsIndex::builtin_fallback()
+        });
+        assert!(!idx1.loaded_from_api);
+        assert_eq!(calls, 1);
+
+        // Retry 30s later MUST honor 5-minute backoff even though `!loaded_from_api`!
+        let idx2 = svc.ensure_trade_stats_with(t0 + Duration::from_secs(30), || {
+            calls += 1;
+            TradeStatsIndex::builtin_fallback()
+        });
+        assert!(!idx2.loaded_from_api);
+        assert_eq!(calls, 1, "backoff must prevent hammering failing /data/stats");
+
+        // After 5m backoff expires -> retries cleanly!
+        let _idx3 = svc.ensure_trade_stats_with(
+            t0 + Duration::from_secs(STATS_RETRY_BACKOFF_SECS + 5),
+            || {
+                calls += 1;
+                TradeStatsIndex::builtin_fallback()
+            },
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn try_live_rates_returns_none_when_currency_rates_are_not_live() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let league = "__test_partial_outage_league__";
+        let now_ep = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.snapshots.insert(
+                league.to_lowercase(),
+                Arc::new(EconomySnapshot {
+                    league: league.to_string(),
+                    fetched_epoch: now_ep,
+                    divine_ex_rate: 100.0,
+                    chaos_ex_rate: 3.0,
+                    currency_rates_live: false,
+                    ..Default::default()
+                }),
+            );
+        }
+        assert!(
+            svc.try_live_rates(league).is_none(),
+            "fabricated 100/3 rates from partial poe.ninja outage must not override user config"
+        );
+
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.snapshots.insert(
+                league.to_lowercase(),
+                Arc::new(EconomySnapshot {
+                    league: league.to_string(),
+                    fetched_epoch: now_ep,
+                    divine_ex_rate: 315.0,
+                    chaos_ex_rate: 11.0,
+                    currency_rates_live: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        assert_eq!(svc.try_live_rates(league), Some((315.0, 11.0)));
     }
 }

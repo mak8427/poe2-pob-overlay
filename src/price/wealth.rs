@@ -251,10 +251,14 @@ fn parse_active_weapon_set(item_set_attrs: Option<&str>, items_attrs: &str) -> u
                 _ => {}
             }
         }
-        if parse_xml_attr(attrs, "useSecondWeaponSet")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-        {
-            return Some(2);
+        if let Some(use_second) = parse_xml_attr(attrs, "useSecondWeaponSet") {
+            let trimmed = use_second.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                return Some(2);
+            }
+            if trimmed.eq_ignore_ascii_case("false") {
+                return Some(1);
+            }
         }
         None
     };
@@ -1195,7 +1199,7 @@ fn estimate_non_unique_item_ex(item: &EquippedSlotItem, econ_scale: f64) -> f64 
         _ => 0.0,
     };
 
-    let corrupt_adj = if feat.corrupted {
+    let corrupt_adj = if feat.is_uncraftable() {
         if q >= 1.8 && feat.sockets >= 2 {
             0.12
         } else if q < 1.2 {
@@ -2194,5 +2198,62 @@ mod tests {
         assert_eq!(items3.len(), 2, "expected Weapon 1 Set 3 + Ring 3");
         assert!(items3.iter().any(|i| i.slot == "Weapon 1 Set 3" && i.name == "Set Three Staff"));
         assert!(items3.iter().any(|i| i.slot == "Ring 3"));
+    }
+
+    #[test]
+    fn parse_active_weapon_set_respects_explicit_false_over_items_parent() {
+        assert_eq!(
+            parse_active_weapon_set(
+                Some(r#"id="1" useSecondWeaponSet="false""#),
+                r#"activeItemSet="1" useSecondWeaponSet="true""#
+            ),
+            1,
+            "explicit useSecondWeaponSet=\"false\" on active ItemSet must NOT fall through to Items"
+        );
+        assert_eq!(
+            parse_active_weapon_set(
+                Some(r#"id="1" useSecondWeaponSet="FALSE""#),
+                r#"activeItemSet="1" weaponSet="2""#
+            ),
+            1
+        );
+        assert_eq!(
+            parse_active_weapon_set(
+                Some(r#"id="1""#),
+                r#"activeItemSet="1" useSecondWeaponSet="true""#
+            ),
+            2,
+            "absent attribute on ItemSet still inherits from Items"
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Items activeItemSet="1" useSecondWeaponSet="true">
+    <Item id="1">
+      Rarity: RARE
+      Primary Mace
+      Warpick
+      Item Level: 75
+      Implicits: 0
+      80% increased Physical Damage
+    </Item>
+    <Item id="2">
+      Rarity: RARE
+      Swap Bow
+      Dualstring Bow
+      Item Level: 80
+      Implicits: 0
+      120% increased Physical Damage
+    </Item>
+    <ItemSet id="1" title="Primary" useSecondWeaponSet="false">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 1 Swap" itemId="2"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+        let items = extract_equipped_items_from_pob_xml(xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].slot, "Weapon 1");
+        assert_eq!(items[0].name, "Primary Mace");
     }
 }

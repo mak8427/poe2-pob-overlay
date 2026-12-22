@@ -3,7 +3,7 @@ use crate::config::cache_dir;
 use crate::price::economy::{atomic_write_file, percent_encode_component};
 use crate::price::estimator::{
     ItemFeatures, MarketListing, clean_mod_line, first_signed_number, format_age_hours,
-    format_price_ex,
+    format_price_ex, is_ignored_special_mod,
 };
 use crate::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
 use serde_json::{Map, Value, json};
@@ -31,6 +31,10 @@ pub struct TradeStatsIndex {
     by_norm_text: HashMap<String, (String, String)>,
     /// Sign-stripped normalized mod text (`+` removed) -> `(stat_id, canonical_label)`.
     by_unsigned_text: HashMap<String, (String, String)>,
+    /// Implicit-only normalized mod text -> `(implicit.stat_*, canonical_label)`.
+    implicit_by_norm_text: HashMap<String, (String, String)>,
+    /// Implicit-only sign-stripped normalized mod text -> `(implicit.stat_*, canonical_label)`.
+    implicit_by_unsigned_text: HashMap<String, (String, String)>,
     pub pseudo_life: Option<String>,
     pub pseudo_ele_res: Option<String>,
     pub pseudo_chaos_res: Option<String>,
@@ -44,6 +48,48 @@ impl Default for TradeStatsIndex {
     }
 }
 
+const BUILTIN_EXPLICIT_STATS: &[(&str, &str)] = &[
+    ("explicit.stat_2250533757", "#% increased Movement Speed"),
+    ("explicit.stat_3299347043", "+# to maximum Life"),
+    ("explicit.stat_1050105434", "+# to maximum Mana"),
+    ("explicit.stat_3981240776", "+# to Spirit"),
+    ("explicit.stat_2901986750", "+#% to all Elemental Resistances"),
+    ("explicit.stat_3372524247", "+#% to Fire Resistance"),
+    ("explicit.stat_4220027924", "+#% to Cold Resistance"),
+    ("explicit.stat_1671376347", "+#% to Lightning Resistance"),
+    ("explicit.stat_2923486259", "+#% to Chaos Resistance"),
+    ("explicit.stat_4080418644", "+# to Strength"),
+    ("explicit.stat_3261801346", "+# to Dexterity"),
+    ("explicit.stat_328541901", "+# to Intelligence"),
+    ("explicit.stat_1379411836", "+# to all Attributes"),
+    ("explicit.stat_3917489142", "#% increased Rarity of Items found"),
+    ("explicit.stat_210067635", "#% increased Attack Speed"),
+    ("explicit.stat_2891184298", "#% increased Cast Speed"),
+    ("explicit.stat_587431675", "#% increased Critical Hit Chance"),
+    ("explicit.stat_3556824919", "#% increased Critical Damage Bonus"),
+    ("explicit.stat_124131830", "+# to Level of all Spell Skills"),
+    ("explicit.stat_9187492", "+# to Level of all Melee Skills"),
+    ("explicit.stat_2422708892", "+# to Level of all Projectile Skills"),
+    ("explicit.stat_4283407333", "+# to Level of all Minion Skills"),
+    ("explicit.stat_591105508", "+# to Level of all Fire Spell Skills"),
+    ("explicit.stat_2254480358", "+# to Level of all Cold Spell Skills"),
+    ("explicit.stat_2231156303", "+# to Level of all Lightning Spell Skills"),
+    ("explicit.stat_3885634897", "+# to Level of all Chaos Spell Skills"),
+    ("explicit.stat_4095671657", "+# to Level of all Physical Spell Skills"),
+    ("explicit.stat_2974417149", "#% increased Spell Damage"),
+    ("explicit.stat_1509134228", "#% increased Physical Damage"),
+    ("explicit.stat_387439868", "#% increased Elemental Damage with Attacks"),
+    ("explicit.stat_809229260", "+# to Armour"),
+    ("explicit.stat_2866361420", "#% increased Armour"),
+    ("explicit.stat_2144192055", "+# to Evasion Rating"),
+    ("explicit.stat_2106365538", "#% increased Evasion Rating"),
+    ("explicit.stat_3489782002", "+# to maximum Energy Shield"),
+    ("explicit.stat_4015621042", "#% increased Energy Shield"),
+    ("explicit.stat_915769802", "+# to Stun Threshold"),
+    ("explicit.stat_4147897060", "#% increased Block chance"),
+    ("explicit.stat_1702195217", "+#% to Block chance"),
+];
+
 impl TradeStatsIndex {
     /// Built-in PoE 2 stat IDs so filter construction & offline tests always work cleanly even
     /// before `/api/trade2/data/stats` has been downloaded.
@@ -51,6 +97,8 @@ impl TradeStatsIndex {
         let mut idx = Self {
             by_norm_text: HashMap::new(),
             by_unsigned_text: HashMap::new(),
+            implicit_by_norm_text: HashMap::new(),
+            implicit_by_unsigned_text: HashMap::new(),
             pseudo_life: Some("pseudo.pseudo_total_life".to_string()),
             pseudo_ele_res: Some("pseudo.pseudo_total_elemental_resistance".to_string()),
             pseudo_chaos_res: Some("pseudo.pseudo_total_chaos_resistance".to_string()),
@@ -58,40 +106,7 @@ impl TradeStatsIndex {
             loaded_from_api: false,
         };
 
-        const BUILTINS: &[(&str, &str)] = &[
-            ("explicit.stat_2250533757", "#% increased Movement Speed"),
-            ("explicit.stat_3299347043", "+# to maximum Life"),
-            ("explicit.stat_1050105434", "+# to maximum Mana"),
-            ("explicit.stat_3981240776", "+# to Spirit"),
-            ("explicit.stat_2901986750", "+#% to all Elemental Resistances"),
-            ("explicit.stat_3372524247", "+#% to Fire Resistance"),
-            ("explicit.stat_4220027924", "+#% to Cold Resistance"),
-            ("explicit.stat_1671376347", "+#% to Lightning Resistance"),
-            ("explicit.stat_2923486259", "+#% to Chaos Resistance"),
-            ("explicit.stat_4080418644", "+# to Strength"),
-            ("explicit.stat_3261801346", "+# to Dexterity"),
-            ("explicit.stat_328541901", "+# to Intelligence"),
-            ("explicit.stat_1379411836", "+# to all Attributes"),
-            ("explicit.stat_3917489142", "#% increased Rarity of Items found"),
-            ("explicit.stat_210067635", "#% increased Attack Speed"),
-            ("explicit.stat_2891184298", "#% increased Cast Speed"),
-            ("explicit.stat_587431675", "#% increased Critical Hit Chance"),
-            ("explicit.stat_3556824919", "#% increased Critical Damage Bonus"),
-            ("explicit.stat_124131830", "+# to Level of all Spell Skills"),
-            ("explicit.stat_9187492", "+# to Level of all Melee Skills"),
-            ("explicit.stat_2422708892", "+# to Level of all Projectile Skills"),
-            ("explicit.stat_4283407333", "+# to Level of all Minion Skills"),
-            ("explicit.stat_591105508", "+# to Level of all Fire Spell Skills"),
-            ("explicit.stat_2254480358", "+# to Level of all Cold Spell Skills"),
-            ("explicit.stat_2231156303", "+# to Level of all Lightning Spell Skills"),
-            ("explicit.stat_3885634897", "+# to Level of all Chaos Spell Skills"),
-            ("explicit.stat_4095671657", "+# to Level of all Physical Spell Skills"),
-            ("explicit.stat_2974417149", "#% increased Spell Damage"),
-            ("explicit.stat_1509134228", "#% increased Physical Damage"),
-            ("explicit.stat_387439868", "#% increased Elemental Damage with Attacks"),
-        ];
-
-        for &(id, text) in BUILTINS {
+        for &(id, text) in BUILTIN_EXPLICIT_STATS {
             idx.insert_entry(id, text, false);
         }
         idx
@@ -103,10 +118,22 @@ impl TradeStatsIndex {
         if groups.is_empty() {
             return None;
         }
-        let mut idx = Self::builtin_fallback();
-        idx.loaded_from_api = true;
+        let mut idx = Self {
+            by_norm_text: HashMap::new(),
+            by_unsigned_text: HashMap::new(),
+            implicit_by_norm_text: HashMap::new(),
+            implicit_by_unsigned_text: HashMap::new(),
+            pseudo_life: None,
+            pseudo_ele_res: None,
+            pseudo_chaos_res: None,
+            pseudo_attrs: None,
+            loaded_from_api: true,
+        };
 
-        // First pass: index non-explicit groups (implicit/enchant/rune/fractured) as lower priority
+        let has_non_null_option = |entry: &Value| entry.get("option").is_some_and(|v| !v.is_null());
+
+        // First pass: index non-explicit groups (implicit/enchant/rune/fractured) as lower priority,
+        // skipping option-parameterized stats which fail `{"min": X}` queries on Trade2.
         for group in groups {
             let group_id = group.get("id").and_then(Value::as_str).unwrap_or("");
             if group_id == "explicit" || group_id == "pseudo" {
@@ -114,17 +141,24 @@ impl TradeStatsIndex {
             }
             if let Some(entries) = group.get("entries").and_then(Value::as_array) {
                 for entry in entries {
+                    if has_non_null_option(entry) {
+                        continue;
+                    }
                     if let (Some(id), Some(text)) = (
                         entry.get("id").and_then(Value::as_str),
                         entry.get("text").and_then(Value::as_str),
                     ) {
                         idx.insert_entry(id, text, false);
+                        if group_id == "implicit" {
+                            idx.insert_implicit_entry(id, text);
+                        }
                     }
                 }
             }
         }
 
-        // Second pass: index `explicit` with overwrite priority so clipboard mods prefer explicit IDs
+        // Second pass: index `explicit` overwriting non-explicit entries ONLY — never letting
+        // a later duplicate-text explicit entry clobber an earlier canonical explicit ID!
         for group in groups {
             let group_id = group.get("id").and_then(Value::as_str).unwrap_or("");
             if group_id != "explicit" {
@@ -132,23 +166,33 @@ impl TradeStatsIndex {
             }
             if let Some(entries) = group.get("entries").and_then(Value::as_array) {
                 for entry in entries {
+                    if has_non_null_option(entry) {
+                        continue;
+                    }
                     if let (Some(id), Some(text)) = (
                         entry.get("id").and_then(Value::as_str),
                         entry.get("text").and_then(Value::as_str),
                     ) {
-                        idx.insert_entry(id, text, true);
+                        idx.insert_explicit_canonical(id, text);
                     }
                 }
             }
         }
 
+        // Fill any absent built-in stats without overriding anything already provided by the API.
+        for &(id, text) in BUILTIN_EXPLICIT_STATS {
+            let display = strip_bracket_markup(text);
+            let norm = normalize_mod_template(&display);
+            let unsigned = norm.trim_start_matches('+').to_string();
+            if !idx.by_norm_text.contains_key(&norm)
+                && !idx.by_unsigned_text.contains_key(&unsigned)
+            {
+                idx.insert_entry(id, text, false);
+            }
+        }
+
         // Third pass: resolve exact pseudo stat IDs strictly from the API `pseudo` group
-        // (clear built-in defaults first so absent pseudo IDs are never emitted, and never
-        // let a loose substring match overwrite an exact canonical ID).
-        idx.pseudo_life = None;
-        idx.pseudo_ele_res = None;
-        idx.pseudo_chaos_res = None;
-        idx.pseudo_attrs = None;
+        // (never let a loose substring match overwrite an exact canonical ID).
         for group in groups {
             let group_id = group.get("id").and_then(Value::as_str).unwrap_or("");
             if group_id != "pseudo" {
@@ -156,6 +200,9 @@ impl TradeStatsIndex {
             }
             if let Some(entries) = group.get("entries").and_then(Value::as_array) {
                 for entry in entries {
+                    if has_non_null_option(entry) {
+                        continue;
+                    }
                     let Some(id) = entry.get("id").and_then(Value::as_str) else {
                         continue;
                     };
@@ -189,6 +236,7 @@ impl TradeStatsIndex {
                         idx.pseudo_attrs = Some(id.to_string());
                     } else if idx.pseudo_attrs.as_deref() != Some("pseudo.pseudo_total_attributes")
                         && (text_low.contains("total attributes")
+                            || text_low.contains("total to attributes")
                             || text_low.contains("total to all attributes"))
                     {
                         idx.pseudo_attrs.get_or_insert_with(|| id.to_string());
@@ -217,6 +265,44 @@ impl TradeStatsIndex {
         }
     }
 
+    fn insert_explicit_canonical(&mut self, id: &str, raw_text: &str) {
+        let display = strip_bracket_markup(raw_text);
+        let norm = normalize_mod_template(&display);
+        if norm.is_empty() {
+            return;
+        }
+        let unsigned = norm.trim_start_matches('+').to_string();
+        let entry = (id.to_string(), display);
+        let replace_norm = self
+            .by_norm_text
+            .get(&norm)
+            .is_none_or(|(existing_id, _)| !existing_id.starts_with("explicit."));
+        if replace_norm {
+            self.by_norm_text.insert(norm, entry.clone());
+        }
+        let replace_unsigned = self
+            .by_unsigned_text
+            .get(&unsigned)
+            .is_none_or(|(existing_id, _)| !existing_id.starts_with("explicit."));
+        if replace_unsigned {
+            self.by_unsigned_text.insert(unsigned, entry);
+        }
+    }
+
+    fn insert_implicit_entry(&mut self, id: &str, raw_text: &str) {
+        let display = strip_bracket_markup(raw_text);
+        let norm = normalize_mod_template(&display);
+        if norm.is_empty() {
+            return;
+        }
+        let unsigned = norm.trim_start_matches('+').to_string();
+        let entry = (id.to_string(), display);
+        self.implicit_by_norm_text
+            .entry(norm)
+            .or_insert_with(|| entry.clone());
+        self.implicit_by_unsigned_text.entry(unsigned).or_insert(entry);
+    }
+
     /// Maps any raw PoE 2 clipboard modifier line to `(stat_id, display_template)`.
     pub fn lookup_mod(&self, raw_mod_line: &str) -> Option<(String, String)> {
         let cleaned = clean_mod_line(raw_mod_line);
@@ -227,6 +313,22 @@ impl TradeStatsIndex {
         self.by_norm_text
             .get(&norm)
             .or_else(|| self.by_unsigned_text.get(norm.trim_start_matches('+')))
+            .cloned()
+    }
+
+    /// Maps a PoE 2 `(implicit)` clipboard modifier line strictly to an `implicit.*` stat ID.
+    pub fn lookup_implicit_mod(&self, raw_mod_line: &str) -> Option<(String, String)> {
+        let cleaned = clean_mod_line(raw_mod_line);
+        let norm = normalize_mod_template(&cleaned);
+        if norm.is_empty() {
+            return None;
+        }
+        self.implicit_by_norm_text
+            .get(&norm)
+            .or_else(|| {
+                self.implicit_by_unsigned_text
+                    .get(norm.trim_start_matches('+'))
+            })
             .cloned()
     }
 }
@@ -335,10 +437,76 @@ pub fn load_cached_trade_stats() -> Option<(TradeStatsIndex, bool)> {
     Some((idx, fresh))
 }
 
+fn scaled_filter_min(val: f64, ratio: f64) -> f64 {
+    if !val.is_finite() || val <= 0.0 {
+        return 1.0;
+    }
+    let raw = val * ratio;
+    if (val - val.round()).abs() < 0.01 {
+        raw.floor().max(1.0)
+    } else {
+        ((raw * 10.0).floor() / 10.0).max(0.1)
+    }
+}
+
+fn is_non_player_target_mod(low: &str) -> bool {
+    low.contains("minion")
+        || low.contains("allies")
+        || low.contains("ally")
+        || low.contains("totem")
+        || low.contains("enemy")
+        || low.contains("enemies")
+}
+
+/// Computes explicit-only Movement Speed from clipboard explicit mod lines (excluding `(implicit)`,
+/// `(rune)`, `(enchant)`, downsides, and minion/ally lines).
+fn sum_explicit_move_speed(mod_lines: &[String]) -> f64 {
+    let mut total = 0.0f64;
+    for line in mod_lines {
+        let low = line.to_lowercase();
+        if low.contains("movement speed")
+            && !low.contains("penalty")
+            && !is_non_player_target_mod(&low)
+            && let Some(val) = first_signed_number(line)
+        {
+            if is_downside_mod(&low) {
+                total -= val.abs();
+            } else {
+                total += val;
+            }
+        }
+    }
+    total.max(0.0)
+}
+
+/// Computes explicit-only flat `+Spirit` from clipboard explicit mod lines (excluding `(implicit)`,
+/// `(rune)`, `(enchant)`, downsides, reservation/efficiency, and minion/ally lines).
+fn sum_explicit_spirit(mod_lines: &[String]) -> f64 {
+    let mut total = 0.0f64;
+    for line in mod_lines {
+        let low = line.to_lowercase();
+        if low.contains("to spirit")
+            && !low.contains("reservation")
+            && !low.contains("efficiency")
+            && !is_non_player_target_mod(&low)
+            && let Some(val) = first_signed_number(line)
+        {
+            if is_downside_mod(&low) {
+                total -= val.abs();
+            } else {
+                total += val;
+            }
+        }
+    }
+    total.max(0.0)
+}
+
 /// Builds smart, non-over-restricted default Trade2 filters for an item:
-/// - 1–2 Anchors (`is_anchor: true`) in `equipment_filters` / `AND` stat group
-/// - Up to 5 flexible filters (`is_anchor: false`) in a `COUNT (K of N)` group over valuable
-///   pseudos + top explicit mods with generous `min_roll_ratio` (default `0.75`).
+/// - Top 2–3 highest-signal anchors & flex mods pre-checked (`enabled: true`) for fast,
+///   accurate 1-click pricing without over-constraining leveling or niche rares.
+/// - ALL remaining relevant equipment stats (`equip.*`, `misc.ilvl`) and parseable item
+///   modifiers (explicit, implicit, pseudos) appended below with `enabled: false` (up to 16
+///   total filters) so the user can toggle/adjust any stat on the item in the HUD.
 pub fn build_default_filters(
     raw_text: &str,
     hdr: &ItemHeader,
@@ -351,6 +519,9 @@ pub fn build_default_filters(
         return Vec::new();
     }
 
+    const MAX_AUTO_ENABLED: usize = 3;
+    const MAX_TOTAL_FILTERS: usize = 16;
+
     let ratio = if opts.min_roll_ratio.is_finite() {
         opts.min_roll_ratio.clamp(0.30, 1.0)
     } else {
@@ -359,12 +530,13 @@ pub fn build_default_filters(
     let mut filters: Vec<PriceFilterSpec> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut anchor_count = 0usize;
+    let mut enabled_count = 0usize;
 
     let push_filter = |list: &mut Vec<PriceFilterSpec>,
                        seen: &mut HashSet<String>,
                        spec: PriceFilterSpec|
      -> bool {
-        if !spec.id.is_empty() && seen.insert(spec.id.clone()) {
+        if list.len() < MAX_TOTAL_FILTERS && !spec.id.is_empty() && seen.insert(spec.id.clone()) {
             list.push(spec);
             true
         } else {
@@ -377,12 +549,20 @@ pub fn build_default_filters(
     let is_chest = cat == "armour.chest";
     let is_helm = cat == "armour.helmet";
     let is_shield_or_focus = matches!(cat, "armour.shield" | "armour.buckler" | "armour.focus");
+    let is_armour_piece = cat.starts_with("armour.") && cat != "armour.quiver";
     let is_sceptre = cat == "weapon.sceptre";
     let is_caster_weapon = matches!(cat, "weapon.wand" | "weapon.staff" | "weapon.sceptre");
     let is_martial_weapon = cat.starts_with("weapon") && !is_caster_weapon;
 
+    // Collect explicit-only and implicit mod lines upfront so explicit-only stat filters
+    // (Boots Movement Speed, Body Armour / Amulet Spirit) never use total implicit+rune rolls!
+    let mod_lines = extract_clipboard_mod_lines(raw_text, hdr);
+    let implicit_lines = extract_clipboard_implicit_lines(raw_text, hdr);
+    let explicit_move_speed = sum_explicit_move_speed(&mod_lines);
+    let explicit_spirit = sum_explicit_spirit(&mod_lines);
+
     // -------------------------------------------------------------------------
-    // 1. Anchors (1–2 core value drivers)
+    // 1. Smart Default Anchors (`enabled: true`, `is_anchor: true`, max 2)
     // -------------------------------------------------------------------------
     if is_martial_weapon {
         if features.pdps >= 80.0
@@ -402,6 +582,7 @@ pub fn build_default_filters(
             )
         {
             anchor_count += 1;
+            enabled_count += 1;
         }
         if features.edps >= 80.0
             && features.edps >= features.pdps * 0.5
@@ -420,6 +601,7 @@ pub fn build_default_filters(
             )
         {
             anchor_count += 1;
+            enabled_count += 1;
         }
     }
 
@@ -440,6 +622,7 @@ pub fn build_default_filters(
         )
     {
         anchor_count += 1;
+        enabled_count += 1;
     }
 
     if (is_chest || is_helm || is_shield_or_focus) && anchor_count < 2 {
@@ -460,6 +643,7 @@ pub fn build_default_filters(
                 },
             ) {
                 anchor_count += 1;
+                enabled_count += 1;
             }
         } else if features.armour >= ar_ev_min && features.armour >= features.evasion {
             if push_filter(
@@ -475,6 +659,7 @@ pub fn build_default_filters(
                 },
             ) {
                 anchor_count += 1;
+                enabled_count += 1;
             }
         } else if features.evasion >= ar_ev_min
             && push_filter(
@@ -491,33 +676,33 @@ pub fn build_default_filters(
             )
         {
             anchor_count += 1;
+            enabled_count += 1;
         }
     }
 
+    // Boots Movement Speed anchor uses explicit-only MS (never rune/implicit MS!)
     if is_boots
-        && features.move_speed >= 15.0
+        && explicit_move_speed >= 15.0
         && anchor_count < 2
         && let Some((ms_id, _)) = stats_idx.lookup_mod("30% increased Movement Speed")
     {
-        let min_ms = (features.move_speed * ratio).floor().max(10.0);
+        let min_ms = (explicit_move_speed * ratio).floor().max(10.0);
         if push_filter(
             &mut filters,
             &mut used_ids,
             PriceFilterSpec {
                 id: ms_id,
                 label: "Movement Speed".to_string(),
-                item_value: features.move_speed,
+                item_value: explicit_move_speed.round(),
                 min_value: Some(min_ms),
                 enabled: true,
                 is_anchor: true,
             },
         ) {
             anchor_count += 1;
+            enabled_count += 1;
         }
     }
-
-    // Collect parsed explicit mod lines from clipboard for +Skills anchor and flexible mods
-    let mod_lines = extract_clipboard_mod_lines(raw_text, hdr);
 
     // +Level of all ... Skills anchor on Weapons / Amulets / Gloves / Shields / Focus / Quivers / Helms
     if anchor_count < 2 {
@@ -548,6 +733,7 @@ pub fn build_default_filters(
                     },
                 ) {
                     anchor_count += 1;
+                    enabled_count += 1;
                     if anchor_count >= 2 {
                         break;
                     }
@@ -556,10 +742,10 @@ pub fn build_default_filters(
         }
     }
 
-    // Spirit anchor: Body Armour and Amulet have no innate `Spirit:` equipment property in PoE 2
-    // (`equipment_filters.filters.spirit` only exists on Sceptres), so both resolve via stat filter.
+    // Spirit anchor on Body Armour / Amulet uses explicit-only Spirit (never implicit/rune Spirit!).
+    // (`equipment_filters.filters.spirit` only exists on Sceptres.)
     if (is_chest || cat == "accessory.amulet")
-        && features.spirit >= 25.0
+        && explicit_spirit >= 25.0
         && anchor_count < 2
         && let Some((sp_id, _)) = stats_idx.lookup_mod("+30 to Spirit")
         && push_filter(
@@ -568,27 +754,28 @@ pub fn build_default_filters(
             PriceFilterSpec {
                 id: sp_id,
                 label: "+Spirit".to_string(),
-                item_value: features.spirit.round(),
-                min_value: Some((features.spirit * ratio).floor().max(10.0)),
+                item_value: explicit_spirit.round(),
+                min_value: Some((explicit_spirit * ratio).floor().max(10.0)),
                 enabled: true,
                 is_anchor: true,
             },
         )
     {
         anchor_count += 1;
+        enabled_count += 1;
     }
     let _ = anchor_count;
 
     // -------------------------------------------------------------------------
-    // 2. Flexible COUNT (K of N) Group: Pseudos + Top Explicit Mods
+    // 2. Concise High-Signal Enabled Flex Group (`enabled: true`, total enabled <= 3)
     // -------------------------------------------------------------------------
-    let mut flex_count = 0usize;
     let mut covered_life = false;
     let mut covered_ele_res = false;
     let mut covered_chaos_res = false;
     let mut covered_attrs = false;
 
-    if features.life >= 35.0
+    if enabled_count < MAX_AUTO_ENABLED
+        && features.life >= 35.0
         && let Some(ref id) = stats_idx.pseudo_life
         && push_filter(
             &mut filters,
@@ -604,10 +791,11 @@ pub fn build_default_filters(
         )
     {
         covered_life = true;
-        flex_count += 1;
+        enabled_count += 1;
     }
 
-    if features.total_ele_res >= 25.0
+    if enabled_count < MAX_AUTO_ENABLED
+        && features.total_ele_res >= 25.0
         && let Some(ref id) = stats_idx.pseudo_ele_res
         && push_filter(
             &mut filters,
@@ -623,10 +811,11 @@ pub fn build_default_filters(
         )
     {
         covered_ele_res = true;
-        flex_count += 1;
+        enabled_count += 1;
     }
 
-    if features.chaos_res >= 12.0
+    if enabled_count < MAX_AUTO_ENABLED
+        && features.chaos_res >= 12.0
         && let Some(ref id) = stats_idx.pseudo_chaos_res
         && push_filter(
             &mut filters,
@@ -642,10 +831,11 @@ pub fn build_default_filters(
         )
     {
         covered_chaos_res = true;
-        flex_count += 1;
+        enabled_count += 1;
     }
 
-    if features.total_attrs >= 25.0
+    if enabled_count < MAX_AUTO_ENABLED
+        && features.total_attrs >= 25.0
         && let Some(ref id) = stats_idx.pseudo_attrs
         && push_filter(
             &mut filters,
@@ -661,78 +851,240 @@ pub fn build_default_filters(
         )
     {
         covered_attrs = true;
-        flex_count += 1;
+        enabled_count += 1;
     }
 
-    // Score remaining explicit mods and add top ones not already covered by anchors/pseudos
-    let mut scored_mods: Vec<(i32, String, String, f64)> = Vec::new();
+    // Score remaining high-priority explicit mods to fill up to `MAX_AUTO_ENABLED` (2–3 total)
+    if enabled_count < MAX_AUTO_ENABLED {
+        let mut scored_mods: Vec<(i32, String, String, f64)> = Vec::new();
+        for line in &mod_lines {
+            let low = line.to_lowercase();
+            if is_downside_mod(&low) {
+                continue;
+            }
+            if covered_life && low.contains("to maximum life") {
+                continue;
+            }
+            if covered_ele_res
+                && low.contains("resistance")
+                && !low.contains("chaos")
+                && !low.contains("maximum")
+            {
+                continue;
+            }
+            if covered_chaos_res && low.contains("chaos resistance") {
+                continue;
+            }
+            if covered_attrs
+                && !low.contains("requirement")
+                && (low.contains("to strength")
+                    || low.contains("to dexterity")
+                    || low.contains("to intelligence")
+                    || low.contains("to all attributes"))
+            {
+                continue;
+            }
+            // Skip local weapon damage mods already anchored via equip.pdps / equip.edps
+            if is_martial_weapon
+                && (used_ids.contains("equip.pdps") || used_ids.contains("equip.edps"))
+                && (low.contains("increased physical damage")
+                    || (low.starts_with("adds ") && low.contains("damage")))
+            {
+                continue;
+            }
+
+            let Some(val) = extract_mod_filter_value(line) else {
+                continue;
+            };
+            if !val.is_finite() || val <= 0.0 {
+                continue;
+            }
+            let Some((stat_id, label)) = stats_idx.lookup_mod(line) else {
+                continue;
+            };
+            if used_ids.contains(&stat_id) {
+                continue;
+            }
+
+            let score = explicit_mod_market_priority(&low);
+            if score >= 50 {
+                scored_mods.push((score, stat_id, label, val));
+            }
+        }
+
+        scored_mods.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_score, stat_id, label, val) in scored_mods {
+            if enabled_count >= MAX_AUTO_ENABLED {
+                break;
+            }
+            let min_v = scaled_filter_min(val, ratio);
+            if push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: stat_id,
+                    label,
+                    item_value: val,
+                    min_value: Some(min_v),
+                    enabled: true,
+                    is_anchor: false,
+                },
+            ) {
+                enabled_count += 1;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. ALL Remaining Equipment Stats & Selectable Modifiers (`enabled: false`)
+    //    Ordered cleanly: enabled anchors/mods first, then unchecked equipment stats,
+    //    then unchecked explicit/implicit/pseudo modifiers (capped at 16 total).
+    // -------------------------------------------------------------------------
+    if is_martial_weapon {
+        if features.pdps > 0.0 {
+            let v = features.pdps.round();
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.pdps".to_string(),
+                    label: "Physical DPS".to_string(),
+                    item_value: v,
+                    min_value: Some(scaled_filter_min(v, ratio)),
+                    enabled: false,
+                    is_anchor: false,
+                },
+            );
+        }
+        if features.edps > 0.0 {
+            let v = features.edps.round();
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.edps".to_string(),
+                    label: "Elemental DPS".to_string(),
+                    item_value: v,
+                    min_value: Some(scaled_filter_min(v, ratio)),
+                    enabled: false,
+                    is_anchor: false,
+                },
+            );
+        }
+    }
+
+    if is_sceptre && features.spirit > 0.0 {
+        let v = features.spirit.round();
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: "equip.spirit".to_string(),
+                label: "Spirit".to_string(),
+                item_value: v,
+                min_value: Some(scaled_filter_min(v, ratio)),
+                enabled: false,
+                is_anchor: false,
+            },
+        );
+    }
+
+    if is_armour_piece {
+        if features.armour > 0.0 {
+            let v = features.armour.round();
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.ar".to_string(),
+                    label: "Armour".to_string(),
+                    item_value: v,
+                    min_value: Some(scaled_filter_min(v, ratio)),
+                    enabled: false,
+                    is_anchor: false,
+                },
+            );
+        }
+        if features.evasion > 0.0 {
+            let v = features.evasion.round();
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.ev".to_string(),
+                    label: "Evasion Rating".to_string(),
+                    item_value: v,
+                    min_value: Some(scaled_filter_min(v, ratio)),
+                    enabled: false,
+                    is_anchor: false,
+                },
+            );
+        }
+        if features.es > 0.0 {
+            let v = features.es.round();
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.es".to_string(),
+                    label: "Energy Shield".to_string(),
+                    item_value: v,
+                    min_value: Some(scaled_filter_min(v, ratio)),
+                    enabled: false,
+                    is_anchor: false,
+                },
+            );
+        }
+        if features.block > 0.0 {
+            let v = features.block.round();
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: "equip.block".to_string(),
+                    label: "Block Chance".to_string(),
+                    item_value: v,
+                    min_value: Some(scaled_filter_min(v, ratio)),
+                    enabled: false,
+                    is_anchor: false,
+                },
+            );
+        }
+    }
+
+    if features.ilvl >= 1 {
+        let v = features.ilvl as f64;
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: "misc.ilvl".to_string(),
+                label: "Item Level".to_string(),
+                item_value: v,
+                min_value: Some(scaled_filter_min(v, ratio)),
+                enabled: false,
+                is_anchor: false,
+            },
+        );
+    }
+
+    // Remaining parseable explicit modifiers on the item (in tooltip order)
     for line in &mod_lines {
         let low = line.to_lowercase();
         if is_downside_mod(&low) {
             continue;
         }
-        if covered_life && low.contains("to maximum life") {
-            continue;
-        }
-        if covered_ele_res
-            && low.contains("resistance")
-            && !low.contains("chaos")
-            && !low.contains("maximum")
-        {
-            continue;
-        }
-        if covered_chaos_res && low.contains("chaos resistance") {
-            continue;
-        }
-        if covered_attrs
-            && !low.contains("requirement")
-            && (low.contains("to strength")
-                || low.contains("to dexterity")
-                || low.contains("to intelligence")
-                || low.contains("to all attributes"))
-        {
-            continue;
-        }
-        // Skip local weapon damage mods already anchored via equip.pdps / equip.edps
-        if is_martial_weapon
-            && (used_ids.contains("equip.pdps") || used_ids.contains("equip.edps"))
-            && (low.contains("increased physical damage")
-                || (low.starts_with("adds ") && low.contains("damage")))
-        {
-            continue;
-        }
-
         let Some(val) = extract_mod_filter_value(line) else {
             continue;
         };
-        if val <= 0.0 {
+        if !val.is_finite() || val <= 0.0 {
             continue;
         }
         let Some((stat_id, label)) = stats_idx.lookup_mod(line) else {
             continue;
         };
-        if used_ids.contains(&stat_id) {
-            continue;
-        }
-
-        let score = explicit_mod_market_priority(&low);
-        if score >= 50 {
-            scored_mods.push((score, stat_id, label, val));
-        }
-    }
-
-    scored_mods.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_score, stat_id, label, val) in scored_mods {
-        if flex_count >= 5 {
-            break;
-        }
-        let min_v = if val >= 5.0 {
-            (val * ratio).floor().max(1.0)
-        } else {
-            ((val * ratio) * 10.0).floor().max(1.0) / 10.0
-        };
-        let enabled = flex_count < 4;
-        if push_filter(
+        let min_v = scaled_filter_min(val, ratio);
+        push_filter(
             &mut filters,
             &mut used_ids,
             PriceFilterSpec {
@@ -740,11 +1092,96 @@ pub fn build_default_filters(
                 label,
                 item_value: val,
                 min_value: Some(min_v),
-                enabled,
+                enabled: false,
                 is_anchor: false,
             },
-        ) {
-            flex_count += 1;
+        );
+    }
+
+    // Remaining parseable implicit modifiers on the item (strictly via `implicit.*` stat IDs)
+    for line in &implicit_lines {
+        let low = line.to_lowercase();
+        if is_downside_mod(&low) {
+            continue;
+        }
+        let Some(val) = extract_mod_filter_value(line) else {
+            continue;
+        };
+        if !val.is_finite() || val <= 0.0 {
+            continue;
+        }
+        let Some((stat_id, raw_label)) = stats_idx.lookup_implicit_mod(line) else {
+            continue;
+        };
+        let label = if raw_label.to_lowercase().ends_with("(implicit)") {
+            raw_label
+        } else {
+            format!("{raw_label} (implicit)")
+        };
+        let min_v = scaled_filter_min(val, ratio);
+        push_filter(
+            &mut filters,
+            &mut used_ids,
+            PriceFilterSpec {
+                id: stat_id,
+                label,
+                item_value: val,
+                min_value: Some(min_v),
+                enabled: false,
+                is_anchor: false,
+            },
+        );
+    }
+
+    // Remaining pseudo totals present on the item (unchecked) so the user can toggle e.g.
+    // Total Ele Res / Total Life / Chaos Res / Total Attrs even below auto-enable thresholds.
+    for (val, id_opt, label) in [
+        (features.life, &stats_idx.pseudo_life, "Total Maximum Life"),
+        (
+            features.total_ele_res,
+            &stats_idx.pseudo_ele_res,
+            "Total Elemental Resistance",
+        ),
+        (
+            features.chaos_res,
+            &stats_idx.pseudo_chaos_res,
+            "Total Chaos Resistance",
+        ),
+        (
+            features.total_attrs,
+            &stats_idx.pseudo_attrs,
+            "Total Attributes",
+        ),
+    ] {
+        if val > 0.0
+            && let Some(id) = id_opt
+        {
+            let v = val.round();
+            push_filter(
+                &mut filters,
+                &mut used_ids,
+                PriceFilterSpec {
+                    id: id.clone(),
+                    label: label.to_string(),
+                    item_value: v,
+                    min_value: Some(scaled_filter_min(v, ratio)),
+                    enabled: false,
+                    is_anchor: false,
+                },
+            );
+        }
+    }
+
+    // If a leveling/niche rare had no endgame anchor or high-signal mod (`enabled_count == 0`),
+    // promote the single first selectable equipment stat or explicit mod (never `misc.ilvl`)
+    // so default pricing starts meaningfully scoped while still auto-relaxing in Step 1/2.
+    if enabled_count == 0
+        && let Some(pos) = filters.iter().position(|f| f.id != "misc.ilvl")
+    {
+        filters[pos].enabled = true;
+        if pos > 0 {
+            let promoted = filters.remove(pos);
+            filters.insert(0, promoted);
         }
     }
 
@@ -816,17 +1253,49 @@ fn extract_clipboard_mod_lines(raw_text: &str, hdr: &ItemHeader) -> Vec<String> 
             if low_raw.ends_with("(implicit)")
                 || low_raw.ends_with("(rune)")
                 || low_raw.ends_with("(enchant)")
-                || low_raw.starts_with("bonded:")
-                || low_raw.starts_with("grants skill:")
+                || is_ignored_special_mod(l)
             {
                 continue;
             }
             let cleaned = clean_mod_line(l);
-            let low_cleaned = cleaned.to_lowercase();
-            if !cleaned.is_empty()
-                && !low_cleaned.starts_with("bonded:")
-                && !low_cleaned.starts_with("grants skill:")
-            {
+            if !cleaned.is_empty() && !is_ignored_special_mod(&cleaned) {
+                lines.push(cleaned);
+            }
+        }
+    }
+    lines
+}
+
+fn extract_clipboard_implicit_lines(raw_text: &str, hdr: &ItemHeader) -> Vec<String> {
+    let mut lines = Vec::new();
+    let sections: Vec<Vec<&str>> = raw_text
+        .split("--------")
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    for (sec_idx, sec) in sections.iter().enumerate() {
+        if sec_idx == 0 {
+            continue;
+        }
+        for &l in sec {
+            if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
+                continue;
+            }
+            if is_property_line(l) || l == hdr.name || l == hdr.base {
+                continue;
+            }
+            let low_raw = l.to_lowercase();
+            if !low_raw.ends_with("(implicit)") || is_ignored_special_mod(l) {
+                continue;
+            }
+            let cleaned = clean_mod_line(l);
+            if !cleaned.is_empty() && !is_ignored_special_mod(&cleaned) {
                 lines.push(cleaned);
             }
         }
@@ -905,20 +1374,19 @@ pub fn build_trade_query(
         }),
     );
 
-    // Optional corrupted matching
+    // Misc filters (true `features.corrupted` when matching corrupted, plus optional enabled `misc.*`)
+    let mut misc_f = Map::new();
     if opts.match_corrupted {
-        filters_obj.insert(
-            "misc_filters".to_string(),
-            json!({
-                "filters": {
-                    "corrupted": { "option": if features.corrupted { "true" } else { "false" } }
-                }
-            }),
+        misc_f.insert(
+            "corrupted".to_string(),
+            json!({ "option": if features.corrupted { "true" } else { "false" } }),
         );
     }
 
-    // Separate enabled filters into equipment_filters, AND anchors, and COUNT flexible filters
-    let relax_mult = if relax_step > 0 { 0.80 } else { 1.0 };
+    // Separate enabled filters into equipment_filters, misc_filters, AND anchors, and COUNT flexible filters.
+    // Note: `relax_step == 1` applies 0.80 threshold relaxation on the fly; `relax_step >= 2`
+    // uses `filters` min_values directly (already pre-relaxed by `build_step2_filters`).
+    let relax_mult = if relax_step == 1 { 0.80 } else { 1.0 };
     let mut equip_f = Map::new();
     let mut and_stats: Vec<Value> = Vec::new();
     let mut count_stats: Vec<Value> = Vec::new();
@@ -933,10 +1401,19 @@ pub fn build_trade_query(
             equip_f.insert(equip_key.to_string(), Value::Object(val_obj));
             continue;
         }
+        if let Some(misc_key) = spec.id.strip_prefix("misc.") {
+            let mut val_obj = Map::new();
+            if let Some(min_v) = spec.min_value {
+                let adj = (min_v * relax_mult).floor().max(1.0) as i64;
+                val_obj.insert("min".to_string(), json!(adj));
+            }
+            misc_f.insert(misc_key.to_string(), Value::Object(val_obj));
+            continue;
+        }
 
         let mut stat_val = Map::new();
         if let Some(min_v) = spec.min_value {
-            let adj = if relax_step > 0 {
+            let adj = if relax_step == 1 {
                 if spec.label.to_lowercase().contains("level of all") {
                     (min_v - 1.0).max(1.0)
                 } else if min_v >= 5.0 {
@@ -962,6 +1439,9 @@ pub fn build_trade_query(
         }
     }
 
+    if !misc_f.is_empty() {
+        filters_obj.insert("misc_filters".to_string(), json!({ "filters": misc_f }));
+    }
     if !equip_f.is_empty() {
         filters_obj.insert(
             "equipment_filters".to_string(),
@@ -1006,11 +1486,36 @@ pub fn build_trade_query(
     })
 }
 
-fn is_valid_trade_token(s: &str) -> bool {
+/// Validates a GGG PoE 2 Trade2 search `query_id` token (URL-safe gzip-base64 `H4sI...`
+/// tokens routinely 150–600+ chars long, optionally padded with `=`). Strictly blocks path
+/// traversal, query injection, whitespace, and control characters.
+fn is_valid_trade_query_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 4096
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'='))
+}
+
+/// Validates a GGG PoE 2 Trade2 listing ID inside `result[]` (short hex/alphanumeric token).
+fn is_valid_trade_listing_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn relax_single_min_value(spec: &PriceFilterSpec, mult: f64) -> Option<f64> {
+    spec.min_value.map(|min_v| {
+        if spec.id.starts_with("equip.") || spec.id.starts_with("misc.") {
+            (min_v * mult).floor().max(1.0)
+        } else if spec.label.to_lowercase().contains("level of all") {
+            (min_v - 1.0).max(1.0)
+        } else if min_v >= 5.0 {
+            (min_v * mult).floor().max(1.0)
+        } else {
+            ((min_v * mult) * 10.0).floor().max(1.0) / 10.0
+        }
+    })
 }
 
 fn relaxed_filter_specs(filters: &[PriceFilterSpec]) -> Vec<PriceFilterSpec> {
@@ -1018,28 +1523,96 @@ fn relaxed_filter_specs(filters: &[PriceFilterSpec]) -> Vec<PriceFilterSpec> {
         .iter()
         .map(|spec| {
             let mut copy = spec.clone();
-            if copy.enabled
-                && let Some(min_v) = copy.min_value
-            {
-                let adj = if copy.id.starts_with("equip.") {
-                    (min_v * 0.80).floor().max(1.0)
-                } else if copy.label.to_lowercase().contains("level of all") {
-                    (min_v - 1.0).max(1.0)
-                } else if min_v >= 5.0 {
-                    (min_v * 0.80).floor().max(1.0)
-                } else {
-                    ((min_v * 0.80) * 10.0).floor().max(1.0) / 10.0
-                };
-                copy.min_value = Some(adj);
+            if copy.enabled {
+                copy.min_value = relax_single_min_value(&copy, 0.80);
             }
             copy
         })
         .collect()
 }
 
+/// Builds the Step-2 progressively relaxed filter set from Step-0 `base_filters` whenever Step 1
+/// still yields `< 3` matches:
+/// - Drops lower-priority flex mods down to anchors + at most 1 top mod (or primary anchor / top mod),
+///   relaxing thresholds by 30%.
+/// - If `<= 1` filter was left enabled (e.g. a leveling rare with no anchors), falls back to item
+///   category + `misc.ilvl` (`(ilvl - 10).max(1)`) so the user still gets comparable market pricing.
+fn build_step2_filters(
+    base_filters: &[PriceFilterSpec],
+    features: &ItemFeatures,
+) -> (Vec<PriceFilterSpec>, String) {
+    let enabled_anchors: Vec<usize> = base_filters
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.enabled && f.is_anchor)
+        .map(|(i, _)| i)
+        .collect();
+    let enabled_flex: Vec<usize> = base_filters
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.enabled && !f.is_anchor)
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut next: Vec<PriceFilterSpec> = base_filters.to_vec();
+
+    let (keep_indices, label): (HashSet<usize>, String) =
+        if !enabled_anchors.is_empty() && enabled_flex.len() >= 2 {
+            let mut keep: HashSet<usize> = enabled_anchors.into_iter().collect();
+            keep.insert(enabled_flex[0]);
+            (keep, "Auto-relaxed to anchors + top mod".to_string())
+        } else if !enabled_anchors.is_empty() && enabled_flex.len() == 1 {
+            let keep: HashSet<usize> = enabled_anchors.into_iter().collect();
+            (keep, "Auto-relaxed to core anchor(s)".to_string())
+        } else if enabled_anchors.len() >= 2 && enabled_flex.is_empty() {
+            let keep = HashSet::from([enabled_anchors[0]]);
+            (keep, "Auto-relaxed to primary anchor".to_string())
+        } else if enabled_anchors.is_empty() && enabled_flex.len() >= 2 {
+            let keep = HashSet::from([enabled_flex[0]]);
+            (keep, "Auto-relaxed to top mod".to_string())
+        } else {
+            // <= 1 filter was enabled and even Step 1 got < 3 matches -> category + min_ilvl fallback
+            for spec in &mut next {
+                spec.enabled = false;
+            }
+            if features.ilvl >= 1 {
+                let min_ilvl = (features.ilvl - 10).max(1) as f64;
+                if let Some(ilvl_spec) = next.iter_mut().find(|f| f.id == "misc.ilvl") {
+                    ilvl_spec.enabled = true;
+                    ilvl_spec.min_value = Some(min_ilvl);
+                } else {
+                    next.push(PriceFilterSpec {
+                        id: "misc.ilvl".to_string(),
+                        label: "Item Level".to_string(),
+                        item_value: features.ilvl as f64,
+                        min_value: Some(min_ilvl),
+                        enabled: true,
+                        is_anchor: false,
+                    });
+                }
+                return (
+                    next,
+                    format!("Auto-relaxed to category + iLvl ≥ {:.0}", min_ilvl),
+                );
+            }
+            return (next, "Auto-relaxed to item category".to_string());
+        };
+
+    for (idx, spec) in next.iter_mut().enumerate() {
+        if keep_indices.contains(&idx) {
+            spec.enabled = true;
+            spec.min_value = relax_single_min_value(spec, 0.70);
+        } else {
+            spec.enabled = false;
+        }
+    }
+
+    (next, label)
+}
+
 pub fn build_trade_web_url(league: &str, query_id: Option<&str>) -> String {
     let enc = percent_encode_component(league);
-    match query_id.filter(|s| is_valid_trade_token(s)) {
+    match query_id.filter(|s| is_valid_trade_query_id(s)) {
         Some(qid) => format!("{TRADE_WEB_BASE}/{enc}/{qid}"),
         None => format!("{TRADE_WEB_BASE}/{enc}"),
     }
@@ -1068,7 +1641,7 @@ impl WindowState {
         Self {
             scope,
             max_hits,
-            period_secs: period_secs.clamp(1, 3600),
+            period_secs: period_secs.max(1),
             hits: VecDeque::new(),
         }
     }
@@ -1095,7 +1668,7 @@ impl BucketState {
     fn new(default_rules: &[(u32, u64)]) -> Self {
         let mut windows = BTreeMap::new();
         for &(max_hits, period_secs) in default_rules {
-            let p = period_secs.clamp(1, 3600);
+            let p = period_secs.max(1);
             windows.insert(
                 (RateScope::Ip, p),
                 WindowState::new(RateScope::Ip, max_hits, p),
@@ -1274,16 +1847,17 @@ impl TradeRateLimiter {
 
             let mut entries: Vec<(u32, u64, Option<u32>)> = Vec::with_capacity(rules_hdr.len());
             for (idx, &(max_hits, raw_period, _penalty_secs)) in rules_hdr.iter().enumerate() {
-                let period_secs = raw_period.clamp(1, 3600);
+                let period_secs = raw_period.max(1);
+                // Match `state_hdr` strictly by `period_secs` (never fall back positionally
+                // across mismatched periods!).
                 let matched_state = state_hdr
                     .get(idx)
-                    .filter(|&&(_, sp, _)| sp.clamp(1, 3600) == period_secs)
+                    .filter(|&&(_, sp, _)| sp.max(1) == period_secs)
                     .or_else(|| {
                         state_hdr
                             .iter()
-                            .find(|&&(_, sp, _)| sp.clamp(1, 3600) == period_secs)
-                    })
-                    .or_else(|| state_hdr.get(idx));
+                            .find(|&&(_, sp, _)| sp.max(1) == period_secs)
+                    });
 
                 let cur_hits_opt = matched_state.map(|&(cur_hits, _st_period, active_penalty)| {
                     if active_penalty > 0 {
@@ -1292,7 +1866,7 @@ impl TradeRateLimiter {
                     } else {
                         let safe_limit = max_hits.saturating_sub(2).max(1);
                         if cur_hits >= safe_limit {
-                            // Don't cap long-window cooldowns at 15s when saturated
+                            // Clamp computed cooldown wait duration at 3600s without colliding window keys
                             let cool = if cur_hits >= max_hits {
                                 period_secs.clamp(2, 3600)
                             } else {
@@ -1324,13 +1898,24 @@ impl TradeRateLimiter {
                 }
                 win.prune(now);
                 if let Some(cur_hits) = cur_hits_opt {
-                    let target_hits = (cur_hits as usize).min(256);
+                    let hit_cap = (win.max_hits as usize).min(4096);
+                    let target_hits = (cur_hits as usize).min(hit_cap);
                     if target_hits > win.hits.len() {
                         for _ in 0..(target_hits - win.hits.len()) {
                             win.hits.push_back(now);
                         }
                     } else if target_hits < win.hits.len() {
+                        // Never pop concurrent in-flight hits recorded within the last 2 seconds
+                        // so Thread A's response never erases Thread B's in-flight request!
+                        let recent_guard = Duration::from_secs(2);
                         while win.hits.len() > target_hits {
+                            if win
+                                .hits
+                                .front()
+                                .is_some_and(|t| now.saturating_duration_since(*t) < recent_guard)
+                            {
+                                break;
+                            }
                             win.hits.pop_front();
                         }
                     }
@@ -1578,8 +2163,35 @@ pub struct LiveTradeComps {
     pub active_filters: Vec<PriceFilterSpec>,
 }
 
-/// Runs a rate-limit-safe GGG Trade2 search + 1-step automatic relaxation (if `< 5` results and
-/// no strict `custom_filters`) + stratified 2-batch `/fetch` (up to 20 listings).
+fn parse_trade_search_response(val: &Value) -> (String, Vec<String>, u64) {
+    let query_id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_trade_query_id(s))
+        .unwrap_or("")
+        .to_string();
+    let ids: Vec<String> = extract_string_array(val.get("result"))
+        .into_iter()
+        .filter(|s| is_valid_trade_listing_id(s))
+        .collect();
+    let total_matches = val
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(ids.len() as u64);
+    (query_id, ids, total_matches)
+}
+
+fn validate_trade_search_query_id(total_matches: u64, query_id: &str) -> Result<(), String> {
+    if total_matches > 0 && query_id.is_empty() {
+        return Err(
+            "GGG Trade returned an unrecognized search query ID — try Open on Trade".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Runs a rate-limit-safe GGG Trade2 search + 2-step progressive automatic relaxation (when
+/// `< 5` / `< 3` results and no strict `custom_filters`) + stratified 2-batch `/fetch` (up to 20 listings).
 pub fn fetch_live_comps(
     raw_text: &str,
     hdr: &ItemHeader,
@@ -1587,10 +2199,11 @@ pub fn fetch_live_comps(
     opts: &PriceQueryOptions,
     ctx: &TradeSearchContext<'_>,
 ) -> Result<LiveTradeComps, String> {
-    let mut active_filters = match &opts.custom_filters {
+    let base_filters = match &opts.custom_filters {
         Some(custom) => custom.clone(),
         None => build_default_filters(raw_text, hdr, target_features, ctx.stats_idx, opts),
     };
+    let mut active_filters = base_filters.clone();
 
     let enc_league = percent_encode_component(ctx.league);
     let search_url = format!("{TRADE_API_BASE}/search/poe2/{enc_league}");
@@ -1616,31 +2229,19 @@ pub fn fetch_live_comps(
     let search_val_0: Value = serde_json::from_str(&resp_0.body)
         .map_err(|e| format!("Invalid JSON from GGG Trade search: {e}"))?;
 
-    let mut query_id = search_val_0
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| is_valid_trade_token(s))
-        .unwrap_or("")
-        .to_string();
-    let mut ids: Vec<String> = extract_string_array(search_val_0.get("result"))
-        .into_iter()
-        .filter(|s| is_valid_trade_token(s))
-        .collect();
-    let mut total_matches = search_val_0
-        .get("total")
-        .and_then(Value::as_u64)
-        .unwrap_or(ids.len() as u64);
+    let (mut query_id, mut ids, mut total_matches) = parse_trade_search_response(&search_val_0);
     let mut relaxation_note: Option<String> = None;
 
-    // 1-Step Automatic Relaxation when < 5 matches and user didn't lock custom filters
-    let can_relax = opts.custom_filters.is_none()
+    // Step 1 Automatic Relaxation when < 5 matches and user didn't lock custom filters:
+    // drop `same_base`, relax enabled roll mins by 20%, and lower COUNT K by 1.
+    let can_relax_step1 = opts.custom_filters.is_none()
         && ids.len() < 5
         && !hdr.rarity.eq_ignore_ascii_case("unique")
-        && (opts.same_base || active_filters.iter().any(|f| f.enabled));
+        && (opts.same_base || base_filters.iter().any(|f| f.enabled));
 
-    if can_relax {
+    if can_relax_step1 {
         let initial_count = ids.len();
-        let payload_1 = build_trade_query(hdr, target_features, &active_filters, opts, 1);
+        let payload_1 = build_trade_query(hdr, target_features, &base_filters, opts, 1);
         if let Ok(payload_1_str) = serde_json::to_string(&payload_1)
             && let Ok(resp_1) = trade_http_request(
                 ctx.limiter,
@@ -1652,32 +2253,57 @@ pub fn fetch_live_comps(
             && resp_1.status == 200
             && let Ok(search_val_1) = serde_json::from_str::<Value>(&resp_1.body)
         {
-            let ids_1: Vec<String> = extract_string_array(search_val_1.get("result"))
-                .into_iter()
-                .filter(|s| is_valid_trade_token(s))
-                .collect();
-            if ids_1.len() > initial_count {
-                if let Some(qid_1) = search_val_1
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| is_valid_trade_token(s))
-                {
-                    query_id = qid_1.to_string();
-                }
-                total_matches = search_val_1
-                    .get("total")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(ids_1.len() as u64);
+            let (qid_1, ids_1, total_1) = parse_trade_search_response(&search_val_1);
+            if ids_1.len() > initial_count && (!qid_1.is_empty() || query_id.is_empty()) {
+                query_id = qid_1;
+                total_matches = total_1;
                 relaxation_note = Some(format!(
                     "Auto-relaxed filters ({initial_count} -> {} matches)",
                     ids_1.len()
                 ));
-                active_filters = relaxed_filter_specs(&active_filters);
+                active_filters = relaxed_filter_specs(&base_filters);
                 ids = ids_1;
             }
         }
     }
 
+    // Step 2 Progressive Auto-Relaxation when STILL < 3 matches:
+    // drop lower-priority flex mods down to anchors + top mod (or category + min_ilvl fallback).
+    let can_relax_step2 = opts.custom_filters.is_none()
+        && ids.len() < 3
+        && !hdr.rarity.eq_ignore_ascii_case("unique")
+        && !target_features.category.is_empty();
+
+    if can_relax_step2 {
+        let prev_count = ids.len();
+        let (step2_filters, step2_label) = build_step2_filters(&base_filters, target_features);
+        let payload_2 = build_trade_query(hdr, target_features, &step2_filters, opts, 2);
+        if let Ok(payload_2_str) = serde_json::to_string(&payload_2)
+            && let Ok(resp_2) = trade_http_request(
+                ctx.limiter,
+                "search",
+                "POST",
+                &search_url,
+                Some(&payload_2_str),
+            )
+            && resp_2.status == 200
+            && let Ok(search_val_2) = serde_json::from_str::<Value>(&resp_2.body)
+        {
+            let (qid_2, ids_2, total_2) = parse_trade_search_response(&search_val_2);
+            if ids_2.len() > prev_count && (!qid_2.is_empty() || query_id.is_empty()) {
+                query_id = qid_2;
+                total_matches = total_2;
+                relaxation_note = Some(format!(
+                    "{step2_label} ({prev_count} -> {} matches)",
+                    ids_2.len()
+                ));
+                active_filters = step2_filters;
+                ids = ids_2;
+            }
+        }
+    }
+
+    validate_trade_search_query_id(total_matches, &query_id)?;
     let trade_url = build_trade_web_url(ctx.league, Some(&query_id));
     if ids.is_empty() || query_id.is_empty() {
         return Ok(LiveTradeComps {
@@ -1896,6 +2522,11 @@ fn currency_to_exalted(
         "vaal" => Some(1.5),
         "annul" => Some(div * 0.15),
         "chance" => Some(2.0),
+        "transmute" => Some(0.15),
+        "aug" => Some(0.15),
+        "wisdom" => Some(0.05),
+        "scrap" | "whetstone" => Some(0.25),
+        "artificers" => Some(0.5),
         "mirror" => Some(div * 1000.0),
         _ => None,
     }
@@ -1907,8 +2538,13 @@ fn format_raw_trade_price(amount: f64, currency: &str, price_ex: f64, divine_ex:
         "divine" | "div" => "Div",
         "chaos" | "c" => "Chaos",
         "alch" => "Alch",
+        "regal" => "Regal",
         "vaal" => "Vaal",
         "annul" => "Annul",
+        "chance" => "Chance",
+        "transmute" => "Transmute",
+        "aug" => "Aug",
+        "artificers" => "Artificer",
         "mirror" => "Mirror",
         _ => return format_price_ex(price_ex, divine_ex),
     };
@@ -2259,6 +2895,28 @@ Item Level: 82
         assert!(parsed.is_afk);
         assert!((parsed.age_hours - 2.0).abs() < 1e-6);
         assert_eq!(parsed.seller_hash.len(), 16);
+
+        // Low-tier currency fallback (e.g. transmute/aug) parses cleanly even without poe.ninja map
+        let empty_rates = HashMap::new();
+        let transmute_entry = json!({
+            "listing": {
+                "indexed": "2026-12-22T11:00:00Z",
+                "fee": 4259,
+                "price": { "amount": 1, "currency": "transmute", "type": "~b/o" },
+                "account": { "name": "Leveler#1", "online": { "league": "Standard" } }
+            },
+            "item": {
+                "baseType": "Barricade Tower Shield",
+                "ilvl": 32,
+                "frameType": 2,
+                "explicitMods": ["+12% to Cold Resistance"]
+            }
+        });
+        let parsed_t = parse_trade_listing(&transmute_entry, "armour.shield", &empty_rates, 100.0, now_ep)
+            .expect("transmute listing must parse even without poe.ninja rates");
+        assert!(parsed_t.price_ex > 0.0 && parsed_t.price_ex.is_finite());
+        assert_eq!(parsed_t.price_display, "1 Transmute");
+        assert!(parsed_t.is_instant);
     }
 
     #[test]
@@ -2331,7 +2989,8 @@ Item Level: 82
             "batch 2 fetch must not be poisoned by 60s window hit synthesis"
         );
 
-        // Excess local hits are trimmed cleanly when server reports fewer hits for that window
+        // Recent concurrent in-flight hits (< 2s) are preserved, while older excess local hits
+        // (>= 2s) are trimmed cleanly when server reports fewer hits for that window.
         lim.record_request_at("fetch", t_batch2);
         lim.record_request_at("fetch", t_batch2);
         lim.record_request_at("fetch", t_batch2);
@@ -2346,12 +3005,28 @@ Item Level: 82
         );
         {
             let st = lim.buckets.get("fetch").expect("fetch bucket");
+            // Within 2s of recording -> concurrent in-flight hits MUST NOT be dropped
+            assert_eq!(st.windows[&(RateScope::Ip, 5)].hits.len(), 4);
+            assert_eq!(st.windows[&(RateScope::Ip, 60)].hits.len(), 13);
+        }
+        let t_trim = t_batch2 + Duration::from_secs(3);
+        lim.update_from_headers_at(
+            "fetch",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "10:5:60,30:60:120".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "2:5:0,12:60:0".to_string()),
+            ],
+            t_trim,
+        );
+        {
+            let st = lim.buckets.get("fetch").expect("fetch bucket");
             assert_eq!(st.windows[&(RateScope::Ip, 5)].hits.len(), 2);
             assert_eq!(st.windows[&(RateScope::Ip, 60)].hits.len(), 12);
         }
 
         // Saturated 60s window (28/30 -> safe_limit=28) MUST STILL enforce cooldown properly!
-        let t_sat = t0 + Duration::from_millis(50);
+        let t_sat = t_trim + Duration::from_millis(50);
         lim.update_from_headers_at(
             "fetch",
             200,
@@ -2482,7 +3157,505 @@ Item Level: 81
         let idx = TradeStatsIndex::from_stats_json(&stats_json).expect("stats");
         assert_eq!(idx.pseudo_life.as_deref(), Some("pseudo.pseudo_total_life"));
         assert!(idx.pseudo_chaos_res.is_none());
-        assert!(is_valid_trade_token("Abc_123-XYZ"));
-        assert!(!is_valid_trade_token("../evil?x=1"));
+        assert!(is_valid_trade_query_id("Abc_123-XYZ"));
+        assert!(is_valid_trade_listing_id("Abc_123-XYZ"));
+        assert!(!is_valid_trade_query_id("../evil?x=1"));
+        assert!(!is_valid_trade_listing_id("../evil?x=1"));
+    }
+
+    #[test]
+    fn trade_query_id_accepts_long_poe2_gzip_base64_and_rejects_injection() {
+        // Real PoE 2 Trade2 query IDs are 150–600+ char URL-safe gzip-base64 tokens (with optional '=')
+        let mut long_qid = String::from("H4sIAAAAAAAAA");
+        while long_qid.len() < 348 {
+            long_qid.push_str("aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789_-");
+        }
+        long_qid.truncate(348);
+        long_qid.push_str("==");
+        assert_eq!(long_qid.len(), 350);
+        assert!(is_valid_trade_query_id(&long_qid));
+        assert!(
+            !is_valid_trade_listing_id(&long_qid),
+            "listing IDs stay capped at 128 chars without '='"
+        );
+
+        let url = build_trade_web_url("Conquerors of Wraeclast", Some(&long_qid));
+        assert!(
+            url.ends_with(&format!("/{long_qid}")),
+            "long H4sI query_id must be preserved in trade_url, got: {url}"
+        );
+
+        // Parse response with 350-char H4sI query ID + normal listing IDs
+        let resp = json!({
+            "id": long_qid,
+            "total": 10000,
+            "result": ["abc123def456", "xyz_789-000"]
+        });
+        let (parsed_qid, parsed_ids, total) = parse_trade_search_response(&resp);
+        assert_eq!(parsed_qid, long_qid);
+        assert_eq!(parsed_ids.len(), 2);
+        assert_eq!(total, 10000);
+        assert!(validate_trade_search_query_id(total, &parsed_qid).is_ok());
+
+        // Reject traversal / injection / control chars / >4096 chars
+        for bad in [
+            "",
+            "../etc/passwd",
+            "H4sI?foo=bar",
+            "H4sI#frag",
+            "H4sI&realm=poe2",
+            "H4sI\nInjected",
+            "H4sI with space",
+            "H4sI/slash",
+            &"A".repeat(4097),
+        ] {
+            assert!(
+                !is_valid_trade_query_id(bad),
+                "must reject invalid query_id: {bad:?}"
+            );
+        }
+
+        // total_matches > 0 with empty/unrecognized query_id MUST return explicit Err
+        let err = validate_trade_search_query_id(10_000, "").unwrap_err();
+        assert!(err.contains("unrecognized search query ID"));
+        assert!(validate_trade_search_query_id(0, "").is_ok());
+    }
+
+    #[test]
+    fn dusk_duty_shield_exposes_full_selectable_equipment_and_mod_list_and_query_ignores_disabled() {
+        let dusk_duty = "\
+Item Class: Shields
+Rarity: Rare
+Dusk Duty
+Barricade Tower Shield
+--------
+Block chance: 26%
+Armour: 153 (augmented)
+--------
+Requirements:
+Level: 26
+Str: 45
+--------
+Item Level: 32
+--------
++78 to Armour
+9% increased Armour
++12% to Cold Resistance
++9 to Stun Threshold
+";
+        let hdr = parse_item_header(dusk_duty);
+        let feat = ItemFeatures::from_clipboard(dusk_duty);
+        let idx = TradeStatsIndex::builtin_fallback();
+        let opts = PriceQueryOptions::default();
+        let filters = build_default_filters(dusk_duty, &hdr, &feat, &idx, &opts);
+
+        // Smart default: enabled filters come FIRST and stay concise (<= 3)
+        let enabled_count = filters.iter().filter(|f| f.enabled).count();
+        assert!(
+            (1..=3).contains(&enabled_count),
+            "expected 1..=3 concise default enabled filters, got {enabled_count}"
+        );
+        let first_disabled = filters.iter().position(|f| !f.enabled).expect("unchecked extras");
+        assert!(
+            filters[..first_disabled].iter().all(|f| f.enabled),
+            "all enabled filters must precede unchecked filters"
+        );
+        assert!(
+            filters[first_disabled..].iter().all(|f| !f.enabled),
+            "all unchecked filters must follow enabled filters"
+        );
+        assert!(filters.len() <= 16);
+
+        // Every equipment stat & modifier on Dusk Duty is selectable!
+        let ids: HashSet<&str> = filters.iter().map(|f| f.id.as_str()).collect();
+        for expected_id in [
+            "explicit.stat_4220027924", // +12% Cold Res
+            "equip.ar",                 // Armour 153
+            "equip.block",              // Block 26%
+            "misc.ilvl",                // Item Level 32
+            "explicit.stat_809229260",  // +78 to Armour
+            "explicit.stat_2866361420", // 9% increased Armour
+            "explicit.stat_915769802",  // +9 to Stun Threshold
+        ] {
+            assert!(
+                ids.contains(expected_id),
+                "Dusk Duty missing selectable filter {expected_id}; got {filters:?}"
+            );
+        }
+
+        // Default query strictly ignores disabled filters (no equipment_filters, no misc_filters)
+        let q0 = build_trade_query(&hdr, &feat, &filters, &opts, 0);
+        assert!(q0["query"]["filters"].get("equipment_filters").is_none());
+        assert!(q0["query"]["filters"].get("misc_filters").is_none());
+
+        // Enabling equip.ar + equip.block + misc.ilvl emits them into exact Trade2 filter blocks
+        let mut custom = filters.clone();
+        for f in &mut custom {
+            if matches!(f.id.as_str(), "equip.ar" | "equip.block" | "misc.ilvl") {
+                f.enabled = true;
+            }
+        }
+        let q_custom = build_trade_query(
+            &hdr,
+            &feat,
+            &custom,
+            &PriceQueryOptions {
+                match_corrupted: true,
+                ..opts.clone()
+            },
+            0,
+        );
+        assert_eq!(
+            q_custom["query"]["filters"]["equipment_filters"]["filters"]["ar"]["min"],
+            json!(114.0)
+        );
+        assert_eq!(
+            q_custom["query"]["filters"]["equipment_filters"]["filters"]["block"]["min"],
+            json!(19.0)
+        );
+        assert_eq!(
+            q_custom["query"]["filters"]["misc_filters"]["filters"]["ilvl"]["min"],
+            json!(24)
+        );
+        assert_eq!(
+            q_custom["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            json!("false")
+        );
+
+        // Step 2 relaxation on a 1-mod leveling shield falls back cleanly to category + min_ilvl
+        let (step2_filters, step2_note) = build_step2_filters(&filters, &feat);
+        assert!(step2_note.contains("iLvl"), "step2_note={step2_note}");
+        let q2 = build_trade_query(&hdr, &feat, &step2_filters, &opts, 2);
+        assert_eq!(
+            q2["query"]["filters"]["misc_filters"]["filters"]["ilvl"]["min"],
+            json!(22)
+        );
+        assert_eq!(
+            q2["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            json!("armour.shield")
+        );
+
+        // Step 2 relaxation on a 3-filter endgame item (anchor + 2 flex) keeps anchor + top 1 flex
+        let endgame_boots = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Expert Silk Slippers
+--------
+Energy Shield: 140 (augmented)
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
++92 to maximum Life
++35% to Fire Resistance
++40% to Cold Resistance
++20% to Chaos Resistance
+";
+        let eb_hdr = parse_item_header(endgame_boots);
+        let eb_feat = ItemFeatures::from_clipboard(endgame_boots);
+        let eb_filters = build_default_filters(endgame_boots, &eb_hdr, &eb_feat, &idx, &opts);
+        let eb_enabled: Vec<&PriceFilterSpec> = eb_filters.iter().filter(|f| f.enabled).collect();
+        assert_eq!(
+            eb_enabled.len(),
+            3,
+            "endgame boots must auto-enable concise top 3 filters"
+        );
+        let (eb_step2, eb_note) = build_step2_filters(&eb_filters, &eb_feat);
+        assert!(eb_note.contains("anchors + top mod"), "eb_note={eb_note}");
+        assert_eq!(
+            eb_step2.iter().filter(|f| f.enabled).count(),
+            2,
+            "step 2 drops 2nd flex mod down to anchor + top 1 mod"
+        );
+    }
+
+    #[test]
+    fn explicit_only_spirit_and_boots_movement_speed_ignore_implicit_and_rune_mods() {
+        let idx = TradeStatsIndex::builtin_fallback();
+        let opts = PriceQueryOptions {
+            min_roll_ratio: 0.75,
+            ..Default::default()
+        };
+
+        // 1. Solar Amulet: +15 Spirit (implicit) + +25 Spirit (explicit) -> total 40, explicit 25!
+        let solar_amulet = "\
+Item Class: Amulets
+Rarity: Rare
+Sun Heart
+Solar Amulet
+--------
+Item Level: 80
+--------
++15 to Spirit (implicit)
+--------
++25 to Spirit
++80 to maximum Life
+";
+        let s_hdr = parse_item_header(solar_amulet);
+        let s_feat = ItemFeatures::from_clipboard(solar_amulet);
+        assert!((s_feat.spirit - 40.0).abs() < 1e-6);
+        let s_filters = build_default_filters(solar_amulet, &s_hdr, &s_feat, &idx, &opts);
+        let sp = s_filters
+            .iter()
+            .find(|f| f.id == "explicit.stat_3981240776")
+            .expect("Solar Amulet should anchor explicit Spirit");
+        assert!(sp.is_anchor && sp.enabled);
+        assert!(
+            (sp.item_value - 25.0).abs() < 1e-6,
+            "explicit Spirit item_value must be 25 (not total 40), got {}",
+            sp.item_value
+        );
+        assert_eq!(
+            sp.min_value,
+            Some(18.0),
+            "min_value must be floor(25 * 0.75) = 18, not 30"
+        );
+
+        // 2. Azcapa-runed Body Armour: +30 Spirit (rune), 0 explicit Spirit -> NO explicit Spirit filter!
+        let azcapa_chest = "\
+Item Class: Body Armours
+Rarity: Rare
+Soul Guard
+Expert Hexer's Robe
+--------
+Energy Shield: 300
+--------
+Item Level: 81
+--------
++30 to Spirit (rune)
+--------
++95 to maximum Life
++35% to Fire Resistance
+";
+        let a_hdr = parse_item_header(azcapa_chest);
+        let a_feat = ItemFeatures::from_clipboard(azcapa_chest);
+        assert!((a_feat.spirit - 30.0).abs() < 1e-6);
+        let a_filters = build_default_filters(azcapa_chest, &a_hdr, &a_feat, &idx, &opts);
+        assert!(
+            !a_filters.iter().any(|f| f.id == "explicit.stat_3981240776"),
+            "Azcapa-runed chest with 0 explicit Spirit must NEVER emit explicit Spirit filter"
+        );
+
+        // 3. Runed Boots: 25% explicit MS + 5% rune MS -> item_value = 25, min = 18 (NOT 30 / 22!)
+        let runed_boots = "\
+Item Class: Boots
+Rarity: Rare
+Fleet Step
+Expert Silk Slippers
+--------
+Energy Shield: 120
+--------
+Item Level: 80
+--------
+5% increased Movement Speed (rune)
+--------
+25% increased Movement Speed
++80 to maximum Life
+";
+        let rb_hdr = parse_item_header(runed_boots);
+        let rb_feat = ItemFeatures::from_clipboard(runed_boots);
+        assert!((rb_feat.move_speed - 30.0).abs() < 1e-6);
+        let rb_filters = build_default_filters(runed_boots, &rb_hdr, &rb_feat, &idx, &opts);
+        let ms = rb_filters
+            .iter()
+            .find(|f| f.id == "explicit.stat_2250533757")
+            .expect("Boots with 25% explicit MS should anchor explicit MS");
+        assert!(ms.is_anchor && ms.enabled);
+        assert!(
+            (ms.item_value - 25.0).abs() < 1e-6,
+            "explicit MS item_value must be 25 (not total 30), got {}",
+            ms.item_value
+        );
+        assert_eq!(ms.min_value, Some(18.0));
+
+        // 4. Boots with ONLY rune MS (15% rune, 0% explicit) -> NO explicit MS anchor!
+        let rune_only_boots = "\
+Item Class: Boots
+Rarity: Rare
+Heavy Step
+Expert Silk Slippers
+--------
+Item Level: 80
+--------
+15% increased Movement Speed (rune)
+--------
++80 to maximum Life
+";
+        let rob_hdr = parse_item_header(rune_only_boots);
+        let rob_feat = ItemFeatures::from_clipboard(rune_only_boots);
+        let rob_filters = build_default_filters(rune_only_boots, &rob_hdr, &rob_feat, &idx, &opts);
+        assert!(
+            !rob_filters.iter().any(|f| f.id == "explicit.stat_2250533757"),
+            "Boots with 0 explicit MS must NEVER emit explicit MS filter"
+        );
+    }
+
+    #[test]
+    fn stats_index_skips_option_stats_and_preserves_first_canonical_explicit_id() {
+        let stats_json = json!({
+            "result": [
+                {
+                    "id": "implicit",
+                    "entries": [
+                        { "id": "implicit.stat_3981240776", "text": "# to Spirit" },
+                        { "id": "implicit.stat_opt_only", "text": "Allocates #", "option": { "options": [{"id": 1, "text": "Beef"}] } }
+                    ]
+                },
+                {
+                    "id": "explicit",
+                    "entries": [
+                        { "id": "explicit.stat_opt_1", "text": "Allocates #", "option": { "options": [{"id": 1, "text": "Beef"}] } },
+                        { "id": "explicit.stat_3981240776", "text": "# to Spirit" },
+                        { "id": "explicit.stat_2704225257", "text": "# to Spirit" },
+                        { "id": "explicit.stat_null_opt", "text": "#% increased Thorns Damage", "option": null }
+                    ]
+                }
+            ]
+        });
+        let idx = TradeStatsIndex::from_stats_json(&stats_json).expect("parse stats");
+
+        // Option-parameterized stat MUST be skipped
+        assert!(idx.lookup_mod("Allocates 1").is_none());
+        // Null option is normal numeric stat -> allowed
+        assert_eq!(
+            idx.lookup_mod("20% increased Thorns Damage").map(|(id, _)| id),
+            Some("explicit.stat_null_opt".to_string())
+        );
+        // First explicit ID overwrote implicit AND was NOT clobbered by second duplicate-text explicit ID!
+        assert_eq!(
+            idx.lookup_mod("+30 to Spirit").map(|(id, _)| id),
+            Some("explicit.stat_3981240776".to_string())
+        );
+        // Implicit lookup still preserves the implicit stat ID separately!
+        assert_eq!(
+            idx.lookup_implicit_mod("+15 to Spirit (implicit)").map(|(id, _)| id),
+            Some("implicit.stat_3981240776".to_string())
+        );
+    }
+
+    #[test]
+    fn match_corrupted_uses_true_corrupted_flag_not_mirrored_or_sanctified() {
+        let mirrored_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Mirror Plate
+Expert Vaal Cuirass
+--------
+Armour: 620
+--------
+Item Level: 82
+--------
++100 to maximum Life
+--------
+Mirrored
+";
+        let hdr = parse_item_header(mirrored_clip);
+        let feat = ItemFeatures::from_clipboard(mirrored_clip);
+        assert!(!feat.corrupted && feat.mirrored && feat.is_uncraftable());
+        let q = build_trade_query(
+            &hdr,
+            &feat,
+            &[],
+            &PriceQueryOptions {
+                match_corrupted: true,
+                ..Default::default()
+            },
+            0,
+        );
+        assert_eq!(
+            q["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            json!("false"),
+            "Mirrored (non-corrupted) item must query corrupted=false"
+        );
+    }
+
+    #[test]
+    fn rate_limiter_strict_period_matching_unclamped_keys_lifted_cap_and_recent_hit_guard() {
+        let mut lim = TradeRateLimiter::default();
+        let t0 = Instant::now();
+
+        // 1. Strict period matching: mismatched state period (60s only) must NOT poison 10s rule!
+        lim.update_from_headers_at(
+            "search",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "5:10:60,15:60:120".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "12:60:0".to_string()),
+            ],
+            t0,
+        );
+        {
+            let st = lim.buckets.get("search").unwrap();
+            assert_eq!(st.windows[&(RateScope::Ip, 10)].hits.len(), 0);
+            assert_eq!(st.windows[&(RateScope::Ip, 60)].hits.len(), 12);
+        }
+        assert!(lim.check_allowed_at("search", t0).is_ok());
+
+        // 2. Unclamped period keys: 3600s and 7200s coexist without colliding, and wait caps <= 3600s
+        let mut lim_long = TradeRateLimiter::default();
+        lim_long.update_from_headers_at(
+            "search",
+            200,
+            &[
+                (
+                    "X-Rate-Limit-Ip".to_string(),
+                    "500:3600:300,800:7200:600".to_string(),
+                ),
+                (
+                    "X-Rate-Limit-Ip-State".to_string(),
+                    "498:3600:0,600:7200:0".to_string(),
+                ),
+            ],
+            t0,
+        );
+        {
+            let st = lim_long.buckets.get("search").unwrap();
+            assert!(st.windows.contains_key(&(RateScope::Ip, 3600)));
+            assert!(st.windows.contains_key(&(RateScope::Ip, 7200)));
+            // 3. Lifted cap (`max_hits.min(4096)`): 498 and 600 hits retained (NOT clamped to 256!)
+            assert_eq!(st.windows[&(RateScope::Ip, 3600)].hits.len(), 498);
+            assert_eq!(st.windows[&(RateScope::Ip, 7200)].hits.len(), 600);
+        }
+        // Cooldown wait duration is safely clamped <= 3600s
+        assert!(lim_long.check_allowed_at("search", t0 + Duration::from_secs(10)).is_err());
+
+        // 4. Huge max_hits caps safely at 4096
+        let mut lim_huge = TradeRateLimiter::default();
+        lim_huge.update_from_headers_at(
+            "search",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "10000:7200:600".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "9000:7200:0".to_string()),
+            ],
+            t0,
+        );
+        assert_eq!(
+            lim_huge.buckets["search"].windows[&(RateScope::Ip, 7200)].hits.len(),
+            4096
+        );
+
+        // 5. Concurrent in-flight guard (< 2s local hits never dropped by earlier thread's response)
+        let mut lim_conc = TradeRateLimiter::default();
+        // Old hit at t0 (3s before response) + Thread A hit at t0+2.5s + Thread B in-flight hit at t0+2.9s
+        lim_conc.record_request_at("search", t0);
+        lim_conc.record_request_at("search", t0 + Duration::from_millis(2500));
+        lim_conc.record_request_at("search", t0 + Duration::from_millis(2900));
+        // Thread A's response arrives at t0+3.0s reporting only 1 hit (before Thread B hit server)
+        lim_conc.update_from_headers_at(
+            "search",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "5:10:60".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "1:10:0".to_string()),
+            ],
+            t0 + Duration::from_secs(3),
+        );
+        // Old t0 hit (3s old >= 2s) IS popped, while the two recent (<2s) hits are preserved!
+        assert_eq!(
+            lim_conc.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(),
+            2
+        );
     }
 }

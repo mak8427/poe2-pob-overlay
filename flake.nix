@@ -45,6 +45,14 @@
               zlib
             ];
 
+            preCheck = ''
+              export HOME="$TMPDIR"
+              export XDG_CACHE_HOME="$TMPDIR/.cache"
+              export XDG_CONFIG_HOME="$TMPDIR/.config"
+              export XDG_DATA_HOME="$TMPDIR/.local/share"
+              mkdir -p "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
+            '';
+
             postInstall = ''
               install -Dm644 lua/pob_bridge.lua "$out/share/poe2-pob-overlay/lua/pob_bridge.lua"
               install -Dm644 lua/json.lua       "$out/share/poe2-pob-overlay/lua/json.lua"

@@ -3,7 +3,7 @@ use crate::pob::{PobEngine, is_poe_item};
 use crate::price::PriceService;
 use crate::types::{ComparisonResult, SlotEvaluation};
 use crate::{
-    UiEvent, attach_sell_policy, default_price_options, dispatch_ui, lock_engine,
+    PriceDispatcher, UiEvent, attach_sell_policy, default_price_options, dispatch_ui, lock_engine,
     reload_config_and_notify_ui, resolve_active_league, resolve_league_with_hint,
     spawn_background_guide_fetch,
 };
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub const DEFAULT_TRADE_HTTP_PORT: u16 = 47621;
 pub const DEFAULT_DIVINE_EXALT_RATE: f64 = 100.0;
 pub const DEFAULT_CHAOS_EXALT_RATE: f64 = 3.0;
-pub const BOOKMARKLET_VER: u32 = 6;
+pub const BOOKMARKLET_VER: u32 = 7;
 
 const MAX_RANK_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INSPECT_BODY_BYTES: usize = 64 * 1024;
@@ -300,6 +300,7 @@ struct RankContext<'a> {
 pub fn spawn_trade_http_server(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    price_dispatcher: PriceDispatcher,
     port: u16,
 ) {
     let addr = format!("127.0.0.1:{port}");
@@ -340,11 +341,12 @@ pub fn spawn_trade_http_server(
                 }
                 let eng = engine.clone();
                 let psvc = price_svc.clone();
+                let pdisp = price_dispatcher.clone();
                 let spawned = thread::Builder::new()
                     .name("trade-http-req".to_string())
                     .spawn(move || {
                         let _guard = ConnGuard;
-                        handle_connection(stream, eng, psvc, port);
+                        handle_connection(stream, eng, psvc, pdisp, port);
                     });
                 if let Err(e) = spawned {
                     ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
@@ -393,6 +395,7 @@ fn handle_connection(
     stream: TcpStream,
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    price_dispatcher: PriceDispatcher,
     port: u16,
 ) {
     let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
@@ -483,6 +486,7 @@ fn handle_connection(
         ("GET", "/") | ("GET", "/setup") => {
             let (summary, cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let summary = eng.build_summary_for_trade();
                 let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
                 let pending = eng.pending_remote_guide_source();
@@ -491,7 +495,8 @@ fn handle_connection(
             if let Some(src) = pending_guide {
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
-            let (div_rate, _) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
+            let effective_league = price_svc.effective_league(&league);
+            let (div_rate, _) = resolve_live_or_config_rates(&cfg, &price_svc, &effective_league);
             let html = render_setup_html(port, div_rate, &summary);
             write_http_response(
                 reader.get_mut(),
@@ -505,6 +510,7 @@ fn handle_connection(
         ("GET", "/status") => {
             let (mut summary, cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let summary = eng.build_summary_for_trade();
                 let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
                 let pending = eng.pending_remote_guide_source();
@@ -513,9 +519,11 @@ fn handle_connection(
             if let Some(src) = pending_guide {
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
-            let (div_rate, chaos_rate) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
+            let effective_league = price_svc.effective_league(&league);
+            let (div_rate, chaos_rate) =
+                resolve_live_or_config_rates(&cfg, &price_svc, &effective_league);
             if let Some(obj) = summary.as_object_mut() {
-                obj.insert("league".to_string(), json!(league));
+                obj.insert("league".to_string(), json!(effective_league));
                 obj.insert("divine_exalt_rate".to_string(), json!(div_rate));
                 obj.insert("chaos_exalt_rate".to_string(), json!(chaos_rate));
             }
@@ -675,9 +683,13 @@ fn handle_connection(
                     res.price = Some(placeholder);
                 }
             }
+            price_dispatcher.cancel_pending();
             let ok = res.ok;
             let err = res.error.clone();
-            dispatch_ui(UiEvent::Show(Box::new(res)));
+            dispatch_ui(UiEvent::Show {
+                result: Box::new(res),
+                price_gen: None,
+            });
             let bytes =
                 serde_json::to_vec(&json!({ "ok": ok, "error": err })).unwrap_or_default();
             write_http_response(
@@ -1051,74 +1063,115 @@ fn handle_rank_batch(
     let valid_items: Vec<TradeItemInput> = non_empty.into_iter().take(MAX_BATCH_ITEMS).collect();
     let raw_texts: Vec<String> = valid_items.iter().map(|it| it.raw_text.clone()).collect();
 
-    // Acquire engine lock briefly for profile weights & league/config, then release between
-    // small chunks so in-game Ctrl+C hotkeys and /status requests never starve behind a large batch.
-    let (weights, cfg_snap, league, pending_guide) = {
+    // Release engine lock between small chunks so in-game Ctrl+C hotkeys and /status never
+    // starve behind a large batch. Capture weights, config, league, and rates AFTER
+    // `ensure_build_fresh()` on chunk 0 so chunk 0 is never scored with the old build's weights!
+    let mut batch_build_snap: Option<(Option<PathBuf>, Option<SystemTime>)> = None;
+    let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
+    let mut captured_meta: Option<(ScoringWeights, AppConfig, String, Option<String>)> = None;
+
+    if raw_texts.is_empty() {
         let mut eng = lock_engine(engine);
         if !is_rank_gen_current(&client_key, my_gen) {
             return json!({ "ok": false, "cancelled": true });
         }
+        reload_config_and_notify_ui(&mut eng, Some(price_svc));
+        let _ = eng.ensure_build_fresh();
         let league = resolve_active_league(&mut eng, Some(price_svc));
         let pending = eng.pending_remote_guide_source();
-        (eng.active_profile_weights(), eng.config.clone(), league, pending)
-    };
-    if let Some(src) = pending_guide {
-        spawn_background_guide_fetch(engine.clone(), src, false);
-    }
-    let (default_div_rate, chaos_rate) =
-        resolve_live_or_config_rates(&cfg_snap, price_svc, &league);
-
-    let mut batch_build_snap: Option<(Option<PathBuf>, Option<SystemTime>)> = None;
-    let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
-    for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
-        if chunk_idx > 0 {
-            thread::yield_now();
-        }
-        if !is_rank_gen_current(&client_key, my_gen) {
-            return json!({ "ok": false, "cancelled": true });
-        }
-        let (chunk_comps, build_changed) = {
-            let mut eng = lock_engine(engine);
+        captured_meta = Some((
+            eng.active_profile_weights(),
+            eng.config.clone(),
+            league,
+            pending,
+        ));
+    } else {
+        for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
+            if chunk_idx > 0 {
+                thread::yield_now();
+            }
             if !is_rank_gen_current(&client_key, my_gen) {
                 return json!({ "ok": false, "cancelled": true });
             }
-            if let Some(ref expected) = batch_build_snap
-                && (&eng.loaded_path, &eng.loaded_mtime) != (&expected.0, &expected.1)
-            {
+            let (chunk_comps, build_changed, chunk0_pending) = {
+                let mut eng = lock_engine(engine);
+                if !is_rank_gen_current(&client_key, my_gen) {
+                    return json!({ "ok": false, "cancelled": true });
+                }
+                if chunk_idx == 0 {
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc));
+                    let _ = eng.ensure_build_fresh();
+                }
+                if let Some(ref expected) = batch_build_snap
+                    && (&eng.loaded_path, &eng.loaded_mtime) != (&expected.0, &expected.1)
+                {
+                    return json!({
+                        "ok": false,
+                        "cancelled": true,
+                        "reason": "build_changed"
+                    });
+                }
+                let comps = eng.compare_batch_items(chunk, normalize_q20, || {
+                    !is_rank_gen_current(&client_key, my_gen)
+                });
+                let cur_snap = (eng.loaded_path.clone(), eng.loaded_mtime);
+                let changed = match &batch_build_snap {
+                    None => {
+                        batch_build_snap = Some(cur_snap);
+                        false
+                    }
+                    Some(expected) => {
+                        *expected != cur_snap || comps.iter().any(|c| c.reloaded_build)
+                    }
+                };
+                let pending = if chunk_idx == 0 {
+                    let char_league = comps.iter().find_map(|c| {
+                        let l = c.character.last_league.trim();
+                        (!l.is_empty()).then_some(l)
+                    });
+                    let league = if let Some(cl) = char_league {
+                        resolve_league_with_hint(&eng.config.price, cl)
+                    } else {
+                        resolve_active_league(&mut eng, Some(price_svc))
+                    };
+                    let pending_g = eng.pending_remote_guide_source();
+                    captured_meta = Some((
+                        eng.active_profile_weights(),
+                        eng.config.clone(),
+                        league,
+                        None,
+                    ));
+                    pending_g
+                } else {
+                    None
+                };
+                (comps, changed, pending)
+            };
+            if let Some(src) = chunk0_pending {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
+            if build_changed {
                 return json!({
                     "ok": false,
                     "cancelled": true,
                     "reason": "build_changed"
                 });
             }
-            let comps = eng.compare_batch_items(chunk, normalize_q20, || {
-                !is_rank_gen_current(&client_key, my_gen)
-            });
-            let cur_snap = (eng.loaded_path.clone(), eng.loaded_mtime);
-            let changed = match &batch_build_snap {
-                None => {
-                    batch_build_snap = Some(cur_snap);
-                    false
-                }
-                Some(expected) => {
-                    *expected != cur_snap || comps.iter().any(|c| c.reloaded_build)
-                }
-            };
-            (comps, changed)
-        };
-        if build_changed {
-            return json!({
-                "ok": false,
-                "cancelled": true,
-                "reason": "build_changed"
-            });
+            comparisons.extend(chunk_comps);
         }
-        comparisons.extend(chunk_comps);
     }
 
     if !is_rank_gen_current(&client_key, my_gen) {
         return json!({ "ok": false, "cancelled": true });
     }
+
+    let (weights, cfg_snap, league, empty_pending) =
+        captured_meta.expect("batch metadata captured on chunk 0 or empty path");
+    if let Some(src) = empty_pending {
+        spawn_background_guide_fetch(engine.clone(), src, false);
+    }
+    let (default_div_rate, chaos_rate) =
+        resolve_live_or_config_rates(&cfg_snap, price_svc, &league);
 
     let div_rate = req
         .divine_exalt_rate
@@ -1244,7 +1297,7 @@ fn handle_rank_batch(
     if req.fresh_only {
         ranked.retain(|it| {
             let fresh_age = it.age_hours.is_none_or(|h| h <= 24.5);
-            !matches!(it.freshness.as_str(), "AFK" | "OFFLINE")
+            !matches!(it.freshness.as_str(), "AFK" | "DND" | "OFFLINE")
                 && (fresh_age || it.freshness == "INSTANT")
         });
     }
@@ -1294,7 +1347,7 @@ fn freshness_bonus(freshness: &str) -> f64 {
         "HOT" => 4.0,
         "FRESH" => 2.0,
         "RECENT" => 0.0,
-        "AFK" | "OFFLINE" => -5.0,
+        "AFK" | "DND" | "OFFLINE" => -5.0,
         _ => -2.5,
     }
 }
@@ -2049,14 +2102,13 @@ pub fn parse_price_exalt_with_rates(
         .filter(|w| !w.is_empty())
         .collect();
     let has_word = |target: &str| words.contains(&target);
-    if has_word("gold") {
-        return (None, None);
-    }
     let shard_div = if has_word("shard") || has_word("shards") {
         20.0
     } else {
         1.0
     };
+    // Check trade currencies BEFORE rejecting "gold" so instant-buyout DOM strings like
+    // "20× Exalted Orb Fee: 1,500 Gold" still parse as 20.0 Ex while pure "50000 Gold" returns None.
     if has_word("divine") || has_word("divines") || has_word("div") {
         let eff_div = val / shard_div;
         let raw_div = (eff_div * 10_000.0).round() / 10_000.0;
@@ -2087,6 +2139,7 @@ pub fn parse_price_exalt_with_rates(
     {
         0.05
     } else {
+        // Pure Gold prices (e.g. "50000 Gold") and unknown currencies fall through here.
         return (None, None);
     };
     (Some((val * (mult / shard_div) * 100.0).round() / 100.0), None)
@@ -2095,12 +2148,19 @@ pub fn parse_price_exalt_with_rates(
 pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, String) {
     let status_low = online_status.to_lowercase();
     let hours = extract_hours_only(age_text);
-    // Prioritize Instant Buyout (merchant) over AFK/Offline since buyouts work regardless of seller status.
+    // Prioritize Instant Buyout (merchant) over AFK/DND/Offline since buyouts work regardless of seller status.
     if status_low.contains("instant") {
         return (hours, "INSTANT".to_string());
     }
     if status_low.contains("offline") {
         return (hours, "OFFLINE".to_string());
+    }
+    if status_low.contains("do not disturb")
+        || status_low
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| w == "dnd")
+    {
+        return (hours, "DND".to_string());
     }
     if status_low.contains("afk") {
         return (hours, "AFK".to_string());
@@ -3267,5 +3327,55 @@ mod tests {
         ];
         assign_tiers(&mut all_neg, "overall");
         assert!(all_neg.iter().all(|it| it.tier != "GOD" && it.tier != "S" && it.tier != "A"));
+    }
+
+    #[test]
+    fn price_parser_handles_instant_buyout_gold_fee_and_dnd_status() {
+        // Gold fee suffix on instant-buyout DOM text must NOT discard the trade currency price!
+        assert_eq!(
+            parse_price_exalt_with_rates("20× Exalted Orb Fee: 1,500 Gold", 120.0, 3.0),
+            (Some(20.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("2× Divine Orb Fee: 4,200 Gold", 120.0, 3.0),
+            (Some(240.0), Some(2.0))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("5× Chaos Orb Fee: 800 Gold", 120.0, 4.0),
+            (Some(20.0), None)
+        );
+        // Pure Gold prices still return None.
+        assert_eq!(
+            parse_price_exalt_with_rates("1,500 Gold", 120.0, 3.0),
+            (None, None)
+        );
+
+        // DND / Do Not Disturb status recognition + Instant Buyout precedence
+        let (_, t_dnd) = parse_age_hours("listed 2 hours ago", "DND");
+        assert_eq!(t_dnd, "DND");
+        let (_, t_dnd_full) = parse_age_hours("listed 2 hours ago", "Online (Do Not Disturb)");
+        assert_eq!(t_dnd_full, "DND");
+        assert_eq!(freshness_bonus("DND"), -5.0);
+        let (_, t_inst_dnd) = parse_age_hours("listed 2 hours ago", "Instant Buyout (DND)");
+        assert_eq!(t_inst_dnd, "INSTANT");
+    }
+
+    #[test]
+    fn bookmarklet_contains_wave3_trade_ranker_parity_fixes() {
+        let js = build_bookmarklet_js(47621, 125.0);
+        assert!(js.contains("isRuneSocket"), "must filter jewel sockets out of rune socket count");
+        assert!(js.contains("Sanctified"), "must propagate Sanctified state");
+        assert!(js.contains("Twice Corrupted"), "must propagate doubleCorrupted state");
+        assert!(js.contains("displayMode===3"), "must interpolate displayMode===3 properties");
+        assert!(js.contains("instant_buyout"), "must check listing.instant_buyout");
+        assert!(js.contains("'DND'"), "must map dnd status to DND");
+        assert!(
+            js.contains("vueOnline===null||vueOnline===false"),
+            "must distinguish explicit vueOnline===false from undefined"
+        );
+        assert!(
+            js.contains("stopAutoWatch()"),
+            "must stop Auto observer on network error"
+        );
     }
 }

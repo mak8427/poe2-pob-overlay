@@ -632,39 +632,22 @@ impl AppConfig {
     }
 
     pub fn resolve_bridge_lua(&self) -> PathBuf {
-        if let Some(v) = non_empty_env("POB_BRIDGE_LUA") {
-            return absolutize_path(PathBuf::from(v));
-        }
-        if let Some(v) = self.paths.bridge_lua.as_deref().filter(|s| !s.is_empty()) {
-            return absolutize_path(PathBuf::from(v));
-        }
-        let data_base = non_empty_env("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join(".local/share"));
-        let mut candidates = vec![
-            data_base.join("poe2-pob-overlay/lua/pob_bridge.lua"),
-            home_dir().join(".local/share/poe2-pob-overlay/lua/pob_bridge.lua"),
-        ];
-        if let Ok(exe) = env::current_exe() {
-            let exe_real = fs::canonicalize(&exe).unwrap_or(exe);
-            if let Some(exe_dir) = exe_real.parent() {
-                candidates.push(exe_dir.join("../share/poe2-pob-overlay/lua/pob_bridge.lua"));
-                candidates.push(exe_dir.join("lua/pob_bridge.lua"));
-                candidates.push(exe_dir.join("../../lua/pob_bridge.lua"));
-            }
-        }
-        candidates.push(PathBuf::from("/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"));
-        if let Ok(cwd) = env::current_dir() {
-            candidates.push(cwd.join("lua/pob_bridge.lua"));
-        }
-        candidates.push(home_dir().join(".local/share/pob-mcp/lua/pob_bridge.lua"));
-
-        for c in &candidates {
-            if c.is_file() {
-                return fs::canonicalize(c).unwrap_or_else(|_| absolutize_path(c.clone()));
-            }
-        }
-        absolutize_path(candidates[0].clone())
+        let env_override = non_empty_env("POB_BRIDGE_LUA");
+        let xdg_data_home = non_empty_env("XDG_DATA_HOME").map(PathBuf::from);
+        let exe_real = env::current_exe()
+            .ok()
+            .map(|exe| fs::canonicalize(&exe).unwrap_or(exe));
+        let exe_dir = exe_real.as_deref().and_then(Path::parent);
+        let home = home_dir();
+        let cwd = env::current_dir().ok();
+        resolve_bridge_lua_from_candidates(
+            env_override.as_deref(),
+            self.paths.bridge_lua.as_deref(),
+            exe_dir,
+            xdg_data_home.as_deref(),
+            &home,
+            cwd.as_deref(),
+        )
     }
 
     pub fn resolve_luajit(&self) -> String {
@@ -716,6 +699,54 @@ impl AppConfig {
         ];
         candidates.into_iter().find(|c| c.exists())
     }
+}
+
+fn resolve_bridge_lua_from_candidates(
+    env_override: Option<&str>,
+    config_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    home: &Path,
+    cwd: Option<&Path>,
+) -> PathBuf {
+    if let Some(v) = env_override.filter(|s| !s.is_empty()) {
+        return absolutize_path(PathBuf::from(v));
+    }
+    if let Some(v) = config_override.filter(|s| !s.is_empty()) {
+        return absolutize_path(PathBuf::from(v));
+    }
+
+    let data_base = xdg_data_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let xdg_default = data_base.join("poe2-pob-overlay/lua/pob_bridge.lua");
+    let home_default = home.join(".local/share/poe2-pob-overlay/lua/pob_bridge.lua");
+
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(9);
+    // Prefer the binary's own bundled sibling bridge (AUR, Nix, cargo run, portable)
+    // before falling back to potentially stale user-local copies in $XDG_DATA_HOME.
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("../share/poe2-pob-overlay/lua/pob_bridge.lua"));
+        candidates.push(dir.join("../../lua/pob_bridge.lua"));
+        candidates.push(dir.join("lua/pob_bridge.lua"));
+    }
+    candidates.push(xdg_default.clone());
+    if home_default != xdg_default {
+        candidates.push(home_default);
+    }
+    candidates.push(PathBuf::from("/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"));
+    if let Some(c) = cwd {
+        candidates.push(c.join("lua/pob_bridge.lua"));
+    }
+    candidates.push(home.join(".local/share/pob-mcp/lua/pob_bridge.lua"));
+
+    for c in &candidates {
+        if c.is_file() {
+            return fs::canonicalize(c).unwrap_or_else(|_| absolutize_path(c.clone()));
+        }
+    }
+    absolutize_path(xdg_default)
 }
 
 #[cfg(test)]
@@ -1039,5 +1070,150 @@ match_corrupted_default = false
                 None => env::remove_var("POB_BRIDGE_LUA"),
             }
         }
+    }
+
+    #[test]
+    fn resolve_bridge_lua_prefers_sibling_bundled_over_xdg_and_honors_overrides() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!(
+            "poe2_overlay_bridge_res_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _guard = TempDirGuard(root.clone());
+
+        let mk_bridge = |rel: &str| -> PathBuf {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "-- test bridge\n").unwrap();
+            fs::canonicalize(&p).unwrap()
+        };
+
+        // Stale user-local copies in both $XDG_DATA_HOME and $HOME/.local/share
+        let xdg_data = root.join("xdg_data");
+        let home = root.join("home");
+        let xdg_bridge = mk_bridge("xdg_data/poe2-pob-overlay/lua/pob_bridge.lua");
+        let _home_bridge = mk_bridge("home/.local/share/poe2-pob-overlay/lua/pob_bridge.lua");
+
+        // 1. Packaged prefix sibling (<exe_dir>/../share/poe2-pob-overlay/lua/pob_bridge.lua)
+        //    must beat stale $XDG_DATA_HOME copy (AUR / Nix).
+        let pkg_exe_dir = root.join("pkg/bin");
+        fs::create_dir_all(&pkg_exe_dir).unwrap();
+        let pkg_bridge = mk_bridge("pkg/share/poe2-pob-overlay/lua/pob_bridge.lua");
+        assert_eq!(
+            resolve_bridge_lua_from_candidates(
+                None,
+                None,
+                Some(&pkg_exe_dir),
+                Some(&xdg_data),
+                &home,
+                None,
+            ),
+            pkg_bridge,
+            "AUR/Nix sibling ../share bridge must win over stale XDG_DATA_HOME"
+        );
+
+        // 2. Cargo build sibling (<exe_dir>/../../lua/pob_bridge.lua) must beat stale $XDG_DATA_HOME.
+        let cargo_exe_dir = root.join("repo/target/release");
+        fs::create_dir_all(&cargo_exe_dir).unwrap();
+        let cargo_bridge = mk_bridge("repo/lua/pob_bridge.lua");
+        assert_eq!(
+            resolve_bridge_lua_from_candidates(
+                None,
+                None,
+                Some(&cargo_exe_dir),
+                Some(&xdg_data),
+                &home,
+                None,
+            ),
+            cargo_bridge,
+            "cargo run sibling ../../lua bridge must win over stale XDG_DATA_HOME"
+        );
+
+        // 3. Portable sibling (<exe_dir>/lua/pob_bridge.lua) must beat stale $XDG_DATA_HOME.
+        let portable_exe_dir = root.join("portable");
+        fs::create_dir_all(&portable_exe_dir).unwrap();
+        let portable_bridge = mk_bridge("portable/lua/pob_bridge.lua");
+        assert_eq!(
+            resolve_bridge_lua_from_candidates(
+                None,
+                None,
+                Some(&portable_exe_dir),
+                Some(&xdg_data),
+                &home,
+                None,
+            ),
+            portable_bridge,
+            "portable sibling ./lua bridge must win over stale XDG_DATA_HOME"
+        );
+
+        // 4. When binary has no sibling bridge, fall back to $XDG_DATA_HOME (over $HOME/.local/share).
+        let isolated_exe_dir = root.join("isolated/bin");
+        fs::create_dir_all(&isolated_exe_dir).unwrap();
+        assert_eq!(
+            resolve_bridge_lua_from_candidates(
+                None,
+                None,
+                Some(&isolated_exe_dir),
+                Some(&xdg_data),
+                &home,
+                None,
+            ),
+            xdg_bridge,
+            "XDG_DATA_HOME bridge must be used as fallback when no sibling exists"
+        );
+
+        // 5. Explicit config override beats sibling bundled paths and XDG_DATA_HOME.
+        let cfg_bridge = mk_bridge("custom_cfg/pob_bridge.lua");
+        let cfg_str = cfg_bridge.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_bridge_lua_from_candidates(
+                None,
+                Some(&cfg_str),
+                Some(&pkg_exe_dir),
+                Some(&xdg_data),
+                &home,
+                None,
+            ),
+            cfg_bridge,
+            "config.paths.bridge_lua override must beat sibling bundled bridge"
+        );
+
+        // 6. Explicit POB_BRIDGE_LUA env override beats config override, sibling bundled, and XDG.
+        let env_bridge = mk_bridge("custom_env/pob_bridge.lua");
+        let env_str = env_bridge.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_bridge_lua_from_candidates(
+                Some(&env_str),
+                Some(&cfg_str),
+                Some(&pkg_exe_dir),
+                Some(&xdg_data),
+                &home,
+                None,
+            ),
+            env_bridge,
+            "POB_BRIDGE_LUA env override must beat config and sibling bundled bridge"
+        );
+
+        // 7. Empty string overrides are ignored and fall through to sibling bundled bridge.
+        assert_eq!(
+            resolve_bridge_lua_from_candidates(
+                Some(""),
+                Some(""),
+                Some(&pkg_exe_dir),
+                Some(&xdg_data),
+                &home,
+                None,
+            ),
+            pkg_bridge,
+            "empty env/config overrides must fall through to sibling bundled bridge"
+        );
     }
 }

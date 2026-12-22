@@ -49,14 +49,14 @@ poe2-pob-overlay
 │   ├── [DONE] PoB-mechanics multi-axis tiering + HUD wiring
 │   ├── [DONE] Wealth-calibrated dynamic SELL! strictness + HUD wiring
 │   ├── [DONE] Rust Learned-Huber-Metric k-NN port + docs/PRICING_BENCHMARK.md
-│   ├── [DONE] Wave 1 Audit (4 undirected reviewers) + Systemic Fix Sweep (149/149 tests)
-│   ├── [DONE] Wave 2 Ping-Pong Review (4× Gemini Neon xhigh: 0 CRITICAL, 3 HIGH, 5 MEDIUM)
-│   ├── [DONE] Wave 2 Systemic Fix Sweep (159/159 tests, 0 clippy warnings, 12/12 pricing gates)
-│   ├── [IN PROGRESS] Wave 3 Ping-Pong Review on feat/v0.5.1-hardening (4× Gemini Neon xhigh)
-│   └── [PENDING] Clean pass -> PR -> live desktop install -> tag & push v0.5.1
+│   ├── [DONE] Wave 1 Audit (4 reviewers) + Systemic Fix Sweep (149/149 tests)
+│   ├── [DONE] Wave 2 Ping-Pong Review (0 CRIT, 3 HIGH, 5 MED) + Fix Sweep (159/159 tests)
+│   ├── [DONE] Wave 3 Ping-Pong Review + Live In-Game Test Fixes (192/192 tests, 0 clippy warnings, 12/12 pricing gates)
+│   ├── [IN PROGRESS] Wave 4 Ping-Pong Review on feat/v0.5.1-hardening (4× Gemini Neon xhigh)
+│   └── [PENDING] Clean pass -> PR -> tag & push v0.5.1
 │
 ├── [Feature Track: Build Archetypes & Combo Auto-Detector]
-│   └── [IN PROGRESS] PoE 2 Build Atlas (poe.ninja/Mobalytics/Maxroll/PoB2) & AoE/Boss Combo Engine (staged for feat/build-archetype-combos)
+│   └── [STAGED] PoE 2 v1.0 Build Atlas (35 builds, 27/27 ascendancies, 99.83% poe.ninja share, archetypes.rs 9/9 tests) -> ready for feat/build-archetype-combos
 │
 └── [Parallel R&D Track: v0.6 Pricing & Dataset]
     ├── [DONE] 4-paper SOTA ML benchmark (Metric-kNN, TabR, TabM, CQR-GBDT)
@@ -64,11 +64,11 @@ poe2-pob-overlay
     ├── [DONE] Long-tail PoB ModItem.lua tier/roll/market-context ablation (-20.5% on 5+ Div)
     ├── [DONE] GPT-6.3 Astra forensic data audit & architecture blueprint
     ├── [DONE] Wave 1 + Wave 2 friend packs + local v3 ladder merged -> 4,557 unique items (canonical 12-char seller hashes)
+    ├── [DONE] Scaling-Law, Market Variance Decomposition (53.4% R² = 98.4% of tree ceiling; 78.3% Bayes floor; 15k–25k sweet spot; IPW label-shift proof)
     ├── [DONE] v0.5.2 5-improvement benchmarker (1,610 items: V4 1.2053, V6 -11.6% live retrieval)
     ├── [DONE] v0.6a Sparse-Affix prototype + GPT-6.3 Astra Independent Gate Audit (HOLD_IN_SCRATCH — 4 exact blockers identified)
-    ├── [IN PROGRESS] 24h Automated Drive Mission Board — Wave 3 streaming live (pack5 unbiased natural + pack6 tail holes)
-    ├── [IN PROGRESS] Scaling-Law, Market Variance Decomposition & Chao1/Heaps Coverage study (N = 4,557)
-    └── [IN PROGRESS] v0.6b Hardened Candidate closing all 4 Astra release blockers -> second Astra gate audit
+    ├── [IN PROGRESS] 24h Automated Drive Mission Board — Wave 3 nearly done (pack5 475 items + pack6 550 items)
+    └── [IN PROGRESS] v0.6b Hardened Candidate (closing all 4 Astra blockers + IPW + Soft Residual MoE ablation) -> second Astra gate audit
 ```
 
 ---
@@ -107,13 +107,22 @@ poe2-pob-overlay
     5. Trade Ranker JS `fee > 0` / `securable` / `Offline` parsing + `benchmark_matrix.py` global `idx` + `PRICING_BENCHMARK.md` formula fix (`assets/trade_ranker.js`, `tests/benchmark_matrix.py`, `docs/PRICING_BENCHMARK.md`).
 - **Wave 2 Fix Status:** **DONE & VERIFIED** (`cargo clippy --all-targets -- -D warnings`: `0` warnings; `cargo test`: **`159/159` pass** [+10 Wave-2 regression tests]; `validate_pricing.py --rust-bin`: **`12/12` pass**, `96.1%` fixer recall; `node --check assets/trade_ranker.js`: **PASS**; `bash -n install.sh uninstall.sh`: **PASS**).
 
-### Wave 3 — Ping-Pong Re-Verification *(IN PROGRESS on `feat/v0.5.1-hardening`)*
-- **Reviewers Active:** 4× **Gemini Neon (`xhigh`)**, strictly read-only, unbounded across the entire repository + verifying every Wave-2 fix closed its root cause without introducing regressions.
+### Wave 3 — Ping-Pong Re-Verification & Live In-Game Feedback Sweep (`DONE & VERIFIED`)
+- **Reviewers + Live Testing:** 4× **Gemini Neon (`xhigh`)** unbounded full-repo reviewers + live Path of Exile 2 in-game verification (`The Wall.xml`).
+- **Headline Root Causes Closed:**
+  - **LIVE CRITICAL #1 (`lua/pob_bridge.lua`):** `SKILL_ACCEL` omitted `requirementsItems = true`, causing PoB 2's `CalcSetup` to stack equipped item modifiers `(k+1)×` across secondary skills (making identical self-compares report `-24.8% DOWNGRADE`) → fixed to match PoB 2 `Modules/Calcs.lua` (`requirementsItems = true` + `restoreEnvItemMods`); verified **`0.000000%`** self-compare delta across all 7 skills & exact match to unaccelerated PoB 2! Also applied `itemLib.applyRange` so Uniques display actual rolled values (`73%`) instead of `(50-100)%` templates.
+  - **LIVE CRITICAL #2 (`src/price/trade_api.rs`):** `is_valid_trade_token` capped query IDs at `128` chars, silently rejecting PoE 2's compressed `150–600+` char `H4sI...` search IDs and returning 0 comps on `10,000`-match queries → split `is_valid_trade_query_id` (`<= 4096`, `[A-Za-z0-9_=-]`) vs `is_valid_trade_listing_id` (`<= 128`), added 2-step progressive relaxation, concise smart defaults + **FULL selectable equipment/mod filter list** (`<= 16` filters), option-stat index guard, and explicit-only Spirit & Boots MS anchors! Verified live on GGG Trade2 (`Dusk Duty`: `18` instant comps, `0.24 Ex HIGH`; `Storm Stride`: `13` comps, `12.2 Ex HIGH`).
+  - **LIVE UX (`src/ui/{tabs,mod,theme}.rs`, `src/main.rs`):** Scrollable **interactive editable modifier filter list** (`✓`/`○` toggle + editable `≥ [min]` `Entry` with Wayland `KeyboardMode::OnDemand` + `Enter` re-price + `ROLL: 65/75/85%` sync) and **1-click `[◧/◨]` Left/Right HUD dock flip** persisted to `config.toml`.
+  - **Wave-3 Review HIGH/MEDIUM Sweep:** Error cards now preserve `candidate_raw`/`item_header`/`build_file`; `AverageDamage` fallback in `scoring::pick_dps`; `PriceService::resolve_league` `verified_live` + background auto-detect + `effective_league()` + `ensure_trade_stats` backoff + `currency_rates_live` partial-outage guard; `Mirrored`/`Sanctified`/`doubleCorrupted` + jewel-socket + `Bonded:`/`Grants Skill:` parity across Rust, JS & Python; `TradeRateLimiter` period-matched state, unclamped keys & concurrent in-flight grace window; `enqueue`-after-`Show` + generation-stamped `PriceCancelled`; guide clear `UiEvent::GuideUpdate(None)` + interstitial validation + sandboxed test; `TradeHttp` batch freshness, `/inspect` cancel, gold-fee price parsing & `trade_ranker.js` v7 parity; `flake.nix` `preCheck`, `install.sh` `rust`/`rustup` guard, `resolve_bridge_lua` sibling precedence, `Dualstring Bow` whole-word match, no downgrade promotions, dual-resist affix ranking, and build-adaptive `test_e2e.py`.
+- **Wave 3 Fix Status:** **DONE & VERIFIED** (`cargo clippy --all-targets -- -D warnings`: `0` warnings; `cargo test`: **`192/192` pass** [+33 new Wave-3 regression tests]; `validate_pricing.py --rust-bin`: **`12/12` pass**; live Trade2 + PoB 2 verified!).
+
+### Wave 4 — Ping-Pong Re-Verification *(IN PROGRESS on `feat/v0.5.1-hardening`)*
+- **Reviewers Active:** 4× **Gemini Neon (`xhigh`)**, strictly read-only, unbounded across the entire repository + verifying every Wave-3 fix closed its root cause without regressions.
 - **Model Routing Policy:**
   - **Gemini Neon (`high`/`xhigh`):** All code reviews, systemic root-cause fixes, and engineering implementation.
   - **GPT-6.3 Astra (`high`):** Reserved strictly for ML pricing model audits, error forensics, and strategic modeling direction.
   - **Claude Opus 5.5 (`high`):** Reserved strictly for 2D/SVG graphics and UI/UX visual craft.
-- **Target:** Repeat Wave 3 → Wave N until **0 `CRITICAL` / 0 `HIGH` / 0 `MEDIUM`** notable findings remain.
+- **Target:** Clean `VERDICT: PASS` (0 `CRITICAL` / 0 `HIGH` / 0 `MEDIUM`) → PR → `main` → tag `v0.5.1`.
 
 ---
 
