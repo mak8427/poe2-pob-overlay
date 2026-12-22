@@ -52,24 +52,22 @@ poe2-pob-overlay
 │   ├── [DONE] Wave 1 Audit (4 reviewers) + Systemic Fix Sweep (149/149 tests)
 │   ├── [DONE] Wave 2 Ping-Pong Review (0 CRIT, 3 HIGH, 5 MED) + Fix Sweep (159/159 tests)
 │   ├── [DONE] Wave 3 Ping-Pong Review + Live In-Game Test Fixes (192/192 tests)
-│   ├── [DONE] Wave 4 Ping-Pong Review (0 CRIT) + Final Polish Sweep (215/215 tests, 0 clippy warnings, 12/12 pricing gates, E2E pass)
-│   ├── [IN PROGRESS] Wave 5 Ping-Pong Verification on feat/v0.5.1-hardening (4× Gemini Neon xhigh)
-│   └── [PENDING] Clean PASS -> PR -> merge -> tag & push v0.5.1
+│   ├── [DONE] Wave 4 Ping-Pong Review (0 CRIT) + Polish Sweep (215/215 tests, 0 clippy warnings, 12/12 pricing gates, E2E 7/7 pass, p50 3.7 ms)
+│   ├── [ALMOST DONE] Wave 5 Ping-Pong Gate (Reviewer #4: PASS 0/0/0/0; Reviewers #1 & #3 found only 3 tiny surgical fixes: UTF-8 byte slicing, PriceDraft.filters_edited re-hydration, non-equipment wildcard guard)
+│   └── [NEXT] Fix those 3 tiny items -> final check -> PR -> merge -> tag & push v0.5.1
 │
 ├── [Feature Track: Build Archetypes & Combo Auto-Detector]
-│   └── [STAGED] PoE 2 v1.0 Build Atlas (35 builds, 27/27 ascendancies, 99.83% poe.ninja share, archetypes.rs 9/9 tests) -> ready for feat/build-archetype-combos
+│   └── [READY TO LAND] PoE 2 v1.0 Build Atlas (35 builds, 27/27 ascendancies, 99.83% poe.ninja share, archetypes.rs 9/9 tests) -> cut branch feat/build-archetype-combos
 │
-└── [Parallel R&D Track: v0.6 Pricing, Filter Optimizer & Dataset]
-    ├── [DONE] 4-paper SOTA ML benchmark (Metric-kNN, TabR, TabM, CQR-GBDT)
-    ├── [DONE] Time-to-Sell survival & renewal-equilibrium benchmark (C-idx 0.717)
-    ├── [DONE] Long-tail PoB ModItem.lua tier/roll/market-context ablation (-20.5% on 5+ Div)
-    ├── [DONE] GPT-6.3 Astra forensic data audit & architecture blueprint
-    ├── [DONE] Wave 1 + Wave 2 + Wave 3 packs merged -> 5,771 unique items across 25/25 categories (5,513 canonical 12-char hashed sellers; pack5 natural prevalence 40.0% <20Ex / 30.6% 20Ex-1D / 19.1% 1-5D / 5.8% 5-20D / 2.8% 20-50D / 1.7% 50+D)
+└── [Parallel R&D Track: v0.6 / v0.7 Pricing, Filter Optimizer & Dataset]
+    ├── [DONE] 4-paper SOTA ML benchmark (Metric-kNN, TabR, TabM, CQR-GBDT) + Time-to-Sell survival (C-idx 0.717)
+    ├── [DONE] GPT-6.3 Astra forensic data audit & v0.6a Gate Audit (HOLD_IN_SCRATCH — 4 exact blockers)
+    ├── [DONE] Wave 1–4 merged -> 7,107 unique items across 25/25 categories (6,771 canonical 12-char hashed sellers, 1,336 native requirements, 56 bucket_totals)
     ├── [DONE] Scaling-Law & Market Variance Decomposition (53.4% R² = 98.4% of tree ceiling; 78.3% Bayes floor; 15k–25k sweet spot; IPW label-shift proof)
-    ├── [DONE] Learned Trade2 Auto-Filter Optimizer F4 (13.7 KB pure-Rust, 0.206 ms p99, 100% parity, 1-shot 77.7% -> 95.3%, zero-match 4.91% -> 0.14%, junk mods 16.1% -> 0.42%, Book MAE -0.273)
-    ├── [DONE] v0.6a Sparse-Affix prototype + GPT-6.3 Astra Independent Gate Audit (HOLD_IN_SCRATCH — 4 exact blockers)
-    ├── [IN PROGRESS] 24h Automated Drive Mission Board — Wave 4 live (pack8 gap closure + pack9 2-affix/budget/requirements + bucket_totals; pack7 24h longitudinal running)
-    └── [IN PROGRESS] v0.6b Hardened Candidate (closing all 4 Astra blockers + IPW + Soft Residual MoE + full zero-blind-spot item schema) -> second Astra gate audit
+    ├── [DONE] Learned Trade2 Auto-Filter Optimizer F4 @ N = 7,107 (14.0 KB pure-Rust, 0.204 ms p99, 100% parity 1435/1435, 1-shot 81.1% -> 96.2%, zero-match 3.85% -> 0.23%, junk mods 13.3% -> 0.42%, Pure-Book MAE -0.327 vs F0)
+    ├── [DONE @ 5.8k] v0.6b_moe Hardened Candidate (18.2 KB, 18/19 Astra gates PASS: Overall 1.4707 vs Rust 1.6091, 0/1731 cartel false-high/blowups, 81.9% 2× shock, 50.0%/79.6% frozen CQR, 0/5771 clipboard drift)
+    ├── [RUNNING OVERNIGHT] 2× 8-Hour Overnight Drive Tracks (Track A: ~5k tail/2-affix; Track B: ~5k unbiased natural + 2× 150-cell census + 300-item 8h survival/repricing tracker -> targeting ~16k–18k total)
+    └── [HANDED OFF TO CACHYOS] Retrain v0.6b_moe on 7.1k/18k with tempered IPW (19/19 PASS) -> GPT-6.3 Astra 2nd audit gate + run 3 parallel v0.7 R&D experiments (see docs/NEXT_MACHINE_HANDOFF.md)
 ```
 
 ---
@@ -126,9 +124,13 @@ poe2-pob-overlay
   - **Packaging, Installer & Tests (`src/config.rs`, `packaging/PKGBUILD`, `install.sh`, `tests/{test_e2e,validate_pricing}.py`):** Crate-wide `test_env_lock()` + `ConfigEnvGuard` restore + `expand_tilde()`, sandboxed `PKGBUILD` `check()`, `install.sh` `cargo` check / `CARGO_TARGET_DIR` / `fish` escaping / `.cargo/bin` precedence, `test_e2e.py` safe-mod `reason` fix, and `validate_pricing.py` `is_unique` / `extended.category` parity.
 - **Wave 4 Fix Status:** **DONE & VERIFIED** (`cargo clippy --all-targets -- -D warnings`: `0` warnings; `cargo test --frozen`: **`215/215` pass** across 3 consecutive parallel runs; `validate_pricing.py --rust-bin`: **`12/12` pass**; `test_e2e.py`: **100% PASS**).
 
-### Wave 5 — Final Ping-Pong Verification Gate *(IN PROGRESS on `feat/v0.5.1-hardening`)*
-- **Reviewers Active:** 4× **Gemini Neon (`xhigh`)**, strictly read-only, unbounded across the entire repository.
-- **Target:** Clean `VERDICT: PASS` (0 `CRITICAL` / 0 `HIGH` / 0 `MEDIUM`) → PR → `main` → tag `v0.5.1`.
+### Wave 5 — Final Ping-Pong Verification Gate *(3/4 Reported — 3 Tiny Surgical Fixes Left Before Shipping `v0.5.1`!)*
+- **Reviewer #4:** **`VERDICT: PASS` (`0 CRITICAL`, `0 HIGH`, `0 MEDIUM`, `0 LOW`)** across all 69 tracked files!
+- **Reviewer #1 & #3 Findings (0 CRITICAL, 1 HIGH, 2 MEDIUM total):**
+  1. **HIGH — Unchecked UTF-8 byte-index slicing** in `src/price/estimator.rs:2698` (`clean_mod_line`), `src/price/trade_api.rs:111` (`strip_local_suffix`), and `src/guide.rs:161,169,171,203,289,449,451` (`resolve_and_validate_redirect`, `http_get_with`, `parse_allowed_url`) — panics on non-ASCII char boundaries under `panic = "abort"`. Fix: `.get(..n)` / `.get(len - n..)` helpers + multi-byte UTF-8 tests.
+  2. **MEDIUM — `PriceDraft.filters_edited` re-hydration (`src/ui/tabs.rs:2478`):** Initialize `filters_edited: p.options.custom_filters.is_some()` so custom filters are preserved across Retry & option toggles.
+  3. **MEDIUM — Non-equipment wildcard Trade2 fallback (`src/price/mod.rs:480-528`, `src/price/trade_api.rs:1449-1524`):** Guard `price_item_live` / `build_trade_query` against firing nameless wildcard searches on carved Skill Gems, Djinn Baryas, or unmapped non-equipment items missing from `poe.ninja`.
+- **Handoff:** All laptop subagents were stopped cleanly to keep the laptop quiet overnight; see **`docs/NEXT_MACHINE_HANDOFF.md`** to resume seamlessly on the CachyOS desktop!
 
 ---
 
@@ -137,11 +139,10 @@ poe2-pob-overlay
 | Milestone | Dataset Size | Categories | Held-Out Overall Log-MAE | `5+ Div` / `50+ Div` Tail Log-MAE | Adv Shift (Cartel / Mean) | 2× Shock Track | Status |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `v0.5.0` Rust (old parser) | 780 | 18 | 1.9124 | — | 14.24% mean | — | Shipped (`18558e6`) |
-| `v0.5.1` Rust (Wave 1/2 binary) | **2,671** | **25** | 1.4935 *(5-split Astra)* | 2.4104 (`≥50 Div`) | 1.46% mean (val gate) | 99% live / 100% div | Active on `feat/v0.5.1-hardening` (`7.67 KB`) |
-| `tail_bench` M3 (`<7 KB`) | 1,290 | 22 | 1.2067 | 1.5860 (`≥5 Div`) | 2.58% mean | — | Completed R&D |
-| Astra Sparse Blend `G` | 1,650 | 22 | 1.2984 *(5-split)* | 1.6965 (`≥5 Div`) | Cartel p95 55% | 26.5% *(gate fail)* | Shadow reference |
-| `v0.5.2` `V4` / `V6` Tier-Aware | 1,610 | 22 | **1.2053** *(V6 1.238)* | **1.468** *(V6 1.424)* | **1.76% mean** | **100.4% tight** | Completed (`9.71 KB` + `48 KB` gz tiers) |
-| `v0.6a` Compact `A3` (Astra Audit) | **2,671** | **25** | **1.3061** *(5-split Astra)* | **1.5236** (`≥50 Div`) | **BLOCKED** *(8/10 cartel)* | Needs shock/cartel split | **`HOLD_IN_SCRATCH`** (4 Astra blockers) |
-| `v0.6b` Hardened Candidate | **4,557+** | **25** | *in progress…* | *in progress…* | Target: crush 8/10 & 10/14 cartel | Target `>= 75%` + CQR on frozen export | In progress (closing all 4 Astra blockers) |
+| `v0.5.1` Rust (Wave 4 binary) | **2,671** | **25** | 1.6091 *(5-split @ 5.8k)* | 1.9146 (`≥50 Div`) | 1.46% mean (val gate) | 65%–99% | Live on `feat/v0.5.1-hardening` (`7.67 KB`, 215 tests, E2E 7/7 pass) |
+| `v0.6a` Compact `A3` (Astra Audit) | 2,671 | 25 | 1.3061 *(5-split Astra)* | 1.5236 (`≥50 Div`) | BLOCKED *(8/10 cartel)* | Needs split | `HOLD_IN_SCRATCH` (4 Astra blockers) |
+| `v0.6b_moe` Hardened (`18.2 KB`) | **5,771** | **25** | **1.4707** (`1.3808` covered) | **1.6777** (`≥50 Div`) | **0/1731** cartel blowups! | **81.9% up / 81.8% dn** | **18/19 Astra gates PASS** (needs tempered IPW for `1–5D` → 19/19) |
+| `F4` Auto-Filter Optimizer (`14.0 KB`) | **7,107** | **26** | Pure-Book **1.9286** (`-0.327` vs F0) | 1-Shot **96.2%** (`0.23%` zero) | Junk mods **0.42%** (vs 13.3%) | **0.204 ms** p99 Rust | **100% Python↔Rust parity (`1435/1435`)** |
+| `v0.6b` + `v0.7` Lab on CachyOS | **7,107 → ~18k** | **25+** | Target `<1.25` raw / `<0.85` clearing | — | 19/19 + Astra Audit | Target `>= 75%` | Ready to resume on CachyOS (`docs/NEXT_MACHINE_HANDOFF.md`) |
 
-*Dataset packs merged so far:* `local_expanded` + Wave 1 (`pack1`, `pack2`) + Wave 2 (`pack3`, `pack4`) = **4,557 unique items** (`4,395` unique sellers normalized to canonical 12-char SHA-256 prefixes). **Wave 3 (`pack5` unbiased natural prevalence + `pack6` tail holes)** is streaming live via the 24h Drive Mission Board.
+*Dataset packs merged so far:* `local_expanded` (2,410) + Waves 1–4 (`pack1..pack6`, `pack8`, `pack9`) = **7,107 unique items** (`6,771` canonical 12-char hashed sellers, `1,336` with native `requirements`, `56` `bucket_totals` records). **2× 8-Hour Overnight Tracks (`Track A` + `Track B`)** are actively streaming toward `~16k–18k` items + 150-cell census + 300-item 8h survival/repricing tracker!
