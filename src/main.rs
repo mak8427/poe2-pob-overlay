@@ -1,6 +1,7 @@
 mod affix;
 mod config;
 mod focus_watch;
+mod game_watch;
 mod guide;
 mod pob;
 mod price;
@@ -28,7 +29,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,6 +41,10 @@ const MAX_SOCKET_CONNS: usize = 16;
 
 static ACTIVE_SOCKET_CONNS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PRICE_GEN: AtomicU64 = AtomicU64::new(1);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SOCKET_IDENTITY: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
+static DAEMON_ENGINE: OnceLock<Arc<Mutex<PobEngine>>> = OnceLock::new();
+static CLIPBOARD_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
 
 pub(crate) fn next_price_generation() -> u64 {
     NEXT_PRICE_GEN.fetch_add(1, Ordering::AcqRel).max(1)
@@ -98,14 +103,35 @@ pub(crate) enum UiEvent {
     PrevTab,
     HistPrev,
     HistNext,
+    Shutdown(String),
 }
 
 thread_local! {
     static OVERLAY_UI: RefCell<Option<OverlayUi>> = const { RefCell::new(None) };
+    static OVERLAY_APP: RefCell<Option<Application>> = const { RefCell::new(None) };
+    static HOLD_GUARD: RefCell<Option<gtk4::gio::ApplicationHoldGuard>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn dispatch_ui(ev: UiEvent) {
     glib::MainContext::default().invoke(move || {
+        if let UiEvent::Shutdown(reason) = ev {
+            eprintln!("Shutting down cleanly: {reason}");
+            SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+            OVERLAY_UI.with(|cell| {
+                if let Some(ui) = cell.borrow().as_ref() {
+                    ui.hide();
+                }
+            });
+            HOLD_GUARD.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            OVERLAY_APP.with(|cell| {
+                if let Some(app) = cell.borrow().as_ref() {
+                    app.quit();
+                }
+            });
+            return;
+        }
         let ui = OVERLAY_UI.with(|cell| cell.borrow().clone());
         let Some(ui) = ui else {
             return;
@@ -164,6 +190,7 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
             UiEvent::PrevTab => ui.step_tab(-1),
             UiEvent::HistPrev => ui.step_history(-1),
             UiEvent::HistNext => ui.step_history(1),
+            UiEvent::Shutdown(_) => unreachable!(),
         }
     });
 }
@@ -670,16 +697,55 @@ fn load_config_for_cli_mutation() -> Result<AppConfig, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DaemonLaunchOpts {
+    follow_game: bool,
+    always_on: bool,
+}
+
+fn parse_daemon_args(args: &[String]) -> Result<Option<DaemonLaunchOpts>, String> {
+    if args.len() <= 1 {
+        return Ok(Some(DaemonLaunchOpts::default()));
+    }
+    let slice = match args[1].as_str() {
+        "daemon" => &args[2..],
+        "--follow-game" | "--always-on" => &args[1..],
+        _ => return Ok(None),
+    };
+    let mut opts = DaemonLaunchOpts::default();
+    for flag in slice {
+        match flag.as_str() {
+            "--follow-game" => opts.follow_game = true,
+            "--always-on" => opts.always_on = true,
+            other => {
+                return Err(format!(
+                    "Unknown daemon option '{other}'. Run `poe2-pob-overlay --help`."
+                ));
+            }
+        }
+    }
+    if opts.always_on {
+        opts.follow_game = false;
+    }
+    Ok(Some(opts))
+}
+
 fn handle_cli(args: &[String]) -> Option<i32> {
-    if args.len() <= 1 || args[1] == "daemon" {
-        return None;
+    match parse_daemon_args(args) {
+        Ok(Some(_)) => return None,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return Some(2);
+        }
+        Ok(None) => {}
     }
     match args[1].as_str() {
         "help" | "-h" | "--help" => {
             println!(
                 "poe2-pob-overlay v{VERSION} — Fullscreen PoE 2 PoB HUD with live sync, market pricing & guides\n\n\
 Usage:\n  \
-  poe2-pob-overlay                          Start background daemon + Wayland overlay\n  \
+  poe2-pob-overlay [--follow-game|--always-on]  Start background daemon + Wayland overlay\n  \
+  poe2-pob-overlay is-game-running          Exit 0 if Path of Exile 2 is running, else 1\n  \
   poe2-pob-overlay status                   Show active build, profile, guide & sync status\n  \
   poe2-pob-overlay sync                     Sync live character from GGG API right now\n  \
   poe2-pob-overlay price [item|file|-]      Price check clipboard item (or arg/file/stdin) as JSON\n  \
@@ -695,6 +761,7 @@ Usage:\n  \
             );
             Some(0)
         }
+        "is-game-running" => Some(if game_watch::is_poe2_running() { 0 } else { 1 }),
         "doctor" => {
             let cfg_p = config_path();
             let cfg = if cfg_p.exists() {
@@ -775,16 +842,47 @@ Usage:\n  \
                     "not found (set [sync] client_log_path in config.toml)".to_string()
                 }),
             );
+            let poe2_running = game_watch::is_poe2_running();
+            if poe2_running {
+                println!("[OK]   PoE 2 process: running");
+            } else {
+                println!(
+                    "[INFO] PoE 2 process: not running (overlay auto-starts when PoE 2 launches)"
+                );
+            }
             let daemon_ok = send_daemon_rpc(json!({ "action": "ping" })).is_ok();
-            chk(
-                daemon_ok,
-                "Daemon socket",
-                format!(
-                    "{} (trade HTTP: http://127.0.0.1:{}/)",
-                    runtime_sock_path().display(),
-                    trade_http::resolve_port(&cfg)
-                ),
-            );
+            let path_unit_enabled = Command::new("systemctl")
+                .args(["--user", "is-enabled", "poe2-pob-overlay.path"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if daemon_ok {
+                chk(
+                    true,
+                    "Daemon socket",
+                    format!(
+                        "{} (trade HTTP: http://127.0.0.1:{}/)",
+                        runtime_sock_path().display(),
+                        trade_http::resolve_port(&cfg)
+                    ),
+                );
+            } else if path_unit_enabled && !poe2_running {
+                println!(
+                    "[OK]   Daemon mode: on-demand armed (poe2-pob-overlay.path — starts with PoE 2)"
+                );
+            } else {
+                chk(
+                    false,
+                    "Daemon socket",
+                    format!(
+                        "{} (trade HTTP: http://127.0.0.1:{}/)",
+                        runtime_sock_path().display(),
+                        trade_http::resolve_port(&cfg)
+                    ),
+                );
+            }
             Some(0)
         }
         "trade-setup" => {
@@ -1544,6 +1642,9 @@ fn spawn_clipboard_watcher(
         let mut warned_spawn = false;
 
         loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
             let child = Command::new("wl-paste")
                 .args([
                     "--type",
@@ -1573,7 +1674,19 @@ fn spawn_clipboard_watcher(
                 }
             };
 
-            if let Some(mut stdout) = proc.stdout.take() {
+            let stdout_opt = proc.stdout.take();
+            {
+                let slot = CLIPBOARD_CHILD.get_or_init(|| Mutex::new(None));
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    let _ = proc.kill();
+                    let _ = proc.wait();
+                    break;
+                }
+                *guard = Some(proc);
+            }
+
+            if let Some(mut stdout) = stdout_opt {
                 let mut buf = Vec::<u8>::with_capacity(8192);
                 let mut chunk = [0u8; 4096];
                 let mut discarding = false;
@@ -1634,8 +1747,18 @@ fn spawn_clipboard_watcher(
                     }
                 }
             }
-            let _ = proc.kill();
-            let _ = proc.wait();
+            if let Some(mut proc) = CLIPBOARD_CHILD
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = proc.kill();
+                let _ = proc.wait();
+            }
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
             thread::sleep(Duration::from_secs(1));
         }
     });
@@ -2322,8 +2445,14 @@ fn handle_control_connection(
 fn spawn_control_socket(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceService>) {
     let sock_path = runtime_sock_path();
     thread::spawn(move || {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(e) = prepare_sock_dir(&sock_path) {
             eprintln!("failed to prepare socket dir for {:?}: {e}", sock_path);
+            return;
+        }
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             return;
         }
         let _ = fs::remove_file(&sock_path);
@@ -2334,12 +2463,19 @@ fn spawn_control_socket(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceServi
                 return;
             }
         };
+        if let Ok(meta) = fs::metadata(&sock_path) {
+            let slot = SOCKET_IDENTITY.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((meta.dev(), meta.ino()));
+        }
         if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
             eprintln!("warning: failed to chmod 0600 {:?}: {e}", sock_path);
         }
         println!("poe2-pob-overlay listening on {:?}", sock_path);
 
         for mut stream in listener.incoming().flatten() {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                break;
+            }
             let prev = ACTIVE_SOCKET_CONNS.fetch_add(1, Ordering::AcqRel);
             if prev >= MAX_SOCKET_CONNS {
                 ACTIVE_SOCKET_CONNS.fetch_sub(1, Ordering::AcqRel);
@@ -2430,25 +2566,75 @@ fn start_client_log_watcher(
     });
 }
 
+fn cleanup_daemon_resources() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    if let Some(slot) = CLIPBOARD_CHILD.get()
+        && let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(engine) = DAEMON_ENGINE.get() {
+        let deadline = Instant::now() + Duration::from_millis(750);
+        loop {
+            match engine.try_lock() {
+                Ok(mut eng) => {
+                    eng.kill_bridge();
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    e.into_inner().kill_bridge();
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    if let Some(slot) = SOCKET_IDENTITY.get()
+        && let Some((dev, ino)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        let sock_path = runtime_sock_path();
+        if let Ok(meta) = fs::metadata(&sock_path)
+            && meta.dev() == dev
+            && meta.ino() == ino
+        {
+            let _ = fs::remove_file(&sock_path);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(code) = handle_cli(&args) {
         std::process::exit(code);
     }
+    let launch_opts = parse_daemon_args(&args)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
 
     let app = Application::builder()
         .application_id("dev.poe2.pob.overlay")
         .build();
 
     let started = Cell::new(false);
-    let hold_guard = RefCell::new(None);
     app.connect_activate(move |app| {
         if started.replace(true) {
             return;
         }
 
         // Keep GTK application alive even if the compositor destroys/closes the overlay window.
-        *hold_guard.borrow_mut() = Some(app.hold());
+        OVERLAY_APP.with(|cell| {
+            *cell.borrow_mut() = Some(app.clone());
+        });
+        HOLD_GUARD.with(|cell| {
+            *cell.borrow_mut() = Some(app.hold());
+        });
 
         // Build UI immediately on the GTK main thread so Wayland stays responsive while
         // LuaJIT startup and any remote guide fetch run asynchronously on a worker thread.
@@ -2463,6 +2649,12 @@ fn main() {
             dispatch_ui(UiEvent::FocusChanged(snap));
         });
 
+        let exit_when_game_closes = !launch_opts.always_on && boot_cfg.sync.exit_when_game_closes;
+        let follow_game = !launch_opts.always_on && launch_opts.follow_game && exit_when_game_closes;
+        game_watch::start_game_lifecycle_watcher(follow_game, exit_when_game_closes, |reason| {
+            dispatch_ui(UiEvent::Shutdown(reason.to_string()));
+        });
+
         thread::spawn(move || {
             let engine = match PobEngine::new() {
                 Ok(e) => Arc::new(Mutex::new(e)),
@@ -2471,6 +2663,11 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            let _ = DAEMON_ENGINE.set(engine.clone());
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                lock_engine(&engine).kill_bridge();
+                return;
+            }
 
             let (ui_cfg, sync_cfg, price_cfg, active_league, client_log, trade_port, pending_guide) =
                 {
@@ -2597,6 +2794,7 @@ fn main() {
 
     let prog = args.first().map(String::as_str).unwrap_or("poe2-pob-overlay");
     app.run_with_args(&[prog]);
+    cleanup_daemon_resources();
 }
 
 #[cfg(test)]
@@ -2891,5 +3089,66 @@ mod tests {
                 ("item_out_of_order".to_string(), 12),
             ]
         );
+    }
+
+    #[test]
+    fn parse_daemon_args_handles_follow_game_always_on_and_subcommands() {
+        let mk = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay"])).unwrap(),
+            Some(DaemonLaunchOpts {
+                follow_game: false,
+                always_on: false,
+            })
+        );
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay", "daemon"])).unwrap(),
+            Some(DaemonLaunchOpts {
+                follow_game: false,
+                always_on: false,
+            })
+        );
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay", "--follow-game"])).unwrap(),
+            Some(DaemonLaunchOpts {
+                follow_game: true,
+                always_on: false,
+            })
+        );
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay", "daemon", "--follow-game"])).unwrap(),
+            Some(DaemonLaunchOpts {
+                follow_game: true,
+                always_on: false,
+            })
+        );
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay", "--always-on"])).unwrap(),
+            Some(DaemonLaunchOpts {
+                follow_game: false,
+                always_on: true,
+            })
+        );
+        // --always-on overrides --follow-game
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay", "--follow-game", "--always-on"])).unwrap(),
+            Some(DaemonLaunchOpts {
+                follow_game: false,
+                always_on: true,
+            })
+        );
+        // Regular CLI subcommands return Ok(None)
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay", "is-game-running"])).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_daemon_args(&mk(&["poe2-pob-overlay", "doctor"])).unwrap(),
+            None
+        );
+        // Unknown daemon flag is rejected
+        assert!(parse_daemon_args(&mk(&["poe2-pob-overlay", "daemon", "--bogus"])).is_err());
+        assert!(parse_daemon_args(&mk(&["poe2-pob-overlay", "--follow-game", "--bogus"])).is_err());
     }
 }

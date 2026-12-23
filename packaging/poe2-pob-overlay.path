@@ -1,0 +1,12 @@
+[Unit]
+Description=Auto-start poe2-pob-overlay when Path of Exile 2 launches
+Documentation=https://github.com/mak8427/poe2-pob-overlay
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Path]
+PathModified=%h/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt
+Unit=poe2-pob-overlay.service
+
+[Install]
+WantedBy=graphical-session.target

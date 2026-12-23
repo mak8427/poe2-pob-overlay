@@ -18,7 +18,7 @@ depends=(
 )
 makedepends=('cargo' 'pkgconf')
 optdepends=(
-  'rusty-path-of-building-2-bin: Native Linux Path of Building 2 calculation engine (AUR)'
+  'rusty-path-of-building: Native Linux Path of Building 2 calculation engine (AUR)'
   'xdg-utils: Open Trade Ranker setup and GGG Trade links in your browser'
 )
 # Cargo release profile enables Rust LTO; disable makepkg C-LTO to avoid -sys build issues.
@@ -61,22 +61,24 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
 
-  # Install binary directly into /usr/bin — config.rs automatically resolves
-  # /usr/share/poe2-pob-overlay/lua/pob_bridge.lua as fallback without overriding
-  # user [paths] bridge_lua settings in config.toml.
+  # Install binary and optional Steam launch wrapper into /usr/bin — config.rs
+  # automatically resolves /usr/share/poe2-pob-overlay/lua/pob_bridge.lua as fallback
+  # without overriding user [paths] bridge_lua settings in config.toml.
   install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm755 "packaging/poe2-pob-launch" "$pkgdir/usr/bin/poe2-pob-launch"
 
   # Vendored standalone PoB 2 LuaJIT bridge
   install -Dm644 lua/pob_bridge.lua "$pkgdir/usr/share/$pkgname/lua/pob_bridge.lua"
   install -Dm644 lua/json.lua       "$pkgdir/usr/share/$pkgname/lua/json.lua"
 
-  # Systemd user service pointing at system-installed binary
+  # Systemd user service + on-demand .path watcher pointing at system-installed binary
   install -dm755 "$pkgdir/usr/lib/systemd/user"
   awk '
-    /^ExecStart=/ { print "ExecStart=/usr/bin/poe2-pob-overlay"; next }
+    /^ExecStart=/ { print "ExecStart=/usr/bin/poe2-pob-overlay --follow-game"; next }
     { print }
   ' "packaging/$pkgname.service" > "$pkgdir/usr/lib/systemd/user/$pkgname.service"
   chmod 644 "$pkgdir/usr/lib/systemd/user/$pkgname.service"
+  install -Dm644 "packaging/$pkgname.path" "$pkgdir/usr/lib/systemd/user/$pkgname.path"
 
   # App launcher entry for 1-click Firefox Trade Ranker setup
   install -dm755 "$pkgdir/usr/share/applications"

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Optional Steam Launch Options / non-systemd wrapper for poe2-pob-overlay.
+# Steam Launch Options:
+#   poe2-pob-launch %command%
+#
+# Starts poe2-pob-overlay (--follow-game) if not already running, then executes
+# the wrapped game command. The overlay shuts down automatically when PoE 2 closes.
+
+run_clean() {
+  if [[ -n "${STEAM_RUNTIME:-}${SteamAppId:-}" ]]; then
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH "$@"
+  else
+    "$@"
+  fi
+}
+
+find_overlay_bin() {
+  if command -v poe2-pob-overlay >/dev/null 2>&1; then
+    command -v poe2-pob-overlay
+    return 0
+  fi
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -x "$script_dir/poe2-pob-overlay" ]]; then
+    printf '%s\n' "$script_dir/poe2-pob-overlay"
+    return 0
+  fi
+  if [[ -x "${XDG_BIN_HOME:-$HOME/.local/bin}/poe2-pob-overlay" ]]; then
+    printf '%s\n' "${XDG_BIN_HOME:-$HOME/.local/bin}/poe2-pob-overlay"
+    return 0
+  fi
+  if [[ -x "/usr/bin/poe2-pob-overlay" ]]; then
+    printf '%s\n' "/usr/bin/poe2-pob-overlay"
+    return 0
+  fi
+  return 1
+}
+
+start_overlay_if_needed() {
+  local bin=""
+  bin="$(find_overlay_bin || true)"
+
+  # Already running? Nothing to start.
+  if [[ -n "$bin" ]] && run_clean "$bin" status >/dev/null 2>&1; then
+    return 0
+  fi
+
+  # Prefer systemd user service when available and installed.
+  if command -v systemctl >/dev/null 2>&1 \
+     && run_clean systemctl --user show-environment >/dev/null 2>&1 \
+     && run_clean systemctl --user cat poe2-pob-overlay.service >/dev/null 2>&1; then
+    run_clean systemctl --user start poe2-pob-overlay.service >/dev/null 2>&1 && return 0
+  fi
+
+  # Fallback for non-systemd setups (runit, OpenRC, s6, custom prefixes).
+  if [[ -n "$bin" ]]; then
+    if [[ -n "${STEAM_RUNTIME:-}${SteamAppId:-}" ]]; then
+      nohup env -u LD_PRELOAD -u LD_LIBRARY_PATH "$bin" --follow-game </dev/null >/dev/null 2>&1 &
+    else
+      nohup "$bin" --follow-game </dev/null >/dev/null 2>&1 &
+    fi
+    disown 2>/dev/null || true
+  else
+    printf 'poe2-pob-launch: warning: poe2-pob-overlay binary not found in PATH\n' >&2
+  fi
+}
+
+if [[ $# -eq 0 ]]; then
+  cat >&2 <<'EOF'
+Usage: poe2-pob-launch <command> [args...]
+
+Steam Launch Options:
+  poe2-pob-launch %command%
+EOF
+  exit 2
+fi
+
+start_overlay_if_needed || true
+exec "$@"

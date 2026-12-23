@@ -223,6 +223,10 @@ impl UiConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncConfig {
@@ -231,6 +235,9 @@ pub struct SyncConfig {
     pub cooldown_secs: u64,
     pub zone_settle_ms: u64,
     pub client_log_path: Option<String>,
+    /// Automatically shut down the overlay daemon when Path of Exile 2 closes.
+    #[serde(default = "default_true")]
+    pub exit_when_game_closes: bool,
 }
 
 impl Default for SyncConfig {
@@ -241,6 +248,7 @@ impl Default for SyncConfig {
             cooldown_secs: 20,
             zone_settle_ms: 2500,
             client_log_path: None,
+            exit_when_game_closes: true,
         }
     }
 }
@@ -496,7 +504,8 @@ impl AppConfig {
 #   - Mobalytics / PoE 2 exported .build JSON file path\n\
 #   - Local Path of Building 2 .xml reference file path\n\
 # Presets: \"balanced\", \"tank\", \"dps\", \"speed\"\n\
-# Themes:  \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\n";
+# Themes:  \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\
+# Lifecycle: [sync] exit_when_game_closes = true (auto-stops when PoE 2 closes; pass --always-on to stay running)\n\n";
         let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
             ".{}.tmp.{}.{}",
@@ -748,6 +757,7 @@ impl AppConfig {
             home.join(".local/share/RustyPathOfBuilding2"),
             home.join(".local/share/PathOfBuilding2"),
             home.join(".local/share/Path of Building (PoE2)"),
+            home.join(".var/app/community.pathofbuilding.PathOfBuilding/data/RustyPathOfBuilding2"),
             home.join(".var/app/community.pathofbuilding.PathOfBuilding2/data/RustyPathOfBuilding2"),
         ];
         for c in candidates {
@@ -1600,6 +1610,33 @@ opacity = 0.92
         assert!((parsed.ui.scale - 1.0).abs() < 1e-9);
         assert!(parsed.ui.auto_scale);
         assert!(parsed.ui.hide_on_focus_loss);
+    }
+
+    #[test]
+    fn sync_config_exit_when_game_closes_defaults_true_for_legacy_configs() {
+        assert!(SyncConfig::default().exit_when_game_closes);
+
+        let legacy_toml = r#"
+[sync]
+auto_sync = true
+sync_on_startup = false
+cooldown_secs = 30
+zone_settle_ms = 2000
+"#;
+        let parsed: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(parsed.sync.auto_sync);
+        assert!(!parsed.sync.sync_on_startup);
+        assert!(
+            parsed.sync.exit_when_game_closes,
+            "legacy config.toml without exit_when_game_closes must default to true"
+        );
+
+        let explicit_false_toml = r#"
+[sync]
+exit_when_game_closes = false
+"#;
+        let parsed_false: AppConfig = toml::from_str(explicit_false_toml).unwrap();
+        assert!(!parsed_false.sync.exit_when_game_closes);
     }
 
     #[test]

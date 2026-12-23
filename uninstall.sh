@@ -6,6 +6,7 @@ set -euo pipefail
 # Preserves ~/.config/poe2-pob-overlay unless --purge is passed.
 
 BIN_PATH="${XDG_BIN_HOME:-$HOME/.local/bin}/poe2-pob-overlay"
+LAUNCHER_PATH="${XDG_BIN_HOME:-$HOME/.local/bin}/poe2-pob-launch"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/poe2-pob-overlay"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP_PATH="$APPS_DIR/poe2-pob-overlay-trade.desktop"
@@ -13,7 +14,9 @@ STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/pob-compare"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/poe2-pob-overlay"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/poe2-pob-overlay"
 SERVICE_NAME="poe2-pob-overlay.service"
+PATH_NAME="poe2-pob-overlay.path"
 SERVICE_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SERVICE_NAME"
+PATH_UNIT_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$PATH_NAME"
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
   TMP_SOCK_DIR=""
   SOCK_PATH="$XDG_RUNTIME_DIR/pob-overlay.sock"
@@ -65,8 +68,14 @@ done
 
 printf '\n%spoe2-pob-overlay uninstaller%s\n\n' "$C_BOLD" "$C_RESET"
 
-# 1. Stop and disable systemd user service
+# 1. Stop and disable systemd user path watcher & service
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  if systemctl --user is-active --quiet "$PATH_NAME" 2>/dev/null \
+     || systemctl --user is-enabled --quiet "$PATH_NAME" 2>/dev/null; then
+    info "Stopping and disabling $PATH_NAME..."
+    systemctl --user disable --now "$PATH_NAME" >/dev/null 2>&1 || true
+    ok "Path watcher stopped and disabled."
+  fi
   if systemctl --user is-active --quiet "$SERVICE_NAME" 2>/dev/null \
      || systemctl --user is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
     info "Stopping and disabling $SERVICE_NAME..."
@@ -77,12 +86,19 @@ fi
 
 # 2. Remove installed files
 info "Removing installed files..."
+removed_unit=0
+if [[ -f "$PATH_UNIT_PATH" ]]; then
+  rm -f "$PATH_UNIT_PATH"
+  ok "Removed $PATH_UNIT_PATH"
+  removed_unit=1
+fi
 if [[ -f "$SERVICE_PATH" ]]; then
   rm -f "$SERVICE_PATH"
   ok "Removed $SERVICE_PATH"
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-    systemctl --user daemon-reload >/dev/null 2>&1 || true
-  fi
+  removed_unit=1
+fi
+if [[ "$removed_unit" -eq 1 ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
 
 if [[ -f "$DESKTOP_PATH" ]]; then
@@ -96,6 +112,11 @@ fi
 if [[ -f "$BIN_PATH" ]]; then
   rm -f "$BIN_PATH"
   ok "Removed $BIN_PATH"
+fi
+
+if [[ -f "$LAUNCHER_PATH" ]]; then
+  rm -f "$LAUNCHER_PATH"
+  ok "Removed $LAUNCHER_PATH"
 fi
 
 if [[ -d "$DATA_DIR" ]]; then

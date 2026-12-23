@@ -16,7 +16,7 @@ Type=simple
 #Environment=POB_BRIDGE_LUA=%h/.local/share/poe2-pob-overlay/lua/pob_bridge.lua
 #
 # Path of Building 2 runtime directory (default checks ~/.local/share/RustyPathOfBuilding2,
-# ~/.local/share/PathOfBuilding2, and Flatpak community.pathofbuilding.PathOfBuilding2):
+# ~/.local/share/PathOfBuilding2, and Flatpak community.pathofbuilding.PathOfBuilding):
 #Environment=POB_MCP_INSTALL_DIR=%h/.local/share/RustyPathOfBuilding2
 #
 # Path of Building 2 saved builds directory:
@@ -34,9 +34,13 @@ Type=simple
 # Optional: override local Trade Ranker HTTP port (default: 47621):
 #Environment=POE2_OVERLAY_HTTP_PORT=47621
 
-ExecStart=%h/.local/bin/poe2-pob-overlay
+ExecStart=%h/.local/bin/poe2-pob-overlay --follow-game
 Restart=on-failure
 RestartSec=2
 
-[Install]
-WantedBy=graphical-session.target
+# Intentionally not enabled directly at login: poe2-pob-overlay.path starts this
+# service on-demand when Path of Exile 2 launches (0 MB RAM when not playing),
+# and --follow-game exits cleanly with status 0 when Path of Exile 2 closes.
+# To run 24/7 instead, pass --always-on in a drop-in override and add:
+# [Install]
+# WantedBy=graphical-session.target
