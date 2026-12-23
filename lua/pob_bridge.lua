@@ -475,6 +475,22 @@ if not bootOk then
 	os.exit(1)
 end
 
+-- Patch official PoE 2 skill stat mappings currently omitted from upstream PoB 2's
+-- Data/SkillStatMap.lua so headless calculations match actual in-game behavior (never
+-- overriding any stat once upstream PoB 2 adds it).
+if data and data.skillStatMap then
+	if data.skillStatMap["shield_wall_damage_+%_final_when_slammed"] == nil then
+		-- Shield Wall (Data/Skills/act_str.lua): constantStats=100, qualityStats=2 per 1% Q
+		-- ("100% more Damage if destroyed by your Skills", +2% more per 1% Gem Quality).
+		-- Every Shield Wall rotation shatters its own walls via Warcries (Fortifying/Infernal
+		-- Cry), Slams (Leap Slam/Sunder), or Shield Charge; PoB 2's CalcTools sums constant +
+		-- quality into this stat (100 + 2*Q -> 2.0x at Q0, 2.4x at Q20).
+		data.skillStatMap["shield_wall_damage_+%_final_when_slammed"] = {
+			{ name = "Damage", type = "MORE", value = nil, flags = 0, keywordFlags = 0 },
+		}
+	end
+end
+
 -- Tune LuaJIT GC to avoid 2x heap bloat over PoB's ~280 MB static data set.
 collectgarbage("setpause", 115)
 collectgarbage("setstepmul", 400)
