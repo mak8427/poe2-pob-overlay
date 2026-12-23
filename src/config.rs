@@ -153,13 +153,43 @@ pub struct UiConfig {
     pub anchor: String,
     pub margin_x: i32,
     pub margin_y: i32,
+    /// Saved free-drag window position (logical px from active monitor's top-left).
+    /// When `Some`, overrides `anchor` + `margin_x`/`margin_y` until Dock Flip or reset.
+    #[serde(default)]
+    pub pos_x: Option<i32>,
+    #[serde(default)]
+    pub pos_y: Option<i32>,
     pub width: i32,
+    /// User manual UI zoom multiplier (`0.65..=2.25`, default `1.0`).
+    /// Multiplies with monitor-resolution `auto_scale` when enabled.
+    #[serde(default = "default_ui_scale")]
+    pub scale: f64,
+    /// Automatically adapt HUD width, scroll height, icons, and font sizes to the active
+    /// monitor's logical resolution relative to 1920×1080 (without double-scaling HiDPI).
+    #[serde(default = "default_ui_auto_scale")]
+    pub auto_scale: bool,
+    /// Automatically hide the overlay whenever focus leaves the game/app window or switches
+    /// virtual desktops / workspaces (Niri, Hyprland, Sway, X11).
+    #[serde(default = "default_hide_on_focus_loss")]
+    pub hide_on_focus_loss: bool,
     pub auto_hide_ms: u32,
     pub compact_default: bool,
     pub opacity: f64,
     /// Optional Wayland output connector name (e.g. "DP-1") to pin overlay to
     #[serde(default)]
     pub monitor: Option<String>,
+}
+
+fn default_ui_scale() -> f64 {
+    1.0
+}
+
+fn default_ui_auto_scale() -> bool {
+    true
+}
+
+fn default_hide_on_focus_loss() -> bool {
+    true
 }
 
 impl Default for UiConfig {
@@ -169,11 +199,26 @@ impl Default for UiConfig {
             anchor: "top-right".to_string(),
             margin_x: 18,
             margin_y: 42,
+            pos_x: None,
+            pos_y: None,
             width: 510,
+            scale: default_ui_scale(),
+            auto_scale: default_ui_auto_scale(),
+            hide_on_focus_loss: default_hide_on_focus_loss(),
             auto_hide_ms: 14_000,
             compact_default: false,
             opacity: 0.96,
             monitor: None,
+        }
+    }
+}
+
+impl UiConfig {
+    pub fn clamp_scale(scale: f64) -> f64 {
+        if scale.is_finite() {
+            scale.clamp(0.65, 2.25)
+        } else {
+            1.0
         }
     }
 }
@@ -580,6 +625,82 @@ impl AppConfig {
         cfg.price.max_sell_ex = norm_max;
         cfg.price.fixed_sell_threshold_ex = norm_fixed;
         cfg.save()
+    }
+
+    /// Safely persist a dragged window `(pos_x, pos_y)` into `config.toml` atomically without
+    /// clobbering unrelated settings or malformed user files.
+    pub fn persist_ui_position(x: i32, y: i32) -> Result<bool> {
+        let (mut cfg, existed) = match Self::try_load() {
+            Ok((cfg, _)) => (cfg, true),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                (Self::default(), false)
+            }
+            Err(e) => return Err(e),
+        };
+        let nx = x.max(0);
+        let ny = y.max(0);
+        if existed && cfg.ui.pos_x == Some(nx) && cfg.ui.pos_y == Some(ny) {
+            return Ok(false);
+        }
+        cfg.ui.pos_x = Some(nx);
+        cfg.ui.pos_y = Some(ny);
+        cfg.save()?;
+        Ok(true)
+    }
+
+    /// Safely persist the user's manual UI scale multiplier (`0.65..=2.25`) into `config.toml`.
+    pub fn persist_ui_scale(scale: f64) -> Result<bool> {
+        let (mut cfg, existed) = match Self::try_load() {
+            Ok((cfg, _)) => (cfg, true),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                (Self::default(), false)
+            }
+            Err(e) => return Err(e),
+        };
+        let clamped = UiConfig::clamp_scale(scale);
+        let rounded = (clamped * 100.0).round() / 100.0;
+        if existed && (cfg.ui.scale - rounded).abs() < 1e-6 {
+            return Ok(false);
+        }
+        cfg.ui.scale = rounded;
+        cfg.save()?;
+        Ok(true)
+    }
+
+    /// Safely persist a docked corner anchor (`top-right`, `top-left`, `bottom-right`,
+    /// `bottom-left`) into `config.toml` and clear any saved free-drag coordinates.
+    pub fn persist_ui_anchor(anchor: &str) -> Result<bool> {
+        let norm = anchor.trim();
+        if !matches!(
+            norm,
+            "top-right" | "top-left" | "bottom-right" | "bottom-left"
+        ) {
+            anyhow::bail!("invalid anchor '{anchor}'");
+        }
+        let (mut cfg, existed) = match Self::try_load() {
+            Ok((cfg, _)) => (cfg, true),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                (Self::default(), false)
+            }
+            Err(e) => return Err(e),
+        };
+        if existed && cfg.ui.anchor == norm && cfg.ui.pos_x.is_none() && cfg.ui.pos_y.is_none() {
+            return Ok(false);
+        }
+        cfg.ui.anchor = norm.to_string();
+        cfg.ui.pos_x = None;
+        cfg.ui.pos_y = None;
+        cfg.save()?;
+        Ok(true)
     }
 
     pub fn profile_for_build(&self, build_name: &str) -> BuildProfile {
@@ -1455,5 +1576,120 @@ match_corrupted_default = false
             );
             assert!(!tmp.exists(), "ConfigEnvGuard::drop must remove temp file");
         }
+    }
+
+    #[test]
+    fn ui_config_legacy_backcompat_defaults() {
+        let legacy_toml = r#"
+[ui]
+theme = "poe2"
+anchor = "bottom-right"
+margin_x = 24
+margin_y = 30
+width = 540
+auto_hide_ms = 12000
+compact_default = true
+opacity = 0.92
+"#;
+        let parsed: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.ui.theme, "poe2");
+        assert_eq!(parsed.ui.anchor, "bottom-right");
+        assert_eq!(parsed.ui.width, 540);
+        assert_eq!(parsed.ui.pos_x, None);
+        assert_eq!(parsed.ui.pos_y, None);
+        assert!((parsed.ui.scale - 1.0).abs() < 1e-9);
+        assert!(parsed.ui.auto_scale);
+        assert!(parsed.ui.hide_on_focus_loss);
+    }
+
+    #[test]
+    fn ui_config_clamp_scale_bounds_and_non_finite() {
+        assert!((UiConfig::clamp_scale(0.10) - 0.65).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(-2.0) - 0.65).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(0.65) - 0.65).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(1.0) - 1.0).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(1.35) - 1.35).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(2.25) - 2.25).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(5.0) - 2.25).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(f64::NAN) - 1.0).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(f64::INFINITY) - 1.0).abs() < 1e-9);
+        assert!((UiConfig::clamp_scale(f64::NEG_INFINITY) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ui_persist_position_scale_and_anchor_round_trip_preserves_unrelated_settings() {
+        let _lock = test_env_lock();
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = env::temp_dir().join(format!(
+            "poe2_overlay_test_ui_persist_{}_{}.toml",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_file(&tmp);
+        let _env = ConfigEnvGuard::new(tmp.clone());
+
+        // Seed unrelated settings to verify persistence never clobbers them.
+        let mut seed = AppConfig::default();
+        seed.ui.theme = "poe2".to_string();
+        seed.ui.width = 560;
+        seed.price.league = Some("Dawn of the Hunt".to_string());
+        seed.trade.port = 48123;
+        seed.save().unwrap();
+
+        // 1. persist_ui_position round-trip + no-op skip + negative clamp
+        assert!(AppConfig::persist_ui_position(240, 120).unwrap());
+        let (r1, _) = AppConfig::try_load().unwrap();
+        assert_eq!(r1.ui.pos_x, Some(240));
+        assert_eq!(r1.ui.pos_y, Some(120));
+        assert_eq!(r1.ui.theme, "poe2");
+        assert_eq!(r1.ui.width, 560);
+        assert_eq!(r1.price.league.as_deref(), Some("Dawn of the Hunt"));
+        assert_eq!(r1.trade.port, 48123);
+        assert!(!AppConfig::persist_ui_position(240, 120).unwrap());
+
+        assert!(AppConfig::persist_ui_position(-50, -10).unwrap());
+        let (r1b, _) = AppConfig::try_load().unwrap();
+        assert_eq!(r1b.ui.pos_x, Some(0));
+        assert_eq!(r1b.ui.pos_y, Some(0));
+
+        // 2. persist_ui_scale round-trip + rounding + clamping + no-op skip
+        assert!(AppConfig::persist_ui_scale(1.356).unwrap());
+        let (r2, _) = AppConfig::try_load().unwrap();
+        assert!((r2.ui.scale - 1.36).abs() < 1e-6);
+        assert_eq!(r2.ui.pos_x, Some(0));
+        assert_eq!(r2.ui.pos_y, Some(0));
+        assert_eq!(r2.ui.theme, "poe2");
+        assert_eq!(r2.trade.port, 48123);
+        assert!(!AppConfig::persist_ui_scale(1.36).unwrap());
+
+        assert!(AppConfig::persist_ui_scale(9.0).unwrap());
+        let (r2b, _) = AppConfig::try_load().unwrap();
+        assert!((r2b.ui.scale - 2.25).abs() < 1e-6);
+
+        assert!(AppConfig::persist_ui_scale(f64::NAN).unwrap());
+        let (r2c, _) = AppConfig::try_load().unwrap();
+        assert!((r2c.ui.scale - 1.0).abs() < 1e-6);
+
+        // 3. persist_ui_anchor round-trip clears pos_x/pos_y & preserves unrelated settings
+        assert!(AppConfig::persist_ui_position(310, 88).unwrap());
+        assert!(AppConfig::persist_ui_anchor("bottom-left").unwrap());
+        let (r3, _) = AppConfig::try_load().unwrap();
+        assert_eq!(r3.ui.anchor, "bottom-left");
+        assert_eq!(r3.ui.pos_x, None);
+        assert_eq!(r3.ui.pos_y, None);
+        assert_eq!(r3.ui.theme, "poe2");
+        assert_eq!(r3.ui.width, 560);
+        assert_eq!(r3.price.league.as_deref(), Some("Dawn of the Hunt"));
+        assert_eq!(r3.trade.port, 48123);
+        assert!(!AppConfig::persist_ui_anchor("bottom-left").unwrap());
+        assert!(AppConfig::persist_ui_anchor("center").is_err());
+
+        // 4. Corrupt config.toml must never be overwritten by any UI persistence helper
+        let bad = "this is [not valid toml ===\n";
+        fs::write(&tmp, bad).unwrap();
+        assert!(AppConfig::persist_ui_position(10, 20).is_err());
+        assert!(AppConfig::persist_ui_scale(1.2).is_err());
+        assert!(AppConfig::persist_ui_anchor("top-right").is_err());
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), bad);
     }
 }

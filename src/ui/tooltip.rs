@@ -1,0 +1,2521 @@
+//! EU5 (Europa Universalis V) / Paradox-style nested hover tooltip engine.
+//!
+//! Supports recursive hover-locking tooltips up to [`MAX_DEPTH`] levels deep:
+//! - Depth `0`: primary tooltip anchored beside the main HUD card (left or right depending on
+//!   which half of the monitor the HUD occupies).
+//! - Depths `1..MAX_DEPTH`: nested glossary tooltips triggered either by hovering gold-underlined
+//!   inline terms (via Pango layout hit-testing) or by hovering/clicking bottom `.eu5-kw-chip`
+//!   chips, cascading outward with automatic screen-edge flipping and monitor clamping.
+//! - Hover-lock progress bar (`.eu5-lock-bar`) fills smoothly over [`LOCK_DURATION_MS`] (25 ms
+//!   ticks), or locks instantaneously on middle-click (button 2) or chip click.
+//! - Dual backend: Wayland `gtk4-layer-shell` overlay windows when supported, with a clean
+//!   non-autohiding `gtk4::Popover` fallback on X11 / headless displays.
+
+use crate::config::UiConfig;
+use crate::ui::assets;
+use crate::ui::scaling::{MonitorMetrics, resolved_window_top_left, scale_px};
+use crate::ui::tooltip_content::{
+    RichTooltip, canonical_glossary_key, glossary_short_label, glossary_tooltip,
+    parse_rich_text_filtered,
+};
+use crate::ui::tooltip_style::eu5_keyword_markup_colors;
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::pango;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerMotion,
+    FlowBox, GestureClick, Label, Orientation, Popover, PositionType, ProgressBar, SelectionMode,
+    Widget,
+};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Maximum nested tooltip stack depth (`0` = primary HUD tooltip, `1..=3` = nested glossary cards).
+pub(crate) const MAX_DEPTH: usize = 4;
+/// Initial hover delay before opening a depth-0 tooltip on a HUD widget.
+pub(crate) const SHOW_DELAY_MS: u64 = 170;
+/// Crisp hover delay when inspecting a nested keyword inside an open tooltip.
+pub(crate) const NESTED_DELAY_MS: u64 = 120;
+/// Signature EU5 hover-lock fill duration (ticked every [`LOCK_TICK_MS`]).
+pub(crate) const LOCK_DURATION_MS: u64 = 450;
+/// Grace bridge so moving diagonally from trigger -> tooltip 0 -> tooltip 1 never drops the stack.
+pub(crate) const CLOSE_GRACE_MS: u64 = 240;
+/// Extended transit grace when leaving a locked depth-0 trigger so moving leisurely across
+/// a wide HUD card into the open tooltip never drops it.
+pub(crate) const LOCKED_TRANSIT_GRACE_MS: u64 = 750;
+/// Anti-hijack delay before replacing a locked depth-0 tooltip when brushing a different trigger.
+pub(crate) const LOCKED_REPLACE_DELAY_MS: u64 = 450;
+
+const LOCK_TICK_MS: u64 = 25;
+const TOOLTIP_GAP_PX: i32 = 6;
+const MONITOR_PAD_PX: i32 = 8;
+const CASCADE_Y_OFFSET_PX: i32 = 14;
+const MAX_KEYWORD_CHIPS: usize = 6;
+const MAX_LABEL_WIDTH_CHARS: i32 = 42;
+
+const FOOTER_UNLOCKED: &str =
+    "Keep hovering or Middle-Click to lock · Hover gold terms to drill down";
+const FOOTER_LOCKED: &str =
+    "Locked · Hover any gold term or chip for nested details · Move away to close";
+const FOOTER_MAX_DEPTH: &str = "Max depth reached · Move away to close";
+
+static NEXT_TRIGGER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_trigger_id() -> u64 {
+    NEXT_TRIGGER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+type TooltipBuilder = Rc<dyn Fn() -> Option<RichTooltip>>;
+
+/// Pure-Rust positioning calculator for Wayland layer-shell tooltip windows.
+///
+/// Returns `(margin_left, margin_top, placed_left)` clamped strictly inside `mon`:
+/// - `depth == 0`: opens beside the main HUD card (`6px` gap) — to the LEFT when the HUD's
+///   horizontal center is in the right half of `mon`, or to the RIGHT otherwise, vertically
+///   aligned near `anchor_y`. Flips side if the preferred side lacks horizontal room.
+/// - `depth >= 1`: cascades outward beside the parent tooltip window in `prefer_left` direction
+///   (flipping to the opposite side if out of horizontal room), offset `+14px` vertically, and
+///   always clamped inside `mon`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tooltip_position(
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    anchor_h: i32,
+    host_x: i32,
+    host_w: i32,
+    tip_w: i32,
+    tip_h: i32,
+    depth: usize,
+    prefer_left: Option<bool>,
+    mon: MonitorMetrics,
+) -> (i32, i32, bool) {
+    let mon_w = mon.width.max(1);
+    let mon_h = mon.height.max(1);
+    let tw = tip_w.max(1);
+    let th = tip_h.max(1);
+
+    let (ref_x, ref_w) = if host_w > 0 {
+        (host_x, host_w)
+    } else {
+        (anchor_x, anchor_w.max(1))
+    };
+
+    let min_x = MONITOR_PAD_PX.min((mon_w - tw).max(0));
+    let max_x = (mon_w - tw - MONITOR_PAD_PX).max(min_x).max(0);
+    let min_y = MONITOR_PAD_PX.min((mon_h - th).max(0));
+    let max_y = (mon_h - th - MONITOR_PAD_PX).max(min_y).max(0);
+
+    let want_left = prefer_left.unwrap_or_else(|| ref_x + ref_w / 2 >= mon_w / 2);
+
+    let left_x = ref_x - TOOLTIP_GAP_PX - tw;
+    let right_x = ref_x + ref_w + TOOLTIP_GAP_PX;
+    let left_fits = left_x >= MONITOR_PAD_PX;
+    let right_fits = right_x + tw <= mon_w - MONITOR_PAD_PX;
+
+    let space_left = ref_x.max(0);
+    let space_right = (mon_w - (ref_x + ref_w)).max(0);
+
+    let (raw_x, placed_left) = if want_left {
+        if left_fits {
+            (left_x, true)
+        } else if right_fits {
+            (right_x, false)
+        } else if space_left >= space_right {
+            (left_x, true)
+        } else {
+            (right_x, false)
+        }
+    } else if right_fits {
+        (right_x, false)
+    } else if left_fits {
+        (left_x, true)
+    } else if space_right >= space_left {
+        (right_x, false)
+    } else {
+        (left_x, true)
+    };
+
+    let raw_y = if depth == 0 {
+        // Align top of tooltip with hovered trigger (falling back gracefully when anchor is near bottom).
+        if anchor_h > 0 && anchor_y > max_y {
+            anchor_y + anchor_h - th
+        } else {
+            anchor_y
+        }
+    } else {
+        anchor_y + CASCADE_Y_OFFSET_PX
+    };
+
+    (
+        raw_x.clamp(min_x, max_x),
+        raw_y.clamp(min_y, max_y),
+        placed_left,
+    )
+}
+
+/// Clamps a measured tooltip card width into a clean readable band scaled for `mon`,
+/// ensuring long wrapping labels never stretch a card to monitor width (~1,875px).
+pub(crate) fn clamp_tooltip_width(natural_w: i32, scale: f64, mon: MonitorMetrics) -> i32 {
+    let max_w = scale_px(370, scale, 260).min((mon.width - 24).max(240));
+    let min_w = scale_px(250, scale, 220).min(max_w);
+    natural_w.clamp(min_w, max_w)
+}
+
+/// Hover delay before replacing depth 0 when entering a different root trigger: longer while
+/// slot 0 is already locked so briefly grazing another widget en route to the tooltip won't hijack it.
+pub(crate) fn root_enter_delay_ms(slot0_visible: bool, slot0_locked: bool) -> u64 {
+    if slot0_visible && slot0_locked {
+        LOCKED_REPLACE_DELAY_MS
+    } else {
+        SHOW_DELAY_MS
+    }
+}
+
+/// Close grace delay when leaving a trigger: extended while a depth-0 tooltip is locked so the
+/// pointer can leisurely cross a wide HUD card into the open tooltip window.
+pub(crate) fn trigger_leave_grace_ms(
+    depth: usize,
+    slot_visible: bool,
+    slot_locked: bool,
+) -> u64 {
+    if depth == 0 && slot_visible && slot_locked {
+        LOCKED_TRANSIT_GRACE_MS
+    } else {
+        CLOSE_GRACE_MS
+    }
+}
+
+fn should_add_hoverable_class(w: &Widget) -> bool {
+    !w.is::<Button>()
+        && !w.is::<Entry>()
+        && !w.has_css_class("header-plate")
+        && !w.has_css_class("drag-grip")
+        && !w.has_css_class("resize-grip")
+        && !w.has_css_class("prop-chip")
+}
+
+/// Filters `candidates` to unique keywords not already open in `active_keys[..=depth]`,
+/// preventing infinite recursive tooltip cycles (e.g. Armour -> PDR -> Armour).
+pub(crate) fn filter_unvisited_keywords(
+    candidates: &[&'static str],
+    active_keys: &[Option<&'static str>],
+    depth: usize,
+) -> Vec<&'static str> {
+    let ancestor_end = (depth + 1).min(active_keys.len());
+    let ancestors = &active_keys[..ancestor_end];
+    let mut out = Vec::new();
+    for &kw in candidates {
+        let already_ancestor = ancestors.contains(&Some(kw));
+        if !already_ancestor && !out.contains(&kw) {
+            out.push(kw);
+        }
+    }
+    out
+}
+
+fn find_link_at_byte_index(
+    links: &[(Range<usize>, &'static str)],
+    inside: bool,
+    byte_index: i32,
+) -> Option<&'static str> {
+    if !inside || byte_index < 0 {
+        return None;
+    }
+    let idx = byte_index as usize;
+    links
+        .iter()
+        .find(|(range, _)| range.contains(&idx))
+        .map(|(_, kw)| *kw)
+}
+
+fn hit_test_inline_keyword(
+    label: &Label,
+    links: &[(Range<usize>, &'static str)],
+    x: f64,
+    y: f64,
+) -> Option<&'static str> {
+    if links.is_empty() {
+        return None;
+    }
+    let (lx, ly) = label.layout_offsets();
+    let px = ((x - lx as f64) * pango::SCALE as f64) as i32;
+    let py = ((y - ly as f64) * pango::SCALE as f64) as i32;
+    let (inside, index, _trailing) = label.layout().xy_to_index(px, py);
+    find_link_at_byte_index(links, inside, index)
+}
+
+fn category_short_label(category: &str) -> String {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "modifier" => "MOD".to_string(),
+        "stat" => "STAT".to_string(),
+        "defense" => "DEF".to_string(),
+        "offense" => "OFF".to_string(),
+        "pricing" => "PRICE".to_string(),
+        "build" => "BUILD".to_string(),
+        "mechanic" => "MECH".to_string(),
+        "control" => "CTRL".to_string(),
+        "waystone" => "MAP".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn apply_tooltip_monitor(win: &ApplicationWindow, cfg: &UiConfig) {
+    if !gtk4_layer_shell::is_supported() || !win.is_layer_window() {
+        return;
+    }
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let want = cfg
+        .monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(want_conn) = want {
+        let monitors = display.monitors();
+        let mut found: Option<gdk::Monitor> = None;
+        for i in 0..monitors.n_items() {
+            if let Some(obj) = monitors.item(i)
+                && let Ok(mon) = obj.downcast::<gdk::Monitor>()
+                && mon
+                    .connector()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(want_conn))
+            {
+                found = Some(mon);
+                break;
+            }
+        }
+        win.set_monitor(found.as_ref());
+    } else {
+        win.set_monitor(None);
+    }
+}
+
+fn populate_lock_pill(pill: &GtkBox, locked: bool, scale: f64) {
+    while let Some(child) = pill.first_child() {
+        pill.remove(&child);
+    }
+    if locked {
+        pill.remove_css_class("locking");
+        pill.add_css_class("locked");
+        let icon = assets::icon_widget(assets::ICON_LOCK, scale_px(11, scale, 9));
+        icon.set_valign(Align::Center);
+        let lbl = Label::new(Some("Locked"));
+        lbl.set_valign(Align::Center);
+        pill.append(&icon);
+        pill.append(&lbl);
+    } else {
+        pill.remove_css_class("locked");
+        pill.add_css_class("locking");
+        let lbl = Label::new(Some("Locking…"));
+        lbl.set_valign(Align::Center);
+        pill.append(&lbl);
+    }
+}
+
+fn cleanup_popover(pop: Popover, guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>) {
+    if let Some((parent_w, sig_id)) = guard
+        && let Some(parent) = parent_w.upgrade()
+    {
+        parent.disconnect(sig_id);
+    }
+    pop.popdown();
+    pop.set_child(None::<&Widget>);
+    if pop.parent().is_some() {
+        pop.unparent();
+    }
+}
+
+struct TooltipSlot {
+    layer_win: Option<ApplicationWindow>,
+    popover: Option<Popover>,
+    popover_parent_guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
+    visible: bool,
+    hovered: bool,
+    locked: bool,
+    generation: u64,
+    trigger_id: Option<u64>,
+    active_key: Option<&'static str>,
+    title: String,
+    origin: (i32, i32),
+    size: (i32, i32),
+    placed_left: bool,
+    active_child_kw: Option<&'static str>,
+    anchor_widget: Option<glib::WeakRef<Widget>>,
+    card: Option<glib::WeakRef<GtkBox>>,
+    lock_bar: Option<glib::WeakRef<ProgressBar>>,
+    lock_pill: Option<glib::WeakRef<GtkBox>>,
+    footer_lbl: Option<glib::WeakRef<Label>>,
+    chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)>,
+    lock_timer: Option<glib::SourceId>,
+    show_timer: Option<glib::SourceId>,
+}
+
+impl TooltipSlot {
+    fn new() -> Self {
+        Self {
+            layer_win: None,
+            popover: None,
+            popover_parent_guard: None,
+            visible: false,
+            hovered: false,
+            locked: false,
+            generation: 0,
+            trigger_id: None,
+            active_key: None,
+            title: String::new(),
+            origin: (0, 0),
+            size: (0, 0),
+            placed_left: true,
+            active_child_kw: None,
+            anchor_widget: None,
+            card: None,
+            lock_bar: None,
+            lock_pill: None,
+            footer_lbl: None,
+            chip_buttons: Vec::new(),
+            lock_timer: None,
+            show_timer: None,
+        }
+    }
+}
+
+struct TooltipState {
+    app: glib::WeakRef<Application>,
+    host_win: glib::WeakRef<ApplicationWindow>,
+    cfg: UiConfig,
+    scale: f64,
+    mon: MonitorMetrics,
+    hud_origin: Rc<Cell<(i32, i32)>>,
+    suppressed: bool,
+    slots: [TooltipSlot; MAX_DEPTH],
+    hovered_triggers: [Option<(u64, glib::WeakRef<Widget>)>; MAX_DEPTH],
+    close_timer: Option<glib::SourceId>,
+    hover_cb: Option<Rc<dyn Fn(bool)>>,
+    open_url_cb: Option<Rc<dyn Fn(String)>>,
+    last_reported_hovered: bool,
+}
+
+fn prune_dead_hovered_triggers(st: &mut TooltipState) {
+    for entry in &mut st.hovered_triggers {
+        let alive = entry
+            .as_ref()
+            .is_some_and(|(_, w)| w.upgrade().is_some_and(|widget| widget.is_mapped()));
+        if !alive {
+            *entry = None;
+        }
+    }
+}
+
+impl Drop for TooltipState {
+    fn drop(&mut self) {
+        if let Some(id) = self.close_timer.take() {
+            id.remove();
+        }
+        for slot in self.slots.iter_mut().rev() {
+            if let Some(id) = slot.lock_timer.take() {
+                id.remove();
+            }
+            if let Some(id) = slot.show_timer.take() {
+                id.remove();
+            }
+            if let Some(pop) = slot.popover.take() {
+                cleanup_popover(pop, slot.popover_parent_guard.take());
+            } else if let Some((parent_w, sig_id)) = slot.popover_parent_guard.take()
+                && let Some(parent) = parent_w.upgrade()
+            {
+                parent.disconnect(sig_id);
+            }
+            if let Some(win) = slot.layer_win.take() {
+                win.set_child(None::<&Widget>);
+                win.set_visible(false);
+                win.destroy();
+            }
+        }
+    }
+}
+
+struct BuiltCard {
+    card: GtkBox,
+    lock_bar: ProgressBar,
+    lock_pill: GtkBox,
+    footer_lbl: Label,
+    chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)>,
+}
+
+/// Manages the EU5-style multi-depth hover-locking tooltip stack for the PoE 2 HUD.
+#[derive(Clone)]
+pub(crate) struct TooltipManager {
+    inner: Rc<RefCell<TooltipState>>,
+}
+
+impl TooltipManager {
+    pub(crate) fn new(
+        app: &Application,
+        host_win: &ApplicationWindow,
+        cfg: &UiConfig,
+        scale: f64,
+        mon: MonitorMetrics,
+        hud_origin: Rc<Cell<(i32, i32)>>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(TooltipState {
+                app: app.downgrade(),
+                host_win: host_win.downgrade(),
+                cfg: cfg.clone(),
+                scale,
+                mon,
+                hud_origin,
+                suppressed: false,
+                slots: std::array::from_fn(|_| TooltipSlot::new()),
+                hovered_triggers: std::array::from_fn(|_| None),
+                close_timer: None,
+                hover_cb: None,
+                open_url_cb: None,
+                last_reported_hovered: false,
+            })),
+        }
+    }
+
+    fn from_weak(w: &Weak<RefCell<TooltipState>>) -> Option<Self> {
+        w.upgrade().map(|inner| Self { inner })
+    }
+
+    /// Registers a callback invoked whenever pointer hover over the tooltip stack toggles
+    /// (`true` when entering any open tooltip card, `false` once all cards are left/hidden).
+    pub(crate) fn set_hover_callback(&self, cb: impl Fn(bool) + 'static) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.hover_cb = Some(Rc::new(cb));
+        }
+    }
+
+    /// Registers a callback invoked when the user clicks the `↗ PoE 2 Wiki` button inside a tooltip.
+    pub(crate) fn set_open_url_callback(&self, cb: Rc<dyn Fn(String)>) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.open_url_cb = Some(cb);
+        }
+    }
+
+    /// Updates UI config, effective scale, and active monitor metrics (called on config reload,
+    /// resize, or monitor switch).
+    pub(crate) fn update_context(&self, cfg: &UiConfig, scale: f64, mon: MonitorMetrics) {
+        let wins: Vec<ApplicationWindow> = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            st.cfg = cfg.clone();
+            st.scale = scale;
+            st.mon = mon;
+            st.slots
+                .iter()
+                .filter_map(|s| s.layer_win.clone())
+                .collect()
+        };
+        for win in wins {
+            apply_tooltip_monitor(&win, cfg);
+        }
+    }
+
+    /// Suppresses tooltips (and hides all open cards immediately) while dragging or resizing the HUD.
+    pub(crate) fn set_suppressed(&self, suppressed: bool) {
+        {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            st.suppressed = suppressed;
+        }
+        if suppressed {
+            self.hide_all();
+        }
+    }
+
+    /// Hides every tooltip depth `0..MAX_DEPTH`, cancels all pending timers, and resets hover state.
+    pub(crate) fn hide_all(&self) {
+        self.hide_from(0, true);
+    }
+
+    /// Returns `true` while the pointer is hovering any visible tooltip card in the stack.
+    /// Also prunes any zombie `hovered_triggers` whose widgets have been unmapped or destroyed.
+    pub(crate) fn is_any_hovered(&self) -> bool {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            prune_dead_hovered_triggers(&mut st);
+            return st.slots.iter().any(|s| s.visible && s.hovered);
+        }
+        self.inner
+            .try_borrow()
+            .is_ok_and(|st| st.slots.iter().any(|s| s.visible && s.hovered))
+    }
+
+    /// Attaches a static [`RichTooltip`] to `widget` (adds `.eu5-hoverable` on non-control
+    /// containers, binds hover delay + middle-click instant-lock without interfering with
+    /// left-click button behavior).
+    pub(crate) fn attach(&self, widget: &impl IsA<Widget>, tip: RichTooltip) {
+        let tip = Rc::new(tip);
+        self.attach_dynamic(widget, move || Some((*tip).clone()));
+    }
+
+    /// Attaches a dynamically built [`RichTooltip`] to `widget`, calling `builder()` on hover or
+    /// middle-click so live HUD widgets always reflect up-to-date state.
+    pub(crate) fn attach_dynamic(
+        &self,
+        widget: &impl IsA<Widget>,
+        builder: impl Fn() -> Option<RichTooltip> + 'static,
+    ) {
+        let w: Widget = widget.as_ref().clone();
+        if should_add_hoverable_class(&w) {
+            w.add_css_class("eu5-hoverable");
+        }
+
+        let trigger_id = next_trigger_id();
+        let builder: TooltipBuilder = Rc::new(builder);
+
+        let motion = EventControllerMotion::new();
+        {
+            let mgr = self.clone();
+            let w_weak = w.downgrade();
+            let builder_c = builder.clone();
+            motion.connect_enter(move |_, _, _| {
+                if let Some(widget) = w_weak.upgrade() {
+                    mgr.on_root_trigger_enter(trigger_id, widget, builder_c.clone());
+                }
+            });
+        }
+        {
+            let mgr = self.clone();
+            motion.connect_leave(move |_| {
+                mgr.on_trigger_leave(0, trigger_id);
+            });
+        }
+        w.add_controller(motion);
+
+        // Button-2 (middle-click) instant-lock only; never touches primary left-click!
+        let click = GestureClick::new();
+        click.set_button(gdk::BUTTON_MIDDLE);
+        {
+            let mgr = self.clone();
+            let w_weak = w.downgrade();
+            let builder_c = builder;
+            click.connect_pressed(move |_, _, _, _| {
+                if let Some(widget) = w_weak.upgrade() {
+                    mgr.on_root_trigger_middle_click(trigger_id, widget, builder_c.clone());
+                }
+            });
+        }
+        w.add_controller(click);
+    }
+
+    fn is_slot_open(&self, depth: usize) -> bool {
+        depth < MAX_DEPTH
+            && self
+                .inner
+                .try_borrow()
+                .is_ok_and(|st| !st.suppressed && st.slots[depth].visible)
+    }
+
+    fn cancel_close_timer(&self) {
+        let timer = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            st.close_timer.take()
+        };
+        if let Some(id) = timer {
+            id.remove();
+        }
+    }
+
+    fn sync_hover_callback(&self) {
+        let call = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            let now = st.slots.iter().any(|s| s.visible && s.hovered);
+            if now != st.last_reported_hovered {
+                st.last_reported_hovered = now;
+                st.hover_cb.clone().map(|cb| (cb, now))
+            } else {
+                None
+            }
+        };
+        if let Some((cb, hovered)) = call {
+            cb(hovered);
+        }
+    }
+
+    fn on_root_trigger_enter(&self, trigger_id: u64, widget: Widget, builder: TooltipBuilder) {
+        let (old_show, old_close, already_showing, should_start_lock, delay_ms) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if st.suppressed {
+                return;
+            }
+            st.hovered_triggers[0] = Some((trigger_id, widget.downgrade()));
+            let old_close = st.close_timer.take();
+            let old_show = st.slots[0].show_timer.take();
+            let already = st.slots[0].visible && st.slots[0].trigger_id == Some(trigger_id);
+            let need_lock = already && !st.slots[0].locked && st.slots[0].lock_timer.is_none();
+            let slot_gen = st.slots[0].generation;
+            let delay_ms = root_enter_delay_ms(st.slots[0].visible, st.slots[0].locked);
+            (
+                old_show,
+                old_close,
+                already,
+                need_lock.then_some(slot_gen),
+                delay_ms,
+            )
+        };
+
+        if let Some(id) = old_close {
+            id.remove();
+        }
+        if let Some(id) = old_show {
+            id.remove();
+        }
+        if already_showing {
+            if let Some(slot_gen) = should_start_lock {
+                self.start_lock_timer(0, slot_gen);
+            }
+            return;
+        }
+
+        let mgr_w = Rc::downgrade(&self.inner);
+        let w_weak = widget.downgrade();
+        let source_id =
+            glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                    return;
+                };
+                let should_open = {
+                    let Ok(mut st) = mgr.inner.try_borrow_mut() else {
+                        return;
+                    };
+                    st.slots[0].show_timer = None;
+                    !st.suppressed
+                        && st.hovered_triggers[0]
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == trigger_id)
+                };
+                if !should_open {
+                    return;
+                }
+                let Some(w) = w_weak.upgrade() else {
+                    return;
+                };
+                if w.root().is_none() || !w.is_mapped() {
+                    return;
+                }
+                // Call user builder completely outside RefCell borrow!
+                if let Some(tip) = builder() {
+                    mgr.open_slot(0, trigger_id, None, tip, w, false);
+                }
+            });
+
+        let stale = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                source_id.remove();
+                return;
+            };
+            if st.suppressed
+                || !st.hovered_triggers[0]
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == trigger_id)
+            {
+                Some(source_id)
+            } else {
+                st.slots[0].show_timer.replace(source_id)
+            }
+        };
+        if let Some(id) = stale {
+            id.remove();
+        }
+    }
+
+    fn on_root_trigger_middle_click(
+        &self,
+        trigger_id: u64,
+        widget: Widget,
+        builder: TooltipBuilder,
+    ) {
+        let (already_showing, old_show, old_close) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if st.suppressed {
+                return;
+            }
+            let old_show = st.slots[0].show_timer.take();
+            let old_close = st.close_timer.take();
+            let already = st.slots[0].visible && st.slots[0].trigger_id == Some(trigger_id);
+            (already, old_show, old_close)
+        };
+        if let Some(id) = old_show {
+            id.remove();
+        }
+        if let Some(id) = old_close {
+            id.remove();
+        }
+        if already_showing {
+            self.lock_slot(0);
+            return;
+        }
+        if widget.root().is_none() {
+            return;
+        }
+        if let Some(tip) = builder() {
+            self.open_slot(0, trigger_id, None, tip, widget, true);
+        }
+    }
+
+    fn schedule_nested_keyword(
+        &self,
+        depth: usize,
+        trigger_id: u64,
+        kw: &'static str,
+        anchor_widget: Widget,
+        immediate_lock: bool,
+    ) {
+        if depth == 0 || depth >= MAX_DEPTH {
+            return;
+        }
+        if immediate_lock {
+            self.open_nested_keyword_now(depth, trigger_id, kw, anchor_widget, true);
+            return;
+        }
+
+        let (old_show, old_close, already_showing, need_lock_gen) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if st.suppressed || !st.slots[depth - 1].visible {
+                return;
+            }
+            // Cycle guard: never re-open an ancestor keyword.
+            if st.slots[..depth].iter().any(|s| s.active_key == Some(kw)) {
+                return;
+            }
+            st.hovered_triggers[depth] = Some((trigger_id, anchor_widget.downgrade()));
+            let old_close = st.close_timer.take();
+            let old_show = st.slots[depth].show_timer.take();
+            let already = st.slots[depth].visible && st.slots[depth].active_key == Some(kw);
+            let need_lock =
+                already && !st.slots[depth].locked && st.slots[depth].lock_timer.is_none();
+            let slot_gen = st.slots[depth].generation;
+            (old_show, old_close, already, need_lock.then_some(slot_gen))
+        };
+
+        if let Some(id) = old_close {
+            id.remove();
+        }
+        if let Some(id) = old_show {
+            id.remove();
+        }
+
+        self.set_parent_active_chip(depth - 1, Some(kw));
+
+        if already_showing {
+            if let Some(slot_gen) = need_lock_gen {
+                self.start_lock_timer(depth, slot_gen);
+            }
+            return;
+        }
+
+        let mgr_w = Rc::downgrade(&self.inner);
+        let w_weak = anchor_widget.downgrade();
+        let source_id =
+            glib::timeout_add_local_once(Duration::from_millis(NESTED_DELAY_MS), move || {
+                let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                    return;
+                };
+                let should_open = {
+                    let Ok(mut st) = mgr.inner.try_borrow_mut() else {
+                        return;
+                    };
+                    st.slots[depth].show_timer = None;
+                    !st.suppressed
+                        && st.slots[depth - 1].visible
+                        && st.hovered_triggers[depth]
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == trigger_id)
+                };
+                if !should_open {
+                    return;
+                }
+                let Some(w) = w_weak.upgrade() else {
+                    return;
+                };
+                if w.root().is_none() || !w.is_mapped() {
+                    return;
+                }
+                if let Some(tip) = glossary_tooltip(kw) {
+                    mgr.open_slot(depth, trigger_id, Some(kw), tip, w, false);
+                }
+            });
+
+        let stale = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                source_id.remove();
+                return;
+            };
+            if st.suppressed
+                || !st.hovered_triggers[depth]
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == trigger_id)
+            {
+                Some(source_id)
+            } else {
+                st.slots[depth].show_timer.replace(source_id)
+            }
+        };
+        if let Some(id) = stale {
+            id.remove();
+        }
+    }
+
+    fn open_nested_keyword_now(
+        &self,
+        depth: usize,
+        trigger_id: u64,
+        kw: &'static str,
+        anchor_widget: Widget,
+        start_locked: bool,
+    ) {
+        if depth == 0 || depth >= MAX_DEPTH || anchor_widget.root().is_none() {
+            return;
+        }
+        let (old_show, old_close, already_showing) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if st.suppressed || !st.slots[depth - 1].visible {
+                return;
+            }
+            if st.slots[..depth].iter().any(|s| s.active_key == Some(kw)) {
+                return;
+            }
+            st.hovered_triggers[depth] = Some((trigger_id, anchor_widget.downgrade()));
+            let old_show = st.slots[depth].show_timer.take();
+            let old_close = st.close_timer.take();
+            let already = st.slots[depth].visible && st.slots[depth].active_key == Some(kw);
+            (old_show, old_close, already)
+        };
+        if let Some(id) = old_show {
+            id.remove();
+        }
+        if let Some(id) = old_close {
+            id.remove();
+        }
+        self.set_parent_active_chip(depth - 1, Some(kw));
+        if already_showing {
+            if start_locked {
+                for ancestor in 0..=depth {
+                    self.lock_slot(ancestor);
+                }
+            }
+            return;
+        }
+        if let Some(tip) = glossary_tooltip(kw) {
+            self.open_slot(
+                depth,
+                trigger_id,
+                Some(kw),
+                tip,
+                anchor_widget,
+                start_locked,
+            );
+        }
+    }
+
+    fn on_trigger_leave(&self, depth: usize, trigger_id: u64) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let (old_show, should_schedule_close, grace_ms, clear_parent_chip) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if !st.hovered_triggers[depth]
+                .as_ref()
+                .is_some_and(|(id, _)| *id == trigger_id)
+            {
+                return;
+            }
+            st.hovered_triggers[depth] = None;
+            let old_show = st.slots[depth].show_timer.take();
+            let any_visible = st.slots.iter().any(|s| s.visible);
+            let grace_ms = trigger_leave_grace_ms(
+                depth,
+                st.slots[depth].visible,
+                st.slots[depth].locked,
+            );
+            // If child tooltip at `depth` isn't open, clear temporary hover highlight on parent chip.
+            let clear_chip = depth > 0 && !st.slots[depth].visible;
+            (old_show, any_visible, grace_ms, clear_chip)
+        };
+        if let Some(id) = old_show {
+            id.remove();
+        }
+        if clear_parent_chip {
+            self.set_parent_active_chip(depth - 1, None);
+        }
+        if should_schedule_close {
+            self.schedule_close_grace(grace_ms);
+        }
+    }
+
+    fn on_slot_enter(&self, depth: usize) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let (old_close, cancelled_shows, need_lock_gen) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if !st.slots[depth].visible {
+                return;
+            }
+            st.slots[depth].hovered = true;
+            let old_close = st.close_timer.take();
+            // Moving diagonally from HUD -> tooltip 0 (or tooltip 0 -> tooltip 1) may brush another
+            // trigger on the way; cancel pending shows at 0..=depth so the destination isn't hijacked!
+            let mut shows = Vec::new();
+            for s in &mut st.slots[..=depth] {
+                if let Some(id) = s.show_timer.take() {
+                    shows.push(id);
+                }
+            }
+            let need_lock = !st.slots[depth].locked && st.slots[depth].lock_timer.is_none();
+            let slot_gen = st.slots[depth].generation;
+            (old_close, shows, need_lock.then_some(slot_gen))
+        };
+
+        if let Some(id) = old_close {
+            id.remove();
+        }
+        for id in cancelled_shows {
+            id.remove();
+        }
+        if let Some(slot_gen) = need_lock_gen {
+            self.start_lock_timer(depth, slot_gen);
+        }
+
+        // If deeper child tooltips exist while pointer came back to this ancestor, schedule grace check
+        // so unhovered children collapse smoothly after CLOSE_GRACE_MS unless re-entered.
+        let has_deeper = self.inner.try_borrow().is_ok_and(|st| {
+            ((depth + 1)..MAX_DEPTH).any(|d| st.slots[d].visible && !st.slots[d].hovered)
+        });
+        if has_deeper {
+            self.schedule_close_grace(CLOSE_GRACE_MS);
+        }
+
+        self.sync_hover_callback();
+    }
+
+    fn on_slot_leave(&self, depth: usize) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let any_visible = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            st.slots[depth].hovered = false;
+            st.slots.iter().any(|s| s.visible)
+        };
+        self.sync_hover_callback();
+        if any_visible {
+            self.schedule_close_grace(CLOSE_GRACE_MS);
+        }
+    }
+
+    fn schedule_close_grace(&self, grace_ms: u64) {
+        let old = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            st.close_timer.take()
+        };
+        if let Some(id) = old {
+            id.remove();
+        }
+
+        let mgr_w = Rc::downgrade(&self.inner);
+        let source_id =
+            glib::timeout_add_local_once(Duration::from_millis(grace_ms), move || {
+                let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                    return;
+                };
+                let hide_start: Option<usize> = {
+                    let Ok(mut st) = mgr.inner.try_borrow_mut() else {
+                        return;
+                    };
+                    st.close_timer = None;
+                    prune_dead_hovered_triggers(&mut st);
+
+                    let mut keep: Option<usize> = None;
+                    for d in (0..MAX_DEPTH).rev() {
+                        if st.slots[d].visible && st.slots[d].hovered {
+                            keep = Some(d);
+                            break;
+                        }
+                        if st.hovered_triggers[d].is_some() {
+                            if st.slots[d].visible {
+                                keep = Some(d);
+                                break;
+                            } else if d > 0 && st.slots[d - 1].visible {
+                                keep = Some(d - 1);
+                                break;
+                            }
+                        }
+                    }
+
+                    match keep {
+                        None => Some(0),
+                        Some(k) if k + 1 < MAX_DEPTH => {
+                            let any_deeper = st.slots[(k + 1)..MAX_DEPTH].iter().any(|s| s.visible);
+                            any_deeper.then_some(k + 1)
+                        }
+                        Some(_) => None,
+                    }
+                };
+
+                if let Some(from_depth) = hide_start {
+                    mgr.hide_from(from_depth, false);
+                }
+            });
+
+        let stale = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                source_id.remove();
+                return;
+            };
+            st.close_timer.replace(source_id)
+        };
+        if let Some(id) = stale {
+            id.remove();
+        }
+    }
+
+    fn set_parent_active_chip(&self, parent_depth: usize, kw: Option<&'static str>) {
+        if parent_depth >= MAX_DEPTH {
+            return;
+        }
+        let buttons: Vec<(&'static str, glib::WeakRef<Button>)> = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            st.slots[parent_depth].active_child_kw = kw;
+            st.slots[parent_depth].chip_buttons.clone()
+        };
+        for (chip_kw, btn_w) in buttons {
+            if let Some(btn) = btn_w.upgrade() {
+                if kw == Some(chip_kw) {
+                    btn.add_css_class("eu5-kw-active");
+                } else {
+                    btn.remove_css_class("eu5-kw-active");
+                }
+            }
+        }
+    }
+
+    fn start_lock_timer(&self, depth: usize, expected_gen: u64) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let started = Instant::now();
+        let mgr_w = Rc::downgrade(&self.inner);
+        let source_id = glib::timeout_add_local(Duration::from_millis(LOCK_TICK_MS), move || {
+            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                return glib::ControlFlow::Break;
+            };
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let frac = (elapsed_ms / LOCK_DURATION_MS as f64).clamp(0.0, 1.0);
+
+            let bar_w: Option<glib::WeakRef<ProgressBar>> = {
+                let Ok(mut st) = mgr.inner.try_borrow_mut() else {
+                    return glib::ControlFlow::Continue;
+                };
+                let slot = &mut st.slots[depth];
+                if !slot.visible || slot.generation != expected_gen || slot.locked {
+                    slot.lock_timer = None;
+                    return glib::ControlFlow::Break;
+                }
+                if frac >= 1.0 {
+                    slot.lock_timer = None;
+                }
+                slot.lock_bar.clone()
+            };
+
+            if frac >= 1.0 {
+                mgr.lock_slot(depth);
+                glib::ControlFlow::Break
+            } else {
+                if let Some(bar) = bar_w.and_then(|w| w.upgrade()) {
+                    bar.set_fraction(frac);
+                }
+                glib::ControlFlow::Continue
+            }
+        });
+
+        let old = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                source_id.remove();
+                return;
+            };
+            let slot = &mut st.slots[depth];
+            if !slot.visible || slot.generation != expected_gen || slot.locked {
+                Some(source_id)
+            } else {
+                slot.lock_timer.replace(source_id)
+            }
+        };
+        if let Some(id) = old {
+            id.remove();
+        }
+    }
+
+    fn lock_slot(&self, depth: usize) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        let (old_timer, card_w, bar_w, pill_w, footer_w, scale) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            let scale = st.scale;
+            let slot = &mut st.slots[depth];
+            if !slot.visible {
+                return;
+            }
+            let was_locked = slot.locked;
+            slot.locked = true;
+            let old_timer = slot.lock_timer.take();
+            if was_locked {
+                (old_timer, None, None, None, None, scale)
+            } else {
+                (
+                    old_timer,
+                    slot.card.clone(),
+                    slot.lock_bar.clone(),
+                    slot.lock_pill.clone(),
+                    slot.footer_lbl.clone(),
+                    scale,
+                )
+            }
+        };
+
+        if let Some(id) = old_timer {
+            id.remove();
+        }
+        if let Some(card) = card_w.and_then(|w| w.upgrade()) {
+            card.add_css_class("eu5-locked");
+        }
+        if let Some(bar) = bar_w.and_then(|w| w.upgrade()) {
+            bar.add_css_class("eu5-locked");
+            bar.set_fraction(1.0);
+        }
+        if let Some(pill) = pill_w.and_then(|w| w.upgrade()) {
+            populate_lock_pill(&pill, true, scale);
+        }
+        if let Some(footer) = footer_w.and_then(|w| w.upgrade()) {
+            footer.set_text(if depth + 1 >= MAX_DEPTH {
+                FOOTER_MAX_DEPTH
+            } else {
+                FOOTER_LOCKED
+            });
+        }
+    }
+
+    fn hide_from(&self, from_depth: usize, clear_triggers: bool) {
+        if from_depth >= MAX_DEPTH {
+            return;
+        }
+
+        let mut timers: Vec<glib::SourceId> = Vec::new();
+        let mut wins: Vec<ApplicationWindow> = Vec::new();
+        #[allow(clippy::type_complexity)]
+        let mut pops: Vec<(
+            Popover,
+            Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
+        )> = Vec::new();
+        let mut anchors_to_unhighlight: Vec<glib::WeakRef<Widget>> = Vec::new();
+        let mut parent_chips_to_clear: Vec<glib::WeakRef<Button>> = Vec::new();
+
+        {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if from_depth == 0
+                && let Some(id) = st.close_timer.take()
+            {
+                timers.push(id);
+            }
+            if from_depth > 0 {
+                st.slots[from_depth - 1].active_child_kw = None;
+                parent_chips_to_clear.extend(
+                    st.slots[from_depth - 1]
+                        .chip_buttons
+                        .iter()
+                        .map(|(_, w)| w.clone()),
+                );
+            }
+
+            // Clean up deepest-first so nested Popovers always unparent before parent cards drop!
+            for d in (from_depth..MAX_DEPTH).rev() {
+                if clear_triggers || d > 0 {
+                    st.hovered_triggers[d] = None;
+                }
+                let slot = &mut st.slots[d];
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.visible = false;
+                slot.hovered = false;
+                slot.locked = false;
+                slot.trigger_id = None;
+                slot.active_key = None;
+                slot.title.clear();
+                slot.active_child_kw = None;
+                slot.card = None;
+                slot.lock_bar = None;
+                slot.lock_pill = None;
+                slot.footer_lbl = None;
+                slot.chip_buttons.clear();
+                if d == 0
+                    && let Some(aw) = slot.anchor_widget.take()
+                {
+                    anchors_to_unhighlight.push(aw);
+                } else {
+                    slot.anchor_widget = None;
+                }
+                if let Some(id) = slot.lock_timer.take() {
+                    timers.push(id);
+                }
+                if let Some(id) = slot.show_timer.take() {
+                    timers.push(id);
+                }
+                if let Some(pop) = slot.popover.take() {
+                    pops.push((pop, slot.popover_parent_guard.take()));
+                } else if let Some((parent_w, sig_id)) = slot.popover_parent_guard.take()
+                    && let Some(parent) = parent_w.upgrade()
+                {
+                    parent.disconnect(sig_id);
+                }
+                if let Some(ref win) = slot.layer_win {
+                    wins.push(win.clone());
+                }
+            }
+        }
+
+        for id in timers {
+            id.remove();
+        }
+        for (pop, guard) in pops {
+            cleanup_popover(pop, guard);
+        }
+        for win in wins {
+            win.set_visible(false);
+            win.set_child(None::<&Widget>);
+        }
+        for aw in anchors_to_unhighlight {
+            if let Some(w) = aw.upgrade() {
+                w.remove_css_class("eu5-kw-active");
+            }
+        }
+        for btn_w in parent_chips_to_clear {
+            if let Some(btn) = btn_w.upgrade() {
+                btn.remove_css_class("eu5-kw-active");
+            }
+        }
+
+        self.sync_hover_callback();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_card(
+        &self,
+        depth: usize,
+        tip: &RichTooltip,
+        start_locked: bool,
+        cfg: &UiConfig,
+        scale: f64,
+        active_keys: &[Option<&'static str>; MAX_DEPTH],
+        breadcrumb: &str,
+    ) -> BuiltCard {
+        let (kw_fg, kw_ul) = eu5_keyword_markup_colors(cfg);
+        let ancestor_end = (depth + 1).min(active_keys.len());
+        let ancestors = &active_keys[..ancestor_end];
+        let allow_nested = depth + 1 < MAX_DEPTH;
+
+        let card = GtkBox::new(Orientation::Vertical, 0);
+        card.add_css_class("eu5-tip-card");
+        card.add_css_class(&format!("eu5-depth-{depth}"));
+        if start_locked {
+            card.add_css_class("eu5-locked");
+        }
+
+        let lock_bar = ProgressBar::new();
+        lock_bar.add_css_class("eu5-lock-bar");
+        lock_bar.set_hexpand(true);
+        if start_locked {
+            lock_bar.add_css_class("eu5-locked");
+            lock_bar.set_fraction(1.0);
+        } else {
+            lock_bar.set_fraction(0.0);
+        }
+        card.append(&lock_bar);
+
+        let body = GtkBox::new(Orientation::Vertical, 4);
+        body.add_css_class("eu5-tip-body");
+        card.append(&body);
+
+        if depth >= 1 && !breadcrumb.is_empty() {
+            let bc_lbl = Label::new(Some(breadcrumb));
+            bc_lbl.add_css_class("eu5-breadcrumb");
+            bc_lbl.set_xalign(0.0);
+            bc_lbl.set_wrap(true);
+            bc_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            bc_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            body.append(&bc_lbl);
+        }
+
+        // Compact meta row: [CAT] [spacer] [Badge] [Lock pill] above full-width Title so both
+        // Wayland Layer-Shell and X11 GtkPopover stay strictly within clamp_tooltip_width.
+        let hdr = GtkBox::new(Orientation::Vertical, 3);
+        hdr.add_css_class("eu5-tip-hdr");
+
+        let meta_row = GtkBox::new(Orientation::Horizontal, 5);
+        let cat_lbl = Label::new(Some(&category_short_label(tip.category)));
+        cat_lbl.add_css_class("eu5-tip-cat");
+        cat_lbl.add_css_class(&format!("cat-{}", tip.category.trim().to_ascii_lowercase()));
+        cat_lbl.set_valign(Align::Center);
+        meta_row.append(&cat_lbl);
+
+        let spacer = GtkBox::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        meta_row.append(&spacer);
+
+        if let Some(badge) = tip
+            .badge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let badge_lbl = Label::new(Some(badge));
+            badge_lbl.add_css_class("eu5-tip-badge");
+            badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            badge_lbl.set_max_width_chars(20);
+            badge_lbl.set_hexpand(false);
+            badge_lbl.set_xalign(1.0);
+            badge_lbl.set_valign(Align::Center);
+            meta_row.append(&badge_lbl);
+        }
+
+        let lock_pill = GtkBox::new(Orientation::Horizontal, 3);
+        lock_pill.add_css_class("eu5-tip-lock-pill");
+        lock_pill.set_valign(Align::Center);
+        lock_pill.set_halign(Align::End);
+        populate_lock_pill(&lock_pill, start_locked, scale);
+        meta_row.append(&lock_pill);
+        hdr.append(&meta_row);
+
+        let title_lbl = Label::new(Some(&tip.title));
+        title_lbl.add_css_class("eu5-tip-title");
+        title_lbl.set_wrap(true);
+        title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        title_lbl.set_max_width_chars(32);
+        title_lbl.set_hexpand(true);
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_valign(Align::Center);
+        hdr.append(&title_lbl);
+        body.append(&hdr);
+
+        // Divider
+        let divider = GtkBox::new(Orientation::Horizontal, 0);
+        divider.add_css_class("eu5-tip-divider");
+        divider.set_hexpand(true);
+        body.append(&divider);
+
+        // Summary
+        if !tip.summary.trim().is_empty() {
+            let parsed = parse_rich_text_filtered(&tip.summary, kw_fg, kw_ul, |key| {
+                allow_nested && !ancestors.contains(&Some(key))
+            });
+            let sum_lbl = Label::new(None);
+            sum_lbl.add_css_class("eu5-tip-summary");
+            sum_lbl.set_markup(&parsed.markup);
+            sum_lbl.set_wrap(true);
+            sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            sum_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            sum_lbl.set_xalign(0.0);
+            if !parsed.links.is_empty() && allow_nested {
+                attach_inline_keyword_hover(&sum_lbl, parsed.links, depth, self.clone());
+            }
+            body.append(&sum_lbl);
+        }
+
+        // Structured sections
+        for sec in &tip.sections {
+            if sec.body.trim().is_empty() {
+                continue;
+            }
+            let sec_box = GtkBox::new(Orientation::Vertical, 2);
+            sec_box.add_css_class("eu5-tip-section");
+            if !sec.heading.trim().is_empty() {
+                let sec_hdr = Label::new(Some(&sec.heading.to_ascii_uppercase()));
+                sec_hdr.add_css_class("eu5-tip-sec-hdr");
+                sec_hdr.set_xalign(0.0);
+                sec_hdr.set_wrap(true);
+                sec_hdr.set_wrap_mode(pango::WrapMode::WordChar);
+                sec_hdr.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+                sec_box.append(&sec_hdr);
+            }
+            let parsed = parse_rich_text_filtered(&sec.body, kw_fg, kw_ul, |key| {
+                allow_nested && !ancestors.contains(&Some(key))
+            });
+            let sec_body = Label::new(None);
+            sec_body.add_css_class("eu5-tip-sec-body");
+            sec_body.set_markup(&parsed.markup);
+            sec_body.set_wrap(true);
+            sec_body.set_wrap_mode(pango::WrapMode::WordChar);
+            sec_body.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            sec_body.set_xalign(0.0);
+            if !parsed.links.is_empty() && allow_nested {
+                attach_inline_keyword_hover(&sec_body, parsed.links, depth, self.clone());
+            }
+            sec_box.append(&sec_body);
+            body.append(&sec_box);
+        }
+
+        // Optional actionable note
+        if let Some(note) = tip.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = parse_rich_text_filtered(note, kw_fg, kw_ul, |key| {
+                allow_nested && !ancestors.contains(&Some(key))
+            });
+            let note_lbl = Label::new(None);
+            note_lbl.add_css_class("eu5-tip-note");
+            note_lbl.set_markup(&parsed.markup);
+            note_lbl.set_wrap(true);
+            note_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            note_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            note_lbl.set_xalign(0.0);
+            if !parsed.links.is_empty() && allow_nested {
+                attach_inline_keyword_hover(&note_lbl, parsed.links, depth, self.clone());
+            }
+            body.append(&note_lbl);
+        }
+
+        // Interactive nested concepts chip bar
+        let mut chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)> = Vec::new();
+        if allow_nested {
+            let all_kws = tip.all_keyword_keys();
+            let unvisited = filter_unvisited_keywords(&all_kws, active_keys, depth);
+            if !unvisited.is_empty() {
+                let kw_wrap = GtkBox::new(Orientation::Vertical, 3);
+                kw_wrap.add_css_class("eu5-kw-wrap");
+
+                let kw_lbl = Label::new(Some("NESTED CONCEPTS · HOVER TO INSPECT"));
+                kw_lbl.add_css_class("eu5-kw-lbl");
+                kw_lbl.set_xalign(0.0);
+                kw_wrap.append(&kw_lbl);
+
+                let kw_flow = FlowBox::new();
+                kw_flow.add_css_class("eu5-kw-flow");
+                kw_flow.set_selection_mode(SelectionMode::None);
+                kw_flow.set_row_spacing(3);
+                kw_flow.set_column_spacing(4);
+                kw_flow.set_homogeneous(false);
+                kw_flow.set_max_children_per_line(2);
+
+                let child_depth = depth + 1;
+                for kw in unvisited.into_iter().take(MAX_KEYWORD_CHIPS) {
+                    let chip_lbl = Label::new(Some(glossary_short_label(kw)));
+                    chip_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    chip_lbl.set_max_width_chars(18);
+                    let chip = Button::new();
+                    chip.set_child(Some(&chip_lbl));
+                    chip.add_css_class("eu5-kw-chip");
+                    chip.set_focus_on_click(false);
+                    chip.set_cursor_from_name(Some("pointer"));
+
+                    let chip_tid = next_trigger_id();
+                    let motion = EventControllerMotion::new();
+                    {
+                        let mgr_w = Rc::downgrade(&self.inner);
+                        let chip_w = chip.downgrade();
+                        motion.connect_enter(move |_, _, _| {
+                            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                                return;
+                            };
+                            if let Some(c) = chip_w.upgrade() {
+                                mgr.schedule_nested_keyword(
+                                    child_depth,
+                                    chip_tid,
+                                    kw,
+                                    c.upcast(),
+                                    false,
+                                );
+                            }
+                        });
+                    }
+                    {
+                        let mgr_w = Rc::downgrade(&self.inner);
+                        motion.connect_leave(move |_| {
+                            if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                                mgr.on_trigger_leave(child_depth, chip_tid);
+                            }
+                        });
+                    }
+                    chip.add_controller(motion);
+
+                    {
+                        let mgr_w = Rc::downgrade(&self.inner);
+                        let chip_w = chip.downgrade();
+                        chip.connect_clicked(move |_| {
+                            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                                return;
+                            };
+                            if let Some(c) = chip_w.upgrade() {
+                                mgr.open_nested_keyword_now(
+                                    child_depth,
+                                    chip_tid,
+                                    kw,
+                                    c.upcast(),
+                                    true,
+                                );
+                            }
+                        });
+                    }
+
+                    kw_flow.insert(&chip, -1);
+                    if let Some(flow_child) = chip.parent() {
+                        flow_child.set_focusable(false);
+                    }
+                    chip_buttons.push((kw, chip.downgrade()));
+                }
+
+                kw_wrap.append(&kw_flow);
+                body.append(&kw_wrap);
+            }
+        }
+
+        // Footer row: hint + optional clickable PoE 2 Wiki reference button
+        let footer_row = GtkBox::new(Orientation::Horizontal, 6);
+        footer_row.add_css_class("eu5-tip-footer-row");
+
+        let footer_text = if !allow_nested {
+            FOOTER_MAX_DEPTH
+        } else if start_locked {
+            FOOTER_LOCKED
+        } else {
+            FOOTER_UNLOCKED
+        };
+        let footer_lbl = Label::new(Some(footer_text));
+        footer_lbl.add_css_class("eu5-tip-footer");
+        footer_lbl.set_xalign(0.0);
+        footer_lbl.set_hexpand(true);
+        footer_lbl.set_valign(Align::Center);
+        footer_lbl.set_wrap(true);
+        footer_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        footer_lbl.set_max_width_chars(32);
+        footer_row.append(&footer_lbl);
+
+        if let Some(url) = tip.wiki_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let wiki_btn = Button::with_label("↗ PoE 2 Wiki");
+            wiki_btn.add_css_class("eu5-wiki-btn");
+            wiki_btn.set_focusable(false);
+            wiki_btn.set_focus_on_click(false);
+            wiki_btn.set_cursor_from_name(Some("pointer"));
+            wiki_btn.set_halign(Align::End);
+            wiki_btn.set_valign(Align::Center);
+            let mgr_w = Rc::downgrade(&self.inner);
+            let url_owned = url.to_string();
+            wiki_btn.connect_clicked(move |_| {
+                let cb = TooltipManager::from_weak(&mgr_w)
+                    .and_then(|mgr| mgr.inner.try_borrow().ok().and_then(|st| st.open_url_cb.clone()));
+                if let Some(cb) = cb {
+                    cb(url_owned.clone());
+                }
+            });
+            footer_row.append(&wiki_btn);
+        }
+        body.append(&footer_row);
+
+        BuiltCard {
+            card,
+            lock_bar,
+            lock_pill,
+            footer_lbl,
+            chip_buttons,
+        }
+    }
+
+    fn create_layer_window(
+        &self,
+        app: &Application,
+        depth: usize,
+        cfg: &UiConfig,
+    ) -> ApplicationWindow {
+        let win = ApplicationWindow::builder()
+            .application(app)
+            .decorated(false)
+            .resizable(false)
+            .build();
+        win.add_css_class("eu5-tip-win");
+        win.set_hide_on_close(true);
+        win.init_layer_shell();
+        win.set_layer(Layer::Overlay);
+        win.set_namespace(Some("pob-compare-tooltip"));
+        win.set_keyboard_mode(KeyboardMode::None);
+        win.set_exclusive_zone(-1);
+        win.set_anchor(Edge::Top, true);
+        win.set_anchor(Edge::Left, true);
+        apply_tooltip_monitor(&win, cfg);
+
+        {
+            let mgr_w = Rc::downgrade(&self.inner);
+            win.connect_close_request(move |_| {
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.hide_from(depth, false);
+                }
+                glib::Propagation::Stop
+            });
+        }
+
+        let motion = EventControllerMotion::new();
+        {
+            let mgr_w = Rc::downgrade(&self.inner);
+            motion.connect_enter(move |_, _, _| {
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.on_slot_enter(depth);
+                }
+            });
+        }
+        {
+            let mgr_w = Rc::downgrade(&self.inner);
+            motion.connect_leave(move |_| {
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.on_slot_leave(depth);
+                }
+            });
+        }
+        win.add_controller(motion);
+
+        // Middle-click anywhere on an unlocked tooltip card locks it immediately.
+        let click = GestureClick::new();
+        click.set_button(gdk::BUTTON_MIDDLE);
+        {
+            let mgr_w = Rc::downgrade(&self.inner);
+            click.connect_pressed(move |_, _, _, _| {
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.lock_slot(depth);
+                }
+            });
+        }
+        win.add_controller(click);
+
+        win
+    }
+
+    fn open_slot(
+        &self,
+        depth: usize,
+        trigger_id: u64,
+        active_key: Option<&'static str>,
+        tip: RichTooltip,
+        anchor_widget: Widget,
+        start_locked: bool,
+    ) {
+        if depth >= MAX_DEPTH || anchor_widget.root().is_none() {
+            return;
+        }
+
+        // Drilling into a nested tooltip locks its entire open ancestor chain (EU5 feel).
+        if depth >= 1 {
+            if !self.is_slot_open(depth - 1) {
+                return;
+            }
+            for ancestor in 0..depth {
+                self.lock_slot(ancestor);
+            }
+            if let Some(kw) = active_key {
+                self.set_parent_active_chip(depth - 1, Some(kw));
+            }
+        }
+
+        // Collapse any existing children deeper than `depth`.
+        if depth + 1 < MAX_DEPTH {
+            self.hide_from(depth + 1, true);
+        }
+
+        let effective_key = active_key.or_else(|| canonical_glossary_key(&tip.title));
+
+        struct OpenSnapshot {
+            app: Option<Application>,
+            host_win: Option<ApplicationWindow>,
+            cfg: UiConfig,
+            scale: f64,
+            mon: MonitorMetrics,
+            hud_origin: (i32, i32),
+            active_keys: [Option<&'static str>; MAX_DEPTH],
+            breadcrumb: String,
+            parent_win: Option<ApplicationWindow>,
+            parent_origin: (i32, i32),
+            parent_size: (i32, i32),
+            parent_placed_left: bool,
+            existing_win: Option<ApplicationWindow>,
+            #[allow(clippy::type_complexity)]
+            old_popover: Option<(
+                Popover,
+                Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
+            )>,
+            old_anchor: Option<glib::WeakRef<Widget>>,
+            old_lock_timer: Option<glib::SourceId>,
+            old_show_timer: Option<glib::SourceId>,
+            old_close_timer: Option<glib::SourceId>,
+            new_gen: u64,
+        }
+
+        let snap = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if st.suppressed {
+                return;
+            }
+            if depth >= 1 && !st.slots[depth - 1].visible {
+                return;
+            }
+
+            let mut active_keys = [None; MAX_DEPTH];
+            for (d, key) in active_keys.iter_mut().enumerate().take(depth) {
+                *key = st.slots[d].active_key;
+            }
+            active_keys[depth] = effective_key;
+
+            let breadcrumb = if depth >= 1 {
+                let mut parts: Vec<String> = st.slots[..depth]
+                    .iter()
+                    .filter(|s| !s.title.is_empty())
+                    .map(|s| s.title.clone())
+                    .collect();
+                parts.push(tip.title.clone());
+                parts.join(" › ")
+            } else {
+                String::new()
+            };
+
+            let (parent_win, parent_origin, parent_size, parent_placed_left) = if depth >= 1 {
+                let p = &st.slots[depth - 1];
+                (p.layer_win.clone(), p.origin, p.size, p.placed_left)
+            } else {
+                (None, (0, 0), (0, 0), true)
+            };
+
+            let old_close_timer = st.close_timer.take();
+            let app = st.app.upgrade();
+            let host_win = st.host_win.upgrade();
+            let cfg = st.cfg.clone();
+            let scale = st.scale;
+            let mon = st.mon;
+            let hud_origin = st.hud_origin.get();
+
+            let slot = &mut st.slots[depth];
+            slot.generation = slot.generation.wrapping_add(1);
+            let new_gen = slot.generation;
+            let old_lock_timer = slot.lock_timer.take();
+            let old_show_timer = slot.show_timer.take();
+            let old_popover = slot
+                .popover
+                .take()
+                .map(|pop| (pop, slot.popover_parent_guard.take()));
+            let old_anchor = if depth == 0 {
+                slot.anchor_widget.take()
+            } else {
+                None
+            };
+            let existing_win = slot.layer_win.clone();
+
+            OpenSnapshot {
+                app,
+                host_win,
+                cfg,
+                scale,
+                mon,
+                hud_origin,
+                active_keys,
+                breadcrumb,
+                parent_win,
+                parent_origin,
+                parent_size,
+                parent_placed_left,
+                existing_win,
+                old_popover,
+                old_anchor,
+                old_lock_timer,
+                old_show_timer,
+                old_close_timer,
+                new_gen,
+            }
+        };
+
+        // Clean up replaced timers / popovers / old anchor highlight outside RefCell borrow.
+        if let Some(id) = snap.old_close_timer {
+            id.remove();
+        }
+        if let Some(id) = snap.old_lock_timer {
+            id.remove();
+        }
+        if let Some(id) = snap.old_show_timer {
+            id.remove();
+        }
+        if let Some((pop, guard)) = snap.old_popover {
+            cleanup_popover(pop, guard);
+        }
+        if let Some(old_a) = snap.old_anchor.and_then(|w| w.upgrade()) {
+            old_a.remove_css_class("eu5-kw-active");
+        }
+
+        let built = self.build_card(
+            depth,
+            &tip,
+            start_locked,
+            &snap.cfg,
+            snap.scale,
+            &snap.active_keys,
+            &snap.breadcrumb,
+        );
+
+        let fallback_host_w = scale_px(snap.cfg.width.clamp(400, 660), snap.scale, 320);
+        let fallback_tip_w = clamp_tooltip_width(0, snap.scale, snap.mon);
+
+        if gtk4_layer_shell::is_supported() {
+            let Some(app) = snap.app else {
+                return;
+            };
+            let win = snap
+                .existing_win
+                .unwrap_or_else(|| self.create_layer_window(&app, depth, &snap.cfg));
+
+            win.set_child(Some(&built.card));
+
+            let (min_w, nat_w, _, _) = built.card.measure(Orientation::Horizontal, -1);
+            let meas_w = clamp_tooltip_width(nat_w, snap.scale, snap.mon).max(min_w);
+            built.card.set_size_request(meas_w, -1);
+            win.set_default_size(meas_w, -1);
+            let (_, nat_h, _, _) = built.card.measure(Orientation::Vertical, meas_w);
+            let meas_h = nat_h.max(72);
+
+            let (anchor_x, anchor_y, anchor_w, anchor_h, host_x, host_w, prefer_left) =
+                if depth == 0 {
+                    let hw = snap
+                        .host_win
+                        .as_ref()
+                        .map(|w| w.width())
+                        .filter(|&w| w > 0)
+                        .unwrap_or(fallback_host_w);
+                    let hh = snap
+                        .host_win
+                        .as_ref()
+                        .map(|w| w.height())
+                        .filter(|&h| h > 0)
+                        .unwrap_or(320);
+                    let (hx, hy) = if snap.cfg.pos_x.is_none() || snap.cfg.pos_y.is_none() {
+                        resolved_window_top_left(&snap.cfg, hw, hh, snap.mon)
+                    } else {
+                        snap.hud_origin
+                    };
+                    let (ax, ay, aw, ah) = snap
+                        .host_win
+                        .as_ref()
+                        .and_then(|hw_win| anchor_widget.compute_bounds(hw_win))
+                        .map(|r| {
+                            (
+                                hx + r.x().round() as i32,
+                                hy + r.y().round() as i32,
+                                r.width().round() as i32,
+                                r.height().round() as i32,
+                            )
+                        })
+                        .unwrap_or((hx, hy, hw, 24));
+                    (ax, ay, aw, ah, hx, hw, None)
+                } else {
+                    let (px, py) = snap.parent_origin;
+                    let pw = snap
+                        .parent_win
+                        .as_ref()
+                        .map(|w| w.width())
+                        .filter(|&w| w > 0)
+                        .unwrap_or(snap.parent_size.0.max(fallback_tip_w));
+                    let (ax, ay, aw, ah) = snap
+                        .parent_win
+                        .as_ref()
+                        .and_then(|pwin| anchor_widget.compute_bounds(pwin))
+                        .map(|r| {
+                            (
+                                px + r.x().round() as i32,
+                                py + r.y().round() as i32,
+                                r.width().round() as i32,
+                                r.height().round() as i32,
+                            )
+                        })
+                        .unwrap_or((px, py, pw, 24));
+                    (ax, ay, aw, ah, px, pw, Some(snap.parent_placed_left))
+                };
+
+            let (x, y, placed_left) = compute_tooltip_position(
+                anchor_x,
+                anchor_y,
+                anchor_w,
+                anchor_h,
+                host_x,
+                host_w,
+                meas_w,
+                meas_h,
+                depth,
+                prefer_left,
+                snap.mon,
+            );
+
+            win.set_margin(Edge::Left, x);
+            win.set_margin(Edge::Top, y);
+
+            let committed = {
+                let Ok(mut st) = self.inner.try_borrow_mut() else {
+                    return;
+                };
+                if st.suppressed || st.slots[depth].generation != snap.new_gen {
+                    false
+                } else {
+                    let slot = &mut st.slots[depth];
+                    slot.layer_win = Some(win.clone());
+                    slot.visible = true;
+                    slot.hovered = false;
+                    slot.locked = start_locked;
+                    slot.trigger_id = Some(trigger_id);
+                    slot.active_key = effective_key;
+                    slot.title = tip.title;
+                    slot.origin = (x, y);
+                    slot.size = (meas_w, meas_h);
+                    slot.placed_left = placed_left;
+                    slot.anchor_widget = Some(anchor_widget.downgrade());
+                    slot.card = Some(built.card.downgrade());
+                    slot.lock_bar = Some(built.lock_bar.downgrade());
+                    slot.lock_pill = Some(built.lock_pill.downgrade());
+                    slot.footer_lbl = Some(built.footer_lbl.downgrade());
+                    slot.chip_buttons = built.chip_buttons;
+                    true
+                }
+            };
+
+            if !committed {
+                win.set_visible(false);
+                win.set_child(None::<&Widget>);
+                return;
+            }
+            if depth == 0 {
+                anchor_widget.add_css_class("eu5-kw-active");
+            }
+            win.present();
+        } else {
+            // Non-autohiding Popover fallback (X11 / headless Broadway).
+            if !anchor_widget.is_mapped() {
+                return;
+            }
+            let placed_left = if depth == 0 {
+                let hw = snap
+                    .host_win
+                    .as_ref()
+                    .map(|w| w.width())
+                    .filter(|&w| w > 0)
+                    .unwrap_or(fallback_host_w);
+                let hh = snap
+                    .host_win
+                    .as_ref()
+                    .map(|w| w.height())
+                    .filter(|&h| h > 0)
+                    .unwrap_or(320);
+                let (hx, _) = if snap.cfg.pos_x.is_none() || snap.cfg.pos_y.is_none() {
+                    resolved_window_top_left(&snap.cfg, hw, hh, snap.mon)
+                } else {
+                    snap.hud_origin
+                };
+                hx + hw / 2 >= snap.mon.width.max(1) / 2
+            } else {
+                snap.parent_placed_left
+            };
+
+            let motion = EventControllerMotion::new();
+            {
+                let mgr_w = Rc::downgrade(&self.inner);
+                motion.connect_enter(move |_, _, _| {
+                    if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                        mgr.on_slot_enter(depth);
+                    }
+                });
+            }
+            {
+                let mgr_w = Rc::downgrade(&self.inner);
+                motion.connect_leave(move |_| {
+                    if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                        mgr.on_slot_leave(depth);
+                    }
+                });
+            }
+            built.card.add_controller(motion);
+
+            let click = GestureClick::new();
+            click.set_button(gdk::BUTTON_MIDDLE);
+            {
+                let mgr_w = Rc::downgrade(&self.inner);
+                click.connect_pressed(move |_, _, _, _| {
+                    if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                        mgr.lock_slot(depth);
+                    }
+                });
+            }
+            built.card.add_controller(click);
+
+            let pop = Popover::new();
+            pop.add_css_class("eu5-tip-popover");
+            pop.set_autohide(false);
+            pop.set_has_arrow(false);
+            pop.set_cascade_popdown(false);
+            pop.set_position(if placed_left {
+                PositionType::Left
+            } else {
+                PositionType::Right
+            });
+            pop.set_child(Some(&built.card));
+            pop.set_parent(&anchor_widget);
+            let (min_w, nat_w, _, _) = built.card.measure(Orientation::Horizontal, -1);
+            let meas_w = clamp_tooltip_width(nat_w, snap.scale, snap.mon).max(min_w);
+            built.card.set_size_request(meas_w, -1);
+            pop.set_size_request(meas_w, -1);
+
+            // Ensure popover is always unparented if the trigger widget leaves the widget tree.
+            let unmap_sig = {
+                let mgr_w = Rc::downgrade(&self.inner);
+                let expected_gen = snap.new_gen;
+                anchor_widget.connect_unmap(move |_| {
+                    let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                        return;
+                    };
+                    let matches = mgr.inner.try_borrow().is_ok_and(|st| {
+                        st.slots[depth].popover.is_some()
+                            && st.slots[depth].generation == expected_gen
+                    });
+                    if matches {
+                        mgr.hide_from(depth, false);
+                    }
+                })
+            };
+
+            let uncommitted_sig: Option<glib::SignalHandlerId> = {
+                let Ok(mut st) = self.inner.try_borrow_mut() else {
+                    cleanup_popover(pop, Some((anchor_widget.downgrade(), unmap_sig)));
+                    return;
+                };
+                if st.suppressed || st.slots[depth].generation != snap.new_gen {
+                    Some(unmap_sig)
+                } else {
+                    let slot = &mut st.slots[depth];
+                    slot.popover = Some(pop.clone());
+                    slot.popover_parent_guard = Some((anchor_widget.downgrade(), unmap_sig));
+                    slot.visible = true;
+                    slot.hovered = false;
+                    slot.locked = start_locked;
+                    slot.trigger_id = Some(trigger_id);
+                    slot.active_key = effective_key;
+                    slot.title = tip.title;
+                    slot.placed_left = placed_left;
+                    slot.anchor_widget = Some(anchor_widget.downgrade());
+                    slot.card = Some(built.card.downgrade());
+                    slot.lock_bar = Some(built.lock_bar.downgrade());
+                    slot.lock_pill = Some(built.lock_pill.downgrade());
+                    slot.footer_lbl = Some(built.footer_lbl.downgrade());
+                    slot.chip_buttons = built.chip_buttons;
+                    None
+                }
+            };
+
+            if let Some(sig) = uncommitted_sig {
+                cleanup_popover(pop, Some((anchor_widget.downgrade(), sig)));
+                return;
+            }
+            if depth == 0 {
+                anchor_widget.add_css_class("eu5-kw-active");
+            }
+            pop.popup();
+        }
+
+        self.cancel_close_timer();
+        if !start_locked {
+            self.start_lock_timer(depth, snap.new_gen);
+        }
+    }
+}
+
+/// Attaches inline Pango keyword hover hit-testing (and click-to-lock) to a markup `Label`.
+///
+/// Uses `label.layout_offsets()` and `label.layout().xy_to_index(...)` so moving across gold
+/// `[[key]]` terms opens nested tooltips at `depth + 1` after [`NESTED_DELAY_MS`] without
+/// re-triggering while moving within the same word.
+fn attach_inline_keyword_hover(
+    label: &Label,
+    links: Vec<(Range<usize>, &'static str)>,
+    depth: usize,
+    manager: TooltipManager,
+) {
+    if links.is_empty() || depth + 1 >= MAX_DEPTH {
+        return;
+    }
+
+    let child_depth = depth + 1;
+    let links = Rc::new(links);
+    let last_kw: Rc<Cell<Option<&'static str>>> = Rc::new(Cell::new(None));
+    let last_tid: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+    let mgr_w = Rc::downgrade(&manager.inner);
+
+    let motion = EventControllerMotion::new();
+    {
+        let lbl_w = label.downgrade();
+        let links_c = links.clone();
+        let last_kw_c = last_kw.clone();
+        let last_tid_c = last_tid.clone();
+        let mgr_w_c = mgr_w.clone();
+        motion.connect_motion(move |_, x, y| {
+            let Some(lbl) = lbl_w.upgrade() else {
+                return;
+            };
+            let Some(mgr) = TooltipManager::from_weak(&mgr_w_c) else {
+                return;
+            };
+            if !mgr.is_slot_open(depth) {
+                return;
+            }
+
+            let hit = hit_test_inline_keyword(&lbl, &links_c, x, y);
+            if hit == last_kw_c.get() {
+                return;
+            }
+
+            if let Some(old_tid) = last_tid_c.take() {
+                mgr.on_trigger_leave(child_depth, old_tid);
+            }
+            last_kw_c.set(hit);
+
+            if let Some(kw) = hit {
+                lbl.set_cursor_from_name(Some("pointer"));
+                let tid = next_trigger_id();
+                last_tid_c.set(Some(tid));
+                mgr.schedule_nested_keyword(child_depth, tid, kw, lbl.upcast(), false);
+            } else {
+                lbl.set_cursor_from_name(None);
+            }
+        });
+    }
+    {
+        let lbl_w = label.downgrade();
+        let last_kw_c = last_kw.clone();
+        let last_tid_c = last_tid.clone();
+        let mgr_w_c = mgr_w.clone();
+        motion.connect_leave(move |_| {
+            if let Some(lbl) = lbl_w.upgrade() {
+                lbl.set_cursor_from_name(None);
+            }
+            last_kw_c.set(None);
+            if let Some(old_tid) = last_tid_c.take()
+                && let Some(mgr) = TooltipManager::from_weak(&mgr_w_c)
+            {
+                mgr.on_trigger_leave(child_depth, old_tid);
+            }
+        });
+    }
+    label.add_controller(motion);
+
+    // Clicking an inline gold keyword opens & immediately locks its nested tooltip.
+    let click = GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    {
+        let lbl_w = label.downgrade();
+        let links_c = links;
+        let last_kw_c = last_kw;
+        let last_tid_c = last_tid;
+        let mgr_w_c = mgr_w;
+        click.connect_pressed(move |_, _, x, y| {
+            let Some(lbl) = lbl_w.upgrade() else {
+                return;
+            };
+            let Some(mgr) = TooltipManager::from_weak(&mgr_w_c) else {
+                return;
+            };
+            if !mgr.is_slot_open(depth) {
+                return;
+            }
+            if let Some(kw) = hit_test_inline_keyword(&lbl, &links_c, x, y) {
+                let tid = if last_kw_c.get() == Some(kw) {
+                    last_tid_c.get().unwrap_or_else(next_trigger_id)
+                } else {
+                    let fresh = next_trigger_id();
+                    last_kw_c.set(Some(kw));
+                    last_tid_c.set(Some(fresh));
+                    fresh
+                };
+                mgr.open_nested_keyword_now(child_depth, tid, kw, lbl.upcast(), true);
+            }
+        });
+    }
+    label.add_controller(click);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tooltip_content::parse_rich_text;
+
+    #[test]
+    fn depth0_opens_left_when_hud_in_right_half_and_right_when_hud_in_left_half() {
+        let mon = MonitorMetrics {
+            width: 1920,
+            height: 1080,
+        };
+        // HUD docked top-right: x = 1392, w = 510 -> center = 1647 >= 960 -> opens LEFT with 6px gap
+        let (x, y, placed_left) =
+            compute_tooltip_position(1420, 220, 460, 24, 1392, 510, 330, 200, 0, None, mon);
+        assert!(placed_left);
+        assert_eq!(x, 1392 - TOOLTIP_GAP_PX - 330);
+        assert_eq!(y, 220);
+
+        // HUD docked top-left: x = 18, w = 510 -> center = 273 < 960 -> opens RIGHT with 6px gap
+        let (x2, y2, placed_left2) =
+            compute_tooltip_position(40, 220, 460, 24, 18, 510, 330, 200, 0, None, mon);
+        assert!(!placed_left2);
+        assert_eq!(x2, 18 + 510 + TOOLTIP_GAP_PX);
+        assert_eq!(y2, 220);
+    }
+
+    #[test]
+    fn nested_cascade_offsets_vertically_and_flips_at_screen_edge() {
+        let deck = MonitorMetrics {
+            width: 1280,
+            height: 800,
+        };
+        // Depth 1 cascading left from depth 0 at x = 600, w = 260 -> fits cleanly on left
+        let (x1, y1, left1) =
+            compute_tooltip_position(610, 150, 120, 20, 600, 260, 260, 180, 1, Some(true), deck);
+        assert!(left1);
+        assert_eq!(x1, 600 - TOOLTIP_GAP_PX - 260);
+        assert_eq!(y1, 150 + CASCADE_Y_OFFSET_PX);
+
+        // Depth 2 near left edge (parent at x = 80, w = 260): left_x = -186 won't fit -> flips RIGHT!
+        let (x2, y2, left2) =
+            compute_tooltip_position(90, 180, 120, 20, 80, 260, 260, 180, 2, Some(true), deck);
+        assert!(!left2, "should flip right when out of left room");
+        assert_eq!(x2, 80 + 260 + TOOLTIP_GAP_PX);
+        assert_eq!(y2, 180 + CASCADE_Y_OFFSET_PX);
+        assert!(x2 >= MONITOR_PAD_PX && x2 + 260 <= deck.width - MONITOR_PAD_PX);
+
+        // Depth 2 near right edge (parent at x = 960, w = 260) cascading right -> flips LEFT!
+        let (x3, y3, left3) =
+            compute_tooltip_position(970, 200, 120, 20, 960, 260, 260, 180, 2, Some(false), deck);
+        assert!(left3, "should flip left when out of right room");
+        assert_eq!(x3, 960 - TOOLTIP_GAP_PX - 260);
+        assert_eq!(y3, 200 + CASCADE_Y_OFFSET_PX);
+    }
+
+    #[test]
+    fn monitor_clamping_works_on_steam_deck_and_4k_displays() {
+        // Small 1280x800 screen: bottom trigger clamps inside monitor vertically
+        let deck = MonitorMetrics {
+            width: 1280,
+            height: 800,
+        };
+        let (x, y, _) =
+            compute_tooltip_position(900, 760, 200, 24, 880, 380, 280, 320, 0, None, deck);
+        assert!(x >= MONITOR_PAD_PX && x + 280 <= deck.width - MONITOR_PAD_PX);
+        assert!(y >= MONITOR_PAD_PX && y + 320 <= deck.height - MONITOR_PAD_PX);
+
+        // 4K 3840x2160 screen: deep cascade stays comfortably inside bounds
+        let uhd = MonitorMetrics {
+            width: 3840,
+            height: 2160,
+        };
+        let (x4k, y4k, left4k) =
+            compute_tooltip_position(3100, 1950, 500, 30, 3080, 720, 560, 420, 0, None, uhd);
+        assert!(left4k);
+        assert_eq!(x4k, 3080 - TOOLTIP_GAP_PX - 560);
+        assert!(y4k >= MONITOR_PAD_PX && y4k + 420 <= uhd.height - MONITOR_PAD_PX);
+
+        // Extreme degenerate tiny monitor never panics
+        let tiny = MonitorMetrics {
+            width: 200,
+            height: 150,
+        };
+        let (xt, yt, _) =
+            compute_tooltip_position(50, 50, 40, 20, 20, 160, 330, 250, 1, Some(true), tiny);
+        assert_eq!((xt, yt), (0, 0));
+    }
+
+    #[test]
+    fn cycle_prevention_filters_ancestor_keywords_and_dedupes() {
+        let active: [Option<&'static str>; MAX_DEPTH] = [Some("armour"), Some("pdr"), None, None];
+        let candidates = [
+            "armour",
+            "pdr",
+            "phys_max_hit",
+            "block",
+            "phys_max_hit",
+            "armour_vs_ele",
+        ];
+
+        // At depth 0 (only "armour" active), "pdr" is allowed, "armour" is filtered.
+        assert_eq!(
+            filter_unvisited_keywords(&candidates, &active, 0),
+            vec!["pdr", "phys_max_hit", "block", "armour_vs_ele"]
+        );
+
+        // At depth 1 ("armour" and "pdr" active), both are filtered out.
+        assert_eq!(
+            filter_unvisited_keywords(&candidates, &active, 1),
+            vec!["phys_max_hit", "block", "armour_vs_ele"]
+        );
+    }
+
+    #[test]
+    fn inline_link_hit_testing_matches_exact_utf8_byte_ranges() {
+        let parsed = parse_rich_text(
+            "Pair [[armour]] with [[block]] for slams.",
+            "#e6cc80",
+            "#8c682b",
+        );
+        assert_eq!(parsed.links.len(), 2);
+        let armour_start = parsed.links[0].0.start as i32;
+        let armour_end = parsed.links[0].0.end as i32;
+        let block_start = parsed.links[1].0.start as i32;
+
+        assert_eq!(
+            find_link_at_byte_index(&parsed.links, true, armour_start),
+            Some("armour")
+        );
+        assert_eq!(
+            find_link_at_byte_index(&parsed.links, true, armour_end - 1),
+            Some("armour")
+        );
+        assert_eq!(
+            find_link_at_byte_index(&parsed.links, true, armour_end),
+            None
+        );
+        assert_eq!(
+            find_link_at_byte_index(&parsed.links, true, block_start),
+            Some("block")
+        );
+        assert_eq!(
+            find_link_at_byte_index(&parsed.links, false, armour_start),
+            None
+        );
+        assert_eq!(find_link_at_byte_index(&parsed.links, true, -1), None);
+    }
+
+    #[test]
+    fn parse_rich_text_filtered_strips_ancestor_and_max_depth_links_cleanly() {
+        let input = "Pair [[armour]] with [[block|Block Chance]] and [[life]].";
+        // Ancestor "armour" stripped -> renders plain text with NO gold span and NO link entry.
+        let filtered = parse_rich_text_filtered(input, "#e6cc80", "#8c682b", |k| k != "armour");
+        assert_eq!(
+            filtered.plain_text,
+            "Pair Armour with Block Chance and Maximum Life."
+        );
+        assert_eq!(filtered.links.len(), 2);
+        assert_eq!(filtered.links[0].1, "block");
+        assert_eq!(filtered.links[1].1, "life");
+        assert_eq!(&filtered.plain_text[filtered.links[0].0.clone()], "Block Chance");
+        assert_eq!(&filtered.plain_text[filtered.links[1].0.clone()], "Maximum Life");
+        assert!(!filtered.markup.contains(">Armour</span>"));
+        assert!(filtered.markup.contains("Pair Armour with <span"));
+
+        // Max depth (no interactive links allowed) -> zero spans, zero links, clean plain text.
+        let at_max = parse_rich_text_filtered(input, "#e6cc80", "#8c682b", |_| false);
+        assert_eq!(at_max.plain_text, filtered.plain_text);
+        assert!(at_max.links.is_empty());
+        assert!(!at_max.markup.contains("<span"));
+        assert!(!at_max.markup.contains("underline"));
+    }
+
+    #[test]
+    fn width_clamping_prevents_unconstrained_label_blowup_across_monitors() {
+        let fhd = MonitorMetrics {
+            width: 1920,
+            height: 1080,
+        };
+        // Unconstrained 1,875px label natural width must clamp to 370px at 1.0x!
+        assert_eq!(clamp_tooltip_width(1875, 1.0, fhd), 370);
+        // Short tooltip clamps up to 250px min at 1.0x.
+        assert_eq!(clamp_tooltip_width(120, 1.0, fhd), 250);
+        // Mid-size tooltip keeps its natural width inside [250, 370].
+        assert_eq!(clamp_tooltip_width(310, 1.0, fhd), 310);
+
+        // Steam Deck 1280x800 @ 0.80x
+        let deck = MonitorMetrics {
+            width: 1280,
+            height: 800,
+        };
+        assert_eq!(clamp_tooltip_width(1875, 0.80, deck), 296);
+        assert_eq!(clamp_tooltip_width(100, 0.80, deck), 220);
+
+        // 4K 3840x2160 @ 1.85x
+        let uhd = MonitorMetrics {
+            width: 3840,
+            height: 2160,
+        };
+        assert_eq!(clamp_tooltip_width(3000, 1.85, uhd), scale_px(370, 1.85, 260));
+
+        // Degenerate narrow display never panics.
+        let tiny = MonitorMetrics {
+            width: 200,
+            height: 150,
+        };
+        assert_eq!(clamp_tooltip_width(1875, 1.5, tiny), 240);
+    }
+
+    #[test]
+    fn locked_transit_grace_and_anti_hijack_delays_behave_like_eu5() {
+        assert_eq!(LOCKED_TRANSIT_GRACE_MS, 750);
+        assert_eq!(LOCKED_REPLACE_DELAY_MS, 450);
+
+        // Unlocked depth-0 uses standard SHOW_DELAY_MS and CLOSE_GRACE_MS.
+        assert_eq!(root_enter_delay_ms(false, false), SHOW_DELAY_MS);
+        assert_eq!(root_enter_delay_ms(true, false), SHOW_DELAY_MS);
+        assert_eq!(trigger_leave_grace_ms(0, true, false), CLOSE_GRACE_MS);
+
+        // Locked depth-0 gets extended transit grace and anti-hijack replace delay!
+        assert_eq!(root_enter_delay_ms(true, true), LOCKED_REPLACE_DELAY_MS);
+        assert_eq!(trigger_leave_grace_ms(0, true, true), LOCKED_TRANSIT_GRACE_MS);
+
+        // Deeper slots keep crisp CLOSE_GRACE_MS.
+        assert_eq!(trigger_leave_grace_ms(1, true, true), CLOSE_GRACE_MS);
+    }
+
+    #[test]
+    fn wiki_url_wiring_exposes_verified_poe2wiki_links() {
+        let armour = glossary_tooltip("armour").expect("armour tooltip");
+        assert_eq!(armour.wiki_url, Some("https://www.poe2wiki.net/wiki/Armour"));
+
+        let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_c = Rc::clone(&opened);
+        let cb: Rc<dyn Fn(String)> = Rc::new(move |url| {
+            opened_c.borrow_mut().push(url);
+        });
+        if let Some(url) = armour.wiki_url {
+            cb(url.to_string());
+        }
+        assert_eq!(
+            opened.borrow().as_slice(),
+            &["https://www.poe2wiki.net/wiki/Armour".to_string()]
+        );
+    }
+}

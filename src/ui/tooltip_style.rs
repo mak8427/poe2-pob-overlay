@@ -1,0 +1,973 @@
+//! EU5 / CK3–style nested hover tooltips and HUD window chrome (drag grip, scale badge,
+//! corner resize grip, hoverable property chips).
+//!
+//! Self-contained CSS layer: [`eu5_tooltip_and_chrome_css`] returns one stylesheet fragment
+//! for the active theme (`poe2` wrought bronze & burnished gold, `noctalia` translucent slate,
+//! `obsidian` crisp cyan slate). Every value is a 1.0× baseline `px` (1080p reference); the
+//! theme CSS scaler rescales them when the effective UI scale differs from 1.0.
+//!
+//! Only GTK4-supported CSS properties are used (no `gap`, `cursor`, `backdrop-filter`,
+//! `display`, `position` or `--custom` properties); a unit test enforces an allowlist.
+
+use crate::config::UiConfig;
+use crate::ui::theme::{POE2_TITLE_FONT, Palette};
+
+/// Theme family for this layer (mirrors `theme.rs` matching rules).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Family {
+    Poe2,
+    Noctalia,
+    Obsidian,
+}
+
+fn family(cfg: &UiConfig) -> Family {
+    match cfg.theme.trim().to_ascii_lowercase().as_str() {
+        "poe2" | "poe-gold" | "poe" => Family::Poe2,
+        "obsidian" => Family::Obsidian,
+        _ => Family::Noctalia,
+    }
+}
+
+/// Category pill tints `(class suffix, text hex, rim rgb)`. Shared across themes so the
+/// tooltip "glance language" (blue = modifier, red = waystone, green = pricing …) never changes.
+const CATEGORIES: [(&str, &str, &str); 9] = [
+    ("modifier", "#a9a9ff", "136, 136, 255"),
+    ("stat", "#e2d6bb", "200, 191, 174"),
+    ("defense", "#9fc0dc", "111, 152, 196"),
+    ("offense", "#f0a35c", "224, 138, 60"),
+    ("pricing", "#7fd68f", "63, 180, 86"),
+    ("build", "#5fd0c8", "27, 162, 155"),
+    ("mechanic", "#c9a6f0", "160, 112, 220"),
+    ("control", "#b8c0cc", "140, 150, 166"),
+    ("waystone", "#e88a80", "204, 85, 76"),
+];
+
+/// Inline Pango markup colors `(foreground_hex, underline_hex)` for highlighted EU5 keywords
+/// inside tooltip body text (`<span foreground="…" underline="low" underline_color="…">`).
+pub(crate) fn eu5_keyword_markup_colors(cfg: &UiConfig) -> (&'static str, &'static str) {
+    match family(cfg) {
+        Family::Poe2 => ("#e6cc80", "#8c682b"),
+        Family::Obsidian => ("#7dd3fc", "#2b7da3"),
+        Family::Noctalia => ("#dfe4f5", "#8d95ad"),
+    }
+}
+
+/// Theme tokens that are not already carried by [`Palette`].
+struct Tokens {
+    /// Rim / glow base color as `r, g, b` (bronze, slate or cyan).
+    rim_rgb: &'static str,
+    /// Bright "gold" (locked / active) color and its `r, g, b`.
+    lock: &'static str,
+    lock_rgb: &'static str,
+    /// Active / pressed fill + text for chips and grips.
+    active_bg: &'static str,
+    active_fg: &'static str,
+    /// Tooltip card fills.
+    card_bg: &'static str,
+    card_top: &'static str,
+    card_bot: &'static str,
+    /// Lock progress gradient + finished fill.
+    bar_from: &'static str,
+    bar_to: &'static str,
+    bar_done: &'static str,
+    /// Per-depth top rim colors (depth 0..=3).
+    depth_rims: [&'static str; 4],
+    /// Title look.
+    title_font: &'static str,
+    title_caps: &'static str,
+    title_size: &'static str,
+    title_color: &'static str,
+    title_shadow: &'static str,
+    /// Small-caps family for section headers & labels.
+    caps_font: &'static str,
+    caps_variant: &'static str,
+    /// Card corner radius (px).
+    radius: u8,
+    /// Chip / pill corner radius (px).
+    pill_radius: u8,
+}
+
+fn tokens(fam: Family, pal: &Palette) -> Tokens {
+    match fam {
+        Family::Poe2 => Tokens {
+            rim_rgb: "110, 91, 52",
+            lock: "#c8a86b",
+            lock_rgb: "200, 168, 107",
+            active_bg: "#5e4419",
+            active_fg: "#f3e2b8",
+            card_bg: "rgba(10, 9, 8, 0.97)",
+            card_top: "rgba(34, 28, 18, 0.96)",
+            card_bot: "rgba(8, 7, 6, 0.98)",
+            bar_from: "#8c682b",
+            bar_to: "#f5d77f",
+            bar_done: "#f5d77f",
+            depth_rims: ["#8c682b", "#a07a38", "#b8904a", "#c8a86b"],
+            title_font: POE2_TITLE_FONT,
+            title_caps: "small-caps",
+            title_size: "13px",
+            title_color: "#f3e2b8",
+            title_shadow: "0 1px 2px rgba(0, 0, 0, 0.95)",
+            caps_font: POE2_TITLE_FONT,
+            caps_variant: "small-caps",
+            radius: 2,
+            pill_radius: 1,
+        },
+        Family::Obsidian => Tokens {
+            rim_rgb: "148, 163, 184",
+            lock: "#38bdf8",
+            lock_rgb: "56, 189, 248",
+            active_bg: "rgba(56, 189, 248, 0.22)",
+            active_fg: "#e0f4fe",
+            card_bg: "rgba(11, 13, 19, 0.95)",
+            card_top: "rgba(26, 31, 44, 0.94)",
+            card_bot: "rgba(9, 10, 14, 0.96)",
+            bar_from: "#0e7490",
+            bar_to: "#7dd3fc",
+            bar_done: "#38bdf8",
+            depth_rims: [
+                "rgba(56, 189, 248, 0.55)",
+                "rgba(56, 189, 248, 0.68)",
+                "rgba(56, 189, 248, 0.80)",
+                "rgba(125, 211, 252, 0.92)",
+            ],
+            title_font: pal.title_font,
+            title_caps: "normal",
+            title_size: "12.5px",
+            title_color: pal.text,
+            title_shadow: "0 1px 1px rgba(0, 0, 0, 0.55)",
+            caps_font: pal.title_font,
+            caps_variant: "all-small-caps",
+            radius: pal.radius.min(6),
+            pill_radius: 4,
+        },
+        Family::Noctalia => Tokens {
+            rim_rgb: "191, 198, 224",
+            lock: "#d6dcf0",
+            lock_rgb: "214, 220, 240",
+            active_bg: "rgba(191, 198, 224, 0.20)",
+            active_fg: "#f4f6fc",
+            card_bg: "rgba(16, 17, 25, 0.94)",
+            card_top: "rgba(32, 34, 48, 0.93)",
+            card_bot: "rgba(13, 14, 20, 0.95)",
+            bar_from: "#6b7391",
+            bar_to: "#e8ecf7",
+            bar_done: "#d6dcf0",
+            depth_rims: [
+                "rgba(191, 198, 224, 0.42)",
+                "rgba(191, 198, 224, 0.56)",
+                "rgba(191, 198, 224, 0.70)",
+                "rgba(214, 220, 240, 0.86)",
+            ],
+            title_font: pal.title_font,
+            title_caps: "normal",
+            title_size: "12.5px",
+            title_color: pal.text,
+            title_shadow: "0 1px 1px rgba(0, 0, 0, 0.50)",
+            caps_font: pal.title_font,
+            caps_variant: "all-small-caps",
+            radius: pal.radius.min(8),
+            pill_radius: 6,
+        },
+    }
+}
+
+/// Complete CSS for the window drag/resize/scale chrome, hoverable property chips,
+/// and EU5-style nested hover tooltip cards across `poe2`, `noctalia`, and `obsidian`.
+/// All pixel dimensions will be scaled automatically by our theme CSS scaler when scale != 1.0,
+/// so write crisp 1.0x baseline `px` values (1080p reference).
+pub(crate) fn eu5_tooltip_and_chrome_css(cfg: &UiConfig, pal: &Palette) -> String {
+    let fam = family(cfg);
+    let t = tokens(fam, pal);
+    let (kw_fg, kw_ul) = eu5_keyword_markup_colors(cfg);
+    let mut css = String::with_capacity(16_384);
+
+    css.push_str(&chrome_css(pal, &t));
+    css.push_str(&card_css(fam, pal, &t));
+    css.push_str(&content_css(pal, &t, kw_fg, kw_ul));
+    for (cat, fg, rgb) in CATEGORIES {
+        css.push_str(&format!(
+            ".eu5-tip-cat.cat-{cat} {{\n    color: {fg};\n    background-color: rgba({rgb}, 0.14);\n    border-color: rgba({rgb}, 0.50);\n}}\n"
+        ));
+    }
+    css
+}
+
+/// Drag grip, footer row, scale badge, resize grip, property chips, hover affordance.
+fn chrome_css(pal: &Palette, t: &Tokens) -> String {
+    let Tokens {
+        rim_rgb,
+        lock,
+        lock_rgb,
+        active_bg,
+        active_fg,
+        pill_radius,
+        ..
+    } = *t;
+    let (text, muted, accent, accent_bg, hair_soft) = (
+        pal.text,
+        pal.muted,
+        pal.accent,
+        pal.accent_bg,
+        pal.hair_soft,
+    );
+    format!(
+        r#"
+/* ── HUD window chrome: free-drag grip · scale badge · corner resize grip ── */
+.drag-grip {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid transparent;
+    border-radius: {pill_radius}px;
+    min-width: 14px;
+    min-height: 18px;
+    padding: 0 2px;
+    margin: 0 4px 0 -4px;
+    opacity: 0.62;
+    transition: opacity 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out;
+}}
+.drag-grip:hover {{
+    opacity: 1.0;
+    border-color: {hair_soft};
+    background-color: {accent_bg};
+}}
+.drag-grip.dragging {{
+    opacity: 1.0;
+    border-color: {lock};
+    background-color: rgba({lock_rgb}, 0.16);
+    box-shadow: 0 0 6px rgba({lock_rgb}, 0.45), inset 0 0 0 1px rgba({lock_rgb}, 0.22);
+}}
+.hud-footer-row {{
+    margin-top: 3px;
+    padding: 0;
+}}
+.hud-footer-row .footer {{
+    margin-top: 0;
+}}
+.scale-badge {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: {pill_radius}px;
+    color: {muted};
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    letter-spacing: 0.3px;
+    min-height: 15px;
+    min-width: 0;
+    padding: 0 5px;
+    margin: 0 3px 0 6px;
+    transition: color 120ms ease-out, border-color 120ms ease-out;
+}}
+.scale-badge:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.scale-badge.scale-custom {{
+    color: {active_fg};
+    border-color: rgba({lock_rgb}, 0.70);
+    background-color: rgba({lock_rgb}, 0.12);
+}}
+.scale-badge.scale-custom:hover {{
+    border-color: {lock};
+    background-color: rgba({lock_rgb}, 0.20);
+}}
+.resize-grip {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    border-radius: {pill_radius}px;
+    min-width: 14px;
+    min-height: 14px;
+    padding: 0;
+    margin: 0 -6px -3px 0;
+    opacity: 0.50;
+    transition: opacity 120ms ease-out, background-color 120ms ease-out;
+}}
+.resize-grip:hover {{
+    opacity: 1.0;
+    background-color: {accent_bg};
+}}
+.resize-grip.resizing {{
+    opacity: 1.0;
+    background-color: rgba({lock_rgb}, 0.18);
+    box-shadow: 0 0 6px rgba({lock_rgb}, 0.45);
+}}
+
+/* ── Hoverable property chips (Q0 · 1P/2S open · iLv 39) ── */
+.prop-chip {{
+    padding: 0 1px;
+    border-bottom: 1px dotted rgba({rim_rgb}, 0.28);
+    border-radius: 0;
+    transition: color 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out;
+}}
+.prop-chip:hover {{
+    color: {text};
+    border-bottom-color: {accent};
+    background-color: {accent_bg};
+}}
+.prop-chip.eu5-kw-active {{
+    color: {active_fg};
+    border-bottom-color: {lock};
+}}
+
+/* ── Gentle affordance for inspectable rows / KPIs (never clobbering bespoke controls) ── */
+.eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip) {{
+    transition: background-color 140ms ease-out, box-shadow 140ms ease-out;
+}}
+.eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip):hover {{
+    background-color: rgba({lock_rgb}, 0.05);
+    box-shadow: inset 0 0 0 1px rgba({rim_rgb}, 0.30);
+}}
+.eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip).eu5-kw-active {{
+    background-color: rgba({lock_rgb}, 0.09);
+    box-shadow: inset 0 0 0 1px rgba({lock_rgb}, 0.45);
+}}
+.drag-grip:active, .resize-grip:active {{
+    background-color: {active_bg};
+}}
+.scale-badge:disabled {{
+    color: {muted};
+    opacity: 0.5;
+}}
+"#
+    )
+}
+
+/// Tooltip window/popover shell, card, depth cascade, locked state, lock progress bar.
+fn card_css(fam: Family, pal: &Palette, t: &Tokens) -> String {
+    let Tokens {
+        rim_rgb,
+        lock,
+        lock_rgb,
+        card_bg,
+        card_top,
+        card_bot,
+        bar_from,
+        bar_to,
+        bar_done,
+        depth_rims,
+        radius,
+        ..
+    } = *t;
+    let hair = pal.hair;
+    // poe2: double wrought-bronze rim (black core + inner bronze ring); slate themes: one
+    // soft inner highlight so the translucent card still reads as a raised sheet.
+    let (rim, rim_alpha, outer_shadow) = match fam {
+        Family::Poe2 => (
+            "inset 0 0 0 1px rgba(0, 0, 0, 0.92), inset 0 0 0 2px rgba(110, 91, 52, 0.38)",
+            [0.38, 0.46, 0.54, 0.62],
+            "0 6px 18px rgba(0, 0, 0, 0.70), 0 1px 3px rgba(0, 0, 0, 0.85)",
+        ),
+        _ => (
+            "inset 0 1px 0 rgba(255, 255, 255, 0.06)",
+            [0.10, 0.16, 0.22, 0.28],
+            "0 8px 22px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.60)",
+        ),
+    };
+    let mut css = format!(
+        r#"
+/* ── EU5 nested hover tooltips ── */
+window.eu5-tip-win {{
+    background-color: transparent;
+}}
+popover.eu5-tip-popover {{
+    background: none;
+    box-shadow: none;
+    padding: 0;
+}}
+popover.eu5-tip-popover > contents {{
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+}}
+popover.eu5-tip-popover > arrow {{
+    background: none;
+    border: none;
+    box-shadow: none;
+}}
+.eu5-tip-card {{
+    background-color: {card_bg};
+    background-image: linear-gradient(to bottom, {card_top}, {card_bot} 38%, {card_bg});
+    border: 1px solid {hair};
+    border-top: 1px solid {d0};
+    border-radius: {radius}px;
+    box-shadow: {rim}, {outer_shadow};
+    padding: 0;
+    margin: 4px 4px 10px 4px;
+    min-width: 240px;
+}}
+.eu5-tip-body {{
+    padding: 8px 11px 8px 11px;
+}}
+progressbar.eu5-lock-bar {{
+    padding: 0;
+    margin: 0;
+    min-height: 3px;
+}}
+progressbar.eu5-lock-bar trough {{
+    min-height: 3px;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    background-color: rgba(0, 0, 0, 0.55);
+    background-image: linear-gradient(to bottom, rgba({rim_rgb}, 0.10), rgba({rim_rgb}, 0.0));
+    border: none;
+    border-radius: {radius}px {radius}px 0 0;
+    box-shadow: none;
+}}
+progressbar.eu5-lock-bar trough > progress {{
+    min-height: 3px;
+    background-color: {bar_from};
+    background-image: linear-gradient(to right, {bar_from}, {bar_to});
+    border: none;
+    border-radius: {radius}px 0 0 0;
+    box-shadow: 0 0 4px rgba({lock_rgb}, 0.45);
+}}
+progressbar.eu5-lock-bar.eu5-locked trough > progress {{
+    background-color: {bar_done};
+    background-image: none;
+    border-radius: {radius}px {radius}px 0 0;
+    box-shadow: 0 0 6px rgba({lock_rgb}, 0.75);
+}}
+"#,
+        d0 = depth_rims[0],
+    );
+    // Depth cascade: each nested level gets a brighter top rim and a slightly richer glow.
+    for (depth, (rim_top, a)) in depth_rims.iter().zip(rim_alpha).enumerate() {
+        let glow = 0.06 * depth as f64;
+        css.push_str(&format!(
+            ".eu5-tip-card.eu5-depth-{depth} {{\n    border-top-color: {rim_top};\n    box-shadow: {rim_base}, inset 0 1px 0 rgba({lock_rgb}, {a:.2}), 0 0 {spread}px rgba({lock_rgb}, {glow:.2}), {outer_shadow};\n}}\n",
+            rim_base = rim,
+            spread = 2 + depth * 2,
+        ));
+    }
+    // Locked state comes after the depth rules so it wins the (equal-specificity) cascade.
+    css.push_str(&format!(
+        r#".eu5-tip-card.eu5-locked {{
+    border-color: {lock};
+    border-top-color: {lock};
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.90), inset 0 0 0 2px rgba({lock_rgb}, 0.42), inset 0 0 10px rgba({lock_rgb}, 0.10), 0 0 8px rgba({lock_rgb}, 0.28), {outer_shadow};
+}}
+"#
+    ));
+    css
+}
+
+/// Breadcrumb, header, title, badges, divider, body sections, note, keyword chips, footer.
+fn content_css(pal: &Palette, t: &Tokens, kw_fg: &str, kw_ul: &str) -> String {
+    let Tokens {
+        rim_rgb,
+        lock,
+        lock_rgb,
+        active_bg,
+        active_fg,
+        title_font,
+        title_caps,
+        title_size,
+        title_color,
+        title_shadow,
+        caps_font,
+        caps_variant,
+        radius,
+        pill_radius,
+        ..
+    } = *t;
+    let (text, soft, muted, accent, accent_dim, hair_soft) = (
+        pal.text,
+        pal.soft,
+        pal.muted,
+        pal.accent,
+        pal.accent_dim,
+        pal.hair_soft,
+    );
+    format!(
+        r#".eu5-breadcrumb {{
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    color: {accent_dim};
+    opacity: 0.9;
+    margin-bottom: 3px;
+}}
+.eu5-tip-hdr {{
+    margin-bottom: 1px;
+    min-height: 18px;
+}}
+.eu5-tip-cat {{
+    font-family: {caps_font};
+    font-variant-caps: {caps_variant};
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    color: {soft};
+    background-color: rgba({rim_rgb}, 0.12);
+    border: 1px solid rgba({rim_rgb}, 0.40);
+    border-radius: {pill_radius}px;
+    padding: 0 5px;
+    margin-right: 6px;
+}}
+.eu5-tip-title {{
+    font-family: {title_font};
+    font-variant-caps: {title_caps};
+    font-size: {title_size};
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: {title_color};
+    text-shadow: {title_shadow};
+}}
+.eu5-tip-badge {{
+    font-size: 9px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    letter-spacing: 0.3px;
+    color: {accent_dim};
+    border: 1px solid {hair_soft};
+    border-radius: {pill_radius}px;
+    padding: 0 4px;
+    margin-left: 6px;
+}}
+.eu5-tip-lock-pill {{
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: {muted};
+    border: 1px solid transparent;
+    border-radius: {pill_radius}px;
+    padding: 0 3px;
+    margin-left: 4px;
+    opacity: 0.75;
+}}
+.eu5-tip-lock-pill.locking {{
+    color: {accent_dim};
+    border-color: {hair_soft};
+    opacity: 0.9;
+}}
+.eu5-tip-lock-pill.locked {{
+    color: {active_fg};
+    background-color: {active_bg};
+    border-color: {lock};
+    box-shadow: 0 0 4px rgba({lock_rgb}, 0.40);
+    opacity: 1.0;
+}}
+.eu5-tip-divider {{
+    min-height: 1px;
+    margin: 5px 0 5px 0;
+    border: none;
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba({rim_rgb}, 0.0), rgba({rim_rgb}, 0.75) 22%, rgba({lock_rgb}, 0.85) 50%, rgba({rim_rgb}, 0.75) 78%, rgba({rim_rgb}, 0.0));
+}}
+.eu5-tip-summary {{
+    font-size: 11.5px;
+    color: {text};
+    margin: 1px 0 2px 0;
+}}
+.eu5-tip-section {{
+    margin-top: 7px;
+}}
+.eu5-tip-sec-hdr {{
+    font-family: {caps_font};
+    font-variant-caps: {caps_variant};
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+    color: {accent_dim};
+    margin-bottom: 2px;
+}}
+.eu5-tip-sec-body {{
+    font-size: 10.5px;
+    color: {soft};
+    border-left: 2px solid rgba({lock_rgb}, 0.32);
+    padding: 0 0 0 7px;
+}}
+.eu5-tip-note {{
+    font-size: 10.5px;
+    color: {text};
+    background-color: rgba({lock_rgb}, 0.07);
+    background-image: linear-gradient(to right, rgba({lock_rgb}, 0.10), rgba({lock_rgb}, 0.02));
+    border-left: 2px solid {lock};
+    border-radius: 0 {radius}px {radius}px 0;
+    padding: 5px 8px 5px 8px;
+    margin-top: 8px;
+}}
+.eu5-kw-wrap {{
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid {hair_soft};
+}}
+.eu5-kw-lbl {{
+    font-family: {caps_font};
+    font-variant-caps: {caps_variant};
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+    color: {muted};
+    margin-bottom: 3px;
+}}
+.eu5-kw-flow flowboxchild {{
+    padding: 0;
+    margin: 0;
+    background: none;
+}}
+.eu5-kw-flow flowboxchild:hover, .eu5-kw-flow flowboxchild:selected {{
+    background: none;
+}}
+.eu5-kw-chip {{
+    background: none;
+    background-color: rgba({lock_rgb}, 0.06);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba({lock_rgb}, 0.38);
+    border-radius: {pill_radius}px;
+    color: {kw_fg};
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+    min-height: 16px;
+    min-width: 0;
+    padding: 0 6px;
+    margin: 2px 4px 2px 0;
+    transition: color 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out, box-shadow 120ms ease-out;
+}}
+.eu5-kw-chip:hover {{
+    color: {active_fg};
+    background-color: rgba({lock_rgb}, 0.14);
+    border-color: {accent};
+    box-shadow: 0 0 5px rgba({lock_rgb}, 0.38);
+}}
+.eu5-kw-chip.eu5-kw-active {{
+    color: {active_fg};
+    background-color: {active_bg};
+    border-color: {lock};
+    box-shadow: inset 0 0 0 1px rgba({lock_rgb}, 0.30), 0 0 6px rgba({lock_rgb}, 0.50);
+}}
+.eu5-kw-inline {{
+    color: {kw_fg};
+    border-bottom: 1px solid {kw_ul};
+}}
+.eu5-tip-footer-row {{
+    margin-top: 7px;
+    padding-top: 4px;
+    border-top: 1px solid rgba({rim_rgb}, 0.14);
+}}
+.eu5-tip-footer {{
+    font-size: 9px;
+    font-style: italic;
+    color: {muted};
+    opacity: 0.85;
+}}
+.eu5-wiki-btn {{
+    background: none;
+    background-color: rgba({lock_rgb}, 0.08);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba({lock_rgb}, 0.42);
+    border-radius: {pill_radius}px;
+    color: {kw_fg};
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.25px;
+    min-height: 16px;
+    min-width: 0;
+    padding: 0 6px;
+    margin-left: 6px;
+    transition: color 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out, box-shadow 120ms ease-out;
+}}
+.eu5-wiki-btn:hover {{
+    color: {active_fg};
+    background-color: rgba({lock_rgb}, 0.18);
+    border-color: {lock};
+    box-shadow: 0 0 5px rgba({lock_rgb}, 0.40);
+}}
+.eu5-wiki-btn:active {{
+    background-color: {active_bg};
+    border-color: {accent};
+}}
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::palette;
+
+    const THEMES: [&str; 3] = ["poe2", "noctalia", "obsidian"];
+
+    /// Every property GTK4's CSS engine accepts that this module is allowed to use.
+    const GTK4_ALLOWED: &[&str] = &[
+        "color",
+        "opacity",
+        "background",
+        "background-color",
+        "background-image",
+        "background-size",
+        "background-position",
+        "background-repeat",
+        "border",
+        "border-top",
+        "border-bottom",
+        "border-left",
+        "border-right",
+        "border-color",
+        "border-top-color",
+        "border-bottom-color",
+        "border-left-color",
+        "border-right-color",
+        "border-radius",
+        "box-shadow",
+        "outline",
+        "padding",
+        "padding-top",
+        "padding-bottom",
+        "padding-left",
+        "padding-right",
+        "margin",
+        "margin-top",
+        "margin-bottom",
+        "margin-left",
+        "margin-right",
+        "min-width",
+        "min-height",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "font-style",
+        "font-variant-caps",
+        "font-feature-settings",
+        "letter-spacing",
+        "text-shadow",
+        "transition",
+    ];
+
+    fn cfg(theme: &str) -> UiConfig {
+        UiConfig {
+            theme: theme.to_string(),
+            ..UiConfig::default()
+        }
+    }
+
+    fn css_for(theme: &str) -> String {
+        let c = cfg(theme);
+        eu5_tooltip_and_chrome_css(&c, &palette(&c))
+    }
+
+    fn strip_comments(css: &str) -> String {
+        let mut out = String::with_capacity(css.len());
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            out.push_str(&rest[..start]);
+            let end = rest[start..].find("*/").expect("unterminated comment") + start + 2;
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// `(selector, declarations)` pairs; panics on nested / unbalanced braces.
+    fn rules(css: &str) -> Vec<(String, String)> {
+        let css = strip_comments(css);
+        let mut out = Vec::new();
+        let mut rest = css.as_str();
+        while let Some(open) = rest.find('{') {
+            let close = rest[open..].find('}').expect("unclosed block") + open;
+            let body = &rest[open + 1..close];
+            assert!(!body.contains('{'), "nested block in {:?}", &rest[..open]);
+            out.push((rest[..open].trim().to_string(), body.to_string()));
+            rest = &rest[close + 1..];
+        }
+        assert!(rest.trim().is_empty(), "trailing garbage: {rest:?}");
+        out
+    }
+
+    #[test]
+    fn braces_balance_and_only_gtk4_properties_are_used() {
+        for theme in THEMES {
+            let css = css_for(theme);
+            assert_eq!(
+                css.matches('{').count(),
+                css.matches('}').count(),
+                "{theme}: unbalanced braces"
+            );
+            for needle in [
+                "gap:",
+                "cursor",
+                "backdrop-filter",
+                "var(",
+                "--",
+                "display:",
+                "position:",
+                "z-index",
+                "line-height",
+                "NaN",
+                "inf",
+            ] {
+                assert!(!css.contains(needle), "{theme}: unsupported {needle:?}");
+            }
+            for (sel, body) in rules(&css) {
+                assert!(!sel.is_empty(), "{theme}: empty selector");
+                for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                    let (prop, value) = decl
+                        .split_once(':')
+                        .unwrap_or_else(|| panic!("{theme} {sel}: bad decl {decl:?}"));
+                    let prop = prop.trim();
+                    assert!(
+                        GTK4_ALLOWED.contains(&prop),
+                        "{theme} {sel}: unsupported property {prop:?}"
+                    );
+                    assert!(!value.trim().is_empty(), "{theme} {sel}: empty {prop}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_chrome_card_depth_and_category_selector_is_present() {
+        for theme in THEMES {
+            let css = css_for(theme);
+            for sel in [
+                ".drag-grip {",
+                ".drag-grip:hover {",
+                ".drag-grip.dragging {",
+                ".hud-footer-row {",
+                ".scale-badge {",
+                ".scale-badge.scale-custom {",
+                ".resize-grip {",
+                ".resize-grip:hover {",
+                ".resize-grip.resizing {",
+                ".prop-chip {",
+                ".prop-chip:hover {",
+                ".eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip) {",
+                ".eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip):hover {",
+                "window.eu5-tip-win {",
+                "popover.eu5-tip-popover > contents {",
+                ".eu5-tip-card {",
+                ".eu5-tip-body {",
+                ".eu5-tip-card.eu5-locked {",
+                "progressbar.eu5-lock-bar trough {",
+                "progressbar.eu5-lock-bar trough > progress {",
+                "progressbar.eu5-lock-bar.eu5-locked trough > progress {",
+                ".eu5-breadcrumb {",
+                ".eu5-tip-hdr {",
+                ".eu5-tip-cat {",
+                ".eu5-tip-title {",
+                ".eu5-tip-badge {",
+                ".eu5-tip-lock-pill {",
+                ".eu5-tip-lock-pill.locked {",
+                ".eu5-tip-lock-pill.locking {",
+                ".eu5-tip-divider {",
+                ".eu5-tip-summary {",
+                ".eu5-tip-section {",
+                ".eu5-tip-sec-hdr {",
+                ".eu5-tip-sec-body {",
+                ".eu5-tip-note {",
+                ".eu5-kw-wrap {",
+                ".eu5-kw-lbl {",
+                ".eu5-kw-flow flowboxchild {",
+                ".eu5-kw-chip {",
+                ".eu5-kw-chip:hover {",
+                ".eu5-kw-chip.eu5-kw-active {",
+                ".eu5-tip-footer-row {",
+                ".eu5-tip-footer {",
+                ".eu5-wiki-btn {",
+                ".eu5-wiki-btn:hover {",
+            ] {
+                assert!(css.contains(sel), "{theme} missing {sel}");
+            }
+            assert!(
+                !css.contains("\n.eu5-hoverable {"),
+                "{theme}: unscoped .eu5-hoverable must not exist"
+            );
+            assert!(
+                css.contains("margin: 4px 4px 10px 4px;"),
+                "{theme} tightened tooltip card margin"
+            );
+            for d in 0..4 {
+                let sel = format!(".eu5-tip-card.eu5-depth-{d} {{");
+                assert!(css.contains(&sel), "{theme} missing {sel}");
+            }
+            for (cat, _, _) in CATEGORIES {
+                let sel = format!(".eu5-tip-cat.cat-{cat} {{");
+                assert!(css.contains(&sel), "{theme} missing {sel}");
+            }
+            // Locked must follow every depth rule to win the equal-specificity cascade.
+            let locked = css.find(".eu5-tip-card.eu5-locked {").expect("locked");
+            let deepest = css.find(".eu5-tip-card.eu5-depth-3 {").expect("depth-3");
+            assert!(locked > deepest, "{theme}: locked rule must come last");
+            // Spec'd baseline metrics (pre-scaler).
+            assert!(
+                css.contains("padding: 8px 11px 8px 11px;"),
+                "{theme} body pad"
+            );
+            assert!(css.contains("font-size: 9.5px;"), "{theme} scale badge");
+            assert!(css.contains("font-size: 11.5px;"), "{theme} summary");
+            assert!(css.contains("min-height: 3px;"), "{theme} lock bar");
+        }
+    }
+
+    #[test]
+    fn poe2_styling_is_distinct_from_slate_themes() {
+        let poe2 = css_for("poe2");
+        for needle in [
+            "Fontin",
+            "#c8a86b",
+            "linear-gradient(to right, #8c682b, #f5d77f)",
+            "background-color: #f5d77f;",
+            "font-size: 13px;",
+            "rgba(110, 91, 52, 0.38)",
+        ] {
+            assert!(poe2.contains(needle), "poe2 missing {needle}");
+        }
+        let noct = css_for("noctalia");
+        let obs = css_for("obsidian");
+        for (theme, css) in [("noctalia", &noct), ("obsidian", &obs)] {
+            for needle in ["Fontin", "#8c682b", "#f5d77f", "#c8a86b"] {
+                assert!(!css.contains(needle), "{theme} leaked {needle}");
+            }
+            assert!(css.contains("font-size: 12.5px;"), "{theme} title size");
+        }
+        assert!(obs.contains("#38bdf8"));
+        assert_ne!(poe2, noct);
+        assert_ne!(poe2, obs);
+        assert_ne!(noct, obs);
+        // Aliases and case/whitespace follow theme.rs.
+        assert_eq!(css_for(" PoE-Gold "), poe2);
+        assert_eq!(css_for("OBSIDIAN"), obs);
+        assert_eq!(css_for("something-else"), noct);
+    }
+
+    #[test]
+    fn keyword_markup_colors_are_valid_hex_and_themed() {
+        let is_hex = |s: &str| {
+            s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+        };
+        let mut seen = Vec::new();
+        for theme in THEMES {
+            let (fg, ul) = eu5_keyword_markup_colors(&cfg(theme));
+            assert!(is_hex(fg), "{theme} fg {fg}");
+            assert!(is_hex(ul), "{theme} ul {ul}");
+            assert_ne!(fg, ul, "{theme}: underline should differ from text");
+            assert!(
+                css_for(theme).contains(fg),
+                "{theme}: chips use keyword color"
+            );
+            seen.push(fg);
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(
+            seen.len(),
+            THEMES.len(),
+            "keyword colors must differ per theme"
+        );
+        assert_eq!(
+            eu5_keyword_markup_colors(&cfg("poe2")),
+            ("#e6cc80", "#8c682b")
+        );
+    }
+}

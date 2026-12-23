@@ -2276,20 +2276,60 @@ mod tests {
             skill_groups: vec![
                 EquippedSkillGroup {
                     active_skill: "Shield Wall".into(),
-                    supports: vec!["Brutality II".into(), "Magnified Area I".into()],
+                    supports: vec![
+                        "Rapid Attacks II".into(),
+                        "Magnified Area II".into(),
+                        "Ahn's Citadel".into(),
+                        "Kaom's Madness".into(),
+                    ],
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: true,
                 },
                 EquippedSkillGroup {
-                    active_skill: "Boneshatter".into(),
-                    supports: vec!["Armour Explosion".into()],
+                    active_skill: "Fortifying Cry".into(),
+                    supports: vec!["Brutality II".into(), "Raging Cry".into(), "Heavy Swing".into()],
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
                 },
                 EquippedSkillGroup {
-                    active_skill: "Resonating Shield".into(),
+                    active_skill: "Infernal Cry".into(),
+                    supports: vec!["Tireless".into(), "Raging Cry".into(), "Echoing Cry".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Sunder".into(),
+                    supports: vec!["Rapid Attacks II".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Leap Slam".into(),
+                    supports: vec!["Rapid Attacks I".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Shield Charge".into(),
+                    supports: vec!["Rapid Attacks I".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "War Banner".into(),
+                    supports: vec!["Daresso's Passion".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Herald of Ash".into(),
                     supports: vec![],
                     enabled: true,
                     weapon_set: Some(1),
@@ -2302,7 +2342,14 @@ mod tests {
         };
 
         let rep = atlas.detect_build_archetype(&input);
-        assert_eq!(rep.primary.as_ref().unwrap().id, "shield_wall_boneshatter_warbringer");
+        assert_eq!(rep.primary.as_ref().unwrap().id, "shield_wall_warbringer");
+        assert_eq!(rep.combos.len(), 3);
+        assert!(
+            rep.combos.iter().all(|c| c.state == ComboState::Active),
+            "all 3 Shield Wall Warbringer combos must be Active, got {:?}",
+            rep.combos
+        );
+        assert!(rep.weapon_set_audit.is_none());
 
         let shield_raw = r#"Item Class: Shields
 Rarity: Rare
@@ -2322,7 +2369,7 @@ Item Level: 82
 
         assert_eq!(demand.category, "armour.shield");
         assert!(
-            demand.matches.iter().any(|m| m.archetype_id == "shield_wall_boneshatter_warbringer"),
+            demand.matches.iter().any(|m| m.archetype_id == "shield_wall_warbringer"),
             "high-armour block+ele-armour shield must match Shield Wall Warbringer"
         );
         assert!(
@@ -2334,6 +2381,67 @@ Item Level: 82
 
         let focus = atlas.classify_upgrade_focus(&rep, &parsed_shield, 18.0, 22.0, 0.0, 0.0);
         assert!(focus.matched_boss_keys.iter().any(|k| k == "Armour"));
+
+        // Campaign transition (Lv 25 Shield Wall Swap): even if legacy Boneshatter is still
+        // socketed, Warbringer with Shield Wall + Infernal Cry + Shield Charge + Herald of Ash
+        // must detect Shield Wall Warbringer and flag Fortifying Cry / Sunder+War Banner cleanly.
+        let campaign_input = BuildDetectionInput {
+            class_name: "Warrior".into(),
+            ascendancy: "Warbringer".into(),
+            level: 25,
+            skill_groups: vec![
+                EquippedSkillGroup {
+                    active_skill: "Shield Wall".into(),
+                    supports: vec!["Fire Attunement".into(), "Rapid Attacks I".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: true,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Infernal Cry".into(),
+                    supports: vec!["Tireless".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Shield Charge".into(),
+                    supports: vec!["Rapid Attacks I".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Herald of Ash".into(),
+                    supports: vec![],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Shockwave Totem".into(),
+                    supports: vec!["Urgent Totems I".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+                EquippedSkillGroup {
+                    active_skill: "Boneshatter".into(),
+                    supports: vec!["Impact Shockwave".into(), "Magnified Area I".into()],
+                    enabled: true,
+                    weapon_set: Some(1),
+                    is_main: false,
+                },
+            ],
+            weapon_set1_types: vec!["One Hand Mace".into(), "Shield".into()],
+            ..Default::default()
+        };
+        let camp_rep = atlas.detect_build_archetype(&campaign_input);
+        assert_eq!(camp_rep.primary.as_ref().unwrap().id, "shield_wall_warbringer");
+        assert_eq!(camp_rep.combos[0].state, ComboState::Partial); // missing Fortifying Cry
+        assert_eq!(camp_rep.combos[0].missing_payoff, vec!["Fortifying Cry"]);
+        assert_eq!(camp_rep.combos[1].state, ComboState::Active); // Shield Wall -> Shield Charge
+        assert_eq!(camp_rep.combos[2].state, ComboState::Partial); // missing Sunder / War Banner
     }
 
     #[test]

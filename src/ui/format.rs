@@ -1,5 +1,7 @@
 use crate::price::SellDecision;
 use crate::types::{ComparisonResult, PriceEstimate, SkillDelta, SlotEvaluation, StatDeltas};
+use crate::ui::tooltip::TooltipManager;
+use crate::ui::tooltip_content::{explain_section_header, explain_table_column};
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Grid, Label, Orientation, PolicyType, ScrolledWindow};
 
@@ -866,23 +868,24 @@ pub(crate) fn rule() -> GtkBox {
     r
 }
 
-pub(crate) fn section_header(txt: &str) -> Label {
+pub(crate) fn section_header_with_tip(txt: &str, tips: &TooltipManager) -> Label {
     let l = Label::new(Some(txt));
     l.set_xalign(0.0);
     l.add_css_class("section-header");
+    tips.attach(&l, explain_section_header(txt));
     l
 }
 
-pub(crate) fn wrap_scroll(body: &GtkBox, inner: &GtkBox) {
+pub(crate) fn wrap_scroll_scaled(body: &GtkBox, inner: &GtkBox, max_h: i32) {
     let sc = ScrolledWindow::new();
     sc.set_policy(PolicyType::Never, PolicyType::Automatic);
-    sc.set_max_content_height(DEEP_TAB_MAX_H);
+    sc.set_max_content_height(max_h.max(160));
     sc.set_propagate_natural_height(true);
     sc.set_child(Some(inner));
     body.append(&sc);
 }
 
-pub(crate) fn new_table_grid() -> Grid {
+pub(crate) fn new_table_grid(tips: &TooltipManager) -> Grid {
     let g = Grid::new();
     g.set_column_spacing(10);
     g.set_row_spacing(3);
@@ -902,6 +905,7 @@ pub(crate) fn new_table_grid() -> Grid {
         if col == 0 {
             l.set_hexpand(true);
         }
+        tips.attach(&l, explain_table_column(txt));
         g.attach(&l, col as i32, 0, 1, 1);
     }
     g
@@ -917,7 +921,7 @@ pub(crate) fn add_table_row(
     new_str: &str,
     diff_str: &str,
     diff_class: &str,
-) {
+) -> [Label; 4] {
     let n = Label::new(Some(name));
     n.add_css_class("tbl-name");
     if !name_class.is_empty() {
@@ -942,6 +946,7 @@ pub(crate) fn add_table_row(
     grid.attach(&o, 1, row, 1, 1);
     grid.attach(&nw, 2, row, 1, 1);
     grid.attach(&df, 3, row, 1, 1);
+    [n, o, nw, df]
 }
 
 pub(crate) fn make_kpi(label: &str, value: &str, sub: &str, tone: &str, first: bool) -> GtkBox {

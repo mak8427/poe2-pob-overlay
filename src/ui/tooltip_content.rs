@@ -1,0 +1,4247 @@
+//! EU5 / Paradox-style PoE 2 tooltip content engine.
+//!
+//! Written in plain, direct English grounded in verified Path of Exile 2 Wiki mechanics
+//! (`poe2wiki.net`). Every tooltip answers one simple question: *"If a player hovers this,
+//! what do they actually need to know to play or trade better?"*
+//!
+//! Inline syntax:
+//! - `[[key]]` or `[[key|Label]]` -> highlighted hoverable nested keyword (drill-down up to depth 4)
+//! - `**text**` -> Pango `<b>text</b>` bold emphasis (no raw markdown ever shown on screen)
+//! - Optional `wiki_url` -> verified `https://www.poe2wiki.net/wiki/...` link button in locked tooltips.
+
+use crate::pob::archetypes::{
+    BuildArchetypeReport, ComboState, ComboStatus, ItemDemandReport, OptimizationTip,
+    WeaponSetAudit, human_affix_label,
+};
+use crate::types::{
+    ComparableListing, ComparisonResult, GuideItemMatch, GuidePassiveNode, GuideSkillGroupCheck,
+    PriceBucket, PriceEstimate, PriceFilterSpec, RankedAffix, SkillDelta, SlotEvaluation,
+    WaystoneModRisk, WaystoneReport,
+};
+use crate::ui::format::{fmt_inf, fmt_num, fmt_pct, format_age_hours, format_price_ex, res_cap};
+
+/// Structured section inside an EU5-style tooltip card (e.g. `In Practice`, `How It Scales`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TooltipSection {
+    pub heading: String,
+    pub body: String,
+}
+
+/// Complete EU5-style rich tooltip payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RichTooltip {
+    pub title: String,
+    /// Category pill color:
+    /// `"modifier"`, `"stat"`, `"defense"`, `"offense"`, `"pricing"`, `"build"`,
+    /// `"mechanic"`, `"control"`, `"waystone"`.
+    pub category: &'static str,
+    /// Optional compact right-side header tag (e.g. `"Prefix · T2"`, `"75% / 75%"`, `"Keystone"`).
+    pub badge: Option<String>,
+    /// 1–2 direct plain-English sentences explaining what this does in game (supports `[[key]]` & `**bold**`).
+    pub summary: String,
+    /// Practical breakdown sections (supports `[[key]]` & `**bold**`).
+    pub sections: Vec<TooltipSection>,
+    /// Optional rule-of-thumb / actionable takeaway (supports `[[key]]` & `**bold**`).
+    pub note: Option<String>,
+    /// Optional verified `https://www.poe2wiki.net/wiki/...` reference page shown as a link button.
+    pub wiki_url: Option<&'static str>,
+    /// Extra glossary keys to expose in the bottom "Nested Concepts" chip bar (merged & deduped
+    /// with every `[[key]]` found in `summary`, `sections`, and `note`).
+    pub keywords: Vec<&'static str>,
+}
+
+impl RichTooltip {
+    pub(crate) fn new(
+        title: impl Into<String>,
+        category: &'static str,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            category,
+            badge: None,
+            summary: summary.into(),
+            sections: Vec::new(),
+            note: None,
+            wiki_url: None,
+            keywords: Vec::new(),
+        }
+    }
+
+    pub(crate) fn badge(mut self, b: impl Into<String>) -> Self {
+        let s = b.into();
+        if !s.trim().is_empty() {
+            self.badge = Some(s);
+        }
+        self
+    }
+
+    pub(crate) fn section(mut self, heading: impl Into<String>, body: impl Into<String>) -> Self {
+        let h = heading.into();
+        let b = body.into();
+        if !b.trim().is_empty() {
+            self.sections.push(TooltipSection {
+                heading: h,
+                body: b,
+            });
+        }
+        self
+    }
+
+    pub(crate) fn note(mut self, n: impl Into<String>) -> Self {
+        let s = n.into();
+        if !s.trim().is_empty() {
+            self.note = Some(s);
+        }
+        self
+    }
+
+    pub(crate) fn wiki(mut self, url: &'static str) -> Self {
+        self.wiki_url = Some(url);
+        self
+    }
+
+    pub(crate) fn keywords(mut self, keys: &[&'static str]) -> Self {
+        self.keywords.extend_from_slice(keys);
+        self
+    }
+
+    /// Collects all unique valid glossary keys referenced anywhere in this tooltip (inline
+    /// `[[key]]` links first, then explicit `self.keywords`), preserving display order.
+    pub(crate) fn all_keyword_keys(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        let mut push_key = |raw: &str| {
+            if let Some(canon) = canonical_glossary_key(raw)
+                && !out.contains(&canon)
+            {
+                out.push(canon);
+            }
+        };
+        for span in extract_inline_keys(&self.summary) {
+            push_key(&span);
+        }
+        for sec in &self.sections {
+            for span in extract_inline_keys(&sec.body) {
+                push_key(&span);
+            }
+        }
+        if let Some(n) = &self.note {
+            for span in extract_inline_keys(n) {
+                push_key(&span);
+            }
+        }
+        for &k in &self.keywords {
+            push_key(k);
+        }
+        out
+    }
+}
+
+/// Parsed inline text with plain text, Pango markup, and exact UTF-8 byte spans for every valid
+/// `[[key|Label]]` link so `pango::Layout::xy_to_index` can hit-test hovered inline keywords.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedRichText {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub plain_text: String,
+    pub markup: String,
+    pub links: Vec<(std::ops::Range<usize>, &'static str)>,
+}
+
+fn escape_pango(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn extract_inline_keys(text: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("[[") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("]]") else {
+            break;
+        };
+        let token = &after[..close];
+        let key = token.split('|').next().unwrap_or(token).trim();
+        if !key.is_empty() {
+            keys.push(key.to_string());
+        }
+        rest = &after[close + 2..];
+    }
+    keys
+}
+
+/// Appends plain text with `**bold**` markers converted into Pango `<b>...</b>` while keeping
+/// `plain` free of raw asterisks so Pango layout byte indices match `links` exactly.
+fn push_text_with_bold(seg: &str, plain: &mut String, markup: &mut String) {
+    let mut rest = seg;
+    while let Some(open) = rest.find("**") {
+        let before = &rest[..open];
+        plain.push_str(before);
+        markup.push_str(&escape_pango(before));
+
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("**") {
+            let bold_txt = &after[..close];
+            plain.push_str(bold_txt);
+            markup.push_str("<b>");
+            markup.push_str(&escape_pango(bold_txt));
+            markup.push_str("</b>");
+            rest = &after[close + 2..];
+        } else {
+            // Unclosed `**`: emit literally.
+            plain.push_str("**");
+            markup.push_str("**");
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        plain.push_str(rest);
+        markup.push_str(&escape_pango(rest));
+    }
+}
+
+/// Parses `[[key]]` / `[[key|Display]]` links and `**bold**` emphasis into Pango markup plus
+/// exact plain-text UTF-8 byte ranges for inline hover hit-testing.
+///
+/// Links for which `is_interactive(canonical_key)` returns `false` (for example ancestor keys
+/// already open in the stack, or any key at `MAX_DEPTH`) render as plain escaped text with no
+/// gold underline span and are omitted from `links`.
+pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
+    text: &str,
+    kw_fg_hex: &str,
+    kw_underline_hex: &str,
+    mut is_interactive: F,
+) -> ParsedRichText {
+    let mut plain = String::with_capacity(text.len());
+    let mut markup = String::with_capacity(text.len() + 64);
+    let mut links: Vec<(std::ops::Range<usize>, &'static str)> = Vec::new();
+
+    let mut rest = text;
+    while let Some(open) = rest.find("[[") {
+        let prefix = &rest[..open];
+        push_text_with_bold(prefix, &mut plain, &mut markup);
+
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("]]") else {
+            push_text_with_bold(&rest[open..], &mut plain, &mut markup);
+            rest = "";
+            break;
+        };
+        let token = &after[..close];
+        let (raw_key, custom_lbl) = match token.split_once('|') {
+            Some((k, l)) => (k.trim(), Some(l.trim())),
+            None => (token.trim(), None),
+        };
+        if let Some(canon) = canonical_glossary_key(raw_key) {
+            let display = custom_lbl
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| glossary_short_label(canon));
+            let start = plain.len();
+            plain.push_str(display);
+            let end = plain.len();
+            if is_interactive(canon) {
+                links.push((start..end, canon));
+                markup.push_str(&format!(
+                    "<span foreground=\"{kw_fg_hex}\" underline=\"low\" underline_color=\"{kw_underline_hex}\" weight=\"semibold\">{}</span>",
+                    escape_pango(display)
+                ));
+            } else {
+                markup.push_str(&escape_pango(display));
+            }
+        } else {
+            let fallback = custom_lbl.filter(|s| !s.is_empty()).unwrap_or(raw_key);
+            plain.push_str(fallback);
+            markup.push_str(&escape_pango(fallback));
+        }
+        rest = &after[close + 2..];
+    }
+    if !rest.is_empty() {
+        push_text_with_bold(rest, &mut plain, &mut markup);
+    }
+
+    ParsedRichText {
+        plain_text: plain,
+        markup,
+        links,
+    }
+}
+
+/// Parses `[[key]]` / `[[key|Display]]` links and `**bold**` emphasis into Pango markup plus
+/// exact plain-text UTF-8 byte ranges for inline hover hit-testing (all valid links interactive).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_rich_text(
+    text: &str,
+    kw_fg_hex: &str,
+    kw_underline_hex: &str,
+) -> ParsedRichText {
+    parse_rich_text_filtered(text, kw_fg_hex, kw_underline_hex, |_| true)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 1. POE 2 EU5 NESTED GLOSSARY (PLAIN ENGLISH + VERIFIED POE2WIKI.NET LINKS)
+// ═══════════════════════════════════════════════════════════════════════════
+
+struct GlossaryEntry {
+    key: &'static str,
+    label: &'static str,
+    category: &'static str,
+    summary: &'static str,
+    in_practice: &'static str,
+    note: Option<&'static str>,
+    wiki: Option<&'static str>,
+}
+
+const GLOSSARY: &[GlossaryEntry] = &[
+    // ── Defenses & Survival ──
+    GlossaryEntry {
+        key: "armour",
+        label: "Armour",
+        category: "defense",
+        summary: "Reduces incoming Physical hit damage. Unlike resistances, its effectiveness depends on how big the hit is.",
+        in_practice: "Armour works great against swarms of small and medium hits (arrows, trash mobs), and much worse against giant boss slams unless you stack very high totals. It does nothing against Damage over Time (Bleed, Ignite) or elemental hits unless you have [[armour_vs_ele|Armour applies to Elemental]].",
+        note: Some("Pair Armour with [[life]] or [[block]] so big boss slams don't punch straight through."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
+    },
+    GlossaryEntry {
+        key: "pdr",
+        label: "Physical Damage Reduction",
+        category: "defense",
+        summary: "How much of a standard Physical hit your [[armour]] and flat physical reduction will absorb.",
+        in_practice: "Because Armour gets weaker against bigger hits, the % shown here is an estimate against a typical boss hit, not a flat cap. Flat 'Additional Physical Damage Reduction' (from passives or shields) works at full strength even on huge slams.",
+        note: Some("Check [[phys_max_hit]] next to PDR to see the actual biggest physical hit you can survive."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
+    },
+    GlossaryEntry {
+        key: "armour_vs_ele",
+        label: "Armour vs Elemental",
+        category: "defense",
+        summary: "Makes a portion of your [[armour]] also reduce Fire, Cold, and Lightning hits.",
+        in_practice: "Applies AFTER your [[resistances]] shrink the hit. If 75% Fire Resistance turns a 4,000 damage hit into 1,000, your Armour only has to mitigate that smaller 1,000 hit, so it blocks a much higher percentage.",
+        note: Some("Top-tier endgame survival mod for Armour builds."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
+    },
+    GlossaryEntry {
+        key: "evasion",
+        label: "Evasion",
+        category: "defense",
+        summary: "Gives a chance (up to 95%) to dodge enemy strikes and projectiles completely, taking zero damage and zero ailments.",
+        in_practice: "Uses an entropy counter instead of pure streaky RNG, so you rarely get hit several times in a row by small hits, but you also cannot dodge forever. In PoE 2, Evasion works against attacks and spells except red-flash unblockable boss slams.",
+        note: Some("Evasion raises [[ehp]] a lot, but does NOT raise [[max_hit]]. You still need enough [[life]] or [[energy_shield]] to survive the hit that gets through."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Evasion"),
+    },
+    GlossaryEntry {
+        key: "energy_shield",
+        label: "Energy Shield",
+        category: "defense",
+        summary: "An extra health pool that sits on top of your [[life]] and absorbs hit damage first.",
+        in_practice: "In PoE 2, Chaos damage does NOT bypass Energy Shield like in PoE 1 — instead it deals **double damage** to Energy Shield (unless you take [[chaos_inoculation]]). Once you avoid losing ES or Life for a short window, [[es_recharge]] refills it rapidly.",
+        note: Some("Because ES adds straight to your health pool, it directly raises [[max_hit]] against one-shots."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Energy_Shield"),
+    },
+    GlossaryEntry {
+        key: "es_recharge",
+        label: "ES Recharge",
+        category: "defense",
+        summary: "Fast automatic refill of your [[energy_shield]] after you avoid taking damage for a short delay.",
+        in_practice: "'Faster start of Energy Shield Recharge' shortens that wait time, which feels huge when dodging between packs or boss attacks.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Energy_Shield"),
+    },
+    GlossaryEntry {
+        key: "block",
+        label: "Block Chance",
+        category: "defense",
+        summary: "Chance for your shield to completely negate an incoming hit so you take zero damage.",
+        in_practice: "In PoE 2, passive Block works against both attacks and spells (except unblockable red-flash slams). Blocking a big hit still fills your [[heavy_stun]] bar, so keep your [[stun_threshold]] healthy.",
+        note: Some("Going from 50% to 75% Block cuts the hits that reach you in half — each point gets more valuable near the cap."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Block"),
+    },
+    GlossaryEntry {
+        key: "deflect",
+        label: "Deflection",
+        category: "defense",
+        summary: "Gives a chance to take less damage from a hit by a percentage.",
+        in_practice: "Like [[evasion]], your chance to deflect compares your Deflection Rating against the attacker's Accuracy Rating. Most sources scale from Evasion or specialized passives and help smooth out spike hits.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Deflection"),
+    },
+    GlossaryEntry {
+        key: "ehp",
+        label: "Effective HP (EHP)",
+        category: "defense",
+        summary: "How much average raw damage you can soak across repeated hits before dying.",
+        in_practice: "Combines your [[life]] and [[energy_shield]] pool with [[resistances]], [[armour]], [[evasion]], and [[block]]. Think of EHP as how tanky you feel against packs in maps.",
+        note: Some("EHP can look huge from high Block or Evasion even when [[max_hit]] is low. Always check both."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "max_hit",
+        label: "Worst Max Hit",
+        category: "defense",
+        summary: "The single biggest hit you can survive if Evasion and Block fail to trigger.",
+        in_practice: "Shows the lowest of your [[phys_max_hit]], [[ele_max_hit]], and [[chaos_max_hit]]. This is your true one-shot limit against boss slams and corpse explosions.",
+        note: Some("If Worst Max Hit drops a lot, you will start getting randomly one-shot even if [[ehp]] went up."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "phys_max_hit",
+        label: "Physical Max Hit",
+        category: "defense",
+        summary: "Biggest single Physical hit you can live through without blocking or evading.",
+        in_practice: "Raised by [[life]], [[energy_shield]], [[armour]], flat [[pdr|Physical Damage Reduction]], and 'Physical taken as Elemental'.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Armour"),
+    },
+    GlossaryEntry {
+        key: "ele_max_hit",
+        label: "Elemental Max Hit",
+        category: "defense",
+        summary: "Biggest single Fire, Cold, or Lightning hit you can survive (measured by your lowest elemental resist).",
+        in_practice: "Raised first by hitting your 75% [[resistance_cap]], then by raising maximum resistance, [[life]]/[[energy_shield]], and [[armour_vs_ele]].",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
+    },
+    GlossaryEntry {
+        key: "chaos_max_hit",
+        label: "Chaos Max Hit",
+        category: "defense",
+        summary: "Biggest single Chaos hit you can survive — often the main hidden weak spot in early maps.",
+        in_practice: "Raised by [[chaos_resistance]], [[life]], or total immunity from [[chaos_inoculation]] (shows ∞).",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
+    },
+    GlossaryEntry {
+        key: "resistances",
+        label: "Elemental Resistances",
+        category: "defense",
+        summary: "Reduces incoming Fire, Cold, and Lightning damage (both hits and Damage over Time) by that exact percentage.",
+        in_practice: "Because damage taken is (100% minus Resist), every point closer to [[resistance_cap]] does more work. Going from 65% to 75% cuts elemental damage taken by **29%**.",
+        note: Some("Capping Fire, Cold, and Lightning at 75% is the #1 defensive priority in Path of Exile 2."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
+    },
+    GlossaryEntry {
+        key: "resistance_cap",
+        label: "Resistance Cap (75%)",
+        category: "defense",
+        summary: "Your default cap is 75% Fire, Cold, Lightning, and Chaos resistance (can be raised up to 90% with '+% to Maximum Resistance').",
+        in_practice: "Dropping from 75% to 65% is NOT '10% more damage' — you go from taking 25% of a hit to taking 35%, which is **40% more elemental damage taken**. The HUD warns UNCAP whenever a swap breaks cap.",
+        note: Some("Keep ~15–20% [[overcap]] in endgame maps to stay capped under curses and [[exposure]]."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
+    },
+    GlossaryEntry {
+        key: "overcap",
+        label: "Resistance Overcap",
+        category: "defense",
+        summary: "Extra resistance above your 75% [[resistance_cap]], shown as 75% (+18).",
+        in_practice: "Does nothing while uncursed, but absorbs enemy Elemental Weakness curses and [[exposure]] debuffs so your real resistance never dips below 75% mid-fight.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
+    },
+    GlossaryEntry {
+        key: "chaos_resistance",
+        label: "Chaos Resistance",
+        category: "defense",
+        summary: "Reduces Chaos hit and Poison damage. Much rarer on gear than elemental resists.",
+        in_practice: "Purple ground pools, volatile plants, and poison rares hit hard in maps. Going from 0% to 50% Chaos Resist literally **doubles** your [[chaos_max_hit]].",
+        note: Some("Aim for 30%+ in early maps and 60–75% for T15+ Waystones and pinnacle bosses."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
+    },
+    GlossaryEntry {
+        key: "chaos_inoculation",
+        label: "Chaos Inoculation (CI)",
+        category: "defense",
+        summary: "Keystone that sets your Maximum Life to 1 and makes you completely immune to Chaos damage AND Bleeding.",
+        in_practice: "Turns [[energy_shield]] into your only health pool and makes [[chaos_max_hit]] infinite, so you never need Chaos Resistance on gear.",
+        note: Some("Only take CI once your Energy Shield pool is big enough to tank boss hits by itself."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Chaos_Inoculation"),
+    },
+    GlossaryEntry {
+        key: "life",
+        label: "Maximum Life",
+        category: "defense",
+        summary: "Your main health bar. Protects against every damage type (Physical, Elemental, Chaos, DoTs) and sets your base [[stun_threshold]].",
+        in_practice: "Flat '+to maximum Life' on gear gets multiplied by any '% increased maximum Life'. Every 1 point of [[strength]] also gives +2 Maximum Life.",
+        note: Some("Good Life rolls on Armour, Rings, Amulet, Belt, and Boots are useful on almost every non-CI build."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Life"),
+    },
+    GlossaryEntry {
+        key: "stun_threshold",
+        label: "Stun Threshold",
+        category: "defense",
+        summary: "Controls how big a hit it takes to Light-Stun (interrupt) or [[heavy_stun]] you.",
+        in_practice: "Your base Stun Threshold equals your [[life]]. A hit equal to your threshold has a 100% chance to stun, scaling down linearly (hits with ≤15% stun chance never stun). [[energy_shield]] builds have low Life, so they get stunned constantly unless they add flat Stun Threshold or 'ES added to Stun Threshold'.",
+        note: Some("Especially important for melee, channeling, and [[block|Shield]] characters."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Stun"),
+    },
+    GlossaryEntry {
+        key: "ailment_threshold",
+        label: "Ailment Threshold",
+        category: "defense",
+        summary: "Controls how easily enemies build up [[freeze]], [[shock]], [[ignite]], and [[electrocute]] on you.",
+        in_practice: "Higher Ailment Threshold makes cold and lightning hits fill less of your Freeze and Shock meters, preventing freeze-locks and +20% Shock damage taken.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Ailment"),
+    },
+    GlossaryEntry {
+        key: "life_regen",
+        label: "Life Regeneration",
+        category: "defense",
+        summary: "Passive [[life]] restored every second, even while running or dodging.",
+        in_practice: "Offsets burning ground, bleed, poison, and chip damage when you aren't actively hitting enemies to [[leech]].",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Life"),
+    },
+    GlossaryEntry {
+        key: "leech",
+        label: "Life / Mana Leech",
+        category: "defense",
+        summary: "Restores Life, Mana, or Energy Shield over time based on a percentage of hit damage you deal to enemies.",
+        in_practice: "Check the damage type restriction closely: 'Physical Attack Damage Leeched as Mana' gives **zero** leech if your skill converts 100% of its damage to Lightning or is a Spell. Leech stops as soon as the pool fills.",
+        note: Some("Check the Breakdown tab to confirm PoB actually shows active Leech for your skill."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Leech"),
+    },
+    GlossaryEntry {
+        key: "recoup",
+        label: "Damage Recouped",
+        category: "defense",
+        summary: "Restores a percentage of hit damage you take (or prevent) back as Life, Mana, or ES over the next 8 seconds.",
+        in_practice: "Stacks separately for each hit you take and keeps ticking even if you hit full life, making it strong against rapid packs and sustained boss damage. Does not trigger on Damage over Time.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Recoup"),
+    },
+    GlossaryEntry {
+        key: "life_on_hit",
+        label: "Life Gained on Hit / Kill",
+        category: "defense",
+        summary: "Instantly restores flat [[life]] the moment your hit connects or kills a monster — no waiting for regen or leech.",
+        in_practice: "Great on fast-hitting, multi-projectile, or big-AoE skills because every enemy hit triggers instant healing. 'On Hit' works on bosses too; 'On Kill' only helps while clearing packs.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Life"),
+    },
+
+    // ── Offense & Combat Mechanics ──
+    GlossaryEntry {
+        key: "combo_dps",
+        label: "Combo DPS",
+        category: "offense",
+        summary: "Combined Path of Building 2 DPS of your active skill rotation (main skill plus enabled combo/secondary skills).",
+        in_practice: "Accounts for enemy resistances, [[increased_vs_more]], [[attack_cast_speed]], [[hit_chance]], [[crit_chance]], [[crit_damage]], and [[dot]]. If it says OFF, equipping this item disables your main skill (wrong weapon type or broken attribute/Spirit requirement).",
+        note: Some("Open the Breakdown tab to see each skill's individual DPS change."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "dps",
+        label: "Primary Skill DPS",
+        category: "offense",
+        summary: "Simulated damage per second of your main Path of Building 2 skill against an endgame boss.",
+        in_practice: "Much more reliable than the in-game tooltip because PoB factors in enemy resistances, [[penetration]], [[exposure]], [[hit_chance]], and conditional supports.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "average_hit",
+        label: "Average Hit Damage",
+        category: "offense",
+        summary: "Average damage of one hit (including crits), ignoring attack or cast speed.",
+        in_practice: "Matters most for slow slams, [[ignite]], [[bleed]], [[freeze]], and [[heavy_stun]], because ailment strength and stun buildup scale from single-hit size rather than attack speed.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "dot",
+        label: "DoT / Ailment DPS",
+        category: "offense",
+        summary: "Damage per second from [[ignite]], [[bleed]], [[poison]], or ground DoT skills.",
+        in_practice: "Keeps dealing damage while you dodge boss mechanics, so real uptime is often higher than pure hit builds. In PoE 2, ailment DoTs scale from the pre-mitigation hit size that inflicted them.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Ailment"),
+    },
+    GlossaryEntry {
+        key: "attack_cast_speed",
+        label: "Attack / Cast Speed",
+        category: "offense",
+        summary: "How many times per second you use your skill. Scales both DPS and how snappy your animations feel.",
+        in_practice: "Shorter animations leave you locked in place for less time during boss fights. On a weapon, [[local_vs_global|local Attack Speed]] multiplies the weapon's base speed before all global speed mods, making it much stronger than global speed.",
+        note: Some("Watch your [[mana_loop]] — faster casting also spends mana faster."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "hit_chance",
+        label: "Hit Chance",
+        category: "offense",
+        summary: "Chance that your Attack connects instead of missing enemy Evasion.",
+        in_practice: "Spells always have 100% Hit Chance. Attacks compare your [[accuracy]] against enemy Evasion, and ranged attacks lose Accuracy past 2m distance in PoE 2. Critical hits also check Accuracy a second time to confirm.",
+        note: Some("If Hit Chance is below 95% on an attack build, adding [[accuracy]] is usually a huge DPS gain."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Accuracy"),
+    },
+    GlossaryEntry {
+        key: "accuracy",
+        label: "Accuracy Rating",
+        category: "offense",
+        summary: "Raises Attack [[hit_chance]] and helps confirm Critical Hits (which check Accuracy twice).",
+        in_practice: "Every point of [[dexterity]] gives +5 Accuracy. Flat Accuracy on Gloves, Rings, Helmet, or Weapon fixes sub-95% Hit Chance fast.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Accuracy"),
+    },
+    GlossaryEntry {
+        key: "crit_chance",
+        label: "Critical Hit Chance",
+        category: "offense",
+        summary: "Chance for a hit to score a Critical Hit, multiplying its damage by your [[crit_damage]].",
+        in_practice: "Your base crit comes from your weapon or spell gem (typically 5–15%). '% increased Critical Hit Chance' multiplies that base — so **local** crit on a weapon or flat '+% to Critical Hit Chance' is far stronger than global % crit.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Critical_hit"),
+    },
+    GlossaryEntry {
+        key: "crit_damage",
+        label: "Critical Damage Bonus",
+        category: "offense",
+        summary: "Extra damage added whenever you land a Critical Hit (base +100% bonus = 2× hit damage in PoE 2).",
+        in_practice: "Shines once your [[crit_chance]] is high (35%+). Almost useless on non-crit or Resolute Technique builds.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Critical_hit"),
+    },
+    GlossaryEntry {
+        key: "aoe",
+        label: "Area of Effect (AoE)",
+        category: "offense",
+        summary: "Makes area skills hit a larger zone so you clear more monsters per cast and overlap ground explosions.",
+        in_practice: "Great for [[mapping_axis|Mapping]] pace. Because area grows with radius squared, you need noticeable % increases to visibly widen the blast circle.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Area_of_effect"),
+    },
+    GlossaryEntry {
+        key: "penetration",
+        label: "Resistance Penetration",
+        category: "offense",
+        summary: "Makes your hits ignore a flat % of enemy Elemental Resistance, down to a floor of **0%** in PoE 2.",
+        in_practice: "Unlike PoE 1, Penetration cannot push enemy resistance below 0% — it only counters positive resistances (like 50–75% on bosses). Use [[exposure]] or Curses to push resistances negative.",
+        note: Some("Big boost against high-resist bosses; zero benefit on 0%-resist mobs."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Resistance"),
+    },
+    GlossaryEntry {
+        key: "exposure",
+        label: "Elemental Exposure",
+        category: "offense",
+        summary: "Debuff that lowers an enemy's Elemental Resistances — and unlike [[penetration]], it CAN push them below 0%.",
+        in_practice: "Because it lowers the enemy's actual resistance stat, Exposure boosts both hit damage and elemental [[dot|Ailment DoTs]].",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Exposure"),
+    },
+    GlossaryEntry {
+        key: "armour_break",
+        label: "Armour Break",
+        category: "offense",
+        summary: "Debuff that strips enemy [[armour]]. At 0 Armour the target has Fully Broken Armour, taking 20% increased Physical damage and enabling payoff skills.",
+        in_practice: "Key PoE 2 melee and crossbow combo: setup hits break Armour, then payoff skills consume Fully Broken Armour for burst damage or explosions.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Armour_Break"),
+    },
+    GlossaryEntry {
+        key: "extra_damage",
+        label: "Gain % of Damage as Extra",
+        category: "offense",
+        summary: "Adds bonus Elemental or Chaos damage equal to a % of your base hit — basically a pure multiplicative damage boost.",
+        in_practice: "Unlike '% increased damage', adding a brand-new chunk of extra damage multiplies your total hit directly and lets physical skills inflict [[shock]], [[freeze]], or [[ignite]].",
+        note: Some("One of the strongest offensive rolls on PoE 2 weapons, rings, quivers, and focuses."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Damage_conversion"),
+    },
+    GlossaryEntry {
+        key: "increased_vs_more",
+        label: "Increased vs More",
+        category: "mechanic",
+        summary: "Core Path of Exile math rule: 'Increased' adds together; 'More' multiplies everything.",
+        in_practice: "If you already have +300% increased damage (4.0× total), another +40% increased takes you to 4.4× (only +10% real DPS). A 40% MORE multiplier takes you to 4.0 × 1.4 = 5.6× (a true +40% gain).",
+        note: Some("That's why [[extra_damage]], [[skill_level|+Skill Levels]], [[crit_damage]], and [[local_vs_global|local weapon %]] beat plain '% increased damage' late game."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "local_vs_global",
+        label: "Local vs Global Modifiers",
+        category: "mechanic",
+        summary: "LOCAL mods change THIS item's own base stats BEFORE your passive tree multiplies them. GLOBAL mods add into your character's overall pool.",
+        in_practice: "On a weapon or armour piece, '% increased Physical Damage', 'Adds X to Y Damage', '% increased Attack Speed', '% increased Armour/Evasion/ES', and '% increased Critical Hit Chance' are local. They scale the white base numbers at the top of the item first, which makes them far stronger than global % rolls.",
+        note: Some("On Rings, Amulets, Belts, and Jewels, almost every stat is global."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "skill_level",
+        label: "+Level of Skills",
+        category: "offense",
+        summary: "Pushes matching Skill Gems above normal level caps — typically **+10–15% more DPS per level**.",
+        in_practice: "Often the single highest-impact damage roll on Weapons, Amulets, Helmets, Focuses, and Gloves for spells, minions, and melee skills.",
+        note: Some("Higher gem levels also raise [[mana_cost]] quickly, so check your mana recovery in Breakdown."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "ignite",
+        label: "Ignite",
+        category: "offense",
+        summary: "Fire Damage over Time ailment triggered by Fire hits based on hit damage vs enemy [[ailment_threshold]].",
+        in_practice: "Burns the target based on the Fire damage of the triggering hit. Only the strongest active Ignite deals damage at once.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Ignite"),
+    },
+    GlossaryEntry {
+        key: "bleed",
+        label: "Bleed",
+        category: "offense",
+        summary: "Physical Damage over Time ailment that ignores enemy Armour and deals extra damage if the enemy moves (or is Aggravated).",
+        in_practice: "Physical hits do NOT bleed automatically — you need a source of Bleed chance. Damage scales from your single-hit Physical [[average_hit]], not attack speed.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Bleeding"),
+    },
+    GlossaryEntry {
+        key: "poison",
+        label: "Poison",
+        category: "offense",
+        summary: "Chaos Damage over Time ailment inflicted by Physical and Chaos hits. Unlike Ignite or Bleed, Poison can stack up to your stack limit.",
+        in_practice: "Benefits from both big hit damage and fast [[attack_cast_speed]] once you raise your max Poison stacks.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Poison"),
+    },
+    GlossaryEntry {
+        key: "shock",
+        label: "Shock",
+        category: "offense",
+        summary: "Lightning ailment that makes affected enemies take **+20% increased damage** from all sources (more with Shock Magnitude).",
+        in_practice: "Acts as a free universal boss damage debuff — even non-lightning builds often sneak in a Shock source for boss fights.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Shock"),
+    },
+    GlossaryEntry {
+        key: "freeze",
+        label: "Freeze & Chill",
+        category: "offense",
+        summary: "Cold buildup slows enemies (Chill) and completely immobilizes them (Freeze) once the Freeze bar fills.",
+        in_practice: "Stops bosses and dangerous rares from attacking while also setting up Freeze-consumption payoff skills.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Freeze"),
+    },
+    GlossaryEntry {
+        key: "electrocute",
+        label: "Electrocute",
+        category: "offense",
+        summary: "Lightning buildup that sets enemy action speed to 0 and locks them in place like [[freeze]].",
+        in_practice: "Gives lightning builds safe damage windows and interrupts dangerous enemy attacks.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Electrocute"),
+    },
+    GlossaryEntry {
+        key: "heavy_stun",
+        label: "Heavy Stun",
+        category: "mechanic",
+        summary: "PoE 2's stagger meter: filling a boss or monster's Heavy Stun bar knocks them down for several seconds.",
+        in_practice: "Physical and Melee hits build bonus Heavy Stun. Enemies can also Heavy-Stun YOU if you block too many massive hits or have low [[stun_threshold]].",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Stun"),
+    },
+    GlossaryEntry {
+        key: "thorns",
+        label: "Thorns Damage",
+        category: "offense",
+        summary: "Deals damage back to enemies that hit you with a melee attack.",
+        in_practice: "Not scaled by Attack or Spell damage modifiers — only worth prioritizing on dedicated Thorns builds (like Warbringer/Smith Thorns).",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Thorns"),
+    },
+    GlossaryEntry {
+        key: "minion_damage",
+        label: "Minion Stats",
+        category: "offense",
+        summary: "Minions ignore your own Attack and Spell damage — ONLY mods that explicitly say 'Minions' or 'Allies' apply to them.",
+        in_practice: "Minion builds look for +Level of Minion Skills, [[spirit]] (to summon more minions), Minion Damage, and Minion Attack/Cast Speed on Sceptres, Helmets, and Amulets.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Minion"),
+    },
+    GlossaryEntry {
+        key: "mana_cost",
+        label: "Skill Mana Cost",
+        category: "mechanic",
+        summary: "Mana spent while executing your main skill (in PoE 2, mana is spent progressively during the skill animation).",
+        in_practice: "Climbs steeply with [[skill_level|+Level of Skills]] and extra Support Gems. If Cost × Speed exceeds your Mana Regen + Leech, you will go dry mid-boss.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Mana"),
+    },
+    GlossaryEntry {
+        key: "mana_loop",
+        label: "Mana Sustainability Loop",
+        category: "mechanic",
+        summary: "Whether your Mana Regen + Mana Leech can continuously pay for your skill's [[mana_cost]] × [[attack_cast_speed]].",
+        in_practice: "When the HUD shows a Mana loop deficit warning, you'll run out of mana on bosses unless you add Mana Regen, matching Mana Leech, Cost Efficiency, or Inspiration.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Mana"),
+    },
+
+    // ── Resources & Attributes ──
+    GlossaryEntry {
+        key: "spirit",
+        label: "Spirit",
+        category: "mechanic",
+        summary: "Resource reserved to keep persistent buffs (Auras, Heralds, Cast-on-X Meta gems) and permanent Minions active.",
+        in_practice: "Characters start with 0 Spirit and earn up to 100 permanently from campaign quests — every extra point comes from gear (Sceptres, Body Armours, Amulets, select Uniques). Dropping below your reserved total turns off active buffs or minions.",
+        note: Some("High Spirit rolls on Body Armour, Amulet, or Sceptre are always in demand on Trade."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Spirit"),
+    },
+    GlossaryEntry {
+        key: "mana",
+        label: "Maximum Mana",
+        category: "stat",
+        summary: "Resource used to cast skills — and in PoE 2, higher Max Mana directly increases your base Mana Regeneration rate.",
+        in_practice: "Every point of [[intelligence]] gives +2 Max Mana. Core for casters, high-level skills, and Archmage / Mind over Matter builds.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Mana"),
+    },
+    GlossaryEntry {
+        key: "strength",
+        label: "Strength (STR)",
+        category: "stat",
+        summary: "Red attribute: grants **+2 Maximum Life** per point and meets requirements for Armour, melee weapons, and red gems.",
+        in_practice: "Dropping Strength below your build's requirement disables your gear or gems — check the (Req) number before swapping off a +Strength item.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Strength"),
+    },
+    GlossaryEntry {
+        key: "dexterity",
+        label: "Dexterity (DEX)",
+        category: "stat",
+        summary: "Green attribute: grants **+5 Accuracy Rating** per point and meets requirements for Evasion gear, bows/spears, and green gems.",
+        in_practice: "Keeps Attack [[hit_chance]] high and satisfies high-level Dexterity gem requirements.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Dexterity"),
+    },
+    GlossaryEntry {
+        key: "intelligence",
+        label: "Intelligence (INT)",
+        category: "stat",
+        summary: "Blue attribute: grants **+2 Maximum Mana** per point and meets requirements for Energy Shield gear, wands/staves, and blue gems.",
+        in_practice: "Needed for high-level spell/meta gems and fuels mana-stacking builds.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Intelligence"),
+    },
+    GlossaryEntry {
+        key: "attributes",
+        label: "Attributes (STR / DEX / INT)",
+        category: "stat",
+        summary: "Every item and skill gem requires minimum [[strength]], [[dexterity]], or [[intelligence]] to stay active.",
+        in_practice: "'+to all Attributes' solves tight gem requirements on hybrid builds and scales attribute-stacking builds.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Attribute"),
+    },
+    GlossaryEntry {
+        key: "move_speed",
+        label: "Movement Speed",
+        category: "stat",
+        summary: "Determines both your walk/run speed AND the speed of your dodge roll.",
+        in_practice: "Boots are the main source (up to +35% on rare boots). Faster movement means faster map clears and easier dodging on telegraphed boss slams.",
+        note: Some("Endgame boots without +25–35% Movement Speed rarely sell well."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Movement_speed"),
+    },
+    GlossaryEntry {
+        key: "presence",
+        label: "Presence Radius",
+        category: "mechanic",
+        summary: "The circle around your character (default 4m) where 'in your Presence' auras, minion buffs, and enemy debuffs apply.",
+        in_practice: "Wider Presence lets Sceptre auras reach your minions and lets close-range enemy debuffs apply from safer distance.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Distance"),
+    },
+    GlossaryEntry {
+        key: "light_radius",
+        label: "Light Radius",
+        category: "stat",
+        summary: "How far light spreads around you in dark areas.",
+        in_practice: "Mostly visual comfort unless you run a specific unique or passive that scales off Light Radius.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Light_Radius"),
+    },
+    GlossaryEntry {
+        key: "item_rarity",
+        label: "Item Rarity (IIR)",
+        category: "stat",
+        summary: "Upgrades the rarity of dropped gear and improves currency tier conversion in PoE 2 (more Exalts and Divines vs low orbs).",
+        in_practice: "Great once your [[resistances]] are capped and you clear comfortably. Never trade away survival or clear speed for Rarity if maps still feel rippy.",
+        note: Some("Common endgame sweet spot is roughly 80–150% IIR without slowing down clears."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Rarity"),
+    },
+    GlossaryEntry {
+        key: "charm_slots",
+        label: "Charm Slots",
+        category: "mechanic",
+        summary: "Number of reactive Charms (Freeze, Stun, Bleed, Rarity) your Belt can hold at once.",
+        in_practice: "Most belts only have 1 Charm Slot — belts with 2 or 3 Charm Slots are rare and sell for much more.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Charm"),
+    },
+
+    // ── Item & Crafting Mechanics ──
+    GlossaryEntry {
+        key: "prefix",
+        label: "Prefix (PRE)",
+        category: "mechanic",
+        summary: "Half of a Rare item's modifiers (max 3 Prefixes). Usually holds flat/local Damage, Life, Armour/ES/EV, Move Speed, and Spirit.",
+        in_practice: "An [[open_affix|open Prefix]] lets you use an Exalted Orb or Essence hoping to hit Life, Damage, or Move Speed.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "suffix",
+        label: "Suffix (SUF)",
+        category: "mechanic",
+        summary: "The other half of a Rare item's modifiers (max 3 Suffixes). Usually holds Resistances, Attributes, Attack/Cast Speed, Crit, Accuracy, and +Skill Levels.",
+        in_practice: "An [[open_affix|open Suffix]] lets you slam or craft Resistances, Attributes, or Speed.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "open_affix",
+        label: "Open Affix Slots (P/S open)",
+        category: "mechanic",
+        summary: "Empty [[prefix]] or [[suffix]] slots on a non-corrupted Rare item (for example, 1P/2S open = 1 empty Prefix and 2 empty Suffixes).",
+        in_practice: "A 3–4 mod item with open slots can still be upgraded with Exalted Orbs or Omens. A 6-mod (0P/0S) item is full and can only be altered with Chaos, Annulment, or Vaal orbs.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "mod_tier",
+        label: "Modifier Tier (T1–T9)",
+        category: "mechanic",
+        summary: "Shows where a rolled stat sits in PoE 2's tier table — **T1 is the highest possible tier**.",
+        in_practice: "Higher [[item_level]] unlocks better tiers. Three matching T1–T2 rolls are worth far more than six weak T6–T8 rolls.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "roll_pct",
+        label: "Roll Percentile (%)",
+        category: "mechanic",
+        summary: "Where the number landed inside its tier's min–max range (100% = top roll for that tier, 0% = bottom roll).",
+        in_practice: "On Uniques and top Rares, a 90–100% roll on the main stat can be worth several times more than a low roll.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "item_level",
+        label: "Item Level (iLv)",
+        category: "mechanic",
+        summary: "Level of the area/monster that dropped the item — sets the best [[mod_tier]] brackets it can roll when crafted.",
+        in_practice: "Does not grant stats on its own, and is separate from Required Level. Endgame crafting bases usually want **iLv 81–84+** so top T1 mods can roll.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Item"),
+    },
+    GlossaryEntry {
+        key: "quality",
+        label: "Item Quality (Q0–Q20)",
+        category: "mechanic",
+        summary: "Up to +20% multiplicative boost to a weapon's Physical Damage or an armour piece's Armour/Evasion/ES (via Whetstones or Armourer's Scraps).",
+        in_practice: "In PoE 2, Quality is a **MORE** multiplier on the item's local base stat. Always check the Potential (Q20) banner before vendoring a Q0 drop.",
+        note: Some("You cannot add Quality after an item is [[corrupted]]."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Quality"),
+    },
+    GlossaryEntry {
+        key: "sockets_runes",
+        label: "Sockets & Runes",
+        category: "mechanic",
+        summary: "Artificer's Orbs add sockets (1 on 1H/helm/gloves/boots, 2 on 2H/body) where you slot Runes or Soul Cores for free extra stats.",
+        in_practice: "Iron Runes add +20% local Physical Damage (weapons) or +20% local Armour/EV/ES (armour). Resistance Runes patch missing Fire/Cold/Lightning/Chaos resist easily, and you can overwrite Runes later.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Rune"),
+    },
+    GlossaryEntry {
+        key: "corrupted",
+        label: "Corrupted Item",
+        category: "mechanic",
+        summary: "Hit with a Vaal Orb — its modifiers, Quality, and Sockets are permanently locked and cannot be crafted further.",
+        in_practice: "Can gain a strong extra Vaal implicit or an extra Rune Socket, or brick. Turn on the Corrupted filter in the Price tab when pricing a good corrupted implicit.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Corrupted"),
+    },
+    GlossaryEntry {
+        key: "sanctified",
+        label: "Sanctified / Mirrored",
+        category: "mechanic",
+        summary: "Locked item states that block further currency crafting (Mirrored items are copies made with a Mirror of Kalandra).",
+        in_practice: "Judge strictly on the stats already on the item.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "rare_item",
+        label: "Rare Item",
+        category: "mechanic",
+        summary: "Yellow item with 3 to 6 random modifiers (up to 3 [[prefix|Prefixes]] and 3 [[suffix|Suffixes]]).",
+        in_practice: "Most endgame gear slots use Rares combining high local base stats or Life/Spirit with resistances, speed, or +Skill Levels.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Rarity"),
+    },
+    GlossaryEntry {
+        key: "unique_item",
+        label: "Unique Item",
+        category: "mechanic",
+        summary: "Copper item with fixed special mechanics that normal gear cannot roll.",
+        in_practice: "Uniques aren't automatically better than Rares — their value comes from enabling a build mechanic ([[combo_enabler]]) or rolling high [[roll_pct]] on the key stat.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Rarity"),
+    },
+    GlossaryEntry {
+        key: "magic_item",
+        label: "Magic Item",
+        category: "mechanic",
+        summary: "Blue item with at most 1 [[prefix]] and 1 [[suffix]].",
+        in_practice: "Useful early in the campaign, or as a high-[[item_level]] crafting base with a strong T1 roll ready for a Regal Orb.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Rarity"),
+    },
+    GlossaryEntry {
+        key: "waystone",
+        label: "Waystone (Endgame Map)",
+        category: "waystone",
+        summary: "Consumable Atlas map item (T1–T16) whose mods make monsters deadlier in exchange for more Item Rarity, Pack Size, and Waystone drops.",
+        in_practice: "The overlay checks every mod against your build and labels it **BRICK** (hard-counters your build), **WARN** (high rip risk), or **SAFE**.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Waystone"),
+    },
+    GlossaryEntry {
+        key: "item_potential",
+        label: "Q20 + Rune Potential",
+        category: "mechanic",
+        summary: "Simulates what this item's DPS and EHP will be after adding 20% [[quality]] and filling empty sockets with [[sockets_runes|Iron Runes]].",
+        in_practice: "Helps you spot raw Q0 drops that actually beat your already-upgraded equipped gear once crafted.",
+        note: None,
+        wiki: Some("https://www.poe2wiki.net/wiki/Quality"),
+    },
+
+    // ── Pricing & Market Mechanics ──
+    GlossaryEntry {
+        key: "fair_value",
+        label: "Fair Value (Q50 Median)",
+        category: "pricing",
+        summary: "Anti-fixer weighted median price — what similar items realistically trade for right now.",
+        in_practice: "Weights [[instant_buyout]] listings higher than whisper listings, discounts stale/AFK sellers, scores [[comp_similarity]], and strips suspected [[price_fixer]] outliers from the bottom.",
+        note: Some("List near Fair Value for normal sales, [[quick_sell]] to cash out fast, or [[patient_price]] if your rolls are high."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "quick_sell",
+        label: "Quick-Sell Price (Q25)",
+        category: "pricing",
+        summary: "25th-percentile comparable price — list here when you want currency in minutes instead of waiting.",
+        in_practice: "Sits above fake [[price_fixer]] bait at the bottom while still undercutting most active listings.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "patient_price",
+        label: "Patient Price (Q75)",
+        category: "pricing",
+        summary: "75th-percentile comparable price — good starting price if your item has high [[roll_pct]] or [[open_affix|open affixes]] and you don't mind waiting.",
+        in_practice: "Start here if you have stash room and lower the price over time if it doesn't sell.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "price_spread",
+        label: "Q25–Q75 Price Range",
+        category: "pricing",
+        summary: "Middle 50% band of realistic comparable listings (Quick-Sell to Patient).",
+        in_practice: "A tight range (like 12–15 Ex) means sellers agree closely. A wide range (like 1–4 Div) means roll quality or secondary mods swing the price — check the Top Comps.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "confidence",
+        label: "Valuation Confidence",
+        category: "pricing",
+        summary: "How trustworthy this price estimate is (HIGH / MED / LOW), based on unique seller count, [[instant_buyout]] share, similarity, and spread.",
+        in_practice: "HIGH means many separate sellers agree closely. LOW means few comps, relaxed filters, or wide price scatter — glance at the comps or click Open on Trade before selling.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "price_fixer",
+        label: "Price-Fixer Protection",
+        category: "pricing",
+        summary: "Catches and filters out fake cheap listings posted by people who never answer whispers, hoping you list yours too cheap.",
+        in_practice: "Flags clusters of ultra-cheap In-Person listings from repeated or stale accounts sitting far below [[instant_buyout]] prices.",
+        note: Some("Never price an item solely off the 1–3 cheapest In-Person listings on Trade."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "instant_buyout",
+        label: "Instant Buyout (⚡)",
+        category: "pricing",
+        summary: "PoE 2 asynchronous merchant listing that buyers can buy immediately with a gold fee — no waiting for whispers.",
+        in_practice: "Because anyone can instantly snap up an underpriced Instant listing, fake [[price_fixer]] bait basically cannot survive there. That makes Instant prices the most reliable signal.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "in_person_trade",
+        label: "In-Person Listing",
+        category: "pricing",
+        summary: "Standard whisper-to-trade listing where the seller has to invite you and trade manually.",
+        in_practice: "More prone to AFK sellers and [[price_fixer]] bait at the floor, so the estimator weights these lower than [[instant_buyout]] comps.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "sell_callout",
+        label: "SELL! Callout",
+        category: "pricing",
+        summary: "Pings you when an item is a downgrade for your build, yet valuable enough to sell instead of vendoring or disenchanting.",
+        in_practice: "Automatically scaled to your character's equipped gear wealth and [[sell_strictness]] — so a 10 Ex drop alerts you while leveling, while an endgame character only gets pinged for real drops.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "sell_strictness",
+        label: "SELL! Strictness",
+        category: "pricing",
+        summary: "Controls how high an item's [[fair_value]] must be (relative to your gear wealth) before showing the green SELL! banner.",
+        in_practice: "Click the Sell: button on the Price tab to cycle Relaxed → Balanced → Strict → Uber anytime.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "meta_demand",
+        label: "Cross-Build Meta Demand",
+        category: "pricing",
+        summary: "Shows what share of the live PoE 2 ladder plays builds that want THIS item's modifier mix.",
+        in_practice: "Explains why an item that looks useless to your character can still sell for Divines to another popular build.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "combo_enabler",
+        label: "Combo-Enabler Item",
+        category: "pricing",
+        summary: "A Unique or multi-synergy Rare that unlocks a popular endgame skill combo.",
+        in_practice: "Usually liquid and fast to sell — check the key stat roll before listing.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "roll_floor",
+        label: "Roll Floor (65% / 75% / 85%)",
+        category: "pricing",
+        summary: "How close comparable Trade listings must be to your item's rolls (75% searches for comps with at least 75% of your numbers).",
+        in_practice: "Drop to 65% if too few comps match; raise to 85% when your rolls are near the top of their tier.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "same_base",
+        label: "Same Base Filter",
+        category: "pricing",
+        summary: "Restricts Trade search to the exact same base item (e.g. only Barricade Tower Shield instead of all shields).",
+        in_practice: "Turn on when the base itself matters (top endgame armour/weapon base or strong implicit like Amethyst Ring). Leave off on general rares to find more comps.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "comp_similarity",
+        label: "Comparable Similarity (%)",
+        category: "pricing",
+        summary: "How closely a listed item matches your item's base stats, item level, sockets, and mods.",
+        in_practice: "Comps at 80%+ similarity carry much more weight in [[fair_value]] than loose matches.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "histogram",
+        label: "Price Distribution Histogram",
+        category: "pricing",
+        summary: "Shows where comparable listings cluster by price — the green-gold bar marks where [[fair_value]] sits.",
+        in_practice: "One tight peak means clear market consensus. A tiny bar far below the main cluster is usually [[price_fixer]] bait.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "divine_exalt_rate",
+        label: "Divine / Exalt Rate",
+        category: "pricing",
+        summary: "Live exchange rate between Divine Orbs and Exalted Orbs in your league.",
+        in_practice: "Used to compare Exalt and Divine listings on one scale and automatically display Divines at ≥ 1 Div.",
+        note: None,
+        wiki: None,
+    },
+
+    // ── Build, Tiering & HUD Mechanics ──
+    GlossaryEntry {
+        key: "verdict_tiers",
+        label: "Upgrade / Downgrade Tiers",
+        category: "build",
+        summary: "Grades an item from MASSIVE UPGRADE (U4) down to SEVERE DOWNGRADE (D3) or BLOCKED using PoB 2 mechanics across [[mapping_axis]], [[bossing_axis]], and [[tankiness_axis]].",
+        in_practice: "🔒 FUTURE UPGRADE means it beats your current gear once you meet its level/stat requirement — stash it for later. SIDEGRADE means real tradeoffs worth checking.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "mapping_axis",
+        label: "Mapping Axis",
+        category: "build",
+        summary: "Clear speed and map smoothness: combo clear DPS, [[move_speed]], [[aoe]], and sustain.",
+        in_practice: "▲▲ means faster clears; ▼▼ means the swap slows your map pace (like losing Boot Movement Speed).",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "bossing_axis",
+        label: "Bossing Axis",
+        category: "build",
+        summary: "Single-target boss fights: boss DPS, [[mana_loop]] sustain, and surviving big slams ([[max_hit]]).",
+        in_practice: "An item can speed up mapping while hurting bossing if it breaks your mana loop or lowers Worst Max Hit.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "tankiness_axis",
+        label: "Tankiness Axis",
+        category: "build",
+        summary: "Overall survival: [[ehp]], [[max_hit]], [[resistance_cap]] safety, [[stun_threshold]], and recovery.",
+        in_practice: "Penalizes swaps that uncap an elemental resist or shrink your [[weakest_vector]].",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "weakest_vector",
+        label: "Weakest Defense Vector",
+        category: "build",
+        summary: "Whichever damage type (Physical, Fire, Cold, Lightning, or Chaos) currently has your lowest [[max_hit]] — the most likely thing to one-shot you.",
+        in_practice: "Patching your weakest vector does far more for real survival than stacking an already high defense.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "baseline_vs",
+        label: "Baseline A vs B Compare (VS)",
+        category: "control",
+        summary: "Locks the current item as Baseline A so the NEXT item you Ctrl+C shows a direct B − A diff instead of comparing to equipped gear.",
+        in_practice: "Handy when comparing two drops, two stash items, or two Trade listings side by side without equipping either.",
+        note: Some("Click VS ★ again to clear Baseline A and go back to comparing against equipped gear."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "weapon_set_swap",
+        label: "Weapon Set 1 ↔ Set 2",
+        category: "build",
+        summary: "PoE 2 lets you assign skills and separate passive points to Weapon Set 1 and Set 2, swapping automatically when you cast.",
+        in_practice: "Many builds put clear on Set 1 and a boss curse, exposure, shock, or single-target weapon on Set 2.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "skill_combo",
+        label: "PoE 2 Skill Combo",
+        category: "build",
+        summary: "Two-part skill interaction where a Setup skill primes a target (Shock, Freeze, Armour Break, Lightning Rod, Bell) and a Payoff skill detonates it.",
+        in_practice: "✓ Active means both halves are equipped; ⚠ Partial shows the missing skill holding your combo back.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "build_guide",
+        label: "Linked Build Guide",
+        category: "build",
+        summary: "Compares your gear, passive tree, and gems against a linked Maxroll, pobb.in, Mobalytics, or PoB XML guide stage.",
+        in_practice: "Switch stages (Campaign → Maps → Endgame) to track the right target affixes and next passive nodes.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "keystone",
+        label: "Keystone Passive",
+        category: "build",
+        summary: "Build-defining passive node with a major upside paired with a real downside (like [[chaos_inoculation]], Unwavering Stance, or Giant's Blood).",
+        in_practice: "Usually changes how you gear your character — read both the upside and downside before taking it.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "notable",
+        label: "Notable Passive",
+        category: "build",
+        summary: "Strong medium passive node at the end of a wheel — the main power spikes you path toward.",
+        in_practice: "Can also be Instilled directly onto an Amulet using Distilled Emotions without spending tree points.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "pinned_stat",
+        label: "Pinned Build Stat",
+        category: "build",
+        summary: "A stat listed in your profile's pinned_stats so it gets highlighted prominently in affixes and tables.",
+        in_practice: "Lets you spot build-critical rolls (like Armour, Block, Spirit, or ES) at a glance.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "hud_move",
+        label: "Move & Save HUD Position",
+        category: "control",
+        summary: "Drag the top-left grip or item title plate anywhere on screen — your position saves automatically.",
+        in_practice: "Double-click the grip (or click Dock Flip ◧/◨) to snap back to a corner dock anytime.",
+        note: Some("Clamps automatically inside screen bounds if you change monitors."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "hud_scale",
+        label: "Adaptive & Manual HUD Scaling",
+        category: "control",
+        summary: "Window size, icons, and fonts adapt to your monitor resolution automatically, and you can zoom manually with the bottom-right handle or Ctrl + Scroll.",
+        in_practice: "Drag the bottom-right corner grip to resize smoothly (65%–225%), or click the % badge to reset back to 100% auto.",
+        note: Some("Your zoom saves automatically and re-adapts across 1080p, 1440p, and 4K displays."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "hud_pin",
+        label: "Pin HUD Open",
+        category: "control",
+        summary: "Disables auto-hide and keeps your current tab open when you Ctrl+C more items.",
+        in_practice: "Still hides automatically if you switch to another app or virtual desktop, and comes right back when you return to PoE 2.",
+        note: None,
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "hud_sync",
+        label: "Live PoE 2 Character Sync",
+        category: "control",
+        summary: "Pulls your latest equipped gear, skill gems, level, and passive tree into Path of Building 2.",
+        in_practice: "Also runs automatically after zone changes when auto_sync is on.",
+        note: None,
+        wiki: None,
+    },
+];
+
+/// Resolves a glossary key (including common aliases) to its canonical static key.
+pub(crate) fn canonical_glossary_key(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    let mapped = match norm.as_str() {
+        "ar" | "armor" => "armour",
+        "ev" | "evade" | "evade_chance" => "evasion",
+        "es" => "energy_shield",
+        "ehp" | "effective_hp" | "total_ehp" => "ehp",
+        "max_hit" | "worst_max_hit" => "max_hit",
+        "res" | "resist" | "resists" | "elemental_resistances" | "fire_res" | "cold_res"
+        | "light_res" | "lightning_res" => "resistances",
+        "res_cap" | "cap" => "resistance_cap",
+        "chaos_res" => "chaos_resistance",
+        "ci" => "chaos_inoculation",
+        "max_life" | "hp" => "life",
+        "ms" | "movement_speed" => "move_speed",
+        "iir" | "rarity" => "item_rarity",
+        "ilvl" | "ilv" => "item_level",
+        "q20" => "quality",
+        "runes" | "sockets" => "sockets_runes",
+        "tier" => "mod_tier",
+        "pre" => "prefix",
+        "suf" => "suffix",
+        "crit" => "crit_chance",
+        "crit_multi" | "crit_bonus" => "crit_damage",
+        "speed" | "aps" | "cast_speed" | "attack_speed" => "attack_cast_speed",
+        "sell" | "sell_threshold" => "sell_callout",
+        "instant" => "instant_buyout",
+        "fixer" | "price_fixers" => "price_fixer",
+        "q25" => "quick_sell",
+        "q50" => "fair_value",
+        "q75" => "patient_price",
+        "q25_q75" => "price_spread",
+        "vs" => "baseline_vs",
+        "stun" => "stun_threshold",
+        "ailment" => "ailment_threshold",
+        "chill" => "freeze",
+        "local" | "global" => "local_vs_global",
+        "more" | "increased" => "increased_vs_more",
+        "str" => "strength",
+        "dex" => "dexterity",
+        "int" => "intelligence",
+        "other" => return None,
+        s => s,
+    };
+    let trimmed = raw.trim();
+    GLOSSARY
+        .iter()
+        .find(|e| e.key == mapped || e.label.eq_ignore_ascii_case(trimmed))
+        .map(|e| e.key)
+}
+
+pub(crate) fn glossary_short_label(key: &str) -> &'static str {
+    let canon = canonical_glossary_key(key).unwrap_or(key);
+    GLOSSARY
+        .iter()
+        .find(|e| e.key == canon)
+        .map_or("Concept", |e| e.label)
+}
+
+/// Builds a full EU5 `RichTooltip` for any glossary keyword (used for nested drill-down).
+pub(crate) fn glossary_tooltip(key: &str) -> Option<RichTooltip> {
+    let canon = canonical_glossary_key(key)?;
+    let e = GLOSSARY.iter().find(|g| g.key == canon)?;
+    let mut tip = RichTooltip::new(e.label, e.category, e.summary)
+        .badge("PoE 2 Concept")
+        .section("In Practice", e.in_practice);
+    if let Some(n) = e.note {
+        tip = tip.note(n);
+    }
+    if let Some(w) = e.wiki {
+        tip = tip.wiki(w);
+    }
+    Some(tip)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 2. PRACTICAL MODIFIER EXPLAINER (60+ POE 2 AFFIX PATTERNS + WIKI LINKS)
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn slot_has_local_defenses(slot_or_class: &str) -> bool {
+    let l = slot_or_class.to_ascii_lowercase();
+    l.contains("helmet")
+        || l.contains("body")
+        || l.contains("armour")
+        || l.contains("glove")
+        || l.contains("boot")
+        || l.contains("shield")
+        || l.contains("buckler")
+        || l.contains("focus")
+        || l.contains("weapon 2")
+}
+
+fn slot_is_weapon(slot_or_class: &str) -> bool {
+    let l = slot_or_class.to_ascii_lowercase();
+    l.contains("weapon 1")
+        || l.contains("bow")
+        || l.contains("crossbow")
+        || l.contains("mace")
+        || l.contains("axe")
+        || l.contains("sword")
+        || l.contains("spear")
+        || l.contains("quarterstaff")
+        || l.contains("staff")
+        || l.contains("wand")
+        || l.contains("sceptre")
+        || l.contains("dagger")
+        || l.contains("claw")
+        || l.contains("flail")
+}
+
+/// Generates a plain-English EU5 tooltip explaining what an item modifier (`RankedAffix`
+/// or Trade search filter line) actually does in Path of Exile 2 combat and crafting.
+pub(crate) fn explain_modifier_line(
+    raw_text: &str,
+    affix_type: Option<&str>,
+    mod_tier: Option<u8>,
+    roll_pct: Option<u8>,
+    tag: Option<&str>,
+    slot_hint: Option<&str>,
+) -> RichTooltip {
+    let clean = raw_text.trim();
+    let lower = clean.to_ascii_lowercase();
+    let slot = slot_hint.unwrap_or("");
+    let is_armour_slot = slot_has_local_defenses(slot);
+    let is_weapon_slot = slot_is_weapon(slot);
+
+    let mut badge_parts: Vec<String> = Vec::new();
+    if let Some(kind) = affix_type {
+        let k = match kind {
+            "PRE" => "Prefix",
+            "SUF" => "Suffix",
+            "IMP" => "Implicit",
+            "ENC" => "Enchant",
+            "RUNE" => "Rune",
+            "CORR" => "Corrupted",
+            other if !other.is_empty() => other,
+            _ => "",
+        };
+        if !k.is_empty() {
+            badge_parts.push(k.to_string());
+        }
+    }
+    if let Some(t) = mod_tier {
+        badge_parts.push(format!("T{t}"));
+    }
+    if let Some(r) = roll_pct {
+        badge_parts.push(format!("{r}% roll"));
+    }
+    let badge = (!badge_parts.is_empty()).then(|| badge_parts.join(" · "));
+
+    let (title, summary, practice, note, wiki, kws): (
+        &str,
+        String,
+        String,
+        Option<String>,
+        Option<&'static str>,
+        Vec<&'static str>,
+    ) = if lower.contains("armour also applies to elemental")
+        || (lower.contains("armour") && lower.contains("elemental damage"))
+    {
+        (
+            "Armour Applies to Elemental Damage",
+            "Lets part of your [[armour]] reduce Fire, Cold, and Lightning hits AFTER your [[resistances]] apply.".into(),
+            "Because 75% resistance cuts the hit down first, your Armour mitigates the remaining damage much more strongly than against raw physical slams — a big boost to [[ele_max_hit]].".into(),
+            Some("One of the strongest endgame defensive rolls for Armour builds.".into()),
+            Some("https://www.poe2wiki.net/wiki/Armour"),
+            vec!["armour_vs_ele", "armour", "resistances", "ele_max_hit"],
+        )
+    } else if lower.contains("to level of all") || (lower.contains("to level of") && lower.contains("skill")) {
+        (
+            "+Level of Skills",
+            "Raises matching Gem Levels — usually **+10–15% more DPS per level** because base gem damage scales steeply.".into(),
+            "One of the strongest damage rolls on Weapons, Amulets, Helmets, Focuses, and Gloves. Also increases [[mana_cost]], so check your mana recovery.".into(),
+            Some("High +Skill Level items (+3/+4/+5) are among the most valuable rolls on Trade.".into()),
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["skill_level", "increased_vs_more", "mana_cost", "mana_loop"],
+        )
+    } else if lower.contains("minion") || lower.contains("allies in your presence") {
+        (
+            "Minion / Ally Modifier",
+            "Directly scales your minions (remember: normal player Attack/Spell damage mods do NOT apply to minions).".into(),
+            "Together with [[spirit]] and +Level of Minion Skills, these are the main DPS drivers for summoners ([[minion_damage]]).".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Minion"),
+            vec!["minion_damage", "spirit", "skill_level"],
+        )
+    } else if lower.contains("energy shield recharge") {
+        (
+            "Energy Shield Recharge",
+            "Shortens the delay before your [[energy_shield]] begins refilling (or speeds up how fast it fills).".into(),
+            "Cutting the wait time makes dodging between packs or boss swings feel noticeably safer.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Energy_Shield"),
+            vec!["es_recharge", "energy_shield"],
+        )
+    } else if lower.contains("armour break")
+        || lower.contains("break armour")
+        || (lower.contains("break") && lower.contains("armour"))
+    {
+        (
+            "Armour Break",
+            "Strips enemy Armour faster ([[armour_break]]). Fully Broken targets take +20% Physical damage and enable payoff combos.".into(),
+            "Core melee and crossbow bossing synergy.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Armour_Break"),
+            vec!["armour_break", "skill_combo"],
+        )
+    } else if lower.contains("regeneration") || lower.contains("regenerate") {
+        let is_mana = lower.contains("mana");
+        (
+            if is_mana { "Mana Regeneration" } else { "Life Regeneration" },
+            if is_mana {
+                "Restores [[mana]] steadily every second to sustain skills in longer boss fights ([[mana_loop]]).".into()
+            } else {
+                "Passively restores [[life]] every second ([[life_regen]]), countering DoTs and chip damage even while dodging.".into()
+            },
+            if is_mana {
+                "'% increased Mana Regeneration Rate' scales off your base regen, which grows with your Maximum Mana.".into()
+            } else {
+                "Keeps working between packs and during boss phases when [[leech]] is inactive.".into()
+            },
+            None,
+            Some(if is_mana {
+                "https://www.poe2wiki.net/wiki/Mana"
+            } else {
+                "https://www.poe2wiki.net/wiki/Life"
+            }),
+            if is_mana {
+                vec!["mana_loop", "mana", "mana_cost"]
+            } else {
+                vec!["life_regen", "life"]
+            },
+        )
+    } else if lower.contains("penetrates") || lower.contains("penetration") {
+        (
+            "Resistance Penetration",
+            "Ignores enemy Elemental Resistance down to 0% ([[penetration]]).".into(),
+            "Big gain against high-resist bosses; stops at 0% in PoE 2 (use [[exposure]] or Curses to go negative).".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Resistance"),
+            vec!["penetration", "exposure", "bossing_axis"],
+        )
+    } else if lower.contains("exposure") {
+        (
+            "Elemental Exposure",
+            "Applies or boosts [[exposure]], lowering enemy elemental resistances (and CAN push them below 0%).".into(),
+            "Scales both hit DPS and elemental [[dot|Ailment DoTs]] on bosses.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Exposure"),
+            vec!["exposure", "penetration"],
+        )
+    } else if (lower.contains("life") || lower.contains("mana") || lower.contains("energy shield"))
+        && (lower.contains("on hit")
+            || lower.contains("on kill")
+            || lower.contains("per enemy hit")
+            || lower.contains("per enemy killed"))
+    {
+        (
+            "Life / Mana on Hit or Kill",
+            "Instantly restores flat Life or Mana when you hit or kill monsters ([[life_on_hit]]).".into(),
+            "'On Kill' makes clearing maps smooth; 'On Hit' also heals you during single-target boss fights.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Life"),
+            vec!["life_on_hit", "mapping_axis", "bossing_axis"],
+        )
+    } else if lower.contains("maximum life") {
+        (
+            "Maximum Life",
+            "Adds to your [[life|Maximum Life]] pool, protecting against every damage type (Physical, Elemental, Chaos, and DoTs).".into(),
+            "Also raises your base [[stun_threshold]] automatically in PoE 2, making you harder to interrupt or stun-lock.".into(),
+            Some("Rarely wasted on any non-[[chaos_inoculation|CI]] character.".into()),
+            Some("https://www.poe2wiki.net/wiki/Life"),
+            vec!["life", "max_hit", "stun_threshold"],
+        )
+    } else if lower.contains("maximum energy shield") || lower.contains("increased energy shield") {
+        let local_txt = if is_armour_slot {
+            "On armour and focuses this is a [[local_vs_global|LOCAL]] mod — it boosts THIS item's base ES directly before your passive tree multiplies it."
+        } else {
+            "Adds to your character's [[energy_shield]] pool (then scaled by your passive tree % ES)."
+        };
+        (
+            "Energy Shield",
+            "Increases your rechargeable [[energy_shield]] barrier, directly raising your [[max_hit]] against one-shots.".into(),
+            format!("{local_txt} In PoE 2, Chaos damage deals **double damage** to Energy Shield unless you take [[chaos_inoculation]]."),
+            Some("Pair with [[es_recharge]] or Grim Feast / Ghost Dance so it refills quickly in combat.".into()),
+            Some("https://www.poe2wiki.net/wiki/Energy_Shield"),
+            vec!["energy_shield", "local_vs_global", "max_hit", "es_recharge"],
+        )
+    } else if lower.contains("to armour") || lower.contains("increased armour") {
+        let local_txt = if is_armour_slot {
+            "On this slot, flat and % Armour are [[local_vs_global|LOCAL]] — they boost THIS item's base Armour first before your passive tree scales it."
+        } else {
+            "Global Armour added to your character total — helps cut incoming Physical hit damage."
+        };
+        (
+            "Armour Rating",
+            "Raises your [[armour]], reducing incoming Physical hit damage from mobs and projectiles.".into(),
+            format!("{local_txt} Strong against swarms and medium hits; pair with [[life]] or [[block]] for giant boss slams."),
+            Some("Adding [[quality|Quality (Q20)]] multiplies local Armour even further.".into()),
+            Some("https://www.poe2wiki.net/wiki/Armour"),
+            vec!["armour", "local_vs_global", "pdr", "quality"],
+        )
+    } else if lower.contains("to evasion") || lower.contains("increased evasion") {
+        let local_txt = if is_armour_slot {
+            "On this slot, Evasion is [[local_vs_global|LOCAL]] — it boosts THIS item's base Evasion before your passive tree multiplies it."
+        } else {
+            "Global Evasion added to your character — raises your chance to dodge strikes and projectiles."
+        };
+        (
+            "Evasion Rating",
+            "Raises your [[evasion]] chance so enemy hits deal zero damage and inflict no ailments.".into(),
+            format!("{local_txt} Because Evasion does not raise [[max_hit]], keep enough [[life]] or [[energy_shield]] to survive the hit that gets through."),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Evasion"),
+            vec!["evasion", "local_vs_global", "ehp", "max_hit"],
+        )
+    } else if lower.contains("block chance") || lower.contains("chance to block") {
+        (
+            "Block Chance",
+            "Raises your [[block|Block Chance]] so your shield completely negates incoming attacks and spells.".into(),
+            "Each extra point gets stronger near the cap (50% → 75% cuts hits taken in half). Keep [[stun_threshold]] up so big blocked hits don't [[heavy_stun]] you.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Block"),
+            vec!["block", "heavy_stun", "stun_threshold", "ehp"],
+        )
+    } else if lower.contains("deflect") {
+        (
+            "Deflection",
+            "Improves your [[deflect|Deflection]] chance to take reduced damage from incoming hits.".into(),
+            "Compares your Deflection Rating against enemy Accuracy Rating, smoothing out incoming spike damage.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Deflection"),
+            vec!["deflect", "evasion", "ehp"],
+        )
+    } else if lower.contains("maximum") && lower.contains("resistance") {
+        (
+            "Maximum Resistance",
+            "Raises your [[resistance_cap]] above 75% — one of the strongest endgame defensive rolls available.".into(),
+            "Going from 75% to 78% max resist cuts elemental damage taken from 25% down to 22% (a true **12% less** damage taken from every hit and DoT of that element).".into(),
+            Some("Only helps once your uncapped resistance actually reaches the higher cap.".into()),
+            Some("https://www.poe2wiki.net/wiki/Resistance"),
+            vec!["resistance_cap", "resistances", "ele_max_hit"],
+        )
+    } else if lower.contains("chaos resistance") {
+        (
+            "Chaos Resistance",
+            "Reduces Chaos hit and Poison damage, patching the most common endgame [[weakest_vector]].".into(),
+            "Harder to roll than elemental resists — going from 0% to 50% Chaos Resist doubles your [[chaos_max_hit]].".into(),
+            Some("Only irrelevant if you run [[chaos_inoculation]].".into()),
+            Some("https://www.poe2wiki.net/wiki/Resistance"),
+            vec!["chaos_resistance", "chaos_max_hit", "chaos_inoculation"],
+        )
+    } else if lower.contains("all elemental resistances") {
+        (
+            "All Elemental Resistances",
+            "Adds Fire, Cold, and Lightning resistance at once — effectively 3× its number in total resist.".into(),
+            "A +15% All Res roll saves +45% total resistance in a single [[suffix]] slot, making [[resistance_cap]] and [[overcap]] much easier to hit.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Resistance"),
+            vec!["resistances", "resistance_cap", "overcap", "suffix"],
+        )
+    } else if lower.contains("fire resistance")
+        || lower.contains("cold resistance")
+        || lower.contains("lightning resistance")
+    {
+        let elem = if lower.contains("fire") {
+            "Fire"
+        } else if lower.contains("cold") {
+            "Cold"
+        } else {
+            "Lightning"
+        };
+        (
+            "Elemental Resistance",
+            format!("Reduces incoming {elem} hits and DoTs toward your 75% [[resistance_cap]]."),
+            "Every point closer to 75% matters more (65% → 75% cuts damage taken by **29%**). Extra points past 75% act as [[overcap]] against curses and [[exposure]].".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Resistance"),
+            vec!["resistances", "resistance_cap", "overcap", "ele_max_hit"],
+        )
+    } else if lower.contains("gain") && lower.contains("as extra") {
+        (
+            "Gain Damage as Extra",
+            "Adds bonus damage equal to a % of your base hit — behaves like a pure multiplicative [[extra_damage|MORE damage boost]].".into(),
+            "Creates a new chunk of Elemental/Chaos damage on top of your hit, and also lets physical skills trigger [[shock]], [[freeze]], or [[ignite]].".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Damage_conversion"),
+            vec!["extra_damage", "increased_vs_more", "shock", "freeze"],
+        )
+    } else if lower.contains("increased physical damage") {
+        let practice = if is_weapon_slot {
+            "[[local_vs_global|LOCAL]] weapon mod — multiplies THIS weapon's base Physical DPS before your passive tree, supports, and [[extra_damage]] scale it. The #1 roll on physical weapons."
+        } else {
+            "Global % increased Physical Damage — adds together with other '% increased' damage on your tree (see [[increased_vs_more]])."
+        };
+        (
+            "Physical Damage (%)",
+            "Increases Physical damage dealt by your hits and Physical ailments like [[bleed]].".into(),
+            practice.into(),
+            if is_weapon_slot {
+                Some("Stack with flat 'Adds Phys Damage' and [[quality|Q20 + Iron Runes]] for high weapon pDPS.".into())
+            } else {
+                None
+            },
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["local_vs_global", "increased_vs_more", "quality", "bleed"],
+        )
+    } else if lower.starts_with("adds ") && lower.contains("damage") {
+        let practice = if is_weapon_slot {
+            "[[local_vs_global|LOCAL]] base damage added straight onto this weapon BEFORE local % Phys and your passive tree multiply it."
+        } else {
+            "Global flat damage added to every matching Attack (or Spell) hit before your % increased and MORE multipliers apply — scales best with fast [[attack_cast_speed]]."
+        };
+        (
+            "Added Flat Damage",
+            "Adds flat base damage to your hits before multipliers are applied.".into(),
+            practice.into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["local_vs_global", "increased_vs_more", "attack_cast_speed"],
+        )
+    } else if lower.contains("spell damage") {
+        (
+            "Spell Damage",
+            "Increases hit damage of Spell skills (stacks additively with other '% increased' damage on your tree).".into(),
+            "Does not apply to Attacks, and does not affect [[minion_damage|Minions]] unless a passive specifically says so.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["increased_vs_more", "dps", "minion_damage"],
+        )
+    } else if lower.contains("elemental damage with attacks") {
+        (
+            "Elemental Damage with Attacks",
+            "Increases Fire, Cold, and Lightning damage dealt by Attack skills.".into(),
+            "Does not scale pure Physical damage or Spells — best when your weapon has high elemental damage or your skill converts Physical to Elemental.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["increased_vs_more", "extra_damage", "dps"],
+        )
+    } else if lower.contains("attack speed") || lower.contains("cast speed") || lower.contains("skill speed") {
+        let is_atk = lower.contains("attack speed");
+        let local_note = if is_atk && is_weapon_slot {
+            "On a weapon, Attack Speed is [[local_vs_global|LOCAL]] — it multiplies this weapon's base Attacks/sec BEFORE global Attack Speed, acting like a true MORE DPS multiplier."
+        } else {
+            "Raises [[attack_cast_speed]], speeding up animations so you spend less time locked in place."
+        };
+        (
+            "Attack / Cast / Skill Speed",
+            "Lets you use skills faster — raising DPS, responsiveness, and [[life_on_hit]]/[[leech]] frequency.".into(),
+            format!("{local_note} Faster casting also spends [[mana_cost|Mana]] faster, so keep an eye on your [[mana_loop]]."),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["attack_cast_speed", "local_vs_global", "mana_loop"],
+        )
+    } else if lower.contains("critical hit chance") || lower.contains("critical strike chance") {
+        let local_note = if is_weapon_slot && !lower.contains("spell") {
+            "On a weapon, Critical Hit Chance is [[local_vs_global|LOCAL]] — it raises the weapon's BASE crit before your entire passive tree multiplies it."
+        } else {
+            "Multiplies your skill or weapon's base [[crit_chance]] — best on builds already investing in [[crit_damage]]."
+        };
+        (
+            "Critical Hit Chance",
+            "Makes your hits land Critical Strikes more often for multiplied damage.".into(),
+            local_note.into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Critical_hit"),
+            vec!["crit_chance", "crit_damage", "local_vs_global"],
+        )
+    } else if lower.contains("critical damage bonus") || lower.contains("critical strike multiplier") {
+        (
+            "Critical Damage Bonus",
+            "Makes every Critical Hit deal more damage (adds onto your base +100% [[crit_damage]] bonus).".into(),
+            "One of the best late-game damage scalers once [[crit_chance]] hits ~35%+; little value on non-crit builds.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Critical_hit"),
+            vec!["crit_damage", "crit_chance", "increased_vs_more"],
+        )
+    } else if lower.contains("movement speed") {
+        (
+            "Movement Speed",
+            "Speeds up your walking, running, AND dodge roll speed.".into(),
+            "Boots are the main source (+25% to +35% is the endgame target). Almost everyone filters boots by [[move_speed]] first.".into(),
+            Some("Rare boots without Movement Speed rarely sell well.".into()),
+            Some("https://www.poe2wiki.net/wiki/Movement_speed"),
+            vec!["move_speed", "mapping_axis"],
+        )
+    } else if lower.contains("spirit") {
+        (
+            "Spirit",
+            "Expands your [[spirit]] pool so you can run more persistent Auras, Heralds, Meta gems, or Minions.".into(),
+            "Only rolls on a few slots (Body Armour, Amulet, Sceptre, select Uniques), so high Spirit rolls are always valuable.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Spirit"),
+            vec!["spirit", "minion_damage"],
+        )
+    } else if lower.contains("stun threshold") {
+        (
+            "Stun Threshold",
+            "Raises your [[stun_threshold]] so enemy hits and blocked blows are less likely to interrupt or stun-lock you.".into(),
+            "Your base Stun Threshold equals your Max Life, so flat Stun Threshold is especially valuable for [[energy_shield]] and [[block|Shield]] builds.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Stun"),
+            vec!["stun_threshold", "heavy_stun", "block"],
+        )
+    } else if lower.contains("ailment threshold") {
+        (
+            "Ailment Threshold",
+            "Makes it harder for enemies to [[freeze]], [[shock]], or [[ignite]] you.".into(),
+            "Helps prevent freeze-locks and +20% Shock damage amplification in tough maps.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Ailment"),
+            vec!["ailment_threshold", "freeze", "shock"],
+        )
+    } else if lower.contains("accuracy") {
+        (
+            "Accuracy Rating",
+            "Raises Attack [[hit_chance]] and helps confirm Critical Hits (which roll Accuracy twice).".into(),
+            "Ranged attacks lose Accuracy over distance in PoE 2 — flat Accuracy fixes sub-95% Hit Chance quickly.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Accuracy"),
+            vec!["accuracy", "hit_chance", "crit_chance"],
+        )
+    } else if lower.contains("leech") {
+        (
+            "Life / Mana Leech",
+            "Restores Life or Mana over time as a % of damage dealt by matching hits ([[leech]]).".into(),
+            "Check the exact damage type: 'Physical Attack Damage Leeched' only works on the Physical part of Attack hits — it gives zero leech to Spells or 100%-elemental skills.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Leech"),
+            vec!["leech", "mana_loop"],
+        )
+    } else if lower.contains("recouped") || lower.contains("recoup") {
+        (
+            "Damage Recouped",
+            "Restores a % of hit damage you take back as Life or Mana over 8 seconds ([[recoup]]).".into(),
+            "Stacks per hit and keeps ticking even at full life — great against rapid packs and sustained hits (does not trigger on DoTs).".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Recoup"),
+            vec!["recoup", "life"],
+        )
+    } else if lower.contains("rarity of items found") {
+        (
+            "Item Rarity (IIR)",
+            "Upgrades gear drop rarity AND improves higher-tier currency drops in PoE 2 ([[item_rarity]]).".into(),
+            "Nice bonus once your [[resistances]] are capped and clear speed feels good — popular on endgame farming rings, amulets, and helmets.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Rarity"),
+            vec!["item_rarity", "mapping_axis"],
+        )
+    } else if lower.contains("charm slot") {
+        (
+            "Charm Slots",
+            "Lets you equip more reactive Charms at once (Freeze, Stun, Bleed, or Rarity charms).".into(),
+            "Belts with 2 or 3 [[charm_slots]] are rare and much more valuable than 1-slot belts.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Charm"),
+            vec!["charm_slots"],
+        )
+    } else if lower.contains("all attributes")
+        || lower.contains("to strength")
+        || lower.contains("to dexterity")
+        || lower.contains("to intelligence")
+    {
+        (
+            "Attribute Bonus",
+            "Helps meet gear/gem requirements AND gives free base stats: STR = +2 [[life]], DEX = +5 [[accuracy]], INT = +2 [[mana]].".into(),
+            "Frees up attribute travel nodes on your passive tree and scales attribute-stacking builds ([[attributes]]).".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Attribute"),
+            vec!["attributes", "strength", "dexterity", "intelligence"],
+        )
+    } else if lower.contains("maximum mana") {
+        (
+            "Maximum Mana",
+            "Expands your [[mana]] pool and automatically raises your base Mana Regeneration rate.".into(),
+            "Useful for casters, high-[[skill_level]] skills, and Archmage / Mind over Matter setups.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Mana"),
+            vec!["mana", "mana_loop", "intelligence"],
+        )
+    } else if lower.contains("mana cost") || lower.contains("cost efficiency") {
+        (
+            "Mana Cost Reduction",
+            "Lowers the [[mana_cost]] spent per cast or attack, taking pressure off your [[mana_loop]].".into(),
+            "Especially helpful on fast skills or high +Skill Level setups that burn through mana.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Mana"),
+            vec!["mana_cost", "mana_loop"],
+        )
+    } else if lower.contains("area of effect") {
+        (
+            "Area of Effect",
+            "Enlarges your skill's hit zone ([[aoe]]), clearing more monsters per cast and helping explosions overlap.".into(),
+            "Great for [[mapping_axis|Mapping]] speed and slam/nova/fissure skills.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Area_of_effect"),
+            vec!["aoe", "mapping_axis"],
+        )
+    } else if lower.contains("presence") {
+        (
+            "Presence Area",
+            "Expands your [[presence|Presence Radius]] (default 4m), extending aura/minion buffs and enemy-in-Presence debuffs.".into(),
+            "Handy for Minion/Sceptre builds and close-range debuff setups.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Distance"),
+            vec!["presence", "minion_damage"],
+        )
+    } else if lower.contains("stun buildup") || lower.contains("stun duration") {
+        (
+            "Heavy Stun Buildup",
+            "Fills enemy [[heavy_stun]] stagger bars faster so bosses drop to the ground for free damage windows.".into(),
+            "Pairs well with big [[average_hit]] slams and Boneshatter / Hammer of the Gods payoffs.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Stun"),
+            vec!["heavy_stun", "average_hit"],
+        )
+    } else if lower.contains("thorns") {
+        (
+            "Thorns Retaliation",
+            "Deals damage back to enemies that hit you with a melee attack ([[thorns]]).".into(),
+            "Not scaled by attack or spell damage — only valuable on dedicated Thorns builds.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Thorns"),
+            vec!["thorns", "block"],
+        )
+    } else if lower.contains("light radius") {
+        (
+            "Light Radius",
+            "Widens light spread in dark areas ([[light_radius]]); mostly visual comfort unless your build specifically scales off it.".into(),
+            "Usually a low-impact affix slot on rare gear.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Light_Radius"),
+            vec!["light_radius"],
+        )
+    } else if lower.contains("reduced attribute requirements") {
+        (
+            "Reduced Attribute Requirements",
+            "Lowers the STR/DEX/INT needed to equip THIS item.".into(),
+            "Handy when you're slightly short on an attribute for a high-level base, though it occupies a [[suffix]] slot.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Attribute"),
+            vec!["attributes", "suffix"],
+        )
+    } else if lower.contains("unwavering stance") {
+        (
+            "Unwavering Stance (Keystone)",
+            "Makes you completely immune to Stun, at the cost of never being able to Evade attacks.".into(),
+            "Great for Armour and Block builds that aren't relying on [[evasion]] anyway ([[keystone]]).".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Stun"),
+            vec!["keystone", "stun_threshold", "evasion"],
+        )
+    } else if lower.contains("grants skill:") {
+        (
+            "Item-Granted Skill",
+            "Gives you a built-in skill while equipped without needing a separate skill gem.".into(),
+            "Open your Skills panel in-game — its level scales with [[item_level]] and you can link Support Gems to it.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Item"),
+            vec!["item_level", "skill_combo"],
+        )
+    } else if lower.contains("ignite") || lower.contains("burning") {
+        (
+            "Ignite / Burning Modifier",
+            "Helps apply [[ignite]] more reliably or boosts its Fire Damage over Time.".into(),
+            "Best on high-[[average_hit]] Fire skills; little value if your skill doesn't deal Fire damage.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Ignite"),
+            vec!["ignite", "dot", "average_hit"],
+        )
+    } else if lower.contains("bleed") {
+        (
+            "Bleed Modifier",
+            "Boosts [[bleed]] chance or Physical DoT damage (ignores enemy Armour).".into(),
+            "Scales from single-hit Physical [[average_hit]] and deals bonus damage when targets move or Bleed is Aggravated.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Bleeding"),
+            vec!["bleed", "dot", "average_hit"],
+        )
+    } else if lower.contains("poison") {
+        (
+            "Poison Modifier",
+            "Boosts [[poison]] chance or Chaos DoT damage — unlike Ignite and Bleed, Poison stacks.".into(),
+            "Inflicted by Physical and Chaos hits; scales well with fast hits plus extra stack limits.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Poison"),
+            vec!["poison", "dot"],
+        )
+    } else if lower.contains("shock") {
+        (
+            "Shock Modifier",
+            "Applies [[shock]] more easily or increases its damage amplification (base +20% increased damage taken by enemies).".into(),
+            "Strong universal boss DPS multiplier.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Shock"),
+            vec!["shock", "bossing_axis"],
+        )
+    } else if lower.contains("freeze") || lower.contains("chill") {
+        (
+            "Freeze / Chill Modifier",
+            "Fills Cold [[freeze|Freeze & Chill]] buildup faster, slowing and locking down dangerous monsters and bosses.".into(),
+            "Works as both defense and safe burst setup.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Freeze"),
+            vec!["freeze", "ailment_threshold"],
+        )
+    } else if lower.contains("electrocute") {
+        (
+            "Electrocute Modifier",
+            "Builds [[electrocute]] faster on Lightning hits to immobilize enemies in place.".into(),
+            "Gives Lightning builds safe stun windows on rares and bosses.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Electrocute"),
+            vec!["electrocute", "shock"],
+        )
+    } else if lower.contains("projectile") || lower.contains("pierce") || lower.contains("chain") || lower.contains("fork") {
+        (
+            "Projectile Behavior",
+            "Improves how projectiles hit multiple targets — big boost to [[mapping_axis|Mapping]] clear speed.".into(),
+            "Extra projectiles, Chain, Fork, and Pierce multiply pack coverage; check if your skill can also shotgun/overlap on bosses.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["mapping_axis", "dps"],
+        )
+    } else if lower.contains("cooldown") {
+        (
+            "Cooldown Recovery",
+            "Shortens the wait on cooldown skills (big nukes, warcries, guard and travel skills).".into(),
+            "Raises uptime on burst payoffs and defensive cooldowns in boss fights.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["skill_combo", "bossing_axis"],
+        )
+    } else if lower == "armour" {
+        (
+            "Armour Rating (Base Filter)",
+            "Matches comparable armour pieces with at least this total [[armour]] rating.".into(),
+            "Total Armour on the item already includes its local flat/+% Armour rolls, Quality, and Iron Runes.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Armour"),
+            vec!["armour", "quality", "local_vs_global"],
+        )
+    } else if lower == "evasion" || lower == "evasion rating" {
+        (
+            "Evasion Rating (Base Filter)",
+            "Matches comparable armour pieces with at least this total [[evasion]] rating.".into(),
+            "Total Evasion on the item already includes its local Evasion rolls and Quality.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Evasion"),
+            vec!["evasion", "quality", "local_vs_global"],
+        )
+    } else if lower == "energy shield" {
+        (
+            "Energy Shield (Base Filter)",
+            "Matches comparable armour or focus items with at least this total [[energy_shield]].".into(),
+            "Total Energy Shield on the item already includes local flat/+% ES rolls and Quality.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Energy_Shield"),
+            vec!["energy_shield", "quality", "local_vs_global"],
+        )
+    } else if lower == "physical dps" || lower == "elemental dps" || lower == "dps" {
+        (
+            "Weapon DPS (Base Filter)",
+            "Matches comparable weapons with at least this total hit damage per second ([[dps]]).".into(),
+            "Weapon DPS combines local flat damage, % damage, and attack speed — the main price driver on attack weapons.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Weapon"),
+            vec!["dps", "attack_cast_speed", "quality"],
+        )
+    } else if lower == "attacks per second" {
+        (
+            "Attacks per Second (Base Filter)",
+            "Matches comparable weapons with at least this base attack speed ([[attack_cast_speed]]).".into(),
+            "Faster base attack speed multiplies both weapon DPS and skill feel.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Attack"),
+            vec!["attack_cast_speed", "dps"],
+        )
+    } else if lower == "item level" {
+        (
+            "Item Level (Base Filter)",
+            "Matches items with at least this [[item_level]], which gates the highest modifier tiers an item can roll.".into(),
+            "Higher Item Level bases (iLv 79–82+) command a major premium for endgame crafting.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Item_level"),
+            vec!["item_level", "mod_tier"],
+        )
+    } else if lower == "spirit" {
+        (
+            "Spirit (Base Filter)",
+            "Matches items providing at least this much [[spirit]] for persistent buffs, auras, and minions.".into(),
+            "Spirit is scarce on gear (body armour, amulets, sceptres) and strongly drives trade price.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Spirit"),
+            vec!["spirit", "minion_damage"],
+        )
+    } else if lower.contains("total elemental resistance") {
+        (
+            "Total Elemental Resistance (Pseudo Filter)",
+            "Combines all Fire, Cold, and Lightning resistances on the item into one Trade2 search sum ([[resistances]]).".into(),
+            "Lets you find equivalent resistance pieces without forcing the exact same element combination.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Resistance"),
+            vec!["resistances", "resistance_cap", "overcap"],
+        )
+    } else if lower.contains("total attributes") {
+        (
+            "Total Attributes (Pseudo Filter)",
+            "Combines Strength, Dexterity, and Intelligence rolls on the item into one Trade2 search sum ([[attributes]]).".into(),
+            "Helps price stat-heavy rings and amulets without locking the search to one specific attribute.".into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Attribute"),
+            vec!["attributes", "strength", "dexterity", "intelligence"],
+        )
+    } else {
+        let local_hint = if is_weapon_slot || is_armour_slot {
+            "Check whether this changes the item's top base stats ([[local_vs_global|Local]]) or scales your whole character (Global) — PoB 2 has already simulated its exact impact in the KPI numbers above."
+        } else {
+            "Applies globally while equipped — PoB 2 has already simulated its exact DPS and survival impact in the KPI strip above."
+        };
+        (
+            "Item Modifier",
+            format!("Item effect: \"{clean}\"."),
+            local_hint.into(),
+            None,
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            vec!["local_vs_global", "increased_vs_more"],
+        )
+    };
+
+    let mut tip = RichTooltip::new(title, "modifier", summary)
+        .section("Exact Mod Line", clean)
+        .section("In Practice", practice)
+        .keywords(&kws);
+
+    if let Some(w) = wiki {
+        tip = tip.wiki(w);
+    }
+    if let Some(b) = badge {
+        tip = tip.badge(b);
+    }
+    if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+        let tag_meaning = match t {
+            "Pinned" => "Matches one of your profile's [[pinned_stat|Pinned Stats]].",
+            "Guide" => "Matches a target affix from your [[build_guide|Linked Build Guide]].",
+            "Unique" => "Signature [[unique_item|Unique]] effect that Rare items cannot roll.",
+            "Core" => "Core high-impact stat for this equipment slot.",
+            "Fixes Res" => "Helps patch an uncapped elemental resistance toward 75% [[resistance_cap]].",
+            _ => "Flagged as a notable affix for this item.",
+        };
+        tip = tip.section("Why It's Highlighted", format!("{t} — {tag_meaning}"));
+    }
+    if mod_tier.is_some() || roll_pct.is_some() {
+        let mut qparts = Vec::new();
+        if let Some(t) = mod_tier {
+            qparts.push(format!("[[mod_tier|Tier T{t}]] (T1 is best)"));
+        }
+        if let Some(r) = roll_pct {
+            qparts.push(format!("[[roll_pct|{r}% roll]] inside this tier's range"));
+        }
+        tip = tip.section("Roll Quality", qparts.join(" · "));
+    }
+    if let Some(n) = note {
+        tip = tip.note(n);
+    }
+    tip
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 3. DYNAMIC CONTEXT-AWARE TOOLTIP BUILDERS (FULL HUD COVERAGE)
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub(crate) fn explain_affix(af: &RankedAffix, slot_hint: Option<&str>) -> RichTooltip {
+    explain_modifier_line(
+        &af.text,
+        Some(af.affix_type.as_str()),
+        af.mod_tier,
+        af.roll_pct,
+        if af.tag.is_empty() {
+            None
+        } else {
+            Some(af.tag.as_str())
+        },
+        slot_hint,
+    )
+}
+
+/// Practical guide to what stats usually matter most on a given PoE 2 slot/category badge.
+pub(crate) fn explain_slot_badge(slot_label: &str) -> RichTooltip {
+    let up = slot_label.trim();
+    let low = up.to_ascii_lowercase();
+    let (summary, look_for, kws): (&str, &str, &[&'static str]) = if low.contains("waystone") {
+        (
+            "Endgame Atlas map item slotted into the Map Device ([[waystone]]).",
+            "Watch for BRICK mods against your build, then prioritize Pack Size, Item Rarity, and Waystone Drop %.",
+            &["waystone", "item_rarity"],
+        )
+    } else if low.contains("helmet") {
+        (
+            "Helmet slot — primary defense base plus key utility/minion rolls.",
+            "Look for high local [[armour]]/[[evasion]]/[[energy_shield]], [[life]], [[resistances]], [[item_rarity]], or +Level of Minion Skills.",
+            &["life", "resistances", "local_vs_global"],
+        )
+    } else if low.contains("body") {
+        (
+            "Body Armour slot — your largest single source of base defense and [[spirit]].",
+            "Look for big local [[armour]]/[[evasion]]/[[energy_shield]], high [[life]], [[spirit]], [[armour_vs_ele]], and [[resistances]].",
+            &["spirit", "armour", "energy_shield", "life"],
+        )
+    } else if low.contains("boot") {
+        (
+            "Boots slot — the main home of [[move_speed]] in PoE 2.",
+            "Prioritize +25–35% [[move_speed]] first, then [[life]]/[[energy_shield]], [[resistances]], and local defenses.",
+            &["move_speed", "life", "resistances"],
+        )
+    } else if low.contains("glove") {
+        (
+            "Gloves slot — hybrid offense and defense slot.",
+            "Look for flat Added Damage to Attacks, [[attack_cast_speed|Attack Speed]], [[accuracy]], +Melee Skill Levels, [[life]], and [[resistances]].",
+            &["attack_cast_speed", "accuracy", "skill_level", "life"],
+        )
+    } else if low.contains("belt") {
+        (
+            "Belt slot — pure survival, flasks, and [[charm_slots]].",
+            "Look for 2–3 [[charm_slots]], high [[life]], [[resistances]]/[[chaos_resistance]], [[strength]], and flask/stun mods.",
+            &["charm_slots", "life", "chaos_resistance"],
+        )
+    } else if low.contains("ring") {
+        (
+            "Ring slot (you wear two) — flexible filler for damage, resists, and attributes.",
+            "Look for flat Added Damage, [[life]]/[[mana]], big [[resistances]], [[attributes]], [[item_rarity]], or [[leech]].",
+            &["resistances", "life", "attributes", "item_rarity"],
+        )
+    } else if low.contains("amulet") {
+        (
+            "Amulet slot — one of the highest-impact slots for scaling a build.",
+            "Look for [[skill_level|+Level of Skills]], [[spirit]], [[life]]/[[energy_shield]], [[crit_chance]]/[[crit_damage]], [[attributes]], plus an Instilled [[notable]].",
+            &["skill_level", "spirit", "notable"],
+        )
+    } else if low.contains("weapon 2") || low.contains("shield") || low.contains("focus") || low.contains("quiver") {
+        (
+            "Off-hand slot (Shield, Buckler, Focus, Quiver, or dual-wield weapon).",
+            "Shields want [[block]], local [[armour]]/[[energy_shield]], [[life]], and [[resistances]]. Focuses want +Spell Levels, Spell/Cast Speed, and ES. Quivers want flat Damage, Bow Damage, Speed, Crit, and +Projectile Levels.",
+            &["block", "skill_level", "local_vs_global"],
+        )
+    } else if low.contains("weapon") {
+        (
+            "Main weapon slot — usually the #1 driver of your build's [[combo_dps]].",
+            "Attack weapons want high local % Phys + flat Damage + local Attack Speed + Crit (and [[quality|Q20 + Iron Runes]]). Caster weapons want [[skill_level|+Skill Levels]], [[extra_damage]], Spell Damage, and Cast Speed.",
+            &["local_vs_global", "skill_level", "extra_damage", "quality"],
+        )
+    } else {
+        (
+            "Item slot or market category detected from your clipboard copy.",
+            "Hover any KPI, stat row, or affix below to see what it does in PoE 2.",
+            &["verdict_tiers", "fair_value"],
+        )
+    };
+    RichTooltip::new(format!("Slot: {up}"), "build", summary)
+        .section("What Usually Matters Here", look_for)
+        .keywords(kws)
+}
+
+pub(crate) fn explain_subtitle(sub_text: &str, is_vs_diff: bool, is_price_only: bool) -> RichTooltip {
+    if is_vs_diff {
+        RichTooltip::new(
+            "Comparing Item B vs Pinned Baseline A",
+            "control",
+            "All numbers below show **B minus A** (positive means this item beats your pinned Baseline A, negative means Baseline A is stronger).",
+        )
+        .section("Active Comparison", sub_text)
+        .note("Click VS ★ in the top bar anytime to switch back to comparing against your equipped gear.")
+        .keywords(&["baseline_vs"])
+    } else if is_price_only {
+        RichTooltip::new(
+            "Market Quote Source",
+            "pricing",
+            "Shows which data source produced this valuation, 7-day price trend, and the live [[divine_exalt_rate]].",
+        )
+        .section("Details", sub_text)
+        .keywords(&["fair_value", "divine_exalt_rate"])
+    } else {
+        RichTooltip::new(
+            "Comparison Baseline (Equipped Item)",
+            "build",
+            "Shows the exact item currently equipped in your Path of Building 2 build that this swap would replace.",
+        )
+        .section("Replacing", sub_text)
+        .note("If your in-game gear changed recently, click Sync in the top bar to refresh PoB 2.")
+        .keywords(&["hud_sync", "baseline_vs"])
+    }
+}
+
+pub(crate) fn explain_footer(res: &ComparisonResult) -> RichTooltip {
+    if res.price_only {
+        return RichTooltip::new(
+            "Market Overlay Status",
+            "control",
+            "Shows the active trade league and live [[divine_exalt_rate]] used for price conversions.",
+        )
+        .note("Drag the top grip to move, drag the bottom-right corner (or Ctrl + Scroll) to zoom.")
+        .keywords(&["divine_exalt_rate", "hud_move", "hud_scale"]);
+    }
+    let class_lbl = match res.character.ascend_class_name.as_deref() {
+        Some(a) if !a.is_empty() && a != "None" => a,
+        _ => &res.character.class_name,
+    };
+    let mut tip = RichTooltip::new(
+        "Active PoB 2 Build & Timing",
+        "build",
+        format!(
+            "Simulating against **{}** (Lv {} {}) using the **{}** scoring preset ({:.0} ms eval).",
+            res.build_name, res.character.level, class_lbl, res.preset_name, res.elapsed_ms
+        ),
+    )
+    .section(
+        "Scoring Presets",
+        "balanced = all-rounder · tank = favors EHP/Max Hit/Resists · dps = favors raw damage · speed = favors Move Speed & clear. Change with: poe2-pob-overlay preset <name>.",
+    )
+    .keywords(&["hud_sync", "verdict_tiers"]);
+    if !res.sync_info.last_sync_status.is_empty() {
+        tip = tip.note(format!("Sync status: {}", res.sync_info.last_sync_status));
+    }
+    tip
+}
+
+pub(crate) fn explain_section_header(title: &str) -> RichTooltip {
+    let up = title.to_ascii_uppercase();
+    if up.contains("KEY CHANGES") {
+        RichTooltip::new(
+            "Key Stat Changes",
+            "stat",
+            "The top stat deltas outside the 4 hero KPIs, ordered by impact (broken caps, Move Speed, Life, Resists, Hit Chance, Speed, Crit).",
+        )
+        .note("Hover any stat pair to learn what it does in PoE 2.")
+        .keywords(&["resistance_cap", "move_speed", "life"])
+    } else if up.contains("LINKED BUILD GUIDE") || up.contains("TARGET AFFIXES") {
+        RichTooltip::new(
+            "Linked Build Guide Targets",
+            "build",
+            "Compares this item and your character against the target affixes, passives, and gems of your linked guide stage.",
+        )
+        .keywords(&["build_guide", "pinned_stat"])
+    } else if up.contains("AFFIX") {
+        RichTooltip::new(
+            "Item Affixes Ranked By Importance",
+            "modifier",
+            "Every modifier on this item sorted from most important to least important for your build. Color = importance (amber > gold > blue > grey); PRE/SUF = [[prefix]] or [[suffix]].",
+        )
+        .note("Hover ANY modifier line to see what it practically does in combat and crafting.")
+        .keywords(&["prefix", "suffix", "mod_tier", "roll_pct"])
+    } else if up.contains("SKILLS & COMBO") {
+        RichTooltip::new(
+            "Per-Skill & Rotation DPS",
+            "offense",
+            "Shows how equipping this item changes each active skill in your PoB 2 rotation individually (★ = main skill).",
+        )
+        .keywords(&["combo_dps", "dps", "dot"])
+    } else if up.contains("DEFENSES") {
+        RichTooltip::new(
+            "Defenses, Resistances & Key Stats",
+            "defense",
+            "Every defensive, resistance, recovery, and attribute stat that changed with this swap.",
+        )
+        .keywords(&["ehp", "max_hit", "resistances", "overcap"])
+    } else if up.contains("PRICE DISTRIBUTION") {
+        glossary_tooltip("histogram").unwrap()
+    } else if up.contains("SEARCH CRITERIA") {
+        RichTooltip::new(
+            "Trade Search Modifiers",
+            "pricing",
+            "Controls which modifiers and minimum rolls are queried on PoE 2 Trade. Shows top 2 active filters by default — click Edit all to expand every mod.",
+        )
+        .note("Uncheck 1–2 niche mods or drop Roll % to 65% if a search finds too few comps.")
+        .keywords(&["roll_floor", "same_base"])
+    } else if up.contains("COMPARABLE") {
+        RichTooltip::new(
+            "Top Comparable Listings",
+            "pricing",
+            "Real live PoE 2 Trade listings closest to your item. Dimmed red rows were automatically excluded as outliers or suspected [[price_fixer]] bait.",
+        )
+        .keywords(&["comp_similarity", "instant_buyout", "price_fixer"])
+    } else if up.contains("ARCHETYPE") {
+        RichTooltip::new(
+            "Detected PoE 2 Build Archetype",
+            "build",
+            "Matches your equipped skills, ascendancy, keystones, and uniques against 35 live endgame archetypes to surface missing combos and optimization tips.",
+        )
+        .keywords(&["skill_combo", "weapon_set_swap"])
+    } else if up.contains("COMBO MATRIX") {
+        glossary_tooltip("skill_combo").unwrap()
+    } else if up.contains("WEAPON SET") {
+        glossary_tooltip("weapon_set_swap").unwrap()
+    } else if up.contains("WAYSTONE") {
+        glossary_tooltip("waystone").unwrap()
+    } else if up.contains("PASSIVE NODES") {
+        RichTooltip::new(
+            "Next Passive Tree Nodes",
+            "build",
+            "Next unallocated passive nodes from your [[build_guide|Linked Build Guide]] for the active progression stage.",
+        )
+        .keywords(&["keystone", "notable", "build_guide"])
+    } else if up.contains("CHECKLIST") {
+        RichTooltip::new(
+            "Skill & Support Gem Checklist",
+            "build",
+            "Checks which active skills (✓) and Support Gems from your linked guide are already socketed on your character.",
+        )
+        .keywords(&["build_guide", "skill_combo"])
+    } else if up.contains("NOTES") {
+        RichTooltip::new(
+            "PoB 2 Evaluation Notes",
+            "build",
+            "Plain-English takeaways summarizing the biggest gains, losses, and caveats found when simulating this swap.",
+        )
+        .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"])
+    } else if up.contains("OFFENSE") {
+        RichTooltip::new(
+            "Offense & Skill Mechanics",
+            "offense",
+            "Full Path of Building 2 offensive stats for your active skill — DPS, Average Hit, DoTs, Speed, Hit Chance, Crit, AoE, and Mana Cost.",
+        )
+        .keywords(&["dps", "average_hit", "attack_cast_speed", "hit_chance", "crit_chance"])
+    } else if up.contains("POOLS") {
+        RichTooltip::new(
+            "Health & Resource Pools",
+            "defense",
+            "Your Life, Energy Shield, Mana, and Spirit totals before and after equipping this item.",
+        )
+        .keywords(&["life", "energy_shield", "mana", "spirit"])
+    } else if up.contains("MITIGATION") {
+        RichTooltip::new(
+            "Mitigation, Max Hits & Thresholds",
+            "defense",
+            "Your EHP, all 5 single-hit survival caps (Phys, Fire, Cold, Lightning, Chaos), Armour, Evasion, Block, and Stun/Ailment thresholds.",
+        )
+        .keywords(&["ehp", "max_hit", "armour", "evasion", "block", "stun_threshold"])
+    } else if up.contains("RESISTANCES") {
+        RichTooltip::new(
+            "Resistances & Recovery",
+            "defense",
+            "Your capped resistances with (+overcap) buffer alongside Life and Mana regeneration, leech, on-hit, and recoup.",
+        )
+        .keywords(&["resistances", "overcap", "life_regen", "leech", "recoup"])
+    } else if up.contains("ATTRIBUTES") {
+        RichTooltip::new(
+            "Attributes & Utility",
+            "stat",
+            "Strength, Dexterity, and Intelligence compared against your build's requirements, plus Move Speed, Light Radius, Item Rarity, and Presence.",
+        )
+        .keywords(&["attributes", "move_speed", "item_rarity", "presence"])
+    } else if up.contains("AOE CLEAR") {
+        RichTooltip::new(
+            "AoE Clear Optimization",
+            "offense",
+            "Practical ways to speed up pack clearing and map smoothness for your detected PoE 2 archetype.",
+        )
+        .keywords(&["mapping_axis", "aoe", "move_speed"])
+    } else if up.contains("SINGLE-TARGET") {
+        RichTooltip::new(
+            "Single-Target Bossing Tips",
+            "offense",
+            "Practical ways to raise pinnacle and map boss DPS for your detected archetype.",
+        )
+        .keywords(&["bossing_axis", "skill_combo", "exposure"])
+    } else if up.contains("DEFENSE & SUSTAIN") {
+        RichTooltip::new(
+            "Defense & Sustain Tips",
+            "defense",
+            "Survivability and recovery checks tailored to your detected archetype's defense layers.",
+        )
+        .keywords(&["tankiness_axis", "max_hit", "mana_loop"])
+    } else if up.contains("QUERYING MOD FILTERS") {
+        RichTooltip::new(
+            "Active Trade Search Filters",
+            "pricing",
+            "The modifiers currently being sent to PoE 2 Trade to find comparable listings.",
+        )
+        .keywords(&["roll_floor", "same_base"])
+    } else {
+        RichTooltip::new(
+            title,
+            "stat",
+            "Hover any row inside this section for a practical PoE 2 explanation.",
+        )
+    }
+}
+
+/// Plain-English explanation of the compact verdict action hint (`equip now`, `stash for later`,
+/// `worth a look`, `vendor`, `skip`, `reroll`, `B beats A`, etc.).
+pub(crate) fn explain_verdict_hint(hint: &str) -> RichTooltip {
+    let clean = hint.trim();
+    let lower = clean.to_ascii_lowercase();
+    let (title, summary, kws): (&str, String, &[&'static str]) = match lower.as_str() {
+        "equip now" => (
+            "Recommended Action: Equip",
+            "PoB 2 projects a clear overall upgrade for your active character. Click Equip to update your local PoB build once you swap it in-game.".into(),
+            &["verdict_tiers", "combo_dps", "ehp"],
+        ),
+        "stash for later" => (
+            "Recommended Action: Stash For Later",
+            "This item beats your current gear once you meet its level or attribute requirement. Stash it instead of vendoring or selling it cheap.".into(),
+            &["verdict_tiers", "attributes"],
+        ),
+        "worth a look" => (
+            "Recommended Action: Sidegrade / Check Tradeoffs",
+            "Close overall score with real give-and-take (for example, more DPS for less defense or vice versa). Glance at Key Changes and Map/Boss/Tank before swapping.".into(),
+            &["verdict_tiers", "mapping_axis", "bossing_axis", "tankiness_axis"],
+        ),
+        "vendor" => (
+            "Recommended Action: Vendor / Salvage (Check Price First)",
+            "Clear downgrade for your build. If the Price pill or green SELL! banner lights up, list it on Trade instead of vendoring or disenchanting.".into(),
+            &["sell_callout", "fair_value", "meta_demand"],
+        ),
+        "skip" => (
+            "Recommended Action: Skip / Unusable",
+            "Your character cannot use this item right now (wrong weapon type, broken Spirit/Attributes, or strict downgrade). Check the red blockers below.".into(),
+            &["verdict_tiers", "attributes", "spirit"],
+        ),
+        "safe map" => (
+            "Waystone Call: Safe To Run",
+            "No brick or high-risk mods detected against your build's defenses and recovery.".into(),
+            &["waystone"],
+        ),
+        "check mods" => (
+            "Waystone Call: Caution",
+            "Runnable, but one or more warning mods raise spike damage or slow your build down — hover the WARN rows below before opening the portal.".into(),
+            &["waystone", "max_hit"],
+        ),
+        "reroll" => (
+            "Waystone Call: Reroll Or Sell",
+            "Contains a BRICK mod that hard-counters your build. Save it for another character, sell it, or use a different Waystone.".into(),
+            &["waystone", "max_hit", "resistances"],
+        ),
+        "valuable" => (
+            "Market Call: Valuable Item",
+            "Live market valuation is high enough to be worth listing or trading carefully — inspect Quick-Sell, Fair Value, and Patient prices below.".into(),
+            &["fair_value", "quick_sell", "patient_price"],
+        ),
+        "market price" | "market" | "pricing…" | "check trade" => (
+            "Market Valuation Mode",
+            "Direct market quote for a stackable, currency, or non-equippable item using live PoE 2 league rates and Trade2 comparables.".into(),
+            &["fair_value", "confidence", "price_fixer"],
+        ),
+        "b beats a" | "close vs a" | "keep a" => (
+            "Direct Item B vs Baseline A Comparison",
+            format!("Comparing this item directly against your pinned Baseline A ({clean}). Click VS ★ in the top bar to return to comparing against equipped gear."),
+            &["baseline_vs", "verdict_tiers"],
+        ),
+        _ => (
+            "Verdict Tradeoff Note",
+            format!("Key caveat highlighted by PoB 2 for this swap: **{clean}**."),
+            &["verdict_tiers", "weakest_vector", "resistance_cap"],
+        ),
+    };
+    RichTooltip::new(title, "build", summary).keywords(kws)
+}
+
+pub(crate) fn explain_table_column(col: &str) -> RichTooltip {
+    match col {
+        "Now" => RichTooltip::new(
+            "Now (Current Build)",
+            "stat",
+            "Your character's current stat in Path of Building 2 with your existing equipped gear.",
+        ),
+        "New" => RichTooltip::new(
+            "New (After Swap)",
+            "stat",
+            "What this stat becomes after equipping the hovered item (or Item B in VS mode).",
+        ),
+        "Change" => RichTooltip::new(
+            "Net Change (New − Now)",
+            "stat",
+            "Exact gain (green), loss (red), or warning (amber, e.g. broken resist cap or attribute requirement).",
+        ),
+        _ => RichTooltip::new(
+            "Stat Name",
+            "stat",
+            "Hover any stat row below to see how it works in Path of Exile 2.",
+        ),
+    }
+}
+
+pub(crate) fn explain_verdict(res: &ComparisonResult, eval: Option<&SlotEvaluation>) -> RichTooltip {
+    if let Some(ws) = &res.waystone {
+        let bricks = ws.mods.iter().filter(|m| m.severity == "brick").count();
+        let warns = ws.mods.iter().filter(|m| m.severity == "warn").count();
+        return RichTooltip::new(
+            format!("Waystone Verdict — {}", ws.verdict),
+            "waystone",
+            format!(
+                "Scanned {} explicit mods on this T{} [[waystone]] against your active character.",
+                ws.mods.len(),
+                ws.tier
+            ),
+        )
+        .badge(format!("{bricks} Brick · {warns} Warn"))
+        .section(
+            "What To Do",
+            if bricks > 0 {
+                "At least one BRICK mod hard-counters your build — reroll, sell, or save it for an alt."
+            } else if warns > 0 {
+                "Runnable with care — hover each WARN row below to see the exact hazard."
+            } else {
+                "Clean map for your build — safe to juice and run."
+            },
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone", "max_hit", "resistances"]);
+    }
+    if res.price_only {
+        return RichTooltip::new(
+            "Market Valuation Card",
+            "pricing",
+            "Not equippable gear for PoB 2 (Currency, Rune, Essence, Gem, or market-only check), so the HUD jumps straight to its live [[fair_value]].",
+        )
+        .badge("Price-Only")
+        .section(
+            "In Practice",
+            "Uses <1 ms cached league rates for stackables/uniques or live anti-fixer Trade2 comparables.",
+        )
+        .keywords(&["fair_value", "price_fixer", "instant_buyout"]);
+    }
+    let Some(ev) = eval else {
+        return RichTooltip::new(
+            "Comparison Verdict",
+            "build",
+            "Overall upgrade/downgrade call simulated directly in Path of Building 2.",
+        )
+        .keywords(&["verdict_tiers"]);
+    };
+    if let Some(tr) = &ev.tier_report {
+        let mut tip = RichTooltip::new(
+            format!("{} ({})", tr.label, tr.tier_code),
+            "build",
+            format!(
+                "Simulated in PoB 2 for your {} build across [[mapping_axis|Mapping]] ({}), [[bossing_axis|Bossing]] ({}), and [[tankiness_axis|Tankiness]] ({}).",
+                tr.archetype, tr.mapping.symbol, tr.bossing.symbol, tr.tankiness.symbol
+            ),
+        )
+        .badge(format!("Score {:+.1}", ev.score))
+        .section(
+            "What To Do",
+            if tr.label.starts_with('🔒') {
+                "Locked Future Upgrade — beats your gear once you meet its level or stat requirement. Stash it instead of vendoring."
+            } else {
+                match tr.tier_code.as_str() {
+                    "U4" | "U3" | "U2" => "Clear upgrade for your build — equip it (check Potential Q20/Runes too).",
+                    "U1" | "SIDE" => "Close call / tradeoff — check Key Changes and Map/Boss/Tank chips to decide what you want.",
+                    "D1" | "D2" | "D3" => "Worse than your current gear — glance at the Price pill / SELL! banner before vendoring in case other builds want it.",
+                    _ => "Cannot be equipped right now or breaks a hard requirement (Level, Attributes, Weapon Type, or Spirit).",
+                }
+            },
+        )
+        .keywords(&["verdict_tiers", "mapping_axis", "bossing_axis", "tankiness_axis", "weakest_vector"]);
+        if let Some(note) = tr.tradeoff_note.as_deref().filter(|s| !s.is_empty()) {
+            tip = tip.note(format!("Main tradeoff: {note}"));
+        }
+        tip
+    } else {
+        RichTooltip::new(
+            format!("Verdict — {}", ev.badge),
+            "build",
+            "Combined PoB 2 decision weighing DPS, [[ehp]], [[max_hit]], [[resistances]], and your profile's preset.",
+        )
+        .badge(format!("Score {:+.1}", ev.score))
+        .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"])
+    }
+}
+
+pub(crate) fn explain_item_plate(rarity: &str, is_waystone: bool) -> RichTooltip {
+    if is_waystone {
+        return glossary_tooltip("waystone").unwrap();
+    }
+    match rarity.trim().to_ascii_lowercase().as_str() {
+        "unique" => glossary_tooltip("unique_item").unwrap(),
+        "rare" => glossary_tooltip("rare_item").unwrap(),
+        "magic" => glossary_tooltip("magic_item").unwrap(),
+        "currency" => RichTooltip::new(
+            "Currency / Stackable",
+            "pricing",
+            "Stackable crafting orb, Rune, Soul Core, or Essence — priced instantly from live league rates.",
+        )
+        .badge("Currency")
+        .wiki("https://www.poe2wiki.net/wiki/Rarity")
+        .keywords(&["fair_value", "divine_exalt_rate"]),
+        "gem" => RichTooltip::new(
+            "Skill / Support Gem",
+            "build",
+            "Active skill, persistent buff, or Support gem — check [[skill_level]] and [[spirit]]/[[mana_cost]].",
+        )
+        .badge("Gem")
+        .keywords(&["skill_level", "spirit", "mana_cost"]),
+        _ => RichTooltip::new(
+            "Normal / Base Item",
+            "mechanic",
+            "White base with no modifiers yet — high [[item_level]] bases (iLv 81+) are good crafting starters.",
+        )
+        .badge("Normal")
+        .wiki("https://www.poe2wiki.net/wiki/Rarity")
+        .keywords(&["item_level", "quality", "sockets_runes"]),
+    }
+}
+
+/// Explains an individual property chip from the item props strip (`153 AR`, `26% Blk`, `Lv 20`,
+/// `1P/2S open`, `Q0`, `iLv 39`, `Corrupted`, `1 empty socket`, etc.).
+pub(crate) fn explain_prop_chip(chip_text: &str) -> RichTooltip {
+    let t = chip_text.trim();
+    if t.ends_with(" DPS") {
+        RichTooltip::new(
+            format!("Weapon Base DPS ({t})"),
+            "offense",
+            "This weapon's own damage per second (Physical + Elemental + Chaos multiplied by its Attacks per Second).",
+        )
+        .section(
+            "In Practice",
+            "Base weapon DPS drives Attack skills — scaled directly by [[local_vs_global|local % Phys/Flat/Speed]], [[quality|Q20 Whetstones]], and [[sockets_runes|Iron Runes]].",
+        )
+        .keywords(&["local_vs_global", "quality", "sockets_runes"])
+    } else if t.ends_with(" AR") {
+        RichTooltip::new(
+            format!("Base Armour ({t})"),
+            "defense",
+            "Local [[armour]] on this piece of gear BEFORE your passive tree multiplies it.",
+        )
+        .section(
+            "In Practice",
+            "Can be boosted multiplicatively with [[quality|Armourer's Scraps (up to Q20)]] and Iron Runes.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Armour")
+        .keywords(&["armour", "local_vs_global", "quality"])
+    } else if t.ends_with(" EV") {
+        RichTooltip::new(
+            format!("Base Evasion ({t})"),
+            "defense",
+            "Local [[evasion]] on this item BEFORE passive tree % Evasion scaling.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Evasion")
+        .keywords(&["evasion", "local_vs_global", "quality"])
+    } else if t.ends_with(" ES") {
+        RichTooltip::new(
+            format!("Base Energy Shield ({t})"),
+            "defense",
+            "Local [[energy_shield]] on this item BEFORE passive tree % ES scaling.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Energy_Shield")
+        .keywords(&["energy_shield", "local_vs_global", "quality"])
+    } else if t.ends_with("% Blk") {
+        RichTooltip::new(
+            format!("Shield Block Chance ({t})"),
+            "defense",
+            "This shield's base [[block|Block Chance]] — scaled further by passive tree 'Increased Block Chance' nodes.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Block")
+        .keywords(&["block", "heavy_stun", "stun_threshold"])
+    } else if t.starts_with("Lv ") {
+        RichTooltip::new(
+            format!("Required Level ({t})"),
+            "mechanic",
+            "Minimum character level needed to equip this item.",
+        )
+        .section(
+            "In Practice",
+            "Separate from [[item_level|Item Level (iLv)]]. If you're below this level but the item is an upgrade, the HUD marks it 🔒 FUTURE UPGRADE so you stash it.",
+        )
+        .keywords(&["item_level", "verdict_tiers"])
+    } else if t.ends_with(" open") {
+        RichTooltip::new(
+            format!("Open Affix Slots ({t})"),
+            "mechanic",
+            format!("{t} shows how many empty [[prefix|Prefix (P)]] and [[suffix|Suffix (S)]] slots are left on this Rare."),
+        )
+        .section(
+            "Crafting Upside",
+            "Each open slot can still receive another stat with Exalted Orbs or Omens, unlike a full 6-mod (0P/0S) item.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Modifier")
+        .keywords(&["open_affix", "prefix", "suffix"])
+    } else if t.contains("empty socket") {
+        RichTooltip::new(
+            format!("Empty Rune Socket ({t})"),
+            "mechanic",
+            "Unused [[sockets_runes|Rune / Soul Core]] socket — free stats waiting to be filled.",
+        )
+        .section(
+            "In Practice",
+            "Slot Iron Runes (+20% local Damage or Armour/EV/ES) or Resistance Runes (+12% ele / +7% chaos) — you can replace Runes later.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Rune")
+        .keywords(&["sockets_runes", "item_potential"])
+    } else if t.starts_with('Q') && t[1..].chars().all(|c| c.is_ascii_digit()) {
+        let q: u32 = t[1..].parse().unwrap_or(0);
+        RichTooltip::new(
+            format!("Item Quality ({t}%)"),
+            "mechanic",
+            if q == 0 {
+                "Currently 0% [[quality]] — you can add up to +20% multiplicative base stats with Whetstones or Armourer's Scraps."
+            } else if q < 20 {
+                "Partially upgraded [[quality]] — can still be raised to Q20 before corrupting."
+            } else {
+                "Maxed [[quality]] (+20% multiplicative boost to this item's local base stats)."
+            },
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Quality")
+        .keywords(&["quality", "item_potential", "corrupted"])
+    } else if t.starts_with("iLv ") {
+        RichTooltip::new(
+            format!("Item Level ({t})"),
+            "mechanic",
+            "Sets the highest [[mod_tier]] brackets this item can roll when crafted ([[item_level]]).",
+        )
+        .section(
+            "Benchmarks",
+            "iLv 75+ unlocks solid mapping tiers; **iLv 81–84+** unlocks top T1 rolls on most bases.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Item")
+        .keywords(&["item_level", "mod_tier"])
+    } else if t.eq_ignore_ascii_case("Corrupted") {
+        glossary_tooltip("corrupted").unwrap()
+    } else if t.starts_with("Stack:") {
+        RichTooltip::new(
+            format!("Stack Size ({t})"),
+            "pricing",
+            "Total items in this stack — the Price tab shows both unit value and full stack total.",
+        )
+        .keywords(&["fair_value"])
+    } else if t.starts_with("Area Lv ") {
+        RichTooltip::new(
+            format!("Map Area Level ({t})"),
+            "waystone",
+            "Monster level inside this [[waystone]] — controls XP, boss difficulty, and dropped [[item_level]].",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone", "item_level"])
+    } else if t.starts_with("Rarity +") {
+        RichTooltip::new(
+            format!("Map Item Rarity ({t})"),
+            "waystone",
+            "Extra [[item_rarity]] applied to all monsters inside this [[waystone]].",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Rarity")
+        .keywords(&["item_rarity", "waystone"])
+    } else if t.starts_with("Pack +") {
+        RichTooltip::new(
+            format!("Monster Pack Size ({t})"),
+            "waystone",
+            "Spawns larger monster packs inside this [[waystone]] — more XP, loot, and flask/charm refills.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone", "mapping_axis"])
+    } else if t.starts_with("Drop +") {
+        RichTooltip::new(
+            format!("Waystone Drop Chance ({t})"),
+            "waystone",
+            "Increases how many new [[waystone|Waystones]] drop in this map so you don't run out of high-tier maps.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone"])
+    } else {
+        RichTooltip::new(t, "mechanic", format!("Item property: {t}."))
+    }
+}
+
+pub(crate) fn explain_hero_kpi(kpi_label: &str, eval: &SlotEvaluation) -> RichTooltip {
+    let d = &eval.deltas;
+    match kpi_label {
+        "COMBO DPS" | "DPS" => {
+            let mut tip = RichTooltip::new(
+                if kpi_label == "COMBO DPS" {
+                    "Combo Rotation DPS"
+                } else {
+                    "Primary Skill DPS"
+                },
+                "offense",
+                if kpi_label == "COMBO DPS" {
+                    "Total simulated [[combo_dps]] across your active PoB 2 skill rotation."
+                } else {
+                    "Simulated [[dps]] of your active main skill in Path of Building 2."
+                },
+            )
+            .badge(format!(
+                "{} → {}",
+                fmt_num(if kpi_label == "COMBO DPS" {
+                    d.rotation_old_dps
+                } else {
+                    d.old_dps
+                }),
+                fmt_num(if kpi_label == "COMBO DPS" {
+                    d.rotation_new_dps
+                } else {
+                    d.new_dps
+                })
+            ))
+            .section(
+                "In Practice",
+                "Includes enemy resistances, [[hit_chance]], [[attack_cast_speed]], [[crit_chance]], [[crit_damage]], and [[dot]]. Open Breakdown to see every individual skill.",
+            )
+            .keywords(&["combo_dps", "dps", "hit_chance", "attack_cast_speed"]);
+            if d.old_dps > 0.0 && d.new_dps == 0.0 {
+                tip = tip.note("Showing OFF because this swap disables your main skill (wrong weapon type or broken attribute/Spirit requirement).");
+            }
+            tip
+        }
+        "EFF. HP" => RichTooltip::new(
+            "Effective HP (Sustained Tankiness)",
+            "defense",
+            "Average raw damage you can soak across repeated hits before dying ([[ehp]]).",
+        )
+        .badge(format!(
+            "{} → {}",
+            fmt_inf(d.old_ehp, d.old_ehp_inf),
+            fmt_inf(d.new_ehp, d.new_ehp_inf)
+        ))
+        .section(
+            "What It Combines",
+            "Your [[life]] + [[energy_shield]] pool scaled by [[resistances]], [[armour]], [[evasion]], and [[block]].",
+        )
+        .note("Check [[max_hit|MAX HIT]] right beside it — high EHP from Block/Evasion won't save you from a single slam if Max Hit is too low.")
+        .keywords(&["ehp", "max_hit", "armour", "evasion", "block"]),
+        "MAX HIT" => {
+            let weak = eval
+                .tier_report
+                .as_ref()
+                .map(|t| t.weakest_vector.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("lowest damage type");
+            RichTooltip::new(
+                "Worst Single-Hit Survival (Max Hit)",
+                "defense",
+                "Biggest SINGLE hit you can survive if Evasion and Block fail — your true anti-one-shot ceiling ([[max_hit]]).",
+            )
+            .badge(format!(
+                "{} → {}",
+                fmt_num(d.old_worst_max_hit),
+                fmt_num(d.new_worst_max_hit)
+            ))
+            .section(
+                "Current Weakest Link",
+                format!(
+                    "Currently limited by: **{weak}**.\nPhys {} · Ele {} · Chaos {}",
+                    fmt_num(d.new_phys_max),
+                    fmt_num(d.new_ele_max),
+                    if d.new_chaos_max_hit_inf {
+                        "∞".to_string()
+                    } else {
+                        fmt_num(d.new_chaos_max)
+                    }
+                ),
+            )
+            .note("Raising your weakest Max Hit prevents random boss one-shots better than inflating EHP.")
+            .keywords(&["max_hit", "phys_max_hit", "ele_max_hit", "chaos_max_hit", "weakest_vector"])
+        }
+        "RESISTS" | "RESISTS ⚠" => {
+            let fcap = res_cap(d.fire_res_max_new);
+            let ccap = res_cap(d.cold_res_max_new);
+            let lcap = res_cap(d.light_res_max_new);
+            let mut tip = RichTooltip::new(
+                "Elemental & Chaos Resistances",
+                "defense",
+                "Net change to your Fire, Cold, Lightning, and Chaos [[resistances]] after equipping this item.",
+            )
+            .badge(format!(
+                "F{:.0}/{fcap:.0} C{:.0}/{ccap:.0} L{:.0}/{lcap:.0} Ch{:.0}",
+                d.new_fire_res, d.new_cold_res, d.new_light_res, d.new_chaos_res
+            ))
+            .section(
+                "Why Cap Matters",
+                "At 75% [[resistance_cap]] you take 25% of elemental damage. Dropping to 65% means taking 35% — that is **40% more elemental damage taken**, not 10%.",
+            )
+            .wiki("https://www.poe2wiki.net/wiki/Resistance")
+            .keywords(&["resistances", "resistance_cap", "overcap", "chaos_resistance"]);
+            if kpi_label.contains('⚠') {
+                tip = tip.note("UNCAP WARNING: This swap drops an elemental resist below cap — patch it with a Resistance Rune or another slot before running maps.");
+            }
+            tip
+        }
+        "SPIRIT" | "SPIRIT ⚠" => {
+            let mut tip = RichTooltip::new(
+                "Spirit Pool & Unreserved Spirit",
+                "mechanic",
+                "Your [[spirit]] pool used to keep persistent Auras, Heralds, Meta buffs, and Minions active.",
+            )
+            .badge(format!(
+                "{:.0} total ({:.0} free)",
+                d.new_spirit, d.new_spirit_unreserved
+            ))
+            .section(
+                "In Practice",
+                "If free Spirit drops below 0, PoE 2 turns off active persistent buffs or minions.",
+            )
+            .wiki("https://www.poe2wiki.net/wiki/Spirit")
+            .keywords(&["spirit", "minion_damage"]);
+            if kpi_label.contains('⚠') {
+                tip = tip.note("SPIRIT DEFICIT: Equipping this will disable active Spirit skills unless you free up Spirit elsewhere.");
+            }
+            tip
+        }
+        _ => RichTooltip::new(kpi_label, "stat", "Simulated Path of Building 2 stat delta."),
+    }
+}
+
+pub(crate) fn explain_waystone_kpi(kpi_label: &str, ws: &WaystoneReport) -> RichTooltip {
+    match kpi_label {
+        "TIER" => RichTooltip::new(
+            format!("Waystone Tier T{} (Area Lv {})", ws.tier, ws.area_level),
+            "waystone",
+            "Controls monster level, XP, boss difficulty, and the [[item_level]] of gear dropped inside this [[waystone]].",
+        )
+        .section(
+            "In Practice",
+            "T15 (Area Lv 79) + Irradiated/Corrupted maps push loot to iLv 81–82+, unlocking top [[mod_tier|T1 crafting rolls]].",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone", "item_level", "mod_tier"]),
+        "ITEM RARITY" => RichTooltip::new(
+            format!("Map Item Rarity (+{}%)", ws.item_rarity_pct),
+            "waystone",
+            "Increases [[item_rarity|Rarity of Items Found]] across the entire map, upgrading gear and currency drops.",
+        )
+        .badge(format!("Waystone Drop +{}%", ws.waystone_drop_pct))
+        .section(
+            "In Practice",
+            "Higher Waystone Drop % keeps your high-tier map pool self-sustaining.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Rarity")
+        .keywords(&["item_rarity", "waystone"]),
+        "PACK SIZE" => RichTooltip::new(
+            format!("Monster Pack Size (+{}%)", ws.pack_size_pct),
+            "waystone",
+            "Spawns more monsters per pack — boosting XP, total loot drops, Breach/Delirium density, and flask/charm refills.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone", "mapping_axis"]),
+        _ => RichTooltip::new(
+            "Waystone Risk Summary (Bricks / Warns)",
+            "waystone",
+            "Counts explicit map mods that hard-counter your build (BRICK) or meaningfully raise death risk (WARN).",
+        )
+        .section(
+            "In Practice",
+            "Hover each mod row below to see the exact mechanic and how it hits your build.",
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone", "max_hit", "resistances"]),
+    }
+}
+
+pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichTooltip {
+    let rate = p.divine_ex_rate;
+    let lbl = kpi_label.to_ascii_uppercase();
+    if lbl.starts_with("QUICK-SELL") {
+        RichTooltip::new(
+            "Quick-Sell Price (25th Percentile)",
+            "pricing",
+            "List near this price when you want fast currency instead of waiting in your stash ([[quick_sell]]).",
+        )
+        .badge(format_price_ex(p.quick_sell_ex, rate))
+        .section(
+            "Why Not Cheapest?",
+            "The lowest 1–3 listings on Trade are often fake [[price_fixer]] bait or quick snipes. Q25 sits safely above floor noise.",
+        )
+        .keywords(&["quick_sell", "fair_value", "price_fixer"])
+    } else if lbl.starts_with("FAIR VALUE") || lbl.starts_with("UNIT VALUE") {
+        RichTooltip::new(
+            "Fair Market Value (Weighted Median)",
+            "pricing",
+            "Realistic selling price after anti-fixer filtering and [[comp_similarity]] weighting ([[fair_value]]).",
+        )
+        .badge(format_price_ex(p.fair_ex, rate))
+        .section(
+            "How It's Calculated",
+            "Prioritizes [[instant_buyout]] listings over [[in_person_trade]], discounts stale/AFK sellers, and drops suspicious bottom outliers.",
+        )
+        .keywords(&["fair_value", "instant_buyout", "price_fixer", "confidence"])
+    } else if lbl.starts_with("PATIENT") {
+        RichTooltip::new(
+            "Patient Price (75th Percentile)",
+            "pricing",
+            "Higher realistic asking price if your item has top [[roll_pct]] or [[open_affix|open affixes]] and you don't mind waiting ([[patient_price]]).",
+        )
+        .badge(format_price_ex(p.patient_ex, rate))
+        .keywords(&["patient_price", "roll_pct", "open_affix"])
+    } else if lbl.starts_with("STACK") {
+        let n = p.stack_size.unwrap_or(1);
+        RichTooltip::new(
+            format!("Full Stack Total ({n}×)"),
+            "pricing",
+            format!("Total value of all {n} items in this stack (Unit Value × {n})."),
+        )
+        .keywords(&["fair_value", "divine_exalt_rate"])
+    } else if lbl.starts_with("7D TREND") {
+        RichTooltip::new(
+            "7-Day Market Price Trend",
+            "pricing",
+            "Percentage price movement over the past 7 days in the active league.",
+        )
+        .section(
+            "In Practice",
+            "Positive (+) means rising demand; negative (-) means prices are drifting down and selling sooner is usually better.",
+        )
+        .keywords(&["fair_value", "divine_exalt_rate"])
+    } else if lbl.starts_with("CONFIDENCE") || lbl.starts_with("SOURCE") {
+        if p.comp_count == 0 {
+            let src = if p.source.trim().is_empty() {
+                "League Market Index"
+            } else {
+                p.source.trim()
+            };
+            RichTooltip::new(
+                format!("Market Price Source ({src})"),
+                "pricing",
+                "Direct league-wide market quote from live economy feeds (poe2scout / poe.ninja) rather than individual rare-item comps.",
+            )
+            .badge(src)
+            .section(
+                "In Practice",
+                "Standardized items (currency, fragments, uniques, and gems) trade at uniform league rates, so index quotes stay accurate without per-mod filtering.",
+            )
+            .keywords(&["fair_value", "divine_exalt_rate"])
+        } else {
+            let conf_lbl = p.confidence.trim();
+            let title = if conf_lbl.is_empty() {
+                format!("Valuation Confidence ({}%)", p.confidence_pct)
+            } else {
+                format!("Valuation Confidence ({conf_lbl} {}%)", p.confidence_pct)
+            };
+            RichTooltip::new(
+                title,
+                "pricing",
+                "Measures how closely live sellers agree on this price ([[confidence]]).",
+            )
+            .badge(p.source.clone())
+            .section(
+                "Sample Breakdown",
+                format!(
+                    "Based on {} unique sellers ({}⚡ Instant, {} In-Person). Low confidence means thin supply or relaxed filters — double-check the comps below.",
+                    p.comp_count, p.instant_count, p.in_person_count
+                ),
+            )
+            .keywords(&["confidence", "instant_buyout", "in_person_trade"])
+        }
+    } else {
+        RichTooltip::new(
+            kpi_label,
+            "pricing",
+            "Live PoE 2 Market status — tweak filters and click Retry, or click Open on Trade.",
+        )
+        .keywords(&["fair_value", "roll_floor"])
+    }
+}
+
+pub(crate) fn explain_price_error(err: &str) -> RichTooltip {
+    let low = err.to_ascii_lowercase();
+    let fix = if low.contains("rate") || low.contains("429") || low.contains("limit") {
+        "GGG Trade2 throttled requests briefly — wait a few seconds and click Retry."
+    } else {
+        "No live listing matched every active filter at once. Click Edit all, uncheck 1–2 niche modifiers (or lower Roll to 65%), and click Retry — or click Open on Trade to check manually."
+    };
+    RichTooltip::new("Why Pricing Missed", "pricing", err)
+        .section("How To Fix", fix)
+        .keywords(&["roll_floor", "same_base"])
+}
+
+/// Explains any stat label appearing in `KEY CHANGES`, `Breakdown`, or `Full PoB`.
+pub(crate) fn explain_stat_metric(name: &str, now_s: Option<&str>, new_s: Option<&str>) -> RichTooltip {
+    let clean = name.trim().trim_start_matches(['★', '↳', ' ']).trim();
+    let lower = clean.to_ascii_lowercase();
+
+    let key: Option<&'static str> = if lower.starts_with("primary dps") {
+        Some("dps")
+    } else if lower.contains("combo total") {
+        Some("combo_dps")
+    } else if lower.contains("average hit") {
+        Some("average_hit")
+    } else if lower.contains("dot") || lower.contains("ailment dps") {
+        Some("dot")
+    } else if lower.contains("attack / cast") || lower.contains("atk/cast") {
+        Some("attack_cast_speed")
+    } else if lower.contains("hit chance") {
+        Some("hit_chance")
+    } else if lower.contains("crit chance") {
+        Some("crit_chance")
+    } else if lower.contains("crit damage") || lower.contains("crit multi") {
+        Some("crit_damage")
+    } else if lower.contains("area of effect") {
+        Some("aoe")
+    } else if lower.contains("mana cost") {
+        Some("mana_cost")
+    } else if lower == "life" || lower == "max life" {
+        Some("life")
+    } else if lower == "energy shield" {
+        Some("energy_shield")
+    } else if lower == "mana" {
+        Some("mana")
+    } else if lower.starts_with("spirit") {
+        Some("spirit")
+    } else if lower.contains("total ehp") {
+        Some("ehp")
+    } else if lower.contains("phys max hit") {
+        Some("phys_max_hit")
+    } else if lower.contains("chaos max hit") {
+        Some("chaos_max_hit")
+    } else if lower.contains("max hit") {
+        Some("ele_max_hit")
+    } else if lower.contains("armour vs ele") {
+        Some("armour_vs_ele")
+    } else if lower.starts_with("armour") {
+        Some("armour")
+    } else if lower.starts_with("evasion") {
+        Some("evasion")
+    } else if lower.starts_with("block") {
+        Some("block")
+    } else if lower.starts_with("deflect") {
+        Some("deflect")
+    } else if lower.contains("stun") {
+        Some("stun_threshold")
+    } else if lower.contains("presence") {
+        Some("presence")
+    } else if lower.contains("chaos res") {
+        Some("chaos_resistance")
+    } else if lower.contains("resist") || lower.ends_with(" res") {
+        Some("resistances")
+    } else if lower.contains("life regen") {
+        Some("life_regen")
+    } else if lower.contains("life leech") || lower.contains("mana leech") {
+        Some("leech")
+    } else if lower.contains("on hit") || lower.contains("recoup") {
+        Some("life_on_hit")
+    } else if lower.contains("mana regen") {
+        Some("mana_loop")
+    } else if lower.starts_with("strength") {
+        Some("strength")
+    } else if lower.starts_with("dexterity") {
+        Some("dexterity")
+    } else if lower.starts_with("intelligence") {
+        Some("intelligence")
+    } else if lower.contains("move speed") {
+        Some("move_speed")
+    } else if lower.contains("light radius") {
+        Some("light_radius")
+    } else if lower.contains("item rarity") {
+        Some("item_rarity")
+    } else {
+        None
+    };
+
+    let mut tip = key.and_then(glossary_tooltip).unwrap_or_else(|| {
+        RichTooltip::new(
+            clean,
+            "stat",
+            format!("Path of Building 2 simulated value for **{clean}** before and after equipping this item."),
+        )
+        .keywords(&["dps", "ehp"])
+    });
+
+    if let (Some(now), Some(new)) = (now_s, new_s) {
+        tip.badge = Some(format!("{now} → {new}"));
+    } else if let Some(val) = new_s {
+        tip.badge = Some(val.to_string());
+    }
+    tip
+}
+
+pub(crate) fn explain_skill_row(sk: &SkillDelta) -> RichTooltip {
+    let mut tip = RichTooltip::new(
+        if sk.is_main {
+            format!("{} (Main Skill)", sk.name)
+        } else {
+            sk.name.clone()
+        },
+        "offense",
+        format!(
+            "PoB 2 simulation for **{}**: {} → {} ({}).",
+            sk.name,
+            fmt_num(sk.base_dps),
+            fmt_num(sk.new_dps),
+            fmt_pct(sk.dps_pct)
+        ),
+    )
+    .badge(if sk.is_main { "Main Skill" } else { "Rotation Skill" })
+    .section(
+        "Combat Snapshot",
+        format!(
+            "Avg Hit: {} → {}  ·  Speed: {:.2} → {:.2}/s  ·  Hit: {:.0}% → {:.0}%  ·  Crit: {:.1}% → {:.1}%",
+            fmt_num(sk.base_avg_hit),
+            fmt_num(sk.new_avg_hit),
+            sk.base_speed,
+            sk.new_speed,
+            sk.base_hit_chance,
+            sk.new_hit_chance,
+            sk.base_crit_chance,
+            sk.new_crit_chance
+        ),
+    )
+    .keywords(&["combo_dps", "average_hit", "attack_cast_speed", "hit_chance", "crit_chance"]);
+
+    if sk.base_dps > 0.0 && sk.new_dps == 0.0 {
+        tip = tip.note("DISABLED: Equipping this item prevents this skill from working (wrong weapon type or broken requirements).");
+    } else if sk.new_mana_cost > sk.base_mana_cost + 0.5 {
+        tip = tip.note(format!(
+            "Mana cost rises from {:.0} to {:.0} per cast — check your [[mana_loop]].",
+            sk.base_mana_cost, sk.new_mana_cost
+        ));
+    }
+    tip
+}
+
+pub(crate) fn explain_axis_chip(
+    axis_name: &str,
+    grade: &str,
+    score: f64,
+    summary: &str,
+) -> RichTooltip {
+    let (key, title) = match axis_name {
+        "Map" => ("mapping_axis", "Mapping Axis (Clear Speed & Flow)"),
+        "Boss" => ("bossing_axis", "Bossing Axis (Single-Target & Slams)"),
+        _ => ("tankiness_axis", "Tankiness Axis (Survival & Caps)"),
+    };
+    let base_desc = glossary_tooltip(key)
+        .map(|g| g.summary)
+        .unwrap_or_default();
+    RichTooltip::new(title, "build", base_desc)
+        .badge(format!("{grade} ({score:+.1})"))
+        .section("For This Item", summary)
+        .keywords(&[key, "verdict_tiers", "weakest_vector"])
+}
+
+pub(crate) fn explain_meta_demand(demand: &ItemDemandReport, cross_build_callout: bool) -> RichTooltip {
+    let pct = if demand.features.meta_demand_share.is_finite() {
+        (demand.features.meta_demand_share * 100.0).max(0.0)
+    } else {
+        0.0
+    };
+    let is_enabler = demand.features.combo_enabler_score >= 0.72;
+    let mut buyer_lines = Vec::new();
+    for m in demand.matches.iter().take(4) {
+        let affixes: Vec<&str> = m
+            .matched_affixes
+            .iter()
+            .take(4)
+            .map(|a| {
+                a.strip_prefix("Unique: ")
+                    .unwrap_or_else(|| human_affix_label(a))
+            })
+            .collect();
+        if affixes.is_empty() {
+            buyer_lines.push(format!(
+                "• {} ({}, {:.1}% ladder) — {:.0}% fit",
+                m.archetype_name,
+                m.ascendancy,
+                m.meta_share_pct,
+                m.fit_score * 100.0,
+            ));
+        } else {
+            buyer_lines.push(format!(
+                "• {} ({}, {:.1}% ladder) — {:.0}% fit [{}]",
+                m.archetype_name,
+                m.ascendancy,
+                m.meta_share_pct,
+                m.fit_score * 100.0,
+                affixes.join(", ")
+            ));
+        }
+    }
+    let role = demand.features.primary_role.trim();
+    let summary = if role.is_empty() {
+        format!(
+            "Matches **{pct:.1}% of the PoE 2 ladder** — shows which other builds actually buy this stat mix ([[meta_demand]])."
+        )
+    } else {
+        format!(
+            "Matches **{pct:.1}% of the PoE 2 ladder** (role: {role}) — shows which other builds actually buy this stat mix ([[meta_demand]])."
+        )
+    };
+    let mut tip = RichTooltip::new(
+        if is_enabler {
+            "Combo-Enabler & Meta Demand"
+        } else {
+            "Cross-Build Meta Demand"
+        },
+        "pricing",
+        summary,
+    )
+    .badge(format!("{} Builds", demand.features.matching_build_count.max(demand.matches.len())))
+    .section("Top Buyer Builds", buyer_lines.join("\n"))
+    .keywords(&["meta_demand", "combo_enabler", "sell_callout", "fair_value"]);
+
+    if cross_build_callout {
+        tip = tip.note("Not an upgrade for your build, but popular meta builds want these stats — price-check before vendoring.");
+    }
+    tip
+}
+
+pub(crate) fn explain_waystone_mod(m: &WaystoneModRisk) -> RichTooltip {
+    let (badge, practical) = match m.severity.as_str() {
+        "brick" => (
+            "BRICK — Avoid / Reroll",
+            "Hard-counters your build's core defense, recovery, or damage. Running this Waystone risks losing the map.",
+        ),
+        "warn" => (
+            "WARN — Watch Out",
+            "Dangerous multiplier that can spike incoming damage or slow you down — play carefully or reroll if pushing XP.",
+        ),
+        _ => (
+            "SAFE — Low Impact",
+            "Minimal risk to your current build's defenses and sustain.",
+        ),
+    };
+    let mut tip = RichTooltip::new("Waystone Modifier Risk", "waystone", practical)
+        .badge(badge)
+        .section("Exact Mod", &m.text)
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["waystone", "max_hit", "resistances"]);
+    if !m.reason.trim().is_empty() {
+        tip = tip.section("Why Flagged For Your Build", &m.reason);
+    }
+    tip
+}
+
+pub(crate) fn explain_archetype_banner(rep: &BuildArchetypeReport) -> RichTooltip {
+    let Some(p) = &rep.primary else {
+        return RichTooltip::new(
+            "Build Archetype Detection",
+            "build",
+            "Matches your PoB 2 skills, ascendancy, keystones, and uniques against 35 live PoE 2 meta builds.",
+        );
+    };
+    let mut details = Vec::new();
+    if !p.matched_skills.is_empty() {
+        details.push(format!("Skills: {}", p.matched_skills.join(", ")));
+    }
+    if !p.matched_uniques.is_empty() {
+        details.push(format!("Key Uniques: {}", p.matched_uniques.join(", ")));
+    }
+    if !p.matched_keystones.is_empty() {
+        details.push(format!("Keystones: {}", p.matched_keystones.join(", ")));
+    }
+    if rep.candidates.len() > 1 {
+        let alts: Vec<String> = rep
+            .candidates
+            .iter()
+            .skip(1)
+            .map(|c| format!("{} ({:.0}%)", c.name, c.confidence))
+            .collect();
+        details.push(format!("Runner-ups: {}", alts.join(" · ")));
+    }
+    RichTooltip::new(
+        format!("Detected Build — {}", p.name),
+        "build",
+        format!(
+            "Matched your {} setup ({:.0}% confidence, {:.1}% ladder share) to check active combos, [[weapon_set_swap]], and build-specific tips.",
+            p.ascendancy, p.confidence, p.meta_share_pct
+        ),
+    )
+    .badge(format!("{:.0}% Match", p.confidence))
+    .section("Matched Signals", details.join("\n"))
+    .keywords(&["skill_combo", "weapon_set_swap", "meta_demand"])
+}
+
+pub(crate) fn explain_combo_card(combo: &ComboStatus) -> RichTooltip {
+    let (state_lbl, practical) = match combo.state {
+        ComboState::Active => (
+            "✓ Active Combo",
+            "Both Setup and Payoff pieces are equipped, so this synergy is live right now.",
+        ),
+        ComboState::Partial => (
+            "⚠ Partial Combo",
+            "You have half of this [[skill_combo]] equipped, but its partner skill is missing — adding it unlocks a big damage spike.",
+        ),
+        ComboState::Missing => (
+            "✕ Not Equipped",
+            "Common synergy for this archetype that isn't socketed in your build yet.",
+        ),
+    };
+    let mut tip = RichTooltip::new(&combo.name, "build", practical)
+        .badge(state_lbl)
+        .keywords(&["skill_combo", "weapon_set_swap"]);
+    if !combo.mechanics.trim().is_empty() {
+        tip = tip.section("How It Works", &combo.mechanics);
+    }
+    if combo.state != ComboState::Active {
+        let mut missing: Vec<&str> = Vec::new();
+        if combo.matched_setup.is_empty() {
+            missing.extend(combo.missing_setup.iter().map(String::as_str));
+        }
+        if combo.matched_payoff.is_empty() {
+            missing.extend(combo.missing_payoff.iter().map(String::as_str));
+        }
+        if !missing.is_empty() {
+            tip = tip.note(format!("Socket {} to turn this combo on.", missing.join(" + ")));
+        }
+    }
+    tip
+}
+
+pub(crate) fn explain_weapon_set_audit(wsa: &WeaponSetAudit) -> RichTooltip {
+    let mut tip = RichTooltip::new(
+        "Weapon Set 1 ↔ Set 2 Audit",
+        "build",
+        "Checks whether you're using PoE 2's automatic [[weapon_set_swap]] and dual passive tree points for separate clear vs boss setups.",
+    )
+    .badge(if wsa.swap_configured {
+        "✓ Swap Active"
+    } else {
+        "⚠ Unused Set 2"
+    })
+    .section("Swap Mechanic", &wsa.swap_mechanic)
+    .keywords(&["weapon_set_swap", "skill_combo", "bossing_axis"]);
+    if let Some(t) = wsa.tip.as_deref().filter(|s| !s.is_empty()) {
+        tip = tip.note(t);
+    }
+    tip
+}
+
+pub(crate) fn explain_opt_tip(opt: &OptimizationTip) -> RichTooltip {
+    RichTooltip::new(
+        &opt.title,
+        "build",
+        if opt.detail.trim().is_empty() {
+            "Practical tip matched to your detected PoE 2 build."
+        } else {
+            opt.detail.as_str()
+        },
+    )
+    .badge(match opt.severity.as_str() {
+        "high" => "High Impact",
+        "medium" => "Recommended",
+        _ => "Tip",
+    })
+    .keywords(&["skill_combo", "mapping_axis", "bossing_axis"])
+}
+
+pub(crate) fn explain_guide_node(node: &GuidePassiveNode) -> RichTooltip {
+    let kw = match node.node_type.as_str() {
+        "Keystone" => "keystone",
+        "Notable" | "Ascendancy" => "notable",
+        _ => "build_guide",
+    };
+    let mut tip = RichTooltip::new(
+        &node.name,
+        "build",
+        format!(
+            "Next recommended **{}** node along your [[build_guide|Linked Build Guide]]'s passive path.",
+            node.node_type
+        ),
+    )
+    .badge(&node.node_type)
+    .keywords(&[kw, "build_guide"]);
+    if !node.stats.is_empty() {
+        tip = tip.section("Node Stats", node.stats.join("\n"));
+    }
+    tip
+}
+
+pub(crate) fn explain_guide_skill_group(grp: &GuideSkillGroupCheck) -> RichTooltip {
+    let missing: Vec<&str> = grp
+        .supports
+        .iter()
+        .filter(|s| !s.equipped)
+        .map(|s| s.name.as_str())
+        .collect();
+    let status = if grp.active_equipped && missing.is_empty() {
+        "✓ Fully Matched"
+    } else if grp.active_equipped {
+        "⚠ Missing Supports"
+    } else {
+        "○ Skill Not Equipped"
+    };
+    let mut tip = RichTooltip::new(
+        &grp.active_name,
+        "build",
+        "Compares your socketed skill & Support Gems against your [[build_guide|Linked Build Guide]].",
+    )
+    .badge(status)
+    .keywords(&["build_guide", "skill_combo"]);
+    if !missing.is_empty() {
+        tip = tip.note(format!("Missing Support Gems: {}", missing.join(", ")));
+    }
+    tip
+}
+
+pub(crate) fn explain_guide_match(gm: &GuideItemMatch, slot: &str) -> RichTooltip {
+    let mut tip = RichTooltip::new(
+        format!("Guide Fit for {slot} ({}%)", gm.match_pct),
+        "build",
+        &gm.summary,
+    )
+    .badge(format!("{}% Match", gm.match_pct))
+    .keywords(&["build_guide", "pinned_stat"]);
+    if !gm.matched_affixes.is_empty() {
+        tip = tip.section("Matched Target Affixes", gm.matched_affixes.join(" · "));
+    }
+    if !gm.missing_affixes.is_empty() {
+        tip = tip.section("Still Looking For", gm.missing_affixes.join(" · "));
+    }
+    tip
+}
+
+pub(crate) fn explain_price_filter_row(spec: &PriceFilterSpec, slot_hint: Option<&str>) -> RichTooltip {
+    let mut tip = explain_modifier_line(&spec.label, None, None, None, None, slot_hint);
+    let state_desc = match (spec.enabled, spec.min_value) {
+        (true, Some(mv)) if mv.is_finite() && mv >= 0.0 => format!(
+            "ACTIVE in Trade search (requiring **≥ {mv:.1}**). Uncheck ✓ to widen results, or edit the number & press Enter to re-price."
+        ),
+        (true, _) => "ACTIVE in Trade search (any roll). Uncheck ✓ to broaden results.".to_string(),
+        (false, _) => "Ignored in Trade search. Click ○ (or type a minimum number) to include this mod.".to_string(),
+    };
+    tip = tip.section("Trade Search Filter", state_desc);
+    if spec.item_value.is_finite() && spec.item_value > 0.0 {
+        tip = tip.note(format!(
+            "Your item rolled {:.1} — use the [[roll_floor|Roll 65%/75%/85%]] buttons below to scale all minimums together.",
+            spec.item_value
+        ));
+    }
+    tip.keywords.push("roll_floor");
+    tip
+}
+
+pub(crate) fn explain_histogram_bucket(
+    bucket: &PriceBucket,
+    is_fair_bucket: bool,
+) -> RichTooltip {
+    let mut tip = RichTooltip::new(
+        format!("Price Bucket: {}", bucket.label),
+        "pricing",
+        format!(
+            "{} comparable listing(s) sit in this price band ({} via [[instant_buyout|Instant Buyout ⚡]]).",
+            bucket.count, bucket.instant_count
+        ),
+    )
+    .badge(if is_fair_bucket {
+        "★ Fair Value Bucket"
+    } else {
+        "Market Bucket"
+    })
+    .keywords(&["histogram", "fair_value", "instant_buyout", "price_fixer"]);
+    if is_fair_bucket {
+        tip = tip.note("This green-gold bar contains the item's anti-fixer [[fair_value]].");
+    }
+    tip
+}
+
+pub(crate) fn explain_comp_listing(comp: &ComparableListing, rate: f64) -> RichTooltip {
+    let price_txt = if comp.price_display.trim().is_empty() {
+        format_price_ex(comp.price_ex, rate)
+    } else {
+        comp.price_display.clone()
+    };
+    let trade_type = if comp.is_instant {
+        "[[instant_buyout|Instant Buyout ⚡]] — most reliable price signal because buyers can purchase immediately without whispers."
+    } else if comp.is_afk {
+        "AFK [[in_person_trade|In-Person]] seller — heavily down-weighted because the seller may not reply."
+    } else {
+        "Online [[in_person_trade|In-Person]] listing — requires whispering the seller."
+    };
+    let age_txt = if comp.age_label.trim().is_empty() {
+        format_age_hours(comp.age_hours)
+    } else {
+        comp.age_label.trim().to_string()
+    };
+    let badge_txt = if age_txt.is_empty() {
+        format!("Sim {}%", comp.similarity_pct)
+    } else {
+        format!("Sim {}% · {age_txt}", comp.similarity_pct)
+    };
+    let mut tip = RichTooltip::new(
+        format!("Comparable Listing — {price_txt}"),
+        "pricing",
+        trade_type,
+    )
+    .badge(badge_txt)
+    .keywords(&["comp_similarity", "instant_buyout", "price_fixer", "fair_value"]);
+
+    let matched_line = match (comp.base_type.trim(), comp.summary.trim()) {
+        ("", "") => None,
+        (base, "") => Some(base.to_string()),
+        ("", sum) => Some(sum.to_string()),
+        (base, sum) => Some(format!("{base} · {sum}")),
+    };
+    if let Some(line) = matched_line {
+        tip = tip.section("Matched Stats", line);
+    }
+    if let Some(reason) = comp.rejected_reason.as_deref().filter(|s| !s.trim().is_empty()) {
+        tip = tip.note(format!("Excluded from Fair Value: {reason}"));
+    }
+    tip
+}
+
+pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichTooltip {
+    let Some(p) = &res.price else {
+        return RichTooltip::new(
+            "Market Price Check",
+            "pricing",
+            "Click to pin the HUD and query live PoE 2 Trade comparables.",
+        );
+    };
+    if p.loading {
+        return RichTooltip::new(
+            "Fetching Market Price…",
+            "pricing",
+            "Searching live PoE 2 Trade comparables and running anti-fixer valuation.",
+        )
+        .note("Click to pin the HUD and watch live filters on the Price tab.")
+        .keywords(&["fair_value", "price_fixer"]);
+    }
+    if !p.ok {
+        return RichTooltip::new(
+            "No Direct Market Match",
+            "pricing",
+            p.error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("No comparable listings matched the current strict filters."),
+        )
+        .note("Click to open Price, uncheck 1–2 niche mods or lower Roll %, and click Retry (or Open on Trade).")
+        .keywords(&["roll_floor", "same_base"]);
+    }
+    let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+    let mut tip = RichTooltip::new(
+        if is_sell {
+            format!("SELL! Worth ~{fair}")
+        } else {
+            format!("Estimated Fair Value: ~{fair}")
+        },
+        "pricing",
+        if is_sell {
+            "Not an upgrade for your build, yet its [[fair_value]] beats your [[sell_callout|SELL! threshold]] — sell it instead of vendoring."
+        } else {
+            "Anti-fixer [[fair_value]] with [[price_spread|Q25–Q75 range]]. Click to pin and inspect the histogram, filters, and live comps."
+        },
+    )
+    .badge(format!("{} {}%", p.confidence, p.confidence_pct))
+    .keywords(&["fair_value", "price_spread", "confidence", "price_fixer"]);
+    if is_sell && let Some(h) = res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
+        tip = tip.section("Wealth Calibration", h);
+    }
+    if let Some(w) = p.fixer_warning.as_deref().filter(|s| !s.trim().is_empty()) {
+        tip = tip.note(format!("Warning: {w}"));
+    }
+    tip
+}
+
+pub(crate) fn explain_control(control_id: &str, detail: Option<&str>) -> RichTooltip {
+    match control_id {
+        "drag" => glossary_tooltip("hud_move").unwrap(),
+        "scale" => {
+            let mut tip = glossary_tooltip("hud_scale").unwrap();
+            if let Some(d) = detail {
+                tip = tip.section("Current Display Scaling", d);
+            }
+            tip
+        }
+        "vs" => glossary_tooltip("baseline_vs").unwrap(),
+        "dock" => RichTooltip::new(
+            "Flip HUD Dock Left ↔ Right",
+            "control",
+            "Snaps the overlay to the opposite side of your screen so it stays clear of Inventory (right) or Stash (left).",
+        )
+        .note("Clears any dragged position and saves the corner dock automatically.")
+        .keywords(&["hud_move"]),
+        "pin" => glossary_tooltip("hud_pin").unwrap(),
+        "sync" => glossary_tooltip("hud_sync").unwrap(),
+        "compact" => RichTooltip::new(
+            "Compact / Detailed Mode",
+            "control",
+            "Shrinks the HUD down to just the Verdict, 4 Hero KPIs, and Takeaway while speed-mapping.",
+        )
+        .note("Click again anytime to expand full Affixes, Key Changes, and Meta Demand."),
+        "close" => RichTooltip::new(
+            "Hide Overlay",
+            "control",
+            "Hides the HUD immediately while keeping the background daemon running — Ctrl+C any item in PoE 2 to bring it right back.",
+        ),
+        "hist_prev" | "hist_next" | "hist_lbl" => RichTooltip::new(
+            "Comparison History",
+            "control",
+            "Step backward or forward through the last 8 items you Ctrl+C compared using their cached PoB & Trade results.",
+        ),
+        "equip" => RichTooltip::new(
+            "Equip In Path of Building 2",
+            "control",
+            "Writes this item into your active PoB 2 build XML so future Ctrl+C comparisons measure against your new gear immediately.",
+        )
+        .note("Only updates your local PoB build file (never touches the PoE 2 game client)."),
+        "tab_summary" => RichTooltip::new(
+            "Summary Tab",
+            "control",
+            "Fast loot call: Verdict, Map/Boss/Tank impact, Q20 Potential, SELL! alert, Key Changes, Ranked Affixes & Meta Demand.",
+        )
+        .keywords(&["verdict_tiers", "item_potential", "meta_demand"]),
+        "tab_breakdown" => RichTooltip::new(
+            "Breakdown Tab",
+            "control",
+            "Every stat that changed: per-skill rotation DPS, defenses, resistances with overcap, all item affixes, and PoB notes.",
+        )
+        .keywords(&["combo_dps", "overcap"]),
+        "tab_full_pob" => RichTooltip::new(
+            "Full PoB Stat Sheet",
+            "control",
+            "Full Path of Building 2 table including unchanged stats — all 5 Max Hits, thresholds, recovery, attributes, and utility.",
+        )
+        .keywords(&["max_hit", "stun_threshold", "ailment_threshold"]),
+        "tab_guide" => RichTooltip::new(
+            "Build Archetypes, Combos & Guide",
+            "build",
+            "Auto-detected PoE 2 build archetype, active/missing [[skill_combo|Skill Combos]], [[weapon_set_swap]] audit, tips, and linked [[build_guide]] progress.",
+        )
+        .keywords(&["skill_combo", "weapon_set_swap", "build_guide"]),
+        "tab_price" => RichTooltip::new(
+            "Market Price & Trade Comps",
+            "pricing",
+            "Anti-fixer [[fair_value]], Quick-Sell/Patient spread, [[histogram]], editable modifier filters, and live comparable listings.",
+        )
+        .keywords(&["fair_value", "price_fixer", "roll_floor"]),
+        "opt_same_base" => glossary_tooltip("same_base").unwrap(),
+        "opt_instant" => RichTooltip::new(
+            "Instant Buyout Only Filter",
+            "pricing",
+            "Searches only [[instant_buyout|Instant Buyout ⚡]] listings, excluding whisper/In-Person sellers completely.",
+        )
+        .note("Great when In-Person listings are full of [[price_fixer]] bait; turn off on rare niche items if few comps return.")
+        .keywords(&["instant_buyout", "price_fixer"]),
+        "opt_corrupted" => RichTooltip::new(
+            "Match Corrupted State",
+            "pricing",
+            "Matches your item's exact [[corrupted]] status in Trade comparables (corrupted vs clean).",
+        )
+        .note("Enable when pricing corrupted items with valuable Vaal implicits or extra sockets.")
+        .keywords(&["corrupted"]),
+        "opt_roll" => glossary_tooltip("roll_floor").unwrap(),
+        "act_reprice" => RichTooltip::new(
+            "Re-query Live Trade Comps",
+            "pricing",
+            "Runs a fresh PoE 2 Trade search using your checked modifiers, edited ≥ min values, and option toggles.",
+        )
+        .note("Pressing Enter inside any ≥ min box also triggers Re-price right away."),
+        "act_open_trade" => RichTooltip::new(
+            "Open Search on Official Trade2",
+            "pricing",
+            "Opens this exact search on pathofexile.com/trade2 in your browser so you can inspect full items or whisper/buy.",
+        ),
+        "act_sell_strict" => {
+            let mut tip = glossary_tooltip("sell_strictness").unwrap();
+            if let Some(h) = detail {
+                tip = tip.section("Active Calibration", h);
+            }
+            tip
+        }
+        _ => RichTooltip::new(control_id, "control", detail.unwrap_or("HUD control.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_glossary_entry_has_unique_key_valid_links_clean_prose_and_valid_wiki_urls() {
+        let mut seen = std::collections::HashSet::new();
+        for entry in GLOSSARY {
+            assert!(
+                seen.insert(entry.key),
+                "duplicate glossary key: {}",
+                entry.key
+            );
+            assert!(!entry.summary.trim().is_empty(), "{} summary", entry.key);
+            assert!(
+                !entry.in_practice.trim().is_empty(),
+                "{} in_practice",
+                entry.key
+            );
+            if let Some(url) = entry.wiki {
+                assert!(
+                    url.starts_with("https://www.poe2wiki.net/wiki/")
+                        && !url.contains("..")
+                        && !url.chars().any(char::is_whitespace),
+                    "invalid wiki URL on {}: {url}",
+                    entry.key
+                );
+            }
+            for txt in [entry.summary, entry.in_practice]
+                .into_iter()
+                .chain(entry.note)
+            {
+                assert!(
+                    !txt.contains('`'),
+                    "raw backtick leaked into user-facing text on '{}': {txt}",
+                    entry.key
+                );
+                let parsed = parse_rich_text(txt, "#e6cc80", "#8c682b");
+                assert!(
+                    !parsed.plain_text.contains("**"),
+                    "unclosed bold marker on '{}': {}",
+                    entry.key,
+                    parsed.plain_text
+                );
+                for raw_key in extract_inline_keys(txt) {
+                    assert!(
+                        canonical_glossary_key(&raw_key).is_some(),
+                        "broken inline link [[{raw_key}]] inside glossary entry '{}'",
+                        entry.key
+                    );
+                }
+            }
+        }
+        assert!(GLOSSARY.len() >= 65, "expected rich glossary, got {}", GLOSSARY.len());
+    }
+
+    #[test]
+    fn rich_text_parser_handles_links_bold_and_exact_byte_spans() {
+        let parsed = parse_rich_text(
+            "Boosts **real** [[armour]] & [[resistance_cap|75% Cap]] (<script>)",
+            "#e6cc80",
+            "#c8a86b",
+        );
+        assert_eq!(parsed.plain_text, "Boosts real Armour & 75% Cap (<script>)");
+        assert_eq!(parsed.links.len(), 2);
+        assert_eq!(&parsed.plain_text[parsed.links[0].0.clone()], "Armour");
+        assert_eq!(parsed.links[0].1, "armour");
+        assert_eq!(&parsed.plain_text[parsed.links[1].0.clone()], "75% Cap");
+        assert_eq!(parsed.links[1].1, "resistance_cap");
+        assert!(parsed.markup.contains("<b>real</b>"));
+        assert!(parsed.markup.contains("&amp;"));
+        assert!(parsed.markup.contains("&lt;script&gt;"));
+        assert!(parsed.markup.contains("foreground=\"#e6cc80\""));
+    }
+
+    #[test]
+    fn modifier_explainer_distinguishes_local_vs_global_and_attaches_wiki_links() {
+        let shield_ar = explain_modifier_line(
+            "73% increased Armour",
+            Some("PRE"),
+            Some(2),
+            Some(88),
+            Some("Pinned"),
+            Some("Weapon 2 (Shield)"),
+        );
+        assert_eq!(shield_ar.title, "Armour Rating");
+        assert_eq!(shield_ar.badge.as_deref(), Some("Prefix · T2 · 88% roll"));
+        assert_eq!(
+            shield_ar.wiki_url,
+            Some("https://www.poe2wiki.net/wiki/Armour")
+        );
+        assert!(
+            shield_ar.sections.iter().any(|s| s.body.contains("LOCAL")),
+            "armour on shield must explain LOCAL scaling"
+        );
+        assert!(shield_ar.all_keyword_keys().contains(&"local_vs_global"));
+
+        let ring_life = explain_modifier_line(
+            "+77 to maximum Life",
+            Some("PRE"),
+            Some(3),
+            None,
+            Some("Guide"),
+            Some("Ring 1"),
+        );
+        assert_eq!(ring_life.title, "Maximum Life");
+        assert_eq!(
+            ring_life.wiki_url,
+            Some("https://www.poe2wiki.net/wiki/Life")
+        );
+
+        let stun = explain_modifier_line("+9 to Stun Threshold", Some("SUF"), None, None, None, None);
+        assert_eq!(stun.title, "Stun Threshold");
+        assert_eq!(stun.wiki_url, Some("https://www.poe2wiki.net/wiki/Stun"));
+
+        let skills = explain_modifier_line(
+            "+3 to Level of all Melee Skills",
+            Some("SUF"),
+            Some(1),
+            Some(100),
+            None,
+            Some("Weapon 1"),
+        );
+        assert_eq!(skills.title, "+Level of Skills");
+        assert!(skills.all_keyword_keys().contains(&"mana_cost"));
+
+        let ele_ar = explain_modifier_line(
+            "28% of Armour also applies to Elemental Damage",
+            Some("SUF"),
+            None,
+            None,
+            None,
+            Some("Body Armour"),
+        );
+        assert_eq!(ele_ar.title, "Armour Applies to Elemental Damage");
+
+        // Regression checks for modifier pattern shadowing (MEDIUM #18)
+        let es_rech = explain_modifier_line(
+            "30% increased Energy Shield Recharge Rate",
+            Some("SUF"),
+            None,
+            None,
+            None,
+            Some("Body Armour"),
+        );
+        assert_eq!(es_rech.title, "Energy Shield Recharge");
+
+        let ar_break = explain_modifier_line(
+            "25% increased Armour Break",
+            Some("SUF"),
+            None,
+            None,
+            None,
+            Some("Weapon 1"),
+        );
+        assert_eq!(ar_break.title, "Armour Break");
+
+        let min_spd = explain_modifier_line(
+            "Minions have 15% increased Attack Speed",
+            Some("SUF"),
+            None,
+            None,
+            None,
+            Some("Weapon 1"),
+        );
+        assert_eq!(min_spd.title, "Minion / Ally Modifier");
+
+        let min_res = explain_modifier_line(
+            "Minions have +14% to all Elemental Resistances",
+            Some("SUF"),
+            None,
+            None,
+            None,
+            Some("Helmet"),
+        );
+        assert_eq!(min_res.title, "Minion / Ally Modifier");
+
+        let min_lvl = explain_modifier_line(
+            "+3 to Level of all Minion Skills",
+            Some("SUF"),
+            None,
+            None,
+            None,
+            Some("Helmet"),
+        );
+        assert_eq!(min_lvl.title, "+Level of Skills");
+    }
+
+    #[test]
+    fn ehp_inf_and_empty_nan_guards_render_cleanly() {
+        let mut ev = SlotEvaluation::default();
+        ev.deltas.old_ehp = 20_000.0;
+        ev.deltas.old_ehp_inf = false;
+        ev.deltas.new_ehp = 0.0;
+        ev.deltas.new_ehp_inf = true;
+        let ehp_tip = explain_hero_kpi("EFF. HP", &ev);
+        assert_eq!(ehp_tip.badge.as_deref(), Some("20.0k → ∞"));
+
+        let demand = ItemDemandReport {
+            features: crate::pob::archetypes::ItemDemandFeatures {
+                meta_demand_share: 0.25,
+                primary_role: String::new(),
+                matching_build_count: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let md_tip = explain_meta_demand(&demand, false);
+        assert!(!md_tip.summary.contains("(role:"));
+
+        let comp = ComparableListing {
+            price_ex: 10.0,
+            similarity_pct: 85,
+            age_label: String::new(),
+            age_hours: f64::NAN,
+            base_type: String::new(),
+            summary: "+80 Life".to_string(),
+            ..Default::default()
+        };
+        let c_tip = explain_comp_listing(&comp, 300.0);
+        assert_eq!(c_tip.badge.as_deref(), Some("Sim 85%"));
+        assert_eq!(c_tip.sections[0].body, "+80 Life");
+
+        let nan_filter = PriceFilterSpec {
+            label: "+# to maximum Life".to_string(),
+            enabled: true,
+            min_value: Some(f64::NAN),
+            item_value: f64::NAN,
+            ..Default::default()
+        };
+        let f_tip = explain_price_filter_row(&nan_filter, Some("Ring 1"));
+        assert!(!f_tip.sections.iter().any(|s| s.body.contains("NaN")));
+        assert!(
+            !f_tip.note.as_deref().is_some_and(|n| n.contains("NaN")),
+            "non-finite item_value must not leak NaN into note: {:?}",
+            f_tip.note
+        );
+    }
+
+    #[test]
+    fn all_prop_chips_slots_sections_and_controls_produce_clean_tooltips() {
+        for chip in [
+            "412 DPS",
+            "153 AR",
+            "240 EV",
+            "180 ES",
+            "26% Blk",
+            "Lv 20",
+            "1P/2S open",
+            "1 empty socket",
+            "Q0",
+            "Q20",
+            "iLv 82",
+            "Corrupted",
+            "Stack: 10×",
+            "Area Lv 79",
+            "Rarity +80%",
+            "Pack +25%",
+            "Drop +120%",
+        ] {
+            let t = explain_prop_chip(chip);
+            assert!(!t.summary.is_empty(), "{chip}");
+            assert!(!t.summary.contains('`'), "{chip}");
+        }
+        for slot in ["HELMET", "BODY ARMOUR", "BOOTS", "GLOVES", "BELT", "RING 1", "AMULET", "WEAPON 1", "WEAPON 2", "T15 WAYSTONE"] {
+            let t = explain_slot_badge(slot);
+            assert!(!t.summary.is_empty(), "{slot}");
+        }
+        for sec in ["KEY CHANGES", "AFFIXES  ·  BY IMPORTANCE", "SKILLS & COMBO DPS", "DEFENSES, RESISTS & KEY STATS", "PRICE DISTRIBUTION", "SEARCH CRITERIA", "TOP COMPARABLE LISTINGS", "DETECTED ARCHETYPE & COMBOS", "SKILL COMBO MATRIX", "WEAPON SET 1 ↔ SET 2"] {
+            let t = explain_section_header(sec);
+            assert!(!t.summary.is_empty(), "{sec}");
+        }
+        for col in ["Metric", "Now", "New", "Change"] {
+            let t = explain_table_column(col);
+            assert!(!t.summary.is_empty(), "{col}");
+        }
+        for ctl in [
+            "drag", "scale", "vs", "dock", "pin", "sync", "compact", "close", "hist_lbl", "equip",
+            "tab_summary", "tab_breakdown", "tab_full_pob", "tab_guide", "tab_price",
+            "opt_same_base", "opt_instant", "opt_corrupted", "opt_roll",
+            "act_reprice", "act_open_trade", "act_sell_strict",
+        ] {
+            let t = explain_control(ctl, Some("1920×1080 · Auto 1.00×"));
+            assert!(!t.summary.is_empty(), "{ctl}");
+            assert!(!t.summary.contains('`'), "{ctl}");
+        }
+    }
+
+    #[test]
+    fn every_glossary_label_resolves_for_cycle_filtering_and_no_shadowing() {
+        for e in GLOSSARY {
+            assert_eq!(
+                canonical_glossary_key(e.label),
+                Some(e.key),
+                "glossary label '{}' must resolve back to '{}'",
+                e.label,
+                e.key
+            );
+        }
+
+        // Modifier shadowing regressions
+        assert_eq!(
+            explain_modifier_line("Damage Penetrates 15% Fire Resistance", None, None, None, None, Some("Weapon 1")).title,
+            "Resistance Penetration"
+        );
+        assert_eq!(
+            explain_modifier_line("Inflict Fire Exposure on Hit, lowering Fire Resistance by 20%", None, None, None, None, Some("Gloves")).title,
+            "Elemental Exposure"
+        );
+        assert_eq!(
+            explain_modifier_line("Regenerate 1.5% of Maximum Life per second", None, None, None, None, Some("Belt")).title,
+            "Life Regeneration"
+        );
+        assert_eq!(
+            explain_modifier_line("Recover 2% of Maximum Life on Kill", None, None, None, None, Some("Ring 1")).title,
+            "Life / Mana on Hit or Kill"
+        );
+        assert_eq!(
+            explain_modifier_line("Gain 15 Life per Enemy Killed", None, None, None, None, Some("Ring 1")).title,
+            "Life / Mana on Hit or Kill"
+        );
+        assert_eq!(
+            explain_modifier_line("Break 30% increased Armour", None, None, None, None, Some("Weapon 1")).title,
+            "Armour Break"
+        );
+
+        // Synthetic Trade2 anchor labels must not fall back to generic "Item Modifier"
+        for synthetic in [
+            "Armour",
+            "Evasion Rating",
+            "Energy Shield",
+            "Physical DPS",
+            "Elemental DPS",
+            "Attacks per Second",
+            "Item Level",
+            "Spirit",
+        ] {
+            let t = explain_modifier_line(synthetic, None, None, None, None, Some("Body Armour"));
+            assert_ne!(t.title, "Item Modifier", "synthetic filter '{synthetic}' fell back");
+        }
+
+        // Presence Radius & TARGET AFFIXES shadowing regressions
+        assert_eq!(
+            explain_stat_metric("Presence Radius", Some("4.0m"), Some("5.2m")).title,
+            "Presence Radius"
+        );
+        assert_eq!(
+            explain_section_header("TARGET AFFIXES FOR HELMET (75% MATCH)").title,
+            "Linked Build Guide Targets"
+        );
+
+        // Zero-comp market index source KPI must not emit " 0%" or "0 unique sellers"
+        let index_quote = PriceEstimate {
+            ok: true,
+            source: "poe2scout".into(),
+            comp_count: 0,
+            confidence: String::new(),
+            confidence_pct: 0,
+            ..Default::default()
+        };
+        let src_tip = explain_price_kpi("SOURCE", &index_quote);
+        assert!(!src_tip.title.contains(" 0%"), "{}", src_tip.title);
+        assert!(
+            !src_tip.sections.iter().any(|s| s.body.contains("0 unique sellers")),
+            "{:?}",
+            src_tip.sections
+        );
+    }
+}

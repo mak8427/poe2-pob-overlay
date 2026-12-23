@@ -1,7 +1,7 @@
 //! Handcrafted Path of Exile 2–style vector assets (`assets/poe2/*.svg`).
 //!
 //! Every SVG is embedded into the binary with `include_bytes!` and materialized once per
-//! process into a versioned cache dir (`~/.cache/poe2-pob-overlay/assets-v051/`), so GTK can
+//! process into a versioned cache dir (`~/.cache/poe2-pob-overlay/assets-v052/`), so GTK can
 //! load them by path (`gtk4::Image` / `gtk4::Picture` → vector `GtkSvg` paintables, crisp on
 //! HiDPI) or by `file://` URI from CSS (`background-image: url("…")`).
 //!
@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Versioned cache sub-directory; bump together with the crate version when assets change so
 /// stale files from older releases are never reused.
-pub(crate) const CACHE_SUBDIR: &str = "assets-v051";
+pub(crate) const CACHE_SUBDIR: &str = "assets-v052";
 const APP_CACHE_DIR: &str = "poe2-pob-overlay";
 /// Local-only runtime cache of public CDN artwork (never part of the repository).
 pub(crate) const CDN_SUBDIR: &str = "cdn-icons";
@@ -94,6 +94,10 @@ pub(crate) const ASSETS: &[(&str, &[u8])] = &[
     svg!("icon-vs.svg"),
     svg!("icon-price.svg"),
     svg!("icon-trade-ext.svg"),
+    // Window chrome (free-drag grip, corner resize grip) & EU5 tooltip lock glyph
+    svg!("icon-drag-grip.svg"),
+    svg!("icon-resize-grip.svg"),
+    svg!("icon-lock.svg"),
 ];
 
 pub(crate) const ICON_PIN: &str = "icon-pin.svg";
@@ -103,6 +107,9 @@ pub(crate) const ICON_PRICE: &str = "icon-price.svg";
 pub(crate) const ICON_TRADE_EXT: &str = "icon-trade-ext.svg";
 pub(crate) const ICON_MERCHANT: &str = "icon-merchant.svg";
 pub(crate) const ICON_FIXER_WARN: &str = "icon-fixer-warn.svg";
+pub(crate) const ICON_DRAG_GRIP: &str = "icon-drag-grip.svg";
+pub(crate) const ICON_RESIZE_GRIP: &str = "icon-resize-grip.svg";
+pub(crate) const ICON_LOCK: &str = "icon-lock.svg";
 pub(crate) const ORB_DIVINE: &str = "orb-divine.svg";
 pub(crate) const ORB_EXALTED: &str = "orb-exalted.svg";
 pub(crate) const ORB_CHAOS: &str = "orb-chaos.svg";
@@ -607,7 +614,7 @@ mod tests {
 
     #[test]
     fn every_embedded_asset_is_non_empty_valid_svg() {
-        assert_eq!(ASSETS.len(), 29);
+        assert_eq!(ASSETS.len(), 32);
         for (name, bytes) in ASSETS {
             assert!(name.ends_with(".svg"), "{name}");
             assert!(bytes.len() > 200, "{name} suspiciously small");
@@ -659,6 +666,9 @@ mod tests {
             ICON_TRADE_EXT,
             ICON_MERCHANT,
             ICON_FIXER_WARN,
+            ICON_DRAG_GRIP,
+            ICON_RESIZE_GRIP,
+            ICON_LOCK,
             ORB_DIVINE,
             ORB_EXALTED,
             ORB_CHAOS,
@@ -720,9 +730,9 @@ mod tests {
     fn file_uri_percent_encodes_unsafe_bytes() {
         assert_eq!(
             file_uri(Path::new(
-                "/home/u/.cache/poe2-pob-overlay/assets-v051/orb-divine.svg"
+                "/home/u/.cache/poe2-pob-overlay/assets-v052/orb-divine.svg"
             )),
-            "file:///home/u/.cache/poe2-pob-overlay/assets-v051/orb-divine.svg"
+            "file:///home/u/.cache/poe2-pob-overlay/assets-v052/orb-divine.svg"
         );
         assert_eq!(
             file_uri(Path::new("/tmp/a b/\"q\"(1)é.svg")),
@@ -745,8 +755,8 @@ mod tests {
     }
 
     #[test]
-    fn cache_subdir_is_bumped_for_v051_assets() {
-        assert_eq!(CACHE_SUBDIR, "assets-v051");
+    fn cache_subdir_is_bumped_for_v052_assets() {
+        assert_eq!(CACHE_SUBDIR, "assets-v052");
         assert_eq!(CDN_SUBDIR, "cdn-icons");
         assert_ne!(CACHE_SUBDIR, CDN_SUBDIR);
     }
