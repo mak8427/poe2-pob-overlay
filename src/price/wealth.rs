@@ -543,6 +543,15 @@ fn unescape_xml_entities(s: &str) -> String {
     out
 }
 
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem> {
     let lines: Vec<&str> = item_body
         .lines()
@@ -628,10 +637,9 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
                 props.push(format!("Energy Shield: {}", rest.trim()));
                 continue;
             }
-            if let Some(rest) = line
-                .strip_prefix("Chance to Block:")
-                .or_else(|| line.strip_prefix("Block chance:"))
-                .or_else(|| line.strip_prefix("Block:"))
+            if let Some(rest) = strip_ascii_prefix_ci(line, "Chance to Block:")
+                .or_else(|| strip_ascii_prefix_ci(line, "Block Chance:"))
+                .or_else(|| strip_ascii_prefix_ci(line, "Block:"))
             {
                 props.push(format!("Chance to Block: {}", rest.trim()));
                 continue;
@@ -1039,7 +1047,8 @@ pub fn estimate_character_wealth(
     let mut slot_estimates: Vec<(String, String, f64)> = Vec::with_capacity(items.len());
 
     for item in items {
-        let is_unique = item.rarity.eq_ignore_ascii_case("unique");
+        let is_unique = item.rarity.eq_ignore_ascii_case("unique")
+            || item.rarity.eq_ignore_ascii_case("relic");
         let est_ex = if is_unique {
             estimate_unique_item_ex(item, eco, econ_scale)
         } else {
@@ -2332,5 +2341,75 @@ mod tests {
         assert!(h_feat.sanctified);
         assert!(!h_feat.corrupted);
         assert!(h_feat.is_uncraftable());
+    }
+
+    #[test]
+    fn pob_xml_matches_block_chance_case_insensitively_and_handles_relic_rarity() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Items activeItemSet="1">
+    <Item id="1">
+      Rarity: RARE
+      Aegis Bulwark
+      Expert Stone Tower Shield
+      Armour: 480
+      Block Chance: 27%
+      Item Level: 81
+      Implicits: 0
+      +90 to maximum Life
+    </Item>
+    <Item id="2">
+      Rarity: RELIC
+      Headhunter
+      Heavy Belt
+      Item Level: 82
+      Implicits: 0
+      +45 to Strength
+    </Item>
+    <ItemSet id="1" title="Default">
+      <Slot name="Weapon 2" itemId="1"/>
+      <Slot name="Belt" itemId="2"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+        let items = extract_equipped_items_from_pob_xml(xml);
+        assert_eq!(items.len(), 2);
+
+        let shield = items.iter().find(|i| i.slot == "Weapon 2").expect("Shield");
+        assert!(
+            shield.raw_text.contains("Chance to Block: 27%"),
+            "Block Chance: must be matched case-insensitively: {}",
+            shield.raw_text
+        );
+        let s_feat = ItemFeatures::from_clipboard(&shield.raw_text);
+        assert!((s_feat.block - 27.0).abs() < 1e-6);
+
+        let belt = items.iter().find(|i| i.slot == "Belt").expect("Belt");
+        assert_eq!(belt.rarity, "Unique");
+
+        // Direct `EquippedSlotItem` with `rarity: "Relic"` also routes to unique wealth valuation.
+        let mut eco = EconomySnapshot::default();
+        eco.uniques.insert(
+            "headhunter".to_string(),
+            vec![crate::price::economy::UniqueItemEntry {
+                name: "Headhunter".to_string(),
+                base_type: "Heavy Belt".to_string(),
+                price_ex: 10000.0,
+                trend_7d_pct: None,
+                quantity: 50,
+                image_url: None,
+            }],
+        );
+        let direct_relic = EquippedSlotItem {
+            slot: "Belt".to_string(),
+            name: "Headhunter".to_string(),
+            base: "Heavy Belt".to_string(),
+            rarity: "Relic".to_string(),
+            item_class: "Belts".to_string(),
+            raw_text: "Item Class: Belts\nRarity: Relic\nHeadhunter\nHeavy Belt\n".to_string(),
+        };
+        let w = estimate_character_wealth(&[direct_relic], Some(&eco), 100.0);
+        assert!((w.unique_gear_ex - 10000.0).abs() < 1e-6);
+        assert_eq!(w.rare_gear_ex, 0.0);
     }
 }

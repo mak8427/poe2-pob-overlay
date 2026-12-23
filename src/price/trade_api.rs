@@ -3,7 +3,7 @@ use crate::config::cache_dir;
 use crate::price::economy::{atomic_write_file, percent_encode_component};
 use crate::price::estimator::{
     ItemFeatures, MarketListing, clean_mod_line, first_signed_number, format_age_hours,
-    format_price_ex, is_ignored_special_mod,
+    format_price_ex, is_ignored_special_mod, strip_ascii_suffix_ci,
 };
 use crate::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
 use serde_json::{Map, Value, json};
@@ -107,12 +107,60 @@ const BUILTIN_LOCAL_EXPLICIT_STATS: &[(&str, &str)] = &[
 ];
 
 fn strip_local_suffix(s: &str) -> Option<&str> {
-    let trimmed = s.trim_end();
-    if trimmed.len() >= 7 && trimmed[trimmed.len() - 7..].eq_ignore_ascii_case("(local)") {
-        Some(trimmed[..trimmed.len() - 7].trim_end())
-    } else {
-        None
+    strip_ascii_suffix_ci(s.trim_end(), "(local)").map(str::trim_end)
+}
+
+/// Returns `true` for Unique and foil Relic rarities (both priced via exact unique name/base).
+pub(crate) fn is_unique_rarity(rarity: &str) -> bool {
+    rarity.eq_ignore_ascii_case("unique") || rarity.eq_ignore_ascii_case("relic")
+}
+
+/// Returns `true` for Trade2 equipment categories supported by live comp valuation.
+pub(crate) fn is_live_comp_equipment_category(category: &str) -> bool {
+    category.starts_with("armour.")
+        || category.starts_with("weapon.")
+        || category.starts_with("accessory.")
+        || category == "jewel"
+        || category == "flask"
+}
+
+fn is_equipment_nonunique_rarity(rarity: &str) -> bool {
+    rarity.eq_ignore_ascii_case("normal")
+        || rarity.eq_ignore_ascii_case("magic")
+        || rarity.eq_ignore_ascii_case("rare")
+}
+
+/// Guards live GGG Trade2 comp searches so carved Skill Gems, Djinn Baryas, Inscribed Ultimatums,
+/// Sanctum Relics, or unmapped non-equipment items missing from `poe.ninja` NEVER fall through
+/// into a server-wide nameless wildcard search.
+pub(crate) fn validate_live_trade_target(
+    hdr: &ItemHeader,
+    features: &ItemFeatures,
+) -> Result<(), String> {
+    if is_unique_rarity(&hdr.rarity) {
+        if hdr.name.trim().is_empty() && features.base_type.trim().is_empty() {
+            return Err(
+                "Cannot run live Trade search without an item name or base type — use Open on Trade"
+                    .to_string(),
+            );
+        }
+        return Ok(());
     }
+    if is_live_comp_equipment_category(&features.category)
+        && is_equipment_nonunique_rarity(&hdr.rarity)
+    {
+        return Ok(());
+    }
+    let label = if !hdr.item_class.trim().is_empty() {
+        hdr.item_class.trim()
+    } else if !hdr.name.trim().is_empty() {
+        hdr.name.trim()
+    } else {
+        "this item"
+    };
+    Err(format!(
+        "Live Trade comp search is not supported for \"{label}\" (non-equipment item missing from poe.ninja) — use Open on Trade"
+    ))
 }
 
 fn should_prefer_local_explicit(norm: &str, category: &str) -> bool {
@@ -640,8 +688,8 @@ pub fn build_default_filters(
     stats_idx: &TradeStatsIndex,
     opts: &PriceQueryOptions,
 ) -> Vec<PriceFilterSpec> {
-    // Unique items search directly by name + base type unless custom filters are provided.
-    if hdr.rarity.eq_ignore_ascii_case("unique") {
+    // Unique / foil Relic items search directly by name + base type unless custom filters are provided.
+    if is_unique_rarity(&hdr.rarity) {
         return Vec::new();
     }
 
@@ -1457,7 +1505,7 @@ pub fn build_trade_query(
     let mut query_obj = Map::new();
     query_obj.insert("status".to_string(), json!({ "option": status_opt }));
 
-    let is_unique = hdr.rarity.eq_ignore_ascii_case("unique");
+    let is_unique = is_unique_rarity(&hdr.rarity);
     if is_unique {
         let is_unidentified =
             hdr.base.trim().is_empty() || hdr.base.eq_ignore_ascii_case(&hdr.name);
@@ -1477,6 +1525,36 @@ pub fn build_trade_query(
             if !features.base_type.is_empty() && features.base_type != hdr.name {
                 query_obj.insert("type".to_string(), json!(features.base_type));
             }
+        }
+    } else if !is_live_comp_equipment_category(&features.category) {
+        // Defense-in-depth when called directly for non-equipment items (e.g. Gems, Djinn Baryas,
+        // Inscribed Ultimatums, Currency): pin exact `query.type` whenever a clean non-affixed
+        // item name is available instead of emitting a nameless wildcard search.
+        let clean_type: Option<&str> = if hdr.rarity.eq_ignore_ascii_case("gem")
+            || hdr.rarity.eq_ignore_ascii_case("currency")
+        {
+            let raw = if !hdr.base.trim().is_empty() {
+                hdr.base.trim()
+            } else {
+                hdr.name.trim()
+            };
+            (!raw.is_empty()).then_some(raw)
+        } else if hdr.rarity.eq_ignore_ascii_case("normal") {
+            let raw = if !hdr.base.trim().is_empty() {
+                hdr.base.trim()
+            } else {
+                features.base_type.trim()
+            };
+            let stripped = raw.strip_prefix("Superior ").unwrap_or(raw).trim();
+            (!stripped.is_empty()).then_some(stripped)
+        } else if hdr.rarity.eq_ignore_ascii_case("rare") {
+            let base = hdr.base.trim();
+            (!base.is_empty()).then_some(base)
+        } else {
+            None
+        };
+        if let Some(qt) = clean_type {
+            query_obj.insert("type".to_string(), json!(qt));
         }
     } else if opts.same_base && relax_step == 0 {
         // Only emit `query.type` for clean base types:
@@ -1515,7 +1593,7 @@ pub fn build_trade_query(
     }
     if is_unique {
         type_f.insert("rarity".to_string(), json!({ "option": "unique" }));
-    } else {
+    } else if is_equipment_nonunique_rarity(&hdr.rarity) || hdr.rarity.trim().is_empty() {
         type_f.insert("rarity".to_string(), json!({ "option": "nonunique" }));
     }
 
@@ -2403,6 +2481,8 @@ pub fn fetch_live_comps(
     opts: &PriceQueryOptions,
     ctx: &TradeSearchContext<'_>,
 ) -> Result<LiveTradeComps, String> {
+    validate_live_trade_target(hdr, target_features)?;
+
     let base_filters = match &opts.custom_filters {
         Some(custom) => custom.clone(),
         None => build_default_filters(raw_text, hdr, target_features, ctx.stats_idx, opts),
@@ -2440,7 +2520,7 @@ pub fn fetch_live_comps(
     // drop `same_base`, relax enabled roll mins by 20%, and lower COUNT K by 1.
     let can_relax_step1 = opts.custom_filters.is_none()
         && ids.len() < 5
-        && !hdr.rarity.eq_ignore_ascii_case("unique")
+        && !is_unique_rarity(&hdr.rarity)
         && (opts.same_base || base_filters.iter().any(|f| f.enabled));
 
     if can_relax_step1 {
@@ -2475,7 +2555,7 @@ pub fn fetch_live_comps(
     // drop lower-priority flex mods down to anchors + top mod (or category + min_ilvl fallback).
     let can_relax_step2 = opts.custom_filters.is_none()
         && ids.len() < 3
-        && !hdr.rarity.eq_ignore_ascii_case("unique")
+        && !is_unique_rarity(&hdr.rarity)
         && !target_features.category.is_empty();
 
     if can_relax_step2 {
@@ -4298,6 +4378,158 @@ Item Level: 82
         assert!(
             !parsed_off.is_online,
             "account.online: false MUST evaluate to is_online == false"
+        );
+    }
+
+    #[test]
+    fn strip_local_suffix_and_lookup_handle_multibyte_utf8() {
+        // Byte `len - 7` lands mid-character on `"Übungss"` (`Ü` = 2 bytes, total 8 bytes -> idx 1).
+        assert_eq!(strip_local_suffix("Übungss"), None);
+        assert_eq!(strip_local_suffix("Erhöhte Rüstung"), None);
+        assert_eq!(strip_local_suffix("日本語テスト"), None);
+        assert_eq!(
+            strip_local_suffix("Erhöhte Rüstung (Local)"),
+            Some("Erhöhte Rüstung")
+        );
+        assert_eq!(strip_local_suffix("日本語 (LOCAL)  "), Some("日本語"));
+
+        let stats_json = json!({
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        { "id": "explicit.stat_de_local", "text": "#% Erhöhte Armour (Local)" },
+                        { "id": "explicit.stat_de_plain", "text": "Übungss" }
+                    ]
+                }
+            ]
+        });
+        let idx = TradeStatsIndex::from_stats_json(&stats_json).expect("utf8 stats parse");
+        assert!(idx.lookup_mod_for_category("Erhöhte Rüstung", "armour.chest").is_none());
+        assert_eq!(
+            idx.lookup_mod_for_category("Übungss", "armour.chest")
+                .map(|(id, _)| id),
+            Some("explicit.stat_de_plain".to_string())
+        );
+        assert_eq!(
+            idx.lookup_mod_for_category("30% Erhöhte Armour", "armour.chest")
+                .map(|(id, _)| id),
+            Some("explicit.stat_de_local".to_string())
+        );
+    }
+
+    #[test]
+    fn non_equipment_wildcard_guard_and_relic_rarity_handling() {
+        let idx = TradeStatsIndex::builtin_fallback();
+        let limiter = Mutex::new(TradeRateLimiter::default());
+        let rates = HashMap::new();
+        let ctx = TradeSearchContext {
+            league: "Standard",
+            rates_in_ex: &rates,
+            divine_ex: 100.0,
+            stats_idx: &idx,
+            limiter: &limiter,
+        };
+        let opts = PriceQueryOptions::default();
+
+        // Carved Skill Gem, Djinn Barya, Inscribed Ultimatum, Magic Sanctum Relic, offline Currency,
+        // Waystone, Precursor Tablet, and unmapped non-equipment classes MUST be rejected before HTTP.
+        let blocked_samples = [
+            "Item Class: Skill Gems\nRarity: Gem\nSpark\n--------\nLevel: 19\nQuality: +20%\n",
+            "Item Class: Trial Coins\nRarity: Currency\nDjinn Barya\n--------\nArea Level: 80\n",
+            "Item Class: Inscribed Ultimatum\nRarity: Currency\nInscribed Ultimatum\n--------\nArea Level: 80\n",
+            "Item Class: Relics\nRarity: Magic\nBountiful Urn Relic of the Seal\n--------\nItem Level: 80\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20\n",
+            "Item Class: Waystones\nRarity: Rare\nBlighted Path\nWaystone (Tier 15)\n",
+            "Item Class: Precursor Tablets\nRarity: Magic\nBreach Precursor Tablet of Bounty\n",
+            "Item Class: Expedition Logbooks\nRarity: Rare\nRotting Record\nExpedition Logbook\n",
+            "Item Class: Unknown Future Class\nRarity: Rare\nMystery Name\nMystery Base\n",
+        ];
+
+        for clip in blocked_samples {
+            let hdr = parse_item_header(clip);
+            let feat = ItemFeatures::from_clipboard(clip);
+            assert!(
+                validate_live_trade_target(&hdr, &feat).is_err(),
+                "must reject non-equipment / unmapped item: {clip}"
+            );
+            let err = match fetch_live_comps(clip, &hdr, &feat, &opts, &ctx) {
+                Ok(_) => panic!("fetch_live_comps must reject without HTTP: {clip}"),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains("not supported"),
+                "unexpected error for {clip}: {err}"
+            );
+        }
+
+        // Defense-in-depth: direct `build_trade_query` on Skill Gem / Djinn Barya / Inscribed Ultimatum
+        // pins exact `query.type` and omits bogus `rarity: "nonunique"`.
+        for (clip, expected_type) in [
+            (
+                "Item Class: Skill Gems\nRarity: Gem\nSpark\n--------\nLevel: 19\n",
+                "Spark",
+            ),
+            (
+                "Item Class: Trial Coins\nRarity: Currency\nDjinn Barya\n--------\nArea Level: 80\n",
+                "Djinn Barya",
+            ),
+            (
+                "Item Class: Inscribed Ultimatum\nRarity: Currency\nInscribed Ultimatum\n--------\nArea Level: 80\n",
+                "Inscribed Ultimatum",
+            ),
+        ] {
+            let hdr = parse_item_header(clip);
+            let feat = ItemFeatures::from_clipboard(clip);
+            let q = build_trade_query(&hdr, &feat, &[], &opts, 0);
+            assert_eq!(q["query"]["type"], json!(expected_type));
+            assert!(
+                q["query"]["filters"]
+                    .get("type_filters")
+                    .and_then(|tf| tf.get("filters"))
+                    .and_then(|f| f.get("rarity"))
+                    .is_none(),
+                "Gem/Currency must not emit rarity=nonunique: {q}"
+            );
+        }
+
+        // Foil `Rarity: Relic` unique items are recognized alongside `Rarity: Unique`.
+        let foil_unique = "\
+Item Class: Belts
+Rarity: Relic
+Headhunter
+Heavy Belt
+--------
+Item Level: 82
+--------
++45 to Strength
+";
+        let fu_hdr = parse_item_header(foil_unique);
+        let fu_feat = ItemFeatures::from_clipboard(foil_unique);
+        assert!(validate_live_trade_target(&fu_hdr, &fu_feat).is_ok());
+        assert!(
+            build_default_filters(foil_unique, &fu_hdr, &fu_feat, &idx, &opts).is_empty(),
+            "Relic rarity must behave as Unique (no auto rare filters)"
+        );
+        let q_relic = build_trade_query(&fu_hdr, &fu_feat, &[], &opts, 0);
+        assert_eq!(q_relic["query"]["name"], json!("Headhunter"));
+        assert_eq!(q_relic["query"]["type"], json!("Heavy Belt"));
+        assert_eq!(
+            q_relic["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            json!("unique")
+        );
+
+        // Unique Sanctum Relic (`Item Class: Relics`, `Rarity: Unique`) uses exact name+type search.
+        let unique_relic = "Item Class: Relics\nRarity: Unique\nThe Last Flame\nIncense Relic\n";
+        let ur_hdr = parse_item_header(unique_relic);
+        let ur_feat = ItemFeatures::from_clipboard(unique_relic);
+        assert!(validate_live_trade_target(&ur_hdr, &ur_feat).is_ok());
+        let q_ur = build_trade_query(&ur_hdr, &ur_feat, &[], &opts, 0);
+        assert_eq!(q_ur["query"]["name"], json!("The Last Flame"));
+        assert_eq!(q_ur["query"]["type"], json!("Incense Relic"));
+        assert_eq!(
+            q_ur["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+            json!("unique")
         );
     }
 }

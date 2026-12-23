@@ -1294,8 +1294,8 @@ struct CategoryMetricModel {
 impl CategoryMetricModel {
     fn score(&self, x: &[f64; N_NONLINEAR_FEATS]) -> f64 {
         let mut s = self.intercept;
-        for k in 0..N_NONLINEAR_FEATS {
-            s += x[k] * self.beta_raw[k];
+        for (&xk, &bk) in x.iter().zip(self.beta_raw.iter()) {
+            s += xk * bk;
         }
         s
     }
@@ -2678,11 +2678,23 @@ fn strip_bracket_markup(s: &str) -> String {
     out
 }
 
+/// Case-insensitively strips an ASCII suffix without unchecked UTF-8 byte slicing.
+pub(crate) fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(split..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        s.get(..split)
+    } else {
+        None
+    }
+}
+
 /// Strips PoE 2 `Alt+Ctrl+C` advanced roll ranges like `(80-89)`, fixed single-value
 /// annotations like `+3(3)` / `35(35)%`, `(unscalable)` markers, trailing tags like `(implicit)`,
 /// and PoE 2 trade2 bracket markup like `[Resistances|Fire Resistance]`.
 pub(crate) fn clean_mod_line(line: &str) -> String {
-    let mut s = strip_bracket_markup(line.trim());
+    let owned = strip_bracket_markup(line.trim());
+    let mut s = owned.as_str();
     loop {
         let mut stripped_any = false;
         for tag in [
@@ -2695,10 +2707,8 @@ pub(crate) fn clean_mod_line(line: &str) -> String {
             "(augmented)",
             "(unscalable)",
         ] {
-            if s.len() >= tag.len()
-                && s[s.len() - tag.len()..].eq_ignore_ascii_case(tag)
-            {
-                s = s[..s.len() - tag.len()].trim_end().to_string();
+            if let Some(prefix) = strip_ascii_suffix_ci(s, tag) {
+                s = prefix.trim_end();
                 stripped_any = true;
             }
         }
@@ -4152,5 +4162,39 @@ Time bends to those who dare command it.
             clean_mod_line("+2 to Level of all Projectile Skills (Unscalable) (fractured)"),
             "+2 to Level of all Projectile Skills"
         );
+    }
+
+    #[test]
+    fn clean_mod_line_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 where `s.len() - tag.len()` lands mid-character (e.g. inside `ü` for `(rune)`).
+        assert_eq!(clean_mod_line("Erhöhte Rüstung"), "Erhöhte Rüstung");
+        assert_eq!(clean_mod_line("Erhöhte Rüstung (implicit)"), "Erhöhte Rüstung");
+        assert_eq!(clean_mod_line("Erhöhte Rüstung (RUNE)"), "Erhöhte Rüstung");
+        assert_eq!(clean_mod_line("Übungss"), "Übungss");
+        assert_eq!(
+            clean_mod_line("15% erhöhte Bewegungsgeschwindigkeit (10-15) (fractured)"),
+            "15% erhöhte Bewegungsgeschwindigkeit"
+        );
+        assert_eq!(
+            clean_mod_line("日本語のモッド (unscalable) (enchant)"),
+            "日本語のモッド"
+        );
+
+        let german_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Sturmrüstung
+Expert Hexer's Robe
+--------
+Armour: 420
+--------
+Item Level: 80
+--------
+Erhöhte Rüstung
++85 to maximum Life
+";
+        let feat = ItemFeatures::from_clipboard(german_clip);
+        assert_eq!(feat.armour, 420.0);
+        assert_eq!(feat.life, 85.0);
     }
 }

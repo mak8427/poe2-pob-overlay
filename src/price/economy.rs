@@ -167,8 +167,8 @@ impl EconomySnapshot {
         let rarity_low = rarity.trim().to_lowercase();
         let class_low = item_class.trim().to_lowercase();
 
-        // 1. Unique gear / flasks / jewels -> poe2scout unique table
-        if rarity_low == "unique" {
+        // 1. Unique (and foil Relic) gear / flasks / jewels -> poe2scout unique table
+        if rarity_low == "unique" || rarity_low == "relic" {
             if let Some(entries) = self.uniques.get(&name_low) {
                 let picked = if !base_low.is_empty() {
                     entries
@@ -1535,5 +1535,52 @@ mod tests {
         assert!(snap_from_live_stale.currency_rates_live);
         assert!((snap_from_live_stale.divine_ex_rate - 280.0).abs() < 1e-9);
         assert!((snap_from_live_stale.chaos_ex_rate - 9.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lookup_item_recognizes_relic_rarity_alongside_unique() {
+        let mut snap = EconomySnapshot::default();
+        snap.uniques.insert(
+            "headhunter".to_string(),
+            vec![UniqueItemEntry {
+                name: "Headhunter".to_string(),
+                base_type: "Heavy Belt".to_string(),
+                price_ex: 12000.0,
+                trend_7d_pct: Some(4.2),
+                quantity: 55,
+                image_url: None,
+            }],
+        );
+        snap.exchange_items.insert(
+            "urn relic".to_string(),
+            ExchangeItemEntry {
+                name: "Urn Relic".to_string(),
+                price_ex: 15.0,
+                trend_7d_pct: None,
+                volume: 40.0,
+                category: "Relics".to_string(),
+                image_url: None,
+            },
+        );
+
+        let hit = snap
+            .lookup_item("Headhunter", "Heavy Belt", "Relic", "Belts")
+            .expect("foil Relic unique should resolve in uniques table");
+        assert!(hit.is_unique);
+        assert_eq!(hit.source, "poe2scout");
+        assert!((hit.unit_price_ex - 12000.0).abs() < 1e-6);
+
+        // Missing foil Relic unique must NOT fall through to exchange_items.
+        assert!(
+            snap.lookup_item("Urn Relic", "", "Relic", "Belts")
+                .is_none()
+        );
+
+        // Non-unique Sanctum Relic (`Item Class: Relics`, `Rarity: Magic`) still checks exchange_items.
+        let sanctum = snap
+            .lookup_item("Bountiful Urn Relic", "Urn Relic", "Magic", "Relics")
+            .expect("magic Sanctum Relic can resolve via exchange_items");
+        assert!(!sanctum.is_unique);
+        assert!((sanctum.unit_price_ex - 15.0).abs() < 1e-6);
     }
 }

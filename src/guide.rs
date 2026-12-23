@@ -83,6 +83,16 @@ fn curl_escape_cfg(s: &str) -> String {
 
 const MAX_GUIDE_REDIRECTS: usize = 5;
 
+/// Case-insensitively strips an ASCII prefix without unchecked UTF-8 byte slicing.
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 fn parse_curl_dump(stdout: &str) -> Result<(u16, Option<String>, String)> {
     let (raw, code_str) = stdout
         .rsplit_once('\n')
@@ -158,17 +168,16 @@ fn resolve_and_validate_redirect(current_url: &str, location: &str) -> Result<St
     {
         return Err(anyhow!("invalid redirect Location header"));
     }
-    if !(current_url.len() >= 8 && current_url[..8].eq_ignore_ascii_case("https://")) {
+    let Some(cur_after) = strip_ascii_prefix_ci(current_url, "https://") else {
         return Err(anyhow!("invalid redirect base URL"));
-    }
-    let cur_after = &current_url[8..];
+    };
     let cur_auth_end = cur_after.find(['/', '?', '#']).unwrap_or(cur_after.len());
     let cur_authority = &cur_after[..cur_auth_end];
     let origin = format!("https://{cur_authority}");
 
-    let resolved_raw = if loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://") {
+    let resolved_raw = if strip_ascii_prefix_ci(loc, "https://").is_some() {
         loc.to_string()
-    } else if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://") {
+    } else if strip_ascii_prefix_ci(loc, "http://").is_some() {
         return Err(anyhow!("blocked non-HTTPS redirect target: {loc}"));
     } else if loc.starts_with("//") {
         format!("https:{loc}")
@@ -200,7 +209,7 @@ fn resolve_and_validate_redirect(current_url: &str, location: &str) -> Result<St
         .next()
         .unwrap_or(&resolved_raw)
         .to_string();
-    if !(resolved.len() >= 8 && resolved[..8].eq_ignore_ascii_case("https://")) {
+    if strip_ascii_prefix_ci(&resolved, "https://").is_none() {
         return Err(anyhow!("blocked non-HTTPS redirect target: {resolved}"));
     }
     parse_allowed_url(&resolved)
@@ -286,7 +295,7 @@ fn http_get_with<F>(
 where
     F: FnMut(&str, &[(&str, &str)]) -> Result<(u16, Option<String>, String)>,
 {
-    if !(url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://")) {
+    if strip_ascii_prefix_ci(url, "https://").is_none() {
         return Err(anyhow!("refusing non-HTTPS guide request: {url}"));
     }
     let initial = parse_allowed_url(url)
@@ -446,13 +455,8 @@ fn parse_allowed_url(url: &str) -> Option<ParsedAllowedUrl> {
         return None;
     }
 
-    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-        &url[8..]
-    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
-        &url[7..]
-    } else {
-        return None;
-    };
+    let rest = strip_ascii_prefix_ci(url, "https://")
+        .or_else(|| strip_ascii_prefix_ci(url, "http://"))?;
 
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
@@ -3198,5 +3202,50 @@ Crossbow
         assert!(w3.contains(&"Critical Chance".to_string()));
         assert!(!w3.contains(&"Physical Damage".to_string()));
         assert!(!w3.contains(&"Cast Speed".to_string()));
+    }
+
+    #[test]
+    fn url_validation_and_redirect_handle_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 inputs where byte offset 7 or 8 lands mid-character (previously panicked!).
+        let utf8_urls = [
+            "äöüäöü://evil.example/foo",
+            "ht€tps://maxroll.gg/poe2/planner/abc",
+            "ht€tp://maxroll.gg/poe2/planner/abc",
+            "ErhöhteRüstung",
+            "日本語テストURL",
+            "éééé://pobb.in/abc",
+        ];
+
+        for bad in utf8_urls {
+            assert!(
+                parse_allowed_url(bad).is_none(),
+                "parse_allowed_url must reject multi-byte URL cleanly: {bad}"
+            );
+            assert!(
+                http_get_with(bad, &[], |_, _| panic!("must not fetch disallowed URL")).is_err(),
+                "http_get_with must reject multi-byte URL cleanly: {bad}"
+            );
+            assert!(
+                resolve_and_validate_redirect(bad, "/poe2/planner/abc").is_err(),
+                "resolve_and_validate_redirect must reject multi-byte base URL cleanly: {bad}"
+            );
+            assert!(
+                resolve_and_validate_redirect("https://pobb.in/abc", bad).is_err(),
+                "resolve_and_validate_redirect must reject multi-byte Location cleanly: {bad}"
+            );
+        }
+
+        // Case-insensitive valid HTTPS/HTTP URLs still resolve cleanly.
+        let parsed = parse_allowed_url("HTTPS://maxroll.gg/poe2/planner/abc123").expect("valid");
+        assert_eq!(parsed.host, "maxroll.gg");
+        assert_eq!(parsed.path, "/poe2/planner/abc123");
+        assert_eq!(
+            resolve_and_validate_redirect(
+                "HTTPS://pobb.in/abc123",
+                "HTTPS://pobb.in/abc123/raw"
+            )
+            .expect("valid redirect"),
+            "HTTPS://pobb.in/abc123/raw"
+        );
     }
 }

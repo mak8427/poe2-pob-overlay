@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
     STATS_CACHE_TTL_SECS, TradeRateLimiter, TradeSearchContext, TradeStatsIndex,
     build_default_filters, build_trade_web_url, fetch_live_comps, fetch_or_load_trade_stats,
-    load_cached_trade_stats_with_age, sha256_hex,
+    load_cached_trade_stats_with_age, sha256_hex, validate_live_trade_target,
 };
 
 const LIVE_CACHE_TTL_SECS: u64 = 10 * 60;
@@ -469,6 +469,51 @@ impl PriceService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_error_estimate(
+        league: String,
+        hdr: ItemHeader,
+        base_name: String,
+        divine_ex_rate: f64,
+        chaos_ex_rate: f64,
+        err_msg: String,
+        active_filters: Vec<PriceFilterSpec>,
+        options: PriceQueryOptions,
+    ) -> PriceEstimate {
+        let trade_url = Some(build_trade_web_url(&league, None));
+        PriceEstimate {
+            ok: false,
+            loading: false,
+            source: "trade2-comps".to_string(),
+            league,
+            item_name: hdr.name,
+            base_name,
+            rarity: hdr.rarity,
+            divine_ex_rate,
+            chaos_ex_rate,
+            quick_sell_ex: 0.0,
+            fair_ex: 0.0,
+            patient_ex: 0.0,
+            confidence: "LOW".to_string(),
+            confidence_pct: 0,
+            total_matches: 0,
+            comp_count: 0,
+            instant_count: 0,
+            in_person_count: 0,
+            filtered_outliers: 0,
+            fixer_warning: None,
+            trend_7d_pct: None,
+            stack_size: None,
+            trade_url,
+            relaxation_note: None,
+            error: Some(err_msg),
+            histogram: Vec::new(),
+            comps: Vec::new(),
+            active_filters,
+            options,
+        }
+    }
+
     /// Runs a live rate-limit-safe GGG Trade2 comp search + SOTA robust valuation pipeline,
     /// backed by a 10-minute in-memory cache of up to 128 items.
     pub fn price_item_live(
@@ -484,6 +529,20 @@ impl PriceService {
         } else {
             hdr.name.clone()
         };
+        if !Self::is_priceable_clipboard(raw_text) {
+            let effective_league = self.resolve_league(league, false);
+            let (divine_ex, chaos_ex) = self.live_rates(&effective_league);
+            return Self::build_error_estimate(
+                effective_league,
+                hdr,
+                base_name,
+                divine_ex,
+                chaos_ex,
+                "Clipboard text is not a recognized PoE 2 item".to_string(),
+                Vec::new(),
+                opts,
+            );
+        }
         let effective_league = self.resolve_league(league, true);
 
         // 1. Check 10-minute in-memory live result cache (up to 128 entries)
@@ -517,10 +576,26 @@ impl PriceService {
             divine_ex: snap.divine_ex_rate,
             chaos_ex: snap.chaos_ex_rate,
         };
+        let target_features = ItemFeatures::from_clipboard(raw_text);
+
+        // Guard BEFORE `/data/stats` or `/search` HTTP requests so carved Skill Gems, Djinn Baryas,
+        // Inscribed Ultimatums, or unmapped non-equipment items missing from `poe.ninja` NEVER
+        // fire a server-wide nameless wildcard Trade2 search.
+        if let Err(err_msg) = validate_live_trade_target(&hdr, &target_features) {
+            return Self::build_error_estimate(
+                effective_league,
+                hdr,
+                base_name,
+                rates.divine_ex,
+                rates.chaos_ex,
+                err_msg,
+                Vec::new(),
+                opts,
+            );
+        }
 
         // 3. Ensure Trade2 stats index is loaded (24h cache)
         let stats_idx = self.ensure_trade_stats();
-        let target_features = ItemFeatures::from_clipboard(raw_text);
 
         // 4. Fetch live comps from GGG Trade2 API
         let search_ctx = TradeSearchContext {
@@ -584,37 +659,16 @@ impl PriceService {
                     Some(custom) => custom.clone(),
                     None => build_default_filters(raw_text, &hdr, &target_features, &stats_idx, &opts),
                 };
-                PriceEstimate {
-                    ok: false,
-                    loading: false,
-                    source: "trade2-comps".to_string(),
-                    league: effective_league.clone(),
-                    item_name: hdr.name,
+                Self::build_error_estimate(
+                    effective_league,
+                    hdr,
                     base_name,
-                    rarity: hdr.rarity,
-                    divine_ex_rate: rates.divine_ex,
-                    chaos_ex_rate: rates.chaos_ex,
-                    quick_sell_ex: 0.0,
-                    fair_ex: 0.0,
-                    patient_ex: 0.0,
-                    confidence: "LOW".to_string(),
-                    confidence_pct: 0,
-                    total_matches: 0,
-                    comp_count: 0,
-                    instant_count: 0,
-                    in_person_count: 0,
-                    filtered_outliers: 0,
-                    fixer_warning: None,
-                    trend_7d_pct: None,
-                    stack_size: None,
-                    trade_url: Some(build_trade_web_url(&effective_league, None)),
-                    relaxation_note: None,
-                    error: Some(err_msg),
-                    histogram: Vec::new(),
-                    comps: Vec::new(),
+                    rates.divine_ex,
+                    rates.chaos_ex,
+                    err_msg,
                     active_filters,
-                    options: opts,
-                }
+                    opts,
+                )
             }
         }
     }
@@ -1700,5 +1754,69 @@ Energy Shield: 150 (augmented)
         });
         assert_eq!(econ_calls, 2);
         assert!((cached_stale.divine_ex_rate - 250.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn price_item_live_rejects_non_equipment_without_trade_wildcard_and_keeps_poe_ninja_hits() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let league = "__test_wildcard_guard_league__";
+        let now_ep = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Seed a fresh in-memory EconomySnapshot so tests perform zero network I/O.
+        let mut snap = EconomySnapshot {
+            league: league.to_string(),
+            fetched_epoch: now_ep,
+            divine_ex_rate: 250.0,
+            chaos_ex_rate: 8.0,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        snap.exchange_items.insert(
+            "divine orb".to_string(),
+            economy::ExchangeItemEntry {
+                name: "Divine Orb".to_string(),
+                price_ex: 250.0,
+                trend_7d_pct: Some(2.5),
+                volume: 500.0,
+                category: "Currency".to_string(),
+                image_url: None,
+            },
+        );
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.snapshots.insert(league.to_lowercase(), Arc::new(snap));
+        }
+
+        // Indexed currency still resolves cleanly via poe.ninja.
+        let divine_clip = "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 2/20\n";
+        let div_est = svc.price_item_live(divine_clip, league, PriceQueryOptions::default());
+        assert!(div_est.ok);
+        assert_eq!(div_est.source, "poe.ninja");
+        assert!((div_est.fair_ex - 250.0).abs() < 1e-6);
+        assert_eq!(div_est.stack_size, Some(2));
+
+        // Carved Skill Gem, Djinn Barya, Inscribed Ultimatum, Magic Sanctum Relic, unindexed
+        // currency, and invalid text return clean `ok: false` without touching Trade2 API.
+        for clip in [
+            "Item Class: Skill Gems\nRarity: Gem\nSpark\n--------\nLevel: 20\n",
+            "Item Class: Trial Coins\nRarity: Currency\nDjinn Barya\n--------\nArea Level: 80\n",
+            "Item Class: Inscribed Ultimatum\nRarity: Currency\nInscribed Ultimatum\n--------\nArea Level: 80\n",
+            "Item Class: Relics\nRarity: Magic\nBountiful Urn Relic of the Seal\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nUnindexed Mystery Orb\n",
+            "not a poe item at all",
+        ] {
+            let est = svc.price_item_live(clip, league, PriceQueryOptions::default());
+            assert!(!est.ok, "must return ok=false for {clip}");
+            assert!(!est.loading);
+            assert!(
+                est.error.as_deref().is_some_and(|e| !e.is_empty()),
+                "must include clear error message for {clip}"
+            );
+            assert!(est.comps.is_empty());
+            assert!(est.active_filters.is_empty());
+        }
     }
 }

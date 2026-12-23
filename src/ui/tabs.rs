@@ -1627,6 +1627,32 @@ pub(crate) struct PriceDraft {
     pub(crate) min_roll_ratio: f64,
 }
 
+impl PriceDraft {
+    pub(crate) fn from_estimate(p: &PriceEstimate) -> Self {
+        let filters = if !p.active_filters.is_empty() {
+            p.active_filters.clone()
+        } else if let Some(custom) = &p.options.custom_filters {
+            custom.clone()
+        } else {
+            Vec::new()
+        };
+        Self {
+            filters,
+            filters_edited: p.options.custom_filters.is_some(),
+            same_base: p.options.same_base,
+            instant_only: p.options.instant_only,
+            match_corrupted: p.options.match_corrupted,
+            min_roll_ratio: if p.options.min_roll_ratio.is_finite()
+                && p.options.min_roll_ratio > 0.0
+            {
+                p.options.min_roll_ratio
+            } else {
+                0.75
+            },
+        }
+    }
+}
+
 fn short_confidence(conf: &str) -> &'static str {
     match conf.trim().to_ascii_uppercase().as_str() {
         "HIGH" => "HIGH",
@@ -2471,23 +2497,7 @@ pub(crate) fn build_price_body(
             *raw == res.candidate_raw && d.filters.len() == p.active_filters.len()
         });
         if !reuse {
-            *store = Some((
-                res.candidate_raw.clone(),
-                PriceDraft {
-                    filters: p.active_filters.clone(),
-                    filters_edited: false,
-                    same_base: p.options.same_base,
-                    instant_only: p.options.instant_only,
-                    match_corrupted: p.options.match_corrupted,
-                    min_roll_ratio: if p.options.min_roll_ratio.is_finite()
-                        && p.options.min_roll_ratio > 0.0
-                    {
-                        p.options.min_roll_ratio
-                    } else {
-                        0.75
-                    },
-                },
-            ));
+            *store = Some((res.candidate_raw.clone(), PriceDraft::from_estimate(p)));
         }
         store
             .as_ref()
@@ -3130,5 +3140,65 @@ mod tests {
         // Both Equipment Price tab and price_only Rare Jewels/Tablets with filters DO build entries.
         assert!(price_body_has_editable_entries(Some(&ok_price), false, false, 2));
         assert!(price_body_has_editable_entries(Some(&ok_price), true, false, 2));
+    }
+
+    #[test]
+    fn price_draft_rehydration_preserves_custom_filters_across_retry_and_toggles() {
+        let custom = vec![
+            spec("Armour", 200.0, Some(165.0), true),
+            spec("+#% to Fire Resistance", 35.0, Some(30.0), true),
+        ];
+
+        // 1. After a 429/error (or completed custom search), `show_price_update` clears PriceDraft
+        //    and `build_price_body` re-hydrates via `PriceDraft::from_estimate`.
+        //    `filters_edited` MUST stay `true` so clicking Retry or toggling Instant Only / Same Base
+        //    does NOT silently drop the user's custom filters.
+        let est_custom_err = PriceEstimate {
+            ok: false,
+            loading: false,
+            error: Some("GGG Trade rate-limited — retry in 10s".to_string()),
+            active_filters: custom.clone(),
+            options: PriceQueryOptions {
+                same_base: true,
+                instant_only: false,
+                match_corrupted: false,
+                min_roll_ratio: 0.85,
+                custom_filters: Some(custom.clone()),
+            },
+            ..Default::default()
+        };
+        let mut rehydrated = PriceDraft::from_estimate(&est_custom_err);
+        assert!(
+            rehydrated.filters_edited,
+            "re-hydration must preserve filters_edited=true when custom_filters is Some"
+        );
+        let retry_opts = build_reprice_options(&rehydrated);
+        assert_eq!(retry_opts.custom_filters.as_ref().map(Vec::len), Some(2));
+        assert_eq!(retry_opts.custom_filters.as_ref().unwrap()[0].min_value, Some(165.0));
+
+        // Toggling search options (Instant Only / Corrupted) keeps custom_filters intact!
+        rehydrated.instant_only = true;
+        rehydrated.match_corrupted = true;
+        let toggled_opts = build_reprice_options(&rehydrated);
+        assert!(toggled_opts.instant_only);
+        assert!(toggled_opts.match_corrupted);
+        assert_eq!(toggled_opts.custom_filters.as_ref().map(Vec::len), Some(2));
+
+        // 2. When `custom_filters` is None (default auto-filters), re-hydration keeps
+        //    `filters_edited == false` so unedited Retry preserves auto-relaxation.
+        let est_default_err = PriceEstimate {
+            ok: false,
+            loading: false,
+            error: Some("GGG Trade rate-limited — retry in 10s".to_string()),
+            active_filters: custom,
+            options: PriceQueryOptions {
+                custom_filters: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rehydrated_default = PriceDraft::from_estimate(&est_default_err);
+        assert!(!rehydrated_default.filters_edited);
+        assert!(build_reprice_options(&rehydrated_default).custom_filters.is_none());
     }
 }
