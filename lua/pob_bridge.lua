@@ -746,6 +746,9 @@ local function isSlotActiveForWeaponSet(slot, activeWeaponSet)
 	if not slot then
 		return false
 	end
+	if slot.nodeId ~= nil then
+		return (build and build.spec and build.spec.allocNodes and build.spec.allocNodes[slot.nodeId] ~= nil) and true or false
+	end
 	if slot.weaponSet ~= nil then
 		if slot.inactive then
 			return false
@@ -1669,6 +1672,7 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 	local skOverride = {
 		repSlotName = baseOverride and baseOverride.repSlotName or nil,
 		repItem = baseOverride and baseOverride.repItem or nil,
+		addNodes = baseOverride and baseOverride.addNodes or nil,
 		toggleFlask = baseOverride and baseOverride.toggleFlask or nil,
 		toggleCharm = baseOverride and baseOverride.toggleCharm or nil,
 		mainSocketGroup = skIdx,
@@ -1677,9 +1681,10 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 	if sharedEnv and group and calcs then
 		captureSharedEnvAccelMeta(sharedEnv)
 		local groupSet = forcedWeaponSet or (build.skillsTab and build.skillsTab.GetSocketGroupWeaponSet and build.skillsTab:GetSocketGroupWeaponSet(group)) or sharedEnv.weaponSet
-		-- Bypass SKILL_ACCEL when SocketProperty/GroupProperty mods exist, because CalcSetup.lua
-		-- only injects those mods into env.player.modDB inside `if not accelerate.skills then`.
-		if groupSet == sharedEnv.weaponSet and not sharedEnv._bridgeHasSocketOrGroupMods then
+		-- Bypass SKILL_ACCEL when SocketProperty/GroupProperty mods exist or when simulating
+		-- temporary passive nodes (addNodes), because CalcSetup.lua skips nodeAlloc/item setup
+		-- under SKILL_ACCEL.
+		if groupSet == sharedEnv.weaponSet and not sharedEnv._bridgeHasSocketOrGroupMods and not (baseOverride and baseOverride.addNodes) then
 			local activeSkill = findActiveSkillForGroup(sharedEnv, group)
 			if activeSkill then
 				skOverride.weaponSet = groupSet
@@ -2099,6 +2104,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 	-- (supports Weapon Set 1/2/3, Ring 3, allocated Jewel sockets, and active Flask/Charm slots).
 	local candidateSlots = { }
 	local seen = { }
+	local simulatedJewelNodeBySlot = { }
 	if explicitSlot and explicitSlot ~= "" then
 		if explicitSlot:match("^Weapon 2") and not build.itemsTab:IsItemValidForSlot(item, explicitSlot) then
 			if isWeapon2BlockedByTwoHand(explicitSlot) then
@@ -2113,6 +2119,75 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			if shown and not seen[sname] and build.itemsTab:IsItemValidForSlot(item, sname) then
 				seen[sname] = true
 				candidateSlots[#candidateSlots + 1] = sname
+			end
+		end
+		-- When the character has 0 allocated Jewel sockets (e.g. Campaign leveling),
+		-- simulate socketing into ONE representative unallocated tree jewel socket closest
+		-- to the allocated passive tree centroid so the player still sees real DPS/EHP numbers.
+		if #candidateSlots == 0 and item.type == "Jewel" and build.spec and build.spec.nodes then
+			local sumX, sumY, count = 0, 0, 0
+			if build.spec.allocNodes then
+				for _, anode in pairs(build.spec.allocNodes) do
+					if type(anode) == "table" and anode.ascendancyName == nil
+						and isFiniteNumber(anode.x) and isFiniteNumber(anode.y)
+					then
+						sumX = sumX + anode.x
+						sumY = sumY + anode.y
+						count = count + 1
+					end
+				end
+				if count == 0 then
+					for _, anode in pairs(build.spec.allocNodes) do
+						if type(anode) == "table" and isFiniteNumber(anode.x) and isFiniteNumber(anode.y) then
+							sumX = sumX + anode.x
+							sumY = sumY + anode.y
+							count = count + 1
+						end
+					end
+				end
+			end
+			local cx = count > 0 and (sumX / count) or nil
+			local cy = count > 0 and (sumY / count) or nil
+			local bestTier, bestSlotName, bestNode, bestDistSq = nil, nil, nil, nil
+			local fallbackTier, fallbackSlotName, fallbackNode = nil, nil, nil
+			for _, slot in ipairs(build.itemsTab.orderedSlots) do
+				if slot.nodeId ~= nil then
+					local snode = build.spec.nodes[slot.nodeId]
+					if snode ~= nil and build.itemsTab:IsItemValidForSlot(item, slot.slotName) then
+						-- Prefer reachable normal main-tree Jewel Sockets (tier 1) over
+						-- disconnected/special Sinister sockets (tier 2) or ascendancy sockets (tier 3).
+						local tier = 3
+						if snode.ascendancyName == nil then
+							if not snode.sinister and not snode.containJewelSocket and not snode.charmSocket and snode.path ~= nil then
+								tier = 1
+							else
+								tier = 2
+							end
+						end
+						if fallbackTier == nil or tier < fallbackTier then
+							fallbackTier = tier
+							fallbackSlotName = slot.slotName
+							fallbackNode = snode
+						end
+						if cx ~= nil and cy ~= nil and isFiniteNumber(snode.x) and isFiniteNumber(snode.y) then
+							local dx = snode.x - cx
+							local dy = snode.y - cy
+							local distSq = dx * dx + dy * dy
+							if bestTier == nil or tier < bestTier or (tier == bestTier and distSq < bestDistSq) then
+								bestTier = tier
+								bestDistSq = distSq
+								bestSlotName = slot.slotName
+								bestNode = snode
+							end
+						end
+					end
+				end
+			end
+			local chosenSlot = bestSlotName or fallbackSlotName
+			local chosenNode = bestNode or fallbackNode
+			if chosenSlot and chosenNode then
+				candidateSlots[#candidateSlots + 1] = chosenSlot
+				simulatedJewelNodeBySlot[chosenSlot] = chosenNode
 			end
 		end
 		-- Never run a bogus dual-wield Weapon 2 calc when Weapon 1 holds a 2H weapon
@@ -2157,11 +2232,15 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		local wsSkills = wsBaseline.skills
 		local mainBase = wsBaseline.mainBase
 
+		local simNode = simulatedJewelNodeBySlot[sname]
 		local slotOverride = {
 			repSlotName = sname,
 			repItem = item,
 			weaponSet = slotWeaponSet or activeWeaponSet,
 		}
+		if simNode then
+			slotOverride.addNodes = { [simNode] = true }
+		end
 		if item.type == "Flask" and slotObj and not slotObj.active then
 			slotOverride.toggleFlask = item
 		elseif item.type == "Charm" and slotObj and not slotObj.active then
@@ -2173,11 +2252,13 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		local slotEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB
 		local newOut
 		if calcs then
-			local specEnv = getBaseDBSpecEnv()
+			-- CRITICAL: When slotOverride.addNodes is set (simulated jewel socket preview),
+			-- pass nil for specEnv so nodeAlloc runs cleanly and never pollute the base DB cache.
+			local specEnv = (slotOverride.addNodes == nil) and getBaseDBSpecEnv() or nil
 			local okInit, e, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", slotOverride, specEnv)
 			if okInit and e then
 				slotEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = e, cp, ce, cm
-				if not specEnv then
+				if not specEnv and slotOverride.addNodes == nil then
 					storeBaseDBCache(cp, ce, cm)
 				end
 				slotEnv.triggerSourceCache = { }
@@ -2185,13 +2266,16 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 				if okPerf and slotEnv.player and slotEnv.player.output then
 					newOut = slotEnv.player.output
 					if usedFullDPS then
-						local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", slotOverride, {
-							cachedPlayerDB = cachedPlayerDB,
-							cachedEnemyDB = cachedEnemyDB,
-							cachedMinionDB = cachedMinionDB,
+						local fullSpecEnv = {
 							env = nil,
 							triggerSourceCache = slotEnv.triggerSourceCache,
-						})
+						}
+						if slotOverride.addNodes == nil then
+							fullSpecEnv.cachedPlayerDB = cachedPlayerDB
+							fullSpecEnv.cachedEnemyDB = cachedEnemyDB
+							fullSpecEnv.cachedMinionDB = cachedMinionDB
+						end
+						local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", slotOverride, fullSpecEnv)
 						if okFull and fullDPS then
 							newOut.SkillDPS = fullDPS.skills
 							newOut.FullDPS = fullDPS.combinedDPS
@@ -2320,6 +2404,9 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			skills = skillChanges,
 			unequipsOffhand = unequipOff or "",
 		}
+		if simNode then
+			compEntry.simulatedSocket = true
+		end
 		if not wsBaseline.isDefault then
 			compEntry.baseStats = wsBaseline.stats
 		end
@@ -2434,8 +2521,14 @@ methods.equip_and_save = function(params)
 			end
 		end
 	end
-	if not slotName or not build.itemsTab.slots[slotName] then
+	local slotObj = slotName and build.itemsTab.slots[slotName] or nil
+	if not slotName or not slotObj then
 		error("invalid or incompatible slot: " .. tostring(slotName), 0)
+	end
+	if slotObj.nodeId ~= nil
+		and not (build.spec and build.spec.allocNodes and build.spec.allocNodes[slotObj.nodeId] ~= nil)
+	then
+		error("Cannot equip into an unallocated Jewel socket — allocate a Jewel socket on your passive tree first", 0)
 	end
 
 	local prevXml = build:SaveDB("equip_rollback")

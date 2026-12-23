@@ -46,7 +46,8 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
     EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, FlowBox,
-    GestureClick, GestureDrag, Image, Label, Orientation, Picture, SelectionMode, Widget,
+    GestureClick, GestureDrag, Image, Label, Orientation, Picture, PolicyType, ScrolledWindow,
+    SelectionMode, Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
@@ -99,6 +100,12 @@ const PLATE_VARIANTS: [&str; 5] = ["rare", "unique", "magic", "currency", "wayst
 const ENDCAP_PX_TWO_LINE: i32 = 42;
 const ENDCAP_PX_ONE_LINE: i32 = 32;
 
+fn clear_flow_box(fb: &FlowBox) {
+    while let Some(c) = fb.first_child() {
+        fb.remove(&c);
+    }
+}
+
 /// Engraved PoE 2 divider (vector `divider-ornate.svg`, 260×9) or the plain CSS hairline when the
 /// asset cache is unavailable. Returns `(widget, optional Picture)` so live scaling can resize it.
 fn ornate_divider(scale: f64) -> (Widget, Option<Picture>) {
@@ -110,6 +117,8 @@ fn ornate_divider(scale: f64) -> (Widget, Option<Picture>) {
         );
         pic.add_css_class("rule-ornate");
         pic.set_halign(Align::Center);
+        pic.set_hexpand(false);
+        pic.set_vexpand(false);
         let w: Widget = pic.clone().upcast();
         (w, Some(pic))
     } else {
@@ -313,7 +322,8 @@ struct UiState {
     price_pill_warn: Image,
     props_box: FlowBox,
     sub_lbl: Label,
-    slot_tabs_box: GtkBox,
+    slot_tabs_wrap: ScrolledWindow,
+    slot_tabs_box: FlowBox,
     blockers_box: GtkBox,
     divider_pic: Option<Picture>,
     kpi_box: GtkBox,
@@ -606,10 +616,27 @@ impl OverlayUi {
         sub_lbl.add_css_class("subtitle");
         card.append(&sub_lbl);
 
-        // 3. Multi-slot switcher (rings / weapon sets)
-        let slot_tabs_box = GtkBox::new(Orientation::Horizontal, 5);
-        slot_tabs_box.set_visible(false);
-        card.append(&slot_tabs_box);
+        // 3. Multi-slot switcher (rings / weapon sets / allocated jewel sockets)
+        // Wrapped in a non-widening ScrolledWindow (`propagate_natural_width(false)`) so wide
+        // multi-slot labels (e.g. 6+ allocated jewel sockets) wrap cleanly inside `card_w`
+        // and can never stretch the non-resizable HUD window horizontally.
+        let slot_tabs_box = FlowBox::new();
+        slot_tabs_box.add_css_class("stage-flow");
+        slot_tabs_box.set_selection_mode(SelectionMode::None);
+        slot_tabs_box.set_homogeneous(false);
+        slot_tabs_box.set_row_spacing(3);
+        slot_tabs_box.set_column_spacing(4);
+        slot_tabs_box.set_min_children_per_line(1);
+        slot_tabs_box.set_max_children_per_line(4);
+        let slot_tabs_wrap = ScrolledWindow::new();
+        slot_tabs_wrap.set_policy(PolicyType::Never, PolicyType::Automatic);
+        slot_tabs_wrap.set_propagate_natural_width(false);
+        slot_tabs_wrap.set_propagate_natural_height(true);
+        slot_tabs_wrap.set_max_content_height(scale_px(84, eff_scale, 64));
+        slot_tabs_wrap.set_has_frame(false);
+        slot_tabs_wrap.set_child(Some(&slot_tabs_box));
+        slot_tabs_wrap.set_visible(false);
+        card.append(&slot_tabs_wrap);
 
         // 4. Blockers (hidden unless something breaks)
         let blockers_box = GtkBox::new(Orientation::Vertical, 1);
@@ -708,6 +735,7 @@ impl OverlayUi {
                 price_pill_warn,
                 props_box,
                 sub_lbl: sub_lbl.clone(),
+                slot_tabs_wrap,
                 slot_tabs_box,
                 blockers_box,
                 divider_pic,
@@ -2758,9 +2786,7 @@ impl OverlayUi {
     /// Populates the item properties strip with individually hoverable `.prop-chip` labels,
     /// each carrying its own EU5 practical tooltip (e.g. `Q0`, `1P/2S open`, `iLv 39`, `153 AR`).
     fn set_prop_chips(st: &UiState, parts: &[String]) {
-        while let Some(child) = st.props_box.first_child() {
-            st.props_box.remove(&child);
-        }
+        clear_flow_box(&st.props_box);
         if parts.is_empty() {
             st.props_box.set_visible(false);
             return;
@@ -3043,8 +3069,8 @@ impl OverlayUi {
             st.sub_lbl
                 .set_text(&format!("Waystone Risk Scan · {} mods", ws.mods.len()));
 
-            clear_box(&st.slot_tabs_box);
-            st.slot_tabs_box.set_visible(false);
+            clear_flow_box(&st.slot_tabs_box);
+            st.slot_tabs_wrap.set_visible(false);
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
             st.price_tab_btn = None;
@@ -3233,8 +3259,8 @@ impl OverlayUi {
             st.sub_lbl.set_visible(!sub_txt.is_empty());
             st.sub_lbl.set_text(&sub_txt);
 
-            clear_box(&st.slot_tabs_box);
-            st.slot_tabs_box.set_visible(false);
+            clear_flow_box(&st.slot_tabs_box);
+            st.slot_tabs_wrap.set_visible(false);
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
 
@@ -3345,8 +3371,8 @@ impl OverlayUi {
             }
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
-            clear_box(&st.slot_tabs_box);
-            st.slot_tabs_box.set_visible(false);
+            clear_flow_box(&st.slot_tabs_box);
+            st.slot_tabs_wrap.set_visible(false);
             clear_box(&st.body_box);
             st.has_editable_entries = if res.price.is_some() && active_tab == ActiveTab::Price {
                 build_price_body(
@@ -3537,11 +3563,16 @@ impl OverlayUi {
         }
         Self::set_prop_chips(&st, &prop_parts);
 
-        let eq_disp = || match (eval.unequips_offhand.as_deref(), eval.equipped_name.as_str()) {
-            (Some(off), "" | "(empty)") => format!("replaces {off} (offhand)"),
-            (Some(off), eq) => format!("replaces {eq} + {off}"),
-            (None, "" | "(empty)") => "replaces nothing — empty slot".to_string(),
-            (None, eq) => format!("replaces {eq}"),
+        let eq_disp = || {
+            if eval.simulated_socket {
+                return "simulated for 1 Jewel socket (none allocated on tree yet)".to_string();
+            }
+            match (eval.unequips_offhand.as_deref(), eval.equipped_name.as_str()) {
+                (Some(off), "" | "(empty)") => format!("replaces {off} (offhand)"),
+                (Some(off), eq) => format!("replaces {eq} + {off}"),
+                (None, "" | "(empty)") => "replaces nothing — empty slot".to_string(),
+                (None, eq) => format!("replaces {eq}"),
+            }
         };
         match &vs_mode {
             VsMode::Active { a_name, .. } => {
@@ -3563,9 +3594,11 @@ impl OverlayUi {
         }
 
         // ── 3. Multi-slot switcher ──
-        clear_box(&st.slot_tabs_box);
+        clear_flow_box(&st.slot_tabs_box);
         if res.slots.len() > 1 {
-            st.slot_tabs_box.set_visible(true);
+            st.slot_tabs_wrap
+                .set_max_content_height(scale_px(84, eff_scale, 64));
+            st.slot_tabs_wrap.set_visible(true);
             for (i, s) in res.slots.iter().enumerate() {
                 let star = if i == res.best_slot_index { "★ " } else { "" };
                 let slot_dps_pct = if let VsMode::Active { a_res, eval_a, .. } = &vs_mode {
@@ -3602,10 +3635,13 @@ impl OverlayUi {
                     ui_c.render_selected();
                     ui_c.reset_hide_timer();
                 });
-                st.slot_tabs_box.append(&btn);
+                st.slot_tabs_box.insert(&btn, -1);
+                if let Some(fc) = btn.parent() {
+                    fc.set_focusable(false);
+                }
             }
         } else {
-            st.slot_tabs_box.set_visible(false);
+            st.slot_tabs_wrap.set_visible(false);
         }
 
         // ── 4. Blockers ──
@@ -3708,8 +3744,11 @@ impl OverlayUi {
         nav_sp.set_hexpand(true);
         st.nav_row.append(&nav_sp);
 
-        let is_equipped_here = equipped_slot.as_deref() == Some(eval.slot.as_str());
-        let eq_label = if equipping {
+        let is_equipped_here =
+            !eval.simulated_socket && equipped_slot.as_deref() == Some(eval.slot.as_str());
+        let eq_label = if eval.simulated_socket {
+            "No Socket Yet".to_string()
+        } else if equipping {
             "Equipping…".to_string()
         } else if is_equipped_here {
             "✓ Equipped".to_string()
@@ -3719,14 +3758,24 @@ impl OverlayUi {
         let eq_btn = Button::with_label(&eq_label);
         eq_btn.add_css_class("equip-btn");
         eq_btn.set_valign(Align::Center);
-        eq_btn.set_sensitive(!equipping && !is_equipped_here);
-        if is_equipped_here {
-            eq_btn.add_css_class("done");
-        } else if raw_decision == "good" {
-            eq_btn.add_css_class("primary");
-        }
-        tips.attach(&eq_btn, explain_control("equip", None));
-        {
+        eq_btn.set_sensitive(!eval.simulated_socket && !equipping && !is_equipped_here);
+        if eval.simulated_socket {
+            tips.attach(
+                &eq_btn,
+                RichTooltip::new(
+                    "Simulated Jewel Socket Preview",
+                    "control",
+                    "Your character does not have an allocated Jewel Socket on the passive tree yet. The DPS and defense numbers above simulate socketing this jewel once you allocate one.",
+                )
+                .badge("Allocate a Jewel Socket first"),
+            );
+        } else {
+            if is_equipped_here {
+                eq_btn.add_css_class("done");
+            } else if raw_decision == "good" {
+                eq_btn.add_css_class("primary");
+            }
+            tips.attach(&eq_btn, explain_control("equip", None));
             let ui_c = self.clone();
             let raw = res.candidate_raw.clone();
             let slot_name = eval.slot.clone();

@@ -479,6 +479,8 @@ pub struct SlotEvaluation {
     pub tier_report: Option<UpgradeTierReport>,
     #[serde(default)]
     pub upgrade_focus: Option<crate::pob::archetypes::UpgradeAxisFocus>,
+    #[serde(default)]
+    pub simulated_socket: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -498,6 +498,7 @@ pub(crate) fn evaluate_slot(
         potential: None,
         tier_report: None,
         upgrade_focus: None,
+        simulated_socket: false,
     }
 }
 

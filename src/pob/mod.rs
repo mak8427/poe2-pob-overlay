@@ -1762,11 +1762,18 @@ impl PobEngine {
 
         let mut slots = Vec::with_capacity(comps.len());
         for comp in comps {
-            let slot_name = comp
-                .get("slot")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Slot")
-                .to_string();
+            let simulated_socket = comp
+                .get("simulatedSocket")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let slot_name = if simulated_socket {
+                "Jewel Socket (Preview)".to_string()
+            } else {
+                comp.get("slot")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Slot")
+                    .to_string()
+            };
             let equipped_name = comp
                 .get("equippedItemName")
                 .and_then(|v| v.as_str())
@@ -2000,6 +2007,14 @@ impl PobEngine {
                 new_stats,
                 skills,
             );
+            eval.simulated_socket = simulated_socket;
+            if simulated_socket {
+                eval.blockers.insert(
+                    0,
+                    "No Jewel socket allocated on passive tree yet — simulated for 1 socket"
+                        .to_string(),
+                );
+            }
             eval.tier_report = Some(tiering::evaluate_upgrade_tier_with_stats(
                 &self.character,
                 slot_meta,
@@ -2791,5 +2806,149 @@ Enemies in your Presence are Ignited as though dealt 100 Base Fire Damage"#;
         let parsed: ComparisonResult = serde_json::from_value(legacy).unwrap();
         assert!(parsed.archetype_report.is_none());
         assert!(parsed.item_demand.is_none());
+    }
+
+    #[test]
+    fn build_comparison_from_raw_propagates_simulated_jewel_socket_preview() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.character = CharacterInfo {
+            level: 27,
+            class_name: "Warrior".to_string(),
+            ..Default::default()
+        };
+        let jewel_text = r#"Item Class: Jewels
+Rarity: Rare
+Blight Eye
+Ruby
+--------
+Item Level: 27
+--------
+12% increased Melee Damage
+10% increased Armour
+6% increased Attack Speed"#;
+
+        let raw_sim = json!({
+            "ok": true,
+            "itemName": "Blight Eye",
+            "baseName": "Ruby",
+            "itemType": "Jewel",
+            "rarity": "RARE",
+            "reqLevel": 0,
+            "reqStr": 0,
+            "reqDex": 0,
+            "reqInt": 0,
+            "baseStats": {
+                "CombinedDPS": 1000.0,
+                "TotalEHP": 2500.0,
+                "Life": 700.0,
+                "Armour": 600.0,
+                "PhysicalMaximumHitTaken": 1200.0,
+                "FireMaximumHitTaken": 1200.0,
+                "ColdMaximumHitTaken": 1200.0,
+                "LightningMaximumHitTaken": 1200.0
+            },
+            "itemProps": {
+                "quality": 0,
+                "itemLevel": 27,
+                "mods": [
+                    { "line": "12% increased Melee Damage", "kind": "explicit" },
+                    { "line": "10% increased Armour", "kind": "explicit" },
+                    { "line": "6% increased Attack Speed", "kind": "explicit" }
+                ]
+            },
+            "comparisons": [{
+                "slot": "Jewel 26725",
+                "equippedItemId": 0,
+                "equippedItemName": null,
+                "reqStr": 0,
+                "reqDex": 0,
+                "reqInt": 0,
+                "simulatedSocket": true,
+                "newStats": {
+                    "CombinedDPS": 1180.0,
+                    "TotalEHP": 2750.0,
+                    "Life": 700.0,
+                    "Armour": 660.0,
+                    "PhysicalMaximumHitTaken": 1300.0,
+                    "FireMaximumHitTaken": 1200.0,
+                    "ColdMaximumHitTaken": 1200.0,
+                    "LightningMaximumHitTaken": 1200.0
+                },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let sim_res = eng
+            .build_comparison_from_raw(
+                jewel_text,
+                &raw_sim,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("simulated jewel comparison should succeed");
+        assert_eq!(sim_res.slots.len(), 1);
+        let sim_eval = &sim_res.slots[0];
+        assert!(sim_eval.simulated_socket);
+        assert_eq!(sim_eval.slot, "Jewel Socket (Preview)");
+        assert_eq!(
+            sim_eval.blockers.first().map(String::as_str),
+            Some("No Jewel socket allocated on passive tree yet — simulated for 1 socket")
+        );
+        assert!(
+            !sim_eval.blockers[0].starts_with('!'),
+            "simulated socket notice must be a soft warning, not a '!' hard blocker"
+        );
+        assert_ne!(
+            sim_eval.decision, "unusable",
+            "good simulated jewel must retain its real upgrade verdict, got: {}",
+            sim_eval.decision
+        );
+        assert_ne!(
+            sim_eval.tier_report.as_ref().unwrap().tier_code,
+            "BLOCKED",
+            "soft simulated socket warning must not trigger BLOCKED tier"
+        );
+
+        // Normal allocated jewel socket (simulatedSocket omitted) keeps original slot name & flag false
+        let mut raw_normal = raw_sim;
+        raw_normal["comparisons"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("simulatedSocket");
+        let norm_res = eng
+            .build_comparison_from_raw(
+                jewel_text,
+                &raw_normal,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("normal jewel comparison should succeed");
+        let norm_eval = &norm_res.slots[0];
+        assert!(!norm_eval.simulated_socket);
+        assert_eq!(norm_eval.slot, "Jewel 26725");
+        assert!(
+            !norm_eval
+                .blockers
+                .iter()
+                .any(|b| b.contains("No Jewel socket allocated"))
+        );
     }
 }
