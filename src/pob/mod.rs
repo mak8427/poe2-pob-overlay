@@ -1,3 +1,4 @@
+pub mod archetypes;
 mod bridge;
 mod item_parse;
 mod scoring;
@@ -70,6 +71,9 @@ pub struct PobEngine {
     last_base_stats: HashMap<String, f64>,
     encounter_bench: EncounterBench,
     slot_leverage: HashMap<String, SlotLeverage>,
+    // Build archetype & combo analysis cache
+    archetype_input: archetypes::BuildDetectionInput,
+    cached_archetype_report: Option<archetypes::BuildArchetypeReport>,
     // Guide state
     loaded_guide_src: Option<String>,
     parsed_guide: Option<ParsedGuide>,
@@ -130,6 +134,8 @@ impl PobEngine {
             last_base_stats: HashMap::new(),
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
+            archetype_input: archetypes::BuildDetectionInput::default(),
+            cached_archetype_report: None,
             loaded_guide_src: None,
             parsed_guide: None,
             guide_meta_resolved: false,
@@ -352,9 +358,169 @@ impl PobEngine {
             equipped_gem_names_lower: gem_names,
             equipped_gem_ids_lower: gem_ids,
         };
+        self.update_archetype_from_snapshot(&snap);
         self.refresh_profile_metrics();
         self.rebuild_guide_progress_cache();
         Ok(())
+    }
+
+    pub(crate) fn update_archetype_from_snapshot(&mut self, snap: &Value) {
+        let mut skill_groups = Vec::new();
+        if let Some(groups) = snap.get("skills").and_then(|v| v.as_array()) {
+            for grp in groups {
+                if grp.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                    continue;
+                }
+                let is_main = grp
+                    .get("isMain")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| {
+                        grp.get("index").and_then(|v| v.as_i64())
+                            == Some(self.character.main_socket_group)
+                            && self.character.main_socket_group > 0
+                    });
+                let weapon_set = grp
+                    .get("weaponSet")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|w| u8::try_from(w).ok())
+                    .filter(|&w| w == 1 || w == 2);
+
+                let mut active_names = Vec::new();
+                let mut supports = Vec::new();
+                if let Some(gems) = grp.get("gems").and_then(|v| v.as_array()) {
+                    for g in gems {
+                        if g.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                            continue;
+                        }
+                        let name = g
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if g.get("isSupport").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            supports.push(name.to_string());
+                        } else {
+                            active_names.push(name.to_string());
+                        }
+                    }
+                }
+                if active_names.is_empty()
+                    && let Some(lbl) = grp
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    active_names.push(lbl.to_string());
+                }
+                for (ai, active_skill) in active_names.into_iter().enumerate() {
+                    skill_groups.push(archetypes::EquippedSkillGroup {
+                        active_skill,
+                        supports: supports.clone(),
+                        enabled: true,
+                        weapon_set,
+                        is_main: is_main && ai == 0,
+                    });
+                }
+            }
+        }
+
+        let mut allocated_keystones = Vec::new();
+        let mut seen_ks = HashSet::new();
+        if let Some(arr) = snap.get("allocatedKeystones").and_then(|v| v.as_array()) {
+            for ks in arr {
+                if let Some(s) = ks.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && seen_ks.insert(s.to_ascii_lowercase())
+                {
+                    allocated_keystones.push(s.to_string());
+                }
+            }
+        }
+
+        let mut equipped_uniques = Vec::new();
+        let mut seen_uniques = HashSet::new();
+        let mut push_unique = |info: &Value| {
+            if let Some(uname) = extract_snapshot_unique_name(info)
+                && seen_uniques.insert(uname.to_ascii_lowercase())
+            {
+                equipped_uniques.push(uname);
+            }
+        };
+
+        if let Some(items_obj) = snap.get("items").and_then(|v| v.as_object()) {
+            for info in items_obj.values() {
+                push_unique(info);
+            }
+        }
+
+        let mut weapon_set1_types = Vec::new();
+        let mut weapon_set2_types = Vec::new();
+        if let Some(ws_obj) = snap.get("weaponSetItems").and_then(|v| v.as_object()) {
+            for (sname, info) in ws_obj {
+                push_unique(info);
+                let itype = info
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if itype.is_empty() {
+                    continue;
+                }
+                let ws = info
+                    .get("weaponSet")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_else(|| {
+                        if sname.ends_with("Swap") || sname.ends_with("Set 2") {
+                            2
+                        } else {
+                            1
+                        }
+                    });
+                match ws {
+                    1 => weapon_set1_types.push(itype.to_string()),
+                    2 => weapon_set2_types.push(itype.to_string()),
+                    _ => {}
+                }
+            }
+        } else if let Some(items_obj) = snap.get("items").and_then(|v| v.as_object()) {
+            for (sname, info) in items_obj {
+                if !sname.starts_with("Weapon ") {
+                    continue;
+                }
+                let itype = info
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if itype.is_empty() {
+                    continue;
+                }
+                if sname.ends_with("Swap") || sname.ends_with("Set 2") {
+                    weapon_set2_types.push(itype.to_string());
+                } else {
+                    weapon_set1_types.push(itype.to_string());
+                }
+            }
+        }
+
+        self.archetype_input = archetypes::BuildDetectionInput {
+            class_name: self.character.class_name.clone(),
+            ascendancy: self.character.ascend_class_name.clone().unwrap_or_default(),
+            level: self.character.level,
+            skill_groups,
+            equipped_uniques,
+            allocated_keystones,
+            weapon_set1_types,
+            weapon_set2_types,
+            base_stats: self.last_base_stats.clone(),
+        };
+        self.cached_archetype_report = Some(
+            archetypes::BuildArchetypeAtlas::embedded()
+                .detect_build_archetype(&self.archetype_input),
+        );
     }
 
     /// Queries Lua once per build load/reload for PoB 2's live encounter scaling tables
@@ -746,6 +912,10 @@ impl PobEngine {
         self.cached_guide_progress.clone()
     }
 
+    pub fn current_archetype_report(&self) -> Option<archetypes::BuildArchetypeReport> {
+        self.cached_archetype_report.clone()
+    }
+
     /// Re-evaluates how `raw_item` fits the currently selected guide stage for `slot`,
     /// without invoking LuaJIT (used when switching Guide stages in the HUD).
     pub fn evaluate_slot_guide_match(&self, slot: &str, raw_item: &str) -> Option<GuideMatch> {
@@ -902,6 +1072,11 @@ impl PobEngine {
         } else {
             self.config.profile_for_build("")
         };
+        let item_demand = if !is_unidentified_item(item_text) {
+            Some(archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(item_text))
+        } else {
+            None
+        };
         ComparisonResult {
             ok: false,
             error: Some(err_msg),
@@ -922,6 +1097,12 @@ impl PobEngine {
             item_header: parse_item_header(item_text),
             candidate_raw: item_text.to_string(),
             sync_info: self.sync_info(),
+            archetype_report: if is_loaded {
+                self.cached_archetype_report.clone()
+            } else {
+                None
+            },
+            item_demand,
             ..Default::default()
         }
     }
@@ -974,6 +1155,7 @@ impl PobEngine {
         let build_name = self.active_build_name();
         let sync_info = self.sync_info();
         let guide_progress = self.current_guide_progress();
+        let archetype_report = self.current_archetype_report();
 
         let mut results: Vec<Option<ComparisonResult>> = vec![None; items.len()];
         let mut uncached: Vec<(usize, String, Option<CompareCacheKey>)> = Vec::new();
@@ -997,7 +1179,7 @@ impl PobEngine {
                 );
                 let ts = now_epoch_f64();
                 let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-                results[idx] = Some(build_waystone_comparison(
+                let mut ws_res = build_waystone_comparison(
                     raw,
                     header,
                     report,
@@ -1011,7 +1193,9 @@ impl PobEngine {
                     sync_info.clone(),
                     ts,
                     elapsed_ms,
-                ));
+                );
+                ws_res.archetype_report = archetype_report.clone();
+                results[idx] = Some(ws_res);
                 continue;
             }
 
@@ -1040,6 +1224,12 @@ impl PobEngine {
                 cached.timestamp = now_epoch_f64();
                 cached.sync_info = sync_info.clone();
                 cached.guide_progress = guide_progress.clone();
+                cached.archetype_report = archetype_report.clone();
+                if cached.item_demand.is_none() {
+                    cached.item_demand = Some(
+                        archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(raw),
+                    );
+                }
                 results[idx] = Some(cached);
                 continue;
             }
@@ -1251,7 +1441,7 @@ impl PobEngine {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
             let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-            let result = build_waystone_comparison(
+            let mut result = build_waystone_comparison(
                 item_text,
                 header,
                 report,
@@ -1266,6 +1456,7 @@ impl PobEngine {
                 now_epoch_f64(),
                 elapsed_ms,
             );
+            result.archetype_report = self.current_archetype_report();
             if persist_state {
                 self.persist_comparison(&result);
             }
@@ -1290,6 +1481,12 @@ impl PobEngine {
             cached.timestamp = now_epoch_f64();
             cached.sync_info = self.sync_info();
             cached.guide_progress = self.current_guide_progress();
+            cached.archetype_report = self.current_archetype_report();
+            if cached.item_demand.is_none() {
+                cached.item_demand = Some(
+                    archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(item_text),
+                );
+            }
             // Still attach potential if single-item compare requested it and cached entry came from batch
             if compute_potential
                 && cached.slots.iter().any(|s| s.potential.is_none())
@@ -1558,6 +1755,11 @@ impl PobEngine {
         let mut affix_cache: HashMap<String, Vec<RankedAffix>> = HashMap::new();
         let item_type_low = item_meta.item_type.to_lowercase();
 
+        // Pure-Rust cross-build meta demand & per-slot archetype focus (< 0.1 ms, zero Lua calls)
+        let atlas = archetypes::BuildArchetypeAtlas::embedded();
+        let parsed_demand = archetypes::ParsedDemandItem::from_clipboard(item_text);
+        let item_demand = atlas.match_item_to_archetypes(&parsed_demand);
+
         let mut slots = Vec::with_capacity(comps.len());
         for comp in comps {
             let slot_name = comp
@@ -1812,6 +2014,16 @@ impl PobEngine {
                 Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
+            eval.upgrade_focus = self.cached_archetype_report.as_ref().map(|rep| {
+                atlas.classify_upgrade_focus(
+                    rep,
+                    &parsed_demand,
+                    eval.deltas.dps_pct,
+                    eval.deltas.ehp_pct,
+                    eval.deltas.move_speed_pct,
+                    eval.deltas.new_aoe_mod - eval.deltas.old_aoe_mod,
+                )
+            });
             slots.push(eval);
         }
 
@@ -1886,6 +2098,8 @@ impl PobEngine {
             sell_threshold_ex: None,
             sell_hint: None,
             sell_strictness: None,
+            archetype_report: self.cached_archetype_report.clone(),
+            item_demand: Some(item_demand),
         })
     }
 }
@@ -1901,6 +2115,41 @@ fn now_epoch_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn extract_snapshot_unique_name(info: &Value) -> Option<String> {
+    let rarity = info.get("rarity").and_then(|v| v.as_str()).unwrap_or("");
+    if !rarity.eq_ignore_ascii_case("unique") && !rarity.eq_ignore_ascii_case("relic") {
+        return None;
+    }
+    if let Some(title) = info
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(title.to_string());
+    }
+    let name = info
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let base = info
+        .get("base")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !base.is_empty() {
+        let suffix = format!(", {base}");
+        if let Some(stripped) = name.strip_suffix(&suffix) {
+            let trimmed = stripped.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    Some(name.to_string())
 }
 
 fn guide_cache_key(source: &str) -> String {
@@ -1988,6 +2237,8 @@ mod tests {
             last_base_stats: HashMap::new(),
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
+            archetype_input: archetypes::BuildDetectionInput::default(),
+            cached_archetype_report: None,
             loaded_guide_src: None,
             parsed_guide: None,
             guide_meta_resolved: false,
@@ -2262,5 +2513,283 @@ Item Level: 75
         assert_eq!(res.item_meta.props.sockets, 2);
         assert_eq!(res.item_meta.props.rune_count, 1);
         assert_eq!(res.item_meta.props.empty_sockets, 1);
+    }
+
+    #[test]
+    fn snapshot_detects_archetype_and_comparison_attaches_demand_and_focus() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/Eviscerate.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.character = CharacterInfo {
+            level: 88,
+            class_name: "Duelist".to_string(),
+            ascend_class_name: Some("Master at Arms".to_string()),
+            main_socket_group: 1,
+            ..Default::default()
+        };
+        eng.last_base_stats.insert("Life".into(), 2600.0);
+        eng.last_base_stats.insert("Armour".into(), 9500.0);
+        eng.last_base_stats.insert("FireResist".into(), 75.0);
+        eng.last_base_stats.insert("ColdResist".into(), 75.0);
+        eng.last_base_stats.insert("LightningResist".into(), 62.0);
+        eng.last_base_stats.insert("SpiritUnreserved".into(), 45.0);
+
+        let snap = json!({
+            "ok": true,
+            "allocatedKeystones": ["Giant's Blood"],
+            "skills": [
+                {
+                    "index": 1,
+                    "label": "Eviscerate",
+                    "enabled": true,
+                    "isMain": true,
+                    "weaponSet": 1,
+                    "gems": [
+                        { "name": "Eviscerate", "isSupport": false, "enabled": true },
+                        { "name": "Brutality II", "isSupport": true, "enabled": true },
+                        { "name": "Close Combat I", "isSupport": true, "enabled": true },
+                        { "name": "Rapid Attacks II", "isSupport": true, "enabled": true }
+                    ]
+                },
+                {
+                    "index": 2,
+                    "label": "Herald of Blood",
+                    "enabled": true,
+                    "isMain": false,
+                    "weaponSet": null,
+                    "gems": [
+                        { "name": "Herald of Blood", "isSupport": false, "enabled": true },
+                        { "name": "Magnified Area I", "isSupport": true, "enabled": true }
+                    ]
+                }
+            ],
+            "items": {
+                "Belt": {
+                    "name": "Headhunter, Heavy Belt",
+                    "base": "Heavy Belt",
+                    "rarity": "UNIQUE",
+                    "type": "Belt"
+                }
+            },
+            "weaponSetItems": {
+                "Weapon 1": {
+                    "name": "Cataclysm Edge, Broad Greatsword",
+                    "base": "Broad Greatsword",
+                    "rarity": "RARE",
+                    "type": "Two Hand Sword",
+                    "weaponSet": 1
+                }
+            }
+        });
+
+        eng.update_archetype_from_snapshot(&snap);
+        let rep = eng
+            .current_archetype_report()
+            .expect("archetype report should be cached");
+        let primary = rep.primary.as_ref().expect("primary archetype detected");
+        assert_eq!(primary.id, "eviscerate_master_at_arms");
+        assert!(primary.matched_uniques.iter().any(|u| u == "Headhunter"));
+        assert!(primary.matched_keystones.iter().any(|k| k == "Giant's Blood"));
+        assert!(!rep.weapon_set_audit.as_ref().unwrap().swap_configured);
+        assert!(
+            rep.combos
+                .iter()
+                .any(|c| c.role == "clear" && c.state == archetypes::ComboState::Active)
+        );
+        assert!(
+            rep.combos
+                .iter()
+                .any(|c| c.role == "boss" && c.state == archetypes::ComboState::Partial)
+        );
+
+        let sword_text = r#"Item Class: Two Hand Swords
+Rarity: Rare
+Cataclysm Edge
+Broad Greatsword
+--------
+Physical Damage: 240-410 (augmented)
+Attacks per Second: 1.45 (augmented)
+--------
+Item Level: 82
+--------
+145% increased Physical Damage
++5 to Level of all Melee Skills
+22% increased Attack Speed"#;
+
+        let raw = json!({
+            "ok": true,
+            "itemName": "Cataclysm Edge",
+            "baseName": "Broad Greatsword",
+            "itemType": "Two Hand Sword",
+            "rarity": "RARE",
+            "reqLevel": 78,
+            "reqStr": 140,
+            "reqDex": 100,
+            "reqInt": 0,
+            "baseStats": { "CombinedDPS": 120000.0, "TotalEHP": 35000.0, "Life": 2600.0, "Armour": 9500.0, "FireResist": 75.0, "ColdResist": 75.0, "LightningResist": 75.0 },
+            "itemProps": {
+                "quality": 20,
+                "itemLevel": 82,
+                "pDps": 471.0,
+                "totalDps": 471.0,
+                "mods": [
+                    { "line": "145% increased Physical Damage", "kind": "explicit" },
+                    { "line": "+5 to Level of all Melee Skills", "kind": "explicit" },
+                    { "line": "22% increased Attack Speed", "kind": "explicit" }
+                ]
+            },
+            "comparisons": [{
+                "slot": "Weapon 1",
+                "equippedItemName": "Old Sword",
+                "reqStr": 140,
+                "reqDex": 100,
+                "reqInt": 0,
+                "newStats": { "CombinedDPS": 165000.0, "TotalEHP": 35000.0, "Life": 2600.0, "Armour": 9500.0, "FireResist": 75.0, "ColdResist": 75.0, "LightningResist": 75.0, "Str": 180.0, "Dex": 140.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let res = eng
+            .build_comparison_from_raw(
+                sword_text,
+                &raw,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/Eviscerate.xml",
+                "Eviscerate",
+                false,
+                1.0,
+            )
+            .expect("comparison should succeed");
+
+        assert_eq!(
+            res.archetype_report
+                .as_ref()
+                .and_then(|r| r.primary.as_ref())
+                .map(|p| p.id.as_str()),
+            Some("eviscerate_master_at_arms")
+        );
+        let demand = res.item_demand.as_ref().expect("item_demand attached");
+        assert_eq!(demand.category, "weapon.twosword");
+        assert_eq!(demand.matches[0].archetype_id, "eviscerate_master_at_arms");
+        assert!(demand.features.meta_demand_share >= 0.15);
+
+        let focus = res.slots[0]
+            .upgrade_focus
+            .as_ref()
+            .expect("upgrade_focus attached");
+        assert_eq!(focus.primary_axis, "Boss / Single-Target");
+        assert!(focus.matched_boss_keys.iter().any(|k| k == "Physical DPS"));
+        let pill = tiering::format_axis_focus_pill(
+            res.slots[0].tier_report.as_ref().unwrap(),
+            Some(focus),
+        );
+        assert!(
+            pill.as_deref().is_some_and(|p| p.starts_with("Boss / ST")),
+            "expected Boss / ST focus pill, got {pill:?}"
+        );
+
+        // Non-equippable / error fallback path STILL computes cross-build demand on identified items
+        let radiant_grief = r#"Item Class: Helmets
+Rarity: Unique
+Radiant Grief
+Lace Hood
+--------
+Evasion Rating: 95
+--------
+Enemies in your Presence are Ignited as though dealt 100 Base Fire Damage"#;
+        let err_res = eng.make_error_result(radiant_grief, "no compatible slot".to_string());
+        assert!(err_res.archetype_report.is_some());
+        let err_demand = err_res.item_demand.as_ref().expect("demand attached on error fallback");
+        assert!(err_demand.features.combo_enabler_score >= 0.90);
+        assert!(
+            err_demand
+                .matches
+                .iter()
+                .any(|m| m.archetype_id == "radiant_grief_thorns_ritualist")
+        );
+    }
+
+    #[test]
+    fn snapshot_reads_weapon_set2_swap_items_and_backwards_compat_deserializes() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/Eviscerate.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.character = CharacterInfo {
+            level: 91,
+            class_name: "Duelist".to_string(),
+            ascend_class_name: Some("Master at Arms".to_string()),
+            main_socket_group: 1,
+            ..Default::default()
+        };
+        let snap = json!({
+            "allocatedKeystones": [],
+            "skills": [
+                {
+                    "index": 1,
+                    "enabled": true,
+                    "isMain": true,
+                    "weaponSet": 1,
+                    "gems": [{ "name": "Eviscerate", "isSupport": false, "enabled": true }]
+                },
+                {
+                    "index": 2,
+                    "enabled": true,
+                    "isMain": false,
+                    "weaponSet": 2,
+                    "gems": [{ "name": "Engage", "isSupport": false, "enabled": true }]
+                }
+            ],
+            "items": {},
+            "weaponSetItems": {
+                "Weapon 1": {
+                    "name": "Rare Sword",
+                    "rarity": "RARE",
+                    "type": "Two Hand Sword",
+                    "weaponSet": 1
+                },
+                "Weapon 1 Swap": {
+                    "name": "Greentusk, Broad Greatsword",
+                    "title": "Greentusk",
+                    "base": "Broad Greatsword",
+                    "rarity": "UNIQUE",
+                    "type": "Two Hand Sword",
+                    "weaponSet": 2
+                }
+            }
+        });
+        eng.update_archetype_from_snapshot(&snap);
+        let rep = eng.current_archetype_report().unwrap();
+        assert_eq!(rep.primary.as_ref().unwrap().id, "eviscerate_master_at_arms");
+        assert!(rep.weapon_set_audit.as_ref().unwrap().swap_configured);
+        assert!(
+            rep.combos
+                .iter()
+                .any(|c| c.role == "boss" && c.state == archetypes::ComboState::Active)
+        );
+        assert!(
+            rep.primary
+                .as_ref()
+                .unwrap()
+                .matched_uniques
+                .iter()
+                .any(|u| u == "Greentusk")
+        );
+
+        // Verify v0.5.1 JSON without new optional fields deserializes cleanly (100% backwards-compat)
+        let mut legacy = serde_json::to_value(ComparisonResult::default()).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        obj.remove("archetype_report");
+        obj.remove("item_demand");
+        let parsed: ComparisonResult = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.archetype_report.is_none());
+        assert!(parsed.item_demand.is_none());
     }
 }

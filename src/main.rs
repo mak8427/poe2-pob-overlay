@@ -61,6 +61,7 @@ pub(crate) enum UiEvent {
         ok: bool,
         message: String,
         guide_progress: Option<GuideProgress>,
+        archetype_report: Option<Box<pob::archetypes::BuildArchetypeReport>>,
     },
     EquipDone {
         ok: bool,
@@ -113,7 +114,13 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 ok,
                 message,
                 guide_progress,
-            } => ui.notify_sync_done(ok, &message, guide_progress),
+                archetype_report,
+            } => ui.notify_sync_done(
+                ok,
+                &message,
+                guide_progress,
+                archetype_report.map(|b| *b),
+            ),
             UiEvent::EquipDone {
                 ok,
                 message,
@@ -1422,15 +1429,23 @@ fn process_clipboard_text(
         }
     } else {
         let t0 = Instant::now();
-        let (price_cfg, league, sync_info, build_name, pending_guide) = {
+        let (price_cfg, league, sync_info, build_name, archetype_report, pending_guide) = {
             let mut eng = lock_engine(engine);
             reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
             let price_cfg = eng.config.price.clone();
             let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
             let sync_info = eng.sync_info();
             let build_name = eng.active_build_name();
+            let archetype_report = eng.current_archetype_report();
             let pending_guide = eng.pending_remote_guide_source();
-            (price_cfg, league, sync_info, build_name, pending_guide)
+            (
+                price_cfg,
+                league,
+                sync_info,
+                build_name,
+                archetype_report,
+                pending_guide,
+            )
         };
         if let Some(src) = pending_guide {
             spawn_background_guide_fetch(engine.clone(), src, false);
@@ -1451,6 +1466,12 @@ fn process_clipboard_text(
                 rarity: header.rarity.clone(),
                 ..Default::default()
             };
+            let is_unidentified = raw.lines().any(|l| l.trim() == "Unidentified");
+            let item_demand = if !is_unidentified {
+                Some(pob::archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(raw))
+            } else {
+                None
+            };
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
@@ -1467,6 +1488,8 @@ fn process_clipboard_text(
                 sync_info,
                 price: Some(est),
                 price_only: true,
+                archetype_report,
+                item_demand,
                 ..Default::default()
             };
             dispatch_ui(UiEvent::Show {
@@ -1617,22 +1640,28 @@ fn spawn_ui_action_worker(
                     });
                 }
                 UiAction::SyncNow => {
-                    let (ok, msg, gp) = match run_sync_unlocked(&engine, Some(price_svc.as_ref()), "manual") {
-                        Ok(v) => {
-                            let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
-                            let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
-                            let gp = lock_engine(&engine).current_guide_progress();
-                            (true, format!("✓ Synced {ch} (Lv {lv}) from PoE 2"), gp)
-                        }
-                        Err(e) => {
-                            let gp = lock_engine(&engine).current_guide_progress();
-                            (false, format!("Sync error: {e}"), gp)
-                        }
-                    };
+                    let (ok, msg, gp, arch_rep) =
+                        match run_sync_unlocked(&engine, Some(price_svc.as_ref()), "manual") {
+                            Ok(v) => {
+                                let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
+                                let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
+                                let eng_g = lock_engine(&engine);
+                                let gp = eng_g.current_guide_progress();
+                                let ar = eng_g.current_archetype_report();
+                                (true, format!("✓ Synced {ch} (Lv {lv}) from PoE 2"), gp, ar)
+                            }
+                            Err(e) => {
+                                let eng_g = lock_engine(&engine);
+                                let gp = eng_g.current_guide_progress();
+                                let ar = eng_g.current_archetype_report();
+                                (false, format!("Sync error: {e}"), gp, ar)
+                            }
+                        };
                     dispatch_ui(UiEvent::SyncDone {
                         ok,
                         message: msg,
                         guide_progress: gp,
+                        archetype_report: arch_rep.map(Box::new),
                     });
                 }
                 UiAction::SetAnchor(new_anchor) => {
@@ -1951,20 +1980,28 @@ fn handle_control_connection(
                 Ok(v) => {
                     let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
                     let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
-                    let gp = lock_engine(&engine).current_guide_progress();
+                    let (gp, ar) = {
+                        let eng_g = lock_engine(&engine);
+                        (eng_g.current_guide_progress(), eng_g.current_archetype_report())
+                    };
                     dispatch_ui(UiEvent::SyncDone {
                         ok: true,
                         message: format!("✓ Synced {ch} (Lv {lv}) from PoE 2"),
                         guide_progress: gp,
+                        archetype_report: ar.map(Box::new),
                     });
                     v
                 }
                 Err(e) => {
-                    let gp = lock_engine(&engine).current_guide_progress();
+                    let (gp, ar) = {
+                        let eng_g = lock_engine(&engine);
+                        (eng_g.current_guide_progress(), eng_g.current_archetype_report())
+                    };
                     dispatch_ui(UiEvent::SyncDone {
                         ok: false,
                         message: format!("Sync error: {e}"),
                         guide_progress: gp,
+                        archetype_report: ar.map(Box::new),
                     });
                     json!({ "ok": false, "error": e })
                 }
@@ -2295,20 +2332,28 @@ fn start_client_log_watcher(
                 let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
                 let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
                 println!("Auto-sync ({reason}) ok: {ch} Lv {lv}");
-                let gp = lock_engine(&engine).current_guide_progress();
+                let (gp, ar) = {
+                    let eng_g = lock_engine(&engine);
+                    (eng_g.current_guide_progress(), eng_g.current_archetype_report())
+                };
                 dispatch_ui(UiEvent::SyncDone {
                     ok: true,
                     message: format!("✓ Auto-synced {ch} (Lv {lv}) ({reason})"),
                     guide_progress: gp,
+                    archetype_report: ar.map(Box::new),
                 });
             }
             Err(e) => {
                 eprintln!("Auto-sync ({reason}) error: {e}");
-                let gp = lock_engine(&engine).current_guide_progress();
+                let (gp, ar) = {
+                    let eng_g = lock_engine(&engine);
+                    (eng_g.current_guide_progress(), eng_g.current_archetype_report())
+                };
                 dispatch_ui(UiEvent::SyncDone {
                     ok: false,
                     message: format!("Auto-sync ({reason}) error: {e}"),
                     guide_progress: gp,
+                    archetype_report: ar.map(Box::new),
                 });
             }
         }
@@ -2387,11 +2432,15 @@ fn main() {
                         let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
                         let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
                         println!("Startup sync ok: {ch} Lv {lv}");
-                        let gp = lock_engine(&eng_boot).current_guide_progress();
+                        let (gp, ar) = {
+                            let eng_g = lock_engine(&eng_boot);
+                            (eng_g.current_guide_progress(), eng_g.current_archetype_report())
+                        };
                         dispatch_ui(UiEvent::SyncDone {
                             ok: true,
                             message: format!("✓ Synced {ch} (Lv {lv}) on startup"),
                             guide_progress: gp,
+                            archetype_report: ar.map(Box::new),
                         });
                     }
                     Err(e) => eprintln!("Startup sync skipped: {e}"),

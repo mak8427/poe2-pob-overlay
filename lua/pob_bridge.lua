@@ -2865,14 +2865,21 @@ methods.get_build_snapshot = function(params)
 		ch.lastRealm = build.importTab.lastRealm or "PoE2"
 	end
 	local allocIds = json.array({ })
+	local allocatedKeystones = json.array({ })
+	local tree = build.spec and build.spec.tree
 	if build.spec and build.spec.allocNodes then
 		for nid, _ in pairs(build.spec.allocNodes) do
 			if type(nid) == "number" then
 				allocIds[#allocIds + 1] = nid
+				local n = tree and tree.nodes and tree.nodes[nid]
+				if n and n.type == "Keystone" and type(n.dn) == "string" and n.dn ~= "" then
+					allocatedKeystones[#allocatedKeystones + 1] = n.dn
+				end
 			end
 		end
 	end
 	table.sort(allocIds)
+	table.sort(allocatedKeystones)
 
 	local skills = json.array({ })
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
@@ -2892,28 +2899,66 @@ methods.get_build_snapshot = function(params)
 				enabled = gem.enabled ~= false,
 			}
 		end
+		local grpWeaponSet = json.null
+		if type(grp.weaponSet) == "number" then
+			grpWeaponSet = grp.weaponSet
+		elseif grp.set1 == false and grp.set2 ~= false then
+			grpWeaponSet = 2
+		elseif grp.set2 == false and grp.set1 ~= false then
+			grpWeaponSet = 1
+		elseif type(grp.slot) == "string" then
+			if grp.slot:match("Swap$") or grp.slot:match("Set 2$") then
+				grpWeaponSet = 2
+			elseif grp.slot == "Weapon 1" or grp.slot == "Weapon 2" then
+				grpWeaponSet = 1
+			end
+		end
 		skills[#skills + 1] = {
 			index = gi,
 			label = getSkillGroupLabel(grp),
 			enabled = grp.enabled ~= false,
+			isMain = (gi == build.mainSocketGroup),
+			weaponSet = grpWeaponSet,
 			gems = gList,
 		}
 	end
 
 	local items = { }
+	local weaponSetItems = { }
 	if build.itemsTab and build.itemsTab.orderedSlots then
 		local activeWeaponSet = getActiveWeaponSet()
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
 			local sname = slot.slotName
 			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
-			if shown and not sname:match("Socket") then
-				if slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
-					local it = build.itemsTab.items[slot.selItemId]
+			if not sname:match("Socket") and slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
+				local it = build.itemsTab.items[slot.selItemId]
+				if shown then
 					items[sname] = {
 						name = it.name or "",
+						title = it.title or "",
 						base = it.baseName or "",
 						rarity = it.rarity or "",
 						type = it.type or "",
+					}
+				end
+				if not slot.inactive and sname:match("^Weapon [12]") then
+					local ws = slot.weaponSet
+					if ws == nil then
+						if sname:match("Swap$") or sname:match("Set 2$") then
+							ws = 2
+						elseif sname:match("Set (%d+)$") then
+							ws = tonumber(sname:match("Set (%d+)$"))
+						else
+							ws = 1
+						end
+					end
+					weaponSetItems[sname] = {
+						name = it.name or "",
+						title = it.title or "",
+						base = it.baseName or "",
+						rarity = it.rarity or "",
+						type = it.type or "",
+						weaponSet = ws,
 					}
 				end
 			end
@@ -2930,8 +2975,10 @@ methods.get_build_snapshot = function(params)
 		ok = true,
 		character = ch,
 		allocatedNodeIds = allocIds,
+		allocatedKeystones = allocatedKeystones,
 		skills = skills,
 		items = items,
+		weaponSetItems = weaponSetItems,
 		baseStats = baseStats,
 	}
 end

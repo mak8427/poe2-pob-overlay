@@ -770,6 +770,8 @@ pub(crate) fn build_waystone_comparison(
         sell_threshold_ex: None,
         sell_hint: None,
         sell_strictness: None,
+        archetype_report: None,
+        item_demand: None,
     }
 }
 

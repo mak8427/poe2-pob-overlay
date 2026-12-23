@@ -1146,7 +1146,13 @@ impl OverlayUi {
         }
     }
 
-    pub fn notify_sync_done(&self, ok: bool, msg: &str, guide_progress: Option<GuideProgress>) {
+    pub fn notify_sync_done(
+        &self,
+        ok: bool,
+        msg: &str,
+        guide_progress: Option<GuideProgress>,
+        archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
+    ) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
@@ -1171,8 +1177,21 @@ impl OverlayUi {
                 &[],
                 "",
             );
+            let mut arch_changed = false;
+            if let Some(ar) = archetype_report {
+                for hist_rc in st.history.iter_mut() {
+                    Rc::make_mut(hist_rc).archetype_report = Some(ar.clone());
+                }
+                if let Some(cur_rc) = st.current_result.as_mut() {
+                    Rc::make_mut(cur_rc).archetype_report = Some(ar);
+                    arch_changed = true;
+                }
+            }
             st.current_result.is_some()
-                && (st.active_tab == ActiveTab::Guide || guide_changed || cleared_baseline)
+                && (st.active_tab == ActiveTab::Guide
+                    || guide_changed
+                    || arch_changed
+                    || cleared_baseline)
         };
         if should_rerender {
             self.render_selected();
@@ -2232,18 +2251,22 @@ impl OverlayUi {
         let is_sell = res.price.as_ref().is_some_and(|p| {
             is_sell_callout_threshold(false, raw_sell_decision, p, sell_thresh)
         });
+        let guide_tab_label = if res.guide_progress.is_some() {
+            "Guide ★"
+        } else if res
+            .archetype_report
+            .as_ref()
+            .is_some_and(|r| r.primary.is_some())
+        {
+            "Build"
+        } else {
+            "Guide"
+        };
         let tabs = [
             (ActiveTab::Summary, "Summary"),
             (ActiveTab::Breakdown, "Breakdown"),
             (ActiveTab::FullPob, "Full PoB"),
-            (
-                ActiveTab::Guide,
-                if res.guide_progress.is_some() {
-                    "Guide ★"
-                } else {
-                    "Guide"
-                },
-            ),
+            (ActiveTab::Guide, guide_tab_label),
             (ActiveTab::Price, "Price"),
         ];
         for (tab_id, label) in tabs {
@@ -2324,6 +2347,7 @@ impl OverlayUi {
                 build_summary_body(
                     &st.body_box,
                     eval,
+                    res.item_demand.as_ref(),
                     raw_sell_decision,
                     res.price.as_ref(),
                     res.sell_threshold_ex.unwrap_or(30.0),

@@ -849,6 +849,7 @@ pub(crate) fn diff_eval_vs_baseline(
     out.advice = vec![takeaway];
     out.potential = None;
     out.tier_report = None;
+    out.upgrade_focus = None;
     out.blockers.retain(|b| b.starts_with('!'));
     out
 }
