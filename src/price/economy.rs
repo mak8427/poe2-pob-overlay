@@ -10,7 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ECONOMY_TTL_SECS: u64 = 15 * 60;
-const ECONOMY_UA: &str = "poe2-pob-overlay/0.5.0 (https://github.com/mak8427/poe2-pob-overlay)";
+const ECONOMY_UA: &str = concat!(
+    "poe2-pob-overlay/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/mak8427/poe2-pob-overlay)"
+);
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const POE_NINJA_CATEGORIES: &[&str] = &[
@@ -38,6 +42,9 @@ pub struct ExchangeItemEntry {
     pub trend_7d_pct: Option<f64>,
     pub volume: f64,
     pub category: String,
+    /// Public poe.ninja CDN artwork URL (`https://assets.poe.ninja/poe2/items/…webp`), if known.
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +54,34 @@ pub struct UniqueItemEntry {
     pub price_ex: f64,
     pub trend_7d_pct: Option<f64>,
     pub quantity: u64,
+    /// Public poe2scout / poecdn artwork URL (`https://web.poecdn.com/gen/image/…png`), if known.
+    #[serde(default)]
+    pub image_url: Option<String>,
+}
+
+/// Built-in public poe.ninja CDN artwork for the core trade currencies, used whenever the cached
+/// economy snapshot predates the `currency_icons` field (or the API omits an image).
+pub const KNOWN_CURRENCY_ICONS: &[(&str, &str)] = &[
+    (
+        "divine",
+        "https://assets.poe.ninja/poe2/items/stackablecurrency/currencymodvalues.webp",
+    ),
+    (
+        "exalted",
+        "https://assets.poe.ninja/poe2/items/stackablecurrency/currencyaddmodtorare.webp",
+    ),
+    (
+        "chaos",
+        "https://assets.poe.ninja/poe2/items/stackablecurrency/currencyrerollrare.webp",
+    ),
+    (
+        "mirror",
+        "https://assets.poe.ninja/poe2/items/stackablecurrency/currencyduplicate.webp",
+    ),
+];
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,12 +91,19 @@ pub struct EconomySnapshot {
     pub fetched_epoch: u64,
     pub divine_ex_rate: f64,
     pub chaos_ex_rate: f64,
+    /// `true` when `divine_ex_rate` and `chaos_ex_rate` came from live or cached `poe.ninja`
+    /// Currency data rather than fabricated `100.0 / 3.0` offline defaults.
+    #[serde(default = "default_true")]
+    pub currency_rates_live: bool,
     /// Currency API ID (e.g. `"exalted"`, `"divine"`, `"chaos"`, `"alch"`) -> value in Exalted Orbs.
     pub rates_in_ex: HashMap<String, f64>,
     /// Lowercase exchange item name -> entry.
     pub exchange_items: HashMap<String, ExchangeItemEntry>,
     /// Lowercase unique item name -> list of entries (disambiguated by `base_type` if multiple).
     pub uniques: HashMap<String, Vec<UniqueItemEntry>>,
+    /// Currency API ID (e.g. `"divine"`) -> public poe.ninja CDN artwork URL.
+    #[serde(default)]
+    pub currency_icons: HashMap<String, String>,
 }
 
 impl Default for EconomySnapshot {
@@ -75,9 +117,11 @@ impl Default for EconomySnapshot {
             fetched_epoch: 0,
             divine_ex_rate: 100.0,
             chaos_ex_rate: 3.0,
+            currency_rates_live: false,
             rates_in_ex,
             exchange_items: HashMap::new(),
             uniques: HashMap::new(),
+            currency_icons: HashMap::new(),
         }
     }
 }
@@ -95,6 +139,16 @@ pub struct EconomyHit {
 }
 
 impl EconomySnapshot {
+    /// Public CDN artwork URL for a currency API ID (`"divine"`, `"exalted"`, …): the snapshot's
+    /// own poe.ninja image when present, else the built-in [`KNOWN_CURRENCY_ICONS`] fallback.
+    pub fn currency_icon_url(&self, id: &str) -> Option<String> {
+        let id = id.trim().to_ascii_lowercase();
+        self.currency_icons
+            .get(&id)
+            .and_then(|u| normalize_icon_url(u))
+            .or_else(|| known_currency_icon_url(&id).map(str::to_string))
+    }
+
     pub fn is_fresh(&self) -> bool {
         let now = now_epoch_secs();
         self.fetched_epoch > 0 && now.saturating_sub(self.fetched_epoch) < ECONOMY_TTL_SECS
@@ -113,8 +167,8 @@ impl EconomySnapshot {
         let rarity_low = rarity.trim().to_lowercase();
         let class_low = item_class.trim().to_lowercase();
 
-        // 1. Unique gear / flasks / jewels -> poe2scout unique table
-        if rarity_low == "unique" {
+        // 1. Unique (and foil Relic) gear / flasks / jewels -> poe2scout unique table
+        if rarity_low == "unique" || rarity_low == "relic" {
             if let Some(entries) = self.uniques.get(&name_low) {
                 let picked = if !base_low.is_empty() {
                     entries
@@ -225,6 +279,64 @@ impl EconomySnapshot {
         }
         Some(hit)
     }
+}
+
+/// Built-in fallback CDN artwork URL for a core currency API ID.
+pub fn known_currency_icon_url(id: &str) -> Option<&'static str> {
+    KNOWN_CURRENCY_ICONS
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(id.trim()))
+        .map(|(_, u)| *u)
+}
+
+/// Accepts only absolute `https://` artwork URLs of sane length (host allow-listing happens in
+/// the UI icon cache, which is the only consumer that downloads anything).
+pub(crate) fn normalize_icon_url(raw: &str) -> Option<String> {
+    let u = raw.trim();
+    (u.starts_with("https://") && u.len() <= 512 && !u.chars().any(char::is_whitespace))
+        .then(|| u.to_string())
+}
+
+/// Locally known currency artwork URLs (`id -> url`) for the core trade currencies
+/// (`divine`, `exalted`, `chaos`, `mirror`), read from the newest cached economy snapshot on disk
+/// (no network I/O) and completed with the built-in [`KNOWN_CURRENCY_ICONS`] fallbacks.
+pub fn cached_currency_icon_urls() -> HashMap<String, String> {
+    let snap = load_cached_detected_league()
+        .and_then(|league| load_cached_economy(&league))
+        .map(|(s, _)| s)
+        .or_else(|| newest_cached_economy(&cache_dir()));
+    currency_icon_urls_from(snap.as_ref())
+}
+
+fn currency_icon_urls_from(snap: Option<&EconomySnapshot>) -> HashMap<String, String> {
+    KNOWN_CURRENCY_ICONS
+        .iter()
+        .map(|(id, fallback)| {
+            let url = snap
+                .and_then(|s| s.currency_icon_url(id))
+                .unwrap_or_else(|| (*fallback).to_string());
+            ((*id).to_string(), url)
+        })
+        .collect()
+}
+
+/// Newest `economy_*.json` snapshot in `dir` that still deserializes.
+fn newest_cached_economy(dir: &Path) -> Option<EconomySnapshot> {
+    let mut candidates: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("economy_") && n.ends_with(".json"))
+        })
+        .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    candidates.into_iter().find_map(|(_, p)| {
+        serde_json::from_str::<EconomySnapshot>(&fs::read_to_string(p).ok()?).ok()
+    })
 }
 
 /// Parses `Stack Size: 14/20` (or `Stack Size: 1,250/5,000`) from PoE 2 clipboard text.
@@ -343,11 +455,12 @@ fn curl_get_json(url: &str) -> Result<Value> {
     let out = Command::new("curl")
         .args([
             "-sS",
+            "-g",
             "-L",
             "--proto",
-            "=http,https",
+            "=https",
             "--proto-redir",
-            "=http,https",
+            "=https",
             "--max-time",
             "8",
             "--max-filesize",
@@ -460,76 +573,102 @@ pub(crate) fn parse_poe_ninja_overview(
         .unwrap_or("exalted");
     let core_rates = core.and_then(|c| c.get("rates")).and_then(Value::as_object);
 
+    let is_currency_cat = category.eq_ignore_ascii_case("Currency");
+    let valid_pos = |v: f64| v.is_finite() && v > 0.0;
+    let safe_div = |num: f64, den: f64| -> Option<f64> {
+        if valid_pos(num) && valid_pos(den) {
+            let q = num / den;
+            valid_pos(q).then_some(q)
+        } else {
+            None
+        }
+    };
+
     let rate_of = |key: &str| -> Option<f64> {
         core_rates
             .and_then(|m| m.get(key))
             .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| valid_pos(*v))
     };
 
     // Derive primary_to_ex, divine_ex, and chaos_ex from core.primary + core.rates
-    let primary_to_ex: f64 = match primary {
-        "exalted" => {
-            if let Some(div_per_ex) = rate_of("divine") {
-                snap.divine_ex_rate = 1.0 / div_per_ex;
+    // with strict finiteness checks; only overwrite snap.divine_ex_rate / snap.chaos_ex_rate
+    // when parsing the authoritative "Currency" category (or when currently unset/invalid).
+    let (derived_div_ex, derived_chaos_ex, primary_to_ex): (Option<f64>, Option<f64>, f64) =
+        match primary {
+            "exalted" => (
+                rate_of("divine").and_then(|r| safe_div(1.0, r)),
+                rate_of("chaos").and_then(|r| safe_div(1.0, r)),
+                1.0,
+            ),
+            "divine" => {
+                let div_ex = rate_of("exalted")
+                    .or_else(|| valid_pos(snap.divine_ex_rate).then_some(snap.divine_ex_rate));
+                let ch_ex = div_ex
+                    .and_then(|d| rate_of("chaos").and_then(|c| safe_div(d, c)));
+                (div_ex, ch_ex, div_ex.unwrap_or(100.0))
             }
-            if let Some(chaos_per_ex) = rate_of("chaos") {
-                snap.chaos_ex_rate = 1.0 / chaos_per_ex;
+            "chaos" => {
+                let ch_ex = rate_of("exalted")
+                    .or_else(|| valid_pos(snap.chaos_ex_rate).then_some(snap.chaos_ex_rate));
+                let div_ex = ch_ex
+                    .and_then(|c| rate_of("divine").and_then(|d| safe_div(c, d)));
+                (div_ex, ch_ex, ch_ex.unwrap_or(3.0))
             }
-            1.0
-        }
-        "divine" => {
-            let div_ex = rate_of("exalted").unwrap_or(snap.divine_ex_rate);
-            snap.divine_ex_rate = div_ex;
-            if let Some(chaos_per_div) = rate_of("chaos") {
-                snap.chaos_ex_rate = div_ex / chaos_per_div;
-            }
-            div_ex
-        }
-        "chaos" => {
-            let ch_ex = rate_of("exalted").unwrap_or(snap.chaos_ex_rate);
-            snap.chaos_ex_rate = ch_ex;
-            if let Some(div_per_chaos) = rate_of("divine") {
-                snap.divine_ex_rate = ch_ex / div_per_chaos;
-            }
-            ch_ex
-        }
-        _ => 1.0,
-    };
+            _ => (None, None, 1.0),
+        };
+
+    if !valid_pos(primary_to_ex) {
+        return 0;
+    }
+
+    if let Some(d) = derived_div_ex
+        && (is_currency_cat || !valid_pos(snap.divine_ex_rate))
+    {
+        snap.divine_ex_rate = d;
+    }
+    if let Some(c) = derived_chaos_ex
+        && (is_currency_cat || !valid_pos(snap.chaos_ex_rate))
+    {
+        snap.chaos_ex_rate = c;
+    }
 
     snap.rates_in_ex.insert("exalted".to_string(), 1.0);
-    if snap.divine_ex_rate.is_finite() && snap.divine_ex_rate > 0.0 {
+    if valid_pos(snap.divine_ex_rate) {
         snap.rates_in_ex
             .insert("divine".to_string(), snap.divine_ex_rate);
     }
-    if snap.chaos_ex_rate.is_finite() && snap.chaos_ex_rate > 0.0 {
+    if valid_pos(snap.chaos_ex_rate) {
         snap.rates_in_ex
             .insert("chaos".to_string(), snap.chaos_ex_rate);
     }
 
-    // Build id -> display name map from both `items` and `core.items`
+    // Build id -> display name (and id -> CDN artwork) maps from both `items` and `core.items`
     let mut id_to_name: HashMap<String, String> = HashMap::new();
-    if let Some(core_items) = core
+    let mut id_to_image: HashMap<String, String> = HashMap::new();
+    let core_items = core
         .and_then(|c| c.get("items"))
-        .and_then(Value::as_array)
-    {
-        for it in core_items {
-            if let (Some(id), Some(name)) = (
-                it.get("id").and_then(Value::as_str),
-                it.get("name").and_then(Value::as_str),
-            ) {
-                id_to_name.insert(id.to_string(), name.to_string());
-            }
+        .and_then(Value::as_array);
+    let items = val.get("items").and_then(Value::as_array);
+    for it in core_items.into_iter().chain(items).flatten() {
+        let Some(id) = it.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(name) = it.get("name").and_then(Value::as_str) {
+            id_to_name.insert(id.to_string(), name.to_string());
+        }
+        if let Some(img) = it
+            .get("image")
+            .and_then(Value::as_str)
+            .and_then(normalize_icon_url)
+        {
+            id_to_image.insert(id.to_string(), img);
         }
     }
-    if let Some(items) = val.get("items").and_then(Value::as_array) {
-        for it in items {
-            if let (Some(id), Some(name)) = (
-                it.get("id").and_then(Value::as_str),
-                it.get("name").and_then(Value::as_str),
-            ) {
-                id_to_name.insert(id.to_string(), name.to_string());
-            }
+    for (id, img) in &id_to_image {
+        let core_id = KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| k == id);
+        if is_currency_cat || core_id {
+            snap.currency_icons.insert(id.clone(), img.clone());
         }
     }
 
@@ -551,6 +690,7 @@ pub(crate) fn parse_poe_ninja_overview(
                     trend_7d_pct: None,
                     volume: 1000.0,
                     category: "Currency".to_string(),
+                    image_url: id_to_image.get(core_id).cloned(),
                 });
         }
     }
@@ -568,18 +708,26 @@ pub(crate) fn parse_poe_ninja_overview(
                 continue;
             }
             let price_ex = prim_val * primary_to_ex;
-            let volume = line
+            if !valid_pos(price_ex) {
+                continue;
+            }
+            let raw_vol = line
                 .get("volumePrimaryValue")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0)
                 * primary_to_ex;
+            let volume = if raw_vol.is_finite() && raw_vol >= 0.0 {
+                raw_vol
+            } else {
+                0.0
+            };
             let trend_7d_pct = line
                 .get("sparkline")
                 .and_then(|s| s.get("totalChange"))
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite());
 
-            if category.eq_ignore_ascii_case("Currency") {
+            if is_currency_cat {
                 snap.rates_in_ex.insert(id.to_string(), price_ex);
                 if id == "divine" {
                     snap.divine_ex_rate = price_ex;
@@ -597,6 +745,7 @@ pub(crate) fn parse_poe_ninja_overview(
                         trend_7d_pct,
                         volume,
                         category: category.to_string(),
+                        image_url: id_to_image.get(id).cloned(),
                     },
                 );
                 count += 1;
@@ -643,6 +792,10 @@ pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let trend_7d_pct = compute_price_log_trend(item.get("PriceLogs"));
+        let image_url = item
+            .get("IconUrl")
+            .and_then(Value::as_str)
+            .and_then(normalize_icon_url);
 
         let key = name.trim().to_lowercase();
         let entry = UniqueItemEntry {
@@ -651,6 +804,7 @@ pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -
             price_ex,
             trend_7d_pct,
             quantity,
+            image_url,
         };
         let bucket = snap.uniques.entry(key).or_default();
         if let Some(existing) = bucket
@@ -754,10 +908,21 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
     let mut snap = EconomySnapshot {
         league: league.to_string(),
         fetched_epoch: now_epoch_secs(),
-        ..Default::default()
+        divine_ex_rate: 0.0,
+        chaos_ex_rate: 0.0,
+        currency_rates_live: false,
+        rates_in_ex: HashMap::from([("exalted".to_string(), 1.0)]),
+        exchange_items: HashMap::new(),
+        uniques: HashMap::new(),
+        currency_icons: HashMap::new(),
     };
 
-    let mut total_loaded = 0usize;
+    let mut ninja_loaded = 0usize;
+    let mut scout_loaded = 0usize;
+    let mut currency_loaded = false;
+    let mut refreshed_ninja_cats: std::collections::HashSet<&'static str> =
+        std::collections::HashSet::new();
+    let mut scout_failures = 0usize;
     let mut extra_unique_pages: Vec<(&'static str, u64)> = Vec::new();
 
     // Parse Currency first so `divine_ex_rate` and `chaos_ex_rate` are established cleanly
@@ -765,7 +930,12 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         if let FetchKind::Ninja("Currency") = kind
             && let Ok(val) = res
         {
-            total_loaded += parse_poe_ninja_overview(val, "Currency", &mut snap);
+            let added = parse_poe_ninja_overview(val, "Currency", &mut snap);
+            ninja_loaded += added;
+            if added > 0 || (snap.divine_ex_rate.is_finite() && snap.divine_ex_rate > 0.0) {
+                currency_loaded = true;
+                refreshed_ninja_cats.insert("Currency");
+            }
         }
     }
 
@@ -773,14 +943,21 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         match (kind, res) {
             (FetchKind::Ninja("Currency"), _) => {}
             (FetchKind::Ninja(cat), Ok(val)) => {
-                total_loaded += parse_poe_ninja_overview(&val, cat, &mut snap);
+                let added = parse_poe_ninja_overview(&val, cat, &mut snap);
+                ninja_loaded += added;
+                if added > 0 {
+                    refreshed_ninja_cats.insert(cat);
+                }
             }
             (FetchKind::ScoutUnique(cat), Ok(val)) => {
                 let (added, pages) = parse_poe2scout_uniques(&val, &mut snap);
-                total_loaded += added;
+                scout_loaded += added;
                 if pages > 1 {
                     extra_unique_pages.push((cat, pages.min(4)));
                 }
+            }
+            (FetchKind::ScoutUnique(_), Err(_)) => {
+                scout_failures += 1;
             }
             _ => {}
         }
@@ -794,12 +971,14 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
             );
             if let Ok(val) = curl_get_json(&url) {
                 let (added, _) = parse_poe2scout_uniques(&val, &mut snap);
-                total_loaded += added;
+                scout_loaded += added;
+            } else {
+                scout_failures += 1;
             }
         }
     }
 
-    if total_loaded == 0 {
+    if ninja_loaded == 0 && scout_loaded == 0 {
         if let Some(stale) = stale_fallback {
             return Ok(stale);
         }
@@ -808,8 +987,129 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         ));
     }
 
+    // Merge partial upstream outages with stale_fallback per data source so a poe.ninja
+    // or poe2scout hiccup never wipes the healthy cached table, and finalize rate liveness.
+    finalize_snapshot_rates_and_merge(
+        &mut snap,
+        stale_fallback.as_ref(),
+        currency_loaded,
+        ninja_loaded,
+        &refreshed_ninja_cats,
+        scout_loaded,
+        scout_failures,
+    );
+
     save_cached_economy(&snap);
     Ok(snap)
+}
+
+fn finalize_snapshot_rates_and_merge(
+    snap: &mut EconomySnapshot,
+    stale_fallback: Option<&EconomySnapshot>,
+    currency_loaded: bool,
+    ninja_loaded: usize,
+    refreshed_ninja_cats: &std::collections::HashSet<&'static str>,
+    scout_loaded: usize,
+    scout_failures: usize,
+) {
+    if let Some(stale) = stale_fallback {
+        merge_partial_stale_fallback(
+            snap,
+            stale,
+            currency_loaded,
+            ninja_loaded,
+            refreshed_ninja_cats,
+            scout_loaded,
+            scout_failures,
+        );
+    }
+
+    let has_valid_rates_before_fallback = snap.divine_ex_rate.is_finite()
+        && snap.divine_ex_rate > 0.0
+        && snap.chaos_ex_rate.is_finite()
+        && snap.chaos_ex_rate > 0.0;
+    let stale_had_live_rates = stale_fallback.is_some_and(|s| s.currency_rates_live);
+    snap.currency_rates_live =
+        (currency_loaded || stale_had_live_rates) && has_valid_rates_before_fallback;
+
+    // Ensure valid final fallback rates if Currency & stale cache were both unavailable
+    if !snap.divine_ex_rate.is_finite() || snap.divine_ex_rate <= 0.0 {
+        snap.divine_ex_rate = 100.0;
+    }
+    if !snap.chaos_ex_rate.is_finite() || snap.chaos_ex_rate <= 0.0 {
+        snap.chaos_ex_rate = 3.0;
+    }
+    snap.rates_in_ex.insert("exalted".to_string(), 1.0);
+    snap.rates_in_ex
+        .entry("divine".to_string())
+        .or_insert(snap.divine_ex_rate);
+    snap.rates_in_ex
+        .entry("chaos".to_string())
+        .or_insert(snap.chaos_ex_rate);
+}
+
+fn merge_partial_stale_fallback(
+    snap: &mut EconomySnapshot,
+    stale: &EconomySnapshot,
+    currency_loaded: bool,
+    ninja_loaded: usize,
+    refreshed_ninja_cats: &std::collections::HashSet<&'static str>,
+    scout_loaded: usize,
+    scout_failures: usize,
+) {
+    // 1. Preserve currency rates if poe.ninja Currency endpoint failed (only if stale had live rates)
+    if !currency_loaded && stale.currency_rates_live {
+        if (!snap.divine_ex_rate.is_finite() || snap.divine_ex_rate <= 0.0)
+            && stale.divine_ex_rate.is_finite()
+            && stale.divine_ex_rate > 0.0
+        {
+            snap.divine_ex_rate = stale.divine_ex_rate;
+        }
+        if (!snap.chaos_ex_rate.is_finite() || snap.chaos_ex_rate <= 0.0)
+            && stale.chaos_ex_rate.is_finite()
+            && stale.chaos_ex_rate > 0.0
+        {
+            snap.chaos_ex_rate = stale.chaos_ex_rate;
+        }
+        for (k, &v) in &stale.rates_in_ex {
+            if v.is_finite() && v > 0.0 {
+                snap.rates_in_ex.entry(k.clone()).or_insert(v);
+            }
+        }
+    }
+
+    // 2. Preserve exchange items for any poe.ninja category that failed (or all if poe.ninja was down)
+    if ninja_loaded == 0 {
+        snap.exchange_items = stale.exchange_items.clone();
+        snap.currency_icons = stale.currency_icons.clone();
+    } else {
+        for (k, entry) in &stale.exchange_items {
+            if !refreshed_ninja_cats
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&entry.category))
+            {
+                snap.exchange_items
+                    .entry(k.clone())
+                    .or_insert_with(|| entry.clone());
+            }
+        }
+        for (k, url) in &stale.currency_icons {
+            snap.currency_icons
+                .entry(k.clone())
+                .or_insert_with(|| url.clone());
+        }
+    }
+
+    // 3. Preserve poe2scout uniques if poe2scout was down or had partial category failures
+    if scout_loaded == 0 {
+        snap.uniques = stale.uniques.clone();
+    } else if scout_failures > 0 {
+        for (k, entries) in &stale.uniques {
+            snap.uniques
+                .entry(k.clone())
+                .or_insert_with(|| entries.clone());
+        }
+    }
 }
 
 fn now_epoch_secs() -> u64 {
@@ -931,5 +1231,356 @@ mod tests {
             pick_current_league_from_json(&leagues).as_deref(),
             Some("Conquerors of Wraeclast")
         );
+    }
+
+    #[test]
+    fn poe_ninja_images_are_captured_per_item_and_currency() {
+        let payload = json!({
+            "core": {
+                "primary": "exalted",
+                "rates": { "divine": 0.0025, "chaos": 0.5 },
+                "items": [
+                    { "id": "exalted", "name": "Exalted Orb",
+                      "image": "https://assets.poe.ninja/poe2/items/stackablecurrency/currencyaddmodtorare.webp" },
+                    { "id": "divine", "name": "Divine Orb",
+                      "image": "https://assets.poe.ninja/poe2/items/stackablecurrency/currencymodvalues-new.webp" },
+                    { "id": "chaos", "name": "Chaos Orb", "image": "  " }
+                ]
+            },
+            "items": [
+                { "id": "mirror", "name": "Mirror of Kalandra",
+                  "image": "https://assets.poe.ninja/poe2/items/stackablecurrency/currencyduplicate.webp" },
+                { "id": "alch", "name": "Orb of Alchemy", "image": "http://insecure.example/alch.webp" }
+            ],
+            "lines": [
+                { "id": "mirror", "primaryValue": 90000.0 },
+                { "id": "alch", "primaryValue": 0.4 }
+            ]
+        });
+        let mut snap = EconomySnapshot::default();
+        parse_poe_ninja_overview(&payload, "Currency", &mut snap);
+
+        let mirror = snap.exchange_items.get("mirror of kalandra").expect("mirror");
+        assert_eq!(
+            mirror.image_url.as_deref(),
+            Some("https://assets.poe.ninja/poe2/items/stackablecurrency/currencyduplicate.webp")
+        );
+        // Non-HTTPS images are dropped, never stored.
+        assert!(snap.exchange_items["orb of alchemy"].image_url.is_none());
+        assert!(!snap.currency_icons.contains_key("alch"));
+        // Snapshot image wins over the built-in fallback; blank image falls back.
+        assert_eq!(
+            snap.currency_icon_url("Divine").as_deref(),
+            Some("https://assets.poe.ninja/poe2/items/stackablecurrency/currencymodvalues-new.webp")
+        );
+        assert_eq!(
+            snap.currency_icon_url("chaos").as_deref(),
+            known_currency_icon_url("chaos")
+        );
+        assert!(snap.currency_icon_url("alch").is_none());
+
+        let urls = currency_icon_urls_from(Some(&snap));
+        assert_eq!(urls.len(), 4);
+        assert!(urls["divine"].ends_with("currencymodvalues-new.webp"));
+        assert!(urls["exalted"].ends_with("currencyaddmodtorare.webp"));
+        let fallback = currency_icon_urls_from(None);
+        for (id, url) in KNOWN_CURRENCY_ICONS {
+            assert_eq!(fallback[*id], *url);
+            assert!(url.starts_with("https://assets.poe.ninja/poe2/items/"));
+        }
+    }
+
+    #[test]
+    fn poe2scout_icon_url_is_parsed() {
+        let payload = json!({
+            "Pages": 1,
+            "Items": [{
+                "Name": "Ingenuity",
+                "Type": "Utility Belt",
+                "CurrentPrice": 600.0,
+                "CurrentQuantity": 7,
+                "IconUrl": "https://web.poecdn.com/gen/image/WzI1LDE0/abc123/Ingenuity.png"
+            }, {
+                "Name": "Bones of Ullr",
+                "Type": "Silk Slippers",
+                "CurrentPrice": 5.0
+            }]
+        });
+        let mut snap = EconomySnapshot::default();
+        let (added, _) = parse_poe2scout_uniques(&payload, &mut snap);
+        assert_eq!(added, 2);
+        assert_eq!(
+            snap.uniques["ingenuity"][0].image_url.as_deref(),
+            Some("https://web.poecdn.com/gen/image/WzI1LDE0/abc123/Ingenuity.png")
+        );
+        assert!(snap.uniques["bones of ullr"][0].image_url.is_none());
+    }
+
+    #[test]
+    fn legacy_cached_snapshot_without_icon_fields_still_deserializes() {
+        // Shape written by v0.5.0 (no `image_url`, no `currency_icons`).
+        let legacy = r#"{
+            "league": "Conquerors of Wraeclast",
+            "fetched_epoch": 1766000000,
+            "divine_ex_rate": 400.0,
+            "chaos_ex_rate": 2.0,
+            "rates_in_ex": { "exalted": 1.0, "divine": 400.0 },
+            "exchange_items": {
+                "divine orb": { "name": "Divine Orb", "price_ex": 400.0, "trend_7d_pct": null,
+                                "volume": 1000.0, "category": "Currency" }
+            },
+            "uniques": {
+                "headhunter": [{ "name": "Headhunter", "base_type": "Heavy Belt", "price_ex": 9000.0,
+                                 "trend_7d_pct": 3.0, "quantity": 4 }]
+            }
+        }"#;
+        let snap: EconomySnapshot = serde_json::from_str(legacy).expect("legacy cache");
+        assert!(snap.currency_rates_live, "legacy snapshots default currency_rates_live=true");
+        assert!(snap.currency_icons.is_empty());
+        assert!(snap.exchange_items["divine orb"].image_url.is_none());
+        assert!(snap.uniques["headhunter"][0].image_url.is_none());
+        assert_eq!(
+            snap.currency_icon_url("divine").as_deref(),
+            known_currency_icon_url("divine")
+        );
+
+        // Round-trip keeps the new fields.
+        let mut snap = snap;
+        snap.currency_icons
+            .insert("divine".into(), "https://assets.poe.ninja/x.webp".into());
+        let back: EconomySnapshot =
+            serde_json::from_str(&serde_json::to_string(&snap).expect("ser")).expect("de");
+        assert_eq!(back.currency_icons["divine"], "https://assets.poe.ninja/x.webp");
+    }
+
+    #[test]
+    fn newest_cached_economy_picks_latest_valid_file() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("poe2-econ-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        assert!(newest_cached_economy(&dir).is_none());
+        let mut snap = EconomySnapshot {
+            league: "Test".into(),
+            ..Default::default()
+        };
+        snap.currency_icons
+            .insert("exalted".into(), "https://assets.poe.ninja/ex.webp".into());
+        fs::write(dir.join("economy_test.json"), serde_json::to_string(&snap).expect("ser"))
+            .expect("write");
+        fs::write(dir.join("economy_current_league.txt"), "Test").expect("write");
+        let got = newest_cached_economy(&dir).expect("snapshot");
+        assert_eq!(got.league, "Test");
+        assert_eq!(
+            currency_icon_urls_from(Some(&got))["exalted"],
+            "https://assets.poe.ninja/ex.webp"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_currency_category_does_not_clobber_rates_and_rejects_non_finite_reciprocals() {
+        let mut snap = EconomySnapshot {
+            divine_ex_rate: 310.0,
+            chaos_ex_rate: 11.0,
+            ..Default::default()
+        };
+        let runes = json!({
+            "core": {
+                "primary": "exalted",
+                "rates": { "divine": 1e-320, "chaos": 0.5 },
+                "items": []
+            },
+            "items": [{ "id": "iron-rune", "name": "Iron Rune" }],
+            "lines": [{ "id": "iron-rune", "primaryValue": 2.5 }]
+        });
+        let added = parse_poe_ninja_overview(&runes, "Runes", &mut snap);
+        assert_eq!(added, 1);
+        assert!((snap.divine_ex_rate - 310.0).abs() < 1e-9);
+        assert!((snap.chaos_ex_rate - 11.0).abs() < 1e-9);
+        assert!(snap.divine_ex_rate.is_finite());
+    }
+
+    #[test]
+    fn partial_outage_merge_preserves_healthy_source_tables() {
+        let mut stale = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 1000,
+            divine_ex_rate: 280.0,
+            chaos_ex_rate: 9.5,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        stale.exchange_items.insert(
+            "divine orb".into(),
+            ExchangeItemEntry {
+                name: "Divine Orb".into(),
+                price_ex: 280.0,
+                trend_7d_pct: None,
+                volume: 500.0,
+                category: "Currency".into(),
+                image_url: None,
+            },
+        );
+        stale.uniques.insert(
+            "headhunter".into(),
+            vec![UniqueItemEntry {
+                name: "Headhunter".into(),
+                base_type: "Heavy Belt".into(),
+                price_ex: 12_000.0,
+                trend_7d_pct: None,
+                quantity: 20,
+                image_url: None,
+            }],
+        );
+
+        // Simulate poe.ninja healthy (Currency refreshed) while poe2scout is completely down
+        let mut snap_ninja_only = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 2000,
+            divine_ex_rate: 300.0,
+            chaos_ex_rate: 10.0,
+            ..Default::default()
+        };
+        snap_ninja_only.exchange_items.insert(
+            "divine orb".into(),
+            ExchangeItemEntry {
+                name: "Divine Orb".into(),
+                price_ex: 300.0,
+                trend_7d_pct: None,
+                volume: 600.0,
+                category: "Currency".into(),
+                image_url: None,
+            },
+        );
+        let refreshed = std::collections::HashSet::from(["Currency"]);
+        finalize_snapshot_rates_and_merge(
+            &mut snap_ninja_only,
+            Some(&stale),
+            true,
+            1,
+            &refreshed,
+            0,
+            5,
+        );
+        assert!(snap_ninja_only.currency_rates_live);
+        assert!((snap_ninja_only.divine_ex_rate - 300.0).abs() < 1e-9);
+        assert!(snap_ninja_only.uniques.contains_key("headhunter"));
+
+        // Simulate poe.ninja Currency outage with NO stale fallback -> fabricated 100/3 marked NOT live
+        let mut snap_no_currency = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 3000,
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        let empty_refreshed = std::collections::HashSet::new();
+        finalize_snapshot_rates_and_merge(
+            &mut snap_no_currency,
+            None,
+            false,
+            0,
+            &empty_refreshed,
+            10,
+            0,
+        );
+        assert!(!snap_no_currency.currency_rates_live);
+        assert!((snap_no_currency.divine_ex_rate - 100.0).abs() < 1e-9);
+        assert!((snap_no_currency.chaos_ex_rate - 3.0).abs() < 1e-9);
+
+        // Second consecutive poe.ninja outage with non-live stale fallback MUST stay non-live
+        let mut snap_still_no_currency = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 4000,
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        finalize_snapshot_rates_and_merge(
+            &mut snap_still_no_currency,
+            Some(&snap_no_currency),
+            false,
+            0,
+            &empty_refreshed,
+            10,
+            0,
+        );
+        assert!(!snap_still_no_currency.currency_rates_live);
+
+        // poe.ninja outage WITH a live stale fallback preserves real rates and stays live
+        let mut snap_from_live_stale = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: 5000,
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            rates_in_ex: HashMap::from([("exalted".into(), 1.0)]),
+            ..Default::default()
+        };
+        finalize_snapshot_rates_and_merge(
+            &mut snap_from_live_stale,
+            Some(&stale),
+            false,
+            0,
+            &empty_refreshed,
+            10,
+            0,
+        );
+        assert!(snap_from_live_stale.currency_rates_live);
+        assert!((snap_from_live_stale.divine_ex_rate - 280.0).abs() < 1e-9);
+        assert!((snap_from_live_stale.chaos_ex_rate - 9.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lookup_item_recognizes_relic_rarity_alongside_unique() {
+        let mut snap = EconomySnapshot::default();
+        snap.uniques.insert(
+            "headhunter".to_string(),
+            vec![UniqueItemEntry {
+                name: "Headhunter".to_string(),
+                base_type: "Heavy Belt".to_string(),
+                price_ex: 12000.0,
+                trend_7d_pct: Some(4.2),
+                quantity: 55,
+                image_url: None,
+            }],
+        );
+        snap.exchange_items.insert(
+            "urn relic".to_string(),
+            ExchangeItemEntry {
+                name: "Urn Relic".to_string(),
+                price_ex: 15.0,
+                trend_7d_pct: None,
+                volume: 40.0,
+                category: "Relics".to_string(),
+                image_url: None,
+            },
+        );
+
+        let hit = snap
+            .lookup_item("Headhunter", "Heavy Belt", "Relic", "Belts")
+            .expect("foil Relic unique should resolve in uniques table");
+        assert!(hit.is_unique);
+        assert_eq!(hit.source, "poe2scout");
+        assert!((hit.unit_price_ex - 12000.0).abs() < 1e-6);
+
+        // Missing foil Relic unique must NOT fall through to exchange_items.
+        assert!(
+            snap.lookup_item("Urn Relic", "", "Relic", "Belts")
+                .is_none()
+        );
+
+        // Non-unique Sanctum Relic (`Item Class: Relics`, `Rarity: Magic`) still checks exchange_items.
+        let sanctum = snap
+            .lookup_item("Bountiful Urn Relic", "Urn Relic", "Magic", "Relics")
+            .expect("magic Sanctum Relic can resolve via exchange_items");
+        assert!(!sanctum.is_unique);
+        assert!((sanctum.unit_price_ex - 15.0).abs() < 1e-6);
     }
 }

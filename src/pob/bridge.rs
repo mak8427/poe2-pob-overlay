@@ -27,6 +27,7 @@ pub(crate) const STAT_FIELDS: &[&str] = &[
     "ArmourBreakPerHit",
     "HeavyStunBuildupAvg",
     "ManaCost",
+    "ManaPerSecondCost",
     // Pools & Resources
     "TotalEHP",
     "Life",
@@ -62,6 +63,7 @@ pub(crate) const STAT_FIELDS: &[&str] = &[
     "EnergyShieldRecharge",
     "ManaRegenRecovery",
     "ManaLeechRateTotal",
+    "ManaOnHitRate",
     // Resists, Overcaps & Dynamic Caps
     "FireResist",
     "FireResistOverCap",
@@ -182,6 +184,36 @@ const STDERR_RING_CAP: usize = 30;
 const RPC_TIMEOUT_SECS: u64 = 30;
 const LOAD_BUILD_TIMEOUT_SECS: u64 = 45;
 
+fn is_no_build_method(method: &str) -> bool {
+    matches!(
+        method,
+        "load_build_xml" | "load_build_code" | "decode_pob_code" | "ping"
+    )
+}
+
+fn is_file_mutating_method(method: &str) -> bool {
+    matches!(method, "equip_and_save" | "import_character_json")
+}
+
+fn resolve_abs_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    fs::canonicalize(&abs).unwrap_or(abs)
+}
+
+pub(crate) fn bridge_lua_env(pob_dir: &Path) -> (PathBuf, String, String) {
+    let abs_pob_dir = resolve_abs_path(pob_dir);
+    let runtime = abs_pob_dir.to_string_lossy();
+    let lua_path = format!("{runtime}/lua/?.lua;{runtime}/lua/?/init.lua;;");
+    let lua_cpath = format!("{runtime}/?.so;{runtime}/?.dll;;");
+    (abs_pob_dir, lua_path, lua_cpath)
+}
+
 impl PobEngine {
     pub(crate) fn recent_stderr_summary(&self) -> String {
         let Ok(buf) = self.stderr_ring.lock() else {
@@ -209,13 +241,12 @@ impl PobEngine {
 
     pub(crate) fn start_bridge(&mut self) -> Result<()> {
         self.kill_bridge();
-        let runtime = self.pob_dir.to_string_lossy();
-        let lua_path = format!("{runtime}/lua/?.lua;{runtime}/lua/?/init.lua;;");
-        let lua_cpath = format!("{runtime}/?.so;{runtime}/?.dll;;");
+        let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
+        let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
 
         let mut child = Command::new(&self.luajit)
-            .arg(&self.bridge_lua)
-            .current_dir(&self.pob_dir)
+            .arg(&abs_bridge_lua)
+            .current_dir(&abs_pob_dir)
             .env("LUA_PATH", lua_path)
             .env("LUA_CPATH", lua_cpath)
             .env("POB_MCP_ZLIB_PATH", &self.zlib_path)
@@ -223,19 +254,20 @@ impl PobEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("failed to start luajit bridge at {:?}", self.bridge_lua))?;
+            .with_context(|| format!("failed to start luajit bridge at {:?}", abs_bridge_lua))?;
 
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
         if let Some(stderr) = child.stderr.take() {
             let ring = Arc::clone(&stderr_ring);
             thread::spawn(move || {
                 let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
+                let mut raw_buf = Vec::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
+                    raw_buf.clear();
+                    match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&raw_buf);
                             let trimmed = line.trim();
                             if !trimmed.is_empty() {
                                 eprintln!("[pob-lua] {trimmed}");
@@ -256,11 +288,13 @@ impl PobEngine {
         if let Some(stdout) = child.stdout.take() {
             thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
+                let mut raw_buf = Vec::new();
                 loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
+                    raw_buf.clear();
+                    match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) => break,
                         Ok(_) => {
+                            let line = String::from_utf8_lossy(&raw_buf).into_owned();
                             if stdout_tx.send(Ok(line)).is_err() {
                                 break;
                             }
@@ -286,6 +320,9 @@ impl PobEngine {
     pub(crate) fn rpc_raw(&mut self, method: &str, params: Value) -> Result<(Value, bool)> {
         let mut restarted = false;
         if self.child.is_none() {
+            if !is_no_build_method(method) {
+                return Err(anyhow!("__BRIDGE_RESTARTED__"));
+            }
             self.start_bridge()?;
             restarted = true;
         }
@@ -306,7 +343,7 @@ impl PobEngine {
         if write_ok.is_err() {
             // If caller needs a build loaded, kill the dead bridge and let rpc() boot + reload ONCE
             // instead of booting LuaJIT twice.
-            if method != "load_build_xml" && method != "decode_pob_code" && method != "ping" {
+            if !is_no_build_method(method) {
                 self.kill_bridge();
                 return Err(anyhow!("__BRIDGE_RESTARTED__"));
             }
@@ -367,11 +404,15 @@ impl PobEngine {
                 continue;
             };
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                let msg = err
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("unknown bridge error");
-                return Err(anyhow!("{msg}"));
+                let frame_id = v.get("id").and_then(|x| x.as_u64());
+                if frame_id.is_none() || frame_id == Some(id) {
+                    let msg = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unknown bridge error");
+                    return Err(anyhow!("{msg}"));
+                }
+                continue;
             }
             if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
                 return Ok((v.get("result").cloned().unwrap_or(Value::Null), restarted));
@@ -385,6 +426,13 @@ impl PobEngine {
             Err(e) => {
                 let msg = e.to_string();
                 if msg == "__BRIDGE_RESTARTED__" || msg == "__BRIDGE_EXITED__" {
+                    if is_file_mutating_method(method) {
+                        self.kill_bridge();
+                        let detail = self.recent_stderr_summary();
+                        return Err(anyhow!(
+                            "PoB 2 LuaJIT bridge exited during '{method}'; refusing to auto-retry file mutation — re-verify active build and retry{detail}"
+                        ));
+                    }
                     if self.in_rpc_recovery {
                         let detail = self.recent_stderr_summary();
                         return Err(anyhow!(
@@ -393,10 +441,7 @@ impl PobEngine {
                     }
                     self.in_rpc_recovery = true;
                     let res = (|| -> Result<Value> {
-                        if method == "load_build_xml"
-                            || method == "decode_pob_code"
-                            || method == "ping"
-                        {
+                        if is_no_build_method(method) {
                             self.start_bridge()?;
                             return self.rpc_raw(method, params).map(|(v, _)| v);
                         }
@@ -419,5 +464,29 @@ impl PobEngine {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_lua_env_absolutizes_relative_pob_dir() {
+        let rel = Path::new("./relative-pob-install-dir");
+        let (abs_dir, lua_path, lua_cpath) = bridge_lua_env(rel);
+        assert!(
+            abs_dir.is_absolute(),
+            "expected absolute pob_dir, got {:?}",
+            abs_dir
+        );
+        let dir_str = abs_dir.to_string_lossy();
+        assert_eq!(
+            lua_path,
+            format!("{dir_str}/lua/?.lua;{dir_str}/lua/?/init.lua;;")
+        );
+        assert_eq!(lua_cpath, format!("{dir_str}/?.so;{dir_str}/?.dll;;"));
+        assert!(!lua_path.starts_with("./"));
+        assert!(!lua_cpath.starts_with("./"));
     }
 }

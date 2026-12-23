@@ -1,29 +1,33 @@
 mod bridge;
 mod item_parse;
 mod scoring;
+pub mod tiering;
 pub mod waystone;
 
-pub use item_parse::{is_poe_item, normalize_item_potential, parse_item_header};
+pub use item_parse::{is_poe_item, normalize_item_potential_for_level, parse_item_header};
 pub use scoring::render_markdown;
 
 use crate::affix::{count_open_affixes, is_property_line, rank_item_affixes};
 use crate::config::{AppConfig, BuildProfile, ScoringWeights, config_path, state_dir};
 use crate::guide::{
-    BuildSnapshotLite, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta, compute_guide_progress,
-    evaluate_item_against_guide, load_guide, normalize_pob_slot, pick_stage_index,
+    BuildSnapshotLite, FetchedGuide, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta,
+    cache_parsed_guide, compute_guide_progress, evaluate_item_against_guide, fetch_guide_unlocked,
+    normalize_pob_slot, parse_pob_xml_guide, pick_stage_index, provider_for_pob_source,
+    try_load_cached_or_local_guide,
 };
 use crate::sync::{FetchedCharacter, SyncRequest};
 use crate::types::*;
 use anyhow::{Context, Result, anyhow};
 use bridge::{STAT_FIELDS, f64_map, scan_newest_build_xml, spawn_state_writer};
 use item_parse::{
-    is_two_hand_type, is_unidentified_item, parse_clipboard_item_extras, parse_lightweight_item_meta,
+    is_two_hand_type, is_unidentified_item, normalize_item_potential_with_runes,
+    parse_clipboard_item_extras, parse_lightweight_item_meta,
 };
 use scoring::evaluate_slot;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -64,8 +68,10 @@ pub struct PobEngine {
     snapshot: BuildSnapshotLite,
     equipped_items: HashMap<String, (String, String)>, // slot -> (name, type)
     last_base_stats: HashMap<String, f64>,
+    encounter_bench: EncounterBench,
+    slot_leverage: HashMap<String, SlotLeverage>,
     // Guide state
-    loaded_guide_source: Option<String>,
+    loaded_guide_src: Option<String>,
     parsed_guide: Option<ParsedGuide>,
     guide_meta_resolved: bool,
     guide_node_meta: HashMap<i64, ResolvedNodeMeta>,
@@ -79,6 +85,10 @@ pub struct PobEngine {
     resolved_char_name: Option<String>,
     last_sync_epoch: u64,
     last_sync_status: String,
+    #[cfg(test)]
+    skip_config_reload: bool,
+    #[cfg(test)]
+    guide_cache_base: Option<PathBuf>,
 }
 
 impl PobEngine {
@@ -118,7 +128,9 @@ impl PobEngine {
             snapshot: BuildSnapshotLite::default(),
             equipped_items: HashMap::new(),
             last_base_stats: HashMap::new(),
-            loaded_guide_source: None,
+            encounter_bench: EncounterBench::default(),
+            slot_leverage: HashMap::new(),
+            loaded_guide_src: None,
             parsed_guide: None,
             guide_meta_resolved: false,
             guide_node_meta: HashMap::new(),
@@ -130,14 +142,22 @@ impl PobEngine {
             resolved_char_name: None,
             last_sync_epoch: 0,
             last_sync_status: "Not synced yet".to_string(),
+            #[cfg(test)]
+            skip_config_reload: false,
+            #[cfg(test)]
+            guide_cache_base: None,
         };
         eng.start_bridge()?;
         let _ = eng.ensure_build_fresh();
-        let _ = eng.ensure_guide_loaded(false);
+        eng.sync_local_or_cached_guide();
         Ok(eng)
     }
 
     pub fn reload_config_if_changed(&mut self) -> bool {
+        #[cfg(test)]
+        if self.skip_config_reload {
+            return false;
+        }
         let p = config_path();
         let mt = fs::metadata(&p).and_then(|m| m.modified()).ok();
         if mt != self.config_mtime {
@@ -168,7 +188,7 @@ impl PobEngine {
                         self.kill_bridge();
                     }
                     self.compare_cache.clear();
-                    let _ = self.ensure_guide_loaded(false);
+                    self.sync_local_or_cached_guide();
                     self.rebuild_guide_progress_cache();
                     return true;
                 }
@@ -191,6 +211,10 @@ impl PobEngine {
             .and_then(|s| s.to_str())
             .unwrap_or("Build")
             .to_string()
+    }
+
+    pub fn active_build_path(&self) -> Option<PathBuf> {
+        self.loaded_path.clone()
     }
 
     pub fn active_profile(&self) -> BuildProfile {
@@ -328,8 +352,34 @@ impl PobEngine {
             equipped_gem_names_lower: gem_names,
             equipped_gem_ids_lower: gem_ids,
         };
+        self.refresh_profile_metrics();
         self.rebuild_guide_progress_cache();
         Ok(())
+    }
+
+    /// Queries Lua once per build load/reload for PoB 2's live encounter scaling tables
+    /// (`Data/Misc.lua`) and Leave-One-Out slot leverage map, caching both on `PobEngine`.
+    /// Falls back gracefully to embedded PoE 2 level tables if the RPC is unavailable.
+    fn refresh_profile_metrics(&mut self) {
+        let fallback_bench = tiering::encounter_bench_for_level(self.character.level.max(1));
+        self.encounter_bench = fallback_bench;
+        self.slot_leverage.clear();
+
+        if let Ok(resp) = self.rpc("build_profile_metrics", json!({})) {
+            if let Some(bench_val) = resp.get("encounter_bench")
+                && let Ok(parsed_bench) = serde_json::from_value::<EncounterBench>(bench_val.clone())
+                && parsed_bench.map_mob_hp > 0.0
+                && parsed_bench.boss_slam_dmg > 0.0
+            {
+                self.encounter_bench = parsed_bench;
+            }
+            if let Some(lev_val) = resp.get("slot_leverage")
+                && let Ok(parsed_lev) =
+                    serde_json::from_value::<HashMap<String, SlotLeverage>>(lev_val.clone())
+            {
+                self.slot_leverage = parsed_lev;
+            }
+        }
     }
 
     fn build_dirs_unchanged(&self) -> bool {
@@ -393,7 +443,7 @@ impl PobEngine {
             self.loaded_mtime = Some(mtime);
             self.compare_cache.clear();
             self.refresh_snapshot()?;
-            let _ = self.ensure_guide_loaded(false);
+            self.sync_local_or_cached_guide();
         }
         Ok((xml_path, needs_reload))
     }
@@ -484,21 +534,173 @@ impl PobEngine {
         }
     }
 
+    pub fn loaded_guide_source(&self) -> Option<&str> {
+        self.loaded_guide_src.as_deref()
+    }
+
+    pub fn pending_remote_guide_source(&self) -> Option<String> {
+        let desired = self
+            .active_profile()
+            .guide_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        if self.loaded_guide_src.as_deref().map(str::trim) == Some(desired.as_str())
+            && self.parsed_guide.is_some()
+        {
+            return None;
+        }
+        Some(desired)
+    }
+
+    fn clear_loaded_guide(&mut self) {
+        let had_guide = self.loaded_guide_src.is_some() || self.parsed_guide.is_some();
+        self.loaded_guide_src = None;
+        self.parsed_guide = None;
+        self.guide_meta_resolved = false;
+        self.guide_node_meta.clear();
+        self.guide_gem_meta.clear();
+        self.cached_guide_progress = None;
+        if had_guide {
+            self.compare_cache.clear();
+        }
+    }
+
+    pub fn apply_fetched_guide(&mut self, source: &str, fetched: FetchedGuide) -> Result<()> {
+        self.apply_fetched_guide_opts(source, fetched, true)
+    }
+
+    pub fn apply_fetched_guide_opts(
+        &mut self,
+        source: &str,
+        fetched: FetchedGuide,
+        allow_stale_fallback: bool,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let cache_base = self.guide_cache_base.clone();
+        #[cfg(not(test))]
+        let cache_base: Option<PathBuf> = None;
+        self.apply_fetched_guide_inner(source, fetched, allow_stale_fallback, cache_base.as_deref())
+    }
+
+    fn apply_fetched_guide_inner(
+        &mut self,
+        source: &str,
+        fetched: FetchedGuide,
+        allow_stale_fallback: bool,
+        cache_base: Option<&Path>,
+    ) -> Result<()> {
+        let trimmed = source.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("empty guide source"));
+        }
+        let parsed = match fetched {
+            FetchedGuide::Parsed(g) => g,
+            FetchedGuide::PobCode { source_url, code } => {
+                let decoded_res = self
+                    .rpc("decode_pob_code", json!({ "code": code }))
+                    .and_then(|res| {
+                        let xml = res
+                            .get("xml")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))?;
+                        let provider = provider_for_pob_source(&source_url);
+                        parse_pob_xml_guide(xml, &source_url, provider)
+                    });
+                match decoded_res {
+                    Ok(parsed) => {
+                        if let Some(base) = cache_base {
+                            write_cached_guide_in(base, trimmed, &parsed);
+                        } else {
+                            cache_parsed_guide(trimmed, &parsed);
+                        }
+                        parsed
+                    }
+                    Err(e) => {
+                        let cached = if allow_stale_fallback {
+                            match cache_base {
+                                Some(base) => read_cached_guide_fallback_in(base, trimmed),
+                                None => read_cached_guide_fallback(trimmed),
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(cached) = cached {
+                            eprintln!(
+                                "Warning: PoB code guide decode/parse failed ({e}); falling back to cached guide"
+                            );
+                            cached
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        };
+
+        self.guide_meta_resolved = false;
+        self.resolve_guide_metadata_for(&parsed);
+        self.loaded_guide_src = Some(trimmed.to_string());
+        self.parsed_guide = Some(parsed);
+        self.compare_cache.clear();
+        self.rebuild_guide_progress_cache();
+        Ok(())
+    }
+
+    fn sync_local_or_cached_guide(&mut self) {
+        let profile = self.active_profile();
+        let Some(desired) = profile
+            .guide_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.clear_loaded_guide();
+            return;
+        };
+
+        if self.loaded_guide_src.as_deref().map(str::trim) == Some(desired.as_str())
+            && self.parsed_guide.is_some()
+        {
+            if !self.guide_meta_resolved
+                && self.loaded_path.is_some()
+                && let Some(parsed) = self.parsed_guide.clone()
+            {
+                self.resolve_guide_metadata_for(&parsed);
+                self.rebuild_guide_progress_cache();
+            }
+            return;
+        }
+
+        if let Some(fetched) = try_load_cached_or_local_guide(&desired) {
+            if let Err(e) = self.apply_fetched_guide(&desired, fetched) {
+                eprintln!("Warning: failed to apply local/cached guide '{desired}': {e}");
+                self.clear_loaded_guide();
+            }
+        } else if self.loaded_guide_src.as_deref().map(str::trim) != Some(desired.as_str()) {
+            // Clear any stale guide from a different source while leaving `loaded_guide_src`
+            // unmatching so `pending_remote_guide_source()` triggers off-lock background fetch.
+            self.clear_loaded_guide();
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn ensure_guide_loaded(&mut self, force_refresh: bool) -> Result<()> {
         let profile = self.active_profile();
         let Some(src) = profile
             .guide_source
-            .clone()
-            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
         else {
-            self.loaded_guide_source = None;
-            self.parsed_guide = None;
-            self.guide_meta_resolved = false;
-            self.cached_guide_progress = None;
+            self.clear_loaded_guide();
             return Ok(());
         };
         if !force_refresh
-            && self.loaded_guide_source.as_deref() == Some(src.as_str())
+            && self.loaded_guide_src.as_deref().map(str::trim) == Some(src.as_str())
             && self.parsed_guide.is_some()
         {
             if !self.guide_meta_resolved
@@ -511,21 +713,8 @@ impl PobEngine {
             return Ok(());
         }
 
-        let parsed = load_guide(&src, force_refresh, |code| {
-            let res = self.rpc("decode_pob_code", json!({ "code": code }))?;
-            res.get("xml")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .ok_or_else(|| anyhow!("decode_pob_code returned no xml"))
-        })?;
-
-        self.guide_meta_resolved = false;
-        self.resolve_guide_metadata_for(&parsed);
-        self.loaded_guide_source = Some(src);
-        self.parsed_guide = Some(parsed);
-        self.compare_cache.clear();
-        self.rebuild_guide_progress_cache();
-        Ok(())
+        let fetched = fetch_guide_unlocked(&src, force_refresh)?;
+        self.apply_fetched_guide_opts(&src, fetched, !force_refresh)
     }
 
     fn rebuild_guide_progress_cache(&mut self) {
@@ -600,17 +789,27 @@ impl PobEngine {
     pub fn equip_item(&mut self, item_text: &str, slot: &str) -> Result<Value> {
         let (xml_path, _) = self.ensure_build_fresh()?;
         let path_str = xml_path.to_string_lossy().to_string();
-        let res = self.rpc(
+        let res = match self.rpc(
             "equip_and_save",
             json!({
                 "text": item_text,
                 "slot": slot,
                 "path": path_str,
             }),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.loaded_mtime = None;
+                self.compare_cache.clear();
+                return Err(e);
+            }
+        };
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
         self.compare_cache.clear();
-        self.refresh_snapshot()?;
+        if let Err(e) = self.refresh_snapshot() {
+            self.loaded_mtime = None;
+            return Err(e);
+        }
         self.last_sync_status = format!(
             "Equipped {} in {}",
             res.get("itemName").and_then(|v| v.as_str()).unwrap_or("item"),
@@ -647,7 +846,7 @@ impl PobEngine {
         }
 
         let path_str = xml_path.to_string_lossy().to_string();
-        let res = self.rpc(
+        let res = match self.rpc(
             "import_character_json",
             json!({
                 "charJson": fetched.json_str,
@@ -656,11 +855,21 @@ impl PobEngine {
                 "clearSkills": true,
                 "clearJewels": true,
             }),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.loaded_mtime = None;
+                self.compare_cache.clear();
+                return Err(e);
+            }
+        };
         self.resolved_char_name = Some(fetched.char_name.clone());
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
         self.compare_cache.clear();
-        self.refresh_snapshot()?;
+        if let Err(e) = self.refresh_snapshot() {
+            self.loaded_mtime = None;
+            return Err(e);
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -681,15 +890,46 @@ impl PobEngine {
         }))
     }
 
+    fn make_error_result(&self, item_text: &str, err_msg: String) -> ComparisonResult {
+        let is_loaded = self.loaded_path.is_some();
+        let build_name = if is_loaded {
+            self.active_build_name()
+        } else {
+            String::new()
+        };
+        let profile = if is_loaded {
+            self.active_profile()
+        } else {
+            self.config.profile_for_build("")
+        };
+        ComparisonResult {
+            ok: false,
+            error: Some(err_msg),
+            timestamp: now_epoch_f64(),
+            build_file: self
+                .loaded_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            build_name,
+            profile_name: profile.build_match,
+            preset_name: profile.preset,
+            character: if is_loaded {
+                self.character.clone()
+            } else {
+                CharacterInfo::default()
+            },
+            item_header: parse_item_header(item_text),
+            candidate_raw: item_text.to_string(),
+            sync_info: self.sync_info(),
+            ..Default::default()
+        }
+    }
+
     pub fn compare(&mut self, item_text: &str) -> ComparisonResult {
         match self.compare_inner(item_text, true, true) {
             Ok(res) => res,
-            Err(e) => ComparisonResult {
-                ok: false,
-                error: Some(e.to_string()),
-                sync_info: self.sync_info(),
-                ..Default::default()
-            },
+            Err(e) => self.make_error_result(item_text, e.to_string()),
         }
     }
 
@@ -708,20 +948,14 @@ impl PobEngine {
         if items.is_empty() {
             return Vec::new();
         }
-        let make_err = |msg: String, sync_info: &SyncInfo| ComparisonResult {
-            ok: false,
-            error: Some(msg),
-            sync_info: sync_info.clone(),
-            ..Default::default()
-        };
 
         let (xml_path, reloaded) = match self.ensure_build_fresh() {
             Ok(v) => v,
             Err(e) => {
-                let si = self.sync_info();
+                let msg = e.to_string();
                 return items
                     .iter()
-                    .map(|_| make_err(e.to_string(), &si))
+                    .map(|raw| self.make_error_result(raw, msg.clone()))
                     .collect();
             }
         };
@@ -746,9 +980,9 @@ impl PobEngine {
 
         for (idx, raw) in items.iter().enumerate() {
             if is_unidentified_item(raw) {
-                results[idx] = Some(make_err(
+                results[idx] = Some(self.make_error_result(
+                    raw,
                     "Unidentified item — identify it in-game before comparing".to_string(),
-                    &sync_info,
                 ));
                 continue;
             }
@@ -781,8 +1015,9 @@ impl PobEngine {
                 continue;
             }
 
+            let char_level = (self.character.level > 0).then_some(self.character.level as u32);
             let eval_text = if normalize_q20 {
-                normalize_item_potential(raw)
+                normalize_item_potential_for_level(raw, char_level)
                     .map(|(n, _)| n)
                     .unwrap_or_else(|| raw.clone())
             } else {
@@ -818,7 +1053,7 @@ impl PobEngine {
                 break;
             }
             let chunk_t0 = Instant::now();
-            let mut handled_via_batch = false;
+            let mut fallback_sequential = !use_batch_rpc;
 
             if use_batch_rpc {
                 let texts: Vec<&str> = chunk.iter().map(|(_, t, _)| t.as_str()).collect();
@@ -842,7 +1077,6 @@ impl PobEngine {
                             .and_then(|v| v.as_array());
 
                         if let Some(arr) = entries.filter(|a| a.len() == chunk.len()) {
-                            handled_via_batch = true;
                             let per_item_ms = ((chunk_t0.elapsed().as_secs_f64() * 10000.0)
                                 / (chunk.len().max(1) as f64))
                                 .round()
@@ -856,7 +1090,8 @@ impl PobEngine {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("batch item compare failed")
                                         .to_string();
-                                    results[*orig_idx] = Some(make_err(emsg, &sync_info));
+                                    results[*orig_idx] =
+                                        Some(self.make_error_result(&items[*orig_idx], emsg));
                                     continue;
                                 }
                                 match self.build_comparison_from_raw(
@@ -878,22 +1113,39 @@ impl PobEngine {
                                         results[*orig_idx] = Some(res);
                                     }
                                     Err(e) => {
-                                        results[*orig_idx] =
-                                            Some(make_err(e.to_string(), &sync_info));
+                                        results[*orig_idx] = Some(
+                                            self.make_error_result(&items[*orig_idx], e.to_string()),
+                                        );
                                     }
                                 }
+                            }
+                        } else {
+                            let emsg =
+                                "compare_batch_raw returned unexpected result count".to_string();
+                            for (orig_idx, _, _) in chunk {
+                                results[*orig_idx] = Some(
+                                    self.make_error_result(&items[*orig_idx], emsg.clone()),
+                                );
                             }
                         }
                     }
                     Err(e) => {
-                        if e.to_string().contains("unknown method") {
+                        let emsg = e.to_string();
+                        if emsg.contains("unknown method") {
                             use_batch_rpc = false;
+                            fallback_sequential = true;
+                        } else {
+                            for (orig_idx, _, _) in chunk {
+                                results[*orig_idx] = Some(
+                                    self.make_error_result(&items[*orig_idx], emsg.clone()),
+                                );
+                            }
                         }
                     }
                 }
             }
 
-            if !handled_via_batch {
+            if fallback_sequential {
                 for (orig_idx, eval_text, cache_key) in chunk {
                     if cancel_check() {
                         break;
@@ -924,12 +1176,15 @@ impl PobEngine {
                                     results[*orig_idx] = Some(res);
                                 }
                                 Err(e) => {
-                                    results[*orig_idx] = Some(make_err(e.to_string(), &sync_info));
+                                    results[*orig_idx] = Some(
+                                        self.make_error_result(&items[*orig_idx], e.to_string()),
+                                    );
                                 }
                             }
                         }
                         Err(e) => {
-                            results[*orig_idx] = Some(make_err(e.to_string(), &sync_info));
+                            results[*orig_idx] =
+                                Some(self.make_error_result(&items[*orig_idx], e.to_string()));
                         }
                     }
                 }
@@ -938,7 +1193,10 @@ impl PobEngine {
 
         results
             .into_iter()
-            .map(|opt| opt.unwrap_or_else(|| make_err("cancelled".to_string(), &sync_info)))
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.unwrap_or_else(|| self.make_error_result(&items[i], "cancelled".to_string()))
+            })
             .collect()
     }
 
@@ -966,6 +1224,15 @@ impl PobEngine {
         compute_potential: bool,
     ) -> Result<ComparisonResult> {
         let t0 = Instant::now();
+
+        // Check unidentified BEFORE the Waystone fast-path so unidentified Waystones
+        // never report "SAFE TO RUN".
+        if is_unidentified_item(item_text) {
+            return Err(anyhow!(
+                "Unidentified item — identify it in-game before comparing"
+            ));
+        }
+
         let header = parse_item_header(item_text);
 
         // Instant pure-Rust Waystone Risk Scanner (< 1 ms, zero LuaJIT calls)
@@ -1005,12 +1272,6 @@ impl PobEngine {
             return Ok(result);
         }
 
-        if is_unidentified_item(item_text) {
-            return Err(anyhow!(
-                "Unidentified item — identify it in-game before comparing"
-            ));
-        }
-
         let (xml_path, reloaded) = self.ensure_build_fresh()?;
         let cache_key = self.loaded_mtime.map(|mt| CompareCacheKey {
             loaded_path: xml_path.clone(),
@@ -1032,7 +1293,11 @@ impl PobEngine {
             // Still attach potential if single-item compare requested it and cached entry came from batch
             if compute_potential
                 && cached.slots.iter().any(|s| s.potential.is_none())
-                && self.attach_item_potentials(item_text, &mut cached.slots)
+                && self.attach_item_potentials(
+                    item_text,
+                    Some(cached.item_meta.props.rune_count),
+                    &mut cached.slots,
+                )
             {
                 self.cache_insert(key.clone(), cached.clone());
             }
@@ -1075,7 +1340,8 @@ impl PobEngine {
         )?;
 
         if compute_potential {
-            self.attach_item_potentials(item_text, &mut result.slots);
+            let known_runes = Some(result.item_meta.props.rune_count);
+            self.attach_item_potentials(item_text, known_runes, &mut result.slots);
             result.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
         }
 
@@ -1096,9 +1362,13 @@ impl PobEngine {
     fn attach_item_potentials(
         &mut self,
         item_text: &str,
+        known_used_runes: Option<i64>,
         slots: &mut [SlotEvaluation],
     ) -> bool {
-        let Some((norm_text, label)) = normalize_item_potential(item_text) else {
+        let char_level = (self.character.level > 0).then_some(self.character.level as u32);
+        let Some((norm_text, label)) =
+            normalize_item_potential_with_runes(item_text, char_level, known_used_runes)
+        else {
             return false;
         };
         let Ok(pot_res) = self.compare_inner(&norm_text, false, false) else {
@@ -1114,6 +1384,12 @@ impl PobEngine {
                     armour_new: pot_res.item_meta.props.armour,
                     phys_dps_new: pot_res.item_meta.props.phys_dps,
                 });
+                if let (Some(base_tr), Some(pot_tr)) =
+                    (slot_mut.tier_report.as_mut(), pot_slot.tier_report.as_ref())
+                {
+                    base_tr.potential_tier_label =
+                        tiering::compute_potential_tier_label(base_tr, pot_tr, &label);
+                }
                 attached = true;
             }
         }
@@ -1188,22 +1464,26 @@ impl PobEngine {
             parse_clipboard_item_extras(item_text);
         let lua_sockets = ip.get("sockets").and_then(|v| v.as_i64()).unwrap_or(0);
         let total_sockets = lua_sockets.max(clip_sockets);
-        let corrupted = ip
-            .get("corrupted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(clip_corrupted);
+        let lua_corrupted = ip.get("corrupted").and_then(|v| v.as_bool()).unwrap_or(false)
+            || ip.get("mirrored").and_then(|v| v.as_bool()).unwrap_or(false)
+            || ip.get("sanctified").and_then(|v| v.as_bool()).unwrap_or(false);
+        let corrupted = lua_corrupted || clip_corrupted;
         let item_level = ip
             .get("itemLevel")
             .and_then(|v| v.as_i64())
             .filter(|&v| v > 0)
             .unwrap_or(clip_ilvl);
-        let rune_count = ip
-            .get("runeCount")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| rune_mod_count.max(clip_runes));
+        let lua_rune_count = ip.get("runeCount").and_then(|v| v.as_i64());
+        let raw_runes = lua_rune_count.unwrap_or_else(|| rune_mod_count.max(clip_runes));
+        let rune_count = if total_sockets > 0 {
+            raw_runes.min(total_sockets)
+        } else {
+            raw_runes
+        };
         let empty_sockets = ip
             .get("emptySockets")
             .and_then(|v| v.as_i64())
+            .map(|e| e.min((total_sockets - rune_count).max(0)))
             .unwrap_or_else(|| (total_sockets - rune_count).max(0));
 
         let item_props = ItemProps {
@@ -1421,6 +1701,14 @@ impl PobEngine {
                 }
             }
 
+            let comp_base_stats_owned = comp
+                .get("baseStats")
+                .filter(|v| v.is_object())
+                .map(f64_map)
+                .filter(|m| !m.is_empty());
+            let slot_base_stats: &HashMap<String, f64> =
+                comp_base_stats_owned.as_ref().unwrap_or(&base_stats);
+
             let norm_slot = normalize_pob_slot(&slot_name);
             let guide_match = guide_match_cache
                 .entry(norm_slot.clone())
@@ -1432,19 +1720,30 @@ impl PobEngine {
                 })
                 .clone();
 
-            let ranked_affixes = affix_cache
-                .entry(norm_slot)
-                .or_insert_with(|| {
-                    rank_item_affixes(
-                        &slot_name,
-                        &item_meta,
-                        &base_stats,
-                        &profile.pinned_stats,
-                        guide_match.as_ref(),
-                        item_text,
-                    )
-                })
-                .clone();
+            let ranked_affixes = if comp_base_stats_owned.is_some() {
+                rank_item_affixes(
+                    &slot_name,
+                    &item_meta,
+                    slot_base_stats,
+                    &profile.pinned_stats,
+                    guide_match.as_ref(),
+                    item_text,
+                )
+            } else {
+                affix_cache
+                    .entry(norm_slot)
+                    .or_insert_with(|| {
+                        rank_item_affixes(
+                            &slot_name,
+                            &item_meta,
+                            slot_base_stats,
+                            &profile.pinned_stats,
+                            guide_match.as_ref(),
+                            item_text,
+                        )
+                    })
+                    .clone()
+            };
 
             // Fill open_prefixes / open_suffixes from classified affixes if Lua didn't provide them
             if item_meta.props.open_prefixes.is_none() && item_meta.props.open_suffixes.is_none() {
@@ -1458,19 +1757,61 @@ impl PobEngine {
                 item_meta.props.open_suffixes = os;
             }
 
-            let eval = evaluate_slot(
+            let slot_req_str = comp
+                .get("reqStr")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_str);
+            let slot_req_dex = comp
+                .get("reqDex")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_dex);
+            let slot_req_int = comp
+                .get("reqInt")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_int);
+            let slot_meta_owned;
+            let slot_meta = if slot_req_str != item_meta.req_str
+                || slot_req_dex != item_meta.req_dex
+                || slot_req_int != item_meta.req_int
+            {
+                slot_meta_owned = ItemMeta {
+                    req_str: slot_req_str,
+                    req_dex: slot_req_dex,
+                    req_int: slot_req_int,
+                    ..item_meta.clone()
+                };
+                &slot_meta_owned
+            } else {
+                &item_meta
+            };
+
+            let mut eval = evaluate_slot(
                 &self.character,
-                &item_meta,
+                slot_meta,
                 weights,
                 guide_match,
                 ranked_affixes,
                 slot_name,
                 equipped_name,
                 unequips_offhand,
-                &base_stats,
+                slot_base_stats,
                 new_stats,
                 skills,
             );
+            eval.tier_report = Some(tiering::evaluate_upgrade_tier_with_stats(
+                &self.character,
+                slot_meta,
+                &eval.slot,
+                &eval.deltas,
+                &eval.skills,
+                &eval.blockers,
+                eval.potential.as_ref(),
+                &profile.preset,
+                Some(&self.encounter_bench),
+                &self.slot_leverage,
+                Some(slot_base_stats),
+                Some(&eval.new_stats),
+            ));
             slots.push(eval);
         }
 
@@ -1478,21 +1819,38 @@ impl PobEngine {
             return Err(anyhow!("no compatible equipment slot found"));
         }
 
-        // Prefer usable slots over unusable slots, and guard against NaN scores
+        // Prefer usable slots over unusable slots, ranking by tier_report.net_score when present
+        // (falling back to legacy score) and guarding against NaN/Inf.
         let best_slot_index = slots
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| {
-                let a_usable = a.decision != "unusable";
-                let b_usable = b.decision != "unusable";
+                let a_usable = a.decision != "unusable"
+                    && a.tier_report
+                        .as_ref()
+                        .is_none_or(|tr| tr.tier_code != "BLOCKED");
+                let b_usable = b.decision != "unusable"
+                    && b.tier_report
+                        .as_ref()
+                        .is_none_or(|tr| tr.tier_code != "BLOCKED");
                 a_usable.cmp(&b_usable).then_with(|| {
-                    let sa = if a.score.is_finite() {
-                        a.score
+                    let raw_a = a
+                        .tier_report
+                        .as_ref()
+                        .map(|tr| tr.net_score)
+                        .unwrap_or(a.score);
+                    let raw_b = b
+                        .tier_report
+                        .as_ref()
+                        .map(|tr| tr.net_score)
+                        .unwrap_or(b.score);
+                    let sa = if raw_a.is_finite() {
+                        raw_a
                     } else {
                         f64::NEG_INFINITY
                     };
-                    let sb = if b.score.is_finite() {
-                        b.score
+                    let sb = if raw_b.is_finite() {
+                        raw_b
                     } else {
                         f64::NEG_INFINITY
                     };
@@ -1525,6 +1883,9 @@ impl PobEngine {
             waystone: None,
             price: None,
             price_only: false,
+            sell_threshold_ex: None,
+            sell_hint: None,
+            sell_strictness: None,
         })
     }
 }
@@ -1540,4 +1901,366 @@ fn now_epoch_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn guide_cache_key(source: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in source.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}.json")
+}
+
+fn read_cached_guide_fallback_in(cache_base: &Path, src: &str) -> Option<ParsedGuide> {
+    let cfile = cache_base.join("guides").join(guide_cache_key(src));
+    let raw = fs::read_to_string(&cfile).ok()?;
+    let parsed = serde_json::from_str::<ParsedGuide>(&raw).ok()?;
+    let has_content = parsed.stages.iter().any(|s| {
+        !s.passive_order.is_empty() || !s.skill_groups.is_empty() || !s.slot_affixes.is_empty()
+    });
+    has_content.then_some(parsed)
+}
+
+fn write_cached_guide_in(cache_base: &Path, src: &str, parsed: &ParsedGuide) {
+    let dir = cache_base.join("guides");
+    if fs::create_dir_all(&dir).is_ok()
+        && let Ok(body) = serde_json::to_string(parsed)
+    {
+        let _ = fs::write(dir.join(guide_cache_key(src)), body);
+    }
+}
+
+/// Reads any existing disk-cached guide (even if stale past the 24h TTL) matching
+/// `crate::guide::cache_parsed_guide`'s exact path & content check, so PoB code decode/parse
+/// failures (e.g. HTTP 200 Cloudflare interstitial) never wipe a working cached guide.
+fn read_cached_guide_fallback(src: &str) -> Option<ParsedGuide> {
+    read_cached_guide_fallback_in(&crate::config::cache_dir(), src)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guide::ParsedGuideStage;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "poe2-overlay-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn make_stub_engine(loaded_path: Option<PathBuf>, builds_dir: PathBuf) -> PobEngine {
+        let (tx, _rx) = mpsc::channel();
+        PobEngine {
+            config: AppConfig::default(),
+            config_mtime: None,
+            pob_dir: PathBuf::from("/nonexistent/pob"),
+            builds_dir,
+            watched_build_dirs: Vec::new(),
+            last_dir_scan: None,
+            settings_xml: PathBuf::from("/nonexistent/Settings.xml"),
+            bridge_lua: PathBuf::from("/nonexistent/pob_bridge.lua"),
+            luajit: "/nonexistent/luajit-test-stub".to_string(),
+            zlib_path: String::new(),
+            state_writer: tx,
+            child: None,
+            stdin: None,
+            stdout_rx: None,
+            stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
+            in_rpc_recovery: false,
+            next_id: 1,
+            loaded_path,
+            loaded_mtime: None,
+            character: CharacterInfo {
+                level: 23,
+                class_name: "Warrior".to_string(),
+                ..Default::default()
+            },
+            snapshot: BuildSnapshotLite::default(),
+            equipped_items: HashMap::new(),
+            last_base_stats: HashMap::new(),
+            encounter_bench: EncounterBench::default(),
+            slot_leverage: HashMap::new(),
+            loaded_guide_src: None,
+            parsed_guide: None,
+            guide_meta_resolved: false,
+            guide_node_meta: HashMap::new(),
+            guide_gem_meta: HashMap::new(),
+            stage_override: None,
+            cached_guide_progress: None,
+            compare_cache: HashMap::new(),
+            cache_tick: 0,
+            resolved_char_name: None,
+            last_sync_epoch: 0,
+            last_sync_status: "Not synced yet".to_string(),
+            skip_config_reload: true,
+            guide_cache_base: None,
+        }
+    }
+
+    #[test]
+    fn compare_error_result_preserves_candidate_raw_item_header_and_build_file() {
+        let build_path = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
+        let empty_dir = unique_test_dir("empty-builds");
+        let mut eng = make_stub_engine(Some(build_path.clone()), empty_dir.clone());
+
+        let unid_shield = "\
+Item Class: Shields
+Rarity: Rare
+Dusk Duty
+Barricade Tower Shield
+--------
+Unidentified";
+        let res = eng.compare(unid_shield);
+        assert!(!res.ok);
+        assert!(res.error.as_deref().unwrap_or("").contains("Unidentified"));
+        assert_eq!(res.candidate_raw, unid_shield);
+        assert_eq!(res.item_header.item_class, "Shields");
+        assert_eq!(res.item_header.rarity, "Rare");
+        assert_eq!(res.item_header.name, "Dusk Duty");
+        assert_eq!(res.item_header.base, "Barricade Tower Shield");
+        assert_eq!(res.build_file, build_path.to_string_lossy());
+        assert_eq!(res.build_name, "The Wall");
+        assert_eq!(res.preset_name, "balanced");
+        assert_eq!(res.character.level, 23);
+        assert!(res.timestamp > 0.0);
+
+        // Missing-build error path on an identified item must also preserve metadata
+        let id_item = "\
+Item Class: Shields
+Rarity: Rare
+Dusk Duty
+Barricade Tower Shield
+--------
+Armour: 153
+--------
++80 to Armour";
+        let res2 = eng.compare(id_item);
+        assert!(!res2.ok);
+        assert!(res2.error.is_some());
+        assert_eq!(res2.candidate_raw, id_item);
+        assert_eq!(res2.item_header.name, "Dusk Duty");
+        assert_eq!(res2.build_file, build_path.to_string_lossy());
+        assert_eq!(res2.build_name, "The Wall");
+        assert_eq!(res2.preset_name, "balanced");
+        assert_eq!(res2.character.level, 23);
+        assert!(res2.timestamp > 0.0);
+
+        // Unloaded engine must emit empty build_name (never bogus "Build") and clean preset_name
+        let unloaded = make_stub_engine(None, empty_dir.clone());
+        let unloaded_err = unloaded.make_error_result(unid_shield, "no build".to_string());
+        assert_eq!(unloaded_err.build_file, "");
+        assert_eq!(unloaded_err.build_name, "");
+        assert_eq!(unloaded_err.preset_name, "balanced");
+        assert_eq!(unloaded_err.character.level, 0);
+
+        // Batch error path on a loaded engine must also retain character.level & preset_name
+        let batch_err = eng.compare_batch_items(&[unid_shield.to_string()], false, || false);
+        assert_eq!(batch_err.len(), 1);
+        assert!(!batch_err[0].ok);
+        assert_eq!(batch_err[0].build_name, "The Wall");
+        assert_eq!(batch_err[0].preset_name, "balanced");
+        assert_eq!(batch_err[0].character.level, 23);
+
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn apply_fetched_guide_pob_code_falls_back_to_cached_guide_on_decode_error() {
+        let sandbox_cache = unique_test_dir("guide-cache");
+        let test_src = format!(
+            "https://pobb.in/test-stale-fallback-{}",
+            std::process::id()
+        );
+
+        let cached_guide = ParsedGuide {
+            title: "The Wall Warbringer".to_string(),
+            provider: "pobb.in".to_string(),
+            source_url: test_src.clone(),
+            stages: vec![ParsedGuideStage {
+                name: "Act 2".to_string(),
+                min_level: 15,
+                max_level: 30,
+                passive_order: vec![3936, 5710],
+                skill_groups: Vec::new(),
+                slot_affixes: HashMap::new(),
+                notes: Vec::new(),
+            }],
+        };
+        write_cached_guide_in(&sandbox_cache, &test_src, &cached_guide);
+
+        let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
+        eng.guide_cache_base = Some(sandbox_cache.clone());
+
+        // With allow_stale_fallback == false (force refresh), stale cache must NOT mask decode error
+        let forced_err = eng.apply_fetched_guide_opts(
+            &test_src,
+            FetchedGuide::PobCode {
+                source_url: test_src.clone(),
+                code: "<html>Cloudflare challenge interstitial</html>".to_string(),
+            },
+            false,
+        );
+        assert!(
+            forced_err.is_err(),
+            "force refresh (allow_stale_fallback=false) must surface decode error"
+        );
+        assert!(eng.loaded_guide_source().is_none());
+
+        // Default apply_fetched_guide (allow_stale_fallback=true) falls back to sandboxed cache
+        let res = eng.apply_fetched_guide(
+            &test_src,
+            FetchedGuide::PobCode {
+                source_url: test_src.clone(),
+                code: "<html>Cloudflare challenge interstitial</html>".to_string(),
+            },
+        );
+        assert!(
+            res.is_ok(),
+            "expected stale-cache fallback on PobCode decode failure, got: {res:?}"
+        );
+        assert_eq!(eng.loaded_guide_source(), Some(test_src.as_str()));
+        assert_eq!(
+            eng.parsed_guide.as_ref().map(|g| g.title.as_str()),
+            Some("The Wall Warbringer")
+        );
+
+        // Uncached URL with invalid PoB code must still fail
+        let uncached_src = format!("https://pobb.in/test-uncached-{}", std::process::id());
+        let err_res = eng.apply_fetched_guide(
+            &uncached_src,
+            FetchedGuide::PobCode {
+                source_url: uncached_src.clone(),
+                code: "<html>Cloudflare</html>".to_string(),
+            },
+        );
+        assert!(err_res.is_err());
+
+        let _ = fs::remove_dir_all(&sandbox_cache);
+    }
+
+    #[test]
+    fn sync_local_or_cached_guide_clears_old_guide_on_broken_raw_pob_code() {
+        let sandbox_cache = unique_test_dir("guide-sync-clear");
+        let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
+        eng.guide_cache_base = Some(sandbox_cache.clone());
+
+        let old_src = "https://pobb.in/old-guide".to_string();
+        let old_guide = ParsedGuide {
+            title: "Old Guide".to_string(),
+            provider: "pobb.in".to_string(),
+            source_url: old_src.clone(),
+            stages: vec![ParsedGuideStage {
+                name: "Act 1".to_string(),
+                min_level: 1,
+                max_level: 20,
+                passive_order: vec![101],
+                skill_groups: Vec::new(),
+                slot_affixes: HashMap::new(),
+                notes: Vec::new(),
+            }],
+        };
+        eng.apply_fetched_guide(&old_src, FetchedGuide::Parsed(old_guide))
+            .expect("old guide should load");
+        assert_eq!(eng.loaded_guide_source(), Some(old_src.as_str()));
+        assert!(eng.parsed_guide.is_some());
+
+        // Switch profile guide_source to a malformed raw PoB code (>64 base64-like chars, no URL/file)
+        let broken_pob_code = "eNrtBrokenNotValidZlibPayloadAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        eng.config.default_profile.guide_source = Some(broken_pob_code.to_string());
+        eng.sync_local_or_cached_guide();
+
+        assert!(
+            eng.loaded_guide_source().is_none(),
+            "old guide must be cleared when switching to a broken raw PoB code"
+        );
+        assert!(eng.parsed_guide.is_none());
+        assert!(eng.current_guide_progress().is_none());
+
+        let _ = fs::remove_dir_all(&sandbox_cache);
+    }
+
+    #[test]
+    fn build_comparison_from_raw_trusts_exact_lua_rune_count() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        let wand_text = r#"Item Class: Wands
+Rarity: Rare
+Arcane Branch
+Attuned Wand
+--------
+Sockets: S S
+--------
+Item Level: 75
+--------
++90 to maximum Mana (rune)
++100% increased Spell Damage (rune)
+--------
++60% increased Spell Damage"#;
+        // Clipboard heuristic sees 2 (rune) lines, but PoB 2 Lua reports exact runeCount = 1
+        // (e.g. a 2-line single Soul Core). Rust must trust Lua's exact 1 rather than max(1, 2)!
+        let raw = json!({
+            "ok": true,
+            "itemName": "Arcane Branch",
+            "baseName": "Attuned Wand",
+            "itemType": "Wand",
+            "rarity": "RARE",
+            "reqLevel": 65,
+            "reqStr": 0,
+            "reqDex": 0,
+            "reqInt": 100,
+            "baseStats": { "CombinedDPS": 1000.0, "TotalEHP": 5000.0, "Life": 2000.0 },
+            "itemProps": {
+                "quality": 20,
+                "itemLevel": 75,
+                "corrupted": false,
+                "sockets": 2,
+                "runeCount": 1,
+                "mods": [
+                    { "line": "+90 to maximum Mana", "kind": "rune" },
+                    { "line": "+100% increased Spell Damage", "kind": "rune" },
+                    { "line": "+60% increased Spell Damage", "kind": "explicit" }
+                ]
+            },
+            "comparisons": [{
+                "slot": "Weapon 1",
+                "equippedItemId": 0,
+                "equippedItemName": null,
+                "reqStr": 0,
+                "reqDex": 0,
+                "reqInt": 100,
+                "newStats": { "CombinedDPS": 1200.0, "TotalEHP": 5000.0, "Life": 2000.0, "Int": 150.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let res = eng
+            .build_comparison_from_raw(
+                wand_text,
+                &raw,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("comparison should succeed");
+        assert_eq!(res.item_meta.props.sockets, 2);
+        assert_eq!(res.item_meta.props.rune_count, 1);
+        assert_eq!(res.item_meta.props.empty_sockets, 1);
+    }
 }

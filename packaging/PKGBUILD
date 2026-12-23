@@ -1,6 +1,6 @@
 # Maintainer: mak8427 <https://github.com/mak8427/poe2-pob-overlay>
 pkgname=poe2-pob-overlay
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc="Fullscreen Wayland overlay HUD for Path of Exile 2 powered by Path of Building 2"
 arch=('x86_64' 'aarch64')
@@ -10,6 +10,7 @@ depends=(
   'luajit'
   'gtk4'
   'gtk4-layer-shell'
+  'webp-pixbuf-loader'
   'wl-clipboard'
   'curl'
   'zlib'
@@ -23,7 +24,7 @@ optdepends=(
 # Cargo release profile enables Rust LTO; disable makepkg C-LTO to avoid -sys build issues.
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Run 'updpkgsums' after tagging v0.5.0 on GitHub.
+# Run 'updpkgsums' after tagging v0.5.1 on GitHub.
 sha256sums=('SKIP')
 
 prepare() {
@@ -43,32 +44,36 @@ check() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  # Preserve Cargo/Rustup homes before sandboxing HOME so --frozen finds fetched crates & toolchain.
+  export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  local _test_home="$srcdir/.test-home"
+  rm -rf "$_test_home"
+  mkdir -p "$_test_home/.config" "$_test_home/.cache" "$_test_home/.local/share"
+  HOME="$_test_home" \
+  XDG_CONFIG_HOME="$_test_home/.config" \
+  XDG_CACHE_HOME="$_test_home/.cache" \
+  XDG_DATA_HOME="$_test_home/.local/share" \
+  POE2_OVERLAY_CONFIG="" \
   cargo test --frozen
 }
 
 package() {
   cd "$pkgname-$pkgver"
 
-  # Install binary under /usr/lib and wrap /usr/bin so POB_BRIDGE_LUA defaults
-  # cleanly to the system-installed Lua bridge even outside systemd --user.
-  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/lib/$pkgname/$pkgname"
-  install -dm755 "$pkgdir/usr/bin"
-  cat > "$pkgdir/usr/bin/$pkgname" <<'EOF'
-#!/bin/sh
-export POB_BRIDGE_LUA="${POB_BRIDGE_LUA:-/usr/share/poe2-pob-overlay/lua/pob_bridge.lua}"
-exec /usr/lib/poe2-pob-overlay/poe2-pob-overlay "$@"
-EOF
-  chmod 755 "$pkgdir/usr/bin/$pkgname"
+  # Install binary directly into /usr/bin — config.rs automatically resolves
+  # /usr/share/poe2-pob-overlay/lua/pob_bridge.lua as fallback without overriding
+  # user [paths] bridge_lua settings in config.toml.
+  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
 
   # Vendored standalone PoB 2 LuaJIT bridge
   install -Dm644 lua/pob_bridge.lua "$pkgdir/usr/share/$pkgname/lua/pob_bridge.lua"
   install -Dm644 lua/json.lua       "$pkgdir/usr/share/$pkgname/lua/json.lua"
 
-  # Systemd user service pointing at system-installed binary & Lua bridge
+  # Systemd user service pointing at system-installed binary
   install -dm755 "$pkgdir/usr/lib/systemd/user"
   awk '
-    /^Environment=POB_BRIDGE_LUA=/ { print "Environment=POB_BRIDGE_LUA=/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"; next }
-    /^ExecStart=/                  { print "ExecStart=/usr/bin/poe2-pob-overlay"; next }
+    /^ExecStart=/ { print "ExecStart=/usr/bin/poe2-pob-overlay"; next }
     { print }
   ' "packaging/$pkgname.service" > "$pkgdir/usr/lib/systemd/user/$pkgname.service"
   chmod 644 "$pkgdir/usr/lib/systemd/user/$pkgname.service"

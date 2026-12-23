@@ -3,37 +3,78 @@ use crate::pob::{PobEngine, is_poe_item};
 use crate::price::PriceService;
 use crate::types::{ComparisonResult, SlotEvaluation};
 use crate::{
-    UiEvent, default_price_options, dispatch_ui, lock_engine, resolve_active_league,
-    resolve_league_with_hint,
+    PriceDispatcher, UiEvent, attach_sell_policy, default_price_options, dispatch_ui, lock_engine,
+    reload_config_and_notify_ui, resolve_active_league, resolve_league_with_hint,
+    spawn_background_guide_fetch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_TRADE_HTTP_PORT: u16 = 47621;
 pub const DEFAULT_DIVINE_EXALT_RATE: f64 = 100.0;
 pub const DEFAULT_CHAOS_EXALT_RATE: f64 = 3.0;
-pub const BOOKMARKLET_VER: u32 = 6;
+pub const BOOKMARKLET_VER: u32 = 8;
 
-const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RANK_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INSPECT_BODY_BYTES: usize = 64 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_BATCH_ITEMS: usize = 100;
 const ENGINE_LOCK_CHUNK_SIZE: usize = 8;
+const REQUEST_DEADLINE_SECS: u64 = 10;
+const MAX_RANK_CLIENTS: usize = 64;
 
 const TRADE_RANKER_JS_TEMPLATE: &str = include_str!("../assets/trade_ranker.js");
 const TRADE_SETUP_HTML_TEMPLATE: &str = include_str!("../assets/trade_setup.html");
 
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
-static RANK_GEN: AtomicU64 = AtomicU64::new(0);
+static RANK_GENS: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
+
+fn rank_gens_map() -> &'static Mutex<HashMap<String, (u64, Instant)>> {
+    RANK_GENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_rank_gen(client_id: &str) -> u64 {
+    let mut map = rank_gens_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if map.len() >= MAX_RANK_CLIENTS && !map.contains_key(client_id) {
+        let cutoff = now.checked_sub(Duration::from_secs(30 * 60));
+        if let Some(c) = cutoff {
+            map.retain(|_, (_, ts)| *ts >= c);
+        }
+        if map.len() >= MAX_RANK_CLIENTS
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    let entry = map.entry(client_id.to_string()).or_insert((0, now));
+    entry.0 = entry.0.wrapping_add(1).max(1);
+    entry.1 = now;
+    entry.0
+}
+
+fn is_rank_gen_current(client_id: &str, expected: u64) -> bool {
+    let map = rank_gens_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(client_id).is_some_and(|&(g, _)| g == expected)
+}
 
 struct ConnGuard;
 impl Drop for ConnGuard {
@@ -78,22 +119,26 @@ fn resolve_live_or_config_rates(
     price_svc: &PriceService,
     league: &str,
 ) -> (f64, f64) {
-    let (live_div, live_chaos) = price_svc.live_rates(league);
-    let div_rate = if live_div.is_finite() && live_div > 0.0 {
-        live_div
-    } else {
-        resolve_divine_exalt_rate(cfg)
-    };
-    let chaos_rate = if live_chaos.is_finite() && live_chaos > 0.0 {
-        live_chaos
-    } else {
-        resolve_chaos_exalt_rate(cfg)
-    };
-    (div_rate, chaos_rate)
+    if let Some((live_div, live_chaos)) = price_svc.try_live_rates(league) {
+        let div_rate = if live_div.is_finite() && live_div > 0.0 {
+            live_div
+        } else {
+            resolve_divine_exalt_rate(cfg)
+        };
+        let chaos_rate = if live_chaos.is_finite() && live_chaos > 0.0 {
+            live_chaos
+        } else {
+            resolve_chaos_exalt_rate(cfg)
+        };
+        return (div_rate, chaos_rate);
+    }
+    (resolve_divine_exalt_rate(cfg), resolve_chaos_exalt_rate(cfg))
 }
 
 #[derive(Debug, Deserialize)]
 struct RankRequest {
+    #[serde(default)]
+    client_id: Option<String>,
     #[serde(default)]
     focus_skill: Option<String>,
     #[serde(default)]
@@ -231,13 +276,17 @@ struct InspectRequest {
     raw_text: String,
 }
 
-struct HttpRequest {
+#[derive(Debug)]
+struct HttpHeaders {
     method: String,
     path: String,
     host: Option<String>,
     origin: Option<String>,
+    sec_fetch_site: Option<String>,
+    sec_fetch_mode: Option<String>,
     content_type: Option<String>,
-    body: Vec<u8>,
+    content_len: Option<usize>,
+    expect_continue: bool,
 }
 
 struct RankContext<'a> {
@@ -251,40 +300,60 @@ struct RankContext<'a> {
 pub fn spawn_trade_http_server(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    price_dispatcher: PriceDispatcher,
     port: u16,
 ) {
     let addr = format!("127.0.0.1:{port}");
-    thread::spawn(move || {
-        let listener = match TcpListener::bind(&addr) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("trade_http: failed to bind http://{addr}: {e}");
-                return;
+    let _ = thread::Builder::new()
+        .name("trade-http-accept".to_string())
+        .spawn(move || {
+            let listener = match TcpListener::bind(&addr) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("trade_http: failed to bind http://{addr}: {e}");
+                    return;
+                }
+            };
+            println!("poe2-pob-overlay trade ranker listening on http://{addr}/");
+            loop {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("trade_http: accept error ({e}); backing off briefly");
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                let prev = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CONNS {
+                    ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        None,
+                        br#"{"ok":false,"error":"too many concurrent requests"}"#,
+                    );
+                    continue;
+                }
+                let eng = engine.clone();
+                let psvc = price_svc.clone();
+                let pdisp = price_dispatcher.clone();
+                let spawned = thread::Builder::new()
+                    .name("trade-http-req".to_string())
+                    .spawn(move || {
+                        let _guard = ConnGuard;
+                        handle_connection(stream, eng, psvc, pdisp, port);
+                    });
+                if let Err(e) = spawned {
+                    ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+                    eprintln!("trade_http: failed to spawn request thread: {e}");
+                }
             }
-        };
-        println!("poe2-pob-overlay trade ranker listening on http://{addr}/");
-        for mut stream in listener.incoming().flatten() {
-            let prev = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
-            if prev >= MAX_CONCURRENT_CONNS {
-                ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
-                write_http_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "application/json",
-                    None,
-                    br#"{"ok":false,"error":"too many concurrent requests"}"#,
-                );
-                continue;
-            }
-            let eng = engine.clone();
-            let psvc = price_svc.clone();
-            thread::spawn(move || {
-                let _guard = ConnGuard;
-                handle_connection(stream, eng, psvc, port);
-            });
-        }
-    });
+        });
 }
 
 fn is_allowed_host(host: &str, port: u16) -> bool {
@@ -305,33 +374,60 @@ fn is_allowed_origin(origin: &str, port: u16) -> bool {
         || o.eq_ignore_ascii_case(&format!("http://localhost:{port}"))
 }
 
+fn is_sec_fetch_allowed(hdrs: &HttpHeaders) -> bool {
+    if hdrs.origin.is_some() {
+        return true;
+    }
+    if hdrs
+        .sec_fetch_site
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+    {
+        return hdrs
+            .sec_fetch_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("navigate"));
+    }
+    true
+}
+
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    price_dispatcher: PriceDispatcher,
     port: u16,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(REQUEST_DEADLINE_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-    let req = match read_http_request(&mut stream) {
-        Ok(r) => r,
+    let mut reader = BufReader::new(stream);
+    let hdrs = match read_http_headers(&mut reader, deadline) {
+        Ok(h) => h,
         Err((status, reason, msg)) => {
             if status != 0 {
                 let body = serde_json::to_vec(&json!({ "ok": false, "error": msg }))
                     .unwrap_or_default();
-                write_http_response(&mut stream, status, reason, "application/json", None, &body);
+                write_http_response(
+                    reader.get_mut(),
+                    status,
+                    reason,
+                    "application/json",
+                    None,
+                    &body,
+                );
             }
             return;
         }
     };
 
     // Enforce strict Host allowlist (blocks DNS rebinding attacks against localhost)
-    match req.host.as_deref() {
+    match hdrs.host.as_deref() {
         Some(h) if is_allowed_host(h, port) => {}
         _ => {
             write_http_response(
-                &mut stream,
+                reader.get_mut(),
                 403,
                 "Forbidden",
                 "application/json",
@@ -343,11 +439,11 @@ fn handle_connection(
     }
 
     // Enforce strict Origin allowlist when Origin header is present (blocks random websites from CSRF/exfil)
-    let allowed_origin = match req.origin.as_deref() {
+    let allowed_origin = match hdrs.origin.as_deref() {
         Some(o) if is_allowed_origin(o, port) => Some(o),
         Some(_) => {
             write_http_response(
-                &mut stream,
+                reader.get_mut(),
                 403,
                 "Forbidden",
                 "application/json",
@@ -359,9 +455,22 @@ fn handle_connection(
         None => None,
     };
 
-    if req.method == "OPTIONS" {
+    // Block cross-site no-Origin subresource/form/fetch requests (allow top-level browser navigations)
+    if !is_sec_fetch_allowed(&hdrs) {
         write_http_response(
-            &mut stream,
+            reader.get_mut(),
+            403,
+            "Forbidden",
+            "application/json",
+            None,
+            br#"{"ok":false,"error":"cross-site request blocked"}"#,
+        );
+        return;
+    }
+
+    if hdrs.method == "OPTIONS" {
+        write_http_response(
+            reader.get_mut(),
             204,
             "No Content",
             "text/plain",
@@ -371,20 +480,26 @@ fn handle_connection(
         return;
     }
 
-    let clean_path = req.path.split('?').next().unwrap_or(&req.path);
+    let clean_path = hdrs.path.split('?').next().unwrap_or(&hdrs.path);
 
-    match (req.method.as_str(), clean_path) {
+    match (hdrs.method.as_str(), clean_path) {
         ("GET", "/") | ("GET", "/setup") => {
-            let (summary, cfg, league) = {
+            let (summary, cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng);
-                (summary, eng.config.clone(), league)
+                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                let pending = eng.pending_remote_guide_source();
+                (summary, eng.config.clone(), league, pending)
             };
-            let (div_rate, _) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
+            if let Some(src) = pending_guide {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
+            let effective_league = price_svc.effective_league(&league);
+            let (div_rate, _) = resolve_live_or_config_rates(&cfg, &price_svc, &effective_league);
             let html = render_setup_html(port, div_rate, &summary);
             write_http_response(
-                &mut stream,
+                reader.get_mut(),
                 200,
                 "OK",
                 "text/html; charset=utf-8",
@@ -393,21 +508,28 @@ fn handle_connection(
             );
         }
         ("GET", "/status") => {
-            let (mut summary, cfg, league) = {
+            let (mut summary, cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let summary = eng.build_summary_for_trade();
-                let league = resolve_active_league(&mut eng);
-                (summary, eng.config.clone(), league)
+                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                let pending = eng.pending_remote_guide_source();
+                (summary, eng.config.clone(), league, pending)
             };
-            let (div_rate, chaos_rate) = resolve_live_or_config_rates(&cfg, &price_svc, &league);
+            if let Some(src) = pending_guide {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
+            let effective_league = price_svc.effective_league(&league);
+            let (div_rate, chaos_rate) =
+                resolve_live_or_config_rates(&cfg, &price_svc, &effective_league);
             if let Some(obj) = summary.as_object_mut() {
-                obj.insert("league".to_string(), json!(league));
+                obj.insert("league".to_string(), json!(effective_league));
                 obj.insert("divine_exalt_rate".to_string(), json!(div_rate));
                 obj.insert("chaos_exalt_rate".to_string(), json!(chaos_rate));
             }
             let bytes = serde_json::to_vec(&summary).unwrap_or_default();
             write_http_response(
-                &mut stream,
+                reader.get_mut(),
                 200,
                 "OK",
                 "application/json",
@@ -416,9 +538,9 @@ fn handle_connection(
             );
         }
         ("POST", "/rank") => {
-            if !is_json_content_type(req.content_type.as_deref()) {
+            if !is_json_content_type(hdrs.content_type.as_deref()) {
                 write_http_response(
-                    &mut stream,
+                    reader.get_mut(),
                     415,
                     "Unsupported Media Type",
                     "application/json",
@@ -427,7 +549,23 @@ fn handle_connection(
                 );
                 return;
             }
-            let parsed: RankRequest = match serde_json::from_slice(&req.body) {
+            let body = match read_http_body(&mut reader, &hdrs, MAX_RANK_BODY_BYTES, deadline) {
+                Ok(b) => b,
+                Err((status, reason, msg)) => {
+                    let err = serde_json::to_vec(&json!({ "ok": false, "error": msg }))
+                        .unwrap_or_default();
+                    write_http_response(
+                        reader.get_mut(),
+                        status,
+                        reason,
+                        "application/json",
+                        allowed_origin,
+                        &err,
+                    );
+                    return;
+                }
+            };
+            let parsed: RankRequest = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
                     let err = serde_json::to_vec(&json!({
@@ -436,7 +574,7 @@ fn handle_connection(
                     }))
                     .unwrap_or_default();
                     write_http_response(
-                        &mut stream,
+                        reader.get_mut(),
                         400,
                         "Bad Request",
                         "application/json",
@@ -449,7 +587,7 @@ fn handle_connection(
             let resp = handle_rank_batch(&engine, &price_svc, parsed);
             let bytes = serde_json::to_vec(&resp).unwrap_or_default();
             write_http_response(
-                &mut stream,
+                reader.get_mut(),
                 200,
                 "OK",
                 "application/json",
@@ -458,9 +596,9 @@ fn handle_connection(
             );
         }
         ("POST", "/inspect") => {
-            if !is_json_content_type(req.content_type.as_deref()) {
+            if !is_json_content_type(hdrs.content_type.as_deref()) {
                 write_http_response(
-                    &mut stream,
+                    reader.get_mut(),
                     415,
                     "Unsupported Media Type",
                     "application/json",
@@ -469,7 +607,23 @@ fn handle_connection(
                 );
                 return;
             }
-            let parsed: InspectRequest = match serde_json::from_slice(&req.body) {
+            let body = match read_http_body(&mut reader, &hdrs, MAX_INSPECT_BODY_BYTES, deadline) {
+                Ok(b) => b,
+                Err((status, reason, msg)) => {
+                    let err = serde_json::to_vec(&json!({ "ok": false, "error": msg }))
+                        .unwrap_or_default();
+                    write_http_response(
+                        reader.get_mut(),
+                        status,
+                        reason,
+                        "application/json",
+                        allowed_origin,
+                        &err,
+                    );
+                    return;
+                }
+            };
+            let parsed: InspectRequest = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
                     let err = serde_json::to_vec(&json!({
@@ -478,7 +632,7 @@ fn handle_connection(
                     }))
                     .unwrap_or_default();
                     write_http_response(
-                        &mut stream,
+                        reader.get_mut(),
                         400,
                         "Bad Request",
                         "application/json",
@@ -490,7 +644,7 @@ fn handle_connection(
             };
             if parsed.raw_text.trim().is_empty() || !is_poe_item(&parsed.raw_text) {
                 write_http_response(
-                    &mut stream,
+                    reader.get_mut(),
                     400,
                     "Bad Request",
                     "application/json",
@@ -499,18 +653,25 @@ fn handle_connection(
                 );
                 return;
             }
-            let (mut res, price_cfg, league) = {
+            let (mut res, price_cfg, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
+                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let res = eng.compare(&parsed.raw_text);
                 let price_cfg = eng.config.price.clone();
                 let league = if !res.character.last_league.trim().is_empty() {
                     resolve_league_with_hint(&price_cfg, &res.character.last_league)
                 } else {
-                    resolve_active_league(&mut eng)
+                    resolve_active_league(&mut eng, Some(price_svc.as_ref()))
                 };
-                (res, price_cfg, league)
+                let pending = eng.pending_remote_guide_source();
+                (res, price_cfg, league, pending)
             };
+            if let Some(src) = pending_guide {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
             if price_cfg.enabled {
+                attach_sell_policy(&mut res, &price_svc, &price_cfg, &league);
+
                 if let Some(est) = price_svc.try_instant_economy_price(&parsed.raw_text, &league) {
                     res.price = Some(est);
                 } else if res.waystone.is_none() {
@@ -522,13 +683,17 @@ fn handle_connection(
                     res.price = Some(placeholder);
                 }
             }
+            price_dispatcher.cancel_pending();
             let ok = res.ok;
             let err = res.error.clone();
-            dispatch_ui(UiEvent::Show(Box::new(res)));
+            dispatch_ui(UiEvent::Show {
+                result: Box::new(res),
+                price_gen: None,
+            });
             let bytes =
                 serde_json::to_vec(&json!({ "ok": ok, "error": err })).unwrap_or_default();
             write_http_response(
-                &mut stream,
+                reader.get_mut(),
                 200,
                 "OK",
                 "application/json",
@@ -538,7 +703,7 @@ fn handle_connection(
         }
         _ => {
             write_http_response(
-                &mut stream,
+                reader.get_mut(),
                 404,
                 "Not Found",
                 "application/json",
@@ -559,24 +724,38 @@ fn is_json_content_type(ct: Option<&str>) -> bool {
     })
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Option<String>, ()> {
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    deadline: Instant,
+    mut set_timeout: impl FnMut(&mut R, Duration),
+) -> Result<Option<String>, (u16, &'static str, &'static str)> {
     let mut buf = Vec::new();
     let mut total = 0usize;
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((408, "Request Timeout", "request timed out"));
+        }
+        set_timeout(reader, deadline.saturating_duration_since(now));
         let avail = match reader.fill_buf() {
             Ok(b) => b,
-            Err(_) => return Err(()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err((408, "Request Timeout", "request timed out"));
+            }
+            Err(_) => return Err((400, "Bad Request", "malformed request headers")),
         };
         if avail.is_empty() {
             if buf.is_empty() {
                 return Ok(None);
             }
-            return Err(()); // premature EOF before CRLF
+            return Err((400, "Bad Request", "premature EOF in headers"));
         }
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if total + take > max_bytes {
-                return Err(());
+                return Err((431, "Request Header Fields Too Large", "header line too long"));
             }
             buf.extend_from_slice(&avail[..take]);
             reader.consume(take);
@@ -584,7 +763,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
         }
         let len = avail.len();
         if total + len > max_bytes {
-            return Err(());
+            return Err((431, "Request Header Fields Too Large", "header line too long"));
         }
         buf.extend_from_slice(avail);
         total += len;
@@ -592,14 +771,24 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Opt
     }
 }
 
-fn read_http_request(
-    stream: &mut TcpStream,
-) -> Result<HttpRequest, (u16, &'static str, &'static str)> {
-    let mut reader = BufReader::new(stream);
-    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+fn read_http_headers(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<HttpHeaders, (u16, &'static str, &'static str)> {
+    read_http_headers_from(reader, deadline, |r, d| {
+        let _ = r.get_mut().set_read_timeout(Some(d));
+    })
+}
+
+fn read_http_headers_from<R: BufRead>(
+    reader: &mut R,
+    deadline: Instant,
+    mut set_timeout: impl FnMut(&mut R, Duration),
+) -> Result<HttpHeaders, (u16, &'static str, &'static str)> {
+    let request_line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES, deadline, &mut set_timeout) {
         Ok(Some(l)) => l,
         Ok(None) => return Err((0, "", "")),
-        Err(()) => return Err((400, "Bad Request", "malformed request line")),
+        Err(e) => return Err(e),
     };
     let mut parts = request_line.split_whitespace();
     let Some(method) = parts.next().map(str::to_string) else {
@@ -608,86 +797,176 @@ fn read_http_request(
     let Some(path) = parts.next().map(str::to_string) else {
         return Err((400, "Bad Request", "missing path"));
     };
+    let Some(version) = parts.next() else {
+        return Err((400, "Bad Request", "missing HTTP version"));
+    };
+    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+        return Err((400, "Bad Request", "malformed request line"));
+    }
 
     let mut content_len: Option<usize> = None;
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut sec_fetch_mode: Option<String> = None;
     let mut content_type: Option<String> = None;
-    let mut chunked = false;
+    let mut has_transfer_encoding = false;
     let mut expect_continue = false;
 
     for _ in 0..MAX_HEADER_COUNT {
-        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+        let line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES, deadline, &mut set_timeout) {
             Ok(Some(l)) => l,
-            _ => return Err((400, "Bad Request", "truncated or oversized headers")),
+            Ok(None) => return Err((400, "Bad Request", "truncated headers")),
+            Err(e) => return Err(e),
         };
         if line == "\r\n" || line == "\n" {
-            if chunked {
-                return Err((501, "Not Implemented", "chunked transfer encoding not supported"));
+            if has_transfer_encoding {
+                return Err((501, "Not Implemented", "transfer-encoding not supported"));
             }
-            let len = content_len.unwrap_or(0);
-            if len > MAX_HTTP_BODY_BYTES {
-                return Err((413, "Payload Too Large", "request body exceeds 2 MB limit"));
-            }
-            if expect_continue {
-                let _ = reader
-                    .get_mut()
-                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                let _ = reader.get_mut().flush();
-            }
-            let mut body = vec![0u8; len];
-            if len > 0 {
-                reader
-                    .read_exact(&mut body)
-                    .map_err(|_| (400, "Bad Request", "incomplete request body"))?;
-            }
-            return Ok(HttpRequest {
+            return Ok(HttpHeaders {
                 method,
                 path,
                 host,
                 origin,
+                sec_fetch_site,
+                sec_fetch_mode,
                 content_type,
-                body,
+                content_len,
+                expect_continue,
             });
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|_| (400, "Bad Request", "invalid Content-Length"))?;
-                if let Some(prev) = content_len
-                    && prev != parsed
-                {
-                    return Err((400, "Bad Request", "conflicting Content-Length"));
-                }
-                content_len = Some(parsed);
-            } else if key.eq_ignore_ascii_case("host") {
-                if host.is_some() {
-                    return Err((400, "Bad Request", "duplicate Host header"));
-                }
-                host = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("origin") {
-                origin = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("content-type") {
-                content_type = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if key.eq_ignore_ascii_case("expect")
-                && val.eq_ignore_ascii_case("100-continue")
-            {
-                expect_continue = true;
+        let Some((k, v)) = line.split_once(':') else {
+            return Err((400, "Bad Request", "malformed header line"));
+        };
+        if k.is_empty() || k.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err((400, "Bad Request", "malformed header name"));
+        }
+        let key = k;
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, "Bad Request", "invalid Content-Length"));
             }
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| (400, "Bad Request", "invalid Content-Length"))?;
+            if let Some(prev) = content_len
+                && prev != parsed
+            {
+                return Err((400, "Bad Request", "conflicting Content-Length"));
+            }
+            content_len = Some(parsed);
+        } else if key.eq_ignore_ascii_case("host") {
+            if host.is_some() {
+                return Err((400, "Bad Request", "duplicate Host header"));
+            }
+            host = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("origin") {
+            if origin.is_some() {
+                return Err((400, "Bad Request", "duplicate Origin header"));
+            }
+            origin = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err((400, "Bad Request", "duplicate Content-Type header"));
+            }
+            content_type = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("sec-fetch-site") {
+            if sec_fetch_site.is_some() {
+                return Err((400, "Bad Request", "duplicate Sec-Fetch-Site header"));
+            }
+            sec_fetch_site = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("sec-fetch-mode") {
+            if sec_fetch_mode.is_some() {
+                return Err((400, "Bad Request", "duplicate Sec-Fetch-Mode header"));
+            }
+            sec_fetch_mode = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+        } else if key.eq_ignore_ascii_case("expect")
+            && val.eq_ignore_ascii_case("100-continue")
+        {
+            expect_continue = true;
         }
     }
     Err((431, "Request Header Fields Too Large", "too many headers"))
 }
 
+fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    hdrs: &HttpHeaders,
+    max_body_bytes: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, (u16, &'static str, &'static str)> {
+    read_http_body_from(
+        reader,
+        hdrs,
+        max_body_bytes,
+        deadline,
+        |r| {
+            let _ = r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = r.get_mut().flush();
+        },
+        |r, d| {
+            let _ = r.get_mut().set_read_timeout(Some(d));
+        },
+    )
+}
+
+fn read_http_body_from<R: BufRead>(
+    reader: &mut R,
+    hdrs: &HttpHeaders,
+    max_body_bytes: usize,
+    deadline: Instant,
+    mut on_continue: impl FnMut(&mut R),
+    mut set_timeout: impl FnMut(&mut R, Duration),
+) -> Result<Vec<u8>, (u16, &'static str, &'static str)> {
+    let len = hdrs.content_len.unwrap_or(0);
+    if len > max_body_bytes {
+        return Err((413, "Payload Too Large", "request body exceeds size limit"));
+    }
+    if hdrs.expect_continue && len > 0 {
+        on_continue(reader);
+    }
+    let mut body = Vec::with_capacity(len.min(16 * 1024));
+    let mut remaining = len;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((408, "Request Timeout", "request body timed out"));
+        }
+        set_timeout(reader, deadline.saturating_duration_since(now));
+        let to_read = remaining.min(chunk.len());
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => return Err((400, "Bad Request", "incomplete request body")),
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err((408, "Request Timeout", "request body timed out"));
+            }
+            Err(_) => return Err((400, "Bad Request", "incomplete request body")),
+        }
+    }
+    Ok(body)
+}
+
 fn write_http_response(
     stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    allowed_origin: Option<&str>,
+    body: &[u8],
+) {
+    write_http_response_to(stream, status, reason, content_type, allowed_origin, body);
+}
+
+fn write_http_response_to<W: Write>(
+    stream: &mut W,
     status: u16,
     reason: &str,
     content_type: &str,
@@ -704,17 +983,26 @@ fn write_http_response(
         ),
         None => String::new(),
     };
+    let content_headers = if status == 204 {
+        String::new()
+    } else {
+        format!(
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    };
     let hdr = format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
+         {content_headers}\
          {cors_origin}\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Content-Security-Policy: frame-ancestors 'none'\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+         Connection: close\r\n\r\n"
     );
     let _ = stream.write_all(hdr.as_bytes());
-    if !body.is_empty() {
+    if status != 204 && !body.is_empty() {
         let _ = stream.write_all(body);
     }
     let _ = stream.flush();
@@ -736,14 +1024,86 @@ fn round2(v: f64) -> f64 {
     }
 }
 
+fn compute_build_rev(
+    loaded_path: Option<&Path>,
+    loaded_mtime: Option<SystemTime>,
+    preset_name: &str,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    if let Some(p) = loaded_path {
+        mix(p.to_string_lossy().as_bytes());
+    } else {
+        mix(b"");
+    }
+    let (secs, nanos) = loaded_mtime
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+    mix(&secs.to_le_bytes());
+    mix(&nanos.to_le_bytes());
+    mix(preset_name.trim().to_ascii_lowercase().as_bytes());
+    format!("{hash:016x}")
+}
+
+fn latch_build_meta_from_comparison(
+    build_name: &mut String,
+    char_class: &mut String,
+    char_level: &mut i64,
+    cmp: &ComparisonResult,
+) {
+    if !cmp.ok {
+        return;
+    }
+    if build_name.is_empty() && !cmp.build_name.is_empty() {
+        *build_name = cmp.build_name.clone();
+        *char_class = cmp
+            .character
+            .ascend_class_name
+            .clone()
+            .filter(|s| !s.is_empty() && s != "None")
+            .unwrap_or_else(|| cmp.character.class_name.clone());
+        *char_level = cmp.character.level;
+    }
+}
+
+fn extract_char_meta_from_ping(ping: &Value) -> (String, i64) {
+    let ch = ping.get("character");
+    let cls = ch
+        .and_then(|c| c.get("ascendClassName"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "None")
+        .or_else(|| ch.and_then(|c| c.get("className")).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let lvl = ch
+        .and_then(|c| c.get("level"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    (cls, lvl)
+}
+
 fn handle_rank_batch(
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: &PriceService,
     req: RankRequest,
 ) -> Value {
     let t0 = Instant::now();
-    // Single-flight cancellation generation: supersedes any earlier in-flight /rank batch
-    let my_gen = RANK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    // Per-tab single-flight cancellation generation so Tab 2 never cancels/freezes Tab 1.
+    let client_key = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| "__default__".to_string());
+    let my_gen = next_rank_gen(&client_key);
 
     let focus_skill = req
         .focus_skill
@@ -768,42 +1128,166 @@ fn handle_rank_batch(
     let valid_items: Vec<TradeItemInput> = non_empty.into_iter().take(MAX_BATCH_ITEMS).collect();
     let raw_texts: Vec<String> = valid_items.iter().map(|it| it.raw_text.clone()).collect();
 
-    // Acquire engine lock briefly for profile weights & league/config, then release between
-    // small chunks so in-game Ctrl+C hotkeys and /status requests never starve behind a large batch.
-    let (weights, cfg_snap, league) = {
-        let mut eng = lock_engine(engine);
-        if RANK_GEN.load(Ordering::Acquire) != my_gen {
-            return json!({ "ok": false, "cancelled": true });
-        }
-        let league = resolve_active_league(&mut eng);
-        (eng.active_profile_weights(), eng.config.clone(), league)
-    };
-    let (default_div_rate, chaos_rate) =
-        resolve_live_or_config_rates(&cfg_snap, price_svc, &league);
-
+    // Release engine lock between small chunks so in-game Ctrl+C hotkeys and /status never
+    // starve behind a large batch. Capture weights, config, league, rates, and build_rev AFTER
+    // `ensure_build_fresh()` on chunk 0 so chunk 0 is never scored with the old build's weights!
+    let mut batch_build_snap: Option<(Option<PathBuf>, Option<SystemTime>, String)> = None;
     let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
-    for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
-        if chunk_idx > 0 {
-            thread::yield_now();
-        }
-        if RANK_GEN.load(Ordering::Acquire) != my_gen {
+    struct CapturedBatchMeta {
+        weights: ScoringWeights,
+        cfg: AppConfig,
+        league: String,
+        pending_guide: Option<String>,
+        build_rev: String,
+        fallback_build_name: String,
+        fallback_char_class: String,
+        fallback_char_level: i64,
+    }
+    let mut captured_meta: Option<CapturedBatchMeta> = None;
+
+    if raw_texts.is_empty() {
+        let mut eng = lock_engine(engine);
+        if !is_rank_gen_current(&client_key, my_gen) {
             return json!({ "ok": false, "cancelled": true });
         }
-        let chunk_comps = {
-            let mut eng = lock_engine(engine);
-            if RANK_GEN.load(Ordering::Acquire) != my_gen {
+        reload_config_and_notify_ui(&mut eng, Some(price_svc));
+        let _ = eng.ensure_build_fresh();
+        let league = resolve_active_league(&mut eng, Some(price_svc));
+        let pending = eng.pending_remote_guide_source();
+        let preset_name = eng.active_profile().preset;
+        let build_rev = compute_build_rev(
+            eng.loaded_path.as_deref(),
+            eng.loaded_mtime,
+            &preset_name,
+        );
+        let (fallback_char_class, fallback_char_level) = extract_char_meta_from_ping(&eng.ping());
+        captured_meta = Some(CapturedBatchMeta {
+            weights: eng.active_profile_weights(),
+            cfg: eng.config.clone(),
+            league,
+            pending_guide: pending,
+            build_rev,
+            fallback_build_name: eng.active_build_name(),
+            fallback_char_class,
+            fallback_char_level,
+        });
+    } else {
+        for (chunk_idx, chunk) in raw_texts.chunks(ENGINE_LOCK_CHUNK_SIZE).enumerate() {
+            if chunk_idx > 0 {
+                thread::yield_now();
+            }
+            if !is_rank_gen_current(&client_key, my_gen) {
                 return json!({ "ok": false, "cancelled": true });
             }
-            eng.compare_batch_items(chunk, normalize_q20, || {
-                RANK_GEN.load(Ordering::Acquire) != my_gen
-            })
-        };
-        comparisons.extend(chunk_comps);
+            let (chunk_comps, build_changed, chunk0_pending) = {
+                let mut eng = lock_engine(engine);
+                if !is_rank_gen_current(&client_key, my_gen) {
+                    return json!({ "ok": false, "cancelled": true });
+                }
+                if chunk_idx == 0 {
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc));
+                    let _ = eng.ensure_build_fresh();
+                }
+                let pre_preset = eng.active_profile().preset;
+                if let Some(ref expected) = batch_build_snap
+                    && (&eng.loaded_path, &eng.loaded_mtime, &pre_preset)
+                        != (&expected.0, &expected.1, &expected.2)
+                {
+                    return json!({
+                        "ok": false,
+                        "cancelled": true,
+                        "reason": "build_changed"
+                    });
+                }
+                let comps = eng.compare_batch_items(chunk, normalize_q20, || {
+                    !is_rank_gen_current(&client_key, my_gen)
+                });
+                let post_preset = eng.active_profile().preset;
+                let cur_snap = (
+                    eng.loaded_path.clone(),
+                    eng.loaded_mtime,
+                    post_preset.clone(),
+                );
+                let changed = match &batch_build_snap {
+                    None => {
+                        batch_build_snap = Some(cur_snap);
+                        false
+                    }
+                    Some(expected) => {
+                        *expected != cur_snap || comps.iter().any(|c| c.reloaded_build)
+                    }
+                };
+                let pending = if chunk_idx == 0 {
+                    let char_league = comps.iter().find_map(|c| {
+                        let l = c.character.last_league.trim();
+                        (!l.is_empty()).then_some(l)
+                    });
+                    let league = if let Some(cl) = char_league {
+                        resolve_league_with_hint(&eng.config.price, cl)
+                    } else {
+                        resolve_active_league(&mut eng, Some(price_svc))
+                    };
+                    let pending_g = eng.pending_remote_guide_source();
+                    let build_rev = compute_build_rev(
+                        eng.loaded_path.as_deref(),
+                        eng.loaded_mtime,
+                        &post_preset,
+                    );
+                    let (fallback_char_class, fallback_char_level) =
+                        if comps.iter().any(|c| c.ok) {
+                            (String::new(), 0)
+                        } else {
+                            extract_char_meta_from_ping(&eng.ping())
+                        };
+                    captured_meta = Some(CapturedBatchMeta {
+                        weights: eng.active_profile_weights(),
+                        cfg: eng.config.clone(),
+                        league,
+                        pending_guide: None,
+                        build_rev,
+                        fallback_build_name: eng.active_build_name(),
+                        fallback_char_class,
+                        fallback_char_level,
+                    });
+                    pending_g
+                } else {
+                    None
+                };
+                (comps, changed, pending)
+            };
+            if let Some(src) = chunk0_pending {
+                spawn_background_guide_fetch(engine.clone(), src, false);
+            }
+            if build_changed {
+                return json!({
+                    "ok": false,
+                    "cancelled": true,
+                    "reason": "build_changed"
+                });
+            }
+            comparisons.extend(chunk_comps);
+        }
     }
 
-    if RANK_GEN.load(Ordering::Acquire) != my_gen {
+    if !is_rank_gen_current(&client_key, my_gen) {
         return json!({ "ok": false, "cancelled": true });
     }
+
+    let CapturedBatchMeta {
+        weights,
+        cfg: cfg_snap,
+        league,
+        pending_guide: empty_pending,
+        build_rev,
+        fallback_build_name,
+        fallback_char_class,
+        fallback_char_level,
+    } = captured_meta.expect("batch metadata captured on chunk 0 or empty path");
+    if let Some(src) = empty_pending {
+        spawn_background_guide_fetch(engine.clone(), src, false);
+    }
+    let (default_div_rate, chaos_rate) =
+        resolve_live_or_config_rates(&cfg_snap, price_svc, &league);
 
     let div_rate = req
         .divine_exalt_rate
@@ -831,16 +1315,7 @@ fn handle_rank_batch(
     let mut main_skill_name = String::new();
 
     for (item, cmp) in valid_items.into_iter().zip(comparisons) {
-        if build_name.is_empty() && !cmp.build_name.is_empty() {
-            build_name = cmp.build_name.clone();
-            char_class = cmp
-                .character
-                .ascend_class_name
-                .clone()
-                .filter(|s| !s.is_empty() && s != "None")
-                .unwrap_or_else(|| cmp.character.class_name.clone());
-            char_level = cmp.character.level;
-        }
+        latch_build_meta_from_comparison(&mut build_name, &mut char_class, &mut char_level, &cmp);
 
         if !cmp.ok || cmp.slots.is_empty() {
             let (age_hours, freshness) = parse_age_hours(&item.age_text, &item.online_status);
@@ -929,7 +1404,8 @@ fn handle_rank_batch(
     if req.fresh_only {
         ranked.retain(|it| {
             let fresh_age = it.age_hours.is_none_or(|h| h <= 24.5);
-            it.freshness != "AFK" && (fresh_age || it.freshness == "INSTANT")
+            !matches!(it.freshness.as_str(), "AFK" | "DND" | "OFFLINE")
+                && (fresh_age || it.freshness == "INSTANT")
         });
     }
 
@@ -948,14 +1424,22 @@ fn handle_rank_batch(
 
     assign_tiers(&mut ranked, &sort_by);
 
+    if build_name.is_empty() {
+        build_name = fallback_build_name;
+        char_class = fallback_char_class;
+        char_level = fallback_char_level;
+    }
+
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0).round();
     let skills_vec: Vec<String> = available_skills.into_iter().collect();
 
     json!({
         "ok": true,
         "bookmarklet_version": BOOKMARKLET_VER,
+        "build_rev": build_rev,
         "normalize_q20": normalize_q20,
         "divine_exalt_rate": div_rate,
+        "live_divine_exalt_rate": default_div_rate,
         "chaos_exalt_rate": chaos_rate,
         "elapsed_ms": elapsed_ms,
         "evaluated": ranked.len(),
@@ -978,7 +1462,7 @@ fn freshness_bonus(freshness: &str) -> f64 {
         "HOT" => 4.0,
         "FRESH" => 2.0,
         "RECENT" => 0.0,
-        "AFK" => -5.0,
+        "AFK" | "DND" | "OFFLINE" => -5.0,
         _ => -2.5,
     }
 }
@@ -1038,8 +1522,10 @@ fn slot_usable_for_focus(ev: &SlotEvaluation, focus_skill: Option<&str>) -> bool
     if ev.decision != "unusable" {
         return true;
     }
-    if focus_skill.is_some() {
-        let (_, _, dps_pct, dps_new) = extract_focus_dps(ev, focus_skill);
+    if let Some(focus) = focus_skill
+        && !focus.eq_ignore_ascii_case("ehp")
+    {
+        let (_, _, dps_pct, dps_new) = extract_focus_dps(ev, Some(focus));
         if dps_new > 0.0
             && dps_pct >= 0.0
             && !ev.blockers.iter().any(|b| is_hard_equip_blocker(b))
@@ -1132,7 +1618,8 @@ fn score_slot_candidate(
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "Main".to_string());
     let d = &ev.deltas;
-    let ehp_pct = if d.new_ehp_inf && !d.old_ehp_inf {
+    let ehp_gained_inf = d.new_ehp_inf && !d.old_ehp_inf;
+    let ehp_pct = if ehp_gained_inf {
         150.0
     } else if d.old_ehp_inf && !d.new_ehp_inf {
         -100.0
@@ -1148,18 +1635,19 @@ fn score_slot_candidate(
     // Resist cap progress (fixing uncapped resists is huge in PoE 2 campaign & endgame)
     let mut res_bonus = 0.0;
     let mut res_parts = Vec::new();
-    for (label, old_r, new_r, cap_raw) in [
-        ("Fire", d.old_fire_res, d.new_fire_res, d.fire_res_max_new),
-        ("Cold", d.old_cold_res, d.new_cold_res, d.cold_res_max_new),
-        ("Light", d.old_light_res, d.new_light_res, d.light_res_max_new),
-        ("Chaos", d.old_chaos_res, d.new_chaos_res, d.chaos_res_max_new),
+    for (label, old_r, new_r, old_cap_raw, new_cap_raw) in [
+        ("Fire", d.old_fire_res, d.new_fire_res, d.fire_res_max_old, d.fire_res_max_new),
+        ("Cold", d.old_cold_res, d.new_cold_res, d.cold_res_max_old, d.cold_res_max_new),
+        ("Light", d.old_light_res, d.new_light_res, d.light_res_max_old, d.light_res_max_new),
+        ("Chaos", d.old_chaos_res, d.new_chaos_res, d.chaos_res_max_old, d.chaos_res_max_new),
     ] {
-        let cap = if cap_raw > 1.0 { cap_raw } else { 75.0 };
+        let old_cap = if old_cap_raw > 1.0 { old_cap_raw } else { 75.0 };
+        let new_cap = if new_cap_raw > 1.0 { new_cap_raw } else { 75.0 };
         let diff = new_r - old_r;
         if diff.abs() >= 1.0 {
             res_parts.push(format!("{diff:+.0}% {label}"));
-            let old_eff = old_r.min(cap);
-            let new_eff = new_r.min(cap);
+            let old_eff = old_r.min(old_cap);
+            let new_eff = new_r.min(new_cap);
             res_bonus += (new_eff - old_eff) * if label == "Chaos" { 0.35 } else { 0.45 };
         }
     }
@@ -1181,19 +1669,16 @@ fn score_slot_candidate(
     if d.spirit.abs() >= 1.0 {
         qol_bonus += d.spirit * 0.5;
     }
-    if raw_low.contains("mana per enemy killed")
-        || (raw_low.contains("leech") && raw_low.contains("mana"))
-    {
+    let (has_mana_on_kill, has_mana_leech, has_life_sustain) = detect_sustain_mods(&raw_low);
+    if has_mana_on_kill || has_mana_leech {
         qol_bonus += 4.0;
-        highlights.push(if raw_low.contains("mana per enemy killed") {
+        highlights.push(if has_mana_on_kill {
             "Mana on kill".to_string()
         } else {
             "Mana leech".to_string()
         });
     }
-    if raw_low.contains("life per enemy killed")
-        || (raw_low.contains("leech") && raw_low.contains("life"))
-    {
+    if has_life_sustain {
         qol_bonus += 2.0;
     }
     if d.old_armour > 500.0 && raw_low.contains("applies to elemental damage") {
@@ -1276,15 +1761,18 @@ fn score_slot_candidate(
 
     let (price_exalt, price_raw_divines) =
         parse_price_exalt_with_rates(&item.price_text, ctx.div_rate, ctx.chaos_rate);
+    // Penalize/exclude unpriced items in Value/Ex (never fabricate a 1.0 Ex denominator!).
     let value_score = if hard_unusable {
         -1000.0
-    } else {
-        let denom = price_exalt.unwrap_or(1.0).max(0.5);
+    } else if let Some(px) = price_exalt.filter(|p| p.is_finite() && *p > 0.0) {
+        let denom = px.max(0.5);
         if score_r1 > 0.0 {
-            round1(score_r1 / denom.powf(0.65))
+            round2(score_r1 / denom.powf(0.65))
         } else {
             score_r1
         }
+    } else {
+        -1000.0
     };
 
     if blockers.is_empty() && freshness == "STALE" {
@@ -1314,7 +1802,7 @@ fn score_slot_candidate(
 
     let base_score_parts = BaseScoreParts {
         ehp_pct: round1(ehp_pct),
-        ehp_inf: d.new_ehp_inf,
+        ehp_inf: ehp_gained_inf,
         max_hit_pct: round1(max_hit_pct),
         res_bonus: round2(res_bonus),
         qol_bonus: round2(qol_bonus),
@@ -1351,7 +1839,7 @@ fn score_slot_candidate(
         value_score,
         dps_pct_r1,
         ehp_pct_r1,
-        d.new_ehp_inf,
+        ehp_gained_inf,
         max_hit_pct_r1,
         life_diff,
     );
@@ -1377,13 +1865,37 @@ fn score_slot_candidate(
         dps_new: round1(dps_new),
         dps_pct: dps_pct_r1,
         ehp_pct: ehp_pct_r1,
-        ehp_inf: d.new_ehp_inf,
+        ehp_inf: ehp_gained_inf,
         max_hit_pct: max_hit_pct_r1,
         score: score_r1,
         value_score,
         usable: !hard_unusable,
         tier_key: tk,
     }
+}
+
+fn detect_sustain_mods(raw_low: &str) -> (bool, bool, bool) {
+    let mut mana_on_kill = false;
+    let mut mana_leech = false;
+    let mut life_sustain = false;
+    for line in raw_low.lines() {
+        let l = line.trim();
+        if l.contains("mana per enemy killed") {
+            mana_on_kill = true;
+        }
+        if l.contains("life per enemy killed") {
+            life_sustain = true;
+        }
+        if !l.contains("cannot leech") {
+            if l.contains("leech") && l.contains("mana") {
+                mana_leech = true;
+            }
+            if l.contains("leech") && l.contains("life") {
+                life_sustain = true;
+            }
+        }
+    }
+    (mana_on_kill, mana_leech, life_sustain)
 }
 
 fn score_trade_item(
@@ -1480,7 +1992,11 @@ fn qualifies_god_tier(
     runner_up_key: Option<f64>,
     sort_by: &str,
 ) -> bool {
-    if power_idx > 2 || it.base_score_parts.blocker_penalty > 0.0 {
+    if power_idx > 2
+        || it.base_score_parts.blocker_penalty > 0.0
+        || it.score <= 0.0
+        || k <= 0.0
+    {
         return false;
     }
     if power_idx == 2 && k < top_key * 0.95 {
@@ -1555,21 +2071,37 @@ fn assign_tiers(items: &mut [RankedTradeItem], sort_by: &str) {
     let b_cap = a_cap + (((viable_count as f64) * 0.35).ceil() as usize).clamp(1, 18);
 
     let top_key = viable[0].1;
-    // Compare #1 against #2 (or next lower item if #1 and #2 are near-tied) for outlier dominance
-    let runner_up_key = viable
-        .iter()
-        .skip(1)
-        .map(|&(_, k)| k)
-        .find(|&v| v < top_key * 0.95)
-        .or_else(|| viable.get(1).map(|&(_, k)| k));
-    let s_band = (top_key.abs() * 0.20).max(10.0);
+    // Compare #1 against #2 (or next lower item if #1 and #2 are near-tied) for outlier dominance;
+    // guard top_key <= 0 so `top_key * 0.95` never flips sign above `top_key`.
+    let runner_up_key = if top_key > 0.0 {
+        viable
+            .iter()
+            .skip(1)
+            .map(|&(_, k)| k)
+            .find(|&v| v < top_key * 0.95)
+            .or_else(|| viable.get(1).map(|&(_, k)| k))
+    } else {
+        viable.get(1).map(|&(_, k)| k)
+    };
+    let s_band = if top_key > 0.0 && top_key < 1.0 {
+        (top_key * 0.25).max(0.01)
+    } else {
+        (top_key.abs() * 0.20).max(10.0)
+    };
+    let s_floor = if top_key <= 0.0 {
+        f64::INFINITY
+    } else if top_key < 1.0 {
+        (top_key - s_band).max(top_key * 0.5)
+    } else {
+        (top_key - s_band).max(1.0)
+    };
 
     for (pos, &(idx, k)) in viable.iter().enumerate() {
         let power_idx = pos + 1;
         let it = &mut items[idx];
         if qualifies_god_tier(it, power_idx, k, top_key, runner_up_key, sort_by) {
             it.tier = "GOD".to_string();
-        } else if power_idx <= s_cap && k >= (top_key - s_band).max(1.0) {
+        } else if power_idx <= s_cap && k >= s_floor {
             it.tier = "S".to_string();
         } else if power_idx <= a_cap && k >= 0.0 {
             it.tier = "A".to_string();
@@ -1581,6 +2113,61 @@ fn assign_tiers(items: &mut [RankedTradeItem], sort_by: &str) {
     }
 }
 
+fn parse_trade_number(chars: &[char], start: usize) -> Option<(f64, usize)> {
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit()
+            || (chars[i] == '.' && chars.get(i + 1).is_some_and(char::is_ascii_digit))
+        {
+            break;
+        }
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None;
+    }
+    let mut num_str = String::new();
+    if chars[i] == '.' {
+        num_str.push('0');
+    }
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_digit() {
+            num_str.push(ch);
+        } else if ch == '.' {
+            if num_str.contains('.') {
+                break;
+            }
+            num_str.push('.');
+        } else if ch == ',' {
+            let is_thousands = i + 3 < chars.len()
+                && chars[i + 1].is_ascii_digit()
+                && chars[i + 2].is_ascii_digit()
+                && chars[i + 3].is_ascii_digit()
+                && !chars.get(i + 4).is_some_and(char::is_ascii_digit);
+            if is_thousands {
+                // strip thousands separator
+            } else if chars.get(i + 1).is_some_and(char::is_ascii_digit)
+                && !num_str.contains('.')
+            {
+                // European decimal comma (e.g. "1,5 div")
+                num_str.push('.');
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let val = num_str.parse::<f64>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some((val, i))
+    } else {
+        None
+    }
+}
+
 pub fn parse_price_exalt_with_rates(
     price_text: &str,
     div_rate: f64,
@@ -1588,27 +2175,7 @@ pub fn parse_price_exalt_with_rates(
 ) -> (Option<f64>, Option<f64>) {
     let low = price_text.to_lowercase();
     let chars: Vec<char> = low.chars().collect();
-    let mut i = 0;
-    while i < chars.len() && !chars[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i >= chars.len() {
-        return (None, None);
-    }
-    // Extract first number, stripping thousands commas (e.g. "1,200 Exalted Orb")
-    let mut num_str = String::new();
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch.is_ascii_digit() || ch == '.' {
-            num_str.push(ch);
-        } else if ch == ',' {
-            // thousands separator
-        } else {
-            break;
-        }
-        i += 1;
-    }
-    let Ok(mut val) = num_str.parse::<f64>() else {
+    let Some((mut val, i)) = parse_trade_number(&chars, 0) else {
         return (None, None);
     };
     // Support fractional prices such as "1/2 divine" or "3 / 4 div"
@@ -1621,26 +2188,16 @@ pub fn parse_price_exalt_with_rates(
         while j < chars.len() && chars[j].is_ascii_whitespace() {
             j += 1;
         }
-        let mut den_str = String::new();
-        while j < chars.len() {
-            let ch = chars[j];
-            if ch.is_ascii_digit() || ch == '.' {
-                den_str.push(ch);
-            } else if ch == ',' {
-                // thousands separator
-            } else {
-                break;
-            }
-            j += 1;
-        }
-        if let Ok(den) = den_str.parse::<f64>()
-            && den.is_finite()
+        if j < chars.len()
+            && (chars[j].is_ascii_digit()
+                || (chars[j] == '.' && chars.get(j + 1).is_some_and(char::is_ascii_digit)))
+            && let Some((den, _)) = parse_trade_number(&chars, j)
             && den > 0.0
         {
             val /= den;
         }
     }
-    if !val.is_finite() {
+    if !val.is_finite() || val <= 0.0 {
         return (None, None);
     }
 
@@ -1660,42 +2217,68 @@ pub fn parse_price_exalt_with_rates(
         .filter(|w| !w.is_empty())
         .collect();
     let has_word = |target: &str| words.contains(&target);
+    let shard_div = if has_word("shard") || has_word("shards") {
+        20.0
+    } else {
+        1.0
+    };
+    // Check trade currencies BEFORE rejecting "gold" so instant-buyout DOM strings like
+    // "20× Exalted Orb Fee: 1,500 Gold" still parse as 20.0 Ex while pure "50000 Gold" returns None.
     if has_word("divine") || has_word("divines") || has_word("div") {
-        let raw_div = (val * 10_000.0).round() / 10_000.0;
-        return (Some((val * d_rate * 100.0).round() / 100.0), Some(raw_div));
+        let eff_div = val / shard_div;
+        let raw_div = (eff_div * 10_000.0).round() / 10_000.0;
+        return (Some((eff_div * d_rate * 100.0).round() / 100.0), Some(raw_div));
     }
     let mult = if has_word("mirror") || has_word("mirrors") {
         50000.0
-    } else if has_word("annul") || has_word("annulment") {
+    } else if has_word("annul") || has_word("annulment") || has_word("annuls") {
         15.0
-    } else if has_word("exalted") || has_word("exalt") || has_word("ex") {
+    } else if has_word("exalted") || has_word("exalt") || has_word("exalts") || has_word("ex") {
         1.0
     } else if has_word("chaos") {
         c_rate
     } else if has_word("chance") {
         0.4
-    } else if has_word("vaal") {
+    } else if has_word("vaal") || has_word("vaals") {
         0.35
     } else if has_word("regal") || has_word("regals") {
         0.25
-    } else if has_word("alchemy") || has_word("alch") {
+    } else if has_word("alchemy") || has_word("alch") || has_word("alchs") {
         0.2
-    } else if has_word("augmentation") || has_word("transmutation") || has_word("aug") {
+    } else if has_word("augmentation")
+        || has_word("transmutation")
+        || has_word("transmute")
+        || has_word("transmutes")
+        || has_word("aug")
+        || has_word("augs")
+    {
         0.05
     } else {
-        1.0
+        // Pure Gold prices (e.g. "50000 Gold") and unknown currencies fall through here.
+        return (None, None);
     };
-    (Some((val * mult * 100.0).round() / 100.0), None)
+    (Some((val * (mult / shard_div) * 100.0).round() / 100.0), None)
 }
 
 pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, String) {
     let status_low = online_status.to_lowercase();
-    if status_low.contains("afk") {
-        return (extract_hours_only(age_text), "AFK".to_string());
-    }
     let hours = extract_hours_only(age_text);
+    // Prioritize Instant Buyout (merchant) over AFK/DND/Offline since buyouts work regardless of seller status.
     if status_low.contains("instant") {
         return (hours, "INSTANT".to_string());
+    }
+    if status_low.contains("offline") {
+        return (hours, "OFFLINE".to_string());
+    }
+    if status_low.contains("do not disturb")
+        || status_low
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| w == "dnd")
+    {
+        return (hours, "DND".to_string());
+    }
+    if status_low.contains("afk") {
+        return (hours, "AFK".to_string());
     }
     let tag = match hours {
         Some(h) if h <= 3.0 => "HOT",
@@ -1709,27 +2292,18 @@ pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, Str
 
 fn extract_hours_only(age_text: &str) -> Option<f64> {
     let low = age_text.to_lowercase();
-    if low.contains("just now") || low.contains("second") || low.contains("few moments") {
+    if low.contains("just now") || low.contains("few moments") || low.contains("a few seconds") {
         return Some(0.05);
     }
-    if low.contains("a minute") || low.contains("1 minute") {
-        return Some(1.0 / 60.0);
-    }
-    if low.contains("an hour") || low.contains("1 hour") {
-        return Some(1.0);
-    }
-    if low.contains("yesterday") || low.contains("a day") {
-        return Some(24.0);
-    }
-    if low.contains("last week") || low.contains("a week") {
-        return Some(168.0);
-    }
-    if low.contains("last month") || low.contains("a month") {
-        return Some(720.0);
-    }
-    let tokens: Vec<&str> = low.split_whitespace().collect();
+    let tokens: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|t| !t.is_empty())
+        .collect();
     for w in tokens.windows(2) {
-        if let Ok(n) = w[0].parse::<f64>() {
+        if let Ok(n) = w[0].parse::<f64>()
+            && n.is_finite()
+            && n >= 0.0
+        {
             if w[1].starts_with("sec") {
                 return Some(n / 3600.0);
             } else if w[1].starts_with("min") {
@@ -1742,8 +2316,53 @@ fn extract_hours_only(age_text: &str) -> Option<f64> {
                 return Some(n * 168.0);
             } else if w[1].starts_with("month") {
                 return Some(n * 720.0);
+            } else if w[1].starts_with("year") || w[1] == "yr" || w[1] == "yrs" {
+                return Some(n * 8760.0);
             }
         }
+    }
+    if low.contains("second") {
+        return Some(0.05);
+    }
+    if tokens
+        .windows(2)
+        .any(|w| w[0] == "a" && w[1].starts_with("min"))
+    {
+        return Some(1.0 / 60.0);
+    }
+    if tokens
+        .windows(2)
+        .any(|w| w[0] == "an" && (w[1].starts_with("hour") || w[1].starts_with("hr")))
+    {
+        return Some(1.0);
+    }
+    if low.contains("yesterday")
+        || tokens
+            .windows(2)
+            .any(|w| w[0] == "a" && w[1].starts_with("day"))
+    {
+        return Some(24.0);
+    }
+    if low.contains("last week")
+        || tokens
+            .windows(2)
+            .any(|w| w[0] == "a" && w[1].starts_with("week"))
+    {
+        return Some(168.0);
+    }
+    if low.contains("last month")
+        || tokens
+            .windows(2)
+            .any(|w| w[0] == "a" && w[1].starts_with("month"))
+    {
+        return Some(720.0);
+    }
+    if low.contains("last year")
+        || tokens
+            .windows(2)
+            .any(|w| w[0] == "a" && (w[1].starts_with("year") || w[1] == "yr"))
+    {
+        return Some(8760.0);
     }
     None
 }
@@ -2105,13 +2724,47 @@ fn minify_bookmarklet_js(src: &str) -> String {
     out
 }
 
+fn minified_bookmarklet_template() -> &'static str {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    CACHE.get_or_init(|| minify_bookmarklet_js(TRADE_RANKER_JS_TEMPLATE))
+}
+
+fn replace_placeholders(template: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut rest = template;
+    while let Some(pos) = rest.find("__") {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let mut matched = false;
+        for &(key, val) in pairs {
+            if let Some(after) = rest.strip_prefix(key) {
+                out.push_str(val);
+                rest = after;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            out.push_str("__");
+            rest = &rest[2..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn build_bookmarklet_js(port: u16, div_rate: f64) -> String {
+    let port_str = port.to_string();
+    let ver_str = BOOKMARKLET_VER.to_string();
     let div_str = format_div_rate(div_rate);
-    let filled = TRADE_RANKER_JS_TEMPLATE
-        .replace("__PORT__", &port.to_string())
-        .replace("__BOOKMARKLET_VER__", &BOOKMARKLET_VER.to_string())
-        .replace("__DIV_RATE__", &div_str);
-    minify_bookmarklet_js(&filled)
+    replace_placeholders(
+        minified_bookmarklet_template(),
+        &[
+            ("__PORT__", &port_str),
+            ("__BOOKMARKLET_VER__", &ver_str),
+            ("__DIV_RATE__", &div_str),
+        ],
+    )
 }
 
 fn percent_encode_bookmarklet(js: &str) -> String {
@@ -2134,6 +2787,7 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
@@ -2154,22 +2808,34 @@ fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
         .get("sync_status")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let port_str = port.to_string();
+    let build_esc = html_escape(build_name);
+    let level_str = level.to_string();
+    let class_esc = html_escape(class_name);
+    let href_esc = html_escape(&href);
+    let sync_esc = html_escape(sync_status);
+    let ver_str = BOOKMARKLET_VER.to_string();
     let div_str = format_div_rate(div_rate);
 
-    TRADE_SETUP_HTML_TEMPLATE
-        .replace("__PORT__", &port.to_string())
-        .replace("__BUILD__", &html_escape(build_name))
-        .replace("__LEVEL__", &level.to_string())
-        .replace("__CLASS__", &html_escape(class_name))
-        .replace("__HREF__", &html_escape(&href))
-        .replace("__SYNC__", &html_escape(sync_status))
-        .replace("__BOOKMARKLET_VER__", &BOOKMARKLET_VER.to_string())
-        .replace("__DIV_RATE__", &div_str)
+    replace_placeholders(
+        TRADE_SETUP_HTML_TEMPLATE,
+        &[
+            ("__PORT__", &port_str),
+            ("__BUILD__", &build_esc),
+            ("__LEVEL__", &level_str),
+            ("__CLASS__", &class_esc),
+            ("__HREF__", &href_esc),
+            ("__SYNC__", &sync_esc),
+            ("__BOOKMARKLET_VER__", &ver_str),
+            ("__DIV_RATE__", &div_str),
+        ],
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     fn parse_price_exalt(price_text: &str) -> Option<f64> {
         parse_price_exalt_with_rates(
@@ -2446,5 +3112,450 @@ mod tests {
         assign_tiers(&mut modest, "overall");
         assert_eq!(modest[0].tier, "S");
         assert!(modest.iter().all(|it| it.tier != "GOD"));
+    }
+
+    #[test]
+    fn price_parser_handles_leading_dot_eu_comma_shards_transmutes_and_unknowns() {
+        assert_eq!(
+            parse_price_exalt_with_rates(".5 div", 120.0, 3.0),
+            (Some(60.0), Some(0.5))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("1,5 div", 100.0, 3.0),
+            (Some(150.0), Some(1.5))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("1,200 Exalted Orb", 100.0, 3.0),
+            (Some(1200.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("1× Mirror Shard", 100.0, 3.0),
+            (Some(2500.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("2× Mirror Shards", 100.0, 3.0),
+            (Some(5000.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("10 transmutes", 100.0, 3.0),
+            (Some(0.5), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("20 transmute", 100.0, 3.0),
+            (Some(1.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("50000 Gold", 100.0, 3.0),
+            (None, None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("5 Scroll of Wisdom", 100.0, 3.0),
+            (None, None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("100", 100.0, 3.0),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn age_parser_avoids_11_21_31_substring_bug_and_handles_year_offline_instant() {
+        let (h11, t11) = parse_age_hours("listed 11 hours ago", "Online");
+        assert_eq!(h11, Some(11.0));
+        assert_eq!(t11, "FRESH");
+
+        let (h21, _) = parse_age_hours("listed 21 minutes ago", "Online");
+        assert!((h21.unwrap() - 21.0 / 60.0).abs() < 1e-6);
+
+        let (h31, t31) = parse_age_hours("listed 31 hours ago", "Online");
+        assert_eq!(h31, Some(31.0));
+        assert_eq!(t31, "RECENT");
+
+        let (hy, ty) = parse_age_hours("listed 2 years ago", "Online");
+        assert_eq!(hy, Some(17520.0));
+        assert_eq!(ty, "STALE");
+
+        let (h1y, _) = parse_age_hours("listed a year ago", "Online");
+        assert_eq!(h1y, Some(8760.0));
+
+        // Instant Buyout wins over AFK / Offline
+        let (_, t_inst_afk) = parse_age_hours("listed 2 days ago", "Instant Buyout (AFK)");
+        assert_eq!(t_inst_afk, "INSTANT");
+
+        let (_, t_off) = parse_age_hours("listed 1 hour ago", "Offline");
+        assert_eq!(t_off, "OFFLINE");
+    }
+
+    #[test]
+    fn http_header_validation_and_response_security_hardening() {
+        let dl = Instant::now() + Duration::from_secs(5);
+        let parse = |raw: &[u8]| {
+            let mut r = BufReader::new(raw);
+            read_http_headers_from(&mut r, dl, |_, _| {})
+        };
+
+        // Duplicate Origin / Content-Type rejected with 400
+        let dup_origin =
+            b"POST /rank HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nOrigin: https://www.pathofexile.com\r\nOrigin: https://evil.example\r\n\r\n";
+        assert_eq!(parse(dup_origin).unwrap_err().0, 400);
+
+        let dup_ct =
+            b"POST /rank HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\n\r\n";
+        assert_eq!(parse(dup_ct).unwrap_err().0, 400);
+
+        // Non-digit Content-Length (+10) rejected with 400
+        let plus_cl =
+            b"POST /rank HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nContent-Length: +10\r\n\r\n";
+        assert_eq!(parse(plus_cl).unwrap_err().0, 400);
+
+        // Colonless header line rejected with 400
+        let colonless = b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nBadHeader\r\n\r\n";
+        assert_eq!(parse(colonless).unwrap_err().0, 400);
+
+        // Any Transfer-Encoding rejected with 501
+        let te_gzip =
+            b"POST /rank HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nTransfer-Encoding: gzip\r\n\r\n";
+        assert_eq!(parse(te_gzip).unwrap_err().0, 501);
+
+        // Sec-Fetch-Site: cross-site without Origin blocked unless navigate
+        let xsite_fetch =
+            b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\n\r\n";
+        assert!(!is_sec_fetch_allowed(&parse(xsite_fetch).unwrap()));
+
+        let xsite_nav =
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n\r\n";
+        assert!(is_sec_fetch_allowed(&parse(xsite_nav).unwrap()));
+
+        // 204 omits Content-Length and emits security headers
+        let mut resp_204 = Vec::new();
+        write_http_response_to(
+            &mut resp_204,
+            204,
+            "No Content",
+            "text/plain",
+            Some("https://www.pathofexile.com"),
+            b"",
+        );
+        let s204 = String::from_utf8(resp_204).unwrap();
+        assert!(!s204.contains("Content-Length:"));
+        assert!(s204.contains("X-Content-Type-Options: nosniff"));
+        assert!(s204.contains("X-Frame-Options: DENY"));
+        assert!(s204.contains("Content-Security-Policy: frame-ancestors 'none'"));
+
+        // Oversized /inspect body (> 64 KiB) returns 413 BEFORE sending 100 Continue
+        let big_req = b"POST /inspect HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 70000\r\n\r\n";
+        let mut r_big = BufReader::new(&big_req[..]);
+        let h_big = read_http_headers_from(&mut r_big, dl, |_, _| {}).unwrap();
+        let mut sent_continue = false;
+        let err = read_http_body_from(
+            &mut r_big,
+            &h_big,
+            MAX_INSPECT_BODY_BYTES,
+            dl,
+            |_| sent_continue = true,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 413);
+        assert!(!sent_continue, "must not send 100 Continue on oversized body");
+
+        // Valid Expect: 100-continue body sends continue and reads body cleanly
+        let ok_req = b"POST /inspect HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n{\"a\":\"bcd\"}";
+        let mut r_ok = BufReader::new(&ok_req[..]);
+        let h_ok = read_http_headers_from(&mut r_ok, dl, |_, _| {}).unwrap();
+        let mut sent_ok_continue = false;
+        let body = read_http_body_from(
+            &mut r_ok,
+            &h_ok,
+            MAX_INSPECT_BODY_BYTES,
+            dl,
+            |_| sent_ok_continue = true,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(sent_ok_continue);
+        assert_eq!(body, br#"{"a":"bcd"}"#);
+
+        // EINTR retry in read_bounded_line
+        struct EintrOnce<'a> {
+            inner: std::io::Cursor<&'a [u8]>,
+            fired: bool,
+        }
+        impl Read for EintrOnce<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl BufRead for EintrOnce<'_> {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if !self.fired {
+                    self.fired = true;
+                    return Err(std::io::Error::new(ErrorKind::Interrupted, "EINTR"));
+                }
+                self.inner.fill_buf()
+            }
+            fn consume(&mut self, amt: usize) {
+                self.inner.consume(amt);
+            }
+        }
+        let mut eintr = EintrOnce {
+            inner: std::io::Cursor::new(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:47621\r\n\r\n"),
+            fired: false,
+        };
+        let hdr = read_http_headers_from(&mut eintr, dl, |_, _| {}).unwrap();
+        assert_eq!(hdr.method, "GET");
+        assert_eq!(hdr.path, "/status");
+    }
+
+    #[test]
+    fn setup_html_single_pass_prevents_placeholder_injection_and_escapes_apostrophe() {
+        let summary = json!({
+            "build_name": "O'Malley __HREF__ Build",
+            "ascend_class_name": "Titan",
+            "level": 90,
+            "sync_status": "it's synced"
+        });
+        let html = render_setup_html(47621, 140.0, &summary);
+        assert!(html.contains("O&#39;Malley __HREF__ Build"));
+        assert!(html.contains("it&#39;s synced"));
+        // Single-pass ensures `__HREF__` inside build_name was NOT replaced with javascript:...
+        assert_eq!(html.matches("javascript:").count(), 1);
+    }
+
+    #[test]
+    fn scoring_and_tiering_edge_cases() {
+        // Line-by-line leech detection excludes "cannot leech" and cross-line false positives
+        let (mk, ml, ls) = detect_sustain_mods("+50 to maximum mana\ncannot leech life\n");
+        assert!(!mk && !ml && !ls);
+        let (mk2, ml2, ls2) =
+            detect_sustain_mods("leech 4% of physical attack damage as mana\n+20 life per enemy killed\n");
+        assert!(!mk2 && ml2 && ls2);
+
+        // slot_usable_for_focus excludes "ehp"
+        let mut un_ev = SlotEvaluation {
+            decision: "unusable".into(),
+            ..Default::default()
+        };
+        un_ev.deltas.old_dps = 100.0;
+        un_ev.deltas.new_dps = 120.0;
+        un_ev.deltas.dps_pct = 20.0;
+        assert!(!slot_usable_for_focus(&un_ev, Some("ehp")));
+        assert!(slot_usable_for_focus(&un_ev, Some("Earthshatter")));
+
+        // Per-client_id generation isolation
+        let g1 = next_rank_gen("tab-alpha");
+        let g2 = next_rank_gen("tab-beta");
+        assert!(is_rank_gen_current("tab-alpha", g1));
+        assert!(is_rank_gen_current("tab-beta", g2));
+        let g1_next = next_rank_gen("tab-alpha");
+        assert!(!is_rank_gen_current("tab-alpha", g1));
+        assert!(is_rank_gen_current("tab-alpha", g1_next));
+        assert!(is_rank_gen_current("tab-beta", g2));
+
+        // Tiering: 5+ Div Value/Ex (top_key < 1.0) earns S tier; negative score never earns GOD;
+        // all-negative top_key earns neither S nor A.
+        let mk_val = |id: &str, score: f64, val: f64, dps_pct: f64| RankedTradeItem {
+            id: id.into(),
+            rank: 0,
+            tier: String::new(),
+            score,
+            value_score: val,
+            name: id.into(),
+            base: "Ring".into(),
+            rarity: "Rare".into(),
+            slot: "Ring 1".into(),
+            price_text: "5 Divine Orb".into(),
+            price_exalt: Some(500.0),
+            seller: "s".into(),
+            age_text: String::new(),
+            age_hours: Some(1.0),
+            freshness: "HOT".into(),
+            online_status: "Online".into(),
+            decision: "good".into(),
+            verdict: "UPGRADE".into(),
+            focus_label: "Main".into(),
+            dps_old: 100.0,
+            dps_new: 100.0 + dps_pct,
+            dps_pct,
+            ehp_pct: 0.0,
+            ehp_inf: false,
+            max_hit_pct: 0.0,
+            life_diff: 0.0,
+            armour_item: 0.0,
+            res_summary: String::new(),
+            guide_pct: None,
+            highlights: Vec::new(),
+            blockers: Vec::new(),
+            skills: Vec::new(),
+            base_score_parts: BaseScoreParts {
+                ehp_pct: 0.0,
+                ehp_inf: false,
+                max_hit_pct: 0.0,
+                res_bonus: 0.0,
+                qol_bonus: 0.0,
+                guide_bonus: 0.0,
+                fresh_bonus: 4.0,
+                blocker_penalty: 0.0,
+                price_exalt: Some(500.0),
+                price_raw_divines: Some(5.0),
+                weights: ScoreWeightsSnap {
+                    dps: 1.2,
+                    ehp: 0.95,
+                    max_hit: 0.65,
+                },
+                unusable: false,
+                hard_equip_blocked: false,
+                freshness: "HOT".into(),
+                age_hours: Some(1.0),
+                main_label: "Main".into(),
+                main_dps_old: 100.0,
+                main_dps_new: 100.0 + dps_pct,
+                main_dps_pct: dps_pct,
+                combo_dps_old: 100.0,
+                combo_dps_new: 100.0 + dps_pct,
+                combo_dps_pct: dps_pct,
+            },
+            slot_options: Vec::new(),
+            ok: true,
+            error: None,
+        };
+
+        let mut high_div = vec![
+            mk_val("d1", 25.0, 0.44, 15.0),
+            mk_val("d2", 20.0, 0.35, 12.0),
+            mk_val("d3", 8.0, 0.14, 5.0),
+            mk_val("unpriced", 40.0, -1000.0, 20.0),
+        ];
+        assign_tiers(&mut high_div, "value");
+        assert_eq!(high_div[0].tier, "S", "5+ Div top_key < 1.0 must earn S tier");
+        assert_eq!(high_div[3].tier, "SKIP", "unpriced item excluded in Value/Ex");
+
+        // Negative overall score with huge dps_pct must NEVER earn GOD on dps sort
+        let mut neg_score_dps = vec![mk_val("glass", -10.0, -10.0, 45.0)];
+        assign_tiers(&mut neg_score_dps, "dps");
+        assert_ne!(neg_score_dps[0].tier, "GOD");
+
+        // All negative items must never earn S or A tier
+        let mut all_neg = vec![
+            mk_val("n1", -1.0, -1.0, -1.0),
+            mk_val("n2", -3.0, -3.0, -3.0),
+        ];
+        assign_tiers(&mut all_neg, "overall");
+        assert!(all_neg.iter().all(|it| it.tier != "GOD" && it.tier != "S" && it.tier != "A"));
+    }
+
+    #[test]
+    fn price_parser_handles_instant_buyout_gold_fee_and_dnd_status() {
+        // Gold fee suffix on instant-buyout DOM text must NOT discard the trade currency price!
+        assert_eq!(
+            parse_price_exalt_with_rates("20× Exalted Orb Fee: 1,500 Gold", 120.0, 3.0),
+            (Some(20.0), None)
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("2× Divine Orb Fee: 4,200 Gold", 120.0, 3.0),
+            (Some(240.0), Some(2.0))
+        );
+        assert_eq!(
+            parse_price_exalt_with_rates("5× Chaos Orb Fee: 800 Gold", 120.0, 4.0),
+            (Some(20.0), None)
+        );
+        // Pure Gold prices still return None.
+        assert_eq!(
+            parse_price_exalt_with_rates("1,500 Gold", 120.0, 3.0),
+            (None, None)
+        );
+
+        // DND / Do Not Disturb status recognition + Instant Buyout precedence
+        let (_, t_dnd) = parse_age_hours("listed 2 hours ago", "DND");
+        assert_eq!(t_dnd, "DND");
+        let (_, t_dnd_full) = parse_age_hours("listed 2 hours ago", "Online (Do Not Disturb)");
+        assert_eq!(t_dnd_full, "DND");
+        assert_eq!(freshness_bonus("DND"), -5.0);
+        let (_, t_inst_dnd) = parse_age_hours("listed 2 hours ago", "Instant Buyout (DND)");
+        assert_eq!(t_inst_dnd, "INSTANT");
+    }
+
+    #[test]
+    fn bookmarklet_contains_wave3_trade_ranker_parity_fixes() {
+        let js = build_bookmarklet_js(47621, 125.0);
+        assert!(js.contains("isRuneSocket"), "must filter jewel sockets out of rune socket count");
+        assert!(js.contains("Sanctified"), "must propagate Sanctified state");
+        assert!(js.contains("Twice Corrupted"), "must propagate doubleCorrupted state");
+        assert!(js.contains("displayMode===3"), "must interpolate displayMode===3 properties");
+        assert!(js.contains("instant_buyout"), "must check listing.instant_buyout");
+        assert!(js.contains("'DND'"), "must map dnd status to DND");
+        assert!(
+            js.contains("vueOnline===null||vueOnline===false"),
+            "must distinguish explicit vueOnline===false from undefined"
+        );
+        assert!(
+            js.contains("stopAutoWatch()"),
+            "must stop Auto observer on network error"
+        );
+        assert_eq!(BOOKMARKLET_VER, 8);
+        assert!(js.contains("buildRev"), "must track build_rev across batches and Auto deltas");
+        assert!(js.contains("serverDivRate"), "must restore server live rate when clearing 1 Div input");
+        assert!(js.contains("live_divine_exalt_rate"), "must read live_divine_exalt_rate from /rank");
+        assert!(
+            !js.contains("jewel|abyss"),
+            "countDomRuneSockets must include Abyssal sockets to match Vue JSON and Rust"
+        );
+    }
+
+    #[test]
+    fn batch_build_meta_skips_failed_item0_and_build_rev_is_deterministic() {
+        let mut build_name = String::new();
+        let mut char_class = String::new();
+        let mut char_level = 0i64;
+
+        // Item #0 is a parse/unidentified error with ok=false and default level=0.
+        let err_item0 = ComparisonResult {
+            ok: false,
+            build_name: "Titan Shield Wall".to_string(),
+            error: Some("Unidentified item".to_string()),
+            ..Default::default()
+        };
+        latch_build_meta_from_comparison(
+            &mut build_name,
+            &mut char_class,
+            &mut char_level,
+            &err_item0,
+        );
+        assert!(
+            build_name.is_empty() && char_level == 0,
+            "failed item #0 must NOT latch build_name or level=0"
+        );
+
+        // Item #1 succeeds with real character info -> latches cleanly.
+        let mut ok_item1 = ComparisonResult {
+            ok: true,
+            build_name: "Titan Shield Wall".to_string(),
+            ..Default::default()
+        };
+        ok_item1.character.level = 92;
+        ok_item1.character.class_name = "Warrior".to_string();
+        ok_item1.character.ascend_class_name = Some("Titan".to_string());
+        latch_build_meta_from_comparison(
+            &mut build_name,
+            &mut char_class,
+            &mut char_level,
+            &ok_item1,
+        );
+        assert_eq!(build_name, "Titan Shield Wall");
+        assert_eq!(char_class, "Titan");
+        assert_eq!(char_level, 92);
+
+        // Deterministic build_rev changes whenever path, mtime, or preset changes.
+        let p1 = PathBuf::from("/tmp/build_a.xml");
+        let p2 = PathBuf::from("/tmp/build_b.xml");
+        let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+
+        let rev_a = compute_build_rev(Some(&p1), Some(t1), "balanced");
+        assert_eq!(rev_a.len(), 16);
+        assert_eq!(rev_a, compute_build_rev(Some(&p1), Some(t1), "Balanced"));
+        assert_ne!(rev_a, compute_build_rev(Some(&p2), Some(t1), "balanced"));
+        assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t2), "balanced"));
+        assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t1), "dps"));
     }
 }

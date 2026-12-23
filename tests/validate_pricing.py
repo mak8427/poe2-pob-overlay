@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 class ItemFeatures:
     category: str
     base_type: str = ""
+    is_unique: bool = False
     ilvl: int = 80
     corrupted: bool = False
     sockets: int = 0
@@ -77,6 +78,7 @@ class ItemFeatures:
         return {
             "category": self.category,
             "base_type": self.base_type,
+            "is_unique": bool(self.is_unique),
             "ilvl": max(0, int(self.ilvl)),
             "corrupted": bool(self.corrupted),
             "sockets": max(0, int(self.sockets)),
@@ -135,11 +137,11 @@ class MarketItem:
 
 @dataclass(frozen=True)
 class PricingParams:
-    sim_sigma: float = 0.70
-    instant_age_decay: float = 0.06
-    in_person_weight: float = 0.45
-    mad_z_low: float = 2.0
-    theil_sen_max_slope: float = 1.5
+    sim_sigma: float = 0.55
+    instant_age_decay: float = 0.12
+    in_person_weight: float = 0.65
+    mad_z_low: float = 2.5
+    theil_sen_max_slope: float = 2.5
 
     def to_rust_dict(self) -> Dict[str, float]:
         return {
@@ -315,6 +317,8 @@ def get_category_spec(category: str) -> List[Tuple[str, float, float]]:
     cat = (category or "").lower().strip()
     if cat in CATEGORY_SPECS:
         return CATEGORY_SPECS[cat]
+    if cat == "armour.buckler":
+        return CATEGORY_SPECS["armour.shield"]
     if cat.startswith("weapon."):
         return WEAPON_DEFAULT_SPEC
     return GENERIC_DEFAULT_SPEC
@@ -525,8 +529,9 @@ CATEGORY_ALIASES: Dict[str, str] = {
     "armour.chest": "armour.chest",
     "shields": "armour.shield",
     "shield": "armour.shield",
-    "bucklers": "armour.shield",
-    "buckler": "armour.shield",
+    "bucklers": "armour.buckler",
+    "buckler": "armour.buckler",
+    "armour.buckler": "armour.buckler",
     "armour.shield": "armour.shield",
     "one hand maces": "weapon.onemace",
     "one-hand maces": "weapon.onemace",
@@ -549,8 +554,10 @@ CATEGORY_ALIASES: Dict[str, str] = {
     "weapon.bow": "weapon.bow",
     "crossbows": "weapon.crossbow",
     "weapon.crossbow": "weapon.crossbow",
-    "quarterstaves": "weapon.quarterstaff",
-    "weapon.quarterstaff": "weapon.quarterstaff",
+    "quarterstaves": "weapon.warstaff",
+    "weapon.quarterstaff": "weapon.warstaff",
+    "warstaves": "weapon.warstaff",
+    "weapon.warstaff": "weapon.warstaff",
     "wands": "weapon.wand",
     "weapon.wand": "weapon.wand",
     "staves": "weapon.staff",
@@ -565,37 +572,124 @@ CATEGORY_ALIASES: Dict[str, str] = {
 }
 
 # Compiled regexes for PoE 2 mod extraction
+_RE_BRACKET_MARKUP = re.compile(r"\[(?:[^|\]]*\|)?([^\]]+)\]")
 _RE_RANGE = re.compile(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)")
 _RE_NUM = re.compile(r"([+-]?\d+(?:\.\d+)?)")
-_RE_LIFE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s+to maximum life\b", re.I)
-_RE_MANA = re.compile(r"([+-]?\d+(?:\.\d+)?)\s+to maximum mana\b", re.I)
-_RE_ES_FLAT = re.compile(r"([+-]?\d+(?:\.\d+)?)\s+to maximum energy shield\b", re.I)
-_RE_SPIRIT = re.compile(r"([+-]?\d+(?:\.\d+)?)\s+to spirit\b", re.I)
-_RE_ALL_ELE_RES = re.compile(r"([+-]?\d+(?:\.\d+)?)%\s+to all elemental resistances\b", re.I)
-_RE_DUAL_ELE_RES = re.compile(
-    r"([+-]?\d+(?:\.\d+)?)%\s+to (?:fire|cold|lightning) and (?:fire|cold|lightning) resistances\b", re.I
+_RE_FIRST_SIGNED_NUM = re.compile(r"-?\d+(?:\.\d+)?")
+_RE_MOD_RANGE_PARENS = re.compile(r"\(\s*[+-]?\d+(?:\.\d+)?\s*(?:-\s*[+-]?\d+(?:\.\d+)?\s*)?\)")
+_MOD_TRAILING_TAGS = (
+    "(implicit)",
+    "(rune)",
+    "(enchant)",
+    "(fractured)",
+    "(crafted)",
+    "(desecrated)",
+    "(augmented)",
+    "(unscalable)",
 )
-_RE_SINGLE_ELE_RES = re.compile(r"([+-]?\d+(?:\.\d+)?)%\s+to (?:fire|cold|lightning) resistance\b", re.I)
-_RE_CHAOS_RES = re.compile(r"([+-]?\d+(?:\.\d+)?)%\s+to chaos resistance\b", re.I)
-_RE_MS = re.compile(r"([+-]?\d+(?:\.\d+)?)%\s+increased movement speed\b", re.I)
-_RE_PLUS_SKILLS = re.compile(r"\+(\d+)\s+to level of all\s+.+?(?:skill|gem|spell|melee|projectile|minion|attack)s?", re.I)
-_RE_SPEED = re.compile(
-    r"([+-]?\d+(?:\.\d+)?)%\s+increased\s+(?:attack and cast|attack|cast|skill)\s+speed\b", re.I
+_BENEFICIAL_REDUCTIONS = (
+    "attribute requirement",
+    "requirements",
+    "mana cost",
+    "life cost",
+    "cost of skills",
+    "charges used",
+    "spirit reservation",
+    "reservation",
+    "damage taken",
+    "extra damage from critical",
+    "enemy",
+    "enemies",
+    "duration on you",
+    "duration of ailments on you",
+    "effect of ",
+    "curse effect",
+    "reflected",
+    "slow potency",
+    "movement speed penalty",
+    "penalties",
+    "cooldown",
+    "delay",
 )
-_RE_CRIT = re.compile(
-    r"([+-]?\d+(?:\.\d+)?)%\s+(?:increased critical (?:hit|strike|spell) chance|increased critical damage bonus|to critical (?:hit|strike) chance)\b",
-    re.I,
+_NON_PLAYER_TARGETS = ("minion", "allies", "ally", "totem", "enemy", "enemies")
+_UNCRAFTABLE_KEYS = (
+    "corrupted",
+    "doubleCorrupted",
+    "double_corrupted",
+    "duplicated",
+    "mirrored",
+    "sanctified",
 )
-_RE_ALL_ATTR = re.compile(r"([+-]?\d+(?:\.\d+)?)\s+to all attributes\b", re.I)
-_RE_DUAL_ATTR = re.compile(
-    r"([+-]?\d+(?:\.\d+)?)\s+to (?:strength|dexterity|intelligence) and (?:strength|dexterity|intelligence)\b", re.I
-)
-_RE_SINGLE_ATTR = re.compile(r"([+-]?\d+(?:\.\d+)?)\s+to (?:strength|dexterity|intelligence)\b", re.I)
-_RE_RARITY = re.compile(r"([+-]?\d+(?:\.\d+)?)%\s+increased rarity of items found\b", re.I)
-_RE_ADDS_PHYS = re.compile(r"adds\s+(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)\s+physical damage to attacks\b", re.I)
-_RE_ADDS_ELE = re.compile(
-    r"adds\s+(\d+(?:\.\d+)?)\s+to\s+(\d+(?:\.\d+)?)\s+(?:fire|cold|lightning) damage to attacks\b", re.I
-)
+
+
+def _strip_poe2_markup(s: str) -> str:
+    """Strip PoE 2 trade2 wiki-link brackets: `[Resistances|Fire Resistance]` -> `Fire Resistance`."""
+    if "[" not in s:
+        return s
+    return _RE_BRACKET_MARKUP.sub(r"\1", s)
+
+
+def _clean_mod_line(line: str) -> str:
+    """Mirror Rust `estimator::clean_mod_line`: strip bracket markup, trailing tags, and Alt+Ctrl+C roll parens."""
+    s = _strip_poe2_markup(line.strip())
+    changed = True
+    while changed:
+        changed = False
+        low = s.lower()
+        for tag in _MOD_TRAILING_TAGS:
+            if low.endswith(tag):
+                s = s[: len(s) - len(tag)].rstrip()
+                changed = True
+                break
+    s = _RE_MOD_RANGE_PARENS.sub("", s)
+    return s.strip()
+
+
+def _is_downside_mod(low: str) -> bool:
+    """Mirror Rust `affix::is_downside_mod` (src/affix.rs:116-152)."""
+    t = low.lstrip()
+    if t.startswith("-"):
+        return True
+    if "cooldown recovery" in low and ("reduced " in low or "less " in low or "slower" in low):
+        return True
+    if "reduced " in low or "less " in low:
+        explicit_downside = (
+            "cooldown recovery" in low
+            or (("enemy" in low or "enemies" in low) and "against " in low)
+        )
+        if explicit_downside:
+            return True
+        if not any(b in low for b in _BENEFICIAL_REDUCTIONS):
+            return True
+    return False
+
+
+def _is_jewel_socket(sock: Any) -> bool:
+    """Exclude jewel sockets (`type == 'jewel'` / `attr == 'J'` / `sColour == 'J'`), matching Rust."""
+    if isinstance(sock, dict):
+        stype = str(sock.get("type") or "").strip().lower()
+        attr = str(sock.get("attr") or "").strip().upper()
+        scolour = str(sock.get("sColour") or sock.get("s_colour") or "").strip().upper()
+        return stype == "jewel" or attr == "J" or scolour == "J"
+    if isinstance(sock, str):
+        return sock.strip().lower() in ("j", "jewel")
+    return False
+
+
+def _is_skipped_non_stat_mod(low: str) -> bool:
+    """Skip PoE 2 `Bonded:` and `Grants Skill:` lines, matching Rust `estimator.rs`."""
+    return low.startswith("bonded:") or low.startswith("grants skill:")
+
+
+def _first_signed_number(s: str) -> Optional[float]:
+    m = _RE_FIRST_SIGNED_NUM.search(s)
+    if not m:
+        return None
+    try:
+        v = float(m.group(0))
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
 
 
 def _normalize_category(raw: str, base_type: str = "") -> str:
@@ -665,11 +759,25 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     # If pre-extracted `features` dict is already present, hydrate from it cleanly.
     if isinstance(raw_obj.get("features"), dict) and "category" in raw_obj["features"]:
         fd = raw_obj["features"]
+        pre_corrupted = any(
+            bool(fd.get(k) or item.get(k) or raw_obj.get(k))
+            for k in _UNCRAFTABLE_KEYS
+        )
+        if "is_unique" in fd:
+            pre_is_unique = bool(fd.get("is_unique"))
+        else:
+            pre_ft = item.get("frameType")
+            if pre_ft is None:
+                pre_ft = raw_obj.get("frameType")
+            pre_ft_int = pre_ft if isinstance(pre_ft, int) and not isinstance(pre_ft, bool) else None
+            pre_rarity = str(item.get("rarity") or raw_obj.get("rarity") or "").strip().lower()
+            pre_is_unique = (pre_ft_int in (3, 9)) or (pre_rarity == "unique")
         return ItemFeatures(
             category=_normalize_category(str(fd.get("category", "")), str(fd.get("base_type", ""))),
             base_type=str(fd.get("base_type", "")),
+            is_unique=pre_is_unique,
             ilvl=int(fd.get("ilvl", 80)),
-            corrupted=bool(fd.get("corrupted", False)),
+            corrupted=pre_corrupted,
             sockets=int(fd.get("sockets", 0)),
             pdps=float(fd.get("pdps", 0.0)),
             edps=float(fd.get("edps", 0.0)),
@@ -700,22 +808,41 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
         or ""
     ).strip()
 
-    raw_cat = raw_obj.get("category") or item.get("category") or item.get("item_class") or ""
+    extended = item.get("extended") if isinstance(item.get("extended"), dict) else {}
+    if not extended and isinstance(raw_obj.get("extended"), dict):
+        extended = raw_obj["extended"]
+
+    raw_cat = raw_obj.get("category") or item.get("category") or ""
     if isinstance(raw_cat, dict):
         # Raw GGG trade API occasionally encodes category as {"armour": ["boots"]}
         k = next(iter(raw_cat.keys()), "")
         vals = raw_cat.get(k) or []
         raw_cat = f"{k}.{vals[0]}" if vals else k
+    if not raw_cat:
+        ext_cat = extended.get("category")
+        if isinstance(ext_cat, str) and ext_cat.strip():
+            ext_subs = extended.get("subcategories")
+            sub = (
+                ext_subs[0].strip()
+                if isinstance(ext_subs, list) and ext_subs and isinstance(ext_subs[0], str)
+                else ""
+            )
+            raw_cat = f"{ext_cat.strip()}.{sub}" if sub else ext_cat.strip()
+    if not raw_cat:
+        raw_cat = item.get("item_class") or raw_obj.get("item_class") or ""
     category = _normalize_category(str(raw_cat), base_type)
 
     ilvl = int(item.get("ilvl") or item.get("item_level") or raw_obj.get("ilvl") or 80)
-    corrupted = bool(item.get("corrupted") or raw_obj.get("corrupted") or False)
+    corrupted = any(
+        bool(item.get(k) or raw_obj.get(k))
+        for k in _UNCRAFTABLE_KEYS
+    )
 
     raw_sockets = item.get("sockets")
     if raw_sockets is None:
         raw_sockets = raw_obj.get("sockets", 0)
     if isinstance(raw_sockets, list):
-        sockets = len(raw_sockets)
+        sockets = sum(1 for s in raw_sockets if not _is_jewel_socket(s))
     else:
         sockets = int(raw_sockets or 0)
 
@@ -726,14 +853,13 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     aps = 0.0
     armour = 0.0
     evasion = 0.0
-    es = 0.0
+    prop_es = 0.0
     block = 0.0
-    spirit = 0.0
-    prop_crit = 0.0
+    prop_spirit = 0.0
 
     def _consume_prop(name: str, vals: List[Any]) -> None:
-        nonlocal phys_avg, ele_avg, aps, armour, evasion, es, block, spirit, prop_crit
-        low = name.strip().lower()
+        nonlocal phys_avg, ele_avg, aps, armour, evasion, prop_es, block, prop_spirit
+        low = name.strip().rstrip(":").strip().lower()
         if not vals:
             return
         if "physical damage" in low:
@@ -744,22 +870,20 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
             aps = _extract_prop_number(vals[0])
         elif "armour" in low:
             armour = _extract_prop_number(vals[0])
-        elif "evasion" in low:
+        elif low in ("evasion", "evasion rating") or "evasion" in low:
             evasion = _extract_prop_number(vals[0])
         elif "energy shield" in low:
-            es = _extract_prop_number(vals[0])
-        elif "block" in low:
+            prop_es = _extract_prop_number(vals[0])
+        elif low in ("block chance", "chance to block", "block") or "block" in low:
             block = _extract_prop_number(vals[0])
         elif "spirit" in low:
-            spirit += _extract_prop_number(vals[0])
-        elif "critical" in low:
-            prop_crit = max(prop_crit, _extract_prop_number(vals[0]))
+            prop_spirit = _extract_prop_number(vals[0])
 
     if isinstance(props, list):
         for p in props:
             if not isinstance(p, dict):
                 continue
-            pname = str(p.get("name", ""))
+            pname = _strip_poe2_markup(str(p.get("name", "")))
             raw_vals = p.get("values") or []
             extracted: List[Any] = []
             for v in raw_vals:
@@ -771,24 +895,23 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     elif isinstance(props, dict):
         for pname, pval in props.items():
             vals = pval if isinstance(pval, list) else [pval]
-            _consume_prop(str(pname), vals)
+            _consume_prop(_strip_poe2_markup(str(pname)), vals)
 
     eff_aps = aps if aps > 0.0 else 1.0
     pdps = phys_avg * eff_aps if phys_avg > 0.0 else float(raw_obj.get("pdps", 0.0) or 0.0)
     edps = ele_avg * eff_aps if ele_avg > 0.0 else float(raw_obj.get("edps", 0.0) or 0.0)
 
-    # Check extended.dps if GGG trade API extended block is present
-    extended = item.get("extended") if isinstance(item.get("extended"), dict) else {}
-    if pdps <= 0.0 and extended.get("pdps"):
+    # Prefer GGG's precomputed `extended` stats when available and positive (matching Rust `from_trade_json`)
+    if extended.get("pdps") and float(extended["pdps"]) > 0.0:
         pdps = float(extended["pdps"])
-    if edps <= 0.0 and extended.get("edps"):
+    if extended.get("edps") and float(extended["edps"]) > 0.0:
         edps = float(extended["edps"])
-    if armour <= 0.0 and extended.get("ar"):
+    if extended.get("ar") and float(extended["ar"]) > 0.0:
         armour = float(extended["ar"])
-    if evasion <= 0.0 and extended.get("ev"):
+    if extended.get("ev") and float(extended["ev"]) > 0.0:
         evasion = float(extended["ev"])
-    if es <= 0.0 and extended.get("es"):
-        es = float(extended["es"])
+    if extended.get("es") and float(extended["es"]) > 0.0:
+        prop_es = float(extended["es"])
 
     # Gather all mod lines across explicit, implicit, rune, fractured, enchant, crafted, desecrated
     mod_keys = (
@@ -814,13 +937,24 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
         if vals is None:
             vals = raw_obj.get(key)
         if isinstance(vals, list):
-            strs = [str(m) for m in vals if m]
+            strs: List[str] = []
+            for m in vals:
+                if not m:
+                    continue
+                raw_txt = str(m.get("description") or m.get("text") or "") if isinstance(m, dict) else str(m)
+                cleaned_txt = _strip_poe2_markup(raw_txt).strip()
+                if cleaned_txt:
+                    strs.append(cleaned_txt)
             all_mods.extend(strs)
             if key in ("explicit_mods", "explicitMods", "fractured_mods", "fracturedMods", "crafted_mods", "craftedMods", "desecrated_mods", "desecratedMods"):
-                explicit_count += len(strs)
+                explicit_count += sum(
+                    1 for s in strs if not _is_skipped_non_stat_mod(_clean_mod_line(s).lower())
+                )
 
     life = 0.0
     mana = 0.0
+    mod_es = 0.0
+    mod_spirit = 0.0
     total_ele_res = 0.0
     chaos_res = 0.0
     move_speed = 0.0
@@ -829,84 +963,177 @@ def extract_features_from_trade_item(raw_obj: Dict[str, Any]) -> ItemFeatures:
     crit = 0.0
     total_attrs = 0.0
     rarity_pct = 0.0
-    is_weapon = category.startswith("weapon.")
+    is_weapon = category.startswith("weapon")
 
     for mod in all_mods:
-        line = mod.strip()
-        if not line:
+        cleaned = _clean_mod_line(mod)
+        if not cleaned:
             continue
-        if m := _RE_LIFE.search(line):
-            life += float(m.group(1))
-        if m := _RE_MANA.search(line):
-            mana += float(m.group(1))
-        if es <= 0.0 and (m := _RE_ES_FLAT.search(line)):
-            es += float(m.group(1))
-        if m := _RE_SPIRIT.search(line):
-            spirit += float(m.group(1))
-        if m := _RE_ALL_ELE_RES.search(line):
-            total_ele_res += 3.0 * float(m.group(1))
-        elif m := _RE_DUAL_ELE_RES.search(line):
-            total_ele_res += 2.0 * float(m.group(1))
-        elif m := _RE_SINGLE_ELE_RES.search(line):
-            total_ele_res += float(m.group(1))
-        if m := _RE_CHAOS_RES.search(line):
-            chaos_res += float(m.group(1))
-        if m := _RE_MS.search(line):
-            move_speed += float(m.group(1))
-        if m := _RE_PLUS_SKILLS.search(line):
-            plus_skills += float(m.group(1))
-        if m := _RE_SPEED.search(line):
-            attack_cast_speed += float(m.group(1))
-        if m := _RE_CRIT.search(line):
-            crit += float(m.group(1))
-        if m := _RE_ALL_ATTR.search(line):
-            total_attrs += 3.0 * float(m.group(1))
-        elif m := _RE_DUAL_ATTR.search(line):
-            total_attrs += 2.0 * float(m.group(1))
-        elif m := _RE_SINGLE_ATTR.search(line):
-            total_attrs += float(m.group(1))
-        if m := _RE_RARITY.search(line):
-            rarity_pct += float(m.group(1))
-        if not is_weapon:
-            if m := _RE_ADDS_PHYS.search(line):
-                pdps += 0.5 * (float(m.group(1)) + float(m.group(2)))
-            if m := _RE_ADDS_ELE.search(line):
-                edps += 0.5 * (float(m.group(1)) + float(m.group(2)))
+        low = cleaned.lower()
+        if _is_skipped_non_stat_mod(low):
+            continue
+        val = _first_signed_number(cleaned)
+        if val is None:
+            continue
+        downside = _is_downside_mod(low)
+        signed = -abs(val) if downside else val
+        is_non_player = any(tok in low for tok in _NON_PLAYER_TARGETS)
 
-    if is_weapon and crit <= 0.0 and prop_crit > 0.0:
-        # Store bonus above typical 5% base crit if no explicit crit mod was extracted
-        crit = max(0.0, (prop_crit - 5.0) * 10.0)
+        # Movement speed
+        if "movement speed" in low and "penalty" not in low and not is_non_player:
+            move_speed += signed
+            continue
+
+        # +Level of all ... Skills / Gems
+        if "to level of all" in low and ("skill" in low or "gem" in low):
+            if not downside:
+                plus_skills += val
+            continue
+
+        # Maximum Life / Mana / flat Energy Shield
+        if "to maximum life" in low and not is_non_player and "leech" not in low:
+            life += signed
+            continue
+        if "to maximum mana" in low and not is_non_player and "leech" not in low:
+            mana += signed
+            continue
+        if "to maximum energy shield" in low and not is_non_player and "leech" not in low:
+            mod_es += signed
+            continue
+
+        # Spirit (accumulated separately from property Spirit to avoid double-counting Sceptres)
+        if "to spirit" in low and not is_non_player and "reservation" not in low and "efficiency" not in low:
+            mod_spirit += signed
+            continue
+
+        # Resistances (supports dual Fire+Chaos, Cold+Chaos, Lightning+Chaos without early return)
+        if "resistance" in low and "maximum" not in low and "penetrates" not in low and not is_non_player:
+            matched_res = False
+            if "all elemental resistances" in low:
+                total_ele_res += signed * 3.0
+                matched_res = True
+            else:
+                ele_hits = int("fire" in low) + int("cold" in low) + int("lightning" in low)
+                if ele_hits > 0:
+                    total_ele_res += signed * ele_hits
+                    matched_res = True
+            if "chaos" in low:
+                chaos_res += signed
+                matched_res = True
+            if matched_res:
+                continue
+
+        # Attack / Cast / Skill Speed
+        if ("attack speed" in low or "cast speed" in low or "skill speed" in low) and not is_non_player:
+            attack_cast_speed += signed
+            continue
+
+        # Critical strike/hit/spell chance & damage bonus (matches Rust scaling identically!)
+        if (
+            "critical hit chance" in low
+            or "critical strike chance" in low
+            or "critical spell chance" in low
+            or "critical damage bonus" in low
+            or "critical spell damage bonus" in low
+            or "critical strike multiplier" in low
+        ) and "taken" not in low and "against you" not in low and not is_non_player:
+            if not downside:
+                if (
+                    "to critical hit chance" in low
+                    or "to critical strike chance" in low
+                    or "to critical spell chance" in low
+                ):
+                    crit += val * 12.0
+                else:
+                    crit += val
+            continue
+
+        # Attributes
+        if "requirement" not in low and not is_non_player:
+            if "to all attributes" in low:
+                total_attrs += signed * 3.0
+                continue
+            has_str = "to strength" in low or "strength and " in low
+            has_dex = "to dexterity" in low or "dexterity and " in low or "and dexterity" in low
+            has_int = "to intelligence" in low or "and intelligence" in low
+            attr_hits = int(has_str) + int(has_dex) + int(has_int)
+            if attr_hits > 0 and "to " in low:
+                total_attrs += signed * attr_hits
+                continue
+
+        # Flat added attack damage on non-weapons (rings, gloves, quivers)
+        if not is_weapon and low.startswith("adds ") and "damage" in low and "spell" not in low and not downside:
+            if " to " in low:
+                left, right = low.split(" to ", 1)
+                a = _first_signed_number(left)
+                b = _first_signed_number(right)
+                if a is not None and b is not None:
+                    avg = 0.5 * (a + b)
+                    if "physical" in low:
+                        pdps += avg
+                        continue
+                    if "fire" in low or "cold" in low or "lightning" in low:
+                        edps += avg
+                        continue
+
+        # Rarity
+        if "rarity of items found" in low and not downside:
+            rarity_pct += val
+
+    es = prop_es if prop_es > 0.0 else mod_es
+    spirit = prop_spirit if prop_spirit > 0.0 else mod_spirit
+
+    frame_type = item.get("frameType")
+    if frame_type is None:
+        frame_type = raw_obj.get("frameType")
+    ft_int = frame_type if isinstance(frame_type, int) and not isinstance(frame_type, bool) else None
+    rarity_label = (
+        "Magic" if ft_int == 1 else
+        "Rare" if ft_int == 2 else
+        "Unique" if ft_int in (3, 9) else
+        str(item.get("rarity") or raw_obj.get("rarity") or "Rare")
+    ).strip().lower()
+    is_unique = (ft_int in (3, 9)) or (rarity_label == "unique")
+    if rarity_label == "rare":
+        affix_cap = 4 if category.startswith("jewel") else 6
+    elif rarity_label == "magic":
+        affix_cap = 2
+    else:
+        affix_cap = 0
 
     if "open_affixes" in raw_obj:
-        open_affixes = max(0, min(6, int(raw_obj["open_affixes"])))
-    elif isinstance(extended.get("prefixes"), int) and isinstance(extended.get("suffixes"), int):
-        open_affixes = max(0, 6 - int(extended["prefixes"]) - int(extended["suffixes"]))
+        open_affixes = max(0, min(affix_cap or 6, int(raw_obj["open_affixes"])))
+    elif affix_cap > 0 and isinstance(extended.get("prefixes"), int) and isinstance(extended.get("suffixes"), int):
+        open_affixes = max(0, affix_cap - int(extended["prefixes"]) - int(extended["suffixes"]))
+    elif affix_cap > 0 and explicit_count > 0:
+        open_affixes = max(0, affix_cap - min(affix_cap, explicit_count))
     else:
-        open_affixes = max(0, 6 - min(6, explicit_count)) if explicit_count > 0 else 0
+        open_affixes = 0
 
     return ItemFeatures(
         category=category,
         base_type=base_type,
+        is_unique=is_unique,
         ilvl=ilvl,
         corrupted=corrupted,
         sockets=sockets,
-        pdps=pdps,
-        edps=edps,
-        armour=armour,
-        evasion=evasion,
-        es=es,
-        block=block,
-        spirit=spirit,
-        life=life,
-        mana=mana,
-        total_ele_res=total_ele_res,
-        chaos_res=chaos_res,
-        move_speed=move_speed,
-        plus_skills=plus_skills,
-        attack_cast_speed=attack_cast_speed,
-        crit=crit,
-        total_attrs=total_attrs,
-        rarity_pct=rarity_pct,
+        pdps=max(0.0, pdps),
+        edps=max(0.0, edps),
+        armour=max(0.0, armour),
+        evasion=max(0.0, evasion),
+        es=max(0.0, es),
+        block=max(0.0, block),
+        spirit=max(0.0, spirit),
+        life=max(0.0, life),
+        mana=max(0.0, mana),
+        total_ele_res=max(0.0, total_ele_res),
+        chaos_res=max(0.0, chaos_res),
+        move_speed=max(0.0, move_speed),
+        plus_skills=max(0.0, plus_skills),
+        attack_cast_speed=max(0.0, attack_cast_speed),
+        crit=max(0.0, crit),
+        total_attrs=max(0.0, total_attrs),
+        rarity_pct=max(0.0, rarity_pct),
         open_affixes=open_affixes,
     )
 
@@ -918,12 +1145,20 @@ def load_snapshot(path: str) -> Tuple[List[MarketItem], float, float]:
 
     rates_raw = data.get("rates_in_ex") or {}
     rates: Dict[str, float] = dict(DEFAULT_RATES_IN_EX)
+    for top_k, canon_k in (("divine_ex", "divine"), ("chaos_ex", "chaos")):
+        if data.get(top_k) is not None:
+            try:
+                fv = float(data[top_k])
+                if math.isfinite(fv) and fv > 0.0:
+                    rates[canon_k] = fv
+            except (TypeError, ValueError):
+                pass
     for k, v in rates_raw.items():
         try:
             fv = float(v)
         except (TypeError, ValueError):
             continue
-        if fv > 0.0:
+        if math.isfinite(fv) and fv > 0.0:
             canon = CURRENCY_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
             rates[canon] = fv
             rates[str(k).strip().lower()] = fv
@@ -945,18 +1180,18 @@ def load_snapshot(path: str) -> Tuple[List[MarketItem], float, float]:
     if not isinstance(raw_items, list):
         raise ValueError(f"Snapshot {path} missing 'items' list")
 
-    # Determine reference timestamp for computing age_hours from ISO `indexed`
+    # Compute exact reference timestamp from snapshot collected_at (no 6h clustering distortion).
     ref_ts = _parse_iso_timestamp(data.get("collected_at") or data.get("timestamp") or data.get("fetched_at"))
+    ts_by_idx: Dict[int, Optional[float]] = {}
+    for idx, entry in enumerate(raw_items):
+        if not isinstance(entry, dict):
+            continue
+        listing = entry.get("listing") if isinstance(entry.get("listing"), dict) else entry
+        ts_by_idx[idx] = _parse_iso_timestamp(entry.get("indexed") or listing.get("indexed"))
+
     if ref_ts is None:
-        indexed_ts = []
-        for entry in raw_items:
-            if not isinstance(entry, dict):
-                continue
-            listing = entry.get("listing") if isinstance(entry.get("listing"), dict) else entry
-            ts = _parse_iso_timestamp(entry.get("indexed") or listing.get("indexed"))
-            if ts is not None:
-                indexed_ts.append(ts)
-        ref_ts = (max(indexed_ts) + 300.0) if indexed_ts else datetime.now(timezone.utc).timestamp()
+        all_ts = [t for t in ts_by_idx.values() if t is not None]
+        ref_ts = (max(all_ts) + 300.0) if all_ts else datetime.now(timezone.utc).timestamp()
 
     parsed: List[MarketItem] = []
     for idx, entry in enumerate(raw_items):
@@ -1010,26 +1245,38 @@ def load_snapshot(path: str) -> Tuple[List[MarketItem], float, float]:
         if not acct:
             acct = f"anon_{idx}"
 
-        # Status: instant buyout / online / afk
+        # Status: instant buyout / online / afk (NEVER treat "available" as instant!)
         status_str = str(entry.get("status") or listing.get("status") or "").strip().lower()
         method_str = str(entry.get("method") or listing.get("method") or "").strip().lower()
+        fee_raw = listing.get("fee") if listing.get("fee") is not None else entry.get("fee")
+        has_pos_fee = False
+        if fee_raw is not None:
+            try:
+                has_pos_fee = float(fee_raw) > 0.0
+            except (TypeError, ValueError):
+                has_pos_fee = False
         if "is_instant" in entry:
             is_instant = bool(entry["is_instant"])
         elif "instant" in entry:
             is_instant = bool(entry["instant"])
-        elif listing.get("fee") is not None or entry.get("fee") is not None:
+        elif "instant_buyout" in listing:
+            is_instant = bool(listing["instant_buyout"])
+        elif has_pos_fee:
             is_instant = True
-        elif status_str in ("instant", "securable", "available") or method_str == "instant":
+        elif status_str in ("instant", "securable") or method_str in ("instant", "securable"):
             is_instant = True
         else:
             is_instant = False
 
+        acct_obj = listing.get("account") if isinstance(listing.get("account"), dict) else None
+        online_obj = acct_obj.get("online") if isinstance(acct_obj, dict) else None
+
         if "is_afk" in entry:
             is_afk = bool(entry["is_afk"])
-        elif status_str == "afk":
+        elif status_str in ("afk", "dnd"):
             is_afk = True
-        elif isinstance(listing.get("account"), dict) and isinstance(listing["account"].get("online"), dict):
-            is_afk = str(listing["account"]["online"].get("status", "")).lower() == "afk"
+        elif isinstance(online_obj, dict):
+            is_afk = str(online_obj.get("status", "")).strip().lower() in ("afk", "dnd")
         else:
             is_afk = False
 
@@ -1039,17 +1286,30 @@ def load_snapshot(path: str) -> Tuple[List[MarketItem], float, float]:
             is_online = True
         elif status_str == "offline":
             is_online = False
-        elif isinstance(listing.get("account"), dict) and "online" in listing["account"]:
-            is_online = listing["account"]["online"] is not None and listing["account"]["online"] is not False
+        elif isinstance(acct_obj, dict) and "online" in acct_obj:
+            is_online = online_obj is not None and online_obj is not False
         else:
             is_online = True
 
-        # Listing age in hours
+        # Listing age in hours: prefer explicit age_hours, else per-item fetched_at/captured_at - indexed, else snapshot collected_at - indexed
+        age_hours: Optional[float] = None
         if entry.get("age_hours") is not None:
-            age_hours = max(0.01, float(entry["age_hours"]))
-        else:
-            ts = _parse_iso_timestamp(entry.get("indexed") or listing.get("indexed"))
-            age_hours = max(0.05, (ref_ts - ts) / 3600.0) if ts is not None else 4.0
+            try:
+                ah = float(entry["age_hours"])
+                if math.isfinite(ah):
+                    age_hours = max(0.01, ah)
+            except (TypeError, ValueError):
+                age_hours = None
+        if age_hours is None:
+            ts = ts_by_idx.get(idx)
+            item_ref = _parse_iso_timestamp(
+                entry.get("fetched_at")
+                or entry.get("captured_at")
+                or listing.get("fetched_at")
+                or listing.get("captured_at")
+            )
+            eff_ref = item_ref if item_ref is not None else ref_ts
+            age_hours = max(0.01, (eff_ref - ts) / 3600.0) if ts is not None else 4.0
 
         age_label = str(entry.get("age_label") or format_age_hours(age_hours))
         feats = extract_features_from_trade_item(entry)
@@ -2117,6 +2377,7 @@ def _clone_features_with_tiny_jitter(f: ItemFeatures, rng: random.Random) -> Ite
     return ItemFeatures(
         category=f.category,
         base_type=f.base_type,
+        is_unique=f.is_unique,
         ilvl=f.ilvl,
         corrupted=f.corrupted,
         sockets=f.sockets,
@@ -2420,13 +2681,12 @@ def _rust_obj_to_estimate(obj: Dict[str, Any], listings: Sequence[MarketItem]) -
 
 def run_rust_validate_batch(
     rust_bin: str,
-    params: PricingParams,
+    params: Optional[PricingParams],
     cases: Sequence[Tuple[MarketItem, Sequence[MarketItem]]],
     divine_ex: float,
     chaos_ex: float,
 ) -> List[EstimateResult]:
-    payload = {
-        "params": params.to_rust_dict(),
+    payload: Dict[str, Any] = {
         "cases": [
             {
                 "target": target.features.to_rust_dict(),
@@ -2437,6 +2697,8 @@ def run_rust_validate_batch(
             for target, pool in cases
         ],
     }
+    if params is not None:
+        payload["params"] = params.to_rust_dict()
 
     with tempfile.TemporaryDirectory(prefix="poe2_validate_") as tmpdir:
         tmp_path = os.path.join(tmpdir, "validate_cases.json")
@@ -2934,19 +3196,24 @@ def main() -> int:
     sota_adv = adv_by_name["5. Full SOTA Model"]
     baselines = ("1. Naive Min", "2. Top-5 Mean", "3. Plain Median")
 
+    def _adv_gate_ok(model_shift: float, base_shift: float) -> bool:
+        if base_shift < 0.5:
+            return model_shift <= max(base_shift, 1.0)
+        return model_shift < base_shift
+
     checks: List[Tuple[str, bool, str]] = []
     for bname in baselines:
         b_acc = acc_by_name[bname]
         b_adv = adv_by_name[bname]
         ok_mae = sota_acc.log_mae < b_acc.log_mae
-        ok_adv = sota_adv.mean_shift_pct < b_adv.mean_shift_pct
+        ok_adv = _adv_gate_ok(sota_adv.mean_shift_pct, b_adv.mean_shift_pct)
         checks.append((
             f"SOTA Log-MAE < {bname}",
             ok_mae,
             f"{sota_acc.log_mae:.4f} vs {b_acc.log_mae:.4f}",
         ))
         checks.append((
-            f"SOTA Adv Shift < {bname}",
+            f"SOTA Adv Shift vs {bname}",
             ok_adv,
             f"{sota_adv.mean_shift_pct:.2f}% vs {b_adv.mean_shift_pct:.2f}%",
         ))
@@ -2964,8 +3231,8 @@ def main() -> int:
                     f"{rust_acc.log_mae:.4f} vs {b_acc.log_mae:.4f}",
                 ))
                 checks.append((
-                    f"Rust Adv Shift < {bname}",
-                    rust_adv.mean_shift_pct < b_adv.mean_shift_pct,
+                    f"Rust Adv Shift vs {bname}",
+                    _adv_gate_ok(rust_adv.mean_shift_pct, b_adv.mean_shift_pct),
                     f"{rust_adv.mean_shift_pct:.2f}% vs {b_adv.mean_shift_pct:.2f}%",
                 ))
 

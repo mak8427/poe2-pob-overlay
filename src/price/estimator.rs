@@ -3,7 +3,11 @@ use crate::pob::parse_item_header;
 use crate::types::{ComparableListing, PriceBucket};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+const METRIC_KNN_MODEL_JSON: &str = include_str!("../../assets/pricing/metric_knn_v051.json");
+const N_NONLINEAR_FEATS: usize = 46;
 
 /// Live exchange rates normalized into Exalted Orbs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,7 +31,7 @@ pub fn format_price_ex(ex: f64, div_rate: f64) -> String {
     if !ex.is_finite() || ex <= 0.0 {
         return "0 Ex".to_string();
     }
-    if div_rate.is_finite() && div_rate > 1.0 && ex >= div_rate * 0.95 {
+    if div_rate.is_finite() && div_rate > 1.0 && ex >= div_rate {
         let div = ex / div_rate;
         if div >= 100.0 {
             format!("{div:.0} Div")
@@ -173,8 +177,13 @@ pub fn map_item_class_to_category(item_class: &str) -> &'static str {
 pub struct ItemFeatures {
     pub category: String,
     pub base_type: String,
+    pub is_unique: bool,
     pub ilvl: i64,
     pub corrupted: bool,
+    #[serde(default)]
+    pub mirrored: bool,
+    #[serde(default)]
+    pub sanctified: bool,
     pub sockets: i64,
     pub pdps: f64,
     pub edps: f64,
@@ -214,6 +223,11 @@ enum ItemArchetype {
 }
 
 impl ItemFeatures {
+    /// Returns `true` for any uncraftable item state (`Corrupted`, `Mirrored`, or `Sanctified`).
+    pub fn is_uncraftable(&self) -> bool {
+        self.corrupted || self.mirrored || self.sanctified
+    }
+
     /// Extracts normalized features from raw PoE 2 clipboard item text.
     pub fn from_clipboard(raw: &str) -> Self {
         let hdr = parse_item_header(raw);
@@ -227,17 +241,22 @@ impl ItemFeatures {
         let mut feat = Self {
             category,
             base_type,
+            is_unique: hdr.rarity.eq_ignore_ascii_case("unique")
+                || hdr.rarity.eq_ignore_ascii_case("relic"),
             ..Default::default()
         };
 
         let mut prop_spirit = 0.0f64;
         let mut mod_spirit = 0.0f64;
+        let mut prop_es = 0.0f64;
+        let mut mod_es = 0.0f64;
         let mut phys_avg = 0.0f64;
         let mut ele_avg = 0.0f64;
         let mut aps = 0.0f64;
         let mut explicit_mod_count = 0usize;
         let mut adv_block_count = 0usize;
         let mut in_flavor_or_note = false;
+        let mut unidentified = false;
 
         let sections: Vec<Vec<&str>> = raw
             .split("--------")
@@ -255,12 +274,16 @@ impl ItemFeatures {
             if sec_idx == 0 {
                 continue;
             }
-            // Skip pure unique flavor-text block (lines enclosed in quotes or long prose with no digits)
-            if hdr.rarity.eq_ignore_ascii_case("unique")
+            // Skip pure unique flavor-text block (prose with no digits), but NEVER skip
+            // `Sockets:` sections (e.g. `Sockets: S S` has no digits!) or item status flags.
+            if feat.is_unique
                 && sec.iter().all(|l| {
                     !l.chars().any(|c| c.is_ascii_digit())
+                        && !l.to_ascii_lowercase().starts_with("sockets:")
                         && !l.eq_ignore_ascii_case("corrupted")
                         && !l.eq_ignore_ascii_case("twice corrupted")
+                        && !l.eq_ignore_ascii_case("mirrored")
+                        && !l.eq_ignore_ascii_case("sanctified")
                 })
             {
                 continue;
@@ -284,79 +307,96 @@ impl ItemFeatures {
                     feat.corrupted = true;
                     continue;
                 }
-                if line.starts_with("Note:") {
-                    in_flavor_or_note = true;
+                if line.eq_ignore_ascii_case("mirrored") {
+                    feat.mirrored = true;
                     continue;
                 }
-                if let Some(rest) = line.strip_prefix("Item Level:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.ilvl = v.round() as i64;
+                if line.eq_ignore_ascii_case("sanctified") {
+                    feat.sanctified = true;
+                    continue;
+                }
+                if line.eq_ignore_ascii_case("unidentified") {
+                    unidentified = true;
+                    continue;
+                }
+                if let Some((prop_key, rest)) = line.split_once(':') {
+                    match prop_key.trim().to_ascii_lowercase().as_str() {
+                        "note" => {
+                            in_flavor_or_note = true;
+                            continue;
+                        }
+                        "item level" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.ilvl = v.round() as i64;
+                            }
+                            continue;
+                        }
+                        "sockets" => {
+                            // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens;
+                            // ignore 'J' jewel sockets (matching `pob::item_parse`).
+                            let sa_count = rest
+                                .split(|c: char| c.is_whitespace() || c == '-')
+                                .filter(|tok| matches!(*tok, "S" | "A"))
+                                .count() as i64;
+                            feat.sockets = feat.sockets.max(sa_count);
+                            continue;
+                        }
+                        "armour" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.armour = v;
+                            }
+                            continue;
+                        }
+                        "evasion rating" | "evasion" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.evasion = v;
+                            }
+                            continue;
+                        }
+                        "energy shield" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                prop_es = v;
+                            }
+                            continue;
+                        }
+                        "block chance" | "chance to block" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                feat.block = v;
+                            }
+                            continue;
+                        }
+                        "spirit" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                prop_spirit = v;
+                            }
+                            continue;
+                        }
+                        "physical damage" => {
+                            phys_avg += parse_damage_ranges_avg(rest);
+                            continue;
+                        }
+                        "elemental damage"
+                        | "fire damage"
+                        | "cold damage"
+                        | "lightning damage" => {
+                            ele_avg += parse_damage_ranges_avg(rest);
+                            continue;
+                        }
+                        "attacks per second" => {
+                            if let Some(v) = parse_leading_number(rest) {
+                                aps = v;
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Sockets:") {
-                    let s_count = rest.chars().filter(|&c| c == 'S').count() as i64;
-                    let tok_count = rest.split_whitespace().count() as i64;
-                    feat.sockets = feat
-                        .sockets
-                        .max(if s_count > 0 { s_count } else { tok_count });
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Armour:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.armour = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Evasion Rating:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.evasion = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Energy Shield:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.es = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line
-                    .strip_prefix("Block chance:")
-                    .or_else(|| line.strip_prefix("Chance to Block:"))
-                {
-                    if let Some(v) = parse_leading_number(rest) {
-                        feat.block = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Spirit:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        prop_spirit = v;
-                    }
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Physical Damage:") {
-                    phys_avg += parse_damage_ranges_avg(rest);
-                    continue;
-                }
-                if let Some(rest) = line
-                    .strip_prefix("Elemental Damage:")
-                    .or_else(|| line.strip_prefix("Fire Damage:"))
-                    .or_else(|| line.strip_prefix("Cold Damage:"))
-                    .or_else(|| line.strip_prefix("Lightning Damage:"))
-                {
-                    ele_avg += parse_damage_ranges_avg(rest);
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("Attacks per Second:") {
-                    if let Some(v) = parse_leading_number(rest) {
-                        aps = v;
-                    }
-                    continue;
                 }
 
                 if in_flavor_or_note || is_property_line(line) || line == hdr.name || line == hdr.base
                 {
+                    continue;
+                }
+                if is_ignored_special_mod(line) {
                     continue;
                 }
 
@@ -366,7 +406,7 @@ impl ItemFeatures {
                 if !is_non_explicit {
                     explicit_mod_count += 1;
                 }
-                accumulate_mod_line(&mut feat, line, &mut mod_spirit);
+                accumulate_mod_line(&mut feat, line, &mut mod_spirit, &mut mod_es);
             }
         }
 
@@ -377,6 +417,7 @@ impl ItemFeatures {
         if ele_avg > 0.0 {
             feat.edps = ele_avg * effective_aps;
         }
+        feat.es = if prop_es > 0.0 { prop_es } else { mod_es };
         feat.spirit = if prop_spirit > 0.0 {
             prop_spirit
         } else {
@@ -384,13 +425,15 @@ impl ItemFeatures {
         };
 
         let affix_cap = affix_cap_for(&hdr.rarity, &feat.category);
-        if affix_cap > 0 {
+        if affix_cap > 0 && !unidentified {
             let used = if adv_block_count > 0 {
                 adv_block_count
             } else {
                 explicit_mod_count
             };
-            feat.open_affixes = affix_cap.saturating_sub(used) as f64;
+            if used > 0 {
+                feat.open_affixes = affix_cap.saturating_sub(used) as f64;
+            }
         }
 
         feat.clamp_non_negative();
@@ -411,36 +454,71 @@ impl ItemFeatures {
         let corrupted = item
             .get("corrupted")
             .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("doubleCorrupted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let mirrored = item
+            .get("duplicated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || item
+                .get("mirrored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let sanctified = item
+            .get("sanctified")
+            .and_then(Value::as_bool)
             .unwrap_or(false);
         let sockets = item
             .get("sockets")
             .and_then(Value::as_array)
-            .map_or(0, |a| a.len() as i64);
+            .map_or(0, |arr| {
+                arr.iter()
+                    .filter(|s| !is_jewel_socket_json(s))
+                    .count() as i64
+            });
 
         let category = extract_trade_json_category(item, fallback_category);
+        let frame_type = item.get("frameType").and_then(Value::as_u64);
+        let is_unique = matches!(frame_type, Some(3 | 9))
+            || item
+                .get("rarity")
+                .and_then(Value::as_str)
+                .is_some_and(|r| {
+                    r.eq_ignore_ascii_case("unique") || r.eq_ignore_ascii_case("relic")
+                });
 
         let mut feat = Self {
             category,
             base_type,
+            is_unique,
             ilvl,
             corrupted,
+            mirrored,
+            sanctified,
             sockets,
             ..Default::default()
         };
 
         let mut prop_spirit = 0.0f64;
         let mut mod_spirit = 0.0f64;
+        let mut prop_es = 0.0f64;
+        let mut mod_es = 0.0f64;
         let mut phys_avg = 0.0f64;
         let mut ele_avg = 0.0f64;
         let mut aps = 0.0f64;
 
         if let Some(props) = item.get("properties").and_then(Value::as_array) {
             for prop in props {
-                let name = prop
+                let raw_name = prop
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
+                let clean_name = strip_bracket_markup(raw_name);
+                let name_low = clean_name.trim().to_ascii_lowercase();
                 let values = prop.get("values").and_then(Value::as_array);
                 let first_val = values
                     .and_then(|arr| arr.first())
@@ -449,33 +527,33 @@ impl ItemFeatures {
                     .and_then(Value::as_str)
                     .unwrap_or("");
 
-                match name {
-                    "Armour" => {
+                match name_low.as_str() {
+                    "armour" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             feat.armour = v;
                         }
                     }
-                    "Evasion Rating" => {
+                    "evasion rating" | "evasion" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             feat.evasion = v;
                         }
                     }
-                    "Energy Shield" => {
+                    "energy shield" => {
                         if let Some(v) = parse_leading_number(first_val) {
-                            feat.es = v;
+                            prop_es = v;
                         }
                     }
-                    "Block chance" | "Chance to Block" => {
+                    "block chance" | "chance to block" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             feat.block = v;
                         }
                     }
-                    "Spirit" => {
+                    "spirit" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             prop_spirit = v;
                         }
                     }
-                    "Physical Damage" => {
+                    "physical damage" => {
                         if let Some(arr) = values {
                             for pair in arr {
                                 if let Some(s) = pair
@@ -488,7 +566,7 @@ impl ItemFeatures {
                             }
                         }
                     }
-                    "Elemental Damage" | "Fire Damage" | "Cold Damage" | "Lightning Damage" => {
+                    "elemental damage" | "fire damage" | "cold damage" | "lightning damage" => {
                         if let Some(arr) = values {
                             for pair in arr {
                                 if let Some(s) = pair
@@ -501,7 +579,7 @@ impl ItemFeatures {
                             }
                         }
                     }
-                    "Attacks per Second" => {
+                    "attacks per second" => {
                         if let Some(v) = parse_leading_number(first_val) {
                             aps = v;
                         }
@@ -536,7 +614,7 @@ impl ItemFeatures {
             if let Some(v) = ext.get("es").and_then(Value::as_f64)
                 && v > 0.0
             {
-                feat.es = v;
+                prop_es = v;
             }
         }
 
@@ -559,35 +637,63 @@ impl ItemFeatures {
             "desecratedMods",
         ] {
             if let Some(arr) = item.get(key).and_then(Value::as_array) {
-                if matches!(
+                let is_explicit_key = matches!(
                     key,
                     "explicitMods" | "fracturedMods" | "craftedMods" | "desecratedMods"
-                ) {
-                    explicit_count += arr.len();
-                }
+                );
                 for m in arr {
-                    if let Some(line) = m.as_str() {
-                        accumulate_mod_line(&mut feat, line, &mut mod_spirit);
+                    let mod_str = m
+                        .as_str()
+                        .or_else(|| m.get("description").and_then(Value::as_str))
+                        .or_else(|| m.get("text").and_then(Value::as_str));
+                    if let Some(line) = mod_str {
+                        if is_ignored_special_mod(line) {
+                            continue;
+                        }
+                        if is_explicit_key {
+                            explicit_count += 1;
+                        }
+                        accumulate_mod_line(&mut feat, line, &mut mod_spirit, &mut mod_es);
                     }
                 }
             }
         }
 
+        feat.es = if prop_es > 0.0 { prop_es } else { mod_es };
         feat.spirit = if prop_spirit > 0.0 {
             prop_spirit
         } else {
             mod_spirit
         };
 
-        let rarity_label = match item.get("frameType").and_then(Value::as_u64) {
+        let rarity_label = match frame_type {
             Some(1) => "Magic",
             Some(2) => "Rare",
-            Some(3) => "Unique",
+            Some(3 | 9) => "Unique",
             _ => item.get("rarity").and_then(Value::as_str).unwrap_or(""),
         };
+        let identified = item
+            .get("identified")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let affix_cap = affix_cap_for(rarity_label, &feat.category);
-        if affix_cap > 0 {
-            feat.open_affixes = affix_cap.saturating_sub(explicit_count) as f64;
+        if affix_cap > 0 && identified && explicit_count > 0 {
+            let ext_prefixes = item
+                .get("extended")
+                .and_then(|e| e.get("prefixes"))
+                .and_then(Value::as_u64);
+            let ext_suffixes = item
+                .get("extended")
+                .and_then(|e| e.get("suffixes"))
+                .and_then(Value::as_u64);
+            if let (Some(p), Some(s)) = (ext_prefixes, ext_suffixes) {
+                let used = p.saturating_add(s) as usize;
+                feat.open_affixes = affix_cap.saturating_sub(used) as f64;
+            } else {
+                feat.open_affixes = affix_cap.saturating_sub(explicit_count) as f64;
+            }
+        } else {
+            feat.open_affixes = 0.0;
         }
 
         feat.clamp_non_negative();
@@ -595,24 +701,24 @@ impl ItemFeatures {
     }
 
     fn clamp_non_negative(&mut self) {
-        self.pdps = self.pdps.max(0.0);
-        self.edps = self.edps.max(0.0);
-        self.armour = self.armour.max(0.0);
-        self.evasion = self.evasion.max(0.0);
-        self.es = self.es.max(0.0);
-        self.block = self.block.max(0.0);
-        self.spirit = self.spirit.max(0.0);
-        self.life = self.life.max(0.0);
-        self.mana = self.mana.max(0.0);
-        self.total_ele_res = self.total_ele_res.max(0.0);
-        self.chaos_res = self.chaos_res.max(0.0);
-        self.move_speed = self.move_speed.max(0.0);
-        self.plus_skills = self.plus_skills.max(0.0);
-        self.attack_cast_speed = self.attack_cast_speed.max(0.0);
-        self.crit = self.crit.max(0.0);
-        self.total_attrs = self.total_attrs.max(0.0);
-        self.rarity_pct = self.rarity_pct.max(0.0);
-        self.open_affixes = self.open_affixes.max(0.0);
+        self.pdps = non_neg_finite(self.pdps);
+        self.edps = non_neg_finite(self.edps);
+        self.armour = non_neg_finite(self.armour);
+        self.evasion = non_neg_finite(self.evasion);
+        self.es = non_neg_finite(self.es);
+        self.block = non_neg_finite(self.block);
+        self.spirit = non_neg_finite(self.spirit);
+        self.life = non_neg_finite(self.life);
+        self.mana = non_neg_finite(self.mana);
+        self.total_ele_res = non_neg_finite(self.total_ele_res);
+        self.chaos_res = non_neg_finite(self.chaos_res);
+        self.move_speed = non_neg_finite(self.move_speed);
+        self.plus_skills = non_neg_finite(self.plus_skills);
+        self.attack_cast_speed = non_neg_finite(self.attack_cast_speed);
+        self.crit = non_neg_finite(self.crit);
+        self.total_attrs = non_neg_finite(self.total_attrs);
+        self.rarity_pct = non_neg_finite(self.rarity_pct);
+        self.open_affixes = non_neg_finite(self.open_affixes);
     }
 
     fn archetype(&self) -> ItemArchetype {
@@ -864,8 +970,8 @@ impl ItemFeatures {
                 active_w += weight;
             }
         }
-        // Mild structural penalty for corrupted mismatch or base-type mismatch on defense/weapon bases
-        if self.corrupted != other.corrupted {
+        // Mild structural penalty for uncraftable mismatch or base-type mismatch on defense/weapon bases
+        if self.is_uncraftable() != other.is_uncraftable() {
             sq_sum += 0.25;
             active_w += 0.5;
         }
@@ -886,6 +992,88 @@ impl ItemFeatures {
 
         let denom = active_w.max(4.0);
         (sq_sum / denom).sqrt()
+    }
+
+    /// Pure-arithmetic 46-dimensional nonlinear PoE 2 feature vector matching
+    /// `tests/train_pricing_model.py::extract_nonlinear_features` bit-for-bit.
+    pub fn nonlinear_features(&self) -> [f64; N_NONLINEAR_FEATS] {
+        let ilvl_a = ((self.ilvl as f64) - 65.0).max(0.0);
+        let ilvl_ge81 = if self.ilvl >= 81 { 1.0 } else { 0.0 };
+        let sock = self.sockets.max(0) as f64;
+        let sock_ge2 = if self.sockets >= 2 { 1.0 } else { 0.0 };
+        let pdps = non_neg_finite(self.pdps);
+        let edps = non_neg_finite(self.edps);
+        let arm = non_neg_finite(self.armour);
+        let eva = non_neg_finite(self.evasion);
+        let es = non_neg_finite(self.es);
+        let blk = non_neg_finite(self.block);
+        let blk_a = (blk - 20.0).max(0.0);
+        let spi = non_neg_finite(self.spirit);
+        let life = non_neg_finite(self.life);
+        let mana = non_neg_finite(self.mana);
+        let eres = non_neg_finite(self.total_ele_res);
+        let cres = non_neg_finite(self.chaos_res);
+        let ms = non_neg_finite(self.move_speed);
+        let skl = non_neg_finite(self.plus_skills);
+        let spd = non_neg_finite(self.attack_cast_speed);
+        let crit = non_neg_finite(self.crit);
+        let attrs = non_neg_finite(self.total_attrs);
+        let rar = non_neg_finite(self.rarity_pct);
+        let open_af = non_neg_finite(self.open_affixes);
+        let full6 = if open_af <= 0.5 { 1.0 } else { 0.0 };
+        let corr = if self.is_uncraftable() { 1.0 } else { 0.0 };
+        let qual = non_neg_finite(self.quality_score());
+        let blk_19 = (blk - 19.0).max(0.0);
+
+        [
+            ilvl_a / 20.0,
+            ilvl_ge81,
+            sock,
+            sock_ge2,
+            pdps.ln_1p(),
+            edps.ln_1p(),
+            arm.ln_1p(),
+            eva.ln_1p(),
+            es.ln_1p(),
+            blk_a / 15.0,
+            spi / 45.0,
+            life / 100.0,
+            mana.ln_1p(),
+            eres / 90.0,
+            cres / 30.0,
+            ms / 30.0,
+            skl,
+            spd / 15.0,
+            crit / 35.0,
+            attrs / 50.0,
+            rar / 30.0,
+            open_af,
+            full6,
+            corr,
+            pdps / 350.0,
+            edps / 250.0,
+            (arm + eva) / 800.0,
+            es / 300.0,
+            // Nonlinear pairwise & 3-way synergies (18)
+            (ms / 30.0) * (life / 85.0),
+            (ms / 30.0) * (eres / 90.0),
+            (ms / 30.0) * (life / 85.0) * (eres / 95.0),
+            (if ms >= 30.0 { 1.0 } else { 0.0 }) * (cres / 25.0),
+            (life / 85.0) * (eres / 95.0),
+            (life / 85.0) * (cres / 30.0),
+            (rar / 30.0) * (eres / 95.0),
+            (pdps / 350.0) * (1.0 + 0.5 * skl),
+            (pdps / 350.0) * (crit / 40.0),
+            (edps / 250.0) * (spd / 20.0),
+            (arm / 500.0) * (blk_19 / 15.0),
+            (arm / 550.0) * (blk_19 / 15.0) * (life / 100.0),
+            (spi / 45.0) * skl,
+            (spi / 45.0) * (es / 500.0 + life / 130.0),
+            (skl / 2.0) * (crit / 40.0),
+            (ilvl_a / 20.0) * qual,
+            sock * (1.0 + 0.5 * skl),
+            qual,
+        ]
     }
 
     /// Concise one-line stat summary for display in comparable listing rows.
@@ -959,6 +1147,10 @@ impl ItemFeatures {
         }
         if self.corrupted && parts.len() < 5 {
             parts.push("Corrupted".to_string());
+        } else if self.mirrored && parts.len() < 5 {
+            parts.push("Mirrored".to_string());
+        } else if self.sanctified && parts.len() < 5 {
+            parts.push("Sanctified".to_string());
         }
         if parts.is_empty() {
             if !self.base_type.is_empty() {
@@ -1052,12 +1244,256 @@ struct DedupEntry {
     rejected_reason: Option<String>,
 }
 
-/// Runs the deterministic 5-stage SOTA robust market valuation pipeline:
+// =============================================================================
+// Zero-Dependency Embedded Learned-Huber-Metric k-NN + Split-CQR Model (v0.5.1)
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+struct CompactCategoryPayload {
+    b: f64,
+    s: f64,
+    d: f64,
+    #[serde(default)]
+    m: Option<u64>,
+    #[serde(default)]
+    w: Vec<(usize, f64)>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactMetricModelPayload {
+    #[serde(default)]
+    v: u32,
+    #[serde(default)]
+    split: String,
+    #[serde(default = "default_ref_divine_ex")]
+    ref_divine_ex: f64,
+    #[serde(default)]
+    age_lambda: f64,
+    #[serde(default)]
+    beta_age: f64,
+    p: Vec<f64>,
+    sd: Vec<f64>,
+    g: CompactCategoryPayload,
+    #[serde(default)]
+    c: HashMap<String, CompactCategoryPayload>,
+}
+
+fn default_ref_divine_ex() -> f64 {
+    100.0
+}
+
+#[derive(Debug, Clone)]
+struct CategoryMetricModel {
+    intercept: f64,
+    beta_raw: [f64; N_NONLINEAR_FEATS],
+    metric_raw: [f64; N_NONLINEAR_FEATS],
+    metric_denom: f64,
+    sigma_res: f64,
+}
+
+impl CategoryMetricModel {
+    fn score(&self, x: &[f64; N_NONLINEAR_FEATS]) -> f64 {
+        let mut s = self.intercept;
+        for (&xk, &bk) in x.iter().zip(self.beta_raw.iter()) {
+            s += xk * bk;
+        }
+        s
+    }
+
+    fn mahal_d2(&self, a: &[f64; N_NONLINEAR_FEATS], b: &[f64; N_NONLINEAR_FEATS]) -> f64 {
+        let mut acc = 0.0f64;
+        for k in 0..N_NONLINEAR_FEATS {
+            let diff = a[k] - b[k];
+            acc += diff * diff * self.metric_raw[k];
+        }
+        acc / self.metric_denom
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LearnedMetricModel {
+    #[allow(dead_code)]
+    version: u32,
+    #[allow(dead_code)]
+    split: String,
+    ref_divine_ex: f64,
+    #[allow(dead_code)]
+    age_lambda: f64,
+    #[allow(dead_code)]
+    beta_age: f64,
+    sim_sigma: f64,
+    prior_c: f64,
+    ts_shrink: f64,
+    iqr_blend: f64,
+    cqr_margin: f64,
+    kappa_shift: f64,
+    global: CategoryMetricModel,
+    categories: HashMap<String, CategoryMetricModel>,
+}
+
+impl LearnedMetricModel {
+    fn parse_json(raw: &str) -> Option<Self> {
+        let payload: CompactMetricModelPayload = serde_json::from_str(raw).ok()?;
+        if payload.sd.len() != N_NONLINEAR_FEATS || payload.p.len() < 5 {
+            return None;
+        }
+        let all_feats_mask: u64 = (1u64 << N_NONLINEAR_FEATS) - 1;
+        let mut g_std = [1.0f64; N_NONLINEAR_FEATS];
+        for (k, &v) in payload.sd.iter().enumerate() {
+            g_std[k] = if v.is_finite() && v > 1e-6 { v } else { 1.0 };
+        }
+
+        let mut g_beta = [0.0f64; N_NONLINEAR_FEATS];
+        for &(k, val) in &payload.g.w {
+            if k < N_NONLINEAR_FEATS && val.is_finite() {
+                g_beta[k] = val;
+            }
+        }
+        let g_mask = payload.g.m.unwrap_or(all_feats_mask);
+        let mut g_metric = [0.0f64; N_NONLINEAR_FEATS];
+        let mut g_denom_calc = 0.0f64;
+        for k in 0..N_NONLINEAR_FEATS {
+            if ((g_mask >> k) & 1) != 0 {
+                g_metric[k] = g_beta[k].abs() / g_std[k];
+                g_denom_calc += g_beta[k].abs() * g_std[k];
+            }
+        }
+        let g_metric_denom = if g_denom_calc.is_finite() && g_denom_calc > 1e-6 {
+            g_denom_calc
+        } else if payload.g.d.is_finite() && payload.g.d > 1e-6 {
+            payload.g.d
+        } else {
+            1.0
+        };
+        let global = CategoryMetricModel {
+            intercept: if payload.g.b.is_finite() { payload.g.b } else { 0.0 },
+            beta_raw: g_beta,
+            metric_raw: g_metric,
+            metric_denom: g_metric_denom,
+            sigma_res: if payload.g.s.is_finite() && payload.g.s > 0.15 {
+                payload.g.s
+            } else {
+                1.0
+            },
+        };
+
+        let mut categories = HashMap::with_capacity(payload.c.len());
+        for (cat, cp) in payload.c {
+            let mut c_beta = g_beta;
+            for &(k, dv) in &cp.w {
+                if k < N_NONLINEAR_FEATS && dv.is_finite() {
+                    c_beta[k] += dv;
+                }
+            }
+            let c_mask = cp.m.unwrap_or(all_feats_mask);
+            let mut c_metric = [0.0f64; N_NONLINEAR_FEATS];
+            let mut c_denom_calc = 0.0f64;
+            for k in 0..N_NONLINEAR_FEATS {
+                if ((c_mask >> k) & 1) != 0 {
+                    c_metric[k] = c_beta[k].abs() / g_std[k];
+                    c_denom_calc += c_beta[k].abs() * g_std[k];
+                }
+            }
+            let (final_metric, final_denom) = if c_denom_calc.is_finite() && c_denom_calc > 1e-6 {
+                (c_metric, c_denom_calc)
+            } else {
+                (global.metric_raw, global.metric_denom)
+            };
+            categories.insert(
+                normalize_category_key(&cat),
+                CategoryMetricModel {
+                    intercept: if cp.b.is_finite() { cp.b } else { global.intercept },
+                    beta_raw: c_beta,
+                    metric_raw: final_metric,
+                    metric_denom: final_denom,
+                    sigma_res: if cp.s.is_finite() && cp.s > 0.15 {
+                        cp.s
+                    } else {
+                        global.sigma_res
+                    },
+                },
+            );
+        }
+
+        let ref_divine_ex = if payload.ref_divine_ex.is_finite() && payload.ref_divine_ex > 1.0 {
+            payload.ref_divine_ex
+        } else {
+            100.0
+        };
+        let sim_sigma = payload.p[0].clamp(0.25, 3.0);
+        let prior_c = payload.p[1].clamp(1.0, 60.0);
+        let ts_shrink = payload.p[2].clamp(0.0, 0.65);
+        let iqr_blend = payload.p[3].clamp(0.15, 0.85);
+        let cqr_margin = payload.p[4].clamp(-0.35, 1.25);
+        let kappa_shift = payload.p.get(5).copied().unwrap_or(2.8).clamp(0.0, 12.0);
+
+        Some(Self {
+            version: payload.v,
+            split: payload.split,
+            ref_divine_ex,
+            age_lambda: payload.age_lambda,
+            beta_age: payload.beta_age,
+            sim_sigma,
+            prior_c,
+            ts_shrink,
+            iqr_blend,
+            cqr_margin,
+            kappa_shift,
+            global,
+            categories,
+        })
+    }
+
+    fn category_model(&self, category: &str) -> &CategoryMetricModel {
+        let key = normalize_category_key(category);
+        if let Some(m) = self.categories.get(&key) {
+            return m;
+        }
+        if key == "armour.buckler"
+            && let Some(m) = self.categories.get("armour.shield")
+        {
+            return m;
+        }
+        &self.global
+    }
+}
+
+fn normalize_category_key(category: &str) -> String {
+    let low = category.trim().to_lowercase();
+    if low == "weapon.quarterstaff" {
+        "weapon.warstaff".to_string()
+    } else {
+        low
+    }
+}
+
+fn non_neg_finite(v: f64) -> f64 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn clean_age_hours(age_hours: f64, cap: f64) -> f64 {
+    if age_hours.is_finite() {
+        age_hours.clamp(0.0, cap)
+    } else {
+        4.0f64.min(cap)
+    }
+}
+
+fn learned_metric_model() -> Option<&'static LearnedMetricModel> {
+    static MODEL: OnceLock<Option<LearnedMetricModel>> = OnceLock::new();
+    MODEL
+        .get_or_init(|| LearnedMetricModel::parse_json(METRIC_KNN_MODEL_JSON))
+        .as_ref()
+}
+
+/// Runs the deterministic 6-stage SOTA robust market valuation pipeline (v0.5.1):
 /// 1. Account deduplication (1 vote per `seller_hash`, median price, instant preserved)
-/// 2. Preliminary log-median + asymmetric stale/AFK lowball price-fixer rejection
-/// 3. Log-space MAD outlier rejection (50% breakdown point)
-/// 4. Multi-factor similarity × binding × survival weighting
-/// 5. Weighted log-quantiles (`q25`/`q50`/`q75`) + monotonic clamped Theil-Sen local hedonic adjustment
+/// 2. Learned-hedonic residualized binding anchor & asymmetric stale/AFK/spam fixer killer
+/// 3. Skew-guarded 2-pass asymmetric Log-MAD with unbloated one-sided half-MAD protection
+/// 4. Bounded-influence diagonal Mahalanobis RBF kernel × binding × survival weighting
+///    with tight single-comp concentration cap
+/// 5. Core-trimmed `[10%, 80%]` residual Theil-Sen + cross-league Divine-normalized
+///    precision-adaptive Empirical-Bayes fusion + locally-scaled Split-CQR `[Q25, Q75]`
 /// 6. 6-bucket price histogram + calibrated `N_eff` / log-IQR confidence score
 pub fn estimate_market_price(
     target: &ItemFeatures,
@@ -1103,12 +1539,20 @@ pub fn estimate_market_price(
         deduped_max_per_seller = deduped_max_per_seller.max(group_len);
         deduped_total += group_len.saturating_sub(1);
 
-        let any_instant = group.iter().any(|(_, l)| l.is_instant);
-        group.sort_by(|(_, a), (_, b)| a.price_ex.total_cmp(&b.price_ex));
-        let mut rep = group[group_len / 2].1.clone();
-        if any_instant {
-            rep.is_instant = true;
-        }
+        // When a seller has ANY binding Instant Buyout listings, take the median strictly among
+        // their Instant Buyouts; NEVER promote a non-binding In-Person listing to `is_instant = true`!
+        let mut instant_group: Vec<(usize, &MarketListing)> = group
+            .iter()
+            .copied()
+            .filter(|(_, l)| l.is_instant)
+            .collect();
+        let rep = if !instant_group.is_empty() {
+            instant_group.sort_by(|(_, a), (_, b)| a.price_ex.total_cmp(&b.price_ex));
+            instant_group[instant_group.len() / 2].1.clone()
+        } else {
+            group.sort_by(|(_, a), (_, b)| a.price_ex.total_cmp(&b.price_ex));
+            group[group_len / 2].1.clone()
+        };
         dedup_with_order.push((
             first_idx,
             DedupEntry {
@@ -1122,12 +1566,59 @@ pub fn estimate_market_price(
     let mut entries: Vec<DedupEntry> = dedup_with_order.into_iter().map(|(_, e)| e).collect();
 
     // -------------------------------------------------------------------------
-    // Stage 2: Quality-Adjusted Binding Anchor & Asymmetric Stale/AFK Fixer Killer
+    // Precompute Learned Hedonic Scores, Mahalanobis d^2 & Domain Quality Scores
     // -------------------------------------------------------------------------
+    // Skip Rare-trained Huber model / EB prior on Uniques (`target.is_unique`) so live
+    // Unique comps are never distorted or pulled toward a Rare-item prior!
+    let model_opt = if target.is_unique {
+        None
+    } else {
+        learned_metric_model()
+    };
     let target_q = target.quality_score();
-    let entry_quals: Vec<f64> = entries.iter().map(|e| e.listing.features.quality_score()).collect();
+    let entry_quals: Vec<f64> = entries
+        .iter()
+        .map(|e| e.listing.features.quality_score())
+        .collect();
+    let entry_arch_dists: Vec<f64> = entries
+        .iter()
+        .map(|e| target.feature_distance(&e.listing.features))
+        .collect();
+
+    let (div_shift, h_target, entry_hs, entry_d2_mahal, prior_sigma) =
+        if let Some(model) = model_opt {
+            let cm = model.category_model(&target.category);
+            let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+                rates.divine_ex
+            } else {
+                100.0
+            };
+            let shift = (live_div / model.ref_divine_ex).ln();
+            let x_t = target.nonlinear_features();
+            let ht = cm.score(&x_t) + shift;
+            let mut hs = Vec::with_capacity(entries.len());
+            let mut d2s = Vec::with_capacity(entries.len());
+            for e in &entries {
+                let x_c = e.listing.features.nonlinear_features();
+                hs.push(cm.score(&x_c) + shift);
+                d2s.push(cm.mahal_d2(&x_t, &x_c));
+            }
+            (shift, ht, hs, d2s, cm.sigma_res)
+        } else {
+            (
+                0.0,
+                0.0,
+                vec![0.0; entries.len()],
+                vec![0.0; entries.len()],
+                1.0,
+            )
+        };
+    let _ = div_shift;
     let max_slope_cap = params.theil_sen_max_slope.max(0.0);
 
+    // -------------------------------------------------------------------------
+    // Stage 2: Hedonic-Residualized Binding Anchor & Asymmetric Stale/AFK Fixer Killer
+    // -------------------------------------------------------------------------
     let mut filtered_fixers = 0usize;
     if entries.len() >= 3 {
         let inst_indices: Vec<usize> = entries
@@ -1139,56 +1630,106 @@ pub fn estimate_market_price(
         let fresh_online_indices: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.listing.is_online && !e.listing.is_afk && e.listing.age_hours < 2.0)
+            .filter(|(_, e)| {
+                e.listing.is_online
+                    && !e.listing.is_afk
+                    && clean_age_hours(e.listing.age_hours, 96.0) < 2.0
+            })
             .map(|(i, _)| i)
             .collect();
 
-        let (anchor_log, anchor_q, bind_slope) = if inst_indices.len() >= 3 {
-            let ilogs: Vec<f64> = inst_indices.iter().map(|&i| entries[i].listing.price_ex.ln()).collect();
-            let iquals: Vec<f64> = inst_indices.iter().map(|&i| entry_quals[i]).collect();
-            let iw: Vec<f64> = inst_indices
-                .iter()
-                .map(|&i| (-params.instant_age_decay * entries[i].listing.age_hours.clamp(0.0, 72.0)).exp())
-                .collect();
-            let bslope = core_trimmed_theil_sen_slope(&ilogs, &iquals, max_slope_cap.min(2.2));
-            let mut adj_lw: Vec<(f64, f64)> = ilogs
-                .iter()
-                .zip(iquals.iter())
-                .zip(iw.iter())
-                .map(|((&y, &q), &w)| (y + bslope * (target_q - q).clamp(-1.25, 1.25), w))
-                .collect();
-            adj_lw.sort_by(|a, b| a.0.total_cmp(&b.0));
-            (weighted_quantile(&adj_lw, 0.50), target_q, bslope)
+        let all_logs: Vec<f64> = entries.iter().map(|e| e.listing.price_ex.ln()).collect();
+        let bind_slice: Option<&[usize]> = if inst_indices.len() >= 3 {
+            Some(&inst_indices)
         } else if fresh_online_indices.len() >= 3 {
-            let flogs: Vec<f64> = fresh_online_indices
-                .iter()
-                .map(|&i| entries[i].listing.price_ex.ln())
-                .collect();
-            let fquals: Vec<f64> = fresh_online_indices.iter().map(|&i| entry_quals[i]).collect();
-            let bslope = core_trimmed_theil_sen_slope(&flogs, &fquals, max_slope_cap.min(2.0));
-            let adj: Vec<f64> = flogs
-                .iter()
-                .zip(fquals.iter())
-                .map(|(&y, &q)| y + bslope * (target_q - q).clamp(-1.25, 1.25))
-                .collect();
-            (median_f64(&adj), target_q, bslope)
+            Some(&fresh_online_indices)
         } else {
-            let mut all_lw: Vec<(f64, f64)> = entries
-                .iter()
-                .map(|e| (e.listing.price_ex.ln(), 1.0))
-                .collect();
-            all_lw.sort_by(|a, b| a.0.total_cmp(&b.0));
-            (weighted_quantile(&all_lw, 0.60), median_f64(&entry_quals), 0.0)
+            None
+        };
+
+        // Pick tighter residualizer on the fixer-immune binding subset (Instant Buyouts / fresh online)
+        let (res_all, anchor_r) = if let Some(b_idxs) = bind_slice {
+            let res: Vec<f64> = if target.is_unique {
+                all_logs.clone()
+            } else {
+                let b_logs: Vec<f64> = b_idxs.iter().map(|&i| all_logs[i]).collect();
+                let b_qs: Vec<f64> = b_idxs.iter().map(|&i| entry_quals[i]).collect();
+                let bq_b =
+                    two_step_core_theil_sen_slope(&b_logs, &b_qs, max_slope_cap.min(2.2), 0.75);
+
+                let use_q_s2 = if model_opt.is_some() && b_idxs.len() >= 4 {
+                    let b_rh: Vec<f64> = b_idxs
+                        .iter()
+                        .map(|&i| all_logs[i] - (entry_hs[i] - h_target))
+                        .collect();
+                    let b_rq: Vec<f64> = b_idxs
+                        .iter()
+                        .map(|&i| {
+                            all_logs[i] - bq_b * (entry_quals[i] - target_q).clamp(-1.25, 1.25)
+                        })
+                        .collect();
+                    let (_, _, sl_hb, _) = robust_half_mads(&b_rh, 0.14);
+                    let (_, _, sl_qb, _) = robust_half_mads(&b_rq, 0.14);
+                    // Require sl_qb to genuinely beat sl_hb so narrow live Trade2 queries stay
+                    // on Learned-Huber-Metric-kNN instead of falling back blindly.
+                    bq_b > 0.20
+                        && sl_qb < 0.72 * sl_hb
+                        && sl_qb < (0.45 * prior_sigma).min(0.88)
+                } else {
+                    model_opt.is_none()
+                };
+
+                if use_q_s2 {
+                    (0..entries.len())
+                        .map(|i| {
+                            all_logs[i] - bq_b * (entry_quals[i] - target_q).clamp(-1.25, 1.25)
+                        })
+                        .collect()
+                } else {
+                    (0..entries.len())
+                        .map(|i| all_logs[i] - (entry_hs[i] - h_target))
+                        .collect()
+                }
+            };
+
+            let anchor = if inst_indices.len() >= 3 {
+                let decay = params.instant_age_decay.clamp(0.04, 0.18);
+                let mut adj_lw: Vec<(f64, f64)> = inst_indices
+                    .iter()
+                    .map(|&i| {
+                        let w = (-decay * clean_age_hours(entries[i].listing.age_hours, 72.0)).exp();
+                        (res[i], w)
+                    })
+                    .collect();
+                adj_lw.sort_by(|a, b| a.0.total_cmp(&b.0));
+                weighted_quantile(&adj_lw, 0.50)
+            } else {
+                let f_res: Vec<f64> = fresh_online_indices.iter().map(|&i| res[i]).collect();
+                median_f64(&f_res)
+            };
+            (res, anchor)
+        } else {
+            let res: Vec<f64> = if model_opt.is_some() {
+                (0..entries.len())
+                    .map(|i| all_logs[i] - (entry_hs[i] - h_target))
+                    .collect()
+            } else {
+                all_logs.clone()
+            };
+            let mut lw: Vec<(f64, f64)> = res.iter().map(|&r| (r, 1.0)).collect();
+            lw.sort_by(|a, b| a.0.total_cmp(&b.0));
+            (res, weighted_quantile(&lw, 0.60))
         };
 
         let stale_log_thresh = params.fixer_ratio.clamp(0.10, 0.90).ln();
         let is_fixer = |idx: usize, e: &DedupEntry| {
             let l = &e.listing;
-            let expected_y = anchor_log + bind_slope * (entry_quals[idx] - anchor_q).clamp(-1.25, 1.25);
-            let delta = l.price_ex.ln() - expected_y;
+            let delta = res_all[idx] - anchor_r;
             let spam_lowball = e.seller_count >= 3 && delta < -0.60;
             let stale_or_afk_lowball = !l.is_instant
-                && (l.age_hours >= params.fixer_min_age_hours || l.is_afk || !l.is_online)
+                && (clean_age_hours(l.age_hours, 96.0) >= params.fixer_min_age_hours
+                    || l.is_afk
+                    || !l.is_online)
                 && delta < stale_log_thresh;
             let extreme_ip_bait = !l.is_instant && delta < -1.05;
             stale_or_afk_lowball || spam_lowball || extreme_ip_bait
@@ -1215,77 +1756,164 @@ pub fn estimate_market_price(
     }
 
     // -------------------------------------------------------------------------
-    // Stage 3: Hedonic-Residualized Asymmetric Log-MAD Outlier Rejection (2-Pass)
+    // Post-Stage-2 Dimensionless Regime Elasticity Check (Attack-D Immune!)
     // -------------------------------------------------------------------------
-    let mut filtered_low_outliers = 0usize;
-    let mut filtered_high_outliers = 0usize;
-    let mad_z_low_base = params.mad_z_low.max(1.0);
-    let mad_z_high_base = params.mad_z_high.max(2.6).min(mad_z_low_base + 0.65);
-
-    let mut run_mad_pass =
-        |entries: &mut [DedupEntry], min_survivors: usize, z_low: f64, z_high: f64| -> usize {
-            let survivor_indices: Vec<usize> = entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.rejected_reason.is_none())
-                .map(|(i, _)| i)
-                .collect();
-            if survivor_indices.len() < min_survivors {
-                return 0;
-            }
-            let surv_lns: Vec<f64> = survivor_indices
+    // Compares Attack-D-immune left half-MAD of learned h(x) residuals vs domain quality_score
+    // residuals. Stays on Learned-Huber-Metric k-NN across real PoE 2 leagues (including tight
+    // filtered Trade2 searches), and adapts seamlessly if a shifted meta or synthetic economy
+    // follows drastically tighter local quality elasticities (`sl_q < 0.90 * sl_h && sl_q < 0.48 * sigma_res`).
+    let use_domain_q = if model_opt.is_some() {
+        let s2_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.rejected_reason.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        if s2_indices.len() >= 5 {
+            let s2_logs: Vec<f64> = s2_indices
                 .iter()
                 .map(|&i| entries[i].listing.price_ex.ln())
                 .collect();
+            let s2_qs: Vec<f64> = s2_indices.iter().map(|&i| entry_quals[i]).collect();
+            let rh2: Vec<f64> = s2_indices
+                .iter()
+                .zip(s2_logs.iter())
+                .map(|(&i, &y)| y - (entry_hs[i] - h_target))
+                .collect();
+            let bq2 = two_step_core_theil_sen_slope(&s2_logs, &s2_qs, max_slope_cap.max(2.5), 0.75);
+            let rq2: Vec<f64> = s2_logs
+                .iter()
+                .zip(s2_qs.iter())
+                .map(|(&y, &q)| y - bq2 * (q - target_q).clamp(-1.25, 1.25))
+                .collect();
+            let (_, _, sl_h, _) = robust_half_mads(&rh2, 0.14);
+            let (_, _, sl_q, _) = robust_half_mads(&rq2, 0.14);
+            // Require a meaningful positive quality-price slope (bq2 > 0.20) AND `sl_q`
+            // genuinely beating `sl_h` so narrow live Trade2 queries stay on Learned-Huber-Metric k-NN.
+            bq2 > 0.20 && sl_q < 0.72 * sl_h && sl_q < (0.45 * prior_sigma).min(0.88)
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
+    // -------------------------------------------------------------------------
+    // Stage 3: Skew-Guarded 2-Pass Asymmetric Log-MAD with Unbloated Half-MAD
+    // -------------------------------------------------------------------------
+    let mut filtered_low_outliers = 0usize;
+    let mut filtered_high_outliers = 0usize;
+    let mad_floor = params.mad_floor.max(0.16);
+    let ts_shrink_model = model_opt.map_or(0.30, |m| m.ts_shrink);
+
+    for pass_no in 0..2usize {
+        let min_surv = if pass_no == 0 { 3 } else { 5 };
+        let survivor_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.rejected_reason.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        if survivor_indices.len() < min_surv {
+            break;
+        }
+        let surv_lns: Vec<f64> = survivor_indices
+            .iter()
+            .map(|&i| entries[i].listing.price_ex.ln())
+            .collect();
+
+        let (res, prior_cap, z_lo_base, z_hi_base) = if !use_domain_q {
+            let surv_hs: Vec<f64> = survivor_indices.iter().map(|&i| entry_hs[i]).collect();
+            let raw_b = residual_core_theil_sen_slope(&surv_lns, &surv_hs, 0.10, 0.75);
+            let beta_mad = match raw_b {
+                Some(rb) => ((1.0 - ts_shrink_model) * 1.0 + ts_shrink_model * rb).clamp(0.40, 1.45),
+                None => 1.0,
+            };
+            let r: Vec<f64> = surv_lns
+                .iter()
+                .zip(surv_hs.iter())
+                .map(|(&y, &h)| y - beta_mad * (h - h_target) - h_target)
+                .collect();
+            (r, 1.25 * prior_sigma.max(0.25), 2.20, 2.35)
+        } else if target.is_unique {
+            let z_lo = params.mad_z_low.clamp(1.8, 2.8);
+            let z_hi = params.mad_z_high.max(2.65).min(z_lo + 0.65);
+            (surv_lns, 9.0, z_lo, z_hi)
+        } else {
             let surv_qs: Vec<f64> = survivor_indices.iter().map(|&i| entry_quals[i]).collect();
-            let beta_mad = core_trimmed_theil_sen_slope(&surv_lns, &surv_qs, max_slope_cap.max(2.5));
-            let res: Vec<f64> = surv_lns
+            let beta_mad = two_step_core_theil_sen_slope(
+                &surv_lns,
+                &surv_qs,
+                max_slope_cap.max(2.5),
+                0.75,
+            );
+            let r: Vec<f64> = surv_lns
                 .iter()
                 .zip(surv_qs.iter())
                 .map(|(&y, &q)| y - beta_mad * (q - target_q))
                 .collect();
+            let z_lo = params.mad_z_low.clamp(1.8, 2.8);
+            let z_hi = params.mad_z_high.max(2.65).min(z_lo + 0.65);
+            (r, 9.0, z_lo, z_hi)
+        };
 
-            let med_r = median_f64(&res);
-            let abs_devs: Vec<f64> = res.iter().map(|&r| (r - med_r).abs()).collect();
-            let sigma_r = (1.4826 * median_f64(&abs_devs)).max(params.mad_floor.max(1e-6));
+        // Unbloated one-sided half-MAD protection: 25% Attack D upper trolls cannot inflate
+        // sig_hi, and 25% lower fixers cannot inflate sig_lo!
+        let (med_r, sig_all, sig_left, sig_right) = robust_half_mads(&res, mad_floor);
+        let sig_hi = sig_all
+            .min(1.05 * sig_left)
+            .min(prior_cap)
+            .max(mad_floor);
+        let sig_lo = sig_all
+            .min(1.05 * sig_right)
+            .min(prior_cap)
+            .max(mad_floor);
 
-            let mut flags: Vec<(usize, Option<&'static str>)> =
-                Vec::with_capacity(survivor_indices.len());
-            let mut remaining = 0usize;
-            for (&idx, &r) in survivor_indices.iter().zip(res.iter()) {
-                let z = (r - med_r) / sigma_r;
-                if z < -z_low {
+        let z_low = z_lo_base + if pass_no == 1 { 0.15 } else { 0.0 };
+        let z_high = z_hi_base + if pass_no == 1 { 0.15 } else { 0.0 };
+
+        // Skew guard on Pass 1: if a large one-sided attack skews the median, sweep ONLY
+        // the contaminated tail in Pass 1 so clean items on the opposite side are never lost.
+        let upper_attack_skew = pass_no == 0 && sig_right > 1.65 * sig_left;
+        let lower_attack_skew = pass_no == 0 && sig_left > 1.65 * sig_right;
+
+        let mut flags: Vec<(usize, Option<&'static str>)> =
+            Vec::with_capacity(survivor_indices.len());
+        let mut remaining = 0usize;
+        for (&idx, &r) in survivor_indices.iter().zip(res.iter()) {
+            if r < med_r {
+                if !upper_attack_skew && (r - med_r) / sig_lo < -z_low {
                     flags.push((idx, Some("Outlier (lowball tail)")));
-                } else if z > z_high {
-                    flags.push((idx, Some("Outlier (extreme high listing)")));
                 } else {
                     flags.push((idx, None));
                     remaining += 1;
                 }
+            } else if !lower_attack_skew && (r - med_r) / sig_hi > z_high {
+                flags.push((idx, Some("Outlier (extreme high listing)")));
+            } else {
+                flags.push((idx, None));
+                remaining += 1;
             }
+        }
 
-            let mut dropped = 0usize;
-            if remaining >= 1 {
-                for (idx, reason) in flags {
-                    if let Some(msg) = reason {
-                        entries[idx].rejected_reason = Some(msg.to_string());
-                        dropped += 1;
-                        if msg.contains("lowball") {
-                            filtered_low_outliers += 1;
-                        } else {
-                            filtered_high_outliers += 1;
-                        }
+        let mut dropped = 0usize;
+        if remaining >= 1 {
+            for (idx, reason) in flags {
+                if let Some(msg) = reason {
+                    entries[idx].rejected_reason = Some(msg.to_string());
+                    dropped += 1;
+                    if msg.contains("lowball") {
+                        filtered_low_outliers += 1;
+                    } else {
+                        filtered_high_outliers += 1;
                     }
                 }
             }
-            dropped
-        };
-
-    let pass1_dropped = run_mad_pass(&mut entries, 3, mad_z_low_base, mad_z_high_base);
-    // Second pass sweeps stragglers hidden when a large adversarial tail inflated Pass-1 MAD.
-    let z_low2 = mad_z_low_base + if pass1_dropped > 0 { 0.0 } else { 0.15 };
-    let z_high2 = mad_z_high_base + if pass1_dropped > 0 { 0.0 } else { 0.25 };
-    let _ = run_mad_pass(&mut entries, 5, z_low2, z_high2);
+        }
+        if dropped == 0 {
+            break;
+        }
+    }
 
     let filtered_outliers = filtered_fixers + filtered_low_outliers + filtered_high_outliers;
     let fixer_warning = if filtered_fixers > 0 && filtered_low_outliers > 0 {
@@ -1309,17 +1937,21 @@ pub fn estimate_market_price(
     };
 
     // -------------------------------------------------------------------------
-    // Stage 4: Multi-Factor Similarity + Binding + Survival Weighting
+    // Stage 4: Bounded-Influence Mahalanobis RBF Kernel × Binding × Survival Weights
     // -------------------------------------------------------------------------
-    let sigma = params.sim_sigma.max(0.1);
-    let two_sigma_sq = 2.0 * sigma * sigma;
+    let sim_sigma_mahal = model_opt.map_or(0.85, |m| m.sim_sigma).max(0.25);
+    let two_sm_sq = 2.0 * sim_sigma_mahal * sim_sigma_mahal;
+    let sigma_arch = params.sim_sigma.max(0.15);
+    let two_sa_sq = 2.0 * sigma_arch * sigma_arch;
 
     struct WeightedInlier {
         ln_price: f64,
         price_ex: f64,
         weight: f64,
         quality: f64,
+        h_score: f64,
         is_instant: bool,
+        is_fresh_or_instant: bool,
     }
 
     let mut inliers: Vec<WeightedInlier> = Vec::new();
@@ -1328,10 +1960,26 @@ pub fn estimate_market_price(
     let mut instant_count = 0usize;
     let mut in_person_count = 0usize;
 
-    for e in &entries {
-        let dist = target.feature_distance(&e.listing.features);
-        let sim_raw = (-dist * dist / two_sigma_sq).exp();
-        let similarity_pct = (sim_raw * 100.0).round().clamp(1.0, 100.0) as u8;
+    for (idx, e) in entries.iter().enumerate() {
+        let (sim_weight, sim_display) = if !use_domain_q {
+            let d2 = entry_d2_mahal[idx];
+            let rbf = (-(d2 + 0.04) / two_sm_sq).exp();
+            // Bounded-influence kernel: 0.25 + 0.75 * exp(-(d_M^2 + 0.04) / (2 * sigma^2))
+            // prevents cloned-feature fresh snipes (Attack C) from hijacking weight!
+            (0.25 + 0.75 * rbf, (-d2 / two_sm_sq).exp())
+        } else {
+            let d = entry_arch_dists[idx];
+            let rbf = (-d * d / two_sa_sq).exp();
+            // Hardened fallback bounded RBF floor (0.25) so cloned-feature snipes cannot hijack weight
+            (0.25 + 0.75 * rbf, rbf)
+        };
+        let similarity_pct = (sim_display * 100.0).round().clamp(1.0, 100.0) as u8;
+
+        let safe_age_raw = if e.listing.age_hours.is_finite() {
+            e.listing.age_hours.max(0.0)
+        } else {
+            0.0
+        };
         let price_display = if e.listing.price_display.trim().is_empty() {
             format_price_ex(e.listing.price_ex, rates.divine_ex)
         } else {
@@ -1343,7 +1991,7 @@ pub fn estimate_market_price(
             e.listing.summary.clone()
         };
         let age_label = if e.listing.age_label.trim().is_empty() {
-            format_age_hours(e.listing.age_hours)
+            format_age_hours(safe_age_raw)
         } else {
             e.listing.age_label.clone()
         };
@@ -1355,7 +2003,7 @@ pub fn estimate_market_price(
             is_instant: e.listing.is_instant,
             is_afk: e.listing.is_afk,
             age_label,
-            age_hours: e.listing.age_hours,
+            age_hours: safe_age_raw,
             seller_hash: e.listing.seller_hash.clone(),
             base_type: e.listing.features.base_type.clone(),
             summary,
@@ -1373,32 +2021,50 @@ pub fn estimate_market_price(
             in_person_count += 1;
         }
 
+        let ip_w = if !use_domain_q {
+            params.in_person_weight.min(0.40)
+        } else {
+            params.in_person_weight
+        };
         let w_bind = if e.listing.is_instant {
             1.0
         } else if e.listing.is_afk {
-            params.afk_weight
+            params.afk_weight.min(0.45 * ip_w)
         } else if e.listing.is_online {
-            params.in_person_weight
+            ip_w
         } else {
-            params.afk_weight * 0.5
+            params.afk_weight.min(0.25 * ip_w)
         };
 
-        let age = e.listing.age_hours.clamp(0.0, 96.0);
+        let age = clean_age_hours(e.listing.age_hours, 96.0);
         let w_survival = if e.listing.is_instant {
-            (-params.instant_age_decay * age.min(72.0)).exp().max(0.06)
+            let decay = if !use_domain_q {
+                0.08
+            } else {
+                params.instant_age_decay
+            };
+            (-decay * age.min(72.0)).exp().max(0.06)
         } else {
-            (-params.in_person_age_decay * age).exp().max(0.08)
+            let decay = if !use_domain_q {
+                0.04
+            } else {
+                params.in_person_age_decay
+            };
+            (-decay * age).exp().max(0.08)
         };
 
-        let w_sim = sim_raw.max(1e-6);
-        let weight = (w_bind * w_survival * w_sim).max(1e-9);
+        let weight = (w_bind * w_survival * sim_weight).max(1e-9);
+        let is_fresh_or_instant =
+            e.listing.is_instant || (e.listing.is_online && !e.listing.is_afk && age < 2.0);
 
         inliers.push(WeightedInlier {
             ln_price: e.listing.price_ex.ln(),
             price_ex: e.listing.price_ex,
             weight,
-            quality: e.listing.features.quality_score(),
+            quality: entry_quals[idx],
+            h_score: entry_hs[idx],
             is_instant: e.listing.is_instant,
+            is_fresh_or_instant,
         });
         comps_inlier.push(comp);
     }
@@ -1415,16 +2081,19 @@ pub fn estimate_market_price(
         };
     }
 
-    // Weight concentration guard: prevent a single comp from capturing >25% total weight
-    // and collapsing the [Q25, Q75] range when >= 6 comps are available.
-    if inliers.len() >= 6 {
-        for _ in 0..3 {
+    // Pigeonhole-safe single-comp concentration cap: guarantees `cap_frac > 1.0 / n_surv`
+    // for all `n_surv >= 4` so weights are never flattened for n = 4..7 while crushing Attack C!
+    let n_surv = inliers.len();
+    if n_surv >= 4 {
+        let cap_frac = if !use_domain_q {
+            (1.6 / (n_surv as f64)).min(0.45)
+        } else {
+            (1.8 / (n_surv as f64)).min(0.45)
+        };
+        for _ in 0..4 {
             let tot_w: f64 = inliers.iter().map(|x| x.weight).sum();
-            let cap = 0.25 * tot_w;
-            let max_w = inliers
-                .iter()
-                .map(|x| x.weight)
-                .fold(0.0f64, f64::max);
+            let cap = cap_frac * tot_w;
+            let max_w = inliers.iter().map(|x| x.weight).fold(0.0f64, f64::max);
             if max_w <= cap * 1.001 {
                 break;
             }
@@ -1437,44 +2106,65 @@ pub fn estimate_market_price(
     }
 
     // -------------------------------------------------------------------------
-    // Stage 5: Weighted Local Theil-Sen Slope + Per-Comp Residualized Predictive Quantiles
+    // Stage 5: Core-Trimmed [10%, 80%] Residual Theil-Sen + Precision-Adaptive
+    //          Empirical-Bayes Fusion + Locally-Scaled Split-CQR [Q25, Q75]
     // -------------------------------------------------------------------------
-    let mut beta = 0.0f64;
-    if inliers.len() >= 5 && max_slope_cap > 0.0 {
-        let min_dq = params.theil_sen_min_dq.max(0.01);
-        let mut weighted_slopes: Vec<(f64, f64)> = Vec::new();
-        for (a, item_a) in inliers.iter().enumerate() {
-            for item_b in &inliers[(a + 1)..] {
-                let dq = item_b.quality - item_a.quality;
-                if dq.abs() >= min_dq {
-                    let s = (item_b.ln_price - item_a.ln_price) / dq;
-                    let w = (item_a.weight * item_b.weight).sqrt() * dq.abs();
-                    weighted_slopes.push((s, w));
+    let mut sorted_lw: Vec<(f64, f64)> = if !use_domain_q {
+        let logs_s: Vec<f64> = inliers.iter().map(|x| x.ln_price).collect();
+        let hs_s: Vec<f64> = inliers.iter().map(|x| x.h_score).collect();
+        let beta_use = if ts_shrink_model > 1e-9 && n_surv >= 5 {
+            match residual_core_theil_sen_slope(&logs_s, &hs_s, 0.08, 0.80) {
+                Some(raw_ts) => {
+                    ((1.0 - ts_shrink_model) * 1.0 + ts_shrink_model * raw_ts).clamp(0.35, 1.45)
                 }
+                None => 1.0,
             }
-        }
-        if !weighted_slopes.is_empty() {
-            weighted_slopes.sort_by(|a, b| a.0.total_cmp(&b.0));
-            beta = weighted_quantile(&weighted_slopes, 0.50).clamp(0.0, max_slope_cap);
-        }
-    }
-
-    let dq_clamp = params.theil_sen_max_shift.abs().max(0.45);
-    let mut sorted_lw: Vec<(f64, f64)> = inliers
-        .iter()
-        .map(|x| {
-            let adj_ln = if beta > 1e-9 {
-                x.ln_price + beta * (target_q - x.quality).clamp(-dq_clamp, dq_clamp)
-            } else {
-                x.ln_price
-            };
-            (adj_ln, x.weight)
-        })
-        .collect();
+        } else {
+            1.0
+        };
+        inliers
+            .iter()
+            .map(|x| {
+                let adj = x.ln_price + beta_use * (h_target - x.h_score).clamp(-2.5, 2.5);
+                (adj, x.weight)
+            })
+            .collect()
+    } else if target.is_unique {
+        // Unique comps already match the exact Unique item; skip Rare quality extrapolation.
+        inliers.iter().map(|x| (x.ln_price, x.weight)).collect()
+    } else {
+        let logs_s: Vec<f64> = inliers.iter().map(|x| x.ln_price).collect();
+        let quals_s: Vec<f64> = inliers.iter().map(|x| x.quality).collect();
+        let ws_s: Vec<f64> = inliers.iter().map(|x| x.weight).collect();
+        let beta = if n_surv >= 5 && max_slope_cap > 0.0 {
+            weighted_core_theil_sen_slope(
+                &logs_s,
+                &quals_s,
+                &ws_s,
+                params.theil_sen_min_dq.max(0.01),
+                max_slope_cap,
+                0.80,
+            )
+        } else {
+            0.0
+        };
+        let dq_clamp = params.theil_sen_max_shift.abs().max(0.45);
+        inliers
+            .iter()
+            .map(|x| {
+                let adj = if beta > 1e-9 {
+                    x.ln_price + beta * (target_q - x.quality).clamp(-dq_clamp, dq_clamp)
+                } else {
+                    x.ln_price
+                };
+                (adj, x.weight)
+            })
+            .collect()
+    };
     sorted_lw.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let raw_q25_ln = weighted_quantile(&sorted_lw, 0.25);
-    let q50_ln = weighted_quantile(&sorted_lw, 0.50);
+    let q50_live_ln = weighted_quantile(&sorted_lw, 0.50);
     let raw_q75_ln = weighted_quantile(&sorted_lw, 0.75);
 
     let sum_w: f64 = inliers.iter().map(|x| x.weight).sum();
@@ -1484,14 +2174,89 @@ pub fn estimate_market_price(
     } else {
         0.0
     };
-    // Finite-sample predictive variance inflation sqrt(1 + 1 / n_eff) around Q50
     let infl = (1.0 + 1.0 / n_eff.max(2.0)).sqrt();
-    let q25_ln = q50_ln - infl * (q50_ln - raw_q25_ln);
-    let q75_ln = q50_ln + infl * (raw_q75_ln - q50_ln);
+
+    let (q25_ln, q50_ln, q75_ln) = if let (false, Some(model)) = (use_domain_q, model_opt) {
+        let comp_sig = if n_surv >= 2 {
+            ((raw_q75_ln - raw_q25_ln) / 1.349).max(0.18)
+        } else {
+            prior_sigma.max(0.25)
+        };
+        let lam = if target.is_unique {
+            1.0
+        } else if n_surv == 1 {
+            if inliers[0].is_fresh_or_instant {
+                0.60
+            } else {
+                0.0
+            }
+        } else if n_surv < 2 || n_eff <= 0.5 {
+            0.0
+        } else {
+            let se_live = comp_sig / n_eff.max(1.0).sqrt();
+            let z_shift = (q50_live_ln - h_target).abs()
+                / (prior_sigma * prior_sigma + se_live * se_live).sqrt();
+            let gate = ((n_eff - 2.0) / 3.0).clamp(0.0, 1.0);
+            // Variance-guarded Student-t prior expansion: tracks uniform live inflation shocks
+            // strongly when live comps agree, while resisting high-variance noisy/attacked pools.
+            let tightness = 1.0 / (1.0 + (comp_sig / 0.70).powi(2));
+            let tau_eff = prior_sigma
+                * (1.0 + gate * tightness * model.kappa_shift * z_shift * z_shift).sqrt();
+            n_eff / (n_eff + model.prior_c * (comp_sig / tau_eff.max(0.20)).powi(2))
+        };
+
+        let y50 = (1.0 - lam) * h_target + lam * q50_live_ln;
+
+        // Locally-scaled Split-CQR predictive interval matching `train_pricing_model.py` bit-for-bit!
+        let half_lo_live = (q50_live_ln - raw_q25_ln).max(0.05) * infl;
+        let half_hi_live = (raw_q75_ln - q50_live_ln).max(0.05) * infl;
+        let half_prior = 0.6745 * prior_sigma;
+        let iqr_w = model.iqr_blend.max(lam * lam);
+        let scale_cqr = (comp_sig / prior_sigma.max(0.25)).clamp(0.15, 1.0);
+        let eff_cqr = model.cqr_margin * scale_cqr;
+        let s_lo = (iqr_w * half_lo_live + (1.0 - iqr_w) * half_prior + eff_cqr).max(0.04);
+        let s_hi = (iqr_w * half_hi_live + (1.0 - iqr_w) * half_prior + eff_cqr).max(0.04);
+        (y50 - s_lo, y50, y50 + s_hi)
+    } else {
+        let q25 = q50_live_ln - infl * (q50_live_ln - raw_q25_ln);
+        let q75 = q50_live_ln + infl * (raw_q75_ln - q50_live_ln);
+        (q25, q50_live_ln, q75)
+    };
+
+    if !q25_ln.is_finite() || !q50_ln.is_finite() || !q75_ln.is_finite() {
+        return EstimatorOutput {
+            ok: false,
+            confidence: "LOW".to_string(),
+            confidence_pct: 0,
+            filtered_outliers,
+            fixer_warning,
+            comps: comps_rejected,
+            ..Default::default()
+        };
+    }
+
+    let q50_ln = q50_ln.clamp(-10.0, 20.0);
+    let q25_ln = q25_ln.min(q50_ln).clamp(-10.0, 20.0);
+    let q75_ln = q75_ln.max(q50_ln).clamp(-10.0, 20.0);
 
     let quick_sell_ex = q25_ln.exp();
     let fair_ex = q50_ln.exp();
     let patient_ex = q75_ln.exp();
+    if !fair_ex.is_finite()
+        || fair_ex <= 0.0
+        || !quick_sell_ex.is_finite()
+        || !patient_ex.is_finite()
+    {
+        return EstimatorOutput {
+            ok: false,
+            confidence: "LOW".to_string(),
+            confidence_pct: 0,
+            filtered_outliers,
+            fixer_warning,
+            comps: comps_rejected,
+            ..Default::default()
+        };
+    }
 
     // -------------------------------------------------------------------------
     // Stage 6: 6-Bucket Price Histogram + Calibrated Confidence
@@ -1631,6 +2396,133 @@ pub(crate) fn format_age_hours(age_hours: f64) -> String {
     }
 }
 
+/// Outlier-immune Theil-Sen slope on the `[10%, trim_hi]` residual core of `logs - scores`.
+/// Trimming top 20–25% of residuals guarantees immunity to Attack D (25% upper trolls).
+fn residual_core_theil_sen_slope(
+    logs: &[f64],
+    scores: &[f64],
+    min_dx: f64,
+    trim_hi: f64,
+) -> Option<f64> {
+    let n = logs.len();
+    if n < 5 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| (logs[a] - scores[a]).total_cmp(&(logs[b] - scores[b])));
+    let lo = (0.10 * (n as f64)) as usize;
+    let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
+    let core = &order[lo..hi];
+    let mut pair_sw: Vec<(f64, f64)> = Vec::new();
+    for (a, &ia) in core.iter().enumerate() {
+        let ha = scores[ia];
+        let ya = logs[ia];
+        for &ib in &core[(a + 1)..] {
+            let dh = scores[ib] - ha;
+            if dh.abs() >= min_dx {
+                pair_sw.push(((logs[ib] - ya) / dh, dh.abs()));
+            }
+        }
+    }
+    if pair_sw.is_empty() {
+        return None;
+    }
+    pair_sw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(weighted_quantile(&pair_sw, 0.50))
+}
+
+/// Weighted core-trimmed `[10%, trim_hi]` residual Theil-Sen slope for the hardened fallback path.
+fn weighted_core_theil_sen_slope(
+    logs: &[f64],
+    quals: &[f64],
+    weights: &[f64],
+    min_dq: f64,
+    max_slope: f64,
+    trim_hi: f64,
+) -> f64 {
+    let n = logs.len();
+    if n < 5 || max_slope <= 0.0 {
+        return 0.0;
+    }
+    let b0 = core_trimmed_theil_sen_slope(logs, quals, max_slope);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| (logs[a] - b0 * quals[a]).total_cmp(&(logs[b] - b0 * quals[b])));
+    let lo = (0.10 * (n as f64)) as usize;
+    let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
+    let core = &order[lo..hi];
+    let mut pair_sw: Vec<(f64, f64)> = Vec::new();
+    for (a, &ia) in core.iter().enumerate() {
+        let qa = quals[ia];
+        let ya = logs[ia];
+        let wa = weights[ia].max(1e-9);
+        for &ib in &core[(a + 1)..] {
+            let dq = quals[ib] - qa;
+            if dq.abs() >= min_dq {
+                let s = (logs[ib] - ya) / dq;
+                let w = (wa * weights[ib].max(1e-9)).sqrt() * dq.abs();
+                if s.is_finite() && w.is_finite() && w > 0.0 {
+                    pair_sw.push((s, w));
+                }
+            }
+        }
+    }
+    if pair_sw.is_empty() {
+        return b0;
+    }
+    pair_sw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    weighted_quantile(&pair_sw, 0.50).clamp(0.0, max_slope)
+}
+
+/// Unattenuated AND Attack-D-immune 2-step residual-core Theil-Sen slope for domain quality scores.
+fn two_step_core_theil_sen_slope(logs: &[f64], quals: &[f64], max_slope: f64, trim_hi: f64) -> f64 {
+    let n = logs.len();
+    if n < 5 || max_slope <= 0.0 {
+        return 0.0;
+    }
+    let b0 = core_trimmed_theil_sen_slope(logs, quals, max_slope);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| (logs[a] - b0 * quals[a]).total_cmp(&(logs[b] - b0 * quals[b])));
+    let lo = (0.10 * (n as f64)) as usize;
+    let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
+    let core = &order[lo..hi];
+    let mut pair_sw: Vec<(f64, f64)> = Vec::new();
+    for (a, &ia) in core.iter().enumerate() {
+        let qa = quals[ia];
+        let ya = logs[ia];
+        for &ib in &core[(a + 1)..] {
+            let dq = quals[ib] - qa;
+            if dq.abs() >= 0.10 {
+                pair_sw.push(((logs[ib] - ya) / dq, dq.abs()));
+            }
+        }
+    }
+    if pair_sw.is_empty() {
+        return b0;
+    }
+    pair_sw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    weighted_quantile(&pair_sw, 0.50).clamp(0.0, max_slope)
+}
+
+/// Returns `(median, sig_all, sig_left, sig_right)` using unbloated one-sided half-MAD scales.
+fn robust_half_mads(res: &[f64], floor: f64) -> (f64, f64, f64, f64) {
+    let med = median_f64(res);
+    let abs_devs: Vec<f64> = res.iter().map(|&r| (r - med).abs()).collect();
+    let sig_all = (1.4826 * median_f64(&abs_devs)).max(floor);
+    let left_devs: Vec<f64> = res.iter().filter(|&&r| r <= med).map(|&r| med - r).collect();
+    let right_devs: Vec<f64> = res.iter().filter(|&&r| r >= med).map(|&r| r - med).collect();
+    let sig_left = if left_devs.len() >= 3 {
+        (1.4826 * median_f64(&left_devs)).max(floor)
+    } else {
+        sig_all
+    };
+    let sig_right = if right_devs.len() >= 3 {
+        (1.4826 * median_f64(&right_devs)).max(floor)
+    } else {
+        sig_all
+    };
+    (med, sig_all, sig_left, sig_right)
+}
+
 /// Outlier-immune preliminary Theil-Sen slope estimated on the `[10%, 75%]` price core.
 /// Excluding the bottom 10% (lowball snipes) and top 25% (upper-tail troll dump tabs)
 /// prevents large coordinated attacks from contaminating hedonic residual MAD estimation.
@@ -1681,12 +2573,19 @@ fn weighted_quantile(sorted: &[(f64, f64)], q: f64) -> f64 {
         return 0.0;
     }
     if sorted.len() == 1 {
-        return sorted[0].0;
+        return if sorted[0].0.is_finite() { sorted[0].0 } else { 0.0 };
     }
-    let q = q.clamp(0.0, 1.0);
-    let total_w: f64 = sorted.iter().map(|(_, w)| *w).sum();
-    if total_w <= 0.0 {
-        let vals: Vec<f64> = sorted.iter().map(|(x, _)| *x).collect();
+    let q = if q.is_finite() { q.clamp(0.0, 1.0) } else { 0.5 };
+    let total_w: f64 = sorted
+        .iter()
+        .map(|(_, w)| if w.is_finite() && *w > 0.0 { *w } else { 0.0 })
+        .sum();
+    if !total_w.is_finite() || total_w <= 0.0 {
+        let vals: Vec<f64> = sorted
+            .iter()
+            .map(|(x, _)| *x)
+            .filter(|x| x.is_finite())
+            .collect();
         return median_f64(&vals);
     }
 
@@ -1694,7 +2593,12 @@ fn weighted_quantile(sorted: &[(f64, f64)], q: f64) -> f64 {
     let mut prev_c = 0.0f64;
     let mut prev_x = sorted[0].0;
 
-    for (idx, &(x, w)) in sorted.iter().enumerate() {
+    for (idx, &(x, raw_w)) in sorted.iter().enumerate() {
+        let w = if raw_w.is_finite() && raw_w > 0.0 {
+            raw_w
+        } else {
+            0.0
+        };
         let c = (cum + 0.5 * w) / total_w;
         if idx == 0 {
             if q <= c {
@@ -1726,7 +2630,7 @@ fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String 
     if let Some(cat_str) = item.get("category").and_then(Value::as_str)
         && !cat_str.is_empty()
     {
-        return cat_str.to_string();
+        return normalize_category_key(cat_str);
     }
     if let Some(ext_cat) = item
         .get("extended")
@@ -1742,30 +2646,79 @@ fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String 
             .and_then(Value::as_str)
             && !sub.is_empty()
         {
-            return format!("{ext_cat}.{sub}");
+            return normalize_category_key(&format!("{ext_cat}.{sub}"));
         }
-        return ext_cat.to_string();
+        return normalize_category_key(ext_cat);
     }
-    fallback_category.to_string()
+    normalize_category_key(fallback_category)
 }
 
-/// Strips PoE 2 `Alt+Ctrl+C` advanced roll ranges like `(80-89)` and trailing tags like `(implicit)`.
-pub(crate) fn clean_mod_line(line: &str) -> String {
-    let mut s = line.trim().to_string();
-    for tag in [
-        "(implicit)",
-        "(rune)",
-        "(enchant)",
-        "(fractured)",
-        "(crafted)",
-        "(desecrated)",
-        "(augmented)",
-    ] {
-        if let Some(stripped) = s.strip_suffix(tag) {
-            s = stripped.trim_end().to_string();
+/// Strips PoE 2 trade2 bracket wiki-link markup: `[Resistances|Fire Resistance]` -> `Fire Resistance`,
+/// `[Physical] Damage` -> `Physical Damage`.
+fn strip_bracket_markup(s: &str) -> String {
+    if !s.contains('[') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find(']') {
+            let inside = &after_open[..close];
+            let display = inside.rsplit('|').next().unwrap_or(inside);
+            out.push_str(display);
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('[');
+            rest = after_open;
         }
     }
-    // Strip numeric range annotations such as `(80-89)` or `(-10--5)` embedded by Alt+Ctrl+C.
+    out.push_str(rest);
+    out
+}
+
+/// Case-insensitively strips an ASCII suffix without unchecked UTF-8 byte slicing.
+pub(crate) fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(split..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        s.get(..split)
+    } else {
+        None
+    }
+}
+
+/// Strips PoE 2 `Alt+Ctrl+C` advanced roll ranges like `(80-89)`, fixed single-value
+/// annotations like `+3(3)` / `35(35)%`, `(unscalable)` markers, trailing tags like `(implicit)`,
+/// and PoE 2 trade2 bracket markup like `[Resistances|Fire Resistance]`.
+pub(crate) fn clean_mod_line(line: &str) -> String {
+    let owned = strip_bracket_markup(line.trim());
+    let mut s = owned.as_str();
+    loop {
+        let mut stripped_any = false;
+        for tag in [
+            "(implicit)",
+            "(rune)",
+            "(enchant)",
+            "(fractured)",
+            "(crafted)",
+            "(desecrated)",
+            "(augmented)",
+            "(unscalable)",
+        ] {
+            if let Some(prefix) = strip_ascii_suffix_ci(s, tag) {
+                s = prefix.trim_end();
+                stripped_any = true;
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    // Strip numeric range annotations such as `(80-89)` / `(-10--5)`, fixed single-value
+    // annotations such as `+3(3)` / `35(35)%`, and inline `(unscalable)` markers embedded
+    // by Alt+Ctrl+C.
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -1773,14 +2726,25 @@ pub(crate) fn clean_mod_line(line: &str) -> String {
         if bytes[i] == b'('
             && let Some(rel_close) = s[i + 1..].find(')')
         {
-            let inside = &s[i + 1..i + 1 + rel_close];
+            let inside = s[i + 1..i + 1 + rel_close].trim();
             let is_range = !inside.is_empty()
                 && inside.contains('-')
                 && inside
                     .bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b' '));
-            if is_range {
-                i += rel_close + 2;
+            let is_fixed_num = !inside.is_empty()
+                && inside.bytes().any(|b| b.is_ascii_digit())
+                && inside.parse::<f64>().is_ok_and(f64::is_finite);
+            let is_unscalable = inside.eq_ignore_ascii_case("unscalable");
+            if is_range || is_fixed_num || is_unscalable {
+                let next_i = i + rel_close + 2;
+                if is_unscalable
+                    && out.ends_with(' ')
+                    && s[next_i..].starts_with(' ')
+                {
+                    out.pop();
+                }
+                i = next_i;
                 continue;
             }
         }
@@ -1872,30 +2836,66 @@ fn parse_damage_ranges_avg(s: &str) -> f64 {
     total
 }
 
+fn is_jewel_socket_json(sock: &Value) -> bool {
+    let is_jewel_type = sock
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("jewel"));
+    let is_jewel_attr = sock
+        .get("attr")
+        .and_then(Value::as_str)
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("J"));
+    let is_jewel_colour = sock
+        .get("sColour")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("J"));
+    is_jewel_type || is_jewel_attr || is_jewel_colour
+}
+
+/// Returns `true` for PoE 2 `Bonded:` and `Grants Skill:` mod lines (case-insensitive after
+/// stripping Trade2 bracket markup and trailing tags).
+pub(crate) fn is_ignored_special_mod(raw_line: &str) -> bool {
+    let cleaned = clean_mod_line(raw_line);
+    let low = cleaned.to_lowercase();
+    low.starts_with("bonded:") || low.starts_with("grants skill:")
+}
+
 /// Extracts and accumulates normalized PoE 2 modifier contributions into `feat`.
-/// Shared identically by `ItemFeatures::from_clipboard` and `ItemFeatures::from_trade_json`.
-fn accumulate_mod_line(feat: &mut ItemFeatures, raw_line: &str, mod_spirit: &mut f64) {
+/// Shared identically by `ItemFeatures::from_clipboard`, `ItemFeatures::from_trade_json`,
+/// and Python `tests/validate_pricing.py::extract_features_from_trade_item`.
+fn accumulate_mod_line(
+    feat: &mut ItemFeatures,
+    raw_line: &str,
+    mod_spirit: &mut f64,
+    mod_es: &mut f64,
+) {
     let cleaned = clean_mod_line(raw_line);
     if cleaned.is_empty() {
         return;
     }
     let low = cleaned.to_lowercase();
+    if low.starts_with("bonded:") || low.starts_with("grants skill:") {
+        return;
+    }
     let Some(val) = first_signed_number(&cleaned) else {
         return;
     };
     let downside = is_downside_mod(&low);
+    let signed = if downside { -val.abs() } else { val };
+    let is_non_player_target = low.contains("minion")
+        || low.contains("allies")
+        || low.contains("ally")
+        || low.contains("totem")
+        || low.contains("enemy")
+        || low.contains("enemies");
 
     // Movement speed
-    if low.contains("movement speed") && !low.contains("penalty") {
-        if downside {
-            feat.move_speed -= val.abs();
-        } else {
-            feat.move_speed += val;
-        }
+    if low.contains("movement speed") && !low.contains("penalty") && !is_non_player_target {
+        feat.move_speed += signed;
         return;
     }
 
-    // +Level of all ... Skills / Gems
+    // +Level of all ... Skills / Gems (includes Minion Skills!)
     if low.contains("to level of all") && (low.contains("skill") || low.contains("gem")) {
         if !downside {
             feat.plus_skills += val;
@@ -1903,66 +2903,86 @@ fn accumulate_mod_line(feat: &mut ItemFeatures, raw_line: &str, mod_spirit: &mut
         return;
     }
 
-    // Maximum Life / Mana
-    if low.contains("to maximum life") && !low.contains("minion") && !low.contains("leech") {
-        feat.life += val;
+    // Maximum Life / Mana / flat Energy Shield (Amulets, Rings, Jewels)
+    if low.contains("to maximum life") && !is_non_player_target && !low.contains("leech") {
+        feat.life += signed;
         return;
     }
-    if low.contains("to maximum mana") && !low.contains("leech") {
-        feat.mana += val;
+    if low.contains("to maximum mana") && !is_non_player_target && !low.contains("leech") {
+        feat.mana += signed;
+        return;
+    }
+    if low.contains("to maximum energy shield") && !is_non_player_target && !low.contains("leech") {
+        *mod_es += signed;
         return;
     }
 
     // Spirit
-    if low.contains("to spirit") && !low.contains("reservation") && !low.contains("efficiency") {
-        *mod_spirit += val;
+    if low.contains("to spirit")
+        && !is_non_player_target
+        && !low.contains("reservation")
+        && !low.contains("efficiency")
+    {
+        *mod_spirit += signed;
         return;
     }
 
-    // Resistances (exclude "maximum X resistance", "penetrates", "enemies")
+    // Resistances (supports dual Fire+Chaos / Cold+Chaos / Lightning+Chaos without early return)
     if low.contains("resistance")
         && !low.contains("maximum")
         && !low.contains("penetrates")
-        && !low.contains("enemies")
-        && !low.contains("enemy")
+        && !is_non_player_target
     {
+        let mut matched_res = false;
         if low.contains("all elemental resistances") {
-            feat.total_ele_res += val * 3.0;
-            return;
+            feat.total_ele_res += signed * 3.0;
+            matched_res = true;
+        } else {
+            let has_fire = low.contains("fire");
+            let has_cold = low.contains("cold");
+            let has_light = low.contains("lightning");
+            let ele_hits =
+                usize::from(has_fire) + usize::from(has_cold) + usize::from(has_light);
+            if ele_hits > 0 {
+                feat.total_ele_res += signed * (ele_hits as f64);
+                matched_res = true;
+            }
         }
-        let has_fire = low.contains("fire");
-        let has_cold = low.contains("cold");
-        let has_light = low.contains("lightning");
-        let ele_hits = usize::from(has_fire) + usize::from(has_cold) + usize::from(has_light);
-        if ele_hits > 0 {
-            feat.total_ele_res += val * (ele_hits as f64);
-            return;
+        if low.contains("chaos") {
+            feat.chaos_res += signed;
+            matched_res = true;
         }
-        if low.contains("chaos resistance") {
-            feat.chaos_res += val;
+        if matched_res {
             return;
         }
     }
 
-    // Attack / Cast speed
-    if (low.contains("attack speed") || low.contains("cast speed")) && !low.contains("minion") {
-        if downside {
-            feat.attack_cast_speed -= val.abs();
-        } else {
-            feat.attack_cast_speed += val;
-        }
+    // Attack / Cast / Skill speed
+    if (low.contains("attack speed")
+        || low.contains("cast speed")
+        || low.contains("skill speed"))
+        && !is_non_player_target
+    {
+        feat.attack_cast_speed += signed;
         return;
     }
 
-    // Critical strike chance / bonus
+    // Critical hit / strike / spell chance & damage bonus (matches Python scaling identically!)
     if (low.contains("critical hit chance")
         || low.contains("critical strike chance")
+        || low.contains("critical spell chance")
         || low.contains("critical damage bonus")
+        || low.contains("critical spell damage bonus")
         || low.contains("critical strike multiplier"))
         && !low.contains("taken")
+        && !low.contains("against you")
+        && !is_non_player_target
     {
         if !downside {
-            if low.contains("to critical hit chance") || low.contains("to critical strike chance") {
+            if low.contains("to critical hit chance")
+                || low.contains("to critical strike chance")
+                || low.contains("to critical spell chance")
+            {
                 feat.crit += val * 12.0;
             } else {
                 feat.crit += val;
@@ -1972,17 +2992,19 @@ fn accumulate_mod_line(feat: &mut ItemFeatures, raw_line: &str, mod_spirit: &mut
     }
 
     // Attributes
-    if !low.contains("requirement") {
+    if !low.contains("requirement") && !is_non_player_target {
         if low.contains("to all attributes") {
-            feat.total_attrs += val * 3.0;
+            feat.total_attrs += signed * 3.0;
             return;
         }
         let has_str = low.contains("to strength") || low.contains("strength and ");
-        let has_dex = low.contains("to dexterity") || low.contains("dexterity and ") || low.contains("and dexterity");
+        let has_dex = low.contains("to dexterity")
+            || low.contains("dexterity and ")
+            || low.contains("and dexterity");
         let has_int = low.contains("to intelligence") || low.contains("and intelligence");
         let attr_hits = usize::from(has_str) + usize::from(has_dex) + usize::from(has_int);
         if attr_hits > 0 && low.contains("to ") {
-            feat.total_attrs += val * (attr_hits as f64);
+            feat.total_attrs += signed * (attr_hits as f64);
             return;
         }
     }
@@ -2316,5 +3338,863 @@ Item Level: 82
         assert!((f_clip.chaos_res - 19.0).abs() < 1e-6);
         assert!((f_json.chaos_res - 19.0).abs() < 1e-6);
         assert!(f_clip.feature_distance(&f_json) < 1e-9);
+    }
+
+    #[test]
+    fn metric_knn_v051_json_parses_cleanly_and_is_compact() {
+        assert!(
+            METRIC_KNN_MODEL_JSON.len() < 8192,
+            "Embedded model JSON ({} bytes) exceeded 8 KB ceiling",
+            METRIC_KNN_MODEL_JSON.len()
+        );
+        let model = learned_metric_model().expect("metric_knn_v051.json must parse cleanly");
+        assert!(model.ref_divine_ex > 10.0 && model.ref_divine_ex.is_finite());
+        assert!(
+            model.categories.len() >= 25,
+            "Expected >=25 fitted categories, got {}",
+            model.categories.len()
+        );
+        assert!(model.global.metric_denom > 0.0 && model.global.sigma_res > 0.15);
+        for (cat, cm) in &model.categories {
+            assert!(
+                cm.intercept.is_finite() && cm.sigma_res > 0.15 && cm.metric_denom > 0.0,
+                "Invalid category model for {cat}"
+            );
+            assert!(cm.beta_raw.iter().all(|v| v.is_finite()));
+            assert!(cm.metric_raw.iter().all(|v| v.is_finite() && *v >= 0.0));
+        }
+        // Verify quarterstaff normalizes cleanly to weapon.warstaff
+        let qstaff = model.category_model("weapon.quarterstaff");
+        let wstaff = model.category_model("weapon.warstaff");
+        assert!((qstaff.intercept - wstaff.intercept).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nonlinear_feature_vector_matches_python_parity() {
+        let sample = ItemFeatures {
+            category: "armour.boots".to_string(),
+            base_type: "Expert Silk Slippers".to_string(),
+            ilvl: 82,
+            corrupted: false,
+            sockets: 2,
+            armour: 0.0,
+            evasion: 180.0,
+            es: 145.0,
+            life: 92.0,
+            mana: 45.0,
+            total_ele_res: 85.0,
+            chaos_res: 22.0,
+            move_speed: 30.0,
+            total_attrs: 34.0,
+            rarity_pct: 18.0,
+            open_affixes: 1.0,
+            ..Default::default()
+        };
+        let got = sample.nonlinear_features();
+        // Exact 46-dim reference vector produced by `tests/train_pricing_model.py --print-parity-sample`
+        let expected: [f64; N_NONLINEAR_FEATS] = [
+            0.85,
+            1.0,
+            2.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            5.198497031266,
+            4.983606621708,
+            0.0,
+            0.0,
+            0.92,
+            3.828641396489,
+            0.944444444444,
+            0.733333333333,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.68,
+            0.6,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.225,
+            0.483333333333,
+            1.082352941176,
+            0.944444444444,
+            0.968421052632,
+            0.88,
+            0.968421052632,
+            0.793725490196,
+            0.536842105263,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.84484329806,
+            2.0,
+            2.170403880071,
+        ];
+        for k in 0..N_NONLINEAR_FEATS {
+            assert!(
+                (got[k] - expected[k]).abs() < 1e-10,
+                "Feature mismatch at index {k}: rust={} vs python={}",
+                got[k],
+                expected[k]
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_attacks_a_b_c_d_are_crushed() {
+        let model = learned_metric_model().expect("learned model must be embedded");
+        let cm = model.category_model("armour.boots");
+        let target = sample_boots(30.0, 92.0, 80.0, 140.0);
+        let rates = CurrencyRates {
+            divine_ex: model.ref_divine_ex,
+            chaos_ex: 10.8,
+        };
+        let params = EstimatorParams::default();
+
+        // Build 16 legitimate real-market-style comps anchored around the learned Huber curve
+        // so `sl_h <= sl_q`, verifying the Learned-Huber-Metric-kNN path itself is exercised!
+        let h_target = cm.score(&target.nonlinear_features());
+        let specs = [
+            (25.0, 70.0, 60.0, 90.0, -0.22),
+            (25.0, 85.0, 75.0, 110.0, -0.14),
+            (30.0, 75.0, 65.0, 100.0, -0.09),
+            (30.0, 80.0, 70.0, 115.0, -0.05),
+            (30.0, 88.0, 76.0, 125.0, -0.02),
+            (30.0, 90.0, 78.0, 130.0, 0.01),
+            (30.0, 92.0, 80.0, 140.0, 0.04),
+            (30.0, 95.0, 82.0, 145.0, 0.06),
+            (30.0, 98.0, 86.0, 150.0, -0.03),
+            (30.0, 102.0, 90.0, 155.0, 0.08),
+            (30.0, 105.0, 92.0, 165.0, 0.11),
+            (35.0, 82.0, 72.0, 120.0, -0.06),
+            (35.0, 92.0, 84.0, 140.0, 0.05),
+            (35.0, 100.0, 95.0, 160.0, 0.12),
+            (35.0, 110.0, 100.0, 175.0, 0.15),
+            (35.0, 115.0, 105.0, 185.0, 0.18),
+        ];
+        let clean: Vec<MarketListing> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(ms, life, res, es, eps))| {
+                let f = sample_boots(ms, life, res, es);
+                let h_c = cm.score(&f.nonlinear_features());
+                let p = (h_c + eps).clamp(0.5, 10.0).exp().max(20.0);
+                mk_listing(p, &format!("clean_{i}"), i % 3 != 0, false, 1.0 + (i as f64) * 0.2, f)
+            })
+            .collect();
+        // Verify clean pool's learned residual spread beats quality-score spread (stays in learned kNN!)
+        let logs: Vec<f64> = clean.iter().map(|c| c.price_ex.ln()).collect();
+        let rh: Vec<f64> = clean
+            .iter()
+            .map(|c| c.price_ex.ln() - (cm.score(&c.features.nonlinear_features()) - h_target))
+            .collect();
+        let qs: Vec<f64> = clean.iter().map(|c| c.features.quality_score()).collect();
+        let bq = two_step_core_theil_sen_slope(&logs, &qs, 2.5, 0.75);
+        let rq: Vec<f64> = logs
+            .iter()
+            .zip(qs.iter())
+            .map(|(&y, &q)| y - bq * (q - target.quality_score()).clamp(-1.25, 1.25))
+            .collect();
+        let (_, _, sl_h, _) = robust_half_mads(&rh, 0.14);
+        let (_, _, sl_q, _) = robust_half_mads(&rq, 0.14);
+        assert!(
+            !(bq > 0.20 && sl_q < 0.72 * sl_h && sl_q < (0.45 * cm.sigma_res).min(0.88)),
+            "test must stay on Learned-Huber-Metric-kNN path (sl_h={sl_h:.3}, sl_q={sl_q:.3})"
+        );
+
+        let base_est = estimate_market_price(&target, &clean, &rates, &params);
+        assert!(base_est.ok);
+
+        // Attack A: Bot Swarm (1 bot spamming 10 In-Person listings @ 0.10x)
+        let mut atk_a = clean.clone();
+        for _ in 0..10 {
+            atk_a.push(mk_listing(
+                (base_est.fair_ex * 0.10).max(0.5),
+                "bot_swarm",
+                false,
+                false,
+                3.0,
+                target.clone(),
+            ));
+        }
+        let est_a = estimate_market_price(&target, &atk_a, &rates, &params);
+        let shift_a = (est_a.fair_ex - base_est.fair_ex).abs() / base_est.fair_ex * 100.0;
+        assert!(shift_a < 2.0, "Attack A shift too high: {shift_a:.2}%");
+
+        // Attack B: Coordinated 25% AFK/stale cartel (5 accounts @ 0.25x)
+        let mut atk_b = clean.clone();
+        for k in 0..5 {
+            atk_b.push(mk_listing(
+                (base_est.fair_ex * 0.25).max(0.5),
+                &format!("cartel_{k}"),
+                false,
+                k % 2 == 0,
+                4.0,
+                target.clone(),
+            ));
+        }
+        let est_b = estimate_market_price(&target, &atk_b, &rates, &params);
+        let shift_b = (est_b.fair_ex - base_est.fair_ex).abs() / base_est.fair_ex * 100.0;
+        assert!(shift_b < 2.0, "Attack B shift too high: {shift_b:.2}%");
+
+        // Attack C: Fresh cloned-feature Instant snipe @ 0.30x
+        let mut atk_c = clean.clone();
+        atk_c.push(mk_listing(
+            (base_est.fair_ex * 0.30).max(0.5),
+            "fresh_snipe",
+            true,
+            false,
+            0.05,
+            target.clone(),
+        ));
+        let est_c = estimate_market_price(&target, &atk_c, &rates, &params);
+        let shift_c = (est_c.fair_ex - base_est.fair_ex).abs() / base_est.fair_ex * 100.0;
+        assert!(shift_c < 8.0, "Attack C shift too high: {shift_c:.2}%");
+
+        // Attack D: 25% Upper Troll Dump Tab (5 accounts @ 20x–45x)
+        let mut atk_d = clean.clone();
+        for (k, mult) in [20.0, 25.0, 30.0, 40.0, 45.0].iter().enumerate() {
+            atk_d.push(mk_listing(
+                base_est.fair_ex * mult,
+                &format!("troll_{k}"),
+                k % 2 == 0,
+                false,
+                5.0,
+                target.clone(),
+            ));
+        }
+        let est_d = estimate_market_price(&target, &atk_d, &rates, &params);
+        let shift_d = (est_d.fair_ex - base_est.fair_ex).abs() / base_est.fair_ex * 100.0;
+        assert!(shift_d < 3.0, "Attack D shift too high: {shift_d:.2}%");
+    }
+
+    #[test]
+    fn uniform_2x_live_market_inflation_tracks_at_least_70_percent() {
+        let target = sample_boots(30.0, 90.0, 75.0, 120.0);
+        let rates = CurrencyRates {
+            divine_ex: 297.1,
+            chaos_ex: 10.8,
+        };
+        let params = EstimatorParams::default();
+
+        // Moderate-spread real-regime live pool (240..490 Ex) uniformly doubled to 480..980 Ex
+        let prices = [240.0, 270.0, 300.0, 330.0, 360.0, 395.0, 435.0, 490.0];
+        let pool_1x: Vec<MarketListing> = prices
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| mk_listing(p, &format!("s_{i}"), true, false, 1.0, target.clone()))
+            .collect();
+        let pool_2x: Vec<MarketListing> = prices
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| mk_listing(p * 2.0, &format!("s_{i}"), true, false, 1.0, target.clone()))
+            .collect();
+
+        let est_1x = estimate_market_price(&target, &pool_1x, &rates, &params);
+        let est_2x = estimate_market_price(&target, &pool_2x, &rates, &params);
+        assert!(est_1x.ok && est_2x.ok);
+
+        let log_track = (est_2x.fair_ex.ln() - est_1x.fair_ex.ln()) / 2.0f64.ln();
+        assert!(
+            log_track >= 0.70,
+            "Uniform 2x live inflation tracking ({:.1}%) fell below 70%: 1x={:.1}ex -> 2x={:.1}ex",
+            log_track * 100.0,
+            est_1x.fair_ex,
+            est_2x.fair_ex
+        );
+
+        // Cross-league Divine-rate normalization check:
+        // 1) Stale AFK non-instant single comp (lam=0.0) scales cleanly 4x with divine_ex
+        let single_stale = vec![mk_listing(100.0, "only_stale", false, true, 12.0, target.clone())];
+        let rates_early = CurrencyRates {
+            divine_ex: 75.0,
+            chaos_ex: 3.0,
+        };
+        let rates_late = CurrencyRates {
+            divine_ex: 300.0,
+            chaos_ex: 12.0,
+        };
+        let est_early_stale = estimate_market_price(&target, &single_stale, &rates_early, &params);
+        let est_late_stale = estimate_market_price(&target, &single_stale, &rates_late, &params);
+        assert!(
+            est_late_stale.fair_ex > est_early_stale.fair_ex * 3.5,
+            "Cross-league Divine normalization failed: early={:.1}ex vs late={:.1}ex",
+            est_early_stale.fair_ex,
+            est_late_stale.fair_ex
+        );
+
+        // 2) Fresh Instant single comp blends lam=0.60 toward the live listing (doesn't discard it!)
+        let single_fresh_hi = vec![mk_listing(500.0, "only_inst", true, false, 0.5, target.clone())];
+        let est_fresh = estimate_market_price(&target, &single_fresh_hi, &rates_early, &params);
+        assert!(
+            est_fresh.fair_ex > est_early_stale.fair_ex * 1.5,
+            "1-comp fresh instant should blend toward 500ex (got {:.1} vs prior {:.1})",
+            est_fresh.fair_ex,
+            est_early_stale.fair_ex
+        );
+    }
+
+    #[test]
+    fn stage1_in_person_bait_is_never_promoted_to_instant() {
+        let target = sample_boots(30.0, 90.0, 75.0, 120.0);
+        let mut listings = Vec::new();
+        // Manipulator posts 9 fake In-Person bait listings at 5 Ex + 1 real Instant Buyout at 100 Ex.
+        // Stage 1 MUST pick the 100 Ex Instant Buyout as their representative, NEVER 5 Ex marked instant!
+        for _ in 0..9 {
+            listings.push(mk_listing(5.0, "hybrid_fixer", false, false, 3.0, target.clone()));
+        }
+        listings.push(mk_listing(100.0, "hybrid_fixer", true, false, 1.0, target.clone()));
+        for i in 0..6 {
+            listings.push(mk_listing(
+                95.0 + (i as f64) * 3.0,
+                &format!("honest_{i}"),
+                true,
+                false,
+                1.0,
+                target.clone(),
+            ));
+        }
+
+        let out = estimate_market_price(
+            &target,
+            &listings,
+            &CurrencyRates::default(),
+            &EstimatorParams::default(),
+        );
+        assert!(out.ok);
+        let rep = out
+            .comps
+            .iter()
+            .find(|c| c.seller_hash == "hybrid_fixer")
+            .expect("hybrid_fixer rep");
+        assert!(rep.is_instant);
+        assert!(
+            (rep.price_ex - 100.0).abs() < 1e-6,
+            "bait price {} must never be promoted to instant",
+            rep.price_ex
+        );
+        assert!((85.0..=115.0).contains(&out.fair_ex), "fair={}", out.fair_ex);
+    }
+
+    #[test]
+    fn stage4_pigeonhole_cap_preserves_weights_for_n_4_to_7() {
+        let target = sample_boots(30.0, 90.0, 75.0, 120.0);
+        let rates = CurrencyRates::default();
+        let params = EstimatorParams::default();
+        for n in 4..=7usize {
+            let mut listings = Vec::with_capacity(n);
+            // 1 fresh Instant Buyout at 175 Ex (comfortably inside Stage 3 Half-MAD inlier band)
+            // + (n-1) stale AFK In-Person listings at 222..232 Ex
+            listings.push(mk_listing(175.0, "inst_0", true, false, 0.2, target.clone()));
+            for i in 1..n {
+                listings.push(mk_listing(
+                    220.0 + (i as f64) * 2.0,
+                    &format!("afk_{i}"),
+                    false,
+                    true,
+                    48.0,
+                    target.clone(),
+                ));
+            }
+            let out = estimate_market_price(&target, &listings, &rates, &params);
+            assert!(out.ok && out.fair_ex.is_finite());
+            assert_eq!(out.comp_count, n, "n={n}: all comps must survive Stage 3");
+            // Under the old pigeonhole bug (cap_frac < 1/n), all weights collapsed to uniform
+            // 1/n so Q25 on n=5..7 stayed stuck at >= 222 Ex. With pigeonhole-safe cap
+            // (1.6/n <= 0.45), the fresh Instant comp retains higher weight, pulling quick_sell down.
+            assert!(
+                out.quick_sell_ex < 215.0,
+                "n={n}: quick_sell={} failed to reflect fresh instant weight",
+                out.quick_sell_ex
+            );
+        }
+    }
+
+    #[test]
+    fn unique_item_bypasses_rare_prior_shrinkage() {
+        let clip = "\
+Item Class: Belts
+Rarity: Unique
+Headhunter
+Heavy Belt
+--------
+Item Level: 82
+--------
++45 to Strength
++55 to Dexterity
++60 to maximum Life
+";
+        let target = ItemFeatures::from_clipboard(clip);
+        assert!(target.is_unique);
+        assert_eq!(target.category, "accessory.belt");
+
+        let trade_unique = json!({
+            "baseType": "Heavy Belt",
+            "rarity": "Unique",
+            "frameType": 3,
+            "ilvl": 82,
+            "extended": { "category": "accessory", "subcategories": ["belt"] },
+            "explicitMods": ["+45 to Strength", "+60 to maximum Life"]
+        });
+        assert!(ItemFeatures::from_trade_json(&trade_unique, "accessory.belt").is_unique);
+
+        // Even with 1–3 live comps at 12,000 Ex, Unique MUST NOT be pulled toward Rare belt prior (~5 Ex)!
+        let one_comp = vec![mk_listing(12_000.0, "u1", true, false, 0.5, target.clone())];
+        let est1 = estimate_market_price(
+            &target,
+            &one_comp,
+            &CurrencyRates { divine_ex: 297.1, chaos_ex: 10.8 },
+            &EstimatorParams::default(),
+        );
+        assert!(est1.ok);
+        assert!(
+            (11_500.0..=12_500.0).contains(&est1.fair_ex),
+            "Unique 1-comp was pulled by Rare prior: fair={}",
+            est1.fair_ex
+        );
+
+        let three_comps = vec![
+            mk_listing(11_000.0, "u1", true, false, 0.5, target.clone()),
+            mk_listing(12_000.0, "u2", true, false, 0.5, target.clone()),
+            mk_listing(13_000.0, "u3", true, false, 0.5, target.clone()),
+        ];
+        let est3 = estimate_market_price(
+            &target,
+            &three_comps,
+            &CurrencyRates { divine_ex: 297.1, chaos_ex: 10.8 },
+            &EstimatorParams::default(),
+        );
+        assert!(est3.ok);
+        assert!(
+            (11_000.0..=13_000.0).contains(&est3.fair_ex),
+            "Unique 3-comp was pulled by Rare prior: fair={}",
+            est3.fair_ex
+        );
+    }
+
+    #[test]
+    fn clean_mod_line_and_feature_parser_handle_fixed_annotations_dual_res_and_exclusions() {
+        assert_eq!(
+            clean_mod_line("+3(3) to Level of all Spell Skills"),
+            "+3 to Level of all Spell Skills"
+        );
+        assert_eq!(
+            clean_mod_line("35(35)% increased Movement Speed (implicit)"),
+            "35% increased Movement Speed"
+        );
+
+        let amulet_clip = "\
+Item Class: Amulets
+Rarity: Rare
+Arcane Talisman
+Solar Amulet
+--------
+Item Level: 82
+--------
++3(3) to Level of all Spell Skills
++42 to maximum Energy Shield
+12% increased Skill Speed
+45% increased Critical Spell Chance
++18% to Fire and Chaos Resistances
+Minions have 20% increased Movement Speed
+Allies in your Presence have +30% to Fire Resistance
+-10 to maximum Life
+";
+        let f = ItemFeatures::from_clipboard(amulet_clip);
+        assert!(!f.is_unique);
+        assert!((f.plus_skills - 3.0).abs() < 1e-6);
+        assert!((f.es - 42.0).abs() < 1e-6, "amulet flat es={}", f.es);
+        assert!((f.attack_cast_speed - 12.0).abs() < 1e-6);
+        assert!((f.crit - 45.0).abs() < 1e-6);
+        assert!((f.total_ele_res - 18.0).abs() < 1e-6, "ele_res={}", f.total_ele_res);
+        assert!((f.chaos_res - 18.0).abs() < 1e-6, "chaos_res={}", f.chaos_res);
+        assert!((f.move_speed - 0.0).abs() < 1e-6, "minion MS must be ignored");
+        assert!((f.life - 0.0).abs() < 1e-6, "downside life clamped to 0");
+
+        // NaN age_hours must never poison estimate_market_price
+        let nan_listing = vec![
+            mk_listing(50.0, "s1", true, false, f64::NAN, f.clone()),
+            mk_listing(60.0, "s2", true, false, f64::INFINITY, f.clone()),
+        ];
+        let out = estimate_market_price(
+            &f,
+            &nan_listing,
+            &CurrencyRates::default(),
+            &EstimatorParams::default(),
+        );
+        assert!(out.ok && out.fair_ex.is_finite() && out.fair_ex > 0.0);
+    }
+
+    #[test]
+    fn poe2_bracket_markup_in_trade_json_extracts_all_stats() {
+        let trade_item = json!({
+            "baseType": "Expert Brigand Mace",
+            "ilvl": 82,
+            "frameType": 2,
+            "extended": { "category": "weapon", "subcategories": ["onemace"] },
+            "properties": [
+                { "name": "[Physical] Damage", "values": [["120-200", 1]] },
+                { "name": "[ElementalDamage|Elemental] Damage", "values": [["40-80", 4]] },
+                { "name": "Attacks per Second", "values": [["1.50", 1]] }
+            ],
+            "explicitMods": [
+                { "description": "+3 to Level of all [Melee|Melee] Skills" },
+                { "description": "+36% to [Resistances|Fire Resistance]" },
+                { "description": "+28 to [Intelligence|Intelligence]" },
+                { "description": "18% increased [ItemRarity|Rarity of Items] found" }
+            ]
+        });
+        let f = ItemFeatures::from_trade_json(&trade_item, "weapon.onemace");
+        assert!((f.pdps - 240.0).abs() < 1e-6, "pdps={}", f.pdps);
+        assert!((f.edps - 90.0).abs() < 1e-6, "edps={}", f.edps);
+        assert!((f.plus_skills - 3.0).abs() < 1e-6, "skills={}", f.plus_skills);
+        assert!((f.total_ele_res - 36.0).abs() < 1e-6, "res={}", f.total_ele_res);
+        assert!((f.total_attrs - 28.0).abs() < 1e-6, "attrs={}", f.total_attrs);
+        assert!((f.rarity_pct - 18.0).abs() < 1e-6, "rarity={}", f.rarity_pct);
+    }
+
+    #[test]
+    fn format_price_ex_switches_at_exact_div_rate_and_clipboard_parses_sockets_mirrored_sanctified() {
+        assert_eq!(format_price_ex(96.0, 100.0), "96 Ex");
+        assert_eq!(format_price_ex(99.0, 100.0), "99 Ex");
+        assert_eq!(format_price_ex(100.0, 100.0), "1 Div");
+
+        let clip_sa_j = "\
+Item Class: Body Armours
+Rarity: Rare
+Mirror Plate
+Expert Vaal Cuirass
+--------
+Armour: 620
+--------
+Sockets: S A J
+--------
+Item Level: 82
+--------
++100 to maximum Life
+--------
+Mirrored
+";
+        let f1 = ItemFeatures::from_clipboard(clip_sa_j);
+        assert_eq!(f1.sockets, 2, "must count S and A tokens while ignoring J");
+        assert!(!f1.corrupted, "Mirrored must NOT set corrupted=true");
+        assert!(f1.mirrored, "Mirrored must set mirrored=true");
+        assert!(!f1.sanctified);
+        assert!(f1.is_uncraftable(), "Mirrored must be uncraftable");
+        assert!((f1.nonlinear_features()[23] - 1.0).abs() < 1e-12);
+
+        let clip_jewels_only = "\
+Item Class: Belts
+Rarity: Unique
+Darkness Enthroned
+Fine Belt
+--------
+Sockets: J J
+--------
+Item Level: 80
+--------
+50% increased effect of Socketed Items
+--------
+Sanctified
+";
+        let f2 = ItemFeatures::from_clipboard(clip_jewels_only);
+        assert_eq!(f2.sockets, 0, "jewel-only J sockets must not be counted");
+        assert!(!f2.corrupted, "Sanctified must NOT set corrupted=true");
+        assert!(f2.sanctified, "Sanctified must set sanctified=true");
+        assert!(!f2.mirrored);
+        assert!(f2.is_uncraftable(), "Sanctified must be uncraftable");
+        assert!((f2.nonlinear_features()[23] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn trade_json_and_clipboard_parity_for_uncraftable_jewel_sockets_and_bonded_mods() {
+        // 1. Bonded: and Grants Skill: lines must never inflate life or reduce open_affixes
+        let bonded_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Bonded Vest
+Expert Hexer's Robe
+--------
+Energy Shield: 200
+--------
+Item Level: 82
+--------
+Bonded: +40 to maximum Life
+[Grants|Grants] Skill: Level 12 Blink
++90 to maximum Life
+--------
+Twice Corrupted
+";
+        let f_clip = ItemFeatures::from_clipboard(bonded_clip);
+        assert!((f_clip.life - 90.0).abs() < 1e-6, "Bonded life must be skipped, got {}", f_clip.life);
+        assert_eq!(f_clip.open_affixes, 5.0, "Bonded & Grants Skill must not consume explicit affix count");
+        assert!(f_clip.corrupted);
+        assert!(!f_clip.mirrored && !f_clip.sanctified);
+        assert!(f_clip.is_uncraftable());
+
+        // 2. Trade2 JSON doubleCorrupted + Bonded/Grants Skill + jewel socket exclusion
+        let trade_double_corr = json!({
+            "baseType": "Expert Hexer's Robe",
+            "ilvl": 82,
+            "frameType": 2,
+            "doubleCorrupted": true,
+            "sockets": [
+                { "group": 0, "type": "rune", "attr": "S" },
+                { "group": 1, "type": "jewel", "attr": "J", "sColour": "J" },
+                { "group": 2, "attr": "J" },
+                { "group": 3, "sColour": "J" },
+                { "group": 4, "attr": "A", "sColour": "A" }
+            ],
+            "extended": { "category": "armour", "subcategories": ["chest"], "es": 200.0 },
+            "explicitMods": [
+                "Bonded: +40 to maximum Life",
+                "Grants Skill: Level 12 Blink",
+                "+90 to maximum Life"
+            ]
+        });
+        let f_json = ItemFeatures::from_trade_json(&trade_double_corr, "armour.chest");
+        assert!(f_json.corrupted, "doubleCorrupted must set corrupted=true");
+        assert!(f_json.is_uncraftable());
+        assert_eq!(f_json.sockets, 2, "jewel sockets (type/attr/sColour) must be excluded");
+        assert!((f_json.life - 90.0).abs() < 1e-6, "Bonded life must be skipped in trade JSON");
+        assert_eq!(f_json.open_affixes, 5.0);
+
+        // 3. Trade2 JSON duplicated/mirrored and sanctified parity with clipboard
+        let trade_mirrored = json!({
+            "baseType": "Expert Vaal Cuirass",
+            "ilvl": 82,
+            "frameType": 2,
+            "duplicated": true,
+            "extended": { "category": "armour", "subcategories": ["chest"], "ar": 620.0 },
+            "sockets": [{ "type": "rune" }, { "attr": "A" }, { "type": "jewel" }],
+            "explicitMods": ["+100 to maximum Life"]
+        });
+        let f_tm = ItemFeatures::from_trade_json(&trade_mirrored, "armour.chest");
+        assert!(!f_tm.corrupted && f_tm.mirrored && f_tm.is_uncraftable());
+        assert_eq!(f_tm.sockets, 2);
+        assert!((f_tm.nonlinear_features()[23] - 1.0).abs() < 1e-12);
+
+        let trade_sanctified = json!({
+            "baseType": "Expert Vaal Cuirass",
+            "ilvl": 82,
+            "frameType": 2,
+            "sanctified": true,
+            "extended": { "category": "armour", "subcategories": ["chest"], "ar": 620.0 },
+            "sockets": [{ "type": "rune" }, { "attr": "A" }],
+            "explicitMods": ["+100 to maximum Life"]
+        });
+        let f_ts = ItemFeatures::from_trade_json(&trade_sanctified, "armour.chest");
+        assert!(!f_ts.corrupted && f_ts.sanctified && f_ts.is_uncraftable());
+        assert!((f_ts.nonlinear_features()[23] - 1.0).abs() < 1e-12);
+
+        // Distance between mirrored and sanctified (both uncraftable) vs craftable
+        let mut f_craftable = f_tm.clone();
+        f_craftable.mirrored = false;
+        assert!(f_tm.feature_distance(&f_ts) < 1e-9);
+        assert!(f_tm.feature_distance(&f_craftable) > 0.1);
+    }
+
+    #[test]
+    fn item_features_parity_block_evasion_ci_foil_unique_sockets_open_affixes_and_unscalable() {
+        // 1. Case-insensitive "Block Chance" / "Chance to Block" and "Evasion" / "Evasion Rating"
+        let shield_clip = "\
+Item Class: Shields
+Rarity: Rare
+Aegis Wall
+Expert Tower Shield
+--------
+Block Chance: 27%
+Evasion: 310 (augmented)
+--------
+Item Level: 81
+--------
++80 to maximum Life
+";
+        let f_shield_clip = ItemFeatures::from_clipboard(shield_clip);
+        assert!((f_shield_clip.block - 27.0).abs() < 1e-6, "block={}", f_shield_clip.block);
+        assert!((f_shield_clip.evasion - 310.0).abs() < 1e-6, "ev={}", f_shield_clip.evasion);
+
+        let shield_json = json!({
+            "baseType": "Expert Tower Shield",
+            "ilvl": 81,
+            "frameType": 2,
+            "extended": { "category": "armour", "subcategories": ["shield"] },
+            "properties": [
+                { "name": "Block Chance", "values": [["27%", 0]] },
+                { "name": "Evasion", "values": [["310", 1]] }
+            ],
+            "explicitMods": ["+80 to maximum Life"]
+        });
+        let f_shield_json = ItemFeatures::from_trade_json(&shield_json, "armour.shield");
+        assert!((f_shield_json.block - 27.0).abs() < 1e-6, "json block={}", f_shield_json.block);
+        assert!((f_shield_json.evasion - 310.0).abs() < 1e-6, "json ev={}", f_shield_json.evasion);
+
+        // 2. Foil/Relic Unique (`frameType == 9`) maps to `is_unique = true`, `open_affixes = 0.0`
+        let foil_unique = json!({
+            "baseType": "Heavy Belt",
+            "ilvl": 82,
+            "frameType": 9,
+            "extended": { "category": "accessory", "subcategories": ["belt"] },
+            "explicitMods": ["+50 to Strength"]
+        });
+        let f_foil = ItemFeatures::from_trade_json(&foil_unique, "accessory.belt");
+        assert!(f_foil.is_unique, "frameType=9 Foil/Relic Unique must set is_unique=true");
+        assert_eq!(f_foil.open_affixes, 0.0);
+
+        // 3. Unique clipboard `Sockets: S S` section (zero digits!) must NOT be skipped as flavor text
+        let unique_sockets_clip = "\
+Item Class: Body Armours
+Rarity: Unique
+Temporalis
+Silk Robe
+--------
+Energy Shield: 350
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
++40% to all Elemental Resistances
+--------
+Time bends to those who dare command it.
+";
+        let f_uniq = ItemFeatures::from_clipboard(unique_sockets_clip);
+        assert!(f_uniq.is_unique);
+        assert_eq!(
+            f_uniq.sockets, 2,
+            "Unique Sockets: S S section must not be skipped by flavor-text filter"
+        );
+
+        // 4. `from_trade_json` `open_affixes` parity:
+        //    a) `identified: false` -> 0.0
+        let unid_rare_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": false,
+            "extended": { "category": "armour", "subcategories": ["boots"] }
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&unid_rare_json, "armour.boots").open_affixes,
+            0.0
+        );
+
+        //    b) `explicit_count == 0` -> 0.0
+        let zero_mods_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "extended": { "category": "armour", "subcategories": ["boots"] },
+            "explicitMods": []
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&zero_mods_json, "armour.boots").open_affixes,
+            0.0
+        );
+
+        //    c) Prefer `extended.prefixes + extended.suffixes` when both present (even with hybrid lines)
+        let hybrid_rare_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "extended": {
+                "category": "armour",
+                "subcategories": ["boots"],
+                "prefixes": 3,
+                "suffixes": 3
+            },
+            "explicitMods": [
+                "30% increased Movement Speed",
+                "+90 to maximum Life",
+                "+35% to Fire Resistance",
+                "+35% to Cold Resistance",
+                "+20% to Chaos Resistance"
+            ]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&hybrid_rare_json, "armour.boots").open_affixes,
+            0.0,
+            "must prefer extended.prefixes + extended.suffixes (3+3=6 -> 0 open) over 5 lines"
+        );
+
+        let partial_rare_json = json!({
+            "baseType": "Expert Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "extended": {
+                "category": "armour",
+                "subcategories": ["boots"],
+                "prefixes": 2,
+                "suffixes": 1
+            },
+            "explicitMods": [
+                "30% increased Movement Speed",
+                "+90 to maximum Life",
+                "+35% to Fire Resistance",
+                "+15 to maximum Mana"
+            ]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&partial_rare_json, "armour.boots").open_affixes,
+            3.0,
+            "must compute 6 - (2+1) = 3 open affixes from extended.prefixes + suffixes"
+        );
+
+        // 5. `clean_mod_line` strips `(unscalable)` so Alt+Ctrl+C mods resolve cleanly
+        assert_eq!(
+            clean_mod_line("+3(3) to Level of all Minion Skills (unscalable)"),
+            "+3 to Level of all Minion Skills"
+        );
+        assert_eq!(
+            clean_mod_line("+2 to Level of all Projectile Skills (Unscalable) (fractured)"),
+            "+2 to Level of all Projectile Skills"
+        );
+    }
+
+    #[test]
+    fn clean_mod_line_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 where `s.len() - tag.len()` lands mid-character (e.g. inside `ü` for `(rune)`).
+        assert_eq!(clean_mod_line("Erhöhte Rüstung"), "Erhöhte Rüstung");
+        assert_eq!(clean_mod_line("Erhöhte Rüstung (implicit)"), "Erhöhte Rüstung");
+        assert_eq!(clean_mod_line("Erhöhte Rüstung (RUNE)"), "Erhöhte Rüstung");
+        assert_eq!(clean_mod_line("Übungss"), "Übungss");
+        assert_eq!(
+            clean_mod_line("15% erhöhte Bewegungsgeschwindigkeit (10-15) (fractured)"),
+            "15% erhöhte Bewegungsgeschwindigkeit"
+        );
+        assert_eq!(
+            clean_mod_line("日本語のモッド (unscalable) (enchant)"),
+            "日本語のモッド"
+        );
+
+        let german_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Sturmrüstung
+Expert Hexer's Robe
+--------
+Armour: 420
+--------
+Item Level: 80
+--------
+Erhöhte Rüstung
++85 to maximum Life
+";
+        let feat = ItemFeatures::from_clipboard(german_clip);
+        assert_eq!(feat.armour, 420.0);
+        assert_eq!(feat.life, 85.0);
     }
 }

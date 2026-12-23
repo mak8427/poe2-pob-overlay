@@ -1,10 +1,13 @@
 pub mod economy;
 pub mod estimator;
 pub mod trade_api;
+pub mod wealth;
 
 pub use estimator::{
     CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, estimate_market_price,
 };
+#[allow(unused_imports)]
+pub use wealth::{CharacterWealth, SellDecision, SellStrictness};
 
 use crate::config::PriceConfig;
 use crate::pob::parse_item_header;
@@ -14,28 +17,76 @@ use economy::{
     load_cached_detected_league, load_cached_economy,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
-    TradeRateLimiter, TradeSearchContext, TradeStatsIndex, build_default_filters,
-    build_trade_web_url, fetch_live_comps, fetch_or_load_trade_stats, load_cached_trade_stats,
-    sha256_hex,
+    STATS_CACHE_TTL_SECS, TradeRateLimiter, TradeSearchContext, TradeStatsIndex,
+    build_default_filters, build_trade_web_url, fetch_live_comps, fetch_or_load_trade_stats,
+    load_cached_trade_stats_with_age, sha256_hex, validate_live_trade_target,
 };
 
 const LIVE_CACHE_TTL_SECS: u64 = 10 * 60;
 const LIVE_CACHE_CAP: usize = 128;
 const LEAGUE_DETECT_TTL_SECS: u64 = 15 * 60;
+const LEAGUE_DETECT_RETRY_SECS: u64 = 60;
+const WEALTH_CACHE_CAP: usize = 32;
+const ECONOMY_REFRESH_RETRY_SECS: u64 = 60;
+const STATS_RETRY_BACKOFF_SECS: u64 = 5 * 60;
 
 struct EconomyStore {
-    snapshots: HashMap<String, EconomySnapshot>,
-    detected_league: Option<(String, Instant)>,
+    snapshots: HashMap<String, Arc<EconomySnapshot>>,
+    refreshing: HashSet<String>,
+    last_refresh_attempt: HashMap<String, Instant>,
+    /// `(league_name, cached_at, verified_live)` — unverified disk fallbacks (`verified_live == false`)
+    /// never suppress live `detect_current_league()` when network detection is allowed.
+    detected_league: Option<(String, Instant, bool)>,
+    detecting_league: bool,
+    last_league_detect_attempt: Option<Instant>,
+}
+
+struct LeagueDetectGuard {
+    economy: Arc<Mutex<EconomyStore>>,
+}
+
+impl Drop for LeagueDetectGuard {
+    fn drop(&mut self) {
+        let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+        store.detecting_league = false;
+    }
+}
+
+struct CachedTradeStats {
+    index: TradeStatsIndex,
+    next_refresh_after: Instant,
+}
+
+struct RefreshGuard {
+    economy: Arc<Mutex<EconomyStore>>,
+    key: String,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+        store.refreshing.remove(&self.key);
+    }
 }
 
 struct LiveCacheEntry {
     inserted_at: Instant,
     estimate: PriceEstimate,
+}
+
+struct WealthCacheEntry {
+    mtime: Option<SystemTime>,
+    file_len: u64,
+    league: String,
+    economy_epoch: u64,
+    wealth: CharacterWealth,
 }
 
 /// Thread-safe PoE 2 Market Pricing Engine combining `<1 ms` local economy lookups
@@ -44,26 +95,50 @@ struct LiveCacheEntry {
 /// Internally split across fine-grained mutexes so `<1 ms` economy lookups never block
 /// while a background thread runs a live Trade2 search or economy refresh.
 pub struct PriceService {
-    cfg: PriceConfig,
-    economy: Mutex<EconomyStore>,
-    trade_stats: Mutex<Option<TradeStatsIndex>>,
+    cfg: RwLock<PriceConfig>,
+    economy: Arc<Mutex<EconomyStore>>,
+    trade_stats: Mutex<Option<CachedTradeStats>>,
     rate_limiter: Mutex<TradeRateLimiter>,
     live_cache: Mutex<HashMap<String, LiveCacheEntry>>,
+    wealth_cache: Mutex<HashMap<PathBuf, WealthCacheEntry>>,
 }
 
 impl PriceService {
     pub fn new(cfg: &PriceConfig) -> Self {
-        let initial_stats = load_cached_trade_stats().map(|(idx, _)| idx);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(STATS_CACHE_TTL_SECS);
+        let initial_stats = load_cached_trade_stats_with_age().map(|(index, age_opt)| {
+            let remaining = age_opt
+                .and_then(|age| ttl.checked_sub(age))
+                .unwrap_or(Duration::ZERO);
+            let next_refresh_after = now.checked_add(remaining).unwrap_or(now);
+            CachedTradeStats {
+                index,
+                next_refresh_after,
+            }
+        });
         Self {
-            cfg: cfg.clone(),
-            economy: Mutex::new(EconomyStore {
+            cfg: RwLock::new(cfg.clone()),
+            economy: Arc::new(Mutex::new(EconomyStore {
                 snapshots: HashMap::new(),
+                refreshing: HashSet::new(),
+                last_refresh_attempt: HashMap::new(),
                 detected_league: None,
-            }),
+                detecting_league: false,
+                last_league_detect_attempt: None,
+            })),
             trade_stats: Mutex::new(initial_stats),
             rate_limiter: Mutex::new(TradeRateLimiter::default()),
             live_cache: Mutex::new(HashMap::with_capacity(LIVE_CACHE_CAP)),
+            wealth_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Updates the live [`PriceConfig`] used by query defaults, league resolution, and
+    /// `SELL!` evaluation whenever `config.toml` reloads or UI preferences change.
+    pub fn update_config(&self, cfg: &PriceConfig) {
+        let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        *guard = cfg.clone();
     }
 
     /// Returns `true` for ANY valid PoE 2 clipboard item (`Item Class:` + `Rarity:`):
@@ -101,13 +176,34 @@ impl PriceService {
             .name("price-cache-warm".to_string())
             .spawn(move || {
                 let effective_league = svc.resolve_league(&league, true);
-                if let Ok(snap) = fetch_or_load_economy(&effective_league, false) {
-                    let mut store = svc.economy.lock().unwrap_or_else(|e| e.into_inner());
-                    store
-                        .snapshots
-                        .insert(effective_league.to_lowercase(), snap);
-                }
+                let _ = svc.ensure_economy_snapshot(&effective_league);
             });
+    }
+
+    /// Returns the best resolved non-empty PoE 2 league name without blocking on network I/O.
+    /// Precedence: explicit `requested` -> live `PriceConfig.league` -> live-verified detected
+    /// league -> disk-cached detected league -> `"Standard"` (scheduling single-flight,
+    /// cooldown-throttled background league detection whenever no fresh live league is verified).
+    pub fn effective_league(&self, requested: &str) -> String {
+        self.resolve_league(requested, false)
+    }
+
+    /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
+    /// (`<1 ms`, no blocking network I/O), or `None` when no valid cached/fetched live rate
+    /// is available yet (never returning fabricated `100.0 / 3.0` fallback defaults).
+    pub fn try_live_rates(&self, league: &str) -> Option<(f64, f64)> {
+        let effective = self.resolve_league(league, false);
+        let snap = self.get_cached_snapshot(&effective)?;
+        if snap.fetched_epoch == 0 || !snap.currency_rates_live {
+            return None;
+        }
+        let div = snap.divine_ex_rate;
+        let chaos = snap.chaos_ex_rate;
+        if div.is_finite() && div > 0.0 && chaos.is_finite() && chaos > 0.0 {
+            Some((div, chaos))
+        } else {
+            None
+        }
     }
 
     /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
@@ -128,6 +224,88 @@ impl PriceService {
             return (div, chaos);
         }
         (100.0, 3.0)
+    }
+
+    /// Estimates the active character's equipped gear wealth from a PoB 2 build `.xml` file
+    /// in `<1 ms` using only local cached economy snapshots (zero blocking network I/O).
+    /// Cached in-memory by `(xml_path, mtime, file_len, league, economy_epoch)` so repeated
+    /// Ctrl+C checks are `O(1)`.
+    pub fn estimate_build_wealth(&self, xml_path: &Path, league: &str) -> CharacterWealth {
+        let effective_league = self.resolve_league(league, false);
+        let snap = self.get_cached_snapshot(&effective_league);
+        let fallback_div_ex = snap
+            .as_ref()
+            .map(|s| s.divine_ex_rate)
+            .filter(|&r| r.is_finite() && r > 0.0)
+            .unwrap_or(100.0);
+        let economy_epoch = snap.as_ref().map(|s| s.fetched_epoch).unwrap_or(0);
+
+        let Ok(meta) = fs::metadata(xml_path) else {
+            return CharacterWealth {
+                divine_ex_rate: fallback_div_ex,
+                ..Default::default()
+            };
+        };
+        let mtime = meta.modified().ok();
+        let file_len = meta.len();
+
+        {
+            let cache = self.wealth_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(xml_path)
+                && entry.mtime == mtime
+                && entry.file_len == file_len
+                && entry.league.eq_ignore_ascii_case(&effective_league)
+                && entry.economy_epoch == economy_epoch
+            {
+                return entry.wealth.clone();
+            }
+        }
+
+        let Ok(xml) = fs::read_to_string(xml_path) else {
+            return CharacterWealth {
+                divine_ex_rate: fallback_div_ex,
+                ..Default::default()
+            };
+        };
+        let items = wealth::extract_equipped_items_from_pob_xml(&xml);
+        let computed = wealth::estimate_character_wealth(&items, snap.as_deref(), fallback_div_ex);
+
+        {
+            let mut cache = self.wealth_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= WEALTH_CACHE_CAP && !cache.contains_key(xml_path) {
+                cache.clear();
+            }
+            cache.insert(
+                xml_path.to_path_buf(),
+                WealthCacheEntry {
+                    mtime,
+                    file_len,
+                    league: effective_league,
+                    economy_epoch,
+                    wealth: computed.clone(),
+                },
+            );
+        }
+
+        computed
+    }
+
+    /// Evaluates the wealth-calibrated dynamic `SELL!` decision for a priced item using
+    /// `cfg_override` (if provided) or this service's [`PriceConfig`].
+    pub fn evaluate_sell(
+        &self,
+        price_only: bool,
+        decision: Option<&str>,
+        estimate: &PriceEstimate,
+        wealth: Option<&CharacterWealth>,
+        cfg_override: Option<&PriceConfig>,
+    ) -> SellDecision {
+        if let Some(cfg) = cfg_override {
+            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, cfg, None)
+        } else {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            wealth::evaluate_sell_decision(price_only, decision, estimate, wealth, &cfg, None)
+        }
     }
 
     /// `<1 ms` local lookup for Currency, Runes, Soul Cores, Essences, Fragments, Uncut Gems,
@@ -241,11 +419,14 @@ impl PriceService {
         let effective_league = self.resolve_league(league, false);
         let (divine_ex_rate, chaos_ex_rate) = self.live_rates(&effective_league);
 
-        let active_filters: Vec<PriceFilterSpec> = match &opts.custom_filters {
+        let mut clean_opts = opts.clone();
+        clean_opts.min_roll_ratio = sanitize_roll_ratio(clean_opts.min_roll_ratio);
+
+        let active_filters: Vec<PriceFilterSpec> = match &clean_opts.custom_filters {
             Some(custom) => custom.clone(),
             None => {
                 let stats_idx = self.current_stats_index_nonblocking();
-                build_default_filters(raw_text, &hdr, &features, &stats_idx, opts)
+                build_default_filters(raw_text, &hdr, &features, &stats_idx, &clean_opts)
             }
         };
 
@@ -284,7 +465,52 @@ impl PriceService {
             histogram: Vec::new(),
             comps: Vec::new(),
             active_filters,
-            options: opts.clone(),
+            options: clean_opts,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_error_estimate(
+        league: String,
+        hdr: ItemHeader,
+        base_name: String,
+        divine_ex_rate: f64,
+        chaos_ex_rate: f64,
+        err_msg: String,
+        active_filters: Vec<PriceFilterSpec>,
+        options: PriceQueryOptions,
+    ) -> PriceEstimate {
+        let trade_url = Some(build_trade_web_url(&league, None));
+        PriceEstimate {
+            ok: false,
+            loading: false,
+            source: "trade2-comps".to_string(),
+            league,
+            item_name: hdr.name,
+            base_name,
+            rarity: hdr.rarity,
+            divine_ex_rate,
+            chaos_ex_rate,
+            quick_sell_ex: 0.0,
+            fair_ex: 0.0,
+            patient_ex: 0.0,
+            confidence: "LOW".to_string(),
+            confidence_pct: 0,
+            total_matches: 0,
+            comp_count: 0,
+            instant_count: 0,
+            in_person_count: 0,
+            filtered_outliers: 0,
+            fixer_warning: None,
+            trend_7d_pct: None,
+            stack_size: None,
+            trade_url,
+            relaxation_note: None,
+            error: Some(err_msg),
+            histogram: Vec::new(),
+            comps: Vec::new(),
+            active_filters,
+            options,
         }
     }
 
@@ -294,14 +520,29 @@ impl PriceService {
         &self,
         raw_text: &str,
         league: &str,
-        opts: PriceQueryOptions,
+        mut opts: PriceQueryOptions,
     ) -> PriceEstimate {
+        opts.min_roll_ratio = sanitize_roll_ratio(opts.min_roll_ratio);
         let hdr = parse_item_header(raw_text);
         let base_name = if !hdr.base.is_empty() {
             hdr.base.clone()
         } else {
             hdr.name.clone()
         };
+        if !Self::is_priceable_clipboard(raw_text) {
+            let effective_league = self.resolve_league(league, false);
+            let (divine_ex, chaos_ex) = self.live_rates(&effective_league);
+            return Self::build_error_estimate(
+                effective_league,
+                hdr,
+                base_name,
+                divine_ex,
+                chaos_ex,
+                "Clipboard text is not a recognized PoE 2 item".to_string(),
+                Vec::new(),
+                opts,
+            );
+        }
         let effective_league = self.resolve_league(league, true);
 
         // 1. Check 10-minute in-memory live result cache (up to 128 entries)
@@ -314,21 +555,18 @@ impl PriceService {
         // 2. Ensure economy snapshot is available for accurate currency conversion
         let snap = self.ensure_economy_snapshot(&effective_league);
 
-        // If the cache was cold on first invocation for a currency/rune/fragment/uncut-gem
-        // (or a Unique with default query options), serve the fresh economy price directly
-        // without burning a GGG Trade2 search token.
-        let is_default_unique_or_exchange = opts.custom_filters.is_none()
-            && !opts.instant_only
-            && !opts.same_base
-            && !opts.match_corrupted;
-        if is_default_unique_or_exchange
-            && let Some(hit) = snap.lookup_item_with_text(
-                &hdr.name,
-                &hdr.base,
-                &hdr.rarity,
-                &hdr.item_class,
-                raw_text,
-            )
+        // Always route non-Unique stackable exchange items (Currency, Runes, Soul Cores,
+        // Essences, Fragments, Uncut Gems, Omens, Tablets, etc.) to `<1 ms` instant economy
+        // lookup regardless of rare query toggles (`same_base`/`instant_only`/`match_corrupted`).
+        // Explicit `price_item_live` calls on Uniques proceed to live GGG Trade2 comps so
+        // manual Re-price queries live roll-aware Unique listings instead of static poe2scout.
+        if let Some(hit) = snap.lookup_item_with_text(
+            &hdr.name,
+            &hdr.base,
+            &hdr.rarity,
+            &hdr.item_class,
+            raw_text,
+        ) && !hit.is_unique
             && let Some(est) = self.build_economy_estimate(&hdr, &effective_league, &snap, &hit)
         {
             return est;
@@ -338,10 +576,26 @@ impl PriceService {
             divine_ex: snap.divine_ex_rate,
             chaos_ex: snap.chaos_ex_rate,
         };
+        let target_features = ItemFeatures::from_clipboard(raw_text);
+
+        // Guard BEFORE `/data/stats` or `/search` HTTP requests so carved Skill Gems, Djinn Baryas,
+        // Inscribed Ultimatums, or unmapped non-equipment items missing from `poe.ninja` NEVER
+        // fire a server-wide nameless wildcard Trade2 search.
+        if let Err(err_msg) = validate_live_trade_target(&hdr, &target_features) {
+            return Self::build_error_estimate(
+                effective_league,
+                hdr,
+                base_name,
+                rates.divine_ex,
+                rates.chaos_ex,
+                err_msg,
+                Vec::new(),
+                opts,
+            );
+        }
 
         // 3. Ensure Trade2 stats index is loaded (24h cache)
         let stats_idx = self.ensure_trade_stats();
-        let target_features = ItemFeatures::from_clipboard(raw_text);
 
         // 4. Fetch live comps from GGG Trade2 API
         let search_ctx = TradeSearchContext {
@@ -405,143 +659,443 @@ impl PriceService {
                     Some(custom) => custom.clone(),
                     None => build_default_filters(raw_text, &hdr, &target_features, &stats_idx, &opts),
                 };
-                PriceEstimate {
-                    ok: false,
-                    loading: false,
-                    source: "trade2-comps".to_string(),
-                    league: effective_league.clone(),
-                    item_name: hdr.name,
+                Self::build_error_estimate(
+                    effective_league,
+                    hdr,
                     base_name,
-                    rarity: hdr.rarity,
-                    divine_ex_rate: rates.divine_ex,
-                    chaos_ex_rate: rates.chaos_ex,
-                    quick_sell_ex: 0.0,
-                    fair_ex: 0.0,
-                    patient_ex: 0.0,
-                    confidence: "LOW".to_string(),
-                    confidence_pct: 0,
-                    total_matches: 0,
-                    comp_count: 0,
-                    instant_count: 0,
-                    in_person_count: 0,
-                    filtered_outliers: 0,
-                    fixer_warning: None,
-                    trend_7d_pct: None,
-                    stack_size: None,
-                    trade_url: Some(build_trade_web_url(&effective_league, None)),
-                    relaxation_note: None,
-                    error: Some(err_msg),
-                    histogram: Vec::new(),
-                    comps: Vec::new(),
+                    rates.divine_ex,
+                    rates.chaos_ex,
+                    err_msg,
                     active_filters,
-                    options: opts,
-                }
+                    opts,
+                )
             }
         }
     }
 
-    fn default_query_options(&self) -> PriceQueryOptions {
+    pub fn default_query_options_for(cfg: &PriceConfig) -> PriceQueryOptions {
         PriceQueryOptions {
-            same_base: false,
-            instant_only: self.cfg.instant_only_default,
-            match_corrupted: false,
-            min_roll_ratio: self.cfg.default_min_roll_ratio.clamp(0.30, 1.0),
+            same_base: cfg.same_base_default,
+            instant_only: cfg.instant_only_default,
+            match_corrupted: cfg.match_corrupted_default,
+            min_roll_ratio: PriceConfig::clamp_min_roll_ratio(cfg.default_min_roll_ratio),
             custom_filters: None,
         }
     }
 
+    fn default_query_options(&self) -> PriceQueryOptions {
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        Self::default_query_options_for(&cfg)
+    }
+
     fn resolve_league(&self, requested: &str, allow_network_detect: bool) -> String {
-        if let Some(ref cfg_league) = self.cfg.league {
-            let trimmed = cfg_league.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
+        self.resolve_league_inner(requested, allow_network_detect, detect_current_league, true)
+    }
+
+    fn resolve_league_inner<F>(
+        &self,
+        requested: &str,
+        allow_network_detect: bool,
+        detect_fn: F,
+        spawn_bg_detect: bool,
+    ) -> String
+    where
+        F: FnOnce() -> anyhow::Result<String>,
+    {
+        // Prefer non-empty caller-supplied `requested` over live `self.cfg.league` so explicit
+        // RPC/UI league overrides take effect immediately; fall back to live config override,
+        // then live-verified detected league -> disk cache -> "Standard".
         let req = requested.trim();
         if !req.is_empty() {
             return req.to_string();
         }
         {
-            let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ref name, ts)) = store.detected_league
-                && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS)
-            {
-                return name.clone();
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cfg_league) = cfg.league {
+                let trimmed = cfg_league.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
             }
         }
-        if allow_network_detect && let Ok(detected) = detect_current_league() {
-            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.detected_league = Some((detected.clone(), Instant::now()));
-            return detected;
+        let cached_in_mem: Option<(String, bool)> = {
+            let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.detected_league.as_ref().and_then(|(name, ts, verified_live)| {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let fresh_live =
+                    *verified_live && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS);
+                Some((trimmed.to_string(), fresh_live))
+            })
+        };
+        if let Some((name, true)) = cached_in_mem {
+            return name;
+        }
+        if allow_network_detect {
+            // Honor 60s retry cooldown and single-flight flag so upstream poe2scout outages
+            // never stall every Ctrl+C with redundant synchronous timeouts.
+            let should_detect = {
+                let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                let has_fresh_live = store.detected_league.as_ref().is_some_and(|(_, ts, live)| {
+                    *live && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS)
+                });
+                let cooled = store
+                    .last_league_detect_attempt
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(LEAGUE_DETECT_RETRY_SECS));
+                if !has_fresh_live && !store.detecting_league && cooled {
+                    store.detecting_league = true;
+                    store.last_league_detect_attempt = Some(Instant::now());
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_detect {
+                let _guard = LeagueDetectGuard {
+                    economy: Arc::clone(&self.economy),
+                };
+                match detect_fn() {
+                    Ok(detected) if !detected.trim().is_empty() => {
+                        let clean = detected.trim().to_string();
+                        let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                        store.detected_league = Some((clean.clone(), Instant::now(), true));
+                        return clean;
+                    }
+                    _ => {
+                        let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                        store.last_league_detect_attempt = Some(Instant::now());
+                    }
+                }
+            } else {
+                let fresh_now = {
+                    let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                    store.detected_league.as_ref().and_then(|(name, ts, live)| {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty()
+                            && *live
+                            && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS)
+                        {
+                            Some(trimmed.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(name) = fresh_now {
+                    return name;
+                }
+            }
+        } else if spawn_bg_detect {
+            // No fresh live-verified league (e.g. daemon booted offline or disk cache is stale):
+            // trigger single-flight, 60s cooldown-throttled background detection so we never stay
+            // pinned to `"Standard"` or a stale last-league disk file forever.
+            self.spawn_background_league_detect();
+        }
+        if let Some((name, false)) = cached_in_mem {
+            return name;
         }
         if let Some(cached) = load_cached_detected_league() {
+            // Store as unverified (`verified_live = false`) so an old `economy_current_league.txt`
+            // NEVER blocks `detect_current_league()` when `allow_network_detect == true` runs.
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.detected_league = Some((cached.clone(), Instant::now()));
+            if store.detected_league.is_none() {
+                store.detected_league = Some((cached.clone(), Instant::now(), false));
+            }
             return cached;
         }
         "Standard".to_string()
     }
 
-    fn get_cached_snapshot(&self, league: &str) -> Option<EconomySnapshot> {
-        let key = league.to_lowercase();
-        {
-            let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(snap) = store.snapshots.get(&key) {
-                return Some(snap.clone());
-            }
-        }
-        if let Some((disk_snap, _fresh)) = load_cached_economy(league) {
+    fn spawn_background_league_detect(&self) {
+        self.spawn_background_league_detect_with(detect_current_league, true);
+    }
+
+    fn spawn_background_league_detect_with<F>(&self, detect_fn: F, warm_economy: bool) -> bool
+    where
+        F: FnOnce() -> anyhow::Result<String> + Send + 'static,
+    {
+        let should_spawn = {
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.snapshots.insert(key, disk_snap.clone());
-            return Some(disk_snap);
+            let has_fresh_live = store.detected_league.as_ref().is_some_and(|(_, ts, live)| {
+                *live && ts.elapsed() < Duration::from_secs(LEAGUE_DETECT_TTL_SECS)
+            });
+            let cooled = store
+                .last_league_detect_attempt
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(LEAGUE_DETECT_RETRY_SECS));
+            if !has_fresh_live && !store.detecting_league && cooled {
+                store.detecting_league = true;
+                store.last_league_detect_attempt = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !should_spawn {
+            return false;
+        }
+        let eco_arc = Arc::clone(&self.economy);
+        let spawned = thread::Builder::new()
+            .name("price-league-detect".to_string())
+            .spawn(move || {
+                let _guard = LeagueDetectGuard {
+                    economy: Arc::clone(&eco_arc),
+                };
+                match detect_fn() {
+                    Ok(detected) if !detected.trim().is_empty() => {
+                        let clean = detected.trim().to_string();
+                        let key = clean.to_lowercase();
+                        let needs_snap = {
+                            let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            store.detected_league = Some((clean.clone(), Instant::now(), true));
+                            warm_economy
+                                && store.snapshots.get(&key).is_none_or(|s| !s.is_fresh())
+                        };
+                        if needs_snap
+                            && let Ok(snap) = fetch_or_load_economy(&clean, false)
+                        {
+                            let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            store.snapshots.insert(key, Arc::new(snap));
+                        }
+                    }
+                    _ => {
+                        let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        store.last_league_detect_attempt = Some(Instant::now());
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.detecting_league = false;
+            return false;
+        }
+        true
+    }
+
+    fn spawn_background_economy_refresh(&self, league: &str, key: &str) {
+        let should_spawn = {
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            let cooled = store
+                .last_refresh_attempt
+                .get(key)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS));
+            if cooled && store.refreshing.insert(key.to_string()) {
+                store
+                    .last_refresh_attempt
+                    .insert(key.to_string(), Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let eco_arc = Arc::clone(&self.economy);
+        let league_owned = league.to_string();
+        let key_owned = key.to_string();
+        let spawned = thread::Builder::new()
+            .name("price-econ-refresh".to_string())
+            .spawn(move || {
+                let _guard = RefreshGuard {
+                    economy: Arc::clone(&eco_arc),
+                    key: key_owned.clone(),
+                };
+                match fetch_or_load_economy(&league_owned, false) {
+                    Ok(fresh) => {
+                        let is_fresh = fresh.is_fresh();
+                        let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        store.snapshots.insert(key_owned.clone(), Arc::new(fresh));
+                        if !is_fresh {
+                            store.last_refresh_attempt.insert(key_owned, Instant::now());
+                        }
+                    }
+                    Err(_) => {
+                        let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        store.last_refresh_attempt.insert(key_owned, Instant::now());
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.refreshing.remove(key);
+        }
+    }
+
+    fn get_cached_snapshot(&self, league: &str) -> Option<Arc<EconomySnapshot>> {
+        let key = league.to_lowercase();
+        let cached = {
+            let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.snapshots.get(&key).map(Arc::clone)
+        };
+        if let Some(snap) = cached {
+            if !snap.is_fresh() {
+                self.spawn_background_economy_refresh(league, &key);
+            }
+            return Some(snap);
+        }
+        if let Some((disk_snap, fresh)) = load_cached_economy(league) {
+            let arc = Arc::new(disk_snap);
+            {
+                let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                store.snapshots.insert(key.clone(), Arc::clone(&arc));
+            }
+            if !fresh || !arc.is_fresh() {
+                self.spawn_background_economy_refresh(league, &key);
+            }
+            return Some(arc);
+        }
+        // Cold cache miss (e.g. daemon booted offline or user switched leagues): trigger
+        // single-flight + 60s cooldown-protected background refresh so the cache self-heals.
+        if !league.trim().is_empty() {
+            self.spawn_background_economy_refresh(league, &key);
         }
         None
     }
 
-    fn ensure_economy_snapshot(&self, league: &str) -> EconomySnapshot {
+    fn ensure_economy_snapshot(&self, league: &str) -> Arc<EconomySnapshot> {
+        self.ensure_economy_snapshot_with(league, |l| fetch_or_load_economy(l, false))
+    }
+
+    fn ensure_economy_snapshot_with<F>(&self, league: &str, fetch_fn: F) -> Arc<EconomySnapshot>
+    where
+        F: FnOnce(&str) -> anyhow::Result<EconomySnapshot>,
+    {
         let key = league.to_lowercase();
         {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(snap) = store.snapshots.get(&key)
                 && snap.is_fresh()
             {
-                return snap.clone();
+                return Arc::clone(snap);
             }
         }
-        match fetch_or_load_economy(league, false) {
-            Ok(snap) => {
-                let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-                store.snapshots.insert(key, snap.clone());
-                snap
-            }
-            Err(_) => self
-                .get_cached_snapshot(league)
-                .unwrap_or_else(|| EconomySnapshot {
-                    league: league.to_string(),
-                    ..Default::default()
-                }),
+        // Serve fresh on-disk cache immediately without acquiring network single-flight or cooldown.
+        if let Some((disk_snap, fresh)) = load_cached_economy(league)
+            && fresh
+            && disk_snap.is_fresh()
+        {
+            let arc = Arc::new(disk_snap);
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.snapshots.insert(key, Arc::clone(&arc));
+            return arc;
         }
+
+        // Honor 60s retry cooldown (`last_refresh_attempt`) and single-flight flag (`refreshing`)
+        // so upstream poe.ninja/poe2scout outages never stall every Ctrl+C for 24-32s.
+        let should_fetch = {
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(snap) = store.snapshots.get(&key)
+                && snap.is_fresh()
+            {
+                return Arc::clone(snap);
+            }
+            let cooled = store
+                .last_refresh_attempt
+                .get(&key)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS));
+            if cooled && store.refreshing.insert(key.clone()) {
+                store
+                    .last_refresh_attempt
+                    .insert(key.clone(), Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_fetch {
+            let _guard = RefreshGuard {
+                economy: Arc::clone(&self.economy),
+                key: key.clone(),
+            };
+            match fetch_fn(league) {
+                Ok(snap) => {
+                    let is_fresh = snap.is_fresh();
+                    let arc = Arc::new(snap);
+                    let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                    store.snapshots.insert(key.clone(), Arc::clone(&arc));
+                    if !is_fresh {
+                        store.last_refresh_attempt.insert(key, Instant::now());
+                    }
+                    return arc;
+                }
+                Err(_) => {
+                    let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+                    store
+                        .last_refresh_attempt
+                        .insert(key.clone(), Instant::now());
+                }
+            }
+        }
+
+        // Cooldown active, another thread is already refreshing, or fetch failed:
+        // return stale in-memory/disk snapshot or default without spawning a duplicate refresh.
+        {
+            let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(snap) = store.snapshots.get(&key) {
+                return Arc::clone(snap);
+            }
+        }
+        if let Some((disk_snap, _)) = load_cached_economy(league) {
+            let arc = Arc::new(disk_snap);
+            let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
+            store.snapshots.insert(key, Arc::clone(&arc));
+            return arc;
+        }
+        Arc::new(EconomySnapshot {
+            league: league.to_string(),
+            ..Default::default()
+        })
     }
 
     fn current_stats_index_nonblocking(&self) -> TradeStatsIndex {
         let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
         guard
-            .clone()
+            .as_ref()
+            .map(|c| c.index.clone())
             .unwrap_or_else(TradeStatsIndex::builtin_fallback)
     }
 
     fn ensure_trade_stats(&self) -> TradeStatsIndex {
+        self.ensure_trade_stats_with(Instant::now(), || {
+            fetch_or_load_trade_stats(&self.rate_limiter)
+        })
+    }
+
+    fn ensure_trade_stats_with<F>(&self, now: Instant, fetch_fn: F) -> TradeStatsIndex
+    where
+        F: FnOnce() -> TradeStatsIndex,
+    {
         {
             let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref idx) = *guard
-                && idx.loaded_from_api
+            // Honor `next_refresh_after` even when `!cached.index.loaded_from_api` so a 5-minute
+            // cold-start retry backoff prevents hammering a failing `/data/stats` endpoint.
+            if let Some(ref cached) = *guard
+                && now < cached.next_refresh_after
             {
-                return idx.clone();
+                return cached.index.clone();
             }
         }
-        let fetched = fetch_or_load_trade_stats(&self.rate_limiter);
+        let fetched = fetch_fn();
+        let refreshed_now = Instant::now().max(now);
+        let ttl = if fetched.loaded_from_api {
+            // Check whether disk cache is actually fresh (live fetch wrote a brand-new file)
+            load_cached_trade_stats_with_age()
+                .and_then(|(_, age_opt)| age_opt)
+                .and_then(|age| Duration::from_secs(STATS_CACHE_TTL_SECS).checked_sub(age))
+                .filter(|rem| !rem.is_zero())
+                .unwrap_or_else(|| Duration::from_secs(STATS_RETRY_BACKOFF_SECS))
+        } else {
+            Duration::from_secs(STATS_RETRY_BACKOFF_SECS)
+        };
+        let next_refresh_after = refreshed_now.checked_add(ttl).unwrap_or(refreshed_now);
         let mut guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(fetched.clone());
+        *guard = Some(CachedTradeStats {
+            index: fetched.clone(),
+            next_refresh_after,
+        });
         fetched
     }
 
@@ -576,6 +1130,14 @@ impl PriceService {
                 estimate,
             },
         );
+    }
+}
+
+fn sanitize_roll_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(0.30, 1.0)
+    } else {
+        0.75
     }
 }
 
@@ -728,6 +1290,8 @@ mod tests {
         assert_eq!(format_price_ex(0.45, 100.0), "0.45 Ex");
         assert_eq!(format_price_ex(4.5, 100.0), "4.5 Ex");
         assert_eq!(format_price_ex(45.0, 100.0), "45 Ex");
+        assert_eq!(format_price_ex(96.0, 100.0), "96 Ex");
+        assert_eq!(format_price_ex(100.0, 100.0), "1 Div");
         assert_eq!(format_price_ex(150.0, 100.0), "1.5 Div");
         assert_eq!(format_price_ex(200.0, 100.0), "2 Div");
         assert_eq!(format_price_ex(12500.0, 100.0), "125 Div");
@@ -754,5 +1318,505 @@ Energy Shield: 150 (augmented)
         assert_eq!(est.source, "trade2-comps");
         assert!(!est.active_filters.is_empty());
         assert!(est.active_filters.iter().any(|f| f.is_anchor));
+    }
+
+    #[test]
+    fn price_service_build_wealth_cache_and_evaluate_sell() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let tmp = std::env::temp_dir().join(format!(
+            "poe2_overlay_test_build_wealth_{}.xml",
+            std::process::id()
+        ));
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Items activeItemSet="1">
+    <Item id="1">
+      Rarity: RARE
+      Rust Tread
+      Bronze Greaves
+      Armour: 48
+      Item Level: 22
+      Implicits: 0
+      10% increased Movement Speed
+      +28 to maximum Life
+      +14% to Fire Resistance
+    </Item>
+    <ItemSet id="1" title="Default">
+      <Slot name="Boots" itemId="1"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+        fs::write(&tmp, xml).unwrap();
+
+        let w1 = svc.estimate_build_wealth(&tmp, "Standard");
+        let w2 = svc.estimate_build_wealth(&tmp, "Standard");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(w1.valued_slots, 1);
+        assert!((w1.effective_wealth_ex - w2.effective_wealth_ex).abs() < 1e-9);
+        assert_eq!(w1.stage_label, "Campaign");
+
+        let est = PriceEstimate {
+            ok: true,
+            loading: false,
+            fair_ex: 2.0,
+            divine_ex_rate: 100.0,
+            ..Default::default()
+        };
+        let sd_bal = svc.evaluate_sell(false, Some("bad"), &est, Some(&w1), None);
+        assert!(sd_bal.should_sell);
+
+        let uber_cfg = PriceConfig {
+            sell_strictness: "uber_strict".to_string(),
+            ..Default::default()
+        };
+        let sd_uber = svc.evaluate_sell(false, Some("bad"), &est, Some(&w1), Some(&uber_cfg));
+        assert!(!sd_uber.should_sell);
+    }
+
+    #[test]
+    fn resolve_league_prefers_explicit_caller_and_try_live_rates_handles_missing_cache() {
+        let cfg = PriceConfig {
+            league: Some("Old Startup League".to_string()),
+            same_base_default: true,
+            instant_only_default: true,
+            match_corrupted_default: true,
+            default_min_roll_ratio: 0.85,
+            ..Default::default()
+        };
+        let svc = PriceService::new(&cfg);
+        assert_eq!(
+            svc.resolve_league("Hot Reloaded League", false),
+            "Hot Reloaded League"
+        );
+        assert_eq!(svc.resolve_league("", false), "Old Startup League");
+
+        let d_opts = svc.default_query_options();
+        assert!(d_opts.same_base);
+        assert!(d_opts.instant_only);
+        assert!(d_opts.match_corrupted);
+        assert!((d_opts.min_roll_ratio - 0.85).abs() < 1e-9);
+
+        // No cached snapshot for a nonexistent test league -> try_live_rates returns None
+        assert!(svc.try_live_rates("__nonexistent_test_league_xyz__").is_none());
+        // Cold cache miss schedules a cooldown-tracked background refresh attempt
+        {
+            let store = svc.economy.lock().unwrap();
+            assert!(store
+                .last_refresh_attempt
+                .contains_key("__nonexistent_test_league_xyz__"));
+        }
+        assert_eq!(
+            svc.live_rates("__nonexistent_test_league_xyz__"),
+            (100.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn update_config_updates_query_options_and_clears_league_override() {
+        let initial = PriceConfig {
+            league: Some("Pinned Override League".to_string()),
+            same_base_default: false,
+            instant_only_default: false,
+            match_corrupted_default: false,
+            default_min_roll_ratio: 0.70,
+            sell_strictness: "relaxed".to_string(),
+            ..Default::default()
+        };
+        let svc = PriceService::new(&initial);
+        assert_eq!(svc.resolve_league("", false), "Pinned Override League");
+        let opts0 = svc.default_query_options();
+        assert!(!opts0.same_base);
+        assert!(!opts0.instant_only);
+        assert!(!opts0.match_corrupted);
+        assert!((opts0.min_roll_ratio - 0.70).abs() < 1e-9);
+
+        let updated = PriceConfig {
+            league: None,
+            same_base_default: true,
+            instant_only_default: true,
+            match_corrupted_default: true,
+            default_min_roll_ratio: 0.85,
+            sell_strictness: "uber_strict".to_string(),
+            ..Default::default()
+        };
+        svc.update_config(&updated);
+
+        let opts1 = svc.default_query_options();
+        assert!(opts1.same_base);
+        assert!(opts1.instant_only);
+        assert!(opts1.match_corrupted);
+        assert!((opts1.min_roll_ratio - 0.85).abs() < 1e-9);
+
+        // Clearing `league` override removes the stale pinned league immediately
+        let resolved = svc.resolve_league("", false);
+        assert_ne!(resolved, "Pinned Override League");
+        assert!(!resolved.is_empty());
+
+        // `evaluate_sell` without override picks up the live `uber_strict` setting
+        let est = PriceEstimate {
+            ok: true,
+            loading: false,
+            fair_ex: 50.0,
+            divine_ex_rate: 100.0,
+            ..Default::default()
+        };
+        let sd = svc.evaluate_sell(false, Some("bad"), &est, None, None);
+        assert_eq!(sd.strictness_label, "Uber Strict");
+        assert!(!sd.should_sell);
+    }
+
+    #[test]
+    fn resolve_league_unverified_disk_never_blocks_live_detect_and_effective_league_works() {
+        let svc = PriceService::new(&PriceConfig::default());
+
+        // Simulate unverified disk fallback (`verified_live = false`) stored earlier during a
+        // non-blocking call: MUST NOT block live detection when `allow_network_detect == true`.
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.detected_league = Some(("Stale Last League".to_string(), Instant::now(), false));
+        }
+        assert_eq!(
+            svc.resolve_league_inner("", false, || panic!("must not call sync detect"), false),
+            "Stale Last League"
+        );
+        assert_eq!(
+            svc.resolve_league_inner("", true, || Ok("Live New League".to_string()), false),
+            "Live New League"
+        );
+        // Once verified live, fresh TTL short-circuits without calling detect again
+        assert_eq!(
+            svc.resolve_league_inner("", true, || panic!("fresh live league should cache"), false),
+            "Live New League"
+        );
+        assert_eq!(svc.effective_league(""), "Live New League");
+        assert_eq!(svc.effective_league("Explicit Override"), "Explicit Override");
+    }
+
+    #[test]
+    fn offline_boot_background_league_detect_recovers_with_cooldown_and_single_flight() {
+        let svc = PriceService::new(&PriceConfig::default());
+        // Simulate failed offline boot detect (records cooldown, does NOT mark verified_live)
+        let _ = svc.resolve_league_inner(
+            "",
+            true,
+            || Err(anyhow::anyhow!("offline at boot")),
+            false,
+        );
+        {
+            let store = svc.economy.lock().unwrap();
+            assert!(
+                store
+                    .detected_league
+                    .as_ref()
+                    .is_none_or(|(_, _, live)| !*live),
+                "failed offline detect must not pin verified_live=true"
+            );
+            assert!(store.last_league_detect_attempt.is_some());
+        }
+
+        // Immediately within 60s cooldown -> background spawn is throttled
+        assert!(!svc.spawn_background_league_detect_with(|| Ok("Should Not Run".into()), false));
+
+        // After 60s cooldown elapses -> single-flight background detect recovers live league!
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.last_league_detect_attempt =
+                Some(Instant::now() - Duration::from_secs(LEAGUE_DETECT_RETRY_SECS + 1));
+        }
+        assert!(svc.spawn_background_league_detect_with(
+            || Ok("Recovered Live League".to_string()),
+            false
+        ));
+        // Poll briefly for deterministic mock closure to complete (no network I/O)
+        for _ in 0..50 {
+            if svc.effective_league("") == "Recovered Live League" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(svc.effective_league(""), "Recovered Live League");
+    }
+
+    #[test]
+    fn ensure_trade_stats_honors_backoff_after_cold_start_failure() {
+        let svc = PriceService::new(&PriceConfig::default());
+        {
+            let mut guard = svc.trade_stats.lock().unwrap();
+            *guard = None;
+        }
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        // Cold start fails -> returns builtin fallback (`loaded_from_api == false`) with 5m backoff
+        let idx1 = svc.ensure_trade_stats_with(t0, || {
+            calls += 1;
+            TradeStatsIndex::builtin_fallback()
+        });
+        assert!(!idx1.loaded_from_api);
+        assert_eq!(calls, 1);
+
+        // Retry 30s later MUST honor 5-minute backoff even though `!loaded_from_api`!
+        let idx2 = svc.ensure_trade_stats_with(t0 + Duration::from_secs(30), || {
+            calls += 1;
+            TradeStatsIndex::builtin_fallback()
+        });
+        assert!(!idx2.loaded_from_api);
+        assert_eq!(calls, 1, "backoff must prevent hammering failing /data/stats");
+
+        // After 5m backoff expires -> retries cleanly!
+        let _idx3 = svc.ensure_trade_stats_with(
+            t0 + Duration::from_secs(STATS_RETRY_BACKOFF_SECS + 5),
+            || {
+                calls += 1;
+                TradeStatsIndex::builtin_fallback()
+            },
+        );
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn try_live_rates_returns_none_when_currency_rates_are_not_live() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let league = "__test_partial_outage_league__";
+        let now_ep = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.snapshots.insert(
+                league.to_lowercase(),
+                Arc::new(EconomySnapshot {
+                    league: league.to_string(),
+                    fetched_epoch: now_ep,
+                    divine_ex_rate: 100.0,
+                    chaos_ex_rate: 3.0,
+                    currency_rates_live: false,
+                    ..Default::default()
+                }),
+            );
+        }
+        assert!(
+            svc.try_live_rates(league).is_none(),
+            "fabricated 100/3 rates from partial poe.ninja outage must not override user config"
+        );
+
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.snapshots.insert(
+                league.to_lowercase(),
+                Arc::new(EconomySnapshot {
+                    league: league.to_string(),
+                    fetched_epoch: now_ep,
+                    divine_ex_rate: 315.0,
+                    chaos_ex_rate: 11.0,
+                    currency_rates_live: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        assert_eq!(svc.try_live_rates(league), Some((315.0, 11.0)));
+    }
+
+    #[test]
+    fn sync_resolve_league_and_ensure_economy_snapshot_honor_cooldown_and_single_flight() {
+        let svc = PriceService::new(&PriceConfig::default());
+
+        // 1. Synchronous `resolve_league_inner(..., true, ..., false)` honors 60s retry cooldown
+        let mut league_calls = 0usize;
+        let _ = svc.resolve_league_inner(
+            "",
+            true,
+            || {
+                league_calls += 1;
+                Err(anyhow::anyhow!("upstream timeout"))
+            },
+            false,
+        );
+        assert_eq!(league_calls, 1);
+
+        // Immediate retry within 60s MUST be skipped (no 8s outage stall!)
+        let _ = svc.resolve_league_inner(
+            "",
+            true,
+            || {
+                league_calls += 1;
+                Ok("Should Not Run Yet".to_string())
+            },
+            false,
+        );
+        assert_eq!(
+            league_calls, 1,
+            "synchronous resolve_league must honor 60s retry cooldown"
+        );
+
+        // After cooldown expires, single-flight flag `detecting_league = true` still suppresses duplicate calls
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.last_league_detect_attempt =
+                Some(Instant::now() - Duration::from_secs(LEAGUE_DETECT_RETRY_SECS + 1));
+            store.detecting_league = true;
+        }
+        let _ = svc.resolve_league_inner(
+            "",
+            true,
+            || {
+                league_calls += 1;
+                Ok("Should Not Run While In Flight".to_string())
+            },
+            false,
+        );
+        assert_eq!(
+            league_calls, 1,
+            "synchronous resolve_league must honor detecting_league single-flight guard"
+        );
+
+        // Clearing single-flight flag allows recovery once cooldown has elapsed
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.detecting_league = false;
+        }
+        let recovered = svc.resolve_league_inner(
+            "",
+            true,
+            || {
+                league_calls += 1;
+                Ok("Recovered Sync League".to_string())
+            },
+            false,
+        );
+        assert_eq!(league_calls, 2);
+        assert_eq!(recovered, "Recovered Sync League");
+
+        // 2. Synchronous `ensure_economy_snapshot_with` honors 60s retry cooldown & single-flight
+        let test_league = "__test_sync_backoff_league__";
+        let test_key = test_league.to_lowercase();
+        let mut econ_calls = 0usize;
+
+        let snap1 = svc.ensure_economy_snapshot_with(test_league, |_| {
+            econ_calls += 1;
+            Err(anyhow::anyhow!("poe.ninja + poe2scout down"))
+        });
+        assert_eq!(econ_calls, 1);
+        assert_eq!(snap1.fetched_epoch, 0);
+
+        // Immediate second call within 60s MUST NOT re-invoke network fetch!
+        let _snap2 = svc.ensure_economy_snapshot_with(test_league, |_| {
+            econ_calls += 1;
+            Err(anyhow::anyhow!("must not stall again"))
+        });
+        assert_eq!(
+            econ_calls, 1,
+            "ensure_economy_snapshot must honor 60s retry cooldown after outage"
+        );
+
+        // Single-flight guard suppresses duplicate fetch even after cooldown expires
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.last_refresh_attempt.insert(
+                test_key.clone(),
+                Instant::now() - Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS + 1),
+            );
+            store.refreshing.insert(test_key.clone());
+        }
+        let _snap3 = svc.ensure_economy_snapshot_with(test_league, |_| {
+            econ_calls += 1;
+            Err(anyhow::anyhow!("must not bypass refreshing single-flight"))
+        });
+        assert_eq!(
+            econ_calls, 1,
+            "ensure_economy_snapshot must honor refreshing single-flight guard"
+        );
+
+        // Releasing single-flight allows retry; returning a stale snapshot also enforces cooldown
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.refreshing.remove(&test_key);
+        }
+        let stale_snap = svc.ensure_economy_snapshot_with(test_league, |l| {
+            econ_calls += 1;
+            Ok(EconomySnapshot {
+                league: l.to_string(),
+                fetched_epoch: 1, // stale!
+                divine_ex_rate: 250.0,
+                chaos_ex_rate: 8.0,
+                ..Default::default()
+            })
+        });
+        assert_eq!(econ_calls, 2);
+        assert!((stale_snap.divine_ex_rate - 250.0).abs() < 1e-6);
+
+        // Immediate call after stale fallback returns cached stale snapshot without re-fetching
+        let cached_stale = svc.ensure_economy_snapshot_with(test_league, |_| {
+            econ_calls += 1;
+            Err(anyhow::anyhow!("must not re-fetch within 60s of stale fallback"))
+        });
+        assert_eq!(econ_calls, 2);
+        assert!((cached_stale.divine_ex_rate - 250.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn price_item_live_rejects_non_equipment_without_trade_wildcard_and_keeps_poe_ninja_hits() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let league = "__test_wildcard_guard_league__";
+        let now_ep = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Seed a fresh in-memory EconomySnapshot so tests perform zero network I/O.
+        let mut snap = EconomySnapshot {
+            league: league.to_string(),
+            fetched_epoch: now_ep,
+            divine_ex_rate: 250.0,
+            chaos_ex_rate: 8.0,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        snap.exchange_items.insert(
+            "divine orb".to_string(),
+            economy::ExchangeItemEntry {
+                name: "Divine Orb".to_string(),
+                price_ex: 250.0,
+                trend_7d_pct: Some(2.5),
+                volume: 500.0,
+                category: "Currency".to_string(),
+                image_url: None,
+            },
+        );
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.snapshots.insert(league.to_lowercase(), Arc::new(snap));
+        }
+
+        // Indexed currency still resolves cleanly via poe.ninja.
+        let divine_clip = "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 2/20\n";
+        let div_est = svc.price_item_live(divine_clip, league, PriceQueryOptions::default());
+        assert!(div_est.ok);
+        assert_eq!(div_est.source, "poe.ninja");
+        assert!((div_est.fair_ex - 250.0).abs() < 1e-6);
+        assert_eq!(div_est.stack_size, Some(2));
+
+        // Carved Skill Gem, Djinn Barya, Inscribed Ultimatum, Magic Sanctum Relic, unindexed
+        // currency, and invalid text return clean `ok: false` without touching Trade2 API.
+        for clip in [
+            "Item Class: Skill Gems\nRarity: Gem\nSpark\n--------\nLevel: 20\n",
+            "Item Class: Trial Coins\nRarity: Currency\nDjinn Barya\n--------\nArea Level: 80\n",
+            "Item Class: Inscribed Ultimatum\nRarity: Currency\nInscribed Ultimatum\n--------\nArea Level: 80\n",
+            "Item Class: Relics\nRarity: Magic\nBountiful Urn Relic of the Seal\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nUnindexed Mystery Orb\n",
+            "not a poe item at all",
+        ] {
+            let est = svc.price_item_live(clip, league, PriceQueryOptions::default());
+            assert!(!est.ok, "must return ok=false for {clip}");
+            assert!(!est.loading);
+            assert!(
+                est.error.as_deref().is_some_and(|e| !e.is_empty()),
+                "must include clear error message for {clip}"
+            );
+            assert!(est.comps.is_empty());
+            assert!(est.active_filters.is_empty());
+        }
     }
 }

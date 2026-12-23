@@ -48,10 +48,11 @@ Install or upgrade poe2-pob-overlay (Wayland PoB 2 HUD + Price Checker + Trade R
 
 Options:
   --install-deps    Install missing system dependencies via pacman/dnf/apt/zypper
-                    (and offer/bootstrap rustup when rustc < 1.85)
-  --install-rustup  Automatically install or update Rust >= 1.85 via rustup
+                    (and offer rustup interactively when rustc < 1.92)
+  --install-rustup  Automatically install or update Rust >= 1.92 via rustup
   --add-path        Append ~/.local/bin to your shell config if missing from PATH
-  -y, --yes         Non-interactive mode (auto-confirm package/rustup prompts)
+  -y, --yes         Non-interactive mode (auto-confirm package prompts; pass
+                    --install-rustup explicitly to bootstrap rustup under --yes)
   --skip-build      Skip 'cargo build --release' (use existing target/release/poe2-pob-overlay)
   --no-start        Install files & unit without starting/restarting the systemd user service
   -h, --help        Show this help message
@@ -76,7 +77,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 MIN_RUSTC_MAJOR=1
-MIN_RUSTC_MINOR=85
+MIN_RUSTC_MINOR=92
 
 prompt_yes_no() {
   local question="$1"
@@ -112,6 +113,7 @@ rustc_version_str() {
 }
 
 rustc_version_ok() {
+  command -v cargo >/dev/null 2>&1 || return 1
   local ver
   ver="$(rustc_version_str)" || return 1
   local major minor
@@ -124,18 +126,37 @@ rustc_version_ok() {
 }
 
 ensure_cargo_in_path() {
-  if ! rustc_version_ok && [[ -x "$HOME/.cargo/bin/rustc" ]]; then
-    export PATH="$HOME/.cargo/bin:$PATH"
+  local cargo_bin="$HOME/.cargo/bin"
+  if ! rustc_version_ok && [[ -d "$cargo_bin" ]]; then
+    case "$PATH" in
+      "$cargo_bin"|"$cargo_bin":*|"$cargo_bin/"|"$cargo_bin/":*) ;;
+      *) export PATH="$cargo_bin:$PATH" ;;
+    esac
+  fi
+  if ! rustc_version_ok && command -v rustup >/dev/null 2>&1; then
+    if RUSTUP_TOOLCHAIN=stable rustc --version >/dev/null 2>&1; then
+      local old_tc="${RUSTUP_TOOLCHAIN:-}"
+      export RUSTUP_TOOLCHAIN=stable
+      if ! rustc_version_ok; then
+        if [[ -n "$old_tc" ]]; then
+          export RUSTUP_TOOLCHAIN="$old_tc"
+        else
+          unset RUSTUP_TOOLCHAIN
+        fi
+      fi
+    fi
   fi
 }
 
 print_rustup_hint() {
   local found=""
   found="$(rustc_version_str || true)"
-  if [[ -n "$found" ]]; then
-    err "rustc $found is too old (poe2-pob-overlay requires Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} for edition = \"2024\")."
+  if [[ -n "$found" ]] && ! command -v cargo >/dev/null 2>&1; then
+    err "rustc $found was found, but cargo is missing (install your distro's 'cargo' package or a complete Rust toolchain via rustup)."
+  elif [[ -n "$found" ]]; then
+    err "rustc $found is too old (poe2-pob-overlay requires Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} for GTK4 0.11 & edition = \"2024\")."
   else
-    err "Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} is required (for edition = \"2024\"), but rustc/cargo were not found."
+    err "Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} is required (for GTK4 0.11 & edition = \"2024\"), but rustc/cargo were not found."
   fi
   printf '\n  Install an up-to-date Rust toolchain via rustup:\n' >&2
   printf '    %scurl --proto '\''=https'\'' --tlsv1.2 -sSf https://sh.rustup.rs | sh%s\n' "$C_BOLD" "$C_RESET" >&2
@@ -151,9 +172,9 @@ bootstrap_rustup() {
   fi
 
   if command -v rustup >/dev/null 2>&1; then
-    info "Updating Rust stable toolchain via rustup..."
+    info "Installing/updating Rust stable toolchain via rustup (without changing your default toolchain)..."
     rustup toolchain install stable
-    rustup default stable
+    export RUSTUP_TOOLCHAIN=stable
     export PATH="$HOME/.cargo/bin:$PATH"
   else
     if ! command -v curl >/dev/null 2>&1; then
@@ -167,6 +188,7 @@ bootstrap_rustup() {
       source "$HOME/.cargo/env"
     fi
     export PATH="$HOME/.cargo/bin:$PATH"
+    export RUSTUP_TOOLCHAIN=stable
   fi
 
   if rustc_version_ok; then
@@ -192,15 +214,17 @@ maybe_bootstrap_rustup() {
   if [[ "$INSTALL_DEPS" -eq 1 ]]; then
     local found=""
     found="$(rustc_version_str || true)"
-    if [[ -n "$found" ]]; then
-      warn "System rustc $found is older than ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} (required for Rust edition 2024)."
+    if [[ -n "$found" ]] && ! command -v cargo >/dev/null 2>&1; then
+      warn "System rustc $found was found, but cargo is missing."
+    elif [[ -n "$found" ]]; then
+      warn "System rustc $found is older than ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} (required for GTK4 0.11 & edition 2024)."
     else
-      warn "Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} is required (Ubuntu/Debian/Leap distro packages are often older)."
+      warn "Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} is required (distro packages are often older)."
     fi
 
     if [[ "$ASSUME_YES" -eq 1 ]]; then
-      bootstrap_rustup
-      return $?
+      warn "Skipping automatic sh.rustup.rs download under --yes (pass --install-rustup explicitly to bootstrap rustup)."
+      return 1
     elif [[ -t 0 ]]; then
       if prompt_yes_no "Install/update Rust >= ${MIN_RUSTC_MAJOR}.${MIN_RUSTC_MINOR} via rustup now?" "Y"; then
         bootstrap_rustup
@@ -232,29 +256,55 @@ detect_pkg_mgr() {
   fi
 }
 
+should_install_distro_rust() {
+  if [[ "$INSTALL_RUSTUP" -eq 1 || "$SKIP_BUILD" -eq 1 ]]; then
+    return 1
+  fi
+  if command -v rustup >/dev/null 2>&1 || [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+    return 1
+  fi
+  ! rustc_version_ok
+}
+
 distro_install_cmd() {
   local mgr="$1"
+  local need_distro_rust=0
+  if should_install_distro_rust; then
+    need_distro_rust=1
+  fi
   case "$mgr" in
     pacman)
-      echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell wl-clipboard curl zlib pkgconf rust"
+      if [[ "$need_distro_rust" -eq 1 ]]; then
+        echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk rust"
+      else
+        echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk"
+      fi
       ;;
     dnf)
-      echo "sudo dnf install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc cargo rust"
+      if [[ "$need_distro_rust" -eq 1 ]]; then
+        echo "sudo dnf install -y luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc cargo rust"
+      else
+        echo "sudo dnf install -y luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc"
+      fi
       ;;
     rpm-ostree)
-      echo "rpm-ostree install luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc  # then reboot, or build inside distrobox/nix"
+      echo "rpm-ostree install luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc  # then reboot, or build inside distrobox/nix"
       ;;
     apt)
-      echo "sudo apt-get update && sudo apt-get install -y luajit libgtk-4-dev libgtk4-layer-shell-dev wl-clipboard curl zlib1g-dev pkg-config build-essential  # plus Rust >= 1.85 via rustup"
+      echo "sudo apt-get update && sudo apt-get install -y luajit libgtk-4-dev libgtk4-layer-shell-dev wl-clipboard curl zlib1g-dev pkg-config build-essential  # Ubuntu 25.04+/Debian 13; plus Rust >= 1.92 via rustup"
       ;;
     zypper)
-      echo "sudo zypper install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc cargo rust"
+      if [[ "$need_distro_rust" -eq 1 ]]; then
+        echo "sudo zypper install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc cargo rust"
+      else
+        echo "sudo zypper install -y luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc"
+      fi
       ;;
     nix)
       echo "nix run .   # or: nix profile install .  /  nix develop (uses flake.nix)"
       ;;
     *)
-      echo "Install: luajit, gtk4 (+ dev headers), gtk4-layer-shell (+ dev headers), wl-clipboard, curl, zlib (+ dev headers), pkg-config, C compiler, cargo/rustc >= 1.85"
+      echo "Install: luajit, gtk4 (+ dev headers), gtk4-layer-shell (+ dev headers), wl-clipboard, curl, zlib (+ dev headers), pkg-config, C compiler, cargo/rustc >= 1.92"
       ;;
   esac
 }
@@ -264,8 +314,8 @@ install_system_deps() {
   case "$mgr" in
     pacman)
       info "Installing dependencies via pacman..."
-      local pkgs=(luajit gtk4 gtk4-layer-shell wl-clipboard curl zlib pkgconf)
-      if ! rustc_version_ok; then
+      local pkgs=(luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk)
+      if should_install_distro_rust; then
         pkgs+=(rust)
       fi
       local flags=(--needed)
@@ -277,12 +327,15 @@ install_system_deps() {
     dnf)
       info "Installing dependencies via dnf..."
       local pkgs=(luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl pkgconf-pkg-config gcc)
+      if dnf list --available webp-pixbuf-loader >/dev/null 2>&1; then
+        pkgs+=(webp-pixbuf-loader)
+      fi
       if dnf list --available zlib-ng-compat-devel >/dev/null 2>&1; then
         pkgs+=(zlib-ng-compat-devel)
       else
         pkgs+=(zlib-devel)
       fi
-      if ! rustc_version_ok; then
+      if should_install_distro_rust; then
         pkgs+=(cargo rust)
       fi
       sudo dnf install -y "${pkgs[@]}"
@@ -296,17 +349,35 @@ install_system_deps() {
       ;;
     apt)
       info "Installing dependencies via apt..."
-      local pkgs=(luajit libgtk-4-dev libgtk4-layer-shell-dev wl-clipboard curl zlib1g-dev pkg-config build-essential)
+      sudo apt-get update
+      local pkgs=(luajit libgtk-4-dev wl-clipboard curl zlib1g-dev pkg-config build-essential)
       if ! command -v awk >/dev/null 2>&1; then
         pkgs+=(mawk)
       fi
-      sudo apt-get update
-      sudo apt-get install -y "${pkgs[@]}"
+      if apt-cache show webp-pixbuf-loader >/dev/null 2>&1; then
+        pkgs+=(webp-pixbuf-loader)
+      fi
+      if apt-cache show libgtk4-layer-shell-dev >/dev/null 2>&1; then
+        pkgs+=(libgtk4-layer-shell-dev)
+        sudo apt-get install -y "${pkgs[@]}"
+      else
+        sudo apt-get install -y "${pkgs[@]}"
+        if ! pkg-config --exists gtk4-layer-shell-0 2>/dev/null && ! pkg-config --exists gtk4-layer-shell 2>/dev/null; then
+          err "Package 'libgtk4-layer-shell-dev' is not available in your apt repositories (Ubuntu 24.04 LTS / Debian 12)."
+          printf '\n  How to obtain gtk4-layer-shell:\n' >&2
+          printf '    1. Upgrade to Ubuntu 25.04+ or Debian 13 (Trixie), where libgtk4-layer-shell-dev is packaged.\n' >&2
+          printf '    2. Build gtk4-layer-shell from source (meson + ninja):\n' >&2
+          printf '       %ssudo apt-get install -y meson ninja-build libwayland-dev wayland-protocols gobject-introspection libgirepository1.0-dev%s\n' "$C_BOLD" "$C_RESET" >&2
+          printf '       %sgit clone https://github.com/wmww/gtk4-layer-shell.git && cd gtk4-layer-shell && meson setup build -Dprefix=/usr/local && ninja -C build && sudo ninja -C build install && sudo ldconfig%s\n' "$C_BOLD" "$C_RESET" >&2
+          printf '    3. Or run via Nix (%snix run .%s) using the bundled flake.nix.\n\n' "$C_BOLD" "$C_RESET" >&2
+          exit 1
+        fi
+      fi
       ;;
     zypper)
       info "Installing dependencies via zypper (openSUSE)..."
       local pkgs=(luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl zlib-devel pkgconf-pkg-config gcc)
-      if ! rustc_version_ok; then
+      if should_install_distro_rust; then
         pkgs+=(cargo rust)
       fi
       sudo zypper --non-interactive install "${pkgs[@]}"
@@ -667,12 +738,20 @@ check_and_hint_path() {
     *":$BIN_DIR:"*) return 0 ;;
   esac
 
+  if [[ "$BIN_DIR" == *$'\n'* || "$BIN_DIR" == *$'\r'* ]]; then
+    warn "Skipping automatic shell RC update: BIN_DIR contains newline characters."
+    return 0
+  fi
+
   local shell_name
   shell_name="$(basename "${SHELL:-sh}")"
-  local display_bin="$BIN_DIR"
+  local is_default_bin=0
   if [[ "$BIN_DIR" == "$HOME/.local/bin" ]]; then
-    display_bin='$HOME/.local/bin'
+    is_default_bin=1
   fi
+  local sq_bin="${BIN_DIR//\'/\'\\\'\'}"
+  local fish_sq_bin="${BIN_DIR//\\/\\\\}"
+  fish_sq_bin="${fish_sq_bin//\'/\\\'}"
 
   local rc_file=""
   local export_cmd=""
@@ -680,22 +759,39 @@ check_and_hint_path() {
   case "$shell_name" in
     fish)
       rc_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/poe2-pob-overlay.fish"
-      export_cmd="fish_add_path \"$BIN_DIR\""
-      persist_line="fish_add_path -g \"$BIN_DIR\""
+      if [[ "$is_default_bin" -eq 1 ]]; then
+        export_cmd='fish_add_path "$HOME/.local/bin"'
+        persist_line='fish_add_path -g "$HOME/.local/bin"'
+      else
+        export_cmd="fish_add_path '${fish_sq_bin}'"
+        persist_line="fish_add_path -g '${fish_sq_bin}'"
+      fi
       ;;
     zsh)
       rc_file="${ZDOTDIR:-$HOME}/.zshrc"
-      export_cmd="export PATH=\"${display_bin}:\$PATH\""
+      if [[ "$is_default_bin" -eq 1 ]]; then
+        export_cmd='export PATH="$HOME/.local/bin:$PATH"'
+      else
+        export_cmd="export PATH='${sq_bin}':\"\$PATH\""
+      fi
       persist_line="$export_cmd"
       ;;
     bash)
       rc_file="$HOME/.bashrc"
-      export_cmd="export PATH=\"${display_bin}:\$PATH\""
+      if [[ "$is_default_bin" -eq 1 ]]; then
+        export_cmd='export PATH="$HOME/.local/bin:$PATH"'
+      else
+        export_cmd="export PATH='${sq_bin}':\"\$PATH\""
+      fi
       persist_line="$export_cmd"
       ;;
     *)
       rc_file="$HOME/.profile"
-      export_cmd="export PATH=\"${display_bin}:\$PATH\""
+      if [[ "$is_default_bin" -eq 1 ]]; then
+        export_cmd='export PATH="$HOME/.local/bin:$PATH"'
+      else
+        export_cmd="export PATH='${sq_bin}':\"\$PATH\""
+      fi
       persist_line="$export_cmd"
       ;;
   esac
@@ -714,7 +810,8 @@ check_and_hint_path() {
     mkdir -p "$(dirname "$rc_file")"
     local already_present=0
     if [[ -f "$rc_file" ]]; then
-      if grep -Fq "$BIN_DIR" "$rc_file" || grep -Fq '$HOME/.local/bin' "$rc_file"; then
+      if grep -Fq -- "$BIN_DIR" "$rc_file" \
+         || { [[ "$is_default_bin" -eq 1 ]] && grep -Fq -- '$HOME/.local/bin' "$rc_file"; }; then
         already_present=1
       fi
     fi
@@ -731,6 +828,42 @@ check_and_hint_path() {
     printf '      %s%s%s\n' "$C_BOLD" "$export_cmd" "$C_RESET"
     printf '    (Or re-run with %s./install.sh --skip-build --add-path%s)\n' "$C_BOLD" "$C_RESET"
   fi
+}
+
+resolve_cargo_target_dir() {
+  local target_dir=""
+  if command -v cargo >/dev/null 2>&1; then
+    local meta=""
+    if meta="$(cd "$SCRIPT_DIR" && cargo metadata --format-version 1 --no-deps 2>/dev/null)"; then
+      if command -v python3 >/dev/null 2>&1; then
+        target_dir="$(printf '%s' "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("target_directory",""))' 2>/dev/null || true)"
+      elif command -v jq >/dev/null 2>&1; then
+        target_dir="$(printf '%s' "$meta" | jq -r '.target_directory // empty' 2>/dev/null || true)"
+      else
+        target_dir="$(printf '%s' "$meta" | awk '
+          match($0, /"target_directory":"([^"\\]|\\.)*"/) {
+            s = substr($0, RSTART + 20, RLENGTH - 21)
+            gsub(/\\"/, "\"", s)
+            gsub(/\\\\/, "\\", s)
+            print s
+            exit
+          }
+        ')"
+      fi
+    fi
+  fi
+  if [[ -z "$target_dir" ]]; then
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+      if [[ "$CARGO_TARGET_DIR" = /* ]]; then
+        target_dir="$CARGO_TARGET_DIR"
+      else
+        target_dir="$SCRIPT_DIR/$CARGO_TARGET_DIR"
+      fi
+    else
+      target_dir="$SCRIPT_DIR/target"
+    fi
+  fi
+  printf '%s' "$target_dir"
 }
 
 main() {
@@ -753,7 +886,7 @@ main() {
   info "Checking graphical session / Wayland compositor..."
   check_compositor
 
-  # 3. Check & optionally install system dependencies + Rust >= 1.85
+  # 3. Check & optionally install system dependencies + Rust >= 1.92
   local mgr
   mgr="$(detect_pkg_mgr)"
   info "Checking system dependencies (detected package manager: $mgr)..."
@@ -823,7 +956,9 @@ main() {
     info "Skipping cargo build (--skip-build)."
   fi
 
-  local bin_src="$SCRIPT_DIR/target/release/poe2-pob-overlay"
+  local target_dir
+  target_dir="$(resolve_cargo_target_dir)"
+  local bin_src="$target_dir/release/poe2-pob-overlay"
   if [[ ! -x "$bin_src" ]]; then
     err "Release binary not found at $bin_src. Run without --skip-build."
     exit 1
@@ -839,20 +974,14 @@ main() {
   ok "Lua bridge installed:  $DATA_DIR/lua/"
 
   local bin_exec="$BIN_DIR/poe2-pob-overlay"
-  local bridge_lua="$DATA_DIR/lua/pob_bridge.lua"
-  local env_line="Environment=POB_BRIDGE_LUA=$bridge_lua"
   local exec_line="ExecStart=$bin_exec"
-  if [[ "$bridge_lua" == *[[:space:]]* ]]; then
-    env_line="Environment=\"POB_BRIDGE_LUA=$bridge_lua\""
-  fi
   if [[ "$bin_exec" == *[[:space:]]* ]]; then
     exec_line="ExecStart=\"$bin_exec\""
   fi
   local tmp_unit
   tmp_unit="$(mktemp)"
-  ENV_LINE="$env_line" EXEC_LINE="$exec_line" awk '
-    /^Environment=POB_BRIDGE_LUA=/ { print ENVIRON["ENV_LINE"]; next }
-    /^ExecStart=/                  { print ENVIRON["EXEC_LINE"]; next }
+  EXEC_LINE="$exec_line" awk '
+    /^ExecStart=/ { print ENVIRON["EXEC_LINE"]; next }
     { print }
   ' "$SCRIPT_DIR/packaging/$SERVICE_NAME" > "$tmp_unit"
   install -Dm644 "$tmp_unit" "$SYSTEMD_USER_DIR/$SERVICE_NAME"
@@ -880,7 +1009,7 @@ main() {
 
   # 7. Enable & start/restart systemd user service
   if [[ "$NO_START" -eq 0 ]]; then
-    if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       info "Enabling and starting $SERVICE_NAME..."
       systemctl --user daemon-reload
       systemctl --user enable "$SERVICE_NAME" >/dev/null 2>&1 || true

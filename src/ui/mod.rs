@@ -1,5 +1,5 @@
 mod assets;
-mod format;
+pub(crate) mod format;
 mod tabs;
 mod theme;
 
@@ -9,18 +9,19 @@ use crate::types::{
     SlotEvaluation,
 };
 use crate::ui::format::{
-    clear_box, decision_of, diff_eval_vs_baseline, fmt_pct, format_price_ex, format_price_range,
-    has_price_spread, is_sell_callout, item_display_name, pct_delta, rule, slot_family,
-    slots_compatible,
+    canonical_decision, clear_box, decision_of, diff_eval_vs_baseline, fmt_pct, format_price_ex,
+    format_price_range, has_price_spread, is_sell_callout_threshold, item_display_name,
+    item_title_lines, pct_delta, rule, sell_decision_of, slot_family, slots_compatible,
+    visual_decision,
 };
 use crate::ui::tabs::{
-    build_breakdown_body, build_full_pob_body, build_guide_body, build_hero_kpis,
+    PriceDraft, build_breakdown_body, build_full_pob_body, build_guide_body, build_hero_kpis,
     build_price_body, build_price_kpis, build_summary_body, build_waystone_body,
     build_waystone_kpis,
 };
 use crate::ui::assets::{
-    ICON_FIXER_WARN, ICON_PIN, ICON_PRICE, ICON_SYNC, ICON_VS, currency_orb_for,
-    header_endcaps, icon_button, icon_label, icon_widget, plate_variant, set_icon,
+    ICON_FIXER_WARN, ICON_PIN, ICON_PRICE, ICON_SYNC, ICON_VS, header_endcaps, icon_button,
+    icon_label, icon_widget, plate_variant, set_currency_orb, set_icon,
 };
 use crate::ui::theme::build_css;
 use gtk4::gdk;
@@ -33,7 +34,7 @@ use gtk4::{
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -41,6 +42,7 @@ use std::sync::mpsc;
 pub enum UiAction {
     Equip { item_text: String, slot: String },
     SyncNow,
+    SetAnchor(String),
     SetGuideStage {
         index: usize,
         slots: Vec<String>,
@@ -49,12 +51,34 @@ pub enum UiAction {
     PriceItem {
         candidate_raw: String,
         options: PriceQueryOptions,
+        persist_prefs: bool,
+        generation: u64,
     },
+    CycleSellStrictness,
     OpenUrl(String),
+}
+
+fn flip_anchor_horizontal(anchor: &str) -> &'static str {
+    match anchor.trim() {
+        "top-left" => "top-right",
+        "bottom-left" => "bottom-right",
+        "bottom-right" => "bottom-left",
+        _ => "top-left",
+    }
+}
+
+fn dock_flip_glyph(anchor: &str) -> &'static str {
+    match anchor.trim() {
+        "top-left" | "bottom-left" => "◨",
+        _ => "◧",
+    }
 }
 
 const HISTORY_CAP: usize = 8;
 const PLATE_VARIANTS: [&str; 5] = ["rare", "unique", "magic", "currency", "waystone"];
+/// Header endcap filigree size (logical px) for two-line (name + base) vs single-line plates.
+const ENDCAP_PX_TWO_LINE: i32 = 42;
+const ENDCAP_PX_ONE_LINE: i32 = 32;
 
 /// Engraved PoE 2 divider (vector `divider-ornate.svg`, 260×9) or the plain CSS hairline when the
 /// asset cache is unavailable.
@@ -68,7 +92,7 @@ fn ornate_divider() -> Widget {
         rule().upcast()
     }
 }
-const DECISIONS: [&str; 4] = ["d-good", "d-analyze", "d-bad", "d-unusable"];
+const DECISIONS: [&str; 5] = ["d-massive", "d-good", "d-analyze", "d-bad", "d-unusable"];
 const ALL_TABS: [ActiveTab; 5] = [
     ActiveTab::Summary,
     ActiveTab::Breakdown,
@@ -92,6 +116,12 @@ pub(crate) enum ActiveTab {
 }
 
 fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
+    card.set_size_request(cfg.width.clamp(400, 660), -1);
+
+    if !gtk4_layer_shell::is_supported() || !win.is_layer_window() {
+        return;
+    }
+
     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
         win.set_anchor(edge, false);
         win.set_margin(edge, 0);
@@ -123,8 +153,6 @@ fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
         }
     }
 
-    card.set_size_request(cfg.width.clamp(400, 660), -1);
-
     if let Some(display) = gdk::Display::default() {
         let want = cfg
             .monitor
@@ -145,9 +173,8 @@ fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
                     break;
                 }
             }
-            if let Some(mon) = found {
-                win.set_monitor(Some(&mon));
-            }
+            // Reset to None when configured monitor is disconnected/missing.
+            win.set_monitor(found.as_ref());
         } else {
             win.set_monitor(None);
         }
@@ -156,6 +183,7 @@ fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
 
 struct UiState {
     css_provider: CssProvider,
+    ui_cfg: UiConfig,
     win: ApplicationWindow,
     card: GtkBox,
     band: GtkBox,
@@ -167,6 +195,7 @@ struct UiState {
     hist_next_btn: Button,
     vs_btn: Button,
     vs_lbl: Label,
+    dock_btn: Button,
     pin_btn: Button,
     sync_btn: Button,
     sync_lbl: Label,
@@ -176,6 +205,7 @@ struct UiState {
     endcap_r: Image,
     current_plate: &'static str,
     title_lbl: Label,
+    base_lbl: Label,
     price_pill_btn: Button,
     price_pill_icon: Image,
     price_pill_lbl: Label,
@@ -186,14 +216,16 @@ struct UiState {
     blockers_box: GtkBox,
     kpi_box: GtkBox,
     nav_row: GtkBox,
+    price_tab_btn: Option<Button>,
     body_box: GtkBox,
     footer_lbl: Label,
     hide_timer: Option<glib::SourceId>,
     hovered: bool,
+    has_editable_entries: bool,
     pinned: bool,
     compact: bool,
     syncing: bool,
-    equipping: bool,
+    in_flight_equips: usize,
     active_tab: ActiveTab,
     auto_hide_ms: u32,
     history: VecDeque<Rc<ComparisonResult>>,
@@ -205,6 +237,8 @@ struct UiState {
     status_override: Option<(String, bool)>,
     current_decision: Option<&'static str>,
     current_rarity: Option<String>,
+    price_draft: Rc<RefCell<Option<(String, PriceDraft)>>>,
+    price_generations: HashMap<String, u64>,
     action_tx: mpsc::Sender<UiAction>,
 }
 
@@ -215,6 +249,8 @@ pub struct OverlayUi {
 
 impl OverlayUi {
     pub fn build(app: &Application, cfg: &UiConfig, action_tx: mpsc::Sender<UiAction>) -> Self {
+        // Warm the local-only official currency artwork cache (single background thread, once).
+        assets::warm_cdn_icons();
         let provider = CssProvider::new();
         provider.load_from_data(&build_css(cfg));
         if let Some(display) = gdk::Display::default() {
@@ -230,12 +266,19 @@ impl OverlayUi {
             .decorated(false)
             .resizable(false)
             .build();
+        win.set_hide_on_close(true);
 
-        win.init_layer_shell();
-        win.set_layer(Layer::Overlay);
-        win.set_namespace(Some("pob-compare-overlay"));
-        win.set_keyboard_mode(KeyboardMode::None);
-        win.set_exclusive_zone(-1);
+        if gtk4_layer_shell::is_supported() {
+            win.init_layer_shell();
+            win.set_layer(Layer::Overlay);
+            win.set_namespace(Some("pob-compare-overlay"));
+            win.set_keyboard_mode(KeyboardMode::None);
+            win.set_exclusive_zone(-1);
+        } else {
+            eprintln!(
+                "[ui] gtk4-layer-shell unsupported on this display/compositor; running without layer-shell"
+            );
+        }
 
         let card = GtkBox::new(Orientation::Vertical, 4);
         card.add_css_class("card");
@@ -250,6 +293,8 @@ impl OverlayUi {
         let hint_lbl = Label::new(Some(""));
         hint_lbl.add_css_class("verdict-hint");
         hint_lbl.set_valign(Align::Baseline);
+        hint_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        hint_lbl.set_max_width_chars(24);
         badge_lbl.set_valign(Align::Baseline);
         let spacer = GtkBox::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
@@ -283,6 +328,12 @@ impl OverlayUi {
             "Lock current item as Baseline A to diff against the next Ctrl+C item",
         ));
 
+        let dock_btn = Button::with_label(dock_flip_glyph(&cfg.anchor));
+        dock_btn.add_css_class("hdr-btn");
+        dock_btn.add_css_class("dock-btn");
+        dock_btn.set_valign(Align::Center);
+        dock_btn.set_tooltip_text(Some("Flip HUD Left / Right (clear of Inventory or Stash)"));
+
         let pin_btn = Button::new();
         pin_btn.set_child(Some(&icon_widget(ICON_PIN, 14)));
         pin_btn.add_css_class("hdr-btn");
@@ -314,36 +365,52 @@ impl OverlayUi {
         band.append(&hist_next_btn);
         band.append(&slot_lbl);
         band.append(&vs_btn);
+        band.append(&dock_btn);
         band.append(&pin_btn);
         band.append(&sync_btn);
         band.append(&compact_btn);
         band.append(&close_btn);
         card.append(&band);
 
-        // 2. Item identity: PoE 2 ornate header plate [endcap  Item Name  endcap] + clickable
-        //    async price pill on one row, compact props line directly below
+        // 2. Item identity: PoE 2 Trade tooltip header plate [filigree  NAME / BASE  filigree]
+        //    + clickable async price pill on one row, compact props line directly below
         let title_row = GtkBox::new(Orientation::Horizontal, 6);
-        let plate = GtkBox::new(Orientation::Horizontal, 2);
+        let plate = GtkBox::new(Orientation::Horizontal, 0);
         plate.add_css_class("header-plate");
         plate.add_css_class("plate-currency");
         plate.set_hexpand(true);
         let (cap_l, cap_r) = header_endcaps("currency");
-        let endcap_l = icon_widget(cap_l, 22);
+        let endcap_l = icon_widget(cap_l, ENDCAP_PX_ONE_LINE);
         endcap_l.add_css_class("plate-endcap");
         endcap_l.set_valign(Align::Center);
-        let endcap_r = icon_widget(cap_r, 22);
+        let endcap_r = icon_widget(cap_r, ENDCAP_PX_ONE_LINE);
         endcap_r.add_css_class("plate-endcap");
         endcap_r.set_valign(Align::Center);
 
+        let title_col = GtkBox::new(Orientation::Vertical, 0);
+        title_col.add_css_class("plate-title-col");
+        title_col.set_hexpand(true);
+        title_col.set_valign(Align::Center);
         let title_lbl = Label::new(None);
         title_lbl.set_xalign(0.5);
         title_lbl.set_justify(gtk4::Justification::Center);
         title_lbl.set_hexpand(true);
         title_lbl.set_wrap(true);
-        title_lbl.set_max_width_chars(44);
+        title_lbl.set_max_width_chars(34);
         title_lbl.add_css_class("item-title");
+        let base_lbl = Label::new(None);
+        base_lbl.set_xalign(0.5);
+        base_lbl.set_justify(gtk4::Justification::Center);
+        base_lbl.set_hexpand(true);
+        base_lbl.set_wrap(true);
+        base_lbl.set_max_width_chars(34);
+        base_lbl.add_css_class("item-title");
+        base_lbl.add_css_class("item-base");
+        base_lbl.set_visible(false);
+        title_col.append(&title_lbl);
+        title_col.append(&base_lbl);
         plate.append(&endcap_l);
-        plate.append(&title_lbl);
+        plate.append(&title_col);
         plate.append(&endcap_r);
         title_row.append(&plate);
 
@@ -423,6 +490,7 @@ impl OverlayUi {
         let ui = Self {
             state: Rc::new(RefCell::new(UiState {
                 css_provider: provider,
+                ui_cfg: cfg.clone(),
                 win: win.clone(),
                 card,
                 band,
@@ -434,6 +502,7 @@ impl OverlayUi {
                 hist_next_btn: hist_next_btn.clone(),
                 vs_btn: vs_btn.clone(),
                 vs_lbl,
+                dock_btn: dock_btn.clone(),
                 pin_btn: pin_btn.clone(),
                 sync_btn: sync_btn.clone(),
                 sync_lbl,
@@ -443,6 +512,7 @@ impl OverlayUi {
                 endcap_r,
                 current_plate: "currency",
                 title_lbl,
+                base_lbl,
                 price_pill_btn: price_pill_btn.clone(),
                 price_pill_icon,
                 price_pill_lbl,
@@ -453,14 +523,16 @@ impl OverlayUi {
                 blockers_box,
                 kpi_box,
                 nav_row,
+                price_tab_btn: None,
                 body_box,
                 footer_lbl,
                 hide_timer: None,
                 hovered: false,
+                has_editable_entries: false,
                 pinned: false,
                 compact: cfg.compact_default,
                 syncing: false,
-                equipping: false,
+                in_flight_equips: 0,
                 active_tab: ActiveTab::Summary,
                 auto_hide_ms: cfg.auto_hide_ms.max(4000),
                 history: VecDeque::with_capacity(HISTORY_CAP),
@@ -472,9 +544,20 @@ impl OverlayUi {
                 status_override: None,
                 current_decision: None,
                 current_rarity: None,
+                price_draft: Rc::new(RefCell::new(None)),
+                price_generations: HashMap::new(),
                 action_tx,
             })),
         };
+
+        // Keep the daemon window alive across monitor unplug / DPMS / compositor close events.
+        {
+            let ui_c = ui.clone();
+            win.connect_close_request(move |_| {
+                ui_c.hide();
+                glib::Propagation::Stop
+            });
+        }
 
         // Close button
         {
@@ -495,6 +578,11 @@ impl OverlayUi {
             let ui_c = ui.clone();
             vs_btn.connect_clicked(move |_| ui_c.toggle_baseline_a());
         }
+        // 1-click Dock Position Flip (Left <-> Right)
+        {
+            let ui_c = ui.clone();
+            dock_btn.connect_clicked(move |_| ui_c.flip_dock());
+        }
         // Pin toggle
         {
             let ui_c = ui.clone();
@@ -504,16 +592,16 @@ impl OverlayUi {
         {
             let ui_c = ui.clone();
             sync_btn.connect_clicked(move |btn| {
-                let tx = {
+                let (tx, sync_lbl) = {
                     let mut st = ui_c.state.borrow_mut();
                     if st.syncing {
                         return;
                     }
                     st.syncing = true;
-                    st.sync_lbl.set_text("Syncing…");
-                    btn.set_sensitive(false);
-                    st.action_tx.clone()
+                    (st.action_tx.clone(), st.sync_lbl.clone())
                 };
+                sync_lbl.set_text("Syncing…");
+                btn.set_sensitive(false);
                 let _ = tx.send(UiAction::SyncNow);
             });
         }
@@ -527,28 +615,73 @@ impl OverlayUi {
             let ui_c = ui.clone();
             price_pill_btn.connect_clicked(move |_| ui_c.open_price_tab_pinned());
         }
-        // Hover to pause auto-hide
+        // Hover to pause auto-hide (and allow on-demand keyboard input only when Entry widgets exist)
         let motion = EventControllerMotion::new();
         {
             let ui_e = ui.clone();
             motion.connect_enter(move |_, _, _| {
-                let mut st = ui_e.state.borrow_mut();
-                st.hovered = true;
-                if let Some(id) = st.hide_timer.take() {
-                    id.remove();
-                }
+                let (win, has_entries) = {
+                    let mut st = ui_e.state.borrow_mut();
+                    st.hovered = true;
+                    if let Some(id) = st.hide_timer.take() {
+                        id.remove();
+                    }
+                    (st.win.clone(), st.has_editable_entries)
+                };
+                Self::apply_layer_keyboard_mode(&win, true, has_entries);
             });
         }
         {
             let ui_l = ui.clone();
             motion.connect_leave(move |_| {
-                ui_l.state.borrow_mut().hovered = false;
-                ui_l.reset_hide_timer();
+                let (win, has_entries) = {
+                    let mut st = ui_l.state.borrow_mut();
+                    st.hovered = false;
+                    (st.win.clone(), st.has_editable_entries)
+                };
+                Self::apply_layer_keyboard_mode(&win, false, has_entries);
+                if win.is_visible() {
+                    ui_l.reset_hide_timer();
+                }
             });
         }
         win.add_controller(motion);
 
         ui
+    }
+
+    fn apply_layer_keyboard_mode(
+        win: &ApplicationWindow,
+        hovered: bool,
+        has_editable_entries: bool,
+    ) {
+        if !gtk4_layer_shell::is_supported() || !win.is_layer_window() {
+            return;
+        }
+        let want_on_demand =
+            should_use_on_demand_keyboard(win.is_visible(), hovered, has_editable_entries);
+        win.set_keyboard_mode(if want_on_demand {
+            KeyboardMode::OnDemand
+        } else {
+            KeyboardMode::None
+        });
+    }
+
+    pub(crate) fn ensure_keyboard_on_demand(&self) {
+        let win = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            if gtk4_layer_shell::is_supported() && st.win.is_layer_window() && st.win.is_visible()
+            {
+                Some(st.win.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(w) = win {
+            w.set_keyboard_mode(KeyboardMode::OnDemand);
+        }
     }
 
     pub fn hide(&self) {
@@ -560,22 +693,53 @@ impl OverlayUi {
             st.hovered = false;
             st.win.clone()
         };
+        if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+            win.set_keyboard_mode(KeyboardMode::None);
+        }
         win.set_visible(false);
     }
 
     pub fn reload_ui_config(&self, cfg: &UiConfig) {
         let (win, card) = {
             let mut st = self.state.borrow_mut();
+            st.ui_cfg = cfg.clone();
             st.css_provider.load_from_data(&build_css(cfg));
             st.auto_hide_ms = cfg.auto_hide_ms.max(4000);
+            st.dock_btn.set_label(dock_flip_glyph(&cfg.anchor));
             (st.win.clone(), st.card.clone())
         };
         apply_window_layout(&win, &card, cfg);
     }
 
+    pub fn flip_dock(&self) {
+        let (win, card, cfg_snap, tx, new_anchor) = {
+            let mut st = self.state.borrow_mut();
+            let next = flip_anchor_horizontal(&st.ui_cfg.anchor).to_string();
+            st.ui_cfg.anchor = next.clone();
+            st.dock_btn.set_label(dock_flip_glyph(&next));
+            st.hovered = false;
+            (
+                st.win.clone(),
+                st.card.clone(),
+                st.ui_cfg.clone(),
+                st.action_tx.clone(),
+                next,
+            )
+        };
+        if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+            win.set_keyboard_mode(KeyboardMode::None);
+        }
+        apply_window_layout(&win, &card, &cfg_snap);
+        let _ = tx.send(UiAction::SetAnchor(new_anchor));
+        self.reset_hide_timer();
+    }
+
     pub fn toggle_pin(&self) {
         let pinned = {
             let mut st = self.state.borrow_mut();
+            if !st.win.is_visible() {
+                return;
+            }
             st.pinned = !st.pinned;
             if st.pinned {
                 st.pin_btn.add_css_class("active");
@@ -595,6 +759,9 @@ impl OverlayUi {
     pub fn toggle_compact(&self) {
         {
             let mut st = self.state.borrow_mut();
+            if !st.win.is_visible() {
+                return;
+            }
             st.compact = !st.compact;
             st.compact_btn
                 .set_label(if st.compact { "⊞" } else { "⊟" });
@@ -616,6 +783,9 @@ impl OverlayUi {
     fn toggle_baseline_a(&self) {
         let changed = {
             let mut st = self.state.borrow_mut();
+            if !st.win.is_visible() {
+                return;
+            }
             if Self::clear_baseline_a(&mut st) {
                 st.status_override = Some(("Baseline A cleared".to_string(), false));
                 true
@@ -647,16 +817,26 @@ impl OverlayUi {
     pub fn step_tab(&self, delta: i32) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
-            let Some((is_price_only, is_waystone, has_price)) = st
+            if !st.win.is_visible() {
+                return;
+            }
+            let Some((is_price_only, is_waystone, is_error, has_price)) = st
                 .current_result
                 .as_ref()
-                .map(|r| (r.price_only, r.waystone.is_some(), r.price.is_some()))
+                .map(|r| {
+                    (
+                        r.price_only,
+                        r.waystone.is_some(),
+                        !r.ok || r.slots.is_empty(),
+                        r.price.is_some(),
+                    )
+                })
             else {
                 return;
             };
-            if is_price_only || (is_waystone && !has_price) {
+            if is_price_only || ((is_waystone || is_error) && !has_price) {
                 false
-            } else if is_waystone {
+            } else if is_waystone || is_error {
                 st.active_tab = if st.active_tab == ActiveTab::Price {
                     ActiveTab::Summary
                 } else {
@@ -682,7 +862,7 @@ impl OverlayUi {
     pub fn step_history(&self, delta: isize) {
         let changed = {
             let mut st = self.state.borrow_mut();
-            if st.history.len() <= 1 {
+            if !st.win.is_visible() || st.history.len() <= 1 {
                 false
             } else {
                 let target = (st.history_index as isize + delta)
@@ -690,11 +870,20 @@ impl OverlayUi {
                 if target != st.history_index
                     && let Some(rc) = st.history.get(target).cloned()
                 {
+                    let prev_price_only = st.current_result.as_ref().is_some_and(|r| r.price_only);
+                    let next_price_only = rc.price_only;
+                    if !st.pinned && prev_price_only != next_price_only {
+                        st.active_tab = if next_price_only {
+                            ActiveTab::Price
+                        } else {
+                            ActiveTab::Summary
+                        };
+                    }
+                    *st.price_draft.borrow_mut() = None;
                     st.history_index = target;
                     st.selected_slot = rc.best_slot_index;
                     st.current_result = Some(rc);
                     st.equipped_slot = None;
-                    st.equipping = false;
                     st.status_override = None;
                     true
                 } else {
@@ -739,10 +928,19 @@ impl OverlayUi {
         }
     }
 
-    pub(crate) fn request_price_item(&self, candidate_raw: String, options: PriceQueryOptions) {
+    pub(crate) fn request_price_item(
+        &self,
+        candidate_raw: String,
+        options: PriceQueryOptions,
+        persist_prefs: bool,
+    ) {
+        let generation = crate::next_price_generation();
         let (tx, should_rerender) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            record_price_generation(&mut st.price_generations, &candidate_raw, generation);
+            prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
+            clear_other_history_loading(&mut st.history, Some(&candidate_raw));
             let h_idx = st.history_index;
             let mut updated = false;
 
@@ -769,6 +967,8 @@ impl OverlayUi {
         let _ = tx.send(UiAction::PriceItem {
             candidate_raw,
             options,
+            persist_prefs,
+            generation,
         });
         if should_rerender {
             self.render_selected();
@@ -782,12 +982,70 @@ impl OverlayUi {
         self.reset_hide_timer();
     }
 
-    pub fn show_price_update(&self, candidate_raw: &str, estimate: PriceEstimate) {
+    pub(crate) fn request_cycle_sell_strictness(&self) {
+        let tx = self.state.borrow().action_tx.clone();
+        let _ = tx.send(UiAction::CycleSellStrictness);
+        self.reset_hide_timer();
+    }
+
+    /// Live-updates the active dynamic wealth-calibrated `SELL!` threshold & hint across the
+    /// current card and history (skipping `price_only` Currency/Market items) so 1-click
+    /// strictness cycling reflects instantaneously.
+    pub fn update_sell_policy(&self, threshold_ex: f64, hint: String, strictness: String) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            for item in st.history.iter_mut() {
+                if item.price_only {
+                    continue;
+                }
+                let m = Rc::make_mut(item);
+                m.sell_threshold_ex = Some(threshold_ex);
+                m.sell_hint = Some(hint.clone());
+                m.sell_strictness = Some(strictness.clone());
+            }
+            if let Some(cur) = st.current_result.as_mut() {
+                if cur.price_only {
+                    false
+                } else {
+                    let m = Rc::make_mut(cur);
+                    m.sell_threshold_ex = Some(threshold_ex);
+                    m.sell_hint = Some(hint);
+                    m.sell_strictness = Some(strictness);
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if should_rerender {
+            self.render_selected();
+        }
+    }
+
+    pub fn show_price_update(&self, candidate_raw: &str, estimate: PriceEstimate, generation: u64) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            if !candidate_raw.is_empty()
+                && !should_accept_price_event(&st.price_generations, candidate_raw, generation)
+            {
+                return;
+            }
+            if !candidate_raw.is_empty() {
+                record_price_generation(&mut st.price_generations, candidate_raw, generation);
+            }
+            let is_fresh_final = !estimate.loading;
 
             if !candidate_raw.is_empty() {
+                if is_fresh_final {
+                    let mut draft = st.price_draft.borrow_mut();
+                    if draft
+                        .as_ref()
+                        .is_some_and(|(stored_raw, _)| stored_raw == candidate_raw)
+                    {
+                        *draft = None;
+                    }
+                }
                 for hist_rc in st.history.iter_mut() {
                     if hist_rc.candidate_raw == candidate_raw {
                         Rc::make_mut(hist_rc).price = Some(estimate.clone());
@@ -824,32 +1082,18 @@ impl OverlayUi {
                     return;
                 };
 
+                // SELL! eligibility always reflects the item's own build fit (`raw_eval`), never
+                // a `[VS]` diff and never a locked future upgrade (`🔒`).
                 let active_decision =
                     if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
                         let idx = st.selected_slot.min(res.slots.len() - 1);
-                        let raw_eval = &res.slots[idx];
-                        let eff_dec = if let Some((a_res, a_slot_idx)) = st.baseline_a.as_ref()
-                            && !res.candidate_raw.is_empty()
-                            && res.candidate_raw != a_res.candidate_raw
-                            && !a_res.slots.is_empty()
-                        {
-                            let eval_a = &a_res.slots[(*a_slot_idx).min(a_res.slots.len() - 1)];
-                            if slots_compatible(&eval_a.slot, &raw_eval.slot) {
-                                let a_name = item_display_name(a_res);
-                                let diff = diff_eval_vs_baseline(raw_eval, eval_a, &a_name);
-                                decision_of(&diff)
-                            } else {
-                                decision_of(raw_eval)
-                            }
-                        } else {
-                            decision_of(raw_eval)
-                        };
-                        Some(eff_dec)
+                        sell_decision_of(&res.slots[idx])
                     } else {
                         None
                     };
 
                 Self::update_price_pill(st, &res, active_decision);
+                Self::update_price_tab_sell_class(st, &res, active_decision);
 
                 res.price_only
                     || st.active_tab == ActiveTab::Price
@@ -862,14 +1106,55 @@ impl OverlayUi {
         }
     }
 
+    pub fn cancel_price_loading(&self, candidate_raw: &str, generation: u64) {
+        if candidate_raw.is_empty() {
+            return;
+        }
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+            if !should_accept_price_event(&st.price_generations, candidate_raw, generation) {
+                return;
+            }
+            let changed_current = cancel_loading_for_candidate(
+                &mut st.history,
+                st.history_index,
+                &mut st.current_result,
+                candidate_raw,
+            );
+            if !changed_current {
+                false
+            } else if let Some(res) = st.current_result.as_ref().cloned() {
+                let active_decision =
+                    if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
+                        let idx = st.selected_slot.min(res.slots.len() - 1);
+                        sell_decision_of(&res.slots[idx])
+                    } else {
+                        None
+                    };
+                Self::update_price_pill(st, &res, active_decision);
+                Self::update_price_tab_sell_class(st, &res, active_decision);
+                res.price_only
+                    || st.active_tab == ActiveTab::Price
+                    || (st.active_tab == ActiveTab::Summary && res.waystone.is_none())
+            } else {
+                false
+            }
+        };
+        if should_rerender {
+            self.render_selected();
+        }
+    }
+
     pub fn notify_sync_done(&self, ok: bool, msg: &str, guide_progress: Option<GuideProgress>) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
+            let st = &mut *st;
             st.syncing = false;
             st.sync_lbl.set_text("Sync");
             st.sync_btn.set_sensitive(true);
             let cleared_baseline = if ok {
-                Self::clear_baseline_a(&mut st)
+                Self::clear_baseline_a(st)
             } else {
                 false
             };
@@ -878,17 +1163,16 @@ impl OverlayUi {
             st.footer_lbl.remove_css_class("err");
             st.footer_lbl.add_css_class(if ok { "ok" } else { "err" });
             st.footer_lbl.set_text(msg);
-            if let Some(gp) = guide_progress {
-                let st = &mut *st;
-                let h_idx = st.history_index;
-                if let Some(res_rc) = st.current_result.as_mut() {
-                    Rc::make_mut(res_rc).guide_progress = Some(gp);
-                    if let Some(slot_h) = st.history.get_mut(h_idx) {
-                        *slot_h = Rc::clone(res_rc);
-                    }
-                }
-            }
-            st.current_result.is_some() && (st.active_tab == ActiveTab::Guide || cleared_baseline)
+            let guide_changed = apply_guide_update_to_history(
+                &mut st.history,
+                st.history_index,
+                &mut st.current_result,
+                guide_progress,
+                &[],
+                "",
+            );
+            st.current_result.is_some()
+                && (st.active_tab == ActiveTab::Guide || guide_changed || cleared_baseline)
         };
         if should_rerender {
             self.render_selected();
@@ -898,7 +1182,7 @@ impl OverlayUi {
     pub fn notify_equip_done(&self, ok: bool, msg: &str, item_raw: &str, slot: &str) {
         {
             let mut st = self.state.borrow_mut();
-            st.equipping = false;
+            st.in_flight_equips = st.in_flight_equips.saturating_sub(1);
             st.status_override = Some((msg.to_string(), !ok));
             if ok {
                 Self::clear_baseline_a(&mut st);
@@ -916,58 +1200,27 @@ impl OverlayUi {
 
     pub fn show_guide_update(
         &self,
-        gp: GuideProgress,
+        gp: Option<GuideProgress>,
         slot_matches: Vec<(String, Option<GuideItemMatch>)>,
         candidate_raw: &str,
     ) {
-        {
+        let has_current = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
-            let h_idx = st.history_index;
-
-            if let Some(res_rc) = st.current_result.as_mut() {
-                let res_mut = Rc::make_mut(res_rc);
-                res_mut.guide_progress = Some(gp.clone());
-
-                // Stale guide-update guard: only apply slot_matches when the displayed item
-                // matches the candidate_raw that originated this request.
-                if !candidate_raw.is_empty() && res_mut.candidate_raw == candidate_raw {
-                    for (slot_name, gm) in &slot_matches {
-                        if let Some(slot_eval) =
-                            res_mut.slots.iter_mut().find(|s| s.slot == *slot_name)
-                        {
-                            slot_eval.guide_match = gm.clone();
-                        }
-                    }
-                }
-                if let Some(slot_h) = st.history.get_mut(h_idx) {
-                    *slot_h = Rc::clone(res_rc);
-                }
-            }
-
-            // If user already moved to another item, still apply the stage match to the
-            // matching history entry if present.
-            if !candidate_raw.is_empty() {
-                for (i, hist_rc) in st.history.iter_mut().enumerate() {
-                    if i == h_idx && st.current_result.is_some() {
-                        continue;
-                    }
-                    if hist_rc.candidate_raw == candidate_raw {
-                        let h_mut = Rc::make_mut(hist_rc);
-                        h_mut.guide_progress = Some(gp.clone());
-                        for (slot_name, gm) in &slot_matches {
-                            if let Some(slot_eval) =
-                                h_mut.slots.iter_mut().find(|s| s.slot == *slot_name)
-                            {
-                                slot_eval.guide_match = gm.clone();
-                            }
-                        }
-                    }
-                }
-            }
+            apply_guide_update_to_history(
+                &mut st.history,
+                st.history_index,
+                &mut st.current_result,
+                gp,
+                &slot_matches,
+                candidate_raw,
+            );
+            st.current_result.is_some()
+        };
+        if has_current {
+            self.render_selected();
+            self.reset_hide_timer();
         }
-        self.render_selected();
-        self.reset_hide_timer();
     }
 
     fn reset_hide_timer(&self) {
@@ -975,7 +1228,7 @@ impl OverlayUi {
         if let Some(id) = st.hide_timer.take() {
             id.remove();
         }
-        if st.hovered || st.pinned {
+        if st.hovered || st.pinned || !st.win.is_visible() {
             return;
         }
         let ms = st.auto_hide_ms;
@@ -994,6 +1247,9 @@ impl OverlayUi {
                     }
                 };
                 if let Some(win) = win_to_hide {
+                    if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+                        win.set_keyboard_mode(KeyboardMode::None);
+                    }
                     win.set_visible(false);
                 }
             },
@@ -1001,13 +1257,55 @@ impl OverlayUi {
         st.hide_timer = Some(id);
     }
 
-    pub fn show_result(&self, res: ComparisonResult) {
+    pub fn show_result(&self, res: ComparisonResult, price_gen: Option<u64>) {
         let win = {
             let mut st = self.state.borrow_mut();
+            let st = &mut *st;
             if !st.win.is_visible() {
                 st.hovered = false;
             }
             let rc = Rc::new(res);
+            // Clear stale Baseline A whenever the build reloaded or switched to another build file.
+            let clear_vs = st.baseline_a.as_ref().is_some_and(|(a_res, _)| {
+                rc.reloaded_build
+                    || (!rc.price_only
+                        && !rc.build_file.is_empty()
+                        && !a_res.build_file.is_empty()
+                        && rc.build_file != a_res.build_file)
+            });
+            if clear_vs {
+                Self::clear_baseline_a(st);
+            }
+            // Clear PriceDraft when showing a different item or a fresh non-loading price.
+            {
+                let mut draft = st.price_draft.borrow_mut();
+                let clear_draft = draft.as_ref().is_some_and(|(stored_raw, _)| {
+                    *stored_raw != rc.candidate_raw
+                        || rc.price.as_ref().is_some_and(|p| !p.loading)
+                });
+                if clear_draft {
+                    *draft = None;
+                }
+            }
+            if !rc.candidate_raw.is_empty() {
+                if let Some(req_gen) = price_gen {
+                    record_price_generation(&mut st.price_generations, &rc.candidate_raw, req_gen);
+                } else if rc.price.as_ref().is_some_and(|p| p.ok && !p.loading) {
+                    record_price_generation(
+                        &mut st.price_generations,
+                        &rc.candidate_raw,
+                        crate::next_price_generation(),
+                    );
+                }
+            }
+            // Only keep loading spinners for `rc.candidate_raw` when this Show actually carries
+            // an active `loading == true` request; otherwise clear all stale duplicate spinners.
+            let keep_loading_raw = rc
+                .price
+                .as_ref()
+                .is_some_and(|p| p.loading)
+                .then_some(rc.candidate_raw.as_str());
+            clear_other_history_loading(&mut st.history, keep_loading_raw);
             let same_as_latest = st
                 .history
                 .back()
@@ -1025,7 +1323,6 @@ impl OverlayUi {
             st.history_index = st.history.len().saturating_sub(1);
             st.selected_slot = rc.best_slot_index;
             st.equipped_slot = None;
-            st.equipping = false;
             st.status_override = None;
             // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price
             // can Ctrl+C multiple items without getting bounced back to Summary.
@@ -1037,10 +1334,15 @@ impl OverlayUi {
                 };
             }
             st.current_result = Some(rc);
+            prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
             st.win.clone()
         };
         self.render_selected();
-        win.present();
+        if win.is_layer_window() {
+            win.present();
+        } else {
+            win.set_visible(true);
+        }
         self.reset_hide_timer();
     }
 
@@ -1093,11 +1395,50 @@ impl OverlayUi {
         }
         for c in ["unique", "rare", "magic", "currency", "gem"] {
             st.title_lbl.remove_css_class(c);
+            st.base_lbl.remove_css_class(c);
         }
         if let Some(cls) = norm {
             st.title_lbl.add_css_class(cls);
+            st.base_lbl.add_css_class(cls);
         }
         st.current_rarity = norm.map(str::to_string);
+    }
+
+    /// PoE 2 Trade header text: stacked `NAME` over `BASE TYPE` (two-line plate) or a single
+    /// centered line; endcap filigree scales with the plate height.
+    fn set_title_lines(st: &mut UiState, name: &str, base: Option<&str>) {
+        st.title_lbl.set_text(name);
+        let base = base.map(str::trim).filter(|b| !b.is_empty());
+        st.base_lbl.set_visible(base.is_some());
+        st.base_lbl.set_text(base.unwrap_or(""));
+        let px = if base.is_some() {
+            st.plate.add_css_class("plate-two-line");
+            ENDCAP_PX_TWO_LINE
+        } else {
+            st.plate.remove_css_class("plate-two-line");
+            ENDCAP_PX_ONE_LINE
+        };
+        st.endcap_l.set_pixel_size(px);
+        st.endcap_r.set_pixel_size(px);
+    }
+
+    fn update_price_tab_sell_class(
+        st: &UiState,
+        res: &ComparisonResult,
+        active_decision: Option<&str>,
+    ) {
+        let Some(btn) = &st.price_tab_btn else {
+            return;
+        };
+        let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
+        let is_sell = res.price.as_ref().is_some_and(|p| {
+            is_sell_callout_threshold(res.price_only, active_decision, p, sell_thresh)
+        });
+        if is_sell {
+            btn.add_css_class("tab-price-sell");
+        } else {
+            btn.remove_css_class("tab-price-sell");
+        }
     }
 
     fn update_price_pill(
@@ -1133,17 +1474,19 @@ impl OverlayUi {
                 .as_deref()
                 .is_some_and(|w| !w.trim().is_empty());
             st.price_pill_warn.set_visible(has_warn);
-            set_icon(
-                &st.price_pill_icon,
-                currency_orb_for(p.fair_ex, p.divine_ex_rate),
-            );
+            set_currency_orb(&st.price_pill_icon, p.fair_ex, p.divine_ex_rate);
 
-            if is_sell_callout(res.price_only, active_decision, p) {
+            let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
+            if is_sell_callout_threshold(res.price_only, active_decision, p, sell_thresh) {
                 st.price_pill_btn.add_css_class("price-sell");
                 st.price_pill_lbl.set_text(&format!("SELL! ~{fair}"));
-                st.price_pill_btn.set_tooltip_text(Some(
-                    "Valuable item that doesn't fit your build — click to pin & inspect comps before vendoring!",
-                ));
+                let tip = match res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
+                    Some(h) => format!(
+                        "Valuable item that doesn't fit your build ({h}) — click to pin & inspect comps!"
+                    ),
+                    None => "Valuable item that doesn't fit your build — click to pin & inspect comps before vendoring!".to_string(),
+                };
+                st.price_pill_btn.set_tooltip_text(Some(&tip));
             } else if has_price_spread(p.quick_sell_ex, p.fair_ex, p.patient_ex, p.divine_ex_rate)
             {
                 let range = format_price_range(p.quick_sell_ex, p.patient_ex, p.divine_ex_rate);
@@ -1242,6 +1585,7 @@ impl OverlayUi {
             hist_idx,
             hist_len,
             baseline_a,
+            price_draft,
         ) = {
             let st = self.state.borrow();
             let Some(r) = st.current_result.clone() else {
@@ -1253,12 +1597,13 @@ impl OverlayUi {
                 st.active_tab,
                 st.compact,
                 st.syncing,
-                st.equipping,
+                st.in_flight_equips > 0,
                 st.equipped_slot.clone(),
                 st.status_override.clone(),
                 st.history_index,
                 st.history.len(),
                 st.baseline_a.clone(),
+                Rc::clone(&st.price_draft),
             )
         };
 
@@ -1329,7 +1674,7 @@ impl OverlayUi {
             } else {
                 item_display_name(&res)
             };
-            st.title_lbl.set_text(&ws_title);
+            Self::set_title_lines(&mut st, &ws_title, None);
             Self::set_rarity_class(&mut st, &res.item_header.rarity, Some("waystone"));
             Self::update_price_pill(&mut st, &res, None);
 
@@ -1348,6 +1693,7 @@ impl OverlayUi {
             st.slot_tabs_box.set_visible(false);
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
+            st.price_tab_btn = None;
             clear_box(&st.nav_row);
             if res.price.is_some() {
                 st.nav_row.set_visible(true);
@@ -1381,13 +1727,25 @@ impl OverlayUi {
             build_waystone_kpis(&st.kpi_box, ws);
 
             clear_box(&st.body_box);
-            if res.price.is_some() && active_tab == ActiveTab::Price {
-                build_price_body(&st.body_box, &res, self.clone(), true, false);
+            st.has_editable_entries = if res.price.is_some() && active_tab == ActiveTab::Price {
+                build_price_body(
+                    &st.body_box,
+                    &res,
+                    self.clone(),
+                    Rc::clone(&price_draft),
+                    true,
+                    false,
+                )
             } else {
                 build_waystone_body(&st.body_box, ws, compact);
-            }
+                false
+            };
 
             Self::render_footer(&mut st, &res, status_override);
+            let (win, hovered, has_entries) =
+                (st.win.clone(), st.hovered, st.has_editable_entries);
+            drop(st);
+            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
         }
 
@@ -1425,17 +1783,17 @@ impl OverlayUi {
             st.slot_lbl.set_text(&cat);
             st.vs_btn.set_visible(baseline_a.is_some());
 
-            let disp_name = item_display_name(&res);
-            let title = if !disp_name.trim().is_empty() {
-                disp_name
+            let (disp_name, disp_base) = item_title_lines(&res);
+            let (title, base) = if !disp_name.trim().is_empty() {
+                (disp_name, disp_base)
             } else if let Some(p) = &res.price
                 && !p.item_name.trim().is_empty()
             {
-                p.item_name.clone()
+                (p.item_name.clone(), None)
             } else {
-                "Market Item".to_string()
+                ("Market Item".to_string(), None)
             };
-            st.title_lbl.set_text(&title);
+            Self::set_title_lines(&mut st, &title, base.as_deref());
 
             let rarity_str = if !res.item_header.rarity.is_empty() {
                 res.item_header.rarity.as_str()
@@ -1514,6 +1872,7 @@ impl OverlayUi {
             }
 
             // Hide PoB-only tabs (Breakdown, Full PoB, Guide) & Equip button cleanly
+            st.price_tab_btn = None;
             clear_box(&st.nav_row);
             let show_nav = res.price.as_ref().is_some_and(|p| {
                 !p.histogram.is_empty() || !p.comps.is_empty() || !p.active_filters.is_empty()
@@ -1529,9 +1888,20 @@ impl OverlayUi {
             }
 
             clear_box(&st.body_box);
-            build_price_body(&st.body_box, &res, self.clone(), false, compact);
+            st.has_editable_entries = build_price_body(
+                &st.body_box,
+                &res,
+                self.clone(),
+                Rc::clone(&price_draft),
+                false,
+                compact,
+            );
 
             Self::render_footer(&mut st, &res, status_override);
+            let (win, hovered, has_entries) =
+                (st.win.clone(), st.hovered, st.has_editable_entries);
+            drop(st);
+            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
         }
 
@@ -1544,21 +1914,64 @@ impl OverlayUi {
             st.hint_lbl.set_text("");
             st.slot_lbl.set_visible(false);
             st.vs_btn.set_visible(baseline_a.is_some());
-            st.title_lbl.set_text("Could not compare item");
+            Self::set_title_lines(&mut st, "Could not compare item", None);
             st.props_lbl.set_visible(false);
             st.sub_lbl.remove_css_class("vs-diff");
             st.sub_lbl.set_visible(true);
             st.sub_lbl
                 .set_text(res.error.as_deref().unwrap_or("Unknown error"));
             clear_box(&st.kpi_box);
+            st.price_tab_btn = None;
             clear_box(&st.nav_row);
-            st.nav_row.set_visible(false);
+            if res.price.is_some() {
+                st.nav_row.set_visible(true);
+                let err_tab_active = active_tab != ActiveTab::Price;
+                for (tab_id, label, is_active) in [
+                    (ActiveTab::Summary, "Error", err_tab_active),
+                    (ActiveTab::Price, "Price", !err_tab_active),
+                ] {
+                    let b = if tab_id == ActiveTab::Price {
+                        icon_button(ICON_PRICE, 12, label)
+                    } else {
+                        Button::with_label(label)
+                    };
+                    b.add_css_class("tab-btn");
+                    if is_active {
+                        b.add_css_class("active");
+                    }
+                    let ui_c = self.clone();
+                    b.connect_clicked(move |_| {
+                        ui_c.state.borrow_mut().active_tab = tab_id;
+                        ui_c.render_selected();
+                        ui_c.reset_hide_timer();
+                    });
+                    st.nav_row.append(&b);
+                }
+            } else {
+                st.nav_row.set_visible(false);
+            }
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
             clear_box(&st.slot_tabs_box);
             st.slot_tabs_box.set_visible(false);
             clear_box(&st.body_box);
+            st.has_editable_entries = if res.price.is_some() && active_tab == ActiveTab::Price {
+                build_price_body(
+                    &st.body_box,
+                    &res,
+                    self.clone(),
+                    Rc::clone(&price_draft),
+                    true,
+                    false,
+                )
+            } else {
+                false
+            };
             Self::render_footer(&mut st, &res, status_override);
+            let (win, hovered, has_entries) =
+                (st.win.clone(), st.hovered, st.has_editable_entries);
+            drop(st);
+            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
             return;
         }
 
@@ -1571,6 +1984,7 @@ impl OverlayUi {
             None,
             Active {
                 a_name: String,
+                a_res: &'a ComparisonResult,
                 eval_a: &'a SlotEvaluation,
             },
             Incompatible {
@@ -1579,26 +1993,38 @@ impl OverlayUi {
             },
         }
 
-        let raw_eval = &res.slots[idx.min(res.slots.len() - 1)];
+        let clamped_idx = idx.min(res.slots.len() - 1);
+        let raw_eval = &res.slots[clamped_idx];
         let (effective_eval, vs_mode): (Cow<'_, SlotEvaluation>, VsMode<'_>) =
             if let Some((ref a_res, a_slot_idx)) = baseline_a
                 && !res.candidate_raw.is_empty()
                 && res.candidate_raw != a_res.candidate_raw
                 && !a_res.slots.is_empty()
             {
-                let eval_a = &a_res.slots[a_slot_idx.min(a_res.slots.len() - 1)];
-                if slots_compatible(&eval_a.slot, &raw_eval.slot) {
+                let pinned_a = &a_res.slots[a_slot_idx.min(a_res.slots.len() - 1)];
+                let matched_a = a_res
+                    .slots
+                    .iter()
+                    .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
+                    .or_else(|| {
+                        slots_compatible(&pinned_a.slot, &raw_eval.slot).then_some(pinned_a)
+                    });
+                if let Some(eval_a) = matched_a {
                     let a_name = item_display_name(a_res);
                     (
                         Cow::Owned(diff_eval_vs_baseline(raw_eval, eval_a, &a_name)),
-                        VsMode::Active { a_name, eval_a },
+                        VsMode::Active {
+                            a_name,
+                            a_res: a_res.as_ref(),
+                            eval_a,
+                        },
                     )
                 } else {
                     (
                         Cow::Borrowed(raw_eval),
                         VsMode::Incompatible {
-                            a_slot: eval_a.slot.clone(),
-                            a_family: slot_family(&eval_a.slot).to_string(),
+                            a_slot: pinned_a.slot.clone(),
+                            a_family: slot_family(&pinned_a.slot).to_string(),
                         },
                     )
                 }
@@ -1606,20 +2032,41 @@ impl OverlayUi {
                 (Cow::Borrowed(raw_eval), VsMode::None)
             };
         let eval: &SlotEvaluation = effective_eval.as_ref();
-        let decision = decision_of(eval);
+        let raw_decision = canonical_decision(raw_eval);
+        let raw_sell_decision = sell_decision_of(raw_eval);
 
-        // ── 1. Verdict band ──
-        Self::set_decision_class(&mut st, Some(decision));
-        st.badge_lbl.set_text(&eval.badge);
+        // ── 1. Verdict band (PoB-Mechanics Multi-Axis Tiering when available) ──
         if matches!(vs_mode, VsMode::Active { .. }) {
-            st.hint_lbl.set_text(match decision {
+            let vs_dec = decision_of(eval);
+            Self::set_decision_class(&mut st, Some(vs_dec));
+            st.badge_lbl.set_text(&eval.badge);
+            st.hint_lbl.set_text(match vs_dec {
                 "good" => "B beats A",
                 "analyze" => "close vs A",
                 "bad" => "keep A",
                 _ => "skip",
             });
+        } else if let Some(tr) = &eval.tier_report {
+            let vis_dec = visual_decision(eval);
+            Self::set_decision_class(&mut st, Some(vis_dec));
+            st.badge_lbl.set_text(&tr.label);
+            if let Some(note) = tr.tradeoff_note.as_deref().filter(|s| !s.is_empty()) {
+                st.hint_lbl.set_text(note);
+            } else if tr.label.starts_with('🔒') {
+                st.hint_lbl.set_text("stash for later");
+            } else {
+                st.hint_lbl.set_text(match tr.tier_code.as_str() {
+                    "U4" | "U3" | "U2" => "equip now",
+                    "U1" | "SIDE" => "worth a look",
+                    "D1" | "D2" | "D3" => "vendor",
+                    _ => "skip",
+                });
+            }
         } else {
-            st.hint_lbl.set_text(match decision {
+            let dec = decision_of(eval);
+            Self::set_decision_class(&mut st, Some(dec));
+            st.badge_lbl.set_text(&eval.badge);
+            st.hint_lbl.set_text(match dec {
                 "good" => "equip now",
                 "analyze" => "worth a look",
                 "bad" => "vendor",
@@ -1629,10 +2076,11 @@ impl OverlayUi {
         st.slot_lbl.set_visible(true);
         st.slot_lbl.set_text(&eval.slot.to_uppercase());
 
-        // ── 2. Item identity (rarity colored, PoE tooltip style) ──
-        st.title_lbl.set_text(&item_display_name(&res));
+        // ── 2. Item identity (rarity colored, PoE 2 Trade tooltip header) ──
+        let (title_name, title_base) = item_title_lines(&res);
+        Self::set_title_lines(&mut st, &title_name, title_base.as_deref());
         Self::set_rarity_class(&mut st, &res.item_header.rarity, None);
-        Self::update_price_pill(&mut st, &res, Some(decision));
+        Self::update_price_pill(&mut st, &res, raw_sell_decision);
 
         let mut prop_parts = Vec::new();
         let p = &res.item_meta.props;
@@ -1718,8 +2166,13 @@ impl OverlayUi {
             st.slot_tabs_box.set_visible(true);
             for (i, s) in res.slots.iter().enumerate() {
                 let star = if i == res.best_slot_index { "★ " } else { "" };
-                let slot_dps_pct = if let VsMode::Active { eval_a, .. } = &vs_mode {
-                    pct_delta(eval_a.deltas.new_dps, s.deltas.new_dps)
+                let slot_dps_pct = if let VsMode::Active { a_res, eval_a, .. } = &vs_mode {
+                    let slot_a = a_res
+                        .slots
+                        .iter()
+                        .find(|sa| sa.slot.eq_ignore_ascii_case(&s.slot))
+                        .unwrap_or(eval_a);
+                    pct_delta(slot_a.deltas.new_dps, s.deltas.new_dps)
                 } else {
                     s.deltas.dps_pct
                 };
@@ -1730,7 +2183,7 @@ impl OverlayUi {
                 };
                 let btn = Button::with_label(&format!("{star}{}{dps_tag}", s.slot));
                 btn.add_css_class("slot-tab");
-                if i == idx {
+                if i == clamped_idx {
                     btn.add_css_class("active");
                 }
                 let ui_c = self.clone();
@@ -1773,11 +2226,12 @@ impl OverlayUi {
         build_hero_kpis(&st.kpi_box, eval);
 
         // ── 6. Tabs + Equip ──
+        st.price_tab_btn = None;
         clear_box(&st.nav_row);
-        let is_sell = res
-            .price
-            .as_ref()
-            .is_some_and(|p| is_sell_callout(false, Some(decision), p));
+        let sell_thresh = res.sell_threshold_ex.unwrap_or(30.0);
+        let is_sell = res.price.as_ref().is_some_and(|p| {
+            is_sell_callout_threshold(false, raw_sell_decision, p, sell_thresh)
+        });
         let tabs = [
             (ActiveTab::Summary, "Summary"),
             (ActiveTab::Breakdown, "Breakdown"),
@@ -1802,8 +2256,11 @@ impl OverlayUi {
             if active_tab == tab_id {
                 b.add_css_class("active");
             }
-            if tab_id == ActiveTab::Price && is_sell {
-                b.add_css_class("tab-price-sell");
+            if tab_id == ActiveTab::Price {
+                if is_sell {
+                    b.add_css_class("tab-price-sell");
+                }
+                st.price_tab_btn = Some(b.clone());
             }
             let ui_c = self.clone();
             b.connect_clicked(move |_| {
@@ -1831,7 +2288,7 @@ impl OverlayUi {
         eq_btn.set_sensitive(!equipping && !is_equipped_here);
         if is_equipped_here {
             eq_btn.add_css_class("done");
-        } else if decision == "good" {
+        } else if raw_decision == "good" {
             eq_btn.add_css_class("primary");
         }
         eq_btn.set_tooltip_text(Some(
@@ -1844,14 +2301,14 @@ impl OverlayUi {
             eq_btn.connect_clicked(move |btn| {
                 let tx = {
                     let mut st_b = ui_c.state.borrow_mut();
-                    if st_b.equipping {
+                    if st_b.in_flight_equips > 0 {
                         return;
                     }
-                    st_b.equipping = true;
-                    btn.set_label("Equipping…");
-                    btn.set_sensitive(false);
+                    st_b.in_flight_equips += 1;
                     st_b.action_tx.clone()
                 };
+                btn.set_label("Equipping…");
+                btn.set_sensitive(false);
                 let _ = tx.send(UiAction::Equip {
                     item_text: raw.clone(),
                     slot: slot_name.clone(),
@@ -1862,17 +2319,493 @@ impl OverlayUi {
 
         // ── 7. Body ──
         clear_box(&st.body_box);
-        match active_tab {
+        st.has_editable_entries = match active_tab {
             ActiveTab::Summary => {
-                build_summary_body(&st.body_box, eval, res.price.as_ref(), compact, self.clone())
+                build_summary_body(
+                    &st.body_box,
+                    eval,
+                    raw_sell_decision,
+                    res.price.as_ref(),
+                    res.sell_threshold_ex.unwrap_or(30.0),
+                    res.sell_hint.as_deref(),
+                    compact,
+                    self.clone(),
+                );
+                false
             }
-            ActiveTab::Breakdown => build_breakdown_body(&st.body_box, &res, eval),
-            ActiveTab::FullPob => build_full_pob_body(&st.body_box, eval),
-            ActiveTab::Guide => build_guide_body(&st.body_box, &res, eval, self.clone()),
-            ActiveTab::Price => build_price_body(&st.body_box, &res, self.clone(), true, false),
-        }
+            ActiveTab::Breakdown => {
+                build_breakdown_body(&st.body_box, &res, eval);
+                false
+            }
+            ActiveTab::FullPob => {
+                build_full_pob_body(&st.body_box, eval);
+                false
+            }
+            ActiveTab::Guide => {
+                build_guide_body(&st.body_box, &res, eval, self.clone());
+                false
+            }
+            ActiveTab::Price => build_price_body(
+                &st.body_box,
+                &res,
+                self.clone(),
+                Rc::clone(&price_draft),
+                true,
+                false,
+            ),
+        };
 
         // ── 8. Footer: preserve live action status or show build context + timing ──
         Self::render_footer(&mut st, &res, status_override);
+        let (win, hovered, has_entries) = (st.win.clone(), st.hovered, st.has_editable_entries);
+        drop(st);
+        Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
+    }
+}
+
+fn should_use_on_demand_keyboard(
+    is_visible: bool,
+    hovered: bool,
+    has_editable_entries: bool,
+) -> bool {
+    is_visible && hovered && has_editable_entries
+}
+
+fn record_price_generation(gens: &mut HashMap<String, u64>, candidate_raw: &str, generation: u64) {
+    if candidate_raw.is_empty() || generation == 0 {
+        return;
+    }
+    let entry = gens.entry(candidate_raw.to_string()).or_insert(0);
+    if generation > *entry {
+        *entry = generation;
+    }
+}
+
+fn should_accept_price_event(
+    gens: &HashMap<String, u64>,
+    candidate_raw: &str,
+    generation: u64,
+) -> bool {
+    if generation == 0 {
+        return true;
+    }
+    gens.get(candidate_raw)
+        .is_none_or(|&latest| generation >= latest)
+}
+
+fn prune_price_generations(
+    gens: &mut HashMap<String, u64>,
+    history: &VecDeque<Rc<ComparisonResult>>,
+    current_result: &Option<Rc<ComparisonResult>>,
+) {
+    if gens.len() <= HISTORY_CAP * 4 {
+        return;
+    }
+    gens.retain(|raw, _| {
+        history.iter().any(|h| h.candidate_raw == *raw)
+            || current_result
+                .as_ref()
+                .is_some_and(|c| c.candidate_raw == *raw)
+    });
+}
+
+fn guide_progress_differs(old: Option<&GuideProgress>, new: Option<&GuideProgress>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            a.source_url != b.source_url
+                || a.guide_title != b.guide_title
+                || a.active_stage_index != b.active_stage_index
+                || a.active_stage_name != b.active_stage_name
+        }
+    }
+}
+
+/// Applies a guide update or guide removal (`gp = None`) consistently across `history` and
+/// `current_result`, clearing stale `slot.guide_match` entries whenever the guide is removed
+/// or switches to a different guide/stage.
+/// Returns `true` if `current_result` was modified.
+fn apply_guide_update_to_history(
+    history: &mut VecDeque<Rc<ComparisonResult>>,
+    history_index: usize,
+    current_result: &mut Option<Rc<ComparisonResult>>,
+    gp: Option<GuideProgress>,
+    slot_matches: &[(String, Option<GuideItemMatch>)],
+    candidate_raw: &str,
+) -> bool {
+    let apply_one = |rc: &mut Rc<ComparisonResult>| -> bool {
+        let matches_candidate = !candidate_raw.is_empty() && rc.candidate_raw == candidate_raw;
+        let differs = guide_progress_differs(rc.guide_progress.as_ref(), gp.as_ref());
+        let progress_changed = rc.guide_progress != gp;
+        let has_stale_slot_matches =
+            (gp.is_none() || differs) && rc.slots.iter().any(|s| s.guide_match.is_some());
+        if !progress_changed && !has_stale_slot_matches && !matches_candidate {
+            return false;
+        }
+        let m = Rc::make_mut(rc);
+        m.guide_progress = gp.clone();
+        if gp.is_none() {
+            for slot_eval in &mut m.slots {
+                slot_eval.guide_match = None;
+            }
+        } else if matches_candidate {
+            for (slot_name, gm) in slot_matches {
+                if let Some(slot_eval) = m.slots.iter_mut().find(|s| s.slot == *slot_name) {
+                    slot_eval.guide_match = gm.clone();
+                }
+            }
+        } else if differs {
+            for slot_eval in &mut m.slots {
+                slot_eval.guide_match = None;
+            }
+        }
+        true
+    };
+
+    let mut hist_cur_changed = false;
+    for (i, hist_rc) in history.iter_mut().enumerate() {
+        let changed = apply_one(hist_rc);
+        if i == history_index && changed {
+            hist_cur_changed = true;
+        }
+    }
+
+    if let Some(cur_rc) = current_result.as_mut() {
+        if let Some(h_rc) = history.get(history_index)
+            && h_rc.candidate_raw == cur_rc.candidate_raw
+        {
+            *cur_rc = Rc::clone(h_rc);
+            return hist_cur_changed;
+        }
+        return apply_one(cur_rc);
+    }
+    false
+}
+
+/// Clears `price.loading` on any history entry whose `candidate_raw` does not match
+/// `keep_candidate_raw` (or ALL history entries when `keep_candidate_raw` is `None`).
+fn clear_other_history_loading(
+    history: &mut VecDeque<Rc<ComparisonResult>>,
+    keep_candidate_raw: Option<&str>,
+) {
+    for hist_rc in history.iter_mut() {
+        let keep = keep_candidate_raw.is_some_and(|raw| hist_rc.candidate_raw == raw);
+        if !keep
+            && hist_rc.price.as_ref().is_some_and(|p| p.loading)
+            && let Some(p) = Rc::make_mut(hist_rc).price.as_mut()
+        {
+            p.loading = false;
+        }
+    }
+}
+
+/// Clears `price.loading` on matching `candidate_raw` entries in `history` and `current_result`.
+/// Returns `true` when `current_result` was actively loading and changed.
+fn cancel_loading_for_candidate(
+    history: &mut VecDeque<Rc<ComparisonResult>>,
+    history_index: usize,
+    current_result: &mut Option<Rc<ComparisonResult>>,
+    candidate_raw: &str,
+) -> bool {
+    for hist_rc in history.iter_mut() {
+        if hist_rc.candidate_raw == candidate_raw
+            && hist_rc.price.as_ref().is_some_and(|p| p.loading)
+            && let Some(p) = Rc::make_mut(hist_rc).price.as_mut()
+        {
+            p.loading = false;
+        }
+    }
+    if let Some(cur_rc) = current_result.as_mut()
+        && cur_rc.candidate_raw == candidate_raw
+        && cur_rc.price.as_ref().is_some_and(|p| p.loading)
+    {
+        if let Some(h_rc) = history.get(history_index)
+            && h_rc.candidate_raw == candidate_raw
+        {
+            *cur_rc = Rc::clone(h_rc);
+        } else if let Some(p) = Rc::make_mut(cur_rc).price.as_mut() {
+            p.loading = false;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_hist_item(raw: &str, ok: bool, loading: bool, fair_ex: f64) -> Rc<ComparisonResult> {
+        Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: raw.to_string(),
+            price: Some(PriceEstimate {
+                ok,
+                loading,
+                fair_ex,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn clear_other_history_loading_clears_superseded_spinners_only() {
+        let mut history = VecDeque::new();
+        history.push_back(make_hist_item("item_a", false, true, 0.0));
+        history.push_back(make_hist_item("item_b", true, true, 42.0));
+        history.push_back(make_hist_item("item_c", false, true, 0.0));
+
+        clear_other_history_loading(&mut history, Some("item_c"));
+
+        assert!(!history[0].price.as_ref().unwrap().loading);
+        assert!(!history[0].price.as_ref().unwrap().ok);
+        // Existing priced item keeps its prior ok=true & fair_ex when loading is cleared
+        assert!(!history[1].price.as_ref().unwrap().loading);
+        assert!(history[1].price.as_ref().unwrap().ok);
+        assert_eq!(history[1].price.as_ref().unwrap().fair_ex, 42.0);
+        // Active item_c stays loading
+        assert!(history[2].price.as_ref().unwrap().loading);
+
+        // Passing None (e.g., show_result with loading=false for a duplicate item_c) clears ALL
+        // stale spinners including older duplicates of item_c.
+        clear_other_history_loading(&mut history, None);
+        assert!(!history[2].price.as_ref().unwrap().loading);
+    }
+
+    #[test]
+    fn dock_flip_toggles_horizontal_edges_and_glyphs() {
+        assert_eq!(flip_anchor_horizontal("top-right"), "top-left");
+        assert_eq!(flip_anchor_horizontal("top-left"), "top-right");
+        assert_eq!(flip_anchor_horizontal("bottom-right"), "bottom-left");
+        assert_eq!(flip_anchor_horizontal("bottom-left"), "bottom-right");
+        assert_eq!(dock_flip_glyph("top-right"), "◧");
+        assert_eq!(dock_flip_glyph("bottom-right"), "◧");
+        assert_eq!(dock_flip_glyph("top-left"), "◨");
+        assert_eq!(dock_flip_glyph("bottom-left"), "◨");
+    }
+
+    #[test]
+    fn generation_guard_rejects_stale_cancel_after_fresh_retry() {
+        let mut gens = HashMap::new();
+        record_price_generation(&mut gens, "item_a", 1);
+        assert!(should_accept_price_event(&gens, "item_a", 1));
+
+        // User clicks Retry -> UI bumps generation to 2 for item_a.
+        record_price_generation(&mut gens, "item_a", 2);
+        // Delayed PriceCancelled or PriceUpdate from Job 1 MUST be rejected!
+        assert!(!should_accept_price_event(&gens, "item_a", 1));
+        // Job 2 events are accepted.
+        assert!(should_accept_price_event(&gens, "item_a", 2));
+        // Unrelated item_b is unaffected.
+        assert!(should_accept_price_event(&gens, "item_b", 1));
+    }
+
+    #[test]
+    fn apply_guide_update_clears_and_syncs_across_history_and_removes_stale_matches() {
+        let make_gp = |src: &str, stage_idx: usize, stage_name: &str| GuideProgress {
+            guide_title: format!("Guide {src}"),
+            source_url: src.to_string(),
+            active_stage_index: stage_idx,
+            active_stage_name: stage_name.to_string(),
+            ..Default::default()
+        };
+        let make_item = |raw: &str, gp: Option<GuideProgress>, match_pct: i64| {
+            Rc::new(ComparisonResult {
+                ok: true,
+                candidate_raw: raw.to_string(),
+                guide_progress: gp,
+                slots: vec![SlotEvaluation {
+                    slot: "Helmet".to_string(),
+                    guide_match: Some(GuideItemMatch {
+                        match_pct,
+                        summary: format!("{match_pct}%"),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let gp1 = make_gp("https://pobb.in/guide1", 0, "Act 1");
+        let mut history = VecDeque::new();
+        history.push_back(make_item("item_a", Some(gp1.clone()), 80));
+        history.push_back(make_item("item_b", Some(gp1.clone()), 60));
+        let mut current = Some(Rc::clone(&history[1]));
+
+        // Switching stage on item_b updates item_b's guide_match AND clears stale match on item_a.
+        let gp1_s2 = make_gp("https://pobb.in/guide1", 1, "Endgame");
+        let new_match = GuideItemMatch {
+            match_pct: 95,
+            summary: "95%".to_string(),
+            ..Default::default()
+        };
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            1,
+            &mut current,
+            Some(gp1_s2.clone()),
+            &[("Helmet".to_string(), Some(new_match))],
+            "item_b",
+        ));
+        assert_eq!(history[1].slots[0].guide_match.as_ref().unwrap().match_pct, 95);
+        assert_eq!(
+            current.as_ref().unwrap().slots[0]
+                .guide_match
+                .as_ref()
+                .unwrap()
+                .match_pct,
+            95
+        );
+        assert_eq!(
+            history[0].guide_progress.as_ref().unwrap().active_stage_index,
+            1
+        );
+        assert!(
+            history[0].slots[0].guide_match.is_none(),
+            "stale guide_match on non-target history entry must be cleared on stage switch"
+        );
+
+        // Clearing the guide (None) wipes guide_progress AND slot.guide_match across ALL entries.
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            1,
+            &mut current,
+            None,
+            &[],
+            "",
+        ));
+        assert!(history[0].guide_progress.is_none());
+        assert!(history[1].guide_progress.is_none());
+        assert!(current.as_ref().unwrap().guide_progress.is_none());
+        assert!(history[1].slots[0].guide_match.is_none());
+        assert!(current.as_ref().unwrap().slots[0].guide_match.is_none());
+    }
+
+    #[test]
+    fn cancel_loading_for_candidate_updates_matching_history_and_current() {
+        let mut history = VecDeque::new();
+        history.push_back(make_hist_item("item_a", false, true, 0.0));
+        history.push_back(make_hist_item("item_b", false, true, 0.0));
+        let mut current = Some(Rc::clone(&history[0]));
+
+        assert!(cancel_loading_for_candidate(&mut history, 0, &mut current, "item_a"));
+        assert!(!history[0].price.as_ref().unwrap().loading);
+        assert!(!current.as_ref().unwrap().price.as_ref().unwrap().loading);
+        // Unrelated item_b remains untouched
+        assert!(history[1].price.as_ref().unwrap().loading);
+
+        // Cancelling a non-current item clears history without marking current changed
+        assert!(!cancel_loading_for_candidate(&mut history, 0, &mut current, "item_b"));
+        assert!(!history[1].price.as_ref().unwrap().loading);
+    }
+
+    #[test]
+    fn on_demand_keyboard_requires_visible_hovered_and_editable_entries() {
+        assert!(should_use_on_demand_keyboard(true, true, true));
+        assert!(!should_use_on_demand_keyboard(false, true, true));
+        assert!(!should_use_on_demand_keyboard(true, false, true));
+        assert!(!should_use_on_demand_keyboard(true, true, false));
+        assert!(!should_use_on_demand_keyboard(false, false, false));
+    }
+
+    #[test]
+    fn apply_guide_update_detects_gem_equipped_flips_and_passive_node_swaps() {
+        use crate::types::{GuidePassiveNode, GuideSkillCheck, GuideSkillGroupCheck};
+
+        let base_gp = GuideProgress {
+            guide_title: "Titan Guide".to_string(),
+            source_url: "https://pobb.in/titan".to_string(),
+            active_stage_index: 0,
+            active_stage_name: "Endgame".to_string(),
+            allocated_in_stage: 50,
+            total_in_stage: 60,
+            next_nodes: vec![GuidePassiveNode {
+                id: 1001,
+                name: "Titanic Might".to_string(),
+                node_type: "Notable".to_string(),
+                stats: vec!["+10% Armour".to_string()],
+            }],
+            skill_groups: vec![GuideSkillGroupCheck {
+                active_name: "Shield Wall".to_string(),
+                active_equipped: true,
+                supports: vec![GuideSkillCheck {
+                    name: "Brutality".to_string(),
+                    is_support: true,
+                    equipped: false,
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let mut history = VecDeque::new();
+        history.push_back(Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: "item_a".to_string(),
+            guide_progress: Some(base_gp.clone()),
+            slots: vec![SlotEvaluation {
+                slot: "Helmet".to_string(),
+                guide_match: Some(GuideItemMatch {
+                    match_pct: 75,
+                    summary: "75%".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut current = Some(Rc::clone(&history[0]));
+
+        // Identical GuideProgress is a clean no-op.
+        assert!(!apply_guide_update_to_history(
+            &mut history,
+            0,
+            &mut current,
+            Some(base_gp.clone()),
+            &[],
+            "",
+        ));
+
+        // 1. Equipping a support gem (same lengths, same counts, only `equipped` flips false->true)
+        //    MUST trigger an immediate Guide tab refresh while preserving slot.guide_match!
+        let mut gp_gem_equipped = base_gp.clone();
+        gp_gem_equipped.skill_groups[0].supports[0].equipped = true;
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            0,
+            &mut current,
+            Some(gp_gem_equipped.clone()),
+            &[],
+            "",
+        ));
+        assert!(
+            current.as_ref().unwrap().guide_progress.as_ref().unwrap().skill_groups[0].supports[0]
+                .equipped
+        );
+        assert_eq!(
+            current.as_ref().unwrap().slots[0].guide_match.as_ref().unwrap().match_pct,
+            75,
+            "same-stage gem update must preserve existing slot guide_match"
+        );
+
+        // 2. Swapping a passive node (same allocated_in_stage, same next_nodes.len(), different node)
+        //    MUST also trigger an immediate Guide tab refresh!
+        let mut gp_node_swapped = gp_gem_equipped;
+        gp_node_swapped.next_nodes[0].id = 2002;
+        gp_node_swapped.next_nodes[0].name = "Juggernaut".to_string();
+        assert!(apply_guide_update_to_history(
+            &mut history,
+            0,
+            &mut current,
+            Some(gp_node_swapped),
+            &[],
+            "",
+        ));
+        assert_eq!(
+            current.as_ref().unwrap().guide_progress.as_ref().unwrap().next_nodes[0].id,
+            2002
+        );
     }
 }

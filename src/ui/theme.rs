@@ -10,8 +10,200 @@ const PLATE_ACCENTS: [(&str, &str, &str); 5] = [
     ("waystone", "204, 85, 76", "84, 27, 23"),
 ];
 
+fn normalize_theme(theme: &str) -> String {
+    theme.trim().to_ascii_lowercase()
+}
+
 fn is_poe2_theme(cfg: &UiConfig) -> bool {
-    matches!(cfg.theme.as_str(), "poe2" | "poe-gold" | "poe")
+    matches!(
+        normalize_theme(&cfg.theme).as_str(),
+        "poe2" | "poe-gold" | "poe"
+    )
+}
+
+/// PoE 2 Trade typography: Fontin (if installed) with crisp small-caps serif fallbacks.
+pub(crate) const POE2_TITLE_FONT: &str =
+    "\"Fontin SmallCaps\", \"Fontin\", \"Cinzel\", \"Noto Serif\", \"Liberation Serif\", serif";
+
+/// Trade tooltip header plate fills `(variant, top, mid, bottom, rail rgb)` for the `poe2` theme.
+const TRADE_PLATES: [(&str, &str, &str, &str, &str); 5] = [
+    ("rare", "#1e190b", "#2d2511", "#171308", "200, 166, 92"),
+    ("unique", "#261309", "#381b0c", "#190c05", "201, 120, 60"),
+    ("magic", "#0e1328", "#192246", "#0a0d1c", "138, 150, 232"),
+    ("currency", "#1c1913", "#2b261c", "#14120d", "191, 174, 134"),
+    ("waystone", "#280e0e", "#3b1414", "#1a0909", "196, 85, 76"),
+];
+
+/// Clean-room PoE 2 Trade skin (`poe2` theme only, appended last so it wins the cascade):
+/// double-bordered rarity header plates, Trade rarity / mod colors, smoky price plates,
+/// navy market buttons, burnished-gold live accents and green Instant Buyout badges.
+/// Original CSS written from scratch — no GGG stylesheet is used or copied.
+pub(crate) fn poe2_trade_css() -> String {
+    let mut css = String::with_capacity(8192);
+    css.push_str(&format!(
+        r#"
+/* ── PoE 2 Trade skin ── */
+.card {{
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.92), inset 0 0 0 2px rgba(110, 91, 52, 0.22), 0 2px 10px rgba(0, 0, 0, 0.55);
+}}
+.item-title {{
+    font-family: {font};
+    font-variant-caps: small-caps;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95);
+}}
+.item-title.rare {{ color: #ffff77; }}
+.item-title.item-base.rare {{ color: #f5e29e; }}
+.item-title.unique, .item-title.item-base.unique {{ color: #af6025; }}
+.item-title.magic, .item-title.item-base.magic {{ color: #8888ff; }}
+.item-title.currency, .item-title.item-base.currency {{ color: #aa9e82; }}
+.item-title.gem, .item-title.item-base.gem {{ color: #1ba29b; }}
+.header-plate .item-base {{
+    font-size: 15px;
+    opacity: 1.0;
+}}
+.header-plate {{
+    border-radius: 1px;
+    padding: 2px 0;
+    background-size: 100% 100%;
+    background-position: center;
+}}
+.header-plate.plate-two-line {{
+    padding: 3px 0;
+}}
+.plate-endcap {{ opacity: 1.0; margin: 0 -2px; }}
+.tab-btn, .equip-btn, .hdr-btn, .section-header, .kpi-label, .price-opt-lbl, .slot-name {{
+    font-family: {font};
+    font-variant-caps: small-caps;
+}}
+.section-header {{ color: #a38d6d; letter-spacing: 1.2px; }}
+.kpi-label {{ color: #a38d6d; }}
+.kpi-sub, .tbl-hdr, .item-props, .subtitle, .hist-count {{ color: #7f7f7f; }}
+.item-props {{ color: #a38d6d; }}
+.tab-btn.active {{ color: #f3e2b8; border-bottom-color: #c8a86b; }}
+
+/* Trade mod language: every explicit mod in #8888ff, prefix red / suffix blue tags */
+.affix-text, .affix-text.tier-rare, .affix-text.tier-magic, .affix-text.tier-unique {{ color: #8888ff; }}
+.affix-text.tier-normal {{ color: rgba(136, 136, 255, 0.62); }}
+.affix-kind.affix-pre, .affix-tier.affix-pre {{ color: #c44d4d; }}
+.affix-kind.affix-suf, .affix-tier.affix-suf {{ color: #5d87c4; }}
+
+/* Smoky dark-slate price plate (Fair Value hero, SELL banner, header pill) */
+.price-plate, .price-kpi-fair, .price-sell-box {{
+    background-color: rgba(28, 28, 32, 0.88);
+    background-image: radial-gradient(ellipse at 22% 0%, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.0) 68%), linear-gradient(to bottom, rgba(255, 255, 255, 0.02), rgba(0, 0, 0, 0.18));
+    border: 1px solid #47443d;
+    border-radius: 1px;
+}}
+.price-kpi-fair {{ padding: 2px 8px 3px 8px; }}
+.price-sell-box {{
+    border-left: 2px solid #2a8f3e;
+    padding: 4px 6px 4px 8px;
+}}
+.price-sell-text {{ color: #e2d3ae; }}
+.kpi-val.price-fair-val {{ color: #f0e6d2; }}
+.price-hero-row {{ margin-top: 1px; }}
+.price-pill {{
+    background-color: rgba(28, 28, 32, 0.88);
+    background-image: radial-gradient(ellipse at 22% 0%, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.0) 68%);
+    border: 1px solid #47443d;
+    border-radius: 1px;
+    color: #f0e6d2;
+}}
+.price-pill:hover {{ border-color: #8c682b; color: #ffffff; }}
+.price-pill.price-sell {{
+    border-color: #2a8f3e;
+    background-image: linear-gradient(to right, rgba(42, 143, 62, 0.30), rgba(28, 28, 32, 0.0));
+    color: #d8f5dc;
+}}
+
+/* Trade navy market buttons */
+.trade-btn, .price-action-btn, .price-trade-btn {{
+    background-color: #162d47;
+    background-image: none;
+    border: 1px solid #2c5076;
+    border-radius: 1px;
+    color: #d7e1ee;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+}}
+.trade-btn:hover, .price-action-btn:hover, .price-trade-btn:hover {{
+    background-color: #1e3d61;
+    border-color: #3d6a99;
+    color: #ffffff;
+}}
+
+/* Burnished gold live / pinned / active accents */
+.hdr-btn.active, .hdr-btn.vs-active, .slot-tab.active, .filter-pill-on, .equip-btn.done {{
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}}
+.filter-pill-on:hover {{ background-color: #6e5020; border-color: #b08540; color: #ffffff; }}
+
+/* Interactive modifier filter editor (PoE 2 obsidian & burnished gold) */
+.filter-scroll {{
+    background-color: rgba(14, 14, 18, 0.72);
+    border-color: #3a352c;
+}}
+.filter-row.filter-row-on {{
+    border-left-color: #c8a86b;
+    background-color: rgba(94, 68, 25, 0.24);
+}}
+.filter-toggle.filter-toggle-on {{
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}}
+.filter-toggle.filter-toggle-on:hover {{
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}}
+.filter-mod-lbl {{
+    color: #e6dfd0;
+}}
+.filter-row-off .filter-mod-lbl {{
+    color: #9e9689;
+}}
+.filter-min-entry {{
+    background-color: rgba(12, 12, 16, 0.92);
+    border-color: #47443d;
+    color: #f0e6d2;
+}}
+.filter-min-entry:focus {{
+    border-color: #c8a86b;
+    color: #ffffff;
+}}
+.filter-min-entry.filter-entry-invalid:focus {{
+    border-color: #e8736a;
+    color: #ff9c94;
+}}
+
+/* Instant Buyout / Online badges & primary equip */
+.equip-btn.primary {{
+    background-color: #2a8f3e;
+    border-color: #3fb456;
+    color: #ffffff;
+}}
+.equip-btn.primary:hover {{ background-color: #33a84a; color: #ffffff; }}
+.comp-badge.comp-instant, .comp-badge.comp-online {{
+    background-color: #2a8f3e;
+    color: #ffffff;
+    border-radius: 1px;
+    padding: 0 5px;
+}}
+.comp-row.comp-instant {{ border-left-color: #2a8f3e; }}
+"#,
+        font = POE2_TITLE_FONT
+    ));
+    for (variant, top, mid, bot, rail) in TRADE_PLATES {
+        css.push_str(&format!(
+            ".header-plate.plate-{variant} {{\n    background-image: linear-gradient(to bottom, {top}, {mid} 50%, {bot});\n    border: 1px solid rgba({rail}, 0.85);\n    box-shadow: inset 0 0 0 1px rgba(6, 5, 3, 0.95), inset 0 0 0 2px rgba({rail}, 0.42), 0 1px 3px rgba(0, 0, 0, 0.7);\n}}\n"
+        ));
+    }
+    css
 }
 
 /// PoE 2 ornament layer: rarity-tinted header plates, engraved divider tuning and corner
@@ -38,6 +230,13 @@ pub(crate) fn ornament_css(cfg: &UiConfig) -> String {
 }
 .header-plate .item-title {
     margin: 0 2px;
+}
+.header-plate .item-base {
+    font-size: 0.86em;
+    opacity: 0.92;
+}
+.plate-title-col {
+    padding: 1px 0;
 }
 .icon-only {
     padding: 0 3px;
@@ -95,23 +294,27 @@ pub(crate) struct Palette {
 }
 
 pub(crate) fn palette(cfg: &UiConfig) -> Palette {
-    let op = cfg.opacity.clamp(0.75, 1.0);
-    match cfg.theme.as_str() {
-        // Native Path of Exile 2 look: smoked obsidian, bronze hairlines, serif small-caps titles
+    let op = if cfg.opacity.is_finite() {
+        cfg.opacity.clamp(0.4, 1.0)
+    } else {
+        0.94
+    };
+    match normalize_theme(&cfg.theme).as_str() {
+        // Native Path of Exile 2 Trade look: true obsidian, wrought bronze framing, Fontin small caps
         "poe2" | "poe-gold" | "poe" => Palette {
-            bg: format!("rgba(12, 12, 14, {op:.2})"),
-            hair: "rgba(92, 75, 46, 0.95)",
-            hair_soft: "rgba(92, 75, 46, 0.50)",
+            bg: format!("rgba(6, 6, 8, {op:.2})"),
+            hair: "rgba(110, 91, 52, 0.95)",
+            hair_soft: "rgba(110, 91, 52, 0.45)",
             accent: "#c8a86b",
-            accent_dim: "#9c8457",
+            accent_dim: "#a38d6d",
             accent_bg: "rgba(200, 168, 107, 0.08)",
             text: "#e6dfd0",
-            soft: "#bfb5a0",
-            muted: "#857a66",
-            title_font: "\"Noto Serif\", \"Liberation Serif\", serif",
+            soft: "#c8bfae",
+            muted: "#7f7f7f",
+            title_font: POE2_TITLE_FONT,
             title_caps: "small-caps",
             title_size: "17px",
-            radius: 3,
+            radius: 2,
         },
         "obsidian" => Palette {
             bg: format!("rgba(9, 10, 14, {op:.2})"),
@@ -164,6 +367,11 @@ pub(crate) fn build_css(cfg: &UiConfig) -> String {
         radius,
     } = palette(cfg);
     let ornaments = ornament_css(cfg);
+    let trade_skin = if is_poe2_theme(cfg) {
+        poe2_trade_css()
+    } else {
+        String::new()
+    };
 
     format!(
         r#"
@@ -179,6 +387,7 @@ window {{
     color: {text};
 }}
 /* ── Decision tier (the one loud color on the card) ── */
+.card.d-massive {{ border-top-color: #f5d77f; }}
 .card.d-good {{ border-top-color: #7ad36b; }}
 .card.d-analyze {{ border-top-color: #f0b43c; }}
 .card.d-bad {{ border-top-color: #8a4b46; }}
@@ -189,6 +398,7 @@ window {{
     border-radius: 2px;
     background-image: linear-gradient(to right, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.0));
 }}
+.verdict-band.d-massive {{ background-image: linear-gradient(to right, rgba(245, 215, 127, 0.26), rgba(245, 215, 127, 0.0)); }}
 .verdict-band.d-good {{ background-image: linear-gradient(to right, rgba(122, 211, 107, 0.22), rgba(122, 211, 107, 0.0)); }}
 .verdict-band.d-analyze {{ background-image: linear-gradient(to right, rgba(240, 180, 60, 0.20), rgba(240, 180, 60, 0.0)); }}
 .verdict-band.d-bad {{ background-image: linear-gradient(to right, rgba(181, 101, 94, 0.12), rgba(181, 101, 94, 0.0)); }}
@@ -200,6 +410,7 @@ window {{
     letter-spacing: 1px;
     color: {text};
 }}
+.verdict.d-massive {{ color: #f5d77f; }}
 .verdict.d-good {{ color: #7ad36b; }}
 .verdict.d-analyze {{ color: #f0b43c; }}
 .verdict.d-bad {{ color: #b5655e; }}
@@ -246,6 +457,10 @@ window {{
 }}
 .hdr-btn:disabled, .equip-btn:disabled {{
     opacity: 0.48;
+}}
+.dock-btn {{
+    font-size: 12px;
+    padding: 0 5px;
 }}
 .hist-btn {{
     background: none;
@@ -812,6 +1027,21 @@ window {{
 .hist-bar-fill.hist-bar-fair {{
     background-image: linear-gradient(to right, rgba(122, 211, 107, 0.72), rgba(230, 204, 128, 0.94));
 }}
+progressbar.hist-bar trough {{
+    min-height: 9px;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: none;
+    border-radius: 2px;
+}}
+progressbar.hist-bar progress {{
+    min-height: 9px;
+    background-image: linear-gradient(to right, rgba(200, 168, 107, 0.55), rgba(230, 204, 128, 0.82));
+    border: none;
+    border-radius: 2px;
+}}
+progressbar.hist-bar.hist-bar-fair progress {{
+    background-image: linear-gradient(to right, rgba(122, 211, 107, 0.72), rgba(230, 204, 128, 0.94));
+}}
 .hist-count {{
     font-size: 9.5px;
     font-weight: 700;
@@ -855,6 +1085,101 @@ window {{
     background-color: rgba(200, 168, 107, 0.22);
     color: #fff3cf;
 }}
+
+/* ── Interactive Scrollable Modifier Filter List ── */
+.filter-scroll {{
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    background-color: rgba(0, 0, 0, 0.16);
+    padding: 2px;
+}}
+.filter-list {{
+    padding: 1px 2px;
+}}
+.filter-row {{
+    padding: 1px 4px;
+    border-radius: 2px;
+    border-left: 2px solid transparent;
+    background-color: transparent;
+}}
+.filter-row.filter-row-on {{
+    border-left-color: {accent};
+    background-color: {accent_bg};
+}}
+.filter-row.filter-row-off {{
+    border-left-color: transparent;
+    opacity: 0.72;
+}}
+.filter-row.filter-row-off:hover {{
+    opacity: 0.96;
+}}
+.filter-toggle {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0 3px;
+    font-size: 10px;
+    font-weight: 800;
+    color: {muted};
+}}
+.filter-toggle:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.filter-toggle.filter-toggle-on {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: {accent};
+}}
+.filter-mod-lbl {{
+    font-size: 10.5px;
+    font-weight: 600;
+    color: {text};
+}}
+.filter-row-off .filter-mod-lbl {{
+    color: {soft};
+    font-weight: 500;
+}}
+.filter-roll-lbl {{
+    font-size: 9.5px;
+    font-feature-settings: "tnum";
+    color: {muted};
+}}
+.filter-ge-lbl {{
+    font-size: 10px;
+    font-weight: 700;
+    color: {muted};
+}}
+.filter-min-entry {{
+    background-color: rgba(0, 0, 0, 0.30);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    color: {text};
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    min-height: 19px;
+    padding: 0 4px;
+}}
+.filter-min-entry:focus {{
+    border-color: {accent};
+    background-color: rgba(0, 0, 0, 0.48);
+}}
+.filter-min-entry.filter-entry-invalid {{
+    border-color: #e8736a;
+    color: #ff9c94;
+}}
+.filter-min-entry.filter-entry-invalid:focus {{
+    border-color: #e8736a;
+    color: #ff9c94;
+}}
 .price-opt-row {{
     margin-top: 3px;
 }}
@@ -879,6 +1204,52 @@ window {{
 .price-trade-btn {{
     border-color: {hair};
     color: {soft};
+}}
+.sell-strict-btn {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 1px 7px;
+    min-height: 22px;
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {soft};
+}}
+.sell-strict-btn:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+
+/* ── PoB-Mechanics Multi-Axis Strip (Mapping · Bossing · Tankiness) ── */
+.axis-strip {{
+    padding: 2px 6px;
+    margin-top: 2px;
+    border-radius: 2px;
+    border-left: 2px solid {hair};
+    background-color: rgba(255, 255, 255, 0.025);
+}}
+.axis-chip {{
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {soft};
+}}
+.axis-chip.axis-up {{ color: #8ccf7e; }}
+.axis-chip.axis-mid {{ color: {muted}; }}
+.axis-chip.axis-down {{ color: #e8736a; }}
+.axis-meta {{
+    font-size: 9.5px;
+    color: {muted};
+}}
+.axis-mana-warn {{
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #f0b43c;
+    margin-top: 1px;
 }}
 
 /* ── Top Comparable Listings Table ── */
@@ -951,6 +1322,7 @@ scrollbar slider {{
 .footer.ok {{ color: #8ccf7e; }}
 .footer.err {{ color: #e8736a; }}
 {ornaments}
+{trade_skin}
 "#
     )
 }
@@ -997,6 +1369,119 @@ mod tests {
             let base = css.find(".price-pill {").expect("base pill");
             let over = css.rfind(".price-pill {").expect("override pill");
             assert!(over > base, "{theme}: ornament layer must be appended last");
+        }
+    }
+
+    #[test]
+    fn poe2_trade_skin_is_scoped_to_poe2_theme() {
+        let poe2 = build_css(&cfg("poe2"));
+        for needle in [
+            "\"Fontin SmallCaps\", \"Fontin\", \"Cinzel\", \"Noto Serif\", \"Liberation Serif\", serif",
+            "rgba(6, 6, 8,",
+            "rgba(110, 91, 52, 0.95)",
+            "#ffff77",
+            "#f5e29e",
+            "#af6025",
+            "#8888ff",
+            "#aa9e82",
+            "#1ba29b",
+            "#c44d4d",
+            "#5d87c4",
+            "rgba(28, 28, 32, 0.88)",
+            "#47443d",
+            "#162d47",
+            "#2c5076",
+            "#1e3d61",
+            "#5e4419",
+            "#8c682b",
+            "#2a8f3e",
+        ] {
+            assert!(poe2.contains(needle), "poe2 missing {needle}");
+        }
+        for (variant, top, mid, bot, _) in TRADE_PLATES {
+            assert!(
+                poe2.contains(&format!(
+                    "linear-gradient(to bottom, {top}, {mid} 50%, {bot})"
+                )),
+                "{variant} plate gradient"
+            );
+        }
+        // Skin is appended after the ornament layer so it wins the cascade.
+        let orn = poe2.find(".plate-endcap {").expect("ornament layer");
+        let skin = poe2.find("PoE 2 Trade skin").expect("trade skin");
+        assert!(skin > orn);
+
+        for theme in ["noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            for needle in ["Fontin", "#162d47", "PoE 2 Trade skin", "#ffff77"] {
+                assert!(!css.contains(needle), "{theme} leaked {needle}");
+            }
+            assert!(css.contains(".item-base {"), "{theme} base-line style");
+        }
+    }
+
+    #[test]
+    fn theme_matching_is_case_insensitive_and_opacity_is_sanitized() {
+        for raw in ["PoE2", " POE-GOLD ", "POE"] {
+            let css = build_css(&cfg(raw));
+            assert!(css.contains("PoE 2 Trade skin"), "{raw} should use poe2 skin");
+            assert!(css.contains("rgba(6, 6, 8,"), "{raw} should use poe2 palette");
+        }
+        let obs = build_css(&cfg(" Obsidian "));
+        assert!(obs.contains("rgba(9, 10, 14,"));
+        assert!(!obs.contains("PoE 2 Trade skin"));
+
+        for bad_op in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut c = cfg("poe2");
+            c.opacity = bad_op;
+            let css = build_css(&c);
+            assert!(!css.contains("NaN") && !css.contains("inf"));
+            assert!(css.contains("rgba(6, 6, 8, 0.94)"));
+        }
+        let mut low = cfg("poe2");
+        low.opacity = 0.1;
+        assert!(build_css(&low).contains("rgba(6, 6, 8, 0.40)"));
+        let mut mid = cfg("poe2");
+        mid.opacity = 0.65;
+        assert!(build_css(&mid).contains("rgba(6, 6, 8, 0.65)"));
+        let mut high = cfg("poe2");
+        high.opacity = 2.0;
+        assert!(build_css(&high).contains("rgba(6, 6, 8, 1.00)"));
+    }
+
+    #[test]
+    fn modifier_filter_editor_and_dock_btn_styled_across_all_themes() {
+        for theme in ["poe2", "noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            assert_eq!(
+                css.matches('{').count(),
+                css.matches('}').count(),
+                "{theme}: unbalanced braces"
+            );
+            for cls in [
+                ".dock-btn {",
+                ".filter-scroll {",
+                ".filter-row.filter-row-on {",
+                ".filter-row.filter-row-off {",
+                ".filter-toggle.filter-toggle-on {",
+                ".filter-mod-lbl {",
+                ".filter-roll-lbl {",
+                ".filter-min-entry {",
+                ".filter-min-entry.filter-entry-invalid {",
+                ".filter-min-entry.filter-entry-invalid:focus {",
+            ] {
+                assert!(css.contains(cls), "{theme} missing {cls}");
+            }
+            let focus_pos = css
+                .rfind(".filter-min-entry:focus {")
+                .expect("min-entry focus rule");
+            let invalid_focus_pos = css
+                .rfind(".filter-min-entry.filter-entry-invalid:focus {")
+                .expect("invalid min-entry focus rule");
+            assert!(
+                invalid_focus_pos > focus_pos,
+                "{theme}: invalid:focus rule must come after :focus rule so red border stays visible while typing"
+            );
         }
     }
 }

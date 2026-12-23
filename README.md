@@ -8,8 +8,9 @@ Hover any item in-game, press **`Ctrl+C`** (or **`Alt+Ctrl+C`** for mod tiers), 
 
 ## What It Does
 
-- **Instant Fullscreen Wayland Overlay (`gtk4-layer-shell`)** — Renders above fullscreen Path of Exile 2 on Wayland compositors (Niri, Hyprland, Sway, River, KDE Plasma Wayland, etc.) using your real Path of Building 2 LuaJIT engine.
-- **In-Game Market Price Checker (v0.5.0)** — Instant **`<1 ms`** economy pricing for Currency, Uniques, Runes, Soul Cores, Essences, Fragments, and Uncut Gems (`poe.ninja` + `poe2scout`) with auto-synced live Divine/Chaos rates, plus non-blocking two-phase async rare pricing on `Ctrl+C` (`💰 Pricing…` pill → live Quick-Sell / Fair Value / Patient range + **`💰 SELL!`** callout on valuable downgrades) and an anti-price-fixer estimator in the **`💰 Price`** tab.
+- **Instant Fullscreen Wayland Overlay (`gtk4-layer-shell`) & Authentic PoE 2 Visuals (v0.5.1)** — Renders above fullscreen Path of Exile 2 on Wayland compositors (Niri, Hyprland, Sway, River, KDE Plasma Wayland, etc.) with engraved PoE 2 tooltip header plates, rarity-matched endcaps, tapered dividers, corner filigree, and crisp inline currency orbs (MIT-licensed embedded SVGs plus an optional local runtime cache of official currency icons from `assets.poe.ninja` / `web.poecdn.com` into `~/.cache/poe2-pob-overlay/cdn-icons/`; set `POE2_OVERLAY_NO_CDN_ICONS=1` for 100% offline SVG-only mode).
+- **PoB-Mechanics Multi-Axis Upgrade/Downgrade Tiering (v0.5.1)** — Scores every item on three PoB-calibrated combat axes (**Mapping**, **Bossing**, and **Tankiness**) against Path of Building 2's `Data/Misc.lua` encounter scaling tables and Leave-One-Out slot leverage (`U4..U1 / SIDE / D1..D3 / BLOCKED`), surfacing exact upgrade magnitude, archetype, weakest defensive vector, and `→ w/ Q20+Runes` tier promotions.
+- **In-Game Market Price Checker & Wealth-Calibrated `SELL!` Strictness (v0.5.1)** — Instant **`<1 ms`** economy pricing for Currency, Uniques, Runes, Soul Cores, Essences, Fragments, and Uncut Gems (`poe.ninja` + `poe2scout`) with auto-synced live Divine/Chaos rates, plus non-blocking two-phase async rare pricing on `Ctrl+C` (`Pricing…` pill → Quick-Sell / Fair Value / Patient bands) backed by our anti-price-fixer **Learned-Huber-Metric-kNN + Weighted Split-CQR** estimator (see [docs/PRICING_BENCHMARK.md](docs/PRICING_BENCHMARK.md)). Estimates your equipped gear wealth directly from your active PoB 2 `.xml` in `<1 ms` (zero network I/O) to dynamically scale the **`SELL!`** callout threshold, with a 1-click strictness cycle pill (`Relaxed → Balanced → Strict → Uber`) in the **`Price`** tab.
 - **Live GGG Character Auto-Sync** — Reads your PoB 2 OAuth session once and automatically refreshes your gear, gems, and passive tree from the official PoE 2 API every time you change zones or level up (`Client.txt` watcher).
 - **Multi-Provider Build Guide Tracking** — Attach any **Maxroll**, **`pobb.in`**, **`poe.ninja`**, **`poe2db.tw`**, **Mobalytics `.build`**, or local PoB **`.xml`** guide. Tracks passive tree progression, gem links, and slot affix fit across leveling/endgame stages.
 - **1-Click Firefox PoE 2 Trade Batch Ranker** — Evaluates all loaded listings on `pathofexile.com/trade2` against your live PoB 2 character in chunked LuaJIT passes, stamps inline **`★ GOD / S / A / B / C / SKIP`** badges onto the page, and opens a floating Tier List drawer with instant (<5 ms) client-side re-sorting, multi-slot Focus Skill switching, `Q20+R` normalization, and `Auto` scroll-watch (100% ToS-safe: reads only already-loaded page DOM, zero extra requests to GGG).
@@ -35,16 +36,16 @@ git clone https://github.com/mak8427/poe2-pob-overlay.git && cd poe2-pob-overlay
 |---|---|---|---|
 | **Arch / CachyOS / Omarchy** | `./install.sh --install-deps` *(or `packaging/PKGBUILD` via `makepkg -si`)* | `yay -S rusty-path-of-building-2-bin` | Native `pacman` packages + AUR-ready `PKGBUILD` |
 | **Fedora / Bazzite (Atomic)** | Fedora: `./install.sh --install-deps`<br>Bazzite: `nix run` or Fedora Distrobox | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Uses `dnf` on Fedora; detects `rpm-ostree` on Atomic/Bazzite |
-| **Ubuntu / Debian / Pop!_OS / Mint** | `./install.sh --install-deps` *(auto-offers `rustup` >= 1.85; add `--yes` for unattended)* | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Auto-bootstraps Rust >= 1.85 (`edition = "2024"`) via `rustup` |
-| **openSUSE (Tumbleweed / Leap)** | `./install.sh --install-deps` | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Uses `zypper` + auto-`rustup` on Leap if `rustc < 1.85` |
-| **NixOS** | `nix run github:mak8427/poe2-pob-overlay` *(or `nix profile install` / `nix develop`)* | Flatpak or local PoB 2 checkout | Ships first-class [`flake.nix`](flake.nix) with GTK4 + LuaJIT wrapped |
-| **Windows 10 / 11** | **Not native yet in v0.5.0** — see [`docs/WINDOWS.md`](docs/WINDOWS.md) | Official Windows PoB 2 | WSL2 Trade Ranker/CLI guide & `v0.6.0` native Windows blueprint |
+| **Ubuntu / Debian / Pop!_OS / Mint** | `./install.sh --install-deps` *(auto-offers `rustup` >= 1.92; add `--yes --install-rustup` for unattended)* | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Ubuntu 25.04+/Debian 13 ship `libgtk4-layer-shell-dev`; Ubuntu 24.04/Debian 12 can build `gtk4-layer-shell` from source or use Nix |
+| **openSUSE (Tumbleweed / Leap)** | `./install.sh --install-deps` | `flatpak install flathub community.pathofbuilding.PathOfBuilding2` | Uses `zypper` + `rustup` on Leap if `rustc < 1.92` |
+| **NixOS** | `nix run github:mak8427/poe2-pob-overlay` *(or `nix profile install` / `nix develop`)* | Flatpak or local PoB 2 checkout | Ships first-class [`flake.nix`](flake.nix) with GTK4 + `webp-pixbuf-loader` + LuaJIT wrapped |
+| **Windows 10 / 11** | **Not native yet in v0.5.1** — see [`docs/WINDOWS.md`](docs/WINDOWS.md) | Official Windows PoB 2 | WSL2 Trade Ranker/CLI guide & `v0.6.0` native Windows blueprint |
 
 > **Wayland requirement:** The fullscreen in-game HUD uses `wlr-layer-shell` (**Niri, Hyprland, Sway, River, Wayfire, KDE Plasma Wayland**). `./install.sh` detects your compositor upfront — GNOME (Mutter) and X11 sessions are warned before compiling, while CLI pricing and the Firefox Trade Ranker still work there.
 
 ### What `./install.sh --install-deps` Automates
 
-1. **Compositor & dependency check** — Detects your Wayland compositor upfront, installs system packages (`pacman`/`dnf`/`apt`/`zypper`), and offers/bootstraps **Rust >= 1.85** via `rustup` when needed.
+1. **Compositor & dependency check** — Detects your Wayland compositor upfront, installs system packages (`pacman`/`dnf`/`apt`/`zypper`), and offers/bootstraps **Rust >= 1.92** via `rustup` when needed (without overriding your default `rustup` toolchain).
 2. **PoB 2 & Steam `Client.txt` auto-discovery** — Detects native & Flatpak PoB 2, parses Steam's **`libraryfolders.vdf`**, and checks Flatpak Steam, Lutris, Heroic, and secondary mounts (`/mnt/*`, `/run/media/*/*`), automatically writing `[sync] client_log_path` to `~/.config/poe2-pob-overlay/config.toml` when PoE 2 lives on a secondary drive.
 3. **Build, service & launcher setup** — Compiles `cargo build --release`, installs `~/.local/bin/poe2-pob-overlay`, `~/.local/share/poe2-pob-overlay/lua/`, enables & starts `poe2-pob-overlay.service`, installs the **`PoE 2 Trade Ranker Setup`** app launcher entry (`~/.local/share/applications/poe2-pob-overlay-trade.desktop`), and checks your shell `$PATH`.
 
@@ -135,8 +136,8 @@ Header controls (left to right):
 
 Action button & tabs:
 - **`Equip`** — Equips the candidate item directly into your active PoB 2 `.xml` build and saves it, so the very next drop you check compares against your newly equipped item!
-- **`Summary`** — Headline DPS, EHP, Max Hit, resist cap changes, blockers, **`✦ Potential (Q20 + Iron Rune)`** callout on uncrafted gear, top ranked affixes, single-line guide fit, live market price pill (`💰 Pricing…` → live fair value), and a **`💰 SELL!`** callout whenever a PoB downgrade is still worth selling on Trade.
-- **`💰 Price`** — Live market pricing dashboard with Quick-Sell / Fair Value / Patient price bands, visual price distribution histogram, anti-price-fixer detection (**seller account dedup**, binding **Instant Buyout vs In-Person** weighting, **survival age decay**, **Log-MAD outlier rejection**, and **similarity-weighted k-NN + Theil-Sen regression adjustment**), toggleable mod filters, **`Same Base`** / **`Instant Only`** / **`Corrupted`** / roll `%` switches (remembered automatically when you click **`↻ Re-price`**), and **`↗ Open on Trade`**.
+- **`Summary`** — Headline DPS, EHP, Max Hit, multi-axis tiering (`U4..U1 / SIDE / D1..D3 / BLOCKED` across Mapping, Bossing & Tankiness), resist cap changes, blockers, **`✦ Potential (Q20 + Iron Rune)`** callout on uncrafted gear, top ranked affixes, single-line guide fit, live market price pill (`Pricing…` → live fair value with currency orb), and a wealth-calibrated **`SELL!`** callout whenever a PoB downgrade is worth selling on Trade.
+- **`💰 Price`** — Live market pricing dashboard with Quick-Sell / Fair Value / Patient price bands, visual price distribution histogram, anti-price-fixer detection (**seller account dedup**, binding **Instant Buyout vs In-Person** weighting, **survival age decay**, **Half-MAD outlier rejection**, and **Learned-Huber-Metric-kNN + Theil-Sen regression** — see [docs/PRICING_BENCHMARK.md](docs/PRICING_BENCHMARK.md)), toggleable mod filters, **`Same Base`** / **`Instant Only`** / **`Corrupted`** / roll `%` switches (remembered automatically when you click **`↻ Re-price`**), a 1-click **`Sell: <Strictness>`** wealth-calibrated threshold cycle pill, and **`↗ Open on Trade`**.
 - **`Breakdown`** — Per-skill DPS breakdown, all ranked affixes, defense & resist deltas, and pinned build stats.
 - **`Full PoB`** — Deep PoB 2 stat comparison table.
 - **`Guide` / `Guide ★`** — Current build guide stage (with wrapping stage selector pills), slot affix fit, passive tree progress, and gem setup check.
@@ -236,6 +237,13 @@ match_corrupted_default = false # Match item's corrupted state in Trade queries 
 # Toggling Same Base / Instant Only / Corrupted / roll % and clicking Re-price remembers these automatically.
 # Optional explicit league override (auto-detected from active PoB build when omitted):
 # league = "Conquerors of Wraeclast"
+#
+# Wealth-calibrated dynamic SELL! callout threshold (scales to equipped PoB gear wealth in <1 ms):
+sell_strictness = "balanced"    # "relaxed", "balanced", "strict", "uber_strict", or "custom"
+# sell_strictness_mult = 1.5    # Optional custom curve multiplier (0.15..=20.0)
+# min_sell_ex = 10.0            # Optional minimum floor (in Exalts) for dynamic SELL! threshold
+# max_sell_ex = 500.0           # Optional maximum cap (in Exalts) for dynamic SELL! threshold
+# fixed_sell_threshold_ex = 50.0 # Optional manual fixed SELL! threshold in Exalts (bypasses wealth scaling)
 
 [waystone]
 # Optional extra Waystone mod substrings to always flag as BRICK:
@@ -252,8 +260,10 @@ build_match = "warbringer"
 character_name = "MyWarbringer"
 guide_source = "https://maxroll.gg/poe2/build-guides/..."
 preset = "tank"
-pinned_stats = ["shield_armour", "block", "ele_armour", "spirit"]
+pinned_stats = ["armour", "block", "ele_armour", "spirit"]
 ```
+
+> **Offline SVG-only currency icons:** Set `POE2_OVERLAY_NO_CDN_ICONS=1` in your environment (or systemd unit) to skip downloading official currency icons from `assets.poe.ninja` / `web.poecdn.com` and use only the bundled MIT-licensed SVG orbs.
 
 ### Compositor IPC Keybinds
 
@@ -362,9 +372,10 @@ lua/
 packaging/
 ├── poe2-pob-overlay.service       # systemd --user service unit
 ├── poe2-pob-overlay-trade.desktop # Desktop launcher for 1-click Trade Ranker setup
-└── PKGBUILD                       # Arch Linux / AUR package recipe (v0.5.0)
+└── PKGBUILD                       # Arch Linux / AUR package recipe (v0.5.1)
 docs/
-└── WINDOWS.md         # Honest Windows status, WSL2 guide & v0.6.0 native porting blueprint
+├── PRICING_BENCHMARK.md           # SOTA PoE 2 rare pricing benchmark & Learned-Huber-Metric-kNN architecture
+└── WINDOWS.md                     # Honest Windows status, WSL2 guide & v0.6.0 native porting blueprint
 flake.nix              # NixOS package + devShell flake
 install.sh             # Cross-distro zero-friction installer
 uninstall.sh           # Clean uninstaller (--purge optional)

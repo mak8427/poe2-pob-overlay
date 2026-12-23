@@ -60,6 +60,7 @@ pub fn is_property_line(line: &str) -> bool {
     }
     if low.ends_with(':')
         || low.starts_with("requires ")
+        || low.starts_with("requires:")
         || low.starts_with("requirements")
         || low.starts_with("item level")
         || low.starts_with("item class")
@@ -116,11 +117,17 @@ pub(crate) fn is_downside_mod(m: &str) -> bool {
         return true;
     }
     if m.contains("reduced ") || m.contains("less ") {
+        let explicit_downside = m.contains("cooldown recovery")
+            || ((m.contains("enemy") || m.contains("enemies")) && m.contains("against "));
+        if explicit_downside {
+            return true;
+        }
         let beneficial = m.contains("attribute requirement")
             || m.contains("requirements")
             || m.contains("mana cost")
             || m.contains("life cost")
             || m.contains("cost of skills")
+            || m.contains("charges used")
             || m.contains("spirit reservation")
             || m.contains("reservation")
             || m.contains("damage taken")
@@ -154,6 +161,11 @@ fn classify_affix_type(kind: &str, m: &str) -> &'static str {
         "fractured" => return "FRAC",
         "crafted" => return "CRAFT",
         _ => {}
+    }
+
+    // Stun and Block Recovery is always a utility Suffix, never a Shield Block Prefix
+    if m.contains("stun and block recovery") || m.contains("block recovery") {
+        return "SUF";
     }
 
     // Check PoE 2 Prefixes that could otherwise collide with suffix substrings
@@ -204,10 +216,14 @@ fn classify_affix_type(kind: &str, m: &str) -> &'static str {
         || m.contains("adds ")
         || m.contains("increased elemental damage")
         || m.contains("increased spell damage")
-        || m.contains("increased armour")
+        || m.contains("increased fire damage")
+        || m.contains("increased cold damage")
+        || m.contains("increased lightning damage")
+        || m.contains("increased chaos damage")
+        || (m.contains("increased armour") && !m.contains("armour break"))
         || m.contains("increased evasion")
         || m.contains("increased energy shield")
-        || m.contains("to armour")
+        || (m.contains("to armour") && !m.contains("armour break"))
         || m.contains("to evasion")
         || m.contains("to energy shield")
         || m.contains("rarity of items")
@@ -538,6 +554,7 @@ pub fn rank_item_affixes(
     let is_belt = slot == "Belt";
     let is_unique_item = item_meta.rarity.eq_ignore_ascii_case("unique");
 
+    let has_base_stats = !base_stats.is_empty();
     let hit_chance = stat_val(base_stats, "HitChance");
     let fire_res = stat_val(base_stats, "FireResist");
     let cold_res = stat_val(base_stats, "ColdResist");
@@ -601,6 +618,31 @@ pub fn rank_item_affixes(
         let mod_tier = adv.and_then(|a| a.mod_tier);
         let roll_pct = adv.and_then(|a| a.roll_pct);
 
+        let is_block_recovery =
+            m.contains("stun and block recovery") || m.contains("block recovery");
+        let is_armour_break = m.contains("armour break") || m.contains("break armour");
+        let is_resist_line = m.contains("resistance")
+            && !m.contains("penetrates")
+            && !m.contains("enemies")
+            && !m.contains("enemy");
+        let grants_all_ele_res = is_resist_line && m.contains("all elemental resistances");
+        let grants_fire_res = is_resist_line
+            && (m.contains("fire resistance")
+                || (m.contains("resistances") && m.contains("fire")));
+        let grants_cold_res = is_resist_line
+            && (m.contains("cold resistance")
+                || (m.contains("resistances") && m.contains("cold")));
+        let grants_light_res = is_resist_line
+            && (m.contains("lightning resistance")
+                || (m.contains("resistances") && m.contains("lightning")));
+        let grants_chaos_res = is_resist_line
+            && (m.contains("chaos resistance")
+                || (m.contains("resistances") && m.contains("chaos")));
+        let resist_elem_count = usize::from(grants_fire_res)
+            + usize::from(grants_cold_res)
+            + usize::from(grants_light_res)
+            + usize::from(grants_chaos_res);
+        let is_dual_res = !grants_all_ele_res && resist_elem_count >= 2;
         let downside = is_downside_mod(&m);
         let mut tag = String::new();
         let mut score: i32;
@@ -620,7 +662,7 @@ pub fn rank_item_affixes(
             if is_boots {
                 tag = "Mandatory".into();
             }
-        } else if m.contains("armour") && m.contains("elemental") {
+        } else if m.contains("armour") && m.contains("elemental") && !is_armour_break {
             score = 94;
             tag = "Chase".into();
         } else if m.contains("spirit") && !m.contains("spirit reservation") {
@@ -639,6 +681,24 @@ pub fn rank_item_affixes(
         } else if m.contains("increased physical damage") && is_weapon {
             score = if val >= 80.0 { 96 } else { 88 };
             tag = "Weapon Core".into();
+        } else if m.contains("increased spell damage")
+            || m.contains("increased elemental damage")
+            || m.contains("increased fire damage")
+            || m.contains("increased cold damage")
+            || m.contains("increased lightning damage")
+            || m.contains("increased chaos damage")
+        {
+            let is_caster_offhand = slot.starts_with("Weapon 2")
+                && (item_type_low.contains("focus") || item_type_low.contains("foci"));
+            if is_weapon || is_caster_offhand {
+                score = if val >= 60.0 { 92 } else { 85 };
+                tag = "Weapon Core".into();
+            } else if is_ring || is_amulet || is_gloves {
+                score = if val >= 25.0 { 84 } else { 78 };
+                tag = "DPS Core".into();
+            } else {
+                score = 74;
+            }
         } else if m.contains("adds ") && m.contains("damage") {
             if is_weapon {
                 score = 93;
@@ -673,12 +733,14 @@ pub fn rank_item_affixes(
             } else {
                 74
             };
+        } else if is_block_recovery {
+            score = 38;
         } else if m.contains("block") {
             score = if is_shield { 93 } else { 82 };
             if is_shield {
                 tag = "Shield Core".into();
             }
-        } else if m.contains("increased armour") || m.contains("to armour") {
+        } else if (m.contains("increased armour") || m.contains("to armour")) && !is_armour_break {
             score = if is_shield {
                 92
             } else if is_body || is_helm {
@@ -695,29 +757,53 @@ pub fn rank_item_affixes(
             } else {
                 68
             };
-        } else if m.contains("all elemental resistances") {
+        } else if grants_all_ele_res {
             score = 92;
             tag = "Res Core".into();
-        } else if m.contains("fire resistance")
-            || m.contains("cold resistance")
-            || m.contains("lightning resistance")
-        {
+        } else if is_dual_res {
+            score = if is_ring || is_belt || is_boots || is_body {
+                86
+            } else {
+                82
+            };
+            let uncapped_ele_count = usize::from(has_base_stats && grants_fire_res && fire_res < fire_cap)
+                + usize::from(has_base_stats && grants_cold_res && cold_res < cold_cap)
+                + usize::from(has_base_stats && grants_light_res && light_res < light_cap);
+            let fixes_chaos = has_base_stats && grants_chaos_res && chaos_res < 0.0;
+            let total_uncapped = uncapped_ele_count + usize::from(fixes_chaos);
+            if total_uncapped > 0 {
+                let effective_gain = val * (total_uncapped as f64);
+                score = (score + if effective_gain >= 25.0 { 12 } else { 7 }).min(98);
+                tag = if uncapped_ele_count > 0 {
+                    "Fixes Res".into()
+                } else {
+                    "Fixes Chaos".into()
+                };
+            } else {
+                tag = "Res Core".into();
+            }
+        } else if grants_fire_res || grants_cold_res || grants_light_res {
             score = if is_ring || is_belt || is_boots || is_body {
                 82
             } else {
                 78
             };
             // Boost if player is uncapped in this exact element (using dynamic PoB max res!)
-            let uncapped = (m.contains("fire") && fire_res < fire_cap)
-                || (m.contains("cold") && cold_res < cold_cap)
-                || (m.contains("lightning") && light_res < light_cap);
-            if uncapped && !m.contains("penetrates") && !m.contains("enemies") {
+            let uncapped = has_base_stats
+                && ((grants_fire_res && fire_res < fire_cap)
+                    || (grants_cold_res && cold_res < cold_cap)
+                    || (grants_light_res && light_res < light_cap));
+            if uncapped {
                 score += if val >= 25.0 { 12 } else { 7 };
                 tag = "Fixes Res".into();
             }
-        } else if m.contains("chaos resistance") {
-            score = if chaos_res < 0.0 { 86 } else { 78 };
-            if chaos_res < 0.0 && !m.contains("penetrates") && !m.contains("enemies") {
+        } else if grants_chaos_res {
+            score = if has_base_stats && chaos_res < 0.0 {
+                86
+            } else {
+                78
+            };
+            if has_base_stats && chaos_res < 0.0 {
                 tag = "Fixes Chaos".into();
             }
         } else if m.contains("attack speed") || m.contains("cast speed") {
@@ -782,9 +868,12 @@ pub fn rank_item_affixes(
             // 2. Player-pinned build stats promotion
             if (is_pinned("light_radius") && m.contains("light radius"))
                 || (is_pinned("spirit") && m.contains("spirit"))
-                || (is_pinned("armour") && m.contains("armour"))
-                || (is_pinned("ele_armour") && m.contains("armour") && m.contains("elemental"))
-                || (is_pinned("block") && m.contains("block"))
+                || (is_pinned("armour") && m.contains("armour") && !is_armour_break)
+                || (is_pinned("ele_armour")
+                    && m.contains("armour")
+                    && m.contains("elemental")
+                    && !is_armour_break)
+                || (is_pinned("block") && m.contains("block") && !is_block_recovery)
                 || (is_pinned("es") && m.contains("energy shield"))
                 || (is_pinned("crit") && m.contains("critical"))
                 || (is_pinned("leech") && m.contains("leech"))
@@ -799,28 +888,18 @@ pub fn rank_item_affixes(
 
             // 3. Active Guide slot-goal boost
             if !guide_matched_low.is_empty() {
-                let is_ele_res_mod = (m.contains("all elemental resistances")
-                    || m.contains("fire resistance")
-                    || m.contains("cold resistance")
-                    || m.contains("lightning resistance"))
-                    && !m.contains("penetrates")
-                    && !m.contains("enemies");
+                let is_ele_res_mod =
+                    grants_all_ele_res || grants_fire_res || grants_cold_res || grants_light_res;
                 let hits_guide = guide_matched_low.iter().any(|gl| {
                     (gl.contains("life") && m.contains("maximum life"))
-                        || (gl.contains("armour") && m.contains("armour"))
-                        || (gl.contains("block") && m.contains("block"))
+                        || (gl.contains("armour") && m.contains("armour") && !is_armour_break)
+                        || (gl.contains("block") && m.contains("block") && !is_block_recovery)
                         || (gl.contains("movement") && m.contains("movement speed"))
-                        || (gl.contains("fire")
-                            && m.contains("fire resistance")
-                            && !m.contains("penetrates"))
-                        || (gl.contains("cold")
-                            && m.contains("cold resistance")
-                            && !m.contains("penetrates"))
-                        || (gl.contains("lightning")
-                            && m.contains("lightning resistance")
-                            && !m.contains("penetrates"))
+                        || (gl.contains("fire") && grants_fire_res)
+                        || (gl.contains("cold") && grants_cold_res)
+                        || (gl.contains("lightning") && grants_light_res)
                         || (gl.contains("elemental res") && is_ele_res_mod)
-                        || (gl.contains("chaos") && m.contains("chaos resistance"))
+                        || (gl.contains("chaos") && grants_chaos_res)
                         || (gl.contains("spirit") && m.contains("spirit"))
                         || (gl.contains("attack speed") && m.contains("attack speed"))
                         || (gl.contains("skill") && m.contains("level of all"))
@@ -1062,5 +1141,187 @@ Cultist Greathammer
             "PRE"
         );
         assert_eq!(classify_affix_type("crafted", "+20% to fire resistance"), "CRAFT");
+        assert_eq!(
+            classify_affix_type("explicit", "22% increased stun and block recovery"),
+            "SUF"
+        );
+    }
+
+    #[test]
+    fn stun_and_block_recovery_armour_break_and_downside_refinements() {
+        let shield_meta = ItemMeta {
+            rarity: "Rare".into(),
+            item_type: "Shield".into(),
+            props: ItemProps {
+                block_chance: 26.0,
+                raw_mods: vec![
+                    RawMod {
+                        line: "22% increased Stun and Block Recovery".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "25% increased Armour Break".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "+40% to Fire Resistance".into(),
+                        kind: "explicit".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Empty base_stats must NOT falsely tag "Fixes Res", and pinned block/armour must not promote
+        // Stun & Block Recovery or Armour Break.
+        let pinned = vec!["block".to_string(), "armour".to_string()];
+        let ranked = rank_item_affixes("Weapon 2", &shield_meta, &HashMap::new(), &pinned, None, "");
+
+        let sbr = ranked
+            .iter()
+            .find(|r| r.text.contains("Stun and Block Recovery"))
+            .unwrap();
+        assert_eq!(sbr.affix_type, "SUF");
+        assert_eq!(sbr.priority, 38);
+        assert_ne!(sbr.tag, "Shield Core");
+
+        let ab = ranked
+            .iter()
+            .find(|r| r.text.contains("Armour Break"))
+            .unwrap();
+        assert_ne!(ab.tag, "Shield Core");
+        assert!(ab.priority < 70);
+
+        let fire = ranked
+            .iter()
+            .find(|r| r.text.contains("Fire Resistance"))
+            .unwrap();
+        assert_ne!(fire.tag, "Fixes Res");
+
+        // Spell / Elemental damage scoring & Requires: property line
+        assert!(is_property_line("Requires: Level 65, 120 Str"));
+        let wand_meta = ItemMeta {
+            rarity: "Rare".into(),
+            item_type: "Wand".into(),
+            props: ItemProps {
+                raw_mods: vec![RawMod {
+                    line: "85% increased Spell Damage".into(),
+                    kind: "explicit".into(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wand_ranked = rank_item_affixes("Weapon 1", &wand_meta, &HashMap::new(), &[], None, "");
+        assert_eq!(wand_ranked[0].affix_type, "PRE");
+        assert!(wand_ranked[0].priority >= 90);
+        assert_eq!(wand_ranked[0].tag, "Weapon Core");
+
+        // Tightened downside detection
+        assert!(!is_downside_mod("15% reduced flask charges used"));
+        assert!(!is_downside_mod("20% reduced charm charges used"));
+        assert!(is_downside_mod("15% reduced cooldown recovery rate"));
+        assert!(is_downside_mod(
+            "25% less damage against rare and unique enemies"
+        ));
+    }
+
+    #[test]
+    fn dual_resist_lines_score_boost_uncapped_and_match_guide() {
+        let meta = ItemMeta {
+            rarity: "Rare".into(),
+            props: ItemProps {
+                raw_mods: vec![
+                    RawMod {
+                        line: "+18% to Fire and Cold Resistances".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "+18% to Fire and Chaos Resistances".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "+18% to Cold and Lightning Resistances".into(),
+                        kind: "explicit".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Uncapped Fire & Cold (50/75), negative Chaos (-20), capped Lightning (75/75)
+        let mut base = HashMap::new();
+        base.insert("FireResist".into(), 50.0);
+        base.insert("ColdResist".into(), 50.0);
+        base.insert("LightningResist".into(), 75.0);
+        base.insert("ChaosResist".into(), -20.0);
+        base.insert("FireResistMax".into(), 75.0);
+        base.insert("ColdResistMax".into(), 75.0);
+        base.insert("LightningResistMax".into(), 75.0);
+
+        let ranked = rank_item_affixes("Ring 1", &meta, &base, &[], None, "");
+        let fire_cold = ranked
+            .iter()
+            .find(|r| r.text.contains("Fire and Cold"))
+            .unwrap();
+        assert_eq!(fire_cold.affix_type, "SUF");
+        assert_eq!(fire_cold.tag, "Fixes Res");
+        assert!(
+            fire_cold.priority >= 95,
+            "dual uncapped res should reach S-tier, got {}",
+            fire_cold.priority
+        );
+
+        let fire_chaos = ranked
+            .iter()
+            .find(|r| r.text.contains("Fire and Chaos"))
+            .unwrap();
+        assert_eq!(fire_chaos.affix_type, "SUF");
+        assert_eq!(fire_chaos.tag, "Fixes Res");
+        assert!(fire_chaos.priority >= 95);
+
+        let cold_light = ranked
+            .iter()
+            .find(|r| r.text.contains("Cold and Lightning"))
+            .unwrap();
+        assert_eq!(cold_light.tag, "Fixes Res");
+        assert!(cold_light.priority >= 90);
+
+        // 2. When Fire is capped (75/75) and Chaos is negative (-20%), Fire+Chaos tags "Fixes Chaos"
+        let mut chaos_only_base = base.clone();
+        chaos_only_base.insert("FireResist".into(), 75.0);
+        chaos_only_base.insert("ColdResist".into(), 75.0);
+        let ranked_chaos = rank_item_affixes("Ring 1", &meta, &chaos_only_base, &[], None, "");
+        let fc_chaos = ranked_chaos
+            .iter()
+            .find(|r| r.text.contains("Fire and Chaos"))
+            .unwrap();
+        assert_eq!(fc_chaos.tag, "Fixes Chaos");
+        assert!(fc_chaos.priority >= 90);
+
+        // 3. Guide matching boosts dual-resist lines when all resists are already capped
+        let mut capped = chaos_only_base.clone();
+        capped.insert("ChaosResist".into(), 30.0);
+        let guide = GuideItemMatch {
+            matched_affixes: vec!["Chaos Resistance".into(), "Elemental Resistances".into()],
+            ..Default::default()
+        };
+        let ranked_no_guide = rank_item_affixes("Ring 1", &meta, &capped, &[], None, "");
+        let ranked_guide = rank_item_affixes("Ring 1", &meta, &capped, &[], Some(&guide), "");
+        let fc_no_g = ranked_no_guide
+            .iter()
+            .find(|r| r.text.contains("Fire and Chaos"))
+            .unwrap();
+        let fc_g = ranked_guide
+            .iter()
+            .find(|r| r.text.contains("Fire and Chaos"))
+            .unwrap();
+        assert!(
+            fc_g.priority >= fc_no_g.priority + 10,
+            "guide boost should raise dual-res priority: {} vs {}",
+            fc_g.priority,
+            fc_no_g.priority
+        );
     }
 }

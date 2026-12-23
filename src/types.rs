@@ -327,7 +327,7 @@ pub struct GuideItemMatch {
 
 pub type GuideMatch = GuideItemMatch;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuidePassiveNode {
     pub id: i64,
     pub name: String,
@@ -335,21 +335,21 @@ pub struct GuidePassiveNode {
     pub stats: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuideSkillCheck {
     pub name: String,
     pub is_support: bool,
     pub equipped: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuideSkillGroupCheck {
     pub active_name: String,
     pub active_equipped: bool,
     pub supports: Vec<GuideSkillCheck>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuideProgress {
     pub guide_title: String,
     pub provider: String,
@@ -396,6 +396,61 @@ pub struct WaystoneReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncounterBench {
+    pub char_level: i64,
+    pub map_level: i64,
+    pub boss_level: i64,
+    pub pinnacle_level: i64,
+    pub map_mob_hp: f64,
+    pub map_hit_dmg: f64,
+    pub map_mob_armour: f64,
+    pub boss_slam_dmg: f64,
+    pub pinnacle_slam_dmg: f64,
+    pub boss_armour: f64,
+    pub boss_poise_thresh: f64,
+    pub map_ailment_thresh: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlotLeverage {
+    pub dps_share: f64,
+    pub ehp_share: f64,
+    pub max_hit_share: f64,
+    pub sustain_share: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AxisGrade {
+    pub score: f64,
+    pub grade: String,
+    pub symbol: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpgradeTierReport {
+    /// "U4" | "U3" | "U2" | "U1" | "SIDE" | "D1" | "D2" | "D3" | "BLOCKED"
+    pub tier_code: String,
+    /// Headline badge, e.g. "★ MASSIVE UPGRADE", "▲▲ MAJOR UPGRADE", "🔒 MAJOR · Req Lv 26", "✕ UNUSABLE"
+    pub label: String,
+    /// Populated when Q20 + Iron Runes promotes the item up at least 1 tier, e.g. "→ MAJOR w/ Q20+Runes"
+    pub potential_tier_label: Option<String>,
+    pub net_score: f64,
+    pub mapping: AxisGrade,
+    pub bossing: AxisGrade,
+    pub tankiness: AxisGrade,
+    pub archetype: String,
+    pub weakest_vector: String,
+    pub slot_leverage_pct: f64,
+    pub mana_warning: bool,
+    pub tradeoff_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SlotEvaluation {
     pub slot: String,
     pub equipped_name: String,
@@ -420,6 +475,8 @@ pub struct SlotEvaluation {
     pub unequips_offhand: Option<String>,
     #[serde(default)]
     pub potential: Option<PotentialSummary>,
+    #[serde(default)]
+    pub tier_report: Option<UpgradeTierReport>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -466,6 +523,7 @@ pub struct PriceFilterSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PriceQueryOptions {
     pub same_base: bool,
     pub instant_only: bool,
@@ -559,4 +617,13 @@ pub struct ComparisonResult {
     pub price: Option<PriceEstimate>,
     #[serde(default)]
     pub price_only: bool,
+    /// Dynamic wealth-calibrated SELL! threshold (in Exalted Orbs) for the active character.
+    #[serde(default)]
+    pub sell_threshold_ex: Option<f64>,
+    /// Concise UI explanation of active wealth/strictness threshold (e.g. "Gear ~15 Ex · Balanced ≥3.2 Ex").
+    #[serde(default)]
+    pub sell_hint: Option<String>,
+    /// Active strictness preset key ("relaxed" | "balanced" | "strict" | "uber_strict" | "custom").
+    #[serde(default)]
+    pub sell_strictness: Option<String>,
 }
