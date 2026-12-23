@@ -254,7 +254,7 @@ fn append_affix_rows(abox: &GtkBox, affixes: &[RankedAffix], limit: Option<usize
     }
 }
 
-fn should_show_meta_demand(demand: &ItemDemandReport) -> bool {
+pub(crate) fn should_show_meta_demand(demand: &ItemDemandReport) -> bool {
     !demand.matches.is_empty()
         && (demand.features.matching_build_count > 0
             || demand.features.combo_enabler_score >= 0.50)
@@ -306,8 +306,11 @@ fn format_buyer_affix_tags(matched: &[String]) -> String {
     }
     let items: Vec<&str> = matched
         .iter()
-        .take(3)
-        .map(|a| a.strip_prefix("Unique: ").unwrap_or(a.as_str()))
+        .take(2)
+        .map(|a| {
+            a.strip_prefix("Unique: ")
+                .unwrap_or_else(|| human_affix_label(a))
+        })
         .collect();
     format!("[{}]", items.join(", "))
 }
@@ -354,7 +357,7 @@ fn build_meta_demand_tooltip(demand: &ItemDemandReport) -> String {
     lines.join("\n")
 }
 
-fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, decision: &str) {
+pub(crate) fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, decision: &str) {
     let is_enabler = demand.features.combo_enabler_score >= 0.72;
     let cross_build_callout = matches!(decision, "bad" | "unusable")
         && (is_enabler || demand.features.meta_demand_share >= 0.15);
@@ -389,7 +392,7 @@ fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, decision: &
     summary.set_xalign(0.0);
     summary.set_hexpand(true);
     summary.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    summary.set_max_width_chars(44);
+    summary.set_max_width_chars(32);
     hdr.append(&summary);
     box_w.append(&hdr);
 
@@ -405,7 +408,7 @@ fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, decision: &
         name_lbl.set_xalign(0.0);
         name_lbl.set_hexpand(true);
         name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        name_lbl.set_max_width_chars(32);
+        name_lbl.set_max_width_chars(26);
         row.append(&name_lbl);
 
         let tags = format_buyer_affix_tags(&m.matched_affixes);
@@ -418,7 +421,7 @@ fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, decision: &
         fit_lbl.add_css_class("meta-buyer-fit");
         fit_lbl.set_xalign(1.0);
         fit_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        fit_lbl.set_max_width_chars(24);
+        fit_lbl.set_max_width_chars(18);
         row.append(&fit_lbl);
 
         box_w.append(&row);
@@ -1678,7 +1681,7 @@ fn append_optimization_tip_group(inner: &GtkBox, title: &str, tips: &[Optimizati
         tl.add_css_class(cls);
         tl.set_xalign(0.0);
         tl.set_wrap(true);
-        tl.set_max_width_chars(58);
+        tl.set_max_width_chars(50);
         row.append(&tl);
 
         if !tip.detail.trim().is_empty() {
@@ -1686,7 +1689,7 @@ fn append_optimization_tip_group(inner: &GtkBox, title: &str, tips: &[Optimizati
             dl.add_css_class("node-stat");
             dl.set_xalign(0.0);
             dl.set_wrap(true);
-            dl.set_max_width_chars(58);
+            dl.set_max_width_chars(54);
             row.append(&dl);
         }
         tbox.append(&row);
@@ -1711,7 +1714,7 @@ fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
     title_lbl.set_xalign(0.0);
     title_lbl.set_hexpand(true);
     title_lbl.set_wrap(true);
-    title_lbl.set_max_width_chars(38);
+    title_lbl.set_max_width_chars(26);
     top_row.append(&title_lbl);
 
     let conf_lbl = Label::new(Some(&format!(
@@ -1794,7 +1797,7 @@ fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
             cname.set_xalign(0.0);
             cname.set_hexpand(true);
             cname.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-            cname.set_max_width_chars(30);
+            cname.set_max_width_chars(24);
             crow.append(&cname);
 
             let st_lbl = Label::new(Some(st_txt));
@@ -1854,7 +1857,7 @@ fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
         roles_lbl.set_xalign(0.0);
         roles_lbl.set_hexpand(true);
         roles_lbl.set_wrap(true);
-        roles_lbl.set_max_width_chars(38);
+        roles_lbl.set_max_width_chars(28);
         wrow.append(&roles_lbl);
 
         let wbadge = Label::new(Some(if wsa.swap_configured {
@@ -2841,7 +2844,7 @@ pub(crate) fn build_price_body(
         txt.set_xalign(0.0);
         txt.set_hexpand(true);
         txt.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        txt.set_max_width_chars(46);
+        txt.set_max_width_chars(34);
         mchip.append(&txt);
         inner.append(&mchip);
     }
@@ -3747,6 +3750,14 @@ Item Level: 82
         assert_eq!(
             format_buyer_affix_tags(&["Unique: Radiant Grief".to_string()]),
             "[Radiant Grief]"
+        );
+        assert_eq!(
+            format_buyer_affix_tags(&[
+                "pdps".to_string(),
+                "melee_lvls".to_string(),
+                "atk_spd".to_string()
+            ]),
+            "[Physical DPS, +Melee Skill Levels]"
         );
 
         let junk = r#"Item Class: Boots

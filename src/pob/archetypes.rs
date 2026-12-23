@@ -158,14 +158,16 @@ pub struct BuildDetectionInput {
     pub base_stats: HashMap<String, f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComboState {
     Active,
     Partial,
+    #[default]
     Missing,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ComboStatus {
     pub name: String,
     pub role: String,
@@ -178,7 +180,8 @@ pub struct ComboStatus {
     pub scaling_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OptimizationTip {
     /// `"combo_gap" | "weapon_swap" | "scaling" | "defense"`
     pub kind: String,
@@ -188,7 +191,8 @@ pub struct OptimizationTip {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WeaponSetAudit {
     pub set1_role: String,
     pub set2_role: String,
@@ -197,7 +201,8 @@ pub struct WeaponSetAudit {
     pub tip: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ArchetypeMatch {
     pub id: String,
     pub name: String,
@@ -212,7 +217,8 @@ pub struct ArchetypeMatch {
     pub defense_fit_pct: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BuildArchetypeReport {
     pub primary: Option<ArchetypeMatch>,
     pub candidates: Vec<ArchetypeMatch>,
@@ -224,7 +230,8 @@ pub struct BuildArchetypeReport {
     pub defense_sustain_tips: Vec<OptimizationTip>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UpgradeAxisFocus {
     /// `"Clear / AoE" | "Boss / Single-Target" | "Combo-Enabler" | "Defense / EHP" | "Balanced"`
     pub primary_axis: String,
@@ -237,7 +244,8 @@ pub struct UpgradeAxisFocus {
 // Cross-Build Item Demand & Pricing Feature Types
 // =============================================================================
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ParsedDemandItem {
     pub item_name: String,
     pub base_name: String,
@@ -252,7 +260,8 @@ pub struct ParsedDemandItem {
     pub affixes: HashMap<String, f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ItemArchetypeDemand {
     pub archetype_id: String,
     pub archetype_name: String,
@@ -267,7 +276,8 @@ pub struct ItemArchetypeDemand {
 }
 
 /// Compact clipboard-safe cross-build demand features for HUD display and `v0.6` pricing integration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ItemDemandFeatures {
     /// Fit-weighted sum of live poe.ninja meta share across matching builds (`0.0..=1.0`).
     pub meta_demand_share: f64,
@@ -303,7 +313,8 @@ impl ItemDemandFeatures {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ItemDemandReport {
     pub item_name: String,
     pub category: String,
@@ -349,7 +360,8 @@ impl BuildArchetypeAtlas {
             .weapon_set1_types
             .iter()
             .chain(input.weapon_set2_types.iter())
-            .map(|w| w.to_ascii_lowercase())
+            .map(|w| w.trim().to_ascii_lowercase())
+            .filter(|w| !w.is_empty())
             .collect();
 
         // Build unified token set for combo presence checks (skills + supports + uniques + keystones)
@@ -452,15 +464,16 @@ impl BuildArchetypeAtlas {
             };
             raw_pts += (def_fit_pct / 100.0) * 6.0;
 
-            // G. Weapon type hint (up to 4 pts)
+            // G. Weapon type hint (up to 4 pts) — exact case-insensitive match so
+            // "crossbow" never matches "bow" and "quarterstaff" never matches "staff".
             if let Some(ref wsr) = arch.weapon_sets {
                 let wants_wep = wsr
                     .set1_weapons
                     .iter()
                     .chain(wsr.set2_weapons.iter())
                     .any(|w| {
-                        let wl = w.to_ascii_lowercase();
-                        weapon_types_all.iter().any(|ew| ew.contains(&wl) || wl.contains(ew))
+                        let wl = w.trim().to_ascii_lowercase();
+                        !wl.is_empty() && weapon_types_all.iter().any(|ew| !ew.is_empty() && *ew == wl)
                     });
                 if wants_wep {
                     raw_pts += 4.0;
@@ -468,7 +481,7 @@ impl BuildArchetypeAtlas {
             }
 
             // Tiny tiebreaker from live poe.ninja meta share (max +1.5 pts) so true ties favor active meta
-            let tie_break = (arch.meta_share_pct.sqrt() * 0.35).min(1.5);
+            let tie_break = (arch.meta_share_pct.max(0.0).sqrt() * 0.35).min(1.5);
             let confidence = ((raw_pts / 92.0) * 100.0).clamp(0.0, 100.0);
             let rank_score = raw_pts + tie_break;
 
@@ -843,8 +856,8 @@ impl BuildArchetypeAtlas {
 
         // Rank by synergy fit blended with live poe.ninja meta demand
         matches.sort_by(|a, b| {
-            let sa = a.fit_score * (0.35 + 0.65 * a.meta_share_pct.sqrt());
-            let sb = b.fit_score * (0.35 + 0.65 * b.meta_share_pct.sqrt());
+            let sa = a.fit_score * (0.35 + 0.65 * a.meta_share_pct.max(0.0).sqrt());
+            let sb = b.fit_score * (0.35 + 0.65 * b.meta_share_pct.max(0.0).sqrt());
             sb.total_cmp(&sa)
         });
 
@@ -1246,7 +1259,8 @@ impl ParsedDemandItem {
         if idx < lines.len() && !lines[idx].starts_with("--------") {
             item.base_name = lines[idx].to_string();
         }
-        item.is_unique = item.rarity.eq_ignore_ascii_case("unique");
+        item.is_unique = item.rarity.eq_ignore_ascii_case("unique")
+            || item.rarity.eq_ignore_ascii_case("relic");
         item.category = map_item_class_to_category(&item.item_class, &item.base_name).to_string();
 
         // 2. Parse properties + positive modifiers
@@ -1257,7 +1271,8 @@ impl ParsedDemandItem {
         let mut evasion = 0.0f64;
         let mut prop_es = 0.0f64;
         let mut mod_es = 0.0f64;
-        let mut block = 0.0f64;
+        let mut prop_block = 0.0f64;
+        let mut mod_block = 0.0f64;
         let mut prop_spirit = 0.0f64;
         let mut mod_spirit = 0.0f64;
 
@@ -1328,23 +1343,24 @@ impl ParsedDemandItem {
                 item.sockets = item.sockets.max(c);
                 continue;
             }
-            if let Some(rest) = l.strip_prefix("Armour:") {
+            if let Some(rest) = strip_prefix_ci(l, "Armour:") {
                 armour = first_number_opt(rest).unwrap_or(armour);
                 continue;
             }
-            if let Some(rest) = l.strip_prefix("Evasion Rating:") {
+            if let Some(rest) = strip_prefix_ci(l, "Evasion Rating:")
+                .or_else(|| strip_prefix_ci(l, "Evasion:"))
+            {
                 evasion = first_number_opt(rest).unwrap_or(evasion);
                 continue;
             }
-            if let Some(rest) = l.strip_prefix("Energy Shield:") {
+            if let Some(rest) = strip_prefix_ci(l, "Energy Shield:") {
                 prop_es = first_number_opt(rest).unwrap_or(prop_es);
                 continue;
             }
-            if let Some(rest) = l
-                .strip_prefix("Block chance:")
-                .or_else(|| l.strip_prefix("Chance to Block:"))
+            if let Some(rest) = strip_prefix_ci(l, "Block chance:")
+                .or_else(|| strip_prefix_ci(l, "Chance to Block:"))
             {
-                block = first_number_opt(rest).unwrap_or(block);
+                prop_block = first_number_opt(rest).unwrap_or(prop_block);
                 continue;
             }
             if let Some(rest) = l.strip_prefix("Spirit:") {
@@ -1440,18 +1456,27 @@ impl ParsedDemandItem {
             } else if m.contains("maximum mana") {
                 mana += if m.contains('%') { val * 15.0 } else { val };
             } else if m.contains("all elemental resistances") {
-                ele_res += val * 3.0;
-            } else if m.contains("fire resistance")
-                || m.contains("cold resistance")
-                || m.contains("lightning resistance")
-            {
                 if !m.contains("penetrates") && !m.contains("enemies") {
+                    ele_res += val * 3.0;
+                }
+            } else if (m.contains("resistance") || m.contains("resistances"))
+                && !m.contains("penetrates")
+                && !m.contains("enemies")
+            {
+                if m.contains("fire") {
                     ele_res += val;
                 }
-            } else if m.contains("chaos resistance") {
-                chaos_res += val;
+                if m.contains("cold") {
+                    ele_res += val;
+                }
+                if m.contains("lightning") {
+                    ele_res += val;
+                }
+                if m.contains("chaos") {
+                    chaos_res += val;
+                }
             } else if m.contains("block chance") && !m.contains("recovery") {
-                block += val;
+                mod_block += val;
             } else if m.contains("trap") || m.contains("mine") {
                 trap += val.max(12.0);
             } else if m.contains("attack speed") {
@@ -1497,12 +1522,22 @@ impl ParsedDemandItem {
                 leech += val.max(5.0);
             } else if m.contains("all attributes") {
                 attrs_v += val;
-            } else if m.contains("to strength") {
-                str_v += val;
-            } else if m.contains("to dexterity") {
-                dex_v += val;
-            } else if m.contains("to intelligence") {
-                int_v += val;
+            } else if (m.contains("strength")
+                || m.contains("dexterity")
+                || m.contains("intelligence"))
+                && !m.contains("requirement")
+                && !m.contains("per ")
+                && !m.contains("damage")
+            {
+                if m.contains("strength") {
+                    str_v += val;
+                }
+                if m.contains("dexterity") {
+                    dex_v += val;
+                }
+                if m.contains("intelligence") {
+                    int_v += val;
+                }
             } else if m.contains("rarity of items") {
                 rarity_v += val;
             } else if m.contains("light radius") {
@@ -1576,7 +1611,12 @@ impl ParsedDemandItem {
         put("armour", armour, def_scale);
         put("evasion", evasion, def_scale);
         put("es", es, es_scale);
-        put("block", (block - 15.0).max(0.0), 20.0);
+        let eff_block = if prop_block > 0.0 {
+            (prop_block - 15.0).max(0.0)
+        } else {
+            mod_block
+        };
+        put("block", eff_block, 20.0);
 
         let spi_scale = if item.category == "weapon.sceptre" {
             140.0
@@ -1882,11 +1922,32 @@ fn first_number_opt(s: &str) -> Option<f64> {
     None
 }
 
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+fn strip_parenthesized(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn parse_damage_ranges_avg(s: &str) -> f64 {
+    let stripped = strip_parenthesized(s);
     let mut total = 0.0f64;
-    for part in s.split(',') {
-        let clean = part.split('(').next().unwrap_or(part).trim();
-        if let Some((lo_s, hi_s)) = clean.split_once('-').or_else(|| clean.split_once(" to "))
+    for part in stripped.split(',') {
+        let clean = part.trim();
+        if let Some((lo_s, hi_s)) = clean.split_once(" to ").or_else(|| clean.split_once('-'))
             && let (Some(lo), Some(hi)) = (first_number_opt(lo_s), first_number_opt(hi_s))
         {
             total += 0.5 * (lo + hi);
@@ -1923,7 +1984,7 @@ fn is_downside_mod_line(m: &str) -> bool {
             || m.contains("enemy")
             || m.contains("enemies")
             || m.contains("duration on you")
-            || m.contains("cooldown")
+            || (m.contains("cooldown") && !m.contains("cooldown recovery"))
             || m.contains("delay");
         return !beneficial;
     }
@@ -2610,5 +2671,165 @@ Item Level: 82
         assert_eq!(j_rep.category, "jewel");
         assert!(j_rep.features.matching_build_count >= 3);
         assert_eq!(j_rep.features.primary_role, "Boss / Single-Target");
+    }
+
+    #[test]
+    fn clipboard_parity_handles_relic_evasion_block_alt_ctrl_c_dual_mods_and_reduced_cdr() {
+        let atlas = BuildArchetypeAtlas::embedded();
+
+        // 1. Rarity: Relic (foil unique) matches key_uniques just like Unique
+        let relic_rg = r#"Item Class: Helmets
+Rarity: Relic
+Radiant Grief
+Lace Hood
+--------
+Evasion: 95
+--------
+Enemies in your Presence are Ignited as though dealt 100 Base Fire Damage"#;
+        let relic_parsed = ParsedDemandItem::from_clipboard(relic_rg);
+        assert!(relic_parsed.is_unique);
+        assert!(relic_parsed.affixes.contains_key("evasion"));
+        let relic_rep = atlas.match_item_to_archetypes(&relic_parsed);
+        assert!(
+            relic_rep
+                .matches
+                .iter()
+                .any(|m| m.archetype_id == "radiant_grief_thorns_ritualist")
+        );
+
+        // 2. Short "Evasion:", case-insensitive "Block Chance:", and NO double-counting of block
+        let shield_no_mod = r#"Item Class: Shields
+Rarity: Rare
+Iron Ward
+Braced Tower Shield
+--------
+Block Chance: 25% (augmented)
+Armour: 600 (augmented)
+Evasion: 240
+--------
++90 to maximum Life"#;
+        let shield_with_mod = r#"Item Class: Shields
+Rarity: Rare
+Iron Ward
+Braced Tower Shield
+--------
+Block Chance: 25% (augmented)
+Armour: 600 (augmented)
+Evasion: 240
+--------
++45% increased Block chance
++90 to maximum Life"#;
+        let p_no = ParsedDemandItem::from_clipboard(shield_no_mod);
+        let p_yes = ParsedDemandItem::from_clipboard(shield_with_mod);
+        assert!(p_no.affixes.contains_key("evasion"));
+        assert!(
+            (p_no.affixes["block"] - 0.5).abs() < 1e-6,
+            "expected (25-15)/20 = 0.5, got {}",
+            p_no.affixes["block"]
+        );
+        assert!(
+            (p_yes.affixes["block"] - p_no.affixes["block"]).abs() < 1e-6,
+            "local block mod must not double-count on top of Block Chance header: {} vs {}",
+            p_yes.affixes["block"],
+            p_no.affixes["block"]
+        );
+
+        // 3. Alt+Ctrl+C parenthesized damage ranges
+        let avg = parse_damage_ranges_avg("Adds 14(12-16) to 28(24-31) Fire Damage to Attacks");
+        assert!((avg - 21.0).abs() < 1e-6, "expected 21.0, got {avg}");
+
+        // 4. Dual resistances, dual attributes, Alt+Ctrl+C flat damage, and reduced CDR downside
+        let ring = r#"Item Class: Rings
+Rarity: Rare
+Storm Loop
+Breach Ring
+--------
+Item Level: 82
+--------
+Adds 14(12-16) to 28(24-31) Fire Damage to Attacks
++16% to Fire and Cold Resistances
++16% to Fire and Chaos Resistances
++25 to Dexterity and Intelligence
+15% reduced Cooldown Recovery Rate"#;
+        let parsed_ring = ParsedDemandItem::from_clipboard(ring);
+        assert!(
+            (parsed_ring.affixes["flat_atk"] - (21.0 / 28.0)).abs() < 1e-6,
+            "Alt+Ctrl+C flat damage should average 14..28 = 21, got {:?}",
+            parsed_ring.affixes.get("flat_atk")
+        );
+        assert!(
+            (parsed_ring.affixes["ele_res"] - (48.0 / 85.0)).abs() < 1e-6,
+            "dual resists should total 48% ele_res, got {:?}",
+            parsed_ring.affixes.get("ele_res")
+        );
+        assert!(
+            (parsed_ring.affixes["chaos_res"] - (16.0 / 28.0)).abs() < 1e-6,
+            "Fire and Chaos dual resist should populate chaos_res, got {:?}",
+            parsed_ring.affixes.get("chaos_res")
+        );
+        assert!(parsed_ring.affixes.contains_key("dex"));
+        assert!(parsed_ring.affixes.contains_key("int"));
+        assert!(
+            !parsed_ring.affixes.contains_key("cdr"),
+            "reduced Cooldown Recovery Rate must be treated as a downside"
+        );
+        assert!(is_downside_mod_line("15% reduced cooldown recovery rate"));
+        assert!(!is_downside_mod_line("10% reduced cooldown duration"));
+    }
+
+    #[test]
+    fn exact_weapon_matching_serde_defaults_and_non_negative_sqrt() {
+        // 1. All newly persisted structs support #[serde(default)] from `{}`
+        let _: BuildArchetypeReport = serde_json::from_str("{}").unwrap();
+        let _: ItemDemandReport = serde_json::from_str("{}").unwrap();
+        let _: UpgradeAxisFocus = serde_json::from_str("{}").unwrap();
+        let _: ComboStatus = serde_json::from_str("{}").unwrap();
+        let _: OptimizationTip = serde_json::from_str("{}").unwrap();
+        let _: WeaponSetAudit = serde_json::from_str("{}").unwrap();
+        let _: ArchetypeMatch = serde_json::from_str("{}").unwrap();
+        let _: ItemArchetypeDemand = serde_json::from_str("{}").unwrap();
+        let _: ItemDemandFeatures = serde_json::from_str("{}").unwrap();
+
+        // 2. Exact weapon-type matching: Crossbow must NOT match Bow, Quarterstaff must NOT match Staff
+        //    and negative meta_share_pct must never produce NaN.
+        let mut mini_atlas = BuildArchetypeAtlas::embedded().clone();
+        mini_atlas.archetypes.retain(|a| {
+            a.id == "poisonburst_acolyte_chayula" || a.id == "spark_arc_comet_stormweaver"
+        });
+        mini_atlas.archetypes[0].meta_share_pct = -3.0;
+
+        let bow_input = BuildDetectionInput {
+            class_name: "Monk".into(),
+            ascendancy: "Acolyte of Chayula".into(),
+            level: 90,
+            weapon_set1_types: vec!["Bow".into()],
+            ..Default::default()
+        };
+        let xbow_input = BuildDetectionInput {
+            weapon_set1_types: vec!["Crossbow".into()],
+            ..bow_input.clone()
+        };
+        let bow_rep = mini_atlas.detect_build_archetype(&bow_input);
+        let xbow_rep = mini_atlas.detect_build_archetype(&xbow_input);
+        let bow_conf = bow_rep.primary.as_ref().unwrap().confidence;
+        let xbow_conf = xbow_rep.primary.as_ref().unwrap().confidence;
+        assert!(bow_conf.is_finite() && xbow_conf.is_finite());
+        assert!(
+            bow_conf > xbow_conf + 3.0,
+            "Crossbow must not receive Bow weapon-type bonus: bow={bow_conf}, xbow={xbow_conf}"
+        );
+
+        let boots = r#"Item Class: Boots
+Rarity: Rare
+Test Stride
+Sekhema Sandals
+--------
+Energy Shield: 200
+--------
+35% increased Movement Speed
++40% to Fire Resistance
++40% to Cold Resistance"#;
+        let demand = mini_atlas.match_clipboard_item(boots);
+        assert!(demand.features.meta_demand_share.is_finite());
     }
 }

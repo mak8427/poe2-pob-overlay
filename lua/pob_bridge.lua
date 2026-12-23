@@ -2866,14 +2866,53 @@ methods.get_build_snapshot = function(params)
 	end
 	local allocIds = json.array({ })
 	local allocatedKeystones = json.array({ })
+	local seenKeystones = { }
+	local function addKeystoneToken(name)
+		if type(name) == "string" and name ~= "" then
+			local low = name:lower()
+			if not seenKeystones[low] then
+				seenKeystones[low] = true
+				allocatedKeystones[#allocatedKeystones + 1] = name
+			end
+		end
+	end
 	local tree = build.spec and build.spec.tree
 	if build.spec and build.spec.allocNodes then
 		for nid, _ in pairs(build.spec.allocNodes) do
 			if type(nid) == "number" then
 				allocIds[#allocIds + 1] = nid
 				local n = tree and tree.nodes and tree.nodes[nid]
-				if n and n.type == "Keystone" and type(n.dn) == "string" and n.dn ~= "" then
-					allocatedKeystones[#allocatedKeystones + 1] = n.dn
+				if type(n) == "table" and type(n.dn) == "string" and n.dn ~= "" then
+					if n.type == "Keystone"
+						or (n.type == "Notable" and type(n.ascendancyName) == "string" and n.ascendancyName ~= "")
+					then
+						addKeystoneToken(n.dn)
+					end
+				end
+			end
+		end
+	end
+	-- Include item/jewel-granted Keystones & Ascendancy Notables from mainEnv
+	local mainEnv = build.calcsTab and build.calcsTab.mainEnv
+	if type(mainEnv) == "table" then
+		if type(mainEnv.allocNodes) == "table" then
+			for nid, node in pairs(mainEnv.allocNodes) do
+				local n = (type(node) == "table" and node) or (tree and tree.nodes and tree.nodes[nid])
+				if type(n) == "table" and type(n.dn) == "string" and n.dn ~= "" then
+					if n.type == "Keystone"
+						or (n.type == "Notable" and type(n.ascendancyName) == "string" and n.ascendancyName ~= "")
+					then
+						addKeystoneToken(n.dn)
+					end
+				end
+			end
+		end
+		local modDB = mainEnv.player and mainEnv.player.modDB
+		if modDB and type(modDB.List) == "function" then
+			local okList, ksList = pcall(function() return modDB:List(nil, "Keystone") end)
+			if okList and type(ksList) == "table" then
+				for _, ksName in ipairs(ksList) do
+					addKeystoneToken(ksName)
 				end
 			end
 		end
@@ -2925,12 +2964,12 @@ methods.get_build_snapshot = function(params)
 
 	local items = { }
 	local weaponSetItems = { }
-	if build.itemsTab and build.itemsTab.orderedSlots then
+	if build.itemsTab and build.itemsTab.orderedSlots and build.itemsTab.items then
 		local activeWeaponSet = getActiveWeaponSet()
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
-			local sname = slot.slotName
+			local sname = slot and slot.slotName
 			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
-			if not sname:match("Socket") and slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
+			if type(sname) == "string" and not sname:match("Socket") and slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
 				local it = build.itemsTab.items[slot.selItemId]
 				if shown then
 					items[sname] = {

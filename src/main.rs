@@ -68,6 +68,7 @@ pub(crate) enum UiEvent {
         message: String,
         item_raw: String,
         slot: String,
+        archetype_report: Option<Box<pob::archetypes::BuildArchetypeReport>>,
     },
     GuideUpdate {
         guide_progress: Option<GuideProgress>,
@@ -126,7 +127,14 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 message,
                 item_raw,
                 slot,
-            } => ui.notify_equip_done(ok, &message, &item_raw, &slot),
+                archetype_report,
+            } => ui.notify_equip_done(
+                ok,
+                &message,
+                &item_raw,
+                &slot,
+                archetype_report.map(|b| *b),
+            ),
             UiEvent::GuideUpdate {
                 guide_progress,
                 slot_matches,
@@ -1618,7 +1626,7 @@ fn spawn_ui_action_worker(
         while let Ok(act) = action_rx.recv() {
             match act {
                 UiAction::Equip { item_text, slot } => {
-                    let (ok, msg) = {
+                    let (ok, msg, arch_rep) = {
                         let mut eng = lock_engine(&engine);
                         match eng.equip_item(&item_text, &slot) {
                             Ok(v) => (
@@ -1628,8 +1636,9 @@ fn spawn_ui_action_worker(
                                     v.get("itemName").and_then(|x| x.as_str()).unwrap_or("item"),
                                     slot
                                 ),
+                                eng.current_archetype_report(),
                             ),
-                            Err(e) => (false, format!("Equip failed: {e}")),
+                            Err(e) => (false, format!("Equip failed: {e}"), None),
                         }
                     };
                     dispatch_ui(UiEvent::EquipDone {
@@ -1637,6 +1646,7 @@ fn spawn_ui_action_worker(
                         message: msg,
                         item_raw: item_text,
                         slot,
+                        archetype_report: arch_rep.map(Box::new),
                     });
                 }
                 UiAction::SyncNow => {
@@ -1651,10 +1661,8 @@ fn spawn_ui_action_worker(
                                 (true, format!("✓ Synced {ch} (Lv {lv}) from PoE 2"), gp, ar)
                             }
                             Err(e) => {
-                                let eng_g = lock_engine(&engine);
-                                let gp = eng_g.current_guide_progress();
-                                let ar = eng_g.current_archetype_report();
-                                (false, format!("Sync error: {e}"), gp, ar)
+                                let gp = lock_engine(&engine).current_guide_progress();
+                                (false, format!("Sync error: {e}"), gp, None)
                             }
                         };
                     dispatch_ui(UiEvent::SyncDone {
@@ -1993,15 +2001,12 @@ fn handle_control_connection(
                     v
                 }
                 Err(e) => {
-                    let (gp, ar) = {
-                        let eng_g = lock_engine(&engine);
-                        (eng_g.current_guide_progress(), eng_g.current_archetype_report())
-                    };
+                    let gp = lock_engine(&engine).current_guide_progress();
                     dispatch_ui(UiEvent::SyncDone {
                         ok: false,
                         message: format!("Sync error: {e}"),
                         guide_progress: gp,
-                        archetype_report: ar.map(Box::new),
+                        archetype_report: None,
                     });
                     json!({ "ok": false, "error": e })
                 }
@@ -2345,15 +2350,12 @@ fn start_client_log_watcher(
             }
             Err(e) => {
                 eprintln!("Auto-sync ({reason}) error: {e}");
-                let (gp, ar) = {
-                    let eng_g = lock_engine(&engine);
-                    (eng_g.current_guide_progress(), eng_g.current_archetype_report())
-                };
+                let gp = lock_engine(&engine).current_guide_progress();
                 dispatch_ui(UiEvent::SyncDone {
                     ok: false,
                     message: format!("Auto-sync ({reason}) error: {e}"),
                     guide_progress: gp,
-                    archetype_report: ar.map(Box::new),
+                    archetype_report: None,
                 });
             }
         }
