@@ -15,18 +15,34 @@ use crate::ui::format::{
     add_table_row, clean_zero, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num, fmt_pct,
     fmt_signed, format_age_hours, format_price_alt, format_price_ex, has_price_spread,
     is_sell_callout_threshold, key_changes, make_kpi, new_table_grid, res_cap, rule,
-    section_header, wrap_scroll,
+    section_header_with_tip, wrap_scroll_scaled,
+};
+use crate::ui::scaling::scale_px;
+use crate::ui::tooltip::TooltipManager;
+use crate::ui::tooltip_content::{
+    RichTooltip, explain_affix, explain_archetype_banner, explain_axis_chip, explain_combo_card,
+    explain_comp_listing, explain_control, explain_guide_match, explain_guide_node,
+    explain_guide_skill_group, explain_hero_kpi, explain_histogram_bucket, explain_meta_demand,
+    explain_opt_tip, explain_price_error, explain_price_filter_row, explain_price_kpi,
+    explain_skill_row, explain_stat_metric, explain_waystone_kpi, explain_waystone_mod,
+    explain_weapon_set_audit, glossary_tooltip,
 };
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, Entry, EventControllerFocus, FlowBox, Grid, Label, Orientation,
-    PolicyType, ProgressBar, ScrolledWindow, SelectionMode,
+    ProgressBar, SelectionMode,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation) {
+fn attach_row_tooltip(cells: [Label; 4], tips: &TooltipManager, tip: RichTooltip) {
+    for cell in cells {
+        tips.attach(&cell, tip.clone());
+    }
+}
+
+pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
     let d = &eval.deltas;
     // 1. Offense KPI (Combo if multi-skill else Main DPS)
     let (dps_lbl, dps_pct, old_v, new_v) = if eval.skills.len() > 1 && d.rotation_old_dps > 0.0 {
@@ -49,13 +65,15 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation) {
     } else {
         fmt_pct(dps_pct)
     };
-    container.append(&make_kpi(
+    let dps_box = make_kpi(
         dps_lbl,
         &dps_val,
         &format!("{} → {}", fmt_num(old_v), fmt_num(new_v)),
         dps_tone,
         true,
-    ));
+    );
+    tips.attach(&dps_box, explain_hero_kpi(dps_lbl, eval));
+    container.append(&dps_box);
 
     // 2. EHP KPI (supports ∞ EHP)
     let (ehp_val, ehp_sub, ehp_tone) = if d.new_ehp_inf && !d.old_ehp_inf {
@@ -78,7 +96,9 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation) {
             tone,
         )
     };
-    container.append(&make_kpi("EFF. HP", &ehp_val, &ehp_sub, ehp_tone, false));
+    let ehp_box = make_kpi("EFF. HP", &ehp_val, &ehp_sub, ehp_tone, false);
+    tips.attach(&ehp_box, explain_hero_kpi("EFF. HP", eval));
+    container.append(&ehp_box);
 
     // 3. Worst Max Hit KPI
     let wm_diff = d.new_worst_max_hit - d.old_worst_max_hit;
@@ -89,7 +109,7 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation) {
     } else {
         ""
     };
-    container.append(&make_kpi(
+    let max_box = make_kpi(
         "MAX HIT",
         &fmt_diff(wm_diff, "", None),
         &format!(
@@ -99,7 +119,9 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation) {
         ),
         wm_tone,
         false,
-    ));
+    );
+    tips.attach(&max_box, explain_hero_kpi("MAX HIT", eval));
+    container.append(&max_box);
 
     // 4. Resists / Spirit KPI (accurate old_cap vs new_cap resist uncap check)
     let res_sum = d.fire_res + d.cold_res + d.light_res + d.chaos_res;
@@ -149,34 +171,45 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation) {
             tone,
         )
     };
-    container.append(&make_kpi(r_lbl, &r_val, &r_sub, r_tone, false));
+    let res_box = make_kpi(r_lbl, &r_val, &r_sub, r_tone, false);
+    tips.attach(&res_box, explain_hero_kpi(r_lbl, eval));
+    container.append(&res_box);
 }
 
-pub(crate) fn build_waystone_kpis(container: &GtkBox, ws: &WaystoneReport) {
+pub(crate) fn build_waystone_kpis(container: &GtkBox, ws: &WaystoneReport, tips: &TooltipManager) {
     let bricks = ws.mods.iter().filter(|m| m.severity == "brick").count();
     let warns = ws.mods.iter().filter(|m| m.severity == "warn").count();
 
-    container.append(&make_kpi(
+    let tier_b = make_kpi(
         "TIER",
         &format!("T{}", ws.tier),
         &format!("Area Lv {}", ws.area_level),
         "",
         true,
-    ));
-    container.append(&make_kpi(
+    );
+    tips.attach(&tier_b, explain_waystone_kpi("TIER", ws));
+    container.append(&tier_b);
+
+    let rar_b = make_kpi(
         "ITEM RARITY",
         &format!("+{}%", ws.item_rarity_pct),
         &format!("Drop +{}%", ws.waystone_drop_pct),
         if ws.item_rarity_pct >= 80 { "pos" } else { "" },
         false,
-    ));
-    container.append(&make_kpi(
+    );
+    tips.attach(&rar_b, explain_waystone_kpi("ITEM RARITY", ws));
+    container.append(&rar_b);
+
+    let pack_b = make_kpi(
         "PACK SIZE",
         &format!("+{}%", ws.pack_size_pct),
         "monster packs",
         if ws.pack_size_pct >= 25 { "pos" } else { "" },
         false,
-    ));
+    );
+    tips.attach(&pack_b, explain_waystone_kpi("PACK SIZE", ws));
+    container.append(&pack_b);
+
     let (bw_sub, bw_tone) = if bricks > 0 {
         ("brick mods", "neg")
     } else if warns > 0 {
@@ -184,16 +217,24 @@ pub(crate) fn build_waystone_kpis(container: &GtkBox, ws: &WaystoneReport) {
     } else {
         ("clean map", "pos")
     };
-    container.append(&make_kpi(
+    let bw_b = make_kpi(
         "BRICKS / WARNS",
         &format!("{bricks} / {warns}"),
         bw_sub,
         bw_tone,
         false,
-    ));
+    );
+    tips.attach(&bw_b, explain_waystone_kpi("BRICKS / WARNS", ws));
+    container.append(&bw_b);
 }
 
-fn append_affix_rows(abox: &GtkBox, affixes: &[RankedAffix], limit: Option<usize>) {
+fn append_affix_rows(
+    abox: &GtkBox,
+    affixes: &[RankedAffix],
+    limit: Option<usize>,
+    slot_hint: Option<&str>,
+    tips: &TooltipManager,
+) {
     let iter_len = limit.map_or(affixes.len(), |n| n.min(affixes.len()));
     for af in &affixes[..iter_len] {
         let tier_cls = format!("tier-{}", af.tier);
@@ -250,6 +291,7 @@ fn append_affix_rows(abox: &GtkBox, affixes: &[RankedAffix], limit: Option<usize
             tag_l.set_valign(Align::Center);
             row_w.append(&tag_l);
         }
+        tips.attach(&row_w, explain_affix(af, slot_hint));
         abox.append(&row_w);
     }
 }
@@ -280,13 +322,11 @@ fn format_meta_demand_header(demand: &ItemDemandReport) -> String {
         .matching_build_count
         .max(demand.matches.len());
     let b_word = if count == 1 { "Build" } else { "Builds" };
-    if demand.features.primary_role.is_empty() {
+    let role = demand.features.primary_role.trim();
+    if role.is_empty() {
         format!("{pct_s} Ladder · {count} {b_word}")
     } else {
-        format!(
-            "{pct_s} Ladder · {count} {b_word} · {}",
-            demand.features.primary_role
-        )
+        format!("{pct_s} Ladder · {count} {b_word} · {role}")
     }
 }
 
@@ -329,35 +369,12 @@ fn format_weapon_set_role(role: &str) -> String {
         .join(" ")
 }
 
-fn build_meta_demand_tooltip(demand: &ItemDemandReport) -> String {
-    let mut lines = vec![format!(
-        "Cross-build meta demand ({} ladder, role: {})",
-        format_meta_share_pct(demand.features.meta_demand_share * 100.0),
-        demand.features.primary_role
-    )];
-    for m in demand.matches.iter().take(4) {
-        let affixes: Vec<&str> = m
-            .matched_affixes
-            .iter()
-            .take(4)
-            .map(|a| {
-                a.strip_prefix("Unique: ")
-                    .unwrap_or_else(|| human_affix_label(a))
-            })
-            .collect();
-        lines.push(format!(
-            "• {} ({}, {:.1}% meta) — {:.0}% fit [{}]",
-            m.archetype_name,
-            m.ascendancy,
-            m.meta_share_pct,
-            m.fit_score * 100.0,
-            affixes.join(", ")
-        ));
-    }
-    lines.join("\n")
-}
-
-pub(crate) fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, decision: &str) {
+pub(crate) fn build_meta_demand_strip(
+    body: &GtkBox,
+    demand: &ItemDemandReport,
+    decision: &str,
+    tips: &TooltipManager,
+) {
     let is_enabler = demand.features.combo_enabler_score >= 0.72;
     let cross_build_callout = matches!(decision, "bad" | "unusable")
         && (is_enabler || demand.features.meta_demand_share >= 0.15);
@@ -368,11 +385,7 @@ pub(crate) fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, 
         box_w.add_css_class("meta-enabler");
     }
 
-    let mut tip = build_meta_demand_tooltip(demand);
-    if cross_build_callout {
-        tip.push_str("\nNot an upgrade for your build, but sought by other meta builds!");
-    }
-    box_w.set_tooltip_text(Some(&tip));
+    tips.attach(&box_w, explain_meta_demand(demand, cross_build_callout));
 
     let hdr = GtkBox::new(Orientation::Horizontal, 6);
     let pill = Label::new(Some(if is_enabler {
@@ -441,6 +454,8 @@ pub(crate) fn build_summary_body(
     sell_hint: Option<&str>,
     compact: bool,
     ui: OverlayUi,
+    tips: &TooltipManager,
+    scale: f64,
 ) {
     // 1. One-line takeaway (the headline advice)
     if let Some(first) = eval.advice.first() {
@@ -449,6 +464,16 @@ pub(crate) fn build_summary_body(
         l.set_wrap(true);
         l.set_max_width_chars(64);
         l.add_css_class("takeaway");
+        tips.attach(
+            &l,
+            RichTooltip::new(
+                "PoB 2 Takeaway",
+                "build",
+                "Headline recommendation synthesized from simulating this exact swap on your active character.",
+            )
+            .section("Summary", first)
+            .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
+        );
         body.append(&l);
     }
 
@@ -475,12 +500,7 @@ pub(crate) fn build_summary_body(
             let chip = Label::new(Some(&format!("{name} {}", ax.symbol)));
             chip.add_css_class("axis-chip");
             chip.add_css_class(axis_cls(&ax.symbol));
-            chip.set_tooltip_text(Some(&format!(
-                "{name} ({}, {}): {}",
-                ax.grade,
-                fmt_signed(ax.score, 1, 0.05, ""),
-                ax.summary
-            )));
+            tips.attach(&chip, explain_axis_chip(name, &ax.grade, ax.score, &ax.summary));
             arow.append(&chip);
         }
 
@@ -498,10 +518,18 @@ pub(crate) fn build_summary_body(
             ml.add_css_class("axis-meta");
             ml.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             ml.set_max_width_chars(30);
-            ml.set_tooltip_text(Some(&format!(
-                "Build archetype: {} | Slot leverage: {:.0}% | Weakest vector: {}",
-                tr.archetype, tr.slot_leverage_pct, tr.weakest_vector
-            )));
+            tips.attach(
+                &ml,
+                RichTooltip::new(
+                    "Build Profile & Weakest Vector",
+                    "defense",
+                    format!(
+                        "Evaluating as a **{}** build (this slot carries {:.0}% weight). Your current [[weakest_vector]] is **{}**.",
+                        tr.archetype, tr.slot_leverage_pct, tr.weakest_vector
+                    ),
+                )
+                .keywords(&["weakest_vector", "max_hit", "verdict_tiers"]),
+            );
             arow.append(&ml);
         }
         astrip.append(&arow);
@@ -514,9 +542,16 @@ pub(crate) fn build_summary_body(
             fl.set_xalign(0.0);
             fl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             fl.set_max_width_chars(58);
-            if let Some(f) = eval.upgrade_focus.as_ref() {
-                fl.set_tooltip_text(Some(&f.summary));
-            }
+            let focus_summary = eval
+                .upgrade_focus
+                .as_ref()
+                .map(|f| f.summary.as_str())
+                .unwrap_or("Highlights the primary axis where this upgrade moves the needle most.");
+            tips.attach(
+                &fl,
+                RichTooltip::new("Upgrade Focus", "build", focus_summary)
+                    .keywords(&["mapping_axis", "bossing_axis", "tankiness_axis"]),
+            );
             astrip.append(&fl);
         }
 
@@ -524,6 +559,9 @@ pub(crate) fn build_summary_body(
             let mw = Label::new(Some("⚠ Mana loop deficit: skill mana cost exceeds regen+leech"));
             mw.add_css_class("axis-mana-warn");
             mw.set_xalign(0.0);
+            if let Some(t) = glossary_tooltip("mana_loop") {
+                tips.attach(&mw, t);
+            }
             astrip.append(&mw);
         }
         body.append(&astrip);
@@ -535,7 +573,11 @@ pub(crate) fn build_summary_body(
         fl.set_xalign(0.0);
         fl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         fl.set_max_width_chars(58);
-        fl.set_tooltip_text(Some(&f.summary));
+        tips.attach(
+            &fl,
+            RichTooltip::new("Upgrade Focus", "build", &f.summary)
+                .keywords(&["mapping_axis", "bossing_axis", "tankiness_axis"]),
+        );
         body.append(&fl);
     }
 
@@ -569,6 +611,17 @@ pub(crate) fn build_summary_body(
         pl.set_max_width_chars(62);
         pl.add_css_class("potential-text");
         pbox.append(&pl);
+        tips.attach(
+            &pbox,
+            RichTooltip::new(
+                format!("Crafted Potential ({})", pot.label),
+                "mechanic",
+                "Simulated character power AFTER adding [[quality|20% Quality]] and slotting [[sockets_runes|Iron Runes]] into empty sockets ([[item_potential]]).",
+            )
+            .badge(parts.join(" · "))
+            .note("Prevents vendoring a raw Q0 drop that actually beats your already-upgraded equipped item!")
+            .keywords(&["item_potential", "quality", "sockets_runes"]),
+        );
         body.append(&pbox);
     }
 
@@ -597,18 +650,32 @@ pub(crate) fn build_summary_body(
         let sbox = GtkBox::new(Orientation::Horizontal, 6);
         sbox.add_css_class("price-sell-box");
         sbox.add_css_class("price-plate");
+        let mut sell_tip = RichTooltip::new(
+            format!("SELL! Callout ({val_str})"),
+            "pricing",
+            "This item is NOT an upgrade for your character, but its [[fair_value]] beats your wealth-calibrated [[sell_callout|SELL! threshold]] — list it on Trade instead of vendoring!",
+        )
+        .keywords(&["sell_callout", "sell_strictness", "fair_value", "meta_demand"]);
         if let Some(h) = sell_hint.filter(|s| !s.is_empty()) {
-            sbox.set_tooltip_text(Some(h));
+            sell_tip = sell_tip.section("Your Wealth Calibration", h);
+        }
+        if has_warn {
+            sell_tip = sell_tip.note("⚠ Suspected [[price_fixer]] bait was stripped from the floor when computing this estimate.");
         }
 
-        let orb = currency_orb_widget(p.fair_ex, p.divine_ex_rate, 20);
+        // Attach SELL! tooltip to left orb+label box (sibling of inspect_btn) so moving off
+        // inspect_btn onto the banner re-triggers cleanly instead of dropping hover.
+        let sell_left = GtkBox::new(Orientation::Horizontal, 6);
+        sell_left.set_hexpand(true);
+        tips.attach(&sell_left, sell_tip);
+
+        let orb = currency_orb_widget(p.fair_ex, p.divine_ex_rate, scale_px(20, scale, 14));
         orb.set_valign(Align::Center);
-        sbox.append(&orb);
+        sell_left.append(&orb);
         if has_warn {
-            let w = icon_widget(ICON_FIXER_WARN, 13);
+            let w = icon_widget(ICON_FIXER_WARN, scale_px(13, scale, 10));
             w.set_valign(Align::Center);
-            w.set_tooltip_text(Some("Suspected price-fixer listings were filtered"));
-            sbox.append(&w);
+            sell_left.append(&w);
         }
 
         let sl = Label::new(Some(&format!("SELL! Worth {val_str} — don't vendor")));
@@ -617,13 +684,22 @@ pub(crate) fn build_summary_body(
         sl.set_wrap(true);
         sl.set_max_width_chars(48);
         sl.add_css_class("price-sell-text");
-        sbox.append(&sl);
+        sell_left.append(&sl);
+        sbox.append(&sell_left);
 
-        let inspect_btn = icon_button(ICON_PRICE, 12, "Price →");
+        let inspect_btn = icon_button(ICON_PRICE, scale_px(12, scale, 10), "Price →");
         inspect_btn.add_css_class("hdr-btn");
         inspect_btn.add_css_class("price-sell-btn");
         inspect_btn.set_valign(Align::Center);
-        inspect_btn.set_tooltip_text(Some("Pin HUD and inspect market comps & filters"));
+        tips.attach(
+            &inspect_btn,
+            RichTooltip::new(
+                "Inspect Market Comps",
+                "control",
+                "Pins the HUD open and switches straight to the Price tab so you can inspect the [[histogram]], filters, and live listings.",
+            )
+            .keywords(&["hud_pin", "fair_value"]),
+        );
         inspect_btn.connect_clicked(move |_| ui.open_price_tab_pinned());
         sbox.append(&inspect_btn);
 
@@ -637,7 +713,7 @@ pub(crate) fn build_summary_body(
     // 3. Key changes: 2-column, max 6, colored by direction only
     let changes = key_changes(&eval.deltas);
     if !changes.is_empty() {
-        body.append(&section_header("KEY CHANGES"));
+        body.append(&section_header_with_tip("KEY CHANGES", tips));
         let g = Grid::new();
         g.set_column_homogeneous(true);
         g.set_column_spacing(18);
@@ -654,6 +730,7 @@ pub(crate) fn build_summary_body(
             v.add_css_class(tone);
             pair.append(&n);
             pair.append(&v);
+            tips.attach(&pair, explain_stat_metric(name, None, Some(val)));
             g.attach(&pair, (i % 2) as i32, (i / 2) as i32, 1, 1);
         }
         body.append(&g);
@@ -661,14 +738,23 @@ pub(crate) fn build_summary_body(
 
     // 4. Affixes ranked by importance (PoE rarity language)
     if !eval.ranked_affixes.is_empty() {
-        body.append(&section_header("AFFIXES  ·  BY IMPORTANCE"));
+        body.append(&section_header_with_tip("AFFIXES  ·  BY IMPORTANCE", tips));
         let abox = GtkBox::new(Orientation::Vertical, 1);
-        append_affix_rows(&abox, &eval.ranked_affixes, Some(9));
+        append_affix_rows(&abox, &eval.ranked_affixes, Some(9), Some(&eval.slot), tips);
         if eval.ranked_affixes.len() > 9 {
             let more = eval.ranked_affixes.len() - 9;
             let ml = Label::new(Some(&format!("+{more} more affixes in Breakdown")));
             ml.set_xalign(0.0);
             ml.add_css_class("affix-more");
+            tips.attach(
+                &ml,
+                RichTooltip::new(
+                    "Additional Lower-Priority Mods",
+                    "modifier",
+                    "Lower-priority mods are hidden from the Summary card to keep loot decisions fast. Open Breakdown or Full PoB to inspect every modifier on this item.",
+                )
+                .keywords(&["prefix", "suffix", "mod_tier"]),
+            );
             abox.append(&ml);
         }
         body.append(&abox);
@@ -676,7 +762,7 @@ pub(crate) fn build_summary_body(
 
     // 4b. Cross-Build Meta Demand Strip (highlights combo-enablers & multi-build buyers)
     if let Some(demand) = item_demand.filter(|d| should_show_meta_demand(d)) {
-        build_meta_demand_strip(body, demand, eval.decision.as_str());
+        build_meta_demand_strip(body, demand, eval.decision.as_str(), tips);
     }
 
     // 5. Guide fit (single line)
@@ -697,17 +783,29 @@ pub(crate) fn build_summary_body(
         txt.add_css_class("advice-text");
         gbox.append(&badge);
         gbox.append(&txt);
+        tips.attach(&gbox, explain_guide_match(gm, &eval.slot));
         body.append(&gbox);
     }
 }
 
-pub(crate) fn build_waystone_body(body: &GtkBox, ws: &WaystoneReport, compact: bool) {
+pub(crate) fn build_waystone_body(
+    body: &GtkBox,
+    ws: &WaystoneReport,
+    compact: bool,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
     if !ws.summary.is_empty() {
         let l = Label::new(Some(&format!("›  {}", ws.summary)));
         l.set_xalign(0.0);
         l.set_wrap(true);
         l.set_max_width_chars(64);
         l.add_css_class("takeaway");
+        tips.attach(
+            &l,
+            RichTooltip::new("Waystone Summary", "waystone", &ws.summary)
+                .keywords(&["waystone", "max_hit"]),
+        );
         body.append(&l);
     }
     if compact {
@@ -715,7 +813,7 @@ pub(crate) fn build_waystone_body(body: &GtkBox, ws: &WaystoneReport, compact: b
     }
 
     let inner = GtkBox::new(Orientation::Vertical, 3);
-    inner.append(&section_header("WAYSTONE MODS  ·  RISK ANALYSIS"));
+    inner.append(&section_header_with_tip("WAYSTONE MODS  ·  RISK ANALYSIS", tips));
 
     if ws.mods.is_empty() {
         let l = Label::new(Some("No explicit mods on this waystone."));
@@ -790,25 +888,32 @@ pub(crate) fn build_waystone_body(body: &GtkBox, ws: &WaystoneReport, compact: b
                 row.append(&text_col);
             }
 
+            tips.attach(&row, explain_waystone_mod(m));
             mbox.append(&row);
         }
         inner.append(&mbox);
     }
 
-    wrap_scroll(body, &inner);
+    wrap_scroll_scaled(body, &inner, scroll_max_h);
 }
 
-pub(crate) fn build_breakdown_body(body: &GtkBox, res: &ComparisonResult, eval: &SlotEvaluation) {
+pub(crate) fn build_breakdown_body(
+    body: &GtkBox,
+    res: &ComparisonResult,
+    eval: &SlotEvaluation,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
     let inner = GtkBox::new(Orientation::Vertical, 3);
-    build_breakdown_tables(&inner, res, eval);
+    build_breakdown_tables(&inner, res, eval, tips);
     if !eval.ranked_affixes.is_empty() {
-        inner.append(&section_header("ALL AFFIXES"));
+        inner.append(&section_header_with_tip("ALL AFFIXES", tips));
         let abox = GtkBox::new(Orientation::Vertical, 1);
-        append_affix_rows(&abox, &eval.ranked_affixes, None);
+        append_affix_rows(&abox, &eval.ranked_affixes, None, Some(&eval.slot), tips);
         inner.append(&abox);
     }
     if !eval.advice.is_empty() {
-        inner.append(&section_header("NOTES"));
+        inner.append(&section_header_with_tip("NOTES", tips));
         let abox = GtkBox::new(Orientation::Vertical, 2);
         abox.add_css_class("advice-box");
         for tip in &eval.advice {
@@ -817,23 +922,38 @@ pub(crate) fn build_breakdown_body(body: &GtkBox, res: &ComparisonResult, eval: 
             l.set_wrap(true);
             l.set_max_width_chars(64);
             l.add_css_class("advice-text");
+            tips.attach(
+                &l,
+                RichTooltip::new(
+                    "PoB 2 Evaluation Note",
+                    "build",
+                    "Takeaway generated from simulating this item swap against your active Path of Building 2 character.",
+                )
+                .section("Note", tip)
+                .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
+            );
             abox.append(&l);
         }
         inner.append(&abox);
     }
-    wrap_scroll(body, &inner);
+    wrap_scroll_scaled(body, &inner, scroll_max_h);
 }
 
-fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEvaluation) {
+fn build_breakdown_tables(
+    body: &GtkBox,
+    res: &ComparisonResult,
+    eval: &SlotEvaluation,
+    tips: &TooltipManager,
+) {
     let d = &eval.deltas;
 
     // Skills & Combo Table
     if !eval.skills.is_empty() {
-        body.append(&section_header("SKILLS & COMBO DPS"));
+        body.append(&section_header_with_tip("SKILLS & COMBO DPS", tips));
 
         let box_w = GtkBox::new(Orientation::Vertical, 0);
         box_w.add_css_class("table-box");
-        let g = new_table_grid();
+        let g = new_table_grid(tips);
         let mut row = 1;
 
         for sk in eval.skills.iter().take(5) {
@@ -853,7 +973,7 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
             } else {
                 diff_cls(sk.dps_delta, 0.05)
             };
-            add_table_row(
+            let cells = add_table_row(
                 &g,
                 row,
                 &label,
@@ -863,6 +983,7 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
                 &d_txt,
                 d_cls,
             );
+            attach_row_tooltip(cells, tips, explain_skill_row(sk));
             row += 1;
 
             // Show significant DoT (Ignite / Bleed / Poison) sub-row
@@ -870,44 +991,52 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
                 && (sk.new_dot_dps - sk.base_dot_dps).abs() >= 1.0
             {
                 let dot_d = sk.new_dot_dps - sk.base_dot_dps;
-                add_table_row(
+                let b_s = fmt_num(sk.base_dot_dps);
+                let n_s = fmt_num(sk.new_dot_dps);
+                let cells = add_table_row(
                     &g,
                     row,
                     "  ↳ DoT / Ailment",
                     "",
-                    &fmt_num(sk.base_dot_dps),
-                    &fmt_num(sk.new_dot_dps),
+                    &b_s,
+                    &n_s,
                     &fmt_diff(dot_d, "", None),
                     diff_cls(dot_d, 0.5),
                 );
+                attach_row_tooltip(cells, tips, explain_stat_metric("DoT / Ailment", Some(&b_s), Some(&n_s)));
                 row += 1;
             }
         }
 
         if eval.skills.len() > 1 && (d.rotation_old_dps > 0.0 || d.rotation_new_dps > 0.0) {
-            add_table_row(
+            let b_s = fmt_num(d.rotation_old_dps);
+            let n_s = fmt_num(d.rotation_new_dps);
+            let cells = add_table_row(
                 &g,
                 row,
                 "Σ Combo Total",
                 "combo-row",
-                &fmt_num(d.rotation_old_dps),
-                &fmt_num(d.rotation_new_dps),
+                &b_s,
+                &n_s,
                 &fmt_diff(d.rotation_dps_delta, "", Some(d.rotation_dps_pct)),
                 diff_cls(d.rotation_dps_delta, 0.05),
             );
+            attach_row_tooltip(cells, tips, explain_stat_metric("Combo Total DPS", Some(&b_s), Some(&n_s)));
             row += 1;
         }
 
         // Key offensive secondary changes
         let hit_d = d.new_hit_chance - d.old_hit_chance;
         if hit_d.abs() >= 0.5 || (d.old_hit_chance > 0.0 && d.old_hit_chance < 85.0) {
-            add_table_row(
+            let b_s = format!("{:.0}%", d.old_hit_chance);
+            let n_s = format!("{:.0}%", d.new_hit_chance);
+            let cells = add_table_row(
                 &g,
                 row,
                 "Hit Chance",
                 "",
-                &format!("{:.0}%", d.old_hit_chance),
-                &format!("{:.0}%", d.new_hit_chance),
+                &b_s,
+                &n_s,
                 &fmt_diff(hit_d, "%", None),
                 if hit_d < -0.5 {
                     "diff-neg"
@@ -917,48 +1046,58 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
                     diff_cls(hit_d, 0.5)
                 },
             );
+            attach_row_tooltip(cells, tips, explain_stat_metric("Hit Chance", Some(&b_s), Some(&n_s)));
             row += 1;
         }
         let spd_d = d.new_speed - d.old_speed;
         if spd_d.abs() >= 0.02 {
-            add_table_row(
+            let b_s = format!("{:.2}/s", d.old_speed);
+            let n_s = format!("{:.2}/s", d.new_speed);
+            let cells = add_table_row(
                 &g,
                 row,
                 "Attack / Cast Rate",
                 "",
-                &format!("{:.2}/s", d.old_speed),
-                &format!("{:.2}/s", d.new_speed),
+                &b_s,
+                &n_s,
                 &fmt_signed(spd_d, 2, 0.005, "/s"),
                 diff_cls(spd_d, 0.01),
             );
+            attach_row_tooltip(cells, tips, explain_stat_metric("Attack / Cast Rate", Some(&b_s), Some(&n_s)));
             row += 1;
         }
         let crit_d = d.new_crit - d.old_crit;
         if crit_d.abs() >= 0.2 {
-            add_table_row(
+            let b_s = format!("{:.1}%", d.old_crit);
+            let n_s = format!("{:.1}%", d.new_crit);
+            let cells = add_table_row(
                 &g,
                 row,
                 "Crit Chance",
                 "",
-                &format!("{:.1}%", d.old_crit),
-                &format!("{:.1}%", d.new_crit),
+                &b_s,
+                &n_s,
                 &fmt_signed(crit_d, 1, 0.05, "%"),
                 diff_cls(crit_d, 0.1),
             );
+            attach_row_tooltip(cells, tips, explain_stat_metric("Crit Chance", Some(&b_s), Some(&n_s)));
             row += 1;
         }
         let cm_d = d.new_crit_multi - d.old_crit_multi;
         if cm_d.abs() >= 1.0 {
-            add_table_row(
+            let b_s = format!("{:.0}%", d.old_crit_multi);
+            let n_s = format!("{:.0}%", d.new_crit_multi);
+            let cells = add_table_row(
                 &g,
                 row,
                 "Crit Damage",
                 "",
-                &format!("{:.0}%", d.old_crit_multi),
-                &format!("{:.0}%", d.new_crit_multi),
+                &b_s,
+                &n_s,
                 &fmt_signed(cm_d, 0, 0.5, "%"),
                 diff_cls(cm_d, 0.5),
             );
+            attach_row_tooltip(cells, tips, explain_stat_metric("Crit Damage", Some(&b_s), Some(&n_s)));
         }
 
         box_w.append(&g);
@@ -966,162 +1105,138 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
     }
 
     // Defenses, Resists & Pinned Build Stats Table
-    body.append(&section_header("DEFENSES, RESISTS & KEY STATS"));
+    body.append(&section_header_with_tip("DEFENSES, RESISTS & KEY STATS", tips));
 
     let dbox = GtkBox::new(Orientation::Vertical, 0);
     dbox.add_css_class("table-box");
-    let dg = new_table_grid();
+    let dg = new_table_grid(tips);
     let mut r = 1;
 
     let pinned = &res.pinned_stats;
     let is_pinned = |k: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(k));
 
+    let mut add_def_row = |lbl: &str, name_cls: &str, now_s: String, new_s: String, diff_s: String, diff_c: &str| {
+        let cells = add_table_row(&dg, r, lbl, name_cls, &now_s, &new_s, &diff_s, diff_c);
+        attach_row_tooltip(cells, tips, explain_stat_metric(lbl, Some(&now_s), Some(&new_s)));
+        r += 1;
+    };
+
     // Life (Core Rare Gold)
-    add_table_row(
-        &dg,
-        r,
+    add_def_row(
         "Max Life",
         if d.life.abs() >= 30.0 { "poe-unique" } else { "poe-rare" },
-        &fmt_num(d.old_life),
-        &fmt_num(d.new_life),
-        &fmt_diff(d.life, "", None),
+        fmt_num(d.old_life),
+        fmt_num(d.new_life),
+        fmt_diff(d.life, "", None),
         diff_cls(d.life, 0.5),
     );
-    r += 1;
 
     if d.es.abs() >= 1.0 || d.new_es > 0.0 || is_pinned("es") {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Energy Shield",
             if is_pinned("es") { "poe-unique" } else { "poe-rare" },
-            &fmt_num(d.old_es),
-            &fmt_num(d.new_es),
-            &fmt_diff(d.es, "", None),
+            fmt_num(d.old_es),
+            fmt_num(d.new_es),
+            fmt_diff(d.es, "", None),
             diff_cls(d.es, 0.5),
         );
-        r += 1;
     }
 
     if d.spirit.abs() >= 1.0 || (is_pinned("spirit") && d.new_spirit > 0.0) {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Spirit (Unres)",
             if is_pinned("spirit") || d.spirit.abs() >= 20.0 {
                 "poe-unique"
             } else {
                 "poe-rare"
             },
-            &format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
-            &format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
-            &fmt_diff(d.spirit, "", None),
+            format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
+            format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
+            fmt_diff(d.spirit, "", None),
             if d.new_spirit_unreserved < 0.0 {
                 "diff-neg"
             } else {
                 diff_cls(d.spirit, 0.5)
             },
         );
-        r += 1;
     }
 
     // Phys & Ele Max Hits
     let pm_d = d.new_phys_max - d.old_phys_max;
     if pm_d.abs() >= 1.0 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Phys Max Hit",
             "poe-rare",
-            &fmt_num(d.old_phys_max),
-            &fmt_num(d.new_phys_max),
-            &fmt_diff(pm_d, "", None),
+            fmt_num(d.old_phys_max),
+            fmt_num(d.new_phys_max),
+            fmt_diff(pm_d, "", None),
             diff_cls(pm_d, 0.5),
         );
-        r += 1;
     }
     let em_d = d.new_ele_max - d.old_ele_max;
     if em_d.abs() >= 1.0 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Ele Max Hit (min)",
             "poe-rare",
-            &fmt_num(d.old_ele_max),
-            &fmt_num(d.new_ele_max),
-            &fmt_diff(em_d, "", None),
+            fmt_num(d.old_ele_max),
+            fmt_num(d.new_ele_max),
+            fmt_diff(em_d, "", None),
             diff_cls(em_d, 0.5),
         );
-        r += 1;
     }
 
     // Armour & Armour-vs-Ele
     if d.armour.abs() >= 1.0 || is_pinned("armour") {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Armour (PDR)",
             if is_pinned("armour") { "poe-unique" } else { "poe-rare" },
-            &format!("{} ({:.0}%)", fmt_num(d.old_armour), d.old_pdr),
-            &format!("{} ({:.0}%)", fmt_num(d.new_armour), d.new_pdr),
-            &fmt_diff(d.armour, "", None),
+            format!("{} ({:.0}%)", fmt_num(d.old_armour), d.old_pdr),
+            format!("{} ({:.0}%)", fmt_num(d.new_armour), d.new_pdr),
+            fmt_diff(d.armour, "", None),
             diff_cls(d.armour, 0.5),
         );
-        r += 1;
     }
     let ea_d = d.new_ele_armour - d.old_ele_armour;
     if ea_d.abs() >= 1.0 || (is_pinned("ele_armour") && d.new_ele_armour > 0.0) {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Armour vs Ele",
             "poe-unique",
-            &fmt_num(d.old_ele_armour),
-            &fmt_num(d.new_ele_armour),
-            &fmt_diff(ea_d, "", None),
+            fmt_num(d.old_ele_armour),
+            fmt_num(d.new_ele_armour),
+            fmt_diff(ea_d, "", None),
             diff_cls(ea_d, 0.5),
         );
-        r += 1;
     }
     if d.evasion.abs() >= 1.0 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Evasion",
             "poe-magic",
-            &fmt_num(d.old_evasion),
-            &fmt_num(d.new_evasion),
-            &fmt_diff(d.evasion, "", None),
+            fmt_num(d.old_evasion),
+            fmt_num(d.new_evasion),
+            fmt_diff(d.evasion, "", None),
             diff_cls(d.evasion, 0.5),
         );
-        r += 1;
     }
     if d.block.abs() >= 0.5 || (is_pinned("block") && d.new_block > 0.0) {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Block Chance",
             if is_pinned("block") { "poe-unique" } else { "poe-rare" },
-            &format!("{:.0}%", d.old_block),
-            &format!("{:.0}%", d.new_block),
-            &fmt_diff(d.block, "%", None),
+            format!("{:.0}%", d.old_block),
+            format!("{:.0}%", d.new_block),
+            fmt_diff(d.block, "%", None),
             diff_cls(d.block, 0.5),
         );
-        r += 1;
     }
     let def_d = d.new_deflect_chance - d.old_deflect_chance;
     if def_d.abs() >= 0.5 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Deflect Chance",
             "poe-magic",
-            &format!("{:.0}%", d.old_deflect_chance),
-            &format!("{:.0}%", d.new_deflect_chance),
-            &fmt_diff(def_d, "%", None),
+            format!("{:.0}%", d.old_deflect_chance),
+            format!("{:.0}%", d.new_deflect_chance),
+            fmt_diff(def_d, "%", None),
             diff_cls(def_d, 0.5),
         );
-        r += 1;
     }
 
     // Resistances that changed (with overcap & accurate old_cap vs new_cap check)
@@ -1144,98 +1259,80 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
             } else {
                 fmt_diff(dv, "%", None)
             };
-            add_table_row(
-                &dg,
-                r,
+            add_def_row(
                 lbl,
                 if drops || (ov < old_cap && dv >= 20.0) {
                     "poe-unique"
                 } else {
                     "poe-rare"
                 },
-                &format!("{ov:.0}%"),
-                &new_s,
-                &diff_s,
+                format!("{ov:.0}%"),
+                new_s,
+                diff_s,
                 if drops { "diff-warn" } else { diff_cls(dv, 0.5) },
             );
-            r += 1;
         }
     }
 
     // Move Speed / Light Radius / Rarity
     if d.move_speed_pct.abs() >= 0.5 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Move Speed",
             "poe-unique",
-            &fmt_signed(d.old_ms_pct, 0, 0.5, "%"),
-            &fmt_signed(d.new_ms_pct, 0, 0.5, "%"),
-            &fmt_diff(d.move_speed_pct, "%", None),
+            fmt_signed(d.old_ms_pct, 0, 0.5, "%"),
+            fmt_signed(d.new_ms_pct, 0, 0.5, "%"),
+            fmt_diff(d.move_speed_pct, "%", None),
             diff_cls(d.move_speed_pct, 0.5),
         );
-        r += 1;
     }
     if d.light_radius_pct.abs() >= 0.5 || is_pinned("light_radius") {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Light Radius",
             if is_pinned("light_radius") {
                 "poe-unique"
             } else {
                 "poe-magic"
             },
-            &format!("{:.0}%", d.old_light_radius_pct),
-            &format!("{:.0}%", d.new_light_radius_pct),
-            &fmt_diff(d.light_radius_pct, "%", None),
+            format!("{:.0}%", d.old_light_radius_pct),
+            format!("{:.0}%", d.new_light_radius_pct),
+            fmt_diff(d.light_radius_pct, "%", None),
             diff_cls(d.light_radius_pct, 0.5),
         );
-        r += 1;
     }
     let rar_d = d.new_rarity_pct - d.old_rarity_pct;
     if rar_d.abs() >= 1.0 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Item Rarity",
             "poe-rare",
-            &format!("{:.0}%", d.old_rarity_pct),
-            &format!("{:.0}%", d.new_rarity_pct),
-            &fmt_diff(rar_d, "%", None),
+            format!("{:.0}%", d.old_rarity_pct),
+            format!("{:.0}%", d.new_rarity_pct),
+            fmt_diff(rar_d, "%", None),
             diff_cls(rar_d, 0.5),
         );
-        r += 1;
     }
 
     // Sustain changes
     let lr_d = d.new_life_regen - d.old_life_regen;
     if lr_d.abs() >= 1.0 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Life Regen",
             "poe-magic",
-            &format!("{:.1}/s", d.old_life_regen),
-            &format!("{:.1}/s", d.new_life_regen),
-            &fmt_signed(lr_d, 1, 0.05, "/s"),
+            format!("{:.1}/s", d.old_life_regen),
+            format!("{:.1}/s", d.new_life_regen),
+            fmt_signed(lr_d, 1, 0.05, "/s"),
             diff_cls(lr_d, 0.5),
         );
-        r += 1;
     }
     let ll_d = d.new_life_leech - d.old_life_leech;
     if ll_d.abs() >= 1.0 {
-        add_table_row(
-            &dg,
-            r,
+        add_def_row(
             "Life Leech",
             "poe-magic",
-            &format!("{:.1}/s", d.old_life_leech),
-            &format!("{:.1}/s", d.new_life_leech),
-            &fmt_signed(ll_d, 1, 0.05, "/s"),
+            format!("{:.1}/s", d.old_life_leech),
+            format!("{:.1}/s", d.new_life_leech),
+            fmt_signed(ll_d, 1, 0.05, "/s"),
             diff_cls(ll_d, 0.5),
         );
-        r += 1;
     }
 
     // Attribute changes (highlight if breaking reqs!)
@@ -1251,17 +1348,14 @@ fn build_breakdown_tables(body: &GtkBox, res: &ComparisonResult, eval: &SlotEval
             } else {
                 fmt_diff(dv, "", None)
             };
-            add_table_row(
-                &dg,
-                r,
+            add_def_row(
                 lbl,
                 if breaks { "poe-unique" } else { "poe-magic" },
-                &format!("{ov:.0}"),
-                &format!("{nv:.0}"),
-                &diff_s,
+                format!("{ov:.0}"),
+                format!("{nv:.0}"),
+                diff_s,
                 if breaks { "diff-neg" } else { diff_cls(dv, 0.5) },
             );
-            r += 1;
         }
     }
 
@@ -1273,20 +1367,27 @@ fn add_pob_section(
     container: &GtkBox,
     title: &str,
     rows: Vec<(String, String, String, String, &'static str)>,
+    tips: &TooltipManager,
 ) {
-    container.append(&section_header(title));
+    container.append(&section_header_with_tip(title, tips));
 
     let box_w = GtkBox::new(Orientation::Vertical, 0);
     box_w.add_css_class("table-box");
-    let g = new_table_grid();
+    let g = new_table_grid(tips);
     for (i, (name, now_s, new_s, diff_s, cls)) in rows.into_iter().enumerate() {
-        add_table_row(&g, (i + 1) as i32, &name, "", &now_s, &new_s, &diff_s, cls);
+        let cells = add_table_row(&g, (i + 1) as i32, &name, "", &now_s, &new_s, &diff_s, cls);
+        attach_row_tooltip(cells, tips, explain_stat_metric(&name, Some(&now_s), Some(&new_s)));
     }
     box_w.append(&g);
     container.append(&box_w);
 }
 
-pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
+pub(crate) fn build_full_pob_body(
+    body: &GtkBox,
+    eval: &SlotEvaluation,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
     let d: &StatDeltas = &eval.deltas;
     let inner = GtkBox::new(Orientation::Vertical, 6);
 
@@ -1363,7 +1464,7 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             diff_cls(d.old_mana_cost - d.new_mana_cost, 0.5),
         ),
     ];
-    add_pob_section(&inner, "OFFENSE & SKILL MECHANICS", off_rows);
+    add_pob_section(&inner, "OFFENSE & SKILL MECHANICS", off_rows, tips);
 
     // 2. Pools & Resources
     let pool_rows = vec![
@@ -1400,7 +1501,7 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             },
         ),
     ];
-    add_pob_section(&inner, "POOLS & RESOURCES", pool_rows);
+    add_pob_section(&inner, "POOLS & RESOURCES", pool_rows, tips);
 
     // 3. Mitigation & All 5 Max Hits (handles ∞ EHP and CI ∞ Chaos Max Hit)
     let (ehp_diff_s, ehp_cls) = if d.new_ehp_inf && !d.old_ehp_inf {
@@ -1513,7 +1614,7 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             diff_cls(d.new_stun_thresh - d.old_stun_thresh, 0.5),
         ),
     ];
-    add_pob_section(&inner, "MITIGATION, MAX HITS & THRESHOLDS", def_rows);
+    add_pob_section(&inner, "MITIGATION, MAX HITS & THRESHOLDS", def_rows, tips);
 
     // 4. Resists & Sustain
     let res_rows = vec![
@@ -1583,7 +1684,7 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             ),
         ),
     ];
-    add_pob_section(&inner, "RESISTANCES (OVERCAP) & RECOVERY", res_rows);
+    add_pob_section(&inner, "RESISTANCES (OVERCAP) & RECOVERY", res_rows, tips);
 
     // 5. Attributes & Utility
     let util_rows = vec![
@@ -1649,16 +1750,21 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
             diff_cls(d.new_presence_m - d.old_presence_m, 0.1),
         ),
     ];
-    add_pob_section(&inner, "ATTRIBUTES & UTILITY", util_rows);
-    wrap_scroll(body, &inner);
+    add_pob_section(&inner, "ATTRIBUTES & UTILITY", util_rows, tips);
+    wrap_scroll_scaled(body, &inner, scroll_max_h);
 }
 
-fn append_optimization_tip_group(inner: &GtkBox, title: &str, tips: &[OptimizationTip]) {
-    if tips.is_empty() {
+fn append_optimization_tip_group(
+    inner: &GtkBox,
+    title: &str,
+    tips_list: &[OptimizationTip],
+    tips: &TooltipManager,
+) {
+    if tips_list.is_empty() {
         return;
     }
-    inner.append(&section_header(title));
-    let mut ordered: Vec<&OptimizationTip> = tips.iter().collect();
+    inner.append(&section_header_with_tip(title, tips));
+    let mut ordered: Vec<&OptimizationTip> = tips_list.iter().collect();
     ordered.sort_by_key(|t| match t.severity.as_str() {
         "high" => 0,
         "medium" => 1,
@@ -1692,17 +1798,22 @@ fn append_optimization_tip_group(inner: &GtkBox, title: &str, tips: &[Optimizati
             dl.set_max_width_chars(54);
             row.append(&dl);
         }
+        tips.attach(&row, explain_opt_tip(tip));
         tbox.append(&row);
     }
     inner.append(&tbox);
 }
 
-fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
+fn build_archetype_section(
+    inner: &GtkBox,
+    rep: &BuildArchetypeReport,
+    tips: &TooltipManager,
+) -> bool {
     let Some(primary) = &rep.primary else {
         return false;
     };
 
-    inner.append(&section_header("DETECTED ARCHETYPE & COMBOS"));
+    inner.append(&section_header_with_tip("DETECTED ARCHETYPE & COMBOS", tips));
 
     // 1. Detected Archetype Banner
     let banner = GtkBox::new(Orientation::Vertical, 2);
@@ -1742,33 +1853,12 @@ fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
     sub_lbl.set_max_width_chars(60);
     banner.append(&sub_lbl);
 
-    let mut btip = Vec::new();
-    if !primary.matched_skills.is_empty() {
-        btip.push(format!("Matched skills: {}", primary.matched_skills.join(", ")));
-    }
-    if !primary.matched_uniques.is_empty() {
-        btip.push(format!("Key uniques: {}", primary.matched_uniques.join(", ")));
-    }
-    if !primary.matched_keystones.is_empty() {
-        btip.push(format!("Keystones: {}", primary.matched_keystones.join(", ")));
-    }
-    if rep.candidates.len() > 1 {
-        let alts: Vec<String> = rep
-            .candidates
-            .iter()
-            .skip(1)
-            .map(|c| format!("{} ({:.0}%)", c.name, c.confidence))
-            .collect();
-        btip.push(format!("Other candidates: {}", alts.join(" · ")));
-    }
-    if !btip.is_empty() {
-        banner.set_tooltip_text(Some(&btip.join("\n")));
-    }
+    tips.attach(&banner, explain_archetype_banner(rep));
     inner.append(&banner);
 
     // 2. Skill Combo Matrix
     if !rep.combos.is_empty() {
-        inner.append(&section_header("SKILL COMBO MATRIX"));
+        inner.append(&section_header_with_tip("SKILL COMBO MATRIX", tips));
         let cbox = GtkBox::new(Orientation::Vertical, 3);
         for combo in &rep.combos {
             let (st_txt, st_cls, card_cls) = match combo.state {
@@ -1833,6 +1923,7 @@ fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
                 mech.set_max_width_chars(60);
                 card.append(&mech);
             }
+            tips.attach(&card, explain_combo_card(combo));
             cbox.append(&card);
         }
         inner.append(&cbox);
@@ -1840,7 +1931,7 @@ fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
 
     // 3. Weapon Set 1 vs Set 2 Audit
     if let Some(wsa) = &rep.weapon_set_audit {
-        inner.append(&section_header("WEAPON SET 1 ↔ SET 2"));
+        inner.append(&section_header_with_tip("WEAPON SET 1 ↔ SET 2", tips));
         let wbox = GtkBox::new(Orientation::Vertical, 2);
         wbox.add_css_class("wset-card");
         if !wsa.swap_configured {
@@ -1883,13 +1974,14 @@ fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
             dl.set_max_width_chars(60);
             wbox.append(&dl);
         }
+        tips.attach(&wbox, explain_weapon_set_audit(wsa));
         inner.append(&wbox);
     }
 
     // 4. Stacked Optimization Tips (AoE Clear · Single-Target Boss · Defense / Sustain)
-    append_optimization_tip_group(inner, "AOE CLEAR OPTIMIZATION", &rep.aoe_clear_tips);
-    append_optimization_tip_group(inner, "SINGLE-TARGET BOSSING", &rep.single_target_tips);
-    append_optimization_tip_group(inner, "DEFENSE & SUSTAIN", &rep.defense_sustain_tips);
+    append_optimization_tip_group(inner, "AOE CLEAR OPTIMIZATION", &rep.aoe_clear_tips, tips);
+    append_optimization_tip_group(inner, "SINGLE-TARGET BOSSING", &rep.single_target_tips, tips);
+    append_optimization_tip_group(inner, "DEFENSE & SUSTAIN", &rep.defense_sustain_tips, tips);
 
     true
 }
@@ -1899,6 +1991,8 @@ pub(crate) fn build_guide_body(
     res: &ComparisonResult,
     eval: &SlotEvaluation,
     ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
 ) {
     let has_arch = res
         .archetype_report
@@ -1923,7 +2017,7 @@ pub(crate) fn build_guide_body(
     let showed_arch = res
         .archetype_report
         .as_ref()
-        .is_some_and(|rep| build_archetype_section(&inner, rep));
+        .is_some_and(|rep| build_archetype_section(&inner, rep, tips));
 
     let Some(gp) = &res.guide_progress else {
         let hint = Label::new(Some(
@@ -1934,13 +2028,13 @@ pub(crate) fn build_guide_body(
         hint.set_max_width_chars(60);
         hint.add_css_class("subtitle");
         inner.append(&hint);
-        wrap_scroll(body, &inner);
+        wrap_scroll_scaled(body, &inner, scroll_max_h);
         return;
     };
 
     if showed_arch {
         inner.append(&rule());
-        inner.append(&section_header("LINKED BUILD GUIDE"));
+        inner.append(&section_header_with_tip("LINKED BUILD GUIDE", tips));
     }
 
     // Guide header & wrapping Stage Selector Pills (FlowBox so 6+ stages never widen HUD)
@@ -1952,6 +2046,9 @@ pub(crate) fn build_guide_body(
     ghdr.set_wrap(true);
     ghdr.set_max_width_chars(62);
     ghdr.add_css_class("subtitle");
+    if let Some(t) = glossary_tooltip("build_guide") {
+        tips.attach(&ghdr, t);
+    }
     inner.append(&ghdr);
 
     if gp.stage_names.len() > 1 {
@@ -1972,6 +2069,15 @@ pub(crate) fn build_guide_body(
             if i == gp.active_stage_index {
                 b.add_css_class("active");
             }
+            tips.attach(
+                &b,
+                RichTooltip::new(
+                    format!("Guide Stage: {sname}"),
+                    "build",
+                    "Click to switch your [[build_guide|Linked Build Guide]]'s target affixes, next passive nodes, and gem checklist to this progression stage.",
+                )
+                .keywords(&["build_guide"]),
+            );
             let ui_c = ui.clone();
             let slots_c = slots_vec.clone();
             let raw_c = raw_item.clone();
@@ -1985,11 +2091,14 @@ pub(crate) fn build_guide_body(
 
     // Current Slot Target Affixes
     if let Some(gm) = &eval.guide_match {
-        inner.append(&section_header(&format!(
-            "TARGET AFFIXES FOR {} ({}% MATCH)",
-            eval.slot.to_uppercase(),
-            gm.match_pct
-        )));
+        inner.append(&section_header_with_tip(
+            &format!(
+                "TARGET AFFIXES FOR {} ({}% MATCH)",
+                eval.slot.to_uppercase(),
+                gm.match_pct
+            ),
+            tips,
+        ));
 
         let abox = GtkBox::new(Orientation::Vertical, 3);
         abox.add_css_class("table-box");
@@ -2021,11 +2130,12 @@ pub(crate) fn build_guide_body(
             msl.add_css_class("subtitle");
             abox.append(&msl);
         }
+        tips.attach(&abox, explain_guide_match(gm, &eval.slot));
         inner.append(&abox);
     }
 
     // Next Passive Nodes
-    inner.append(&section_header("NEXT PASSIVE NODES TO ALLOCATE"));
+    inner.append(&section_header_with_tip("NEXT PASSIVE NODES TO ALLOCATE", tips));
 
     let nbox = GtkBox::new(Orientation::Vertical, 4);
     nbox.add_css_class("table-box");
@@ -2036,6 +2146,7 @@ pub(crate) fn build_guide_body(
         nbox.append(&done);
     } else {
         for (i, node) in gp.next_nodes.iter().enumerate() {
+            let nrow = GtkBox::new(Orientation::Vertical, 1);
             let (icon, cls) = match node.node_type.as_str() {
                 "Keystone" => ("★", "node-keystone"),
                 "Notable" | "Ascendancy" => ("◆", "node-notable"),
@@ -2044,22 +2155,24 @@ pub(crate) fn build_guide_body(
             let title = Label::new(Some(&format!("{}. {icon} {}", i + 1, node.name)));
             title.set_xalign(0.0);
             title.add_css_class(cls);
-            nbox.append(&title);
+            nrow.append(&title);
             if !node.stats.is_empty() {
                 let st = Label::new(Some(&format!("    {}", node.stats.join(" · "))));
                 st.set_xalign(0.0);
                 st.set_wrap(true);
                 st.set_max_width_chars(60);
                 st.add_css_class("node-stat");
-                nbox.append(&st);
+                nrow.append(&st);
             }
+            tips.attach(&nrow, explain_guide_node(node));
+            nbox.append(&nrow);
         }
     }
     inner.append(&nbox);
 
     // Skill & Support Gem Checklist
     if !gp.skill_groups.is_empty() {
-        inner.append(&section_header("SKILL & SUPPORT CHECKLIST"));
+        inner.append(&section_header_with_tip("SKILL & SUPPORT CHECKLIST", tips));
 
         let skbox = GtkBox::new(Orientation::Vertical, 4);
         skbox.add_css_class("table-box");
@@ -2087,18 +2200,20 @@ pub(crate) fn build_guide_body(
             } else {
                 l.add_css_class("subtitle");
             }
+            tips.attach(&l, explain_guide_skill_group(grp));
             skbox.append(&l);
         }
         inner.append(&skbox);
     }
 
-    wrap_scroll(body, &inner);
+    wrap_scroll_scaled(body, &inner, scroll_max_h);
 }
 
 #[derive(Clone)]
 pub(crate) struct PriceDraft {
     pub(crate) filters: Vec<PriceFilterSpec>,
     pub filters_edited: bool,
+    pub filters_expanded: bool,
     pub(crate) same_base: bool,
     pub(crate) instant_only: bool,
     pub(crate) match_corrupted: bool,
@@ -2117,6 +2232,7 @@ impl PriceDraft {
         Self {
             filters,
             filters_edited: p.options.custom_filters.is_some(),
+            filters_expanded: false,
             same_base: p.options.same_base,
             instant_only: p.options.instant_only,
             match_corrupted: p.options.match_corrupted,
@@ -2129,6 +2245,60 @@ impl PriceDraft {
             },
         }
     }
+}
+
+/// Expected number of filters hydrated by [`PriceDraft::from_estimate`].
+fn expected_estimate_filter_len(p: &PriceEstimate) -> usize {
+    if !p.active_filters.is_empty() {
+        p.active_filters.len()
+    } else {
+        p.options.custom_filters.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// Returns `true` when an existing `PriceDraft` in `draft_store` still matches `candidate_raw`
+/// and the estimate's filter list length (including `options.custom_filters` fallback).
+fn should_reuse_price_draft(
+    stored: Option<&(String, PriceDraft)>,
+    candidate_raw: &str,
+    p: &PriceEstimate,
+) -> bool {
+    let expected_len = expected_estimate_filter_len(p);
+    stored.is_some_and(|(raw, d)| raw == candidate_raw && d.filters.len() == expected_len)
+}
+
+fn format_expand_filters_label(expanded: bool, enabled_cnt: usize, total_filters: usize) -> String {
+    if expanded {
+        format!("Show top 2 ▴ ({enabled_cnt}/{total_filters} active)")
+    } else {
+        format!("Edit all ({total_filters}) ▾")
+    }
+}
+
+/// Indices of filters to show in the compact (collapsed) `SEARCH CRITERIA` preview:
+/// up to 2 rows, preferring enabled filters first so the active query criteria are always shown.
+fn visible_filter_indices(filters: &[PriceFilterSpec], expanded: bool) -> Vec<usize> {
+    if expanded || filters.len() <= 2 {
+        return (0..filters.len()).collect();
+    }
+    let mut picked: Vec<usize> = filters
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.enabled)
+        .map(|(i, _)| i)
+        .take(2)
+        .collect();
+    if picked.len() < 2 {
+        for i in 0..filters.len() {
+            if !picked.contains(&i) {
+                picked.push(i);
+                if picked.len() == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    picked
 }
 
 fn short_confidence(conf: &str) -> &'static str {
@@ -2340,7 +2510,7 @@ fn price_alt_or_fallback(ex: f64, rate: f64, fallback: &str) -> String {
 
 /// Turns a `make_kpi` box into the smoky Trade-style price hero: caption on top, then
 /// `[official orb artwork] value` (cached Divine / Exalted art, SVG fallback).
-fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64) {
+fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64, scale: f64) {
     kpi.add_css_class("price-plate");
     let Some(caption) = kpi.first_child() else {
         return;
@@ -2352,7 +2522,7 @@ fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64) {
     let row = GtkBox::new(Orientation::Horizontal, 4);
     row.add_css_class("kpi-icon-row");
     row.add_css_class("price-hero-row");
-    let img = currency_orb_widget(ex, divine_ex_rate, 20);
+    let img = currency_orb_widget(ex, divine_ex_rate, scale_px(20, scale, 14));
     img.set_valign(Align::Center);
     row.append(&img);
     row.append(&value);
@@ -2360,14 +2530,21 @@ fn kpi_with_orb(kpi: &GtkBox, ex: f64, divine_ex_rate: f64) {
 }
 
 /// Compact top KPI strip used on Price-Only Market Cards (Currency / Runes / Essences / Uniques).
-pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
+pub(crate) fn build_price_kpis(
+    container: &GtkBox,
+    p: &PriceEstimate,
+    tips: &TooltipManager,
+    scale: f64,
+) {
     if p.loading {
         let sub = if p.league.is_empty() {
             "searching market"
         } else {
             &p.league
         };
-        container.append(&make_kpi("MARKET", "Pricing…", sub, "", true));
+        let b = make_kpi("MARKET", "Pricing…", sub, "", true);
+        tips.attach(&b, explain_price_kpi("MARKET", p));
+        container.append(&b);
         return;
     }
 
@@ -2377,7 +2554,9 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
         } else {
             &p.source
         };
-        container.append(&make_kpi("VALUATION", "No match", sub, "warn", true));
+        let b = make_kpi("VALUATION", "No match", sub, "warn", true);
+        tips.attach(&b, explain_price_kpi("VALUATION", p));
+        container.append(&b);
         return;
     }
 
@@ -2388,13 +2567,16 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
     if spread {
         let q25 = p.quick_sell_ex;
         let q75 = p.patient_ex;
-        container.append(&make_kpi(
+        let q25_b = make_kpi(
             "QUICK-SELL",
             &format_price_ex(q25, rate),
             &price_alt_or_fallback(q25, rate, "Q25"),
             "",
             true,
-        ));
+        );
+        tips.attach(&q25_b, explain_price_kpi("QUICK-SELL", p));
+        container.append(&q25_b);
+
         let fair_box = make_kpi(
             "FAIR VALUE",
             &format!("~{}", format_price_ex(p.fair_ex, rate)),
@@ -2403,15 +2585,19 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
             false,
         );
         fair_box.add_css_class("price-kpi-fair");
-        kpi_with_orb(&fair_box, p.fair_ex, rate);
+        kpi_with_orb(&fair_box, p.fair_ex, rate, scale);
+        tips.attach(&fair_box, explain_price_kpi("FAIR VALUE", p));
         container.append(&fair_box);
-        container.append(&make_kpi(
+
+        let q75_b = make_kpi(
             "PATIENT",
             &format_price_ex(q75, rate),
             &price_alt_or_fallback(q75, rate, "Q75"),
             "",
             false,
-        ));
+        );
+        tips.attach(&q75_b, explain_price_kpi("PATIENT", p));
+        container.append(&q75_b);
     } else {
         let unit_lbl = if has_stack { "UNIT VALUE" } else { "FAIR VALUE" };
         let fair_box = make_kpi(
@@ -2422,20 +2608,23 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
             true,
         );
         fair_box.add_css_class("price-kpi-fair");
-        kpi_with_orb(&fair_box, p.fair_ex, rate);
+        kpi_with_orb(&fair_box, p.fair_ex, rate, scale);
+        tips.attach(&fair_box, explain_price_kpi(unit_lbl, p));
         container.append(&fair_box);
 
         if let Some(stack) = p.stack_size
             && stack > 1
         {
             let total_ex = p.fair_ex * stack as f64;
-            container.append(&make_kpi(
+            let st_b = make_kpi(
                 &format!("STACK ({stack}×)"),
                 &format!("≈ {}", format_price_ex(total_ex, rate)),
                 &price_alt_or_fallback(total_ex, rate, "stack total"),
                 "pos",
                 false,
-            ));
+            );
+            tips.attach(&st_b, explain_price_kpi("STACK", p));
+            container.append(&st_b);
         }
     }
 
@@ -2449,13 +2638,15 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
         } else {
             ""
         };
-        container.append(&make_kpi(
+        let tr_b = make_kpi(
             "7D TREND",
             &fmt_pct(trend),
             "7-day change",
             t_tone,
             false,
-        ));
+        );
+        tips.attach(&tr_b, explain_price_kpi("7D TREND", p));
+        container.append(&tr_b);
     }
 
     if !spread {
@@ -2481,37 +2672,49 @@ pub(crate) fn build_price_kpis(container: &GtkBox, p: &PriceEstimate) {
                 "",
             )
         };
-        container.append(&make_kpi("SOURCE", &val, sub, tone, false));
+        let src_b = make_kpi("SOURCE", &val, sub, tone, false);
+        tips.attach(&src_b, explain_price_kpi("SOURCE", p));
+        container.append(&src_b);
     } else if !p.trend_7d_pct.is_some_and(f64::is_finite) {
         if let Some(stack) = p.stack_size
             && stack > 1
         {
             let total_ex = p.fair_ex * stack as f64;
-            container.append(&make_kpi(
+            let st_b = make_kpi(
                 &format!("STACK ({stack}×)"),
                 &format!("≈ {}", format_price_ex(total_ex, rate)),
                 &price_alt_or_fallback(total_ex, rate, "stack total"),
                 "pos",
                 false,
-            ));
+            );
+            tips.attach(&st_b, explain_price_kpi("STACK", p));
+            container.append(&st_b);
         } else if p.confidence_pct > 0 {
             let src = if p.source.is_empty() {
                 "trade"
             } else {
                 &p.source
             };
-            container.append(&make_kpi(
+            let cf_b = make_kpi(
                 "CONFIDENCE",
                 &format!("{} {}%", short_confidence(&p.confidence), p.confidence_pct),
                 src,
                 confidence_kpi_tone(&p.confidence),
                 false,
-            ));
+            );
+            tips.attach(&cf_b, explain_price_kpi("CONFIDENCE", p));
+            container.append(&cf_b);
         }
     }
 }
 
-fn build_comps_section(container: &GtkBox, comps: &[ComparableListing], rate: f64) {
+fn build_comps_section(
+    container: &GtkBox,
+    comps: &[ComparableListing],
+    rate: f64,
+    tips: &TooltipManager,
+    scale: f64,
+) {
     let accepted: Vec<&ComparableListing> =
         comps.iter().filter(|c| c.rejected_reason.is_none()).collect();
     let rejected: Vec<&ComparableListing> =
@@ -2531,7 +2734,7 @@ fn build_comps_section(container: &GtkBox, comps: &[ComparableListing], rate: f6
         return;
     }
 
-    container.append(&section_header("TOP COMPARABLE LISTINGS"));
+    container.append(&section_header_with_tip("TOP COMPARABLE LISTINGS", tips));
     let list_box = GtkBox::new(Orientation::Vertical, 3);
 
     for comp in shown {
@@ -2571,9 +2774,8 @@ fn build_comps_section(container: &GtkBox, comps: &[ComparableListing], rate: f6
             (None, "● Online", "comp-online")
         };
         if let Some(icon) = badge_icon {
-            let ic = icon_widget(icon, 12);
+            let ic = icon_widget(icon, scale_px(12, scale, 10));
             ic.set_valign(Align::Center);
-            ic.set_tooltip_text(Some("Instant Buyout listing"));
             top.append(&ic);
         }
         let badge_lbl = Label::new(Some(badge_txt));
@@ -2623,6 +2825,7 @@ fn build_comps_section(container: &GtkBox, comps: &[ComparableListing], rate: f6
             row.append(&rl);
         }
 
+        tips.attach(&row, explain_comp_listing(comp, rate));
         list_box.append(&row);
     }
 
@@ -2632,6 +2835,7 @@ fn build_comps_section(container: &GtkBox, comps: &[ComparableListing], rate: f6
 /// Interactive `💰 Price` tab body with valuation KPIs, trust/anti-fixer banner,
 /// distribution histogram, toggleable mod filters, Re-price / Open on Trade actions, and comps.
 /// Returns `true` ONLY when editable `min_entry` widgets were actually constructed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_price_body(
     body: &GtkBox,
     res: &ComparisonResult,
@@ -2639,7 +2843,20 @@ pub(crate) fn build_price_body(
     draft_store: Rc<RefCell<Option<(String, PriceDraft)>>>,
     show_headline_kpis: bool,
     compact: bool,
+    tips: &TooltipManager,
+    scale: f64,
+    scroll_max_h: i32,
 ) -> bool {
+    let icon_sm = scale_px(12, scale, 10);
+    let slot_hint = res
+        .slots
+        .get(res.best_slot_index)
+        .map(|s| s.slot.as_str())
+        .or_else(|| {
+            let c = res.item_header.item_class.trim();
+            (!c.is_empty()).then_some(c)
+        });
+
     let Some(p) = &res.price else {
         let box_w = GtkBox::new(Orientation::Vertical, 6);
         box_w.add_css_class("advice-box");
@@ -2649,11 +2866,12 @@ pub(crate) fn build_price_body(
         l.add_css_class("advice-text");
         box_w.append(&l);
 
-        let fetch_btn = icon_button(ICON_SYNC, 12, "Check Price");
+        let fetch_btn = icon_button(ICON_SYNC, icon_sm, "Check Price");
         fetch_btn.add_css_class("equip-btn");
         fetch_btn.add_css_class("price-action-btn");
         fetch_btn.add_css_class("trade-btn");
         fetch_btn.set_halign(Align::Start);
+        tips.attach(&fetch_btn, explain_control("act_reprice", None));
         let raw_c = res.candidate_raw.clone();
         fetch_btn.connect_clicked(move |_| {
             ui.request_price_item(raw_c.clone(), PriceQueryOptions::default(), false);
@@ -2688,7 +2906,7 @@ pub(crate) fn build_price_body(
         let enabled_filters: Vec<&PriceFilterSpec> =
             p.active_filters.iter().filter(|f| f.enabled).collect();
         if !enabled_filters.is_empty() {
-            inner.append(&section_header("QUERYING MOD FILTERS"));
+            inner.append(&section_header_with_tip("QUERYING MOD FILTERS", tips));
             let flow = FlowBox::new();
             flow.add_css_class("filter-flow");
             flow.set_selection_mode(SelectionMode::None);
@@ -2701,6 +2919,7 @@ pub(crate) fn build_price_body(
                 let chip = Label::new(Some(&format_filter_pill_label(f)));
                 chip.add_css_class("filter-pill");
                 chip.add_css_class("filter-pill-on");
+                tips.attach(&chip, explain_price_filter_row(f, slot_hint));
                 flow.insert(&chip, -1);
             }
             inner.append(&flow);
@@ -2714,10 +2933,11 @@ pub(crate) fn build_price_body(
         {
             let row = GtkBox::new(Orientation::Horizontal, 6);
             row.add_css_class("price-actions-row");
-            let trade_btn = icon_button(ICON_TRADE_EXT, 12, "Open on Trade");
+            let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Open on Trade");
             trade_btn.add_css_class("equip-btn");
             trade_btn.add_css_class("price-trade-btn");
             trade_btn.add_css_class("trade-btn");
+            tips.attach(&trade_btn, explain_control("act_open_trade", None));
             let url_owned = url.to_string();
             trade_btn.connect_clicked(move |_| ui.request_open_url(url_owned.clone()));
             row.append(&trade_btn);
@@ -2748,13 +2968,16 @@ pub(crate) fn build_price_body(
         kpi_row.add_css_class("price-kpi-strip");
         kpi_row.set_homogeneous(true);
 
-        kpi_row.append(&make_kpi(
+        let q25_k = make_kpi(
             "QUICK-SELL (Q25)",
             &format_price_ex(q25, rate),
             &price_alt_or_fallback(q25, rate, "25th pct"),
             "",
             true,
-        ));
+        );
+        tips.attach(&q25_k, explain_price_kpi("QUICK-SELL", p));
+        kpi_row.append(&q25_k);
+
         let fair_kpi = make_kpi(
             "FAIR VALUE (Q50)",
             &format!("~{}", format_price_ex(p.fair_ex, rate)),
@@ -2763,15 +2986,19 @@ pub(crate) fn build_price_body(
             false,
         );
         fair_kpi.add_css_class("price-kpi-fair");
-        kpi_with_orb(&fair_kpi, p.fair_ex, rate);
+        kpi_with_orb(&fair_kpi, p.fair_ex, rate, scale);
+        tips.attach(&fair_kpi, explain_price_kpi("FAIR VALUE", p));
         kpi_row.append(&fair_kpi);
-        kpi_row.append(&make_kpi(
+
+        let q75_k = make_kpi(
             "PATIENT (Q75)",
             &format_price_ex(q75, rate),
             &price_alt_or_fallback(q75, rate, "75th pct"),
             "",
             false,
-        ));
+        );
+        tips.attach(&q75_k, explain_price_kpi("PATIENT", p));
+        kpi_row.append(&q75_k);
         inner.append(&kpi_row);
 
         let has_stack = p.stack_size.is_some_and(|s| s > 1);
@@ -2787,6 +3014,7 @@ pub(crate) fn build_price_body(
                 let total = format_price_ex(p.fair_ex * stack as f64, rate);
                 let sl = Label::new(Some(&format!("{stack}× ≈ {total}")));
                 sl.add_css_class("price-stack-lbl");
+                tips.attach(&sl, explain_price_kpi("STACK", p));
                 sub_row.append(&sl);
             }
 
@@ -2795,6 +3023,7 @@ pub(crate) fn build_price_body(
             {
                 let tl = Label::new(Some(&format!("7d {}", fmt_pct(trend))));
                 tl.add_css_class(diff_cls(trend, 0.5));
+                tips.attach(&tl, explain_price_kpi("7D TREND", p));
                 sub_row.append(&tl);
             }
 
@@ -2805,6 +3034,9 @@ pub(crate) fn build_price_body(
             if has_rate {
                 let rl = Label::new(Some(&format!("1 Div ≈ {:.0} Ex", rate.round())));
                 rl.add_css_class("subtitle");
+                if let Some(t) = glossary_tooltip("divine_exalt_rate") {
+                    tips.attach(&rl, t);
+                }
                 sub_row.append(&rl);
             }
 
@@ -2825,7 +3057,7 @@ pub(crate) fn build_price_body(
         if is_enabler {
             mchip.add_css_class("meta-enabler");
         }
-        mchip.set_tooltip_text(Some(&build_meta_demand_tooltip(demand)));
+        tips.attach(&mchip, explain_meta_demand(demand, false));
 
         let badge = Label::new(Some(if is_enabler {
             "★ ENABLER"
@@ -2895,6 +3127,7 @@ pub(crate) fn build_price_body(
         meta_row.append(&ml);
     }
     if meta_row.first_child().is_some() {
+        tips.attach(&meta_row, explain_price_kpi("CONFIDENCE", p));
         inner.append(&meta_row);
     }
 
@@ -2909,6 +3142,16 @@ pub(crate) fn build_price_body(
         nl.set_xalign(0.0);
         nl.set_wrap(true);
         nl.set_max_width_chars(62);
+        tips.attach(
+            &nl,
+            RichTooltip::new(
+                "Automatic Filter Relaxation",
+                "pricing",
+                "Your exact strict search had too few live comps, so the engine automatically widened the query slightly to recover comparable listings.",
+            )
+            .section("Applied Relaxation", note)
+            .keywords(&["roll_floor", "confidence"]),
+        );
         inner.append(&nl);
     }
 
@@ -2920,7 +3163,7 @@ pub(crate) fn build_price_body(
     {
         let wbox = GtkBox::new(Orientation::Horizontal, 6);
         wbox.add_css_class("price-warn-banner");
-        let sigil = icon_widget(ICON_FIXER_WARN, 15);
+        let sigil = icon_widget(ICON_FIXER_WARN, scale_px(15, scale, 12));
         sigil.set_valign(Align::Start);
         wbox.append(&sigil);
         let msg = warn.trim_start_matches(['⚠', '\u{fe0f}', ' ']).trim();
@@ -2930,6 +3173,10 @@ pub(crate) fn build_price_body(
         wl.set_wrap(true);
         wl.set_max_width_chars(60);
         wbox.append(&wl);
+        if let Some(mut ft) = glossary_tooltip("price_fixer") {
+            ft = ft.section("Detected On This Query", if msg.is_empty() { warn } else { msg });
+            tips.attach(&wbox, ft);
+        }
         inner.append(&wbox);
     }
 
@@ -2947,12 +3194,13 @@ pub(crate) fn build_price_body(
         el.set_wrap(true);
         el.set_max_width_chars(60);
         ebox.append(&el);
+        tips.attach(&ebox, explain_price_error(err));
         inner.append(&ebox);
     }
 
     // 4. Price Distribution Histogram
     if !compact && !p.histogram.is_empty() {
-        inner.append(&section_header("PRICE DISTRIBUTION"));
+        inner.append(&section_header_with_tip("PRICE DISTRIBUTION", tips));
         let max_count = p
             .histogram
             .iter()
@@ -2976,7 +3224,9 @@ pub(crate) fn build_price_body(
             bar.set_hexpand(true);
             bar.set_valign(Align::Center);
             bar.set_show_text(false);
-            if p.ok && p.fair_ex > 0.0 && (bucket.min_ex..=bucket.max_ex).contains(&p.fair_ex) {
+            let is_fair =
+                p.ok && p.fair_ex > 0.0 && (bucket.min_ex..=bucket.max_ex).contains(&p.fair_ex);
+            if is_fair {
                 bar.add_css_class("hist-bar-fair");
             }
             let frac = if bucket.count == 0 {
@@ -2998,6 +3248,7 @@ pub(crate) fn build_price_body(
             cnt.set_valign(Align::Center);
             row.append(&cnt);
 
+            tips.attach(&row, explain_histogram_bucket(bucket, is_fair));
             hbox.append(&row);
         }
         inner.append(&hbox);
@@ -3008,9 +3259,7 @@ pub(crate) fn build_price_body(
     // as long as the displayed candidate_raw has not changed.
     let draft_snap: PriceDraft = {
         let mut store = draft_store.borrow_mut();
-        let reuse = store.as_ref().is_some_and(|(raw, d)| {
-            *raw == res.candidate_raw && d.filters.len() == p.active_filters.len()
-        });
+        let reuse = should_reuse_price_draft(store.as_ref(), &res.candidate_raw, p);
         if !reuse {
             *store = Some((res.candidate_raw.clone(), PriceDraft::from_estimate(p)));
         }
@@ -3024,21 +3273,68 @@ pub(crate) fn build_price_body(
     let show_editor = !compact && (!draft_snap.filters.is_empty() || !res.price_only);
     let mut built_editable_entries = false;
     if show_editor {
-        inner.append(&section_header("SEARCH CRITERIA"));
+        let crit_hdr = GtkBox::new(Orientation::Horizontal, 6);
+        let sh = section_header_with_tip("SEARCH CRITERIA", tips);
+        sh.set_hexpand(true);
+        crit_hdr.append(&sh);
+
+        let total_filters = draft_snap.filters.len();
+        let mut exp_btn_weak: Option<glib::WeakRef<Button>> = None;
+        if total_filters > 2 {
+            let expanded = draft_snap.filters_expanded;
+            let enabled_cnt = draft_snap.filters.iter().filter(|f| f.enabled).count();
+            let toggle_lbl = format_expand_filters_label(expanded, enabled_cnt, total_filters);
+            let exp_btn = Button::with_label(&toggle_lbl);
+            exp_btn.add_css_class("hdr-btn");
+            if expanded {
+                exp_btn.add_css_class("active");
+            }
+            exp_btn.set_valign(Align::Center);
+            tips.attach(
+                &exp_btn,
+                RichTooltip::new(
+                    "Expand / Collapse Modifier Filters",
+                    "control",
+                    if expanded {
+                        "Collapse back to the top 2 active search modifiers."
+                    } else {
+                        "Expand all item modifiers in full view so you can comfortably check, uncheck, and tune every ≥ min roll threshold."
+                    },
+                )
+                .keywords(&["roll_floor"]),
+            );
+            {
+                let draft_c = Rc::clone(&draft_store);
+                let raw_c = res.candidate_raw.clone();
+                let ui_c = ui.clone();
+                exp_btn.connect_clicked(move |_| {
+                    {
+                        let mut guard = draft_c.borrow_mut();
+                        if let Some((stored_raw, d)) = guard.as_mut()
+                            && *stored_raw == raw_c
+                        {
+                            d.filters_expanded = !d.filters_expanded;
+                        }
+                    }
+                    ui_c.rerender_current();
+                });
+            }
+            exp_btn_weak = Some(exp_btn.downgrade());
+            crit_hdr.append(&exp_btn);
+        }
+        inner.append(&crit_hdr);
 
         let syncing_entries = Rc::new(Cell::new(false));
-        let mut filter_entries: Vec<Entry> = Vec::with_capacity(draft_snap.filters.len());
-        if !draft_snap.filters.is_empty() {
-            let filter_scroll = ScrolledWindow::new();
-            filter_scroll.add_css_class("filter-scroll");
-            filter_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
-            filter_scroll.set_propagate_natural_height(true);
-            filter_scroll.set_max_content_height(170);
-
+        let visible_indices =
+            visible_filter_indices(&draft_snap.filters, draft_snap.filters_expanded);
+        let mut filter_entries: Vec<(usize, Entry)> = Vec::with_capacity(visible_indices.len());
+        if !visible_indices.is_empty() {
             let filter_list = GtkBox::new(Orientation::Vertical, 2);
+            filter_list.add_css_class("filter-scroll");
             filter_list.add_css_class("filter-list");
 
-            for (i, spec) in draft_snap.filters.iter().enumerate() {
+            for &i in &visible_indices {
+                let spec = &draft_snap.filters[i];
                 let row = GtkBox::new(Orientation::Horizontal, 5);
                 row.add_css_class("filter-row");
                 row.add_css_class(if spec.enabled {
@@ -3053,7 +3349,6 @@ pub(crate) fn build_price_body(
                     toggle_btn.add_css_class("filter-toggle-on");
                 }
                 toggle_btn.set_valign(Align::Center);
-                toggle_btn.set_tooltip_text(Some("Toggle modifier in Trade search"));
 
                 let mod_lbl = Label::new(Some(&spec.label));
                 mod_lbl.add_css_class("filter-mod-lbl");
@@ -3062,11 +3357,28 @@ pub(crate) fn build_price_body(
                 mod_lbl.set_valign(Align::Center);
                 mod_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 mod_lbl.set_max_width_chars(34);
-                let row_tip = match format_item_roll_suffix(spec) {
-                    Some(roll) => format!("{} {roll} — toggle or edit min roll", spec.label),
-                    None => format!("{} — toggle modifier in Trade search", spec.label),
+
+                // Dynamic filter tooltip reflects live checkbox / min-value / Roll% edits.
+                let live_filter_tip = {
+                    let draft_c = Rc::clone(&draft_store);
+                    let raw_c = res.candidate_raw.clone();
+                    let fallback_spec = spec.clone();
+                    let slot_owned = slot_hint.map(str::to_string);
+                    move || {
+                        let live_spec = draft_c
+                            .try_borrow()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref()
+                                    .filter(|(stored_raw, _)| *stored_raw == raw_c)
+                                    .and_then(|(_, d)| d.filters.get(i).cloned())
+                            })
+                            .unwrap_or_else(|| fallback_spec.clone());
+                        Some(explain_price_filter_row(&live_spec, slot_owned.as_deref()))
+                    }
                 };
-                mod_lbl.set_tooltip_text(Some(&row_tip));
+                tips.attach_dynamic(&mod_lbl, live_filter_tip.clone());
+                tips.attach_dynamic(&toggle_btn, live_filter_tip);
 
                 row.append(&toggle_btn);
                 row.append(&mod_lbl);
@@ -3075,12 +3387,30 @@ pub(crate) fn build_price_body(
                     let roll_lbl = Label::new(Some(&roll_txt));
                     roll_lbl.add_css_class("filter-roll-lbl");
                     roll_lbl.set_valign(Align::Center);
+                    tips.attach(
+                        &roll_lbl,
+                        RichTooltip::new(
+                            "Your Item's Roll",
+                            "pricing",
+                            "Exact number rolled on your item for this modifier, shown beside the search cutoff so you can compare at a glance.",
+                        )
+                        .keywords(&["roll_floor"]),
+                    );
                     row.append(&roll_lbl);
                 }
 
                 let ge_lbl = Label::new(Some("≥"));
                 ge_lbl.add_css_class("filter-ge-lbl");
                 ge_lbl.set_valign(Align::Center);
+                tips.attach(
+                    &ge_lbl,
+                    RichTooltip::new(
+                        "Minimum Cutoff Searched On Trade2",
+                        "pricing",
+                        "Only Trade2 listings rolling at least this value or higher are included as comparables.",
+                    )
+                    .keywords(&["roll_floor"]),
+                );
                 row.append(&ge_lbl);
 
                 let min_entry = Entry::new();
@@ -3091,9 +3421,15 @@ pub(crate) fn build_price_body(
                 gtk4::prelude::EntryExt::set_alignment(&min_entry, 1.0);
                 min_entry.set_placeholder_text(Some("any"));
                 min_entry.set_text(&format_min_entry_value(spec.min_value));
-                min_entry.set_tooltip_text(Some(
-                    "Minimum roll value (blank = any roll; press Enter to Re-price)",
-                ));
+                tips.attach(
+                    &min_entry,
+                    RichTooltip::new(
+                        "Minimum Roll Threshold",
+                        "control",
+                        "Type a custom minimum value for this modifier (leave blank for any roll) and press **Enter** to re-query Trade immediately.",
+                    )
+                    .keywords(&["roll_floor"]),
+                );
                 row.append(&min_entry);
 
                 // Downgrade sibling/ancestor widget handles to WeakRef to guarantee zero
@@ -3103,18 +3439,22 @@ pub(crate) fn build_price_body(
                     let draft_c = Rc::clone(&draft_store);
                     let raw_c = res.candidate_raw.clone();
                     let row_w = weak_row.clone();
+                    let exp_w = exp_btn_weak.clone();
                     toggle_btn.connect_clicked(move |b| {
-                        let new_enabled = {
+                        let update = {
                             let mut guard = draft_c.borrow_mut();
                             if let Some((stored_raw, d)) = guard.as_mut()
                                 && *stored_raw == raw_c
                             {
-                                apply_draft_filter_toggle(d, i)
+                                apply_draft_filter_toggle(d, i).map(|enabled| {
+                                    let active_cnt = d.filters.iter().filter(|f| f.enabled).count();
+                                    (enabled, d.filters_expanded, active_cnt, d.filters.len())
+                                })
                             } else {
                                 None
                             }
                         };
-                        if let Some(enabled) = new_enabled {
+                        if let Some((enabled, expanded, active_cnt, total_cnt)) = update {
                             b.set_label(if enabled { "✓" } else { "○" });
                             if enabled {
                                 b.add_css_class("filter-toggle-on");
@@ -3129,6 +3469,11 @@ pub(crate) fn build_price_body(
                                     r.add_css_class("filter-row-off");
                                     r.remove_css_class("filter-row-on");
                                 }
+                            }
+                            if let Some(eb) = exp_w.as_ref().and_then(|w| w.upgrade()) {
+                                eb.set_label(&format_expand_filters_label(
+                                    expanded, active_cnt, total_cnt,
+                                ));
                             }
                         }
                     });
@@ -3150,6 +3495,7 @@ pub(crate) fn build_price_body(
                     let sync_flag = Rc::clone(&syncing_entries);
                     let row_w = weak_row;
                     let toggle_w = toggle_btn.downgrade();
+                    let exp_w = exp_btn_weak.clone();
                     min_entry.connect_changed(move |entry| {
                         if sync_flag.get() {
                             return;
@@ -3160,13 +3506,16 @@ pub(crate) fn build_price_body(
                             if let Some((stored_raw, d)) = guard.as_mut()
                                 && *stored_raw == raw_c
                             {
-                                apply_draft_min_entry_edit(d, i, txt.as_str())
+                                apply_draft_min_entry_edit(d, i, txt.as_str()).map(|res| {
+                                    let active_cnt = d.filters.iter().filter(|f| f.enabled).count();
+                                    (res, d.filters_expanded, active_cnt, d.filters.len())
+                                })
                             } else {
                                 None
                             }
                         };
                         match edit_res {
-                            Some(Ok(auto_enabled)) => {
+                            Some((Ok(auto_enabled), expanded, active_cnt, total_cnt)) => {
                                 entry.remove_css_class("filter-entry-invalid");
                                 if auto_enabled {
                                     if let Some(tb) = toggle_w.upgrade() {
@@ -3177,9 +3526,14 @@ pub(crate) fn build_price_body(
                                         r.add_css_class("filter-row-on");
                                         r.remove_css_class("filter-row-off");
                                     }
+                                    if let Some(eb) = exp_w.as_ref().and_then(|w| w.upgrade()) {
+                                        eb.set_label(&format_expand_filters_label(
+                                            expanded, active_cnt, total_cnt,
+                                        ));
+                                    }
                                 }
                             }
-                            Some(Err(())) => {
+                            Some((Err(()), _, _, _)) => {
                                 entry.add_css_class("filter-entry-invalid");
                             }
                             None => {}
@@ -3198,12 +3552,11 @@ pub(crate) fn build_price_body(
                 }
 
                 filter_list.append(&row);
-                filter_entries.push(min_entry);
+                filter_entries.push((i, min_entry));
                 built_editable_entries = true;
             }
 
-            filter_scroll.set_child(Some(&filter_list));
-            inner.append(&filter_scroll);
+            inner.append(&filter_list);
         }
 
         // Compact option toggles row: Same Base · Instant Only · Corrupted · Roll 65%/75%/85%
@@ -3215,7 +3568,7 @@ pub(crate) fn build_price_body(
         if draft_snap.same_base {
             base_btn.add_css_class("filter-pill-on");
         }
-        base_btn.set_tooltip_text(Some("Restrict comparables to the exact same base item"));
+        tips.attach(&base_btn, explain_control("opt_same_base", None));
         {
             let draft_c = Rc::clone(&draft_store);
             let raw_c = res.candidate_raw.clone();
@@ -3240,7 +3593,7 @@ pub(crate) fn build_price_body(
         if draft_snap.instant_only {
             inst_btn.add_css_class("filter-pill-on");
         }
-        inst_btn.set_tooltip_text(Some("Only include Instant Buyout (⚡) listings"));
+        tips.attach(&inst_btn, explain_control("opt_instant", None));
         {
             let draft_c = Rc::clone(&draft_store);
             let raw_c = res.candidate_raw.clone();
@@ -3265,7 +3618,7 @@ pub(crate) fn build_price_body(
         if draft_snap.match_corrupted {
             corr_btn.add_css_class("filter-pill-on");
         }
-        corr_btn.set_tooltip_text(Some("Match item's corrupted state in Trade query"));
+        tips.attach(&corr_btn, explain_control("opt_corrupted", None));
         {
             let draft_c = Rc::clone(&draft_store);
             let raw_c = res.candidate_raw.clone();
@@ -3292,6 +3645,7 @@ pub(crate) fn build_price_body(
         let roll_lbl = Label::new(Some("Roll:"));
         roll_lbl.add_css_class("price-opt-lbl");
         roll_lbl.set_valign(Align::Center);
+        tips.attach(&roll_lbl, explain_control("opt_roll", None));
         opt_row.append(&roll_lbl);
 
         const ROLL_STEPS: [(f64, &str); 3] = [(0.65, "65%"), (0.75, "75%"), (0.85, "85%")];
@@ -3314,15 +3668,17 @@ pub(crate) fn build_price_body(
             if i == active_roll_idx {
                 rb.add_css_class("filter-pill-on");
             }
-            rb.set_tooltip_text(Some("Minimum roll floor % applied to numeric mod filters"));
+            tips.attach(&rb, explain_control("opt_roll", None));
             opt_row.append(&rb);
             roll_btns.push((ratio, rb));
         }
 
         // Downgrade widget handles to WeakRef before moving into signal closures so buttons
         // never create GObject strong reference cycles across Price tab re-renders.
-        let weak_entries: Vec<glib::WeakRef<Entry>> =
-            filter_entries.iter().map(ObjectExt::downgrade).collect();
+        let weak_entries: Vec<(usize, glib::WeakRef<Entry>)> = filter_entries
+            .iter()
+            .map(|(fi, e)| (*fi, e.downgrade()))
+            .collect();
         let weak_rbtns: Vec<glib::WeakRef<Button>> =
             roll_btns.iter().map(|(_, b)| b.downgrade()).collect();
         for (idx, (ratio, rb)) in roll_btns.iter().enumerate() {
@@ -3347,7 +3703,9 @@ pub(crate) fn build_price_body(
                 // sync_flag so connect_changed never recurses or auto-enables disabled rows.
                 sync_flag.set(true);
                 for (fi, txt) in updates {
-                    if let Some(entry) = entries_c.get(fi).and_then(glib::WeakRef::upgrade) {
+                    if let Some((_, we)) = entries_c.iter().find(|(idx_e, _)| *idx_e == fi)
+                        && let Some(entry) = we.upgrade()
+                    {
                         entry.remove_css_class("filter-entry-invalid");
                         entry.set_text(&txt);
                     }
@@ -3377,11 +3735,11 @@ pub(crate) fn build_price_body(
     } else {
         "Re-price"
     };
-    let reprice_btn = icon_button(ICON_SYNC, 12, reprice_lbl);
+    let reprice_btn = icon_button(ICON_SYNC, icon_sm, reprice_lbl);
     reprice_btn.add_css_class("equip-btn");
     reprice_btn.add_css_class("price-action-btn");
     reprice_btn.add_css_class("trade-btn");
-    reprice_btn.set_tooltip_text(Some("Re-query PoE 2 Trade using the selected filters & options"));
+    tips.attach(&reprice_btn, explain_control("act_reprice", None));
     {
         let ui_c = ui.clone();
         let raw_c = res.candidate_raw.clone();
@@ -3399,11 +3757,11 @@ pub(crate) fn build_price_body(
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        let trade_btn = icon_button(ICON_TRADE_EXT, 12, "Open on Trade");
+        let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Open on Trade");
         trade_btn.add_css_class("equip-btn");
         trade_btn.add_css_class("price-trade-btn");
         trade_btn.add_css_class("trade-btn");
-        trade_btn.set_tooltip_text(Some("Open this search on pathofexile.com/trade2"));
+        tips.attach(&trade_btn, explain_control("act_open_trade", None));
         let url_owned = url.to_string();
         let ui_open = ui.clone();
         trade_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
@@ -3427,13 +3785,10 @@ pub(crate) fn build_price_body(
         let strict_btn = Button::with_label(&format!("Sell: {strict_lbl} ≥{thresh_txt}"));
         strict_btn.add_css_class("sell-strict-btn");
         strict_btn.set_valign(Align::Center);
-        let tip = match res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
-            Some(h) => format!(
-                "{h} — click to cycle SELL! strictness (Relaxed → Balanced → Strict → Uber)"
-            ),
-            None => "Click to cycle wealth-calibrated SELL! strictness (Relaxed → Balanced → Strict → Uber)".to_string(),
-        };
-        strict_btn.set_tooltip_text(Some(&tip));
+        tips.attach(
+            &strict_btn,
+            explain_control("act_sell_strict", res.sell_hint.as_deref()),
+        );
         strict_btn.connect_clicked(move |_| ui.request_cycle_sell_strictness());
         act_row.append(&strict_btn);
     }
@@ -3441,13 +3796,13 @@ pub(crate) fn build_price_body(
 
     // 7. Top Comparable Listings Table
     if !compact && !p.comps.is_empty() {
-        build_comps_section(&inner, &p.comps, rate);
+        build_comps_section(&inner, &p.comps, rate, tips, scale);
     }
 
     if compact {
         body.append(&inner);
     } else {
-        wrap_scroll(body, &inner);
+        wrap_scroll_scaled(body, &inner, scroll_max_h);
     }
     debug_assert_eq!(
         built_editable_entries,
@@ -3542,6 +3897,7 @@ mod tests {
                 spec("Boolean Mod", 0.0, None, false),
             ],
             filters_edited: false,
+            filters_expanded: false,
             same_base: false,
             instant_only: false,
             match_corrupted: false,
@@ -3578,6 +3934,7 @@ mod tests {
                 spec("+#% to Fire Resistance", 30.0, Some(22.0), false),
             ],
             filters_edited: false,
+            filters_expanded: false,
             same_base: false,
             instant_only: false,
             match_corrupted: false,
@@ -3770,5 +4127,79 @@ Armour: 40
 +10 to maximum Life"#;
         let junk_rep = atlas.match_clipboard_item(junk);
         assert!(!should_show_meta_demand(&junk_rep));
+    }
+
+    #[test]
+    fn visible_filter_indices_prefers_enabled_when_collapsed_and_shows_all_when_expanded() {
+        let filters = vec![
+            spec("A", 10.0, Some(7.0), false),
+            spec("B", 20.0, Some(15.0), true),
+            spec("C", 30.0, Some(22.0), false),
+            spec("D", 40.0, Some(30.0), true),
+            spec("E", 50.0, Some(37.0), true),
+        ];
+        // Collapsed picks top 2 enabled filters (indices 1 and 3).
+        assert_eq!(visible_filter_indices(&filters, false), vec![1, 3]);
+        // Expanded returns every filter in original order.
+        assert_eq!(visible_filter_indices(&filters, true), vec![0, 1, 2, 3, 4]);
+
+        // Only 1 enabled filter -> picks that enabled filter first, then fills to 2 with first disabled.
+        let one_on = vec![
+            spec("A", 10.0, Some(7.0), false),
+            spec("B", 20.0, Some(15.0), false),
+            spec("C", 30.0, Some(22.0), true),
+        ];
+        assert_eq!(visible_filter_indices(&one_on, false), vec![2, 0]);
+
+        // <= 2 filters always show all even when collapsed.
+        let two = vec![spec("A", 10.0, Some(7.0), false), spec("B", 20.0, Some(15.0), false)];
+        assert_eq!(visible_filter_indices(&two, false), vec![0, 1]);
+    }
+
+    #[test]
+    fn price_draft_reuse_matches_options_custom_filters_when_active_filters_empty() {
+        let custom = vec![
+            spec("Armour", 200.0, Some(160.0), true),
+            spec("+#% to Fire Resistance", 35.0, Some(28.0), true),
+            spec("+# to maximum Life", 80.0, Some(60.0), false),
+        ];
+        let est_custom_only = PriceEstimate {
+            ok: false,
+            loading: false,
+            active_filters: Vec::new(),
+            options: PriceQueryOptions {
+                custom_filters: Some(custom.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut draft = PriceDraft::from_estimate(&est_custom_only);
+        draft.filters_expanded = true;
+        assert_eq!(draft.filters.len(), 3);
+
+        let stored = ("raw-item-1".to_string(), draft);
+        // Same item + empty active_filters + 3 custom_filters -> MUST reuse draft!
+        assert!(should_reuse_price_draft(
+            Some(&stored),
+            "raw-item-1",
+            &est_custom_only
+        ));
+        // Different item -> MUST NOT reuse.
+        assert!(!should_reuse_price_draft(
+            Some(&stored),
+            "raw-item-2",
+            &est_custom_only
+        ));
+        // Estimate with active_filters of different length -> MUST NOT reuse.
+        let est_diff_len = PriceEstimate {
+            active_filters: custom[..2].to_vec(),
+            ..est_custom_only
+        };
+        assert!(!should_reuse_price_draft(
+            Some(&stored),
+            "raw-item-1",
+            &est_diff_len
+        ));
     }
 }

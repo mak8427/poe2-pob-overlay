@@ -1,39 +1,56 @@
 mod assets;
 pub(crate) mod format;
+mod scaling;
 mod tabs;
 mod theme;
+mod tooltip;
+mod tooltip_content;
+mod tooltip_style;
 
 use crate::config::UiConfig;
+use crate::focus_watch::{self, FocusContext, FocusSnapshot};
 use crate::types::{
     ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, PriceQueryOptions,
     SlotEvaluation,
 };
+use crate::ui::assets::{
+    ICON_DRAG_GRIP, ICON_FIXER_WARN, ICON_PIN, ICON_PRICE, ICON_RESIZE_GRIP, ICON_SYNC, ICON_VS,
+    header_endcaps, icon_button, icon_label, icon_widget, plate_variant, set_currency_orb,
+    set_icon,
+};
 use crate::ui::format::{
-    canonical_decision, clear_box, decision_of, diff_eval_vs_baseline, fmt_pct, format_price_ex,
-    format_price_range, has_price_spread, is_sell_callout_threshold, item_display_name,
-    item_title_lines, pct_delta, rule, sell_decision_of, slot_family, slots_compatible,
-    visual_decision,
+    DEEP_TAB_MAX_H, canonical_decision, clear_box, decision_of, diff_eval_vs_baseline, fmt_pct,
+    format_price_ex, format_price_range, has_price_spread, is_sell_callout_threshold,
+    item_display_name, item_title_lines, pct_delta, rule, sell_decision_of, slot_family,
+    slots_compatible, visual_decision,
+};
+use crate::ui::scaling::{
+    MonitorMetrics, clamp_window_pos, compute_monitor_auto_scale, effective_scale,
+    resolved_window_top_left, scale_from_resize_drag, scale_px, scaled_card_width,
+    scaled_scroll_max_height,
 };
 use crate::ui::tabs::{
     PriceDraft, build_breakdown_body, build_full_pob_body, build_guide_body, build_hero_kpis,
     build_meta_demand_strip, build_price_body, build_price_kpis, build_summary_body,
     build_waystone_body, build_waystone_kpis, should_show_meta_demand,
 };
-use crate::ui::assets::{
-    ICON_FIXER_WARN, ICON_PIN, ICON_PRICE, ICON_SYNC, ICON_VS, header_endcaps, icon_button,
-    icon_label, icon_widget, plate_variant, set_currency_orb, set_icon,
+use crate::ui::theme::build_css_scaled;
+use crate::ui::tooltip::TooltipManager;
+use crate::ui::tooltip_content::{
+    RichTooltip, explain_control, explain_footer, explain_item_plate, explain_price_pill,
+    explain_prop_chip, explain_slot_badge, explain_subtitle, explain_verdict, explain_verdict_hint,
 };
-use crate::ui::theme::build_css;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
-    EventControllerMotion, Image, Label, Orientation, Widget,
+    EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, FlowBox,
+    GestureClick, GestureDrag, Image, Label, Orientation, Picture, SelectionMode, Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -43,6 +60,8 @@ pub enum UiAction {
     Equip { item_text: String, slot: String },
     SyncNow,
     SetAnchor(String),
+    SetPosition { x: i32, y: i32 },
+    SetScale(f64),
     SetGuideStage {
         index: usize,
         slots: Vec<String>,
@@ -81,15 +100,20 @@ const ENDCAP_PX_TWO_LINE: i32 = 42;
 const ENDCAP_PX_ONE_LINE: i32 = 32;
 
 /// Engraved PoE 2 divider (vector `divider-ornate.svg`, 260×9) or the plain CSS hairline when the
-/// asset cache is unavailable.
-fn ornate_divider() -> Widget {
+/// asset cache is unavailable. Returns `(widget, optional Picture)` so live scaling can resize it.
+fn ornate_divider(scale: f64) -> (Widget, Option<Picture>) {
     if assets::asset_path(assets::DIVIDER_ORNATE).is_some() {
-        let pic = assets::picture_widget(assets::DIVIDER_ORNATE, 260, 9);
+        let pic = assets::picture_widget(
+            assets::DIVIDER_ORNATE,
+            scale_px(260, scale, 180),
+            scale_px(9, scale, 6),
+        );
         pic.add_css_class("rule-ornate");
         pic.set_halign(Align::Center);
-        pic.upcast()
+        let w: Widget = pic.clone().upcast();
+        (w, Some(pic))
     } else {
-        rule().upcast()
+        (rule().upcast(), None)
     }
 }
 const DECISIONS: [&str; 5] = ["d-massive", "d-good", "d-analyze", "d-bad", "d-unusable"];
@@ -115,8 +139,84 @@ pub(crate) enum ActiveTab {
     Price,
 }
 
-fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
-    card.set_size_request(cfg.width.clamp(400, 660), -1);
+/// Resolves the active `gdk::Monitor` and its logical pixel dimensions (`MonitorMetrics`)
+/// for monitor-adaptive scaling, drag clamping, and tooltip placement.
+fn resolve_active_monitor(
+    win: &ApplicationWindow,
+    cfg: &UiConfig,
+) -> (Option<gdk::Monitor>, MonitorMetrics) {
+    let Some(display) = gdk::Display::default() else {
+        return (None, MonitorMetrics::default());
+    };
+    let monitors = display.monitors();
+    let want = cfg
+        .monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut chosen: Option<gdk::Monitor> = None;
+    if let Some(want_conn) = want {
+        for i in 0..monitors.n_items() {
+            if let Some(obj) = monitors.item(i)
+                && let Ok(mon) = obj.downcast::<gdk::Monitor>()
+                && mon
+                    .connector()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(want_conn))
+            {
+                chosen = Some(mon);
+                break;
+            }
+        }
+    }
+    if chosen.is_none()
+        && let Some(surf) = win.surface()
+    {
+        chosen = display.monitor_at_surface(&surf);
+    }
+    if chosen.is_none() && monitors.n_items() > 0
+        && let Some(obj) = monitors.item(0)
+        && let Ok(mon) = obj.downcast::<gdk::Monitor>()
+    {
+        chosen = Some(mon);
+    }
+
+    let metrics = chosen
+        .as_ref()
+        .map(|m| {
+            let g = m.geometry();
+            if g.width() > 0 && g.height() > 0 {
+                MonitorMetrics {
+                    width: g.width(),
+                    height: g.height(),
+                }
+            } else {
+                MonitorMetrics::default()
+            }
+        })
+        .unwrap_or_default();
+
+    (chosen, metrics)
+}
+
+fn apply_window_layout(
+    win: &ApplicationWindow,
+    card: &GtkBox,
+    cfg: &UiConfig,
+    eff_scale: f64,
+    mon: MonitorMetrics,
+    explicit_monitor: Option<&gdk::Monitor>,
+    hud_origin: &Cell<(i32, i32)>,
+) {
+    let target_w = scaled_card_width(cfg, eff_scale, mon);
+    card.set_size_request(target_w, -1);
+
+    let est_h = {
+        let h = win.height();
+        if h > 0 { h } else { 320 }
+    };
+    let (resolved_x, resolved_y) = resolved_window_top_left(cfg, target_w, est_h, mon);
+    hud_origin.set((resolved_x, resolved_y));
 
     if !gtk4_layer_shell::is_supported() || !win.is_layer_window() {
         return;
@@ -126,67 +226,65 @@ fn apply_window_layout(win: &ApplicationWindow, card: &GtkBox, cfg: &UiConfig) {
         win.set_anchor(edge, false);
         win.set_margin(edge, 0);
     }
-    match cfg.anchor.as_str() {
-        "top-left" => {
-            win.set_anchor(Edge::Top, true);
-            win.set_anchor(Edge::Left, true);
-            win.set_margin(Edge::Top, cfg.margin_y);
-            win.set_margin(Edge::Left, cfg.margin_x);
-        }
-        "bottom-left" => {
-            win.set_anchor(Edge::Bottom, true);
-            win.set_anchor(Edge::Left, true);
-            win.set_margin(Edge::Bottom, cfg.margin_y);
-            win.set_margin(Edge::Left, cfg.margin_x);
-        }
-        "bottom-right" => {
-            win.set_anchor(Edge::Bottom, true);
-            win.set_anchor(Edge::Right, true);
-            win.set_margin(Edge::Bottom, cfg.margin_y);
-            win.set_margin(Edge::Right, cfg.margin_x);
-        }
-        _ => {
-            win.set_anchor(Edge::Top, true);
-            win.set_anchor(Edge::Right, true);
-            win.set_margin(Edge::Top, cfg.margin_y);
-            win.set_margin(Edge::Right, cfg.margin_x);
+
+    if cfg.pos_x.is_some() && cfg.pos_y.is_some() {
+        win.set_anchor(Edge::Top, true);
+        win.set_anchor(Edge::Left, true);
+        win.set_margin(Edge::Left, resolved_x);
+        win.set_margin(Edge::Top, resolved_y);
+    } else {
+        match cfg.anchor.as_str() {
+            "top-left" => {
+                win.set_anchor(Edge::Top, true);
+                win.set_anchor(Edge::Left, true);
+                win.set_margin(Edge::Top, cfg.margin_y);
+                win.set_margin(Edge::Left, cfg.margin_x);
+            }
+            "bottom-left" => {
+                win.set_anchor(Edge::Bottom, true);
+                win.set_anchor(Edge::Left, true);
+                win.set_margin(Edge::Bottom, cfg.margin_y);
+                win.set_margin(Edge::Left, cfg.margin_x);
+            }
+            "bottom-right" => {
+                win.set_anchor(Edge::Bottom, true);
+                win.set_anchor(Edge::Right, true);
+                win.set_margin(Edge::Bottom, cfg.margin_y);
+                win.set_margin(Edge::Right, cfg.margin_x);
+            }
+            _ => {
+                win.set_anchor(Edge::Top, true);
+                win.set_anchor(Edge::Right, true);
+                win.set_margin(Edge::Top, cfg.margin_y);
+                win.set_margin(Edge::Right, cfg.margin_x);
+            }
         }
     }
 
-    if let Some(display) = gdk::Display::default() {
-        let want = cfg
-            .monitor
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(want_conn) = want {
-            let monitors = display.monitors();
-            let mut found: Option<gdk::Monitor> = None;
-            for i in 0..monitors.n_items() {
-                if let Some(obj) = monitors.item(i)
-                    && let Ok(mon) = obj.downcast::<gdk::Monitor>()
-                    && mon
-                        .connector()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(want_conn))
-                {
-                    found = Some(mon);
-                    break;
-                }
-            }
-            // Reset to None when configured monitor is disconnected/missing.
-            win.set_monitor(found.as_ref());
-        } else {
-            win.set_monitor(None);
-        }
+    let want_pinned_mon = cfg
+        .monitor
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if want_pinned_mon {
+        win.set_monitor(explicit_monitor);
+    } else {
+        win.set_monitor(None);
     }
 }
 
 struct UiState {
     css_provider: CssProvider,
     ui_cfg: UiConfig,
+    mon_metrics: MonitorMetrics,
+    eff_scale: f64,
+    hud_origin: Rc<Cell<(i32, i32)>>,
+    tips: TooltipManager,
     win: ApplicationWindow,
     card: GtkBox,
     band: GtkBox,
+    drag_grip: GtkBox,
+    drag_grip_icon: Image,
     badge_lbl: Label,
     hint_lbl: Label,
     slot_lbl: Label,
@@ -194,10 +292,13 @@ struct UiState {
     hist_lbl: Label,
     hist_next_btn: Button,
     vs_btn: Button,
+    vs_icon: Image,
     vs_lbl: Label,
     dock_btn: Button,
     pin_btn: Button,
+    pin_icon: Image,
     sync_btn: Button,
+    sync_icon: Image,
     sync_lbl: Label,
     compact_btn: Button,
     plate: GtkBox,
@@ -210,17 +311,26 @@ struct UiState {
     price_pill_icon: Image,
     price_pill_lbl: Label,
     price_pill_warn: Image,
-    props_lbl: Label,
+    props_box: FlowBox,
     sub_lbl: Label,
     slot_tabs_box: GtkBox,
     blockers_box: GtkBox,
+    divider_pic: Option<Picture>,
     kpi_box: GtkBox,
     nav_row: GtkBox,
     price_tab_btn: Option<Button>,
     body_box: GtkBox,
     footer_lbl: Label,
+    scale_badge: Button,
+    resize_grip: GtkBox,
+    resize_grip_icon: Image,
+    mon_geom_watch: Option<(glib::WeakRef<gdk::Monitor>, glib::SignalHandlerId)>,
     hide_timer: Option<glib::SourceId>,
+    focus_hide_timer: Option<glib::SourceId>,
+    scale_persist_timer: Option<glib::SourceId>,
     hovered: bool,
+    dragging: bool,
+    resizing: bool,
     has_editable_entries: bool,
     pinned: bool,
     compact: bool,
@@ -237,6 +347,8 @@ struct UiState {
     status_override: Option<(String, bool)>,
     current_decision: Option<&'static str>,
     current_rarity: Option<String>,
+    owner_focus: Option<FocusContext>,
+    hidden_by_focus_loss: bool,
     price_draft: Rc<RefCell<Option<(String, PriceDraft)>>>,
     price_generations: HashMap<String, u64>,
     action_tx: mpsc::Sender<UiAction>,
@@ -251,15 +363,6 @@ impl OverlayUi {
     pub fn build(app: &Application, cfg: &UiConfig, action_tx: mpsc::Sender<UiAction>) -> Self {
         // Warm the local-only official currency artwork cache (single background thread, once).
         assets::warm_cdn_icons();
-        let provider = CssProvider::new();
-        provider.load_from_data(&build_css(cfg));
-        if let Some(display) = gdk::Display::default() {
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
 
         let win = ApplicationWindow::builder()
             .application(app)
@@ -280,14 +383,54 @@ impl OverlayUi {
             );
         }
 
+        let (explicit_mon, mon_metrics) = resolve_active_monitor(&win, cfg);
+        let eff_scale = effective_scale(cfg, mon_metrics);
+
+        let provider = CssProvider::new();
+        provider.load_from_data(&build_css_scaled(cfg, eff_scale));
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        let hud_origin = Rc::new(Cell::new((0, 0)));
+        let tips = TooltipManager::new(
+            app,
+            &win,
+            cfg,
+            eff_scale,
+            mon_metrics,
+            Rc::clone(&hud_origin),
+        );
+
         let card = GtkBox::new(Orientation::Vertical, 4);
         card.add_css_class("card");
         card.add_css_class("hud-card");
-        apply_window_layout(&win, &card, cfg);
+        apply_window_layout(
+            &win,
+            &card,
+            cfg,
+            eff_scale,
+            mon_metrics,
+            explicit_mon.as_ref(),
+            &hud_origin,
+        );
 
-        // 1. Verdict band: [VERDICT  hint] ... [‹ 1/3 ›] [Slot] [⚔ VS] [pin] [⟳ Sync] [⊟] [×]
+        // 1. Verdict band: [⋮⋮] [VERDICT  hint] ... [‹ 1/3 ›] [Slot] [⚔ VS] [◧] [pin] [⟳ Sync] [⊟] [×]
         let band = GtkBox::new(Orientation::Horizontal, 5);
         band.add_css_class("verdict-band");
+
+        let drag_grip = GtkBox::new(Orientation::Horizontal, 0);
+        drag_grip.add_css_class("drag-grip");
+        drag_grip.set_valign(Align::Center);
+        drag_grip.set_cursor_from_name(Some("grab"));
+        let drag_grip_icon = icon_widget(ICON_DRAG_GRIP, scale_px(13, eff_scale, 10));
+        drag_grip.append(&drag_grip_icon);
+        tips.attach(&drag_grip, explain_control("drag", None));
+
         let badge_lbl = Label::new(Some("PoB 2"));
         badge_lbl.add_css_class("verdict");
         let hint_lbl = Label::new(Some(""));
@@ -302,7 +445,7 @@ impl OverlayUi {
         let hist_prev_btn = Button::with_label("‹");
         hist_prev_btn.add_css_class("hist-btn");
         hist_prev_btn.set_valign(Align::Center);
-        hist_prev_btn.set_tooltip_text(Some("Previous compared item"));
+        tips.attach(&hist_prev_btn, explain_control("hist_prev", None));
         hist_prev_btn.set_visible(false);
 
         let hist_lbl = Label::new(Some("1/1"));
@@ -313,50 +456,59 @@ impl OverlayUi {
         let hist_next_btn = Button::with_label("›");
         hist_next_btn.add_css_class("hist-btn");
         hist_next_btn.set_valign(Align::Center);
-        hist_next_btn.set_tooltip_text(Some("Next compared item"));
+        tips.attach(&hist_next_btn, explain_control("hist_next", None));
         hist_next_btn.set_visible(false);
 
         let slot_lbl = Label::new(Some(""));
         slot_lbl.add_css_class("slot-name");
 
         let vs_btn = Button::new();
-        let (vs_row, vs_lbl) = icon_label(ICON_VS, 13, "VS");
+        let (vs_row, vs_lbl) = icon_label(ICON_VS, scale_px(13, eff_scale, 10), "VS");
+        let vs_icon = vs_row
+            .first_child()
+            .and_downcast::<Image>()
+            .expect("icon_label image");
         vs_btn.set_child(Some(&vs_row));
         vs_btn.add_css_class("hdr-btn");
         vs_btn.set_valign(Align::Center);
-        vs_btn.set_tooltip_text(Some(
-            "Lock current item as Baseline A to diff against the next Ctrl+C item",
-        ));
+        tips.attach(&vs_btn, explain_control("vs", None));
 
         let dock_btn = Button::with_label(dock_flip_glyph(&cfg.anchor));
         dock_btn.add_css_class("hdr-btn");
         dock_btn.add_css_class("dock-btn");
         dock_btn.set_valign(Align::Center);
-        dock_btn.set_tooltip_text(Some("Flip HUD Left / Right (clear of Inventory or Stash)"));
+        tips.attach(&dock_btn, explain_control("dock", None));
 
         let pin_btn = Button::new();
-        pin_btn.set_child(Some(&icon_widget(ICON_PIN, 14)));
+        let pin_icon = icon_widget(ICON_PIN, scale_px(14, eff_scale, 11));
+        pin_btn.set_child(Some(&pin_icon));
         pin_btn.add_css_class("hdr-btn");
         pin_btn.add_css_class("icon-only");
         pin_btn.set_valign(Align::Center);
-        pin_btn.set_tooltip_text(Some("Pin HUD open (disable auto-hide & keep active tab)"));
+        tips.attach(&pin_btn, explain_control("pin", None));
 
         let sync_btn = Button::new();
-        let (sync_row, sync_lbl) = icon_label(ICON_SYNC, 13, "Sync");
+        let (sync_row, sync_lbl) = icon_label(ICON_SYNC, scale_px(13, eff_scale, 10), "Sync");
+        let sync_icon = sync_row
+            .first_child()
+            .and_downcast::<Image>()
+            .expect("icon_label image");
         sync_btn.set_child(Some(&sync_row));
         sync_btn.add_css_class("hdr-btn");
         sync_btn.set_valign(Align::Center);
-        sync_btn.set_tooltip_text(Some("Sync live gear, gems & passives from PoE 2"));
+        tips.attach(&sync_btn, explain_control("sync", None));
 
         let compact_btn = Button::with_label(if cfg.compact_default { "⊞" } else { "⊟" });
         compact_btn.add_css_class("hdr-btn");
         compact_btn.set_valign(Align::Center);
-        compact_btn.set_tooltip_text(Some("Toggle compact / detailed summary"));
+        tips.attach(&compact_btn, explain_control("compact", None));
 
         let close_btn = Button::with_label("×");
         close_btn.add_css_class("close-btn");
         close_btn.set_valign(Align::Center);
+        tips.attach(&close_btn, explain_control("close", None));
 
+        band.append(&drag_grip);
         band.append(&badge_lbl);
         band.append(&hint_lbl);
         band.append(&spacer);
@@ -373,17 +525,18 @@ impl OverlayUi {
         card.append(&band);
 
         // 2. Item identity: PoE 2 Trade tooltip header plate [filigree  NAME / BASE  filigree]
-        //    + clickable async price pill on one row, compact props line directly below
+        //    + clickable async price pill on one row, individual hoverable prop chips below
         let title_row = GtkBox::new(Orientation::Horizontal, 6);
         let plate = GtkBox::new(Orientation::Horizontal, 0);
         plate.add_css_class("header-plate");
         plate.add_css_class("plate-currency");
         plate.set_hexpand(true);
+        plate.set_cursor_from_name(Some("grab"));
         let (cap_l, cap_r) = header_endcaps("currency");
-        let endcap_l = icon_widget(cap_l, ENDCAP_PX_ONE_LINE);
+        let endcap_l = icon_widget(cap_l, scale_px(ENDCAP_PX_ONE_LINE, eff_scale, 22));
         endcap_l.add_css_class("plate-endcap");
         endcap_l.set_valign(Align::Center);
-        let endcap_r = icon_widget(cap_r, ENDCAP_PX_ONE_LINE);
+        let endcap_r = icon_widget(cap_r, scale_px(ENDCAP_PX_ONE_LINE, eff_scale, 22));
         endcap_r.add_css_class("plate-endcap");
         endcap_r.set_valign(Align::Center);
 
@@ -416,11 +569,11 @@ impl OverlayUi {
 
         let price_pill_btn = Button::new();
         let pill_row = GtkBox::new(Orientation::Horizontal, 4);
-        let price_pill_icon = icon_widget(ICON_PRICE, 14);
+        let price_pill_icon = icon_widget(ICON_PRICE, scale_px(14, eff_scale, 11));
         price_pill_icon.set_valign(Align::Center);
         let price_pill_lbl = Label::new(None);
         price_pill_lbl.set_valign(Align::Center);
-        let price_pill_warn = icon_widget(ICON_FIXER_WARN, 12);
+        let price_pill_warn = icon_widget(ICON_FIXER_WARN, scale_px(12, eff_scale, 10));
         price_pill_warn.set_valign(Align::Center);
         price_pill_warn.set_visible(false);
         pill_row.append(&price_pill_icon);
@@ -435,13 +588,16 @@ impl OverlayUi {
         title_row.append(&price_pill_btn);
         card.append(&title_row);
 
-        let props_lbl = Label::new(None);
-        props_lbl.set_xalign(0.0);
-        props_lbl.set_wrap(true);
-        props_lbl.set_max_width_chars(64);
-        props_lbl.add_css_class("item-props");
-        props_lbl.set_visible(false);
-        card.append(&props_lbl);
+        let props_box = FlowBox::new();
+        props_box.add_css_class("stage-flow");
+        props_box.set_selection_mode(SelectionMode::None);
+        props_box.set_homogeneous(false);
+        props_box.set_row_spacing(1);
+        props_box.set_column_spacing(6);
+        props_box.set_min_children_per_line(1);
+        props_box.set_max_children_per_line(12);
+        props_box.set_visible(false);
+        card.append(&props_box);
 
         let sub_lbl = Label::new(None);
         sub_lbl.set_xalign(0.0);
@@ -460,7 +616,8 @@ impl OverlayUi {
         blockers_box.set_visible(false);
         card.append(&blockers_box);
 
-        card.append(&ornate_divider());
+        let (div_widget, divider_pic) = ornate_divider(eff_scale);
+        card.append(&div_widget);
 
         // 5. KPI strip (always visible)
         let kpi_box = GtkBox::new(Orientation::Horizontal, 0);
@@ -477,37 +634,69 @@ impl OverlayUi {
         let body_box = GtkBox::new(Orientation::Vertical, 3);
         card.append(&body_box);
 
-        // 8. Footer
-        let footer_lbl = Label::new(Some("Hover to pause · Ctrl+C any item · × to close"));
+        // 8. Footer row: status text + live scale badge + bottom-right resize grip
+        let footer_row = GtkBox::new(Orientation::Horizontal, 6);
+        footer_row.add_css_class("hud-footer-row");
+
+        let footer_lbl = Label::new(Some("Hover to pause · Drag top to move · Ctrl+Scroll to zoom"));
         footer_lbl.set_xalign(0.0);
+        footer_lbl.set_hexpand(true);
         footer_lbl.set_wrap(true);
-        footer_lbl.set_max_width_chars(70);
+        footer_lbl.set_max_width_chars(64);
         footer_lbl.add_css_class("footer");
-        card.append(&footer_lbl);
+        footer_row.append(&footer_lbl);
+
+        let scale_badge = Button::with_label(&format!("{}%", (eff_scale * 100.0).round() as i32));
+        scale_badge.add_css_class("scale-badge");
+        if (cfg.scale - 1.0).abs() > 0.015 {
+            scale_badge.add_css_class("scale-custom");
+        }
+        scale_badge.set_valign(Align::Center);
+        footer_row.append(&scale_badge);
+
+        let resize_grip = GtkBox::new(Orientation::Horizontal, 0);
+        resize_grip.add_css_class("resize-grip");
+        resize_grip.set_valign(Align::Center);
+        resize_grip.set_cursor_from_name(Some("nwse-resize"));
+        let resize_grip_icon = icon_widget(ICON_RESIZE_GRIP, scale_px(12, eff_scale, 10));
+        resize_grip.append(&resize_grip_icon);
+        footer_row.append(&resize_grip);
+
+        card.append(&footer_row);
 
         win.set_child(Some(&card));
 
+        let wiki_tx = action_tx.clone();
         let ui = Self {
             state: Rc::new(RefCell::new(UiState {
                 css_provider: provider,
                 ui_cfg: cfg.clone(),
+                mon_metrics,
+                eff_scale,
+                hud_origin,
+                tips: tips.clone(),
                 win: win.clone(),
                 card,
                 band,
-                badge_lbl,
-                hint_lbl,
-                slot_lbl,
+                drag_grip: drag_grip.clone(),
+                drag_grip_icon,
+                badge_lbl: badge_lbl.clone(),
+                hint_lbl: hint_lbl.clone(),
+                slot_lbl: slot_lbl.clone(),
                 hist_prev_btn: hist_prev_btn.clone(),
-                hist_lbl,
+                hist_lbl: hist_lbl.clone(),
                 hist_next_btn: hist_next_btn.clone(),
                 vs_btn: vs_btn.clone(),
+                vs_icon,
                 vs_lbl,
                 dock_btn: dock_btn.clone(),
                 pin_btn: pin_btn.clone(),
+                pin_icon,
                 sync_btn: sync_btn.clone(),
+                sync_icon,
                 sync_lbl,
                 compact_btn: compact_btn.clone(),
-                plate,
+                plate: plate.clone(),
                 endcap_l,
                 endcap_r,
                 current_plate: "currency",
@@ -517,17 +706,26 @@ impl OverlayUi {
                 price_pill_icon,
                 price_pill_lbl,
                 price_pill_warn,
-                props_lbl,
-                sub_lbl,
+                props_box,
+                sub_lbl: sub_lbl.clone(),
                 slot_tabs_box,
                 blockers_box,
+                divider_pic,
                 kpi_box,
                 nav_row,
                 price_tab_btn: None,
                 body_box,
-                footer_lbl,
+                footer_lbl: footer_lbl.clone(),
+                scale_badge: scale_badge.clone(),
+                resize_grip: resize_grip.clone(),
+                resize_grip_icon,
+                mon_geom_watch: None,
                 hide_timer: None,
+                focus_hide_timer: None,
+                scale_persist_timer: None,
                 hovered: false,
+                dragging: false,
+                resizing: false,
                 has_editable_entries: false,
                 pinned: false,
                 compact: cfg.compact_default,
@@ -544,11 +742,718 @@ impl OverlayUi {
                 status_override: None,
                 current_decision: None,
                 current_rarity: None,
+                owner_focus: None,
+                hidden_by_focus_loss: false,
                 price_draft: Rc::new(RefCell::new(None)),
                 price_generations: HashMap::new(),
                 action_tx,
             })),
         };
+
+        // Keep HUD auto-hide paused whenever the user's cursor is reading an open EU5 tooltip!
+        // Uses Weak<RefCell<UiState>> to avoid Rc cycles and defers reset_hide_timer via idle_add.
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.set_hover_callback(move |tip_hovered| {
+                if tip_hovered {
+                    if let Some(state_rc) = state_w.upgrade()
+                        && let Ok(mut st) = state_rc.try_borrow_mut()
+                        && let Some(id) = st.hide_timer.take()
+                    {
+                        id.remove();
+                    }
+                } else {
+                    let state_idle = state_w.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(state_rc) = state_idle.upgrade() {
+                            OverlayUi { state: state_rc }.reset_hide_timer();
+                        }
+                    });
+                }
+            });
+        }
+
+        // Open verified PoE 2 Wiki URLs directly from locked tooltip link buttons (no Rc cycle).
+        tips.set_open_url_callback(Rc::new(move |url| {
+            let _ = wiki_tx.send(UiAction::OpenUrl(url));
+        }));
+
+        // Dynamic EU5 tooltips for stateful HUD widgets (all use Weak<RefCell<UiState>>!).
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&badge_lbl, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let res = st.current_result.as_ref()?;
+                let eval = res
+                    .slots
+                    .get(st.selected_slot.min(res.slots.len().saturating_sub(1)));
+                if !res.price_only
+                    && res.waystone.is_none()
+                    && let (Some(raw_eval), Some((a_res, a_slot_idx))) = (eval, &st.baseline_a)
+                    && !res.candidate_raw.is_empty()
+                    && res.candidate_raw != a_res.candidate_raw
+                    && let Some(pinned_a) = a_res.slots.get(*a_slot_idx)
+                    && let Some(matched_a) = a_res
+                        .slots
+                        .iter()
+                        .find(|sa| sa.slot.eq_ignore_ascii_case(&raw_eval.slot))
+                        .or_else(|| {
+                            slots_compatible(&pinned_a.slot, &raw_eval.slot).then_some(pinned_a)
+                        })
+                {
+                    let a_name = item_display_name(a_res);
+                    let badge_txt = st.badge_lbl.text().to_string();
+                    let hint_txt = st.hint_lbl.text().to_string();
+                    let diff_eval = diff_eval_vs_baseline(raw_eval, matched_a, &a_name);
+                    let mut tip = RichTooltip::new(
+                        format!("Baseline Comparison: {badge_txt}"),
+                        "build",
+                        format!(
+                            "Direct side-by-side PoB 2 comparison of this item (B) against your pinned Baseline A ({a_name}) — showing how B changes DPS, EHP, and survival relative to A ([[baseline_vs]])."
+                        ),
+                    )
+                    .badge(if hint_txt.trim().is_empty() {
+                        "VS Mode".to_string()
+                    } else {
+                        hint_txt
+                    })
+                    .section(
+                        "How To Read",
+                        "Green (+%) means this item (B) beats Baseline A; red (-%) means Baseline A is stronger. Click VS ★ in the top bar to exit comparison mode and return to equipped-gear verdicts.",
+                    )
+                    .keywords(&["baseline_vs", "combo_dps", "ehp", "max_hit"]);
+                    if let Some(first_adv) = diff_eval.advice.first().filter(|s| !s.trim().is_empty()) {
+                        tip = tip.note(first_adv.clone());
+                    }
+                    return Some(tip);
+                }
+                Some(explain_verdict(res, eval))
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&hint_lbl, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let txt = st.hint_lbl.text();
+                if txt.trim().is_empty() {
+                    return None;
+                }
+                Some(explain_verdict_hint(txt.as_str()))
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&hist_lbl, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let total = st.history.len();
+                let pos = st.history_index + 1;
+                Some(
+                    RichTooltip::new(
+                        format!("Item History ({pos}/{total})"),
+                        "control",
+                        "Click ‹ or › to jump back to earlier items you compared without re-copying them in PoE 2.",
+                    )
+                    .badge(format!("Keeps last {HISTORY_CAP} items")),
+                )
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&slot_lbl, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let txt = st.slot_lbl.text();
+                if txt.trim().is_empty() {
+                    return None;
+                }
+                Some(explain_slot_badge(txt.as_str()))
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&plate, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let res = st.current_result.as_ref()?;
+                Some(explain_item_plate(
+                    &res.item_header.rarity,
+                    res.waystone.is_some(),
+                ))
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&sub_lbl, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let txt = st.sub_lbl.text();
+                if txt.trim().is_empty() {
+                    return None;
+                }
+                let is_vs = st.sub_lbl.has_css_class("vs-diff");
+                let is_price_only = st.current_result.as_ref().is_some_and(|r| r.price_only);
+                Some(explain_subtitle(txt.as_str(), is_vs, is_price_only))
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&footer_lbl, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let res = st.current_result.as_ref()?;
+                Some(explain_footer(res))
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&price_pill_btn, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let res = st.current_result.as_ref()?;
+                let active_dec = if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
+                    let idx = st.selected_slot.min(res.slots.len() - 1);
+                    sell_decision_of(&res.slots[idx])
+                } else {
+                    None
+                };
+                let thresh = res.sell_threshold_ex.unwrap_or(30.0);
+                let is_sell = res.price.as_ref().is_some_and(|p| {
+                    is_sell_callout_threshold(res.price_only, active_dec, p, thresh)
+                });
+                Some(explain_price_pill(res, is_sell))
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            let scale_builder = move || -> Option<RichTooltip> {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let auto = if st.ui_cfg.auto_scale {
+                    compute_monitor_auto_scale(st.mon_metrics)
+                } else {
+                    1.0
+                };
+                let detail = format!(
+                    "Monitor: {}×{} logical · Auto: {:.0}% · User zoom: {:.0}% · Effective: {:.0}%",
+                    st.mon_metrics.width,
+                    st.mon_metrics.height,
+                    auto * 100.0,
+                    st.ui_cfg.scale * 100.0,
+                    st.eff_scale * 100.0,
+                );
+                Some(explain_control("scale", Some(&detail)))
+            };
+            tips.attach_dynamic(&scale_badge, scale_builder.clone());
+            tips.attach_dynamic(&resize_grip, scale_builder);
+        }
+
+        // ── Drag-to-move (grip + ornate header plate) with 2-tick Wayland gate & 3px threshold ──
+        let wire_drag_handle = |target: &GtkBox, ui_ref: OverlayUi| {
+            let drag = GestureDrag::new();
+            drag.set_button(1);
+            let remaining_ticks = Rc::new(Cell::new(0_u8));
+            let moved_any = Rc::new(Cell::new(false));
+            let detached = Rc::new(Cell::new(false));
+            let start_xy = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+
+            {
+                let ui_b = ui_ref.clone();
+                let moved_b = Rc::clone(&moved_any);
+                let ticks_b = Rc::clone(&remaining_ticks);
+                let det_b = Rc::clone(&detached);
+                let sxy_b = Rc::clone(&start_xy);
+                drag.connect_drag_begin(move |_, start_x, start_y| {
+                    moved_b.set(false);
+                    ticks_b.set(0);
+                    det_b.set(false);
+                    sxy_b.set((start_x, start_y));
+                    let tips_c = {
+                        let Ok(mut st) = ui_b.state.try_borrow_mut() else {
+                            return;
+                        };
+                        if let Some(id) = st.hide_timer.take() {
+                            id.remove();
+                        }
+                        st.dragging = true;
+                        let cur_w = {
+                            let w = st.win.width();
+                            if w > 0 { w } else { 420 }
+                        };
+                        let cur_h = {
+                            let h = st.win.height();
+                            if h > 0 { h } else { 320 }
+                        };
+                        let pos = resolved_window_top_left(&st.ui_cfg, cur_w, cur_h, st.mon_metrics);
+                        st.hud_origin.set(pos);
+                        st.tips.clone()
+                    };
+                    tips_c.set_suppressed(true);
+                });
+            }
+            {
+                let ui_u = ui_ref.clone();
+                let moved_u = Rc::clone(&moved_any);
+                let ticks_u = Rc::clone(&remaining_ticks);
+                let det_u = Rc::clone(&detached);
+                let sxy_u = Rc::clone(&start_xy);
+                let target_w = target.downgrade();
+                drag.connect_drag_update(move |gesture, off_x, off_y| {
+                    if ticks_u.get() > 0 {
+                        return;
+                    }
+                    // Ignore sub-3px pointer jitter so clicks & double-clicks never detach dock.
+                    if !det_u.get() && off_x.hypot(off_y) < 3.0 {
+                        return;
+                    }
+                    let step_info = {
+                        let Ok(mut st) = ui_u.state.try_borrow_mut() else {
+                            return;
+                        };
+                        if !st.dragging {
+                            return;
+                        }
+                        let is_layer = gtk4_layer_shell::is_supported() && st.win.is_layer_window();
+                        if !is_layer {
+                            let win = st.win.clone();
+                            let grip = st.drag_grip.clone();
+                            drop(st);
+                            if !det_u.get() {
+                                det_u.set(true);
+                                grip.add_css_class("dragging");
+                                let (sx, sy) = sxy_u.get();
+                                let (wx, wy) = target_w
+                                    .upgrade()
+                                    .and_then(|t| {
+                                        t.compute_point(
+                                            &win,
+                                            &gtk4::graphene::Point::new(sx as f32, sy as f32),
+                                        )
+                                    })
+                                    .map(|p| (p.x() as f64, p.y() as f64))
+                                    .unwrap_or((sx, sy));
+                                if let Some(surf) = win.surface()
+                                    && let Ok(tl) = surf.downcast::<gdk::Toplevel>()
+                                    && let Some(dev) = gesture.device()
+                                {
+                                    tl.begin_move(&dev, 1, wx, wy, gesture.current_event_time());
+                                }
+                            }
+                            return;
+                        }
+                        let dx = off_x.round() as i32;
+                        let dy = off_y.round() as i32;
+                        let (cur_x, cur_y) = st.hud_origin.get();
+                        let w = {
+                            let ww = st.win.width();
+                            if ww > 0 {
+                                ww
+                            } else {
+                                scaled_card_width(&st.ui_cfg, st.eff_scale, st.mon_metrics)
+                            }
+                        };
+                        let h = {
+                            let wh = st.win.height();
+                            if wh > 0 { wh } else { 320 }
+                        };
+                        let (nx, ny) = clamp_window_pos(cur_x + dx, cur_y + dy, w, h, st.mon_metrics);
+                        let need_detach = !det_u.get();
+                        if !need_detach && (dx == 0 && dy == 0 || (nx, ny) == (cur_x, cur_y)) {
+                            return;
+                        }
+                        st.hud_origin.set((nx, ny));
+                        st.ui_cfg.pos_x = Some(nx);
+                        st.ui_cfg.pos_y = Some(ny);
+                        (st.win.clone(), st.drag_grip.clone(), nx, ny, need_detach)
+                    };
+                    let (win, grip, nx, ny, need_detach) = step_info;
+                    if need_detach {
+                        det_u.set(true);
+                        grip.add_css_class("dragging");
+                        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+                            win.set_anchor(edge, false);
+                            win.set_margin(edge, 0);
+                        }
+                        win.set_anchor(Edge::Top, true);
+                        win.set_anchor(Edge::Left, true);
+                    }
+                    moved_u.set(true);
+                    ticks_u.set(2);
+                    win.set_margin(Edge::Left, nx);
+                    win.set_margin(Edge::Top, ny);
+                    win.queue_draw();
+                    let ticks_clear = Rc::clone(&ticks_u);
+                    win.add_tick_callback(move |w, _| {
+                        let rem = ticks_clear.get().saturating_sub(1);
+                        ticks_clear.set(rem);
+                        if rem > 0 {
+                            w.queue_draw();
+                            glib::ControlFlow::Continue
+                        } else {
+                            glib::ControlFlow::Break
+                        }
+                    });
+                });
+            }
+            {
+                let ui_e = ui_ref.clone();
+                let moved_e = Rc::clone(&moved_any);
+                let ticks_e = Rc::clone(&remaining_ticks);
+                let det_e = Rc::clone(&detached);
+                drag.connect_drag_end(move |_, _, _| {
+                    ticks_e.set(0);
+                    det_e.set(false);
+                    let (tips_c, grip, persist) = {
+                        let Ok(mut st) = ui_e.state.try_borrow_mut() else {
+                            return;
+                        };
+                        st.dragging = false;
+                        let pos = if moved_e.get() {
+                            Some(st.hud_origin.get())
+                        } else {
+                            None
+                        };
+                        (
+                            st.tips.clone(),
+                            st.drag_grip.clone(),
+                            pos.map(|(x, y)| (st.action_tx.clone(), x, y)),
+                        )
+                    };
+                    grip.remove_css_class("dragging");
+                    tips_c.set_suppressed(false);
+                    if let Some((tx, x, y)) = persist {
+                        let _ = tx.send(UiAction::SetPosition { x, y });
+                    }
+                    ui_e.reset_hide_timer();
+                });
+            }
+            {
+                let ui_c = ui_ref;
+                let moved_c = Rc::clone(&moved_any);
+                let ticks_c = Rc::clone(&remaining_ticks);
+                let det_c = Rc::clone(&detached);
+                drag.connect_cancel(move |_, _| {
+                    ticks_c.set(0);
+                    moved_c.set(false);
+                    det_c.set(false);
+                    let (tips_c, grip) = {
+                        let Ok(mut st) = ui_c.state.try_borrow_mut() else {
+                            return;
+                        };
+                        st.dragging = false;
+                        (st.tips.clone(), st.drag_grip.clone())
+                    };
+                    grip.remove_css_class("dragging");
+                    tips_c.set_suppressed(false);
+                    ui_c.reset_hide_timer();
+                });
+            }
+            target.add_controller(drag);
+        };
+        wire_drag_handle(&drag_grip, ui.clone());
+        wire_drag_handle(&plate, ui.clone());
+
+        // Double-click drag grip snaps back cleanly to docked corner.
+        {
+            let dbl = GestureClick::new();
+            dbl.set_button(1);
+            let ui_d = ui.clone();
+            dbl.connect_released(move |_, n_press, _, _| {
+                if n_press == 2 {
+                    ui_d.reset_to_dock();
+                }
+            });
+            drag_grip.add_controller(dbl);
+        }
+
+        // ── Bottom-right corner resize grip (screen-space invariant delta + 2-tick Wayland gate) ──
+        {
+            let rdrag = GestureDrag::new();
+            rdrag.set_button(1);
+            let start_scale = Rc::new(Cell::new(1.0_f64));
+            let start_w = Rc::new(Cell::new(510_i32));
+            let start_origin = Rc::new(Cell::new((0_i32, 0_i32)));
+            let start_grip_xy = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+            let last_applied = Rc::new(Cell::new(1.0_f64));
+            let resized_any = Rc::new(Cell::new(false));
+            let rdrag_ticks = Rc::new(Cell::new(0_u8));
+
+            {
+                let ui_b = ui.clone();
+                let ss = Rc::clone(&start_scale);
+                let sw = Rc::clone(&start_w);
+                let so = Rc::clone(&start_origin);
+                let sg = Rc::clone(&start_grip_xy);
+                let la = Rc::clone(&last_applied);
+                let ra = Rc::clone(&resized_any);
+                let rt = Rc::clone(&rdrag_ticks);
+                rdrag.connect_drag_begin(move |_, _, _| {
+                    ra.set(false);
+                    rt.set(0);
+                    let (tips_c, grip) = {
+                        let Ok(mut st) = ui_b.state.try_borrow_mut() else {
+                            return;
+                        };
+                        if let Some(id) = st.hide_timer.take() {
+                            id.remove();
+                        }
+                        if let Some(id) = st.scale_persist_timer.take() {
+                            id.remove();
+                        }
+                        st.resizing = true;
+                        ss.set(st.ui_cfg.scale);
+                        la.set(st.ui_cfg.scale);
+                        sw.set(st.card.width().max(scaled_card_width(
+                            &st.ui_cfg,
+                            st.eff_scale,
+                            st.mon_metrics,
+                        )));
+                        let cur_w = {
+                            let w = st.win.width();
+                            if w > 0 {
+                                w
+                            } else {
+                                scaled_card_width(&st.ui_cfg, st.eff_scale, st.mon_metrics)
+                            }
+                        };
+                        let cur_h = {
+                            let h = st.win.height();
+                            if h > 0 { h } else { 320 }
+                        };
+                        let live_origin =
+                            resolved_window_top_left(&st.ui_cfg, cur_w, cur_h, st.mon_metrics);
+                        st.hud_origin.set(live_origin);
+                        so.set(live_origin);
+                        let gxy = st
+                            .resize_grip
+                            .compute_bounds(&st.win)
+                            .map(|r| (r.x() as f64, r.y() as f64))
+                            .unwrap_or((0.0, 0.0));
+                        sg.set(gxy);
+                        (st.tips.clone(), st.resize_grip.clone())
+                    };
+                    tips_c.set_suppressed(true);
+                    grip.add_css_class("resizing");
+                });
+            }
+            {
+                let ui_u = ui.clone();
+                let ss = Rc::clone(&start_scale);
+                let sw = Rc::clone(&start_w);
+                let so = Rc::clone(&start_origin);
+                let sg = Rc::clone(&start_grip_xy);
+                let la = Rc::clone(&last_applied);
+                let ra = Rc::clone(&resized_any);
+                let rt = Rc::clone(&rdrag_ticks);
+                rdrag.connect_drag_update(move |_, dx, dy| {
+                    if rt.get() > 0 {
+                        return;
+                    }
+                    // Compute (cur_ox, cur_oy) from the ACTUAL allocated win.width()/height()
+                    // matching the same GTK layout pass as compute_bounds(&st.win), never from
+                    // speculative pre-layout st.hud_origin (prevents high-Hz & bottom-dock feedback).
+                    let (win, cur_ox, cur_oy, cur_gx, cur_gy) = {
+                        let Ok(st) = ui_u.state.try_borrow() else {
+                            return;
+                        };
+                        if !st.resizing {
+                            return;
+                        }
+                        let live_w = {
+                            let w = st.win.width();
+                            if w > 0 {
+                                w
+                            } else {
+                                scaled_card_width(&st.ui_cfg, st.eff_scale, st.mon_metrics)
+                            }
+                        };
+                        let live_h = {
+                            let h = st.win.height();
+                            if h > 0 { h } else { 320 }
+                        };
+                        let (ox, oy) = resolved_window_top_left(
+                            &st.ui_cfg,
+                            live_w,
+                            live_h,
+                            st.mon_metrics,
+                        );
+                        let (gx, gy) = st
+                            .resize_grip
+                            .compute_bounds(&st.win)
+                            .map(|r| (r.x() as f64, r.y() as f64))
+                            .unwrap_or_else(|| sg.get());
+                        (st.win.clone(), ox, oy, gx, gy)
+                    };
+                    let (start_ox, start_oy) = so.get();
+                    let (start_gx, start_gy) = sg.get();
+                    let true_dx = (cur_ox - start_ox) as f64 + (cur_gx - start_gx) + dx;
+                    let true_dy = (cur_oy - start_oy) as f64 + (cur_gy - start_gy) + dy;
+                    let next = scale_from_resize_drag(ss.get(), sw.get(), true_dx, true_dy);
+                    if (next - la.get()).abs() >= 0.02 {
+                        la.set(next);
+                        ra.set(true);
+                        ui_u.apply_user_scale_live(next, false);
+                        // Wait 2 frame ticks so GTK layout + Wayland configure settle before next step.
+                        rt.set(2);
+                        let rt_tick = Rc::clone(&rt);
+                        win.add_tick_callback(move |w, _| {
+                            let rem = rt_tick.get();
+                            if rem <= 1 {
+                                rt_tick.set(0);
+                                glib::ControlFlow::Break
+                            } else {
+                                rt_tick.set(rem - 1);
+                                w.queue_draw();
+                                glib::ControlFlow::Continue
+                            }
+                        });
+                        win.queue_draw();
+                    }
+                });
+            }
+            {
+                let ui_e = ui.clone();
+                let la = Rc::clone(&last_applied);
+                let ra = Rc::clone(&resized_any);
+                let rt = Rc::clone(&rdrag_ticks);
+                rdrag.connect_drag_end(move |_, _, _| {
+                    rt.set(0);
+                    let (tips_c, grip, tx) = {
+                        let Ok(mut st) = ui_e.state.try_borrow_mut() else {
+                            return;
+                        };
+                        st.resizing = false;
+                        if let Some(id) = st.scale_persist_timer.take() {
+                            id.remove();
+                        }
+                        (st.tips.clone(), st.resize_grip.clone(), st.action_tx.clone())
+                    };
+                    grip.remove_css_class("resizing");
+                    tips_c.set_suppressed(false);
+                    if ra.get() {
+                        let final_scale = la.get();
+                        ui_e.apply_user_scale_live(final_scale, true);
+                        let _ = tx.send(UiAction::SetScale(final_scale));
+                    }
+                    ui_e.reset_hide_timer();
+                });
+            }
+            {
+                let ui_c = ui.clone();
+                let ss = Rc::clone(&start_scale);
+                let ra = Rc::clone(&resized_any);
+                let rt = Rc::clone(&rdrag_ticks);
+                rdrag.connect_cancel(move |_, _| {
+                    rt.set(0);
+                    let was_resized = ra.replace(false);
+                    let (tips_c, grip) = {
+                        let Ok(mut st) = ui_c.state.try_borrow_mut() else {
+                            return;
+                        };
+                        st.resizing = false;
+                        (st.tips.clone(), st.resize_grip.clone())
+                    };
+                    grip.remove_css_class("resizing");
+                    tips_c.set_suppressed(false);
+                    if was_resized {
+                        ui_c.apply_user_scale_live(ss.get(), true);
+                    }
+                    ui_c.reset_hide_timer();
+                });
+            }
+            resize_grip.add_controller(rdrag);
+        }
+
+        // Clicking scale badge resets manual zoom to 100% (monitor auto-scale only).
+        {
+            let ui_s = ui.clone();
+            scale_badge.connect_clicked(move |_| {
+                let tx = {
+                    let mut st = ui_s.state.borrow_mut();
+                    if let Some(id) = st.scale_persist_timer.take() {
+                        id.remove();
+                    }
+                    st.action_tx.clone()
+                };
+                ui_s.apply_user_scale_live(1.0, true);
+                let _ = tx.send(UiAction::SetScale(1.0));
+                ui_s.reset_hide_timer();
+            });
+        }
+
+        // Ctrl + Mouse Scroll anywhere on the HUD zooms smoothly ±5% (Capture phase so child
+        // ScrolledWindows on Breakdown / Full PoB / Guide / Price never swallow Ctrl+Scroll).
+        {
+            let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+            scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let ui_sc = ui.clone();
+            scroll.connect_scroll(move |ctrl, _dx, dy| {
+                let state = ctrl.current_event_state();
+                if !state.contains(gdk::ModifierType::CONTROL_MASK) || dy.abs() < 1e-6 {
+                    return glib::Propagation::Proceed;
+                }
+                let step = if dy < 0.0 { 0.05 } else { -0.05 };
+                let cur = ui_sc.state.borrow().ui_cfg.scale;
+                let next = UiConfig::clamp_scale(((cur + step) * 20.0).round() / 20.0);
+                if (next - cur).abs() >= 0.005 {
+                    ui_sc.apply_user_scale_live(next, true);
+                    ui_sc.schedule_persist_scale(next);
+                }
+                glib::Propagation::Stop
+            });
+            win.add_controller(scroll);
+        }
+
+        // Monitor / resolution change listeners so window & fonts re-adapt automatically!
+        if let Some(display) = gdk::Display::default() {
+            let state_w = Rc::downgrade(&ui.state);
+            display.monitors().connect_items_changed(move |_, _, _, _| {
+                if let Some(state_rc) = state_w.upgrade() {
+                    OverlayUi { state: state_rc }.refresh_monitor_scaling();
+                }
+            });
+        }
+        {
+            let ui_r = ui.clone();
+            win.connect_realize(move |w| {
+                if let Some(surf) = w.surface() {
+                    let ui_e = ui_r.clone();
+                    surf.connect_enter_monitor(move |_, mon| {
+                        ui_e.refresh_monitor_scaling();
+                        let old_watch = {
+                            let Ok(mut st) = ui_e.state.try_borrow_mut() else {
+                                return;
+                            };
+                            if let Some((ref prev_w, _)) = st.mon_geom_watch
+                                && prev_w.upgrade().as_ref() == Some(mon)
+                            {
+                                return;
+                            }
+                            st.mon_geom_watch.take()
+                        };
+                        if let Some((prev_w, old_sig)) = old_watch
+                            && let Some(prev_mon) = prev_w.upgrade()
+                        {
+                            prev_mon.disconnect(old_sig);
+                        }
+                        let state_w = Rc::downgrade(&ui_e.state);
+                        let sig_id = mon.connect_geometry_notify(move |_| {
+                            if let Some(state_rc) = state_w.upgrade() {
+                                OverlayUi { state: state_rc }.refresh_monitor_scaling();
+                            }
+                        });
+                        if let Ok(mut st) = ui_e.state.try_borrow_mut() {
+                            st.mon_geom_watch = Some((mon.downgrade(), sig_id));
+                        } else {
+                            mon.disconnect(sig_id);
+                        }
+                    });
+                }
+                ui_r.refresh_monitor_scaling();
+            });
+        }
 
         // Keep the daemon window alive across monitor unplug / DPMS / compositor close events.
         {
@@ -621,7 +1526,9 @@ impl OverlayUi {
             let ui_e = ui.clone();
             motion.connect_enter(move |_, _, _| {
                 let (win, has_entries) = {
-                    let mut st = ui_e.state.borrow_mut();
+                    let Ok(mut st) = ui_e.state.try_borrow_mut() else {
+                        return;
+                    };
                     st.hovered = true;
                     if let Some(id) = st.hide_timer.take() {
                         id.remove();
@@ -635,7 +1542,9 @@ impl OverlayUi {
             let ui_l = ui.clone();
             motion.connect_leave(move |_| {
                 let (win, has_entries) = {
-                    let mut st = ui_l.state.borrow_mut();
+                    let Ok(mut st) = ui_l.state.try_borrow_mut() else {
+                        return;
+                    };
                     st.hovered = false;
                     (st.win.clone(), st.has_editable_entries)
                 };
@@ -685,51 +1594,410 @@ impl OverlayUi {
     }
 
     pub fn hide(&self) {
-        let win = {
+        let (win, tips, drag_grip, resize_grip) = {
             let mut st = self.state.borrow_mut();
             if let Some(id) = st.hide_timer.take() {
                 id.remove();
             }
+            if let Some(id) = st.focus_hide_timer.take() {
+                id.remove();
+            }
             st.hovered = false;
-            st.win.clone()
+            st.dragging = false;
+            st.resizing = false;
+            st.hidden_by_focus_loss = false;
+            (
+                st.win.clone(),
+                st.tips.clone(),
+                st.drag_grip.clone(),
+                st.resize_grip.clone(),
+            )
         };
+        drag_grip.remove_css_class("dragging");
+        resize_grip.remove_css_class("resizing");
+        tips.set_suppressed(false);
+        tips.hide_all();
         if gtk4_layer_shell::is_supported() && win.is_layer_window() {
             win.set_keyboard_mode(KeyboardMode::None);
         }
         win.set_visible(false);
     }
 
-    pub fn reload_ui_config(&self, cfg: &UiConfig) {
-        let (win, card) = {
+    /// Re-evaluates monitor resolution, applies CSS/icon/layout scaling, and updates the
+    /// tooltip manager + scale badge without holding `RefCell` borrows across GTK mutations.
+    fn apply_scale_and_layout(&self, rerender: bool) {
+        struct ScaleSnapshot {
+            css_provider: CssProvider,
+            win: ApplicationWindow,
+            card: GtkBox,
+            cfg: UiConfig,
+            eff_scale: f64,
+            mon: MonitorMetrics,
+            explicit_mon: Option<gdk::Monitor>,
+            hud_origin: Rc<Cell<(i32, i32)>>,
+            tips: TooltipManager,
+            badge: Button,
+            div_pic: Option<Picture>,
+            two_line: bool,
+            endcap_l: Image,
+            endcap_r: Image,
+            drag_grip_icon: Image,
+            vs_icon: Image,
+            pin_icon: Image,
+            sync_icon: Image,
+            price_pill_icon: Image,
+            price_pill_warn: Image,
+            resize_grip_icon: Image,
+            has_res: bool,
+        }
+        let snap = {
             let mut st = self.state.borrow_mut();
-            st.ui_cfg = cfg.clone();
-            st.css_provider.load_from_data(&build_css(cfg));
-            st.auto_hide_ms = cfg.auto_hide_ms.max(4000);
-            st.dock_btn.set_label(dock_flip_glyph(&cfg.anchor));
-            (st.win.clone(), st.card.clone())
+            let (explicit_mon, mon) = resolve_active_monitor(&st.win, &st.ui_cfg);
+            let eff = effective_scale(&st.ui_cfg, mon);
+            st.mon_metrics = mon;
+            st.eff_scale = eff;
+            ScaleSnapshot {
+                css_provider: st.css_provider.clone(),
+                win: st.win.clone(),
+                card: st.card.clone(),
+                cfg: st.ui_cfg.clone(),
+                eff_scale: eff,
+                mon,
+                explicit_mon,
+                hud_origin: Rc::clone(&st.hud_origin),
+                tips: st.tips.clone(),
+                badge: st.scale_badge.clone(),
+                div_pic: st.divider_pic.clone(),
+                two_line: st.base_lbl.is_visible(),
+                endcap_l: st.endcap_l.clone(),
+                endcap_r: st.endcap_r.clone(),
+                drag_grip_icon: st.drag_grip_icon.clone(),
+                vs_icon: st.vs_icon.clone(),
+                pin_icon: st.pin_icon.clone(),
+                sync_icon: st.sync_icon.clone(),
+                price_pill_icon: st.price_pill_icon.clone(),
+                price_pill_warn: st.price_pill_warn.clone(),
+                resize_grip_icon: st.resize_grip_icon.clone(),
+                has_res: st.current_result.is_some(),
+            }
         };
-        apply_window_layout(&win, &card, cfg);
+        let eff_scale = snap.eff_scale;
+        snap.css_provider
+            .load_from_data(&build_css_scaled(&snap.cfg, eff_scale));
+        snap.badge
+            .set_label(&format!("{}%", (eff_scale * 100.0).round() as i32));
+        if (snap.cfg.scale - 1.0).abs() > 0.015 {
+            snap.badge.add_css_class("scale-custom");
+        } else {
+            snap.badge.remove_css_class("scale-custom");
+        }
+        if let Some(pic) = snap.div_pic {
+            pic.set_size_request(scale_px(260, eff_scale, 180), scale_px(9, eff_scale, 6));
+        }
+        let cap_px = scale_px(
+            if snap.two_line {
+                ENDCAP_PX_TWO_LINE
+            } else {
+                ENDCAP_PX_ONE_LINE
+            },
+            eff_scale,
+            22,
+        );
+        snap.endcap_l.set_pixel_size(cap_px);
+        snap.endcap_r.set_pixel_size(cap_px);
+        snap.drag_grip_icon
+            .set_pixel_size(scale_px(13, eff_scale, 10));
+        snap.vs_icon.set_pixel_size(scale_px(13, eff_scale, 10));
+        snap.pin_icon.set_pixel_size(scale_px(14, eff_scale, 11));
+        snap.sync_icon.set_pixel_size(scale_px(13, eff_scale, 10));
+        snap.price_pill_icon
+            .set_pixel_size(scale_px(14, eff_scale, 11));
+        snap.price_pill_warn
+            .set_pixel_size(scale_px(12, eff_scale, 10));
+        snap.resize_grip_icon
+            .set_pixel_size(scale_px(12, eff_scale, 10));
+        apply_window_layout(
+            &snap.win,
+            &snap.card,
+            &snap.cfg,
+            eff_scale,
+            snap.mon,
+            snap.explicit_mon.as_ref(),
+            &snap.hud_origin,
+        );
+        snap.tips.update_context(&snap.cfg, eff_scale, snap.mon);
+        if rerender && snap.has_res {
+            self.render_selected();
+        }
     }
 
-    pub fn flip_dock(&self) {
-        let (win, card, cfg_snap, tx, new_anchor) = {
+    fn apply_user_scale_live(&self, new_scale: f64, rerender: bool) {
+        let clamped = UiConfig::clamp_scale(new_scale);
+        {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            st.ui_cfg.scale = (clamped * 100.0).round() / 100.0;
+        }
+        self.apply_scale_and_layout(rerender);
+    }
+
+    fn schedule_persist_scale(&self, scale: f64) {
+        let mut st = self.state.borrow_mut();
+        if let Some(id) = st.scale_persist_timer.take() {
+            id.remove();
+        }
+        let tx = st.action_tx.clone();
+        let ui_c = self.clone();
+        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+            if let Ok(mut st2) = ui_c.state.try_borrow_mut() {
+                st2.scale_persist_timer = None;
+            }
+            let _ = tx.send(UiAction::SetScale(scale));
+        });
+        st.scale_persist_timer = Some(id);
+    }
+
+    fn refresh_monitor_scaling(&self) {
+        let changed = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            let (_, mon) = resolve_active_monitor(&st.win, &st.ui_cfg);
+            let eff = effective_scale(&st.ui_cfg, mon);
+            mon != st.mon_metrics || (eff - st.eff_scale).abs() >= 0.01
+        };
+        if changed {
+            self.apply_scale_and_layout(true);
+        }
+    }
+
+    pub(crate) fn rerender_current(&self) {
+        self.render_selected();
+        self.reset_hide_timer();
+    }
+
+    /// Reacts to compositor window/workspace focus changes so the overlay disappears immediately
+    /// when switching to another app or virtual desktop (Niri, Hyprland, Sway, X11).
+    pub fn handle_focus_change(&self, snap: FocusSnapshot) {
+        enum Action {
+            None,
+            DeferSameWorkspaceNone,
+            Hide {
+                win: ApplicationWindow,
+                tips: TooltipManager,
+            },
+            Restore {
+                win: ApplicationWindow,
+            },
+        }
+        let act = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if let Some(id) = st.focus_hide_timer.take() {
+                id.remove();
+            }
+            if !st.ui_cfg.hide_on_focus_loss || st.dragging || st.resizing {
+                Action::None
+            } else if st.win.is_visible() {
+                if st.owner_focus.is_none() {
+                    if let Some(ctx) = snap.window.as_ref()
+                        && !ctx.is_self_overlay()
+                    {
+                        st.owner_focus = Some(ctx.clone());
+                    }
+                    Action::None
+                } else if let Some(owner) = st.owner_focus.as_ref() {
+                    if snap.window.is_none() && snap.is_same_workspace_as(owner) {
+                        if st.win.is_active() {
+                            // Self-focus on Wayland compositors like Niri (e.g. typing in filter Entry)
+                            // clears the focused xdg-toplevel on the same workspace while our window is active.
+                            Action::None
+                        } else if st.hovered && st.has_editable_entries {
+                            // IPC `WindowFocusChanged { id: null }` can beat Wayland `wl_keyboard::enter`
+                            // by microseconds when clicking a Price-tab input/control on Niri/Hyprland.
+                            // Defer 55 ms and re-verify `win.is_active()` + live snapshot before hiding.
+                            Action::DeferSameWorkspaceNone
+                        } else {
+                            if let Some(id) = st.hide_timer.take() {
+                                id.remove();
+                            }
+                            st.hovered = false;
+                            st.hidden_by_focus_loss = st.pinned;
+                            Action::Hide {
+                                win: st.win.clone(),
+                                tips: st.tips.clone(),
+                            }
+                        }
+                    } else if !FocusContext::matches_owner(owner, snap.window.as_ref()) {
+                        if let Some(id) = st.hide_timer.take() {
+                            id.remove();
+                        }
+                        st.hovered = false;
+                        // Restore automatically when returning to PoE 2 ONLY if the user pinned the HUD.
+                        st.hidden_by_focus_loss = st.pinned;
+                        Action::Hide {
+                            win: st.win.clone(),
+                            tips: st.tips.clone(),
+                        }
+                    } else {
+                        Action::None
+                    }
+                } else {
+                    Action::None
+                }
+            } else if st.hidden_by_focus_loss && st.pinned {
+                let back_on_owner = st
+                    .owner_focus
+                    .as_ref()
+                    .is_some_and(|owner| FocusContext::matches_owner(owner, snap.window.as_ref()));
+                if back_on_owner {
+                    st.hidden_by_focus_loss = false;
+                    Action::Restore {
+                        win: st.win.clone(),
+                    }
+                } else {
+                    Action::None
+                }
+            } else {
+                Action::None
+            }
+        };
+        match act {
+            Action::None => {}
+            Action::DeferSameWorkspaceNone => {
+                let ui_c = self.clone();
+                let id = glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(55),
+                    move || {
+                        let to_hide = {
+                            let Ok(mut st) = ui_c.state.try_borrow_mut() else {
+                                return;
+                            };
+                            st.focus_hide_timer = None;
+                            if !st.ui_cfg.hide_on_focus_loss
+                                || st.dragging
+                                || st.resizing
+                                || !st.win.is_visible()
+                                || st.win.is_active()
+                            {
+                                None
+                            } else {
+                                let live = focus_watch::current_focus_snapshot();
+                                let still_off_owner =
+                                    st.owner_focus.as_ref().is_some_and(|owner| {
+                                        !FocusContext::matches_owner(owner, live.window.as_ref())
+                                    });
+                                if still_off_owner {
+                                    if let Some(hid) = st.hide_timer.take() {
+                                        hid.remove();
+                                    }
+                                    st.hovered = false;
+                                    st.hidden_by_focus_loss = st.pinned;
+                                    Some((st.win.clone(), st.tips.clone()))
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        if let Some((win, tips)) = to_hide {
+                            tips.hide_all();
+                            if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+                                win.set_keyboard_mode(KeyboardMode::None);
+                            }
+                            win.set_visible(false);
+                        }
+                    },
+                );
+                if let Ok(mut st) = self.state.try_borrow_mut() {
+                    st.focus_hide_timer = Some(id);
+                } else {
+                    id.remove();
+                }
+            }
+            Action::Hide { win, tips } => {
+                tips.hide_all();
+                if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+                    win.set_keyboard_mode(KeyboardMode::None);
+                }
+                win.set_visible(false);
+            }
+            Action::Restore { win } => {
+                if win.is_layer_window() {
+                    win.present();
+                } else {
+                    win.set_visible(true);
+                }
+            }
+        }
+    }
+
+    pub fn reload_ui_config(&self, cfg: &UiConfig) {
+        let (should_apply, should_rerender) = {
             let mut st = self.state.borrow_mut();
-            let next = flip_anchor_horizontal(&st.ui_cfg.anchor).to_string();
-            st.ui_cfg.anchor = next.clone();
-            st.dock_btn.set_label(dock_flip_glyph(&next));
-            st.hovered = false;
+            if let Some(id) = st.scale_persist_timer.take() {
+                id.remove();
+            }
+            st.auto_hide_ms = cfg.auto_hide_ms.max(4000);
+            if st.dragging || st.resizing {
+                // Never overwrite live window geometry mid-drag/resize.
+                st.ui_cfg.hide_on_focus_loss = cfg.hide_on_focus_loss;
+                st.ui_cfg.auto_hide_ms = cfg.auto_hide_ms;
+                (false, false)
+            } else {
+                let scale_changed = (st.ui_cfg.scale - cfg.scale).abs() >= 0.005
+                    || st.ui_cfg.auto_scale != cfg.auto_scale
+                    || st.ui_cfg.theme != cfg.theme;
+                st.ui_cfg = cfg.clone();
+                st.dock_btn.set_label(dock_flip_glyph(&cfg.anchor));
+                (true, scale_changed && st.current_result.is_some())
+            }
+        };
+        if should_apply {
+            self.apply_scale_and_layout(should_rerender);
+        }
+    }
+
+    fn reset_to_dock(&self) {
+        let (win, tips, tx, anchor) = {
+            let mut st = self.state.borrow_mut();
+            st.ui_cfg.pos_x = None;
+            st.ui_cfg.pos_y = None;
+            st.status_override = Some((format!("Snapped to {} dock", st.ui_cfg.anchor), false));
             (
                 st.win.clone(),
-                st.card.clone(),
-                st.ui_cfg.clone(),
+                st.tips.clone(),
                 st.action_tx.clone(),
-                next,
+                st.ui_cfg.anchor.clone(),
             )
         };
+        tips.hide_all();
         if gtk4_layer_shell::is_supported() && win.is_layer_window() {
             win.set_keyboard_mode(KeyboardMode::None);
         }
-        apply_window_layout(&win, &card, &cfg_snap);
+        self.apply_scale_and_layout(false);
+        self.render_selected();
+        let _ = tx.send(UiAction::SetAnchor(anchor));
+        self.reset_hide_timer();
+    }
+
+    pub fn flip_dock(&self) {
+        let (win, tips, tx, new_anchor) = {
+            let mut st = self.state.borrow_mut();
+            let next = flip_anchor_horizontal(&st.ui_cfg.anchor).to_string();
+            st.ui_cfg.anchor = next.clone();
+            st.ui_cfg.pos_x = None;
+            st.ui_cfg.pos_y = None;
+            st.dock_btn.set_label(dock_flip_glyph(&next));
+            st.hovered = false;
+            (st.win.clone(), st.tips.clone(), st.action_tx.clone(), next)
+        };
+        tips.hide_all();
+        if gtk4_layer_shell::is_supported() && win.is_layer_window() {
+            win.set_keyboard_mode(KeyboardMode::None);
+        }
+        self.apply_scale_and_layout(false);
         let _ = tx.send(UiAction::SetAnchor(new_anchor));
         self.reset_hide_timer();
     }
@@ -1259,11 +2527,19 @@ impl OverlayUi {
     }
 
     fn reset_hide_timer(&self) {
-        let mut st = self.state.borrow_mut();
+        let Ok(mut st) = self.state.try_borrow_mut() else {
+            return;
+        };
         if let Some(id) = st.hide_timer.take() {
             id.remove();
         }
-        if st.hovered || st.pinned || !st.win.is_visible() {
+        if st.hovered
+            || st.pinned
+            || st.dragging
+            || st.resizing
+            || st.tips.is_any_hovered()
+            || !st.win.is_visible()
+        {
             return;
         }
         let ms = st.auto_hide_ms;
@@ -1271,17 +2547,25 @@ impl OverlayUi {
         let id = glib::timeout_add_local_once(
             std::time::Duration::from_millis(ms as u64),
             move || {
-                let win_to_hide = {
-                    let mut st2 = ui_c.state.borrow_mut();
+                let to_hide = {
+                    let Ok(mut st2) = ui_c.state.try_borrow_mut() else {
+                        return;
+                    };
                     st2.hide_timer = None;
-                    if !st2.hovered && !st2.pinned {
+                    if !st2.hovered
+                        && !st2.pinned
+                        && !st2.dragging
+                        && !st2.resizing
+                        && !st2.tips.is_any_hovered()
+                    {
                         st2.hovered = false;
-                        Some(st2.win.clone())
+                        Some((st2.win.clone(), st2.tips.clone()))
                     } else {
                         None
                     }
                 };
-                if let Some(win) = win_to_hide {
+                if let Some((win, tips)) = to_hide {
+                    tips.hide_all();
                     if gtk4_layer_shell::is_supported() && win.is_layer_window() {
                         win.set_keyboard_mode(KeyboardMode::None);
                     }
@@ -1293,12 +2577,24 @@ impl OverlayUi {
     }
 
     pub fn show_result(&self, res: ComparisonResult, price_gen: Option<u64>) {
-        let win = {
+        let active_ctx = focus_watch::current_focus();
+        let (win, tips) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            if let Some(id) = st.focus_hide_timer.take() {
+                id.remove();
+            }
             if !st.win.is_visible() {
                 st.hovered = false;
             }
+            let keep_existing_owner = st.win.is_visible()
+                && st.owner_focus.is_some()
+                && (active_ctx.as_ref().is_some_and(|c| c.is_self_overlay())
+                    || (active_ctx.is_none() && st.win.is_active()));
+            if !keep_existing_owner {
+                st.owner_focus = active_ctx.filter(|c| !c.is_self_overlay());
+            }
+            st.hidden_by_focus_loss = false;
             let rc = Rc::new(res);
             // Clear stale Baseline A whenever the build reloaded or switched to another build file.
             let clear_vs = st.baseline_a.as_ref().is_some_and(|(a_res, _)| {
@@ -1370,8 +2666,9 @@ impl OverlayUi {
             }
             st.current_result = Some(rc);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            st.win.clone()
+            (st.win.clone(), st.tips.clone())
         };
+        tips.hide_all();
         self.render_selected();
         if win.is_layer_window() {
             win.present();
@@ -1440,21 +2737,48 @@ impl OverlayUi {
     }
 
     /// PoE 2 Trade header text: stacked `NAME` over `BASE TYPE` (two-line plate) or a single
-    /// centered line; endcap filigree scales with the plate height.
+    /// centered line; endcap filigree scales with the plate height and active UI scale.
     fn set_title_lines(st: &mut UiState, name: &str, base: Option<&str>) {
         st.title_lbl.set_text(name);
         let base = base.map(str::trim).filter(|b| !b.is_empty());
         st.base_lbl.set_visible(base.is_some());
         st.base_lbl.set_text(base.unwrap_or(""));
-        let px = if base.is_some() {
+        let base_px = if base.is_some() {
             st.plate.add_css_class("plate-two-line");
             ENDCAP_PX_TWO_LINE
         } else {
             st.plate.remove_css_class("plate-two-line");
             ENDCAP_PX_ONE_LINE
         };
+        let px = scale_px(base_px, st.eff_scale, 22);
         st.endcap_l.set_pixel_size(px);
         st.endcap_r.set_pixel_size(px);
+    }
+
+    /// Populates the item properties strip with individually hoverable `.prop-chip` labels,
+    /// each carrying its own EU5 practical tooltip (e.g. `Q0`, `1P/2S open`, `iLv 39`, `153 AR`).
+    fn set_prop_chips(st: &UiState, parts: &[String]) {
+        while let Some(child) = st.props_box.first_child() {
+            st.props_box.remove(&child);
+        }
+        if parts.is_empty() {
+            st.props_box.set_visible(false);
+            return;
+        }
+        st.props_box.set_visible(true);
+        for (i, part) in parts.iter().enumerate() {
+            let txt = if i + 1 < parts.len() {
+                format!("{part} ·")
+            } else {
+                part.clone()
+            };
+            let lbl = Label::new(Some(&txt));
+            lbl.add_css_class("item-props");
+            lbl.add_css_class("prop-chip");
+            lbl.set_xalign(0.0);
+            st.tips.attach(&lbl, explain_prop_chip(part));
+            st.props_box.insert(&lbl, -1);
+        }
     }
 
     fn update_price_tab_sell_class(
@@ -1496,9 +2820,6 @@ impl OverlayUi {
             st.price_pill_btn.add_css_class("price-loading");
             set_icon(&st.price_pill_icon, ICON_PRICE);
             st.price_pill_lbl.set_text("Pricing…");
-            st.price_pill_btn.set_tooltip_text(Some(
-                "Fetching PoE 2 Market valuation — click to pin & open Price tab",
-            ));
             return;
         }
 
@@ -1515,45 +2836,23 @@ impl OverlayUi {
             if is_sell_callout_threshold(res.price_only, active_decision, p, sell_thresh) {
                 st.price_pill_btn.add_css_class("price-sell");
                 st.price_pill_lbl.set_text(&format!("SELL! ~{fair}"));
-                let tip = match res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
-                    Some(h) => format!(
-                        "Valuable item that doesn't fit your build ({h}) — click to pin & inspect comps!"
-                    ),
-                    None => "Valuable item that doesn't fit your build — click to pin & inspect comps before vendoring!".to_string(),
-                };
-                st.price_pill_btn.set_tooltip_text(Some(&tip));
             } else if has_price_spread(p.quick_sell_ex, p.fair_ex, p.patient_ex, p.divine_ex_rate)
             {
                 let range = format_price_range(p.quick_sell_ex, p.patient_ex, p.divine_ex_rate);
                 st.price_pill_lbl.set_text(&format!("{fair} ({range})"));
-                st.price_pill_btn.set_tooltip_text(Some(
-                    "Fair value (Q25–Q75 range) — click to pin & inspect distribution, filters & comps",
-                ));
             } else if let Some(stack) = p.stack_size
                 && stack > 1
             {
                 let total = format_price_ex(p.fair_ex * stack as f64, p.divine_ex_rate);
                 st.price_pill_lbl
                     .set_text(&format!("{fair} · {stack}× ≈ {total}"));
-                st.price_pill_btn.set_tooltip_text(Some(
-                    "Unit & stack market price — click to pin & inspect details",
-                ));
             } else {
                 st.price_pill_lbl.set_text(&fair);
-                st.price_pill_btn.set_tooltip_text(Some(
-                    "Estimated market value — click to pin & inspect distribution, filters & comps",
-                ));
             }
         } else {
             st.price_pill_btn.add_css_class("price-miss");
             set_icon(&st.price_pill_icon, ICON_PRICE);
             st.price_pill_lbl.set_text("Price ?");
-            st.price_pill_btn.set_tooltip_text(Some(
-                p.error
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("No exact match — click to tweak filters or open on Trade"),
-            ));
         }
     }
 
@@ -1608,6 +2907,19 @@ impl OverlayUi {
     }
 
     fn render_selected(&self) {
+        // Hide any open tooltip stack BEFORE acquiring `self.state.borrow_mut()` so unmapping
+        // child widgets / hover callbacks can never re-entrantly panic on RefCell::borrow_mut().
+        let tips_pre_hide = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            if st.current_result.is_none() {
+                return;
+            }
+            st.tips.clone()
+        };
+        tips_pre_hide.hide_all();
+
         let (
             res,
             idx,
@@ -1674,6 +2986,11 @@ impl OverlayUi {
             st.hist_next_btn.set_sensitive(hist_idx + 1 < hist_len);
         }
 
+        let eff_scale = st.eff_scale;
+        let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
+        let tips = st.tips.clone();
+        let tab_icon_px = scale_px(12, eff_scale, 10);
+
         // ── Instant Waystone Risk Card ──
         if let Some(ws) = &res.waystone {
             let ws_dec = match ws.decision.as_str() {
@@ -1713,11 +3030,13 @@ impl OverlayUi {
             Self::set_rarity_class(&mut st, &res.item_header.rarity, Some("waystone"));
             Self::update_price_pill(&mut st, &res, None);
 
-            st.props_lbl.set_visible(true);
-            st.props_lbl.set_text(&format!(
-                "Area Lv {} · Rarity +{}% · Pack +{}% · Drop +{}%",
-                ws.area_level, ws.item_rarity_pct, ws.pack_size_pct, ws.waystone_drop_pct
-            ));
+            let ws_props = vec![
+                format!("Area Lv {}", ws.area_level),
+                format!("Rarity +{}%", ws.item_rarity_pct),
+                format!("Pack +{}%", ws.pack_size_pct),
+                format!("Drop +{}%", ws.waystone_drop_pct),
+            ];
+            Self::set_prop_chips(&st, &ws_props);
 
             st.sub_lbl.remove_css_class("vs-diff");
             st.sub_lbl.set_visible(true);
@@ -1738,7 +3057,7 @@ impl OverlayUi {
                     (ActiveTab::Price, "Price", !ws_tab_active),
                 ] {
                     let b = if tab_id == ActiveTab::Price {
-                        icon_button(ICON_PRICE, 12, label)
+                        icon_button(ICON_PRICE, tab_icon_px, label)
                     } else {
                         Button::with_label(label)
                     };
@@ -1746,9 +3065,25 @@ impl OverlayUi {
                     if is_active {
                         b.add_css_class("active");
                     }
+                    tips.attach(
+                        &b,
+                        explain_control(
+                            if tab_id == ActiveTab::Price {
+                                "tab_price"
+                            } else {
+                                "tab_summary"
+                            },
+                            None,
+                        ),
+                    );
                     let ui_c = self.clone();
                     b.connect_clicked(move |_| {
-                        ui_c.state.borrow_mut().active_tab = tab_id;
+                        let tips_h = {
+                            let mut s = ui_c.state.borrow_mut();
+                            s.active_tab = tab_id;
+                            s.tips.clone()
+                        };
+                        tips_h.hide_all();
                         ui_c.render_selected();
                         ui_c.reset_hide_timer();
                     });
@@ -1759,7 +3094,7 @@ impl OverlayUi {
             }
 
             clear_box(&st.kpi_box);
-            build_waystone_kpis(&st.kpi_box, ws);
+            build_waystone_kpis(&st.kpi_box, ws, &tips);
 
             clear_box(&st.body_box);
             st.has_editable_entries = if res.price.is_some() && active_tab == ActiveTab::Price {
@@ -1770,9 +3105,12 @@ impl OverlayUi {
                     Rc::clone(&price_draft),
                     true,
                     false,
+                    &tips,
+                    eff_scale,
+                    scroll_max_h,
                 )
             } else {
-                build_waystone_body(&st.body_box, ws, compact);
+                build_waystone_body(&st.body_box, ws, compact, &tips, scroll_max_h);
                 false
             };
 
@@ -1866,8 +3204,7 @@ impl OverlayUi {
             if res.item_meta.props.corrupted {
                 prop_parts.push("Corrupted".to_string());
             }
-            st.props_lbl.set_visible(!prop_parts.is_empty());
-            st.props_lbl.set_text(&prop_parts.join(" · "));
+            Self::set_prop_chips(&st, &prop_parts);
 
             st.sub_lbl.remove_css_class("vs-diff");
             let sub_txt = match &res.price {
@@ -1903,7 +3240,7 @@ impl OverlayUi {
 
             clear_box(&st.kpi_box);
             if let Some(p) = &res.price {
-                build_price_kpis(&st.kpi_box, p);
+                build_price_kpis(&st.kpi_box, p, &tips, eff_scale);
             }
 
             // Hide PoB-only tabs (Breakdown, Full PoB, Guide) & Equip button cleanly
@@ -1914,9 +3251,10 @@ impl OverlayUi {
             });
             if show_nav {
                 st.nav_row.set_visible(true);
-                let pb = icon_button(ICON_PRICE, 12, "Price");
+                let pb = icon_button(ICON_PRICE, tab_icon_px, "Price");
                 pb.add_css_class("tab-btn");
                 pb.add_css_class("active");
+                tips.attach(&pb, explain_control("tab_price", None));
                 st.nav_row.append(&pb);
             } else {
                 st.nav_row.set_visible(false);
@@ -1930,6 +3268,9 @@ impl OverlayUi {
                 Rc::clone(&price_draft),
                 false,
                 compact,
+                &tips,
+                eff_scale,
+                scroll_max_h,
             );
 
             Self::render_footer(&mut st, &res, status_override);
@@ -1950,7 +3291,7 @@ impl OverlayUi {
             st.slot_lbl.set_visible(false);
             st.vs_btn.set_visible(baseline_a.is_some());
             Self::set_title_lines(&mut st, "Could not compare item", None);
-            st.props_lbl.set_visible(false);
+            Self::set_prop_chips(&st, &[]);
             st.sub_lbl.remove_css_class("vs-diff");
             st.sub_lbl.set_visible(true);
             st.sub_lbl
@@ -1966,7 +3307,7 @@ impl OverlayUi {
                     (ActiveTab::Price, "Price", !err_tab_active),
                 ] {
                     let b = if tab_id == ActiveTab::Price {
-                        icon_button(ICON_PRICE, 12, label)
+                        icon_button(ICON_PRICE, tab_icon_px, label)
                     } else {
                         Button::with_label(label)
                     };
@@ -1974,9 +3315,26 @@ impl OverlayUi {
                     if is_active {
                         b.add_css_class("active");
                     }
+                    tips.attach(
+                        &b,
+                        if tab_id == ActiveTab::Price {
+                            explain_control("tab_price", None)
+                        } else {
+                            RichTooltip::new(
+                                "Comparison Error Details",
+                                "control",
+                                "Shows why PoB 2 could not compare this item (for example an unsupported item type or temporary Lua error).",
+                            )
+                        },
+                    );
                     let ui_c = self.clone();
                     b.connect_clicked(move |_| {
-                        ui_c.state.borrow_mut().active_tab = tab_id;
+                        let tips_h = {
+                            let mut s = ui_c.state.borrow_mut();
+                            s.active_tab = tab_id;
+                            s.tips.clone()
+                        };
+                        tips_h.hide_all();
                         ui_c.render_selected();
                         ui_c.reset_hide_timer();
                     });
@@ -1998,6 +3356,9 @@ impl OverlayUi {
                     Rc::clone(&price_draft),
                     true,
                     false,
+                    &tips,
+                    eff_scale,
+                    scroll_max_h,
                 )
             } else {
                 if let Some(demand) = res
@@ -2005,7 +3366,7 @@ impl OverlayUi {
                     .as_ref()
                     .filter(|d| should_show_meta_demand(d))
                 {
-                    build_meta_demand_strip(&st.body_box, demand, "unusable");
+                    build_meta_demand_strip(&st.body_box, demand, "unusable", &tips);
                 }
                 false
             };
@@ -2174,8 +3535,7 @@ impl OverlayUi {
         if p.corrupted {
             prop_parts.push("Corrupted".to_string());
         }
-        st.props_lbl.set_visible(!prop_parts.is_empty());
-        st.props_lbl.set_text(&prop_parts.join(" · "));
+        Self::set_prop_chips(&st, &prop_parts);
 
         let eq_disp = || match (eval.unequips_offhand.as_deref(), eval.equipped_name.as_str()) {
             (Some(off), "" | "(empty)") => format!("replaces {off} (offhand)"),
@@ -2228,6 +3588,14 @@ impl OverlayUi {
                 if i == clamped_idx {
                     btn.add_css_class("active");
                 }
+                tips.attach(
+                    &btn,
+                    RichTooltip::new(
+                        format!("Compare In {}", s.slot),
+                        "control",
+                        format!("Click to simulate equipping this item in **{}** instead (★ marks the highest-scoring slot).", s.slot),
+                    ),
+                );
                 let ui_c = self.clone();
                 btn.connect_clicked(move |_| {
                     ui_c.state.borrow_mut().selected_slot = i;
@@ -2259,13 +3627,27 @@ impl OverlayUi {
                 if hard {
                     l.add_css_class("hard");
                 }
+                tips.attach(
+                    &l,
+                    RichTooltip::new(
+                        if hard { "Hard Requirement Blocker" } else { "Build Warning" },
+                        "defense",
+                        if hard {
+                            "Your character CANNOT equip or use this item right now because a mandatory requirement (Level, Attributes, Weapon Type, or Spirit) is broken."
+                        } else {
+                            "This swap introduces a meaningful defensive or resource warning (such as uncapping a resistance or draining Spirit/Mana)."
+                        },
+                    )
+                    .section("Details", &txt)
+                    .keywords(&["attributes", "resistance_cap", "spirit"]),
+                );
                 st.blockers_box.append(&l);
             }
         }
 
         // ── 5. KPI strip ──
         clear_box(&st.kpi_box);
-        build_hero_kpis(&st.kpi_box, eval);
+        build_hero_kpis(&st.kpi_box, eval, &tips);
 
         // ── 6. Tabs + Equip ──
         st.price_tab_btn = None;
@@ -2286,15 +3668,15 @@ impl OverlayUi {
             "Guide"
         };
         let tabs = [
-            (ActiveTab::Summary, "Summary"),
-            (ActiveTab::Breakdown, "Breakdown"),
-            (ActiveTab::FullPob, "Full PoB"),
-            (ActiveTab::Guide, guide_tab_label),
-            (ActiveTab::Price, "Price"),
+            (ActiveTab::Summary, "Summary", "tab_summary"),
+            (ActiveTab::Breakdown, "Breakdown", "tab_breakdown"),
+            (ActiveTab::FullPob, "Full PoB", "tab_full_pob"),
+            (ActiveTab::Guide, guide_tab_label, "tab_guide"),
+            (ActiveTab::Price, "Price", "tab_price"),
         ];
-        for (tab_id, label) in tabs {
+        for (tab_id, label, ctl_key) in tabs {
             let b = if tab_id == ActiveTab::Price {
-                icon_button(ICON_PRICE, 12, label)
+                icon_button(ICON_PRICE, tab_icon_px, label)
             } else {
                 Button::with_label(label)
             };
@@ -2302,6 +3684,7 @@ impl OverlayUi {
             if active_tab == tab_id {
                 b.add_css_class("active");
             }
+            tips.attach(&b, explain_control(ctl_key, None));
             if tab_id == ActiveTab::Price {
                 if is_sell {
                     b.add_css_class("tab-price-sell");
@@ -2310,7 +3693,12 @@ impl OverlayUi {
             }
             let ui_c = self.clone();
             b.connect_clicked(move |_| {
-                ui_c.state.borrow_mut().active_tab = tab_id;
+                let tips_h = {
+                    let mut s = ui_c.state.borrow_mut();
+                    s.active_tab = tab_id;
+                    s.tips.clone()
+                };
+                tips_h.hide_all();
                 ui_c.render_selected();
                 ui_c.reset_hide_timer();
             });
@@ -2337,9 +3725,7 @@ impl OverlayUi {
         } else if raw_decision == "good" {
             eq_btn.add_css_class("primary");
         }
-        eq_btn.set_tooltip_text(Some(
-            "Equip this item in PoB 2 & update your saved build XML immediately",
-        ));
+        tips.attach(&eq_btn, explain_control("equip", None));
         {
             let ui_c = self.clone();
             let raw = res.candidate_raw.clone();
@@ -2377,19 +3763,21 @@ impl OverlayUi {
                     res.sell_hint.as_deref(),
                     compact,
                     self.clone(),
+                    &tips,
+                    eff_scale,
                 );
                 false
             }
             ActiveTab::Breakdown => {
-                build_breakdown_body(&st.body_box, &res, eval);
+                build_breakdown_body(&st.body_box, &res, eval, &tips, scroll_max_h);
                 false
             }
             ActiveTab::FullPob => {
-                build_full_pob_body(&st.body_box, eval);
+                build_full_pob_body(&st.body_box, eval, &tips, scroll_max_h);
                 false
             }
             ActiveTab::Guide => {
-                build_guide_body(&st.body_box, &res, eval, self.clone());
+                build_guide_body(&st.body_box, &res, eval, self.clone(), &tips, scroll_max_h);
                 false
             }
             ActiveTab::Price => build_price_body(
@@ -2399,6 +3787,9 @@ impl OverlayUi {
                 Rc::clone(&price_draft),
                 true,
                 false,
+                &tips,
+                eff_scale,
+                scroll_max_h,
             ),
         };
 

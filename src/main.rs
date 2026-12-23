@@ -1,5 +1,6 @@
 mod affix;
 mod config;
+mod focus_watch;
 mod guide;
 mod pob;
 mod price;
@@ -90,6 +91,7 @@ pub(crate) enum UiEvent {
         strictness: String,
     },
     ReloadUiConfig(UiConfig),
+    FocusChanged(focus_watch::FocusSnapshot),
     TogglePin,
     ToggleCompact,
     NextTab,
@@ -155,6 +157,7 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 strictness,
             } => ui.update_sell_policy(threshold_ex, hint, strictness),
             UiEvent::ReloadUiConfig(cfg) => ui.reload_ui_config(&cfg),
+            UiEvent::FocusChanged(snap) => ui.handle_focus_change(snap),
             UiEvent::TogglePin => ui.toggle_pin(),
             UiEvent::ToggleCompact => ui.toggle_compact(),
             UiEvent::NextTab => ui.step_tab(1),
@@ -334,6 +337,35 @@ pub(crate) fn reload_config_and_notify_ui(
     }
 }
 
+/// Refreshes `eng.config` and its internal `config_mtime` after the HUD itself persists
+/// `ui.pos_x`/`ui.pos_y`/`ui.scale`/`ui.anchor`, WITHOUT dispatching a redundant
+/// `UiEvent::ReloadUiConfig` back to the UI (eliminating drag/resize snap-back races).
+fn sync_engine_after_ui_self_persist(
+    eng: &mut PobEngine,
+    price_svc: Option<&PriceService>,
+) -> bool {
+    let prev_src = eng.loaded_guide_source().map(str::to_string);
+    let prev_stage = eng.current_guide_progress().map(|g| g.active_stage_index);
+    if eng.reload_config_if_changed() {
+        if let Some(svc) = price_svc {
+            svc.update_config(&eng.config.price);
+        }
+        let new_src = eng.loaded_guide_source().map(str::to_string);
+        let new_gp = eng.current_guide_progress();
+        let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
+        if new_src != prev_src || new_stage != prev_stage {
+            dispatch_ui(UiEvent::GuideUpdate {
+                guide_progress: new_gp,
+                slot_matches: Vec::new(),
+                candidate_raw: String::new(),
+            });
+        }
+        true
+    } else {
+        false
+    }
+}
+
 fn resolve_cli_price_league(
     price_cfg: &PriceConfig,
     detect_live: impl FnOnce() -> anyhow::Result<String>,
@@ -349,28 +381,6 @@ fn resolve_cli_price_league(
         }
     }
     String::new()
-}
-
-fn persist_ui_anchor(anchor: &str) -> Result<bool, String> {
-    if !is_valid_anchor(anchor) {
-        return Err(format!("invalid anchor '{anchor}'"));
-    }
-    let (mut cfg, existed) = match AppConfig::try_load() {
-        Ok((cfg, _)) => (cfg, true),
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            (AppConfig::default(), false)
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    if existed && cfg.ui.anchor == anchor {
-        return Ok(false);
-    }
-    cfg.ui.anchor = anchor.to_string();
-    cfg.save().map_err(|e| e.to_string())?;
-    Ok(true)
 }
 
 pub(crate) fn resolve_league_with_hint(price_cfg: &PriceConfig, char_league: &str) -> String {
@@ -460,7 +470,20 @@ fn is_safe_trade_url(url: &str) -> bool {
         && !url.contains("..")
         && !url
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '@'))
+}
+
+fn is_safe_wiki_url(url: &str) -> bool {
+    url.starts_with("https://www.poe2wiki.net/wiki/")
+        && url.len() > "https://www.poe2wiki.net/wiki/".len()
+        && !url.contains("..")
+        && !url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '@'))
+}
+
+fn is_safe_open_url(url: &str) -> bool {
+    is_safe_trade_url(url) || is_safe_wiki_url(url)
 }
 
 fn run_sync_unlocked(
@@ -960,6 +983,8 @@ Usage:\n  \
                 }
             };
             cfg.ui.anchor = anchor.clone();
+            cfg.ui.pos_x = None;
+            cfg.ui.pos_y = None;
             if let Err(e) = cfg.save() {
                 eprintln!("Failed to save config: {e}");
                 return Some(1);
@@ -1676,32 +1701,75 @@ fn spawn_ui_action_worker(
                     if is_valid_anchor(&new_anchor) {
                         let pending_guide = {
                             let mut eng = lock_engine(&engine);
-                            let pre_reloaded =
-                                reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
-                            match persist_ui_anchor(&new_anchor) {
+                            match AppConfig::persist_ui_anchor(&new_anchor) {
                                 Ok(true) => {
-                                    let post_reloaded = reload_config_and_notify_ui(
+                                    sync_engine_after_ui_self_persist(
                                         &mut eng,
                                         Some(price_svc.as_ref()),
                                     );
-                                    eng.config.ui.anchor = new_anchor;
-                                    if pre_reloaded && !post_reloaded {
-                                        dispatch_ui(UiEvent::ReloadUiConfig(eng.config.ui.clone()));
-                                    }
                                 }
-                                Ok(false) => {
-                                    eng.config.ui.anchor = new_anchor;
-                                }
+                                Ok(false) => {}
                                 Err(e) => {
                                     eprintln!("Warning: failed to persist ui.anchor: {e}");
-                                    eng.config.ui.anchor = new_anchor;
                                 }
                             }
+                            eng.config.ui.anchor = new_anchor;
+                            eng.config.ui.pos_x = None;
+                            eng.config.ui.pos_y = None;
                             eng.pending_remote_guide_source()
                         };
                         if let Some(src) = pending_guide {
                             spawn_background_guide_fetch(engine.clone(), src, false);
                         }
+                    }
+                }
+                UiAction::SetPosition { x, y } => {
+                    let nx = x.max(0);
+                    let ny = y.max(0);
+                    let pending_guide = {
+                        let mut eng = lock_engine(&engine);
+                        match AppConfig::persist_ui_position(nx, ny) {
+                            Ok(true) => {
+                                sync_engine_after_ui_self_persist(
+                                    &mut eng,
+                                    Some(price_svc.as_ref()),
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                eprintln!("Warning: failed to persist ui.pos_x/pos_y: {e}");
+                            }
+                        }
+                        eng.config.ui.pos_x = Some(nx);
+                        eng.config.ui.pos_y = Some(ny);
+                        eng.pending_remote_guide_source()
+                    };
+                    if let Some(src) = pending_guide {
+                        spawn_background_guide_fetch(engine.clone(), src, false);
+                    }
+                }
+                UiAction::SetScale(new_scale) => {
+                    let clamped = crate::config::UiConfig::clamp_scale(new_scale);
+                    let rounded = (clamped * 100.0).round() / 100.0;
+                    let pending_guide = {
+                        let mut eng = lock_engine(&engine);
+                        match AppConfig::persist_ui_scale(rounded) {
+                            Ok(true) => {
+                                sync_engine_after_ui_self_persist(
+                                    &mut eng,
+                                    Some(price_svc.as_ref()),
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                eprintln!("Warning: failed to persist ui.scale: {e}");
+                            }
+                        }
+                        eng.config.ui.scale = rounded;
+                        eng.pending_remote_guide_source()
+                    };
+                    if let Some(src) = pending_guide {
+                        spawn_background_guide_fetch(engine.clone(), src, false);
                     }
                 }
                 UiAction::SetGuideStage {
@@ -1880,7 +1948,7 @@ fn spawn_ui_action_worker(
                     });
                 }
                 UiAction::OpenUrl(url) => {
-                    if is_safe_trade_url(&url) {
+                    if is_safe_open_url(&url) {
                         if let Ok(mut child) = Command::new("xdg-open")
                             .arg(&url)
                             .stdin(Stdio::null())
@@ -1893,7 +1961,7 @@ fn spawn_ui_action_worker(
                             });
                         }
                     } else {
-                        eprintln!("Refusing to open non-trade URL: {url}");
+                        eprintln!("Refusing to open non-allowlisted URL: {url}");
                     }
                 }
             }
@@ -2391,6 +2459,10 @@ fn main() {
             *cell.borrow_mut() = Some(ui);
         });
 
+        focus_watch::start_focus_watcher(|snap| {
+            dispatch_ui(UiEvent::FocusChanged(snap));
+        });
+
         thread::spawn(move || {
             let engine = match PobEngine::new() {
                 Ok(e) => Arc::new(Mutex::new(e)),
@@ -2552,6 +2624,45 @@ mod tests {
             "https://www.pathofexile.com/trade2/search/poe2/Standard\n"
         ));
         assert!(!is_safe_trade_url("https://evil.example.com/trade2/search"));
+        assert!(!is_safe_trade_url(
+            "https://www.pathofexile.com/trade2/search@evil"
+        ));
+    }
+
+    #[test]
+    fn safe_wiki_and_open_url_allowlist_validates_strictly() {
+        assert!(is_safe_wiki_url("https://www.poe2wiki.net/wiki/Armour"));
+        assert!(is_safe_wiki_url(
+            "https://www.poe2wiki.net/wiki/Energy_Shield"
+        ));
+        assert!(is_safe_open_url("https://www.poe2wiki.net/wiki/Armour"));
+        assert!(is_safe_open_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123"
+        ));
+
+        // Empty slug, non-HTTPS, userinfo/at-sign, traversal, spaces, other domains, control chars
+        let bad = [
+            "https://www.poe2wiki.net/wiki/",
+            "http://www.poe2wiki.net/wiki/Armour",
+            "http://www.pathofexile.com/trade2/search/poe2/Standard/abc",
+            "https://www.poe2wiki.net@evil.com/wiki/Armour",
+            "https://www.poe2wiki.net/wiki/Armour@evil",
+            "https://www.poe2wiki.net/wiki/../api.php",
+            "https://www.poe2wiki.net/wiki/Energy Shield",
+            "https://www.poe2wiki.net/wiki/Armour?action=edit",
+            "https://www.poe2wiki.net/wiki/Armour#top",
+            "https://www.poe2wiki.net/wiki/Armour\\evil",
+            "https://www.poe2wiki.net/wiki/Armour\n",
+            "https://www.poe2wiki.net/wiki/Armour\x00",
+            "https://www.poe2wiki.net/wiki/Armour\t",
+            "https://evil.example.com/wiki/Armour",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ];
+        for url in bad {
+            assert!(!is_safe_wiki_url(url), "wiki URL should be rejected: {url:?}");
+            assert!(!is_safe_open_url(url), "open URL should be rejected: {url:?}");
+        }
     }
 
     #[test]

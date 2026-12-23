@@ -1,5 +1,7 @@
 use crate::config::UiConfig;
 use crate::ui::assets::asset_uri;
+use crate::ui::scaling::scale_css_px;
+use crate::ui::tooltip_style::eu5_tooltip_and_chrome_css;
 
 /// Header-plate accents `(variant, light rgb, dark rgb)` matching the endcap SVG palettes.
 const PLATE_ACCENTS: [(&str, &str, &str); 5] = [
@@ -83,9 +85,20 @@ pub(crate) fn poe2_trade_css() -> String {
 .item-props {{ color: #a38d6d; }}
 .tab-btn.active {{ color: #f3e2b8; border-bottom-color: #c8a86b; }}
 
-/* Trade mod language: every explicit mod in #8888ff, prefix red / suffix blue tags */
-.affix-text, .affix-text.tier-rare, .affix-text.tier-magic, .affix-text.tier-unique {{ color: #8888ff; }}
-.affix-text.tier-normal {{ color: rgba(136, 136, 255, 0.62); }}
+/* Importance-graded PoE 2 affix palette: build-defining amber > core rare gold > useful magic blue > low-impact grey.
+   Prefix (red) / Suffix (blue) tags stay clearly distinct on the side column. */
+.affix-row.tier-unique {{ border-left-color: #d97832; background-color: rgba(217, 120, 50, 0.08); }}
+.affix-row.tier-rare {{ border-left-color: #c8a86b; background-color: rgba(200, 168, 107, 0.045); }}
+.affix-row.tier-magic {{ border-left-color: #6b7ee0; }}
+.affix-row.tier-normal {{ border-left-color: rgba(155, 160, 175, 0.24); }}
+.affix-text.tier-unique {{ color: #f29d4b; font-weight: 700; }}
+.affix-text.tier-rare {{ color: #efd483; font-weight: 600; }}
+.affix-text.tier-magic {{ color: #8da2ff; font-weight: 500; }}
+.affix-text.tier-normal {{ color: #7e8390; }}
+.affix-tag.tier-unique {{ color: #e28d42; font-weight: 700; }}
+.affix-tag.tier-rare {{ color: #ccb26a; }}
+.affix-tag.tier-magic {{ color: #7a8ee0; }}
+.affix-tag.tier-normal {{ color: #676b76; }}
 .affix-kind.affix-pre, .affix-tier.affix-pre {{ color: #c44d4d; }}
 .affix-kind.affix-suf, .affix-tier.affix-suf {{ color: #5d87c4; }}
 
@@ -351,6 +364,7 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
 }
 
 pub(crate) fn build_css(cfg: &UiConfig) -> String {
+    let pal = palette(cfg);
     let Palette {
         bg,
         hair,
@@ -365,13 +379,14 @@ pub(crate) fn build_css(cfg: &UiConfig) -> String {
         title_caps,
         title_size,
         radius,
-    } = palette(cfg);
+    } = &pal;
     let ornaments = ornament_css(cfg);
     let trade_skin = if is_poe2_theme(cfg) {
         poe2_trade_css()
     } else {
         String::new()
     };
+    let eu5_chrome = eu5_tooltip_and_chrome_css(cfg, &pal);
 
     format!(
         r#"
@@ -1482,8 +1497,14 @@ scrollbar slider {{
 .footer.err {{ color: #e8736a; }}
 {ornaments}
 {trade_skin}
+{eu5_chrome}
 "#
     )
+}
+
+/// Builds the full theme stylesheet scaled proportionally by `effective_scale` (1.0 = baseline 1080p).
+pub(crate) fn build_css_scaled(cfg: &UiConfig, scale: f64) -> String {
+    scale_css_px(&build_css(cfg), scale)
 }
 
 #[cfg(test)]

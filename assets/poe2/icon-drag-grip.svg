@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Drag grip glyph · 2x3 domed wrought-gold studs set in a faint forged channel (reads at 12-14px) -->
+  <defs>
+    <radialGradient id="stud" cx="0.38" cy="0.32" r="0.75">
+      <stop offset="0" stop-color="#fbefc6"/>
+      <stop offset="0.5" stop-color="#d2ad62"/>
+      <stop offset="1" stop-color="#6e5020"/>
+    </radialGradient>
+  </defs>
+  <g fill="#14110c" fill-opacity="0.55">
+    <rect x="3.6" y="1.4" width="3.8" height="13.2" rx="1.9"/>
+    <rect x="8.6" y="1.4" width="3.8" height="13.2" rx="1.9"/>
+  </g>
+  <g fill="url(#stud)" stroke="#14110c" stroke-width="0.45">
+    <circle cx="5.5" cy="3.5" r="1.6"/>
+    <circle cx="10.5" cy="3.5" r="1.6"/>
+    <circle cx="5.5" cy="8" r="1.6"/>
+    <circle cx="10.5" cy="8" r="1.6"/>
+    <circle cx="5.5" cy="12.5" r="1.6"/>
+    <circle cx="10.5" cy="12.5" r="1.6"/>
+  </g>
+  <g fill="#fff6d8" fill-opacity="0.75">
+    <circle cx="5" cy="2.95" r="0.45"/>
+    <circle cx="10" cy="2.95" r="0.45"/>
+    <circle cx="5" cy="7.45" r="0.45"/>
+    <circle cx="10" cy="7.45" r="0.45"/>
+    <circle cx="5" cy="11.95" r="0.45"/>
+    <circle cx="10" cy="11.95" r="0.45"/>
+  </g>
+</svg>
