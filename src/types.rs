@@ -477,6 +477,8 @@ pub struct SlotEvaluation {
     pub potential: Option<PotentialSummary>,
     #[serde(default)]
     pub tier_report: Option<UpgradeTierReport>,
+    #[serde(default)]
+    pub upgrade_focus: Option<crate::pob::archetypes::UpgradeAxisFocus>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -626,4 +628,8 @@ pub struct ComparisonResult {
     /// Active strictness preset key ("relaxed" | "balanced" | "strict" | "uber_strict" | "custom").
     #[serde(default)]
     pub sell_strictness: Option<String>,
+    #[serde(default)]
+    pub archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
+    #[serde(default)]
+    pub item_demand: Option<crate::pob::archetypes::ItemDemandReport>,
 }

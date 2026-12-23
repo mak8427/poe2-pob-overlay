@@ -1251,6 +1251,165 @@ progressbar.hist-bar.hist-bar-fair progress {{
     color: #f0b43c;
     margin-top: 1px;
 }}
+.axis-focus {{
+    font-size: 9.5px;
+    font-weight: 700;
+    color: {accent};
+    margin-top: 1px;
+}}
+
+/* ── Cross-Build Meta Demand Strip & Price Meta Chip ── */
+.meta-demand-box {{
+    margin-top: 5px;
+    padding: 4px 7px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    border-left: 2px solid {accent};
+    background-color: {accent_bg};
+}}
+.meta-demand-box.meta-enabler, .price-meta-demand.meta-enabler {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.10);
+}}
+.meta-pill {{
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: {accent};
+    background-color: rgba(0, 0, 0, 0.24);
+}}
+.meta-pill.meta-pill-enabler {{
+    border-color: rgba(240, 180, 60, 0.72);
+    color: #f5d77f;
+    background-color: rgba(240, 180, 60, 0.18);
+}}
+.meta-summary {{
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {text};
+}}
+.meta-buyer-row {{
+    padding-top: 1px;
+}}
+.meta-buyer-name {{
+    font-size: 10px;
+    color: {soft};
+}}
+.meta-buyer-fit {{
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {muted};
+}}
+.price-meta-demand {{
+    padding: 3px 6px;
+    margin-top: 2px;
+    border-radius: 2px;
+    border-left: 2px solid {accent};
+    background-color: {accent_bg};
+}}
+.price-meta-demand-text {{
+    font-size: 10px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {text};
+}}
+
+/* ── Build / Archetype & Skill Combo Matrix ── */
+.arch-banner {{
+    padding: 5px 8px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    border-left: 2px solid {accent};
+    background-color: {accent_bg};
+}}
+.arch-title {{
+    font-size: 12px;
+    font-weight: 800;
+    color: {text};
+}}
+.arch-conf {{
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {accent};
+}}
+.combo-card {{
+    padding: 3px 7px;
+    border-radius: 2px;
+    border-left: 2px solid {hair_soft};
+    background-color: rgba(255, 255, 255, 0.025);
+}}
+.combo-card.combo-active {{
+    border-left-color: #7ad36b;
+    background-color: rgba(122, 211, 107, 0.05);
+}}
+.combo-card.combo-partial {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.07);
+}}
+.combo-card.combo-missing {{
+    border-left-color: {hair_soft};
+    opacity: 0.80;
+}}
+.combo-role {{
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    padding: 0 4px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: {accent_dim};
+}}
+.combo-name {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {text};
+}}
+.combo-st {{
+    font-size: 9.5px;
+    font-weight: 800;
+}}
+.combo-st.combo-st-active {{ color: #8ccf7e; }}
+.combo-st.combo-st-partial {{ color: #f0b43c; }}
+.combo-st.combo-st-missing {{ color: {muted}; }}
+.combo-missing-lbl {{
+    font-size: 10px;
+    font-weight: 700;
+    color: #f0b43c;
+}}
+.combo-mech {{
+    font-size: 10px;
+    color: {soft};
+}}
+.wset-card {{
+    padding: 4px 7px;
+    border-radius: 2px;
+    border-left: 2px solid #7ad36b;
+    background-color: rgba(122, 211, 107, 0.05);
+}}
+.wset-card.wset-warn {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.08);
+}}
+.opt-tip-row {{
+    padding: 2px 6px;
+    border-left: 2px solid {hair_soft};
+}}
+.opt-tip-row.opt-tip-high {{ border-left-color: #f0b43c; }}
+.opt-tip-row.opt-tip-med {{ border-left-color: {accent}; }}
+.opt-tip-title {{
+    font-size: 10.5px;
+    font-weight: 700;
+    color: {text};
+}}
+.opt-tip-title.opt-tip-high {{ color: #f0b43c; }}
+.opt-tip-title.opt-tip-med {{ color: #e6cc80; }}
+.opt-tip-title.opt-tip-note {{ color: {soft}; }}
 
 /* ── Top Comparable Listings Table ── */
 .comp-row {{
@@ -1482,6 +1641,31 @@ mod tests {
                 invalid_focus_pos > focus_pos,
                 "{theme}: invalid:focus rule must come after :focus rule so red border stays visible while typing"
             );
+        }
+    }
+
+    #[test]
+    fn archetype_and_meta_demand_classes_styled_across_all_themes() {
+        for theme in ["poe2", "noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            assert_eq!(
+                css.matches('{').count(),
+                css.matches('}').count(),
+                "{theme}: unbalanced braces"
+            );
+            for cls in [
+                ".axis-focus {",
+                ".meta-demand-box {",
+                ".meta-pill-enabler {",
+                ".price-meta-demand {",
+                ".arch-banner {",
+                ".combo-card.combo-active {",
+                ".combo-card.combo-partial {",
+                ".wset-card.wset-warn {",
+                ".opt-tip-row.opt-tip-high {",
+            ] {
+                assert!(css.contains(cls), "{theme} missing {cls}");
+            }
         }
     }
 }

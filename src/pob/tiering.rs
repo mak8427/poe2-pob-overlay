@@ -1256,6 +1256,61 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
     report
 }
 
+/// Formats a compact, non-scoring archetype focus pill (e.g. `"Boss / ST · Physical DPS, +Melee Skill Levels"`)
+/// for upgrades and locked future upgrades, leaving all v0.5.1 scoring math untouched.
+pub fn format_axis_focus_pill(
+    tier: &UpgradeTierReport,
+    focus: Option<&crate::pob::archetypes::UpgradeAxisFocus>,
+) -> Option<String> {
+    let focus = focus?;
+    let is_upgrade = matches!(tier.tier_code.as_str(), "U4" | "U3" | "U2" | "U1")
+        || tier.label.starts_with('🔒');
+    if !is_upgrade {
+        return None;
+    }
+    let short_axis = match focus.primary_axis.as_str() {
+        "Boss / Single-Target" => "Boss / ST",
+        "Clear / AoE" => "Clear / AoE",
+        "Defense / EHP" => "Defense / EHP",
+        "Combo-Enabler" => "Combo-Enabler",
+        "Balanced" => "Balanced",
+        other if !other.trim().is_empty() => other.trim(),
+        _ => return None,
+    };
+    let keys: Vec<&str> = match focus.primary_axis.as_str() {
+        "Clear / AoE" => focus
+            .matched_clear_keys
+            .iter()
+            .take(2)
+            .map(String::as_str)
+            .collect(),
+        "Boss / Single-Target" => focus
+            .matched_boss_keys
+            .iter()
+            .take(2)
+            .map(String::as_str)
+            .collect(),
+        "Balanced" => {
+            let mut v = Vec::new();
+            if let Some(c) = focus.matched_clear_keys.first() {
+                v.push(c.as_str());
+            }
+            if let Some(b) = focus.matched_boss_keys.first()
+                && !v.contains(&b.as_str())
+            {
+                v.push(b.as_str());
+            }
+            v
+        }
+        _ => Vec::new(),
+    };
+    if keys.is_empty() {
+        Some(short_axis.to_string())
+    } else {
+        Some(format!("{short_axis} · {}", keys.join(", ")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1991,5 +2046,52 @@ mod tests {
             Some("→ UPGRADE w/ Q20+Runes")
         );
         assert!(compute_potential_tier_label(&side, &side, "Q20").is_none());
+    }
+
+    #[test]
+    fn axis_focus_pill_formats_upgrades_and_skips_downgrades() {
+        let boss_focus = crate::pob::archetypes::UpgradeAxisFocus {
+            primary_axis: "Boss / Single-Target".into(),
+            matched_clear_keys: vec!["Area of Effect".into()],
+            matched_boss_keys: vec![
+                "Physical DPS".into(),
+                "+Melee Skill Levels".into(),
+                "Attack Speed".into(),
+            ],
+            summary: "Scales Single-Target Boss DPS".into(),
+        };
+        let u3 = UpgradeTierReport {
+            tier_code: "U3".into(),
+            label: "▲▲ MAJOR UPGRADE".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_axis_focus_pill(&u3, Some(&boss_focus)).as_deref(),
+            Some("Boss / ST · Physical DPS, +Melee Skill Levels")
+        );
+
+        let locked = UpgradeTierReport {
+            tier_code: "BLOCKED".into(),
+            label: "🔒 MAJOR · Req Lv 78".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_axis_focus_pill(&locked, Some(&boss_focus)).as_deref(),
+            Some("Boss / ST · Physical DPS, +Melee Skill Levels")
+        );
+
+        let d2 = UpgradeTierReport {
+            tier_code: "D2".into(),
+            label: "▼ DOWNGRADE".into(),
+            ..Default::default()
+        };
+        let unusable = UpgradeTierReport {
+            tier_code: "BLOCKED".into(),
+            label: "✕ UNUSABLE".into(),
+            ..Default::default()
+        };
+        assert!(format_axis_focus_pill(&d2, Some(&boss_focus)).is_none());
+        assert!(format_axis_focus_pill(&unusable, Some(&boss_focus)).is_none());
+        assert!(format_axis_focus_pill(&u3, None).is_none());
     }
 }

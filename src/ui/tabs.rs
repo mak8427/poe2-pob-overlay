@@ -1,3 +1,7 @@
+use crate::pob::archetypes::{
+    BuildArchetypeReport, ComboState, ItemDemandReport, OptimizationTip, human_affix_label,
+};
+use crate::pob::tiering;
 use crate::types::{
     ComparableListing, ComparisonResult, PriceEstimate, PriceFilterSpec, PriceQueryOptions,
     RankedAffix, SlotEvaluation, StatDeltas, WaystoneReport,
@@ -10,8 +14,8 @@ use crate::ui::assets::{
 use crate::ui::format::{
     add_table_row, clean_zero, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num, fmt_pct,
     fmt_signed, format_age_hours, format_price_alt, format_price_ex, has_price_spread,
-    is_sell_callout_threshold, key_changes, make_kpi, new_table_grid, res_cap, section_header,
-    wrap_scroll,
+    is_sell_callout_threshold, key_changes, make_kpi, new_table_grid, res_cap, rule,
+    section_header, wrap_scroll,
 };
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -250,10 +254,187 @@ fn append_affix_rows(abox: &GtkBox, affixes: &[RankedAffix], limit: Option<usize
     }
 }
 
+pub(crate) fn should_show_meta_demand(demand: &ItemDemandReport) -> bool {
+    !demand.matches.is_empty()
+        && (demand.features.matching_build_count > 0
+            || demand.features.combo_enabler_score >= 0.50)
+}
+
+fn format_meta_share_pct(pct: f64) -> String {
+    if !pct.is_finite() || pct <= 0.0 {
+        return "0%".to_string();
+    }
+    if pct >= 9.95 {
+        format!("{pct:.0}%")
+    } else if pct >= 0.1 {
+        format!("{pct:.1}%")
+    } else {
+        "<0.1%".to_string()
+    }
+}
+
+fn format_meta_demand_header(demand: &ItemDemandReport) -> String {
+    let pct_s = format_meta_share_pct(demand.features.meta_demand_share * 100.0);
+    let count = demand
+        .features
+        .matching_build_count
+        .max(demand.matches.len());
+    let b_word = if count == 1 { "Build" } else { "Builds" };
+    if demand.features.primary_role.is_empty() {
+        format!("{pct_s} Ladder · {count} {b_word}")
+    } else {
+        format!(
+            "{pct_s} Ladder · {count} {b_word} · {}",
+            demand.features.primary_role
+        )
+    }
+}
+
+fn format_price_meta_demand_line(demand: &ItemDemandReport) -> Option<String> {
+    let top = demand.matches.first()?;
+    let pct_s = format_meta_share_pct(demand.features.meta_demand_share * 100.0);
+    Some(format!(
+        "{pct_s} · Top Buyer: {} ({:.0}%)",
+        top.archetype_name,
+        top.fit_score * 100.0
+    ))
+}
+
+fn format_buyer_affix_tags(matched: &[String]) -> String {
+    if matched.is_empty() {
+        return String::new();
+    }
+    let items: Vec<&str> = matched
+        .iter()
+        .take(2)
+        .map(|a| {
+            a.strip_prefix("Unique: ")
+                .unwrap_or_else(|| human_affix_label(a))
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn format_weapon_set_role(role: &str) -> String {
+    role.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_meta_demand_tooltip(demand: &ItemDemandReport) -> String {
+    let mut lines = vec![format!(
+        "Cross-build meta demand ({} ladder, role: {})",
+        format_meta_share_pct(demand.features.meta_demand_share * 100.0),
+        demand.features.primary_role
+    )];
+    for m in demand.matches.iter().take(4) {
+        let affixes: Vec<&str> = m
+            .matched_affixes
+            .iter()
+            .take(4)
+            .map(|a| {
+                a.strip_prefix("Unique: ")
+                    .unwrap_or_else(|| human_affix_label(a))
+            })
+            .collect();
+        lines.push(format!(
+            "• {} ({}, {:.1}% meta) — {:.0}% fit [{}]",
+            m.archetype_name,
+            m.ascendancy,
+            m.meta_share_pct,
+            m.fit_score * 100.0,
+            affixes.join(", ")
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn build_meta_demand_strip(body: &GtkBox, demand: &ItemDemandReport, decision: &str) {
+    let is_enabler = demand.features.combo_enabler_score >= 0.72;
+    let cross_build_callout = matches!(decision, "bad" | "unusable")
+        && (is_enabler || demand.features.meta_demand_share >= 0.15);
+
+    let box_w = GtkBox::new(Orientation::Vertical, 2);
+    box_w.add_css_class("meta-demand-box");
+    if is_enabler || cross_build_callout {
+        box_w.add_css_class("meta-enabler");
+    }
+
+    let mut tip = build_meta_demand_tooltip(demand);
+    if cross_build_callout {
+        tip.push_str("\nNot an upgrade for your build, but sought by other meta builds!");
+    }
+    box_w.set_tooltip_text(Some(&tip));
+
+    let hdr = GtkBox::new(Orientation::Horizontal, 6);
+    let pill = Label::new(Some(if is_enabler {
+        "★ COMBO-ENABLER"
+    } else {
+        "META DEMAND"
+    }));
+    pill.add_css_class("meta-pill");
+    if is_enabler || cross_build_callout {
+        pill.add_css_class("meta-pill-enabler");
+    }
+    pill.set_valign(Align::Center);
+    hdr.append(&pill);
+
+    let summary = Label::new(Some(&format_meta_demand_header(demand)));
+    summary.add_css_class("meta-summary");
+    summary.set_xalign(0.0);
+    summary.set_hexpand(true);
+    summary.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    summary.set_max_width_chars(32);
+    hdr.append(&summary);
+    box_w.append(&hdr);
+
+    for m in demand.matches.iter().take(3) {
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.add_css_class("meta-buyer-row");
+
+        let name_lbl = Label::new(Some(&format!(
+            "{} ({:.1}%)",
+            m.archetype_name, m.meta_share_pct
+        )));
+        name_lbl.add_css_class("meta-buyer-name");
+        name_lbl.set_xalign(0.0);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        name_lbl.set_max_width_chars(26);
+        row.append(&name_lbl);
+
+        let tags = format_buyer_affix_tags(&m.matched_affixes);
+        let fit_txt = if tags.is_empty() {
+            format!("{:.0}% fit", m.fit_score * 100.0)
+        } else {
+            format!("{:.0}% {tags}", m.fit_score * 100.0)
+        };
+        let fit_lbl = Label::new(Some(&fit_txt));
+        fit_lbl.add_css_class("meta-buyer-fit");
+        fit_lbl.set_xalign(1.0);
+        fit_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        fit_lbl.set_max_width_chars(18);
+        row.append(&fit_lbl);
+
+        box_w.append(&row);
+    }
+
+    body.append(&box_w);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_summary_body(
     body: &GtkBox,
     eval: &SlotEvaluation,
+    item_demand: Option<&ItemDemandReport>,
     sell_decision: Option<&str>,
     price: Option<&PriceEstimate>,
     sell_threshold_ex: f64,
@@ -325,6 +506,20 @@ pub(crate) fn build_summary_body(
         }
         astrip.append(&arow);
 
+        if let Some(focus_pill) =
+            tiering::format_axis_focus_pill(tr, eval.upgrade_focus.as_ref())
+        {
+            let fl = Label::new(Some(&format!("▸ Focus: {focus_pill}")));
+            fl.add_css_class("axis-focus");
+            fl.set_xalign(0.0);
+            fl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            fl.set_max_width_chars(58);
+            if let Some(f) = eval.upgrade_focus.as_ref() {
+                fl.set_tooltip_text(Some(&f.summary));
+            }
+            astrip.append(&fl);
+        }
+
         if tr.mana_warning {
             let mw = Label::new(Some("⚠ Mana loop deficit: skill mana cost exceeds regen+leech"));
             mw.add_css_class("axis-mana-warn");
@@ -332,6 +527,16 @@ pub(crate) fn build_summary_body(
             astrip.append(&mw);
         }
         body.append(&astrip);
+    } else if eval.decision == "good"
+        && let Some(f) = eval.upgrade_focus.as_ref()
+    {
+        let fl = Label::new(Some(&format!("▸ Focus: {}", f.primary_axis)));
+        fl.add_css_class("axis-focus");
+        fl.set_xalign(0.0);
+        fl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        fl.set_max_width_chars(58);
+        fl.set_tooltip_text(Some(&f.summary));
+        body.append(&fl);
     }
 
     // 2. Q20 + Iron Rune Potential Callout (antique-gold banner)
@@ -467,6 +672,11 @@ pub(crate) fn build_summary_body(
             abox.append(&ml);
         }
         body.append(&abox);
+    }
+
+    // 4b. Cross-Build Meta Demand Strip (highlights combo-enablers & multi-build buyers)
+    if let Some(demand) = item_demand.filter(|d| should_show_meta_demand(d)) {
+        build_meta_demand_strip(body, demand, eval.decision.as_str());
     }
 
     // 5. Guide fit (single line)
@@ -1443,13 +1653,258 @@ pub(crate) fn build_full_pob_body(body: &GtkBox, eval: &SlotEvaluation) {
     wrap_scroll(body, &inner);
 }
 
+fn append_optimization_tip_group(inner: &GtkBox, title: &str, tips: &[OptimizationTip]) {
+    if tips.is_empty() {
+        return;
+    }
+    inner.append(&section_header(title));
+    let mut ordered: Vec<&OptimizationTip> = tips.iter().collect();
+    ordered.sort_by_key(|t| match t.severity.as_str() {
+        "high" => 0,
+        "medium" => 1,
+        _ => 2,
+    });
+    let tbox = GtkBox::new(Orientation::Vertical, 3);
+    tbox.add_css_class("table-box");
+    for tip in ordered.into_iter().take(4) {
+        let row = GtkBox::new(Orientation::Vertical, 1);
+        row.add_css_class("opt-tip-row");
+        let (glyph, cls) = match tip.severity.as_str() {
+            "high" => ("⚠", "opt-tip-high"),
+            "medium" => ("◆", "opt-tip-med"),
+            _ => ("•", "opt-tip-note"),
+        };
+        row.add_css_class(cls);
+
+        let tl = Label::new(Some(&format!("{glyph} {}", tip.title)));
+        tl.add_css_class("opt-tip-title");
+        tl.add_css_class(cls);
+        tl.set_xalign(0.0);
+        tl.set_wrap(true);
+        tl.set_max_width_chars(50);
+        row.append(&tl);
+
+        if !tip.detail.trim().is_empty() {
+            let dl = Label::new(Some(&tip.detail));
+            dl.add_css_class("node-stat");
+            dl.set_xalign(0.0);
+            dl.set_wrap(true);
+            dl.set_max_width_chars(54);
+            row.append(&dl);
+        }
+        tbox.append(&row);
+    }
+    inner.append(&tbox);
+}
+
+fn build_archetype_section(inner: &GtkBox, rep: &BuildArchetypeReport) -> bool {
+    let Some(primary) = &rep.primary else {
+        return false;
+    };
+
+    inner.append(&section_header("DETECTED ARCHETYPE & COMBOS"));
+
+    // 1. Detected Archetype Banner
+    let banner = GtkBox::new(Orientation::Vertical, 2);
+    banner.add_css_class("arch-banner");
+
+    let top_row = GtkBox::new(Orientation::Horizontal, 6);
+    let title_lbl = Label::new(Some(&primary.name));
+    title_lbl.add_css_class("arch-title");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_wrap(true);
+    title_lbl.set_max_width_chars(26);
+    top_row.append(&title_lbl);
+
+    let conf_lbl = Label::new(Some(&format!(
+        "{:.0}% · {:.1}% meta",
+        primary.confidence, primary.meta_share_pct
+    )));
+    conf_lbl.add_css_class("arch-conf");
+    conf_lbl.set_valign(Align::Start);
+    top_row.append(&conf_lbl);
+    banner.append(&top_row);
+
+    let mut sub_parts = vec![primary.ascendancy.clone()];
+    if !rep.detected_defense_layers.is_empty() {
+        let defs: Vec<String> = rep
+            .detected_defense_layers
+            .iter()
+            .map(|d| d.to_ascii_uppercase())
+            .collect();
+        sub_parts.push(format!("Defenses: {}", defs.join(", ")));
+    }
+    let sub_lbl = Label::new(Some(&sub_parts.join(" · ")));
+    sub_lbl.add_css_class("subtitle");
+    sub_lbl.set_xalign(0.0);
+    sub_lbl.set_wrap(true);
+    sub_lbl.set_max_width_chars(60);
+    banner.append(&sub_lbl);
+
+    let mut btip = Vec::new();
+    if !primary.matched_skills.is_empty() {
+        btip.push(format!("Matched skills: {}", primary.matched_skills.join(", ")));
+    }
+    if !primary.matched_uniques.is_empty() {
+        btip.push(format!("Key uniques: {}", primary.matched_uniques.join(", ")));
+    }
+    if !primary.matched_keystones.is_empty() {
+        btip.push(format!("Keystones: {}", primary.matched_keystones.join(", ")));
+    }
+    if rep.candidates.len() > 1 {
+        let alts: Vec<String> = rep
+            .candidates
+            .iter()
+            .skip(1)
+            .map(|c| format!("{} ({:.0}%)", c.name, c.confidence))
+            .collect();
+        btip.push(format!("Other candidates: {}", alts.join(" · ")));
+    }
+    if !btip.is_empty() {
+        banner.set_tooltip_text(Some(&btip.join("\n")));
+    }
+    inner.append(&banner);
+
+    // 2. Skill Combo Matrix
+    if !rep.combos.is_empty() {
+        inner.append(&section_header("SKILL COMBO MATRIX"));
+        let cbox = GtkBox::new(Orientation::Vertical, 3);
+        for combo in &rep.combos {
+            let (st_txt, st_cls, card_cls) = match combo.state {
+                ComboState::Active => ("✓ Active", "combo-st-active", "combo-active"),
+                ComboState::Partial => ("⚠ Partial", "combo-st-partial", "combo-partial"),
+                ComboState::Missing => ("✕ Missing", "combo-st-missing", "combo-missing"),
+            };
+            let card = GtkBox::new(Orientation::Vertical, 1);
+            card.add_css_class("combo-card");
+            card.add_css_class(card_cls);
+
+            let crow = GtkBox::new(Orientation::Horizontal, 5);
+            let role_txt = match combo.role.as_str() {
+                "clear" => "CLEAR",
+                "boss" => "BOSS",
+                "defense" => "DEF",
+                _ => "UTIL",
+            };
+            let rpill = Label::new(Some(role_txt));
+            rpill.add_css_class("combo-role");
+            rpill.set_valign(Align::Center);
+            crow.append(&rpill);
+
+            let cname = Label::new(Some(&combo.name));
+            cname.add_css_class("combo-name");
+            cname.set_xalign(0.0);
+            cname.set_hexpand(true);
+            cname.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            cname.set_max_width_chars(24);
+            crow.append(&cname);
+
+            let st_lbl = Label::new(Some(st_txt));
+            st_lbl.add_css_class("combo-st");
+            st_lbl.add_css_class(st_cls);
+            st_lbl.set_valign(Align::Center);
+            crow.append(&st_lbl);
+            card.append(&crow);
+
+            if combo.state != ComboState::Active {
+                let mut missing: Vec<&str> = Vec::new();
+                if combo.matched_setup.is_empty() {
+                    missing.extend(combo.missing_setup.iter().map(String::as_str));
+                }
+                if combo.matched_payoff.is_empty() {
+                    missing.extend(combo.missing_payoff.iter().map(String::as_str));
+                }
+                if !missing.is_empty() {
+                    let ml = Label::new(Some(&format!("Missing: {}", missing.join(" + "))));
+                    ml.add_css_class("combo-missing-lbl");
+                    ml.set_xalign(0.0);
+                    ml.set_wrap(true);
+                    ml.set_max_width_chars(58);
+                    card.append(&ml);
+                }
+            }
+
+            if !combo.mechanics.trim().is_empty() {
+                let mech = Label::new(Some(&combo.mechanics));
+                mech.add_css_class("combo-mech");
+                mech.set_xalign(0.0);
+                mech.set_wrap(true);
+                mech.set_max_width_chars(60);
+                card.append(&mech);
+            }
+            cbox.append(&card);
+        }
+        inner.append(&cbox);
+    }
+
+    // 3. Weapon Set 1 vs Set 2 Audit
+    if let Some(wsa) = &rep.weapon_set_audit {
+        inner.append(&section_header("WEAPON SET 1 ↔ SET 2"));
+        let wbox = GtkBox::new(Orientation::Vertical, 2);
+        wbox.add_css_class("wset-card");
+        if !wsa.swap_configured {
+            wbox.add_css_class("wset-warn");
+        }
+
+        let wrow = GtkBox::new(Orientation::Horizontal, 6);
+        let roles_lbl = Label::new(Some(&format!(
+            "Set 1 ({}) ↔ Set 2 ({})",
+            format_weapon_set_role(&wsa.set1_role),
+            format_weapon_set_role(&wsa.set2_role)
+        )));
+        roles_lbl.add_css_class("tbl-name");
+        roles_lbl.set_xalign(0.0);
+        roles_lbl.set_hexpand(true);
+        roles_lbl.set_wrap(true);
+        roles_lbl.set_max_width_chars(28);
+        wrow.append(&roles_lbl);
+
+        let wbadge = Label::new(Some(if wsa.swap_configured {
+            "✓ Swap Active"
+        } else {
+            "⚠ Unused Set 2"
+        }));
+        wbadge.add_css_class(if wsa.swap_configured {
+            "diff-pos"
+        } else {
+            "diff-warn"
+        });
+        wbadge.set_valign(Align::Center);
+        wrow.append(&wbadge);
+        wbox.append(&wrow);
+
+        let detail_txt = wsa.tip.as_deref().unwrap_or(wsa.swap_mechanic.as_str());
+        if !detail_txt.trim().is_empty() {
+            let dl = Label::new(Some(detail_txt));
+            dl.add_css_class("combo-mech");
+            dl.set_xalign(0.0);
+            dl.set_wrap(true);
+            dl.set_max_width_chars(60);
+            wbox.append(&dl);
+        }
+        inner.append(&wbox);
+    }
+
+    // 4. Stacked Optimization Tips (AoE Clear · Single-Target Boss · Defense / Sustain)
+    append_optimization_tip_group(inner, "AOE CLEAR OPTIMIZATION", &rep.aoe_clear_tips);
+    append_optimization_tip_group(inner, "SINGLE-TARGET BOSSING", &rep.single_target_tips);
+    append_optimization_tip_group(inner, "DEFENSE & SUSTAIN", &rep.defense_sustain_tips);
+
+    true
+}
+
 pub(crate) fn build_guide_body(
     body: &GtkBox,
     res: &ComparisonResult,
     eval: &SlotEvaluation,
     ui: OverlayUi,
 ) {
-    let Some(gp) = &res.guide_progress else {
+    let has_arch = res
+        .archetype_report
+        .as_ref()
+        .is_some_and(|r| r.primary.is_some());
+    if !has_arch && res.guide_progress.is_none() {
         let box_w = GtkBox::new(Orientation::Vertical, 4);
         box_w.add_css_class("advice-box");
         let l = Label::new(Some(
@@ -1461,9 +1916,32 @@ pub(crate) fn build_guide_body(
         box_w.append(&l);
         body.append(&box_w);
         return;
-    };
+    }
 
     let inner = GtkBox::new(Orientation::Vertical, 6);
+
+    let showed_arch = res
+        .archetype_report
+        .as_ref()
+        .is_some_and(|rep| build_archetype_section(&inner, rep));
+
+    let Some(gp) = &res.guide_progress else {
+        let hint = Label::new(Some(
+            "Optional: link a build guide via poe2-pob-overlay set-guide <maxroll / pobb.in / .xml>",
+        ));
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        hint.set_max_width_chars(60);
+        hint.add_css_class("subtitle");
+        inner.append(&hint);
+        wrap_scroll(body, &inner);
+        return;
+    };
+
+    if showed_arch {
+        inner.append(&rule());
+        inner.append(&section_header("LINKED BUILD GUIDE"));
+    }
 
     // Guide header & wrapping Stage Selector Pills (FlowBox so 6+ stages never widen HUD)
     let ghdr = Label::new(Some(&format!(
@@ -2334,6 +2812,43 @@ pub(crate) fn build_price_body(
         }
     }
 
+    // 2b. Compact 1-line Meta Demand chip explaining cross-build demand behind the valuation
+    if let Some(demand) = res
+        .item_demand
+        .as_ref()
+        .filter(|d| should_show_meta_demand(d))
+        && let Some(line) = format_price_meta_demand_line(demand)
+    {
+        let mchip = GtkBox::new(Orientation::Horizontal, 6);
+        mchip.add_css_class("price-meta-demand");
+        let is_enabler = demand.features.combo_enabler_score >= 0.72;
+        if is_enabler {
+            mchip.add_css_class("meta-enabler");
+        }
+        mchip.set_tooltip_text(Some(&build_meta_demand_tooltip(demand)));
+
+        let badge = Label::new(Some(if is_enabler {
+            "★ ENABLER"
+        } else {
+            "META DEMAND"
+        }));
+        badge.add_css_class("meta-pill");
+        if is_enabler {
+            badge.add_css_class("meta-pill-enabler");
+        }
+        badge.set_valign(Align::Center);
+        mchip.append(&badge);
+
+        let txt = Label::new(Some(&line));
+        txt.add_css_class("price-meta-demand-text");
+        txt.set_xalign(0.0);
+        txt.set_hexpand(true);
+        txt.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        txt.set_max_width_chars(34);
+        mchip.append(&txt);
+        inner.append(&mchip);
+    }
+
     // 3. Metadata & Anti-Fixer Trust Row
     let meta_row = GtkBox::new(Orientation::Horizontal, 6);
     meta_row.add_css_class("price-meta-row");
@@ -3200,5 +3715,60 @@ mod tests {
         let rehydrated_default = PriceDraft::from_estimate(&est_default_err);
         assert!(!rehydrated_default.filters_edited);
         assert!(build_reprice_options(&rehydrated_default).custom_filters.is_none());
+    }
+
+    #[test]
+    fn meta_demand_and_weapon_set_ui_helpers_format_compactly() {
+        let atlas = crate::pob::archetypes::BuildArchetypeAtlas::embedded();
+        let boots = r#"Item Class: Boots
+Rarity: Rare
+Gale Stride
+Sekhema Sandals
+--------
+Evasion Rating: 310 (augmented)
+Energy Shield: 195 (augmented)
+--------
+Item Level: 82
+--------
+35% increased Movement Speed
++38% to Fire Resistance
++40% to Cold Resistance
++24% to Chaos Resistance"#;
+        let rep = atlas.match_clipboard_item(boots);
+        assert!(should_show_meta_demand(&rep));
+        let hdr = format_meta_demand_header(&rep);
+        assert!(hdr.contains("Ladder"), "header={hdr}");
+        assert!(hdr.contains("Builds"), "header={hdr}");
+        let price_line = format_price_meta_demand_line(&rep).expect("price line");
+        assert!(price_line.contains("Top Buyer:"), "price_line={price_line}");
+
+        assert_eq!(format_meta_share_pct(31.4), "31%");
+        assert_eq!(format_meta_share_pct(2.4), "2.4%");
+        assert_eq!(format_meta_share_pct(0.05), "<0.1%");
+        assert_eq!(format_weapon_set_role("clear_boss"), "Clear Boss");
+        assert_eq!(format_weapon_set_role("frenzy_gen"), "Frenzy Gen");
+        assert_eq!(
+            format_buyer_affix_tags(&["Unique: Radiant Grief".to_string()]),
+            "[Radiant Grief]"
+        );
+        assert_eq!(
+            format_buyer_affix_tags(&[
+                "pdps".to_string(),
+                "melee_lvls".to_string(),
+                "atk_spd".to_string()
+            ]),
+            "[Physical DPS, +Melee Skill Levels]"
+        );
+
+        let junk = r#"Item Class: Boots
+Rarity: Rare
+Rusted Greaves
+Iron Greaves
+--------
+Armour: 40
+--------
++10 to maximum Life"#;
+        let junk_rep = atlas.match_clipboard_item(junk);
+        assert!(!should_show_meta_demand(&junk_rep));
     }
 }

@@ -16,8 +16,8 @@ use crate::ui::format::{
 };
 use crate::ui::tabs::{
     PriceDraft, build_breakdown_body, build_full_pob_body, build_guide_body, build_hero_kpis,
-    build_price_body, build_price_kpis, build_summary_body, build_waystone_body,
-    build_waystone_kpis,
+    build_meta_demand_strip, build_price_body, build_price_kpis, build_summary_body,
+    build_waystone_body, build_waystone_kpis, should_show_meta_demand,
 };
 use crate::ui::assets::{
     ICON_FIXER_WARN, ICON_PIN, ICON_PRICE, ICON_SYNC, ICON_VS, header_endcaps, icon_button,
@@ -1146,7 +1146,13 @@ impl OverlayUi {
         }
     }
 
-    pub fn notify_sync_done(&self, ok: bool, msg: &str, guide_progress: Option<GuideProgress>) {
+    pub fn notify_sync_done(
+        &self,
+        ok: bool,
+        msg: &str,
+        guide_progress: Option<GuideProgress>,
+        archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
+    ) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
@@ -1171,21 +1177,50 @@ impl OverlayUi {
                 &[],
                 "",
             );
+            let (arch_changed, arch_primary_toggled) = if ok {
+                apply_archetype_update_to_history(
+                    &mut st.history,
+                    st.history_index,
+                    &mut st.current_result,
+                    archetype_report,
+                )
+            } else {
+                (false, false)
+            };
+            let arch_triggers_rerender =
+                arch_primary_toggled || (arch_changed && st.active_tab == ActiveTab::Guide);
             st.current_result.is_some()
-                && (st.active_tab == ActiveTab::Guide || guide_changed || cleared_baseline)
+                && (st.active_tab == ActiveTab::Guide
+                    || guide_changed
+                    || arch_triggers_rerender
+                    || cleared_baseline)
         };
         if should_rerender {
             self.render_selected();
         }
     }
 
-    pub fn notify_equip_done(&self, ok: bool, msg: &str, item_raw: &str, slot: &str) {
+    pub fn notify_equip_done(
+        &self,
+        ok: bool,
+        msg: &str,
+        item_raw: &str,
+        slot: &str,
+        archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
+    ) {
         {
             let mut st = self.state.borrow_mut();
+            let st = &mut *st;
             st.in_flight_equips = st.in_flight_equips.saturating_sub(1);
             st.status_override = Some((msg.to_string(), !ok));
             if ok {
-                Self::clear_baseline_a(&mut st);
+                Self::clear_baseline_a(st);
+                let _ = apply_archetype_update_to_history(
+                    &mut st.history,
+                    st.history_index,
+                    &mut st.current_result,
+                    archetype_report,
+                );
             }
             let matches_current = st
                 .current_result
@@ -1965,6 +2000,13 @@ impl OverlayUi {
                     false,
                 )
             } else {
+                if let Some(demand) = res
+                    .item_demand
+                    .as_ref()
+                    .filter(|d| should_show_meta_demand(d))
+                {
+                    build_meta_demand_strip(&st.body_box, demand, "unusable");
+                }
                 false
             };
             Self::render_footer(&mut st, &res, status_override);
@@ -2232,18 +2274,22 @@ impl OverlayUi {
         let is_sell = res.price.as_ref().is_some_and(|p| {
             is_sell_callout_threshold(false, raw_sell_decision, p, sell_thresh)
         });
+        let guide_tab_label = if res.guide_progress.is_some() {
+            "Guide ★"
+        } else if res
+            .archetype_report
+            .as_ref()
+            .is_some_and(|r| r.primary.is_some())
+        {
+            "Build"
+        } else {
+            "Guide"
+        };
         let tabs = [
             (ActiveTab::Summary, "Summary"),
             (ActiveTab::Breakdown, "Breakdown"),
             (ActiveTab::FullPob, "Full PoB"),
-            (
-                ActiveTab::Guide,
-                if res.guide_progress.is_some() {
-                    "Guide ★"
-                } else {
-                    "Guide"
-                },
-            ),
+            (ActiveTab::Guide, guide_tab_label),
             (ActiveTab::Price, "Price"),
         ];
         for (tab_id, label) in tabs {
@@ -2324,6 +2370,7 @@ impl OverlayUi {
                 build_summary_body(
                     &st.body_box,
                     eval,
+                    res.item_demand.as_ref(),
                     raw_sell_decision,
                     res.price.as_ref(),
                     res.sell_threshold_ex.unwrap_or(30.0),
@@ -2481,6 +2528,53 @@ fn apply_guide_update_to_history(
         return apply_one(cur_rc);
     }
     false
+}
+
+/// Applies a fresh `BuildArchetypeReport` across `history` and `current_result` only when it
+/// actually changed, re-sharing `Rc::clone(h_rc)` with `current_result` to avoid double-cloning.
+/// Returns `(changed, primary_toggled)` for the active result.
+fn apply_archetype_update_to_history(
+    history: &mut VecDeque<Rc<ComparisonResult>>,
+    history_index: usize,
+    current_result: &mut Option<Rc<ComparisonResult>>,
+    archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
+) -> (bool, bool) {
+    let Some(ar) = archetype_report else {
+        return (false, false);
+    };
+    let new_has_primary = ar.primary.is_some();
+    let apply_one = |rc: &mut Rc<ComparisonResult>| -> (bool, bool) {
+        if rc.archetype_report.as_ref() == Some(&ar) {
+            return (false, false);
+        }
+        let old_has_primary = rc
+            .archetype_report
+            .as_ref()
+            .is_some_and(|r| r.primary.is_some());
+        Rc::make_mut(rc).archetype_report = Some(ar.clone());
+        (true, old_has_primary != new_has_primary)
+    };
+
+    let mut hist_cur_changed = false;
+    let mut hist_cur_toggled = false;
+    for (i, hist_rc) in history.iter_mut().enumerate() {
+        let (changed, toggled) = apply_one(hist_rc);
+        if i == history_index {
+            hist_cur_changed = changed;
+            hist_cur_toggled = toggled;
+        }
+    }
+
+    if let Some(cur_rc) = current_result.as_mut() {
+        if let Some(h_rc) = history.get(history_index)
+            && h_rc.candidate_raw == cur_rc.candidate_raw
+        {
+            *cur_rc = Rc::clone(h_rc);
+            return (hist_cur_changed, hist_cur_toggled);
+        }
+        return apply_one(cur_rc);
+    }
+    (false, false)
 }
 
 /// Clears `price.loading` on any history entry whose `candidate_raw` does not match
@@ -2806,6 +2900,73 @@ mod tests {
         assert_eq!(
             current.as_ref().unwrap().guide_progress.as_ref().unwrap().next_nodes[0].id,
             2002
+        );
+    }
+
+    #[test]
+    fn apply_archetype_update_shares_rc_skips_unchanged_and_tracks_primary_toggle() {
+        use crate::pob::archetypes::{ArchetypeMatch, BuildArchetypeReport, ComboState, ComboStatus};
+
+        let mut history = VecDeque::new();
+        history.push_back(Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: "raw-item-1".to_string(),
+            ..Default::default()
+        }));
+        let mut current = Some(Rc::clone(&history[0]));
+
+        // 1. None update (e.g. failed sync) is a clean no-op
+        assert_eq!(
+            apply_archetype_update_to_history(&mut history, 0, &mut current, None),
+            (false, false)
+        );
+        assert!(Rc::ptr_eq(&history[0], current.as_ref().unwrap()));
+
+        // 2. None -> Some(primary) reports (changed=true, primary_toggled=true) and re-shares Rc
+        let rep1 = BuildArchetypeReport {
+            primary: Some(ArchetypeMatch {
+                id: "eviscerate_master_at_arms".to_string(),
+                name: "Eviscerate Master at Arms".to_string(),
+                ascendancy: "Master at Arms".to_string(),
+                meta_share_pct: 15.6,
+                confidence: 88.0,
+                ..Default::default()
+            }),
+            combos: vec![ComboStatus {
+                name: "Engage -> Eviscerate".to_string(),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_archetype_update_to_history(&mut history, 0, &mut current, Some(rep1.clone())),
+            (true, true)
+        );
+        assert!(
+            Rc::ptr_eq(&history[0], current.as_ref().unwrap()),
+            "current_result must re-share Rc with active history entry"
+        );
+
+        // 3. Identical report on subsequent background sync is a clean no-op (no HUD teardown!)
+        assert_eq!(
+            apply_archetype_update_to_history(&mut history, 0, &mut current, Some(rep1.clone())),
+            (false, false)
+        );
+        assert!(Rc::ptr_eq(&history[0], current.as_ref().unwrap()));
+
+        // 4. Combo state change with same primary presence reports (changed=true, primary_toggled=false)
+        let mut rep2 = rep1;
+        rep2.combos[0].state = ComboState::Active;
+        assert_eq!(
+            apply_archetype_update_to_history(&mut history, 0, &mut current, Some(rep2.clone())),
+            (true, false)
+        );
+        assert!(Rc::ptr_eq(&history[0], current.as_ref().unwrap()));
+        assert_eq!(
+            current.as_ref().unwrap().archetype_report.as_ref(),
+            Some(&rep2)
         );
     }
 }
