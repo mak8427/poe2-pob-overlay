@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag for archive naming (e.g. v0.5.2; defaults to ref name)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  GTK4_LAYER_SHELL_VERSION: v1.3.0
+
+jobs:
+  build-linux-x86_64:
+    name: Build Linux x86_64 release archive
+    # ubuntu-24.04 links against glibc 2.39 for broad compatibility across
+    # Ubuntu 24.04+/25.04+, Debian 13, Fedora 40+, Arch/CachyOS/Omarchy, openSUSE, and SteamOS.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v?[0-9A-Za-z._-]+$ || "$tag" == *..* ]]; then
+            echo "Invalid release tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "archive=poe2-pob-overlay-${tag}-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "Building release archive for tag: $tag"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libwayland-dev \
+            wayland-protocols \
+            meson \
+            ninja-build \
+            pkg-config \
+            luajit \
+            zlib1g-dev \
+            ca-certificates \
+            curl
+
+      - name: Install or build gtk4-layer-shell (${{ env.GTK4_LAYER_SHELL_VERSION }})
+        run: |
+          if apt-cache show libgtk4-layer-shell-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends libgtk4-layer-shell-dev
+          else
+            tmpdir="$(mktemp -d)"
+            curl -fsSL "https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/${GTK4_LAYER_SHELL_VERSION}.tar.gz" \
+              | tar -xz -C "$tmpdir"
+            src_dir="$(find "$tmpdir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+            meson setup "$src_dir/build" "$src_dir" \
+              -Dprefix=/usr \
+              -Dexamples=false \
+              -Ddocs=false \
+              -Dtests=false \
+              -Dsmoke-tests=false \
+              -Dintrospection=false \
+              -Dvapi=false
+            ninja -C "$src_dir/build"
+            sudo ninja -C "$src_dir/build" install
+            sudo ldconfig
+            rm -rf "$tmpdir"
+          fi
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests before packaging
+        run: |
+          test_home="$(mktemp -d)"
+          trap 'rm -rf "$test_home"' EXIT
+          mkdir -p "$test_home/.config" "$test_home/.cache" "$test_home/.local/share"
+          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+          RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+          HOME="$test_home" \
+          XDG_CONFIG_HOME="$test_home/.config" \
+          XDG_CACHE_HOME="$test_home/.cache" \
+          XDG_DATA_HOME="$test_home/.local/share" \
+          POE2_OVERLAY_CONFIG="" \
+          cargo test --locked
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          ldd target/release/poe2-pob-overlay
+          ./target/release/poe2-pob-overlay --help >/dev/null
+
+      - name: Package release tarball & SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_ARCHIVE: ${{ steps.meta.outputs.archive }}
+        run: |
+          tag="$RELEASE_TAG"
+          archive="$RELEASE_ARCHIVE"
+          stage_name="poe2-pob-overlay-${tag}-linux-x86_64"
+          dist_dir="dist"
+          stage="${dist_dir}/${stage_name}"
+
+          rm -rf "$dist_dir"
+          mkdir -p \
+            "$stage/bin" \
+            "$stage/lua" \
+            "$stage/share/poe2-pob-overlay/lua" \
+            "$stage/packaging" \
+            "$stage/scripts" \
+            "$stage/docs"
+
+          # Binary & Steam launch wrapper
+          install -Dm755 target/release/poe2-pob-overlay "$stage/bin/poe2-pob-overlay"
+          install -Dm755 packaging/poe2-pob-launch       "$stage/bin/poe2-pob-launch"
+
+          # Vendored PoB 2 LuaJIT bridge (both install.sh layout and executable-relative portable layout)
+          install -Dm644 lua/pob_bridge.lua "$stage/lua/pob_bridge.lua"
+          install -Dm644 lua/json.lua       "$stage/lua/json.lua"
+          install -Dm644 lua/pob_bridge.lua "$stage/share/poe2-pob-overlay/lua/pob_bridge.lua"
+          install -Dm644 lua/json.lua       "$stage/share/poe2-pob-overlay/lua/json.lua"
+
+          # Packaging assets, setup scripts, installers & docs
+          cp -a packaging/. "$stage/packaging/"
+          install -Dm755 scripts/setup-pob2.sh     "$stage/scripts/setup-pob2.sh"
+          install -Dm644 scripts/setup-windows.ps1 "$stage/scripts/setup-windows.ps1"
+          install -Dm755 install.sh                "$stage/install.sh"
+          install -Dm755 uninstall.sh              "$stage/uninstall.sh"
+          install -Dm644 LICENSE                   "$stage/LICENSE"
+          install -Dm644 README.md                 "$stage/README.md"
+          install -Dm644 docs/FAST_SETUP.md        "$stage/docs/FAST_SETUP.md"
+
+          tar -C "$dist_dir" -czf "${dist_dir}/${archive}" "$stage_name"
+          (cd "$dist_dir" && sha256sum "$archive" > SHA256SUMS && sha256sum -c SHA256SUMS)
+          ls -lh "${dist_dir}/${archive}" "${dist_dir}/SHA256SUMS"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: poe2-pob-overlay-${{ steps.meta.outputs.tag }}-linux-x86_64
+          path: |
+            dist/${{ steps.meta.outputs.archive }}
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.meta.outputs.archive }}
+            dist/SHA256SUMS
