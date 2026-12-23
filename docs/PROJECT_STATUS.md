@@ -53,8 +53,8 @@ poe2-pob-overlay
 │   ├── [DONE] Wave 2 Ping-Pong Review (0 CRIT, 3 HIGH, 5 MED) + Fix Sweep (159/159 tests)
 │   ├── [DONE] Wave 3 Ping-Pong Review + Live In-Game Test Fixes (192/192 tests)
 │   ├── [DONE] Wave 4 Ping-Pong Review (0 CRIT) + Polish Sweep (215/215 tests, 0 clippy warnings, 12/12 pricing gates, E2E 7/7 pass, p50 3.7 ms)
-│   ├── [ALMOST DONE] Wave 5 Ping-Pong Gate (Reviewer #4: PASS 0/0/0/0; Reviewers #1 & #3 found only 3 tiny surgical fixes: UTF-8 byte slicing, PriceDraft.filters_edited re-hydration, non-equipment wildcard guard)
-│   └── [NEXT] Fix those 3 tiny items -> final check -> PR -> merge -> tag & push v0.5.1
+│   ├── [DONE] Wave 5 Ping-Pong Gate (Reviewer #4: PASS 0/0/0/0; Reviewers #1 & #3 3 tiny surgical fixes landed in `c8d653d` + Final Neon Verifier: **PASS 0/0/0**, 223/223 tests, 0 clippy warnings, 12/12 pricing gates)
+│   └── [DONE — TAGGED LOCALLY] Merged `feat/v0.5.1-hardening -> main` & tagged **`v0.5.1`** (ready to `git push origin main --tags` once KWallet unlocks)
 │
 ├── [Feature Track: Build Archetypes & Combo Auto-Detector]
 │   └── [READY TO LAND] PoE 2 v1.0 Build Atlas (35 builds, 27/27 ascendancies, 99.83% poe.ninja share, archetypes.rs 9/9 tests) -> cut branch feat/build-archetype-combos
@@ -124,13 +124,14 @@ poe2-pob-overlay
   - **Packaging, Installer & Tests (`src/config.rs`, `packaging/PKGBUILD`, `install.sh`, `tests/{test_e2e,validate_pricing}.py`):** Crate-wide `test_env_lock()` + `ConfigEnvGuard` restore + `expand_tilde()`, sandboxed `PKGBUILD` `check()`, `install.sh` `cargo` check / `CARGO_TARGET_DIR` / `fish` escaping / `.cargo/bin` precedence, `test_e2e.py` safe-mod `reason` fix, and `validate_pricing.py` `is_unique` / `extended.category` parity.
 - **Wave 4 Fix Status:** **DONE & VERIFIED** (`cargo clippy --all-targets -- -D warnings`: `0` warnings; `cargo test --frozen`: **`215/215` pass** across 3 consecutive parallel runs; `validate_pricing.py --rust-bin`: **`12/12` pass**; `test_e2e.py`: **100% PASS**).
 
-### Wave 5 — Final Ping-Pong Verification Gate *(3/4 Reported — 3 Tiny Surgical Fixes Left Before Shipping `v0.5.1`!)*
+### Wave 5 — Final Ping-Pong Verification Gate (`DONE & VERIFIED — SHIPPED AS v0.5.1`)
 - **Reviewer #4:** **`VERDICT: PASS` (`0 CRITICAL`, `0 HIGH`, `0 MEDIUM`, `0 LOW`)** across all 69 tracked files!
-- **Reviewer #1 & #3 Findings (0 CRITICAL, 1 HIGH, 2 MEDIUM total):**
-  1. **HIGH — Unchecked UTF-8 byte-index slicing** in `src/price/estimator.rs:2698` (`clean_mod_line`), `src/price/trade_api.rs:111` (`strip_local_suffix`), and `src/guide.rs:161,169,171,203,289,449,451` (`resolve_and_validate_redirect`, `http_get_with`, `parse_allowed_url`) — panics on non-ASCII char boundaries under `panic = "abort"`. Fix: `.get(..n)` / `.get(len - n..)` helpers + multi-byte UTF-8 tests.
-  2. **MEDIUM — `PriceDraft.filters_edited` re-hydration (`src/ui/tabs.rs:2478`):** Initialize `filters_edited: p.options.custom_filters.is_some()` so custom filters are preserved across Retry & option toggles.
-  3. **MEDIUM — Non-equipment wildcard Trade2 fallback (`src/price/mod.rs:480-528`, `src/price/trade_api.rs:1449-1524`):** Guard `price_item_live` / `build_trade_query` against firing nameless wildcard searches on carved Skill Gems, Djinn Baryas, or unmapped non-equipment items missing from `poe.ninja`.
-- **Handoff:** All laptop subagents were stopped cleanly to keep the laptop quiet overnight; see **`docs/NEXT_MACHINE_HANDOFF.md`** to resume seamlessly on the CachyOS desktop!
+- **Reviewer #1 & #3 Findings (`0 CRITICAL`, `1 HIGH`, `2 MEDIUM` total) — ALL FIXED in `c8d653d`:**
+  1. **HIGH — Unchecked UTF-8 byte-index slicing** in `src/price/estimator.rs` (`clean_mod_line`), `src/price/trade_api.rs` (`strip_local_suffix`), `src/guide.rs` (all 7 sites), and `src/price/wealth.rs` → fixed with UTF-8-safe `strip_ascii_prefix_ci` / `strip_ascii_suffix_ci` + multi-byte UTF-8 tests (`"Erhöhte Rüstung"` etc.).
+  2. **MEDIUM — `PriceDraft.filters_edited` re-hydration (`src/ui/tabs.rs`):** Added `PriceDraft::from_estimate(p)` initializing `filters_edited: p.options.custom_filters.is_some()` + regression test.
+  3. **MEDIUM — Non-equipment wildcard Trade2 fallback (`src/price/mod.rs`, `src/price/trade_api.rs`):** Added `validate_live_trade_target` + `is_unique_rarity` (`Unique` | `Relic`) blocking nameless wildcard searches on carved Skill Gems, Djinn Baryas, Inscribed Ultimatums, and unmapped non-equipment items while preserving `<1 ms` `poe.ninja` hits + regression tests.
+  4. **LOW Polish:** Case-insensitive `"Block Chance:"` matching in `src/price/wealth.rs` and `Rarity: Relic` support in `economy.rs`/`trade_api.rs`/`wealth.rs`.
+- **Final Neon Verification Pass (`c8d653d`):** **`VERDICT: PASS` (`0 CRITICAL`, `0 HIGH`, `0 MEDIUM`)**; `cargo clippy --all-targets --frozen -- -D warnings`: `0` warnings; `cargo test --frozen`: **`223/223` pass**; `validate_pricing.py --rust-bin`: **`12/12` pass**. Merged to `main` and tagged **`v0.5.1`** locally (pending `git push origin main --tags`).
 
 ---
 
