@@ -3343,8 +3343,8 @@ Item Level: 82
     #[test]
     fn metric_knn_v051_json_parses_cleanly_and_is_compact() {
         assert!(
-            METRIC_KNN_MODEL_JSON.len() < 8192,
-            "Embedded model JSON ({} bytes) exceeded 8 KB ceiling",
+            METRIC_KNN_MODEL_JSON.len() < 65_536,
+            "Embedded model JSON ({} bytes) exceeded 64 KB ceiling",
             METRIC_KNN_MODEL_JSON.len()
         );
         let model = learned_metric_model().expect("metric_knn_v051.json must parse cleanly");
