@@ -1511,6 +1511,71 @@ const GLOSSARY: &[GlossaryEntry] = &[
         note: Some("Always verify open slots against the base's real cap before slamming Exalts or planning a [[fracturing_orb|Fracture]]."),
         wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
     },
+
+    // ── Wave 2: Ange Safety, Build Doctor, Weighted Trade & Crafting Wallet ──
+    GlossaryEntry {
+        key: "ange_safe_floor",
+        label: "Ange / Safe Buyout Floor",
+        category: "pricing",
+        summary: "Anti-snipe price floor for Ange / Merchant Tab [[instant_buyout|Instant Buyouts]] — unlike PoE 1 whispers, Merchant Tab listings sell immediately with zero warning if you list too low.",
+        in_practice: "Underpricing a rare by 50% in a Merchant Tab gets bought by a live-search buyer in 2 seconds before you can pull it. Start at **Patient List** and step down gradually toward the **Safe Floor** (at least 85% of [[fair_value]], or 100% of Fair Value on LOW-confidence or [[meta_sleeper]] drops) while ignoring fake [[price_fixer]] bottom listings.",
+        note: Some("Start at Patient List and lower by 10–15% every few hours if unsold instead of dumping below Safe Floor."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "meta_sleeper",
+        label: "Off-Build Meta Sleeper",
+        category: "pricing",
+        summary: "An item that looks like a Downgrade for your character yet hits a chase stat breakpoint another popular PoE 2 archetype pays multiple Divines for.",
+        in_practice: "Flags high-demand cross-class rolls you might vendor on an unrelated class: **+4/+5** [[skill_level|+Level of Skills]] weapons, **30–35%** [[move_speed]] Boots, **50+** [[spirit]] on Body Armour/Amulets/Sceptres, high local [[energy_shield]] or [[armour]], 450+ DPS or dual-crit weapons, and strong triple [[resistances]] + [[life]] or [[chaos_resistance]]. Automatically lifts your [[ange_safe_floor]].",
+        note: Some("Never vendor or toss a flagged Meta Sleeper into a cheap dump tab without checking live Trade comps first."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "build_breakage",
+        label: "Pre-Equip Build Breakage",
+        category: "build",
+        summary: "Checks whether equipping or buying an item breaks your character's [[attributes]], [[spirit]] budget, 75% [[resistance_cap]], or active skill gems.",
+        in_practice: "Swapping off a piece with +[[strength]], +[[dexterity]], +[[intelligence]], or [[spirit]] can drop you below gem or gear requirements — silently disabling skills and auras — or uncap elemental resists. Most gaps are patched cheaply by swapping a [[sockets_runes|Rune / Soul Core]] or moving 1–2 passive travel nodes.",
+        note: Some("Check Breakage before buying an upgrade on Trade so you factor the Rune or respec fix into the real cost."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Attribute"),
+    },
+    GlossaryEntry {
+        key: "weighted_sum_trade",
+        label: "Weighted Sum Trade2 Search",
+        category: "pricing",
+        summary: "Scores PoE 2 Trade2 listings by **stat × weight** derived from your character's real Path of Building 2 DPS and [[ehp]] sensitivities instead of rigid AND filters.",
+        in_practice: "Rigid AND searches requiring 5 exact mods often return zero items or hide cheaper upgrades with bigger rolls on the stats that actually move your build. Weighted Sum ranks every combination of your best stats (such as [[life]], [[energy_shield]], [[resistances]], [[spirit]], or [[skill_level]]) inside your Exalt/Divine cap.",
+        note: Some("Ctrl+C top listings from the Trade page to verify exact PoB 2 stat gains and [[build_breakage]] before buying."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "ci_stun_freeze",
+        label: "CI / ES Stun & Freeze Threshold",
+        category: "defense",
+        summary: "By default PoE 2 scales [[stun_threshold]] and [[ailment_threshold]] from Maximum [[life]], leaving 1-Life [[chaos_inoculation|CI]] and heavy [[energy_shield]] builds vulnerable to chain micro-stuns and freezes.",
+        in_practice: "Even with 8,000+ ES, a 1-Life character gets stunned or [[freeze|frozen]] by small hits unless you convert ES to Threshold via passives, instill an [[amulet_anoint|Amulet Anoint]] like Icebreaker, add flat Stun/Ailment Threshold on gear/jewels, or slot Stun and Thawing Charms in your [[charm_slots]].",
+        note: Some("If maps feel clunky and your casts keep getting cancelled on a CI/ES build, fix Stun and Freeze Threshold before stacking more raw ES."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Stun"),
+    },
+    GlossaryEntry {
+        key: "craft_weights_provenance",
+        label: "Craft Odds Weight Provenance",
+        category: "mechanic",
+        summary: "Labels how exact a crafting step's hit chance is, because GGG hides PoE 2 modifier spawn weights server-side so every external tool estimates them.",
+        in_practice: "**Deterministic (100%)** uses exact in-game mechanics ([[whittling]], [[fracturing_orb]] counts, guaranteed Essences). **Calibrated Est.** uses empirical relative weights (roughly ±15% accuracy). **Unweighted Range** shows an honest min–max interval when no calibrated weight sample exists for that pool.",
+        note: Some("Treat Deterministic steps as exact math; use Calibrated Est. and Unweighted Range as rough cost bands before burning Divines."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "craft_wallet",
+        label: "2-Tier Crafting Wallet",
+        category: "mechanic",
+        summary: "Plans crafting moves using either your liquid Alva [[divine_exalt_rate|Ex/Div]] budget or exact currency stacks captured automatically whenever you press Ctrl+C on orbs, Omens, Essences, or Bones in stash.",
+        in_practice: "**Liquid Budget** prices every orb against your Ex/Div limit using [[fair_value|live league rates]]. **Owned Stash** passively updates your stack counts from normal in-game Ctrl+C copies (zero API hacks or logins) and tags moves you already have materials for.",
+        note: Some("Toggle Market vs Sunk Cost valuation on the wallet bar to decide whether owned orbs count at their Alva resale price."),
+        wiki: None,
+    },
 ];
 
 /// Resolves a glossary key (including common aliases) to its canonical static key.
@@ -1569,6 +1634,13 @@ pub(crate) fn canonical_glossary_key(raw: &str) -> Option<&'static str> {
         "reforging_bench" | "3_to_1" | "3to1" => "reforge_3to1",
         "anoint" | "instill" | "instilling" => "amulet_anoint",
         "base_caps" | "affix_caps" => "craft_base_caps",
+        "ange" | "safe_floor" | "ange_floor" => "ange_safe_floor",
+        "sleeper" | "sleeper_mod" => "meta_sleeper",
+        "breakage" | "equip_breakage" => "build_breakage",
+        "weighted_sum" | "weighted_trade" => "weighted_sum_trade",
+        "es_stun" | "ci_stun" | "freeze_threshold" => "ci_stun_freeze",
+        "weight_provenance" | "craft_provenance" | "provenance" => "craft_weights_provenance",
+        "wallet" | "crafting_wallet" => "craft_wallet",
         "other" => return None,
         s => s,
     };
@@ -5024,6 +5096,746 @@ pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichToolti
         .keywords(&["reforge_3to1", "fair_value", "divine_exalt_rate"])
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 6. WAVE 2 TOOLTIPS (BREAKAGE, ANGE SAFETY, CRAFT MOVES, BUILD DOCTOR, QUEUE)
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn fmt_ex_plain(ex: f64) -> String {
+    if !ex.is_finite() || ex <= 0.0 {
+        return "0 Ex".to_string();
+    }
+    if ex >= 10.0 {
+        format!("{ex:.0} Ex")
+    } else if (ex - ex.round()).abs() < 0.05 {
+        format!("{:.0} Ex", ex.round())
+    } else {
+        format!("{ex:.1} Ex")
+    }
+}
+
+pub(crate) fn explain_build_breakage(rep: &crate::types::BuildBreakageReport) -> RichTooltip {
+    let hard_cnt = rep
+        .issues
+        .iter()
+        .filter(|i| i.severity.eq_ignore_ascii_case("hard"))
+        .count();
+    let soft_cnt = rep.issues.len().saturating_sub(hard_cnt);
+
+    let title = if rep.has_hard_break || hard_cnt > 0 {
+        "Hard Build Breakage"
+    } else if !rep.issues.is_empty() {
+        "Soft Build Caution"
+    } else {
+        "Clean Equip Audit"
+    };
+
+    let badge = if hard_cnt > 0 && soft_cnt > 0 {
+        format!("{hard_cnt} Hard · {soft_cnt} Soft")
+    } else if hard_cnt > 0 {
+        if hard_cnt == 1 {
+            "1 Hard Break".to_string()
+        } else {
+            format!("{hard_cnt} Hard Breaks")
+        }
+    } else if soft_cnt > 0 {
+        if soft_cnt == 1 {
+            "1 Caution".to_string()
+        } else {
+            format!("{soft_cnt} Cautions")
+        }
+    } else {
+        "✓ Clean Swap".to_string()
+    };
+
+    let summary = if !rep.summary.trim().is_empty() {
+        format!(
+            "{} ([[build_breakage|Pre-Equip Breakage Audit]]).",
+            rep.summary.trim()
+        )
+    } else if rep.has_hard_break || hard_cnt > 0 {
+        "Equipping this item breaks at least one hard requirement ([[attributes]], [[spirit]], or active gem/gear threshold) — affected skills or gear will turn off until patched ([[build_breakage]])."
+            .to_string()
+    } else if !rep.issues.is_empty() {
+        "This swap does not disable gems, but it breaks a safety margin such as your 75% [[resistance_cap]] or [[spirit]] headroom ([[build_breakage]])."
+            .to_string()
+    } else {
+        "Swapping this item keeps all [[attributes]], [[spirit]] reservations, active gems, and 75% [[resistance_cap]] intact ([[build_breakage]])."
+            .to_string()
+    };
+
+    let mut tip = RichTooltip::new(title, "build", summary)
+        .badge(badge)
+        .wiki("https://www.poe2wiki.net/wiki/Attribute")
+        .keywords(&[
+            "build_breakage",
+            "attributes",
+            "resistance_cap",
+            "spirit",
+            "sockets_runes",
+        ]);
+
+    if !rep.issues.is_empty() {
+        let lines: Vec<String> = rep
+            .issues
+            .iter()
+            .map(|iss| {
+                let sev = if iss.severity.eq_ignore_ascii_case("hard") {
+                    "HARD"
+                } else {
+                    "SOFT"
+                };
+                let lbl = iss.label.trim();
+                let det = iss.detail.trim();
+                match (lbl.is_empty(), det.is_empty()) {
+                    (false, false) => format!("• [{sev}] **{lbl}** — {det}"),
+                    (false, true) => format!("• [{sev}] **{lbl}**"),
+                    (true, false) => format!("• [{sev}] {det}"),
+                    (true, true) => format!("• [{sev}] Build requirement shortfall"),
+                }
+            })
+            .collect();
+        tip = tip.section("What Breaks", lines.join("\n"));
+    }
+
+    if !rep.fixes.is_empty() {
+        let lines: Vec<String> = rep
+            .fixes
+            .iter()
+            .map(|fix| {
+                let lbl = if fix.label.trim().is_empty() {
+                    "Recovery option"
+                } else {
+                    fix.label.trim()
+                };
+                let cost = if !fix.estimated_ex.is_finite() || fix.estimated_ex <= 0.0 {
+                    "Free / gold respec".to_string()
+                } else {
+                    format!("~{}", fmt_ex_plain(fix.estimated_ex))
+                };
+                let full_tag = if fix.solves_all { " · fixes all" } else { "" };
+                let det = fix.detail.trim();
+                if det.is_empty() {
+                    format!("• **{lbl}** ({cost}{full_tag})")
+                } else {
+                    format!("• **{lbl}** ({cost}{full_tag}) — {det}")
+                }
+            })
+            .collect();
+        tip = tip.section("Cheapest Recovery Options", lines.join("\n"));
+    }
+
+    let note = if rep.has_hard_break || hard_cnt > 0 {
+        "Have your [[sockets_runes|Rune / Soul Core]] swap or passive travel node respec ready before equipping or buying so skills never go dark mid-map."
+    } else if !rep.issues.is_empty() {
+        "Patch uncapped resistances with a cheap Resistance Rune before running high-tier Waystones."
+    } else {
+        "No hidden attribute, Spirit, or resist breakage detected — safe to equip right away."
+    };
+    tip.note(note)
+}
+
+pub(crate) fn explain_ange_safety(
+    info: &crate::types::AngeSafetyInfo,
+    div_rate: f64,
+) -> RichTooltip {
+    let div = if div_rate.is_finite() && div_rate > 1.0 {
+        div_rate
+    } else {
+        100.0
+    };
+    let floor_ex = if info.safe_floor_ex.is_finite() && info.safe_floor_ex > 0.0 {
+        info.safe_floor_ex
+    } else {
+        0.0
+    };
+    let patient_ex = if info.patient_list_ex.is_finite() && info.patient_list_ex > 0.0 {
+        info.patient_list_ex.max(floor_ex)
+    } else {
+        floor_ex
+    };
+    let floor_str = format_price_ex(floor_ex, div);
+    let patient_str = format_price_ex(patient_ex, div);
+
+    let title = if info.is_meta_sleeper {
+        "Meta Sleeper — Ange Safe Listing"
+    } else {
+        "Ange / Merchant Tab Safe Listing"
+    };
+    let badge = if info.is_meta_sleeper {
+        "★ Meta Sleeper".to_string()
+    } else {
+        format!("Floor {floor_str}")
+    };
+
+    let summary = if info.is_meta_sleeper {
+        format!(
+            "Hits a cross-build [[meta_sleeper]] roll that other archetypes pay real Divines for. Because [[ange_safe_floor|Ange Instant Buyout]] sells in seconds with zero whisper warning, start at **{patient_str}** and do not list below **{floor_str}**."
+        )
+    } else {
+        format!(
+            "[[ange_safe_floor|Ange / Merchant Tab]] buyouts sell automatically with zero whisper check. Start at **{patient_str}** (Patient List) and never undercut below **{floor_str}** (Safe Floor)."
+        )
+    };
+
+    let mut tip = RichTooltip::new(title, "pricing", summary)
+        .badge(badge)
+        .section(
+            "Anti-Snipe Listing Ladder",
+            format!(
+                "Start (Patient List): **{patient_str}**\nDo-Not-Cross Floor: **{floor_str}**\nStep down 10–15% every few hours if unsold instead of dumping straight to the bottom."
+            ),
+        )
+        .keywords(&[
+            "ange_safe_floor",
+            "meta_sleeper",
+            "instant_buyout",
+            "price_fixer",
+            "fair_value",
+        ]);
+
+    let clean_reasons: Vec<String> = info
+        .sleeper_reasons
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("• {s}"))
+        .collect();
+    if info.is_meta_sleeper && !clean_reasons.is_empty() {
+        tip = tip.section(
+            "Cross-Build Meta Sleeper Hits",
+            format!(
+                "{}\nValuable to another PoE 2 archetype even if this piece is a downgrade for your build ([[meta_sleeper]]).",
+                clean_reasons.join("\n")
+            ),
+        );
+    }
+
+    if let Some(callout) = info
+        .fixer_callout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tip = tip.section(
+            "Price-Fixer Bait Stripped",
+            format!("{callout} ([[price_fixer]])."),
+        );
+    }
+
+    let note = if info.is_meta_sleeper {
+        "Do NOT vendor or drop this into a flat dump tab — confirm live Trade comps before listing."
+    } else {
+        "Merchant Tab buyouts give zero second chances: start at Patient List and step down toward Safe Floor."
+    };
+    tip.note(note)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn explain_next_craft_move(
+    action: &str,
+    hit_label: &str,
+    provenance: &str,
+    cost_ex: f64,
+    owned: bool,
+    gain_note: &str,
+    risk_note: &str,
+) -> RichTooltip {
+    let clean_action = if action.trim().is_empty() {
+        "Recommended Next Craft Move"
+    } else {
+        action.trim()
+    };
+    let clean_hit = if hit_label.trim().is_empty() {
+        "Check pool odds"
+    } else {
+        hit_label.trim()
+    };
+    let cost = if cost_ex.is_finite() && cost_ex > 0.0 {
+        cost_ex
+    } else {
+        0.0
+    };
+    let prov_low = provenance.trim().to_ascii_lowercase();
+    let (prov_short, prov_explain) = if prov_low.contains("det") {
+        (
+            "Deterministic",
+            "**Deterministic (100%)** — exact PoE 2 rule math, zero guessed weights",
+        )
+    } else if prov_low.contains("cal") {
+        (
+            "Calibrated Est.",
+            "**Calibrated Est.** — fitted empirical relative weights (~±15% band)",
+        )
+    } else {
+        (
+            "Unweighted Range",
+            "**Unweighted Range** — honest min–max band because GGG keeps exact spawn weights server-side",
+        )
+    };
+
+    let badge = if owned {
+        format!("{prov_short} · Owned")
+    } else if cost > 0.0 {
+        format!("{prov_short} · ~{}", fmt_ex_plain(cost))
+    } else {
+        prov_short.to_string()
+    };
+
+    let cost_line = if owned && cost > 0.0 {
+        format!(
+            "Materials: **Owned in Stash** (~{} Alva resale value via [[craft_wallet]])",
+            fmt_ex_plain(cost)
+        )
+    } else if owned {
+        "Materials: **Owned in Stash** (ready right now via [[craft_wallet]])".to_string()
+    } else if cost > 0.0 {
+        format!("Estimated step cost: **~{}** at live Alva rates", fmt_ex_plain(cost))
+    } else {
+        "Estimated step cost: **Free / negligible**".to_string()
+    };
+
+    let summary = format!(
+        "Hit odds: **{clean_hit}** ({prov_short}). {cost_line} — check [[craft_weights_provenance]] before committing expensive orbs."
+    );
+
+    let mut tip = RichTooltip::new(clean_action, "mechanic", summary)
+        .badge(badge)
+        .section(
+            "Odds & Weight Provenance",
+            format!("Displayed hit rate: **{clean_hit}**\nSource: {prov_explain} ([[craft_weights_provenance]])"),
+        )
+        .wiki("https://www.poe2wiki.net/wiki/Modifier")
+        .keywords(&[
+            "craft_weights_provenance",
+            "craft_wallet",
+            "whittling",
+            "fracturing_orb",
+            "crystallisation",
+        ]);
+
+    if !gain_note.trim().is_empty() {
+        tip = tip.section("Expected Gain", gain_note.trim());
+    }
+    if !risk_note.trim().is_empty() {
+        tip = tip.section("Risk & Safeguards", risk_note.trim());
+    }
+
+    let note = if owned {
+        "You already have the materials recorded in your [[craft_wallet|Owned Stash]] — still check Market Value vs buying a finished upgrade."
+    } else {
+        "Compare expected crafting cost (cost ÷ hit chance) against buying a finished rare on Trade before slamming."
+    };
+    tip.note(note)
+}
+
+pub(crate) fn explain_wallet_mode(
+    mode: &str,
+    valuation: &str,
+    budget_ex: Option<f64>,
+    owned_count: usize,
+) -> RichTooltip {
+    let mode_low = mode.trim().to_ascii_lowercase();
+    let val_low = valuation.trim().to_ascii_lowercase();
+
+    let (mode_title, mode_desc) = if mode_low.contains("own") || mode_low.contains("stash") {
+        (
+            "Owned Stash Mode",
+            "**Owned Stash** filters and highlights moves using currency stacks captured automatically whenever you press Ctrl+C in stash.",
+        )
+    } else if mode_low.contains("both") || mode_low.contains("hybrid") || mode_low.contains("all") {
+        (
+            "Liquid + Owned Mode",
+            "**Combined Wallet** uses your tracked Owned Stash stacks first and prices missing orbs against your liquid Alva Ex/Div budget.",
+        )
+    } else {
+        (
+            "Liquid Budget Mode",
+            "**Liquid Budget** prices every orb, Omen, Essence, and Abyssal Bone at live Alva league rates against your Ex/Div cap.",
+        )
+    };
+
+    let val_desc = if val_low.contains("sunk") || val_low.contains("free") {
+        "**Sunk Cost (0 Ex outlay)** — treats orbs already sitting in your stash as free to click so you can see every craft step available without trading."
+    } else {
+        "**Market Value (Opportunity Cost)** — values owned stash orbs at what they sell for on Alva right now, stopping you from burning a 2-Divine Omen on a 40-Exalt base."
+    };
+
+    let clean_budget = budget_ex.filter(|b| b.is_finite() && *b >= 0.0);
+    let badge = match (clean_budget, owned_count) {
+        (Some(b), n) if b > 0.0 && n > 0 => format!("{} · {n} stacks", fmt_ex_plain(b)),
+        (Some(b), _) if b > 0.0 => format!("Budget {}", fmt_ex_plain(b)),
+        (_, n) if n > 0 => format!("{n} stash stacks"),
+        _ => mode_title.to_string(),
+    };
+
+    let budget_line = match clean_budget {
+        Some(b) if b > 0.0 => format!("Liquid cap: **{}**", fmt_ex_plain(b)),
+        _ => "Liquid cap: **Unbounded / not set**".to_string(),
+    };
+    let stash_line = if owned_count == 1 {
+        "Tracked stash currency stacks: **1 stack**".to_string()
+    } else {
+        format!("Tracked stash currency stacks: **{owned_count} stacks**")
+    };
+
+    RichTooltip::new(
+        format!("Crafting Wallet — {mode_title}"),
+        "control",
+        "Controls how the [[craft_wallet|2-Tier Crafting Wallet]] budgets orb, Omen, Essence, and Abyssal Bone steps without external API logins or account hacks.",
+    )
+    .badge(badge)
+    .section(
+        "Active Settings",
+        format!("{mode_desc}\nValuation: {val_desc}\n{budget_line}  ·  {stash_line}"),
+    )
+    .note("Press Ctrl+C on any currency stack in stash to refresh your Owned Stash counts automatically.")
+    .keywords(&["craft_wallet", "fair_value", "divine_exalt_rate"])
+}
+
+pub(crate) fn explain_doctor_finding(f: &crate::types::DoctorFinding) -> RichTooltip {
+    let sev_low = f.severity.trim().to_ascii_lowercase();
+    let cat_low = f.category.trim().to_ascii_lowercase();
+
+    let (tip_cat, wiki, kws): (&'static str, Option<&'static str>, &'static [&'static str]) =
+        match cat_low.as_str() {
+            "defense" => (
+                "defense",
+                Some("https://www.poe2wiki.net/wiki/Armour"),
+                &["max_hit", "ehp", "weakest_vector", "life", "energy_shield"],
+            ),
+            "resists" => (
+                "defense",
+                Some("https://www.poe2wiki.net/wiki/Resistance"),
+                &[
+                    "resistance_cap",
+                    "overcap",
+                    "chaos_resistance",
+                    "resistances",
+                ],
+            ),
+            "stun_freeze" => (
+                "defense",
+                Some("https://www.poe2wiki.net/wiki/Stun"),
+                &[
+                    "ci_stun_freeze",
+                    "stun_threshold",
+                    "ailment_threshold",
+                    "chaos_inoculation",
+                ],
+            ),
+            "spirit" => (
+                "mechanic",
+                Some("https://www.poe2wiki.net/wiki/Spirit"),
+                &["spirit", "build_breakage"],
+            ),
+            "sockets" => (
+                "mechanic",
+                Some("https://www.poe2wiki.net/wiki/Rune"),
+                &["sockets_runes", "quality", "resistance_cap"],
+            ),
+            _ => (
+                "build",
+                None,
+                &["max_hit", "resistance_cap", "spirit", "ci_stun_freeze"],
+            ),
+        };
+
+    let badge = if sev_low == "critical" {
+        "✕ Critical"
+    } else if sev_low == "warn" {
+        "⚠ Watch"
+    } else if sev_low == "good" {
+        "✓ Healthy"
+    } else {
+        "Build Audit"
+    };
+
+    let title = if f.title.trim().is_empty() {
+        "Build Doctor Check"
+    } else {
+        f.title.trim()
+    };
+    let summary = if f.detail.trim().is_empty() {
+        "Live Path of Building 2 check against your active character's defenses, resistances, Spirit, and sockets."
+    } else {
+        f.detail.trim()
+    };
+
+    let mut tip = RichTooltip::new(title, tip_cat, summary)
+        .badge(badge)
+        .keywords(kws);
+    if let Some(url) = wiki {
+        tip = tip.wiki(url);
+    }
+
+    if let Some(fix_txt) = f
+        .cheapest_fix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cost_suffix = match f.fix_cost_ex.filter(|c| c.is_finite() && *c >= 0.0) {
+            Some(c) if c > 0.0 => format!("\nEstimated cost: **~{}**", fmt_ex_plain(c)),
+            Some(_) => "\nEstimated cost: **Free / gold or quest reward**".to_string(),
+            None => String::new(),
+        };
+        tip = tip.section("Cheapest Fix", format!("{fix_txt}{cost_suffix}"));
+    }
+
+    let note = if sev_low == "critical" {
+        "Fix this before pushing higher Waystone tiers — this gap is the #1 cause of sudden one-shots or stalled clears."
+    } else if sev_low == "warn" {
+        "High-payoff weakness to close on your next Rune swap, passive respec, or gear upgrade."
+    } else {
+        "This defensive layer is in healthy shape for your current level and map tier."
+    };
+    tip.note(note)
+}
+
+pub(crate) fn explain_upgrade_roi(u: &crate::types::UpgradeRoiItem) -> RichTooltip {
+    let rank = u.rank.max(1);
+    let cat_low = u.category.trim().to_ascii_lowercase();
+    let (cat_lbl, mut kws): (&'static str, Vec<&'static str>) = match cat_low.as_str() {
+        "anoint" => (
+            "Amulet Anoint",
+            vec!["amulet_anoint", "notable", "weighted_sum_trade", "max_hit"],
+        ),
+        "gem" => (
+            "Skill Gem",
+            vec!["skill_level", "combo_dps", "mana_cost", "weighted_sum_trade"],
+        ),
+        "rune" => (
+            "Rune / Socket",
+            vec!["sockets_runes", "resistance_cap", "quality", "max_hit"],
+        ),
+        "jewel" => (
+            "Jewel Slot",
+            vec!["weighted_sum_trade", "ehp", "max_hit", "ci_stun_freeze"],
+        ),
+        _ => (
+            "Gear Slot",
+            vec!["weighted_sum_trade", "build_breakage", "ehp", "max_hit"],
+        ),
+    };
+    if !kws.contains(&"fair_value") {
+        kws.push("fair_value");
+    }
+
+    let title = if u.title.trim().is_empty() {
+        format!("Upgrade Lever #{rank} ({cat_lbl})")
+    } else {
+        u.title.trim().to_string()
+    };
+    let cost = if u.est_cost_ex.is_finite() && u.est_cost_ex > 0.0 {
+        u.est_cost_ex
+    } else {
+        0.0
+    };
+    let cost_str = if cost > 0.0 {
+        format!("~{}", fmt_ex_plain(cost))
+    } else {
+        "Free / minimal".to_string()
+    };
+    let impact = if u.impact_label.trim().is_empty() {
+        "Meaningful DPS / EHP gain"
+    } else {
+        u.impact_label.trim()
+    };
+
+    let summary = format!(
+        "Ranked **#{rank}** by power gained per Exalt spent: **{impact}** for **{cost_str}** ({cat_lbl})."
+    );
+
+    let mut body = format!("Expected gain: **{impact}**\nEstimated cost: **{cost_str}**");
+    if u.roi_score.is_finite() && u.roi_score > 0.0 {
+        body.push_str(&format!("\nROI score: **{:.1}**", u.roi_score));
+    }
+    if !u.detail.trim().is_empty() {
+        body.push_str(&format!("\n{}", u.detail.trim()));
+    }
+
+    let note = if u
+        .trade_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "Click the Trade button on this row to open a pre-weighted [[weighted_sum_trade|Weighted Sum Trade2 Search]] tuned to your PoB 2 build."
+    } else {
+        "Apply this upgrade in game and sync your character to confirm the exact PoB 2 gain."
+    };
+
+    RichTooltip::new(title, "build", summary)
+        .badge(format!("#{rank} · {cat_lbl}"))
+        .section("Impact vs Cost", body)
+        .section(
+            "How ROI Ranking Works",
+            "Weighs cheap guaranteed upgrades (missing Runes, Artificer Sockets, [[amulet_anoint|Amulet Anoints]], gem levels) alongside full gear slots so your next Exalts buy the biggest real DPS and [[max_hit]] jump.",
+        )
+        .note(note)
+        .keywords(&kws)
+}
+
+pub(crate) fn explain_anoint_option(a: &crate::types::AnointOption) -> RichTooltip {
+    let notable = if a.notable.trim().is_empty() {
+        "Amulet Notable"
+    } else {
+        a.notable.trim()
+    };
+    let cost = if a.cost_ex.is_finite() && a.cost_ex > 0.0 {
+        a.cost_ex
+    } else {
+        0.0
+    };
+    let cost_str = if cost > 0.0 {
+        format!("~{}", fmt_ex_plain(cost))
+    } else {
+        "Check Alva rates".to_string()
+    };
+
+    let badge = if a.already_allocated {
+        "Already On Tree".to_string()
+    } else if cost > 0.0 {
+        format!("~{}", fmt_ex_plain(cost))
+    } else {
+        "Amulet Instill".to_string()
+    };
+
+    let summary = if a.already_allocated {
+        format!(
+            "You already allocate **{notable}** on your passive tree — instilling it on your Amulet ([[amulet_anoint]]) does NOT stack, and only pays off if you refund those tree points afterward."
+        )
+    } else {
+        format!(
+            "Instills the [[notable|Notable]] **{notable}** directly onto your Amulet with 3 Liquid Emotions ({cost_str}), granting its full bonus without spending passive tree travel points ([[amulet_anoint]])."
+        )
+    };
+
+    let mut tip = RichTooltip::new(format!("Anoint: {notable}"), "build", summary)
+        .badge(badge)
+        .wiki("https://www.poe2wiki.net/wiki/Liquid_Emotion")
+        .keywords(&["amulet_anoint", "notable", "sanctification", "corrupted"]);
+
+    let recipe_parts: Vec<&str> = a
+        .recipe
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !recipe_parts.is_empty() {
+        tip = tip.section(
+            "Liquid Emotion Recipe",
+            format!("{}  (Total: **{cost_str}**)", recipe_parts.join(" + ")),
+        );
+    }
+
+    if !a.stats_summary.trim().is_empty() {
+        tip = tip.section("Stats Granted", a.stats_summary.trim());
+    }
+
+    let note = if !a.note.trim().is_empty() {
+        format!(
+            "{} Always instill BEFORE using a Vaal Orb or [[sanctification|Omen of Sanctification]].",
+            a.note.trim()
+        )
+    } else if a.already_allocated {
+        "Only anoint this if it frees multiple travel points on your tree — otherwise pick an unallocated Notable."
+            .to_string()
+    } else {
+        "Always instill your Amulet BEFORE corrupting or using [[sanctification|Omen of Sanctification]] — locked Amulets cannot be anointed."
+            .to_string()
+    };
+    tip.note(note)
+}
+
+pub(crate) fn explain_weighted_trade_link(link: &crate::types::SlotTradeLink) -> RichTooltip {
+    let slot = link.slot.trim();
+    let title = if !link.label.trim().is_empty() {
+        link.label.trim().to_string()
+    } else if !slot.is_empty() {
+        format!("Weighted Trade2 — {slot}")
+    } else {
+        "Weighted Sum Trade2 Search".to_string()
+    };
+
+    let budget = if link.budget_ex.is_finite() && link.budget_ex > 0.0 {
+        link.budget_ex
+    } else {
+        0.0
+    };
+    let badge = if budget > 0.0 {
+        format!("Budget ≤ {}", fmt_ex_plain(budget))
+    } else {
+        "Weighted Sum".to_string()
+    };
+
+    let slot_phrase = if slot.is_empty() {
+        "this gear slot".to_string()
+    } else {
+        format!("**{slot}**")
+    };
+    let summary = format!(
+        "Opens a pre-built [[weighted_sum_trade]] for {slot_phrase} scored by your character's real Path of Building 2 DPS, [[ehp]], and [[resistances]] sensitivities instead of rigid AND filters."
+    );
+
+    let mut tip = RichTooltip::new(title, "pricing", summary)
+        .badge(badge)
+        .keywords(&[
+            "weighted_sum_trade",
+            "build_breakage",
+            "fair_value",
+            "instant_buyout",
+        ]);
+
+    let mut details = Vec::new();
+    if !link.top_weights_summary.trim().is_empty() {
+        details.push(format!("Top stat weights: {}", link.top_weights_summary.trim()));
+    }
+    if budget > 0.0 {
+        details.push(format!("Max buyout filter: **{}**", fmt_ex_plain(budget)));
+    }
+    if !details.is_empty() {
+        tip = tip.section("Search Weights & Cap", details.join("\n"));
+    }
+
+    tip.note("Press Ctrl+C on top Trade listings to verify exact PoB 2 stat deltas and [[build_breakage]] before buying.")
+}
+
+pub(crate) fn explain_dump_queue_button(count: usize) -> RichTooltip {
+    let badge = match count {
+        0 => "Empty".to_string(),
+        1 => "1 Item".to_string(),
+        n => format!("{n} Items"),
+    };
+
+    let body = if count == 0 {
+        "No priced items queued yet this session. Ctrl+C rares from your dump tab to log their [[ange_safe_floor|Safe Floor]] and Patient List prices here."
+            .to_string()
+    } else if count == 1 {
+        "Tracking **1** session item with its [[ange_safe_floor|Safe Floor]] and Patient List price. Click the row's copy button to put the exact listing price on your clipboard."
+            .to_string()
+    } else {
+        format!(
+            "Tracking **{count}** session items with their [[ange_safe_floor|Safe Floor]] and Patient List prices. Click any row's copy button to paste exact Merchant Tab prices without re-checking Trade."
+        )
+    };
+
+    RichTooltip::new(
+        "Session Dump & Pricing Queue",
+        "pricing",
+        "Logs items you price-checked with Ctrl+C this session so you can clear a dump tab fast without underpricing [[meta_sleeper|Meta Sleepers]] in Merchant Tabs.",
+    )
+    .badge(badge)
+    .section("Queue Status", body)
+    .note("[[meta_sleeper|Meta Sleepers]] stay highlighted so you never toss a multi-Divine rare into a flat 5 Ex dump tab.")
+    .keywords(&[
+        "ange_safe_floor",
+        "meta_sleeper",
+        "instant_buyout",
+        "sell_callout",
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5801,6 +6613,289 @@ mod tests {
                     profitable: false,
                 }),
             ),
+        ];
+
+        for (label, tip) in cases.drain(..) {
+            assert_clean_tooltip(label, &tip);
+        }
+    }
+
+    #[test]
+    fn wave2_glossary_entries_and_aliases_resolve_with_zero_broken_links_or_slop() {
+        let wave2_keys = [
+            "ange_safe_floor",
+            "meta_sleeper",
+            "build_breakage",
+            "weighted_sum_trade",
+            "ci_stun_freeze",
+            "craft_weights_provenance",
+            "craft_wallet",
+        ];
+        for key in wave2_keys {
+            let tip = glossary_tooltip(key)
+                .unwrap_or_else(|| panic!("missing wave 2 glossary key '{key}'"));
+            assert_clean_tooltip(key, &tip);
+            assert!(
+                !tip.all_keyword_keys().is_empty(),
+                "wave 2 glossary key '{key}' should include nested [[keyword]] cross-links"
+            );
+        }
+
+        // Verify wiki-backed Wave 2 entries carry verified poe2wiki.net URLs
+        for wiki_key in [
+            "build_breakage",
+            "ci_stun_freeze",
+            "craft_weights_provenance",
+        ] {
+            let tip = glossary_tooltip(wiki_key).unwrap();
+            assert!(
+                tip.wiki_url.is_some(),
+                "expected poe2wiki URL on '{wiki_key}'"
+            );
+        }
+
+        // Verify Wave 2 aliases resolve cleanly
+        for (alias, expected) in [
+            ("ange", "ange_safe_floor"),
+            ("safe_floor", "ange_safe_floor"),
+            ("sleeper", "meta_sleeper"),
+            ("breakage", "build_breakage"),
+            ("weighted_sum", "weighted_sum_trade"),
+            ("ci_stun", "ci_stun_freeze"),
+            ("provenance", "craft_weights_provenance"),
+            ("wallet", "craft_wallet"),
+        ] {
+            assert_eq!(
+                canonical_glossary_key(alias),
+                Some(expected),
+                "alias '{alias}' must map to '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn wave2_tooltip_builders_produce_clean_zero_slop_rich_tooltips() {
+        use crate::types::{
+            AngeSafetyInfo, AnointOption, AutoFixOption, BreakageIssue, BuildBreakageReport,
+            DoctorFinding, SlotTradeLink, UpgradeRoiItem,
+        };
+
+        let mut cases: Vec<(&str, RichTooltip)> = vec![
+            (
+                "breakage_hard_and_soft",
+                explain_build_breakage(&BuildBreakageReport {
+                    has_hard_break: true,
+                    summary: "Drops Strength by 18 below Giant's Blood requirement and uncaps Cold Resist.".to_string(),
+                    issues: vec![
+                        BreakageIssue {
+                            kind: "attr".to_string(),
+                            severity: "hard".to_string(),
+                            label: "Strength -18".to_string(),
+                            detail: "Disables Level 19 Hammer of the Gods (requires 172 STR).".to_string(),
+                        },
+                        BreakageIssue {
+                            kind: "resist".to_string(),
+                            severity: "soft".to_string(),
+                            label: "Cold Resist 66%".to_string(),
+                            detail: "9% below 75% cap.".to_string(),
+                        },
+                    ],
+                    fixes: vec![
+                        AutoFixOption {
+                            label: "Socket Desert + Glacial Rune".to_string(),
+                            estimated_ex: 6.0,
+                            solves_all: false,
+                            detail: "Caps Cold Resist immediately.".to_string(),
+                        },
+                        AutoFixOption {
+                            label: "Swap 2 DEX travel nodes to STR".to_string(),
+                            estimated_ex: 0.0,
+                            solves_all: true,
+                            detail: "+10 STR each via Hooded One gold respec.".to_string(),
+                        },
+                    ],
+                }),
+            ),
+            (
+                "breakage_clean",
+                explain_build_breakage(&BuildBreakageReport::default()),
+            ),
+            (
+                "ange_sleeper_with_fixer",
+                explain_ange_safety(
+                    &AngeSafetyInfo {
+                        safe_floor_ex: 150.0,
+                        patient_list_ex: 195.0,
+                        is_meta_sleeper: true,
+                        sleeper_reasons: vec![
+                            "+5 Lightning Spell Skills".to_string(),
+                            "520 Energy Shield Body Armour".to_string(),
+                        ],
+                        fixer_callout: Some(
+                            "5 fake/lowball listings stripped — real Instant floor: 1.4 Div"
+                                .to_string(),
+                        ),
+                    },
+                    100.0,
+                ),
+            ),
+            (
+                "ange_normal_nan_guard",
+                explain_ange_safety(
+                    &AngeSafetyInfo {
+                        safe_floor_ex: f64::NAN,
+                        patient_list_ex: f64::INFINITY,
+                        is_meta_sleeper: false,
+                        sleeper_reasons: vec![],
+                        fixer_callout: None,
+                    },
+                    f64::NAN,
+                ),
+            ),
+            (
+                "craft_move_det_owned",
+                explain_next_craft_move(
+                    "Omen of Whittling + Chaos Orb",
+                    "100% removes +12% Light Radius (iLv 18)",
+                    "det",
+                    180.0,
+                    true,
+                    "Clears lowest-iLv junk suffix safely.",
+                    "Keep Desecrated mods revealed before clicking.",
+                ),
+            ),
+            (
+                "craft_move_cal_buy",
+                explain_next_craft_move(
+                    "Greater Exalt Slam (Open Prefix)",
+                    "~18% chance to hit T1–T2 Life",
+                    "cal",
+                    12.0,
+                    false,
+                    "+95 to +135 maximum Life.",
+                    "Could block prefix slot with low flat Mana.",
+                ),
+            ),
+            (
+                "craft_move_est_nan",
+                explain_next_craft_move("", "", "est", f64::NAN, false, "", ""),
+            ),
+            (
+                "wallet_owned_market",
+                explain_wallet_mode("owned", "market", Some(320.0), 11),
+            ),
+            (
+                "wallet_liquid_sunk_nan",
+                explain_wallet_mode("liquid", "sunk", Some(f64::NAN), 0),
+            ),
+            (
+                "doctor_critical_stun",
+                explain_doctor_finding(&DoctorFinding {
+                    severity: "critical".to_string(),
+                    category: "stun_freeze".to_string(),
+                    title: "CI 1-Life Stun & Freeze Vulnerability".to_string(),
+                    detail: "Chaos Inoculation sets Life to 1 with no ES-to-Stun conversion allocated.".to_string(),
+                    cheapest_fix: Some("Anoint Icebreaker or slot Thawing + Stun Charms".to_string()),
+                    fix_cost_ex: Some(24.0),
+                }),
+            ),
+            (
+                "doctor_warn_resists",
+                explain_doctor_finding(&DoctorFinding {
+                    severity: "warn".to_string(),
+                    category: "resists".to_string(),
+                    title: "Low Chaos Resistance (8%)".to_string(),
+                    detail: "Chaos hits are your lowest Max Hit in T15 Waystones.".to_string(),
+                    cheapest_fix: Some("Socket Soul Core of Tacati".to_string()),
+                    fix_cost_ex: Some(15.0),
+                }),
+            ),
+            (
+                "doctor_good_defense",
+                explain_doctor_finding(&DoctorFinding {
+                    severity: "good".to_string(),
+                    category: "defense".to_string(),
+                    title: "Physical Max Hit Healthy".to_string(),
+                    detail: "Survives T15 boss slams with comfortable margin.".to_string(),
+                    cheapest_fix: None,
+                    fix_cost_ex: None,
+                }),
+            ),
+            (
+                "roi_slot_with_trade",
+                explain_upgrade_roi(&UpgradeRoiItem {
+                    rank: 1,
+                    category: "slot".to_string(),
+                    title: "Upgrade Boots (20% → 35% MS + Chaos Res)".to_string(),
+                    impact_label: "+15% Move Speed · +22% Chaos Max Hit".to_string(),
+                    est_cost_ex: 45.0,
+                    roi_score: 8.4,
+                    detail: "Current boots have only 20% MS and 0% Chaos Resistance.".to_string(),
+                    trade_url: Some("https://www.pathofexile.com/trade2/search/poe2/Standard".to_string()),
+                }),
+            ),
+            (
+                "roi_rune_free_nan",
+                explain_upgrade_roi(&UpgradeRoiItem {
+                    rank: 0,
+                    category: "rune".to_string(),
+                    title: String::new(),
+                    impact_label: "+12% Fire Resist".to_string(),
+                    est_cost_ex: f64::NAN,
+                    roi_score: f64::INFINITY,
+                    detail: String::new(),
+                    trade_url: None,
+                }),
+            ),
+            (
+                "anoint_fresh",
+                explain_anoint_option(&AnointOption {
+                    notable: "Icebreaker".to_string(),
+                    recipe: vec![
+                        "Liquid Despair".to_string(),
+                        "Liquid Envy".to_string(),
+                        "Liquid Isolation".to_string(),
+                    ],
+                    cost_ex: 68.0,
+                    stats_summary: "Gain Freeze Threshold equal to 100% of Maximum Energy Shield.".to_string(),
+                    already_allocated: false,
+                    note: "Top defensive anoint for CI builds.".to_string(),
+                }),
+            ),
+            (
+                "anoint_already_allocated",
+                explain_anoint_option(&AnointOption {
+                    notable: "Pure Power".to_string(),
+                    recipe: vec!["Liquid Paranoia".to_string(); 3],
+                    cost_ex: 18.0,
+                    stats_summary: "2% increased Lightning Damage per 10 Intelligence.".to_string(),
+                    already_allocated: true,
+                    note: String::new(),
+                }),
+            ),
+            (
+                "weighted_trade_boots",
+                explain_weighted_trade_link(&SlotTradeLink {
+                    slot: "Boots".to_string(),
+                    label: "Shop Boots (Weighted)".to_string(),
+                    trade_url: "https://www.pathofexile.com/trade2/search/poe2/Standard".to_string(),
+                    top_weights_summary: "Move Speed ×4.0, Life ×1.8, Chaos Res ×1.6, Ele Res ×1.2".to_string(),
+                    budget_ex: 80.0,
+                }),
+            ),
+            (
+                "weighted_trade_empty_nan",
+                explain_weighted_trade_link(&SlotTradeLink {
+                    slot: String::new(),
+                    label: String::new(),
+                    trade_url: String::new(),
+                    top_weights_summary: String::new(),
+                    budget_ex: f64::NAN,
+                }),
+            ),
+            ("dump_queue_empty", explain_dump_queue_button(0)),
+            ("dump_queue_one", explain_dump_queue_button(1)),
+            ("dump_queue_many", explain_dump_queue_button(7)),
         ];
 
         for (label, tip) in cases.drain(..) {

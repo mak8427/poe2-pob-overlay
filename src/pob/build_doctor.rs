@@ -1,0 +1,1566 @@
+#![allow(dead_code)]
+//! Live PoB 2 Build Doctor, Upgrade ROI Advisor & Liquid Emotion Amulet Instill Optimizer.
+//!
+//! Pure-Rust (`< 5 ms`, zero Lua calls). Consumes the live `PobEngine` snapshot,
+//! `StatSensitivity` derivatives, Leave-One-Out `SlotLeverage`, `EconomySnapshot`, and
+//! `CraftPool` (958 PoB 2 passive notable recipes) to produce:
+//! 1. 8 real T15 survivability, Spirit, accuracy/mana, and PoE 2 campaign permanent-bonus checks.
+//! 2. Top 8 live-priced unallocated Liquid Emotion Amulet Anoints ranked by build relevance/Ex.
+//! 3. Ranked "Next Best Upgrade per Divine" ROI list with 1-click PoB Weighted-Sum Trade2 URLs.
+
+use crate::craft::{CraftLiquidEmotion, CraftPool};
+use crate::pob::archetypes::{BuildDetectionInput, StatSensitivity};
+use crate::pob::breakage::price_resist_socketable;
+use crate::pob::trade_gen::build_weighted_sum_trade_url;
+use crate::price::economy::EconomySnapshot;
+use crate::types::{
+    AnointOption, BuildDoctorReport, CharacterInfo, DoctorFinding, SlotLeverage, SlotTradeLink,
+    UpgradeRoiItem,
+};
+use std::collections::{HashMap, HashSet};
+
+const INF_SENTINEL: f64 = 1e14;
+
+/// Borrowed snapshot fed into [`build_doctor_report`].
+pub struct BuildDoctorInput<'a> {
+    pub build_name: &'a str,
+    pub character: &'a CharacterInfo,
+    pub base_stats: &'a HashMap<String, f64>,
+    pub sensitivities: &'a [StatSensitivity],
+    pub slot_leverage: &'a HashMap<String, SlotLeverage>,
+    pub equipped_items: &'a HashMap<String, (String, String)>,
+    pub allocated_node_count: usize,
+    pub allocated_notable_names: &'a HashSet<String>,
+    pub archetype_input: &'a BuildDetectionInput,
+    pub main_gem_name: Option<&'a str>,
+    pub main_gem_level: Option<i64>,
+    pub main_gem_quality: Option<i64>,
+    pub economy: Option<&'a EconomySnapshot>,
+    pub craft_pool: Option<&'a CraftPool>,
+    pub league: &'a str,
+}
+
+#[inline]
+fn round1(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn round2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn stat(map: &HashMap<String, f64>, key: &str) -> f64 {
+    map.get(key).copied().filter(|v| v.is_finite()).unwrap_or(0.0)
+}
+
+#[inline]
+fn stat_cap(map: &HashMap<String, f64>, key: &str) -> f64 {
+    map.get(key)
+        .copied()
+        .filter(|v| v.is_finite() && *v > 1.0)
+        .unwrap_or(75.0)
+}
+
+#[inline]
+fn is_ci(base_stats: &HashMap<String, f64>, keystones: &[String]) -> bool {
+    if keystones
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case("chaos inoculation"))
+        || stat(base_stats, "ChaosInoculation") > 0.5
+        || stat(base_stats, "ChaosMaximumHitTaken") >= INF_SENTINEL
+    {
+        return true;
+    }
+    let life = stat(base_stats, "Life");
+    let es = stat(base_stats, "EnergyShield");
+    (life > 0.0 && life <= 5.0 && es > 100.0) || stat(base_stats, "ChaosResist") >= 99.5
+}
+
+fn live_price(economy: Option<&EconomySnapshot>, key_lower: &str) -> Option<f64> {
+    economy
+        .and_then(|e| e.exchange_items.get(key_lower))
+        .map(|entry| entry.price_ex)
+        .filter(|p| p.is_finite() && *p > 0.0)
+}
+
+/// Prices a single PoE 2 Liquid Emotion (or legacy Distilled Emotion name) live via
+/// `EconomySnapshot`, with realistic PoE 2 tier fallbacks when offline.
+pub(crate) fn price_liquid_emotion(name: &str, economy: Option<&EconomySnapshot>) -> f64 {
+    let trimmed = name.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(p) = live_price(economy, &low) {
+        return p;
+    }
+    // Extract canonical emotion suffix ("ire", "guilt", ..., "isolation") for alias + fallback lookup
+    let word = low.split_whitespace().last().unwrap_or("");
+    const ALIAS_TABLE: &[(&str, &str, &str, f64)] = &[
+        ("ire", "diluted liquid ire", "distilled ire", 0.5),
+        ("guilt", "diluted liquid guilt", "distilled guilt", 1.0),
+        ("greed", "diluted liquid greed", "distilled greed", 2.0),
+        ("paranoia", "liquid paranoia", "distilled paranoia", 8.0),
+        ("envy", "liquid envy", "distilled envy", 8.0),
+        ("disgust", "liquid disgust", "distilled disgust", 24.0),
+        ("despair", "liquid despair", "distilled despair", 75.0),
+        ("fear", "concentrated liquid fear", "distilled fear", 230.0),
+        ("suffering", "concentrated liquid suffering", "distilled suffering", 700.0),
+        ("isolation", "concentrated liquid isolation", "distilled isolation", 2200.0),
+        ("melancholy", "potent liquid melancholy", "distilled melancholy", 12.0),
+        ("contempt", "potent liquid contempt", "distilled contempt", 42.0),
+        ("ferocity", "potent liquid ferocity", "distilled ferocity", 550.0),
+    ];
+    for &(w, modern, legacy, fallback) in ALIAS_TABLE {
+        if word == w {
+            if let Some(p) = live_price(economy, modern).or_else(|| live_price(economy, legacy)) {
+                return p;
+            }
+            return fallback;
+        }
+    }
+    5.0
+}
+
+fn price_anoint_recipe(recipe: &[String], economy: Option<&EconomySnapshot>) -> f64 {
+    let sum: f64 = recipe
+        .iter()
+        .map(|emo| price_liquid_emotion(emo, economy))
+        .sum();
+    round1(sum.max(0.1))
+}
+
+fn first_positive_number(s: &str) -> f64 {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if let Ok(v) = s[start..i].parse::<f64>()
+                && v.is_finite()
+                && v > 0.0
+            {
+                return v;
+            }
+        }
+        i += 1;
+    }
+    10.0
+}
+
+/// Runs all 8 real PoE 2 T15 survivability, Spirit, accuracy/mana, and campaign audits,
+/// plus live-priced Liquid Emotion Amulet Anoint ranking, per-slot Weighted-Sum Trade2 URLs,
+/// and the ranked "Next Best Upgrade per Divine" ROI advisor.
+pub fn build_doctor_report(input: &BuildDoctorInput<'_>) -> BuildDoctorReport {
+    let bs = input.base_stats;
+    let level = input.character.level.max(0);
+    let div_rate = input
+        .economy
+        .map(|e| e.divine_ex_rate)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(100.0);
+    let league = if !input.league.trim().is_empty() {
+        input.league.trim().to_string()
+    } else if !input.character.last_league.trim().is_empty() {
+        input.character.last_league.trim().to_string()
+    } else {
+        "Standard".to_string()
+    };
+
+    let asc_or_cls = input
+        .character
+        .ascend_class_name
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "None")
+        .unwrap_or(if input.character.class_name.is_empty() {
+            "Exile"
+        } else {
+            input.character.class_name.as_str()
+        });
+    let life = stat(bs, "Life");
+    let es = stat(bs, "EnergyShield");
+    let character_summary = format!(
+        "{} · Lv {} {} · {:.0} Life / {:.0} ES",
+        if input.build_name.is_empty() {
+            "Build"
+        } else {
+            input.build_name
+        },
+        level,
+        asc_or_cls,
+        life,
+        es
+    );
+
+    let ci = is_ci(bs, &input.archetype_input.allocated_keystones);
+    let es_stun_trap = (ci || (es > 2.5 * life.max(1.0) && es >= 500.0)) && {
+        let low_st = bs.contains_key("StunThreshold") && {
+            let st = stat(bs, "StunThreshold");
+            st < 0.35 * es && st < 1500.0
+        };
+        let low_at = bs.contains_key("AilmentThreshold") && {
+            let at = stat(bs, "AilmentThreshold");
+            at < 0.35 * es && at < 1500.0
+        };
+        low_st || low_at
+    };
+
+    // 1. Live-priced Liquid Emotion Amulet Instill Optimizer (compute first so findings can reference Icebreaker/etc.!)
+    let anoint_options = rank_anoint_options(input, ci, es_stun_trap);
+
+    // 2. 8 Real T15 Survivability & Campaign Diagnostic Checks
+    let findings = run_diagnostic_checks(input, ci, es_stun_trap, &anoint_options);
+
+    // 3. Per-Slot Weighted-Sum Trade2 Shopping Links
+    let weighted_trade_links = build_slot_trade_links(input, &league, div_rate);
+
+    // 4. Ranked "Next Best Upgrade per Divine" ROI List
+    let upgrade_roi = build_upgrade_roi(
+        input,
+        &findings,
+        &anoint_options,
+        &weighted_trade_links,
+        div_rate,
+    );
+
+    BuildDoctorReport {
+        character_summary,
+        league,
+        divine_ex_rate: round1(div_rate),
+        findings,
+        upgrade_roi,
+        anoint_options,
+        weighted_trade_links,
+    }
+}
+
+fn run_diagnostic_checks(
+    input: &BuildDoctorInput<'_>,
+    ci: bool,
+    es_stun_trap: bool,
+    anoint_options: &[AnointOption],
+) -> Vec<DoctorFinding> {
+    let bs = input.base_stats;
+    let level = input.character.level;
+    let mut findings: Vec<DoctorFinding> = Vec::new();
+
+    // --- Check 1: Elemental Resistances & Exposure Overcap ---
+    let fire_r = stat(bs, "FireResist");
+    let cold_r = stat(bs, "ColdResist");
+    let light_r = stat(bs, "LightningResist");
+    let fire_cap = stat_cap(bs, "FireResistMax");
+    let cold_cap = stat_cap(bs, "ColdResistMax");
+    let light_cap = stat_cap(bs, "LightningResistMax");
+    let has_ele_stats = bs.contains_key("FireResist")
+        || bs.contains_key("ColdResist")
+        || bs.contains_key("LightningResist");
+
+    let mut uncapped_elems: Vec<(&'static str, f64, f64, i64)> = Vec::new();
+    if has_ele_stats {
+        for (elem, cur, cap) in [
+            ("Fire", fire_r, fire_cap),
+            ("Cold", cold_r, cold_cap),
+            ("Lightning", light_r, light_cap),
+        ] {
+            if cur < cap - 0.5 {
+                uncapped_elems.push((elem, cur, cap, (cap - cur).ceil() as i64));
+            }
+        }
+        if !uncapped_elems.is_empty() {
+            let summary_parts: Vec<String> = uncapped_elems
+                .iter()
+                .map(|(e, cur, cap, _)| format!("{e} {cur:.0}%/{cap:.0}%"))
+                .collect();
+            let mut fix_parts = Vec::new();
+            let mut fix_cost = 0.0;
+            for &(elem, _, _, need) in &uncapped_elems {
+                let (rname, cnt, grant, cost) =
+                    price_resist_socketable(elem, need, input.economy);
+                let short_e = if elem == "Lightning" { "Light" } else { elem };
+                fix_parts.push(format!("{cnt}× {rname} (+{grant}% {short_e})"));
+                fix_cost += cost;
+            }
+            let worst = uncapped_elems
+                .iter()
+                .max_by_key(|x| x.3)
+                .copied()
+                .unwrap();
+            let extra_dmg_pct = ((100.0 - worst.1) / (100.0 - worst.2).max(1.0) - 1.0) * 100.0;
+            findings.push(DoctorFinding {
+                severity: "critical".to_string(),
+                category: "resists".to_string(),
+                title: format!("Uncapped Elemental Resistances ({})", summary_parts.join(", ")),
+                detail: format!(
+                    "At {:.0}% vs {:.0}% cap you take {:.0}% more {} hit damage than a capped character.",
+                    worst.1,
+                    worst.2,
+                    extra_dmg_pct.max(0.0),
+                    worst.0
+                ),
+                cheapest_fix: Some(fix_parts.join(" + ")),
+                fix_cost_ex: Some(round1(fix_cost)),
+            });
+        } else {
+            let has_overcap = bs.contains_key("FireResistOverCap")
+                || bs.contains_key("ColdResistOverCap")
+                || bs.contains_key("LightningResistOverCap");
+            let f_oc = stat(bs, "FireResistOverCap");
+            let c_oc = stat(bs, "ColdResistOverCap");
+            let l_oc = stat(bs, "LightningResistOverCap");
+            let min_oc = f_oc.min(c_oc).min(l_oc);
+            if level >= 65 && has_overcap && min_oc < 15.0 {
+                let low_elem = if f_oc <= c_oc && f_oc <= l_oc {
+                    "Fire"
+                } else if c_oc <= l_oc {
+                    "Cold"
+                } else {
+                    "Lightning"
+                };
+                let (rname, _, grant, cost) =
+                    price_resist_socketable(low_elem, (15.0 - min_oc).ceil() as i64, input.economy);
+                findings.push(DoctorFinding {
+                    severity: "warn".to_string(),
+                    category: "resists".to_string(),
+                    title: format!("Low Elemental Overcap ({low_elem} +{min_oc:.0}% / 15%+ target)"),
+                    detail: format!(
+                        "Overcaps: Fire +{f_oc:.0}%, Cold +{c_oc:.0}%, Light +{l_oc:.0}%. Exposure and Elemental Weakness strip 15–20% resist in T15 maps."
+                    ),
+                    cheapest_fix: Some(format!("1× {rname} (+{grant}% {low_elem}) or swap 1 ring suffix")),
+                    fix_cost_ex: Some(round1(cost)),
+                });
+            } else {
+                findings.push(DoctorFinding {
+                    severity: "good".to_string(),
+                    category: "resists".to_string(),
+                    title: "Elemental Resistances Capped".to_string(),
+                    detail: if has_overcap {
+                        format!("Fire {fire_r:.0}% (+{f_oc:.0}%), Cold {cold_r:.0}% (+{c_oc:.0}%), Light {light_r:.0}% (+{l_oc:.0}%).")
+                    } else {
+                        format!("Fire {fire_r:.0}%, Cold {cold_r:.0}%, Light {light_r:.0}%.")
+                    },
+                    cheapest_fix: None,
+                    fix_cost_ex: None,
+                });
+            }
+        }
+    }
+
+    // --- Check 2: Chaos Resistance (CI-aware) ---
+    if ci {
+        findings.push(DoctorFinding {
+            severity: "good".to_string(),
+            category: "resists".to_string(),
+            title: "Chaos Immune (Chaos Inoculation)".to_string(),
+            detail: "Chaos Inoculation grants full immunity to Chaos hits and poisons.".to_string(),
+            cheapest_fix: None,
+            fix_cost_ex: None,
+        });
+    } else if bs.contains_key("ChaosResist") {
+        let chaos_r = stat(bs, "ChaosResist");
+        if level >= 65 && chaos_r < 0.0 {
+            let need = (25.0 - chaos_r).ceil() as i64;
+            let (cname, cnt, grant, cost) = price_resist_socketable("Chaos", need.min(22), input.economy);
+            findings.push(DoctorFinding {
+                severity: "critical".to_string(),
+                category: "resists".to_string(),
+                title: format!("Negative Chaos Resistance ({chaos_r:.0}%)"),
+                detail: "Endgame Ritual, Delirium, and Volatile Plant explosions deal heavy Chaos bursts — negative Chaos Res causes instant deaths.".to_string(),
+                cheapest_fix: Some(format!(
+                    "Amethyst Ring base (+13% Chaos) or {cnt}× {cname} (+{grant}% Chaos)"
+                )),
+                fix_cost_ex: Some(round1(cost)),
+            });
+        } else if level >= 75 && chaos_r < 35.0 {
+            let (cname, cnt, grant, cost) =
+                price_resist_socketable("Chaos", (35.0 - chaos_r).ceil() as i64, input.economy);
+            findings.push(DoctorFinding {
+                severity: "warn".to_string(),
+                category: "resists".to_string(),
+                title: format!("Low Chaos Resistance ({chaos_r:.0}% / 35%+ target)"),
+                detail: "T15 maps and Pinnacle encounters regularly mix Chaos damage into ground effects and projectiles.".to_string(),
+                cheapest_fix: Some(format!("Add Chaos Res suffix on Ring/Belt or {cnt}× {cname} (+{grant}% Chaos)")),
+                fix_cost_ex: Some(round1(cost)),
+            });
+        } else if chaos_r >= 35.0 {
+            findings.push(DoctorFinding {
+                severity: "good".to_string(),
+                category: "resists".to_string(),
+                title: format!("Solid Chaos Resistance ({chaos_r:.0}%)"),
+                detail: "Above the 35% T15 baseline for surviving Chaos volatiles and ground pools.".to_string(),
+                cheapest_fix: None,
+                fix_cost_ex: None,
+            });
+        }
+    }
+
+    // --- Check 3: CI / Energy Shield Stun & Freeze Threshold Trap ---
+    let life = stat(bs, "Life");
+    let es = stat(bs, "EnergyShield");
+    let stun_th = stat(bs, "StunThreshold");
+    let ail_th = stat(bs, "AilmentThreshold");
+    if es_stun_trap {
+        let icebreaker = anoint_options
+            .iter()
+            .find(|a| a.notable.eq_ignore_ascii_case("icebreaker") || a.stats_summary.to_ascii_lowercase().contains("energy shield to your"));
+        let (fix_txt, fix_cost) = if let Some(an) = icebreaker {
+            (
+                format!(
+                    "Anoint {} ({}) or run Stone + Thawing Charms",
+                    an.notable,
+                    an.recipe.join(" + ")
+                ),
+                Some(an.cost_ex),
+            )
+        } else {
+            (
+                "Anoint Icebreaker / ES-to-Threshold notable or equip Stone + Thawing Charms".to_string(),
+                Some(12.0),
+            )
+        };
+        findings.push(DoctorFinding {
+            severity: if ci || stun_th.min(ail_th) < 400.0 {
+                "critical".to_string()
+            } else {
+                "warn".to_string()
+            },
+            category: "stun_freeze".to_string(),
+            title: "CI / Energy Shield Stun & Freeze Threshold Trap".to_string(),
+            detail: format!(
+                "Stun and Freeze thresholds default to Max Life — CI / heavy-ES builds get micro-stunned and frozen by white mobs unless you convert ES to Threshold, anoint Icebreaker, or run Stun + Thawing Charms. (Stun {stun_th:.0}, Ailment {ail_th:.0} vs {es:.0} ES)"
+            ),
+            cheapest_fix: Some(fix_txt),
+            fix_cost_ex: fix_cost,
+        });
+    } else if (ci || es > 2.5 * life.max(1.0)) && es >= 500.0 {
+        findings.push(DoctorFinding {
+            severity: "good".to_string(),
+            category: "stun_freeze".to_string(),
+            title: "ES Stun & Ailment Thresholds Covered".to_string(),
+            detail: format!("Stun Threshold {stun_th:.0} / Ailment Threshold {ail_th:.0} scales cleanly with {es:.0} ES."),
+            cheapest_fix: None,
+            fix_cost_ex: None,
+        });
+    }
+
+    // --- Check 4: Physical vs Elemental Max Hit / Armour-vs-Slam ---
+    let phys_max = stat(bs, "PhysicalMaximumHitTaken");
+    let fire_max = stat(bs, "FireMaximumHitTaken");
+    let cold_max = stat(bs, "ColdMaximumHitTaken");
+    let light_max = stat(bs, "LightningMaximumHitTaken");
+    let finite_hits: Vec<(&'static str, f64)> = [
+        ("Physical", phys_max),
+        ("Fire", fire_max),
+        ("Cold", cold_max),
+        ("Lightning", light_max),
+    ]
+    .into_iter()
+    .filter(|(_, v)| *v > 0.0 && *v < INF_SENTINEL)
+    .collect();
+
+    let mut flagged_max_hit = false;
+    if level >= 75 && phys_max > 0.0 && phys_max < 3500.0 {
+        flagged_max_hit = true;
+        findings.push(DoctorFinding {
+            severity: if phys_max < 2200.0 {
+                "critical".to_string()
+            } else {
+                "warn".to_string()
+            },
+            category: "defense".to_string(),
+            title: format!("Low Physical Max Hit ({phys_max:.0})"),
+            detail: "Armour loses effectiveness against large boss slams. Stack flat Life/ES, Physical Damage taken as Elemental, or Block to survive T15 slams.".to_string(),
+            cheapest_fix: Some("Upgrade Body Armour / Shield base or stack flat Life/ES + Phys-taken-as-Ele".to_string()),
+            fix_cost_ex: Some(30.0),
+        });
+    }
+    if finite_hits.len() >= 2 {
+        let min_h = finite_hits
+            .iter()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .copied()
+            .unwrap();
+        let max_h = finite_hits
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .copied()
+            .unwrap();
+        let min_already_uncapped = uncapped_elems.iter().any(|(e, _, _, _)| *e == min_h.0);
+        if max_h.1 > 0.0
+            && min_h.1 < max_h.1 * 0.55
+            && !min_already_uncapped
+            && !(flagged_max_hit && min_h.0 == "Physical")
+        {
+            flagged_max_hit = true;
+            findings.push(DoctorFinding {
+                severity: "warn".to_string(),
+                category: "defense".to_string(),
+                title: format!(
+                    "{} Max Hit Lags Behind ({:.0} vs {:.0} {})",
+                    min_h.0, min_h.1, max_h.1, max_h.0
+                ),
+                detail: format!(
+                    "Your {} Max Hit is only {:.0}% of your {} Max Hit — single hits of this type are your most likely death vector.",
+                    min_h.0,
+                    (min_h.1 / max_h.1) * 100.0,
+                    max_h.0
+                ),
+                cheapest_fix: Some(if min_h.0 == "Physical" {
+                    "Add flat Life/ES, Armour, Block, or Phys-taken-as-Ele".to_string()
+                } else {
+                    "Add +Max Elemental Res or Armour-applies-to-Elemental rolls".to_string()
+                }),
+                fix_cost_ex: None,
+            });
+        }
+    }
+    if !flagged_max_hit && level >= 75 && phys_max >= 5000.0 {
+        let min_ele = [fire_max, cold_max, light_max]
+            .into_iter()
+            .filter(|&v| v > 0.0 && v < INF_SENTINEL)
+            .reduce(f64::min)
+            .unwrap_or(0.0);
+        if min_ele >= 8000.0 {
+            findings.push(DoctorFinding {
+                severity: "good".to_string(),
+                category: "defense".to_string(),
+                title: format!("Balanced Endgame Max Hits (Phys {phys_max:.0}, Ele {min_ele:.0})"),
+                detail: "Both Physical and Elemental hit mitigation are well balanced for T15 content.".to_string(),
+                cheapest_fix: None,
+                fix_cost_ex: None,
+            });
+        }
+    }
+
+    // --- Check 5: Spirit Balance ---
+    let has_spirit = bs.contains_key("Spirit") || bs.contains_key("SpiritUnreserved");
+    let spirit_total = stat(bs, "Spirit");
+    let spirit_unres = stat(bs, "SpiritUnreserved");
+    if has_spirit {
+        if spirit_unres < -0.5 {
+            findings.push(DoctorFinding {
+                severity: "critical".to_string(),
+                category: "spirit".to_string(),
+                title: format!("Spirit Deficit ({spirit_unres:.0} Unreserved)"),
+                detail: "Reserved buffs exceed total Spirit — at least one persistent aura/Herald is inactive in-game.".to_string(),
+                cheapest_fix: Some("Add +Spirit on Amulet / Body Armour or disable lowest-priority reservation".to_string()),
+                fix_cost_ex: Some(15.0),
+            });
+        } else if spirit_unres >= 30.0 {
+            findings.push(DoctorFinding {
+                severity: "warn".to_string(),
+                category: "spirit".to_string(),
+                title: format!("{spirit_unres:.0} Unused Spirit"),
+                detail: "30+ unused Spirit — add a reservation like Herald, Wind Dancer, Ghost Dance, or Scavenged Plating.".to_string(),
+                cheapest_fix: Some("Socket a 30-Spirit buff gem or Vitality / Clarity support".to_string()),
+                fix_cost_ex: Some(1.0),
+            });
+        } else if spirit_total > 0.0 {
+            findings.push(DoctorFinding {
+                severity: "good".to_string(),
+                category: "spirit".to_string(),
+                title: format!(
+                    "Spirit Efficiently Used ({:.0}/{:.0})",
+                    (spirit_total - spirit_unres).max(0.0),
+                    spirit_total
+                ),
+                detail: "No Spirit overflow and less than 30 unused Spirit left on the table.".to_string(),
+                cheapest_fix: None,
+                fix_cost_ex: None,
+            });
+        }
+    }
+
+    // --- Check 6: Campaign Permanent Bonus Audit (No /passives in PoE 2!) ---
+    if level >= 45 {
+        if bs.contains_key("Spirit") && spirit_total > 0.0 && spirit_total < 100.0 {
+            findings.push(DoctorFinding {
+                severity: "warn".to_string(),
+                category: "campaign".to_string(),
+                title: format!("Check if Missed: Campaign Spirit ({spirit_total:.0}/100 base)"),
+                detail: "Check if missed — PoE 2 grants 100 permanent base Spirit from Act 1 King in the Mists (+30), Act 3 Ignagduk in Azak Bog (+30), and Cruel Act 3 Ignagduk (+40). (Gear or uniques can alter total Spirit.)".to_string(),
+                cheapest_fix: Some("Check World Map skull icons for King in the Mists & Ignagduk (0 Ex)".to_string()),
+                fix_cost_ex: Some(0.0),
+            });
+        }
+        if input.allocated_node_count > 0 {
+            let expected_quest: i64 = if level >= 65 {
+                24
+            } else if level >= 55 {
+                18
+            } else {
+                12
+            };
+            let expected_passives = (level - 1 + expected_quest).max(0) as usize;
+            if input.allocated_node_count + 4 < expected_passives {
+                findings.push(DoctorFinding {
+                    severity: "warn".to_string(),
+                    category: "campaign".to_string(),
+                    title: format!(
+                        "Check if Missed: Passive Points ({} allocated vs ~{} expected)",
+                        input.allocated_node_count, expected_passives
+                    ),
+                    detail: "Check if missed — PoE 2 has no /passives command. Check Act 1–3 Normal & Cruel map icons for uncompleted Book of Specialisation bosses (Crowbell, Kabala, Mighty Silverfist, etc.).".to_string(),
+                    cheapest_fix: Some("Complete remaining skull boss quests for +2 Passive books (0 Ex)".to_string()),
+                    fix_cost_ex: Some(0.0),
+                });
+            }
+        }
+    }
+
+    // --- Check 7: Main Skill Hit Chance & Mana Loop ---
+    let hit_chance = stat(bs, "HitChance");
+    if bs.contains_key("HitChance") && hit_chance > 0.0 {
+        if hit_chance < 90.0 {
+            findings.push(DoctorFinding {
+                severity: if hit_chance < 80.0 {
+                    "critical".to_string()
+                } else {
+                    "warn".to_string()
+                },
+                category: "sockets".to_string(),
+                title: format!("Low Attack Hit Chance ({hit_chance:.1}%)"),
+                detail: "Missing attacks cuts DPS, leech, and ailment buildup directly. Aim for 95–100% Hit Chance.".to_string(),
+                cheapest_fix: Some("Add flat Accuracy on Gloves/Ring/Helmet or socket Precision support".to_string()),
+                fix_cost_ex: Some(5.0),
+            });
+        } else if hit_chance >= 95.0 {
+            findings.push(DoctorFinding {
+                severity: "good".to_string(),
+                category: "sockets".to_string(),
+                title: format!("Accuracy Solid ({hit_chance:.1}% Hit)"),
+                detail: "Main attack hit chance is at or near cap.".to_string(),
+                cheapest_fix: None,
+                fix_cost_ex: None,
+            });
+        }
+    }
+
+    let mana_cost_ps = match bs.get("ManaPerSecondCost").copied().filter(|v| v.is_finite() && *v >= 0.0) {
+        Some(mps) => mps,
+        None => stat(bs, "ManaCost") * stat(bs, "Speed"),
+    };
+    let mana_recovery = stat(bs, "ManaRegenRecovery")
+        + stat(bs, "ManaLeechRateTotal")
+        + stat(bs, "ManaOnHitRate");
+    let mana_pool = stat(bs, "Mana");
+    if mana_cost_ps > 10.0
+        && mana_pool > 0.0
+        && mana_cost_ps > mana_recovery * 1.8
+        && (mana_cost_ps - mana_recovery) > mana_pool * 0.25
+    {
+        findings.push(DoctorFinding {
+            severity: "warn".to_string(),
+            category: "sockets".to_string(),
+            title: format!(
+                "Mana Sustain Deficit ({mana_cost_ps:.0}/s cost vs {mana_recovery:.0}/s recovery)"
+            ),
+            detail: "Continuous casting/attacking empties your Mana pool in under 4 seconds without flask spam.".to_string(),
+            cheapest_fix: Some("Add Mana on Kill / Mana Leech on Ring/Gloves or link Inspiration support".to_string()),
+            fix_cost_ex: Some(5.0),
+        });
+    }
+
+    // Order: critical -> warn -> good
+    findings.sort_by_key(|f| match f.severity.as_str() {
+        "critical" => 0u8,
+        "warn" => 1u8,
+        _ => 2u8,
+    });
+    findings
+}
+
+fn score_anoint_notable(
+    emo: &CraftLiquidEmotion,
+    sens_map: &HashMap<&str, &StatSensitivity>,
+    base_stats: &HashMap<String, f64>,
+    ci: bool,
+    es_stun_trap: bool,
+) -> (f64, Vec<&'static str>) {
+    let val = |k: &str| -> f64 {
+        sens_map
+            .get(k)
+            .map(|s| s.dps_pct.max(0.0) * 1.15 + s.ehp_pct.max(0.0) * 0.90 + s.max_hit_pct.max(0.0) * 0.65)
+            .unwrap_or(0.0)
+    };
+
+    let life_s = if ci { 0.0 } else { val("life").max(2.0) };
+    let es_s = val("es").max(if ci { 10.0 } else { 0.0 });
+    let arm_s = val("armour");
+    let eva_s = val("evasion");
+    let blk_s = val("block");
+    let crit_s = val("crit");
+    let cdmg_s = val("crit_dmg");
+    let aspd_s = val("atk_spd");
+    let cspd_s = val("cast_spd");
+    let phys_s = val("phys_dmg");
+    let ele_s = val("ele_dmg");
+    let spell_s = val("spell_dmg");
+    let minion_s = val("minion_dmg");
+    let dot_s = val("dot_dmg");
+
+    let ele_uncapped = ["FireResist", "ColdResist", "LightningResist"]
+        .iter()
+        .zip(["FireResistMax", "ColdResistMax", "LightningResistMax"])
+        .any(|(r, c)| base_stats.contains_key(*r) && stat(base_stats, r) < stat_cap(base_stats, c) - 0.5);
+    let chaos_low = !ci && base_stats.contains_key("ChaosResist") && stat(base_stats, "ChaosResist") < 35.0;
+
+    let mut total = 0.0;
+    let mut tags: Vec<&'static str> = Vec::new();
+    let mut push_tag = |t: &'static str| {
+        if tags.len() < 3 && !tags.contains(&t) {
+            tags.push(t);
+        }
+    };
+
+    for line in &emo.stats {
+        let low = line.to_ascii_lowercase();
+        let mag = first_positive_number(&low);
+
+        // Penalize downside lines slightly
+        let sign = if low.contains("reduced ") || low.contains("less ") {
+            -0.35
+        } else {
+            1.0
+        };
+
+        // CI / High-ES Stun & Freeze threshold conversion (massive priority when trapped!)
+        if (low.contains("energy shield to your stun threshold")
+            || low.contains("energy shield to your ailment threshold")
+            || low.contains("energy shield to your freeze threshold"))
+            && (es_stun_trap || es_s > 2.0)
+        {
+            let mult = if es_stun_trap { 0.95 } else { 0.25 };
+            total += sign * (mag.min(100.0) * mult);
+            push_tag("ES Threshold");
+            continue;
+        }
+        if (low.contains("stun threshold") || low.contains("freeze threshold") || low.contains("ailment threshold"))
+            && es_stun_trap
+        {
+            total += sign * (mag.min(100.0) * 0.25);
+            push_tag("Stun/Freeze");
+        }
+
+        // Minion lines only count for minion builds
+        if low.contains("minion") {
+            if minion_s > 0.5 {
+                total += sign * (mag.min(80.0) / 20.0) * minion_s;
+                push_tag("Minions");
+            }
+            continue;
+        }
+
+        if low.contains("maximum life") {
+            if !ci && life_s > 0.5 {
+                let scale = if low.contains('%') { 4.0 } else { 40.0 };
+                total += sign * (mag.min(120.0) / scale) * life_s * 0.6;
+                push_tag("Life");
+            }
+        } else if low.contains("maximum energy shield") || low.contains("increased energy shield") {
+            if es_s > 0.5 {
+                let scale = if low.contains('%') { 18.0 } else { 60.0 };
+                total += sign * (mag.min(100.0) / scale) * es_s * 0.85;
+                push_tag("ES");
+            }
+        } else if low.contains("block chance") {
+            if blk_s > 0.5 || stat(base_stats, "BlockChance") > 10.0 {
+                total += sign * (mag.min(30.0) / 8.0) * blk_s.max(3.0);
+                push_tag("Block");
+            }
+        } else if low.contains("increased armour") || low.contains("armour also applies") {
+            if arm_s > 0.5 {
+                total += sign * (mag.min(80.0) / 25.0) * arm_s * 0.8;
+                push_tag("Armour");
+            }
+        } else if low.contains("increased evasion") {
+            if eva_s > 0.5 {
+                total += sign * (mag.min(80.0) / 25.0) * eva_s * 0.8;
+                push_tag("Evasion");
+            }
+        } else if low.contains("all elemental resistances") {
+            let w = if ele_uncapped { 1.1 } else { 0.35 };
+            total += sign * mag.min(25.0) * w;
+            push_tag("All Res");
+        } else if low.contains("chaos resistance") {
+            if !ci {
+                let w = if chaos_low { 0.85 } else { 0.25 };
+                total += sign * mag.min(35.0) * w;
+                push_tag("Chaos Res");
+            }
+        } else if low.contains("fire resistance")
+            || low.contains("cold resistance")
+            || low.contains("lightning resistance")
+        {
+            if ele_uncapped {
+                total += sign * mag.min(35.0) * 0.45;
+                push_tag("Ele Res");
+            }
+        } else if low.contains("movement speed") {
+            total += sign * mag.min(15.0) * 1.1;
+            push_tag("Move Speed");
+        } else if low.contains("critical damage bonus") || low.contains("critical strike multiplier") {
+            if cdmg_s > 0.5 {
+                total += sign * (mag.min(60.0) / 20.0) * cdmg_s;
+                push_tag("Crit Dmg");
+            }
+        } else if low.contains("critical hit chance") || low.contains("critical strike chance") {
+            if crit_s > 0.5 {
+                total += sign * (mag.min(60.0) / 25.0) * crit_s;
+                push_tag("Crit");
+            }
+        } else if low.contains("attack speed") {
+            if aspd_s > 0.5 {
+                total += sign * (mag.min(25.0) / 8.0) * aspd_s;
+                push_tag("Atk Spd");
+            }
+        } else if low.contains("cast speed") {
+            if cspd_s > 0.5 {
+                total += sign * (mag.min(25.0) / 8.0) * cspd_s;
+                push_tag("Cast Spd");
+            }
+        } else if low.contains("spell damage") {
+            if spell_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * spell_s;
+                push_tag("Spell Dmg");
+            }
+        } else if low.contains("damage over time")
+            || low.contains("ignite")
+            || low.contains("bleed")
+            || low.contains("poison")
+        {
+            if dot_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * dot_s;
+                push_tag("DoT");
+            }
+        } else if low.contains("physical damage") {
+            if phys_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * phys_s;
+                push_tag("Phys Dmg");
+            }
+        } else if low.contains("elemental damage")
+            || low.contains("fire damage")
+            || low.contains("cold damage")
+            || low.contains("lightning damage")
+        {
+            if ele_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * ele_s;
+                push_tag("Ele Dmg");
+            }
+        } else if low.contains("attack damage") && (phys_s > 0.5 || ele_s > 0.5 || aspd_s > 0.5) {
+            total += sign * (mag.min(60.0) / 24.0) * phys_s.max(ele_s).max(aspd_s);
+            push_tag("Attack Dmg");
+        }
+    }
+
+    (total.max(0.0), tags)
+}
+
+fn rank_anoint_options(
+    input: &BuildDoctorInput<'_>,
+    ci: bool,
+    es_stun_trap: bool,
+) -> Vec<AnointOption> {
+    let Some(pool) = input.craft_pool else {
+        return Vec::new();
+    };
+    let sens_map: HashMap<&str, &StatSensitivity> = input
+        .sensitivities
+        .iter()
+        .map(|s| (s.key.as_str(), s))
+        .collect();
+
+    let mut scored: Vec<(f64, f64, AnointOption)> = Vec::new();
+    for emo in &pool.liquid_emotions {
+        if !emo.kind.eq_ignore_ascii_case("anoint")
+            || emo.notable.trim().is_empty()
+            || emo.recipe.is_empty()
+        {
+            continue;
+        }
+        let already_allocated = input
+            .allocated_notable_names
+            .contains(&emo.notable.trim().to_ascii_lowercase());
+        // Skip notables already pathed on the passive tree!
+        if already_allocated {
+            continue;
+        }
+        let (rel, tags) = score_anoint_notable(emo, &sens_map, input.base_stats, ci, es_stun_trap);
+        if rel <= 0.5 {
+            continue;
+        }
+        let cost_ex = price_anoint_recipe(&emo.recipe, input.economy);
+        let value_per_ex = rel / (cost_ex + 3.0).powf(0.55);
+        let raw_stats = emo.stats.join(" · ");
+        let stats_summary = if raw_stats.len() > 140 {
+            let cut = raw_stats.floor_char_boundary(139);
+            format!("{}…", raw_stats[..cut].trim_end())
+        } else {
+            raw_stats
+        };
+        let why = if tags.is_empty() {
+            "Build synergy".to_string()
+        } else {
+            tags.join(" + ")
+        };
+        let note = if cost_ex <= 10.0 {
+            format!("Budget pick ({why}) · {cost_ex:.1} Ex")
+        } else if cost_ex <= 80.0 {
+            format!("Strong value ({why}) · {cost_ex:.1} Ex")
+        } else {
+            format!("Endgame BiS ({why}) · {cost_ex:.0} Ex")
+        };
+
+        scored.push((
+            value_per_ex,
+            rel,
+            AnointOption {
+                notable: emo.notable.clone(),
+                recipe: emo.recipe.clone(),
+                cost_ex,
+                stats_summary,
+                already_allocated: false,
+                note,
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.notable.cmp(&b.2.notable))
+    });
+    scored.into_iter().take(8).map(|(_, _, opt)| opt).collect()
+}
+
+fn is_two_hand_weapon_type(itype: &str) -> bool {
+    let low = itype.to_ascii_lowercase();
+    low.contains("two hand")
+        || low.contains("crossbow")
+        || low.contains("quarterstaff")
+        || low.contains("warstaff")
+        || (low.contains("staff") && !low.contains("sceptre"))
+        || low.contains("bow")
+}
+
+fn resolve_slot_trade_target<'a>(
+    slot: &'a str,
+    equipped_items: &'a HashMap<String, (String, String)>,
+) -> &'a str {
+    if (slot == "Weapon 1" || slot == "Weapon 2")
+        && let Some((_, itype)) = equipped_items.get(slot)
+        && !itype.trim().is_empty()
+    {
+        return itype.as_str();
+    }
+    slot
+}
+
+fn build_slot_trade_links(
+    input: &BuildDoctorInput<'_>,
+    league: &str,
+    div_rate: f64,
+) -> Vec<SlotTradeLink> {
+    let level = input.character.level;
+    let base_budget = if level >= 75 {
+        (div_rate * 1.0).clamp(50.0, 500.0)
+    } else if level >= 50 {
+        (div_rate * 0.35).clamp(15.0, 150.0)
+    } else {
+        20.0
+    };
+
+    let wep1_type = input
+        .equipped_items
+        .get("Weapon 1")
+        .map(|(_, t)| t.as_str())
+        .unwrap_or("");
+    let wep2_empty = input
+        .equipped_items
+        .get("Weapon 2")
+        .is_none_or(|(n, _)| n.trim().is_empty());
+    let skip_wep2 = wep2_empty
+        && is_two_hand_weapon_type(wep1_type)
+        && !wep1_type.to_ascii_lowercase().contains("bow");
+
+    const SLOTS: &[&str] = &[
+        "Weapon 1",
+        "Weapon 2",
+        "Body Armour",
+        "Helmet",
+        "Gloves",
+        "Boots",
+        "Amulet",
+        "Ring 1",
+        "Belt",
+    ];
+
+    let mut links = Vec::with_capacity(SLOTS.len());
+    for &slot in SLOTS {
+        if slot == "Weapon 2" && skip_wep2 {
+            continue;
+        }
+        let budget = match slot {
+            "Weapon 1" | "Body Armour" => base_budget,
+            "Amulet" | "Weapon 2" => (base_budget * 0.8).max(15.0),
+            _ => (base_budget * 0.5).max(10.0),
+        };
+        let target = resolve_slot_trade_target(slot, input.equipped_items);
+        let mut link = build_weighted_sum_trade_url(
+            target,
+            league,
+            input.sensitivities,
+            input.base_stats,
+            budget,
+            div_rate,
+            input.craft_pool,
+        );
+        // Preserve user-facing PoB slot name while keeping the exact Trade2 category inside trade_url
+        link.slot = slot.to_string();
+        if target != slot {
+            let suffix = link
+                .label
+                .split_once('(')
+                .map(|(_, rest)| format!("({rest}"))
+                .unwrap_or_default();
+            link.label = format!("{slot} · {target} {suffix}").trim().to_string();
+        }
+        links.push(link);
+    }
+    links
+}
+
+fn build_upgrade_roi(
+    input: &BuildDoctorInput<'_>,
+    findings: &[DoctorFinding],
+    anoint_options: &[AnointOption],
+    trade_links: &[SlotTradeLink],
+    div_rate: f64,
+) -> Vec<UpgradeRoiItem> {
+    let mut items: Vec<UpgradeRoiItem> = Vec::new();
+    let eff_div = div_rate.max(1.0);
+
+    // 1. Cheapest critical/warn defensive fix from Build Doctor findings
+    if let Some(top_fix) = findings
+        .iter()
+        .find(|f| (f.severity == "critical" || f.severity == "warn") && f.cheapest_fix.is_some())
+    {
+        let cost = top_fix.fix_cost_ex.unwrap_or(2.0).max(0.5);
+        let base_power = if top_fix.severity == "critical" {
+            42.0
+        } else {
+            22.0
+        };
+        let roi = round2(base_power / (cost / eff_div + 0.08));
+        items.push(UpgradeRoiItem {
+            rank: 0,
+            category: "rune".to_string(),
+            title: format!("Fix: {}", top_fix.title),
+            impact_label: if top_fix.severity == "critical" {
+                "Critical survivability fix".to_string()
+            } else {
+                "High-value survivability fix".to_string()
+            },
+            est_cost_ex: round1(cost),
+            roi_score: roi,
+            detail: top_fix.cheapest_fix.clone().unwrap_or_else(|| top_fix.detail.clone()),
+            trade_url: None,
+        });
+    }
+
+    // 2. Top unallocated Liquid Emotion Amulet Anoint
+    if let Some(top_anoint) = anoint_options.first() {
+        let cost = top_anoint.cost_ex.max(0.5);
+        let roi = round2(28.0 / (cost / eff_div + 0.12));
+        items.push(UpgradeRoiItem {
+            rank: 0,
+            category: "anoint".to_string(),
+            title: format!("Anoint Amulet: {}", top_anoint.notable),
+            impact_label: top_anoint.note.clone(),
+            est_cost_ex: round1(cost),
+            roi_score: roi,
+            detail: format!(
+                "Recipe: {} — {}",
+                top_anoint.recipe.join(" + "),
+                top_anoint.stats_summary
+            ),
+            trade_url: None,
+        });
+    }
+
+    // 3. Main Skill Gem Level / Quality Reminder
+    if input.character.level >= 65 {
+        let live_main_name = input
+            .archetype_input
+            .live_skills
+            .iter()
+            .find(|s| s.is_main)
+            .map(|s| s.name.as_str());
+        let gem_name = input
+            .main_gem_name
+            .or(live_main_name)
+            .unwrap_or("Main Skill");
+        let gem_lvl = input.main_gem_level.unwrap_or(20);
+        let gem_qual = input.main_gem_quality.unwrap_or(20);
+        if gem_lvl < 20 || gem_qual < 20 {
+            let gcp_ex = live_price(input.economy, "gemcutter's prism").unwrap_or(3.0);
+            let missing_q = (20 - gem_qual).max(0);
+            let q_cost = (missing_q as f64) * gcp_ex;
+            let lvl_cost = if gem_lvl < 20 {
+                live_price(input.economy, "uncut skill gem (level 20)").unwrap_or(eff_div * 0.4)
+            } else {
+                0.0
+            };
+            let est_cost = (q_cost + lvl_cost).max(2.0);
+            let roi = round2(24.0 / (est_cost / eff_div + 0.15));
+            items.push(UpgradeRoiItem {
+                rank: 0,
+                category: "gem".to_string(),
+                title: format!("Upgrade {gem_name} Gem (Lv {gem_lvl} / {gem_qual}% Q → Lv 20 / 20% Q)"),
+                impact_label: "Guaranteed skill scaling".to_string(),
+                est_cost_ex: round1(est_cost),
+                roi_score: roi,
+                detail: format!(
+                    "Missing {} gem level(s) and {}% quality (~{:.0} Ex in Gemcutter's / Uncut Gem).",
+                    (20 - gem_lvl).max(0),
+                    missing_q,
+                    est_cost
+                ),
+                trade_url: None,
+            });
+        }
+    }
+
+    // 4. Weakest gear slots from Leave-One-Out slot_leverage (lowest share = highest upgrade headroom!)
+    let mut slot_rows: Vec<(&str, f64, f64, f64)> = Vec::new();
+    for (slot, lev) in input.slot_leverage {
+        if slot.contains("Flask") || slot.contains("Charm") || slot.contains("Jewel") {
+            continue;
+        }
+        let combined = lev.dps_share.max(0.0)
+            + lev.ehp_share.max(0.0) * 0.85
+            + lev.max_hit_share.max(0.0) * 0.65;
+        slot_rows.push((slot.as_str(), combined, lev.dps_share, lev.ehp_share));
+    }
+    // Sort ascending by current contribution so weakest / easiest-to-upgrade slots appear first
+    slot_rows.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut seen_norm_slot = HashSet::new();
+    for (slot, combined, dps_s, ehp_s) in slot_rows {
+        let lookup_slot = if slot == "Ring 2" { "Ring 1" } else { slot };
+        let Some(link) = trade_links.iter().find(|l| l.slot == lookup_slot) else {
+            continue;
+        };
+        if !seen_norm_slot.insert(slot) {
+            continue;
+        }
+        if seen_norm_slot.len() > 4 {
+            break;
+        }
+        let headroom = (28.0 - combined).clamp(6.0, 26.0);
+        let cost = link.budget_ex.max(10.0);
+        let roi = round2(headroom / (cost / eff_div + 0.25));
+        let cur_name = input
+            .equipped_items
+            .get(slot)
+            .map(|(n, _)| n.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(empty)");
+        items.push(UpgradeRoiItem {
+            rank: 0,
+            category: "slot".to_string(),
+            title: format!("Upgrade {slot}"),
+            impact_label: format!("Current share {dps_s:.1}% DPS / {ehp_s:.1}% EHP — high headroom"),
+            est_cost_ex: round1(cost),
+            roi_score: roi,
+            detail: format!(
+                "Replacing {cur_name} · Target weights: {}",
+                link.top_weights_summary
+            ),
+            trade_url: Some(link.trade_url.clone()),
+        });
+    }
+
+    // Fallback: if slot_leverage wasn't populated yet, include top 2 trade link slots
+    if !items.iter().any(|i| i.category == "slot") {
+        for link in trade_links.iter().take(2) {
+            let cost = link.budget_ex.max(10.0);
+            let roi = round2(15.0 / (cost / eff_div + 0.25));
+            items.push(UpgradeRoiItem {
+                rank: 0,
+                category: "slot".to_string(),
+                title: format!("Upgrade {}", link.slot),
+                impact_label: "Weighted-sum Trade2 search ready".to_string(),
+                est_cost_ex: round1(cost),
+                roi_score: roi,
+                detail: format!("Target weights: {}", link.top_weights_summary),
+                trade_url: Some(link.trade_url.clone()),
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.roi_score
+            .total_cmp(&a.roi_score)
+            .then_with(|| a.est_cost_ex.total_cmp(&b.est_cost_ex))
+    });
+    for (i, item) in items.iter_mut().enumerate() {
+        item.rank = i + 1;
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::craft::CraftPoolExport;
+    use crate::price::economy::ExchangeItemEntry;
+
+    fn mk_economy() -> EconomySnapshot {
+        let mut e = EconomySnapshot {
+            league: "Conquerors of Wraeclast".into(),
+            divine_ex_rate: 120.0,
+            chaos_ex_rate: 3.0,
+            ..Default::default()
+        };
+        for (name, price) in [
+            ("Diluted Liquid Ire", 0.4),
+            ("Diluted Liquid Guilt", 1.0),
+            ("Diluted Liquid Greed", 2.0),
+            ("Liquid Paranoia", 8.0),
+            ("Liquid Despair", 75.0),
+            ("Concentrated Liquid Isolation", 2200.0),
+            ("Glacial Rune", 1.2),
+            ("Soul Core of Tacati", 85.0),
+            ("Gemcutter's Prism", 3.0),
+        ] {
+            e.exchange_items.insert(
+                name.to_ascii_lowercase(),
+                ExchangeItemEntry {
+                    name: name.into(),
+                    price_ex: price,
+                    trend_7d_pct: None,
+                    volume: 100.0,
+                    category: "Delirium".into(),
+                    image_url: None,
+                },
+            );
+        }
+        e
+    }
+
+    fn mk_anoint_pool() -> CraftPool {
+        let export = CraftPoolExport {
+            liquid_emotions: vec![
+                CraftLiquidEmotion {
+                    name: "Icebreaker".into(),
+                    notable: "Icebreaker".into(),
+                    recipe: vec![
+                        "Diluted Liquid Greed".into(),
+                        "Diluted Liquid Guilt".into(),
+                        "Liquid Paranoia".into(),
+                    ],
+                    stats: vec![
+                        "Gain Freeze Threshold equal to 100% of your Maximum Energy Shield".into(),
+                        "Add 50% of maximum Energy Shield to your Ailment Threshold".into(),
+                    ],
+                    kind: "anoint".into(),
+                    ..Default::default()
+                },
+                CraftLiquidEmotion {
+                    name: "Already Pathed Notable".into(),
+                    notable: "Already Pathed Notable".into(),
+                    recipe: vec![
+                        "Diluted Liquid Ire".into(),
+                        "Diluted Liquid Ire".into(),
+                        "Diluted Liquid Ire".into(),
+                    ],
+                    stats: vec![
+                        "50% increased Energy Shield".into(),
+                        "40% increased Critical Damage Bonus".into(),
+                    ],
+                    kind: "anoint".into(),
+                    ..Default::default()
+                },
+                CraftLiquidEmotion {
+                    name: "Budget Crit".into(),
+                    notable: "Budget Crit".into(),
+                    recipe: vec![
+                        "Diluted Liquid Ire".into(),
+                        "Diluted Liquid Guilt".into(),
+                        "Diluted Liquid Greed".into(),
+                    ],
+                    stats: vec![
+                        "35% increased Critical Hit Chance".into(),
+                        "25% increased Critical Damage Bonus".into(),
+                    ],
+                    kind: "anoint".into(),
+                    ..Default::default()
+                },
+                CraftLiquidEmotion {
+                    name: "Hyper Expensive Crit".into(),
+                    notable: "Hyper Expensive Crit".into(),
+                    recipe: vec![
+                        "Concentrated Liquid Isolation".into(),
+                        "Concentrated Liquid Isolation".into(),
+                        "Concentrated Liquid Isolation".into(),
+                    ],
+                    stats: vec!["35% increased Critical Hit Chance".into()],
+                    kind: "anoint".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        CraftPool::from_export(export)
+    }
+
+    #[test]
+    fn detects_ci_stun_freeze_trap_and_skips_chaos_res_warning() {
+        let mut bs = HashMap::new();
+        bs.insert("Life".into(), 1.0);
+        bs.insert("EnergyShield".into(), 6500.0);
+        bs.insert("StunThreshold".into(), 1.0);
+        bs.insert("AilmentThreshold".into(), 1.0);
+        bs.insert("FireResist".into(), 75.0);
+        bs.insert("ColdResist".into(), 75.0);
+        bs.insert("LightningResist".into(), 75.0);
+        bs.insert("ChaosResist".into(), 100.0);
+        bs.insert("Spirit".into(), 100.0);
+        bs.insert("SpiritUnreserved".into(), 10.0);
+
+        let ch = CharacterInfo {
+            level: 88,
+            class_name: "Witch".into(),
+            ascend_class_name: Some("Stormweaver".into()),
+            ..Default::default()
+        };
+        let pool = mk_anoint_pool();
+        let econ = mk_economy();
+        let alloc = HashSet::from(["already pathed notable".to_string()]);
+        let arch = BuildDetectionInput {
+            allocated_keystones: vec!["Chaos Inoculation".into()],
+            ..Default::default()
+        };
+        let rep = build_doctor_report(&BuildDoctorInput {
+            build_name: "CI Spark",
+            character: &ch,
+            base_stats: &bs,
+            sensitivities: &[StatSensitivity {
+                key: "es".into(),
+                ehp_pct: 6.0,
+                ..Default::default()
+            }],
+            slot_leverage: &HashMap::new(),
+            equipped_items: &HashMap::new(),
+            allocated_node_count: 112,
+            allocated_notable_names: &alloc,
+            archetype_input: &arch,
+            main_gem_name: Some("Spark"),
+            main_gem_level: Some(20),
+            main_gem_quality: Some(20),
+            economy: Some(&econ),
+            craft_pool: Some(&pool),
+            league: "Conquerors of Wraeclast",
+        });
+
+        // Must flag CI Stun/Freeze Trap critically and mark Chaos Immune as good
+        assert!(
+            rep.findings.iter().any(|f| f.category == "stun_freeze" && f.severity == "critical"),
+            "CI build with 1 StunThreshold must trigger critical stun_freeze finding: {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.category == "resists" && f.severity == "good" && f.title.contains("Chaos Immune")),
+            "CI build must not warn on Chaos Res"
+        );
+        // Must exclude already-allocated notable and rank Icebreaker #1 with exact 11.0 Ex recipe cost
+        assert!(!rep.anoint_options.iter().any(|a| a.notable == "Already Pathed Notable"));
+        assert_eq!(rep.anoint_options[0].notable, "Icebreaker");
+        assert_eq!(rep.anoint_options[0].cost_ex, 11.0);
+    }
+
+    #[test]
+    fn flags_uncapped_ele_chaos_campaign_spirit_and_orders_upgrade_roi() {
+        let mut bs = HashMap::new();
+        bs.insert("Life".into(), 2600.0);
+        bs.insert("EnergyShield".into(), 100.0);
+        bs.insert("FireResist".into(), 75.0);
+        bs.insert("ColdResist".into(), 57.0); // uncapped!
+        bs.insert("LightningResist".into(), 75.0);
+        bs.insert("ChaosResist".into(), -15.0); // negative Chaos Res!
+        bs.insert("Spirit".into(), 60.0); // < 100 base on Lv 80 -> missed campaign boss!
+        bs.insert("SpiritUnreserved".into(), 35.0); // >= 30 unused Spirit!
+        bs.insert("PhysicalMaximumHitTaken".into(), 2800.0); // < 3500 at Lv 80!
+        bs.insert("FireMaximumHitTaken".into(), 9000.0);
+        bs.insert("ColdMaximumHitTaken".into(), 5000.0);
+        bs.insert("LightningMaximumHitTaken".into(), 9000.0);
+        bs.insert("HitChance".into(), 84.0); // < 90%
+
+        let ch = CharacterInfo {
+            level: 80,
+            class_name: "Warrior".into(),
+            ascend_class_name: Some("Titan".into()),
+            ..Default::default()
+        };
+        let sens = vec![
+            StatSensitivity {
+                key: "crit".into(),
+                dps_pct: 8.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "crit_dmg".into(),
+                dps_pct: 9.0,
+                ..Default::default()
+            },
+            StatSensitivity {
+                key: "life".into(),
+                ehp_pct: 5.0,
+                ..Default::default()
+            },
+        ];
+        let mut lev = HashMap::new();
+        lev.insert(
+            "Ring 1".into(),
+            SlotLeverage {
+                dps_share: 2.0,
+                ehp_share: 3.0,
+                max_hit_share: 2.0,
+                sustain_share: 0.0,
+            },
+        );
+        lev.insert(
+            "Weapon 1".into(),
+            SlotLeverage {
+                dps_share: 58.0,
+                ehp_share: 0.0,
+                max_hit_share: 0.0,
+                sustain_share: 0.0,
+            },
+        );
+        let mut equipped = HashMap::new();
+        equipped.insert("Weapon 1".into(), ("Doom Maul".into(), "Two Hand Mace".into()));
+        equipped.insert("Ring 1".into(), ("Iron Band".into(), "Ring".into()));
+
+        let econ = mk_economy();
+        let pool = mk_anoint_pool();
+        let alloc = HashSet::from(["already pathed notable".to_string()]);
+        let arch = BuildDetectionInput::default();
+
+        let rep = build_doctor_report(&BuildDoctorInput {
+            build_name: "Titan Slam",
+            character: &ch,
+            base_stats: &bs,
+            sensitivities: &sens,
+            slot_leverage: &lev,
+            equipped_items: &equipped,
+            allocated_node_count: 88, // expected ~103 -> missed passives
+            allocated_notable_names: &alloc,
+            archetype_input: &arch,
+            main_gem_name: Some("Earthshatter"),
+            main_gem_level: Some(18),
+            main_gem_quality: Some(10),
+            economy: Some(&econ),
+            craft_pool: Some(&pool),
+            league: "Conquerors of Wraeclast",
+        });
+
+        assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "critical" && f.title.contains("Cold 57%")));
+        assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "critical" && f.title.contains("Negative Chaos")));
+        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Campaign Spirit")));
+        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Passive Points")));
+        assert!(rep.findings.iter().any(|f| f.category == "spirit" && f.title.contains("Unused Spirit")));
+        assert!(rep.findings.iter().any(|f| f.category == "defense" && f.title.contains("Physical Max Hit")));
+        assert!(rep.findings.iter().any(|f| f.category == "sockets" && f.title.contains("Hit Chance")));
+
+        // Live-priced anoint ranking: Budget Crit (3.4 Ex) must outrank Hyper Expensive Crit (6600 Ex)
+        assert_eq!(rep.anoint_options[0].notable, "Budget Crit");
+        assert_eq!(rep.anoint_options[0].cost_ex, 3.4);
+
+        // Upgrade ROI must be strictly descending by roi_score with 1-based rank, include rune fix, anoint, gem, and Ring 1 Trade2 URL
+        assert!(rep.upgrade_roi.len() >= 4);
+        for w in rep.upgrade_roi.windows(2) {
+            assert!(w[0].roi_score >= w[1].roi_score);
+        }
+        assert_eq!(rep.upgrade_roi[0].rank, 1);
+        assert!(rep.upgrade_roi.iter().any(|u| u.category == "rune"));
+        assert!(rep.upgrade_roi.iter().any(|u| u.category == "anoint"));
+        assert!(rep.upgrade_roi.iter().any(|u| u.category == "gem"));
+        let ring_roi = rep
+            .upgrade_roi
+            .iter()
+            .find(|u| u.category == "slot" && u.title.contains("Ring 1"))
+            .expect("weakest slot Ring 1 must be in Upgrade ROI");
+        assert!(ring_roi.trade_url.as_deref().is_some_and(|u| u.contains("trade2/search/poe2/")));
+        // Weapon 2 omitted for 2H Mace with empty offhand
+        assert!(!rep.weighted_trade_links.iter().any(|l| l.slot == "Weapon 2"));
+    }
+
+    #[test]
+    fn flags_low_ele_overcap_and_mana_sustain_deficit_and_healthy_build_emits_good_checks() {
+        let mut bs = HashMap::new();
+        bs.insert("Life".into(), 3200.0);
+        bs.insert("EnergyShield".into(), 400.0);
+        bs.insert("FireResist".into(), 75.0);
+        bs.insert("FireResistOverCap".into(), 5.0); // < 15% overcap!
+        bs.insert("ColdResist".into(), 75.0);
+        bs.insert("ColdResistOverCap".into(), 22.0);
+        bs.insert("LightningResist".into(), 75.0);
+        bs.insert("LightningResistOverCap".into(), 20.0);
+        bs.insert("ChaosResist".into(), 50.0);
+        bs.insert("Spirit".into(), 100.0);
+        bs.insert("SpiritUnreserved".into(), 10.0);
+        bs.insert("PhysicalMaximumHitTaken".into(), 6000.0);
+        bs.insert("FireMaximumHitTaken".into(), 12000.0);
+        bs.insert("ColdMaximumHitTaken".into(), 12000.0);
+        bs.insert("LightningMaximumHitTaken".into(), 12000.0);
+        bs.insert("HitChance".into(), 98.0);
+        bs.insert("Mana".into(), 500.0);
+        bs.insert("ManaPerSecondCost".into(), 220.0);
+        bs.insert("ManaRegenRecovery".into(), 35.0);
+
+        let ch = CharacterInfo {
+            level: 85,
+            class_name: "Ranger".into(),
+            ascend_class_name: Some("Deadeye".into()),
+            ..Default::default()
+        };
+        let alloc = HashSet::new();
+        let arch = BuildDetectionInput::default();
+        let rep = build_doctor_report(&BuildDoctorInput {
+            build_name: "Lightning Arrow",
+            character: &ch,
+            base_stats: &bs,
+            sensitivities: &[],
+            slot_leverage: &HashMap::new(),
+            equipped_items: &HashMap::new(),
+            allocated_node_count: 108,
+            allocated_notable_names: &alloc,
+            archetype_input: &arch,
+            main_gem_name: Some("Lightning Arrow"),
+            main_gem_level: Some(20),
+            main_gem_quality: Some(20),
+            economy: None,
+            craft_pool: None,
+            league: "Standard",
+        });
+
+        assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "warn" && f.title.contains("Overcap")));
+        assert!(rep.findings.iter().any(|f| f.category == "sockets" && f.severity == "warn" && f.title.contains("Mana Sustain")));
+        assert!(rep.findings.iter().any(|f| f.severity == "good" && f.title.contains("Chaos Resistance")));
+        assert!(rep.findings.iter().any(|f| f.severity == "good" && f.title.contains("Spirit Efficiently")));
+        assert!(rep.findings.iter().any(|f| f.severity == "good" && f.title.contains("Accuracy Solid")));
+    }
+}

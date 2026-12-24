@@ -531,23 +531,26 @@ pub fn validate_action(
                     "Perfect and Corrupted Essences only apply to Rare items in PoE 2 1.0",
                 );
             }
+            let has_open_target = match target_slot {
+                AffixSlot::Prefix => state.open_prefixes > 0,
+                AffixSlot::Suffix => state.open_suffixes > 0,
+                _ => true,
+            };
             let removable = match omens.crystallisation {
                 Some(side) => state.non_fractured_count(Some(side.target_slot())),
+                None if !has_open_target => state.non_fractured_count(Some(*target_slot)),
                 None => state.non_fractured_count(None),
             };
             if removable == 0 {
-                return ActionLegality::illegal(
-                    "No removable non-fractured modifier on the Crystallisation side",
-                );
+                return ActionLegality::illegal(if omens.crystallisation.is_some() {
+                    "No removable non-fractured modifier on the Crystallisation side"
+                } else {
+                    "Target side is full and has no removable non-fractured modifier"
+                });
             }
             // Check whether removing from the crystallisation side leaves room for target_slot.
             if let Some(side) = omens.crystallisation {
                 let frees_target = side.target_slot() == *target_slot;
-                let has_open_target = match target_slot {
-                    AffixSlot::Prefix => state.open_prefixes > 0,
-                    AffixSlot::Suffix => state.open_suffixes > 0,
-                    _ => true,
-                };
                 if !frees_target && !has_open_target {
                     return ActionLegality::illegal(
                         "Target side is full and Crystallisation removes from the opposite side",

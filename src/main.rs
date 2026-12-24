@@ -43,6 +43,7 @@ const MAX_SOCKET_CONNS: usize = 16;
 static ACTIVE_SOCKET_CONNS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PRICE_GEN: AtomicU64 = AtomicU64::new(1);
 static CRAFT_REQ_GEN: AtomicU64 = AtomicU64::new(0);
+static DOCTOR_REQ_GEN: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SOCKET_IDENTITY: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
 static DAEMON_ENGINE: OnceLock<Arc<Mutex<PobEngine>>> = OnceLock::new();
@@ -107,6 +108,10 @@ pub(crate) fn next_price_generation() -> u64 {
 
 pub(crate) fn next_craft_generation() -> u64 {
     CRAFT_REQ_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn next_doctor_generation() -> u64 {
+    DOCTOR_REQ_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 struct SocketConnGuard;
@@ -176,6 +181,18 @@ pub(crate) enum UiEvent {
         slot: String,
         generation: u64,
         report: Box<crate::craft::DeterministicCraftReport>,
+    },
+    WalletUpdated {
+        wallet: Box<crate::craft::WalletState>,
+        refresh_craft: bool,
+    },
+    BuildDoctorReady {
+        generation: u64,
+        report: Box<crate::types::BuildDoctorReport>,
+    },
+    StatusToast {
+        message: String,
+        is_err: bool,
     },
     ReloadUiConfig(UiConfig),
     FocusChanged(focus_watch::FocusSnapshot),
@@ -291,6 +308,14 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 generation,
                 report,
             } => ui.show_craft_report(candidate_raw, slot, generation, *report),
+            UiEvent::WalletUpdated {
+                wallet,
+                refresh_craft,
+            } => ui.update_wallet(*wallet, refresh_craft),
+            UiEvent::BuildDoctorReady { generation, report } => {
+                ui.show_build_doctor_report(generation, *report)
+            }
+            UiEvent::StatusToast { message, is_err } => ui.show_status_toast(&message, is_err),
             UiEvent::ReloadUiConfig(cfg) => ui.reload_ui_config(&cfg),
             UiEvent::FocusChanged(snap) => ui.handle_focus_change(snap),
             UiEvent::TogglePin => ui.toggle_pin(),
@@ -733,6 +758,41 @@ fn is_safe_trade_url(url: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '@'))
 }
 
+/// Validates PoB Weighted-Sum Trade2 search URLs (`.../trade2/search/poe2/<league>?q=%7B...%7D`).
+fn is_safe_weighted_trade_url(url: &str) -> bool {
+    const PREFIX: &str = "https://www.pathofexile.com/trade2/search/poe2/";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if url.contains("..")
+        || url.len() > 16384
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '#' | '\\' | '@'))
+    {
+        return false;
+    }
+    let Some((league_seg, query_val)) = rest.split_once("?q=") else {
+        return false;
+    };
+    let league_low = league_seg.to_ascii_lowercase();
+    if league_seg.is_empty()
+        || !league_seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'%' | b'-'))
+        || league_low.contains("%2e")
+        || league_low.contains("%2f")
+        || league_low.contains("%5c")
+        || !query_val.starts_with("%7B")
+        || !query_val.ends_with("%7D")
+    {
+        return false;
+    }
+    query_val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'%' | b'-'))
+}
+
 fn is_safe_wiki_url(url: &str) -> bool {
     url.starts_with("https://www.poe2wiki.net/wiki/")
         && url.len() > "https://www.poe2wiki.net/wiki/".len()
@@ -743,7 +803,7 @@ fn is_safe_wiki_url(url: &str) -> bool {
 }
 
 fn is_safe_open_url(url: &str) -> bool {
-    is_safe_trade_url(url) || is_safe_wiki_url(url)
+    is_safe_trade_url(url) || is_safe_weighted_trade_url(url) || is_safe_wiki_url(url)
 }
 
 fn run_sync_unlocked(
@@ -1922,6 +1982,115 @@ fn attach_base_craft_hint(
     }
 }
 
+#[derive(Default)]
+struct DaemonWallet {
+    loaded_league: Option<String>,
+    state: crate::craft::WalletState,
+}
+
+/// Lazily loads `~/.cache/poe2-pob-overlay/wallet_<league>.json` on first currency `Ctrl+C`,
+/// Craft open, or Wallet edit. If no wallet file exists yet for the league, auto-seeds
+/// `budget_ex` to `25%` of `CharacterWealth` (minimum 50 Ex).
+fn ensure_wallet_loaded(
+    wallet: &mut DaemonWallet,
+    league: &str,
+    price_svc: &PriceService,
+    build_path: Option<&Path>,
+) -> bool {
+    let eff_league = {
+        let resolved = price_svc.effective_league(league);
+        if resolved.trim().is_empty() {
+            "Standard".to_string()
+        } else {
+            resolved
+        }
+    };
+    if wallet
+        .loaded_league
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case(&eff_league))
+    {
+        return false;
+    }
+
+    let path = crate::craft::WalletState::path_for_league(&eff_league);
+    if let Some(loaded) = crate::craft::WalletState::load_from_path(&path) {
+        wallet.state = loaded;
+    } else {
+        let mut fresh = crate::craft::WalletState::new(&eff_league);
+        if let Some(bp) = build_path {
+            let wealth = price_svc.estimate_build_wealth(bp, &eff_league);
+            if wealth.effective_wealth_ex.is_finite() && wealth.effective_wealth_ex > 0.0 {
+                fresh.seed_budget_from_wealth(wealth.effective_wealth_ex);
+            }
+        }
+        wallet.state = fresh;
+    }
+    wallet.loaded_league = Some(eff_league);
+    true
+}
+
+/// Lazily loads PoB 2's PoE 2 1.0 `CraftPool` once; releases `PobEngine` lock BEFORE JSON parse.
+fn ensure_craft_pool_loaded(
+    engine: &Arc<Mutex<PobEngine>>,
+    craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
+) {
+    let needs_pool = !craft_svc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_pool_loaded();
+    if !needs_pool {
+        return;
+    }
+    let exported = {
+        let mut eng = lock_engine(engine);
+        eng.export_craft_pool_json()
+    };
+    match exported {
+        Ok(val) if val.get("ok").and_then(|v| v.as_bool()) != Some(false) => {
+            match serde_json::from_value::<crate::craft::CraftPoolExport>(val) {
+                Ok(export) => {
+                    craft_svc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .load_pool_from_export(export);
+                }
+                Err(e) => {
+                    eprintln!("Warning: failed to deserialize export_craft_pool JSON: {e}");
+                }
+            }
+        }
+        Ok(val) => {
+            let err = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown export_craft_pool error");
+            eprintln!("Warning: export_craft_pool returned ok=false: {err}");
+        }
+        Err(e) => {
+            eprintln!("Warning: export_craft_pool failed: {e}");
+        }
+    }
+}
+
+fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("wl-copy failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("wl-copy write failed: {e}"))?;
+    }
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 struct CraftJob {
     generation: u64,
     candidate_raw: String,
@@ -1930,7 +2099,9 @@ struct CraftJob {
 
 fn spawn_craft_worker(
     engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    wallet: Arc<Mutex<DaemonWallet>>,
 ) -> mpsc::Sender<CraftJob> {
     let (tx, rx) = mpsc::channel::<CraftJob>();
     let _ = thread::Builder::new()
@@ -1947,59 +2118,80 @@ fn spawn_craft_worker(
                 }
 
                 // 1. Lazily load PoB 2 craft pool once; release PobEngine lock BEFORE JSON parse!
-                let needs_pool = !craft_svc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_pool_loaded();
-                if needs_pool {
-                    let exported = {
-                        let mut eng = lock_engine(&engine);
-                        eng.export_craft_pool_json()
-                    };
-                    match exported {
-                        Ok(val)
-                            if val.get("ok").and_then(|v| v.as_bool()) != Some(false) =>
-                        {
-                            match serde_json::from_value::<crate::craft::CraftPoolExport>(val) {
-                                Ok(export) => {
-                                    craft_svc
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .load_pool_from_export(export);
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "Warning: failed to deserialize export_craft_pool JSON: {e}"
-                                    );
-                                }
-                            }
-                        }
-                        Ok(val) => {
-                            let err = val
-                                .get("error")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown export_craft_pool error");
-                            eprintln!("Warning: export_craft_pool returned ok=false: {err}");
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: export_craft_pool failed: {e}");
+                ensure_craft_pool_loaded(&engine, &craft_svc);
+                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+
+                // 2. Gather live PoB stat sensitivities, active guide slot targets, league & build path.
+                let (league, build_path, sensitivities, guide_targets) = {
+                    let mut eng = lock_engine(&engine);
+                    let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                    let build_path = eng.active_build_path();
+                    let sensitivities = eng
+                        .current_archetype_report()
+                        .map(|r| r.stat_sensitivities)
+                        .unwrap_or_default();
+                    let mut targets: Vec<String> = Vec::new();
+                    if let Some(gp) = eng.current_guide_progress()
+                        && !job.slot.is_empty()
+                        && let Some(list) = gp.slot_target_affixes.get(&job.slot).or_else(|| {
+                            gp.slot_target_affixes
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&job.slot))
+                                .map(|(_, v)| v)
+                        })
+                    {
+                        targets.extend(list.iter().cloned());
+                    }
+                    if targets.is_empty()
+                        && !job.slot.is_empty()
+                        && let Some(gm) = eng.evaluate_slot_guide_match(&job.slot, &job.candidate_raw)
+                    {
+                        if !gm.slot_priorities.is_empty() {
+                            targets.extend(gm.slot_priorities);
+                        } else {
+                            targets.extend(gm.matched_affixes);
+                            targets.extend(gm.missing_affixes);
                         }
                     }
+                    (league, build_path, sensitivities, targets)
+                };
+
+                let eff_league = price_svc.effective_league(&league);
+                let economy_opt =
+                    crate::price::economy::load_cached_economy(&eff_league).map(|(s, _)| s);
+                let (wallet_snap, newly_loaded) = {
+                    let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                    let loaded =
+                        ensure_wallet_loaded(&mut w, &eff_league, &price_svc, build_path.as_deref());
+                    (w.state.clone(), loaded)
+                };
+                if newly_loaded {
+                    dispatch_ui(UiEvent::WalletUpdated {
+                        wallet: Box::new(wallet_snap.clone()),
+                        refresh_craft: false,
+                    });
                 }
+
+                // 3. Build deterministic + build-aware M2 crafting report (pool, essences,
+                //    Whittling, Fracture, safety, and ranked Next Moves).
+                let mut report = {
+                    let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
+                    svc.ensure_weights_loaded();
+                    svc.analyze_item_with_context(
+                        &job.candidate_raw,
+                        Some(&wallet_snap),
+                        economy_opt.as_ref(),
+                        &sensitivities,
+                        &guide_targets,
+                    )
+                };
                 if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
                     continue;
                 }
 
-                // 2. Build deterministic 1.0 report (pool, essences, Whittling, Fracture, safety).
-                let mut report = craft_svc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .analyze_item(&job.candidate_raw);
-                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
-                    continue;
-                }
-
-                // 3. Exact PoB 2 Leave-One-Mod-Out removal deltas (<= 6 explicit mods).
+                // 4. Exact PoB 2 Leave-One-Mod-Out removal deltas (<= 6 explicit mods).
                 if !job.slot.is_empty()
                     && !report.item.explicit_mods.is_empty()
                     && !report.item.unidentified
@@ -2050,6 +2242,59 @@ fn spawn_craft_worker(
     tx
 }
 
+fn spawn_doctor_worker(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+) -> mpsc::Sender<u64> {
+    let (tx, rx) = mpsc::channel::<u64>();
+    let _ = thread::Builder::new()
+        .name("doctor-worker".to_string())
+        .spawn(move || {
+            while let Ok(mut generation) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    if newer >= generation {
+                        generation = newer;
+                    }
+                }
+                if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+
+                // Lazily load CraftPool once so all 958 Liquid Emotion anoint recipes are available!
+                ensure_craft_pool_loaded(&engine, &craft_svc);
+                if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+
+                let league = {
+                    let mut eng = lock_engine(&engine);
+                    resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                };
+                let eff_league = price_svc.effective_league(&league);
+                let economy_opt =
+                    crate::price::economy::load_cached_economy(&eff_league).map(|(s, _)| s);
+
+                // Fixed deadlock-free lock order: engine first, craft_svc second.
+                let report = {
+                    let eng = lock_engine(&engine);
+                    let csvc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
+                    eng.build_doctor_report(economy_opt.as_ref(), csvc.pool(), &eff_league)
+                };
+
+                if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                dispatch_ui(UiEvent::BuildDoctorReady {
+                    generation,
+                    report: Box::new(report),
+                });
+            }
+        });
+    tx
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_clipboard_text(
     raw: &str,
     last_text: &mut String,
@@ -2057,6 +2302,7 @@ fn process_clipboard_text(
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: &Arc<PriceService>,
     craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
+    wallet: &Arc<Mutex<DaemonWallet>>,
     price_dispatcher: &PriceDispatcher,
 ) {
     let is_gear = is_poe_item(raw);
@@ -2121,6 +2367,10 @@ fn process_clipboard_text(
                     } else {
                         price_dispatcher.cancel_pending();
                         placeholder.loading = false;
+                        if !is_unidentified && placeholder.ok {
+                            placeholder.ange_safety =
+                                crate::price::compute_ange_safety(raw, &placeholder);
+                        }
                         // Keep instant offline-model estimate (`ok: true`) when available;
                         // Unidentified/Uniques/non-gear already have `ok: false`.
                         res.price = Some(placeholder);
@@ -2145,11 +2395,12 @@ fn process_clipboard_text(
         }
     } else {
         let t0 = Instant::now();
-        let (price_cfg, league, sync_info, build_name, archetype_report, pending_guide) = {
+        let (price_cfg, league, build_path, sync_info, build_name, archetype_report, pending_guide) = {
             let mut eng = lock_engine(engine);
             reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
             let price_cfg = eng.config.price.clone();
             let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+            let build_path = eng.active_build_path();
             let sync_info = eng.sync_info();
             let build_name = eng.active_build_name();
             let archetype_report = eng.current_archetype_report();
@@ -2157,6 +2408,7 @@ fn process_clipboard_text(
             (
                 price_cfg,
                 league,
+                build_path,
                 sync_info,
                 build_name,
                 archetype_report,
@@ -2165,6 +2417,21 @@ fn process_clipboard_text(
         };
         if let Some(src) = pending_guide {
             spawn_background_guide_fetch(engine.clone(), src, false);
+        }
+
+        // Passive zero-toggle Ctrl+C wallet capture (< 0.05 ms, currency/omen/essence/bone/emotion only!)
+        {
+            let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+            ensure_wallet_loaded(&mut w, &league, price_svc, build_path.as_deref());
+            if w.state.capture_from_clipboard(raw).is_some() {
+                if let Err(e) = w.state.save() {
+                    eprintln!("Warning: failed saving crafting wallet: {e}");
+                }
+                dispatch_ui(UiEvent::WalletUpdated {
+                    wallet: Box::new(w.state.clone()),
+                    refresh_craft: true,
+                });
+            }
         }
         if price_cfg.enabled
             && let Some(est) = price_svc.try_instant_economy_price(raw, &league)
@@ -2220,6 +2487,7 @@ fn spawn_clipboard_watcher(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    wallet: Arc<Mutex<DaemonWallet>>,
     price_dispatcher: PriceDispatcher,
 ) {
     thread::spawn(move || {
@@ -2307,6 +2575,7 @@ fn spawn_clipboard_watcher(
                                             &engine,
                                             &price_svc,
                                             &craft_svc,
+                                            &wallet,
                                             &price_dispatcher,
                                         );
                                     } else {
@@ -2351,11 +2620,14 @@ fn spawn_clipboard_watcher(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_ui_action_worker(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    wallet: Arc<Mutex<DaemonWallet>>,
     craft_tx: mpsc::Sender<CraftJob>,
+    doctor_tx: mpsc::Sender<u64>,
     action_rx: mpsc::Receiver<UiAction>,
     price_dispatcher: PriceDispatcher,
 ) {
@@ -2842,6 +3114,74 @@ fn spawn_ui_action_worker(
                             generation,
                             candidate_raw,
                             slot,
+                        });
+                    }
+                }
+                UiAction::UpdateWallet {
+                    mode,
+                    valuation,
+                    budget_ex,
+                } => {
+                    let (league, build_path) = {
+                        let mut eng = lock_engine(&engine);
+                        (
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            eng.active_build_path(),
+                        )
+                    };
+                    let snap = {
+                        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                        ensure_wallet_loaded(&mut w, &league, &price_svc, build_path.as_deref());
+                        w.state.mode = mode;
+                        w.state.valuation = valuation;
+                        w.state.budget_ex = budget_ex.filter(|b| b.is_finite() && *b > 0.0);
+                        w.state.updated_epoch = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if let Err(e) = w.state.save() {
+                            eprintln!("Warning: failed saving crafting wallet: {e}");
+                        }
+                        w.state.clone()
+                    };
+                    dispatch_ui(UiEvent::WalletUpdated {
+                        wallet: Box::new(snap),
+                        refresh_craft: true,
+                    });
+                }
+                UiAction::AdjustWalletStack { name, delta } => {
+                    let (league, build_path) = {
+                        let mut eng = lock_engine(&engine);
+                        (
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            eng.active_build_path(),
+                        )
+                    };
+                    let snap = {
+                        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                        ensure_wallet_loaded(&mut w, &league, &price_svc, build_path.as_deref());
+                        w.state.add_to_stack(&name, delta);
+                        if let Err(e) = w.state.save() {
+                            eprintln!("Warning: failed saving crafting wallet: {e}");
+                        }
+                        w.state.clone()
+                    };
+                    dispatch_ui(UiEvent::WalletUpdated {
+                        wallet: Box::new(snap),
+                        refresh_craft: true,
+                    });
+                }
+                UiAction::RequestBuildDoctor { generation } => {
+                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation {
+                        let _ = doctor_tx.send(generation);
+                    }
+                }
+                UiAction::CopyPriceText(text) => {
+                    if let Err(err) = copy_text_to_wayland_clipboard(&text) {
+                        eprintln!("Warning: {err}");
+                        dispatch_ui(UiEvent::StatusToast {
+                            message: err,
+                            is_err: true,
                         });
                     }
                 }
@@ -3640,20 +3980,31 @@ fn main() {
             }
 
             let craft_svc = Arc::new(Mutex::new(crate::craft::CraftService::new()));
-            let craft_tx = spawn_craft_worker(engine.clone(), craft_svc.clone());
+            let wallet = Arc::new(Mutex::new(DaemonWallet::default()));
+            let craft_tx = spawn_craft_worker(
+                engine.clone(),
+                price_svc.clone(),
+                craft_svc.clone(),
+                wallet.clone(),
+            );
+            let doctor_tx =
+                spawn_doctor_worker(engine.clone(), price_svc.clone(), craft_svc.clone());
 
             spawn_config_watcher(engine.clone(), price_svc.clone());
             spawn_clipboard_watcher(
                 engine.clone(),
                 price_svc.clone(),
                 craft_svc.clone(),
+                wallet.clone(),
                 price_dispatcher.clone(),
             );
             spawn_ui_action_worker(
                 engine.clone(),
                 price_svc.clone(),
                 craft_svc.clone(),
+                wallet,
                 craft_tx,
+                doctor_tx,
                 action_rx,
                 price_dispatcher.clone(),
             );
@@ -3713,6 +4064,15 @@ mod tests {
         assert!(is_safe_open_url("https://www.poe2wiki.net/wiki/Armour"));
         assert!(is_safe_open_url(
             "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123"
+        ));
+        assert!(is_safe_open_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%7D%7D"
+        ));
+        assert!(!is_safe_open_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=1"
+        ));
+        assert!(!is_safe_open_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%7D&evil=1"
         ));
 
         // Empty slug, non-HTTPS, userinfo/at-sign, traversal, spaces, other domains, control chars

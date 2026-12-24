@@ -3,13 +3,17 @@ use crate::pob::archetypes::{
 };
 use crate::pob::tiering;
 use crate::types::{
-    BaseCraftHint, ComparableListing, ComparisonResult, PriceEstimate, PriceFilterSpec,
-    PriceQueryOptions, RankedAffix, SlotEvaluation, StatDeltas, WaystoneReport,
+    AngeSafetyInfo, AutoFixOption, BaseCraftHint, BuildBreakageReport, ComparableListing,
+    ComparisonResult, PriceEstimate, PriceFilterSpec, PriceQueryOptions, RankedAffix,
+    SlotEvaluation, StatDeltas, WaystoneReport,
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
     ICON_FIXER_WARN, ICON_MERCHANT, ICON_PRICE, ICON_SYNC, ICON_TRADE_EXT, currency_orb_widget,
     icon_button, icon_widget,
+};
+use crate::ui::build_drawer::{
+    BuildDoctorUiState, build_doctor_drawer, explain_build_doctor_toggle,
 };
 use crate::ui::format::{
     add_table_row, clean_zero, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num, fmt_pct,
@@ -20,15 +24,16 @@ use crate::ui::format::{
 use crate::ui::scaling::scale_px;
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_affix, explain_archetype_banner, explain_axis_chip,
-    explain_base_craft_hint, explain_combo_card, explain_comp_listing, explain_control,
-    explain_copied_anoint, explain_guide_match, explain_guide_node, explain_guide_skill_group,
-    explain_hero_kpi, explain_histogram_bucket, explain_meta_demand, explain_opt_tip,
-    explain_price_error, explain_price_filter_row, explain_price_kpi, explain_reforge_ev,
-    explain_skill_row, explain_stat_metric, explain_waystone_kpi, explain_waystone_mod,
-    explain_weapon_set_audit, glossary_tooltip,
+    RichTooltip, explain_affix, explain_ange_safety, explain_archetype_banner, explain_axis_chip,
+    explain_base_craft_hint, explain_build_breakage, explain_combo_card, explain_comp_listing,
+    explain_control, explain_copied_anoint, explain_dump_queue_button, explain_guide_match,
+    explain_guide_node, explain_guide_skill_group, explain_hero_kpi, explain_histogram_bucket,
+    explain_meta_demand, explain_opt_tip, explain_price_error, explain_price_filter_row,
+    explain_price_kpi, explain_reforge_ev, explain_skill_row, explain_stat_metric,
+    explain_waystone_kpi, explain_waystone_mod, explain_weapon_set_audit, glossary_tooltip,
 };
 use gtk4::glib;
+use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, Entry, EventControllerFocus, FlowBox, Grid, Label, Orientation,
@@ -566,6 +571,19 @@ pub(crate) fn build_summary_body(
             .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
         );
         body.append(&l);
+    }
+
+    // 1a. Pre-Equip Breakage Auto-Fix Strip (attributes, Spirit, resistances, disabled skills)
+    if let Some(brk) = eval
+        .breakage
+        .as_ref()
+        .filter(|b| !b.summary.trim().is_empty() || !b.issues.is_empty())
+    {
+        let div_rate = price
+            .map(|p| p.divine_ex_rate)
+            .filter(|r| r.is_finite() && *r > 1.0)
+            .unwrap_or(100.0);
+        build_breakage_strip(body, brk, div_rate, tips);
     }
 
     // 1b. PoB-Mechanics Multi-Axis Strip (Mapping · Bossing · Tankiness + Weakest Vector)
@@ -2163,15 +2181,26 @@ pub(crate) fn format_preset_pill_label(preset: &str) -> String {
     format!("Preset: {}", format_preset_display_name(preset))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_guide_body(
     body: &GtkBox,
     res: &ComparisonResult,
     eval: &SlotEvaluation,
     ui: OverlayUi,
     guide_state: Rc<RefCell<GuideUiState>>,
+    doctor_state: Rc<RefCell<BuildDoctorUiState>>,
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) -> bool {
+    let (doctor_expanded, doctor_loading, doctor_report) = {
+        let ds = doctor_state.borrow();
+        (ds.expanded, ds.loading, ds.report.clone())
+    };
+    if doctor_expanded {
+        build_doctor_drawer(body, doctor_report, doctor_loading, ui, tips, scroll_max_h);
+        return false;
+    }
+
     let inner = GtkBox::new(Orientation::Vertical, 6);
     let has_guide = res.guide_progress.is_some();
     let slots_vec: Vec<String> = res.slots.iter().map(|s| s.slot.clone()).collect();
@@ -2181,7 +2210,7 @@ pub(crate) fn build_guide_body(
     let source_expanded = guide_source_is_expanded(has_guide, &state_snap);
     let mut built_editable_entries = false;
 
-    // 1. Compact Top Controls Bar: 1-click Preset Cycler Pill + Collapsible Guide Source Toggle
+    // 1. Compact Top Controls Bar: Preset Cycler + In-HUD Build Doctor + Collapsible Guide Source Toggle
     let ctrl_row = GtkBox::new(Orientation::Horizontal, 6);
     let preset_display = format_preset_display_name(&res.preset_name);
     let preset_btn = Button::with_label(&format_preset_pill_label(&res.preset_name));
@@ -2199,6 +2228,16 @@ pub(crate) fn build_guide_body(
         });
     }
     ctrl_row.append(&preset_btn);
+
+    let doctor_btn = Button::with_label("⤢ Build Doctor");
+    doctor_btn.add_css_class("craft-expand-btn");
+    doctor_btn.set_valign(Align::Center);
+    tips.attach(&doctor_btn, explain_build_doctor_toggle(false));
+    {
+        let ui_c = ui.clone();
+        doctor_btn.connect_clicked(move |_| ui_c.toggle_build_doctor_expand());
+    }
+    ctrl_row.append(&doctor_btn);
 
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
@@ -3301,8 +3340,732 @@ fn build_comps_section(
     container.append(&list_box);
 }
 
-/// Interactive `💰 Price` tab body with valuation KPIs, trust/anti-fixer banner,
-/// distribution histogram, toggleable mod filters, Re-price / Open on Trade actions, and comps.
+/// Maximum session items retained in the Batch Dump-Tab Triage Queue.
+pub(crate) const DUMP_QUEUE_CAP: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DumpQueueSort {
+    #[default]
+    SafePrice,
+    Upgrade,
+    CraftBase,
+}
+
+/// Session-scoped priced/compared item logged automatically for Ange Dump-Tab triage.
+#[derive(Debug, Clone)]
+pub(crate) struct DumpQueueEntry {
+    pub candidate_raw: String,
+    pub item_name: String,
+    pub base_name: String,
+    pub slot: String,
+    pub verdict_badge: String,
+    pub safe_floor_ex: f64,
+    pub fair_ex: f64,
+    pub divine_ex_rate: f64,
+    pub is_sleeper: bool,
+    pub sleeper_tag: Option<String>,
+    pub craft_base_badge: Option<String>,
+    pub upgrade_score: f64,
+}
+
+impl DumpQueueEntry {
+    pub(crate) fn effective_safe_ex(&self) -> f64 {
+        if self.safe_floor_ex.is_finite() && self.safe_floor_ex > 0.0 {
+            self.safe_floor_ex
+        } else if self.fair_ex.is_finite() && self.fair_ex > 0.0 {
+            self.fair_ex
+        } else {
+            0.0
+        }
+    }
+
+    pub(crate) fn is_divine_plus(&self) -> bool {
+        let div = if self.divine_ex_rate.is_finite() && self.divine_ex_rate > 1.0 {
+            self.divine_ex_rate
+        } else {
+            100.0
+        };
+        self.effective_safe_ex() >= div
+    }
+}
+
+/// Session-scoped Batch Dump-Tab Triage Queue (deduplicated by `candidate_raw`, capped at 40).
+#[derive(Debug, Default)]
+pub(crate) struct PriceQueueUiState {
+    pub expanded: bool,
+    pub sort: DumpQueueSort,
+    pub entries: Vec<DumpQueueEntry>,
+}
+
+impl PriceQueueUiState {
+    pub(crate) fn collapse(&mut self) -> bool {
+        if self.expanded {
+            self.expanded = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Logs or refreshes an item from a `ComparisonResult` (`show_result`).
+    pub(crate) fn upsert_from_result(&mut self, res: &ComparisonResult) {
+        if res.candidate_raw.trim().is_empty() || res.waystone.is_some() {
+            return;
+        }
+        let has_usable_price = res
+            .price
+            .as_ref()
+            .is_some_and(|p| p.ok && (p.fair_ex > 0.0 || p.ange_safety.is_some()));
+        let has_gear_eval = res.ok && !res.slots.is_empty();
+        if !has_gear_eval && !has_usable_price {
+            return;
+        }
+
+        let item_name = if !res.item_header.name.trim().is_empty() {
+            res.item_header.name.trim().to_string()
+        } else if !res.item_meta.item_name.trim().is_empty() {
+            res.item_meta.item_name.trim().to_string()
+        } else if let Some(p) = &res.price
+            && !p.item_name.trim().is_empty()
+        {
+            p.item_name.trim().to_string()
+        } else {
+            "Item".to_string()
+        };
+
+        let base_name = if !res.item_header.base.trim().is_empty() {
+            res.item_header.base.trim().to_string()
+        } else if !res.item_meta.base_name.trim().is_empty() {
+            res.item_meta.base_name.trim().to_string()
+        } else {
+            res.price
+                .as_ref()
+                .map(|p| p.base_name.trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let best_eval = res
+            .slots
+            .get(res.best_slot_index.min(res.slots.len().saturating_sub(1)));
+
+        let slot = best_eval
+            .map(|e| e.slot.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| res.item_header.item_class.trim().to_string());
+
+        let verdict_badge = if let Some(ev) = best_eval {
+            if let Some(tr) = &ev.tier_report
+                && !tr.label.trim().is_empty()
+            {
+                tr.label.trim().to_string()
+            } else if !ev.badge.trim().is_empty() {
+                ev.badge.trim().to_string()
+            } else {
+                ev.verdict.trim().to_string()
+            }
+        } else if res.price_only {
+            "MARKET".to_string()
+        } else {
+            String::new()
+        };
+
+        let upgrade_score = best_eval
+            .map(|ev| {
+                ev.tier_report
+                    .as_ref()
+                    .map(|t| t.net_score)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(if ev.score.is_finite() {
+                        ev.score
+                    } else {
+                        f64::NEG_INFINITY
+                    })
+            })
+            .unwrap_or(f64::NEG_INFINITY);
+
+        let craft_base_badge = res
+            .base_craft_hint
+            .as_ref()
+            .filter(|h| h.worth_crafting)
+            .map(|h| {
+                let b = h.badge.trim();
+                if b.is_empty() {
+                    format!("iLv {} BASE", h.ilvl)
+                } else {
+                    b.to_string()
+                }
+            });
+
+        let (safe_floor_ex, fair_ex, divine_ex_rate, is_sleeper, sleeper_tag) =
+            extract_price_fields(res.price.as_ref());
+
+        let entry = DumpQueueEntry {
+            candidate_raw: res.candidate_raw.clone(),
+            item_name,
+            base_name,
+            slot,
+            verdict_badge,
+            safe_floor_ex,
+            fair_ex,
+            divine_ex_rate,
+            is_sleeper,
+            sleeper_tag,
+            craft_base_badge,
+            upgrade_score,
+        };
+
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.candidate_raw == res.candidate_raw)
+        {
+            let prev = self.entries.remove(pos);
+            let mut merged = entry;
+            // Preserve previously known live valuation if the new show arrived with a loading placeholder.
+            if merged.effective_safe_ex() <= 0.0 && prev.effective_safe_ex() > 0.0 {
+                merged.safe_floor_ex = prev.safe_floor_ex;
+                merged.fair_ex = prev.fair_ex;
+                merged.divine_ex_rate = prev.divine_ex_rate;
+                merged.is_sleeper = merged.is_sleeper || prev.is_sleeper;
+                if merged.sleeper_tag.is_none() {
+                    merged.sleeper_tag = prev.sleeper_tag;
+                }
+            }
+            self.entries.push(merged);
+        } else {
+            self.entries.push(entry);
+            while self.entries.len() > DUMP_QUEUE_CAP {
+                self.entries.remove(0);
+            }
+        }
+    }
+
+    /// Updates a queued entry's valuation in-place when async `PriceUpdate` finishes.
+    pub(crate) fn update_price(&mut self, candidate_raw: &str, est: &PriceEstimate) -> bool {
+        if candidate_raw.is_empty() || !est.ok {
+            return false;
+        }
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.candidate_raw == candidate_raw)
+        else {
+            return false;
+        };
+        if est.loading && entry.effective_safe_ex() > 0.0 {
+            return false;
+        }
+        let (safe_floor_ex, fair_ex, divine_ex_rate, is_sleeper, sleeper_tag) =
+            extract_price_fields(Some(est));
+        entry.safe_floor_ex = safe_floor_ex;
+        entry.fair_ex = fair_ex;
+        entry.divine_ex_rate = divine_ex_rate;
+        entry.is_sleeper = is_sleeper;
+        entry.sleeper_tag = sleeper_tag;
+        true
+    }
+
+    /// Returns queue entries sorted according to `self.sort`.
+    pub(crate) fn sorted_entries(&self) -> Vec<&DumpQueueEntry> {
+        let mut out: Vec<&DumpQueueEntry> = self.entries.iter().collect();
+        match self.sort {
+            DumpQueueSort::SafePrice => {
+                out.sort_by(|a, b| {
+                    b.effective_safe_ex()
+                        .total_cmp(&a.effective_safe_ex())
+                        .then_with(|| b.is_sleeper.cmp(&a.is_sleeper))
+                        .then_with(|| b.fair_ex.total_cmp(&a.fair_ex))
+                        .then_with(|| a.item_name.cmp(&b.item_name))
+                });
+            }
+            DumpQueueSort::Upgrade => {
+                out.sort_by(|a, b| {
+                    b.upgrade_score
+                        .is_finite()
+                        .cmp(&a.upgrade_score.is_finite())
+                        .then_with(|| b.upgrade_score.total_cmp(&a.upgrade_score))
+                        .then_with(|| b.effective_safe_ex().total_cmp(&a.effective_safe_ex()))
+                        .then_with(|| a.item_name.cmp(&b.item_name))
+                });
+            }
+            DumpQueueSort::CraftBase => {
+                out.sort_by(|a, b| {
+                    b.craft_base_badge
+                        .is_some()
+                        .cmp(&a.craft_base_badge.is_some())
+                        .then_with(|| b.is_sleeper.cmp(&a.is_sleeper))
+                        .then_with(|| b.effective_safe_ex().total_cmp(&a.effective_safe_ex()))
+                        .then_with(|| a.item_name.cmp(&b.item_name))
+                });
+            }
+        }
+        out
+    }
+}
+
+fn extract_price_fields(price: Option<&PriceEstimate>) -> (f64, f64, f64, bool, Option<String>) {
+    let Some(p) = price.filter(|p| p.ok) else {
+        return (0.0, 0.0, 100.0, false, None);
+    };
+    let div_rate = if p.divine_ex_rate.is_finite() && p.divine_ex_rate > 1.0 {
+        p.divine_ex_rate
+    } else {
+        100.0
+    };
+    let fair_ex = if p.fair_ex.is_finite() && p.fair_ex > 0.0 {
+        p.fair_ex
+    } else {
+        0.0
+    };
+    let (safe_floor_ex, is_sleeper, sleeper_tag) = if let Some(ange) = &p.ange_safety {
+        let floor = if ange.safe_floor_ex.is_finite() && ange.safe_floor_ex > 0.0 {
+            ange.safe_floor_ex
+        } else if p.quick_sell_ex.is_finite() && p.quick_sell_ex > 0.0 {
+            p.quick_sell_ex
+        } else {
+            fair_ex
+        };
+        let tag = ange
+            .sleeper_reasons
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .map(str::to_string);
+        (floor, ange.is_meta_sleeper, tag)
+    } else {
+        let floor = if p.quick_sell_ex.is_finite() && p.quick_sell_ex > 0.0 {
+            p.quick_sell_ex
+        } else {
+            fair_ex
+        };
+        (floor, false, None)
+    };
+    (safe_floor_ex, fair_ex, div_rate, is_sleeper, sleeper_tag)
+}
+
+/// Formats an Exalt price into `(clean_numeric_for_ange_paste, human_toast_label)`.
+/// Examples: `(140.0, 100.0)` -> `("1.4", "1.4 Div")`, `(45.0, 100.0)` -> `("45", "45 Ex")`.
+pub(crate) fn format_ange_copy_price(ex: f64, divine_ex_rate: f64) -> (String, String) {
+    if !ex.is_finite() || ex <= 0.0 {
+        return ("0".to_string(), "0 Ex".to_string());
+    }
+    let div = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
+        divine_ex_rate
+    } else {
+        100.0
+    };
+    if ex >= div {
+        let divs = ex / div;
+        let num = if divs >= 100.0 || (divs - divs.round()).abs() < 0.05 {
+            format!("{:.0}", divs.round())
+        } else {
+            format!("{divs:.1}")
+        };
+        let disp = format!("{num} Div");
+        (num, disp)
+    } else {
+        let num = if ex < 1.0 {
+            let s = format!("{ex:.2}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else if ex < 10.0 && (ex - ex.round()).abs() >= 0.05 {
+            format!("{ex:.1}")
+        } else {
+            format!("{:.0}", ex.round())
+        };
+        let disp = format!("{num} Ex");
+        (num, disp)
+    }
+}
+
+/// Selects the cheapest actionable recovery fix (preferring `solves_all` fixes first when tied/valid).
+pub(crate) fn cheapest_breakage_fix(fixes: &[AutoFixOption]) -> Option<&AutoFixOption> {
+    fixes
+        .iter()
+        .filter(|f| !f.label.trim().is_empty())
+        .min_by(|a, b| {
+            let ca = if a.estimated_ex.is_finite() && a.estimated_ex >= 0.0 {
+                a.estimated_ex
+            } else {
+                f64::INFINITY
+            };
+            let cb = if b.estimated_ex.is_finite() && b.estimated_ex >= 0.0 {
+                b.estimated_ex
+            } else {
+                f64::INFINITY
+            };
+            b.solves_all
+                .cmp(&a.solves_all)
+                .then_with(|| ca.total_cmp(&cb))
+        })
+}
+
+fn build_breakage_strip(
+    body: &GtkBox,
+    brk: &BuildBreakageReport,
+    div_rate: f64,
+    tips: &TooltipManager,
+) {
+    let strip = GtkBox::new(Orientation::Vertical, 1);
+    strip.add_css_class("breakage-strip");
+    strip.add_css_class(if brk.has_hard_break { "hard" } else { "soft" });
+
+    let summary_txt = if !brk.summary.trim().is_empty() {
+        brk.summary.trim().to_string()
+    } else {
+        brk.issues
+            .iter()
+            .map(|i| i.label.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let head = Label::new(Some(&format!("⚠ BREAKS: {summary_txt}")));
+    head.set_xalign(0.0);
+    head.set_wrap(true);
+    head.set_max_width_chars(62);
+    head.add_css_class("blocker");
+    if brk.has_hard_break {
+        head.add_css_class("hard");
+    }
+    strip.append(&head);
+
+    if let Some(fix) = cheapest_breakage_fix(&brk.fixes) {
+        let cost_txt = if !fix.estimated_ex.is_finite() || fix.estimated_ex <= 0.05 {
+            "Free".to_string()
+        } else {
+            format!("~{}", format_price_ex(fix.estimated_ex, div_rate))
+        };
+        let fl = Label::new(Some(&format!("↳ Fix: {} ({cost_txt})", fix.label.trim())));
+        fl.set_xalign(0.0);
+        fl.set_wrap(true);
+        fl.set_max_width_chars(62);
+        fl.add_css_class("breakage-fix-note");
+        strip.append(&fl);
+    }
+
+    let brk_owned = brk.clone();
+    tips.attach_dynamic(&strip, move || Some(explain_build_breakage(&brk_owned)));
+    body.append(&strip);
+}
+
+fn build_ange_safety_strip(
+    container: &GtkBox,
+    ange: &AngeSafetyInfo,
+    div_rate: f64,
+    tips: &TooltipManager,
+) {
+    let strip = GtkBox::new(Orientation::Vertical, 2);
+    strip.add_css_class("ange-strip");
+    if ange.is_meta_sleeper {
+        strip.add_css_class("sleeper");
+    }
+
+    let floor_ex = if ange.safe_floor_ex.is_finite() && ange.safe_floor_ex > 0.0 {
+        ange.safe_floor_ex
+    } else {
+        0.0
+    };
+    let patient_ex = if ange.patient_list_ex.is_finite() && ange.patient_list_ex > 0.0 {
+        ange.patient_list_ex.max(floor_ex)
+    } else {
+        floor_ex
+    };
+
+    let top = GtkBox::new(Orientation::Horizontal, 6);
+    let main_txt = format!(
+        "Safe Ange: {} · Patient: {}",
+        format_price_ex(floor_ex, div_rate),
+        format_price_ex(patient_ex, div_rate),
+    );
+    let main_l = Label::new(Some(&main_txt));
+    main_l.set_xalign(0.0);
+    main_l.set_hexpand(true);
+    main_l.set_wrap(true);
+    main_l.set_max_width_chars(38);
+    main_l.add_css_class("tbl-new");
+    top.append(&main_l);
+
+    if ange.is_meta_sleeper {
+        let reason = ange
+            .sleeper_reasons
+            .iter()
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty());
+        let badge_txt = match reason {
+            Some(r) => format!("★ SLEEPER: {r}"),
+            None => "★ SLEEPER".to_string(),
+        };
+        let badge = Label::new(Some(&badge_txt));
+        badge.add_css_class("ange-badge");
+        badge.add_css_class("sleeper");
+        badge.set_ellipsize(EllipsizeMode::End);
+        badge.set_max_width_chars(28);
+        badge.set_valign(Align::Center);
+        top.append(&badge);
+    }
+    strip.append(&top);
+
+    if let Some(callout) = ange
+        .fixer_callout
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cl = Label::new(Some(&format!("↳ {callout}")));
+        cl.set_xalign(0.0);
+        cl.set_wrap(true);
+        cl.set_max_width_chars(62);
+        cl.add_css_class("diff-warn");
+        strip.append(&cl);
+    }
+
+    let ange_owned = ange.clone();
+    tips.attach_dynamic(&strip, move || {
+        Some(explain_ange_safety(&ange_owned, div_rate))
+    });
+    container.append(&strip);
+}
+
+/// Renders the expanded In-Place Batch Dump-Tab Triage Queue inside `Price` (`~840px`, `KeyboardMode::None`).
+fn build_price_queue_view(
+    body: &GtkBox,
+    queue_state: Rc<RefCell<PriceQueueUiState>>,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let (sort_mode, count, sorted_rows): (DumpQueueSort, usize, Vec<DumpQueueEntry>) = {
+        let qs = queue_state.borrow();
+        (
+            qs.sort,
+            qs.len(),
+            qs.sorted_entries().into_iter().cloned().collect(),
+        )
+    };
+
+    // Top control bar: Title + Sort pills + Clear Queue + Collapse button
+    let top_bar = GtkBox::new(Orientation::Horizontal, 5);
+    top_bar.set_margin_bottom(2);
+
+    let title_l = Label::new(Some(&format!("DUMP QUEUE ({count}/{DUMP_QUEUE_CAP})")));
+    title_l.add_css_class("section-header");
+    title_l.set_valign(Align::Center);
+    tips.attach(&title_l, explain_dump_queue_button(count));
+    top_bar.append(&title_l);
+
+    for (mode, lbl) in [
+        (DumpQueueSort::SafePrice, "Safe Price"),
+        (DumpQueueSort::Upgrade, "Upgrade"),
+        (DumpQueueSort::CraftBase, "Craft Base"),
+    ] {
+        let btn = Button::with_label(lbl);
+        btn.add_css_class("wallet-pill");
+        if sort_mode == mode {
+            btn.add_css_class("active");
+        }
+        btn.set_valign(Align::Center);
+        let ui_c = ui.clone();
+        btn.connect_clicked(move |_| ui_c.set_price_queue_sort(mode));
+        top_bar.append(&btn);
+    }
+
+    let sp = GtkBox::new(Orientation::Horizontal, 0);
+    sp.set_hexpand(true);
+    top_bar.append(&sp);
+
+    let clear_btn = Button::with_label("Clear Queue");
+    clear_btn.add_css_class("hdr-btn");
+    clear_btn.set_sensitive(count > 0);
+    clear_btn.set_valign(Align::Center);
+    {
+        let ui_c = ui.clone();
+        clear_btn.connect_clicked(move |_| ui_c.clear_price_queue());
+    }
+    top_bar.append(&clear_btn);
+
+    let collapse_btn = Button::with_label("⤡ Compact Price");
+    collapse_btn.add_css_class("craft-expand-btn");
+    collapse_btn.set_valign(Align::Center);
+    {
+        let ui_c = ui.clone();
+        collapse_btn.connect_clicked(move |_| ui_c.toggle_price_queue_expand());
+    }
+    top_bar.append(&collapse_btn);
+    body.append(&top_bar);
+    body.append(&rule());
+
+    if sorted_rows.is_empty() {
+        let empty_box = GtkBox::new(Orientation::Vertical, 2);
+        empty_box.add_css_class("craft-strip");
+        let el = Label::new(Some(
+            "No items queued yet this session. Press Ctrl+C on rares in your dump tab to log their Safe Ange prices, Meta Sleepers, and Craft Bases here.",
+        ));
+        el.set_xalign(0.0);
+        el.set_wrap(true);
+        el.set_max_width_chars(88);
+        el.add_css_class("advice-text");
+        empty_box.append(&el);
+        body.append(&empty_box);
+        return;
+    }
+
+    // Column headers
+    let hdr = GtkBox::new(Orientation::Horizontal, 8);
+    hdr.set_margin_start(8);
+    hdr.set_margin_end(6);
+    for (txt, hexpand, xalign, min_w) in [
+        ("ITEM / BASE", true, 0.0_f32, 0),
+        ("VERDICT / SIGNALS", false, 0.0_f32, 22),
+        ("SAFE ANGE", false, 1.0_f32, 10),
+        ("COPY", false, 1.0_f32, 6),
+    ] {
+        let l = Label::new(Some(txt));
+        l.add_css_class("tbl-hdr");
+        l.set_hexpand(hexpand);
+        l.set_xalign(xalign);
+        if min_w > 0 {
+            l.set_width_chars(min_w);
+        }
+        hdr.append(&l);
+    }
+    body.append(&hdr);
+
+    let rows_box = GtkBox::new(Orientation::Vertical, 3);
+    for entry in sorted_rows {
+        let safe_ex = entry.effective_safe_ex();
+        let highlight_gold = entry.is_sleeper || entry.is_divine_plus();
+
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.add_css_class("queue-row");
+        if highlight_gold {
+            row.add_css_class("sleeper");
+        }
+
+        // 1. Item Name + Base / Slot
+        let id_col = GtkBox::new(Orientation::Vertical, 0);
+        id_col.set_hexpand(true);
+
+        let name_l = Label::new(Some(&entry.item_name));
+        name_l.set_xalign(0.0);
+        name_l.set_ellipsize(EllipsizeMode::End);
+        name_l.set_max_width_chars(30);
+        name_l.add_css_class("tbl-new");
+        id_col.append(&name_l);
+
+        let sub_txt = match (entry.base_name.trim(), entry.slot.trim()) {
+            ("", "") => String::new(),
+            (b, "") => b.to_string(),
+            ("", s) => s.to_string(),
+            (b, s) if b.eq_ignore_ascii_case(s) => b.to_string(),
+            (b, s) => format!("{b} · {s}"),
+        };
+        if !sub_txt.is_empty() {
+            let sub_l = Label::new(Some(&sub_txt));
+            sub_l.set_xalign(0.0);
+            sub_l.set_ellipsize(EllipsizeMode::End);
+            sub_l.set_max_width_chars(34);
+            sub_l.add_css_class("subtitle");
+            id_col.append(&sub_l);
+        }
+        row.append(&id_col);
+
+        // 2. Verdict / Sleeper / Craft-Base badges
+        let sig_box = GtkBox::new(Orientation::Horizontal, 4);
+        sig_box.set_valign(Align::Center);
+        if !entry.verdict_badge.is_empty() {
+            let vb = Label::new(Some(&entry.verdict_badge));
+            vb.add_css_class("craft-risk-tag");
+            vb.set_ellipsize(EllipsizeMode::End);
+            vb.set_max_width_chars(18);
+            sig_box.append(&vb);
+        }
+        if entry.is_sleeper {
+            let sb = Label::new(Some(
+                entry
+                    .sleeper_tag
+                    .as_deref()
+                    .map(|_| "★ SLEEPER")
+                    .unwrap_or("★ SLEEPER"),
+            ));
+            sb.add_css_class("ange-badge");
+            sb.add_css_class("sleeper");
+            if let Some(ref tag) = entry.sleeper_tag {
+                tips.attach(
+                    &sb,
+                    RichTooltip::new("Meta Sleeper Signal", "pricing", tag)
+                        .badge("★ Sleeper")
+                        .keywords(&["meta_sleeper", "ange_safe_floor"]),
+                );
+            }
+            sig_box.append(&sb);
+        }
+        if let Some(ref cb) = entry.craft_base_badge {
+            let cl = Label::new(Some(cb));
+            cl.add_css_class("base-hint-badge");
+            cl.add_css_class("good");
+            sig_box.append(&cl);
+        }
+        row.append(&sig_box);
+
+        // 3. Safe Ange Price
+        let price_txt = if safe_ex > 0.0 {
+            format_price_ex(safe_ex, entry.divine_ex_rate)
+        } else {
+            "—".to_string()
+        };
+        let price_l = Label::new(Some(&price_txt));
+        price_l.set_xalign(1.0);
+        price_l.set_width_chars(9);
+        price_l.set_valign(Align::Center);
+        price_l.add_css_class(if highlight_gold {
+            "diff-pos"
+        } else {
+            "tbl-new"
+        });
+        row.append(&price_l);
+
+        // 4. 1-click Copy button
+        let copy_btn = Button::with_label("Copy");
+        copy_btn.add_css_class("copy-price-btn");
+        copy_btn.set_valign(Align::Center);
+        if safe_ex > 0.0 {
+            let (copy_num, disp_lbl) = format_ange_copy_price(safe_ex, entry.divine_ex_rate);
+            tips.attach(
+                &copy_btn,
+                RichTooltip::new(
+                    format!("Copy {disp_lbl}"),
+                    "control",
+                    format!(
+                        "Copies **{copy_num}** to your Wayland clipboard for instant paste into an Ange Merchant Tab buyout box."
+                    ),
+                )
+                .keywords(&["ange_safe_floor", "instant_buyout"]),
+            );
+            let ui_c = ui.clone();
+            copy_btn.connect_clicked(move |_| {
+                ui_c.copy_price_text(copy_num.clone(), disp_lbl.clone());
+            });
+        } else {
+            copy_btn.set_sensitive(false);
+        }
+        row.append(&copy_btn);
+
+        rows_box.append(&row);
+    }
+
+    wrap_scroll_scaled(body, &rows_box, (scroll_max_h - 68).max(200));
+}
+
+/// Interactive `💰 Price` tab body with valuation KPIs, Anti-Snipe Ange Safe Floor, trust/anti-fixer banner,
+/// distribution histogram, toggleable mod filters, Re-price / Open on Trade / Dump Queue actions, and comps.
 /// Returns `true` ONLY when editable `min_entry` widgets were actually constructed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_price_body(
@@ -3310,12 +4073,22 @@ pub(crate) fn build_price_body(
     res: &ComparisonResult,
     ui: OverlayUi,
     draft_store: Rc<RefCell<Option<(String, PriceDraft)>>>,
+    queue_state: Rc<RefCell<PriceQueueUiState>>,
     show_headline_kpis: bool,
     compact: bool,
     tips: &TooltipManager,
     scale: f64,
     scroll_max_h: i32,
 ) -> bool {
+    let (queue_expanded, queue_len) = {
+        let qs = queue_state.borrow();
+        (qs.expanded, qs.len())
+    };
+    if queue_expanded {
+        build_price_queue_view(body, queue_state, ui, tips, scroll_max_h);
+        return false;
+    }
+
     let icon_sm = scale_px(12, scale, 10);
     let slot_hint = res
         .slots
@@ -3335,17 +4108,27 @@ pub(crate) fn build_price_body(
         l.add_css_class("advice-text");
         box_w.append(&l);
 
+        let btn_row = GtkBox::new(Orientation::Horizontal, 6);
         let fetch_btn = icon_button(ICON_SYNC, icon_sm, "Check Price");
         fetch_btn.add_css_class("equip-btn");
         fetch_btn.add_css_class("price-action-btn");
         fetch_btn.add_css_class("trade-btn");
-        fetch_btn.set_halign(Align::Start);
         tips.attach(&fetch_btn, explain_control("act_reprice", None));
         let raw_c = res.candidate_raw.clone();
+        let ui_fetch = ui.clone();
         fetch_btn.connect_clicked(move |_| {
-            ui.request_price_item(raw_c.clone(), PriceQueryOptions::default(), false);
+            ui_fetch.request_price_item(raw_c.clone(), PriceQueryOptions::default(), false);
         });
-        box_w.append(&fetch_btn);
+        btn_row.append(&fetch_btn);
+
+        if queue_len > 0 {
+            let q_btn = Button::with_label(&format!("⤢ Dump Queue ({queue_len})"));
+            q_btn.add_css_class("craft-expand-btn");
+            tips.attach(&q_btn, explain_dump_queue_button(queue_len));
+            q_btn.connect_clicked(move |_| ui.toggle_price_queue_expand());
+            btn_row.append(&q_btn);
+        }
+        box_w.append(&btn_row);
         body.append(&box_w);
         return false;
     };
@@ -3506,6 +4289,18 @@ pub(crate) fn build_price_body(
         inner.append(&rbox);
     }
 
+    // 1c. Anti-Snipe Ange Merchant Tab Safe Floor & Meta Sleeper Strip
+    if let Some(ange) = p.ange_safety.as_ref().filter(|a| {
+        (a.safe_floor_ex.is_finite() && a.safe_floor_ex > 0.0)
+            || (a.patient_list_ex.is_finite() && a.patient_list_ex > 0.0)
+            || a.is_meta_sleeper
+            || a.fixer_callout
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }) {
+        build_ange_safety_strip(&inner, ange, rate, tips);
+    }
+
     // 2. Loading state banner + active filter preview while live Trade2 comps fetch in background
     if p.loading {
         let lbox = GtkBox::new(Orientation::Vertical, 2);
@@ -3565,22 +4360,32 @@ pub(crate) fn build_price_body(
             inner.append(&flow);
         }
 
-        if let Some(url) = p
+        let trade_url_opt = p
             .trade_url
             .as_deref()
             .map(str::trim)
-            .filter(|u| !u.is_empty())
-        {
+            .filter(|u| !u.is_empty());
+        if trade_url_opt.is_some() || queue_len > 0 {
             let row = GtkBox::new(Orientation::Horizontal, 6);
             row.add_css_class("price-actions-row");
-            let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Open on Trade");
-            trade_btn.add_css_class("equip-btn");
-            trade_btn.add_css_class("price-trade-btn");
-            trade_btn.add_css_class("trade-btn");
-            tips.attach(&trade_btn, explain_control("act_open_trade", None));
-            let url_owned = url.to_string();
-            trade_btn.connect_clicked(move |_| ui.request_open_url(url_owned.clone()));
-            row.append(&trade_btn);
+            if let Some(url) = trade_url_opt {
+                let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Open on Trade");
+                trade_btn.add_css_class("equip-btn");
+                trade_btn.add_css_class("price-trade-btn");
+                trade_btn.add_css_class("trade-btn");
+                tips.attach(&trade_btn, explain_control("act_open_trade", None));
+                let url_owned = url.to_string();
+                let ui_open = ui.clone();
+                trade_btn.connect_clicked(move |_| ui_open.request_open_url(url_owned.clone()));
+                row.append(&trade_btn);
+            }
+            if queue_len > 0 {
+                let q_btn = Button::with_label(&format!("⤢ Dump Queue ({queue_len})"));
+                q_btn.add_css_class("craft-expand-btn");
+                tips.attach(&q_btn, explain_dump_queue_button(queue_len));
+                q_btn.connect_clicked(move |_| ui.toggle_price_queue_expand());
+                row.append(&q_btn);
+            }
             inner.append(&row);
         }
 
@@ -4335,6 +5140,17 @@ pub(crate) fn build_price_body(
         act_row.append(&trade_btn);
     }
 
+    // In-HUD Batch Dump-Tab Triage Queue toggle
+    let queue_btn = Button::with_label(&format!("⤢ Dump Queue ({queue_len})"));
+    queue_btn.add_css_class("craft-expand-btn");
+    queue_btn.set_valign(Align::Center);
+    tips.attach(&queue_btn, explain_dump_queue_button(queue_len));
+    {
+        let ui_q = ui.clone();
+        queue_btn.connect_clicked(move |_| ui_q.toggle_price_queue_expand());
+    }
+    act_row.append(&queue_btn);
+
     // Wealth-calibrated SELL! strictness quick-cycle toggle (right-aligned, gear only)
     if !res.price_only && let Some(thresh) = res.sell_threshold_ex {
         let sp_act = GtkBox::new(Orientation::Horizontal, 0);
@@ -4801,5 +5617,230 @@ Armour: 40
         assert_eq!(format_preset_pill_label("hc"), "Preset: Tank");
         assert_eq!(format_preset_pill_label("boss"), "Preset: DPS");
         assert_eq!(format_preset_pill_label("mapper"), "Preset: Speed");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_queue_result(
+        raw: &str,
+        name: &str,
+        base: &str,
+        slot: &str,
+        score: f64,
+        fair_ex: f64,
+        safe_floor_ex: f64,
+        sleeper: bool,
+        craft_base: bool,
+    ) -> ComparisonResult {
+        let mut ev = SlotEvaluation {
+            slot: slot.to_string(),
+            score,
+            badge: if score >= 5.0 { "UPGRADE".into() } else { "VENDOR".into() },
+            ..Default::default()
+        };
+        ev.tier_report = Some(crate::types::UpgradeTierReport {
+            net_score: score,
+            label: ev.badge.clone(),
+            ..Default::default()
+        });
+        ComparisonResult {
+            ok: true,
+            candidate_raw: raw.to_string(),
+            item_header: crate::types::ItemHeader {
+                name: name.to_string(),
+                base: base.to_string(),
+                item_class: slot.to_string(),
+                rarity: "Rare".to_string(),
+            },
+            best_slot_index: 0,
+            slots: vec![ev],
+            base_craft_hint: craft_base.then(|| BaseCraftHint {
+                badge: "CRAFT BASE!".to_string(),
+                ilvl: 82,
+                worth_crafting: true,
+                ..Default::default()
+            }),
+            price: Some(PriceEstimate {
+                ok: fair_ex > 0.0,
+                fair_ex,
+                quick_sell_ex: fair_ex * 0.85,
+                divine_ex_rate: 100.0,
+                ange_safety: (safe_floor_ex > 0.0 || sleeper).then(|| AngeSafetyInfo {
+                    safe_floor_ex,
+                    patient_list_ex: safe_floor_ex * 1.25,
+                    is_meta_sleeper: sleeper,
+                    sleeper_reasons: if sleeper {
+                        vec!["+5 Spell Skills".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    fixer_callout: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dump_queue_dedup_sorting_update_price_and_40_item_cap() {
+        let mut q = PriceQueueUiState::default();
+
+        // 1. Insert 3 distinct items
+        q.upsert_from_result(&mk_queue_result(
+            "raw_cheap",
+            "Bramble Band",
+            "Ruby Ring",
+            "Ring 1",
+            12.0,
+            20.0,
+            18.0,
+            false,
+            false,
+        ));
+        q.upsert_from_result(&mk_queue_result(
+            "raw_sleeper",
+            "Storm Wand",
+            "Siphoning Wand",
+            "Weapon 1",
+            -4.0,
+            160.0,
+            145.0,
+            true,
+            false,
+        ));
+        q.upsert_from_result(&mk_queue_result(
+            "raw_base",
+            "Gale Stride",
+            "Satin Slippers",
+            "Boots",
+            4.0,
+            60.0,
+            55.0,
+            false,
+            true,
+        ));
+        assert_eq!(q.len(), 3);
+
+        // 2. Deduplication by candidate_raw updates in-place (count stays 3!)
+        q.upsert_from_result(&mk_queue_result(
+            "raw_cheap",
+            "Bramble Band",
+            "Ruby Ring",
+            "Ring 1",
+            15.0,
+            30.0,
+            28.0,
+            false,
+            false,
+        ));
+        assert_eq!(q.len(), 3);
+
+        // 3. Async update_price refreshes Safe Ange floor & sleeper state
+        let updated = q.update_price(
+            "raw_base",
+            &PriceEstimate {
+                ok: true,
+                fair_ex: 85.0,
+                divine_ex_rate: 100.0,
+                ange_safety: Some(AngeSafetyInfo {
+                    safe_floor_ex: 78.0,
+                    patient_list_ex: 95.0,
+                    is_meta_sleeper: false,
+                    sleeper_reasons: Vec::new(),
+                    fixer_callout: None,
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(updated);
+
+        // 4. Sort by SafePrice: Storm Wand (145) > Gale Stride (78) > Bramble Band (28)
+        q.sort = DumpQueueSort::SafePrice;
+        let by_price: Vec<&str> = q.sorted_entries().iter().map(|e| e.item_name.as_str()).collect();
+        assert_eq!(by_price, vec!["Storm Wand", "Gale Stride", "Bramble Band"]);
+
+        // 5. Sort by Upgrade: Bramble Band (15) > Gale Stride (4) > Storm Wand (-4)
+        q.sort = DumpQueueSort::Upgrade;
+        let by_upg: Vec<&str> = q.sorted_entries().iter().map(|e| e.item_name.as_str()).collect();
+        assert_eq!(by_upg, vec!["Bramble Band", "Gale Stride", "Storm Wand"]);
+
+        // 6. Sort by CraftBase: Gale Stride (craft base) > Storm Wand (sleeper) > Bramble Band
+        q.sort = DumpQueueSort::CraftBase;
+        let by_base: Vec<&str> = q.sorted_entries().iter().map(|e| e.item_name.as_str()).collect();
+        assert_eq!(by_base, vec!["Gale Stride", "Storm Wand", "Bramble Band"]);
+
+        // 7. 40-item cap evicts oldest entries cleanly
+        for i in 0..50 {
+            q.upsert_from_result(&mk_queue_result(
+                &format!("raw_bulk_{i}"),
+                &format!("Bulk Item {i}"),
+                "Ruby Ring",
+                "Ring 1",
+                1.0,
+                10.0 + i as f64,
+                9.0 + i as f64,
+                false,
+                false,
+            ));
+        }
+        assert_eq!(q.len(), DUMP_QUEUE_CAP);
+        assert!(q.entries.iter().any(|e| e.candidate_raw == "raw_bulk_49"));
+        assert!(!q.entries.iter().any(|e| e.candidate_raw == "raw_bulk_0"));
+    }
+
+    #[test]
+    fn ange_copy_price_formats_clean_numeric_strings() {
+        assert_eq!(
+            format_ange_copy_price(140.0, 100.0),
+            ("1.4".to_string(), "1.4 Div".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(200.0, 100.0),
+            ("2".to_string(), "2 Div".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(45.0, 100.0),
+            ("45".to_string(), "45 Ex".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(3.5, 100.0),
+            ("3.5".to_string(), "3.5 Ex".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(0.5, 100.0),
+            ("0.5".to_string(), "0.5 Ex".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(f64::NAN, 100.0),
+            ("0".to_string(), "0 Ex".to_string())
+        );
+    }
+
+    #[test]
+    fn cheapest_breakage_fix_prefers_solves_all_then_lowest_cost() {
+        let fixes = vec![
+            AutoFixOption {
+                label: "Partial cheap rune".into(),
+                estimated_ex: 2.0,
+                solves_all: false,
+                detail: String::new(),
+            },
+            AutoFixOption {
+                label: "Full expensive fix".into(),
+                estimated_ex: 30.0,
+                solves_all: true,
+                detail: String::new(),
+            },
+            AutoFixOption {
+                label: "Full cheap fix".into(),
+                estimated_ex: 6.0,
+                solves_all: true,
+                detail: String::new(),
+            },
+        ];
+        assert_eq!(
+            cheapest_breakage_fix(&fixes).map(|f| f.label.as_str()),
+            Some("Full cheap fix")
+        );
     }
 }

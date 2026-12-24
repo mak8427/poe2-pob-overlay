@@ -7,14 +7,21 @@
 //! Zero overhead on regular `Ctrl+C`: `CraftService::new()` starts empty and loads
 //! the PoB 2 `export_craft_pool` data lazily on first Craft tab open.
 
+pub mod advisor;
 pub mod base_eval;
 pub mod data;
 pub mod item_state;
 pub mod rules;
+pub mod wallet;
+pub mod weights;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
+pub use advisor::{
+    AdvisorOutput, BuildModScorer, NextMoveRecommendation, price_material_ex, recommend_next_moves,
+};
 pub use base_eval::{evaluate_base_craft_hint, evaluate_base_craft_hint_raw};
 pub use data::{
     AffixSlot, CraftBase, CraftEssence, CraftLiquidEmotion, CraftMod, CraftPool, CraftPoolExport,
@@ -35,8 +42,19 @@ pub use rules::{
     evaluate_fracturing_orb, filter_mods_with_floor_and_retention, orb_level_floor,
     unveil_3_without_replacement_prob, validate_action,
 };
+pub use wallet::{
+    BudgetMode, WalletState, WalletSyncProvider, WalletValuationMode, canonicalize_currency_name,
+};
+pub use weights::{
+    ALPHA_HI, ALPHA_LO, ALPHA_MID, GroupWeightCurve, ProbabilityEstimate, WeightOverrideFile,
+    WeightProvenance, WeightTable, hit_prob_with_range, normalize_base_bucket, tier_decay_prior,
+};
 
+use crate::pob::archetypes::StatSensitivity;
+use crate::price::economy::EconomySnapshot;
 use crate::types::{BaseCraftHint, ModRemovalDelta};
+
+static BUILTIN_WEIGHTS_CACHE: OnceLock<WeightTable> = OnceLock::new();
 
 /// Read-only view of a single spawnable modifier in the item's crafting pool (for UI Pool tab).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,12 +105,19 @@ pub struct DeterministicCraftReport {
     pub bloodmarked_pool: Vec<PoolEntryView>,
     /// Populated asynchronously by `eval_mod_removal` in PoB 2 (`<= 45 ms`).
     pub mod_removal_risks: Vec<ModRemovalDelta>,
+    /// Ranked next-step crafting actions (Top 5 by net build value / Exalt).
+    #[serde(default)]
+    pub next_moves: Vec<NextMoveRecommendation>,
+    /// Overall weight provenance tier across `next_moves` (never claims "Exact Weights").
+    #[serde(default)]
+    pub weight_provenance: WeightProvenance,
 }
 
-/// Lazy facade owning the PoB 2 1.0 `CraftPool` and `RulesConfig`.
+/// Lazy facade owning the PoB 2 1.0 `CraftPool`, `WeightTable`, and `RulesConfig`.
 #[derive(Debug, Clone, Default)]
 pub struct CraftService {
     pool: Option<CraftPool>,
+    weights: Option<WeightTable>,
     pub rules_config: RulesConfig,
 }
 
@@ -100,6 +125,7 @@ impl CraftService {
     pub fn new() -> Self {
         Self {
             pool: None,
+            weights: None,
             rules_config: RulesConfig::default(),
         }
     }
@@ -121,13 +147,40 @@ impl CraftService {
         self.pool.as_ref()
     }
 
+    /// Lazily loads built-in clean-room weights + optional user override JSON from disk.
+    pub fn ensure_weights_loaded(&mut self) -> &WeightTable {
+        self.weights.get_or_insert_with(WeightTable::load_default)
+    }
+
+    pub fn set_weights(&mut self, weights: WeightTable) {
+        self.weights = Some(weights);
+    }
+
+    pub fn weights(&self) -> Option<&WeightTable> {
+        self.weights.as_ref()
+    }
+
     /// Instant (`< 0.5 ms`) base & iLvl breakpoint hint for Summary / Craft badges.
     pub fn evaluate_base(&self, raw_text: &str) -> BaseCraftHint {
         evaluate_base_craft_hint_raw(raw_text, self.pool.as_ref())
     }
 
-    /// Produces the full 100% deterministic Craft M1 report for an item.
+    /// Produces the full deterministic Craft report for an item (100% backward-compatible).
     pub fn analyze_item(&self, raw_text: &str) -> DeterministicCraftReport {
+        self.analyze_item_with_context(raw_text, None, None, &[], &[])
+    }
+
+    /// Produces the full deterministic + build-aware M2 crafting report, populating
+    /// `next_moves` and `weight_provenance` using optional wallet, live economy, PoB
+    /// stat sensitivities, and build guide targets.
+    pub fn analyze_item_with_context(
+        &self,
+        raw_text: &str,
+        wallet: Option<&WalletState>,
+        economy: Option<&EconomySnapshot>,
+        sensitivities: &[StatSensitivity],
+        guide_targets: &[String],
+    ) -> DeterministicCraftReport {
         let pool_ref = self.pool.as_ref();
         let item = CraftItemState::parse(raw_text, pool_ref);
         let craftable = item.is_craftable();
@@ -159,16 +212,42 @@ impl CraftService {
         let pre_lock_checklist = item.pre_lock_checklist();
         let base_hint = evaluate_base_craft_hint(&item, pool_ref);
 
-        let (available_essences, prefix_pool, suffix_pool, bloodmarked_pool) =
+        let (available_essences, prefix_pool, suffix_pool, bloodmarked_pool, advisor_out) =
             if let Some(p) = pool_ref {
+                let wt = self
+                    .weights
+                    .as_ref()
+                    .unwrap_or_else(|| BUILTIN_WEIGHTS_CACHE.get_or_init(WeightTable::builtin_clean_room));
+                let default_wallet = WalletState::default();
+                let active_wallet = wallet.unwrap_or(&default_wallet);
+                let adv = recommend_next_moves(
+                    p,
+                    &item,
+                    wt,
+                    active_wallet,
+                    economy,
+                    sensitivities,
+                    guide_targets,
+                    &self.rules_config,
+                );
                 (
                     build_essence_views(p, &item),
                     build_pool_views(p, &item, &[ModPoolKind::Item, ModPoolKind::Veiled], AffixSlot::Prefix),
                     build_pool_views(p, &item, &[ModPoolKind::Item, ModPoolKind::Veiled], AffixSlot::Suffix),
                     build_pool_views(p, &item, &[ModPoolKind::Bloodmarked], AffixSlot::Suffix),
+                    adv,
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    AdvisorOutput {
+                        next_moves: Vec::new(),
+                        weight_provenance: WeightProvenance::Deterministic,
+                    },
+                )
             };
 
         DeterministicCraftReport {
@@ -187,6 +266,8 @@ impl CraftService {
             suffix_pool,
             bloodmarked_pool,
             mod_removal_risks: Vec::new(),
+            next_moves: advisor_out.next_moves,
+            weight_provenance: advisor_out.weight_provenance,
         }
     }
 }
@@ -1895,5 +1976,43 @@ Allocates Élan — Test (enchant)
         assert_eq!(stripped, "+100 to Life — Étoile’s");
         let skel = data::normalize_stat_skeleton("+100(90-105) to Life — Étoile’s");
         assert!(skel.contains("— étoile’s"));
+    }
+
+    #[test]
+    fn service_analyze_item_with_context_wires_next_moves_and_provenance() {
+        let svc = test_service();
+        let raw = "Item Class: Rings\nRarity: Rare\nDoom Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Cobalt\" (Tier: 7) }\n+20(15-24) to maximum Mana\n{ Suffix Modifier \"of the Wrestler\" (Tier: 6) }\n+11(9-12) to Strength\n";
+
+        // 1. Backward-compatible analyze_item still populates next_moves when pool is loaded.
+        let base_report = svc.analyze_item(raw);
+        assert!(base_report.craftable);
+        assert!(!base_report.next_moves.is_empty());
+        assert!(base_report.next_moves.len() <= 5);
+
+        // 2. Context-aware call respects SSF wallet + sensitivities.
+        let mut ssf_wallet = WalletState::new("Conquerors of Wraeclast");
+        ssf_wallet.mode = BudgetMode::SsfOwnedOnly;
+        ssf_wallet.add_to_stack("Exalted Orb", 4);
+        let sens = vec![StatSensitivity {
+            key: "life".into(),
+            label: "+100 Max Life".into(),
+            unit: "+100 max Life".into(),
+            dps_pct: 0.0,
+            ehp_pct: 9.0,
+            max_hit_pct: 7.0,
+        }];
+        let ctx_report = svc.analyze_item_with_context(
+            raw,
+            Some(&ssf_wallet),
+            None,
+            &sens,
+            &["Maximum Life".to_string()],
+        );
+        assert!(!ctx_report.next_moves.is_empty());
+        assert!(ctx_report.next_moves.iter().all(|m| m.owned_all));
+        assert!(matches!(
+            ctx_report.weight_provenance,
+            WeightProvenance::CalibratedEst | WeightProvenance::UnweightedRange
+        ));
     }
 }

@@ -235,13 +235,51 @@ fn write_poe2_trade_css(css: &mut String) {
     border-color: #b08540;
     color: #ffffff;
 }}
-.craft-strip, .base-hint-strip, .reforge-ev-strip {{
+.craft-strip, .base-hint-strip, .reforge-ev-strip, .breakage-strip, .ange-strip, .doctor-finding, .craft-move-row {{
     background-color: rgba(20, 19, 18, 0.86);
     border-radius: 1px;
 }}
 .craft-strip.gold {{
     border-color: #594726;
     border-left-color: #c8a86b;
+}}
+.ange-strip.sleeper {{
+    border-color: #6b5530;
+    border-left-color: #f0b43c;
+}}
+.trade-shop-btn {{
+    font-family: {font};
+    font-variant-caps: small-caps;
+    background-color: #162d47;
+    background-image: none;
+    border: 1px solid #2c5076;
+    border-radius: 1px;
+    color: #d7e1ee;
+}}
+.trade-shop-btn:hover {{
+    background-color: #1e3d61;
+    border-color: #3d6a99;
+    color: #ffffff;
+}}
+.wallet-pill, .copy-price-btn {{
+    font-family: {font};
+    font-variant-caps: small-caps;
+    border-radius: 1px;
+}}
+.wallet-pill.active {{
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}}
+.wallet-pill.active:hover {{
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}}
+.copy-price-btn:hover {{
+    background-color: #5e4419;
+    border-color: #c8a86b;
+    color: #ffffff;
 }}
 
 /* Instant Buyout / Online badges & primary equip */
@@ -1801,6 +1839,230 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     color: #a6f2b2;
 }}
 
+/* ── Wave 2: Breakage Audit, Anti-Snipe Ange, Build Doctor, Wallet & Queue ── */
+.breakage-strip {{
+    padding: 3px 7px;
+    margin-top: 3px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    border-left: 2px solid {hair};
+    background-color: rgba(255, 255, 255, 0.025);
+}}
+.breakage-strip.hard {{
+    border-color: rgba(255, 90, 78, 0.34);
+    border-left-color: #ff5a4e;
+    background-color: rgba(255, 90, 78, 0.11);
+}}
+.breakage-strip.soft {{
+    border-color: rgba(240, 180, 60, 0.30);
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.09);
+}}
+.breakage-fix-note {{
+    font-size: 9.5px;
+    font-feature-settings: "tnum";
+    color: {soft};
+    padding-top: 1px;
+}}
+
+.ange-strip {{
+    padding: 3px 7px;
+    margin-top: 3px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    border-left: 2px solid {accent};
+    background-color: {accent_bg};
+}}
+.ange-strip.sleeper {{
+    border-color: rgba(200, 168, 107, 0.48);
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.11);
+}}
+.ange-badge {{
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    font-feature-settings: "tnum";
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: {accent};
+    background-color: rgba(0, 0, 0, 0.24);
+}}
+.ange-badge.sleeper {{
+    color: #f5d77f;
+    border-color: rgba(240, 180, 60, 0.72);
+    background-color: rgba(240, 180, 60, 0.18);
+}}
+
+.doctor-finding {{
+    padding: 3px 7px;
+    margin-top: 2px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    border-left: 2px solid {hair};
+    background-color: rgba(255, 255, 255, 0.02);
+}}
+.doctor-finding.critical {{
+    border-color: rgba(255, 90, 78, 0.32);
+    border-left-color: #ff5a4e;
+    background-color: rgba(255, 90, 78, 0.10);
+}}
+.doctor-finding.warn {{
+    border-color: rgba(240, 180, 60, 0.30);
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.08);
+}}
+.doctor-finding.good {{
+    border-color: rgba(122, 211, 107, 0.28);
+    border-left-color: #7ad36b;
+    background-color: rgba(122, 211, 107, 0.06);
+}}
+
+.roi-row {{
+    border-left: 2px solid {hair_soft};
+    padding: 2px 5px 2px 7px;
+    border-radius: 1px;
+    background-color: rgba(255, 255, 255, 0.018);
+}}
+.roi-row:hover {{
+    border-left-color: {accent};
+    background-color: {accent_bg};
+}}
+.trade-shop-btn {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair};
+    border-radius: 2px;
+    color: {soft};
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    min-height: 19px;
+    padding: 0 7px;
+}}
+.trade-shop-btn:hover {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: {text};
+}}
+
+.wallet-pill {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 1px 6px;
+    min-height: 19px;
+    font-size: 9.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {muted};
+}}
+.wallet-pill:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.wallet-pill.active {{
+    border-color: rgba(200, 168, 107, 0.72);
+    background-color: rgba(200, 168, 107, 0.14);
+    color: #e6cc80;
+    font-weight: 700;
+}}
+.wallet-pill.active:hover {{
+    border-color: #e6cc80;
+    background-color: rgba(200, 168, 107, 0.22);
+    color: #fff3cf;
+}}
+.wallet-owned-tag {{
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    font-feature-settings: "tnum";
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid rgba(140, 207, 126, 0.48);
+    background-color: rgba(140, 207, 126, 0.11);
+    color: #8ccf7e;
+}}
+
+.queue-row {{
+    border-left: 2px solid {hair_soft};
+    padding: 2px 5px 2px 7px;
+    border-radius: 1px;
+    background-color: rgba(255, 255, 255, 0.018);
+}}
+.queue-row:hover {{
+    border-left-color: {accent};
+    background-color: {accent_bg};
+}}
+.queue-row.sleeper {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.09);
+}}
+.copy-price-btn {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    color: {soft};
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    min-height: 18px;
+    padding: 0 6px;
+}}
+.copy-price-btn:hover {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: {text};
+}}
+
+.prov-pill {{
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    font-feature-settings: "tnum";
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: {muted};
+    background-color: rgba(0, 0, 0, 0.22);
+}}
+.prov-pill.det {{
+    color: #8ccf7e;
+    border-color: rgba(140, 207, 126, 0.45);
+    background-color: rgba(140, 207, 126, 0.10);
+}}
+.prov-pill.cal {{
+    color: #e6cc80;
+    border-color: rgba(200, 168, 107, 0.55);
+    background-color: rgba(200, 168, 107, 0.12);
+}}
+.prov-pill.est {{
+    color: #f0b43c;
+    border-color: rgba(240, 180, 60, 0.45);
+    background-color: rgba(240, 180, 60, 0.09);
+}}
+
+.craft-move-row {{
+    border-left: 2px solid {accent};
+    border-top: 1px solid {hair_soft};
+    border-right: 1px solid {hair_soft};
+    border-bottom: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 3px 6px 3px 7px;
+    margin-top: 2px;
+    background-color: rgba(255, 255, 255, 0.02);
+}}
+.craft-move-row:hover {{
+    background-color: {accent_bg};
+}}
+
 scrollbar slider {{
     min-width: 4px;
     background-color: {hair};
@@ -2096,5 +2358,82 @@ mod tests {
         let poe2 = build_css(&cfg("poe2"));
         assert!(poe2.contains(".craft-expand-btn, .craft-subtab {"));
         assert!(poe2.contains(".craft-subtab.active, .craft-filter-pill.active {"));
+    }
+
+    #[test]
+    fn wave2_classes_styled_with_valid_gtk4_css_across_all_themes() {
+        let required = [
+            ".breakage-strip {",
+            ".breakage-strip.hard {",
+            ".breakage-strip.soft {",
+            ".breakage-fix-note {",
+            ".ange-strip {",
+            ".ange-strip.sleeper {",
+            ".ange-badge {",
+            ".ange-badge.sleeper {",
+            ".doctor-finding {",
+            ".doctor-finding.critical {",
+            ".doctor-finding.warn {",
+            ".doctor-finding.good {",
+            ".roi-row {",
+            ".trade-shop-btn {",
+            ".wallet-pill {",
+            ".wallet-pill.active {",
+            ".wallet-owned-tag {",
+            ".queue-row {",
+            ".queue-row.sleeper {",
+            ".copy-price-btn {",
+            ".prov-pill {",
+            ".prov-pill.det {",
+            ".prov-pill.cal {",
+            ".prov-pill.est {",
+            ".craft-move-row {",
+        ];
+        for theme in ["poe2", "noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            assert_eq!(
+                css.matches('{').count(),
+                css.matches('}').count(),
+                "{theme}: unbalanced braces"
+            );
+            for cls in required {
+                assert!(css.contains(cls), "{theme} missing {cls}");
+            }
+            assert!(!css.contains("var("), "{theme}: invalid GTK4 CSS var()");
+            let mut rest = css.as_str();
+            while let Some(open) = rest.find('{') {
+                let close = rest[open..].find('}').expect("unclosed block") + open;
+                let body = &rest[open + 1..close];
+                for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                    if let Some((prop, _)) = decl.split_once(':') {
+                        let prop = prop.trim();
+                        assert!(
+                            !matches!(
+                                prop,
+                                "gap"
+                                    | "cursor"
+                                    | "backdrop-filter"
+                                    | "display"
+                                    | "position"
+                                    | "z-index"
+                                    | "line-height"
+                            ),
+                            "{theme}: invalid GTK4 CSS property {prop:?}"
+                        );
+                    }
+                }
+                rest = &rest[close + 1..];
+            }
+            let scaled = build_css_scaled(&cfg(theme), 1.33);
+            assert_eq!(
+                scaled.matches('{').count(),
+                scaled.matches('}').count(),
+                "{theme}: scaled CSS unbalanced braces"
+            );
+        }
+
+        let poe2 = build_css(&cfg("poe2"));
+        assert!(poe2.contains(".wallet-pill, .copy-price-btn {"));
+        assert!(poe2.contains(".trade-shop-btn {\n    font-family:"));
     }
 }

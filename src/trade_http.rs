@@ -74,7 +74,7 @@ fn contains_ascii_ci_any(haystack: &str, needle: &str) -> bool {
 pub const DEFAULT_TRADE_HTTP_PORT: u16 = 47621;
 pub const DEFAULT_DIVINE_EXALT_RATE: f64 = 100.0;
 pub const DEFAULT_CHAOS_EXALT_RATE: f64 = 3.0;
-pub const BOOKMARKLET_VER: u32 = 8;
+pub const BOOKMARKLET_VER: u32 = 9;
 
 const MAX_RANK_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INSPECT_BODY_BYTES: usize = 64 * 1024;
@@ -277,6 +277,8 @@ struct TradeSlotOption {
     guide_pct: Option<f64>,
     highlights: Vec<String>,
     blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    breakage: Option<crate::types::BuildBreakageReport>,
     skills: Vec<TradeSkillSnap>,
     base_score_parts: BaseScoreParts,
 }
@@ -314,6 +316,8 @@ struct RankedTradeItem {
     guide_pct: Option<f64>,
     highlights: Vec<String>,
     blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    breakage: Option<crate::types::BuildBreakageReport>,
     skills: Vec<TradeSkillSnap>,
     base_score_parts: BaseScoreParts,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1519,6 +1523,7 @@ fn handle_rank_batch(
                 guide_pct: None,
                 highlights: Vec::new(),
                 blockers: cmp.error.clone().into_iter().collect(),
+                breakage: None,
                 skills: Vec::new(),
                 base_score_parts: BaseScoreParts {
                     ehp_pct: 0.0,
@@ -2025,6 +2030,7 @@ fn score_slot_candidate(
         guide_pct: ev.guide_match.as_ref().map(|g| g.match_pct as f64),
         highlights,
         blockers,
+        breakage: ev.breakage.clone(),
         skills,
         base_score_parts,
     };
@@ -2176,6 +2182,7 @@ fn score_trade_item(
         guide_pct: best.option.guide_pct,
         highlights: best.option.highlights,
         blockers: best.option.blockers,
+        breakage: best.option.breakage,
         skills: best.option.skills,
         base_score_parts: best.option.base_score_parts,
         slot_options,
@@ -2669,6 +2676,7 @@ enum PrevTok {
     AsiKeyword,
     CloseExpr,
     CloseBrace,
+    CloseBlock,
     StringLike,
     Regex,
     NoAsiPunct,
@@ -2760,6 +2768,7 @@ fn minify_bookmarklet_js(src: &str) -> String {
     let mut pending_space = false;
     let mut pending_newline = false;
     let mut tpl_braces: Vec<usize> = Vec::new();
+    let mut brace_is_expr: Vec<bool> = Vec::new();
     let mut in_tpl_text = false;
 
     while i < len {
@@ -2897,6 +2906,7 @@ fn minify_bookmarklet_js(src: &str) -> String {
                     | PrevTok::AsiKeyword
                     | PrevTok::NoAsiPunct
                     | PrevTok::CloseBrace
+                    | PrevTok::CloseBlock
             )
         {
             emit_min_sep(&mut out, prev_kind, b'/', "", pending_space, pending_newline);
@@ -2992,6 +3002,56 @@ fn minify_bookmarklet_js(src: &str) -> String {
         pending_space = false;
         pending_newline = false;
 
+        if b == b'{' {
+            let is_expr = match prev_kind {
+                PrevTok::AsiKeyword => true,
+                PrevTok::NoAsiPunct => out.as_bytes().last().is_some_and(|&c| {
+                    matches!(
+                        c,
+                        b'=' | b'('
+                            | b'['
+                            | b','
+                            | b':'
+                            | b'?'
+                            | b'&'
+                            | b'|'
+                            | b'!'
+                            | b'+'
+                            | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'<'
+                            | b'>'
+                    )
+                }),
+                _ => false,
+            };
+            brace_is_expr.push(is_expr);
+            out.push('{');
+            i += 1;
+            prev_kind = PrevTok::NoAsiPunct;
+            continue;
+        }
+
+        if b == b'}' {
+            let is_expr = brace_is_expr.pop().unwrap_or(true);
+            if !is_expr && out.ends_with(';') {
+                let bytes_out = out.as_bytes();
+                let before_semi = bytes_out.len().checked_sub(2).map(|k| bytes_out[k]);
+                if !matches!(before_semi, None | Some(b')' | b';' | b'{')) {
+                    out.pop();
+                }
+            }
+            out.push('}');
+            i += 1;
+            prev_kind = if is_expr {
+                PrevTok::CloseBrace
+            } else {
+                PrevTok::CloseBlock
+            };
+            continue;
+        }
+
         let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
         out.push_str(&src[i..i + ch_len]);
         i += ch_len;
@@ -3005,9 +3065,60 @@ fn minify_bookmarklet_js(src: &str) -> String {
     out
 }
 
+fn enhance_trade_ranker_js_v9(src: &str) -> String {
+    let mut js = src.to_string();
+
+    // 1. Inject compact amber (soft) and red (hard) breakage badge CSS rules
+    const CSS_ANCHOR: &str = ".p2r-pulse{";
+    const CSS_PATCH: &str = ".p2r-brk{display:inline-flex;align-items:center;padding:1px 5px;border-radius:2px;font:700 10.5px/1.3 inherit;cursor:help;max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.p2r-brk.soft{background:#451a03;color:#fde68a;border:1px solid #d97706}\n.p2r-brk.hard{background:#450a0a;color:#fecaca;border:1px solid #ef4444}\n.p2r-pulse{";
+    if !js.contains(".p2r-brk{") && js.contains(CSS_ANCHOR) {
+        js = js.replacen(CSS_ANCHOR, CSS_PATCH, 1);
+    }
+
+    // 2. Propagate slot-specific `breakage` across multi-slot client-side re-ranking
+    const OPT_ANCHOR: &str = "blockers: opt.blockers || raw.blockers || [],";
+    const OPT_PATCH: &str = "blockers: opt.blockers || raw.blockers || [],\n    breakage: opt.breakage ?? raw.breakage ?? null,";
+    if !js.contains("opt.breakage") && js.contains(OPT_ANCHOR) {
+        js = js.replacen(OPT_ANCHOR, OPT_PATCH, 1);
+    }
+
+    // 3. Add compact breakage badge + tooltip helpers right before `stampInlineBadges`
+    const STAMP_FN_ANCHOR: &str = "function stampInlineBadges(items) {";
+    const STAMP_FN_PATCH: &str = r#"function breakageTooltip(b){return !b?'':[...(b.issues||[]).map(i=>(i.severity==='hard'?'✕ ':'⚠ ')+(i.detail||i.label||'')),...(b.fixes||[]).map(f=>'Fix: '+(f.label||'')+(+(f.estimated_ex||0)>0?' (~'+r1(+f.estimated_ex)+' Ex)':' (0 Ex)'))].join('\n')||b.summary||''}
+function breakageBadgeHtml(b){if(!b||(!b.summary&&!(b.issues&&b.issues.length)))return'';const s=b.summary||(b.issues||[]).map(i=>i.label).filter(Boolean).join(', ');return`<span class="p2r-brk ${b.has_hard_break?'hard':'soft'}" title="${esc(breakageTooltip(b))}">⚠ ${esc(s)}</span>`}
+function stampInlineBadges(items) {"#;
+    if !js.contains("function breakageBadgeHtml(") && js.contains(STAMP_FN_ANCHOR) {
+        js = js.replacen(STAMP_FN_ANCHOR, STAMP_FN_PATCH, 1);
+    }
+
+    // 4. Render breakage badge inline on every ranked Trade2 listing card beside KPIs
+    const INLINE_ANCHOR: &str = "${it.res_summary ? '<span class=\"p2r-res\">' + esc(it.res_summary) + '</span>' : ''}<span class=\"p2r-fresh ${fresh}\">${esc(fresh)}</span>";
+    const INLINE_PATCH: &str = "${it.res_summary ? '<span class=\"p2r-res\">' + esc(it.res_summary) + '</span>' : ''}${breakageBadgeHtml(it.breakage)}<span class=\"p2r-fresh ${fresh}\">${esc(fresh)}</span>";
+    if js.contains(INLINE_ANCHOR) {
+        js = js.replacen(INLINE_ANCHOR, INLINE_PATCH, 1);
+    }
+
+    // 5. Render breakage badge inside the floating Tier List drawer cards as well
+    const DRAWER_BLK_ANCHOR: &str = "const blkHtml = it.blockers?.length ? '<div class=\"p2r-blk\">⚠ ' + it.blockers.map(esc).join(' · ') + '</div>' : '';";
+    const DRAWER_BLK_PATCH: &str = "const brkHtml=it.breakage?'<div class=\"p2r-hi\">'+breakageBadgeHtml(it.breakage)+'</div>':'';\n    const blkHtml = it.blockers?.length ? '<div class=\"p2r-blk\">⚠ ' + it.blockers.map(esc).join(' · ') + '</div>' : '';";
+    if !js.contains("const brkHtml=") && js.contains(DRAWER_BLK_ANCHOR) {
+        js = js.replacen(DRAWER_BLK_ANCHOR, DRAWER_BLK_PATCH, 1);
+    }
+    const DRAWER_CARD_ANCHOR: &str = "${it.res_summary ? '<div class=\"p2r-hi p2r-res\">' + esc(it.res_summary) + '</div>' : ''}${hiHtml}${blkHtml}";
+    const DRAWER_CARD_PATCH: &str = "${it.res_summary ? '<div class=\"p2r-hi p2r-res\">' + esc(it.res_summary) + '</div>' : ''}${brkHtml}${hiHtml}${blkHtml}";
+    if js.contains(DRAWER_CARD_ANCHOR) {
+        js = js.replacen(DRAWER_CARD_ANCHOR, DRAWER_CARD_PATCH, 1);
+    }
+
+    js
+}
+
 fn minified_bookmarklet_template() -> &'static str {
     static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(|| minify_bookmarklet_js(TRADE_RANKER_JS_TEMPLATE))
+    CACHE.get_or_init(|| {
+        let enhanced = enhance_trade_ranker_js_v9(TRADE_RANKER_JS_TEMPLATE);
+        minify_bookmarklet_js(&enhanced)
+    })
 }
 
 fn replace_placeholders(template: &str, pairs: &[(&str, &str)]) -> String {
@@ -3053,8 +3164,10 @@ fn percent_encode_bookmarklet(js: &str) -> String {
     let mut out = Vec::with_capacity(11 + js.len() + js.len() / 2);
     out.extend_from_slice(b"javascript:");
     for &b in js.as_bytes() {
+        // RFC 3986 sub-delim `'` is valid unencoded in javascript: URLs (and HTML-escaped via
+        // `html_escape` when embedded in setup HTML), keeping the v9 bookmarklet well under 55 KiB.
         if !(0x20..0x7F).contains(&b)
-            || matches!(b, b' ' | b'"' | b'\'' | b'<' | b'>' | b'#' | b'%' | b'&' | b'\\')
+            || matches!(b, b' ' | b'"' | b'<' | b'>' | b'#' | b'%' | b'&' | b'\\')
         {
             out.push(b'%');
             out.push(HEX[(b >> 4) as usize]);
@@ -3339,6 +3452,7 @@ mod tests {
             guide_pct: None,
             highlights: Vec::new(),
             blockers: Vec::new(),
+            breakage: None,
             skills: Vec::new(),
             base_score_parts: BaseScoreParts {
                 ehp_pct: 5.0,
@@ -3690,6 +3804,7 @@ mod tests {
             guide_pct: None,
             highlights: Vec::new(),
             blockers: Vec::new(),
+            breakage: None,
             skills: Vec::new(),
             base_score_parts: BaseScoreParts {
                 ehp_pct: 0.0,
@@ -3796,7 +3911,7 @@ mod tests {
             js.contains("stopAutoWatch()"),
             "must stop Auto observer on network error"
         );
-        assert_eq!(BOOKMARKLET_VER, 8);
+        assert_eq!(BOOKMARKLET_VER, 9);
         assert!(js.contains("buildRev"), "must track build_rev across batches and Auto deltas");
         assert!(js.contains("serverDivRate"), "must restore server live rate when clearing 1 Div input");
         assert!(js.contains("live_divine_exalt_rate"), "must read live_divine_exalt_rate from /rank");
@@ -3804,6 +3919,103 @@ mod tests {
             !js.contains("jewel|abyss"),
             "countDomRuneSockets must include Abyssal sockets to match Vue JSON and Rust"
         );
+        // Wave 2 v9 breakage badge parity checks
+        assert!(js.contains(".p2r-brk.soft"), "v9 JS must include soft amber breakage badge CSS");
+        assert!(js.contains(".p2r-brk.hard"), "v9 JS must include hard red breakage badge CSS");
+        assert!(js.contains("breakageBadgeHtml"), "v9 JS must render breakage badges on Trade2 cards");
+        assert!(js.contains("breakageTooltip"), "v9 JS must render breakage fix tooltip");
+        assert!(js.contains("has_hard_break"), "v9 JS must distinguish hard vs soft breakages");
+    }
+
+    #[test]
+    fn ranked_trade_item_serializes_breakage_when_present_and_omits_when_none() {
+        use crate::types::{AutoFixOption, BreakageIssue, BuildBreakageReport};
+
+        let mut ev = SlotEvaluation {
+            slot: "Ring 1".into(),
+            decision: "analyze".into(),
+            verdict: "MIXED_UP".into(),
+            ..Default::default()
+        };
+        ev.deltas.old_dps = 10_000.0;
+        ev.deltas.new_dps = 11_500.0;
+        ev.deltas.dps_pct = 15.0;
+        ev.breakage = Some(BuildBreakageReport {
+            has_hard_break: true,
+            summary: "-24 Int, -18% Cold Res · Fix: 2× Glacial Rune (~2 Ex)".into(),
+            issues: vec![BreakageIssue {
+                kind: "attr".into(),
+                severity: "hard".into(),
+                label: "-24 Int".into(),
+                detail: "Drops Int to 76/100".into(),
+            }],
+            fixes: vec![AutoFixOption {
+                label: "2× Glacial Rune (+24% Cold Res)".into(),
+                estimated_ex: 2.0,
+                solves_all: true,
+                detail: "Socket 2 resist runes (~2 Ex)".into(),
+            }],
+        });
+
+        let cmp = ComparisonResult {
+            ok: true,
+            slots: vec![ev],
+            ..Default::default()
+        };
+        let input = TradeItemInput {
+            id: "trade_brk_1".into(),
+            name: "Gloom Band".into(),
+            base: "Ruby Ring".into(),
+            price_text: "10 Exalted Orb".into(),
+            seller: "Exile".into(),
+            age_text: "listed 5 minutes ago".into(),
+            online_status: "Instant Buyout".into(),
+            raw_text: String::new(),
+        };
+        let weights = ScoringWeights::default();
+        let ctx = RankContext {
+            focus_skill: None,
+            sort_by: "overall",
+            weights: &weights,
+            div_rate: 100.0,
+            chaos_rate: 3.0,
+        };
+        let ranked = score_trade_item(input, "", &cmp, &ctx);
+        let serialized = serde_json::to_value(&ranked).unwrap();
+        assert_eq!(serialized["breakage"]["has_hard_break"], true);
+        assert!(
+            serialized["breakage"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("-24 Int")
+        );
+        assert_eq!(serialized["breakage"]["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(serialized["breakage"]["fixes"].as_array().unwrap().len(), 1);
+
+        // Clean item without breakage omits `"breakage"` cleanly
+        let clean_cmp = ComparisonResult {
+            ok: true,
+            slots: vec![SlotEvaluation {
+                slot: "Ring 1".into(),
+                decision: "good".into(),
+                verdict: "UPGRADE".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let clean_in = TradeItemInput {
+            id: "trade_clean_1".into(),
+            name: "Clean Band".into(),
+            base: "Ruby Ring".into(),
+            price_text: "5 Exalted Orb".into(),
+            seller: "Exile".into(),
+            age_text: "listed 5 minutes ago".into(),
+            online_status: "Online".into(),
+            raw_text: String::new(),
+        };
+        let clean_ranked = score_trade_item(clean_in, "", &clean_cmp, &ctx);
+        let clean_json = serde_json::to_value(&clean_ranked).unwrap();
+        assert!(clean_json.get("breakage").is_none());
     }
 
     #[test]
@@ -3861,5 +4073,58 @@ mod tests {
         assert_ne!(rev_a, compute_build_rev(Some(&p2), Some(t1), "balanced"));
         assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t2), "balanced"));
         assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t1), "dps"));
+    }
+
+    #[test]
+    fn minified_v9_bookmarklet_preserves_asi_roundtrips_and_passes_js_syntax_check() {
+        // Statement block closes drop redundant newline & trailing semicolon; object literals keep ASI newline
+        let block_min = minify_bookmarklet_js("function f() { return 1; }\nfunction g() { return 2; }");
+        assert_eq!(block_min, "function f(){return 1}function g(){return 2}");
+
+        let obj_min = minify_bookmarklet_js("const a = { x: 1 }\nconst b = 2;");
+        assert_eq!(obj_min, "const a={x:1}\nconst b=2;");
+
+        let js = build_bookmarklet_js(47621, 125.0);
+        let href = percent_encode_bookmarklet(&js);
+        assert!(href.len() < 55_000, "v9 href len {} must stay < 55000", href.len());
+
+        // Round-trip percent-decode must match `js` bit-for-bit
+        let encoded_body = href.strip_prefix("javascript:").unwrap();
+        let bytes = encoded_body.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(v) = u8::from_str_radix(hex, 16)
+            {
+                decoded.push(v);
+                i += 3;
+                continue;
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        assert_eq!(String::from_utf8(decoded).unwrap(), js);
+
+        // If `node` is installed locally, verify exact minified JS parses with zero syntax errors
+        if let Ok(mut child) = std::process::Command::new("node")
+            .arg("--check")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(js.as_bytes());
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "node --check failed on minified v9 bookmarklet JS: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

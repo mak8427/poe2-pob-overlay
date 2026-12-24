@@ -3,26 +3,28 @@
 //! Operates in two modes inside the same Wayland `Layer::Overlay` HUD window:
 //! 1. **Compact (`510px`, `KeyboardMode::None`)**: instant status strip, destructive safety
 //!    guards, deterministic Whittling & Fracturing Orb odds, PoB 2 Leave-One-Mod-Out risk
-//!    ladder (Cheapest → Costliest to lose), 4-point Pre-Lock guard, and top Essences.
-//! 2. **Expanded Craft Bench (`~840px × 68%h`, auto-pinned)**: 3 sub-tabs — Mod Pool Explorer
+//!    ladder (Cheapest → Costliest to lose), ranked Top 3 Next Moves, 4-point Pre-Lock guard,
+//!    and top Essences.
+//! 2. **Expanded Craft Bench (`~840px × 68%h`, auto-pinned)**: 4 sub-tabs — Mod Pool Explorer
 //!    with filter pills & live search (`KeyboardMode::OnDemand` ONLY when focused on Pool),
-//!    Essences & Guarantees, and a 2-column Full Risk & Lock Audit.
+//!    Essences & Guarantees, 2-column Full Risk & Next-Move Audit, and 2-Tier Crafting Wallet.
 
 use crate::craft::{
-    AffixSlot, DeterministicCraftReport, EssenceGuaranteeView, EssenceTier, ModPoolKind,
-    PoolEntryView, PreLockCheckItem, ResolvedCraftMod, SafetySeverity, SafetyWarning,
+    AffixSlot, BudgetMode, DeterministicCraftReport, EssenceGuaranteeView, EssenceTier,
+    ModPoolKind, NextMoveRecommendation, PoolEntryView, PreLockCheckItem, ResolvedCraftMod,
+    SafetySeverity, SafetyWarning, WalletState, WalletValuationMode, WeightProvenance,
     WhittlingAssessment,
 };
 use crate::types::{ComparisonResult, ModRemovalDelta};
 use crate::ui::OverlayUi;
-use crate::ui::format::{clear_box, fmt_num, fmt_pct, rule, wrap_scroll_scaled};
+use crate::ui::format::{clear_box, fmt_num, fmt_pct, format_price_ex, rule, wrap_scroll_scaled};
 use crate::ui::scaling::MonitorMetrics;
 use crate::ui::tabs::{build_base_hint_strip, should_show_base_craft_hint};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
     RichTooltip, explain_base_craft_hint, explain_craft_expand_button, explain_essence_guarantee,
-    explain_fracture_odds, explain_mod_risk_row, explain_pool_entry, explain_pre_lock_item,
-    explain_safety_warning, explain_whittling_target,
+    explain_fracture_odds, explain_mod_risk_row, explain_next_craft_move, explain_pool_entry,
+    explain_pre_lock_item, explain_safety_warning, explain_wallet_mode, explain_whittling_target,
 };
 use gtk4::glib;
 use gtk4::pango::EllipsizeMode;
@@ -44,6 +46,7 @@ pub(crate) enum CraftSubTab {
     Pool,
     Essences,
     Audit,
+    Wallet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,6 +109,16 @@ impl CraftUiState {
         self.report_slot = None;
         self.loading_raw = None;
         self.loading_slot = None;
+    }
+
+    /// Bumps generation to trigger a silent background craft re-analysis (e.g. after a wallet edit)
+    /// without wiping the currently displayed Craft Bench / Wallet sub-tab.
+    pub(crate) fn start_background_refresh(&mut self, candidate_raw: &str, slot: &str) -> u64 {
+        let generation = crate::next_craft_generation();
+        self.requested_generation = generation;
+        self.loading_raw = Some(candidate_raw.to_string());
+        self.loading_slot = Some(slot.to_string());
+        generation
     }
 }
 
@@ -598,13 +611,16 @@ fn craft_section_header(title: &str, tip: RichTooltip, tips: &TooltipManager) ->
 /// Renders the `⚒ Craft` tab body (Loading state, Compact Mode 1, or Expanded Craft Bench Mode 2).
 ///
 /// Returns `has_editable_entries` — strictly `true` ONLY when a report is loaded AND
-/// `expanded && sub_tab == CraftSubTab::Pool`, keeping Compact mode at `KeyboardMode::None`.
+/// `expanded && sub_tab == CraftSubTab::Pool`, keeping Compact mode and Wallet at `KeyboardMode::None`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_craft_body(
     body: &GtkBox,
     res: &ComparisonResult,
     slot_name: &str,
     ui: OverlayUi,
     craft_state: Rc<RefCell<CraftUiState>>,
+    wallet_state: Rc<RefCell<WalletState>>,
+    divine_ex_rate: f64,
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) -> bool {
@@ -618,6 +634,7 @@ pub(crate) fn build_craft_body(
             st.report_for(&res.candidate_raw, slot_name),
         )
     };
+    let wallet_snap = wallet_state.borrow().clone();
 
     // ── Loading State ──
     let Some(report) = report_opt else {
@@ -665,6 +682,8 @@ pub(crate) fn build_craft_body(
         sub_tab,
         pool_filter,
         &search_query,
+        &wallet_snap,
+        divine_ex_rate,
         ui,
         craft_state,
         tips,
@@ -1201,6 +1220,11 @@ fn build_compact_craft_view(
     // 4. Exact PoB Mod Risk Ladder (Cheapest -> Costliest to Lose)
     build_mod_risk_ladder(&inner, report, false, tips);
 
+    // 4b. Ranked Top 3 Next Crafting Moves + Weight Provenance Badge
+    if !report.next_moves.is_empty() {
+        build_next_moves_section(&inner, &report.next_moves, report.weight_provenance, 3, tips);
+    }
+
     // 5. Pre-Sanctify / Pre-Vaal 4-Point Guard
     build_pre_lock_guard(&inner, &report.pre_lock_checklist, false, tips);
 
@@ -1254,6 +1278,8 @@ fn build_expanded_craft_bench(
     sub_tab: CraftSubTab,
     pool_filter: CraftPoolFilter,
     search_query: &str,
+    wallet: &WalletState,
+    divine_ex_rate: f64,
     ui: OverlayUi,
     craft_state: Rc<RefCell<CraftUiState>>,
     tips: &TooltipManager,
@@ -1278,8 +1304,13 @@ fn build_expanded_craft_bench(
         ),
         (
             CraftSubTab::Audit,
-            "3. Whittling & Risk Audit".to_string(),
-            "Full 2-column crafting audit: exact PoB 2 mod-removal deltas, Safety Guards, Pre-Lock checks, Sinistral/Dextral Whittling, Fracture odds, and iLv breakpoints.",
+            "3. Audit".to_string(),
+            "Full 2-column crafting audit: Top 5 Next Moves, exact PoB 2 mod-removal deltas, Safety Guards, Pre-Lock checks, Sinistral/Dextral Whittling, Fracture odds, and iLv breakpoints.",
+        ),
+        (
+            CraftSubTab::Wallet,
+            format!("4. Wallet ({})", wallet.owned.len()),
+            "Configure Trade Liquid budget vs SSF Owned-Only mode, Opportunity Cost vs Owned=Free valuation, and manage currency stacks passively captured via Ctrl+C in stash.",
         ),
     ];
 
@@ -1351,6 +1382,7 @@ fn build_expanded_craft_bench(
         ),
         CraftSubTab::Essences => build_essences_subtab(body, &report, tips, scroll_max_h),
         CraftSubTab::Audit => build_audit_subtab(body, &report, tips, scroll_max_h),
+        CraftSubTab::Wallet => build_wallet_subtab(body, wallet, divine_ex_rate, ui, tips, scroll_max_h),
     }
 }
 
@@ -1784,8 +1816,11 @@ fn build_audit_subtab(
     build_mod_risk_ladder(&left, report, true, tips);
     build_pre_lock_guard(&left, &report.pre_lock_checklist, true, tips);
 
-    // ── Right Column: Whittling + Sinistral/Dextral + Fracture + Base iLvl Breakpoints ──
+    // ── Right Column: Top 5 Next Moves + Whittling + Sinistral/Dextral + Fracture + Base iLvl Breakpoints ──
     let right = GtkBox::new(Orientation::Vertical, 4);
+    if !report.next_moves.is_empty() {
+        build_next_moves_section(&right, &report.next_moves, report.weight_provenance, 5, tips);
+    }
     right.append(&craft_section_header(
         "WHITTLING & ERASURE TARGETS",
         RichTooltip::new(
@@ -1880,6 +1915,498 @@ fn build_audit_subtab(
     wrap_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
 }
 
+fn provenance_ui_meta(prov: WeightProvenance) -> (&'static str, &'static str, &'static str) {
+    match prov {
+        WeightProvenance::Deterministic => ("Det", "det", "det"),
+        WeightProvenance::CalibratedEst => ("Cal Est.", "cal", "cal"),
+        WeightProvenance::UnweightedRange => ("Range Est.", "est", "est"),
+    }
+}
+
+fn build_next_moves_section(
+    container: &GtkBox,
+    moves: &[NextMoveRecommendation],
+    overall_prov: WeightProvenance,
+    limit: usize,
+    tips: &TooltipManager,
+) {
+    let shown: Vec<&NextMoveRecommendation> = moves.iter().take(limit).collect();
+    if shown.is_empty() {
+        return;
+    }
+
+    let hdr_row = GtkBox::new(Orientation::Horizontal, 6);
+    hdr_row.set_margin_top(2);
+    let hdr = craft_section_header(
+        "TOP NEXT MOVES",
+        RichTooltip::new(
+            "Top Next Crafting Moves",
+            "mechanic",
+            "Legal PoE 2 1.0 crafting steps ranked by expected build value per Exalt using your live PoB 2 sensitivities, Alva market prices, and Crafting Wallet.",
+        )
+        .keywords(&[
+            "craft_weights_provenance",
+            "craft_wallet",
+            "whittling",
+            "fracturing_orb",
+        ]),
+        tips,
+    );
+    hdr.set_hexpand(true);
+    hdr_row.append(&hdr);
+
+    let (prov_lbl, prov_cls, _) = provenance_ui_meta(overall_prov);
+    let prov_pill = Label::new(Some(prov_lbl));
+    prov_pill.add_css_class("prov-pill");
+    prov_pill.add_css_class(prov_cls);
+    prov_pill.set_valign(Align::Center);
+    tips.attach(
+        &prov_pill,
+        RichTooltip::new(
+            format!("Weight Provenance: {}", overall_prov.badge_label()),
+            "mechanic",
+            overall_prov.tooltip(),
+        )
+        .badge(prov_lbl)
+        .keywords(&["craft_weights_provenance"]),
+    );
+    hdr_row.append(&prov_pill);
+    container.append(&hdr_row);
+
+    let list = GtkBox::new(Orientation::Vertical, 2);
+    for mv in shown {
+        let row = GtkBox::new(Orientation::Vertical, 1);
+        row.add_css_class("craft-move-row");
+
+        let top = GtkBox::new(Orientation::Horizontal, 5);
+        let act_l = Label::new(Some(&mv.action_label));
+        act_l.set_xalign(0.0);
+        act_l.set_hexpand(true);
+        act_l.set_ellipsize(EllipsizeMode::End);
+        act_l.set_max_width_chars(28);
+        act_l.add_css_class("tbl-new");
+        top.append(&act_l);
+
+        let hit_l = Label::new(Some(&mv.hit_label));
+        hit_l.add_css_class("diff-pos");
+        hit_l.set_valign(Align::Center);
+        top.append(&hit_l);
+
+        let (m_lbl, m_cls, m_key) = provenance_ui_meta(mv.provenance);
+        if mv.provenance != overall_prov {
+            let mp = Label::new(Some(m_lbl));
+            mp.add_css_class("prov-pill");
+            mp.add_css_class(m_cls);
+            mp.set_valign(Align::Center);
+            top.append(&mp);
+        }
+
+        let cost_l = Label::new(Some(&mv.cost_label));
+        cost_l.add_css_class("subtitle");
+        cost_l.set_valign(Align::Center);
+        top.append(&cost_l);
+
+        if mv.owned_all {
+            let own_l = Label::new(Some("✓"));
+            own_l.add_css_class("wallet-owned-tag");
+            own_l.set_valign(Align::Center);
+            top.append(&own_l);
+        }
+        row.append(&top);
+
+        let note_txt = match (mv.gain_note.trim(), mv.risk_note.trim()) {
+            ("", "") => String::new(),
+            (g, "") => g.to_string(),
+            ("", r) => r.to_string(),
+            (g, r) => format!("{g} · {r}"),
+        };
+        if !note_txt.is_empty() {
+            let nl = Label::new(Some(&note_txt));
+            nl.set_xalign(0.0);
+            nl.set_wrap(true);
+            nl.set_max_width_chars(56);
+            nl.add_css_class("subtitle");
+            row.append(&nl);
+        }
+
+        let action = mv.action_label.clone();
+        let hit = mv.hit_label.clone();
+        let cost_ex = mv.cost_ex;
+        let owned = mv.owned_all;
+        let gain = mv.gain_note.clone();
+        let risk = mv.risk_note.clone();
+        tips.attach_dynamic(&row, move || {
+            Some(explain_next_craft_move(
+                &action, &hit, m_key, cost_ex, owned, &gain, &risk,
+            ))
+        });
+        list.append(&row);
+    }
+    container.append(&list);
+}
+
+fn wallet_mode_tip_key(mode: BudgetMode) -> &'static str {
+    match mode {
+        BudgetMode::TradeLiquid => "liquid",
+        BudgetMode::SsfOwnedOnly => "owned",
+    }
+}
+
+fn wallet_valuation_tip_key(val: WalletValuationMode) -> &'static str {
+    match val {
+        WalletValuationMode::OpportunityCost => "market",
+        WalletValuationMode::OwnedFree => "sunk",
+    }
+}
+
+pub(crate) fn budget_preset_matches(active: Option<f64>, preset: Option<f64>) -> bool {
+    match (active, preset) {
+        (None, None) => true,
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => (a - b).abs() <= 1.5,
+        _ => false,
+    }
+}
+
+pub(crate) fn format_wallet_currency_name(canon_lower: &str) -> String {
+    canon_lower
+        .split_whitespace()
+        .enumerate()
+        .map(|(i, word)| {
+            if i > 0 && matches!(word, "of" | "the" | "and" | "to") {
+                word.to_string()
+            } else {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn wallet_currency_importance(canon_lower: &str) -> u8 {
+    if canon_lower.contains("mirror")
+        || canon_lower.contains("fracturing")
+        || canon_lower.contains("divine")
+        || canon_lower.contains("whittling")
+        || canon_lower.contains("perfect ")
+        || canon_lower.contains("ancient ")
+        || canon_lower.contains("concentrated liquid")
+        || canon_lower.starts_with("omen of sinistral")
+        || canon_lower.starts_with("omen of dextral")
+        || canon_lower.starts_with("omen of greater")
+        || canon_lower.starts_with("omen of abyssal")
+    {
+        0
+    } else if canon_lower.contains("greater ")
+        || canon_lower.contains("annulment")
+        || canon_lower.contains("chaos orb")
+        || canon_lower.contains("preserved ")
+        || canon_lower.starts_with("omen of ")
+        || canon_lower.contains("liquid ")
+        || canon_lower.starts_with("distilled ")
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// Sorts owned wallet stacks by crafting tier importance, then count descending, then name.
+pub(crate) fn sort_wallet_stacks(wallet: &WalletState) -> Vec<(String, String, u32)> {
+    let mut rows: Vec<(String, String, u32)> = wallet
+        .owned
+        .iter()
+        .filter(|(_, qty)| **qty > 0)
+        .map(|(canon, &qty)| (canon.clone(), format_wallet_currency_name(canon), qty))
+        .collect();
+    rows.sort_by(|a, b| {
+        wallet_currency_importance(&a.0)
+            .cmp(&wallet_currency_importance(&b.0))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    rows
+}
+
+/// Sub-tab 4: 2-Tier Crafting Wallet (`Trade Liquid` / `SSF Owned Only`, Valuation, Presets, Stash Stacks).
+/// Zero text inputs — strictly `KeyboardMode::None` on Wayland!
+fn build_wallet_subtab(
+    body: &GtkBox,
+    wallet: &WalletState,
+    divine_ex_rate: f64,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let div_rate = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
+        divine_ex_rate
+    } else {
+        100.0
+    };
+    let inner = GtkBox::new(Orientation::Vertical, 6);
+    let owned_count = wallet.owned.len();
+
+    // 1. Wallet Policy Card (Mode + Valuation + Budget Presets)
+    let policy = GtkBox::new(Orientation::Vertical, 5);
+    policy.add_css_class("craft-strip");
+    policy.add_css_class("gold");
+
+    let mode_lbl = match wallet.mode {
+        BudgetMode::TradeLiquid => "Trade Liquid",
+        BudgetMode::SsfOwnedOnly => "SSF Owned Only",
+    };
+    let val_lbl = match wallet.valuation {
+        WalletValuationMode::OpportunityCost => "Opportunity Cost",
+        WalletValuationMode::OwnedFree => "Owned = Free",
+    };
+    let budget_lbl = match wallet.budget_ex {
+        Some(b) if b.is_finite() && b > 0.0 => format_price_ex(b, div_rate),
+        _ => "Uncapped".to_string(),
+    };
+    let summary_l = Label::new(Some(&format!(
+        "Wallet ({}) · {mode_lbl} · {val_lbl} · Cap: {budget_lbl} · {owned_count} stacks",
+        if wallet.league.is_empty() {
+            "Standard"
+        } else {
+            wallet.league.as_str()
+        }
+    )));
+    summary_l.set_xalign(0.0);
+    summary_l.set_wrap(true);
+    summary_l.add_css_class("tbl-new");
+    tips.attach(
+        &summary_l,
+        explain_wallet_mode(
+            wallet_mode_tip_key(wallet.mode),
+            wallet_valuation_tip_key(wallet.valuation),
+            wallet.budget_ex,
+            owned_count,
+        ),
+    );
+    policy.append(&summary_l);
+
+    // Mode pills row
+    let mode_row = GtkBox::new(Orientation::Horizontal, 5);
+    let ml = Label::new(Some("MODE"));
+    ml.add_css_class("tbl-hdr");
+    ml.set_valign(Align::Center);
+    ml.set_width_chars(10);
+    ml.set_xalign(0.0);
+    mode_row.append(&ml);
+
+    for (target_mode, label) in [
+        (BudgetMode::TradeLiquid, "Trade Liquid"),
+        (BudgetMode::SsfOwnedOnly, "SSF Owned Only"),
+    ] {
+        let btn = Button::with_label(label);
+        btn.add_css_class("wallet-pill");
+        if wallet.mode == target_mode {
+            btn.add_css_class("active");
+        }
+        tips.attach(
+            &btn,
+            explain_wallet_mode(
+                wallet_mode_tip_key(target_mode),
+                wallet_valuation_tip_key(wallet.valuation),
+                wallet.budget_ex,
+                owned_count,
+            ),
+        );
+        let ui_c = ui.clone();
+        let val = wallet.valuation;
+        let b_ex = wallet.budget_ex;
+        btn.connect_clicked(move |_| ui_c.request_update_wallet(target_mode, val, b_ex));
+        mode_row.append(&btn);
+    }
+    policy.append(&mode_row);
+
+    // Valuation pills row
+    let val_row = GtkBox::new(Orientation::Horizontal, 5);
+    let vl = Label::new(Some("VALUATION"));
+    vl.add_css_class("tbl-hdr");
+    vl.set_valign(Align::Center);
+    vl.set_width_chars(10);
+    vl.set_xalign(0.0);
+    val_row.append(&vl);
+
+    for (target_val, label) in [
+        (WalletValuationMode::OpportunityCost, "Opportunity Cost"),
+        (WalletValuationMode::OwnedFree, "Owned = Free"),
+    ] {
+        let btn = Button::with_label(label);
+        btn.add_css_class("wallet-pill");
+        if wallet.valuation == target_val {
+            btn.add_css_class("active");
+        }
+        tips.attach(
+            &btn,
+            explain_wallet_mode(
+                wallet_mode_tip_key(wallet.mode),
+                wallet_valuation_tip_key(target_val),
+                wallet.budget_ex,
+                owned_count,
+            ),
+        );
+        let ui_c = ui.clone();
+        let mode = wallet.mode;
+        let b_ex = wallet.budget_ex;
+        btn.connect_clicked(move |_| ui_c.request_update_wallet(mode, target_val, b_ex));
+        val_row.append(&btn);
+    }
+    policy.append(&val_row);
+
+    // Budget presets row (when TradeLiquid)
+    if wallet.mode == BudgetMode::TradeLiquid {
+        let bud_row = GtkBox::new(Orientation::Horizontal, 5);
+        let bl = Label::new(Some("BUDGET CAP"));
+        bl.add_css_class("tbl-hdr");
+        bl.set_valign(Align::Center);
+        bl.set_width_chars(10);
+        bl.set_xalign(0.0);
+        bud_row.append(&bl);
+
+        let presets = WalletState::budget_presets(div_rate);
+        let flow = FlowBox::new();
+        flow.add_css_class("stage-flow");
+        flow.set_selection_mode(SelectionMode::None);
+        flow.set_homogeneous(false);
+        flow.set_row_spacing(4);
+        flow.set_column_spacing(4);
+        flow.set_min_children_per_line(1);
+        flow.set_max_children_per_line(6);
+        flow.set_hexpand(true);
+
+        for (label, preset_ex) in presets {
+            let btn = Button::with_label(label);
+            btn.add_css_class("wallet-pill");
+            if budget_preset_matches(wallet.budget_ex, preset_ex) {
+                btn.add_css_class("active");
+            }
+            tips.attach(
+                &btn,
+                explain_wallet_mode(
+                    wallet_mode_tip_key(wallet.mode),
+                    wallet_valuation_tip_key(wallet.valuation),
+                    preset_ex,
+                    owned_count,
+                ),
+            );
+            let ui_c = ui.clone();
+            let mode = wallet.mode;
+            let val = wallet.valuation;
+            btn.connect_clicked(move |_| ui_c.request_update_wallet(mode, val, preset_ex));
+            flow.insert(&btn, -1);
+            if let Some(fc) = btn.parent() {
+                fc.set_focusable(false);
+            }
+        }
+        bud_row.append(&flow);
+        policy.append(&bud_row);
+    }
+    inner.append(&policy);
+
+    // 2. Captured Stash Stacks section
+    inner.append(&craft_section_header(
+        &format!("CAPTURED STASH STACKS ({owned_count})"),
+        explain_wallet_mode(
+            wallet_mode_tip_key(wallet.mode),
+            wallet_valuation_tip_key(wallet.valuation),
+            wallet.budget_ex,
+            owned_count,
+        ),
+        tips,
+    ));
+
+    let tip_l = Label::new(Some(
+        "Hover any orb, omen, essence, or bone stack in stash and press Ctrl+C to sync counts automatically.",
+    ));
+    tip_l.set_xalign(0.0);
+    tip_l.set_wrap(true);
+    tip_l.set_max_width_chars(90);
+    tip_l.add_css_class("subtitle");
+    inner.append(&tip_l);
+
+    let stacks = sort_wallet_stacks(wallet);
+    if stacks.is_empty() {
+        let empty = GtkBox::new(Orientation::Vertical, 2);
+        empty.add_css_class("craft-strip");
+        let el = Label::new(Some(
+            "No stash currency stacks recorded yet for this league. Press Ctrl+C on your Exalted Orbs, Omens, Essences, or Abyssal Bones in stash to populate.",
+        ));
+        el.set_xalign(0.0);
+        el.set_wrap(true);
+        el.set_max_width_chars(88);
+        el.add_css_class("advice-text");
+        empty.append(&el);
+        inner.append(&empty);
+    } else {
+        let list = GtkBox::new(Orientation::Vertical, 2);
+        for (_canon, display, qty) in stacks {
+            let row = GtkBox::new(Orientation::Horizontal, 6);
+            row.add_css_class("craft-pool-row");
+
+            let name_l = Label::new(Some(&display));
+            name_l.set_xalign(0.0);
+            name_l.set_hexpand(true);
+            name_l.set_ellipsize(EllipsizeMode::End);
+            name_l.set_max_width_chars(44);
+            name_l.add_css_class("advice-text");
+            row.append(&name_l);
+
+            let qty_l = Label::new(Some(&format!("×{qty}")));
+            qty_l.add_css_class("wallet-owned-tag");
+            qty_l.set_valign(Align::Center);
+            row.append(&qty_l);
+
+            let minus_btn = Button::with_label("−1");
+            minus_btn.add_css_class("wallet-pill");
+            minus_btn.set_valign(Align::Center);
+            tips.attach(
+                &minus_btn,
+                RichTooltip::new(
+                    format!("Deduct 1× {display}"),
+                    "control",
+                    "Decrements your tracked stack by 1 after clicking an orb, Omen, Essence, or Bone mid-craft.",
+                )
+                .keywords(&["craft_wallet"]),
+            );
+            {
+                let ui_c = ui.clone();
+                let nm = display.clone();
+                minus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), -1));
+            }
+            row.append(&minus_btn);
+
+            let plus_btn = Button::with_label("+1");
+            plus_btn.add_css_class("wallet-pill");
+            plus_btn.set_valign(Align::Center);
+            tips.attach(
+                &plus_btn,
+                RichTooltip::new(
+                    format!("Add 1× {display}"),
+                    "control",
+                    "Increments your tracked stack by 1.",
+                )
+                .keywords(&["craft_wallet"]),
+            );
+            {
+                let ui_c = ui.clone();
+                let nm = display.clone();
+                plus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), 1));
+            }
+            row.append(&plus_btn);
+
+            list.append(&row);
+        }
+        inner.append(&list);
+    }
+
+    wrap_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1972,6 +2499,8 @@ mod tests {
             suffix_pool: Vec::new(),
             bloodmarked_pool: Vec::new(),
             mod_removal_risks: risks,
+            next_moves: Vec::new(),
+            weight_provenance: crate::craft::WeightProvenance::Deterministic,
         }
     }
 
@@ -2222,6 +2751,42 @@ mod tests {
         assert!(!craft_has_editable_entries(true, CraftSubTab::Pool, false));
         assert!(!craft_has_editable_entries(true, CraftSubTab::Essences, true));
         assert!(!craft_has_editable_entries(true, CraftSubTab::Audit, true));
+        assert!(!craft_has_editable_entries(true, CraftSubTab::Wallet, true));
+        assert!(!craft_has_editable_entries(false, CraftSubTab::Wallet, true));
+    }
+
+    #[test]
+    fn wallet_stack_sorting_title_casing_and_preset_matching() {
+        let mut w = WalletState::new("Standard");
+        w.add_to_stack("Exalted Orb", 120);
+        w.add_to_stack("Omen of Whittling", 2);
+        w.add_to_stack("Greater Exalted Orb", 14);
+        w.add_to_stack("Divine Orb", 6);
+        w.add_to_stack("Orb of Annulment", 9);
+
+        let sorted = sort_wallet_stacks(&w);
+        assert_eq!(sorted.len(), 5);
+        // Tier 0 high-impact first (Divine 6 > Whittling 2), then Tier 1 (Greater Exalt 14 > Annul 9), then Tier 2 (Exalt 120)
+        assert_eq!(sorted[0].1, "Divine Orb");
+        assert_eq!(sorted[1].1, "Omen of Whittling");
+        assert_eq!(sorted[2].1, "Greater Exalted Orb");
+        assert_eq!(sorted[3].1, "Orb of Annulment");
+        assert_eq!(sorted[4].1, "Exalted Orb");
+
+        assert_eq!(
+            format_wallet_currency_name("omen of sinistral exaltation"),
+            "Omen of Sinistral Exaltation"
+        );
+        assert_eq!(
+            format_wallet_currency_name("essence of the abyss"),
+            "Essence of the Abyss"
+        );
+
+        assert!(budget_preset_matches(None, None));
+        assert!(!budget_preset_matches(Some(100.0), None));
+        assert!(budget_preset_matches(Some(300.0), Some(300.0)));
+        assert!(budget_preset_matches(Some(301.0), Some(300.0)));
+        assert!(!budget_preset_matches(Some(500.0), Some(300.0)));
     }
 
     #[test]

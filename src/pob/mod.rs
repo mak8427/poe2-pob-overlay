@@ -1,8 +1,11 @@
 pub mod archetypes;
+pub mod breakage;
 mod bridge;
+pub mod build_doctor;
 mod item_parse;
 mod scoring;
 pub mod tiering;
+pub mod trade_gen;
 pub mod waystone;
 
 pub use item_parse::{is_poe_item, normalize_item_potential_for_level, parse_item_header};
@@ -73,6 +76,10 @@ pub struct PobEngine {
     // Build archetype & combo analysis cache
     archetype_input: archetypes::BuildDetectionInput,
     cached_archetype_report: Option<archetypes::BuildArchetypeReport>,
+    allocated_notable_names: HashSet<String>,
+    main_gem_info: Option<(String, i64, i64)>,
+    cached_breakage_economy:
+        Option<(String, Instant, Arc<crate::price::economy::EconomySnapshot>)>,
     // Guide state
     loaded_guide_src: Option<String>,
     parsed_guide: Option<ParsedGuide>,
@@ -144,6 +151,9 @@ impl PobEngine {
             rotation_overrides: HashMap::new(),
             archetype_input: archetypes::BuildDetectionInput::default(),
             cached_archetype_report: None,
+            allocated_notable_names: HashSet::new(),
+            main_gem_info: None,
+            cached_breakage_economy: None,
             loaded_guide_src: None,
             parsed_guide: None,
             guide_meta_resolved: false,
@@ -494,12 +504,19 @@ impl PobEngine {
         }
         let mut gem_names = HashSet::new();
         let mut gem_ids = HashSet::new();
+        let mut main_gem_info: Option<(String, i64, i64)> = None;
+        let mut fallback_active_gem: Option<(String, i64, i64)> = None;
         if let Some(groups) = snap.get("skills").and_then(|v| v.as_array()) {
             for grp in groups {
                 // Skip disabled skill groups so unequipped/disabled skills aren't ticked in Guide
                 if grp.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
                     continue;
                 }
+                let grp_idx = grp.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+                let is_main_grp = grp.get("isMain").and_then(|v| v.as_bool()).unwrap_or(
+                    grp_idx == self.character.main_socket_group
+                        && self.character.main_socket_group > 0,
+                );
                 if let Some(gems) = grp.get("gems").and_then(|v| v.as_array()) {
                     for g in gems {
                         if g.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
@@ -509,6 +526,22 @@ impl PobEngine {
                             && !n.is_empty()
                         {
                             gem_names.insert(n.to_lowercase());
+                            let is_sup = g
+                                .get("isSupport")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if !is_sup {
+                                let lvl = g.get("level").and_then(|v| v.as_i64()).unwrap_or(1);
+                                let qual = g.get("quality").and_then(|v| v.as_i64()).unwrap_or(0);
+                                if is_main_grp && main_gem_info.is_none() {
+                                    main_gem_info = Some((n.to_string(), lvl, qual));
+                                } else if fallback_active_gem
+                                    .as_ref()
+                                    .is_none_or(|(_, bl, _)| lvl > *bl)
+                                {
+                                    fallback_active_gem = Some((n.to_string(), lvl, qual));
+                                }
+                            }
                         }
                         if let Some(id) = g.get("gemId").and_then(|v| v.as_str())
                             && !id.is_empty()
@@ -519,6 +552,7 @@ impl PobEngine {
                 }
             }
         }
+        self.main_gem_info = main_gem_info.or(fallback_active_gem);
         self.equipped_items.clear();
         if let Some(items_obj) = snap.get("items").and_then(|v| v.as_object()) {
             for (sname, info) in items_obj {
@@ -558,9 +592,129 @@ impl PobEngine {
             equipped_gem_ids_lower: gem_ids,
         };
         self.update_archetype_from_snapshot(&snap);
+        self.refresh_allocated_notable_names();
         self.refresh_profile_metrics();
         self.rebuild_guide_progress_cache();
         Ok(())
+    }
+
+    fn refresh_allocated_notable_names(&mut self) {
+        self.allocated_notable_names.clear();
+        for ks in &self.archetype_input.allocated_keystones {
+            let low = ks.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                self.allocated_notable_names.insert(low);
+            }
+        }
+        if self.snapshot.allocated_node_ids.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = self.snapshot.allocated_node_ids.iter().copied().collect();
+        if let Ok(meta) = self.rpc(
+            "resolve_guide_metadata",
+            json!({ "nodeIds": ids, "gemIds": [] }),
+        ) && let Some(nmap) = meta.get("nodes").and_then(|v| v.as_object())
+        {
+            for v in nmap.values() {
+                let ntype = v.get("nodeType").and_then(|x| x.as_str()).unwrap_or("");
+                if matches!(ntype, "Notable" | "Keystone" | "Ascendancy")
+                    && let Some(name) = v.get("name").and_then(|x| x.as_str())
+                {
+                    let low = name.trim().to_ascii_lowercase();
+                    if !low.is_empty() {
+                        self.allocated_notable_names.insert(low);
+                    }
+                }
+            }
+        }
+    }
+
+    fn breakage_economy_snapshot(&mut self) -> Option<Arc<crate::price::economy::EconomySnapshot>> {
+        #[cfg(test)]
+        if self.skip_config_reload {
+            return self
+                .cached_breakage_economy
+                .as_ref()
+                .map(|(_, _, s)| Arc::clone(s));
+        }
+        let league = if !self.character.last_league.trim().is_empty() {
+            self.character.last_league.trim().to_string()
+        } else if let Some(cfg_l) = self
+            .config
+            .price
+            .league
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            cfg_l.to_string()
+        } else {
+            crate::price::economy::load_cached_detected_league()
+                .unwrap_or_else(|| "Standard".to_string())
+        };
+        if let Some((ref cached_l, ts, ref snap)) = self.cached_breakage_economy
+            && cached_l.eq_ignore_ascii_case(&league)
+            && ts.elapsed() < std::time::Duration::from_secs(60)
+        {
+            return Some(Arc::clone(snap));
+        }
+        let loaded = crate::price::economy::load_cached_economy(&league).map(|(s, _)| Arc::new(s));
+        if let Some(ref snap) = loaded {
+            self.cached_breakage_economy = Some((league, Instant::now(), Arc::clone(snap)));
+        }
+        loaded
+    }
+
+    fn cached_breakage_economy_ref(&self) -> Option<&crate::price::economy::EconomySnapshot> {
+        self.cached_breakage_economy.as_ref().map(|(_, _, s)| s.as_ref())
+    }
+
+    /// Runs the pure-Rust (`< 5 ms`, zero Lua calls) live PoB 2 Build Doctor, Upgrade ROI
+    /// advisor, Liquid Emotion Amulet Anoint optimizer, and per-slot Weighted-Sum Trade2 generator.
+    #[allow(dead_code)]
+    pub fn build_doctor_report(
+        &self,
+        economy: Option<&crate::price::economy::EconomySnapshot>,
+        craft_pool: Option<&crate::craft::CraftPool>,
+        league: &str,
+    ) -> BuildDoctorReport {
+        let mut alloc_notables = self.allocated_notable_names.clone();
+        for ks in &self.archetype_input.allocated_keystones {
+            let low = ks.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                alloc_notables.insert(low);
+            }
+        }
+        for (&nid, meta) in &self.guide_node_meta {
+            if self.snapshot.allocated_node_ids.contains(&nid) {
+                let low = meta.name.trim().to_ascii_lowercase();
+                if !low.is_empty() {
+                    alloc_notables.insert(low);
+                }
+            }
+        }
+        let (main_gem_name, main_gem_level, main_gem_quality) = match self.main_gem_info.as_ref() {
+            Some((name, lvl, qual)) => (Some(name.as_str()), Some(*lvl), Some(*qual)),
+            None => (None, None, None),
+        };
+        let build_name = self.active_build_name();
+        build_doctor::build_doctor_report(&build_doctor::BuildDoctorInput {
+            build_name: &build_name,
+            character: &self.character,
+            base_stats: &self.last_base_stats,
+            sensitivities: &self.stat_sensitivities,
+            slot_leverage: &self.slot_leverage,
+            equipped_items: &self.equipped_items,
+            allocated_node_count: self.snapshot.allocated_node_ids.len(),
+            allocated_notable_names: &alloc_notables,
+            archetype_input: &self.archetype_input,
+            main_gem_name,
+            main_gem_level,
+            main_gem_quality,
+            economy: economy.or_else(|| self.cached_breakage_economy_ref()),
+            craft_pool,
+            league,
+        })
     }
 
     pub(crate) fn update_archetype_from_snapshot(&mut self, snap: &Value) {
@@ -1391,6 +1545,11 @@ impl PobEngine {
             tr.potential_tier_label = prev_pot_label;
             updated.tier_report = Some(tr);
             updated.upgrade_focus = prev_focus;
+            updated.breakage = breakage::analyze_slot_breakage(
+                &updated,
+                eff_base_stats,
+                self.cached_breakage_economy_ref(),
+            );
             *eval = updated;
         }
 
@@ -2490,6 +2649,7 @@ impl PobEngine {
         let atlas = archetypes::BuildArchetypeAtlas::embedded();
         let parsed_demand = archetypes::ParsedDemandItem::from_clipboard(item_text);
         let item_demand = atlas.match_item_to_archetypes(&parsed_demand);
+        let breakage_econ = self.breakage_economy_snapshot();
 
         let mut slots = Vec::with_capacity(comps.len());
         for comp in comps {
@@ -2672,6 +2832,11 @@ impl PobEngine {
                 Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
+            eval.breakage = breakage::analyze_slot_breakage(
+                &eval,
+                slot_base_stats,
+                breakage_econ.as_deref(),
+            );
             if let Some(sb) = comp_base_stats_owned {
                 eval.slot_base_stats = sb;
             }
@@ -3177,6 +3342,9 @@ mod tests {
             rotation_overrides: HashMap::new(),
             archetype_input: archetypes::BuildDetectionInput::default(),
             cached_archetype_report: None,
+            allocated_notable_names: HashSet::new(),
+            main_gem_info: None,
+            cached_breakage_economy: None,
             loaded_guide_src: None,
             parsed_guide: None,
             guide_meta_resolved: false,
@@ -4376,5 +4544,59 @@ Item Level: 78
 
         let _ = fs::remove_dir_all(&pob_root);
         let _ = fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn engine_build_doctor_and_stage_reeval_wire_breakage_and_anoints() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/CI Spark.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.character.level = 86;
+        eng.character.class_name = "Witch".to_string();
+        eng.character.ascend_class_name = Some("Stormweaver".to_string());
+        eng.last_base_stats.insert("Life".into(), 1.0);
+        eng.last_base_stats.insert("EnergyShield".into(), 5800.0);
+        eng.last_base_stats.insert("StunThreshold".into(), 1.0);
+        eng.last_base_stats.insert("AilmentThreshold".into(), 1.0);
+        eng.last_base_stats.insert("FireResist".into(), 75.0);
+        eng.last_base_stats.insert("ColdResist".into(), 75.0);
+        eng.last_base_stats.insert("LightningResist".into(), 75.0);
+        eng.last_base_stats.insert("ChaosResist".into(), 100.0);
+        eng.last_base_stats.insert("Int".into(), 140.0);
+        eng.last_base_stats.insert("ReqInt".into(), 130.0);
+        eng.main_gem_info = Some(("Spark".to_string(), 19, 12));
+        eng.archetype_input
+            .allocated_keystones
+            .push("Chaos Inoculation".to_string());
+
+        let doc = eng.build_doctor_report(None, None, "Standard");
+        assert!(doc.character_summary.contains("CI Spark"));
+        assert!(doc.findings.iter().any(|f| f.category == "stun_freeze"));
+        assert!(doc.upgrade_roi.iter().any(|u| u.category == "gem" && u.title.contains("Spark")));
+        assert!(!doc.weighted_trade_links.is_empty());
+
+        // Reevaluating a ComparisonResult populates eval.breakage cleanly without Lua
+        let mut new_stats = eng.last_base_stats.clone();
+        new_stats.insert("Int".into(), 110.0);
+        new_stats.insert("ColdResist".into(), 58.0);
+        let mut cmp = ComparisonResult {
+            ok: true,
+            base_stats: eng.last_base_stats.clone(),
+            slots: vec![SlotEvaluation {
+                slot: "Ring 1".into(),
+                new_stats,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        eng.reevaluate_comparison_for_stage(&mut cmp);
+        let brk = cmp.slots[0]
+            .breakage
+            .as_ref()
+            .expect("reevaluate_comparison_for_stage must populate breakage");
+        assert!(brk.has_hard_break);
+        assert!(brk.issues.iter().any(|i| i.kind == "attr" && i.label == "-20 Int"));
+        assert!(brk.issues.iter().any(|i| i.kind == "resist" && i.label == "-17% Cold Res"));
     }
 }

@@ -36,6 +36,8 @@ fn is_non_equippable_class(item_class: &str) -> bool {
         "socketable",
         "idol",
         "liquid emotion",
+        "abyssal bone",
+        "forgemark",
     ];
     NON_GEAR.iter().any(|k| contains_ascii_ci(item_class, k))
 }

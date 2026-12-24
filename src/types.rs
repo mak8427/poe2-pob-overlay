@@ -490,6 +490,121 @@ pub struct SlotEvaluation {
     /// falsely penalized.
     #[serde(default)]
     pub copied_anoint: Option<String>,
+    /// Pre-buy / pre-equip attribute, Spirit, resist, and disabled-skill breakage audit
+    /// with cheapest live-priced Rune / Soul Core / passive recovery options.
+    #[serde(default)]
+    pub breakage: Option<BuildBreakageReport>,
+}
+
+/// Single breakage caused by equipping/buying an item (attribute shortage, resist uncap,
+/// Spirit deficit, or disabled active skill).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BreakageIssue {
+    /// "attr" | "resist" | "spirit" | "skill"
+    pub kind: String,
+    /// "hard" | "soft"
+    pub severity: String,
+    pub label: String,
+    pub detail: String,
+}
+
+/// Concrete live-priced recovery option (Rune / Soul Core swap or passive travel nodes).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoFixOption {
+    pub label: String,
+    pub estimated_ex: f64,
+    pub solves_all: bool,
+    pub detail: String,
+}
+
+/// Aggregated pre-equip / pre-buy breakage report for both the in-game HUD and Firefox Trade2 cards.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildBreakageReport {
+    pub has_hard_break: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub issues: Vec<BreakageIssue>,
+    #[serde(default)]
+    pub fixes: Vec<AutoFixOption>,
+}
+
+/// Anti-snipe Ange / Merchant Tab listing guidance and cross-build meta sleeper alerts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AngeSafetyInfo {
+    pub safe_floor_ex: f64,
+    pub patient_list_ex: f64,
+    pub is_meta_sleeper: bool,
+    #[serde(default)]
+    pub sleeper_reasons: Vec<String>,
+    #[serde(default)]
+    pub fixer_callout: Option<String>,
+}
+
+/// Single diagnostic finding from the live PoB 2 Build Doctor survivability & campaign audit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DoctorFinding {
+    /// "critical" | "warn" | "good"
+    pub severity: String,
+    /// "defense" | "resists" | "stun_freeze" | "spirit" | "campaign" | "sockets"
+    pub category: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub cheapest_fix: Option<String>,
+    #[serde(default)]
+    pub fix_cost_ex: Option<f64>,
+}
+
+/// Ranked upgrade lever across gear slots, amulet anoints, gems, runes, and jewels.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpgradeRoiItem {
+    pub rank: usize,
+    /// "slot" | "anoint" | "gem" | "rune" | "jewel"
+    pub category: String,
+    pub title: String,
+    pub impact_label: String,
+    pub est_cost_ex: f64,
+    pub roi_score: f64,
+    pub detail: String,
+    #[serde(default)]
+    pub trade_url: Option<String>,
+}
+
+/// Live-priced Liquid Emotion Amulet Instill candidate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnointOption {
+    pub notable: String,
+    pub recipe: Vec<String>,
+    pub cost_ex: f64,
+    pub stats_summary: String,
+    pub already_allocated: bool,
+    pub note: String,
+}
+
+/// Pre-built PoB Weighted-Sum Trade2 shopping URL for a character slot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SlotTradeLink {
+    pub slot: String,
+    pub label: String,
+    pub trade_url: String,
+    pub top_weights_summary: String,
+    pub budget_ex: f64,
+}
+
+/// Complete live Build Doctor + Upgrade ROI + Weighted-Sum Trade2 Shopping report for `Guide ⤢`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildDoctorReport {
+    pub character_summary: String,
+    pub league: String,
+    pub divine_ex_rate: f64,
+    #[serde(default)]
+    pub findings: Vec<DoctorFinding>,
+    #[serde(default)]
+    pub upgrade_roi: Vec<UpgradeRoiItem>,
+    #[serde(default)]
+    pub anoint_options: Vec<AnointOption>,
+    #[serde(default)]
+    pub weighted_trade_links: Vec<SlotTradeLink>,
 }
 
 /// Exact Leave-One-Mod-Out PoB impact of removing a single explicit modifier from an item.
@@ -642,6 +757,8 @@ pub struct PriceEstimate {
     pub options: PriceQueryOptions,
     #[serde(default)]
     pub reforge_ev: Option<ReforgeEvInfo>,
+    #[serde(default)]
+    pub ange_safety: Option<AngeSafetyInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
