@@ -156,7 +156,87 @@ pub(crate) fn clamp_window_pos(
     (x.clamp(0, max_x), y.clamp(0, max_y))
 }
 
+/// How the active Wayland compositor translates `wl_pointer` motion coordinates while
+/// a layer-shell surface updates its margins during an active pointer button grab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayerDragCoordModel {
+    /// Compositor keeps the grab's surface origin fixed at button-press time (e.g. Niri
+    /// `ClickGrab`, Sway `seatop_down`), so `GestureDrag` `(off_x, off_y)` is always the
+    /// cumulative screen-space displacement from `start_origin`.
+    CumulativeFromGrabStart,
+    /// Compositor recomputes surface-local pointer coordinates against the live moved surface
+    /// position after each `set_margin` commit (e.g. Hyprland), so `GestureDrag` `(off_x, off_y)`
+    /// resets toward `(0, 0)` after each applied step and is added incrementally to `cur_origin`.
+    IncrementalLiveSurface,
+}
+
+pub(crate) fn detect_layer_drag_coord_model_from_env(
+    niri_socket: Option<&str>,
+    swaysock: Option<&str>,
+    hyprland_sig: Option<&str>,
+    xdg_current_desktop: Option<&str>,
+    xdg_session_desktop: Option<&str>,
+) -> LayerDragCoordModel {
+    let non_empty = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
+    if non_empty(niri_socket) || non_empty(swaysock) {
+        return LayerDragCoordModel::CumulativeFromGrabStart;
+    }
+    if non_empty(hyprland_sig) {
+        return LayerDragCoordModel::IncrementalLiveSurface;
+    }
+    for desktop in [xdg_current_desktop, xdg_session_desktop]
+        .into_iter()
+        .flatten()
+    {
+        let lower = desktop.to_ascii_lowercase();
+        if lower.contains("niri") || lower.contains("sway") {
+            return LayerDragCoordModel::CumulativeFromGrabStart;
+        }
+        if lower.contains("hyprland") {
+            return LayerDragCoordModel::IncrementalLiveSurface;
+        }
+    }
+    LayerDragCoordModel::IncrementalLiveSurface
+}
+
+pub(crate) fn detect_layer_drag_coord_model() -> LayerDragCoordModel {
+    let niri = std::env::var("NIRI_SOCKET").ok();
+    let sway = std::env::var("SWAYSOCK").ok();
+    let hypr = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    let cur_desk = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let ses_desk = std::env::var("XDG_SESSION_DESKTOP").ok();
+    detect_layer_drag_coord_model_from_env(
+        niri.as_deref(),
+        sway.as_deref(),
+        hypr.as_deref(),
+        cur_desk.as_deref(),
+        ses_desk.as_deref(),
+    )
+}
+
+/// Computes the next clamped layer-shell `(left, top)` margin during a window drag.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_layer_drag_position(
+    model: LayerDragCoordModel,
+    start_origin: (i32, i32),
+    cur_origin: (i32, i32),
+    off_x: f64,
+    off_y: f64,
+    win_w: i32,
+    win_h: i32,
+    mon: MonitorMetrics,
+) -> (i32, i32) {
+    let dx = off_x.round() as i32;
+    let dy = off_y.round() as i32;
+    let (base_x, base_y) = match model {
+        LayerDragCoordModel::CumulativeFromGrabStart => start_origin,
+        LayerDragCoordModel::IncrementalLiveSurface => cur_origin,
+    };
+    clamp_window_pos(base_x + dx, base_y + dy, win_w, win_h, mon)
+}
+
 /// Computes a new `ui.scale` from a horizontal/diagonal drag delta on the corner resize grip.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scale_from_resize_drag(
     start_scale: f64,
     start_card_width: i32,
@@ -175,6 +255,154 @@ pub(crate) fn scale_from_resize_drag(
     // Snap to 1% increments for clean display & config persistence.
     let snapped = (raw * 100.0).round() / 100.0;
     UiConfig::clamp_scale(snapped)
+}
+
+/// Which corner of the HUD window is being dragged to resize/scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl ResizeCorner {
+    pub(crate) fn cursor_name(self) -> &'static str {
+        match self {
+            Self::TopLeft | Self::BottomRight => "nwse-resize",
+            Self::TopRight | Self::BottomLeft => "nesw-resize",
+        }
+    }
+
+    pub(crate) fn anchors_right_edge(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub(crate) fn anchors_bottom_edge(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+}
+
+/// Computes a continuous, cursor-locked scale multiplier from a corner drag delta `(dx, dy)`
+/// relative to the window's starting `(start_w, start_h)`.
+///
+/// - Pure horizontal drag moves the dragged edge 1:1 with the cursor.
+/// - Pure vertical drag moves the dragged edge 1:1 with the cursor.
+/// - Diagonal drag tracks 1:1 without overshooting.
+/// - Crossing an axis (outward on one axis, inward on the other) blends continuously.
+pub(crate) fn corner_resize_ratio(
+    corner: ResizeCorner,
+    start_w: i32,
+    start_h: i32,
+    dx: f64,
+    dy: f64,
+) -> f64 {
+    let w = (start_w.max(120)) as f64;
+    let h = (start_h.max(120)) as f64;
+    let sx = if corner.anchors_right_edge() {
+        -1.0
+    } else {
+        1.0
+    };
+    let sy = if corner.anchors_bottom_edge() {
+        -1.0
+    } else {
+        1.0
+    };
+    let rx = (w + dx * sx) / w;
+    let ry = (h + dy * sy) / h;
+    let drx = rx - 1.0;
+    let dry = ry - 1.0;
+    let ratio = if drx * dry >= 0.0 {
+        if drx.abs() >= dry.abs() { rx } else { ry }
+    } else {
+        1.0 + drx + dry
+    };
+    ratio.clamp(0.25, 4.0)
+}
+
+/// Computes the exact live preview `(target_user_scale, preview_w, preview_h)` during a corner
+/// resize drag, bounded by `UiConfig::clamp_scale` and the active monitor dimensions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_corner_resize_preview(
+    corner: ResizeCorner,
+    start_user_scale: f64,
+    auto_scale: f64,
+    start_size: (i32, i32),
+    dx: f64,
+    dy: f64,
+    mon: MonitorMetrics,
+) -> (f64, i32, i32) {
+    // A saved zoom can already be beyond the effective cap on a different monitor.
+    // Start at the visible size so reversing direction responds immediately.
+    let low = UiConfig::clamp_scale(EFFECTIVE_SCALE_MIN / auto_scale);
+    let high = UiConfig::clamp_scale(EFFECTIVE_SCALE_MAX / auto_scale);
+    let start_s = UiConfig::clamp_scale(start_user_scale).clamp(low, high);
+    let sw = start_size.0.max(120);
+    let sh = start_size.1.max(120);
+    let raw_ratio = corner_resize_ratio(corner, sw, sh, dx, dy);
+    let max_fit_ratio = (((mon.width - 24).max(320)) as f64 / (sw as f64))
+        .min((((mon.height - 24).max(180)) as f64) / (sh as f64))
+        .max(0.25);
+    let min_fit_ratio = (320.0 / (sw as f64)).min(1.0);
+    let bounded_ratio = raw_ratio.clamp(min_fit_ratio.min(max_fit_ratio), max_fit_ratio);
+    let target_scale = (start_s * bounded_ratio).clamp(low, high);
+    let actual_ratio = target_scale / start_s;
+    let new_w = ((sw as f64) * actual_ratio)
+        .round()
+        .clamp(320.0, (mon.width - 24).max(320) as f64) as i32;
+    let new_h = ((sh as f64) * actual_ratio)
+        .round()
+        .clamp(120.0, (mon.height - 24).max(180) as f64) as i32;
+    (target_scale, new_w, new_h)
+}
+
+/// Computes a new `ui.scale` from a drag delta `(dx, dy)` on any of the four window corners,
+/// mirroring horizontal/vertical signs so pulling *outward* from any corner always grows the HUD.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn scale_from_corner_resize_drag(
+    corner: ResizeCorner,
+    start_scale: f64,
+    start_card_width: i32,
+    dx: f64,
+    dy: f64,
+) -> f64 {
+    let sx = if corner.anchors_right_edge() {
+        -1.0
+    } else {
+        1.0
+    };
+    let sy = if corner.anchors_bottom_edge() {
+        -1.0
+    } else {
+        1.0
+    };
+    scale_from_resize_drag(start_scale, start_card_width, dx * sx, dy * sy)
+}
+
+/// Computes the clamped top-left `(x, y)` origin that keeps the *opposite* corner of `corner`
+/// pinned on screen as the window resizes from `start_size` to `new_size`.
+pub(crate) fn anchored_origin_after_corner_resize(
+    corner: ResizeCorner,
+    start_origin: (i32, i32),
+    start_size: (i32, i32),
+    new_size: (i32, i32),
+    mon: MonitorMetrics,
+) -> (i32, i32) {
+    let (sx, sy) = start_origin;
+    let (sw, sh) = (start_size.0.max(1), start_size.1.max(1));
+    let (nw, nh) = (new_size.0.max(1), new_size.1.max(1));
+    let nx = if corner.anchors_right_edge() {
+        sx + sw - nw
+    } else {
+        sx
+    };
+    let ny = if corner.anchors_bottom_edge() {
+        sy + sh - nh
+    } else {
+        sy
+    };
+    clamp_window_pos(nx, ny, nw, nh, mon)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -384,8 +612,7 @@ fn scale_px_tokens_in_value(val: &str, scale: f64, is_font_size: bool, out: &mut
                 && bytes[i - 1] != b'_'
                 && bytes[i - 1] != b'-');
         let is_num_start = prev_ok
-            && (b.is_ascii_digit()
-                || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()));
+            && (b.is_ascii_digit() || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()));
         if is_num_start {
             let start = i;
             let neg = b == b'-';
@@ -465,7 +692,10 @@ mod tests {
             height: 1440,
         });
         assert!(s1440 > 1.20 && s1440 < 1.35, "1440p got {s1440}");
-        assert!((s1440 - s_uw).abs() < 1e-6, "ultrawide should match 1440p height scale");
+        assert!(
+            (s1440 - s_uw).abs() < 1e-6,
+            "ultrawide should match 1440p height scale"
+        );
 
         // 4K 1x logical -> ~1.85x
         let s4k = compute_monitor_auto_scale(MonitorMetrics {
@@ -479,7 +709,10 @@ mod tests {
             width: 1280,
             height: 800,
         });
-        assert!((AUTO_SCALE_MIN..0.85).contains(&s_deck), "deck got {s_deck}");
+        assert!(
+            (AUTO_SCALE_MIN..0.85).contains(&s_deck),
+            "deck got {s_deck}"
+        );
     }
 
     #[test]
@@ -510,10 +743,19 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        assert_eq!(docked_top_left("top-right", 18, 42, 510, 400, mon), (1392, 42));
+        assert_eq!(
+            docked_top_left("top-right", 18, 42, 510, 400, mon),
+            (1392, 42)
+        );
         assert_eq!(docked_top_left("top-left", 18, 42, 510, 400, mon), (18, 42));
-        assert_eq!(docked_top_left("bottom-left", 18, 42, 510, 400, mon), (18, 638));
-        assert_eq!(docked_top_left("bottom-right", 18, 42, 510, 400, mon), (1392, 638));
+        assert_eq!(
+            docked_top_left("bottom-left", 18, 42, 510, 400, mon),
+            (18, 638)
+        );
+        assert_eq!(
+            docked_top_left("bottom-right", 18, 42, 510, 400, mon),
+            (1392, 638)
+        );
 
         // Saved 4K coordinates clamp cleanly when moved onto a 1080p laptop display
         let cfg = UiConfig {
@@ -575,5 +817,251 @@ mod tests {
         assert!((down - 0.80).abs() < 0.02, "expected ~0.80 got {down}");
         let maxed = scale_from_resize_drag(2.0, 500, 5000.0, 5000.0);
         assert!((maxed - 2.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn layer_drag_model_detection_matches_compositor_grab_semantics() {
+        assert_eq!(
+            detect_layer_drag_coord_model_from_env(
+                Some("/run/user/1000/niri.sock"),
+                None,
+                None,
+                Some("niri"),
+                None,
+            ),
+            LayerDragCoordModel::CumulativeFromGrabStart
+        );
+        assert_eq!(
+            detect_layer_drag_coord_model_from_env(
+                None,
+                Some("/run/user/1000/sway-ipc.sock"),
+                None,
+                None,
+                None,
+            ),
+            LayerDragCoordModel::CumulativeFromGrabStart
+        );
+        assert_eq!(
+            detect_layer_drag_coord_model_from_env(
+                None,
+                None,
+                Some("abc123"),
+                Some("Hyprland"),
+                None,
+            ),
+            LayerDragCoordModel::IncrementalLiveSurface
+        );
+        assert_eq!(
+            detect_layer_drag_coord_model_from_env(None, None, None, Some("niri"), None),
+            LayerDragCoordModel::CumulativeFromGrabStart
+        );
+        assert_eq!(
+            detect_layer_drag_coord_model_from_env(None, None, None, Some("KDE"), None),
+            LayerDragCoordModel::IncrementalLiveSurface
+        );
+    }
+
+    #[test]
+    fn cumulative_layer_drag_tracks_pointer_one_to_one_without_runaway() {
+        let mon = MonitorMetrics {
+            width: 2560,
+            height: 1440,
+        };
+        let start = (1900, 42);
+        let mut cur = start;
+        // Simulate consecutive motion events on Niri/Sway where off_x is cumulative from start.
+        for (off_x, off_y, expected) in [
+            (-10.0, 5.0, (1890, 47)),
+            (-11.0, 6.0, (1889, 48)),
+            (-12.0, 7.0, (1888, 49)),
+            (-500.0, 200.0, (1400, 242)),
+            (0.0, 0.0, (1900, 42)),
+        ] {
+            cur = compute_layer_drag_position(
+                LayerDragCoordModel::CumulativeFromGrabStart,
+                start,
+                cur,
+                off_x,
+                off_y,
+                510,
+                400,
+                mon,
+            );
+            assert_eq!(cur, expected);
+        }
+        // Incremental model adds each step relative to cur_origin (Hyprland live surface coords).
+        let inc1 = compute_layer_drag_position(
+            LayerDragCoordModel::IncrementalLiveSurface,
+            start,
+            start,
+            -20.0,
+            10.0,
+            510,
+            400,
+            mon,
+        );
+        assert_eq!(inc1, (1880, 52));
+        let inc2 = compute_layer_drag_position(
+            LayerDragCoordModel::IncrementalLiveSurface,
+            start,
+            inc1,
+            -5.0,
+            2.0,
+            510,
+            400,
+            mon,
+        );
+        assert_eq!(inc2, (1875, 54));
+    }
+
+    #[test]
+    fn four_corner_resize_mirrors_deltas_and_pins_opposite_corner() {
+        let mon = MonitorMetrics {
+            width: 2560,
+            height: 1440,
+        };
+        // Pulling BottomLeft leftward (-100) grows identically to pulling BottomRight rightward (+100).
+        let br = scale_from_corner_resize_drag(ResizeCorner::BottomRight, 1.0, 500, 100.0, 0.0);
+        let bl = scale_from_corner_resize_drag(ResizeCorner::BottomLeft, 1.0, 500, -100.0, 0.0);
+        let tl = scale_from_corner_resize_drag(ResizeCorner::TopLeft, 1.0, 500, -100.0, 0.0);
+        let tr = scale_from_corner_resize_drag(ResizeCorner::TopRight, 1.0, 500, 100.0, 0.0);
+        assert!((br - 1.20).abs() < 0.02);
+        assert!((bl - br).abs() < 1e-6);
+        assert!((tl - br).abs() < 1e-6);
+        assert!((tr - br).abs() < 1e-6);
+
+        // Pulling TopRight upward (-100) grows; pulling downward (+100) shrinks.
+        let tr_up = scale_from_corner_resize_drag(ResizeCorner::TopRight, 1.0, 500, 0.0, -100.0);
+        let tr_dn = scale_from_corner_resize_drag(ResizeCorner::TopRight, 1.0, 500, 0.0, 100.0);
+        assert!(tr_up > 1.10);
+        assert!(tr_dn < 0.90);
+
+        // Opposite-corner anchoring keeps the stationary edges pinned on screen.
+        let start_origin = (800, 400);
+        let start_size = (500, 400);
+        let new_size = (600, 480);
+        assert_eq!(
+            anchored_origin_after_corner_resize(
+                ResizeCorner::BottomRight,
+                start_origin,
+                start_size,
+                new_size,
+                mon,
+            ),
+            (800, 400)
+        );
+        assert_eq!(
+            anchored_origin_after_corner_resize(
+                ResizeCorner::BottomLeft,
+                start_origin,
+                start_size,
+                new_size,
+                mon,
+            ),
+            (700, 400)
+        );
+        assert_eq!(
+            anchored_origin_after_corner_resize(
+                ResizeCorner::TopRight,
+                start_origin,
+                start_size,
+                new_size,
+                mon,
+            ),
+            (800, 320)
+        );
+        assert_eq!(
+            anchored_origin_after_corner_resize(
+                ResizeCorner::TopLeft,
+                start_origin,
+                start_size,
+                new_size,
+                mon,
+            ),
+            (700, 320)
+        );
+
+        // Cursor-locked preview ratio tracks 1:1 horizontally, vertically, and diagonally
+        // with zero overshoot and exact edge tracking on all 4 corners.
+        let (s_bl, w_bl, h_bl) = compute_corner_resize_preview(
+            ResizeCorner::BottomLeft,
+            1.0,
+            1.0,
+            (500, 400),
+            -100.0,
+            0.0,
+            mon,
+        );
+        assert!((s_bl - 1.20).abs() < 1e-6);
+        assert_eq!((w_bl, h_bl), (600, 480));
+        assert_eq!(
+            anchored_origin_after_corner_resize(
+                ResizeCorner::BottomLeft,
+                (800, 400),
+                (500, 400),
+                (w_bl, h_bl),
+                mon,
+            ),
+            (700, 400)
+        );
+
+        let (s_tl, w_tl, h_tl) = compute_corner_resize_preview(
+            ResizeCorner::TopLeft,
+            1.0,
+            1.0,
+            (500, 400),
+            -100.0,
+            -80.0,
+            mon,
+        );
+        assert!((s_tl - 1.20).abs() < 1e-6);
+        assert_eq!((w_tl, h_tl), (600, 480));
+        assert_eq!(
+            anchored_origin_after_corner_resize(
+                ResizeCorner::TopLeft,
+                (800, 400),
+                (500, 400),
+                (w_tl, h_tl),
+                mon,
+            ),
+            (700, 320)
+        );
+    }
+
+    #[test]
+    fn corner_zoom_starts_from_visible_scale_and_handles_tall_cards() {
+        let mon = MonitorMetrics {
+            width: 2560,
+            height: 1440,
+        };
+        let auto = compute_monitor_auto_scale(mon);
+        let preview = |dx| {
+            compute_corner_resize_preview(
+                ResizeCorner::BottomRight,
+                2.1,
+                auto,
+                (1275, 1000),
+                dx,
+                0.0,
+                mon,
+            )
+        };
+        let (scale, w, h) = preview(300.0);
+        assert!((scale * auto - EFFECTIVE_SCALE_MAX).abs() < 1e-6);
+        assert_eq!((w, h), (1275, 1000));
+        assert_eq!(preview(-51.0).1, 1224);
+        let (_, w, h) = compute_corner_resize_preview(
+            ResizeCorner::TopLeft,
+            1.0,
+            1.0,
+            (320, 1400),
+            0.0,
+            100.0,
+            MonitorMetrics {
+                width: 800,
+                height: 600,
+            },
+        );
+        assert_eq!((w, h), (320, 576));
     }
 }

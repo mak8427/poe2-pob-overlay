@@ -139,6 +139,7 @@ pub(crate) const ICON_PRICE: &str = "icon-price.svg";
 pub(crate) const ICON_TRADE_EXT: &str = "icon-trade-ext.svg";
 pub(crate) const ICON_MERCHANT: &str = "icon-merchant.svg";
 pub(crate) const ICON_FIXER_WARN: &str = "icon-fixer-warn.svg";
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const ICON_DRAG_GRIP: &str = "icon-drag-grip.svg";
 pub(crate) const ICON_RESIZE_GRIP: &str = "icon-resize-grip.svg";
 pub(crate) const ICON_LOCK: &str = "icon-lock.svg";

@@ -178,7 +178,7 @@ Every listing gets an inline **`★ GOD / S / A / B / C / SKIP`** badge plus a f
 | Evaluate with exact mod tiers (`T1`–`T9`) & roll `%` | Hover item in PoE 2 → **`Alt+Ctrl+C`** |
 | Lock & drill into nested EU5 tooltips | Hover **450 ms** (or middle-click) → hover gold terms / chips |
 | Move the HUD | Drag the top-left **6-dot grip** (position saves automatically) |
-| Resize / zoom the HUD | Drag the bottom-right **resize grip**, or **`Ctrl + Mouse Wheel`** (`100%` badge resets) |
+| Resize / zoom the HUD | Drag any corner or use **`Ctrl + Mouse Wheel`**. Right-click the bottom-right grip to reset zoom. |
 | Compare two drops side-by-side | Click **`VS`** to pin Item A, then `Ctrl+C` Item B |
 | Pin HUD open / switch compact view | Click **`📌`** (pin) or **`⊟` / `⊞`** (compact) |
 | Equip upgrade into your PoB `.xml` | Click **`Equip <Slot>`** |

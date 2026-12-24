@@ -1,4 +1,4 @@
-//! EU5 / CK3–style nested hover tooltips and HUD window chrome (drag grip, scale badge,
+//! EU5 / CK3–style nested hover tooltips and HUD window chrome (drag grip,
 //! corner resize grip, hoverable property chips).
 //!
 //! Self-contained CSS layer: [`eu5_tooltip_and_chrome_css`] returns one stylesheet fragment
@@ -200,7 +200,7 @@ pub(crate) fn eu5_tooltip_and_chrome_css(cfg: &UiConfig, pal: &Palette) -> Strin
     css
 }
 
-/// Drag grip, footer row, scale badge, resize grip, property chips, hover affordance.
+/// Drag grip, footer row, resize grip, property chips, hover affordance.
 fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
     let Tokens {
         rim_rgb,
@@ -221,30 +221,48 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
     let _ = write!(
         css,
         r#"
-/* ── HUD window chrome: free-drag grip · scale badge · corner resize grip ── */
-.drag-grip {{
-    background: none;
-    background-image: none;
-    box-shadow: none;
-    border: 1px solid transparent;
-    border-radius: {pill_radius}px;
-    min-width: 14px;
+/* ── HUD window chrome: dedicated top drag bar · 4-corner resize zones ── */
+.hud-titlebar {{
+    min-height: 15px;
+    margin: 0 -12px 2px -12px;
+    padding: 5px 22px 4px 22px;
+    border-bottom: 1px solid transparent;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}}
+.hud-titlebar:hover {{
+    background-color: rgba({lock_rgb}, 0.06);
+    border-bottom-color: rgba({rim_rgb}, 0.22);
+}}
+.hud-titlebar.dragging {{
+    background-color: rgba({lock_rgb}, 0.14);
+    border-bottom-color: {lock};
+}}
+.hud-titlebar-pill {{
+    min-width: 44px;
+    min-height: 3px;
+    border-radius: 2px;
+    background-color: {hair_soft};
+    opacity: 0.55;
+    transition: opacity 120ms ease-out, background-color 120ms ease-out, min-width 120ms ease-out;
+}}
+.hud-titlebar:hover .hud-titlebar-pill {{
+    opacity: 0.95;
+    background-color: {muted};
+    min-width: 56px;
+}}
+.hud-titlebar.dragging .hud-titlebar-pill {{
+    opacity: 1.0;
+    background-color: {lock};
+    min-width: 64px;
+}}
+.corner-resize-handle {{
+    min-width: 18px;
     min-height: 18px;
-    padding: 0 2px;
-    margin: 0 4px 0 -4px;
-    opacity: 0.62;
-    transition: opacity 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out;
+    background-color: transparent;
 }}
-.drag-grip:hover {{
-    opacity: 1.0;
-    border-color: {hair_soft};
-    background-color: {accent_bg};
-}}
-.drag-grip.dragging {{
-    opacity: 1.0;
-    border-color: {lock};
-    background-color: rgba({lock_rgb}, 0.16);
-    box-shadow: 0 0 6px rgba({lock_rgb}, 0.45), inset 0 0 0 1px rgba({lock_rgb}, 0.22);
+.corner-resize-handle.corner-br {{
+    min-width: 24px;
+    min-height: 22px;
 }}
 .hud-footer-row {{
     margin-top: 3px;
@@ -252,37 +270,6 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
 }}
 .hud-footer-row .footer {{
     margin-top: 0;
-}}
-.scale-badge {{
-    background: none;
-    background-image: none;
-    box-shadow: none;
-    border: 1px solid {hair_soft};
-    border-radius: {pill_radius}px;
-    color: {muted};
-    font-size: 9.5px;
-    font-weight: 700;
-    font-feature-settings: "tnum";
-    letter-spacing: 0.3px;
-    min-height: 15px;
-    min-width: 0;
-    padding: 0 5px;
-    margin: 0 3px 0 6px;
-    transition: color 120ms ease-out, border-color 120ms ease-out;
-}}
-.scale-badge:hover {{
-    color: {text};
-    border-color: {accent};
-    background-color: {accent_bg};
-}}
-.scale-badge.scale-custom {{
-    color: {active_fg};
-    border-color: rgba({lock_rgb}, 0.70);
-    background-color: rgba({lock_rgb}, 0.12);
-}}
-.scale-badge.scale-custom:hover {{
-    border-color: {lock};
-    background-color: rgba({lock_rgb}, 0.20);
 }}
 .resize-grip {{
     background: none;
@@ -336,12 +323,8 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
     background-color: rgba({lock_rgb}, 0.09);
     box-shadow: inset 0 0 0 1px rgba({lock_rgb}, 0.45);
 }}
-.drag-grip:active, .resize-grip:active {{
+.resize-grip:active {{
     background-color: {active_bg};
-}}
-.scale-badge:disabled {{
-    color: {muted};
-    opacity: 0.5;
 }}
 "#
     );
@@ -843,12 +826,11 @@ mod tests {
         for theme in THEMES {
             let css = css_for(theme);
             for sel in [
-                ".drag-grip {",
-                ".drag-grip:hover {",
-                ".drag-grip.dragging {",
+                ".hud-titlebar {",
+                ".hud-titlebar.dragging {",
+                ".hud-titlebar-pill {",
+                ".corner-resize-handle {",
                 ".hud-footer-row {",
-                ".scale-badge {",
-                ".scale-badge.scale-custom {",
                 ".resize-grip {",
                 ".resize-grip:hover {",
                 ".resize-grip.resizing {",
@@ -911,12 +893,12 @@ mod tests {
             let locked = css.find(".eu5-tip-card.eu5-locked {").expect("locked");
             let deepest = css.find(".eu5-tip-card.eu5-depth-3 {").expect("depth-3");
             assert!(locked > deepest, "{theme}: locked rule must come last");
+            assert!(!css.contains(".scale-badge"));
             // Spec'd baseline metrics (pre-scaler).
             assert!(
                 css.contains("padding: 8px 11px 8px 11px;"),
                 "{theme} body pad"
             );
-            assert!(css.contains("font-size: 9.5px;"), "{theme} scale badge");
             assert!(css.contains("font-size: 11.5px;"), "{theme} summary");
             assert!(css.contains("min-height: 3px;"), "{theme} lock bar");
         }

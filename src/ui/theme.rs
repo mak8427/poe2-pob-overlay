@@ -1,5 +1,4 @@
 use crate::config::UiConfig;
-use crate::ui::scaling::scale_css_px;
 use crate::ui::tooltip_style::eu5_tooltip_and_chrome_css;
 use std::fmt::Write as _;
 
@@ -394,7 +393,7 @@ window {{
     border: 1px solid {hair};
     border-top: 2px solid {accent};
     border-radius: {radius}px;
-    padding: 8px 12px 7px 12px;
+    padding: 0 12px 7px 12px;
     color: {text};
 }}
 /* ── Decision tier (the one loud color on the card) ── */
@@ -1530,15 +1529,6 @@ scrollbar slider {{
     }
     css.push_str(&eu5_tooltip_and_chrome_css(cfg, &pal));
     css
-}
-
-/// Builds the full theme stylesheet scaled proportionally by `effective_scale` (1.0 = baseline 1080p).
-pub(crate) fn build_css_scaled(cfg: &UiConfig, scale: f64) -> String {
-    let base = build_css(cfg);
-    if !scale.is_finite() || (scale - 1.0).abs() < 0.005 {
-        return base;
-    }
-    scale_css_px(&base, scale)
 }
 
 #[cfg(test)]
