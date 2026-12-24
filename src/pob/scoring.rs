@@ -1,5 +1,7 @@
+use crate::affix::contains_ascii_ci;
 use crate::types::*;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 pub(crate) const INF_SENTINEL: f64 = 1e14;
 
@@ -21,7 +23,7 @@ pub(crate) fn stat_pos_or(m: &HashMap<String, f64>, key: &str, default: f64) -> 
         .unwrap_or(default)
 }
 
-pub(crate) fn pick_dps(m: &HashMap<String, f64>) -> (String, f64) {
+pub(crate) fn pick_dps(m: &HashMap<String, f64>) -> (&'static str, f64) {
     for k in [
         "FullDPS",
         "CombinedDPS",
@@ -32,10 +34,10 @@ pub(crate) fn pick_dps(m: &HashMap<String, f64>) -> (String, f64) {
     ] {
         let v = stat(m, k);
         if v > 0.0 {
-            return (k.to_string(), v);
+            return (k, v);
         }
     }
-    ("CombinedDPS".to_string(), stat(m, "CombinedDPS"))
+    ("CombinedDPS", stat(m, "CombinedDPS"))
 }
 
 pub(crate) fn min_ele_max_hit(m: &HashMap<String, f64>) -> f64 {
@@ -79,12 +81,11 @@ fn is_dps_rotation_skill(sk: &SkillDelta) -> bool {
     if sk.is_main || sk.include_in_full_dps {
         return true;
     }
-    let low = sk.name.to_lowercase();
-    if low == "default attack"
-        || low.contains("leap slam")
-        || low.contains("shield charge")
-        || low.contains("blink")
-        || low.contains("dodge")
+    if sk.name.eq_ignore_ascii_case("default attack")
+        || contains_ascii_ci(&sk.name, "leap slam")
+        || contains_ascii_ci(&sk.name, "shield charge")
+        || contains_ascii_ci(&sk.name, "blink")
+        || contains_ascii_ci(&sk.name, "dodge")
     {
         return false;
     }
@@ -108,7 +109,7 @@ pub(crate) fn evaluate_slot(
     // Compare `new_dps` using the EXACT same metric key as `old_dps` when `old_dps > 0.0`!
     let (dps_key, old_dps) = pick_dps(old);
     let new_dps = if old_dps > 0.0 {
-        stat(&new, &dps_key)
+        stat(&new, dps_key)
     } else {
         pick_dps(&new).1
     };
@@ -123,18 +124,21 @@ pub(crate) fn evaluate_slot(
 
     // Only sum genuine DPS skills (prefer FullDPS-flagged if any are marked, else non-travel DPS skills)
     let has_full_dps_skills = skills.iter().any(|s| s.include_in_full_dps);
-    let rot_skills: Vec<&SkillDelta> = skills
-        .iter()
-        .filter(|s| {
-            if has_full_dps_skills {
-                s.include_in_full_dps
-            } else {
-                is_dps_rotation_skill(s)
-            }
-        })
-        .collect();
-    let rotation_old_dps: f64 = rot_skills.iter().map(|s| s.base_dps).sum();
-    let rotation_new_dps: f64 = rot_skills.iter().map(|s| s.new_dps).sum();
+    let mut rot_count = 0usize;
+    let mut rotation_old_dps = 0.0f64;
+    let mut rotation_new_dps = 0.0f64;
+    for s in &skills {
+        let include = if has_full_dps_skills {
+            s.include_in_full_dps
+        } else {
+            is_dps_rotation_skill(s)
+        };
+        if include {
+            rot_count += 1;
+            rotation_old_dps += s.base_dps;
+            rotation_new_dps += s.new_dps;
+        }
+    }
     let rotation_dps_delta = rotation_new_dps - rotation_old_dps;
     let rotation_dps_pct = if rotation_old_dps > 0.0 {
         rotation_dps_delta / rotation_old_dps * 100.0
@@ -229,7 +233,7 @@ pub(crate) fn evaluate_slot(
     let build_req_int = stat(&new, "ReqInt").max(stat(&new, "ReqIntString"));
 
     let d = StatDeltas {
-        dps_key,
+        dps_key: dps_key.to_string(),
         old_dps,
         new_dps,
         dps_delta,
@@ -404,7 +408,7 @@ pub(crate) fn evaluate_slot(
         new_chaos_max_hit_inf,
     };
 
-    let eff_dps_pct = if rot_skills.len() > 1 && rotation_old_dps > 0.0 {
+    let eff_dps_pct = if rot_count > 1 && rotation_old_dps > 0.0 {
         (dps_pct + rotation_dps_pct) * 0.5
     } else {
         dps_pct
@@ -879,7 +883,7 @@ fn build_advice(
 
     // Shield armour awareness (only mention Shield Wall if the character runs it)
     if slot.starts_with("Weapon 2")
-        && item_meta.item_type.to_lowercase().contains("shield")
+        && contains_ascii_ci(&item_meta.item_type, "shield")
         && item_meta.props.armour >= 100.0
     {
         let uses_shield_wall = skills
@@ -902,7 +906,9 @@ fn build_advice(
 
 pub fn render_markdown(res: &ComparisonResult) -> String {
     if let Some(ws) = &res.waystone {
-        let mut md = format!(
+        let mut md = String::with_capacity(256 + ws.mods.len() * 64);
+        let _ = write!(
+            md,
             "# {} — {}\n\n_{:.1} ms · Tier {} (Area {}) · Rarity +{}% · Pack +{}% · Waystone +{}%_\n\n{}\n\n## Mod Risks\n",
             ws.verdict,
             ws.name,
@@ -921,9 +927,9 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
                 _ => "[SAFE]",
             };
             if m.reason.is_empty() {
-                md.push_str(&format!("- {tag} {}\n", m.text));
+                let _ = writeln!(md, "- {tag} {}", m.text);
             } else {
-                md.push_str(&format!("- {tag} {} — {}\n", m.text, m.reason));
+                let _ = writeln!(md, "- {tag} {} — {}", m.text, m.reason);
             }
         }
         return md;
@@ -937,7 +943,11 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
         .as_ref()
         .map(|tr| tr.label.as_str())
         .unwrap_or(best.badge.as_str());
-    let mut md = format!(
+    let mut md = String::with_capacity(
+        768 + best.skills.len() * 64 + best.advice.len() * 64 + res.candidate_raw.len(),
+    );
+    let _ = write!(
+        md,
         "# {} [{}] — {}\n\n_{:.1} ms · {} (Lv {} {}) vs {} · Preset: {}_\n\n",
         headline_badge,
         best.slot,
@@ -954,11 +964,13 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
         res.preset_name,
     );
     if let Some(tr) = &best.tier_report {
-        md.push_str(&format!(
-            "**Tier:** {} (`{}` · net {:+.1} · slot share {:.0}% · {})\n",
+        let _ = writeln!(
+            md,
+            "**Tier:** {} (`{}` · net {:+.1} · slot share {:.0}% · {})",
             tr.label, tr.tier_code, tr.net_score, tr.slot_leverage_pct, tr.archetype
-        ));
-        md.push_str(&format!(
+        );
+        let _ = write!(
+            md,
             "- **Mapping:** {} {} ({:+.1}) — {}\n- **Bossing:** {} {} ({:+.1}) — {}\n- **Tankiness:** {} {} ({:+.1}) — {}\n",
             tr.mapping.symbol,
             tr.mapping.grade,
@@ -972,44 +984,43 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
             tr.tankiness.grade,
             tr.tankiness.score,
             tr.tankiness.summary,
-        ));
+        );
         if let Some(note) = &tr.tradeoff_note {
-            md.push_str(&format!("- **Trade-off:** {note}\n"));
+            let _ = writeln!(md, "- **Trade-off:** {note}");
         }
         if let Some(pot_lbl) = &tr.potential_tier_label {
-            md.push_str(&format!("- **Potential Tier:** {pot_lbl}\n"));
+            let _ = writeln!(md, "- **Potential Tier:** {pot_lbl}");
         }
         md.push('\n');
     }
     if let Some(pot) = &best.potential {
-        md.push_str(&format!(
+        let _ = write!(
+            md,
             "**Potential ({}):** DPS {:+.1}% · EHP {:+.1}%\n\n",
             pot.label, pot.dps_pct, pot.ehp_pct
-        ));
+        );
     }
     if !best.skills.is_empty() {
         md.push_str("## Skills & Combo\n| Skill | Now | New | Diff |\n|---|---:|---:|---:|\n");
         for sk in &best.skills {
-            md.push_str(&format!(
-                "| {}{} | {:.1} | {:.1} | {:+.1} ({:+.1}%) |\n",
+            let _ = writeln!(
+                md,
+                "| {}{} | {:.1} | {:.1} | {:+.1} ({:+.1}%) |",
                 sk.name,
                 if sk.is_main { " ★" } else { "" },
                 sk.base_dps,
                 sk.new_dps,
                 sk.dps_delta,
                 sk.dps_pct
-            ));
+            );
         }
         md.push('\n');
     }
     md.push_str("## Advice\n");
     for tip in &best.advice {
-        md.push_str(&format!("- {tip}\n"));
+        let _ = writeln!(md, "- {tip}");
     }
-    md.push_str(&format!(
-        "\n## Copied Item\n```\n{}\n```\n",
-        res.candidate_raw.trim()
-    ));
+    let _ = write!(md, "\n## Copied Item\n```\n{}\n```\n", res.candidate_raw.trim());
     md
 }
 

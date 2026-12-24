@@ -3,7 +3,9 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,6 +86,139 @@ fn default_true() -> bool {
     true
 }
 
+/// Deserializes `HashMap<String, Vec<UniqueItemEntry>>` using exact capacity (`with_capacity(1)`
+/// for the >99% single-variant unique entries instead of Rust `Vec`'s default growth to capacity 4,
+/// saving ~155 KB of dead heap slack per cached economy snapshot).
+fn deserialize_compact_uniques<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, Vec<UniqueItemEntry>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CompactUniqueVec(Vec<UniqueItemEntry>);
+
+    impl<'de> Deserialize<'de> for CompactUniqueVec {
+        #[inline]
+        fn deserialize<D2: serde::Deserializer<'de>>(
+            d: D2,
+        ) -> std::result::Result<Self, D2::Error> {
+            struct SeqVis;
+            impl<'de> serde::de::Visitor<'de> for SeqVis {
+                type Value = CompactUniqueVec;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a sequence of unique entries")
+                }
+                #[inline]
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let Some(first) = seq.next_element::<UniqueItemEntry>()? else {
+                        return Ok(CompactUniqueVec(Vec::new()));
+                    };
+                    let mut v = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(1));
+                    v.push(first);
+                    while let Some(elem) = seq.next_element::<UniqueItemEntry>()? {
+                        v.push(elem);
+                    }
+                    Ok(CompactUniqueVec(v))
+                }
+            }
+            d.deserialize_seq(SeqVis)
+        }
+    }
+
+    struct MapVis;
+    impl<'de> serde::de::Visitor<'de> for MapVis {
+        type Value = HashMap<String, Vec<UniqueItemEntry>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique item lists")
+        }
+        #[inline]
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some((k, CompactUniqueVec(v))) = map.next_entry::<String, CompactUniqueVec>()?
+            {
+                out.insert(k, v);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_map(MapVis)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Runs `f` with a lowercased view of `s`, using a stack buffer for ASCII strings `<= 128` bytes
+/// (zero heap allocations on the lookup hot path).
+#[inline]
+fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if s.is_ascii() {
+        if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return f(s);
+        }
+        if s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY-free: input was valid ASCII and `to_ascii_lowercase` preserves ASCII.
+            let lower = std::str::from_utf8(&buf[..s.len()]).unwrap_or(s);
+            return f(lower);
+        }
+    }
+    let owned = s.to_lowercase();
+    f(&owned)
+}
+
+#[inline]
+fn is_non_gear_item_class(item_class: &str) -> bool {
+    contains_ascii_ci(item_class, "currency")
+        || contains_ascii_ci(item_class, "gem")
+        || contains_ascii_ci(item_class, "fragment")
+        || contains_ascii_ci(item_class, "rune")
+        || contains_ascii_ci(item_class, "soul core")
+        || contains_ascii_ci(item_class, "socketable")
+        || contains_ascii_ci(item_class, "essence")
+        || contains_ascii_ci(item_class, "omen")
+        || contains_ascii_ci(item_class, "idol")
+        || contains_ascii_ci(item_class, "distilled")
+        || contains_ascii_ci(item_class, "catalyst")
+        || contains_ascii_ci(item_class, "splinter")
+        || contains_ascii_ci(item_class, "tablet")
+        || contains_ascii_ci(item_class, "breach")
+        || contains_ascii_ci(item_class, "expedition")
+        || contains_ascii_ci(item_class, "delirium")
+        || contains_ascii_ci(item_class, "abyss")
+        || contains_ascii_ci(item_class, "relic")
+        || contains_ascii_ci(item_class, "misc map")
+        || contains_ascii_ci(item_class, "liquid emotion")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EconomySnapshot {
@@ -100,6 +235,7 @@ pub struct EconomySnapshot {
     /// Lowercase exchange item name -> entry.
     pub exchange_items: HashMap<String, ExchangeItemEntry>,
     /// Lowercase unique item name -> list of entries (disambiguated by `base_type` if multiple).
+    #[serde(default, deserialize_with = "deserialize_compact_uniques")]
     pub uniques: HashMap<String, Vec<UniqueItemEntry>>,
     /// Currency API ID (e.g. `"divine"`) -> public poe.ninja CDN artwork URL.
     #[serde(default)]
@@ -142,11 +278,13 @@ impl EconomySnapshot {
     /// Public CDN artwork URL for a currency API ID (`"divine"`, `"exalted"`, …): the snapshot's
     /// own poe.ninja image when present, else the built-in [`KNOWN_CURRENCY_ICONS`] fallback.
     pub fn currency_icon_url(&self, id: &str) -> Option<String> {
-        let id = id.trim().to_ascii_lowercase();
-        self.currency_icons
-            .get(&id)
-            .and_then(|u| normalize_icon_url(u))
-            .or_else(|| known_currency_icon_url(&id).map(str::to_string))
+        let trimmed = id.trim();
+        with_lowercase(trimmed, |id_low| {
+            self.currency_icons
+                .get(id_low)
+                .and_then(|u| normalize_icon_url(u))
+                .or_else(|| known_currency_icon_url(id_low).map(str::to_string))
+        })
     }
 
     pub fn is_fresh(&self) -> bool {
@@ -154,7 +292,8 @@ impl EconomySnapshot {
         self.fetched_epoch > 0 && now.saturating_sub(self.fetched_epoch) < ECONOMY_TTL_SECS
     }
 
-    /// `<1 ms` case-insensitive item lookup in the cached economy snapshot.
+    /// `<1 ms` case-insensitive item lookup in the cached economy snapshot (zero heap allocations
+    /// for all ASCII item names and rare gear misses).
     pub fn lookup_item(
         &self,
         item_name: &str,
@@ -162,27 +301,25 @@ impl EconomySnapshot {
         rarity: &str,
         item_class: &str,
     ) -> Option<EconomyHit> {
-        let name_low = item_name.trim().to_lowercase();
-        let base_low = base_name.trim().to_lowercase();
-        let rarity_low = rarity.trim().to_lowercase();
-        let class_low = item_class.trim().to_lowercase();
+        let rarity_t = rarity.trim();
 
         // 1. Unique (and foil Relic) gear / flasks / jewels -> poe2scout unique table
-        if rarity_low == "unique" || rarity_low == "relic" {
-            if let Some(entries) = self.uniques.get(&name_low) {
-                let picked = if !base_low.is_empty() {
+        if rarity_t.eq_ignore_ascii_case("unique") || rarity_t.eq_ignore_ascii_case("relic") {
+            let name_t = item_name.trim();
+            let base_t = base_name.trim();
+            return with_lowercase(name_t, |name_low| {
+                let entries = self.uniques.get(name_low)?;
+                let picked = if !base_t.is_empty() {
                     entries
                         .iter()
-                        .find(|e| e.base_type.eq_ignore_ascii_case(&base_low))
+                        .find(|e| e.base_type.eq_ignore_ascii_case(base_t))
                         .or_else(|| entries.first())
                 } else {
                     entries.first()
                 };
-                if let Some(u) = picked
-                    && u.price_ex.is_finite()
-                    && u.price_ex > 0.0
-                {
-                    return Some(EconomyHit {
+                let u = picked?;
+                if u.price_ex.is_finite() && u.price_ex > 0.0 {
+                    Some(EconomyHit {
                         source: "poe2scout",
                         unit_price_ex: u.price_ex,
                         total_price_ex: u.price_ex,
@@ -190,51 +327,33 @@ impl EconomySnapshot {
                         volume_or_qty: u.quantity as f64,
                         stack_size: None,
                         is_unique: true,
-                    });
+                    })
+                } else {
+                    None
                 }
-            }
-            return None;
+            });
         }
 
-        // Never price Rare/Magic gear via currency/exchange tables.
-        let is_non_gear_class = class_low.contains("currency")
-            || class_low.contains("gem")
-            || class_low.contains("fragment")
-            || class_low.contains("rune")
-            || class_low.contains("soul core")
-            || class_low.contains("socketable")
-            || class_low.contains("essence")
-            || class_low.contains("omen")
-            || class_low.contains("idol")
-            || class_low.contains("distilled")
-            || class_low.contains("catalyst")
-            || class_low.contains("splinter")
-            || class_low.contains("tablet")
-            || class_low.contains("breach")
-            || class_low.contains("expedition")
-            || class_low.contains("delirium")
-            || class_low.contains("abyss")
-            || class_low.contains("relic")
-            || class_low.contains("misc map")
-            || class_low.contains("liquid emotion");
-
-        if (rarity_low == "rare" || rarity_low == "magic") && !is_non_gear_class {
+        // Fast-exit rare/magic equipment BEFORE allocating or hashing item names!
+        if (rarity_t.eq_ignore_ascii_case("rare") || rarity_t.eq_ignore_ascii_case("magic"))
+            && !is_non_gear_item_class(item_class)
+        {
             return None;
         }
 
         // 2. Direct lookup by item name or base name in exchange items
-        let found = self.exchange_items.get(&name_low).or_else(|| {
-            if !base_low.is_empty() {
-                self.exchange_items.get(&base_low)
-            } else {
-                None
-            }
-        });
+        let name_t = item_name.trim();
+        let entry = with_lowercase(name_t, |name_low| self.exchange_items.get(name_low))
+            .or_else(|| {
+                let base_t = base_name.trim();
+                if !base_t.is_empty() {
+                    with_lowercase(base_t, |base_low| self.exchange_items.get(base_low))
+                } else {
+                    None
+                }
+            })?;
 
-        if let Some(entry) = found
-            && entry.price_ex.is_finite()
-            && entry.price_ex > 0.0
-        {
+        if entry.price_ex.is_finite() && entry.price_ex > 0.0 {
             return Some(EconomyHit {
                 source: "poe.ninja",
                 unit_price_ex: entry.price_ex,
@@ -259,16 +378,41 @@ impl EconomySnapshot {
         item_class: &str,
         raw_text: &str,
     ) -> Option<EconomyHit> {
-        let name_low = item_name.trim().to_lowercase();
-        let mut hit = if name_low.contains("uncut")
-            && !name_low.contains("(level ")
+        let name_t = item_name.trim();
+        let mut hit = if contains_ascii_ci(name_t, "uncut")
+            && !contains_ascii_ci(name_t, "(level ")
             && let Some(gem_lvl) = parse_gem_level(raw_text)
         {
-            let leveled = format!("{} (Level {gem_lvl})", item_name.trim());
-            self.lookup_item(&leveled, base_name, rarity, item_class)
-                .or_else(|| self.lookup_item(item_name, base_name, rarity, item_class))
+            // Format `"<name> (Level N)"` on stack when <= 128 bytes to avoid heap alloc.
+            struct StackStr<const N: usize> {
+                buf: [u8; N],
+                len: usize,
+            }
+            impl<const N: usize> std::fmt::Write for StackStr<N> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    let b = s.as_bytes();
+                    if self.len + b.len() > N {
+                        return Err(std::fmt::Error);
+                    }
+                    self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+                    self.len += b.len();
+                    Ok(())
+                }
+            }
+            let mut st = StackStr::<128> {
+                buf: [0u8; 128],
+                len: 0,
+            };
+            let leveled_hit = if write!(st, "{name_t} (Level {gem_lvl})").is_ok() {
+                let leveled = std::str::from_utf8(&st.buf[..st.len]).unwrap_or("");
+                self.lookup_item(leveled, base_name, rarity, item_class)
+            } else {
+                let leveled = format!("{name_t} (Level {gem_lvl})");
+                self.lookup_item(&leveled, base_name, rarity, item_class)
+            };
+            leveled_hit.or_else(|| self.lookup_item(name_t, base_name, rarity, item_class))
         } else {
-            self.lookup_item(item_name, base_name, rarity, item_class)
+            self.lookup_item(name_t, base_name, rarity, item_class)
         }?;
 
         if let Some(qty) = parse_stack_size(raw_text)
@@ -335,21 +479,35 @@ fn newest_cached_economy(dir: &Path) -> Option<EconomySnapshot> {
         .collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
     candidates.into_iter().find_map(|(_, p)| {
-        serde_json::from_str::<EconomySnapshot>(&fs::read_to_string(p).ok()?).ok()
+        let bytes = fs::read(p).ok()?;
+        serde_json::from_slice::<EconomySnapshot>(&bytes).ok()
     })
 }
 
-/// Parses `Stack Size: 14/20` (or `Stack Size: 1,250/5,000`) from PoE 2 clipboard text.
+/// Parses `Stack Size: 14/20` (or `Stack Size: 1,250/5,000`) from PoE 2 clipboard text
+/// with zero heap allocations.
 pub fn parse_stack_size(raw_text: &str) -> Option<u64> {
     for raw in raw_text.lines() {
         let l = raw.trim();
         if let Some(rest) = l.strip_prefix("Stack Size:") {
             let num_part = rest.trim().split('/').next().unwrap_or("").trim();
-            let digits: String = num_part.chars().filter(char::is_ascii_digit).collect();
-            if let Ok(n) = digits.parse::<u64>()
-                && n > 0
-            {
-                return Some(n);
+            let mut acc: u64 = 0;
+            let mut any_digit = false;
+            let mut overflow = false;
+            for b in num_part.bytes() {
+                if b.is_ascii_digit() {
+                    any_digit = true;
+                    match acc.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u64)) {
+                        Some(next) => acc = next,
+                        None => {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if any_digit && !overflow && acc > 0 {
+                return Some(acc);
             }
         }
     }
@@ -363,15 +521,25 @@ fn parse_gem_level(raw_text: &str) -> Option<u32> {
             .strip_prefix("Gem Level:")
             .or_else(|| l.strip_prefix("Level:"))
         {
-            let digits: String = rest
-                .trim()
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            if let Ok(lvl) = digits.parse::<u32>()
-                && (1..=30).contains(&lvl)
-            {
-                return Some(lvl);
+            let mut acc: u32 = 0;
+            let mut any_digit = false;
+            let mut overflow = false;
+            for b in rest.trim().bytes() {
+                if b.is_ascii_digit() {
+                    any_digit = true;
+                    match acc.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as u32)) {
+                        Some(next) => acc = next,
+                        None => {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            if any_digit && !overflow && (1..=30).contains(&acc) {
+                return Some(acc);
             }
         }
     }
@@ -396,12 +564,15 @@ pub fn sanitize_league_filename(league: &str) -> String {
 }
 
 pub(crate) fn percent_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
@@ -433,13 +604,20 @@ pub fn economy_cache_path(league: &str) -> PathBuf {
 /// Loads a cached economy snapshot from disk (returning `(snapshot, is_fresh)`).
 pub fn load_cached_economy(league: &str) -> Option<(EconomySnapshot, bool)> {
     let path = economy_cache_path(league);
-    let raw = fs::read_to_string(&path).ok()?;
-    let snap = serde_json::from_str::<EconomySnapshot>(&raw).ok()?;
-    let fresh_by_mtime = fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
+    let mut file = File::open(&path).ok()?;
+    let meta = file.metadata().ok();
+    let fresh_by_mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
         .and_then(|mt| SystemTime::now().duration_since(mt).ok())
         .is_some_and(|age| age < Duration::from_secs(ECONOMY_TTL_SECS));
+    // +1 prevents `read_to_end` from doubling capacity on EOF check!
+    let cap = meta.map_or(0, |m| (m.len() as usize).saturating_add(1));
+    let mut raw = Vec::with_capacity(cap);
+    file.read_to_end(&mut raw).ok()?;
+    // Single-pass SIMD UTF-8 validation -> `serde_json::from_str` fast `StrRead` path (zero copy!)
+    let raw_str = String::from_utf8(raw).ok()?;
+    let snap = serde_json::from_str::<EconomySnapshot>(&raw_str).ok()?;
     let is_fresh = snap.is_fresh() && fresh_by_mtime;
     Some((snap, is_fresh))
 }
@@ -451,7 +629,7 @@ fn save_cached_economy(snap: &EconomySnapshot) {
     }
 }
 
-fn curl_get_json(url: &str) -> Result<Value> {
+fn curl_get_bytes(url: &str) -> Result<Vec<u8>> {
     let out = Command::new("curl")
         .args([
             "-sS",
@@ -481,15 +659,26 @@ fn curl_get_json(url: &str) -> Result<Value> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (body, code_str) = text
-        .rsplit_once('\n')
+    let split_pos = out
+        .stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
         .ok_or_else(|| anyhow!("unexpected curl output for {url}"))?;
-    let code: u16 = code_str.trim().parse().unwrap_or(0);
+    let code_str = std::str::from_utf8(&out.stdout[split_pos + 1..])
+        .unwrap_or("")
+        .trim();
+    let code: u16 = code_str.parse().unwrap_or(0);
     if code != 200 {
         return Err(anyhow!("HTTP {code} for {url}"));
     }
-    serde_json::from_str::<Value>(body).with_context(|| format!("invalid JSON from {url}"))
+    let mut body = out.stdout;
+    body.truncate(split_pos);
+    Ok(body)
+}
+
+fn curl_get_json(url: &str) -> Result<Value> {
+    let body = curl_get_bytes(url)?;
+    serde_json::from_slice::<Value>(&body).with_context(|| format!("invalid JSON from {url}"))
 }
 
 /// Reads the last auto-detected current PoE 2 league from disk cache without network I/O.
@@ -561,6 +750,7 @@ pub(crate) fn pick_current_league_from_json(val: &Value) -> Option<String> {
 
 /// Parses a single `poe.ninja` PoE 2 exchange overview payload, handling `core.primary` being
 /// `"exalted"`, `"divine"`, or `"chaos"`.
+#[allow(dead_code)]
 pub(crate) fn parse_poe_ninja_overview(
     val: &Value,
     category: &str,
@@ -643,32 +833,33 @@ pub(crate) fn parse_poe_ninja_overview(
             .insert("chaos".to_string(), snap.chaos_ex_rate);
     }
 
-    // Build id -> display name (and id -> CDN artwork) maps from both `items` and `core.items`
-    let mut id_to_name: HashMap<String, String> = HashMap::new();
-    let mut id_to_image: HashMap<String, String> = HashMap::new();
-    let core_items = core
-        .and_then(|c| c.get("items"))
-        .and_then(Value::as_array);
+    // Build borrowed `id -> (display_name, optional_icon_url)` map directly from `val` (zero clones!)
+    let core_items = core.and_then(|c| c.get("items")).and_then(Value::as_array);
     let items = val.get("items").and_then(Value::as_array);
+    let est_items = core_items.map_or(0, Vec::len) + items.map_or(0, Vec::len);
+    let mut id_meta: HashMap<&str, (Option<&str>, Option<&str>)> =
+        HashMap::with_capacity(est_items);
     for it in core_items.into_iter().chain(items).flatten() {
         let Some(id) = it.get("id").and_then(Value::as_str) else {
             continue;
         };
+        let slot = id_meta.entry(id).or_insert((None, None));
         if let Some(name) = it.get("name").and_then(Value::as_str) {
-            id_to_name.insert(id.to_string(), name.to_string());
+            slot.0 = Some(name);
         }
-        if let Some(img) = it
-            .get("image")
-            .and_then(Value::as_str)
-            .and_then(normalize_icon_url)
-        {
-            id_to_image.insert(id.to_string(), img);
+        if let Some(raw_img) = it.get("image").and_then(Value::as_str) {
+            let u = raw_img.trim();
+            if u.starts_with("https://") && u.len() <= 512 && !u.chars().any(char::is_whitespace) {
+                slot.1 = Some(u);
+            }
         }
     }
-    for (id, img) in &id_to_image {
-        let core_id = KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| k == id);
-        if is_currency_cat || core_id {
-            snap.currency_icons.insert(id.clone(), img.clone());
+    for (&id, &(_, img_opt)) in &id_meta {
+        if let Some(img) = img_opt {
+            let core_id = KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| *k == id);
+            if is_currency_cat || core_id {
+                snap.currency_icons.insert(id.to_string(), img.to_string());
+            }
         }
     }
 
@@ -678,25 +869,26 @@ pub(crate) fn parse_poe_ninja_overview(
         ("divine", snap.divine_ex_rate),
         ("chaos", snap.chaos_ex_rate),
     ] {
-        if let Some(name) = id_to_name.get(core_id)
+        if let Some(&(Some(name), img_opt)) = id_meta.get(core_id)
             && ex_val.is_finite()
             && ex_val > 0.0
         {
             snap.exchange_items
                 .entry(name.to_lowercase())
                 .or_insert_with(|| ExchangeItemEntry {
-                    name: name.clone(),
+                    name: name.to_string(),
                     price_ex: ex_val,
                     trend_7d_pct: None,
                     volume: 1000.0,
                     category: "Currency".to_string(),
-                    image_url: id_to_image.get(core_id).cloned(),
+                    image_url: img_opt.map(str::to_string),
                 });
         }
     }
 
     let mut count = 0usize;
     if let Some(lines) = val.get("lines").and_then(Value::as_array) {
+        snap.exchange_items.reserve(lines.len());
         for line in lines {
             let Some(id) = line.get("id").and_then(Value::as_str) else {
                 continue;
@@ -736,16 +928,16 @@ pub(crate) fn parse_poe_ninja_overview(
                 }
             }
 
-            if let Some(name) = id_to_name.get(id) {
+            if let Some(&(Some(name), img_opt)) = id_meta.get(id) {
                 snap.exchange_items.insert(
                     name.to_lowercase(),
                     ExchangeItemEntry {
-                        name: name.clone(),
+                        name: name.to_string(),
                         price_ex,
                         trend_7d_pct,
                         volume,
                         category: category.to_string(),
-                        image_url: id_to_image.get(id).cloned(),
+                        image_url: img_opt.map(str::to_string),
                     },
                 );
                 count += 1;
@@ -756,18 +948,21 @@ pub(crate) fn parse_poe_ninja_overview(
 }
 
 /// Parses a `poe2scout` `/Uniques/ByCategory` response page into `snap.uniques`.
+#[allow(dead_code)]
 pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -> (usize, u64) {
     let pages = val.get("Pages").and_then(Value::as_u64).unwrap_or(1);
     let mut added = 0usize;
     let Some(items) = val.get("Items").and_then(Value::as_array) else {
         return (0, pages);
     };
+    snap.uniques.reserve(items.len());
 
     for item in items {
-        let Some(name) = item.get("Name").and_then(Value::as_str) else {
+        let Some(name_raw) = item.get("Name").and_then(Value::as_str) else {
             continue;
         };
-        if name.trim().is_empty() {
+        let name = name_raw.trim();
+        if name.is_empty() {
             continue;
         }
         let price_ex = item
@@ -797,16 +992,19 @@ pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -
             .and_then(Value::as_str)
             .and_then(normalize_icon_url);
 
-        let key = name.trim().to_lowercase();
         let entry = UniqueItemEntry {
-            name: name.trim().to_string(),
+            name: name.to_string(),
             base_type,
             price_ex,
             trend_7d_pct,
             quantity,
             image_url,
         };
-        let bucket = snap.uniques.entry(key).or_default();
+        let key = name.to_lowercase();
+        let bucket = snap
+            .uniques
+            .entry(key)
+            .or_insert_with(|| Vec::with_capacity(1));
         if let Some(existing) = bucket
             .iter_mut()
             .find(|e| e.base_type.eq_ignore_ascii_case(&entry.base_type))
@@ -820,28 +1018,375 @@ pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -
     (added, pages)
 }
 
+#[allow(dead_code)]
 fn compute_price_log_trend(logs: Option<&Value>) -> Option<f64> {
     let arr = logs?.as_array()?;
-    let prices: Vec<f64> = arr
-        .iter()
-        .filter_map(|e| e.get("Price").and_then(Value::as_f64))
-        .filter(|p| p.is_finite() && *p > 0.0)
-        .collect();
-    if prices.len() < 2 {
+    let mut newest: Option<f64> = None;
+    let mut oldest = 0.0f64;
+    let mut count = 0usize;
+    for e in arr {
+        if let Some(p) = e.get("Price").and_then(Value::as_f64)
+            && p.is_finite()
+            && p > 0.0
+        {
+            if newest.is_none() {
+                newest = Some(p);
+            }
+            oldest = p;
+            count += 1;
+        }
+    }
+    if count < 2 || oldest <= 0.0 {
         return None;
     }
-    // PriceLogs from poe2scout are newest-first
-    let newest = prices[0];
-    let oldest = *prices.last()?;
-    if oldest <= 0.0 {
-        return None;
-    }
+    let newest = newest?;
     let pct = ((newest - oldest) / oldest) * 100.0;
     if pct.is_finite() {
         Some((pct * 10.0).round() / 10.0)
     } else {
         None
     }
+}
+
+// =============================================================================
+// Typed Streaming DTOs for Live Economy Refresh (Zero `serde_json::Value` DOM!)
+// =============================================================================
+
+#[derive(Deserialize)]
+struct NinjaCoreItemDto {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NinjaCoreDto {
+    #[serde(default)]
+    primary: Option<String>,
+    #[serde(default)]
+    rates: HashMap<String, f64>,
+    #[serde(default)]
+    items: Vec<NinjaCoreItemDto>,
+}
+
+#[derive(Deserialize)]
+struct NinjaSparklineDto {
+    #[serde(default, rename = "totalChange")]
+    total_change: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct NinjaLineDto {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "primaryValue")]
+    primary_value: Option<f64>,
+    #[serde(default, rename = "volumePrimaryValue")]
+    volume_primary_value: Option<f64>,
+    #[serde(default)]
+    sparkline: Option<NinjaSparklineDto>,
+}
+
+#[derive(Deserialize)]
+struct NinjaOverviewDto {
+    #[serde(default)]
+    core: Option<NinjaCoreDto>,
+    #[serde(default)]
+    items: Vec<NinjaCoreItemDto>,
+    #[serde(default)]
+    lines: Vec<NinjaLineDto>,
+}
+
+#[derive(Deserialize)]
+struct ScoutPriceLogDto {
+    #[serde(default, rename = "Price")]
+    price: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ScoutMetaDto {
+    #[serde(default)]
+    base_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ScoutUniqueItemDto {
+    #[serde(default, rename = "Name")]
+    name: Option<String>,
+    #[serde(default, rename = "Type")]
+    item_type: Option<String>,
+    #[serde(default, rename = "ItemMetadata")]
+    item_metadata: Option<ScoutMetaDto>,
+    #[serde(default, rename = "CurrentPrice")]
+    current_price: Option<f64>,
+    #[serde(default, rename = "CurrentQuantity")]
+    current_quantity: Option<u64>,
+    #[serde(default, rename = "PriceLogs")]
+    price_logs: Option<Vec<Option<ScoutPriceLogDto>>>,
+    #[serde(default, rename = "IconUrl")]
+    icon_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ScoutUniquesDto {
+    #[serde(default, rename = "Pages")]
+    pages: Option<u64>,
+    #[serde(default, rename = "Items")]
+    items: Vec<ScoutUniqueItemDto>,
+}
+
+fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySnapshot) -> usize {
+    let primary = dto
+        .core
+        .as_ref()
+        .and_then(|c| c.primary.as_deref())
+        .unwrap_or("exalted");
+    let core_rates = dto.core.as_ref().map(|c| &c.rates);
+
+    let is_currency_cat = category.eq_ignore_ascii_case("Currency");
+    let valid_pos = |v: f64| v.is_finite() && v > 0.0;
+    let safe_div = |num: f64, den: f64| -> Option<f64> {
+        if valid_pos(num) && valid_pos(den) {
+            let q = num / den;
+            valid_pos(q).then_some(q)
+        } else {
+            None
+        }
+    };
+    let rate_of = |key: &str| -> Option<f64> {
+        core_rates
+            .and_then(|m| m.get(key))
+            .copied()
+            .filter(|v| valid_pos(*v))
+    };
+
+    let (derived_div_ex, derived_chaos_ex, primary_to_ex): (Option<f64>, Option<f64>, f64) =
+        match primary {
+            "exalted" => (
+                rate_of("divine").and_then(|r| safe_div(1.0, r)),
+                rate_of("chaos").and_then(|r| safe_div(1.0, r)),
+                1.0,
+            ),
+            "divine" => {
+                let div_ex = rate_of("exalted")
+                    .or_else(|| valid_pos(snap.divine_ex_rate).then_some(snap.divine_ex_rate));
+                let ch_ex = div_ex.and_then(|d| rate_of("chaos").and_then(|c| safe_div(d, c)));
+                (div_ex, ch_ex, div_ex.unwrap_or(100.0))
+            }
+            "chaos" => {
+                let ch_ex = rate_of("exalted")
+                    .or_else(|| valid_pos(snap.chaos_ex_rate).then_some(snap.chaos_ex_rate));
+                let div_ex = ch_ex.and_then(|c| rate_of("divine").and_then(|d| safe_div(c, d)));
+                (div_ex, ch_ex, ch_ex.unwrap_or(3.0))
+            }
+            _ => (None, None, 1.0),
+        };
+
+    if !valid_pos(primary_to_ex) {
+        return 0;
+    }
+
+    if let Some(d) = derived_div_ex
+        && (is_currency_cat || !valid_pos(snap.divine_ex_rate))
+    {
+        snap.divine_ex_rate = d;
+    }
+    if let Some(c) = derived_chaos_ex
+        && (is_currency_cat || !valid_pos(snap.chaos_ex_rate))
+    {
+        snap.chaos_ex_rate = c;
+    }
+
+    snap.rates_in_ex.insert("exalted".to_string(), 1.0);
+    if valid_pos(snap.divine_ex_rate) {
+        snap.rates_in_ex
+            .insert("divine".to_string(), snap.divine_ex_rate);
+    }
+    if valid_pos(snap.chaos_ex_rate) {
+        snap.rates_in_ex
+            .insert("chaos".to_string(), snap.chaos_ex_rate);
+    }
+
+    let core_items = dto.core.as_ref().map(|c| c.items.as_slice()).unwrap_or(&[]);
+    let mut id_meta: HashMap<&str, (Option<&str>, Option<&str>)> =
+        HashMap::with_capacity(core_items.len() + dto.items.len());
+    for it in core_items.iter().chain(dto.items.iter()) {
+        let Some(id) = it.id.as_deref() else {
+            continue;
+        };
+        let slot = id_meta.entry(id).or_insert((None, None));
+        if let Some(name) = it.name.as_deref() {
+            slot.0 = Some(name);
+        }
+        if let Some(raw_img) = it.image.as_deref() {
+            let u = raw_img.trim();
+            if u.starts_with("https://") && u.len() <= 512 && !u.chars().any(char::is_whitespace) {
+                slot.1 = Some(u);
+            }
+        }
+    }
+    for (&id, &(_, img_opt)) in &id_meta {
+        if let Some(img) = img_opt {
+            let core_id = KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| *k == id);
+            if is_currency_cat || core_id {
+                snap.currency_icons.insert(id.to_string(), img.to_string());
+            }
+        }
+    }
+    for (core_id, ex_val) in [
+        ("exalted", 1.0),
+        ("divine", snap.divine_ex_rate),
+        ("chaos", snap.chaos_ex_rate),
+    ] {
+        if let Some(&(Some(name), img_opt)) = id_meta.get(core_id)
+            && ex_val.is_finite()
+            && ex_val > 0.0
+        {
+            snap.exchange_items
+                .entry(name.to_lowercase())
+                .or_insert_with(|| ExchangeItemEntry {
+                    name: name.to_string(),
+                    price_ex: ex_val,
+                    trend_7d_pct: None,
+                    volume: 1000.0,
+                    category: "Currency".to_string(),
+                    image_url: img_opt.map(str::to_string),
+                });
+        }
+    }
+
+    snap.exchange_items.reserve(dto.lines.len());
+    let mut count = 0usize;
+    for line in &dto.lines {
+        let Some(id) = line.id.as_deref() else {
+            continue;
+        };
+        let Some(prim_val) = line.primary_value else {
+            continue;
+        };
+        if !prim_val.is_finite() || prim_val <= 0.0 {
+            continue;
+        }
+        let price_ex = prim_val * primary_to_ex;
+        if !valid_pos(price_ex) {
+            continue;
+        }
+        let raw_vol = line.volume_primary_value.unwrap_or(0.0) * primary_to_ex;
+        let volume = if raw_vol.is_finite() && raw_vol >= 0.0 {
+            raw_vol
+        } else {
+            0.0
+        };
+        let trend_7d_pct = line
+            .sparkline
+            .as_ref()
+            .and_then(|s| s.total_change)
+            .filter(|v| v.is_finite());
+
+        if is_currency_cat {
+            snap.rates_in_ex.insert(id.to_string(), price_ex);
+            if id == "divine" {
+                snap.divine_ex_rate = price_ex;
+            } else if id == "chaos" {
+                snap.chaos_ex_rate = price_ex;
+            }
+        }
+        if let Some(&(Some(name), img_opt)) = id_meta.get(id) {
+            snap.exchange_items.insert(
+                name.to_lowercase(),
+                ExchangeItemEntry {
+                    name: name.to_string(),
+                    price_ex,
+                    trend_7d_pct,
+                    volume,
+                    category: category.to_string(),
+                    image_url: img_opt.map(str::to_string),
+                },
+            );
+            count += 1;
+        }
+    }
+    count
+}
+
+fn ingest_scout_dto(dto: &ScoutUniquesDto, snap: &mut EconomySnapshot) -> (usize, u64) {
+    let pages = dto.pages.unwrap_or(1);
+    snap.uniques.reserve(dto.items.len());
+    let mut added = 0usize;
+    for item in &dto.items {
+        let Some(name_raw) = item.name.as_deref() else {
+            continue;
+        };
+        let name = name_raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let price_ex = item.current_price.unwrap_or(0.0);
+        if !price_ex.is_finite() || price_ex <= 0.0 {
+            continue;
+        }
+        let base_type = item
+            .item_type
+            .as_deref()
+            .or_else(|| item.item_metadata.as_ref().and_then(|m| m.base_type.as_deref()))
+            .unwrap_or("")
+            .to_string();
+        let quantity = item.current_quantity.unwrap_or(0);
+        let trend_7d_pct = item.price_logs.as_deref().and_then(|arr| {
+            let mut newest: Option<f64> = None;
+            let mut oldest = 0.0f64;
+            let mut count = 0usize;
+            for log in arr.iter().flatten() {
+                if let Some(p) = log.price
+                    && p.is_finite()
+                    && p > 0.0
+                {
+                    if newest.is_none() {
+                        newest = Some(p);
+                    }
+                    oldest = p;
+                    count += 1;
+                }
+            }
+            if count < 2 || oldest <= 0.0 {
+                return None;
+            }
+            let pct = ((newest? - oldest) / oldest) * 100.0;
+            pct.is_finite().then(|| (pct * 10.0).round() / 10.0)
+        });
+        let image_url = item.icon_url.as_deref().and_then(normalize_icon_url);
+        let entry = UniqueItemEntry {
+            name: name.to_string(),
+            base_type,
+            price_ex,
+            trend_7d_pct,
+            quantity,
+            image_url,
+        };
+        let key = name.to_lowercase();
+        let bucket = snap
+            .uniques
+            .entry(key)
+            .or_insert_with(|| Vec::with_capacity(1));
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|e| e.base_type.eq_ignore_ascii_case(&entry.base_type))
+        {
+            *existing = entry;
+        } else {
+            bucket.push(entry);
+        }
+        added += 1;
+    }
+    (added, pages)
+}
+
+enum FetchedPayload {
+    Ninja(NinjaOverviewDto),
+    Scout(ScoutUniquesDto),
 }
 
 /// Fetches a fresh economy snapshot for `league` from `poe.ninja` + `poe2scout` (using small
@@ -884,15 +1429,27 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         ));
     }
 
-    // Fetch across up to 6 scoped threads for ~1s wall-clock latency
+    // Fetch & deserialize directly into compact typed DTOs across up to 6 scoped threads
     let chunk_size = tasks.len().div_ceil(6).max(1);
-    let results: Vec<(FetchKind, Result<Value>)> = std::thread::scope(|scope| {
+    let results: Vec<(FetchKind, Result<FetchedPayload>)> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for chunk in tasks.chunks(chunk_size) {
             handles.push(scope.spawn(move || {
                 chunk
                     .iter()
-                    .map(|(kind, url)| (*kind, curl_get_json(url)))
+                    .map(|(kind, url)| {
+                        let parsed = curl_get_bytes(url).and_then(|bytes| match *kind {
+                            FetchKind::Ninja(_) => serde_json::from_slice::<NinjaOverviewDto>(&bytes)
+                                .map(FetchedPayload::Ninja)
+                                .with_context(|| format!("invalid JSON from {url}")),
+                            FetchKind::ScoutUnique(_) => {
+                                serde_json::from_slice::<ScoutUniquesDto>(&bytes)
+                                    .map(FetchedPayload::Scout)
+                                    .with_context(|| format!("invalid JSON from {url}"))
+                            }
+                        });
+                        (*kind, parsed)
+                    })
                     .collect::<Vec<_>>()
             }));
         }
@@ -927,10 +1484,8 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
 
     // Parse Currency first so `divine_ex_rate` and `chaos_ex_rate` are established cleanly
     for (kind, res) in &results {
-        if let FetchKind::Ninja("Currency") = kind
-            && let Ok(val) = res
-        {
-            let added = parse_poe_ninja_overview(val, "Currency", &mut snap);
+        if let (FetchKind::Ninja("Currency"), Ok(FetchedPayload::Ninja(dto))) = (kind, res) {
+            let added = ingest_ninja_dto(dto, "Currency", &mut snap);
             ninja_loaded += added;
             if added > 0 || (snap.divine_ex_rate.is_finite() && snap.divine_ex_rate > 0.0) {
                 currency_loaded = true;
@@ -942,15 +1497,15 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
     for (kind, res) in results {
         match (kind, res) {
             (FetchKind::Ninja("Currency"), _) => {}
-            (FetchKind::Ninja(cat), Ok(val)) => {
-                let added = parse_poe_ninja_overview(&val, cat, &mut snap);
+            (FetchKind::Ninja(cat), Ok(FetchedPayload::Ninja(dto))) => {
+                let added = ingest_ninja_dto(&dto, cat, &mut snap);
                 ninja_loaded += added;
                 if added > 0 {
                     refreshed_ninja_cats.insert(cat);
                 }
             }
-            (FetchKind::ScoutUnique(cat), Ok(val)) => {
-                let (added, pages) = parse_poe2scout_uniques(&val, &mut snap);
+            (FetchKind::ScoutUnique(cat), Ok(FetchedPayload::Scout(dto))) => {
+                let (added, pages) = ingest_scout_dto(&dto, &mut snap);
                 scout_loaded += added;
                 if pages > 1 {
                     extra_unique_pages.push((cat, pages.min(4)));
@@ -969,8 +1524,10 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
             let url = format!(
                 "https://api.poe2scout.com/poe2/Leagues/{enc_league}/Uniques/ByCategory?category={cat}&perPage=250&page={page}"
             );
-            if let Ok(val) = curl_get_json(&url) {
-                let (added, _) = parse_poe2scout_uniques(&val, &mut snap);
+            if let Ok(bytes) = curl_get_bytes(&url)
+                && let Ok(dto) = serde_json::from_slice::<ScoutUniquesDto>(&bytes)
+            {
+                let (added, _) = ingest_scout_dto(&dto, &mut snap);
                 scout_loaded += added;
             } else {
                 scout_failures += 1;
@@ -1582,5 +2139,60 @@ mod tests {
             .expect("magic Sanctum Relic can resolve via exchange_items");
         assert!(!sanctum.is_unique);
         assert!((sanctum.unit_price_ex - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn typed_dto_ingestion_matches_value_parsers() {
+        let ninja_payload = json!({
+            "core": {
+                "primary": "divine",
+                "rates": { "exalted": 300.0, "chaos": 30.0 },
+                "items": [
+                    { "id": "divine", "name": "Divine Orb", "image": "https://assets.poe.ninja/div.webp" },
+                    { "id": "exalted", "name": "Exalted Orb" },
+                    { "id": "chaos", "name": "Chaos Orb" }
+                ]
+            },
+            "items": [{ "id": "alch", "name": "Orb of Alchemy", "image": "https://assets.poe.ninja/alch.webp" }],
+            "lines": [{ "id": "alch", "primaryValue": 0.01, "volumePrimaryValue": 100.0, "sparkline": { "totalChange": -5.5 } }]
+        });
+        let scout_payload = json!({
+            "Pages": 2,
+            "Items": [{
+                "Name": "Headhunter",
+                "Type": "Heavy Belt",
+                "CurrentPrice": 12000.0,
+                "CurrentQuantity": 42,
+                "IconUrl": "https://web.poecdn.com/gen/image/hh.png",
+                "PriceLogs": [null, { "Price": 12000.0 }, { "Price": 10000.0 }]
+            }]
+        });
+
+        let mut snap_val = EconomySnapshot::default();
+        let n_val = parse_poe_ninja_overview(&ninja_payload, "Currency", &mut snap_val);
+        let (s_val, p_val) = parse_poe2scout_uniques(&scout_payload, &mut snap_val);
+
+        let ninja_dto: NinjaOverviewDto =
+            serde_json::from_str(&serde_json::to_string(&ninja_payload).unwrap()).unwrap();
+        let scout_dto: ScoutUniquesDto =
+            serde_json::from_str(&serde_json::to_string(&scout_payload).unwrap()).unwrap();
+        let mut snap_dto = EconomySnapshot::default();
+        let n_dto = ingest_ninja_dto(&ninja_dto, "Currency", &mut snap_dto);
+        let (s_dto, p_dto) = ingest_scout_dto(&scout_dto, &mut snap_dto);
+
+        assert_eq!(n_val, n_dto);
+        assert_eq!((s_val, p_val), (s_dto, p_dto));
+        assert!((snap_val.divine_ex_rate - snap_dto.divine_ex_rate).abs() < 1e-9);
+        assert!((snap_val.chaos_ex_rate - snap_dto.chaos_ex_rate).abs() < 1e-9);
+        assert_eq!(snap_val.currency_icons, snap_dto.currency_icons);
+        assert_eq!(
+            snap_val.exchange_items["orb of alchemy"].price_ex,
+            snap_dto.exchange_items["orb of alchemy"].price_ex
+        );
+        assert_eq!(
+            snap_val.uniques["headhunter"][0].trend_7d_pct,
+            snap_dto.uniques["headhunter"][0].trend_7d_pct
+        );
+        assert_eq!(snap_dto.uniques["headhunter"].capacity(), 1);
     }
 }

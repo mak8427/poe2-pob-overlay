@@ -6,126 +6,213 @@
 //!   or after a startup grace window when launched via `--follow-game` (`poe2-pob-overlay.path`).
 
 use std::fs;
+use std::io::Read;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CLOSE_MISS_THRESHOLD: u32 = 3;
 const FOLLOW_STARTUP_GRACE: Duration = Duration::from_secs(25);
+/// Hard cap for reading `/proc/<pid>/cmdline` so pathological processes never blow memory.
+const MAX_CMDLINE_BYTES: usize = 131_072;
 
-const POE2_EXES: &[&str] = &[
-    "pathofexilesteam.exe",
-    "pathofexile.exe",
-    "pathofexile_x64steam.exe",
-    "pathofexile_x64.exe",
-    "pathofexile_kg.exe",
-    "pathofexile_x64_kg.exe",
+/// Last confirmed Path of Exile 2 PID (`0` = none cached).
+/// Checked in O(1) via `/proc/<pid>/cmdline` before falling back to a full `/proc` scan.
+static CACHED_POE2_PID: AtomicU32 = AtomicU32::new(0);
+
+const POE2_EXES: &[&[u8]] = &[
+    b"pathofexilesteam.exe",
+    b"pathofexile.exe",
+    b"pathofexile_x64steam.exe",
+    b"pathofexile_x64.exe",
+    b"pathofexile_kg.exe",
+    b"pathofexile_x64_kg.exe",
 ];
 
-const REJECTED_ARGV0: &[&str] = &[
-    "poe2-pob-overlay",
-    "poe2-pob-launch",
-    "luajit",
-    "firefox",
-    "firefox-bin",
-    "librewolf",
-    "zen-bin",
-    "chrome",
-    "chromium",
-    "brave",
-    "vivaldi",
-    "opera",
-    "msedge",
-    "code",
-    "codium",
-    "t3code",
-    "cursor",
-    "zed",
-    "bash",
-    "sh",
-    "zsh",
-    "fish",
-    "dash",
-    "ash",
-    "grep",
-    "egrep",
-    "fgrep",
-    "rg",
-    "ag",
-    "awk",
-    "gawk",
-    "sed",
-    "less",
-    "cat",
-    "head",
-    "tail",
-    "ps",
-    "pgrep",
-    "pkill",
-    "htop",
-    "btop",
-    "top",
+const REJECTED_ARGV0: &[&[u8]] = &[
+    b"poe2-pob-overlay",
+    b"poe2-pob-launch",
+    b"luajit",
+    b"firefox",
+    b"firefox-bin",
+    b"librewolf",
+    b"zen-bin",
+    b"chrome",
+    b"chromium",
+    b"brave",
+    b"vivaldi",
+    b"opera",
+    b"msedge",
+    b"code",
+    b"codium",
+    b"t3code",
+    b"cursor",
+    b"zed",
+    b"bash",
+    b"sh",
+    b"zsh",
+    b"fish",
+    b"dash",
+    b"ash",
+    b"grep",
+    b"egrep",
+    b"fgrep",
+    b"rg",
+    b"ag",
+    b"awk",
+    b"gawk",
+    b"sed",
+    b"less",
+    b"cat",
+    b"head",
+    b"tail",
+    b"ps",
+    b"pgrep",
+    b"pkill",
+    b"htop",
+    b"btop",
+    b"top",
 ];
 
-fn basename_lower(raw: &str) -> String {
-    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace() || c == '"' || c == '\'');
-    trimmed
-        .rsplit(['/', '\\'])
-        .find(|seg| !seg.is_empty())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-fn is_python_exe(base: &str) -> bool {
-    if base == "python" {
-        return true;
+#[inline]
+fn trim_token_bytes(mut raw: &[u8]) -> &[u8] {
+    while let Some(&first) = raw.first() {
+        if first.is_ascii_whitespace() || first == b'"' || first == b'\'' {
+            raw = &raw[1..];
+        } else {
+            break;
+        }
     }
-    base.strip_prefix("python")
-        .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    while let Some(&last) = raw.last() {
+        if last.is_ascii_whitespace() || last == b'"' || last == b'\'' {
+            raw = &raw[..raw.len() - 1];
+        } else {
+            break;
+        }
+    }
+    raw
 }
 
-fn is_proton_wrapper(tokens: &[String]) -> bool {
-    let has_proton = tokens.iter().skip(1).any(|t| basename_lower(t) == "proton");
-    let has_run_verb = tokens.iter().skip(1).any(|t| {
-        t.eq_ignore_ascii_case("waitforexitandrun") || t.eq_ignore_ascii_case("run")
-    });
-    has_proton && has_run_verb
+#[inline]
+fn trim_ascii_ws(mut raw: &[u8]) -> &[u8] {
+    while let Some(&first) = raw.first() {
+        if first.is_ascii_whitespace() {
+            raw = &raw[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = raw.last() {
+        if last.is_ascii_whitespace() {
+            raw = &raw[..raw.len() - 1];
+        } else {
+            break;
+        }
+    }
+    raw
 }
 
-fn token_is_poe2_exe(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| c.is_ascii_whitespace() || c == '"' || c == '\'');
+#[inline]
+fn basename_bytes(raw: &[u8]) -> &[u8] {
+    let trimmed = trim_token_bytes(raw);
+    trimmed
+        .rsplit(|&b| b == b'/' || b == b'\\')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(b"")
+}
+
+#[inline]
+fn bytes_in_list_ci(needle: &[u8], list: &[&[u8]]) -> bool {
+    list.iter()
+        .any(|&item| needle.len() == item.len() && needle.eq_ignore_ascii_case(item))
+}
+
+#[inline]
+fn starts_with_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 || haystack.len() < n {
+        return None;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let limit = haystack.len() - n;
+    let mut i = 0;
+    while i <= limit {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi) && haystack[i..i + n].eq_ignore_ascii_case(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_python_exe_bytes(base: &[u8]) -> bool {
+    if base.len() < 6 || !base[..6].eq_ignore_ascii_case(b"python") {
+        return false;
+    }
+    base.len() == 6 || base[6].is_ascii_digit()
+}
+
+fn is_proton_wrapper_bytes(cmdline_bytes: &[u8]) -> bool {
+    let mut has_proton = false;
+    let mut has_run_verb = false;
+    for tok in cmdline_bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .skip(1)
+    {
+        if !has_proton && basename_bytes(tok).eq_ignore_ascii_case(b"proton") {
+            has_proton = true;
+        }
+        if !has_run_verb
+            && (tok.eq_ignore_ascii_case(b"waitforexitandrun") || tok.eq_ignore_ascii_case(b"run"))
+        {
+            has_run_verb = true;
+        }
+        if has_proton && has_run_verb {
+            return true;
+        }
+    }
+    false
+}
+
+fn token_is_poe2_exe_bytes(token: &[u8]) -> bool {
+    let trimmed = trim_token_bytes(token);
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("file://")
+    if starts_with_ci(trimmed, b"http://")
+        || starts_with_ci(trimmed, b"https://")
+        || starts_with_ci(trimmed, b"file://")
     {
         return false;
     }
 
-    let direct_base = basename_lower(&lower);
-    if POE2_EXES.contains(&direct_base.as_str()) {
+    let direct_base = basename_bytes(trimmed);
+    if bytes_in_list_ci(direct_base, POE2_EXES) {
         return true;
     }
 
     // Handle Wine/Proton merged command lines where argv[0] contains both the
     // Windows executable path and space-separated arguments in a single NUL token,
     // e.g. `S:\steamapps\common\Path of Exile 2\PathOfExileSteam.exe --nopatch`.
-    let bytes = lower.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel_idx) = lower[search_from..].find(".exe") {
+    while let Some(rel_idx) = find_ci(&trimmed[search_from..], b".exe") {
         let end = search_from + rel_idx + 4;
-        let boundary_ok = end == bytes.len()
-            || bytes[end].is_ascii_whitespace()
-            || bytes[end] == b'"'
-            || bytes[end] == b'\'';
+        let boundary_ok = end == trimmed.len()
+            || trimmed[end].is_ascii_whitespace()
+            || trimmed[end] == b'"'
+            || trimmed[end] == b'\'';
         if boundary_ok {
-            let prefix = lower[..end]
-                .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '"' || c == '\'');
-            let candidate = basename_lower(prefix);
-            if POE2_EXES.contains(&candidate.as_str()) {
+            let candidate = basename_bytes(&trimmed[..end]);
+            if bytes_in_list_ci(candidate, POE2_EXES) {
                 return true;
             }
         }
@@ -135,15 +222,17 @@ fn token_is_poe2_exe(token: &str) -> bool {
     false
 }
 
-fn token_looks_like_poe1(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    if lower.contains("appid=238960") || lower.contains("compatdata/238960") || lower.contains("compatdata\\238960") {
+fn token_looks_like_poe1_bytes(token: &[u8]) -> bool {
+    if find_ci(token, b"appid=238960").is_some()
+        || find_ci(token, b"compatdata/238960").is_some()
+        || find_ci(token, b"compatdata\\238960").is_some()
+    {
         return true;
     }
     // Reject explicit Path of Exile 1 directory segments (`.../Path of Exile/...`) while allowing
     // `Path of Exile 2`.
-    for seg in lower.split(['/', '\\']) {
-        if seg.trim() == "path of exile" {
+    for seg in token.split(|&b| b == b'/' || b == b'\\') {
+        if trim_ascii_ws(seg).eq_ignore_ascii_case(b"path of exile") {
             return true;
         }
     }
@@ -157,74 +246,179 @@ pub fn cmdline_is_poe2(cmdline_bytes: &[u8]) -> bool {
         return false;
     }
 
-    let tokens: Vec<String> = cmdline_bytes
-        .split(|&b| b == 0)
-        .filter(|slice| !slice.is_empty())
-        .map(|slice| String::from_utf8_lossy(slice).into_owned())
-        .collect();
-    if tokens.is_empty() {
+    let mut tok_iter = cmdline_bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
+    let Some(argv0) = tok_iter.next() else {
+        return false;
+    };
+
+    let argv0_base = basename_bytes(argv0);
+    let is_reaper = argv0_base.eq_ignore_ascii_case(b"reaper");
+
+    // Ultra-fast reject: every valid PoE 2 match either has `argv0 == reaper` (Steam AppId 2694490)
+    // or contains a `PathOfExile*.exe` token. Reject 99.8% of unrelated Linux processes in one
+    // byte scan before running basename / PoE 1 / `.exe` checks across all argv tokens.
+    if !is_reaper && find_ci(cmdline_bytes, b"pathofexile").is_none() {
         return false;
     }
 
-    let argv0_base = basename_lower(&tokens[0]);
-    if REJECTED_ARGV0.contains(&argv0_base.as_str()) {
+    if bytes_in_list_ci(argv0_base, REJECTED_ARGV0) {
         return false;
     }
 
-    // Never match our own overlay binary or vendored LuaJIT bridge even if wrapped.
-    for tok in &tokens {
-        let base = basename_lower(tok);
-        if matches!(base.as_str(), "poe2-pob-overlay" | "pob_bridge.lua") {
+    let mut reaper_appid_match = false;
+    let mut any_poe2_exe = false;
+
+    // Single pass over argv0 + remaining tokens (zero heap allocations).
+    for (idx, tok) in std::iter::once(argv0).chain(tok_iter).enumerate() {
+        let base = if idx == 0 {
+            argv0_base
+        } else {
+            basename_bytes(tok)
+        };
+        // Never match our own overlay binary or vendored LuaJIT bridge even if wrapped.
+        if base.eq_ignore_ascii_case(b"poe2-pob-overlay")
+            || base.eq_ignore_ascii_case(b"pob_bridge.lua")
+        {
             return false;
         }
-    }
-
-    // Reject Path of Exile 1 processes (same .exe basenames, AppId=238960 or `Path of Exile` dir).
-    if tokens.iter().any(|tok| token_looks_like_poe1(tok)) {
-        return false;
+        // Reject Path of Exile 1 processes (same .exe basenames, AppId=238960 or `Path of Exile` dir).
+        if token_looks_like_poe1_bytes(tok) {
+            return false;
+        }
+        if is_reaper {
+            if idx > 0 && tok.eq_ignore_ascii_case(b"appid=2694490") {
+                reaper_appid_match = true;
+            }
+        } else if !any_poe2_exe && token_is_poe2_exe_bytes(tok) {
+            any_poe2_exe = true;
+        }
     }
 
     // Steam reaper is authoritative: return true ONLY for PoE 2 (AppId=2694490), including when
     // launched via `poe2-pob-launch %command%`, and false immediately for all other games.
-    if argv0_base == "reaper" {
-        return tokens
-            .iter()
-            .skip(1)
-            .any(|t| t.eq_ignore_ascii_case("appid=2694490"));
+    if is_reaper {
+        return reaper_appid_match;
     }
 
-    if is_python_exe(&argv0_base) && !is_proton_wrapper(&tokens) {
+    if !any_poe2_exe {
         return false;
     }
 
-    tokens.iter().any(|tok| token_is_poe2_exe(tok))
+    if is_python_exe_bytes(argv0_base) && !is_proton_wrapper_bytes(cmdline_bytes) {
+        return false;
+    }
+
+    true
+}
+
+/// Formats `/proc/<pid>/cmdline` into a 32-byte stack buffer with zero heap allocations.
+fn format_proc_cmdline_path(pid: u32, buf: &mut [u8; 32]) -> &str {
+    // Max u32 is 10 digits -> "/proc/" (6) + 10 + "/cmdline" (8) = 24 bytes <= 32.
+    buf[..6].copy_from_slice(b"/proc/");
+    let mut digits = [0u8; 10];
+    let mut n = pid;
+    let mut dlen = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+    }
+    let mut pos = 6;
+    for i in (0..dlen).rev() {
+        buf[pos] = digits[i];
+        pos += 1;
+    }
+    buf[pos..pos + 8].copy_from_slice(b"/cmdline");
+    pos += 8;
+    // SAFETY: all written bytes are pure ASCII.
+    unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }
+}
+
+/// Checks `/proc/<pid>/cmdline` without allocating a `Vec` when cmdline fits in 4 KiB (99.9%+ of
+/// Linux processes) and without calling `fstat` (which always reports 0 on `/proc`).
+fn pid_matches_poe2(pid: u32, overflow_buf: &mut Vec<u8>) -> bool {
+    let mut path_buf = [0u8; 32];
+    let path = format_proc_cmdline_path(pid, &mut path_buf);
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut stack_buf = [0u8; 4096];
+    let first_n = loop {
+        match f.read(&mut stack_buf) {
+            Ok(0) => return false,
+            Ok(n) => break n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    };
+    if first_n < stack_buf.len() {
+        return cmdline_is_poe2(&stack_buf[..first_n]);
+    }
+    // Rare >4 KiB cmdline: spill into caller-owned reusable buffer.
+    overflow_buf.clear();
+    overflow_buf.extend_from_slice(&stack_buf[..first_n]);
+    while overflow_buf.len() < MAX_CMDLINE_BYTES {
+        match f.read(&mut stack_buf) {
+            Ok(0) => break,
+            Ok(n) => overflow_buf.extend_from_slice(&stack_buf[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    cmdline_is_poe2(overflow_buf)
+}
+
+#[inline]
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 10 {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(acc)
 }
 
 /// Pure-Rust, zero-fork Linux `/proc` scan returning `true` when Path of Exile 2 is running.
+///
+/// Uses an O(1) cached-PID fast path verified against `/proc/<pid>/cmdline` (immune to PID reuse)
+/// and falls back to a zero-allocation `/proc` scan only when the cached PID exits or is unset.
 pub fn is_poe2_running() -> bool {
     let own_pid = std::process::id();
+    let mut overflow_buf = Vec::new();
+
+    // O(1) fast path: re-verify the last known PoE 2 PID before scanning all of `/proc`.
+    let cached = CACHED_POE2_PID.load(Ordering::Relaxed);
+    if cached != 0 && cached != own_pid {
+        if pid_matches_poe2(cached, &mut overflow_buf) {
+            return true;
+        }
+        let _ = CACHED_POE2_PID.compare_exchange(cached, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
     };
 
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
+        let Some(pid) = parse_ascii_u32(name.as_encoded_bytes()) else {
             continue;
         };
-        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+        if pid == own_pid || pid == cached {
             continue;
         }
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == own_pid {
-            continue;
-        }
-        let cmdline_path = entry.path().join("cmdline");
-        if let Ok(bytes) = fs::read(&cmdline_path)
-            && cmdline_is_poe2(&bytes)
-        {
+        if pid_matches_poe2(pid, &mut overflow_buf) {
+            CACHED_POE2_PID.store(pid, Ordering::Relaxed);
             return true;
         }
     }
@@ -444,5 +638,28 @@ mod tests {
         assert_eq!(always_on.step(false, Duration::from_secs(10)), None);
         assert_eq!(always_on.step(false, Duration::from_secs(20)), None);
         assert_eq!(always_on.step(false, Duration::from_secs(30)), None);
+    }
+
+    #[test]
+    fn proc_path_formatter_and_pid_parser_handle_boundaries() {
+        let mut buf = [0u8; 32];
+        assert_eq!(format_proc_cmdline_path(0, &mut buf), "/proc/0/cmdline");
+        assert_eq!(format_proc_cmdline_path(1, &mut buf), "/proc/1/cmdline");
+        assert_eq!(
+            format_proc_cmdline_path(4_194_304, &mut buf),
+            "/proc/4194304/cmdline"
+        );
+        assert_eq!(
+            format_proc_cmdline_path(u32::MAX, &mut buf),
+            "/proc/4294967295/cmdline"
+        );
+
+        assert_eq!(parse_ascii_u32(b"0"), Some(0));
+        assert_eq!(parse_ascii_u32(b"123456"), Some(123456));
+        assert_eq!(parse_ascii_u32(b"4294967295"), Some(u32::MAX));
+        assert_eq!(parse_ascii_u32(b"4294967296"), None);
+        assert_eq!(parse_ascii_u32(b""), None);
+        assert_eq!(parse_ascii_u32(b"self"), None);
+        assert_eq!(parse_ascii_u32(b"123a"), None);
     }
 }

@@ -6,14 +6,75 @@ use crate::types::{
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if s.is_ascii() {
+        if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return f(s);
+        }
+        if s.len() <= 128 {
+            let mut buf = [0u8; 128];
+            for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let lower = std::str::from_utf8(&buf[..s.len()]).unwrap_or(s);
+            return f(lower);
+        }
+    }
+    let owned = s.to_lowercase();
+    f(&owned)
+}
+
+#[inline]
+fn lowercase_into(s: &str, buf: &mut String) {
+    buf.clear();
+    if s.is_ascii() {
+        buf.reserve(s.len());
+        for &b in s.as_bytes() {
+            buf.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in s.chars() {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        }
+    }
+}
 
 const GUIDE_CACHE_TTL_SECS: u64 = 24 * 3600;
 const MAX_LOCAL_GUIDE_BYTES: u64 = 20 * 1024 * 1024;
@@ -1128,14 +1189,18 @@ fn normalize_maxroll_slot(slot: &str) -> String {
     .to_string()
 }
 
-pub fn normalize_pob_slot(slot: &str) -> String {
+#[inline]
+fn normalize_pob_slot_str(slot: &str) -> &str {
     match slot {
         "Ring 1" | "Ring 2" | "Ring 3" => "Ring",
         "Weapon 1 Swap" | "Weapon 1 Set 3" => "Weapon 1",
         "Weapon 2 Swap" | "Weapon 2 Set 3" => "Weapon 2",
         other => other,
     }
-    .to_string()
+}
+
+pub fn normalize_pob_slot(slot: &str) -> String {
+    normalize_pob_slot_str(slot).to_string()
 }
 
 fn humanize_maxroll_stat_key(key: &str) -> Option<&'static str> {
@@ -1231,15 +1296,20 @@ fn is_enemy_or_penetration_res_line(m: &str) -> bool {
         || (m.contains("ignore ") && m.contains("resistance"))
 }
 
-fn extract_resist_tags(m: &str) -> Vec<&'static str> {
-    let mut tags = Vec::new();
+const RES_FIRE: u8 = 1 << 0;
+const RES_COLD: u8 = 1 << 1;
+const RES_LIGHT: u8 = 1 << 2;
+const RES_CHAOS: u8 = 1 << 3;
+const RES_ALL_ELE: u8 = 1 << 4;
+
+fn extract_resist_mask(m: &str) -> u8 {
     if !m.contains("resistance") || is_enemy_or_penetration_res_line(m) {
-        return tags;
+        return 0;
     }
     if m.contains("all elemental resistance") || m.contains("all maximum elemental resistance") {
-        tags.push("Elemental Resistances");
-        return tags;
+        return RES_ALL_ELE;
     }
+    let mut mask = 0u8;
     let mut cursor = m;
     while let Some(pos) = cursor.find("resistance") {
         let before = &cursor[..pos];
@@ -1250,25 +1320,49 @@ fn extract_resist_tags(m: &str) -> Vec<&'static str> {
         let clause = clause
             .rsplit_once(" to ")
             .map_or(clause, |(_, tail)| tail);
-        for (elem, label) in [
-            ("fire", "Fire Resistance"),
-            ("cold", "Cold Resistance"),
-            ("lightning", "Lightning Resistance"),
-            ("chaos", "Chaos Resistance"),
-        ] {
-            if has_word(clause, elem) && !tags.contains(&label) {
-                tags.push(label);
-            }
+        if has_word(clause, "fire") {
+            mask |= RES_FIRE;
         }
-        if has_word(clause, "elemental")
-            && tags.is_empty()
-            && !tags.contains(&"Elemental Resistances")
-        {
-            tags.push("Elemental Resistances");
+        if has_word(clause, "cold") {
+            mask |= RES_COLD;
+        }
+        if has_word(clause, "lightning") {
+            mask |= RES_LIGHT;
+        }
+        if has_word(clause, "chaos") {
+            mask |= RES_CHAOS;
+        }
+        if has_word(clause, "elemental") && mask == 0 {
+            mask |= RES_ALL_ELE;
         }
         cursor = &cursor[pos + "resistance".len()..];
     }
-    tags
+    mask
+}
+
+fn resist_mask_to_stack(mask: u8) -> ([&'static str; 4], usize) {
+    let mut out = [""; 4];
+    let mut len = 0usize;
+    if mask == RES_ALL_ELE {
+        out[0] = "Elemental Resistances";
+        return (out, 1);
+    }
+    for (bit, label) in [
+        (RES_FIRE, "Fire Resistance"),
+        (RES_COLD, "Cold Resistance"),
+        (RES_LIGHT, "Lightning Resistance"),
+        (RES_CHAOS, "Chaos Resistance"),
+    ] {
+        if (mask & bit) != 0 {
+            out[len] = label;
+            len += 1;
+        }
+    }
+    if len == 0 && (mask & RES_ALL_ELE) != 0 {
+        out[0] = "Elemental Resistances";
+        len = 1;
+    }
+    (out, len)
 }
 
 fn line_is_armour_mod(m: &str) -> bool {
@@ -1308,12 +1402,10 @@ fn line_is_stun_mod(m: &str) -> bool {
         && !m.contains("block recovery")
 }
 
-fn humanize_pob_mod_lines(line: &str) -> Vec<&'static str> {
-    let l = line.trim();
-    if l.is_empty() || l.starts_with('-') || l.starts_with('{') {
-        return Vec::new();
+fn humanize_pob_mod_lower_stack(m: &str) -> ([&'static str; 4], usize) {
+    if m.is_empty() || m.starts_with('-') || m.starts_with('{') {
+        return ([""; 4], 0);
     }
-    let m = l.to_lowercase();
     if m.starts_with("rarity:")
         || m.starts_with("item class:")
         || m.starts_with("item level:")
@@ -1325,25 +1417,24 @@ fn humanize_pob_mod_lines(line: &str) -> Vec<&'static str> {
         || m.starts_with("unique id:")
         || m.starts_with("crafted:")
     {
-        return Vec::new();
+        return ([""; 4], 0);
     }
 
-    let res_tags = extract_resist_tags(&m);
-    if !res_tags.is_empty() {
-        return res_tags;
+    let res_mask = extract_resist_mask(m);
+    if res_mask != 0 {
+        return resist_mask_to_stack(res_mask);
     }
-    // Reject enemy/penetration resistance lines cleanly so they never fall into other categories.
-    if m.contains("resistance") && is_enemy_or_penetration_res_line(&m) {
-        return Vec::new();
+    if m.contains("resistance") && is_enemy_or_penetration_res_line(m) {
+        return ([""; 4], 0);
     }
 
     let tag = if m.contains("maximum life") {
         Some("Maximum Life")
-    } else if line_is_armour_mod(&m) && m.contains("elemental") {
+    } else if line_is_armour_mod(m) && m.contains("elemental") {
         Some("Armour applies to Ele")
-    } else if line_is_armour_mod(&m) {
+    } else if line_is_armour_mod(m) {
         Some("Armour")
-    } else if line_is_block_chance_mod(&m) {
+    } else if line_is_block_chance_mod(m) {
         Some("Block Chance")
     } else if m.contains("movement speed") {
         Some("Movement Speed")
@@ -1357,9 +1448,9 @@ fn humanize_pob_mod_lines(line: &str) -> Vec<&'static str> {
         Some("Attack Speed")
     } else if m.contains("cast speed") {
         Some("Cast Speed")
-    } else if line_is_crit_damage_mod(&m) {
+    } else if line_is_crit_damage_mod(m) {
         Some("Critical Damage")
-    } else if line_is_crit_chance_mod(&m) {
+    } else if line_is_crit_chance_mod(m) {
         Some("Critical Chance")
     } else if m.contains("accuracy") {
         Some("Accuracy")
@@ -1395,12 +1486,26 @@ fn humanize_pob_mod_lines(line: &str) -> Vec<&'static str> {
         Some("Area of Effect")
     } else if m.contains("thorns") {
         Some("Thorns")
-    } else if line_is_stun_mod(&m) {
+    } else if line_is_stun_mod(m) {
         Some("Stun")
     } else {
         None
     };
-    tag.into_iter().collect()
+    match tag {
+        Some(t) => ([t, "", "", ""], 1),
+        None => ([""; 4], 0),
+    }
+}
+
+#[cfg(test)]
+fn humanize_pob_mod_lines(line: &str) -> Vec<&'static str> {
+    let l = line.trim();
+    if l.is_empty() || l.starts_with('-') || l.starts_with('{') {
+        return Vec::new();
+    }
+    let m = l.to_lowercase();
+    let (arr, len) = humanize_pob_mod_lower_stack(&m);
+    arr[..len].to_vec()
 }
 
 fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<ParsedGuide> {
@@ -1424,11 +1529,7 @@ fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("Maxroll planner missing data payload"))?;
     let data: Value = serde_json::from_str(inner_str)?;
-    let all_items = data
-        .get("items")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
+    let all_items = data.get("items").and_then(|v| v.as_object());
 
     let profiles = data
         .get("profiles")
@@ -1500,14 +1601,15 @@ fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<
                             if slot_key.starts_with("Flask") || slot_key.starts_with("Charm") {
                                 continue;
                             }
-                            let item_id_str = item_id_val
-                                .as_i64()
-                                .map(|n| n.to_string())
-                                .or_else(|| item_id_val.as_str().map(|s| s.to_string()));
-                            let Some(id_str) = item_id_str else {
+                            let item_id_cow: Option<Cow<'_, str>> = item_id_val
+                                .as_str()
+                                .map(Cow::Borrowed)
+                                .or_else(|| item_id_val.as_i64().map(|n| Cow::Owned(n.to_string())));
+                            let Some(id_str) = item_id_cow else {
                                 continue;
                             };
-                            let Some(item_obj) = all_items.get(&id_str) else {
+                            let Some(item_obj) = all_items.and_then(|m| m.get(id_str.as_ref()))
+                            else {
                                 continue;
                             };
                             let norm_slot = normalize_maxroll_slot(slot_key);
@@ -1593,13 +1695,23 @@ fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<
     })
 }
 
-fn load_pob_tree_string_ids() -> HashMap<String, i64> {
+#[derive(Deserialize)]
+struct TreeJsonNodeDto {
+    #[serde(default)]
+    skill: Option<i64>,
+    #[serde(default, rename = "stringId")]
+    string_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TreeJsonDto {
+    #[serde(default)]
+    nodes: HashMap<String, TreeJsonNodeDto>,
+}
+
+fn load_pob_tree_string_ids_from_dir(tree_root: &Path) -> HashMap<String, i64> {
     let mut map = HashMap::new();
-    let tree_root = crate::config::AppConfig::load_or_create()
-        .0
-        .resolve_pob_dir()
-        .join("TreeData");
-    let Ok(entries) = fs::read_dir(&tree_root) else {
+    let Ok(entries) = fs::read_dir(tree_root) else {
         return map;
     };
 
@@ -1635,39 +1747,46 @@ fn load_pob_tree_string_ids() -> HashMap<String, i64> {
     let Ok(raw) = fs::read_to_string(&tree_json) else {
         return map;
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(parsed) = serde_json::from_str::<TreeJsonDto>(&raw) else {
         return map;
     };
-    if let Some(nodes) = val.get("nodes").and_then(|v| v.as_object()) {
-        for (k, node) in nodes {
-            if let Some(sid) = node.get("stringId").and_then(|v| v.as_str()) {
-                let skill_id = node
-                    .get("skill")
-                    .and_then(|v| v.as_i64())
-                    .or_else(|| k.parse::<i64>().ok());
-                if let Some(id) = skill_id {
-                    map.insert(sid.to_lowercase(), id);
-                }
+    map.reserve(parsed.nodes.len());
+    for (k, node) in parsed.nodes {
+        if let Some(sid) = node.string_id {
+            let skill_id = node.skill.or_else(|| k.parse::<i64>().ok());
+            if let Some(id) = skill_id {
+                map.insert(sid.to_ascii_lowercase(), id);
             }
         }
     }
     map
 }
 
-fn normalize_poe2_build_slot(slot: &str) -> Option<String> {
+fn pob_tree_string_ids() -> &'static HashMap<String, i64> {
+    static CACHE: OnceLock<HashMap<String, i64>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cfg = crate::config::AppConfig::try_load()
+            .map(|(c, _)| c)
+            .unwrap_or_default();
+        let tree_root = cfg.resolve_pob_dir().join("TreeData");
+        load_pob_tree_string_ids_from_dir(&tree_root)
+    })
+}
+
+fn normalize_poe2_build_slot(slot: &str) -> Option<&'static str> {
     let norm = match slot {
         "Helm" | "Helm1" | "Helmet" => "Helmet",
         "BodyArmour" | "BodyArmour1" | "Body Armour" => "Body Armour",
         "Weapon" | "Weapon1" | "Weapon 1" => "Weapon 1",
         "Weapon2" | "Weapon 2" | "Offhand" | "Offhand1" | "Offhand2" => "Weapon 2",
-        "Ring" | "Ring1" | "Ring2" | "Ring 1" | "Ring 2" => "Ring",
+        "Ring" | "Ring1" | "Ring2" | "Ring3" | "Ring 1" | "Ring 2" | "Ring 3" => "Ring",
         "Amulet" | "Amulet1" => "Amulet",
         "Belt" | "Belt1" => "Belt",
         "Gloves" | "Gloves1" => "Gloves",
         "Boots" | "Boots1" => "Boots",
         _ => return None,
     };
-    Some(norm.to_string())
+    Some(norm)
 }
 
 fn strip_numbered_prefix(line: &str) -> &str {
@@ -1688,6 +1807,7 @@ fn extract_poe2_build_slot_affixes(val: &Value) -> HashMap<String, Vec<String>> 
     let Some(slots) = val.get("inventory_slots").and_then(|v| v.as_array()) else {
         return slot_affixes;
     };
+    let mut low_buf = String::with_capacity(128);
     for slot in slots {
         let Some(inv_id) = slot.get("inventory_id").and_then(|v| v.as_str()) else {
             continue;
@@ -1698,10 +1818,20 @@ fn extract_poe2_build_slot_affixes(val: &Value) -> HashMap<String, Vec<String>> 
         let Some(text) = slot.get("additional_text").and_then(|v| v.as_str()) else {
             continue;
         };
-        let entry = slot_affixes.entry(norm_slot).or_default();
+        let entry = slot_affixes.entry(norm_slot.to_string()).or_default();
         for raw_line in text.lines() {
             let clean = strip_numbered_prefix(raw_line);
-            for human in humanize_pob_mod_lines(clean) {
+            if clean.is_empty() || clean.starts_with('-') || clean.starts_with('{') {
+                continue;
+            }
+            low_buf.clear();
+            for ch in clean.chars() {
+                for lc in ch.to_lowercase() {
+                    low_buf.push(lc);
+                }
+            }
+            let (tags, len) = humanize_pob_mod_lower_stack(&low_buf);
+            for &human in &tags[..len] {
                 if !entry.iter().any(|x| x == human) {
                     entry.push(human.to_string());
                 }
@@ -1771,7 +1901,7 @@ fn parse_poe2_build_stage_with_map(
                 .or_else(|| {
                     p.get("id")
                         .and_then(|v| v.as_str())
-                        .and_then(|sid| string_ids.get(&sid.to_lowercase()).copied())
+                        .and_then(|sid| string_ids.get(&sid.to_ascii_lowercase()).copied())
                 });
             if let Some(id) = resolved
                 && seen_passives.insert(id)
@@ -1833,8 +1963,8 @@ fn parse_poe2_build_stage_with_map(
 }
 
 fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
-    let string_ids = load_pob_tree_string_ids();
-    let (title, _, stage) = parse_poe2_build_stage_with_map(raw, &string_ids, false)?;
+    let string_ids = pob_tree_string_ids();
+    let (title, _, stage) = parse_poe2_build_stage_with_map(raw, string_ids, false)?;
     Ok(ParsedGuide {
         title,
         provider: "PoE2 .build".to_string(),
@@ -1843,8 +1973,11 @@ fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
     })
 }
 
-fn parse_poe2_build_dir(dir: &Path, src: &str) -> Result<ParsedGuide> {
-    let string_ids = load_pob_tree_string_ids();
+fn parse_poe2_build_dir_with_map(
+    dir: &Path,
+    src: &str,
+    string_ids: &HashMap<String, i64>,
+) -> Result<ParsedGuide> {
     let mut parsed_stages: Vec<(u8, usize, String, ParsedGuideStage)> = Vec::new();
     let mut guide_title: Option<String> = None;
 
@@ -1860,8 +1993,10 @@ fn parse_poe2_build_dir(dir: &Path, src: &str) -> Result<ParsedGuide> {
         if !is_build {
             continue;
         }
-        let raw = fs::read_to_string(&path)?;
-        let (full_name, rank, stage) = parse_poe2_build_stage_with_map(&raw, &string_ids, true)?;
+        let Some(raw) = read_local_guide_file(&path)? else {
+            continue;
+        };
+        let (full_name, rank, stage) = parse_poe2_build_stage_with_map(&raw, string_ids, true)?;
         if guide_title.is_none()
             && let Some((_, right)) = full_name.split_once(" - ")
         {
@@ -1894,9 +2029,13 @@ fn parse_poe2_build_dir(dir: &Path, src: &str) -> Result<ParsedGuide> {
     })
 }
 
-fn xml_unescape(s: &str) -> String {
+fn parse_poe2_build_dir(dir: &Path, src: &str) -> Result<ParsedGuide> {
+    parse_poe2_build_dir_with_map(dir, src, pob_tree_string_ids())
+}
+
+fn xml_unescape_cow<'a>(s: &'a str) -> Cow<'a, str> {
     if !s.contains('&') {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -1930,12 +2069,13 @@ fn xml_unescape(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Parses an XML attribute from an opening tag header with strict attribute-name boundaries
-/// (so `id=` never matches `guid=`, and quoted values are skipped cleanly) and XML-unescapes it.
-fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+/// (so `id=` never matches `guid=`, and quoted values are skipped cleanly) and XML-unescapes it,
+/// borrowing zero-copy when no XML `&` entities are present.
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<Cow<'a, str>> {
     let bytes = tag.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -1974,7 +2114,7 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
                     let val = &tag[val_start..i];
                     i += 1;
                     if name == attr {
-                        return Some(xml_unescape(val));
+                        return Some(xml_unescape_cow(val));
                     }
                 }
             }
@@ -1988,29 +2128,80 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
+#[inline]
+fn fast_is_property_line(trimmed: &str) -> bool {
+    let Some(&b0) = trimmed.as_bytes().first() else {
+        return true;
+    };
+    if (b0 == b'+' || b0.is_ascii_digit()) && !trimmed.ends_with(':') {
+        return false;
+    }
+    if b0 == b'-' && !trimmed.starts_with("---") && !trimmed.contains(':') {
+        return false;
+    }
+    // Zero-alloc fast checks for the most common PoB XML item property lines
+    const PROP_PREFIXES: &[&str] = &[
+        "Armour:",
+        "Evasion",
+        "Energy Shield:",
+        "EnergyShield:",
+        "Chance to Block:",
+        "Block Chance:",
+        "Block:",
+        "Item Level:",
+        "Quality:",
+        "Sockets:",
+        "Spirit:",
+        "Physical Damage:",
+        "Elemental Damage:",
+        "Attacks per Second:",
+        "Critical Hit Chance:",
+        "Requirements:",
+        "Requires ",
+        "Rune:",
+        "Charm Slots:",
+        "ArmourData:",
+        "Radius:",
+        "Limited to:",
+        "Note:",
+    ];
+    if PROP_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    crate::affix::is_property_line(trimmed)
+}
+
+#[inline]
 fn is_pob_xml_meta_line(line: &str) -> bool {
-    let m = line.to_lowercase();
-    m.starts_with("prefix:")
-        || m.starts_with("suffix:")
-        || m.starts_with("variant:")
-        || m.starts_with("selected variant:")
-        || m.starts_with("has alt variant:")
-        || m.starts_with("alt variant:")
-        || m.starts_with("league:")
-        || m.starts_with("source:")
-        || m.starts_with("armourbasepercentile:")
-        || m.starts_with("evasionbasepercentile:")
-        || m.starts_with("energyshieldbasepercentile:")
-        || m.starts_with("wardbasepercentile:")
-        || m.starts_with("catalystquality:")
-        || m.starts_with("crafted:")
-        || m.starts_with("unique id:")
-        || m.starts_with("levelreq:")
-        || m.starts_with("implicits:")
-        || matches!(
-            m.as_str(),
-            "fractured item" | "synthesised item" | "shaper item" | "elder item"
-        )
+    if !line.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "prefix:",
+        "suffix:",
+        "variant:",
+        "selected variant:",
+        "has alt variant:",
+        "alt variant:",
+        "league:",
+        "source:",
+        "armourbasepercentile:",
+        "evasionbasepercentile:",
+        "energyshieldbasepercentile:",
+        "wardbasepercentile:",
+        "catalystquality:",
+        "crafted:",
+        "unique id:",
+        "levelreq:",
+        "implicits:",
+    ];
+    if PREFIXES.iter().any(|p| strip_ascii_prefix_ci(line, p).is_some()) {
+        return true;
+    }
+    line.eq_ignore_ascii_case("fractured item")
+        || line.eq_ignore_ascii_case("synthesised item")
+        || line.eq_ignore_ascii_case("shaper item")
+        || line.eq_ignore_ascii_case("elder item")
 }
 
 fn looks_like_item_mod_line(line: &str) -> bool {
@@ -2060,10 +2251,10 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         .unwrap_or(items_part);
     let items_hdr = items_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
     let active_set_id = extract_xml_attr(items_hdr, "activeItemSet")
-        .unwrap_or_else(|| "1".to_string());
+        .unwrap_or(Cow::Borrowed("1"));
 
     // 1. Collect all <Item id="N">raw text</Item> (skipping self-closing <Item .../>)
-    let mut items_by_id: HashMap<String, &str> = HashMap::new();
+    let mut items_by_id: HashMap<Cow<'_, str>, &str> = HashMap::with_capacity(24);
     for chunk in items_sec.split("<Item ").skip(1) {
         let Some((hdr, rest)) = chunk.split_once('>') else {
             continue;
@@ -2097,7 +2288,7 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         if first_set.is_none() {
             first_set = Some((hdr, body));
         }
-        if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_str()) {
+        if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_ref()) {
             slot_scope = body;
             active_set_hdr = Some(hdr);
             found_active = true;
@@ -2112,15 +2303,17 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
     }
 
     let active_weapon_set = parse_active_weapon_set(active_set_hdr, items_hdr);
+    let mut low_buf = String::with_capacity(96);
 
     // 3. Extract target affixes per equipped slot (respecting active Weapon Set 1 / Swap / Set 3)
     for chunk in slot_scope.split("<Slot ").skip(1) {
         let stag = chunk.split_once('>').map(|(a, _)| a).unwrap_or(chunk);
-        let Some(slot_name) = extract_xml_attr(stag, "name") else {
+        let Some(slot_name_cow) = extract_xml_attr(stag, "name") else {
             continue;
         };
+        let slot_name = slot_name_cow.as_ref();
         let is_weapon_slot = matches!(
-            slot_name.as_str(),
+            slot_name,
             "Weapon 1"
                 | "Weapon 2"
                 | "Weapon 1 Swap"
@@ -2130,9 +2323,9 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         );
         if is_weapon_slot {
             let active_weapon_match = match active_weapon_set {
-                2 => matches!(slot_name.as_str(), "Weapon 1 Swap" | "Weapon 2 Swap"),
-                3 => matches!(slot_name.as_str(), "Weapon 1 Set 3" | "Weapon 2 Set 3"),
-                _ => matches!(slot_name.as_str(), "Weapon 1" | "Weapon 2"),
+                2 => matches!(slot_name, "Weapon 1 Swap" | "Weapon 2 Swap"),
+                3 => matches!(slot_name, "Weapon 1 Set 3" | "Weapon 2 Set 3"),
+                _ => matches!(slot_name, "Weapon 1" | "Weapon 2"),
             };
             if !active_weapon_match {
                 continue;
@@ -2152,46 +2345,54 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         if item_id == "0" || item_id.is_empty() {
             continue;
         }
-        let Some(raw_item) = items_by_id.get(&item_id) else {
+        let Some(&raw_item) = items_by_id.get(item_id.as_ref()) else {
             continue;
         };
 
-        let norm_slot = normalize_pob_slot(&slot_name);
-        let entry = slot_affixes.entry(norm_slot).or_default();
+        let norm_slot = normalize_pob_slot_str(slot_name);
+        let entry = match slot_affixes.get_mut(norm_slot) {
+            Some(e) => e,
+            None => slot_affixes.entry(norm_slot.to_string()).or_default(),
+        };
 
-        let unescaped = xml_unescape(raw_item);
-        let lines: Vec<&str> = unescaped
+        let unescaped = xml_unescape_cow(raw_item);
+        let mut iter = unescaped
             .lines()
-            .map(|l| l.trim())
+            .map(str::trim)
             .filter(|l| !l.is_empty())
-            .collect();
+            .peekable();
         let mut is_unique = false;
         let mut name_line: Option<&str> = None;
-        let mut skip_header_until: usize = 0;
-        for (i, line) in lines.iter().enumerate() {
-            if let Some(r) = line.strip_prefix("Rarity:") {
-                let r_low = r.trim().to_ascii_lowercase();
-                let expected_titles = if r_low == "unique" || r_low == "rare" {
-                    2usize
-                } else {
-                    1usize
-                };
-                if r_low == "unique"
-                    && let Some(next) = lines.get(i + 1)
-                {
-                    is_unique = true;
-                    name_line = Some(next);
+
+        // Fast-path: 99.9% of PoB XML items start directly with `Rarity:` on the first non-empty line.
+        let saw_rarity = iter.peek().is_some_and(|l| l.starts_with("Rarity:"))
+            || unescaped.contains("Rarity:");
+        if saw_rarity {
+            while let Some(line) = iter.next() {
+                if let Some(r) = line.strip_prefix("Rarity:") {
+                    let r_t = r.trim();
+                    let is_u = r_t.eq_ignore_ascii_case("unique");
+                    let expected_titles = if is_u || r_t.eq_ignore_ascii_case("rare") {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                    if is_u && let Some(&next) = iter.peek() {
+                        is_unique = true;
+                        name_line = Some(next);
+                    }
+                    for _ in 0..expected_titles {
+                        if let Some(&cand) = iter.peek()
+                            && !cand.contains(':')
+                            && !looks_like_item_mod_line(cand)
+                        {
+                            iter.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    break;
                 }
-                let mut end = i + 1;
-                while end < lines.len()
-                    && end <= i + expected_titles
-                    && !lines[end].contains(':')
-                    && !looks_like_item_mod_line(lines[end])
-                {
-                    end += 1;
-                }
-                skip_header_until = end;
-                break;
             }
         }
         if is_unique
@@ -2203,7 +2404,7 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
             }
         }
 
-        for line in lines.into_iter().skip(skip_header_until) {
+        for line in iter {
             // Strip leading PoB XML tag prefixes like "{tags:life}{range:0.5}"
             let mut clean = line;
             while clean.starts_with('{') {
@@ -2214,13 +2415,18 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
                 }
             }
             if clean.is_empty()
-                || crate::affix::is_property_line(clean)
+                || clean.starts_with('<')
                 || is_pob_xml_meta_line(clean)
-                || crate::affix::is_downside_mod(&clean.to_lowercase())
+                || fast_is_property_line(clean)
             {
                 continue;
             }
-            for human in humanize_pob_mod_lines(clean) {
+            lowercase_into(clean, &mut low_buf);
+            if crate::affix::is_downside_mod(&low_buf) {
+                continue;
+            }
+            let (tags, tag_len) = humanize_pob_mod_lower_stack(&low_buf);
+            for &human in &tags[..tag_len] {
                 if !entry.iter().any(|x| x == human) {
                     entry.push(human.to_string());
                 }
@@ -2239,11 +2445,10 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
         .unwrap_or(xml);
     let title = extract_xml_attr(build_hdr, "className")
         .map(|c| {
-            let asc = extract_xml_attr(build_hdr, "ascendClassName").unwrap_or_default();
-            if !asc.is_empty() && asc != "None" {
-                format!("{c} ({asc})")
-            } else {
-                c
+            let asc = extract_xml_attr(build_hdr, "ascendClassName");
+            match asc.as_deref() {
+                Some(a) if !a.is_empty() && a != "None" => format!("{c} ({a})"),
+                _ => c.into_owned(),
             }
         })
         .unwrap_or_else(|| format!("{provider} Guide"));
@@ -2257,7 +2462,7 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
             .unwrap_or(skills_part);
         let skills_hdr = skills_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
         let active_set_id = extract_xml_attr(skills_hdr, "activeSkillSet")
-            .unwrap_or_else(|| "1".to_string());
+            .unwrap_or(Cow::Borrowed("1"));
 
         let mut skill_scope: &str = skills_sec;
         let mut first_set: Option<&str> = None;
@@ -2276,7 +2481,7 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
             if first_set.is_none() {
                 first_set = Some(body);
             }
-            if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_str()) {
+            if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_ref()) {
                 skill_scope = body;
                 found_active = true;
                 break;
@@ -2310,17 +2515,19 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
                 if extract_xml_attr(gtag, "enabled").as_deref() == Some("false") {
                     continue;
                 }
-                let gname = extract_xml_attr(gtag, "nameSpec")
+                let Some(gname) = extract_xml_attr(gtag, "nameSpec")
                     .or_else(|| extract_xml_attr(gtag, "gemId"))
-                    .unwrap_or_default();
+                else {
+                    continue;
+                };
                 if gname.is_empty() {
                     continue;
                 }
                 let is_sup = gtag.contains("SupportGem") || gname.ends_with("Support");
                 if active.is_empty() && !is_sup {
-                    active = gname;
+                    active = gname.into_owned();
                 } else {
-                    supports.push(gname);
+                    supports.push(gname.into_owned());
                 }
             }
             if !active.is_empty() {
@@ -2333,35 +2540,23 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
     }
 
     // Extract slot target affixes from <Items> / <Slot>
-    let slot_affixes = extract_pob_xml_slot_affixes(xml);
-
-    // Extract each <Spec ... nodes="..."> as a stage, passing the real spec count as total
-    let spec_chunks: Vec<&str> = xml.split("<Spec ").skip(1).collect();
-    let total_specs = spec_chunks.len();
-    let mut stages = Vec::with_capacity(total_specs.max(1));
-    for (idx, chunk) in spec_chunks.into_iter().enumerate() {
-        let stag = chunk.split_once('>').map(|(a, _)| a).unwrap_or(chunk);
-        let sname = extract_xml_attr(stag, "title")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Main Tree".to_string());
-        let nodes_str = extract_xml_attr(stag, "nodes").unwrap_or_default();
-        let passive_order: Vec<i64> = nodes_str
-            .split(',')
-            .filter_map(|s| s.trim().parse::<i64>().ok())
-            .collect();
-        let (min_l, max_l) = infer_stage_level_range(&sname, idx, total_specs);
-        stages.push(ParsedGuideStage {
-            name: sname,
-            min_level: min_l,
-            max_level: max_l,
-            passive_order,
-            skill_groups: skill_groups.clone(),
-            slot_affixes: slot_affixes.clone(),
-            notes: Vec::new(),
-        });
+    let mut slot_affixes = extract_pob_xml_slot_affixes(xml);
+    skill_groups.shrink_to_fit();
+    slot_affixes.shrink_to_fit();
+    for v in slot_affixes.values_mut() {
+        v.shrink_to_fit();
     }
 
-    if stages.is_empty() {
+    // Extract each <Spec ... nodes="..."> as a stage (slice into `<Tree` when present to avoid
+    // scanning the entire XML twice, and move `skill_groups` + `slot_affixes` into the last stage).
+    let tree_scope = xml
+        .split_once("<Tree")
+        .map(|(_, rest)| rest.split_once("</Tree>").map(|(a, _)| a).unwrap_or(rest))
+        .unwrap_or(xml);
+    let spec_chunks: Vec<&str> = tree_scope.split("<Spec ").skip(1).collect();
+    let total_specs = spec_chunks.len();
+    let mut stages = Vec::with_capacity(total_specs.max(1));
+    if total_specs == 0 {
         stages.push(ParsedGuideStage {
             name: "Main".into(),
             min_level: 1,
@@ -2371,6 +2566,46 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
             slot_affixes,
             notes: Vec::new(),
         });
+    } else {
+        let mut skill_groups_opt = Some(skill_groups);
+        let mut slot_affixes_opt = Some(slot_affixes);
+        for (idx, chunk) in spec_chunks.into_iter().enumerate() {
+            let stag = chunk.split_once('>').map(|(a, _)| a).unwrap_or(chunk);
+            let sname = extract_xml_attr(stag, "title")
+                .filter(|s| !s.is_empty())
+                .map(Cow::into_owned)
+                .unwrap_or_else(|| "Main Tree".to_string());
+            let passive_order: Vec<i64> = extract_xml_attr(stag, "nodes")
+                .map(|nodes_str| {
+                    nodes_str
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<i64>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (min_l, max_l) = infer_stage_level_range(&sname, idx, total_specs);
+            let is_last = idx + 1 == total_specs;
+            let (sg, sa) = if is_last {
+                (
+                    skill_groups_opt.take().unwrap_or_default(),
+                    slot_affixes_opt.take().unwrap_or_default(),
+                )
+            } else {
+                (
+                    skill_groups_opt.as_ref().cloned().unwrap_or_default(),
+                    slot_affixes_opt.as_ref().cloned().unwrap_or_default(),
+                )
+            };
+            stages.push(ParsedGuideStage {
+                name: sname,
+                min_level: min_l,
+                max_level: max_l,
+                passive_order,
+                skill_groups: sg,
+                slot_affixes: sa,
+                notes: Vec::new(),
+            });
+        }
     }
 
     Ok(ParsedGuide {
@@ -2472,7 +2707,7 @@ pub fn humanize_gem_id(raw: &str) -> String {
     if trimmed.is_empty() {
         return base.to_string();
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(trimmed.len() + 4);
     for (i, ch) in trimmed.chars().enumerate() {
         if i > 0 && ch.is_uppercase() {
             out.push(' ');
@@ -2597,28 +2832,44 @@ pub fn compute_guide_progress(
 }
 
 fn is_gem_equipped(snap: &BuildSnapshotLite, raw_id: &str, name: &str) -> bool {
-    let idl = raw_id.trim().to_lowercase();
-    if !idl.is_empty() && snap.equipped_gem_ids_lower.contains(&idl) {
-        return true;
-    }
-    let nl = name.trim().to_lowercase();
-    let nl_nosup = nl.trim_end_matches(" support").trim();
-    if nl_nosup.is_empty() {
-        return false;
-    }
-    if snap.equipped_gem_names_lower.contains(&nl)
-        || snap.equipped_gem_names_lower.contains(nl_nosup)
+    let id_t = raw_id.trim();
+    if !id_t.is_empty()
+        && with_lowercase(id_t, |idl| snap.equipped_gem_ids_lower.contains(idl))
     {
         return true;
     }
-    snap.equipped_gem_names_lower.iter().any(|g| {
-        let g_nosup = g.trim_end_matches(" support").trim();
-        g == &nl
-            || g_nosup == nl_nosup
-            || (nl_nosup.len() >= 3
-                && g.starts_with(nl_nosup)
-                && g.as_bytes().get(nl_nosup.len()) == Some(&b' '))
+    let name_t = name.trim();
+    if name_t.is_empty() {
+        return false;
+    }
+    with_lowercase(name_t, |nl| {
+        let nl_nosup = nl.trim_end_matches(" support").trim();
+        if nl_nosup.is_empty() {
+            return false;
+        }
+        if snap.equipped_gem_names_lower.contains(nl)
+            || snap.equipped_gem_names_lower.contains(nl_nosup)
+        {
+            return true;
+        }
+        snap.equipped_gem_names_lower.iter().any(|g| {
+            let g_nosup = g.trim_end_matches(" support").trim();
+            g == nl
+                || g_nosup == nl_nosup
+                || (nl_nosup.len() >= 3
+                    && g.starts_with(nl_nosup)
+                    && g.as_bytes().get(nl_nosup.len()) == Some(&b' '))
+        })
     })
+}
+
+fn push_joined_prefix(out: &mut String, items: &[String], max_count: usize) {
+    for (idx, item) in items.iter().take(max_count).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(item);
+    }
 }
 
 pub fn evaluate_item_against_guide(
@@ -2628,28 +2879,43 @@ pub fn evaluate_item_against_guide(
     item_meta: &ItemMeta,
 ) -> Option<GuideItemMatch> {
     let st = guide.stages.get(stage_idx)?;
-    let norm_slot = normalize_pob_slot(slot);
-    let targets = st.slot_affixes.get(&norm_slot)?;
+    let norm_slot = normalize_pob_slot_str(slot);
+    let targets = st.slot_affixes.get(norm_slot)?;
     if targets.is_empty() {
         return None;
     }
 
-    let mod_blob = item_meta
-        .props
-        .mods
-        .iter()
-        .map(|m| m.to_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let title_low = item_meta.item_name.to_lowercase();
+    // Lowercase, split, and filter downside mods ONCE per item instead of once per target!
+    let mut pos_lines: Vec<String> = Vec::with_capacity(item_meta.props.mods.len());
+    let mut resist_union: u8 = 0;
+    for raw_mod in &item_meta.props.mods {
+        for sub in raw_mod.lines() {
+            let trimmed = sub.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let low = trimmed.to_lowercase();
+            if !crate::affix::is_downside_mod(&low) {
+                resist_union |= extract_resist_mask(&low);
+                pos_lines.push(low);
+            }
+        }
+    }
 
-    let mut matched = Vec::new();
-    let mut missing = Vec::new();
+    let mut matched = Vec::with_capacity(targets.len());
+    let mut missing = Vec::with_capacity(targets.len());
     for target in targets {
         let hit = if let Some(uname) = target.strip_prefix("Unique: ") {
-            title_low.contains(&uname.to_lowercase())
+            if uname.is_ascii() && item_meta.item_name.is_ascii() {
+                with_lowercase(uname, |u_low| contains_ascii_ci(&item_meta.item_name, u_low))
+            } else {
+                item_meta
+                    .item_name
+                    .to_lowercase()
+                    .contains(&uname.to_lowercase())
+            }
         } else {
-            item_has_affix(&mod_blob, item_meta, target)
+            item_has_affix_preparsed(&pos_lines, resist_union, item_meta, target)
         };
         if hit {
             matched.push(target.clone());
@@ -2659,29 +2925,25 @@ pub fn evaluate_item_against_guide(
     }
 
     let pct = ((matched.len() as f64 / targets.len() as f64) * 100.0).round() as i64;
-    let summary = if matched.is_empty() {
-        format!(
-            "0/{} {} goals ({})",
-            targets.len(),
-            st.name,
-            targets.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
-        )
+    let mut summary = String::with_capacity(96);
+    if matched.is_empty() {
+        let _ = write!(summary, "0/{} {} goals (", targets.len(), st.name);
+        push_joined_prefix(&mut summary, targets, 3);
+        summary.push(')');
     } else if missing.is_empty() {
-        format!(
+        let _ = write!(
+            summary,
             "Perfect match ({}/{}) for {}!",
             matched.len(),
             targets.len(),
             st.name
-        )
+        );
     } else {
-        format!(
-            "Matches {}/{} ({}) · wants {}",
-            matched.len(),
-            targets.len(),
-            matched.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
-            missing.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
-        )
-    };
+        let _ = write!(summary, "Matches {}/{} (", matched.len(), targets.len());
+        push_joined_prefix(&mut summary, &matched, 3);
+        summary.push_str(") · wants ");
+        push_joined_prefix(&mut summary, &missing, 2);
+    }
 
     Some(GuideItemMatch {
         guide_name: guide.title.clone(),
@@ -2694,74 +2956,99 @@ pub fn evaluate_item_against_guide(
     })
 }
 
-fn item_has_affix(mods: &str, meta: &ItemMeta, target: &str) -> bool {
-    let pos_lines: Vec<String> = mods
-        .lines()
-        .map(|l| l.trim().to_lowercase())
-        .filter(|l| !l.is_empty() && !crate::affix::is_downside_mod(l))
-        .collect();
-    let pos = pos_lines.join("\n");
+fn item_has_affix_preparsed(
+    pos_lines: &[String],
+    resist_union: u8,
+    meta: &ItemMeta,
+    target: &str,
+) -> bool {
+    let any_contains = |needle: &str| pos_lines.iter().any(|l| l.contains(needle));
     let any_line = |pred: fn(&str) -> bool| pos_lines.iter().any(|l| pred(l));
 
     match target {
-        "Maximum Life" => pos.contains("maximum life"),
+        "Maximum Life" => any_contains("maximum life"),
         "Armour" => meta.props.armour > 0.0 || any_line(line_is_armour_mod),
         "Armour applies to Ele" => {
-            any_line(|l| line_is_armour_mod(l) && l.contains("elemental"))
+            pos_lines
+                .iter()
+                .any(|l| line_is_armour_mod(l) && l.contains("elemental"))
         }
         "Block Chance" => meta.props.block_chance > 0.0 || any_line(line_is_block_chance_mod),
-        "Movement Speed" => pos.contains("movement speed"),
-        "Fire Resistance" => any_line(|l| {
-            let tags = extract_resist_tags(l);
-            tags.contains(&"Fire Resistance") || tags.contains(&"Elemental Resistances")
-        }),
-        "Cold Resistance" => any_line(|l| {
-            let tags = extract_resist_tags(l);
-            tags.contains(&"Cold Resistance") || tags.contains(&"Elemental Resistances")
-        }),
-        "Lightning Resistance" => any_line(|l| {
-            let tags = extract_resist_tags(l);
-            tags.contains(&"Lightning Resistance") || tags.contains(&"Elemental Resistances")
-        }),
-        "Chaos Resistance" => any_line(|l| extract_resist_tags(l).contains(&"Chaos Resistance")),
-        "Elemental Resistances" => any_line(|l| {
-            let tags = extract_resist_tags(l);
-            tags.contains(&"Elemental Resistances")
-                || tags.contains(&"Fire Resistance")
-                || tags.contains(&"Cold Resistance")
-                || tags.contains(&"Lightning Resistance")
-        }),
-        "Spirit" => pos.contains("spirit"),
-        "Energy Shield" => meta.props.energy_shield > 0.0 || pos.contains("energy shield"),
-        "Evasion" => meta.props.evasion > 0.0 || pos.contains("evasion"),
-        "Attack Speed" => pos.contains("attack speed"),
-        "Cast Speed" => pos.contains("cast speed"),
+        "Movement Speed" => any_contains("movement speed"),
+        "Fire Resistance" => (resist_union & (RES_FIRE | RES_ALL_ELE)) != 0,
+        "Cold Resistance" => (resist_union & (RES_COLD | RES_ALL_ELE)) != 0,
+        "Lightning Resistance" => (resist_union & (RES_LIGHT | RES_ALL_ELE)) != 0,
+        "Chaos Resistance" => (resist_union & RES_CHAOS) != 0,
+        "Elemental Resistances" => {
+            (resist_union & (RES_ALL_ELE | RES_FIRE | RES_COLD | RES_LIGHT)) != 0
+        }
+        "Spirit" => any_contains("spirit"),
+        "Energy Shield" => meta.props.energy_shield > 0.0 || any_contains("energy shield"),
+        "Evasion" => meta.props.evasion > 0.0 || any_contains("evasion"),
+        "Attack Speed" => any_contains("attack speed"),
+        "Cast Speed" => any_contains("cast speed"),
         "Critical Chance" => any_line(line_is_crit_chance_mod),
         "Critical Damage" => any_line(line_is_crit_damage_mod),
-        "Accuracy" => pos.contains("accuracy"),
-        "Physical Damage" => meta.props.phys_dps > 0.0 || pos.contains("physical damage"),
+        "Accuracy" => any_contains("accuracy"),
+        "Physical Damage" => meta.props.phys_dps > 0.0 || any_contains("physical damage"),
         "Elemental Damage" => {
             meta.props.ele_dps > 0.0
-                || pos.contains("fire damage")
-                || pos.contains("cold damage")
-                || pos.contains("lightning damage")
-                || pos.contains("elemental damage")
+                || pos_lines.iter().any(|l| {
+                    l.contains("fire damage")
+                        || l.contains("cold damage")
+                        || l.contains("lightning damage")
+                        || l.contains("elemental damage")
+                })
         }
-        "+Skill Levels" => pos.contains("level of all"),
-        "Strength" => pos.contains("strength") || pos.contains("all attributes"),
-        "Dexterity" => pos.contains("dexterity") || pos.contains("all attributes"),
-        "Intelligence" => pos.contains("intelligence") || pos.contains("all attributes"),
-        "All Attributes" => pos.contains("all attributes"),
-        "Light Radius" => pos.contains("light radius"),
-        "Life Regen" => any_line(|l| l.contains("regenerate") && l.contains("life")),
-        "Life Leech" => any_line(|l| l.contains("leech") && l.contains("life")),
-        "Mana Regen" => pos.contains("mana regeneration"),
-        "Item Rarity" => pos.contains("rarity of items"),
-        "Area of Effect" => pos.contains("area of effect"),
-        "Thorns" => pos.contains("thorns"),
+        "+Skill Levels" => any_contains("level of all"),
+        "Strength" => pos_lines
+            .iter()
+            .any(|l| l.contains("strength") || l.contains("all attributes")),
+        "Dexterity" => pos_lines
+            .iter()
+            .any(|l| l.contains("dexterity") || l.contains("all attributes")),
+        "Intelligence" => pos_lines
+            .iter()
+            .any(|l| l.contains("intelligence") || l.contains("all attributes")),
+        "All Attributes" => any_contains("all attributes"),
+        "Light Radius" => any_contains("light radius"),
+        "Life Regen" => pos_lines
+            .iter()
+            .any(|l| l.contains("regenerate") && l.contains("life")),
+        "Life Leech" => pos_lines
+            .iter()
+            .any(|l| l.contains("leech") && l.contains("life")),
+        "Mana Regen" => any_contains("mana regeneration"),
+        "Item Rarity" => any_contains("rarity of items"),
+        "Area of Effect" => any_contains("area of effect"),
+        "Thorns" => any_contains("thorns"),
         "Stun" => any_line(line_is_stun_mod),
-        other => pos.contains(&other.to_lowercase()),
+        other => with_lowercase(other, |needle| {
+            if needle.contains('\n') {
+                pos_lines.join("\n").contains(needle)
+            } else {
+                pos_lines.iter().any(|l| l.contains(needle))
+            }
+        }),
     }
+}
+
+#[cfg(test)]
+fn item_has_affix(mods: &str, meta: &ItemMeta, target: &str) -> bool {
+    let mut pos_lines = Vec::new();
+    let mut resist_union = 0u8;
+    for l in mods.lines() {
+        let trimmed = l.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_lowercase();
+        if !crate::affix::is_downside_mod(&low) {
+            resist_union |= extract_resist_mask(&low);
+            pos_lines.push(low);
+        }
+    }
+    item_has_affix_preparsed(&pos_lines, resist_union, meta, target)
 }
 
 #[cfg(test)]
@@ -3499,5 +3786,98 @@ Crossbow
             .expect("valid redirect"),
             "HTTPS://pobb.in/abc123/raw"
         );
+    }
+
+    #[test]
+    fn poe2_build_dir_string_ids_affixes_and_roman_gem_tiers() {
+        // Roman numeral gem tiers
+        assert_eq!(humanize_gem_id("SupportGemMagnifiedAreaTwo"), "Magnified Area II");
+        assert_eq!(humanize_gem_id("SupportGemBrutalityThree"), "Brutality III");
+        assert_eq!(humanize_gem_id("SupportGemRapidAttacksFour"), "Rapid Attacks IV");
+        assert_eq!(humanize_gem_id("SupportGemHeavySwingFive"), "Heavy Swing V");
+
+        // Slot normalization including Ritualist Ring 3
+        assert_eq!(normalize_poe2_build_slot("Ring3"), Some("Ring"));
+        assert_eq!(normalize_poe2_build_slot("Offhand1"), Some("Weapon 2"));
+        assert_eq!(normalize_poe2_build_slot("Helm"), Some("Helmet"));
+
+        // TreeData stringId loading picks newest version dir via typed DTO
+        let tmp_root = std::env::temp_dir().join(format!(
+            "poe2_guide_build_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let tree_old = tmp_root.join("TreeData/0_5");
+        let tree_new = tmp_root.join("TreeData/1_0");
+        fs::create_dir_all(&tree_old).unwrap();
+        fs::create_dir_all(&tree_new).unwrap();
+        fs::write(
+            tree_old.join("tree.json"),
+            r#"{"nodes":{"100":{"skill":100,"stringId":"ResoluteTechnique"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tree_new.join("tree.json"),
+            r#"{"nodes":{"901":{"skill":901,"stringId":"ResoluteTechnique"},"902":{"stringId":"IronReflexes"}}}"#,
+        )
+        .unwrap();
+        let string_ids = load_pob_tree_string_ids_from_dir(&tmp_root.join("TreeData"));
+        assert_eq!(string_ids.get("resolutetechnique"), Some(&901));
+        assert_eq!(string_ids.get("ironreflexes"), Some(&902));
+
+        // Multi-stage .build directory sorting, passive stringId dedup, support_skills, & affixes
+        let bdir = tmp_root.join("stages");
+        fs::create_dir_all(&bdir).unwrap();
+        fs::write(
+            bdir.join("endgame.build"),
+            r#"{
+                "name": "High Budget - Shield Wall Warbringer",
+                "passives": [{"id": "ResoluteTechnique"}, {"id": "ResoluteTechnique"}, {"id": "IronReflexes"}],
+                "skills": [{"id": "SkillGemShieldWall", "support_skills": ["SupportGemMagnifiedAreaTwo"]}],
+                "inventory_slots": [
+                    {"inventory_id": "Boots1", "additional_text": "1. +30% Movement Speed\n2. +100 to maximum Life"},
+                    {"inventory_id": "Ring3", "additional_text": "- +40% to Fire Resistance"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            bdir.join("act1.build"),
+            r#"{
+                "name": "Act 1 - Shield Wall Warbringer",
+                "passives": [{"hash": 42}],
+                "skills": [{"id": "SkillGemShieldWall", "supports": ["SupportGemBrutalityThree"]}]
+            }"#,
+        )
+        .unwrap();
+
+        let parsed =
+            parse_poe2_build_dir_with_map(&bdir, &bdir.to_string_lossy(), &string_ids).unwrap();
+        assert_eq!(parsed.title, "Shield Wall Warbringer");
+        assert_eq!(parsed.stages.len(), 2);
+        assert_eq!(parsed.stages[0].name, "Act 1");
+        assert_eq!(parsed.stages[0].min_level, 1);
+        assert_eq!(parsed.stages[0].max_level, 15);
+        assert_eq!(parsed.stages[1].name, "High Budget");
+        assert_eq!(parsed.stages[1].min_level, 91);
+        assert_eq!(parsed.stages[1].passive_order, vec![901, 902]);
+        assert_eq!(
+            parsed.stages[1].skill_groups[0].support_ids,
+            vec!["SupportGemMagnifiedAreaTwo".to_string()]
+        );
+        assert!(
+            parsed.stages[1]
+                .slot_affixes
+                .get("Boots")
+                .is_some_and(|v| v.iter().any(|s| s == "Movement Speed") && v.iter().any(|s| s == "Maximum Life"))
+        );
+        assert!(
+            parsed.stages[1]
+                .slot_affixes
+                .get("Ring")
+                .is_some_and(|v| !v.is_empty())
+        );
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

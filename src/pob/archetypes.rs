@@ -10,13 +10,292 @@
 //!    base stats, and affix combinations against all meta archetypes, returning ranked cross-build
 //!    demand weighted by live poe.ninja meta share plus a clipboard-safe 6-feature vector for v0.6 pricing.
 
+use crate::affix::{contains_ascii_ci, lowercase_into, starts_with_ascii_ci};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const EMBEDDED_ATLAS_JSON: &str = include_str!("../../assets/builds/poe2_archetypes.json");
 
 static ATLAS_CACHE: OnceLock<BuildArchetypeAtlas> = OnceLock::new();
+static ATLAS_INDEX: OnceLock<AtlasIndex> = OnceLock::new();
+
+const DEF_CI: u8 = 1 << 0;
+const DEF_ES: u8 = 1 << 1;
+const DEF_LIFE: u8 = 1 << 2;
+const DEF_ARMOUR: u8 = 1 << 3;
+const DEF_EVASION: u8 = 1 << 4;
+const DEF_MOM: u8 = 1 << 5;
+const DEF_BLOCK: u8 = 1 << 6;
+
+#[derive(Clone, Copy)]
+struct SynthCombo {
+    role: &'static str,
+    weight: f64,
+    affixes: [&'static str; 4],
+    len: usize,
+}
+
+impl SynthCombo {
+    #[inline]
+    fn affixes(&self) -> &[&'static str] {
+        &self.affixes[..self.len]
+    }
+}
+
+struct IndexedArchetype {
+    asc_low: String,
+    cls_low: String,
+    primary_skills_norm: Vec<String>,
+    support_tags_norm: Vec<String>,
+    key_uniques_norm: Vec<String>,
+    keystones_norm: Vec<String>,
+    weapon_types_low: Vec<String>,
+    combo_setup_norm: Vec<Vec<String>>,
+    combo_payoff_norm: Vec<Vec<String>>,
+    def_bits: u8,
+    tie_break: f64,
+    synth_combos: [Option<SynthCombo>; 8],
+}
+
+struct AtlasIndex {
+    id_to_idx: HashMap<&'static str, usize>,
+    unique_to_archs: HashMap<String, Vec<usize>>,
+    entries: Vec<IndexedArchetype>,
+}
+
+fn defense_layer_bit(d: &str) -> u8 {
+    match d {
+        "ci" => DEF_CI,
+        "es" => DEF_ES,
+        "life" => DEF_LIFE,
+        "armour" => DEF_ARMOUR,
+        "evasion" => DEF_EVASION,
+        "mom" => DEF_MOM,
+        "block" => DEF_BLOCK,
+        _ => 0,
+    }
+}
+
+fn universal_category_slot(category: &str) -> Option<usize> {
+    match category {
+        "armour.boots" => Some(0),
+        "armour.chest" => Some(1),
+        "armour.helmet" => Some(2),
+        "armour.gloves" => Some(3),
+        "accessory.ring" => Some(4),
+        "accessory.amulet" => Some(5),
+        "accessory.belt" => Some(6),
+        "jewel" => Some(7),
+        _ => None,
+    }
+}
+
+fn shrink_atlas(atlas: &mut BuildArchetypeAtlas) {
+    atlas.patch.shrink_to_fit();
+    atlas.league.shrink_to_fit();
+    atlas.snapshot_date.shrink_to_fit();
+    atlas.archetypes.shrink_to_fit();
+    for arch in &mut atlas.archetypes {
+        arch.id.shrink_to_fit();
+        arch.name.shrink_to_fit();
+        arch.class.shrink_to_fit();
+        arch.ascendancy.shrink_to_fit();
+        arch.sources.shrink_to_fit();
+        for s in &mut arch.sources {
+            s.shrink_to_fit();
+        }
+        arch.primary_skills.shrink_to_fit();
+        for s in &mut arch.primary_skills {
+            s.shrink_to_fit();
+        }
+        arch.support_tags.shrink_to_fit();
+        for s in &mut arch.support_tags {
+            s.shrink_to_fit();
+        }
+        arch.combo_chains.shrink_to_fit();
+        for cc in &mut arch.combo_chains {
+            cc.name.shrink_to_fit();
+            cc.role.shrink_to_fit();
+            cc.mechanics.shrink_to_fit();
+            cc.trigger_or_setup.shrink_to_fit();
+            for s in &mut cc.trigger_or_setup {
+                s.shrink_to_fit();
+            }
+            cc.payoff.shrink_to_fit();
+            for s in &mut cc.payoff {
+                s.shrink_to_fit();
+            }
+            cc.scaling_keys.shrink_to_fit();
+            for s in &mut cc.scaling_keys {
+                s.shrink_to_fit();
+            }
+        }
+        arch.key_uniques.shrink_to_fit();
+        for s in &mut arch.key_uniques {
+            s.shrink_to_fit();
+        }
+        arch.keystones.shrink_to_fit();
+        for s in &mut arch.keystones {
+            s.shrink_to_fit();
+        }
+        arch.defense_layer.shrink_to_fit();
+        for s in &mut arch.defense_layer {
+            s.shrink_to_fit();
+        }
+        if let Some(ref mut wsr) = arch.weapon_sets {
+            wsr.set1_role.shrink_to_fit();
+            wsr.set2_role.shrink_to_fit();
+            wsr.swap_mechanic.shrink_to_fit();
+            wsr.set1_weapons.shrink_to_fit();
+            for s in &mut wsr.set1_weapons {
+                s.shrink_to_fit();
+            }
+            wsr.set2_weapons.shrink_to_fit();
+            for s in &mut wsr.set2_weapons {
+                s.shrink_to_fit();
+            }
+        }
+        arch.aoe_clear_priorities.shrink_to_fit();
+        for pr in &mut arch.aoe_clear_priorities {
+            pr.0.shrink_to_fit();
+            pr.1.shrink_to_fit();
+        }
+        arch.single_target_priorities.shrink_to_fit();
+        for pr in &mut arch.single_target_priorities {
+            pr.0.shrink_to_fit();
+            pr.1.shrink_to_fit();
+        }
+        arch.slot_affix_combos.shrink_to_fit();
+        for combos in arch.slot_affix_combos.values_mut() {
+            combos.shrink_to_fit();
+            for sc in combos {
+                sc.0.shrink_to_fit();
+                sc.2.shrink_to_fit();
+                for af in &mut sc.2 {
+                    af.shrink_to_fit();
+                }
+            }
+        }
+    }
+}
+
+impl AtlasIndex {
+    fn build(atlas: &'static BuildArchetypeAtlas) -> Self {
+        let mut id_to_idx = HashMap::with_capacity(atlas.archetypes.len());
+        let mut unique_to_archs: HashMap<String, Vec<usize>> = HashMap::with_capacity(64);
+        let mut entries = Vec::with_capacity(atlas.archetypes.len());
+
+        const UNIVERSAL_CATS: [&str; 8] = [
+            "armour.boots",
+            "armour.chest",
+            "armour.helmet",
+            "armour.gloves",
+            "accessory.ring",
+            "accessory.amulet",
+            "accessory.belt",
+            "jewel",
+        ];
+
+        for (i, arch) in atlas.archetypes.iter().enumerate() {
+            id_to_idx.insert(arch.id.as_str(), i);
+            let mut def_bits = 0u8;
+            for d in &arch.defense_layer {
+                def_bits |= defense_layer_bit(d);
+            }
+            for u in &arch.key_uniques {
+                let ulow = u.to_ascii_lowercase();
+                let list = unique_to_archs.entry(ulow).or_default();
+                if !list.contains(&i) {
+                    list.push(i);
+                }
+            }
+            let weapon_types_low: Vec<String> = arch
+                .weapon_sets
+                .as_ref()
+                .map(|wsr| {
+                    wsr.set1_weapons
+                        .iter()
+                        .chain(wsr.set2_weapons.iter())
+                        .map(|w| w.trim().to_ascii_lowercase())
+                        .filter(|w| !w.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut synth_combos = [None; 8];
+            for (ci, cat) in UNIVERSAL_CATS.iter().enumerate() {
+                if !arch.slot_affix_combos.contains_key(*cat) {
+                    synth_combos[ci] = synthesize_universal_slot_combo(cat, arch);
+                }
+            }
+
+            let mut entry = IndexedArchetype {
+                asc_low: arch.ascendancy.to_ascii_lowercase(),
+                cls_low: arch.class.to_ascii_lowercase(),
+                primary_skills_norm: arch
+                    .primary_skills
+                    .iter()
+                    .map(|s| normalize_gem_token(s))
+                    .collect(),
+                support_tags_norm: arch
+                    .support_tags
+                    .iter()
+                    .map(|s| normalize_gem_token(s))
+                    .collect(),
+                key_uniques_norm: arch
+                    .key_uniques
+                    .iter()
+                    .map(|s| normalize_gem_token(s))
+                    .collect(),
+                keystones_norm: arch
+                    .keystones
+                    .iter()
+                    .map(|s| normalize_gem_token(s))
+                    .collect(),
+                weapon_types_low,
+                combo_setup_norm: arch
+                    .combo_chains
+                    .iter()
+                    .map(|c| {
+                        c.trigger_or_setup
+                            .iter()
+                            .map(|t| normalize_gem_token(t))
+                            .collect()
+                    })
+                    .collect(),
+                combo_payoff_norm: arch
+                    .combo_chains
+                    .iter()
+                    .map(|c| c.payoff.iter().map(|t| normalize_gem_token(t)).collect())
+                    .collect(),
+                def_bits,
+                tie_break: (arch.meta_share_pct.max(0.0).sqrt() * 0.35).min(1.5),
+                synth_combos,
+            };
+            entry.asc_low.shrink_to_fit();
+            entry.cls_low.shrink_to_fit();
+            entry.primary_skills_norm.shrink_to_fit();
+            entry.support_tags_norm.shrink_to_fit();
+            entry.key_uniques_norm.shrink_to_fit();
+            entry.keystones_norm.shrink_to_fit();
+            entry.weapon_types_low.shrink_to_fit();
+            entries.push(entry);
+        }
+
+        id_to_idx.shrink_to_fit();
+        unique_to_archs.shrink_to_fit();
+        for v in unique_to_archs.values_mut() {
+            v.shrink_to_fit();
+        }
+        Self {
+            id_to_idx,
+            unique_to_archs,
+            entries,
+        }
+    }
+}
 
 // =============================================================================
 // Atlas Schema (matches assets/builds/poe2_archetypes.json)
@@ -332,9 +611,19 @@ impl BuildArchetypeAtlas {
     /// Returns the embedded PoE 2 1.0 archetype atlas (parsed once via `OnceLock`).
     pub fn embedded() -> &'static Self {
         ATLAS_CACHE.get_or_init(|| {
-            Self::from_json_str(EMBEDDED_ATLAS_JSON)
-                .expect("embedded assets/builds/poe2_archetypes.json must be valid JSON")
+            let mut atlas = Self::from_json_str(EMBEDDED_ATLAS_JSON)
+                .expect("embedded assets/builds/poe2_archetypes.json must be valid JSON");
+            shrink_atlas(&mut atlas);
+            atlas
         })
+    }
+
+    #[inline]
+    fn embedded_index(&self) -> Option<&'static AtlasIndex> {
+        ATLAS_CACHE
+            .get()
+            .filter(|embedded| std::ptr::eq(self, *embedded))
+            .map(|embedded| ATLAS_INDEX.get_or_init(|| AtlasIndex::build(embedded)))
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
@@ -342,6 +631,9 @@ impl BuildArchetypeAtlas {
     }
 
     pub fn get(&self, id: &str) -> Option<&BuildArchetype> {
+        if let Some(idx) = self.embedded_index() {
+            return idx.id_to_idx.get(id).map(|&i| &self.archetypes[i]);
+        }
         self.archetypes.iter().find(|a| a.id == id)
     }
 
@@ -350,110 +642,145 @@ impl BuildArchetypeAtlas {
     // -------------------------------------------------------------------------
 
     pub fn detect_build_archetype(&self, input: &BuildDetectionInput) -> BuildArchetypeReport {
+        let index = self.embedded_index();
         let active_skills = collect_enabled_skills(&input.skill_groups);
         let main_skills = collect_main_skills(&input.skill_groups);
         let supports = collect_enabled_supports(&input.skill_groups);
         let uniques = normalize_set(&input.equipped_uniques);
         let keystones = normalize_set(&input.allocated_keystones);
         let defense_layers = infer_defense_layers(&input.base_stats, &keystones);
-        let weapon_types_all: Vec<String> = input
+        let mut detected_def_bits = 0u8;
+        for d in &defense_layers {
+            detected_def_bits |= defense_layer_bit(d);
+        }
+        let weapon_types_all: Vec<&str> = input
             .weapon_set1_types
             .iter()
             .chain(input.weapon_set2_types.iter())
-            .map(|w| w.trim().to_ascii_lowercase())
+            .map(|w| w.trim())
             .filter(|w| !w.is_empty())
             .collect();
 
-        // Build unified token set for combo presence checks (skills + supports + uniques + keystones)
-        let mut build_tokens: HashSet<String> = HashSet::new();
-        for s in &active_skills {
-            build_tokens.insert(s.clone());
-        }
-        for s in &supports {
-            build_tokens.insert(s.clone());
-        }
-        for u in &uniques {
-            build_tokens.insert(u.clone());
-        }
-        for k in &keystones {
-            build_tokens.insert(k.clone());
-        }
+        let asc_trim = input.ascendancy.trim();
+        let cls_trim = input.class_name.trim();
 
-        let asc_low = input.ascendancy.trim().to_ascii_lowercase();
-        let cls_low = input.class_name.trim().to_ascii_lowercase();
+        let mut scored: Vec<(f64, usize, f64, f64)> = Vec::with_capacity(8);
 
-        let mut scored: Vec<(f64, &BuildArchetype, ArchetypeMatch)> =
-            Vec::with_capacity(self.archetypes.len());
-
-        for arch in &self.archetypes {
+        for (arch_idx, arch) in self.archetypes.iter().enumerate() {
+            let idx_entry = index.map(|ix| &ix.entries[arch_idx]);
             let mut raw_pts = 0.0f64;
 
             // A. Ascendancy / Class signal (up to 30 pts)
-            let arch_asc_low = arch.ascendancy.to_ascii_lowercase();
-            let arch_cls_low = arch.class.to_ascii_lowercase();
-            if !asc_low.is_empty() && asc_low == arch_asc_low {
+            if !asc_trim.is_empty() && asc_trim.eq_ignore_ascii_case(&arch.ascendancy) {
                 raw_pts += 30.0;
-            } else if !cls_low.is_empty() && cls_low == arch_cls_low {
+            } else if !cls_trim.is_empty() && cls_trim.eq_ignore_ascii_case(&arch.class) {
                 raw_pts += 9.0;
             }
 
             // B. Primary skills signal (up to 40 pts; main skill gets extra weight)
-            let mut matched_skills = Vec::new();
+            let mut matched_skills_cnt = 0usize;
             let mut main_hit = false;
-            for sk in &arch.primary_skills {
-                if token_present_in_set(sk, &active_skills) {
-                    matched_skills.push(sk.clone());
-                    if token_present_in_set(sk, &main_skills) {
-                        main_hit = true;
+            if let Some(ie) = idx_entry {
+                for norm in &ie.primary_skills_norm {
+                    if norm_token_present_in_set(norm, &active_skills) {
+                        matched_skills_cnt += 1;
+                        if !main_hit && norm_token_present_in_set(norm, &main_skills) {
+                            main_hit = true;
+                        }
+                    }
+                }
+            } else {
+                for sk in &arch.primary_skills {
+                    let norm = normalize_gem_token(sk);
+                    if norm_token_present_in_set(&norm, &active_skills) {
+                        matched_skills_cnt += 1;
+                        if !main_hit && norm_token_present_in_set(&norm, &main_skills) {
+                            main_hit = true;
+                        }
                     }
                 }
             }
-            if !arch.primary_skills.is_empty() && !matched_skills.is_empty() {
+            if !arch.primary_skills.is_empty() && matched_skills_cnt > 0 {
                 let denom = (arch.primary_skills.len().min(4)) as f64;
-                let ratio = (matched_skills.len() as f64 / denom).min(1.0);
+                let ratio = (matched_skills_cnt as f64 / denom).min(1.0);
                 raw_pts += ratio * 32.0 + if main_hit { 8.0 } else { 0.0 };
             }
 
             // C. Support tags / trigger gems (up to 12 pts)
-            let mut matched_supports = Vec::new();
-            for st in &arch.support_tags {
-                if token_present_in_set(st, &supports) || token_present_in_set(st, &active_skills) {
-                    matched_supports.push(st.clone());
+            let mut matched_supports_cnt = 0usize;
+            if let Some(ie) = idx_entry {
+                for norm in &ie.support_tags_norm {
+                    if norm_token_present_in_set(norm, &supports)
+                        || norm_token_present_in_set(norm, &active_skills)
+                    {
+                        matched_supports_cnt += 1;
+                    }
+                }
+            } else {
+                for st in &arch.support_tags {
+                    let norm = normalize_gem_token(st);
+                    if norm_token_present_in_set(&norm, &supports)
+                        || norm_token_present_in_set(&norm, &active_skills)
+                    {
+                        matched_supports_cnt += 1;
+                    }
                 }
             }
-            if !arch.support_tags.is_empty() && !matched_supports.is_empty() {
-                let ratio = (matched_supports.len() as f64
+            if !arch.support_tags.is_empty() && matched_supports_cnt > 0 {
+                let ratio = (matched_supports_cnt as f64
                     / arch.support_tags.len().min(4) as f64)
                     .min(1.0);
                 raw_pts += ratio * 12.0;
             }
 
             // D. Key uniques (up to 12 pts — huge signal for Radiant Grief, Greentusk, Voltaxic, etc.)
-            let mut matched_uniques = Vec::new();
-            for u in &arch.key_uniques {
-                if token_present_in_set(u, &uniques) {
-                    matched_uniques.push(u.clone());
+            let mut matched_uniques_cnt = 0usize;
+            if !uniques.is_empty() {
+                if let Some(ie) = idx_entry {
+                    for norm in &ie.key_uniques_norm {
+                        if norm_token_present_in_set(norm, &uniques) {
+                            matched_uniques_cnt += 1;
+                        }
+                    }
+                } else {
+                    for u in &arch.key_uniques {
+                        if token_present_in_set(u, &uniques) {
+                            matched_uniques_cnt += 1;
+                        }
+                    }
                 }
             }
-            if !matched_uniques.is_empty() {
-                let u_pts = (matched_uniques.len() as f64 * 7.5).min(12.0);
-                raw_pts += u_pts;
+            if matched_uniques_cnt > 0 {
+                raw_pts += (matched_uniques_cnt as f64 * 7.5).min(12.0);
             }
 
             // E. Keystones (up to 6 pts)
-            let mut matched_keystones = Vec::new();
-            for ks in &arch.keystones {
-                if token_present_in_set(ks, &keystones) {
-                    matched_keystones.push(ks.clone());
+            let mut matched_keystones_cnt = 0usize;
+            if !keystones.is_empty() {
+                if let Some(ie) = idx_entry {
+                    for norm in &ie.keystones_norm {
+                        if norm_token_present_in_set(norm, &keystones) {
+                            matched_keystones_cnt += 1;
+                        }
+                    }
+                } else {
+                    for ks in &arch.keystones {
+                        if token_present_in_set(ks, &keystones) {
+                            matched_keystones_cnt += 1;
+                        }
+                    }
                 }
             }
-            if !matched_keystones.is_empty() {
-                raw_pts += (matched_keystones.len() as f64 * 3.5).min(6.0);
+            if matched_keystones_cnt > 0 {
+                raw_pts += (matched_keystones_cnt as f64 * 3.5).min(6.0);
             }
 
             // F. Defense layer overlap (up to 6 pts)
             let def_fit_pct = if arch.defense_layer.is_empty() || defense_layers.is_empty() {
                 50.0
+            } else if let Some(ie) = idx_entry {
+                let hits = (ie.def_bits & detected_def_bits).count_ones() as usize;
+                (hits as f64 / arch.defense_layer.len() as f64) * 100.0
             } else {
                 let hits = arch
                     .defense_layer
@@ -466,49 +793,133 @@ impl BuildArchetypeAtlas {
 
             // G. Weapon type hint (up to 4 pts) — exact case-insensitive match so
             // "crossbow" never matches "bow" and "quarterstaff" never matches "staff".
-            if let Some(ref wsr) = arch.weapon_sets {
-                let wants_wep = wsr
-                    .set1_weapons
-                    .iter()
-                    .chain(wsr.set2_weapons.iter())
-                    .any(|w| {
-                        let wl = w.trim().to_ascii_lowercase();
-                        !wl.is_empty() && weapon_types_all.iter().any(|ew| !ew.is_empty() && *ew == wl)
-                    });
+            if !weapon_types_all.is_empty() {
+                let wants_wep = if let Some(ie) = idx_entry {
+                    ie.weapon_types_low
+                        .iter()
+                        .any(|wl| weapon_types_all.iter().any(|ew| ew.eq_ignore_ascii_case(wl)))
+                } else if let Some(ref wsr) = arch.weapon_sets {
+                    wsr.set1_weapons
+                        .iter()
+                        .chain(wsr.set2_weapons.iter())
+                        .any(|w| {
+                            let wt = w.trim();
+                            !wt.is_empty()
+                                && weapon_types_all.iter().any(|ew| ew.eq_ignore_ascii_case(wt))
+                        })
+                } else {
+                    false
+                };
                 if wants_wep {
                     raw_pts += 4.0;
                 }
             }
 
             // Tiny tiebreaker from live poe.ninja meta share (max +1.5 pts) so true ties favor active meta
-            let tie_break = (arch.meta_share_pct.max(0.0).sqrt() * 0.35).min(1.5);
+            let tie_break = idx_entry
+                .map(|ie| ie.tie_break)
+                .unwrap_or_else(|| (arch.meta_share_pct.max(0.0).sqrt() * 0.35).min(1.5));
             let confidence = ((raw_pts / 92.0) * 100.0).clamp(0.0, 100.0);
             let rank_score = raw_pts + tie_break;
 
             if confidence >= 18.0 {
-                scored.push((
-                    rank_score,
-                    arch,
-                    ArchetypeMatch {
-                        id: arch.id.clone(),
-                        name: arch.name.clone(),
-                        ascendancy: arch.ascendancy.clone(),
-                        meta_share_pct: arch.meta_share_pct,
-                        confidence: round1(confidence),
-                        matched_skills,
-                        matched_supports,
-                        matched_uniques,
-                        matched_keystones,
-                        defense_fit_pct: round1(def_fit_pct),
-                    },
-                ));
+                scored.push((rank_score, arch_idx, confidence, def_fit_pct));
             }
         }
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let top_arch = scored.first().map(|(_, a, _)| *a);
-        let candidates: Vec<ArchetypeMatch> = scored.into_iter().take(3).map(|(_, _, m)| m).collect();
+        let top_idx = scored.first().map(|&(_, idx, _, _)| idx);
+        let top_arch = top_idx.map(|i| &self.archetypes[i]);
+
+        // Materialize matched token lists ONLY for the top 3 candidates!
+        let candidates: Vec<ArchetypeMatch> = scored
+            .into_iter()
+            .take(3)
+            .map(|(_, arch_idx, confidence, def_fit_pct)| {
+                let arch = &self.archetypes[arch_idx];
+                let ie = index.map(|ix| &ix.entries[arch_idx]);
+                let matched_skills = if let Some(ie) = ie {
+                    arch.primary_skills
+                        .iter()
+                        .zip(&ie.primary_skills_norm)
+                        .filter(|(_, norm)| norm_token_present_in_set(norm, &active_skills))
+                        .map(|(sk, _)| sk.clone())
+                        .collect()
+                } else {
+                    arch.primary_skills
+                        .iter()
+                        .filter(|sk| token_present_in_set(sk, &active_skills))
+                        .cloned()
+                        .collect()
+                };
+                let matched_supports = if let Some(ie) = ie {
+                    arch.support_tags
+                        .iter()
+                        .zip(&ie.support_tags_norm)
+                        .filter(|(_, norm)| {
+                            norm_token_present_in_set(norm, &supports)
+                                || norm_token_present_in_set(norm, &active_skills)
+                        })
+                        .map(|(st, _)| st.clone())
+                        .collect()
+                } else {
+                    arch.support_tags
+                        .iter()
+                        .filter(|st| {
+                            token_present_in_set(st, &supports)
+                                || token_present_in_set(st, &active_skills)
+                        })
+                        .cloned()
+                        .collect()
+                };
+                let matched_uniques = if uniques.is_empty() {
+                    Vec::new()
+                } else if let Some(ie) = ie {
+                    arch.key_uniques
+                        .iter()
+                        .zip(&ie.key_uniques_norm)
+                        .filter(|(_, norm)| norm_token_present_in_set(norm, &uniques))
+                        .map(|(u, _)| u.clone())
+                        .collect()
+                } else {
+                    arch.key_uniques
+                        .iter()
+                        .filter(|u| token_present_in_set(u, &uniques))
+                        .cloned()
+                        .collect()
+                };
+                let matched_keystones = if keystones.is_empty() {
+                    Vec::new()
+                } else if let Some(ie) = ie {
+                    arch.keystones
+                        .iter()
+                        .zip(&ie.keystones_norm)
+                        .filter(|(_, norm)| norm_token_present_in_set(norm, &keystones))
+                        .map(|(ks, _)| ks.clone())
+                        .collect()
+                } else {
+                    arch.keystones
+                        .iter()
+                        .filter(|ks| token_present_in_set(ks, &keystones))
+                        .cloned()
+                        .collect()
+                };
+
+                ArchetypeMatch {
+                    id: arch.id.clone(),
+                    name: arch.name.clone(),
+                    ascendancy: arch.ascendancy.clone(),
+                    meta_share_pct: arch.meta_share_pct,
+                    confidence: round1(confidence),
+                    matched_skills,
+                    matched_supports,
+                    matched_uniques,
+                    matched_keystones,
+                    defense_fit_pct: round1(def_fit_pct),
+                }
+            })
+            .collect();
         let primary = candidates.first().cloned();
 
         let mut combos = Vec::new();
@@ -517,13 +928,27 @@ impl BuildArchetypeAtlas {
         let mut defense_sustain_tips = Vec::new();
         let mut weapon_set_audit = None;
 
-        if let Some(arch) = top_arch {
+        if let (Some(arch), Some(t_idx)) = (top_arch, top_idx) {
+            let ie = index.map(|ix| &ix.entries[t_idx]);
+            let has_token = |norm: &str| {
+                norm_token_present_in_set(norm, &active_skills)
+                    || norm_token_present_in_set(norm, &supports)
+                    || norm_token_present_in_set(norm, &uniques)
+                    || norm_token_present_in_set(norm, &keystones)
+            };
+
             // 1. Evaluate every combo chain for active/partial/missing pieces
-            for chain in &arch.combo_chains {
+            for (ci, chain) in arch.combo_chains.iter().enumerate() {
                 let mut matched_setup = Vec::new();
                 let mut missing_setup = Vec::new();
-                for tok in &chain.trigger_or_setup {
-                    if token_present_in_set(tok, &build_tokens) {
+                for (ti, tok) in chain.trigger_or_setup.iter().enumerate() {
+                    let present = if let Some(ie) = ie {
+                        has_token(&ie.combo_setup_norm[ci][ti])
+                    } else {
+                        let norm = normalize_gem_token(tok);
+                        has_token(&norm)
+                    };
+                    if present {
                         matched_setup.push(tok.clone());
                     } else {
                         missing_setup.push(tok.clone());
@@ -531,8 +956,14 @@ impl BuildArchetypeAtlas {
                 }
                 let mut matched_payoff = Vec::new();
                 let mut missing_payoff = Vec::new();
-                for tok in &chain.payoff {
-                    if token_present_in_set(tok, &build_tokens) {
+                for (ti, tok) in chain.payoff.iter().enumerate() {
+                    let present = if let Some(ie) = ie {
+                        has_token(&ie.combo_payoff_norm[ci][ti])
+                    } else {
+                        let norm = normalize_gem_token(tok);
+                        has_token(&norm)
+                    };
+                    if present {
                         matched_payoff.push(tok.clone());
                     } else {
                         missing_payoff.push(tok.clone());
@@ -551,12 +982,12 @@ impl BuildArchetypeAtlas {
 
                 // Emit targeted gap tip into the exact axis!
                 if state != ComboState::Active {
-                    let mut missing_all = Vec::new();
+                    let mut missing_all: Vec<&str> = Vec::new();
                     if !has_setup {
-                        missing_all.extend(missing_setup.iter().cloned());
+                        missing_all.extend(missing_setup.iter().map(String::as_str));
                     }
                     if !has_payoff {
-                        missing_all.extend(missing_payoff.iter().cloned());
+                        missing_all.extend(missing_payoff.iter().map(String::as_str));
                     }
                     if !missing_all.is_empty() {
                         let severity = if state == ComboState::Partial {
@@ -779,6 +1210,7 @@ impl BuildArchetypeAtlas {
     /// Matches any parsed rare/magic/unique/jewel item against all 35 meta archetypes,
     /// returning ranked cross-build demand and compact v0.6 pricing demand features.
     pub fn match_item_to_archetypes(&self, item: &ParsedDemandItem) -> ItemDemandReport {
+        let index = self.embedded_index();
         let mut extracted: Vec<(String, f64)> = item
             .affixes
             .iter()
@@ -796,61 +1228,115 @@ impl BuildArchetypeAtlas {
         let mut boss_demand = 0.0f64;
         let mut defense_demand = 0.0f64;
 
-        let item_name_low = item.item_name.trim().to_ascii_lowercase();
+        let mut record_match = |arch: &BuildArchetype,
+                                fit: f64,
+                                role: String,
+                                matched_af: Vec<String>,
+                                missing_af: Vec<String>| {
+            let share_frac = (arch.meta_share_pct / 100.0).clamp(0.0, 1.0);
+            total_meta_demand += fit * share_frac;
+            top_fit = top_fit.max(fit);
+            if fit >= 0.50 {
+                strong_count += 1;
+            }
+            match role.as_str() {
+                "enabler" => {
+                    enabler_peak = enabler_peak.max(fit);
+                    boss_demand += fit * share_frac * 0.5;
+                    clear_demand += fit * share_frac * 0.5;
+                }
+                "clear" => clear_demand += fit * share_frac,
+                "boss" => boss_demand += fit * share_frac,
+                "defense" => defense_demand += fit * share_frac,
+                _ => {}
+            }
 
-        for arch in &self.archetypes {
-            let best_for_arch: Option<(f64, String, Vec<String>, Vec<String>)> = if item.is_unique {
-                // Unique matching: exact case-insensitive lookup against archetype key_uniques
-                let hit = arch
-                    .key_uniques
-                    .iter()
-                    .any(|u| u.eq_ignore_ascii_case(&item_name_low));
-                if hit {
-                    Some((
-                        0.95,
-                        "enabler".to_string(),
-                        vec![format!("Unique: {}", item.item_name)],
-                        Vec::new(),
-                    ))
-                } else {
-                    None
+            matches.push(ItemArchetypeDemand {
+                archetype_id: arch.id.clone(),
+                archetype_name: arch.name.clone(),
+                ascendancy: arch.ascendancy.clone(),
+                meta_share_pct: arch.meta_share_pct,
+                fit_score: round2(fit),
+                role,
+                matched_affixes: matched_af,
+                missing_affixes: missing_af,
+            });
+        };
+
+        if item.is_unique {
+            let item_name_low = item.item_name.trim().to_ascii_lowercase();
+            if let Some(ix) = index {
+                if let Some(arch_indices) = ix.unique_to_archs.get(&item_name_low) {
+                    for &ai in arch_indices {
+                        let arch = &self.archetypes[ai];
+                        record_match(
+                            arch,
+                            0.95,
+                            "enabler".to_string(),
+                            vec![format!("Unique: {}", item.item_name)],
+                            Vec::new(),
+                        );
+                    }
                 }
             } else {
-                score_rare_against_archetype(item, arch)
+                for arch in &self.archetypes {
+                    if arch
+                        .key_uniques
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(&item_name_low))
+                    {
+                        record_match(
+                            arch,
+                            0.95,
+                            "enabler".to_string(),
+                            vec![format!("Unique: {}", item.item_name)],
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+        } else if !item.category.is_empty() {
+            let is_armour_base = matches!(
+                item.category.as_str(),
+                "armour.chest" | "armour.helmet" | "armour.boots" | "armour.gloves"
+            );
+            let item_def = if is_armour_base {
+                (
+                    item.affixes.get("es").copied().unwrap_or(0.0),
+                    item.affixes.get("armour").copied().unwrap_or(0.0),
+                    item.affixes.get("evasion").copied().unwrap_or(0.0),
+                    item.affixes.get("life").copied().unwrap_or(0.0),
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let univ_slot = universal_category_slot(&item.category);
+            let item_ms = if item.category == "armour.boots" {
+                lookup_affix_strength(&item.affixes, "ms")
+            } else {
+                1.0
             };
 
-            if let Some((fit, role, matched_af, missing_af)) = best_for_arch {
-                if fit < 0.42 {
-                    continue;
-                }
-                let share_frac = (arch.meta_share_pct / 100.0).clamp(0.0, 1.0);
-                total_meta_demand += fit * share_frac;
-                top_fit = top_fit.max(fit);
-                if fit >= 0.50 {
-                    strong_count += 1;
-                }
-                match role.as_str() {
-                    "enabler" => {
-                        enabler_peak = enabler_peak.max(fit);
-                        boss_demand += fit * share_frac * 0.5;
-                        clear_demand += fit * share_frac * 0.5;
+            for (ai, arch) in self.archetypes.iter().enumerate() {
+                let ie = index.map(|ix| &ix.entries[ai]);
+                if is_armour_base {
+                    let def_bits = ie.map(|e| e.def_bits).unwrap_or_else(|| {
+                        let mut b = 0u8;
+                        for d in &arch.defense_layer {
+                            b |= defense_layer_bit(d);
+                        }
+                        b
+                    });
+                    if !armour_defense_compatible_bits(item_def, def_bits) {
+                        continue;
                     }
-                    "clear" => clear_demand += fit * share_frac,
-                    "boss" => boss_demand += fit * share_frac,
-                    "defense" => defense_demand += fit * share_frac,
-                    _ => {}
                 }
 
-                matches.push(ItemArchetypeDemand {
-                    archetype_id: arch.id.clone(),
-                    archetype_name: arch.name.clone(),
-                    ascendancy: arch.ascendancy.clone(),
-                    meta_share_pct: arch.meta_share_pct,
-                    fit_score: round2(fit),
-                    role,
-                    matched_affixes: matched_af,
-                    missing_affixes: missing_af,
-                });
+                if let Some((fit, role, matched_af, missing_af)) =
+                    score_rare_against_archetype_fast(item, arch, ie, univ_slot, item_ms)
+                {
+                    record_match(arch, fit, role, matched_af, missing_af);
+                }
             }
         }
 
@@ -904,107 +1390,123 @@ impl BuildArchetypeAtlas {
 // Rare / Magic / Jewel Cross-Build Combo Scoring
 // =============================================================================
 
-fn score_rare_against_archetype(
+#[inline]
+fn eval_combo_fit<S: AsRef<str>>(
     item: &ParsedDemandItem,
-    arch: &BuildArchetype,
-) -> Option<(f64, String, Vec<String>, Vec<String>)> {
-    if item.category.is_empty() {
+    weight: f64,
+    req_affixes: &[S],
+    item_ms: f64,
+) -> Option<f64> {
+    if req_affixes.is_empty() {
         return None;
     }
+    let mut matched_cnt = 0usize;
+    let mut strength_sum = 0.0f64;
+    let mut chase_anchor_hit = false;
+    let mut has_ms_req = false;
 
-    // Defense-layer compatibility guard on armour bases:
-    // Pure CI/ES builds don't want pure Life+Armour armour; pure Life+Armour builds don't want pure ES.
-    if matches!(
-        item.category.as_str(),
-        "armour.chest" | "armour.helmet" | "armour.boots" | "armour.gloves"
-    ) && !armour_defense_compatible(item, arch)
-    {
-        return None;
-    }
-
-    let mut candidate_combos: Vec<(String, f64, Vec<String>)> = Vec::new();
-
-    if let Some(explicit) = arch.slot_affix_combos.get(&item.category) {
-        for sc in explicit {
-            candidate_combos.push((sc.role().to_string(), sc.weight(), sc.affixes().to_vec()));
+    for af in req_affixes {
+        let af_s = af.as_ref();
+        if af_s == "ms" {
+            has_ms_req = true;
         }
-    } else if let Some(synth) = synthesize_universal_slot_combos(&item.category, arch) {
-        candidate_combos.extend(synth);
-    }
-
-    if candidate_combos.is_empty() {
-        return None;
-    }
-
-    let mut best: Option<(f64, String, Vec<String>, Vec<String>)> = None;
-
-    for (role, weight, req_affixes) in candidate_combos {
-        if req_affixes.is_empty() {
-            continue;
-        }
-        let mut matched = Vec::new();
-        let mut missing = Vec::new();
-        let mut strength_sum = 0.0f64;
-        let mut chase_anchor_hit = false;
-
-        for af in &req_affixes {
-            let val = lookup_affix_strength(&item.affixes, af);
-            if val >= 0.25 {
-                matched.push(af.clone());
-                strength_sum += val.clamp(0.0, 1.35);
-                if is_chase_anchor_affix(af) && val >= 0.65 {
-                    chase_anchor_hit = true;
-                }
-            } else {
-                missing.push(af.clone());
+        let val = lookup_affix_strength(&item.affixes, af_s);
+        if val >= 0.25 {
+            matched_cnt += 1;
+            strength_sum += val.clamp(0.0, 1.35);
+            if !chase_anchor_hit && is_chase_anchor_affix(af_s) && val >= 0.65 {
+                chase_anchor_hit = true;
             }
         }
-
-        // Require conjunctive synergy: >= 2 matched affixes (or 1 strong chase anchor on 2-affix jewels/slots)
-        let min_hits = if item.category == "jewel" || req_affixes.len() <= 2 {
-            if chase_anchor_hit { 1 } else { 2 }
-        } else {
-            2
-        };
-        if matched.len() < min_hits {
-            continue;
-        }
-
-        // Boots MUST have Movement Speed for Clear/general meta demand
-        if item.category == "armour.boots"
-            && req_affixes.iter().any(|a| a == "ms")
-            && lookup_affix_strength(&item.affixes, "ms") < 0.40
-        {
-            continue;
-        }
-
-        let coverage = matched.len() as f64 / req_affixes.len() as f64;
-        let mean_str = (strength_sum / matched.len() as f64).clamp(0.0, 1.25);
-        // Conjunctive synergy curve: rewards hitting ALL combo pieces at high tiers
-        let mut fit = coverage.powf(1.15) * (0.55 + 0.45 * mean_str.min(1.0)) * weight;
-        if chase_anchor_hit && coverage >= 0.50 {
-            fit += 0.08 * (mean_str - 0.6).max(0.0);
-        }
-        fit = fit.clamp(0.0, 1.0);
-
-        if best.as_ref().is_none_or(|b| fit > b.0) {
-            best = Some((fit, role, matched, missing));
-        }
     }
 
-    best
+    // Require conjunctive synergy: >= 2 matched affixes (or 1 strong chase anchor on 2-affix jewels/slots)
+    let min_hits = if item.category == "jewel" || req_affixes.len() <= 2 {
+        if chase_anchor_hit { 1 } else { 2 }
+    } else {
+        2
+    };
+    if matched_cnt < min_hits {
+        return None;
+    }
+
+    // Boots MUST have Movement Speed for Clear/general meta demand
+    if item.category == "armour.boots" && has_ms_req && item_ms < 0.40 {
+        return None;
+    }
+
+    let coverage = matched_cnt as f64 / req_affixes.len() as f64;
+    let mean_str = (strength_sum / matched_cnt as f64).clamp(0.0, 1.25);
+    // Conjunctive synergy curve: rewards hitting ALL combo pieces at high tiers
+    let mut fit = coverage.powf(1.15) * (0.55 + 0.45 * mean_str.min(1.0)) * weight;
+    if chase_anchor_hit && coverage >= 0.50 {
+        fit += 0.08 * (mean_str - 0.6).max(0.0);
+    }
+    Some(fit.clamp(0.0, 1.0))
 }
 
-fn armour_defense_compatible(item: &ParsedDemandItem, arch: &BuildArchetype) -> bool {
-    let es = item.affixes.get("es").copied().unwrap_or(0.0);
-    let arm = item.affixes.get("armour").copied().unwrap_or(0.0);
-    let eva = item.affixes.get("evasion").copied().unwrap_or(0.0);
-    let life = item.affixes.get("life").copied().unwrap_or(0.0);
+fn materialize_combo_affixes<S: AsRef<str>>(
+    item_affixes: &HashMap<String, f64>,
+    req_affixes: &[S],
+) -> (Vec<String>, Vec<String>) {
+    let mut matched = Vec::with_capacity(req_affixes.len());
+    let mut missing = Vec::new();
+    for af in req_affixes {
+        let af_s = af.as_ref();
+        if lookup_affix_strength(item_affixes, af_s) >= 0.25 {
+            matched.push(af_s.to_string());
+        } else {
+            missing.push(af_s.to_string());
+        }
+    }
+    (matched, missing)
+}
 
-    let arch_ci = arch.defense_layer.iter().any(|d| d == "ci");
-    let arch_es = arch.defense_layer.iter().any(|d| d == "es" || d == "ci");
-    let arch_life = arch.defense_layer.iter().any(|d| d == "life");
-    let arch_arm = arch.defense_layer.iter().any(|d| d == "armour");
+fn score_rare_against_archetype_fast(
+    item: &ParsedDemandItem,
+    arch: &BuildArchetype,
+    ie: Option<&IndexedArchetype>,
+    univ_slot: Option<usize>,
+    item_ms: f64,
+) -> Option<(f64, String, Vec<String>, Vec<String>)> {
+    if let Some(explicit) = arch.slot_affix_combos.get(&item.category) {
+        let mut best: Option<(f64, usize)> = None;
+        for (ci, sc) in explicit.iter().enumerate() {
+            if let Some(fit) = eval_combo_fit(item, sc.weight(), sc.affixes(), item_ms)
+                && best.is_none_or(|b| fit > b.0)
+            {
+                best = Some((fit, ci));
+            }
+        }
+        let (fit, best_ci) = best?;
+        if fit < 0.42 {
+            return None;
+        }
+        let sc = &explicit[best_ci];
+        let (matched, missing) = materialize_combo_affixes(&item.affixes, sc.affixes());
+        return Some((fit, sc.role().to_string(), matched, missing));
+    }
+
+    let synth = if let (Some(ie), Some(slot_i)) = (ie, univ_slot) {
+        ie.synth_combos[slot_i]?
+    } else {
+        synthesize_universal_slot_combo(&item.category, arch)?
+    };
+    let fit = eval_combo_fit(item, synth.weight, synth.affixes(), item_ms)?;
+    if fit < 0.42 {
+        return None;
+    }
+    let (matched, missing) = materialize_combo_affixes(&item.affixes, synth.affixes());
+    Some((fit, synth.role.to_string(), matched, missing))
+}
+
+#[inline]
+fn armour_defense_compatible_bits(item_def: (f64, f64, f64, f64), def_bits: u8) -> bool {
+    let (es, arm, eva, life) = item_def;
+    let arch_ci = (def_bits & DEF_CI) != 0;
+    let arch_es = (def_bits & (DEF_ES | DEF_CI)) != 0;
+    let arch_life = (def_bits & DEF_LIFE) != 0;
+    let arch_arm = (def_bits & DEF_ARMOUR) != 0;
 
     // CI builds never want pure Life+Armour with zero ES
     if arch_ci && es < 0.25 && (arm >= 0.45 || life >= 0.45) {
@@ -1021,12 +1523,9 @@ fn armour_defense_compatible(item: &ParsedDemandItem, arch: &BuildArchetype) -> 
     true
 }
 
-/// Synthesizes archetype-consistent affix combos for universal gear slots (`boots`, `chest`,
-/// `helmet`, `gloves`, `ring`, `amulet`, `belt`, `jewel`) when an archetype omits an explicit override.
-fn synthesize_universal_slot_combos(
-    category: &str,
-    arch: &BuildArchetype,
-) -> Option<Vec<(String, f64, Vec<String>)>> {
+/// Synthesizes an archetype-consistent affix combo for universal gear slots (`boots`, `chest`,
+/// `helmet`, `gloves`, `ring`, `amulet`, `belt`, `jewel`) without heap allocations.
+fn synthesize_universal_slot_combo(category: &str, arch: &BuildArchetype) -> Option<SynthCombo> {
     let is_ci = arch.defense_layer.iter().any(|d| d == "ci");
     let has_es = arch.defense_layer.iter().any(|d| d == "es" || d == "ci");
     let has_arm = arch.defense_layer.iter().any(|d| d == "armour");
@@ -1046,95 +1545,116 @@ fn synthesize_universal_slot_combos(
     };
     let pool_key = if is_ci { "es" } else { "life" };
 
-    let st_top = arch
-        .single_target_priorities
-        .first()
-        .map(|p| p.key().to_string());
+    let st_top = arch.single_target_priorities.first().map(|p| p.key());
     let is_caster = arch.single_target_priorities.iter().any(|p| p.key() == "spell_lvls")
         || arch.aoe_clear_priorities.iter().any(|p| p.key() == "cast_spd");
     let is_minion = arch.single_target_priorities.iter().any(|p| p.key() == "minion_lvls");
     let is_melee = arch.single_target_priorities.iter().any(|p| p.key() == "melee_lvls");
     let is_proj = arch.single_target_priorities.iter().any(|p| p.key() == "proj_lvls");
 
-    let mut out = Vec::new();
-    match category {
+    let combo = match category {
         "armour.boots" => {
-            let mut af = vec!["ms".to_string(), pool_key.to_string(), "ele_res".to_string()];
-            if primary_def != pool_key {
-                af.push(primary_def.to_string());
+            let fourth = if primary_def != pool_key {
+                primary_def
             } else {
-                af.push("chaos_res".to_string());
+                "chaos_res"
+            };
+            SynthCombo {
+                role: "clear",
+                weight: 0.80,
+                affixes: ["ms", pool_key, "ele_res", fourth],
+                len: 4,
             }
-            out.push(("clear".to_string(), 0.80, af));
         }
         "armour.chest" => {
-            let mut af = vec![primary_def.to_string(), "ele_res".to_string()];
+            let mut affixes = [primary_def, "ele_res", "", ""];
+            let mut len = 2;
             if !is_ci {
-                af.push("life".to_string());
+                affixes[len] = "life";
+                len += 1;
             }
-            if has_arm {
-                af.push("armour_ele".to_string());
+            affixes[len] = if has_arm {
+                "armour_ele"
             } else if is_minion || is_caster {
-                af.push("spirit".to_string());
+                "spirit"
             } else {
-                af.push("chaos_res".to_string());
+                "chaos_res"
+            };
+            len += 1;
+            SynthCombo {
+                role: "defense",
+                weight: 0.78,
+                affixes,
+                len,
             }
-            out.push(("defense".to_string(), 0.78, af));
         }
         "armour.helmet" => {
-            let mut af = vec![primary_def.to_string(), "ele_res".to_string()];
-            if is_minion {
-                af.push("minion_lvls".to_string());
+            let third = if is_minion {
+                "minion_lvls"
             } else if !is_ci {
-                af.push("life".to_string());
+                "life"
             } else {
-                af.push("rarity".to_string());
-            }
+                "rarity"
+            };
+            let mut affixes = [primary_def, "ele_res", third, ""];
+            let mut len = 3;
             if has_arm {
-                af.push("armour_ele".to_string());
+                affixes[len] = "armour_ele";
+                len += 1;
             }
-            out.push(("defense".to_string(), 0.76, af));
+            SynthCombo {
+                role: "defense",
+                weight: 0.76,
+                affixes,
+                len,
+            }
         }
         "armour.gloves" => {
             if is_melee {
-                out.push((
-                    "boss".to_string(),
-                    0.78,
-                    vec!["melee_lvls".into(), "atk_spd".into(), "flat_atk".into(), pool_key.into()],
-                ));
+                SynthCombo {
+                    role: "boss",
+                    weight: 0.78,
+                    affixes: ["melee_lvls", "atk_spd", "flat_atk", pool_key],
+                    len: 4,
+                }
             } else if is_proj {
-                out.push((
-                    "boss".to_string(),
-                    0.78,
-                    vec!["flat_atk".into(), "atk_spd".into(), "crit_dmg".into(), pool_key.into()],
-                ));
+                SynthCombo {
+                    role: "boss",
+                    weight: 0.78,
+                    affixes: ["flat_atk", "atk_spd", "crit_dmg", pool_key],
+                    len: 4,
+                }
             } else {
-                out.push((
-                    "defense".to_string(),
-                    0.74,
-                    vec![primary_def.into(), pool_key.into(), "ele_res".into(), "rarity".into()],
-                ));
+                SynthCombo {
+                    role: "defense",
+                    weight: 0.74,
+                    affixes: [primary_def, pool_key, "ele_res", "rarity"],
+                    len: 4,
+                }
             }
         }
         "accessory.ring" => {
             if is_caster || has_mom {
-                out.push((
-                    "boss".to_string(),
-                    0.76,
-                    vec!["cast_spd".into(), "mana".into(), "ele_res".into(), pool_key.into()],
-                ));
+                SynthCombo {
+                    role: "boss",
+                    weight: 0.76,
+                    affixes: ["cast_spd", "mana", "ele_res", pool_key],
+                    len: 4,
+                }
             } else if is_melee || is_proj {
-                out.push((
-                    "boss".to_string(),
-                    0.78,
-                    vec!["flat_atk".into(), "ele_res".into(), pool_key.into(), "rarity".into()],
-                ));
+                SynthCombo {
+                    role: "boss",
+                    weight: 0.78,
+                    affixes: ["flat_atk", "ele_res", pool_key, "rarity"],
+                    len: 4,
+                }
             } else {
-                out.push((
-                    "defense".to_string(),
-                    0.74,
-                    vec![pool_key.into(), "ele_res".into(), "chaos_res".into(), "rarity".into()],
-                ));
+                SynthCombo {
+                    role: "defense",
+                    weight: 0.74,
+                    affixes: [pool_key, "ele_res", "chaos_res", "rarity"],
+                    len: 4,
+                }
             }
         }
         "accessory.amulet" => {
@@ -1149,42 +1669,49 @@ fn synthesize_universal_slot_combos(
             } else {
                 "all_lvls"
             };
-            out.push((
-                "boss".to_string(),
-                0.80,
-                vec![lvl_key.into(), "spirit".into(), pool_key.into(), "ele_res".into()],
-            ));
-        }
-        "accessory.belt" => {
-            let mut af = vec!["ele_res".to_string(), "chaos_res".to_string(), "charm_slot".to_string()];
-            if !is_ci {
-                af.insert(0, "life".to_string());
-            } else {
-                af.insert(0, "mana".to_string());
+            SynthCombo {
+                role: "boss",
+                weight: 0.80,
+                affixes: [lvl_key, "spirit", pool_key, "ele_res"],
+                len: 4,
             }
-            out.push(("defense".to_string(), 0.76, af));
         }
+        "accessory.belt" => SynthCombo {
+            role: "defense",
+            weight: 0.76,
+            affixes: [
+                if !is_ci { "life" } else { "mana" },
+                "ele_res",
+                "chaos_res",
+                "charm_slot",
+            ],
+            len: 4,
+        },
         "jewel" => {
-            let mut af = vec![primary_def.to_string()];
-            if let Some(st) = st_top
-                && matches!(
-                    st.as_str(),
-                    "crit" | "crit_dmg" | "atk_spd" | "cast_spd" | "spell_dmg" | "ailment" | "minion_dmg" | "proj_spd" | "aoe"
-                )
-            {
-                af.push(st);
-            } else if is_caster {
-                af.push("spell_dmg".to_string());
-            } else if is_minion {
-                af.push("minion_dmg".to_string());
-            } else {
-                af.push("atk_spd".to_string());
+            let second = match st_top {
+                Some("crit") => "crit",
+                Some("crit_dmg") => "crit_dmg",
+                Some("atk_spd") => "atk_spd",
+                Some("cast_spd") => "cast_spd",
+                Some("spell_dmg") => "spell_dmg",
+                Some("ailment") => "ailment",
+                Some("minion_dmg") => "minion_dmg",
+                Some("proj_spd") => "proj_spd",
+                Some("aoe") => "aoe",
+                _ if is_caster => "spell_dmg",
+                _ if is_minion => "minion_dmg",
+                _ => "atk_spd",
+            };
+            SynthCombo {
+                role: "boss",
+                weight: 0.74,
+                affixes: [primary_def, second, "", ""],
+                len: 2,
             }
-            out.push(("boss".to_string(), 0.74, af));
         }
         _ => return None,
-    }
-    Some(out)
+    };
+    Some(combo)
 }
 
 fn lookup_affix_strength(map: &HashMap<String, f64>, key: &str) -> f64 {
@@ -1233,31 +1760,43 @@ impl ParsedDemandItem {
     /// property parsing, and downside filtering conventions as `src/pob/item_parse.rs`,
     /// `src/affix.rs`, and `src/price/estimator.rs`.
     pub fn from_clipboard(raw: &str) -> Self {
-        let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        let mut item = Self::default();
+        let mut item = Self {
+            affixes: HashMap::with_capacity(12),
+            ..Self::default()
+        };
 
-        // 1. Parse header (Item Class / Rarity / Name / Base)
-        let mut idx = 0;
-        if idx < lines.len() && lines[idx].starts_with("Item Class:") {
-            item.item_class = lines[idx]
-                .split_once(':')
-                .map(|(_, v)| v.trim().to_string())
-                .unwrap_or_default();
-            idx += 1;
+        // 1. Parse header (Item Class / Rarity / Name / Base) without collecting lines into a Vec
+        let mut header_lines = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .peekable();
+        if let Some(&l) = header_lines.peek()
+            && l.starts_with("Item Class:")
+        {
+            if let Some((_, v)) = l.split_once(':') {
+                item.item_class = v.trim().to_string();
+            }
+            header_lines.next();
         }
-        if idx < lines.len() && lines[idx].starts_with("Rarity:") {
-            item.rarity = lines[idx]
-                .split_once(':')
-                .map(|(_, v)| v.trim().to_string())
-                .unwrap_or_default();
-            idx += 1;
+        if let Some(&l) = header_lines.peek()
+            && l.starts_with("Rarity:")
+        {
+            if let Some((_, v)) = l.split_once(':') {
+                item.rarity = v.trim().to_string();
+            }
+            header_lines.next();
         }
-        if idx < lines.len() && !lines[idx].starts_with("--------") {
-            item.item_name = lines[idx].to_string();
-            idx += 1;
+        if let Some(&l) = header_lines.peek()
+            && !l.starts_with("--------")
+        {
+            item.item_name = l.to_string();
+            header_lines.next();
         }
-        if idx < lines.len() && !lines[idx].starts_with("--------") {
-            item.base_name = lines[idx].to_string();
+        if let Some(&l) = header_lines.peek()
+            && !l.starts_with("--------")
+        {
+            item.base_name = l.to_string();
         }
         item.is_unique = item.rarity.eq_ignore_ascii_case("unique")
             || item.rarity.eq_ignore_ascii_case("relic");
@@ -1315,6 +1854,7 @@ impl ParsedDemandItem {
         let mut proj_lvls = 0.0f64;
         let mut minion_lvls = 0.0f64;
         let mut all_lvls = 0.0f64;
+        let mut low_buf = String::with_capacity(96);
 
         for raw_line in raw.lines() {
             let l = raw_line.trim();
@@ -1388,8 +1928,9 @@ impl ParsedDemandItem {
                 continue;
             }
 
-            let m = l.to_ascii_lowercase();
-            if is_downside_mod_line(&m) {
+            lowercase_into(l, &mut low_buf);
+            let m = low_buf.as_str();
+            if is_downside_mod_line(m) {
                 continue;
             }
             let val = first_number_opt(l).unwrap_or(0.0);
@@ -1744,19 +2285,30 @@ fn normalize_gem_token(raw: &str) -> String {
     s
 }
 
-fn token_present_in_set(raw: &str, set: &HashSet<String>) -> bool {
-    let norm = normalize_gem_token(raw);
-    if norm.is_empty() {
+#[inline]
+fn norm_token_present_in_set(norm: &str, set: &HashSet<String>) -> bool {
+    if norm.is_empty() || set.is_empty() {
         return false;
     }
-    if set.contains(&norm) {
+    if set.contains(norm) {
         return true;
     }
     // Prefix match for dynamic Spectre/Companion names (e.g. "spectre: vaal guard" matches "spectre")
     if norm == "spectre" || norm == "companion" {
-        return set.iter().any(|x| x == &norm || x.starts_with(&format!("{norm}:")) || x.starts_with(&format!("{norm} ")));
+        return set.iter().any(|x| {
+            x.strip_prefix(norm)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with(' '))
+        });
     }
     false
+}
+
+fn token_present_in_set(raw: &str, set: &HashSet<String>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let norm = normalize_gem_token(raw);
+    norm_token_present_in_set(&norm, set)
 }
 
 fn infer_defense_layers(stats: &HashMap<String, f64>, keystones: &HashSet<String>) -> Vec<String> {
@@ -1928,7 +2480,10 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .map(|_| &s[prefix.len()..])
 }
 
-fn strip_parenthesized(s: &str) -> String {
+fn strip_parenthesized(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().contains(&b'(') {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut depth = 0usize;
     for ch in s.chars() {
@@ -1939,7 +2494,7 @@ fn strip_parenthesized(s: &str) -> String {
             _ => {}
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn parse_damage_ranges_avg(s: &str) -> f64 {
@@ -1957,18 +2512,17 @@ fn parse_damage_ranges_avg(s: &str) -> f64 {
 }
 
 fn is_non_mod_line(l: &str) -> bool {
-    let low = l.to_ascii_lowercase();
-    low.ends_with(':')
-        || low.starts_with("requires ")
-        || low.starts_with("requirements")
-        || low.starts_with("item class:")
-        || low.starts_with("rarity:")
-        || low.starts_with("quality:")
-        || low.starts_with("critical hit chance:")
-        || low.starts_with("weapon range:")
-        || low.starts_with("reload time:")
-        || low.starts_with("note:")
-        || low.starts_with("place into ")
+    l.ends_with(':')
+        || starts_with_ascii_ci(l, "requires ")
+        || starts_with_ascii_ci(l, "requirements")
+        || starts_with_ascii_ci(l, "item class:")
+        || starts_with_ascii_ci(l, "rarity:")
+        || starts_with_ascii_ci(l, "quality:")
+        || starts_with_ascii_ci(l, "critical hit chance:")
+        || starts_with_ascii_ci(l, "weapon range:")
+        || starts_with_ascii_ci(l, "reload time:")
+        || starts_with_ascii_ci(l, "note:")
+        || starts_with_ascii_ci(l, "place into ")
 }
 
 fn is_downside_mod_line(m: &str) -> bool {
@@ -1992,62 +2546,65 @@ fn is_downside_mod_line(m: &str) -> bool {
 }
 
 fn map_item_class_to_category(item_class: &str, base_name: &str) -> &'static str {
-    let low = item_class.trim().to_ascii_lowercase();
-    let base_low = base_name.trim().to_ascii_lowercase();
-    let src = if !low.is_empty() { low.as_str() } else { base_low.as_str() };
-    if src.contains("body armour") {
+    let cls = item_class.trim();
+    let base = base_name.trim();
+    let src = if !cls.is_empty() { cls } else { base };
+    if contains_ascii_ci(src, "body armour") {
         "armour.chest"
-    } else if src.contains("helmet") {
+    } else if contains_ascii_ci(src, "helmet") {
         "armour.helmet"
-    } else if src.contains("glove") {
+    } else if contains_ascii_ci(src, "glove") {
         "armour.gloves"
-    } else if src.contains("boot") {
+    } else if contains_ascii_ci(src, "boot") {
         "armour.boots"
-    } else if src.contains("buckler") || base_low.contains("buckler") {
+    } else if contains_ascii_ci(src, "buckler") || contains_ascii_ci(base, "buckler") {
         "armour.buckler"
-    } else if src.contains("foci") || src.contains("focus") || base_low.contains("focus") {
+    } else if contains_ascii_ci(src, "foci")
+        || contains_ascii_ci(src, "focus")
+        || contains_ascii_ci(base, "focus")
+    {
         "armour.focus"
-    } else if src.contains("shield") {
+    } else if contains_ascii_ci(src, "shield") {
         "armour.shield"
-    } else if src.contains("quiver") {
+    } else if contains_ascii_ci(src, "quiver") {
         "armour.quiver"
-    } else if src.contains("ring") {
+    } else if contains_ascii_ci(src, "ring") {
         "accessory.ring"
-    } else if src.contains("amulet") {
+    } else if contains_ascii_ci(src, "amulet") {
         "accessory.amulet"
-    } else if src.contains("belt") {
+    } else if contains_ascii_ci(src, "belt") {
         "accessory.belt"
-    } else if src.contains("two hand mace") {
+    } else if contains_ascii_ci(src, "two hand mace") {
         "weapon.twomace"
-    } else if src.contains("one hand mace") || src == "maces" {
+    } else if contains_ascii_ci(src, "one hand mace") || src.eq_ignore_ascii_case("maces") {
         "weapon.onemace"
-    } else if src.contains("two hand sword") {
+    } else if contains_ascii_ci(src, "two hand sword") {
         "weapon.twosword"
-    } else if src.contains("one hand sword") || src == "swords" {
+    } else if contains_ascii_ci(src, "one hand sword") || src.eq_ignore_ascii_case("swords") {
         "weapon.onesword"
-    } else if src.contains("two hand axe") {
+    } else if contains_ascii_ci(src, "two hand axe") {
         "weapon.twoaxe"
-    } else if src.contains("one hand axe") || src == "axes" {
+    } else if contains_ascii_ci(src, "one hand axe") || src.eq_ignore_ascii_case("axes") {
         "weapon.oneaxe"
-    } else if src.contains("crossbow") {
+    } else if contains_ascii_ci(src, "crossbow") {
         "weapon.crossbow"
-    } else if src.contains("bow") {
+    } else if contains_ascii_ci(src, "bow") {
         "weapon.bow"
-    } else if src.contains("quartersta") || src.contains("warsta") {
+    } else if contains_ascii_ci(src, "quartersta") || contains_ascii_ci(src, "warsta") {
         "weapon.warstaff"
-    } else if src.contains("wand") {
+    } else if contains_ascii_ci(src, "wand") {
         "weapon.wand"
-    } else if src.contains("sceptre") {
+    } else if contains_ascii_ci(src, "sceptre") {
         "weapon.sceptre"
-    } else if src.contains("staves") || src.contains("staff") {
+    } else if contains_ascii_ci(src, "staves") || contains_ascii_ci(src, "staff") {
         "weapon.staff"
-    } else if src.contains("spear") {
+    } else if contains_ascii_ci(src, "spear") {
         "weapon.spear"
-    } else if src.contains("dagger") {
+    } else if contains_ascii_ci(src, "dagger") {
         "weapon.dagger"
-    } else if src.contains("talisman") {
+    } else if contains_ascii_ci(src, "talisman") {
         "weapon.talisman"
-    } else if src.contains("jewel") {
+    } else if contains_ascii_ci(src, "jewel") {
         "jewel"
     } else {
         ""

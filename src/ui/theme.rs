@@ -1,7 +1,7 @@
 use crate::config::UiConfig;
-use crate::ui::assets::asset_uri;
 use crate::ui::scaling::scale_css_px;
 use crate::ui::tooltip_style::eu5_tooltip_and_chrome_css;
+use std::fmt::Write as _;
 
 /// Header-plate accents `(variant, light rgb, dark rgb)` matching the endcap SVG palettes.
 const PLATE_ACCENTS: [(&str, &str, &str); 5] = [
@@ -12,15 +12,30 @@ const PLATE_ACCENTS: [(&str, &str, &str); 5] = [
     ("waystone", "204, 85, 76", "84, 27, 23"),
 ];
 
-fn normalize_theme(theme: &str) -> String {
-    theme.trim().to_ascii_lowercase()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeKind {
+    Poe2,
+    Obsidian,
+    Noctalia,
 }
 
-fn is_poe2_theme(cfg: &UiConfig) -> bool {
-    matches!(
-        normalize_theme(&cfg.theme).as_str(),
-        "poe2" | "poe-gold" | "poe"
-    )
+#[inline]
+fn theme_kind(theme: &str) -> ThemeKind {
+    let t = theme.trim();
+    if t.eq_ignore_ascii_case("poe2")
+        || t.eq_ignore_ascii_case("poe-gold")
+        || t.eq_ignore_ascii_case("poe")
+    {
+        ThemeKind::Poe2
+    } else if t.eq_ignore_ascii_case("obsidian") {
+        ThemeKind::Obsidian
+    } else {
+        ThemeKind::Noctalia
+    }
+}
+
+pub(crate) fn is_poe2_theme(cfg: &UiConfig) -> bool {
+    theme_kind(&cfg.theme) == ThemeKind::Poe2
 }
 
 /// PoE 2 Trade typography: Fontin (if installed) with crisp small-caps serif fallbacks.
@@ -40,9 +55,9 @@ const TRADE_PLATES: [(&str, &str, &str, &str, &str); 5] = [
 /// double-bordered rarity header plates, Trade rarity / mod colors, smoky price plates,
 /// navy market buttons, burnished-gold live accents and green Instant Buyout badges.
 /// Original CSS written from scratch — no GGG stylesheet is used or copied.
-pub(crate) fn poe2_trade_css() -> String {
-    let mut css = String::with_capacity(8192);
-    css.push_str(&format!(
+fn write_poe2_trade_css(css: &mut String) {
+    let _ = write!(
+        css,
         r#"
 /* ── PoE 2 Trade skin ── */
 .card {{
@@ -210,19 +225,20 @@ pub(crate) fn poe2_trade_css() -> String {
 .comp-row.comp-instant {{ border-left-color: #2a8f3e; }}
 "#,
         font = POE2_TITLE_FONT
-    ));
+    );
     for (variant, top, mid, bot, rail) in TRADE_PLATES {
-        css.push_str(&format!(
+        let _ = write!(
+            css,
             ".header-plate.plate-{variant} {{\n    background-image: linear-gradient(to bottom, {top}, {mid} 50%, {bot});\n    border: 1px solid rgba({rail}, 0.85);\n    box-shadow: inset 0 0 0 1px rgba(6, 5, 3, 0.95), inset 0 0 0 2px rgba({rail}, 0.42), 0 1px 3px rgba(0, 0, 0, 0.7);\n}}\n"
-        ));
+        );
     }
-    css
 }
 
-/// PoE 2 ornament layer: rarity-tinted header plates, engraved divider tuning and corner
-/// filigree on `.hud-card` (rich burnished bronze in `poe2`, low-contrast slate elsewhere).
-/// Asset-backed rules are skipped cleanly when the SVG cache is unavailable.
-pub(crate) fn ornament_css(cfg: &UiConfig) -> String {
+/// PoE 2 ornament layer: rarity-tinted header plates and engraved divider tuning.
+/// Note: `.hud-card` corner filigree SVGs are rendered in-process via native `GtkSvg` widgets
+/// inside `OverlayUi` rather than CSS `url("file:///...svg")`, avoiding spawning an external
+/// `bwrap`/`glycin-svg` sandbox process on first HUD draw.
+fn write_ornament_css(cfg: &UiConfig, css: &mut String) {
     let poe2 = is_poe2_theme(cfg);
     let (line_a, band_top, band_mid, band_bot, endcap_op, divider_op) = if poe2 {
         (0.55, 0.30, 0.10, 0.20, 1.0, 1.0)
@@ -230,7 +246,6 @@ pub(crate) fn ornament_css(cfg: &UiConfig) -> String {
         (0.36, 0.16, 0.04, 0.10, 0.85, 0.55)
     };
 
-    let mut css = String::with_capacity(4096);
     css.push_str(
         r#"
 /* ── PoE 2 ornate header plate: [endcap  Item Name  endcap] ── */
@@ -262,30 +277,16 @@ pub(crate) fn ornament_css(cfg: &UiConfig) -> String {
 }
 "#,
     );
-    css.push_str(&format!(
+    let _ = write!(
+        css,
         ".plate-endcap {{ opacity: {endcap_op:.2}; }}\n.rule-ornate {{ margin: 1px 0 1px 0; opacity: {divider_op:.2}; }}\n"
-    ));
+    );
     for (variant, light, dark) in PLATE_ACCENTS {
-        let line = format!(
-            "linear-gradient(to right, rgba({light}, 0.0), rgba({light}, {line_a:.2}) 50%, rgba({light}, 0.0))"
+        let _ = write!(
+            css,
+            ".header-plate.plate-{variant} {{\n    background-image: linear-gradient(to right, rgba({light}, 0.0), rgba({light}, {line_a:.2}) 50%, rgba({light}, 0.0)), linear-gradient(to right, rgba({light}, 0.0), rgba({light}, {line_a:.2}) 50%, rgba({light}, 0.0)), linear-gradient(to bottom, rgba({dark}, {band_top:.2}), rgba(10, 9, 8, {band_mid:.2}) 55%, rgba({dark}, {band_bot:.2}));\n}}\n"
         );
-        css.push_str(&format!(
-            ".header-plate.plate-{variant} {{\n    background-image: {line}, {line}, linear-gradient(to bottom, rgba({dark}, {band_top:.2}), rgba(10, 9, 8, {band_mid:.2}) 55%, rgba({dark}, {band_bot:.2}));\n}}\n"
-        ));
     }
-
-    let suffix = if poe2 { "" } else { "-slate" };
-    let corners: Option<Vec<String>> = ["tl", "tr", "bl", "br"]
-        .iter()
-        .map(|c| asset_uri(&format!("corner-{c}{suffix}.svg")).map(|u| format!("url(\"{u}\")")))
-        .collect();
-    if let Some(urls) = corners {
-        css.push_str(&format!(
-            ".hud-card {{\n    background-image: {};\n    background-position: left top, right top, left bottom, right bottom;\n    background-size: 14px 14px;\n    background-repeat: no-repeat;\n}}\n",
-            urls.join(", ")
-        ));
-    }
-    css
 }
 
 /// Theme palette. Verdict / delta / rarity colors are shared across themes so the
@@ -312,9 +313,9 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
     } else {
         0.94
     };
-    match normalize_theme(&cfg.theme).as_str() {
+    match theme_kind(&cfg.theme) {
         // Native Path of Exile 2 Trade look: true obsidian, wrought bronze framing, Fontin small caps
-        "poe2" | "poe-gold" | "poe" => Palette {
+        ThemeKind::Poe2 => Palette {
             bg: format!("rgba(6, 6, 8, {op:.2})"),
             hair: "rgba(110, 91, 52, 0.95)",
             hair_soft: "rgba(110, 91, 52, 0.45)",
@@ -329,7 +330,7 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
             title_size: "17px",
             radius: 2,
         },
-        "obsidian" => Palette {
+        ThemeKind::Obsidian => Palette {
             bg: format!("rgba(9, 10, 14, {op:.2})"),
             hair: "rgba(148, 163, 184, 0.30)",
             hair_soft: "rgba(148, 163, 184, 0.14)",
@@ -344,7 +345,7 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
             title_size: "15px",
             radius: 6,
         },
-        _ => Palette {
+        ThemeKind::Noctalia => Palette {
             // Noctalia
             bg: format!("rgba(14, 15, 22, {op:.2})"),
             hair: "rgba(191, 198, 224, 0.28)",
@@ -380,15 +381,10 @@ pub(crate) fn build_css(cfg: &UiConfig) -> String {
         title_size,
         radius,
     } = &pal;
-    let ornaments = ornament_css(cfg);
-    let trade_skin = if is_poe2_theme(cfg) {
-        poe2_trade_css()
-    } else {
-        String::new()
-    };
-    let eu5_chrome = eu5_tooltip_and_chrome_css(cfg, &pal);
 
-    format!(
+    let mut css = String::with_capacity(if is_poe2_theme(cfg) { 54 * 1024 } else { 44 * 1024 });
+    let _ = write!(
+        css,
         r#"
 window {{
     background-color: transparent;
@@ -887,11 +883,25 @@ window {{
     background-image: linear-gradient(to right, rgba(72, 196, 118, 0.36), rgba(230, 196, 98, 0.32));
     color: #ffffff;
 }}
+.price-pill.price-offline {{
+    border-style: dashed;
+    border-color: rgba(200, 168, 107, 0.55);
+    background-color: rgba(200, 168, 107, 0.08);
+    color: #dfcb9b;
+}}
+.price-pill.price-offline:hover {{
+    border-color: #e6cc80;
+    background-color: rgba(200, 168, 107, 0.16);
+    color: #f4e4b5;
+}}
 .price-pill.price-loading {{
-    border-color: rgba(200, 168, 107, 0.28);
-    background-color: rgba(200, 168, 107, 0.05);
+    border-color: rgba(200, 168, 107, 0.34);
+    background-color: rgba(200, 168, 107, 0.06);
     color: {muted};
     font-weight: 700;
+}}
+.price-pill.price-offline.price-loading {{
+    color: #d6c294;
 }}
 .price-pill.price-miss {{
     border-color: {hair_soft};
@@ -973,6 +983,12 @@ window {{
     border-color: rgba(232, 115, 106, 0.45);
     background-color: rgba(232, 115, 106, 0.10);
 }}
+.price-conf-badge.conf-offline {{
+    color: #e6cc80;
+    border-style: dashed;
+    border-color: rgba(200, 168, 107, 0.55);
+    background-color: rgba(200, 168, 107, 0.10);
+}}
 .price-meta-text {{
     font-size: 10px;
     color: {soft};
@@ -1042,19 +1058,30 @@ window {{
 .hist-bar-fill.hist-bar-fair {{
     background-image: linear-gradient(to right, rgba(122, 211, 107, 0.72), rgba(230, 204, 128, 0.94));
 }}
+progressbar.hist-bar {{
+    padding: 0;
+    margin: 0;
+    min-height: 9px;
+}}
 progressbar.hist-bar trough {{
     min-height: 9px;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
     background-color: rgba(255, 255, 255, 0.06);
     border: none;
     border-radius: 2px;
 }}
-progressbar.hist-bar progress {{
+progressbar.hist-bar trough > progress {{
     min-height: 9px;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
     background-image: linear-gradient(to right, rgba(200, 168, 107, 0.55), rgba(230, 204, 128, 0.82));
     border: none;
     border-radius: 2px;
 }}
-progressbar.hist-bar.hist-bar-fair progress {{
+progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-image: linear-gradient(to right, rgba(122, 211, 107, 0.72), rgba(230, 204, 128, 0.94));
 }}
 .hist-count {{
@@ -1495,16 +1522,23 @@ scrollbar slider {{
 }}
 .footer.ok {{ color: #8ccf7e; }}
 .footer.err {{ color: #e8736a; }}
-{ornaments}
-{trade_skin}
-{eu5_chrome}
 "#
-    )
+    );
+    write_ornament_css(cfg, &mut css);
+    if is_poe2_theme(cfg) {
+        write_poe2_trade_css(&mut css);
+    }
+    css.push_str(&eu5_tooltip_and_chrome_css(cfg, &pal));
+    css
 }
 
 /// Builds the full theme stylesheet scaled proportionally by `effective_scale` (1.0 = baseline 1080p).
 pub(crate) fn build_css_scaled(cfg: &UiConfig, scale: f64) -> String {
-    scale_css_px(&build_css(cfg), scale)
+    let base = build_css(cfg);
+    if !scale.is_finite() || (scale - 1.0).abs() < 0.005 {
+        return base;
+    }
+    scale_css_px(&base, scale)
 }
 
 #[cfg(test)]
@@ -1535,16 +1569,12 @@ mod tests {
             }
             assert!(css.contains(".rule-ornate {"), "{theme}");
             assert!(css.contains(".plate-endcap {"), "{theme}");
-            // Asset-backed corner filigree: bronze for poe2, slate for the calmer themes.
-            if css.contains(".hud-card {") {
-                let want = if theme == "poe2" {
-                    "corner-tl.svg"
-                } else {
-                    "corner-tl-slate.svg"
-                };
-                assert!(css.contains(want), "{theme}: expected {want}");
-                assert!(css.contains("url(\"file:///"), "{theme}: file URI");
-            }
+            // Corner filigree SVGs are rendered via in-process GtkSvg overlay widgets, never
+            // CSS `url("file:///...svg")` (which would spawn an external bwrap/glycin-svg sandbox).
+            assert!(
+                !css.contains("url(\"file://"),
+                "{theme}: CSS must not load SVGs via url(file://)"
+            );
             // Ornament overrides must come after the base `.price-pill` rule to win the cascade.
             let base = css.find(".price-pill {").expect("base pill");
             let over = css.rfind(".price-pill {").expect("override pill");

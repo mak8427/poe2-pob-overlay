@@ -1,9 +1,52 @@
 use crate::config::PriceConfig;
 use crate::price::economy::EconomySnapshot;
-use crate::price::estimator::{ItemFeatures, format_price_ex};
+use crate::price::estimator::{ItemFeatures, SOURCE_OFFLINE_MODEL, format_price_ex};
 use crate::types::PriceEstimate;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn split_once_ascii_ci<'a>(haystack: &'a str, needle_lower: &str) -> Option<(&'a str, &'a str)> {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return Some((&haystack[..i], &haystack[i + nb.len()..]));
+        }
+        i += 1;
+    }
+    None
+}
 
 /// Non-weapon PoE 2 character equipment slots evaluated for build gear wealth (including
 /// Ritualist's `"Ring 3"`). Flasks, charms, inactive weapon sets, and empty slots are excluded.
@@ -49,14 +92,25 @@ impl SellStrictness {
         {
             return Self::Custom(m.clamp(Self::MIN_CUSTOM_MULT, Self::MAX_CUSTOM_MULT));
         }
-        match preset.trim().to_ascii_lowercase().as_str() {
-            "relaxed" | "loose" | "low" => Self::Relaxed,
-            "strict" | "high" => Self::Strict,
-            "uber_strict" | "uber-strict" | "uber strict" | "uberstrict" | "uber" => {
-                Self::UberStrict
-            }
-            "custom" => Self::Custom(1.0),
-            _ => Self::Balanced,
+        let p = preset.trim();
+        if p.eq_ignore_ascii_case("relaxed")
+            || p.eq_ignore_ascii_case("loose")
+            || p.eq_ignore_ascii_case("low")
+        {
+            Self::Relaxed
+        } else if p.eq_ignore_ascii_case("strict") || p.eq_ignore_ascii_case("high") {
+            Self::Strict
+        } else if p.eq_ignore_ascii_case("uber_strict")
+            || p.eq_ignore_ascii_case("uber-strict")
+            || p.eq_ignore_ascii_case("uber strict")
+            || p.eq_ignore_ascii_case("uberstrict")
+            || p.eq_ignore_ascii_case("uber")
+        {
+            Self::UberStrict
+        } else if p.eq_ignore_ascii_case("custom") {
+            Self::Custom(1.0)
+        } else {
+            Self::Balanced
         }
     }
 
@@ -168,67 +222,154 @@ pub struct SellDecision {
 /// from a Path of Building 2 `.xml` build document, converting each `<Item>` into clipboard-style
 /// text ready for [`ItemFeatures::from_clipboard`] and economy lookup.
 pub fn extract_equipped_items_from_pob_xml(xml: &str) -> Vec<EquippedSlotItem> {
-    let Some((items_open_attrs, items_body)) = find_first_element(xml, "Items") else {
+    let Some((items_open_attrs, items_body)) = find_first_element(xml, "Items", "</Items>") else {
         return Vec::new();
     };
-    let active_set_id = parse_xml_attr(items_open_attrs, "activeItemSet").unwrap_or_default();
+    let active_set_id = parse_xml_attr(items_open_attrs, "activeItemSet");
+    let active_set_trim = active_set_id.as_deref().map(str::trim).unwrap_or("");
 
-    // 1. Index every <Item id="...">...</Item> inside <Items>
-    let mut items_by_id: HashMap<String, String> = HashMap::new();
-    for (attrs, inner) in collect_elements(items_body, "Item") {
-        if let Some(id) = parse_xml_attr(attrs, "id") {
-            let id_trim = id.trim();
-            if !id_trim.is_empty() {
-                let cleaned = unescape_xml_entities(&strip_xml_tags(inner));
-                items_by_id.insert(id_trim.to_string(), cleaned);
+    // 1. Single-pass scan over `<Items>` body collecting both `<Item id="...">` slices and
+    //    locating the active `<ItemSet id="...">` (zero duplicate scan over items_body!).
+    let mut items_by_id: HashMap<Cow<'_, str>, &str> = HashMap::with_capacity(24);
+    let mut first_set: Option<(&str, &str)> = None;
+    let mut active_set: Option<(&str, &str)> = None;
+    {
+        let bytes = items_body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let Some(rel_lt) = items_body[i..].find('<') else {
+                break;
+            };
+            i += rel_lt;
+            if items_body[i..].starts_with("<!--") {
+                if let Some(end_c) = items_body[i + 4..].find("-->") {
+                    i += 4 + end_c + 3;
+                    continue;
+                } else {
+                    break;
+                }
             }
+            let after_lt = i + 1;
+            if items_body[after_lt..].starts_with("Item") {
+                let after_item = after_lt + 4;
+                if after_item < bytes.len()
+                    && matches!(
+                        bytes[after_item],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'
+                    )
+                {
+                    if let Some(gt_rel) = find_tag_end(&items_body[after_item..]) {
+                        let gt_idx = after_item + gt_rel;
+                        let attrs = &items_body[after_item..gt_idx];
+                        if attrs.trim_end().ends_with('/') {
+                            i = gt_idx + 1;
+                            continue;
+                        }
+                        let inner_start = gt_idx + 1;
+                        if let Some(close_rel) = items_body[inner_start..].find("</Item>") {
+                            let inner_end = inner_start + close_rel;
+                            if let Some(id_cow) = parse_xml_attr(attrs, "id") {
+                                let trimmed_cow: Cow<'_, str> = match id_cow {
+                                    Cow::Borrowed(s) => Cow::Borrowed(s.trim()),
+                                    Cow::Owned(s) => {
+                                        let t = s.trim();
+                                        if t.len() == s.len() {
+                                            Cow::Owned(s)
+                                        } else {
+                                            Cow::Owned(t.to_string())
+                                        }
+                                    }
+                                };
+                                if !trimmed_cow.is_empty() {
+                                    items_by_id
+                                        .insert(trimmed_cow, &items_body[inner_start..inner_end]);
+                                }
+                            }
+                            i = inner_end + "</Item>".len();
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                } else if items_body[after_item..].starts_with("Set") {
+                    let after_set = after_item + 3;
+                    if after_set < bytes.len()
+                        && matches!(
+                            bytes[after_set],
+                            b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'
+                        )
+                        && let Some(gt_rel) = find_tag_end(&items_body[after_set..])
+                    {
+                        let gt_idx = after_set + gt_rel;
+                        let attrs = &items_body[after_set..gt_idx];
+                        if attrs.trim_end().ends_with('/') {
+                            i = gt_idx + 1;
+                            continue;
+                        }
+                        let inner_start = gt_idx + 1;
+                        if let Some(close_rel) = items_body[inner_start..].find("</ItemSet>") {
+                            let inner_end = inner_start + close_rel;
+                            let body = &items_body[inner_start..inner_end];
+                            if first_set.is_none() {
+                                first_set = Some((attrs, body));
+                            }
+                            if active_set.is_none()
+                                && !active_set_trim.is_empty()
+                                && parse_xml_attr(attrs, "id")
+                                    .is_some_and(|id| id.trim() == active_set_trim)
+                            {
+                                active_set = Some((attrs, body));
+                            }
+                            i = inner_end + "</ItemSet>".len();
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            i += 1;
         }
     }
     if items_by_id.is_empty() {
         return Vec::new();
     }
-
-    // 2. Locate active <ItemSet id="..."> (falling back to first <ItemSet>, or direct <Slot> children)
-    let item_sets = collect_elements(items_body, "ItemSet");
-    let (active_set_attrs, slot_scope): (Option<&str>, &str) = if !item_sets.is_empty() {
-        item_sets
-            .iter()
-            .find(|(attrs, _)| {
-                !active_set_id.is_empty()
-                    && parse_xml_attr(attrs, "id")
-                        .is_some_and(|id| id.trim() == active_set_id.trim())
-            })
-            .or_else(|| item_sets.first())
-            .map(|(attrs, body)| (Some(*attrs), *body))
-            .unwrap_or((None, ""))
-    } else {
-        (None, items_body)
+    let (active_set_attrs, slot_scope): (Option<&str>, &str) = match active_set.or(first_set) {
+        Some((attrs, body)) => (Some(attrs), body),
+        None => (None, items_body),
     };
     let active_weapon_set = parse_active_weapon_set(active_set_attrs, items_open_attrs);
 
-    // 3. Read <Slot name="..." itemId="..."/> entries for GEAR_SLOTS + active weapon set slots
-    let mut seen_slots: HashSet<&'static str> = HashSet::new();
-    let mut out = Vec::new();
-    for attrs in collect_opening_tags(slot_scope, "Slot") {
+    // 3. Read <Slot name="..." itemId="..."/> entries for GEAR_SLOTS + active weapon set slots,
+    //    decoding ONLY the ~10 actually equipped items!
+    let mut seen_slots_mask: u16 = 0;
+    let mut out = Vec::with_capacity(12);
+    for_each_opening_tag(slot_scope, "Slot", |attrs| {
         let Some(slot_raw) = parse_xml_attr(attrs, "name") else {
-            continue;
+            return;
         };
-        let Some(canonical_slot) = canonical_active_slot(&slot_raw, active_weapon_set) else {
-            continue;
+        let Some((slot_bit, canonical_slot)) =
+            canonical_active_slot_with_bit(&slot_raw, active_weapon_set)
+        else {
+            return;
         };
         let Some(item_id_raw) = parse_xml_attr(attrs, "itemId") else {
-            continue;
+            return;
         };
         let item_id = item_id_raw.trim();
-        if item_id.is_empty() || item_id == "0" || !seen_slots.insert(canonical_slot) {
-            continue;
+        let bit = 1u16 << slot_bit;
+        if item_id.is_empty() || item_id == "0" || (seen_slots_mask & bit) != 0 {
+            return;
         }
-        if let Some(item_body) = items_by_id.get(item_id)
-            && let Some(parsed) = parse_pob_item_block(canonical_slot, item_body)
-        {
-            out.push(parsed);
+        seen_slots_mask |= bit;
+        if let Some(&raw_inner) = items_by_id.get(item_id) {
+            let stripped = strip_xml_tags_cow(raw_inner);
+            let cleaned = unescape_xml_entities_cow(&stripped);
+            if let Some(parsed) = parse_pob_item_block(canonical_slot, &cleaned) {
+                out.push(parsed);
+            }
         }
-    }
+    });
 
     out
 }
@@ -268,43 +409,35 @@ fn parse_active_weapon_set(item_set_attrs: Option<&str>, items_attrs: &str) -> u
         .unwrap_or(1)
 }
 
-fn canonical_active_slot(name: &str, active_weapon_set: u8) -> Option<&'static str> {
+fn canonical_active_slot_with_bit(name: &str, active_weapon_set: u8) -> Option<(u8, &'static str)> {
     let trimmed = name.trim();
-    if let Some(&slot) = GEAR_SLOTS.iter().find(|s| s.eq_ignore_ascii_case(trimmed)) {
-        return Some(slot);
+    for (idx, &slot) in GEAR_SLOTS.iter().enumerate() {
+        if slot.eq_ignore_ascii_case(trimmed) {
+            return Some((idx as u8, slot));
+        }
     }
     let weapon_slots = active_weapon_slots(active_weapon_set);
-    weapon_slots
-        .iter()
-        .copied()
-        .find(|s| s.eq_ignore_ascii_case(trimmed))
+    for (idx, &slot) in weapon_slots.iter().enumerate() {
+        if slot.eq_ignore_ascii_case(trimmed) {
+            return Some(((GEAR_SLOTS.len() + idx) as u8, slot));
+        }
+    }
+    None
 }
 
-/// Finds the first `<tag ...>inner</tag>` element, returning `(attrs_slice, inner_slice)`.
-fn find_first_element<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
-    collect_elements(xml, tag).into_iter().next()
-}
-
-/// Collects all non-self-closing `<tag ...>inner</tag>` elements while skipping XML comments.
-fn collect_elements<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
-    let mut results = Vec::new();
+/// Finds the first `<tag ...>inner</tag>` element without scanning past it or allocating a `Vec`.
+fn find_first_element<'a>(xml: &'a str, tag: &str, close_pat: &str) -> Option<(&'a str, &'a str)> {
     let bytes = xml.as_bytes();
     let tag_bytes = tag.as_bytes();
-    let close_pat = format!("</{tag}>");
     let mut i = 0usize;
 
     while i < bytes.len() {
-        let Some(rel_lt) = xml[i..].find('<') else {
-            break;
-        };
+        let rel_lt = xml[i..].find('<')?;
         i += rel_lt;
         if xml[i..].starts_with("<!--") {
-            if let Some(end_c) = xml[i + 4..].find("-->") {
-                i += 4 + end_c + 3;
-                continue;
-            } else {
-                break;
-            }
+            let end_c = xml[i + 4..].find("-->")?;
+            i += 4 + end_c + 3;
+            continue;
         }
         let after_lt = i + 1;
         if after_lt + tag_bytes.len() <= bytes.len()
@@ -319,30 +452,23 @@ fn collect_elements<'a>(xml: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
             if boundary_ok && let Some(gt_rel) = find_tag_end(&xml[next_pos..]) {
                 let gt_idx = next_pos + gt_rel;
                 let attrs_raw = &xml[next_pos..gt_idx];
-                let self_closing = attrs_raw.trim_end().ends_with('/');
-                if self_closing {
+                if attrs_raw.trim_end().ends_with('/') {
                     i = gt_idx + 1;
                     continue;
                 }
                 let inner_start = gt_idx + 1;
-                if let Some(close_rel) = xml[inner_start..].find(&close_pat) {
-                    let inner_end = inner_start + close_rel;
-                    results.push((attrs_raw, &xml[inner_start..inner_end]));
-                    i = inner_end + close_pat.len();
-                    continue;
-                } else {
-                    break;
-                }
+                let close_rel = xml[inner_start..].find(close_pat)?;
+                let inner_end = inner_start + close_rel;
+                return Some((attrs_raw, &xml[inner_start..inner_end]));
             }
         }
         i += 1;
     }
-    results
+    None
 }
 
-/// Collects the attribute slices of all `<tag .../>` or `<tag ...>` opening tags (skipping comments).
-fn collect_opening_tags<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let mut results = Vec::new();
+/// Visits the attribute slices of all `<tag .../>` or `<tag ...>` opening tags (skipping comments).
+fn for_each_opening_tag<'a>(xml: &'a str, tag: &str, mut f: impl FnMut(&'a str)) {
     let bytes = xml.as_bytes();
     let tag_bytes = tag.as_bytes();
     let mut i = 0usize;
@@ -373,14 +499,13 @@ fn collect_opening_tags<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
             if boundary_ok && let Some(gt_rel) = find_tag_end(&xml[next_pos..]) {
                 let gt_idx = next_pos + gt_rel;
                 let attrs = xml[next_pos..gt_idx].trim_end().trim_end_matches('/');
-                results.push(attrs);
+                f(attrs);
                 i = gt_idx + 1;
                 continue;
             }
         }
         i += 1;
     }
-    results
 }
 
 /// Finds the closing `>` of an XML opening tag while respecting single/double quoted attribute values.
@@ -403,13 +528,13 @@ fn find_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-/// Extracts and XML-unescapes a named attribute value from an XML tag's attribute string.
-fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
+/// Extracts and XML-unescapes a named attribute value from an XML tag's attribute string,
+/// borrowing zero-copy whenever no XML `&` entities are present.
+fn parse_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<Cow<'a, str>> {
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let iter_start = i;
-        // Skip whitespace / trailing slash
         while i < bytes.len()
             && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/')
         {
@@ -446,13 +571,12 @@ fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
         }
         let quote = bytes[i];
         if quote != b'"' && quote != b'\'' {
-            // Unquoted fallback
             let val_start = i;
             while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'>') {
                 i += 1;
             }
             if key == name {
-                return Some(unescape_xml_entities(&attrs[val_start..i]));
+                return Some(unescape_xml_entities_cow(&attrs[val_start..i]));
             }
             if i == iter_start {
                 i += 1;
@@ -469,14 +593,18 @@ fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
             i += 1; // skip closing quote
         }
         if key == name {
-            return Some(unescape_xml_entities(val));
+            return Some(unescape_xml_entities_cow(val));
         }
     }
     None
 }
 
-/// Removes child XML tags (such as `<ModRange id="1" range="0.8"/>`) from inside an `<Item>` body.
-fn strip_xml_tags(s: &str) -> String {
+/// Removes child XML tags (such as `<ModRange id="1" range="0.8"/>`) from inside an `<Item>` body,
+/// borrowing zero-copy when no `<` is present.
+fn strip_xml_tags_cow<'a>(s: &'a str) -> Cow<'a, str> {
+    if !s.contains('<') {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
     let mut quote: Option<char> = None;
@@ -498,13 +626,14 @@ fn strip_xml_tags(s: &str) -> String {
             out.push(ch);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-/// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, and numeric refs).
-fn unescape_xml_entities(s: &str) -> String {
+/// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, and numeric refs),
+/// borrowing zero-copy when no `&` is present.
+fn unescape_xml_entities_cow<'a>(s: &'a str) -> Cow<'a, str> {
     if !s.contains('&') {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -540,7 +669,7 @@ fn unescape_xml_entities(s: &str) -> String {
         rest = after_amp;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -552,42 +681,44 @@ fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+#[inline]
+fn push_line_str(buf: &mut String, line: &str) {
+    if !buf.is_empty() {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+}
+
 fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem> {
-    let lines: Vec<&str> = item_body
+    let mut iter = item_body
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
+        .peekable();
+    let first = *iter.peek()?;
 
-    let mut idx = 0usize;
     let mut rarity = "Rare".to_string();
-    if let Some(rest) = lines[idx].strip_prefix("Rarity:") {
+    if let Some(rest) = first.strip_prefix("Rarity:") {
         rarity = normalize_rarity(rest);
-        idx += 1;
+        iter.next();
     }
-    if idx >= lines.len() {
-        return None;
-    }
-
-    let name = lines[idx].to_string();
-    idx += 1;
+    let name_str = iter.next()?;
+    let name = name_str.to_string();
 
     let mut base = name.clone();
     if (rarity == "Rare" || rarity == "Unique")
-        && idx < lines.len()
-        && is_pob_base_type_line(lines[idx])
+        && let Some(&next_line) = iter.peek()
+        && is_pob_base_type_line(next_line)
     {
-        base = lines[idx].to_string();
-        idx += 1;
+        base = next_line.to_string();
+        iter.next();
     }
 
-    let mut props: Vec<String> = Vec::new();
-    let mut meta: Vec<String> = Vec::new();
-    let mut implicits: Vec<String> = Vec::new();
-    let mut explicits: Vec<String> = Vec::new();
+    let mut props = String::new();
+    let mut meta = String::new();
+    let mut implicits = String::new();
+    let mut explicits = String::new();
+    let mut has_defense_props = false;
     let mut corrupted = false;
     let mut mirrored = false;
     let mut sanctified = false;
@@ -595,7 +726,7 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
     let mut implicits_remaining: usize = 0;
     let mut in_mods_section = false;
 
-    for &line in &lines[idx..] {
+    for line in iter {
         if line.eq_ignore_ascii_case("corrupted") || line.eq_ignore_ascii_case("twice corrupted") {
             corrupted = true;
             continue;
@@ -620,32 +751,56 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
 
         if !in_mods_section {
             if let Some(rest) = line.strip_prefix("Armour:") {
-                props.push(format!("Armour: {}", rest.trim()));
+                has_defense_props = true;
+                if !props.is_empty() {
+                    props.push('\n');
+                }
+                props.push_str("Armour: ");
+                props.push_str(rest.trim());
                 continue;
             }
             if let Some(rest) = line
                 .strip_prefix("Evasion Rating:")
                 .or_else(|| line.strip_prefix("Evasion:"))
             {
-                props.push(format!("Evasion Rating: {}", rest.trim()));
+                has_defense_props = true;
+                if !props.is_empty() {
+                    props.push('\n');
+                }
+                props.push_str("Evasion Rating: ");
+                props.push_str(rest.trim());
                 continue;
             }
             if let Some(rest) = line
                 .strip_prefix("Energy Shield:")
                 .or_else(|| line.strip_prefix("EnergyShield:"))
             {
-                props.push(format!("Energy Shield: {}", rest.trim()));
+                has_defense_props = true;
+                if !props.is_empty() {
+                    props.push('\n');
+                }
+                props.push_str("Energy Shield: ");
+                props.push_str(rest.trim());
                 continue;
             }
             if let Some(rest) = strip_ascii_prefix_ci(line, "Chance to Block:")
                 .or_else(|| strip_ascii_prefix_ci(line, "Block Chance:"))
                 .or_else(|| strip_ascii_prefix_ci(line, "Block:"))
             {
-                props.push(format!("Chance to Block: {}", rest.trim()));
+                has_defense_props = true;
+                if !props.is_empty() {
+                    props.push('\n');
+                }
+                props.push_str("Chance to Block: ");
+                props.push_str(rest.trim());
                 continue;
             }
             if let Some(rest) = line.strip_prefix("Spirit:") {
-                props.push(format!("Spirit: {}", rest.trim()));
+                if !props.is_empty() {
+                    props.push('\n');
+                }
+                props.push_str("Spirit: ");
+                props.push_str(rest.trim());
                 continue;
             }
             if line.starts_with("Physical Damage:")
@@ -655,14 +810,14 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
                 || line.starts_with("Lightning Damage:")
                 || line.starts_with("Attacks per Second:")
             {
-                props.push(line.to_string());
+                push_line_str(&mut props, line);
                 continue;
             }
             if line.starts_with("Item Level:")
                 || line.starts_with("Quality:")
                 || line.starts_with("Sockets:")
             {
-                meta.push(line.to_string());
+                push_line_str(&mut meta, line);
                 continue;
             }
             if is_pob_metadata_line(line) {
@@ -683,49 +838,58 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
             continue;
         };
         if is_rune {
-            implicits.push(format!("{cleaned_mod} (rune)"));
+            if !implicits.is_empty() {
+                implicits.push('\n');
+            }
+            implicits.push_str(&cleaned_mod);
+            implicits.push_str(" (rune)");
         } else if is_implicit_slot {
-            implicits.push(format!("{cleaned_mod} (implicit)"));
+            if !implicits.is_empty() {
+                implicits.push('\n');
+            }
+            implicits.push_str(&cleaned_mod);
+            implicits.push_str(" (implicit)");
         } else {
-            explicits.push(cleaned_mod);
+            push_line_str(&mut explicits, &cleaned_mod);
         }
     }
 
-    let has_defense_props = props.iter().any(|p| {
-        p.starts_with("Armour:")
-            || p.starts_with("Evasion Rating:")
-            || p.starts_with("Energy Shield:")
-            || p.starts_with("Chance to Block:")
-    });
     let item_class = infer_item_class(slot, &base, has_defense_props);
 
-    let mut sections: Vec<String> = Vec::new();
-    let mut header = format!("Item Class: {item_class}\nRarity: {rarity}\n{name}");
+    let est_len = 64
+        + item_class.len()
+        + rarity.len()
+        + name.len()
+        + base.len()
+        + props.len()
+        + meta.len()
+        + implicits.len()
+        + explicits.len();
+    let mut raw_text = String::with_capacity(est_len);
+    raw_text.push_str("Item Class: ");
+    raw_text.push_str(item_class);
+    raw_text.push_str("\nRarity: ");
+    raw_text.push_str(&rarity);
+    raw_text.push('\n');
+    raw_text.push_str(&name);
     if !base.is_empty() && !base.eq_ignore_ascii_case(&name) {
-        header.push('\n');
-        header.push_str(&base);
+        raw_text.push('\n');
+        raw_text.push_str(&base);
     }
-    sections.push(header);
-    if !props.is_empty() {
-        sections.push(props.join("\n"));
-    }
-    if !meta.is_empty() {
-        sections.push(meta.join("\n"));
-    }
-    if !implicits.is_empty() {
-        sections.push(implicits.join("\n"));
-    }
-    if !explicits.is_empty() {
-        sections.push(explicits.join("\n"));
+    for sec in [&props, &meta, &implicits, &explicits] {
+        if !sec.is_empty() {
+            raw_text.push_str("\n--------\n");
+            raw_text.push_str(sec);
+        }
     }
     if corrupted {
-        sections.push("Corrupted".to_string());
+        raw_text.push_str("\n--------\nCorrupted");
     }
     if mirrored {
-        sections.push("Mirrored".to_string());
+        raw_text.push_str("\n--------\nMirrored");
     }
     if sanctified {
-        sections.push("Sanctified".to_string());
+        raw_text.push_str("\n--------\nSanctified");
     }
 
     Some(EquippedSlotItem {
@@ -734,22 +898,26 @@ fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem>
         base,
         rarity,
         item_class: item_class.to_string(),
-        raw_text: sections.join("\n--------\n"),
+        raw_text,
     })
 }
 
 fn normalize_rarity(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "unique" | "relic" => "Unique".to_string(),
-        "rare" => "Rare".to_string(),
-        "magic" => "Magic".to_string(),
-        "normal" => "Normal".to_string(),
-        other => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => "Rare".to_string(),
-            }
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("unique") || t.eq_ignore_ascii_case("relic") {
+        "Unique".to_string()
+    } else if t.eq_ignore_ascii_case("rare") {
+        "Rare".to_string()
+    } else if t.eq_ignore_ascii_case("magic") {
+        "Magic".to_string()
+    } else if t.eq_ignore_ascii_case("normal") {
+        "Normal".to_string()
+    } else {
+        let low = t.to_ascii_lowercase();
+        let mut chars = low.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "Rare".to_string(),
         }
     }
 }
@@ -765,7 +933,12 @@ fn is_pob_base_type_line(line: &str) -> bool {
         || line.eq_ignore_ascii_case("sanctified"))
 }
 
+#[inline]
 fn is_pob_metadata_line(line: &str) -> bool {
+    // Fast 1-byte reject: every PoB metadata prefix/exact label begins with an ASCII letter.
+    if !line.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
     const PREFIXES: &[&str] = &[
         "Unique ID:",
         "Crafted:",
@@ -796,26 +969,28 @@ fn is_pob_metadata_line(line: &str) -> bool {
     if PREFIXES.iter().any(|p| line.starts_with(p)) {
         return true;
     }
-    matches!(
-        line.to_ascii_lowercase().as_str(),
-        "split"
-            | "unidentified"
-            | "shaper item"
-            | "elder item"
-            | "crusader item"
-            | "redeemer item"
-            | "hunter item"
-            | "warlord item"
-            | "synthesised item"
-            | "fractured item"
-    )
+    const EXACT_META: &[&str] = &[
+        "split",
+        "unidentified",
+        "shaper item",
+        "elder item",
+        "crusader item",
+        "redeemer item",
+        "hunter item",
+        "warlord item",
+        "synthesised item",
+        "fractured item",
+    ];
+    EXACT_META.iter().any(|m| line.eq_ignore_ascii_case(m))
 }
 
 /// Parses PoB `{tags:...}{prefix}{range:...}` mod lines into resolved PoE 2 clipboard mod text.
 /// Returns `None` for lines excluded by `selected_variant` or PoE 2 `Bonded:` / skill-grant lines.
-fn clean_pob_mod_line(line: &str, selected_variant: Option<u32>) -> Option<(String, bool)> {
+fn clean_pob_mod_line<'a>(line: &'a str, selected_variant: Option<u32>) -> Option<(Cow<'a, str>, bool)> {
     let mut rest = line.trim();
-    let mut ranges: Vec<f64> = Vec::new();
+    let mut ranges_stack = [0.0f64; 4];
+    let mut ranges_len = 0usize;
+    let mut ranges_extra: Option<Vec<f64>> = None;
     let mut is_rune = false;
     let mut variant_allowed = true;
 
@@ -829,7 +1004,18 @@ fn clean_pob_mod_line(line: &str, selected_variant: Option<u32>) -> Option<(Stri
                 if let Ok(v) = tok.trim().parse::<f64>()
                     && v.is_finite()
                 {
-                    ranges.push(v.clamp(0.0, 1.0));
+                    let clamped = v.clamp(0.0, 1.0);
+                    if let Some(ref mut vec) = ranges_extra {
+                        vec.push(clamped);
+                    } else if ranges_len < ranges_stack.len() {
+                        ranges_stack[ranges_len] = clamped;
+                        ranges_len += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(8);
+                        v.extend_from_slice(&ranges_stack);
+                        v.push(clamped);
+                        ranges_extra = Some(v);
+                    }
                 }
             }
         } else if let Some(v_str) = tag.strip_prefix("variant:") {
@@ -852,7 +1038,11 @@ fn clean_pob_mod_line(line: &str, selected_variant: Option<u32>) -> Option<(Stri
         return None;
     }
 
-    let resolved = resolve_pob_ranges(rest, &ranges);
+    let ranges_slice: &[f64] = match ranges_extra.as_deref() {
+        Some(v) => v,
+        None => &ranges_stack[..ranges_len],
+    };
+    let resolved = resolve_pob_ranges_cow(rest, ranges_slice);
     if resolved.is_empty() {
         None
     } else {
@@ -861,11 +1051,15 @@ fn clean_pob_mod_line(line: &str, selected_variant: Option<u32>) -> Option<(Stri
 }
 
 /// Replaces PoB roll ranges like `(60-79)` or `(2.1-3)` with the actual rolled value using `{range:r}`.
-fn resolve_pob_ranges(text: &str, ranges: &[f64]) -> String {
+fn resolve_pob_ranges_cow<'a>(text: &'a str, ranges: &[f64]) -> Cow<'a, str> {
+    if !text.contains('(') {
+        return Cow::Borrowed(text.trim());
+    }
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut range_idx = 0usize;
+    let mut num_buf = String::new();
 
     while i < bytes.len() {
         if bytes[i] == b'('
@@ -881,10 +1075,11 @@ fn resolve_pob_ranges(text: &str, ranges: &[f64]) -> String {
                 range_idx += 1;
                 let val = lo + r * (hi - lo);
                 if is_float {
-                    let s = format!("{val:.2}");
-                    out.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+                    num_buf.clear();
+                    let _ = write!(num_buf, "{val:.2}");
+                    out.push_str(num_buf.trim_end_matches('0').trim_end_matches('.'));
                 } else {
-                    out.push_str(&format!("{:.0}", val.round()));
+                    let _ = write!(out, "{:.0}", val.round());
                 }
                 i += rel_close + 2;
                 continue;
@@ -894,7 +1089,13 @@ fn resolve_pob_ranges(text: &str, ranges: &[f64]) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out.trim().to_string()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    let lead = out.len() - out.trim_start().len();
+    if lead > 0 {
+        out.drain(..lead);
+    }
+    Cow::Owned(out)
 }
 
 fn parse_pob_range_pair(inside: &str) -> Option<(f64, f64, bool)> {
@@ -932,72 +1133,74 @@ fn infer_item_class(slot: &str, base: &str, has_defense_props: bool) -> &'static
         "Ring 1" | "Ring 2" | "Ring 3" => "Rings",
         "Belt" => "Belts",
         _ => {
-            let low = base.to_ascii_lowercase();
             // Check explicit weapon keywords BEFORE shield keywords ("aegis", "bulwark", etc.)
             // so PoE 2 bases like "Aegis Quarterstaff" are never misclassified as Shields.
-            if low.contains("quarterstaff") || low.contains("warstaff") {
+            if contains_ascii_ci(base, "quarterstaff") || contains_ascii_ci(base, "warstaff") {
                 "Quarterstaves"
-            } else if low.contains("sceptre") {
+            } else if contains_ascii_ci(base, "sceptre") {
                 "Sceptres"
-            } else if low.contains("wand") {
+            } else if contains_ascii_ci(base, "wand") {
                 "Wands"
-            } else if low.contains("staff") {
+            } else if contains_ascii_ci(base, "staff") {
                 "Staves"
-            } else if low.contains("crossbow") {
+            } else if contains_ascii_ci(base, "crossbow") {
                 "Crossbows"
-            } else if low.contains("bow") {
+            } else if contains_ascii_ci(base, "bow") {
                 "Bows"
-            } else if low.contains("spear")
-                || low.contains("pike")
-                || low.contains("glaive")
-                || low.contains("lance")
-                || low.contains("halberd")
-                || low.contains("trident")
+            } else if contains_ascii_ci(base, "spear")
+                || contains_ascii_ci(base, "pike")
+                || contains_ascii_ci(base, "glaive")
+                || contains_ascii_ci(base, "lance")
+                || contains_ascii_ci(base, "halberd")
+                || contains_ascii_ci(base, "trident")
             {
                 "Spears"
-            } else if low.contains("flail") {
+            } else if contains_ascii_ci(base, "flail") {
                 "Flails"
-            } else if low.contains("dagger") {
+            } else if contains_ascii_ci(base, "dagger") {
                 "Daggers"
-            } else if low.contains("claw") {
+            } else if contains_ascii_ci(base, "claw") {
                 "Claws"
-            } else if low.contains("talisman") {
+            } else if contains_ascii_ci(base, "talisman") {
                 "Talismans"
-            } else if low.contains("greathammer")
-                || low.contains("maul")
-                || low.contains("greatclub")
-                || low.contains("sledgehammer")
+            } else if contains_ascii_ci(base, "greathammer")
+                || contains_ascii_ci(base, "maul")
+                || contains_ascii_ci(base, "greatclub")
+                || contains_ascii_ci(base, "sledgehammer")
             {
                 "Two Hand Maces"
-            } else if low.contains("mace")
-                || low.contains("hammer")
-                || low.contains("club")
-                || low.contains("warpick")
+            } else if contains_ascii_ci(base, "mace")
+                || contains_ascii_ci(base, "hammer")
+                || contains_ascii_ci(base, "club")
+                || contains_ascii_ci(base, "warpick")
             {
                 "One Hand Maces"
-            } else if low.contains("greataxe") {
+            } else if contains_ascii_ci(base, "greataxe") {
                 "Two Hand Axes"
-            } else if low.contains("axe") || low.contains("cleaver") || low.contains("hatchet") {
+            } else if contains_ascii_ci(base, "axe")
+                || contains_ascii_ci(base, "cleaver")
+                || contains_ascii_ci(base, "hatchet")
+            {
                 "One Hand Axes"
-            } else if low.contains("greatsword") {
+            } else if contains_ascii_ci(base, "greatsword") {
                 "Two Hand Swords"
-            } else if low.contains("sword")
-                || low.contains("blade")
-                || low.contains("sabre")
-                || low.contains("rapier")
+            } else if contains_ascii_ci(base, "sword")
+                || contains_ascii_ci(base, "blade")
+                || contains_ascii_ci(base, "sabre")
+                || contains_ascii_ci(base, "rapier")
             {
                 "One Hand Swords"
-            } else if low.contains("quiver") {
+            } else if contains_ascii_ci(base, "quiver") {
                 "Quivers"
-            } else if low.contains("focus") || low.contains("foci") {
+            } else if contains_ascii_ci(base, "focus") || contains_ascii_ci(base, "foci") {
                 "Foci"
-            } else if low.contains("buckler") {
+            } else if contains_ascii_ci(base, "buckler") {
                 "Bucklers"
-            } else if low.contains("shield")
-                || low.contains("targe")
-                || low.contains("crest")
-                || low.contains("aegis")
-                || low.contains("bulwark")
+            } else if contains_ascii_ci(base, "shield")
+                || contains_ascii_ci(base, "targe")
+                || contains_ascii_ci(base, "crest")
+                || contains_ascii_ci(base, "aegis")
+                || contains_ascii_ci(base, "bulwark")
                 || (matches!(slot, "Weapon 2" | "Weapon 2 Swap" | "Weapon 2 Set 3")
                     && has_defense_props)
             {
@@ -1219,10 +1422,12 @@ fn estimate_non_unique_item_ex(item: &EquippedSlotItem, econ_scale: f64) -> f64 
         chase += 0.14 * endgame_gate;
     }
 
-    let rarity_adj = match item.rarity.to_ascii_lowercase().as_str() {
-        "magic" => -0.85,
-        "normal" => -1.50,
-        _ => 0.0,
+    let rarity_adj = if item.rarity.eq_ignore_ascii_case("magic") {
+        -0.85
+    } else if item.rarity.eq_ignore_ascii_case("normal") {
+        -1.50
+    } else {
+        0.0
     };
 
     let corrupt_adj = if feat.is_uncraftable() {
@@ -1248,25 +1453,27 @@ fn synthesize_pob_weapon_dps(raw_text: &str, category: &str, ilvl: i64) -> (f64,
     let mut flat_ele = 0.0f64;
 
     for line in raw_text.lines().map(str::trim) {
-        let low = line.to_ascii_lowercase();
-        if low.contains("increased physical damage")
+        if contains_ascii_ci(line, "increased physical damage")
             && let Some(v) = first_number(line)
         {
             inc_phys += v.clamp(0.0, 300.0);
-        } else if low.contains("increased attack speed")
+        } else if contains_ascii_ci(line, "increased attack speed")
             && let Some(v) = first_number(line)
         {
             inc_as += v.clamp(0.0, 60.0);
-        } else if low.starts_with("adds ")
-            && low.contains("damage")
-            && !low.contains("spell")
-            && let Some((left, right)) = low.split_once(" to ")
+        } else if strip_ascii_prefix_ci(line, "adds ").is_some()
+            && contains_ascii_ci(line, "damage")
+            && !contains_ascii_ci(line, "spell")
+            && let Some((left, right)) = split_once_ascii_ci(line, " to ")
             && let (Some(a), Some(b)) = (first_number(left), first_number(right))
         {
             let avg = 0.5 * (a + b);
-            if low.contains("physical") {
+            if contains_ascii_ci(line, "physical") {
                 flat_phys += avg;
-            } else if low.contains("fire") || low.contains("cold") || low.contains("lightning") {
+            } else if contains_ascii_ci(line, "fire")
+                || contains_ascii_ci(line, "cold")
+                || contains_ascii_ci(line, "lightning")
+            {
                 flat_ele += avg;
             }
         }
@@ -1473,12 +1680,22 @@ pub fn evaluate_sell_decision(
     } else {
         0.0
     };
+    let is_offline = estimate.source == SOURCE_OFFLINE_MODEL;
+    let effective_ex = if is_offline {
+        if estimate.quick_sell_ex.is_finite() && estimate.quick_sell_ex > 0.0 {
+            estimate.quick_sell_ex
+        } else {
+            0.0
+        }
+    } else {
+        item_fair_ex
+    };
 
     let should_sell = !price_only
         && matches!(decision, Some("bad" | "unusable"))
         && estimate.ok
         && !estimate.loading
-        && item_fair_ex >= threshold_ex;
+        && effective_ex >= threshold_ex;
 
     let wealth_share_pct = if wealth_ex > 0.0 && item_fair_ex > 0.0 {
         (item_fair_ex / wealth_ex) * 100.0
@@ -1503,7 +1720,22 @@ pub fn evaluate_sell_decision(
     let thresh_disp = format_price_ex(threshold_ex, div_rate);
 
     let reason = if should_sell {
-        if is_manual {
+        if is_offline {
+            let q25_disp = format_price_ex(effective_ex, div_rate);
+            if is_manual {
+                format!(
+                    "Offline estimate Q25 ({q25_disp}) meets manual ≥{thresh_disp} sell threshold"
+                )
+            } else if wealth_ex > 0.0 {
+                format!(
+                    "Offline estimate Q25 ({q25_disp}) meets ≥{thresh_disp} {strictness_label} threshold (~{wealth_share_pct:.1}% of gear)"
+                )
+            } else {
+                format!(
+                    "Offline estimate Q25 ({q25_disp}) meets ≥{thresh_disp} {strictness_label} threshold"
+                )
+            }
+        } else if is_manual {
             format!("Meets manual ≥{thresh_disp} sell threshold")
         } else if wealth_ex > 0.0 {
             format!(
@@ -1518,6 +1750,11 @@ pub fn evaluate_sell_decision(
         "Keep/evaluate for build (not a downgrade)".to_string()
     } else if !estimate.ok || estimate.loading {
         "Price estimate unavailable or loading".to_string()
+    } else if is_offline {
+        let q25_disp = format_price_ex(effective_ex, div_rate);
+        format!(
+            "Offline estimate Q25 ({q25_disp}) below ≥{thresh_disp} {strictness_label} threshold"
+        )
     } else {
         format!("Below ≥{thresh_disp} {strictness_label} threshold")
     };
@@ -2411,5 +2648,135 @@ mod tests {
         let w = estimate_character_wealth(&[direct_relic], Some(&eco), 100.0);
         assert!((w.unique_gear_ex - 10000.0).abs() < 1e-6);
         assert_eq!(w.rare_gear_ex, 0.0);
+    }
+
+    #[test]
+    fn evaluate_sell_decision_offline_q25_matches_ui_sell_callout_parity() {
+        let offline_est = PriceEstimate {
+            ok: true,
+            loading: false,
+            source: SOURCE_OFFLINE_MODEL.to_string(),
+            divine_ex_rate: 100.0,
+            quick_sell_ex: 80.0,
+            fair_ex: 140.0,
+            patient_ex: 240.0,
+            ..Default::default()
+        };
+
+        // Threshold 30 Ex: Q25=80 >= 30 -> should_sell = true, reason mentions offline Q25
+        let cfg_30 = PriceConfig {
+            fixed_sell_threshold_ex: Some(30.0),
+            ..Default::default()
+        };
+        let sd_pass = evaluate_sell_decision(false, Some("bad"), &offline_est, None, &cfg_30, None);
+        assert!(sd_pass.should_sell);
+        assert!(
+            sd_pass.reason.contains("Offline estimate Q25"),
+            "unexpected offline pass reason: {}",
+            sd_pass.reason
+        );
+        assert_eq!(
+            sd_pass.should_sell,
+            crate::ui::format::is_sell_callout_threshold(
+                false,
+                Some("bad"),
+                &offline_est,
+                sd_pass.threshold_ex
+            )
+        );
+
+        // Threshold 100 Ex: fair=140 >= 100, BUT conservative Q25=80 < 100 -> should_sell = false!
+        let cfg_100 = PriceConfig {
+            fixed_sell_threshold_ex: Some(100.0),
+            ..Default::default()
+        };
+        let sd_fail =
+            evaluate_sell_decision(false, Some("bad"), &offline_est, None, &cfg_100, None);
+        assert!(
+            !sd_fail.should_sell,
+            "offline model must gate SELL! on Q25 (80 < 100), not fair (140)"
+        );
+        assert!(
+            sd_fail.reason.contains("Offline estimate Q25") && sd_fail.reason.contains("below"),
+            "unexpected offline fail reason: {}",
+            sd_fail.reason
+        );
+        assert_eq!(
+            sd_fail.should_sell,
+            crate::ui::format::is_sell_callout_threshold(
+                false,
+                Some("bad"),
+                &offline_est,
+                sd_fail.threshold_ex
+            )
+        );
+
+        // Same item priced by live Trade2 comps uses fair_ex (140 >= 100) -> should_sell = true!
+        let mut live_est = offline_est.clone();
+        live_est.source = "trade2-comps".to_string();
+        let sd_live = evaluate_sell_decision(false, Some("bad"), &live_est, None, &cfg_100, None);
+        assert!(sd_live.should_sell);
+        assert_eq!(
+            sd_live.should_sell,
+            crate::ui::format::is_sell_callout_threshold(
+                false,
+                Some("bad"),
+                &live_est,
+                sd_live.threshold_ex
+            )
+        );
+
+        // Exhaustive parity matrix locking evaluate_sell_decision == is_sell_callout_threshold
+        let wealth = CharacterWealth {
+            total_gear_ex: 3_000.0,
+            median_slot_ex: 300.0,
+            effective_wealth_ex: 3_000.0,
+            valued_slots: 10,
+            divine_ex_rate: 100.0,
+            stage_label: "Endgame".to_string(),
+            ..Default::default()
+        };
+        let cfg_bal = PriceConfig::default();
+        for &price_only in &[false, true] {
+            for &decision in &[Some("bad"), Some("unusable"), Some("good"), Some("analyze"), None] {
+                for &source in &[SOURCE_OFFLINE_MODEL, "trade2-comps", "poe2scout"] {
+                    for &loading in &[false, true] {
+                        for &ok in &[true, false] {
+                            for &(q25, fair) in &[(20.0, 60.0), (80.0, 140.0), (150.0, 220.0), (0.0, 120.0), (f64::NAN, 120.0)] {
+                                let est = PriceEstimate {
+                                    ok,
+                                    loading,
+                                    source: source.to_string(),
+                                    divine_ex_rate: 100.0,
+                                    quick_sell_ex: q25,
+                                    fair_ex: fair,
+                                    patient_ex: fair * 1.4,
+                                    ..Default::default()
+                                };
+                                let sd = evaluate_sell_decision(
+                                    price_only,
+                                    decision,
+                                    &est,
+                                    Some(&wealth),
+                                    &cfg_bal,
+                                    None,
+                                );
+                                let ui_sell = crate::ui::format::is_sell_callout_threshold(
+                                    price_only,
+                                    decision,
+                                    &est,
+                                    sd.threshold_ex,
+                                );
+                                assert_eq!(
+                                    sd.should_sell, ui_sell,
+                                    "parity mismatch: price_only={price_only}, dec={decision:?}, src={source}, loading={loading}, ok={ok}, q25={q25}, fair={fair}, thresh={}",
+                                    sd.threshold_ex
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

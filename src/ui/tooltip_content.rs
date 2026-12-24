@@ -118,16 +118,16 @@ impl RichTooltip {
             }
         };
         for span in extract_inline_keys(&self.summary) {
-            push_key(&span);
+            push_key(span);
         }
         for sec in &self.sections {
             for span in extract_inline_keys(&sec.body) {
-                push_key(&span);
+                push_key(span);
             }
         }
         if let Some(n) = &self.note {
             for span in extract_inline_keys(n) {
-                push_key(&span);
+                push_key(span);
             }
         }
         for &k in &self.keywords {
@@ -141,60 +141,128 @@ impl RichTooltip {
 /// `[[key|Label]]` link so `pango::Layout::xy_to_index` can hit-test hovered inline keywords.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedRichText {
+    /// Populated in `#[cfg(test)]` for exact plain-text assertions; left empty (`String::new()`,
+    /// zero heap allocation) in production builds where only `markup` and `links` byte ranges are used.
     #[cfg_attr(not(test), allow(dead_code))]
     pub plain_text: String,
     pub markup: String,
     pub links: Vec<(std::ops::Range<usize>, &'static str)>,
 }
 
-fn escape_pango(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn extract_inline_keys(text: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find("[[") {
-        let after = &rest[open + 2..];
-        let Some(close) = after.find("]]") else {
-            break;
+/// Appends Pango-escaped text directly into `out` in contiguous slices (zero intermediate Strings).
+#[inline]
+fn push_escaped_pango(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut copy_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
         };
-        let token = &after[..close];
-        let key = token.split('|').next().unwrap_or(token).trim();
-        if !key.is_empty() {
-            keys.push(key.to_string());
+        if copy_start < i {
+            out.push_str(&s[copy_start..i]);
         }
-        rest = &after[close + 2..];
+        out.push_str(esc);
+        copy_start = i + 1;
     }
-    keys
+    if copy_start < s.len() {
+        out.push_str(&s[copy_start..]);
+    }
 }
 
-/// Appends plain text with `**bold**` markers converted into Pango `<b>...</b>` while keeping
+/// Zero-allocation iterator yielding every raw inline `[[key]]` / `[[key|Label]]` key borrowed
+/// directly from `text`.
+fn extract_inline_keys(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        while let Some(open) = text.find("[[") {
+            let after = &text[open + 2..];
+            let close = after.find("]]")?;
+            let token = &after[..close];
+            text = &after[close + 2..];
+            let key = match token.split_once('|') {
+                Some((k, _)) => k.trim(),
+                None => token.trim(),
+            };
+            if !key.is_empty() {
+                return Some(key);
+            }
+        }
+        None
+    })
+}
+
+/// Plain-text byte offset tracker: tracks only `usize` in production (zero heap allocation),
+/// and also builds `plain_text: String` under `#[cfg(test)]` for exact plain-text assertions.
+struct PlainTracker {
+    len: usize,
+    #[cfg(test)]
+    buf: String,
+}
+
+impl PlainTracker {
+    #[inline]
+    fn new(_cap: usize) -> Self {
+        Self {
+            len: 0,
+            #[cfg(test)]
+            buf: String::with_capacity(_cap),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        self.len += s.len();
+        #[cfg(test)]
+        self.buf.push_str(s);
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        #[cfg(test)]
+        {
+            self.buf
+        }
+        #[cfg(not(test))]
+        {
+            String::new()
+        }
+    }
+}
+
+/// Appends plain text with `**bold**` markers converted into Pango `<b>...</b>` while advancing
 /// `plain` free of raw asterisks so Pango layout byte indices match `links` exactly.
-fn push_text_with_bold(seg: &str, plain: &mut String, markup: &mut String) {
+fn push_text_with_bold(seg: &str, plain: &mut PlainTracker, markup: &mut String) {
+    if seg.is_empty() {
+        return;
+    }
+    if !seg.contains("**") {
+        plain.push_str(seg);
+        push_escaped_pango(seg, markup);
+        return;
+    }
     let mut rest = seg;
     while let Some(open) = rest.find("**") {
         let before = &rest[..open];
-        plain.push_str(before);
-        markup.push_str(&escape_pango(before));
+        if !before.is_empty() {
+            plain.push_str(before);
+            push_escaped_pango(before, markup);
+        }
 
         let after = &rest[open + 2..];
         if let Some(close) = after.find("**") {
             let bold_txt = &after[..close];
             plain.push_str(bold_txt);
             markup.push_str("<b>");
-            markup.push_str(&escape_pango(bold_txt));
+            push_escaped_pango(bold_txt, markup);
             markup.push_str("</b>");
             rest = &after[close + 2..];
         } else {
@@ -206,7 +274,7 @@ fn push_text_with_bold(seg: &str, plain: &mut String, markup: &mut String) {
     }
     if !rest.is_empty() {
         plain.push_str(rest);
-        markup.push_str(&escape_pango(rest));
+        push_escaped_pango(rest, markup);
     }
 }
 
@@ -222,8 +290,8 @@ pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
     kw_underline_hex: &str,
     mut is_interactive: F,
 ) -> ParsedRichText {
-    let mut plain = String::with_capacity(text.len());
-    let mut markup = String::with_capacity(text.len() + 64);
+    let mut plain = PlainTracker::new(text.len());
+    let mut markup = String::with_capacity(text.len() + 96);
     let mut links: Vec<(std::ops::Range<usize>, &'static str)> = Vec::new();
 
     let mut rest = text;
@@ -251,17 +319,20 @@ pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
             let end = plain.len();
             if is_interactive(canon) {
                 links.push((start..end, canon));
-                markup.push_str(&format!(
-                    "<span foreground=\"{kw_fg_hex}\" underline=\"low\" underline_color=\"{kw_underline_hex}\" weight=\"semibold\">{}</span>",
-                    escape_pango(display)
-                ));
+                markup.push_str("<span foreground=\"");
+                markup.push_str(kw_fg_hex);
+                markup.push_str("\" underline=\"low\" underline_color=\"");
+                markup.push_str(kw_underline_hex);
+                markup.push_str("\" weight=\"semibold\">");
+                push_escaped_pango(display, &mut markup);
+                markup.push_str("</span>");
             } else {
-                markup.push_str(&escape_pango(display));
+                push_escaped_pango(display, &mut markup);
             }
         } else {
             let fallback = custom_lbl.filter(|s| !s.is_empty()).unwrap_or(raw_key);
             plain.push_str(fallback);
-            markup.push_str(&escape_pango(fallback));
+            push_escaped_pango(fallback, &mut markup);
         }
         rest = &after[close + 2..];
     }
@@ -270,7 +341,7 @@ pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
     }
 
     ParsedRichText {
-        plain_text: plain,
+        plain_text: plain.into_string(),
         markup,
         links,
     }
@@ -1022,6 +1093,15 @@ const GLOSSARY: &[GlossaryEntry] = &[
     },
 
     // ── Pricing & Market Mechanics ──
+    GlossaryEntry {
+        key: "offline_estimate",
+        label: "Instant Offline Estimate",
+        category: "pricing",
+        summary: "Fast local price guess calculated in under 1 ms from your item's affixes, defenses, and item level — no Trade2 request needed.",
+        in_practice: "Shows immediately on Ctrl+C so you never stare at a blank spinner, then automatically updates once live PoE 2 Trade2 comparables finish loading. Also serves as a backup if Trade2 is rate-limited or finds zero matching listings.",
+        note: Some("Offline estimates are wider than live [[fair_value|live comparables]] — always check live comps or Open on Trade before selling big drops."),
+        wiki: None,
+    },
     GlossaryEntry {
         key: "fair_value",
         label: "Fair Value (Q50 Median)",
@@ -3126,7 +3206,19 @@ pub(crate) fn explain_price_kpi(kpi_label: &str, p: &PriceEstimate) -> RichToolt
         )
         .keywords(&["fair_value", "divine_exalt_rate"])
     } else if lbl.starts_with("CONFIDENCE") || lbl.starts_with("SOURCE") {
-        if p.comp_count == 0 {
+        if p.source == crate::price::SOURCE_OFFLINE_MODEL {
+            RichTooltip::new(
+                format!("Offline Model Estimate ({}%)", p.confidence_pct),
+                "pricing",
+                "Local [[offline_estimate]] computed from your item's stats, base defenses, and item level without live Trade2 listings.",
+            )
+            .badge("OFFLINE EST.")
+            .section(
+                "How It Updates",
+                "Whenever live Trade2 comparables load, this automatically upgrades to a live anti-fixer [[fair_value]]. Click Check Live / Retry or Open on Trade to confirm big items.",
+            )
+            .keywords(&["offline_estimate", "fair_value", "confidence"])
+        } else if p.comp_count == 0 {
             let src = if p.source.trim().is_empty() {
                 "League Market Index"
             } else {
@@ -3190,7 +3282,19 @@ pub(crate) fn explain_price_error(err: &str) -> RichTooltip {
 /// Explains any stat label appearing in `KEY CHANGES`, `Breakdown`, or `Full PoB`.
 pub(crate) fn explain_stat_metric(name: &str, now_s: Option<&str>, new_s: Option<&str>) -> RichTooltip {
     let clean = name.trim().trim_start_matches(['★', '↳', ' ']).trim();
-    let lower = clean.to_ascii_lowercase();
+    // Stack-buffered ASCII lowercase (covers 100% of PoB stat names with zero heap allocation).
+    let mut stack_buf = [0u8; 64];
+    let owned_lower;
+    let lower: &str = if clean.is_ascii() && clean.len() <= stack_buf.len() {
+        for (dst, &src) in stack_buf.iter_mut().zip(clean.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // SAFETY: `clean` is ASCII and `to_ascii_lowercase` preserves ASCII validity.
+        unsafe { std::str::from_utf8_unchecked(&stack_buf[..clean.len()]) }
+    } else {
+        owned_lower = clean.to_ascii_lowercase();
+        owned_lower.as_str()
+    };
 
     let key: Option<&'static str> = if lower.starts_with("primary dps") {
         Some("dps")
@@ -3721,6 +3825,27 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         );
     };
     if p.loading {
+        if p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL {
+            let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+            return RichTooltip::new(
+                format!("Offline Estimate: ~{fair} (Checking Live…)"),
+                "pricing",
+                "Instant local [[offline_estimate]] shown right away while live PoE 2 Trade2 listings load in the background.",
+            )
+            .badge("OFFLINE EST. · UPDATING")
+            .note("Auto-updates in place once live comparables arrive. Click to pin and inspect the Price tab.")
+            .keywords(&["offline_estimate", "fair_value", "price_fixer"]);
+        }
+        if p.ok {
+            let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+            return RichTooltip::new(
+                format!("Updating Live Price (was ~{fair})…"),
+                "pricing",
+                "Querying fresh PoE 2 Trade2 comparables with your updated search filters.",
+            )
+            .note("The displayed price will refresh automatically once Trade2 responds.")
+            .keywords(&["fair_value", "roll_floor", "price_fixer"]);
+        }
         return RichTooltip::new(
             "Fetching Market Price…",
             "pricing",
@@ -3742,6 +3867,30 @@ pub(crate) fn explain_price_pill(res: &ComparisonResult, is_sell: bool) -> RichT
         .keywords(&["roll_floor", "same_base"]);
     }
     let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+    if p.source == crate::price::SOURCE_OFFLINE_MODEL {
+        let mut tip = RichTooltip::new(
+            if is_sell {
+                format!("SELL! Offline Est. ~{fair}")
+            } else {
+                format!("Offline Model Estimate: ~{fair}")
+            },
+            "pricing",
+            if is_sell {
+                "Not an upgrade for your build, and even its conservative Quick-Sell [[offline_estimate]] clears your [[sell_callout|SELL! threshold]] — verify on Trade before vendoring."
+            } else {
+                "Fast local [[offline_estimate]] with [[price_spread|Q25–Q75 band]]. Click to pin and run a live Trade2 check or adjust filters."
+            },
+        )
+        .badge(format!("OFFLINE EST. · {}%", p.confidence_pct))
+        .keywords(&["offline_estimate", "fair_value", "price_spread", "confidence"]);
+        if is_sell && let Some(h) = res.sell_hint.as_deref().filter(|s| !s.is_empty()) {
+            tip = tip.section("Wealth Calibration", h);
+        }
+        if let Some(err) = p.error.as_deref().filter(|s| !s.trim().is_empty()) {
+            tip = tip.note(err);
+        }
+        return tip;
+    }
     let mut tip = RichTooltip::new(
         if is_sell {
             format!("SELL! Worth ~{fair}")
@@ -3922,7 +4071,7 @@ mod tests {
                 );
                 for raw_key in extract_inline_keys(txt) {
                     assert!(
-                        canonical_glossary_key(&raw_key).is_some(),
+                        canonical_glossary_key(raw_key).is_some(),
                         "broken inline link [[{raw_key}]] inside glossary entry '{}'",
                         entry.key
                     );
@@ -4242,6 +4391,34 @@ mod tests {
             !src_tip.sections.iter().any(|s| s.body.contains("0 unique sellers")),
             "{:?}",
             src_tip.sections
+        );
+
+        // Progressive offline-model pill & KPI tooltips
+        assert!(glossary_tooltip("offline_estimate").is_some());
+        let stage0_res = ComparisonResult {
+            ok: true,
+            price: Some(PriceEstimate {
+                ok: true,
+                loading: true,
+                source: crate::price::SOURCE_OFFLINE_MODEL.into(),
+                divine_ex_rate: 100.0,
+                quick_sell_ex: 80.0,
+                fair_ex: 140.0,
+                patient_ex: 240.0,
+                confidence: "LOW".into(),
+                confidence_pct: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stage0_tip = explain_price_pill(&stage0_res, false);
+        assert!(stage0_tip.title.contains("Checking Live"), "{}", stage0_tip.title);
+        let offline_kpi_tip =
+            explain_price_kpi("CONFIDENCE", stage0_res.price.as_ref().unwrap());
+        assert!(
+            offline_kpi_tip.title.contains("Offline Model Estimate"),
+            "{}",
+            offline_kpi_tip.title
         );
     }
 }

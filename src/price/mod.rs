@@ -4,7 +4,8 @@ pub mod trade_api;
 pub mod wealth;
 
 pub use estimator::{
-    CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, estimate_market_price,
+    CurrencyRates, EstimatorParams, ItemFeatures, MarketListing, OfflinePriceEstimate,
+    SOURCE_OFFLINE_MODEL, estimate_market_price, estimate_offline_price,
 };
 #[allow(unused_imports)]
 pub use wealth::{CharacterWealth, SellDecision, SellStrictness};
@@ -17,10 +18,12 @@ use economy::{
     load_cached_detected_league, load_cached_economy,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Cursor, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
@@ -34,6 +37,7 @@ const LIVE_CACHE_CAP: usize = 128;
 const LEAGUE_DETECT_TTL_SECS: u64 = 15 * 60;
 const LEAGUE_DETECT_RETRY_SECS: u64 = 60;
 const WEALTH_CACHE_CAP: usize = 32;
+const ECONOMY_SNAPSHOT_CAP: usize = 4;
 const ECONOMY_REFRESH_RETRY_SECS: u64 = 60;
 const STATS_RETRY_BACKOFF_SECS: u64 = 5 * 60;
 
@@ -46,6 +50,94 @@ struct EconomyStore {
     detected_league: Option<(String, Instant, bool)>,
     detecting_league: bool,
     last_league_detect_attempt: Option<Instant>,
+}
+
+impl EconomyStore {
+    /// Inserts or replaces a league snapshot while bounding retained RAM across league switches
+    /// by pruning stale/excess league snapshots cleanly.
+    fn insert_snapshot(&mut self, key: String, snap: Arc<EconomySnapshot>) {
+        if self.snapshots.len() >= ECONOMY_SNAPSHOT_CAP && !self.snapshots.contains_key(&key) {
+            self.snapshots.retain(|_, s| s.is_fresh());
+            if self.snapshots.len() >= ECONOMY_SNAPSHOT_CAP
+                && let Some(oldest) = self
+                    .snapshots
+                    .iter()
+                    .min_by_key(|(_, s)| s.fetched_epoch)
+                    .map(|(k, _)| k.clone())
+            {
+                self.snapshots.remove(&oldest);
+            }
+        }
+        self.snapshots.insert(key, snap);
+    }
+
+    fn record_refresh_attempt(&mut self, key: String, now: Instant) {
+        if self.last_refresh_attempt.len() >= 16 && !self.last_refresh_attempt.contains_key(&key) {
+            let retry = Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS);
+            self.last_refresh_attempt
+                .retain(|_, t| t.elapsed() < retry);
+        }
+        self.last_refresh_attempt.insert(key, now);
+    }
+}
+
+/// Zero-allocation header slice parser matching `crate::pob::parse_item_header` identically.
+#[inline]
+fn parse_item_header_borrowed(item_text: &str) -> (&str, &str, &str, &str) {
+    let mut lines = item_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    let mut item_class = "";
+    let mut rarity = "";
+    let mut name = "";
+    let mut base = "";
+    if let Some(&first) = lines.peek()
+        && first.starts_with("Item Class:")
+    {
+        if let Some((_, v)) = first.split_once(':') {
+            item_class = v.trim();
+        }
+        lines.next();
+    }
+    if let Some(&next) = lines.peek()
+        && next.starts_with("Rarity:")
+    {
+        if let Some((_, v)) = next.split_once(':') {
+            rarity = v.trim();
+        }
+        lines.next();
+    }
+    if let Some(&next) = lines.peek()
+        && !next.starts_with("--------")
+    {
+        name = next;
+        lines.next();
+    }
+    if let Some(&next) = lines.peek()
+        && !next.starts_with("--------")
+    {
+        base = next;
+    }
+    (item_class, rarity, name, base)
+}
+
+#[inline]
+fn with_lowercase_key<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if s.is_ascii() && s.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        for i in 0..len {
+            buf[i] = bytes[i].to_ascii_lowercase();
+        }
+        let low = std::str::from_utf8(&buf[..len]).unwrap_or("");
+        f(low)
+    } else {
+        let low = s.to_lowercase();
+        f(&low)
+    }
 }
 
 struct LeagueDetectGuard {
@@ -192,7 +284,7 @@ impl PriceService {
     /// (`<1 ms`, no blocking network I/O), or `None` when no valid cached/fetched live rate
     /// is available yet (never returning fabricated `100.0 / 3.0` fallback defaults).
     pub fn try_live_rates(&self, league: &str) -> Option<(f64, f64)> {
-        let effective = self.resolve_league(league, false);
+        let effective = self.resolve_league_cow(league, false);
         let snap = self.get_cached_snapshot(&effective)?;
         if snap.fetched_epoch == 0 || !snap.currency_rates_live {
             return None;
@@ -206,11 +298,8 @@ impl PriceService {
         }
     }
 
-    /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
-    /// (`<1 ms`, no blocking network I/O), falling back to `(100.0, 3.0)` when offline.
-    pub fn live_rates(&self, league: &str) -> (f64, f64) {
-        let effective = self.resolve_league(league, false);
-        if let Some(snap) = self.get_cached_snapshot(&effective) {
+    fn live_rates_resolved(&self, effective_league: &str) -> (f64, f64) {
+        if let Some(snap) = self.get_cached_snapshot(effective_league) {
             let div = if snap.divine_ex_rate.is_finite() && snap.divine_ex_rate > 0.0 {
                 snap.divine_ex_rate
             } else {
@@ -226,12 +315,19 @@ impl PriceService {
         (100.0, 3.0)
     }
 
+    /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
+    /// (`<1 ms`, no blocking network I/O), falling back to `(100.0, 3.0)` when offline.
+    pub fn live_rates(&self, league: &str) -> (f64, f64) {
+        let effective = self.resolve_league_cow(league, false);
+        self.live_rates_resolved(&effective)
+    }
+
     /// Estimates the active character's equipped gear wealth from a PoB 2 build `.xml` file
     /// in `<1 ms` using only local cached economy snapshots (zero blocking network I/O).
     /// Cached in-memory by `(xml_path, mtime, file_len, league, economy_epoch)` so repeated
     /// Ctrl+C checks are `O(1)`.
     pub fn estimate_build_wealth(&self, xml_path: &Path, league: &str) -> CharacterWealth {
-        let effective_league = self.resolve_league(league, false);
+        let effective_league = self.resolve_league_cow(league, false);
         let snap = self.get_cached_snapshot(&effective_league);
         let fallback_div_ex = snap
             .as_ref()
@@ -280,7 +376,7 @@ impl PriceService {
                 WealthCacheEntry {
                     mtime,
                     file_len,
-                    league: effective_league,
+                    league: effective_league.into_owned(),
                     economy_epoch,
                     wealth: computed.clone(),
                 },
@@ -315,22 +411,35 @@ impl PriceService {
         if !Self::is_priceable_clipboard(raw_text) {
             return None;
         }
-        let hdr = parse_item_header(raw_text);
-        let effective_league = self.resolve_league(league, false);
+        let (item_class, rarity, name, base) = parse_item_header_borrowed(raw_text);
+        let effective_league = self.resolve_league_cow(league, false);
         let snap = self.get_cached_snapshot(&effective_league)?;
-        let hit = snap.lookup_item_with_text(
-            &hdr.name,
-            &hdr.base,
-            &hdr.rarity,
-            &hdr.item_class,
-            raw_text,
-        )?;
-        self.build_economy_estimate(&hdr, &effective_league, &snap, &hit)
+        let hit = snap.lookup_item_with_text(name, base, rarity, item_class, raw_text)?;
+        self.build_economy_estimate_parts(name, base, rarity, &effective_league, &snap, &hit)
     }
 
     fn build_economy_estimate(
         &self,
         hdr: &ItemHeader,
+        effective_league: &str,
+        snap: &EconomySnapshot,
+        hit: &EconomyHit,
+    ) -> Option<PriceEstimate> {
+        self.build_economy_estimate_parts(
+            &hdr.name,
+            &hdr.base,
+            &hdr.rarity,
+            effective_league,
+            snap,
+            hit,
+        )
+    }
+
+    fn build_economy_estimate_parts(
+        &self,
+        item_name: &str,
+        item_base: &str,
+        rarity: &str,
         effective_league: &str,
         snap: &EconomySnapshot,
         hit: &EconomyHit,
@@ -367,10 +476,10 @@ impl PriceService {
             ("MEDIUM", 65u8)
         };
 
-        let base_name = if !hdr.base.is_empty() {
-            hdr.base.clone()
+        let base_name = if !item_base.is_empty() {
+            item_base.to_string()
         } else {
-            hdr.name.clone()
+            item_name.to_string()
         };
 
         Some(PriceEstimate {
@@ -378,9 +487,9 @@ impl PriceService {
             loading: false,
             source: hit.source.to_string(),
             league: effective_league.to_string(),
-            item_name: hdr.name.clone(),
+            item_name: item_name.to_string(),
             base_name,
-            rarity: hdr.rarity.clone(),
+            rarity: rarity.to_string(),
             divine_ex_rate: snap.divine_ex_rate,
             chaos_ex_rate: snap.chaos_ex_rate,
             quick_sell_ex,
@@ -406,8 +515,119 @@ impl PriceService {
         })
     }
 
-    /// Builds an immediate non-blocking loading placeholder (`loading: true`) with pre-populated
-    /// smart filters and live exchange rates while a live Trade2 comp search executes in background.
+    /// `<1 ms` in-memory lookup for a fresh live Trade2 valuation cached within the last 10 minutes
+    /// (zero network I/O). Allows repeat Ctrl+C checks of recently priced items to render immediately
+    /// without re-waiting on the background debounce timer.
+    pub fn try_cached_live_price(
+        &self,
+        raw_text: &str,
+        league: &str,
+        opts: &PriceQueryOptions,
+    ) -> Option<PriceEstimate> {
+        if !Self::is_priceable_clipboard(raw_text) {
+            return None;
+        }
+        // Fast zero-alloc exit when no live Trade2 valuations have been cached yet.
+        {
+            let cache = self.live_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.is_empty() {
+                return None;
+            }
+        }
+        let effective_league = self.resolve_league_cow(league, false);
+        let cache_key = build_live_cache_key_parts(
+            &effective_league,
+            raw_text,
+            opts.same_base,
+            opts.instant_only,
+            opts.match_corrupted,
+            sanitize_roll_ratio(opts.min_roll_ratio),
+            opts.custom_filters.as_deref(),
+        );
+        let mut cached = self.get_live_cache(&cache_key)?;
+        if cached.ok && cached.source != SOURCE_OFFLINE_MODEL {
+            cached.loading = false;
+            cached.source = "cache".to_string();
+            Some(cached)
+        } else {
+            None
+        }
+    }
+
+    fn try_offline_model_estimate(
+        raw_text: &str,
+        hdr: &ItemHeader,
+        features: &ItemFeatures,
+        rates: &CurrencyRates,
+    ) -> Option<OfflinePriceEstimate> {
+        if raw_text.contains("Unidentified")
+            && raw_text.lines().any(|l| l.trim() == "Unidentified")
+        {
+            return None;
+        }
+        if features.is_unique
+            || hdr.rarity.eq_ignore_ascii_case("unique")
+            || hdr.rarity.eq_ignore_ascii_case("relic")
+        {
+            return None;
+        }
+        if validate_live_trade_target(hdr, features).is_err() {
+            return None;
+        }
+        estimate_offline_price(features, rates)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_offline_estimate(
+        league: String,
+        hdr: ItemHeader,
+        base_name: String,
+        rates: &CurrencyRates,
+        off: OfflinePriceEstimate,
+        loading: bool,
+        trade_url: Option<String>,
+        relaxation_note: Option<String>,
+        error: Option<String>,
+        active_filters: Vec<PriceFilterSpec>,
+        options: PriceQueryOptions,
+    ) -> PriceEstimate {
+        PriceEstimate {
+            ok: true,
+            loading,
+            source: SOURCE_OFFLINE_MODEL.to_string(),
+            league,
+            item_name: hdr.name,
+            base_name,
+            rarity: hdr.rarity,
+            divine_ex_rate: rates.divine_ex,
+            chaos_ex_rate: rates.chaos_ex,
+            quick_sell_ex: off.quick_sell_ex,
+            fair_ex: off.fair_ex,
+            patient_ex: off.patient_ex,
+            confidence: off.confidence.to_string(),
+            confidence_pct: off.confidence_pct,
+            total_matches: 0,
+            comp_count: 0,
+            instant_count: 0,
+            in_person_count: 0,
+            filtered_outliers: 0,
+            fixer_warning: None,
+            trend_7d_pct: None,
+            stack_size: None,
+            trade_url,
+            relaxation_note,
+            error,
+            histogram: Vec::new(),
+            comps: Vec::new(),
+            active_filters,
+            options,
+        }
+    }
+
+    /// Builds an immediate non-blocking initial estimate (`loading: true`) with pre-populated
+    /// smart filters, live exchange rates, AND an instant `<1 ms` pure-Rust offline market
+    /// assessment (`source: "offline-model"`) for priceable Rare/Magic/Normal gear while live
+    /// Trade2 comparables load in the background and auto-update the HUD.
     pub fn build_loading_placeholder(
         &self,
         raw_text: &str,
@@ -415,9 +635,13 @@ impl PriceService {
         opts: &PriceQueryOptions,
     ) -> PriceEstimate {
         let hdr = parse_item_header(raw_text);
-        let features = ItemFeatures::from_clipboard(raw_text);
+        let features = ItemFeatures::from_clipboard_with_header(raw_text, &hdr);
         let effective_league = self.resolve_league(league, false);
-        let (divine_ex_rate, chaos_ex_rate) = self.live_rates(&effective_league);
+        let (divine_ex_rate, chaos_ex_rate) = self.live_rates_resolved(&effective_league);
+        let rates = CurrencyRates {
+            divine_ex: divine_ex_rate,
+            chaos_ex: chaos_ex_rate,
+        };
 
         let mut clean_opts = opts.clone();
         clean_opts.min_roll_ratio = sanitize_roll_ratio(clean_opts.min_roll_ratio);
@@ -435,12 +659,29 @@ impl PriceService {
         } else {
             hdr.name.clone()
         };
+        let trade_url = Some(build_trade_web_url(&effective_league, None));
+
+        if let Some(off) = Self::try_offline_model_estimate(raw_text, &hdr, &features, &rates) {
+            return Self::build_offline_estimate(
+                effective_league,
+                hdr,
+                base_name,
+                &rates,
+                off,
+                true,
+                trade_url,
+                None,
+                None,
+                active_filters,
+                clean_opts,
+            );
+        }
 
         PriceEstimate {
             ok: false,
             loading: true,
             source: "trade2-comps".to_string(),
-            league: effective_league.clone(),
+            league: effective_league,
             item_name: hdr.name,
             base_name,
             rarity: hdr.rarity,
@@ -459,7 +700,7 @@ impl PriceService {
             fixer_warning: None,
             trend_7d_pct: None,
             stack_size: None,
-            trade_url: Some(build_trade_web_url(&effective_league, None)),
+            trade_url,
             relaxation_note: None,
             error: None,
             histogram: Vec::new(),
@@ -531,7 +772,7 @@ impl PriceService {
         };
         if !Self::is_priceable_clipboard(raw_text) {
             let effective_league = self.resolve_league(league, false);
-            let (divine_ex, chaos_ex) = self.live_rates(&effective_league);
+            let (divine_ex, chaos_ex) = self.live_rates_resolved(&effective_league);
             return Self::build_error_estimate(
                 effective_league,
                 hdr,
@@ -576,7 +817,7 @@ impl PriceService {
             divine_ex: snap.divine_ex_rate,
             chaos_ex: snap.chaos_ex_rate,
         };
-        let target_features = ItemFeatures::from_clipboard(raw_text);
+        let target_features = ItemFeatures::from_clipboard_with_header(raw_text, &hdr);
 
         // Guard BEFORE `/data/stats` or `/search` HTTP requests so carved Skill Gems, Djinn Baryas,
         // Inscribed Ultimatums, or unmapped non-equipment items missing from `poe.ninja` NEVER
@@ -613,62 +854,131 @@ impl PriceService {
                     &rates,
                     &EstimatorParams::default(),
                 );
-                let error = if est.ok {
-                    None
-                } else {
-                    Some("No comparable listings matched these filters — try relaxing filters or Open on Trade".to_string())
-                };
-                let estimate = PriceEstimate {
-                    ok: est.ok,
-                    loading: false,
-                    source: "trade2-comps".to_string(),
-                    league: effective_league,
-                    item_name: hdr.name,
-                    base_name,
-                    rarity: hdr.rarity,
-                    divine_ex_rate: rates.divine_ex,
-                    chaos_ex_rate: rates.chaos_ex,
-                    quick_sell_ex: est.quick_sell_ex,
-                    fair_ex: est.fair_ex,
-                    patient_ex: est.patient_ex,
-                    confidence: est.confidence,
-                    confidence_pct: est.confidence_pct,
-                    total_matches: live.total_matches,
-                    comp_count: est.comp_count,
-                    instant_count: est.instant_count,
-                    in_person_count: est.in_person_count,
-                    filtered_outliers: est.filtered_outliers,
-                    fixer_warning: est.fixer_warning,
-                    trend_7d_pct: None,
-                    stack_size: None,
-                    trade_url: Some(live.trade_url),
-                    relaxation_note: live.relaxation_note,
-                    error,
-                    histogram: est.histogram,
-                    comps: est.comps,
-                    active_filters: live.active_filters,
-                    options: opts,
-                };
-                if estimate.ok {
+                if est.ok {
+                    let estimate = PriceEstimate {
+                        ok: true,
+                        loading: false,
+                        source: "trade2-comps".to_string(),
+                        league: effective_league,
+                        item_name: hdr.name,
+                        base_name,
+                        rarity: hdr.rarity,
+                        divine_ex_rate: rates.divine_ex,
+                        chaos_ex_rate: rates.chaos_ex,
+                        quick_sell_ex: est.quick_sell_ex,
+                        fair_ex: est.fair_ex,
+                        patient_ex: est.patient_ex,
+                        confidence: est.confidence,
+                        confidence_pct: est.confidence_pct,
+                        total_matches: live.total_matches,
+                        comp_count: est.comp_count,
+                        instant_count: est.instant_count,
+                        in_person_count: est.in_person_count,
+                        filtered_outliers: est.filtered_outliers,
+                        fixer_warning: est.fixer_warning,
+                        trend_7d_pct: None,
+                        stack_size: None,
+                        trade_url: Some(live.trade_url),
+                        relaxation_note: live.relaxation_note,
+                        error: None,
+                        histogram: est.histogram,
+                        comps: est.comps,
+                        active_filters: live.active_filters,
+                        options: opts,
+                    };
                     self.put_live_cache(cache_key, estimate.clone());
+                    estimate
+                } else if let Some(off) =
+                    Self::try_offline_model_estimate(raw_text, &hdr, &target_features, &rates)
+                {
+                    // Never cache degraded offline fallbacks in `live_cache` so Retry hits Trade2.
+                    Self::build_offline_estimate(
+                        effective_league,
+                        hdr,
+                        base_name,
+                        &rates,
+                        off,
+                        false,
+                        Some(live.trade_url),
+                        live.relaxation_note,
+                        Some(
+                            "No live Trade2 listings matched these filters — showing offline estimate (relax filters or Open on Trade)"
+                                .to_string(),
+                        ),
+                        live.active_filters,
+                        opts,
+                    )
+                } else {
+                    PriceEstimate {
+                        ok: false,
+                        loading: false,
+                        source: "trade2-comps".to_string(),
+                        league: effective_league,
+                        item_name: hdr.name,
+                        base_name,
+                        rarity: hdr.rarity,
+                        divine_ex_rate: rates.divine_ex,
+                        chaos_ex_rate: rates.chaos_ex,
+                        quick_sell_ex: est.quick_sell_ex,
+                        fair_ex: est.fair_ex,
+                        patient_ex: est.patient_ex,
+                        confidence: est.confidence,
+                        confidence_pct: est.confidence_pct,
+                        total_matches: live.total_matches,
+                        comp_count: est.comp_count,
+                        instant_count: est.instant_count,
+                        in_person_count: est.in_person_count,
+                        filtered_outliers: est.filtered_outliers,
+                        fixer_warning: est.fixer_warning,
+                        trend_7d_pct: None,
+                        stack_size: None,
+                        trade_url: Some(live.trade_url),
+                        relaxation_note: live.relaxation_note,
+                        error: Some(
+                            "No comparable listings matched these filters — try relaxing filters or Open on Trade"
+                                .to_string(),
+                        ),
+                        histogram: est.histogram,
+                        comps: est.comps,
+                        active_filters: live.active_filters,
+                        options: opts,
+                    }
                 }
-                estimate
             }
             Err(err_msg) => {
                 let active_filters = match &opts.custom_filters {
                     Some(custom) => custom.clone(),
                     None => build_default_filters(raw_text, &hdr, &target_features, &stats_idx, &opts),
                 };
-                Self::build_error_estimate(
-                    effective_league,
-                    hdr,
-                    base_name,
-                    rates.divine_ex,
-                    rates.chaos_ex,
-                    err_msg,
-                    active_filters,
-                    opts,
-                )
+                if let Some(off) =
+                    Self::try_offline_model_estimate(raw_text, &hdr, &target_features, &rates)
+                {
+                    let trade_url = Some(build_trade_web_url(&effective_league, None));
+                    Self::build_offline_estimate(
+                        effective_league,
+                        hdr,
+                        base_name,
+                        &rates,
+                        off,
+                        false,
+                        trade_url,
+                        None,
+                        Some(format!("{err_msg} — showing offline estimate")),
+                        active_filters,
+                        opts,
+                    )
+                } else {
+                    Self::build_error_estimate(
+                        effective_league,
+                        hdr,
+                        base_name,
+                        rates.divine_ex,
+                        rates.chaos_ex,
+                        err_msg,
+                        active_filters,
+                        opts,
+                    )
+                }
             }
         }
     }
@@ -686,6 +996,19 @@ impl PriceService {
     fn default_query_options(&self) -> PriceQueryOptions {
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
         Self::default_query_options_for(&cfg)
+    }
+
+    fn resolve_league_cow<'a>(&self, requested: &'a str, allow_network_detect: bool) -> Cow<'a, str> {
+        let req = requested.trim();
+        if !req.is_empty() {
+            return Cow::Borrowed(req);
+        }
+        Cow::Owned(self.resolve_league_inner(
+            requested,
+            allow_network_detect,
+            detect_current_league,
+            true,
+        ))
     }
 
     fn resolve_league(&self, requested: &str, allow_network_detect: bool) -> String {
@@ -856,7 +1179,7 @@ impl PriceService {
                             && let Ok(snap) = fetch_or_load_economy(&clean, false)
                         {
                             let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            store.snapshots.insert(key, Arc::new(snap));
+                            store.insert_snapshot(key, Arc::new(snap));
                         }
                     }
                     _ => {
@@ -881,9 +1204,7 @@ impl PriceService {
                 .get(key)
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS));
             if cooled && store.refreshing.insert(key.to_string()) {
-                store
-                    .last_refresh_attempt
-                    .insert(key.to_string(), Instant::now());
+                store.record_refresh_attempt(key.to_string(), Instant::now());
                 true
             } else {
                 false
@@ -906,14 +1227,14 @@ impl PriceService {
                     Ok(fresh) => {
                         let is_fresh = fresh.is_fresh();
                         let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        store.snapshots.insert(key_owned.clone(), Arc::new(fresh));
+                        store.insert_snapshot(key_owned.clone(), Arc::new(fresh));
                         if !is_fresh {
-                            store.last_refresh_attempt.insert(key_owned, Instant::now());
+                            store.record_refresh_attempt(key_owned, Instant::now());
                         }
                     }
                     Err(_) => {
                         let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        store.last_refresh_attempt.insert(key_owned, Instant::now());
+                        store.record_refresh_attempt(key_owned, Instant::now());
                     }
                 }
             });
@@ -924,22 +1245,24 @@ impl PriceService {
     }
 
     fn get_cached_snapshot(&self, league: &str) -> Option<Arc<EconomySnapshot>> {
-        let key = league.to_lowercase();
-        let cached = {
+        let cached = with_lowercase_key(league, |key| {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.snapshots.get(&key).map(Arc::clone)
-        };
+            store.snapshots.get(key).map(Arc::clone)
+        });
         if let Some(snap) = cached {
             if !snap.is_fresh() {
-                self.spawn_background_economy_refresh(league, &key);
+                with_lowercase_key(league, |key| {
+                    self.spawn_background_economy_refresh(league, key);
+                });
             }
             return Some(snap);
         }
         if let Some((disk_snap, fresh)) = load_cached_economy(league) {
             let arc = Arc::new(disk_snap);
+            let key = league.to_lowercase();
             {
                 let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-                store.snapshots.insert(key.clone(), Arc::clone(&arc));
+                store.insert_snapshot(key.clone(), Arc::clone(&arc));
             }
             if !fresh || !arc.is_fresh() {
                 self.spawn_background_economy_refresh(league, &key);
@@ -949,7 +1272,9 @@ impl PriceService {
         // Cold cache miss (e.g. daemon booted offline or user switched leagues): trigger
         // single-flight + 60s cooldown-protected background refresh so the cache self-heals.
         if !league.trim().is_empty() {
-            self.spawn_background_economy_refresh(league, &key);
+            with_lowercase_key(league, |key| {
+                self.spawn_background_economy_refresh(league, key);
+            });
         }
         None
     }
@@ -962,15 +1287,17 @@ impl PriceService {
     where
         F: FnOnce(&str) -> anyhow::Result<EconomySnapshot>,
     {
-        let key = league.to_lowercase();
-        {
+        if let Some(snap) = with_lowercase_key(league, |key| {
             let store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(snap) = store.snapshots.get(&key)
-                && snap.is_fresh()
-            {
-                return Arc::clone(snap);
-            }
+            store
+                .snapshots
+                .get(key)
+                .filter(|s| s.is_fresh())
+                .map(Arc::clone)
+        }) {
+            return snap;
         }
+        let key = league.to_lowercase();
         // Serve fresh on-disk cache immediately without acquiring network single-flight or cooldown.
         if let Some((disk_snap, fresh)) = load_cached_economy(league)
             && fresh
@@ -978,7 +1305,7 @@ impl PriceService {
         {
             let arc = Arc::new(disk_snap);
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.snapshots.insert(key, Arc::clone(&arc));
+            store.insert_snapshot(key, Arc::clone(&arc));
             return arc;
         }
 
@@ -996,9 +1323,7 @@ impl PriceService {
                 .get(&key)
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(ECONOMY_REFRESH_RETRY_SECS));
             if cooled && store.refreshing.insert(key.clone()) {
-                store
-                    .last_refresh_attempt
-                    .insert(key.clone(), Instant::now());
+                store.record_refresh_attempt(key.clone(), Instant::now());
                 true
             } else {
                 false
@@ -1015,17 +1340,15 @@ impl PriceService {
                     let is_fresh = snap.is_fresh();
                     let arc = Arc::new(snap);
                     let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-                    store.snapshots.insert(key.clone(), Arc::clone(&arc));
+                    store.insert_snapshot(key.clone(), Arc::clone(&arc));
                     if !is_fresh {
-                        store.last_refresh_attempt.insert(key, Instant::now());
+                        store.record_refresh_attempt(key, Instant::now());
                     }
                     return arc;
                 }
                 Err(_) => {
                     let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-                    store
-                        .last_refresh_attempt
-                        .insert(key.clone(), Instant::now());
+                    store.record_refresh_attempt(key.clone(), Instant::now());
                 }
             }
         }
@@ -1041,7 +1364,7 @@ impl PriceService {
         if let Some((disk_snap, _)) = load_cached_economy(league) {
             let arc = Arc::new(disk_snap);
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
-            store.snapshots.insert(key, Arc::clone(&arc));
+            store.insert_snapshot(key, Arc::clone(&arc));
             return arc;
         }
         Arc::new(EconomySnapshot {
@@ -1052,10 +1375,12 @@ impl PriceService {
 
     fn current_stats_index_nonblocking(&self) -> TradeStatsIndex {
         let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_ref()
-            .map(|c| c.index.clone())
-            .unwrap_or_else(TradeStatsIndex::builtin_fallback)
+        guard.as_ref().map(|c| c.index.clone()).unwrap_or_else(|| {
+            static BUILTIN_STATS: OnceLock<TradeStatsIndex> = OnceLock::new();
+            BUILTIN_STATS
+                .get_or_init(TradeStatsIndex::builtin_fallback)
+                .clone()
+        })
     }
 
     fn ensure_trade_stats(&self) -> TradeStatsIndex {
@@ -1116,6 +1441,7 @@ impl PriceService {
         let ttl = Duration::from_secs(LIVE_CACHE_TTL_SECS);
         cache.retain(|_, v| v.inserted_at.elapsed() < ttl);
         if cache.len() >= LIVE_CACHE_CAP
+            && !cache.contains_key(&key)
             && let Some(oldest_key) = cache
                 .iter()
                 .min_by_key(|(_, v)| v.inserted_at)
@@ -1141,10 +1467,62 @@ fn sanitize_roll_ratio(ratio: f64) -> f64 {
     }
 }
 
+fn build_live_cache_key_parts(
+    league: &str,
+    raw_text: &str,
+    same_base: bool,
+    instant_only: bool,
+    match_corrupted: bool,
+    min_roll_ratio: f64,
+    custom_filters: Option<&[PriceFilterSpec]>,
+) -> String {
+    let ratio_bits = min_roll_ratio.to_bits();
+    // Fast zero-intermediate-alloc stack buffer path for standard queries (no custom filters).
+    if custom_filters.is_none() && league.len() + raw_text.len() + 48 <= 2048 {
+        let mut stack = [0u8; 2048];
+        let mut cur = Cursor::new(&mut stack[..]);
+        if write!(
+            cur,
+            "{league}\n{}:{}:{}:{ratio_bits:016x}\n{raw_text}",
+            u8::from(same_base),
+            u8::from(instant_only),
+            u8::from(match_corrupted),
+        )
+        .is_ok()
+        {
+            let written = cur.position() as usize;
+            return sha256_hex(&stack[..written]);
+        }
+    }
+
+    let est_cap = league.len() + raw_text.len() + 64 + custom_filters.map_or(0, |f| f.len() * 64);
+    let mut buf = Vec::with_capacity(est_cap);
+    let _ = write!(
+        buf,
+        "{league}\n{}:{}:{}:{ratio_bits:016x}",
+        u8::from(same_base),
+        u8::from(instant_only),
+        u8::from(match_corrupted),
+    );
+    if let Some(filters) = custom_filters {
+        buf.push(b':');
+        let _ = serde_json::to_writer(&mut buf, filters);
+    }
+    buf.push(b'\n');
+    buf.extend_from_slice(raw_text.as_bytes());
+    sha256_hex(&buf)
+}
+
 fn build_live_cache_key(league: &str, raw_text: &str, opts: &PriceQueryOptions) -> String {
-    let opts_json = serde_json::to_string(opts).unwrap_or_default();
-    let payload = format!("{league}\n{opts_json}\n{raw_text}");
-    sha256_hex(payload.as_bytes())
+    build_live_cache_key_parts(
+        league,
+        raw_text,
+        opts.same_base,
+        opts.instant_only,
+        opts.match_corrupted,
+        sanitize_roll_ratio(opts.min_roll_ratio),
+        opts.custom_filters.as_deref(),
+    )
 }
 
 // =============================================================================
@@ -1298,7 +1676,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_placeholder_builds_without_network() {
+    fn loading_placeholder_builds_instant_offline_estimate_without_network() {
         let svc = PriceService::new(&PriceConfig::default());
         let clip = "\
 Item Class: Boots
@@ -1308,16 +1686,108 @@ Expert Silk Slippers
 --------
 Energy Shield: 150 (augmented)
 --------
+Item Level: 80
+--------
 30% increased Movement Speed
 +90 to maximum Life
 +40% to Fire Resistance
 ";
         let est = svc.build_loading_placeholder(clip, "Standard", &PriceQueryOptions::default());
         assert!(est.loading);
-        assert!(!est.ok);
-        assert_eq!(est.source, "trade2-comps");
+        assert!(est.ok, "rare gear should get an instant offline estimate");
+        assert_eq!(est.source, SOURCE_OFFLINE_MODEL);
+        assert!(est.quick_sell_ex > 0.0);
+        assert!(est.quick_sell_ex <= est.fair_ex);
+        assert!(est.fair_ex <= est.patient_ex);
+        assert_eq!(est.confidence, "LOW");
+        assert!(est.confidence_pct >= 20);
         assert!(!est.active_filters.is_empty());
         assert!(est.active_filters.iter().any(|f| f.is_anchor));
+
+        // Unidentified items must NEVER get a fabricated offline estimate
+        let unid = "\
+Item Class: Boots
+Rarity: Rare
+Expert Silk Slippers
+--------
+Item Level: 80
+--------
+Unidentified
+";
+        let unid_est =
+            svc.build_loading_placeholder(unid, "Standard", &PriceQueryOptions::default());
+        assert!(unid_est.loading);
+        assert!(!unid_est.ok);
+        assert_eq!(unid_est.source, "trade2-comps");
+
+        // Uniques must NEVER use the Rare offline model
+        let uniq = "\
+Item Class: Helmets
+Rarity: Unique
+Ezomyte Peak
+Soldier Greathelm
+--------
+Armour: 138
+--------
+Item Level: 17
+";
+        let uniq_est =
+            svc.build_loading_placeholder(uniq, "Standard", &PriceQueryOptions::default());
+        assert!(uniq_est.loading);
+        assert!(!uniq_est.ok);
+        assert_eq!(uniq_est.source, "trade2-comps");
+    }
+
+    #[test]
+    fn try_cached_live_price_returns_live_hit_and_ignores_offline_entries() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let clip = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Expert Silk Slippers
+--------
+Item Level: 80
+--------
+30% increased Movement Speed
++90 to maximum Life
+";
+        let opts = PriceQueryOptions::default();
+        assert!(svc.try_cached_live_price(clip, "Standard", &opts).is_none());
+
+        let key = build_live_cache_key("Standard", clip, &opts);
+        // Offline-model entries must never be served as cached live prices
+        svc.put_live_cache(
+            key.clone(),
+            PriceEstimate {
+                ok: true,
+                loading: false,
+                source: SOURCE_OFFLINE_MODEL.to_string(),
+                fair_ex: 50.0,
+                ..Default::default()
+            },
+        );
+        assert!(svc.try_cached_live_price(clip, "Standard", &opts).is_none());
+
+        // Real live Trade2 entries are served immediately as `"cache"`
+        svc.put_live_cache(
+            key,
+            PriceEstimate {
+                ok: true,
+                loading: false,
+                source: "trade2-comps".to_string(),
+                fair_ex: 120.0,
+                comp_count: 9,
+                ..Default::default()
+            },
+        );
+        let hit = svc
+            .try_cached_live_price(clip, "Standard", &opts)
+            .expect("live cache entry must hit immediately");
+        assert!(hit.ok);
+        assert!(!hit.loading);
+        assert_eq!(hit.source, "cache");
+        assert!((hit.fair_ex - 120.0).abs() < 1e-9);
     }
 
     #[test]

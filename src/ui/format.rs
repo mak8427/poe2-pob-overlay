@@ -273,8 +273,63 @@ pub(crate) fn is_sell_callout(
     is_sell_callout_threshold(price_only, decision, p, 30.0)
 }
 
+/// True when this price estimate comes from the `<1 ms` embedded offline pricing model
+/// (either while live Trade2 comps are still loading or as an offline fallback).
+pub(crate) fn is_offline_estimate(p: &PriceEstimate) -> bool {
+    p.ok && p.source == crate::price::SOURCE_OFFLINE_MODEL
+}
+
+/// Formats the compact header price pill label across all progressive pricing states:
+/// - Stage 0 (instant offline estimate while live comps load): `~1.4 Div (est…)`
+/// - Re-pricing an already live-priced item: `~1.4 Div (updating…)`
+/// - Loading with no offline prior (Uniques / unmodeled): `Pricing…`
+/// - Offline-only final / fallback: `~1.4 Div (est)` (or `SELL! ~1.4 Div (est)`)
+/// - Confirmed live / economy quote: `SELL! ~1.4 Div`, `1.4 Div (1.1–1.8 Div)`, or `1.4 Div`
+/// - Unpriced miss: `Price ?`
+pub(crate) fn format_price_pill_text(p: &PriceEstimate, is_sell: bool) -> String {
+    if p.loading {
+        if p.ok && p.fair_ex.is_finite() && p.fair_ex > 0.0 {
+            let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+            if is_offline_estimate(p) {
+                format!("~{fair} (est…)")
+            } else {
+                format!("~{fair} (updating…)")
+            }
+        } else {
+            "Pricing…".to_string()
+        }
+    } else if p.ok {
+        let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
+        if is_offline_estimate(p) {
+            if is_sell {
+                format!("SELL! ~{fair} (est)")
+            } else {
+                format!("~{fair} (est)")
+            }
+        } else if is_sell {
+            format!("SELL! ~{fair}")
+        } else if has_price_spread(p.quick_sell_ex, p.fair_ex, p.patient_ex, p.divine_ex_rate) {
+            let range = format_price_range(p.quick_sell_ex, p.patient_ex, p.divine_ex_rate);
+            format!("{fair} ({range})")
+        } else if let Some(stack) = p.stack_size
+            && stack > 1
+        {
+            let total = format_price_ex(p.fair_ex * stack as f64, p.divine_ex_rate);
+            format!("{fair} · {stack}× ≈ {total}")
+        } else {
+            fair
+        }
+    } else {
+        "Price ?".to_string()
+    }
+}
+
 /// True when an equippable item is bad/unusable for the user's build yet valuable
 /// (`>= threshold_ex`), triggering the prominent `💰 SELL!` callout.
+///
+/// For offline-only model estimates (`source == "offline-model"`), requires the conservative
+/// Q25 lower bound (`quick_sell_ex`) to clear `threshold_ex` so noisy borderline guesses do not
+/// flash false `SELL!` alerts while genuinely high-value drops still warn the player.
 pub(crate) fn is_sell_callout_threshold(
     price_only: bool,
     decision: Option<&str>,
@@ -286,12 +341,17 @@ pub(crate) fn is_sell_callout_threshold(
     } else {
         30.0
     };
+    let effective_ex = if is_offline_estimate(p) {
+        p.quick_sell_ex
+    } else {
+        p.fair_ex
+    };
     !price_only
         && matches!(decision, Some("bad" | "unusable"))
         && p.ok
         && !p.loading
-        && p.fair_ex.is_finite()
-        && p.fair_ex >= thresh
+        && effective_ex.is_finite()
+        && effective_ex >= thresh
 }
 
 /// Concise UI hint explaining the active dynamic `SELL!` threshold
@@ -1403,5 +1463,73 @@ mod tests {
             300.0,
         );
         assert_eq!(manual_hint, "Manual ≥50 Ex");
+
+        // Progressive offline-to-live pill & conservative offline SELL! gating
+        let stage0_offline = PriceEstimate {
+            ok: true,
+            loading: true,
+            source: crate::price::SOURCE_OFFLINE_MODEL.to_string(),
+            divine_ex_rate: 100.0,
+            quick_sell_ex: 80.0,
+            fair_ex: 140.0,
+            patient_ex: 240.0,
+            ..Default::default()
+        };
+        assert!(is_offline_estimate(&stage0_offline));
+        assert_eq!(
+            format_price_pill_text(&stage0_offline, false),
+            "~1.4 Div (est…)"
+        );
+        // Never trigger SELL! while live comps are still loading
+        assert!(!is_sell_callout_threshold(
+            false,
+            Some("bad"),
+            &stage0_offline,
+            30.0
+        ));
+
+        let mut offline_final = stage0_offline.clone();
+        offline_final.loading = false;
+        assert_eq!(
+            format_price_pill_text(&offline_final, false),
+            "~1.4 Div (est)"
+        );
+        // Conservative Q25 gating: Q25=80 Ex clears 30 Ex -> SELL!, does not clear 100 Ex
+        assert!(is_sell_callout_threshold(
+            false,
+            Some("bad"),
+            &offline_final,
+            30.0
+        ));
+        assert!(!is_sell_callout_threshold(
+            false,
+            Some("bad"),
+            &offline_final,
+            100.0
+        ));
+        assert_eq!(
+            format_price_pill_text(&offline_final, true),
+            "SELL! ~1.4 Div (est)"
+        );
+
+        let repricing_live = PriceEstimate {
+            ok: true,
+            loading: true,
+            source: "trade2-comps".to_string(),
+            divine_ex_rate: 100.0,
+            fair_ex: 140.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_price_pill_text(&repricing_live, false),
+            "~1.4 Div (updating…)"
+        );
+
+        let loading_empty = PriceEstimate {
+            ok: false,
+            loading: true,
+            ..Default::default()
+        };
+        assert_eq!(format_price_pill_text(&loading_empty, false), "Pricing…");
     }
 }

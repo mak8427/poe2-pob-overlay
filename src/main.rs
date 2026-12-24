@@ -46,6 +46,59 @@ static SOCKET_IDENTITY: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
 static DAEMON_ENGINE: OnceLock<Arc<Mutex<PobEngine>>> = OnceLock::new();
 static CLIPBOARD_CHILD: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod glibc_mem {
+    use std::ffi::c_int;
+
+    // glibc `<malloc.h>` constant limiting per-thread malloc arenas (`M_ARENA_MAX = -8`).
+    const M_ARENA_MAX: c_int = -8;
+
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+        fn malloc_trim(pad: usize) -> c_int;
+    }
+
+    /// Cap glibc per-thread malloc arenas to 2 before worker threads spawn so idle background
+    /// threads do not hoard multi-megabyte per-arena heaps.
+    pub(crate) fn configure_arenas() {
+        // SAFETY: invoked once on the main thread before spawning threads or initializing GTK.
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, 2);
+        }
+    }
+
+    /// Return unused glibc heap pages back to the OS kernel (thread-safe in glibc).
+    pub(crate) fn trim_heap() {
+        // SAFETY: `malloc_trim(0)` is a standard glibc thread-safe memory reclamation call.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+mod glibc_mem {
+    pub(crate) fn configure_arenas() {}
+    pub(crate) fn trim_heap() {}
+}
+
+pub(crate) fn trim_process_heap() {
+    glibc_mem::trim_heap();
+}
+
+/// Resolves the `GSK_RENDERER` value to set before GTK4 initializes.
+/// An explicit non-empty `GSK_RENDERER` environment variable always wins (`None` = do not overwrite);
+/// `[ui] renderer = "auto"` also returns `None` to let GTK4 auto-select.
+fn resolve_effective_gsk_renderer(
+    env_gsk_renderer: Option<&str>,
+    ui_cfg: &UiConfig,
+) -> Option<&'static str> {
+    if env_gsk_renderer.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    ui_cfg.gsk_renderer_override()
+}
+
 pub(crate) fn next_price_generation() -> u64 {
     NEXT_PRICE_GEN.fetch_add(1, Ordering::AcqRel).max(1)
 }
@@ -1522,24 +1575,30 @@ fn process_clipboard_text(
                 res.price = Some(est);
             } else if res.waystone.is_none() {
                 let default_opts = default_price_options(&price_cfg);
-                let mut placeholder =
-                    price_svc.build_loading_placeholder(raw, &league, &default_opts);
-                let is_unidentified = raw.lines().any(|l| l.trim() == "Unidentified");
-                if price_cfg.auto_price_rares && !is_unidentified {
-                    let req_gen = price_dispatcher.reserve_generation(raw);
-                    res.price = Some(placeholder);
-                    pending_price_job = Some((
-                        req_gen,
-                        raw.to_string(),
-                        league,
-                        default_opts,
-                        price_cfg.rare_debounce_ms,
-                    ));
-                } else {
+                if let Some(cached) = price_svc.try_cached_live_price(raw, &league, &default_opts) {
                     price_dispatcher.cancel_pending();
-                    placeholder.loading = false;
-                    placeholder.ok = false;
-                    res.price = Some(placeholder);
+                    res.price = Some(cached);
+                } else {
+                    let mut placeholder =
+                        price_svc.build_loading_placeholder(raw, &league, &default_opts);
+                    let is_unidentified = raw.lines().any(|l| l.trim() == "Unidentified");
+                    if price_cfg.auto_price_rares && !is_unidentified {
+                        let req_gen = price_dispatcher.reserve_generation(raw);
+                        res.price = Some(placeholder);
+                        pending_price_job = Some((
+                            req_gen,
+                            raw.to_string(),
+                            league,
+                            default_opts,
+                            price_cfg.rare_debounce_ms,
+                        ));
+                    } else {
+                        price_dispatcher.cancel_pending();
+                        placeholder.loading = false;
+                        // Keep instant offline-model estimate (`ok: true`) when available;
+                        // Unidentified/Uniques/non-gear already have `ok: false`.
+                        res.price = Some(placeholder);
+                    }
                 }
             } else {
                 price_dispatcher.cancel_pending();
@@ -2417,11 +2476,16 @@ fn handle_control_connection(
                         res.price = Some(est);
                     } else if res.waystone.is_none() {
                         let opts = default_price_options(&price_cfg);
-                        let mut placeholder =
-                            price_svc.build_loading_placeholder(item_text, &league, &opts);
-                        placeholder.loading = false;
-                        placeholder.ok = false;
-                        res.price = Some(placeholder);
+                        if let Some(cached) =
+                            price_svc.try_cached_live_price(item_text, &league, &opts)
+                        {
+                            res.price = Some(cached);
+                        } else {
+                            let mut placeholder =
+                                price_svc.build_loading_placeholder(item_text, &league, &opts);
+                            placeholder.loading = false;
+                            res.price = Some(placeholder);
+                        }
                     }
                 }
                 let bytes = serde_json::to_vec(&res).unwrap_or_else(|e| {
@@ -2618,6 +2682,19 @@ fn main() {
         .flatten()
         .unwrap_or_default();
 
+    // Configure glibc malloc arenas & default 2D GSK renderer BEFORE GTK4 initializes or any
+    // threads spawn (strictly single-threaded here -> sound to call `mallopt` / `env::set_var`).
+    glibc_mem::configure_arenas();
+    let (boot_cfg, _) = AppConfig::load_or_create();
+    let env_gsk = env::var("GSK_RENDERER").ok();
+    if let Some(rend) = resolve_effective_gsk_renderer(env_gsk.as_deref(), &boot_cfg.ui) {
+        // SAFETY: called strictly single-threaded at process startup before GTK init or thread spawns.
+        unsafe {
+            env::set_var("GSK_RENDERER", rend);
+        }
+    }
+    let boot_cfg_slot = RefCell::new(Some(boot_cfg));
+
     let app = Application::builder()
         .application_id("dev.poe2.pob.overlay")
         .build();
@@ -2638,7 +2715,10 @@ fn main() {
 
         // Build UI immediately on the GTK main thread so Wayland stays responsive while
         // LuaJIT startup and any remote guide fetch run asynchronously on a worker thread.
-        let (boot_cfg, _) = AppConfig::load_or_create();
+        let boot_cfg = boot_cfg_slot
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| AppConfig::load_or_create().0);
         let (action_tx, action_rx) = mpsc::channel::<UiAction>();
         let ui = OverlayUi::build(app, &boot_cfg.ui, action_tx);
         OVERLAY_UI.with(|cell| {
@@ -2789,6 +2869,8 @@ fn main() {
                 trade_port,
             );
             spawn_control_socket(engine, price_svc);
+            // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
+            trim_process_heap();
         });
     });
 
@@ -3150,5 +3232,33 @@ mod tests {
         // Unknown daemon flag is rejected
         assert!(parse_daemon_args(&mk(&["poe2-pob-overlay", "daemon", "--bogus"])).is_err());
         assert!(parse_daemon_args(&mk(&["poe2-pob-overlay", "--follow-game", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn resolve_effective_gsk_renderer_honors_env_override_and_config() {
+        let def_ui = UiConfig::default();
+        assert_eq!(resolve_effective_gsk_renderer(None, &def_ui), Some("cairo"));
+        assert_eq!(
+            resolve_effective_gsk_renderer(Some("   "), &def_ui),
+            Some("cairo")
+        );
+        // Explicit user env override ALWAYS wins over config.toml
+        assert_eq!(resolve_effective_gsk_renderer(Some("vulkan"), &def_ui), None);
+        assert_eq!(resolve_effective_gsk_renderer(Some("ngl"), &def_ui), None);
+
+        // Config "auto" defers to GTK4 auto-selection
+        let auto_ui = UiConfig {
+            renderer: "auto".to_string(),
+            ..UiConfig::default()
+        };
+        assert_eq!(resolve_effective_gsk_renderer(None, &auto_ui), None);
+
+        // Config explicit GPU renderer works when env unset
+        let vk_ui = UiConfig {
+            renderer: "vulkan".to_string(),
+            ..UiConfig::default()
+        };
+        assert_eq!(resolve_effective_gsk_renderer(None, &vk_ui), Some("vulkan"));
+        assert_eq!(resolve_effective_gsk_renderer(Some("cairo"), &vk_ui), None);
     }
 }

@@ -177,31 +177,101 @@ pub(crate) fn scale_from_resize_drag(
     UiConfig::clamp_scale(snapped)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScaleProp {
+    None,
+    Layout,
+    FontSize,
+}
+
 /// Property names whose `px` lengths should scale proportionally with `effective_scale`.
 /// Border thicknesses (`border`, `border-top`, `border-left`, `border-bottom`, `box-shadow`,
 /// `outline`) are intentionally excluded so 1px/2px wrought hairlines stay razor-sharp at every zoom.
-fn should_scale_css_property(prop: &str) -> bool {
-    matches!(
-        prop.trim().to_ascii_lowercase().as_str(),
-        "font-size"
-            | "padding"
-            | "padding-top"
-            | "padding-right"
-            | "padding-bottom"
-            | "padding-left"
-            | "margin"
-            | "margin-top"
-            | "margin-right"
-            | "margin-bottom"
-            | "margin-left"
-            | "min-width"
-            | "min-height"
-            | "max-width"
-            | "max-height"
-            | "border-radius"
-            | "letter-spacing"
-            | "background-size"
-    )
+#[inline]
+fn classify_css_property(prop: &str) -> ScaleProp {
+    let p = prop.trim();
+    match p.len() {
+        6 if p.eq_ignore_ascii_case("margin") => ScaleProp::Layout,
+        7 if p.eq_ignore_ascii_case("padding") => ScaleProp::Layout,
+        9 => {
+            if p.eq_ignore_ascii_case("font-size") {
+                ScaleProp::FontSize
+            } else if p.eq_ignore_ascii_case("min-width") || p.eq_ignore_ascii_case("max-width") {
+                ScaleProp::Layout
+            } else {
+                ScaleProp::None
+            }
+        }
+        10 if p.eq_ignore_ascii_case("margin-top")
+            || p.eq_ignore_ascii_case("min-height")
+            || p.eq_ignore_ascii_case("max-height") =>
+        {
+            ScaleProp::Layout
+        }
+        11 if p.eq_ignore_ascii_case("padding-top") || p.eq_ignore_ascii_case("margin-left") => {
+            ScaleProp::Layout
+        }
+        12 if p.eq_ignore_ascii_case("padding-left") || p.eq_ignore_ascii_case("margin-right") => {
+            ScaleProp::Layout
+        }
+        13 if p.eq_ignore_ascii_case("padding-right")
+            || p.eq_ignore_ascii_case("margin-bottom")
+            || p.eq_ignore_ascii_case("border-radius") =>
+        {
+            ScaleProp::Layout
+        }
+        14 if p.eq_ignore_ascii_case("padding-bottom")
+            || p.eq_ignore_ascii_case("letter-spacing") =>
+        {
+            ScaleProp::Layout
+        }
+        15 if p.eq_ignore_ascii_case("background-size") => ScaleProp::Layout,
+        _ => ScaleProp::None,
+    }
+}
+
+/// Fast ASCII integer + optional `.1` decimal `px` formatter without invoking `core::fmt::float`.
+#[inline]
+fn push_scaled_px(scaled: f64, out: &mut String) {
+    let rounded = scaled.round();
+    let mut digits = [0u8; 20];
+    if (scaled - rounded).abs() < 0.05 {
+        let mut n = rounded as i64;
+        if n < 0 {
+            out.push('-');
+            n = -n;
+        }
+        push_u64(n as u64, &mut digits, out);
+        out.push_str("px");
+    } else {
+        let tenths_signed = (scaled * 10.0).round() as i64;
+        let abs_tenths = if tenths_signed < 0 {
+            out.push('-');
+            (-tenths_signed) as u64
+        } else {
+            tenths_signed as u64
+        };
+        push_u64(abs_tenths / 10, &mut digits, out);
+        out.push('.');
+        out.push((b'0' + (abs_tenths % 10) as u8) as char);
+        out.push_str("px");
+    }
+}
+
+#[inline]
+fn push_u64(mut n: u64, buf: &mut [u8; 20], out: &mut String) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut idx = buf.len();
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    // SAFETY: digits are pure ASCII.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[idx..]) });
 }
 
 /// Scales a CSS stylesheet's typographic and layout `px` values by `scale`.
@@ -215,7 +285,8 @@ pub(crate) fn scale_css_px(css: &str, scale: f64) -> String {
         return css.to_string();
     }
     let scale = scale.clamp(EFFECTIVE_SCALE_MIN, EFFECTIVE_SCALE_MAX);
-    let mut out = String::with_capacity(css.len() + 256);
+    // Reserve modest extra room for decimal expansion (e.g. `11px` -> `14.1px`) so `out` never reallocates.
+    let mut out = String::with_capacity(css.len() + (css.len() >> 4) + 256);
 
     let mut in_comment = false;
     for line in css.split_inclusive('\n') {
@@ -231,7 +302,9 @@ pub(crate) fn scale_css_px(css: &str, scale: f64) -> String {
             }
         }
         // Handle comments that open on this line (single-line or multi-line).
-        if let Some(cstart) = rest.find("/*") {
+        if rest.as_bytes().contains(&b'/')
+            && let Some(cstart) = rest.find("/*")
+        {
             let before = &rest[..cstart];
             scale_css_line_segment(before, scale, &mut out);
             let after_open = &rest[cstart..];
@@ -242,6 +315,8 @@ pub(crate) fn scale_css_px(css: &str, scale: f64) -> String {
                 out.push_str(after_open);
                 in_comment = true;
             }
+        } else if !rest.as_bytes().contains(&b':') {
+            out.push_str(rest);
         } else {
             scale_css_line_segment(rest, scale, &mut out);
         }
@@ -276,8 +351,9 @@ fn scale_css_line_segment(seg: &str, scale: f64, out: &mut String) {
             let val = &decl[colon + 1..];
             out.push_str(prop);
             out.push(':');
-            if should_scale_css_property(prop) {
-                scale_px_tokens_in_value(val, scale, prop.trim().eq_ignore_ascii_case("font-size"), out);
+            let kind = classify_css_property(prop);
+            if kind != ScaleProp::None && val.contains("px") {
+                scale_px_tokens_in_value(val, scale, kind == ScaleProp::FontSize, out);
             } else {
                 out.push_str(val);
             }
@@ -298,35 +374,51 @@ fn scale_px_tokens_in_value(val: &str, scale: f64, is_font_size: bool, out: &mut
     let bytes = val.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut copy_start = 0usize;
 
     while i < len {
         let b = bytes[i];
         // Start of a potential numeric `px` token: optional `-` followed by digit.
-        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'-';
+        let prev_ok = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'_'
+                && bytes[i - 1] != b'-');
         let is_num_start = prev_ok
             && (b.is_ascii_digit()
                 || (b == b'-' && i + 1 < len && bytes[i + 1].is_ascii_digit()));
         if is_num_start {
             let start = i;
-            if b == b'-' {
+            let neg = b == b'-';
+            if neg {
                 i += 1;
             }
+            let mut int_part: f64 = 0.0;
             while i < len && bytes[i].is_ascii_digit() {
+                int_part = int_part * 10.0 + (bytes[i] - b'0') as f64;
                 i += 1;
             }
+            let mut frac_part: f64 = 0.0;
             if i < len && bytes[i] == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
                 i += 1;
+                let mut div = 0.1_f64;
                 while i < len && bytes[i].is_ascii_digit() {
+                    frac_part += (bytes[i] - b'0') as f64 * div;
+                    div *= 0.1;
                     i += 1;
                 }
             }
-            let num_end = i;
             if i + 2 <= len
                 && bytes[i] == b'p'
                 && bytes[i + 1] == b'x'
                 && (i + 2 == len || !bytes[i + 2].is_ascii_alphanumeric())
-                && let Ok(num) = val[start..num_end].parse::<f64>()
             {
+                let mut num = int_part + frac_part;
+                if neg {
+                    num = -num;
+                }
+                if copy_start < start {
+                    out.push_str(&val[copy_start..start]);
+                }
                 let scaled = if num == 0.0 {
                     0.0
                 } else if !is_font_size && num.abs() <= 1.0 {
@@ -334,27 +426,19 @@ fn scale_px_tokens_in_value(val: &str, scale: f64, is_font_size: bool, out: &mut
                     num
                 } else {
                     let s = num * scale;
-                    if is_font_size {
-                        s.max(7.0)
-                    } else {
-                        s
-                    }
+                    if is_font_size { s.max(7.0) } else { s }
                 };
-                if (scaled - scaled.round()).abs() < 0.05 {
-                    out.push_str(&format!("{:.0}px", scaled.round()));
-                } else {
-                    out.push_str(&format!("{scaled:.1}px"));
-                }
+                push_scaled_px(scaled, out);
                 i += 2;
+                copy_start = i;
                 continue;
             }
-            out.push_str(&val[start..num_end]);
             continue;
         }
-        // Copy one UTF-8 char safely.
-        let ch = val[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
+    }
+    if copy_start < len {
+        out.push_str(&val[copy_start..]);
     }
 }
 

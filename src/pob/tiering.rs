@@ -1,8 +1,10 @@
+use crate::affix::contains_ascii_ci;
 use crate::pob::scoring::INF_SENTINEL;
 use crate::types::{
     AxisGrade, CharacterInfo, EncounterBench, ItemMeta, PotentialSummary, SkillDelta,
     SlotLeverage, StatDeltas, UpgradeTierReport,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 // Exact Path of Building 2 combat tables from `Data/Misc.lua` (levels 1..=100).
@@ -240,7 +242,7 @@ fn effective_ehp_log(d: &StatDeltas) -> f64 {
     }
 }
 
-fn collect_damage_vectors(d: &StatDeltas, is_new: bool) -> Vec<(&'static str, f64)> {
+fn collect_damage_vectors(d: &StatDeltas, is_new: bool) -> ([(&'static str, f64); 5], usize) {
     let (p, f, c, l, ch, ch_inf) = if is_new {
         (
             d.new_phys_max,
@@ -260,24 +262,27 @@ fn collect_damage_vectors(d: &StatDeltas, is_new: bool) -> Vec<(&'static str, f6
             d.old_chaos_max_hit_inf,
         )
     };
-    let mut vecs = Vec::with_capacity(5);
+    let mut vecs = [("", 0.0); 5];
+    let mut len = 0usize;
     for (name, val) in [("Phys", p), ("Fire", f), ("Cold", c), ("Light", l)] {
         if val.is_finite() && val > 0.0 && val < INF_SENTINEL {
-            vecs.push((name, val));
+            vecs[len] = (name, val);
+            len += 1;
         }
     }
     if !ch_inf && ch.is_finite() && ch > 0.0 && ch < INF_SENTINEL {
-        vecs.push(("Chaos", ch));
+        vecs[len] = ("Chaos", ch);
+        len += 1;
     }
-    vecs.sort_by(|a, b| a.1.total_cmp(&b.1));
-    vecs
+    vecs[..len].sort_by(|a, b| a.1.total_cmp(&b.1));
+    (vecs, len)
 }
 
 fn worst_and_second_max_hit(d: &StatDeltas, is_new: bool) -> (Option<(&'static str, f64)>, f64, f64) {
-    let vecs = collect_damage_vectors(d, is_new);
-    if !vecs.is_empty() {
+    let (vecs, len) = collect_damage_vectors(d, is_new);
+    if len > 0 {
         let worst = vecs[0];
-        let second = vecs.get(1).map(|v| v.1).unwrap_or(worst.1);
+        let second = if len > 1 { vecs[1].1 } else { worst.1 };
         return (Some(worst), worst.1, second);
     }
     let fallback = if is_new {
@@ -335,14 +340,23 @@ fn res_cap(val: f64) -> f64 {
 }
 
 struct ResistCheck {
-    broken_caps: Vec<(&'static str, f64, f64)>,
+    broken_caps: [(&'static str, f64, f64); 3],
+    broken_caps_len: usize,
     cap_penalty: f64,
     fix_bonus: f64,
     chaos_bonus: f64,
 }
 
+impl ResistCheck {
+    #[inline]
+    fn broken_slice(&self) -> &[(&'static str, f64, f64)] {
+        &self.broken_caps[..self.broken_caps_len]
+    }
+}
+
 fn evaluate_resist_cliffs(d: &StatDeltas) -> ResistCheck {
-    let mut broken_caps = Vec::new();
+    let mut broken_caps = [("", 0.0, 0.0); 3];
+    let mut broken_caps_len = 0usize;
     let mut cap_penalty = 0.0;
     let mut fix_bonus = 0.0;
 
@@ -374,7 +388,8 @@ fn evaluate_resist_cliffs(d: &StatDeltas) -> ResistCheck {
         if old_r >= old_cap && new_r < old_r && new_r < new_cap {
             let short = (new_cap - new_r).clamp(0.0, 40.0);
             cap_penalty += 8.0 + 0.35 * short;
-            broken_caps.push((name, new_r, new_cap));
+            broken_caps[broken_caps_len] = (name, new_r, new_cap);
+            broken_caps_len += 1;
         } else if old_r < old_cap && new_r > old_r {
             let gained = (new_r.min(new_cap) - old_r).clamp(0.0, 50.0);
             fix_bonus += 0.18 * gained;
@@ -393,6 +408,7 @@ fn evaluate_resist_cliffs(d: &StatDeltas) -> ResistCheck {
 
     ResistCheck {
         broken_caps,
+        broken_caps_len,
         cap_penalty,
         fix_bonus,
         chaos_bonus,
@@ -499,16 +515,32 @@ fn compute_slot_leverage_factor(
     });
 
     let median_lev = if slot_leverage_map.len() >= 6 {
-        let mut vals: Vec<f64> = slot_leverage_map
-            .values()
-            .map(|l| (0.6 * l.dps_share + 0.4 * l.max_hit_share.max(l.ehp_share)).clamp(0.18, 1.0))
-            .collect();
-        vals.sort_by(|a, b| a.total_cmp(b));
-        let mid = vals.len() / 2;
-        let med = if vals.len().is_multiple_of(2) {
-            0.5 * (vals[mid - 1] + vals[mid])
+        let n = slot_leverage_map.len();
+        let med = if n <= 24 {
+            let mut stack_vals = [0.0f64; 24];
+            for (dst, l) in stack_vals.iter_mut().zip(slot_leverage_map.values()) {
+                *dst = (0.6 * l.dps_share + 0.4 * l.max_hit_share.max(l.ehp_share)).clamp(0.18, 1.0);
+            }
+            let slice = &mut stack_vals[..n];
+            slice.sort_by(|a, b| a.total_cmp(b));
+            let mid = n / 2;
+            if n.is_multiple_of(2) {
+                0.5 * (slice[mid - 1] + slice[mid])
+            } else {
+                slice[mid]
+            }
         } else {
-            vals[mid]
+            let mut vals: Vec<f64> = slot_leverage_map
+                .values()
+                .map(|l| (0.6 * l.dps_share + 0.4 * l.max_hit_share.max(l.ehp_share)).clamp(0.18, 1.0))
+                .collect();
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let mid = vals.len() / 2;
+            if vals.len().is_multiple_of(2) {
+                0.5 * (vals[mid - 1] + vals[mid])
+            } else {
+                vals[mid]
+            }
         };
         med.clamp(0.22, 0.50)
     } else {
@@ -526,22 +558,33 @@ fn compute_slot_leverage_factor(
 }
 
 fn preset_axis_weights(preset: &str, baseline_slam_ratio: f64) -> (f64, f64, f64) {
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "speed" | "mapper" | "rf" => (0.55, 0.20, 0.25),
-        "dps" | "boss" | "glass" => (0.20, 0.60, 0.20),
-        "tank" | "hc" | "hardcore" => (0.15, 0.25, 0.60),
-        _ => {
-            // Adaptive balanced blend: fragile builds (r < 1.1) automatically lean Tank/Boss-survival;
-            // genuinely slam-safe builds lean Offense + Mapping.
-            if baseline_slam_ratio < 0.85 {
-                (0.22, 0.36, 0.42)
-            } else if baseline_slam_ratio < 1.10 {
-                (0.28, 0.36, 0.36)
-            } else if baseline_slam_ratio < 2.00 {
-                (0.36, 0.38, 0.26)
-            } else {
-                (0.42, 0.40, 0.18)
-            }
+    let p = preset.trim();
+    if p.eq_ignore_ascii_case("speed")
+        || p.eq_ignore_ascii_case("mapper")
+        || p.eq_ignore_ascii_case("rf")
+    {
+        (0.55, 0.20, 0.25)
+    } else if p.eq_ignore_ascii_case("dps")
+        || p.eq_ignore_ascii_case("boss")
+        || p.eq_ignore_ascii_case("glass")
+    {
+        (0.20, 0.60, 0.20)
+    } else if p.eq_ignore_ascii_case("tank")
+        || p.eq_ignore_ascii_case("hc")
+        || p.eq_ignore_ascii_case("hardcore")
+    {
+        (0.15, 0.25, 0.60)
+    } else {
+        // Adaptive balanced blend: fragile builds (r < 1.1) automatically lean Tank/Boss-survival;
+        // genuinely slam-safe builds lean Offense + Mapping.
+        if baseline_slam_ratio < 0.85 {
+            (0.22, 0.36, 0.42)
+        } else if baseline_slam_ratio < 1.10 {
+            (0.28, 0.36, 0.36)
+        } else if baseline_slam_ratio < 2.00 {
+            (0.36, 0.38, 0.26)
+        } else {
+            (0.42, 0.40, 0.18)
         }
     }
 }
@@ -595,22 +638,21 @@ fn short_tier_name(code: &str) -> &'static str {
     }
 }
 
-fn concise_potential_tag(label: &str) -> String {
-    let low = label.to_ascii_lowercase();
-    let has_q20 = low.contains("q20") || low.contains("20%");
-    let has_rune = low.contains("rune");
+fn concise_potential_tag(label: &str) -> Cow<'_, str> {
+    let has_q20 = contains_ascii_ci(label, "q20") || label.contains("20%");
+    let has_rune = contains_ascii_ci(label, "rune");
     if has_q20 && has_rune {
-        "Q20+Runes".to_string()
+        Cow::Borrowed("Q20+Runes")
     } else if has_q20 {
-        "Q20".to_string()
+        Cow::Borrowed("Q20")
     } else if has_rune {
-        "Runes".to_string()
+        Cow::Borrowed("Runes")
     } else {
         let trimmed = label.trim();
         if trimmed.is_empty() {
-            "Q20+Runes".to_string()
+            Cow::Borrowed("Q20+Runes")
         } else {
-            trimmed.to_string()
+            Cow::Borrowed(trimmed)
         }
     }
 }
@@ -657,7 +699,7 @@ fn hard_requirement_blocker(
     }
     if blockers
         .iter()
-        .any(|b| b.starts_with('!') && b.to_ascii_lowercase().contains("disables"))
+        .any(|b| b.starts_with('!') && contains_ascii_ci(b, "disables"))
     {
         return Some((true, "Disables main skill".to_string()));
     }
@@ -723,8 +765,15 @@ fn build_tradeoff_note(
             return Some("Upgrade, but overflows Spirit".to_string());
         }
         if !broken_caps.is_empty() {
-            let names: Vec<&str> = broken_caps.iter().map(|(n, _, _)| *n).collect();
-            return Some(format!("Upgrade, but uncaps {} res", names.join("/")));
+            let mut s = String::from("Upgrade, but uncaps ");
+            for (i, (n, _, _)) in broken_caps.iter().enumerate() {
+                if i > 0 {
+                    s.push('/');
+                }
+                s.push_str(n);
+            }
+            s.push_str(" res");
+            return Some(s);
         }
         if mana_warning {
             return Some("Upgrade, but breaks mana loop".to_string());
@@ -740,6 +789,14 @@ fn build_tradeoff_note(
     }
 
     None
+}
+
+#[inline]
+fn push_note<'a>(notes: &mut [Cow<'a, str>; 2], n: &mut usize, note: Cow<'a, str>) {
+    if *n < 2 {
+        notes[*n] = note;
+        *n += 1;
+    }
 }
 
 /// Evaluates an item swap across 3 real PoE 2 gameplay axes (Mapping, Bossing, Tankiness),
@@ -905,46 +962,65 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
             + mana_diag.mapping_pts,
     );
 
-    let mut map_notes: Vec<String> = Vec::new();
+    let mut map_notes: [Cow<'static, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
+    let mut map_n = 0usize;
     if mana_diag.warning {
-        map_notes.push(format!("Mana loop ({:+.0}/s)", mana_diag.new_net));
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("Mana loop ({:+.0}/s)", mana_diag.new_net)),
+        );
     } else if mana_diag.fixed_loop {
-        map_notes.push("Fixes mana loop".to_string());
+        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("Fixes mana loop"));
     }
     if crossed_one_shot {
-        map_notes.push("1-shot breakpoint".to_string());
+        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("1-shot breakpoint"));
     }
     if d.move_speed_pct.abs() >= 4.0 {
-        map_notes.push(format!("{:+.0}% MS", d.move_speed_pct));
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("{:+.0}% MS", d.move_speed_pct)),
+        );
     }
     if aoe_pts.abs() >= 1.5 {
-        map_notes.push(format!(
-            "{:+.0}% AoE",
-            d.new_aoe_mod - d.old_aoe_mod
-        ));
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("{:+.0}% AoE", d.new_aoe_mod - d.old_aoe_mod)),
+        );
     }
-    if map_notes.len() < 2 && dps_log.abs() >= 3.0 {
-        map_notes.push(format!("{:+.1}% Clear DPS", d.dps_pct));
+    if map_n < 2 && dps_log.abs() >= 3.0 {
+        push_note(
+            &mut map_notes,
+            &mut map_n,
+            Cow::Owned(format!("{:+.1}% Clear DPS", d.dps_pct)),
+        );
     }
-    if map_notes.len() < 2 && ehp_log.abs() >= 4.0 {
+    if map_n < 2 && ehp_log.abs() >= 4.0 {
         if d.new_ehp_inf && !d.old_ehp_inf {
-            map_notes.push("EHP → ∞".to_string());
+            push_note(&mut map_notes, &mut map_n, Cow::Borrowed("EHP → ∞"));
         } else if d.old_ehp_inf && !d.new_ehp_inf {
-            map_notes.push("EHP ∞ → finite".to_string());
+            push_note(&mut map_notes, &mut map_n, Cow::Borrowed("EHP ∞ → finite"));
         } else {
-            map_notes.push(format!("{:+.1}% EHP", d.ehp_pct));
+            push_note(
+                &mut map_notes,
+                &mut map_n,
+                Cow::Owned(format!("{:+.1}% EHP", d.ehp_pct)),
+            );
         }
     }
-    if map_notes.is_empty() {
-        map_notes.push("Minimal clear delta".to_string());
-    }
-    map_notes.truncate(2);
+    let map_summary = match map_n {
+        0 => "Minimal clear delta".to_string(),
+        1 => map_notes[0].clone().into_owned(),
+        _ => format!("{}, {}", map_notes[0], map_notes[1]),
+    };
     let (map_sym, map_grade) = axis_symbol_and_grade(map_score);
     let mapping = AxisGrade {
         score: map_score,
         grade: map_grade.to_string(),
         symbol: map_sym.to_string(),
-        summary: map_notes.join(", "),
+        summary: map_summary,
     };
 
     // -------------------------------------------------------------------------
@@ -1015,13 +1091,26 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
             + mana_diag.bossing_pts,
     );
 
-    let mut boss_notes: Vec<String> = Vec::new();
+    let mut boss_notes: [Cow<'static, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
+    let mut boss_n = 0usize;
     if surv_sigmoid_delta >= 4.0 && r_old < 1.0 && r_new >= 1.0 {
-        boss_notes.push(format!("Survives slam ({:.2}×→{:.2}×)", r_old, r_new));
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!("Survives slam ({:.2}×→{:.2}×)", r_old, r_new)),
+        );
     } else if surv_sigmoid_delta <= -4.0 && r_old >= 1.0 && r_new < 1.0 {
-        boss_notes.push(format!("One-shot risk ({:.2}×→{:.2}×)", r_old, r_new));
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!("One-shot risk ({:.2}×→{:.2}×)", r_old, r_new)),
+        );
     } else if surv_sigmoid_delta.abs() >= 3.0 {
-        boss_notes.push(format!("Slam {:.2}×→{:.2}×", r_old, r_new));
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!("Slam {:.2}×→{:.2}×", r_old, r_new)),
+        );
     }
     if dps_log.abs() >= 2.5 {
         let pct_show = if skills.len() > 1 && d.rotation_old_dps > 0.0 {
@@ -1029,36 +1118,45 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         } else {
             d.dps_pct
         };
-        boss_notes.push(format!("{:+.1}% ST DPS", pct_show));
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Owned(format!("{:+.1}% ST DPS", pct_show)),
+        );
     }
-    if boss_notes.len() < 2 && poise_pts.abs() >= 1.5 {
-        boss_notes.push(
-            if poise_pts > 0.0 {
+    if boss_n < 2 && poise_pts.abs() >= 1.5 {
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Borrowed(if poise_pts > 0.0 {
                 "Heavy Stun+"
             } else {
                 "Heavy Stun-"
-            }
-            .to_string(),
+            }),
         );
     }
-    if boss_notes.len() < 2 && recovery_pts.abs() >= 1.5 {
-        boss_notes.push(if recovery_pts > 0.0 {
-            "Recovery+"
-        } else {
-            "Recovery-"
-        }
-        .to_string());
+    if boss_n < 2 && recovery_pts.abs() >= 1.5 {
+        push_note(
+            &mut boss_notes,
+            &mut boss_n,
+            Cow::Borrowed(if recovery_pts > 0.0 {
+                "Recovery+"
+            } else {
+                "Recovery-"
+            }),
+        );
     }
-    if boss_notes.is_empty() {
-        boss_notes.push("Minimal boss delta".to_string());
-    }
-    boss_notes.truncate(2);
+    let boss_summary = match boss_n {
+        0 => "Minimal boss delta".to_string(),
+        1 => boss_notes[0].clone().into_owned(),
+        _ => format!("{}, {}", boss_notes[0], boss_notes[1]),
+    };
     let (boss_sym, boss_grade) = axis_symbol_and_grade(boss_score);
     let bossing = AxisGrade {
         score: boss_score,
         grade: boss_grade.to_string(),
         symbol: boss_sym.to_string(),
-        summary: boss_notes.join(", "),
+        summary: boss_summary,
     };
 
     // -------------------------------------------------------------------------
@@ -1098,13 +1196,21 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
             + ele_armour_pts,
     );
 
-    let weakest_vector = if !res_check.broken_caps.is_empty() {
-        if res_check.broken_caps.len() == 1 {
-            let (n, cur, cap) = res_check.broken_caps[0];
+    let broken_slice = res_check.broken_slice();
+    let weakest_vector = if !broken_slice.is_empty() {
+        if broken_slice.len() == 1 {
+            let (n, cur, cap) = broken_slice[0];
             format!("{n} Cap Broken ({cur:.0}%/{cap:.0}%)")
         } else {
-            let names: Vec<&str> = res_check.broken_caps.iter().map(|(n, _, _)| *n).collect();
-            format!("{} Cap Broken", names.join("/"))
+            let mut s = String::with_capacity(28);
+            for (i, (n, _, _)) in broken_slice.iter().enumerate() {
+                if i > 0 {
+                    s.push('/');
+                }
+                s.push_str(n);
+            }
+            s.push_str(" Cap Broken");
+            s
         }
     } else if spirit_overflow {
         format!("Spirit Overflow ({:.0})", d.new_spirit_unreserved)
@@ -1118,39 +1224,45 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         "Max Hit".to_string()
     };
 
-    let mut tank_notes: Vec<String> = Vec::new();
-    if !res_check.broken_caps.is_empty() {
-        tank_notes.push(weakest_vector.clone());
+    let mut tank_notes: [Cow<'_, str>; 2] = [Cow::Borrowed(""), Cow::Borrowed("")];
+    let mut tank_n = 0usize;
+    if !broken_slice.is_empty() {
+        tank_notes[tank_n] = Cow::Borrowed(weakest_vector.as_str());
+        tank_n += 1;
     } else if spirit_overflow {
-        tank_notes.push("Spirit overflow".to_string());
+        tank_notes[tank_n] = Cow::Borrowed("Spirit overflow");
+        tank_n += 1;
     }
-    if worst_log.abs() >= 3.0 {
+    if tank_n < 2 && worst_log.abs() >= 3.0 {
         let w_pct = if old_worst > 0.0 {
             (new_worst - old_worst) / old_worst * 100.0
         } else {
             0.0
         };
-        tank_notes.push(format!("{:+.1}% Max Hit", w_pct));
+        tank_notes[tank_n] = Cow::Owned(format!("{:+.1}% Max Hit", w_pct));
+        tank_n += 1;
     }
-    if tank_notes.len() < 2 && ehp_log.abs() >= 3.5 {
-        if d.new_ehp_inf && !d.old_ehp_inf {
-            tank_notes.push("EHP → ∞".to_string());
+    if tank_n < 2 && ehp_log.abs() >= 3.5 {
+        tank_notes[tank_n] = if d.new_ehp_inf && !d.old_ehp_inf {
+            Cow::Borrowed("EHP → ∞")
         } else if d.old_ehp_inf && !d.new_ehp_inf {
-            tank_notes.push("EHP ∞ → finite".to_string());
+            Cow::Borrowed("EHP ∞ → finite")
         } else {
-            tank_notes.push(format!("{:+.1}% EHP", d.ehp_pct));
-        }
+            Cow::Owned(format!("{:+.1}% EHP", d.ehp_pct))
+        };
+        tank_n += 1;
     }
-    if tank_notes.is_empty() {
-        tank_notes.push(archetype.clone());
-    }
-    tank_notes.truncate(2);
+    let tank_summary = match tank_n {
+        0 => archetype.clone(),
+        1 => tank_notes[0].clone().into_owned(),
+        _ => format!("{}, {}", tank_notes[0], tank_notes[1]),
+    };
     let (tank_sym, tank_grade) = axis_symbol_and_grade(tank_score);
     let tankiness = AxisGrade {
         score: tank_score,
         grade: tank_grade.to_string(),
         symbol: tank_sym.to_string(),
-        summary: tank_notes.join(", "),
+        summary: tank_summary,
     };
 
     // -------------------------------------------------------------------------
@@ -1184,7 +1296,7 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         &bossing,
         &tankiness,
         mana_diag.warning,
-        &res_check.broken_caps,
+        broken_slice,
         d.move_speed_pct,
         spirit_overflow,
         &tier_code,
@@ -1277,37 +1389,39 @@ pub fn format_axis_focus_pill(
         other if !other.trim().is_empty() => other.trim(),
         _ => return None,
     };
-    let keys: Vec<&str> = match focus.primary_axis.as_str() {
-        "Clear / AoE" => focus
-            .matched_clear_keys
-            .iter()
-            .take(2)
-            .map(String::as_str)
-            .collect(),
-        "Boss / Single-Target" => focus
-            .matched_boss_keys
-            .iter()
-            .take(2)
-            .map(String::as_str)
-            .collect(),
+    let mut keys = [""; 2];
+    let mut kn = 0usize;
+    match focus.primary_axis.as_str() {
+        "Clear / AoE" => {
+            for k in focus.matched_clear_keys.iter().take(2) {
+                keys[kn] = k.as_str();
+                kn += 1;
+            }
+        }
+        "Boss / Single-Target" => {
+            for k in focus.matched_boss_keys.iter().take(2) {
+                keys[kn] = k.as_str();
+                kn += 1;
+            }
+        }
         "Balanced" => {
-            let mut v = Vec::new();
             if let Some(c) = focus.matched_clear_keys.first() {
-                v.push(c.as_str());
+                keys[kn] = c.as_str();
+                kn += 1;
             }
             if let Some(b) = focus.matched_boss_keys.first()
-                && !v.contains(&b.as_str())
+                && (kn == 0 || keys[0] != b.as_str())
             {
-                v.push(b.as_str());
+                keys[kn] = b.as_str();
+                kn += 1;
             }
-            v
         }
-        _ => Vec::new(),
-    };
-    if keys.is_empty() {
-        Some(short_axis.to_string())
-    } else {
-        Some(format!("{short_axis} · {}", keys.join(", ")))
+        _ => {}
+    }
+    match kn {
+        0 => Some(short_axis.to_string()),
+        1 => Some(format!("{short_axis} · {}", keys[0])),
+        _ => Some(format!("{short_axis} · {}, {}", keys[0], keys[1])),
     }
 }
 

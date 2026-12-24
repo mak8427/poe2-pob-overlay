@@ -1,9 +1,11 @@
+use crate::affix::{ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci};
 use crate::pob::item_parse::{is_unidentified_item, parse_leading_f64};
 use crate::pob::scoring::stat;
 use crate::types::{
     CharacterInfo, ComparisonResult, ItemHeader, ItemMeta, ItemProps, SlotEvaluation, SyncInfo,
     WaystoneModRisk, WaystoneReport,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn parse_first_number(s: &str) -> f64 {
@@ -49,30 +51,31 @@ fn is_waystone_metadata_line(l: &str, header: &ItemHeader) -> bool {
     if l == header.name || l == header.base {
         return true;
     }
-    let low = l.to_lowercase();
-    matches!(
-        low.as_str(),
-        "corrupted" | "twice corrupted" | "mirrored" | "sanctified" | "unidentified" | "split"
-    ) || low.starts_with("item class:")
-        || low.starts_with("rarity:")
-        || low.starts_with("waystone tier:")
-        || low.starts_with("area level:")
-        || low.starts_with("item level:")
-        || low.starts_with("item rarity:")
-        || low.starts_with("item quantity:")
-        || low.starts_with("monster pack size:")
-        || low.starts_with("waystone drop chance:")
-        || low.starts_with("revives available:")
-        || low.starts_with("quality:")
-        || low.starts_with("note:")
-        || low.starts_with("can be used in a")
-        || low.starts_with("place in a map device")
+    l.eq_ignore_ascii_case("corrupted")
+        || l.eq_ignore_ascii_case("twice corrupted")
+        || l.eq_ignore_ascii_case("mirrored")
+        || l.eq_ignore_ascii_case("sanctified")
+        || l.eq_ignore_ascii_case("unidentified")
+        || l.eq_ignore_ascii_case("split")
+        || starts_with_ascii_ci(l, "item class:")
+        || starts_with_ascii_ci(l, "rarity:")
+        || starts_with_ascii_ci(l, "waystone tier:")
+        || starts_with_ascii_ci(l, "area level:")
+        || starts_with_ascii_ci(l, "item level:")
+        || starts_with_ascii_ci(l, "item rarity:")
+        || starts_with_ascii_ci(l, "item quantity:")
+        || starts_with_ascii_ci(l, "monster pack size:")
+        || starts_with_ascii_ci(l, "waystone drop chance:")
+        || starts_with_ascii_ci(l, "revives available:")
+        || starts_with_ascii_ci(l, "quality:")
+        || starts_with_ascii_ci(l, "note:")
+        || starts_with_ascii_ci(l, "can be used in a")
+        || starts_with_ascii_ci(l, "place in a map device")
 }
 
-fn strip_trailing_mod_tags(line: &str) -> String {
+fn strip_trailing_mod_tags(line: &str) -> &str {
     let mut s = line.trim();
     loop {
-        let low = s.to_ascii_lowercase();
         let mut stripped = false;
         for tag in [
             "(implicit)",
@@ -83,7 +86,7 @@ fn strip_trailing_mod_tags(line: &str) -> String {
             "(crafted)",
             "(augmented)",
         ] {
-            if low.ends_with(tag) {
+            if ends_with_ascii_ci(s, tag) {
                 s = s[..s.len() - tag.len()].trim_end();
                 stripped = true;
                 break;
@@ -93,10 +96,13 @@ fn strip_trailing_mod_tags(line: &str) -> String {
             break;
         }
     }
-    s.to_string()
+    s
 }
 
-fn strip_numeric_ranges(line: &str) -> String {
+fn strip_numeric_ranges(line: &str) -> Cow<'_, str> {
+    if !line.as_bytes().contains(&b'(') {
+        return Cow::Borrowed(line);
+    }
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -120,46 +126,104 @@ fn strip_numeric_ranges(line: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
+}
+
+#[derive(Clone, Copy)]
+struct WaystoneBuildStats {
+    has_stats: bool,
+    min_ele_overcap: f64,
+    chaos_res: f64,
+    armour: f64,
+    pdr: f64,
+    evasion: f64,
+    es: f64,
+    pool: f64,
+    life_regen: f64,
+    life_leech: f64,
+    es_regen: f64,
+    crit_dr: f64,
+    block: f64,
+}
+
+impl WaystoneBuildStats {
+    fn from_base_stats(base_stats: &HashMap<String, f64>) -> Self {
+        if base_stats.is_empty() {
+            return Self {
+                has_stats: false,
+                min_ele_overcap: 0.0,
+                chaos_res: 0.0,
+                armour: 0.0,
+                pdr: 0.0,
+                evasion: 0.0,
+                es: 0.0,
+                pool: 1.0,
+                life_regen: 0.0,
+                life_leech: 0.0,
+                es_regen: 0.0,
+                crit_dr: 0.0,
+                block: 0.0,
+            };
+        }
+        let fire_oc = stat(base_stats, "FireResistOverCap");
+        let cold_oc = stat(base_stats, "ColdResistOverCap");
+        let light_oc = stat(base_stats, "LightningResistOverCap");
+        let life = stat(base_stats, "Life");
+        let es = stat(base_stats, "EnergyShield");
+        Self {
+            has_stats: true,
+            min_ele_overcap: fire_oc.min(cold_oc).min(light_oc),
+            chaos_res: stat(base_stats, "ChaosResist"),
+            armour: stat(base_stats, "Armour"),
+            pdr: stat(base_stats, "PhysicalDamageReduction"),
+            evasion: stat(base_stats, "Evasion"),
+            es,
+            pool: (life + es).max(1.0),
+            life_regen: stat(base_stats, "LifeRegenRecovery"),
+            life_leech: stat(base_stats, "LifeLeechRateTotal"),
+            es_regen: stat(base_stats, "EnergyShieldRegenRecovery"),
+            crit_dr: stat(base_stats, "CritExtraDamageReduction"),
+            block: stat(base_stats, "EffectiveBlockChance").max(stat(base_stats, "BlockChance")),
+        }
+    }
 }
 
 fn classify_waystone_mod(
     mod_line: &str,
-    base_stats: &HashMap<String, f64>,
-    danger_mods: &[String],
+    bs: &WaystoneBuildStats,
+    danger_mods: &[(&str, String)],
+    m_buf: &mut String,
 ) -> WaystoneModRisk {
     let clean = strip_trailing_mod_tags(mod_line);
-    let m = strip_numeric_ranges(&clean).to_lowercase();
+    let stripped = strip_numeric_ranges(clean);
+    lowercase_into(&stripped, m_buf);
+    let m = m_buf.as_str();
 
     // 1. User-configured danger_mods always brick
-    for pat in danger_mods {
-        let p = pat.trim();
-        if !p.is_empty() && m.contains(&p.to_lowercase()) {
+    for (p, p_low) in danger_mods {
+        if m.contains(p_low.as_str()) {
             return WaystoneModRisk {
-                text: clean,
+                text: clean.to_string(),
                 severity: "brick".to_string(),
                 reason: format!("Matches danger_mods rule \"{p}\""),
             };
         }
     }
 
-    let has_stats = !base_stats.is_empty();
-    let fire_oc = stat(base_stats, "FireResistOverCap");
-    let cold_oc = stat(base_stats, "ColdResistOverCap");
-    let light_oc = stat(base_stats, "LightningResistOverCap");
-    let min_ele_overcap = fire_oc.min(cold_oc).min(light_oc);
-    let chaos_res = stat(base_stats, "ChaosResist");
-    let life = stat(base_stats, "Life");
-    let armour = stat(base_stats, "Armour");
-    let pdr = stat(base_stats, "PhysicalDamageReduction");
-    let evasion = stat(base_stats, "Evasion");
-    let es = stat(base_stats, "EnergyShield");
-    let pool = (life + es).max(1.0);
-    let life_regen = stat(base_stats, "LifeRegenRecovery");
-    let life_leech = stat(base_stats, "LifeLeechRateTotal");
-    let es_regen = stat(base_stats, "EnergyShieldRegenRecovery");
-    let crit_dr = stat(base_stats, "CritExtraDamageReduction");
-    let block = stat(base_stats, "EffectiveBlockChance").max(stat(base_stats, "BlockChance"));
+    let has_stats = bs.has_stats;
+    let min_ele_overcap = bs.min_ele_overcap;
+    let chaos_res = bs.chaos_res;
+    let armour = bs.armour;
+    let pdr = bs.pdr;
+    let evasion = bs.evasion;
+    let es = bs.es;
+    let pool = bs.pool;
+    let life_regen = bs.life_regen;
+    let life_leech = bs.life_leech;
+    let es_regen = bs.es_regen;
+    let crit_dr = bs.crit_dr;
+    let block = bs.block;
+    let clean = clean.to_string();
 
     // 2. Brick checks
     if !m.contains("monster")
@@ -168,7 +232,7 @@ fn classify_waystone_mod(
                 && m.contains("resistance")
                 && (m.contains('-') || m.contains("reduced") || m.contains("less"))))
     {
-        let val = parse_first_number(&m).abs();
+        let val = parse_first_number(m).abs();
         if val >= 8.0 {
             return WaystoneModRisk {
                 text: clean,
@@ -544,7 +608,20 @@ pub fn evaluate_waystone(
     let mut item_rarity_pct = 0i64;
     let mut pack_size_pct = 0i64;
     let mut waystone_drop_pct = 0i64;
-    let mut mods = Vec::new();
+    let bs = WaystoneBuildStats::from_base_stats(base_stats);
+    let danger_prepared: Vec<(&str, String)> = danger_mods
+        .iter()
+        .filter_map(|pat| {
+            let p = pat.trim();
+            if p.is_empty() {
+                None
+            } else {
+                Some((p, p.to_lowercase()))
+            }
+        })
+        .collect();
+    let mut m_buf = String::with_capacity(96);
+    let mut mods = Vec::with_capacity(8);
 
     for raw in raw_text.lines() {
         let l = raw.trim();
@@ -581,7 +658,7 @@ pub fn evaluate_waystone(
         if is_waystone_metadata_line(l, header) {
             continue;
         }
-        mods.push(classify_waystone_mod(l, base_stats, danger_mods));
+        mods.push(classify_waystone_mod(l, &bs, &danger_prepared, &mut m_buf));
     }
 
     if tier == 0 {

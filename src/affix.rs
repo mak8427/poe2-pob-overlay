@@ -1,5 +1,83 @@
-use crate::types::{GuideItemMatch, ItemMeta, RankedAffix, RawMod};
+use crate::types::{GuideItemMatch, ItemMeta, RankedAffix};
 use std::collections::HashMap;
+
+#[inline]
+pub(crate) fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix_lower.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_lower.as_bytes()))
+}
+
+#[inline]
+pub(crate) fn ends_with_ascii_ci(haystack: &str, suffix_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix_lower.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    let h = haystack.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let n = needle_lower.as_bytes();
+    let h = haystack.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if n.len() > h.len() {
+        return None;
+    }
+    let first = n[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn lowercase_into(src: &str, dst: &mut String) {
+    dst.clear();
+    if src.is_ascii() {
+        dst.push_str(src);
+        dst.make_ascii_lowercase();
+    } else {
+        for ch in src.chars() {
+            for lc in ch.to_lowercase() {
+                dst.push(lc);
+            }
+        }
+    }
+}
 
 /// Parses the first number (with optional leading `-`) from `s` without heap allocation.
 fn first_number(s: &str) -> f64 {
@@ -42,52 +120,48 @@ pub fn is_property_line(line: &str) -> bool {
     if l.is_empty() || l.starts_with("---") || l.starts_with("{ ") {
         return true;
     }
-    let low = l.to_lowercase();
-    if matches!(
-        low.as_str(),
-        "corrupted"
-            | "twice corrupted"
-            | "mirrored"
-            | "unidentified"
-            | "sanctified"
-            | "desecrated prefix"
-            | "desecrated suffix"
-            | "split"
-            | "synthesised"
-            | "relic"
-    ) {
+    if l.eq_ignore_ascii_case("corrupted")
+        || l.eq_ignore_ascii_case("twice corrupted")
+        || l.eq_ignore_ascii_case("mirrored")
+        || l.eq_ignore_ascii_case("unidentified")
+        || l.eq_ignore_ascii_case("sanctified")
+        || l.eq_ignore_ascii_case("desecrated prefix")
+        || l.eq_ignore_ascii_case("desecrated suffix")
+        || l.eq_ignore_ascii_case("split")
+        || l.eq_ignore_ascii_case("synthesised")
+        || l.eq_ignore_ascii_case("relic")
+    {
         return true;
     }
-    if low.ends_with(':')
-        || low.starts_with("requires ")
-        || low.starts_with("requires:")
-        || low.starts_with("requirements")
-        || low.starts_with("item level")
-        || low.starts_with("item class")
-        || low.starts_with("rarity:")
-        || low.starts_with("sockets:")
-        || low.starts_with("note:")
-        || low.starts_with("limited to:")
-        || low.starts_with("quality:")
-        || low.starts_with("catalyst:")
-        || low.starts_with("charm slots:")
-        || low.starts_with("radius:")
-        || low.starts_with("place into an allocated")
-        || low.starts_with("right click to")
+    if l.ends_with(':')
+        || starts_with_ascii_ci(l, "requires ")
+        || starts_with_ascii_ci(l, "requires:")
+        || starts_with_ascii_ci(l, "requirements")
+        || starts_with_ascii_ci(l, "item level")
+        || starts_with_ascii_ci(l, "item class")
+        || starts_with_ascii_ci(l, "rarity:")
+        || starts_with_ascii_ci(l, "sockets:")
+        || starts_with_ascii_ci(l, "note:")
+        || starts_with_ascii_ci(l, "limited to:")
+        || starts_with_ascii_ci(l, "quality:")
+        || starts_with_ascii_ci(l, "catalyst:")
+        || starts_with_ascii_ci(l, "charm slots:")
+        || starts_with_ascii_ci(l, "radius:")
+        || starts_with_ascii_ci(l, "place into an allocated")
+        || starts_with_ascii_ci(l, "right click to")
     {
         return true;
     }
     if let Some((key, val)) = l.split_once(':') {
         let key_t = key.trim();
-        let kl = key_t.to_lowercase();
         // Genuine modifier prefixes with colons
-        if kl.starts_with("grants")
-            || kl.starts_with("allocates")
-            || kl.starts_with("bonded")
-            || kl.starts_with("weapon set")
-            || kl.starts_with("while ")
-            || kl.starts_with("on ")
-            || kl.starts_with("when ")
+        if starts_with_ascii_ci(key_t, "grants")
+            || starts_with_ascii_ci(key_t, "allocates")
+            || starts_with_ascii_ci(key_t, "bonded")
+            || starts_with_ascii_ci(key_t, "weapon set")
+            || starts_with_ascii_ci(key_t, "while ")
+            || starts_with_ascii_ci(key_t, "on ")
+            || starts_with_ascii_ci(key_t, "when ")
         {
             return false;
         }
@@ -242,68 +316,84 @@ struct AdvancedModInfo {
 }
 
 /// Strips `Alt+Ctrl+C` range annotations like `45(40-49)` -> `45` and trailing `(fractured)` / `(implicit)`,
-/// returning `(cleaned_lowercase_line, average_roll_pct)`.
+/// returning `(cleaned_lowercase_line, average_roll_pct)` in a single pass with minimal allocation.
 fn strip_ranges_and_compute_roll(line: &str) -> (String, Option<u8>) {
-    let mut cleaned = String::with_capacity(line.len());
+    let mut norm = String::with_capacity(line.len());
     let mut pct_sum = 0.0f64;
     let mut pct_count = 0u32;
 
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0;
+    let mut pending_space = false;
 
     while i < len {
-        if bytes[i] == b'(' {
-            // Find matching ')'
-            if let Some(rel_end) = line[i + 1..].find(')') {
-                let inner = &line[i + 1..i + 1 + rel_end];
-                // Check if inner is a range like "40-49" or "-10--5" or "1.2-2.4"
-                if let Some((lo_s, hi_s)) = split_numeric_range(inner) {
-                    if let (Ok(lo), Ok(hi)) = (lo_s.parse::<f64>(), hi_s.parse::<f64>()) {
-                        // Extract the rolled value right before '(' from `cleaned`
-                        if let Some(val) = trailing_number(&cleaned) {
-                            if (hi - lo).abs() > f64::EPSILON {
-                                let pct = ((val - lo) / (hi - lo) * 100.0).clamp(0.0, 100.0);
-                                pct_sum += pct;
-                                pct_count += 1;
-                            } else {
-                                pct_sum += 100.0;
-                                pct_count += 1;
-                            }
+        if bytes[i] == b'('
+            && let Some(rel_end) = line[i + 1..].find(')')
+        {
+            let inner = &line[i + 1..i + 1 + rel_end];
+            if let Some((lo_s, hi_s)) = split_numeric_range(inner) {
+                if let (Ok(lo), Ok(hi)) = (lo_s.parse::<f64>(), hi_s.parse::<f64>()) {
+                    if let Some(val) = trailing_number(&norm) {
+                        if (hi - lo).abs() > f64::EPSILON {
+                            let pct = ((val - lo) / (hi - lo) * 100.0).clamp(0.0, 100.0);
+                            pct_sum += pct;
+                            pct_count += 1;
+                        } else {
+                            pct_sum += 100.0;
+                            pct_count += 1;
                         }
-                        i += rel_end + 2;
-                        continue;
                     }
-                } else if inner.parse::<f64>().is_ok() {
-                    // Fixed value annotation like `12(12)` -> strip `(12)`
-                    i += rel_end + 2;
-                    continue;
-                } else if matches!(
-                    inner.to_lowercase().as_str(),
-                    "implicit"
-                        | "fractured"
-                        | "crafted"
-                        | "enchant"
-                        | "rune"
-                        | "desecrated"
-                        | "augmented"
-                        | "unscalable"
-                ) {
                     i += rel_end + 2;
                     continue;
                 }
+            } else if inner.parse::<f64>().is_ok()
+                || inner.eq_ignore_ascii_case("implicit")
+                || inner.eq_ignore_ascii_case("fractured")
+                || inner.eq_ignore_ascii_case("crafted")
+                || inner.eq_ignore_ascii_case("enchant")
+                || inner.eq_ignore_ascii_case("rune")
+                || inner.eq_ignore_ascii_case("desecrated")
+                || inner.eq_ignore_ascii_case("augmented")
+                || inner.eq_ignore_ascii_case("unscalable")
+            {
+                i += rel_end + 2;
+                continue;
             }
         }
-        let ch = line[i..].chars().next().unwrap();
-        cleaned.push(ch);
-        i += ch.len_utf8();
+        let b = bytes[i];
+        if b < 128 {
+            if b.is_ascii_whitespace() {
+                if !norm.is_empty() {
+                    pending_space = true;
+                }
+            } else {
+                if pending_space {
+                    norm.push(' ');
+                    pending_space = false;
+                }
+                norm.push(b.to_ascii_lowercase() as char);
+            }
+            i += 1;
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                if !norm.is_empty() {
+                    pending_space = true;
+                }
+            } else {
+                if pending_space {
+                    norm.push(' ');
+                    pending_space = false;
+                }
+                for lc in ch.to_lowercase() {
+                    norm.push(lc);
+                }
+            }
+            i += ch.len_utf8();
+        }
     }
 
-    let norm = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
     let roll_pct = if pct_count > 0 {
         Some((pct_sum / pct_count as f64).round().clamp(0.0, 100.0) as u8)
     } else {
@@ -383,21 +473,20 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, AdvancedModIn
             continue;
         }
         if l.starts_with('{') && l.ends_with('}') {
-            let low = l.to_lowercase();
-            cur_prefix = if low.contains("prefix modifier") {
+            cur_prefix = if contains_ascii_ci(l, "prefix modifier") {
                 Some(true)
-            } else if low.contains("suffix modifier") {
+            } else if contains_ascii_ci(l, "suffix modifier") {
                 Some(false)
             } else {
                 None
             };
-            cur_tier = low.split_once("(tier:").and_then(|(_, rest)| {
-                let num_str: String = rest
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                num_str.parse::<u8>().ok()
+            cur_tier = find_ascii_ci(l, "(tier:").and_then(|pos| {
+                let rest = l[pos + 6..].trim_start();
+                let end = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                rest[..end].parse::<u8>().ok()
             });
             continue;
         }
@@ -420,9 +509,14 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, AdvancedModIn
     map
 }
 
-fn normalize_lookup_key(line: &str) -> String {
+fn normalize_lookup_key_into(line: &str, out: &mut String) {
+    out.clear();
+    if !line.contains('(') && !line.contains("  ") && !line.contains('\t') {
+        lowercase_into(line, out);
+        return;
+    }
     let (norm, _) = strip_ranges_and_compute_roll(line);
-    norm
+    out.push_str(&norm);
 }
 
 /// Counts `{ Prefix Modifier ... }` and `{ Suffix Modifier ... }` header blocks in
@@ -437,11 +531,10 @@ fn count_advanced_modifier_blocks(candidate_raw: &str) -> Option<(u8, u8)> {
     for raw_line in candidate_raw.lines() {
         let l = raw_line.trim();
         if l.starts_with('{') && l.ends_with('}') {
-            let low = l.to_lowercase();
-            if low.contains("prefix modifier") {
+            if contains_ascii_ci(l, "prefix modifier") {
                 pre = pre.saturating_add(1);
                 found_any = true;
-            } else if low.contains("suffix modifier") {
+            } else if contains_ascii_ci(l, "suffix modifier") {
                 suf = suf.saturating_add(1);
                 found_any = true;
             }
@@ -460,7 +553,7 @@ pub fn count_open_affixes(
     candidate_raw: &str,
 ) -> (Option<u8>, Option<u8>) {
     let cap: u8 = if rarity.eq_ignore_ascii_case("rare") {
-        if item_type.to_lowercase().contains("jewel") {
+        if contains_ascii_ci(item_type, "jewel") {
             2
         } else {
             3
@@ -477,14 +570,15 @@ pub fn count_open_affixes(
 
     let mut pre: u8 = 0;
     let mut suf: u8 = 0;
+    let mut low_buf = String::new();
     for af in ranked {
         match af.affix_type.as_str() {
             "PRE" => pre = pre.saturating_add(1),
             "SUF" => suf = suf.saturating_add(1),
             "FRAC" | "CRAFT" => {
                 // Fractured/crafted affixes still occupy a prefix or suffix slot!
-                let low = af.text.to_lowercase();
-                match classify_affix_type("explicit", &low) {
+                lowercase_into(&af.text, &mut low_buf);
+                match classify_affix_type("explicit", &low_buf) {
                     "PRE" => pre = pre.saturating_add(1),
                     "SUF" => suf = suf.saturating_add(1),
                     _ => return (None, None),
@@ -525,26 +619,28 @@ pub fn rank_item_affixes(
     guide_match: Option<&GuideItemMatch>,
     candidate_raw: &str,
 ) -> Vec<RankedAffix> {
-    let item_type_low = item_meta.item_type.to_lowercase();
+    let itype = item_meta.item_type.as_str();
     let is_weapon = slot.starts_with("Weapon 1")
-        || item_type_low.contains("mace")
-        || item_type_low.contains("axe")
-        || item_type_low.contains("sword")
-        || item_type_low.contains("bow")
-        || item_type_low.contains("crossbow")
-        || item_type_low.contains("wand")
-        || item_type_low.contains("staff")
-        || item_type_low.contains("spear")
-        || item_type_low.contains("quarterstaff")
-        || item_type_low.contains("flail")
-        || item_type_low.contains("dagger")
-        || item_type_low.contains("claw")
-        || item_type_low.contains("sceptre")
-        || item_type_low.contains("talisman");
+        || contains_ascii_ci(itype, "mace")
+        || contains_ascii_ci(itype, "axe")
+        || contains_ascii_ci(itype, "sword")
+        || contains_ascii_ci(itype, "bow")
+        || contains_ascii_ci(itype, "crossbow")
+        || contains_ascii_ci(itype, "wand")
+        || contains_ascii_ci(itype, "staff")
+        || contains_ascii_ci(itype, "spear")
+        || contains_ascii_ci(itype, "quarterstaff")
+        || contains_ascii_ci(itype, "flail")
+        || contains_ascii_ci(itype, "dagger")
+        || contains_ascii_ci(itype, "claw")
+        || contains_ascii_ci(itype, "sceptre")
+        || contains_ascii_ci(itype, "talisman");
     let is_shield = slot.starts_with("Weapon 2")
-        && (item_type_low.contains("shield")
-            || item_type_low.contains("buckler")
+        && (contains_ascii_ci(itype, "shield")
+            || contains_ascii_ci(itype, "buckler")
             || item_meta.props.block_chance > 0.0);
+    let is_caster_offhand = slot.starts_with("Weapon 2")
+        && (contains_ascii_ci(itype, "focus") || contains_ascii_ci(itype, "foci"));
     let is_boots = slot == "Boots";
     let is_gloves = slot == "Gloves";
     let is_amulet = slot == "Amulet";
@@ -565,55 +661,52 @@ pub fn rank_item_affixes(
     let light_cap = stat_pos_or(base_stats, "LightningResistMax", 75.0);
 
     let is_pinned = |key: &str| pinned_stats.iter().any(|p| p.eq_ignore_ascii_case(key));
-    let guide_matched_low: Vec<String> = guide_match
-        .map(|gm| {
-            gm.matched_affixes
-                .iter()
-                .map(|ga| ga.to_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
+    let guide_matched: &[String] = guide_match
+        .map(|gm| gm.matched_affixes.as_slice())
+        .unwrap_or(&[]);
 
     let adv_info = parse_advanced_mod_info(candidate_raw);
 
-    let raw_list: Vec<RawMod> = if !item_meta.props.raw_mods.is_empty() {
-        item_meta.props.raw_mods.clone()
+    let use_raw_mods = !item_meta.props.raw_mods.is_empty();
+    let total_mods = if use_raw_mods {
+        item_meta.props.raw_mods.len()
     } else {
-        item_meta
-            .props
-            .mods
-            .iter()
-            .map(|l| RawMod {
-                line: l.clone(),
-                kind: "explicit".to_string(),
-            })
-            .collect()
+        item_meta.props.mods.len()
     };
 
-    let mut ranked = Vec::with_capacity(raw_list.len());
+    let mut ranked = Vec::with_capacity(total_mods);
+    let mut m_buf = String::with_capacity(64);
+    let mut lookup_buf = String::new();
 
-    for raw in raw_list {
-        let line = raw.line.trim().to_string();
-        if is_property_line(&line) {
+    for idx in 0..total_mods {
+        let (raw_line, raw_kind): (&str, &str) = if use_raw_mods {
+            let rm = &item_meta.props.raw_mods[idx];
+            (rm.line.as_str(), rm.kind.as_str())
+        } else {
+            (item_meta.props.mods[idx].as_str(), "explicit")
+        };
+        let line_trimmed = raw_line.trim();
+        if is_property_line(line_trimmed) {
             continue;
         }
-        let m = line.to_lowercase();
-        let val = first_number(&line);
+        lowercase_into(line_trimmed, &mut m_buf);
+        let m = m_buf.as_str();
+        let val = first_number(line_trimmed);
         let adv = if adv_info.is_empty() {
             None
         } else {
-            let lookup_key = normalize_lookup_key(&line);
-            adv_info.get(&lookup_key)
+            normalize_lookup_key_into(line_trimmed, &mut lookup_buf);
+            adv_info.get(&lookup_buf)
         };
 
-        let affix_type = if raw.kind == "explicit" {
+        let affix_type_str: &'static str = if raw_kind == "explicit" {
             match adv.and_then(|a| a.is_prefix) {
-                Some(true) => "PRE".to_string(),
-                Some(false) => "SUF".to_string(),
-                None => classify_affix_type(&raw.kind, &m).to_string(),
+                Some(true) => "PRE",
+                Some(false) => "SUF",
+                None => classify_affix_type(raw_kind, m),
             }
         } else {
-            classify_affix_type(&raw.kind, &m).to_string()
+            classify_affix_type(raw_kind, m)
         };
         let mod_tier = adv.and_then(|a| a.mod_tier);
         let roll_pct = adv.and_then(|a| a.roll_pct);
@@ -643,16 +736,16 @@ pub fn rank_item_affixes(
             + usize::from(grants_light_res)
             + usize::from(grants_chaos_res);
         let is_dual_res = !grants_all_ele_res && resist_elem_count >= 2;
-        let downside = is_downside_mod(&m);
-        let mut tag = String::new();
+        let downside = is_downside_mod(m);
+        let mut tag: &'static str = "";
         let mut score: i32;
 
         if downside {
             score = 15;
-            tag = "Downside".into();
+            tag = "Downside";
         } else if m.contains("level of all") {
             score = 96;
-            tag = "Chase".into();
+            tag = "Chase";
         } else if m.contains("movement speed") {
             score = if is_boots {
                 if val >= 20.0 { 98 } else { 92 }
@@ -660,27 +753,27 @@ pub fn rank_item_affixes(
                 86
             };
             if is_boots {
-                tag = "Mandatory".into();
+                tag = "Mandatory";
             }
         } else if m.contains("armour") && m.contains("elemental") && !is_armour_break {
             score = 94;
-            tag = "Chase".into();
+            tag = "Chase";
         } else if m.contains("spirit") && !m.contains("spirit reservation") {
             score = if is_body || is_amulet {
                 if val >= 30.0 { 95 } else { 86 }
             } else {
                 88
             };
-            tag = "Core".into();
+            tag = "Core";
         } else if m.contains("spirit reservation") {
             score = 84;
-            tag = "Core".into();
+            tag = "Core";
         } else if m.contains("charm slot") && is_belt {
             score = 94;
-            tag = "Chase".into();
+            tag = "Chase";
         } else if m.contains("increased physical damage") && is_weapon {
             score = if val >= 80.0 { 96 } else { 88 };
-            tag = "Weapon Core".into();
+            tag = "Weapon Core";
         } else if m.contains("increased spell damage")
             || m.contains("increased elemental damage")
             || m.contains("increased fire damage")
@@ -688,24 +781,22 @@ pub fn rank_item_affixes(
             || m.contains("increased lightning damage")
             || m.contains("increased chaos damage")
         {
-            let is_caster_offhand = slot.starts_with("Weapon 2")
-                && (item_type_low.contains("focus") || item_type_low.contains("foci"));
             if is_weapon || is_caster_offhand {
                 score = if val >= 60.0 { 92 } else { 85 };
-                tag = "Weapon Core".into();
+                tag = "Weapon Core";
             } else if is_ring || is_amulet || is_gloves {
                 score = if val >= 25.0 { 84 } else { 78 };
-                tag = "DPS Core".into();
+                tag = "DPS Core";
             } else {
                 score = 74;
             }
         } else if m.contains("adds ") && m.contains("damage") {
             if is_weapon {
                 score = 93;
-                tag = "Weapon Core".into();
+                tag = "Weapon Core";
             } else if is_gloves || is_ring {
                 score = 86;
-                tag = "DPS Core".into();
+                tag = "DPS Core";
             } else {
                 score = 78;
             }
@@ -723,7 +814,7 @@ pub fn rank_item_affixes(
             } else {
                 76
             };
-            tag = "Core".into();
+            tag = "Core";
         } else if m.contains("maximum energy shield")
             || m.contains("to energy shield")
             || m.contains("increased energy shield")
@@ -738,7 +829,7 @@ pub fn rank_item_affixes(
         } else if m.contains("block") {
             score = if is_shield { 93 } else { 82 };
             if is_shield {
-                tag = "Shield Core".into();
+                tag = "Shield Core";
             }
         } else if (m.contains("increased armour") || m.contains("to armour")) && !is_armour_break {
             score = if is_shield {
@@ -749,7 +840,7 @@ pub fn rank_item_affixes(
                 70
             };
             if is_shield {
-                tag = "Shield Core".into();
+                tag = "Shield Core";
             }
         } else if m.contains("increased evasion") || m.contains("to evasion") {
             score = if is_body || is_helm || is_boots {
@@ -759,7 +850,7 @@ pub fn rank_item_affixes(
             };
         } else if grants_all_ele_res {
             score = 92;
-            tag = "Res Core".into();
+            tag = "Res Core";
         } else if is_dual_res {
             score = if is_ring || is_belt || is_boots || is_body {
                 86
@@ -775,12 +866,12 @@ pub fn rank_item_affixes(
                 let effective_gain = val * (total_uncapped as f64);
                 score = (score + if effective_gain >= 25.0 { 12 } else { 7 }).min(98);
                 tag = if uncapped_ele_count > 0 {
-                    "Fixes Res".into()
+                    "Fixes Res"
                 } else {
-                    "Fixes Chaos".into()
+                    "Fixes Chaos"
                 };
             } else {
-                tag = "Res Core".into();
+                tag = "Res Core";
             }
         } else if grants_fire_res || grants_cold_res || grants_light_res {
             score = if is_ring || is_belt || is_boots || is_body {
@@ -795,7 +886,7 @@ pub fn rank_item_affixes(
                     || (grants_light_res && light_res < light_cap));
             if uncapped {
                 score += if val >= 25.0 { 12 } else { 7 };
-                tag = "Fixes Res".into();
+                tag = "Fixes Res";
             }
         } else if grants_chaos_res {
             score = if has_base_stats && chaos_res < 0.0 {
@@ -804,7 +895,7 @@ pub fn rank_item_affixes(
                 78
             };
             if has_base_stats && chaos_res < 0.0 {
-                tag = "Fixes Chaos".into();
+                tag = "Fixes Chaos";
             }
         } else if m.contains("attack speed") || m.contains("cast speed") {
             score = if is_weapon || is_gloves {
@@ -814,7 +905,7 @@ pub fn rank_item_affixes(
             } else {
                 75
             };
-            tag = "DPS Core".into();
+            tag = "DPS Core";
         } else if m.contains("critical") {
             score = if is_weapon || is_amulet {
                 86
@@ -830,7 +921,7 @@ pub fn rank_item_affixes(
         } else if m.contains("accuracy") {
             if hit_chance > 0.0 && hit_chance < 88.0 {
                 score = 86;
-                tag = "Fixes Hit".into();
+                tag = "Fixes Hit";
             } else {
                 score = 54;
             }
@@ -859,7 +950,7 @@ pub fn rank_item_affixes(
         } else if is_unique_item {
             // Unique-exclusive special mechanics deserve Unique Orange!
             score = 93;
-            tag = "Unique".into();
+            tag = "Unique";
         } else {
             score = 50;
         }
@@ -882,35 +973,36 @@ pub fn rank_item_affixes(
             {
                 score = (score + 18).min(99);
                 if tag.is_empty() {
-                    tag = "Pinned".into();
+                    tag = "Pinned";
                 }
             }
 
             // 3. Active Guide slot-goal boost
-            if !guide_matched_low.is_empty() {
+            if !guide_matched.is_empty() {
                 let is_ele_res_mod =
                     grants_all_ele_res || grants_fire_res || grants_cold_res || grants_light_res;
-                let hits_guide = guide_matched_low.iter().any(|gl| {
-                    (gl.contains("life") && m.contains("maximum life"))
-                        || (gl.contains("armour") && m.contains("armour") && !is_armour_break)
-                        || (gl.contains("block") && m.contains("block") && !is_block_recovery)
-                        || (gl.contains("movement") && m.contains("movement speed"))
-                        || (gl.contains("fire") && grants_fire_res)
-                        || (gl.contains("cold") && grants_cold_res)
-                        || (gl.contains("lightning") && grants_light_res)
-                        || (gl.contains("elemental res") && is_ele_res_mod)
-                        || (gl.contains("chaos") && grants_chaos_res)
-                        || (gl.contains("spirit") && m.contains("spirit"))
-                        || (gl.contains("attack speed") && m.contains("attack speed"))
-                        || (gl.contains("skill") && m.contains("level of all"))
-                        || (gl.contains("physical") && m.contains("physical damage"))
-                        || (gl.contains("strength") && m.contains("strength"))
-                        || (gl.contains("light radius") && m.contains("light radius"))
+                let hits_guide = guide_matched.iter().any(|ga| {
+                    let g = ga.as_str();
+                    (contains_ascii_ci(g, "life") && m.contains("maximum life"))
+                        || (contains_ascii_ci(g, "armour") && m.contains("armour") && !is_armour_break)
+                        || (contains_ascii_ci(g, "block") && m.contains("block") && !is_block_recovery)
+                        || (contains_ascii_ci(g, "movement") && m.contains("movement speed"))
+                        || (contains_ascii_ci(g, "fire") && grants_fire_res)
+                        || (contains_ascii_ci(g, "cold") && grants_cold_res)
+                        || (contains_ascii_ci(g, "lightning") && grants_light_res)
+                        || (contains_ascii_ci(g, "elemental res") && is_ele_res_mod)
+                        || (contains_ascii_ci(g, "chaos") && grants_chaos_res)
+                        || (contains_ascii_ci(g, "spirit") && m.contains("spirit"))
+                        || (contains_ascii_ci(g, "attack speed") && m.contains("attack speed"))
+                        || (contains_ascii_ci(g, "skill") && m.contains("level of all"))
+                        || (contains_ascii_ci(g, "physical") && m.contains("physical damage"))
+                        || (contains_ascii_ci(g, "strength") && m.contains("strength"))
+                        || (contains_ascii_ci(g, "light radius") && m.contains("light radius"))
                 });
                 if hits_guide {
                     score = (score + 10).min(99);
                     if tag.is_empty() || tag == "Core" {
-                        tag = "Guide".into();
+                        tag = "Guide";
                     }
                 }
             }
@@ -928,11 +1020,11 @@ pub fn rank_item_affixes(
         };
 
         ranked.push(RankedAffix {
-            text: line,
-            affix_type,
+            text: line_trimmed.to_string(),
+            affix_type: affix_type_str.to_string(),
             tier: tier.to_string(),
             priority: score,
-            tag,
+            tag: tag.to_string(),
             mod_tier,
             roll_pct,
         });
@@ -961,6 +1053,7 @@ pub fn rank_item_affixes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::RawMod;
     use crate::types::ItemProps;
 
     #[test]

@@ -6,9 +6,10 @@ pub mod tiering;
 pub mod waystone;
 
 pub use item_parse::{is_poe_item, normalize_item_potential_for_level, parse_item_header};
+#[allow(unused_imports)]
 pub use scoring::render_markdown;
 
-use crate::affix::{count_open_affixes, is_property_line, rank_item_affixes};
+use crate::affix::{contains_ascii_ci, count_open_affixes, is_property_line, rank_item_affixes};
 use crate::config::{AppConfig, BuildProfile, ScoringWeights, config_path, state_dir};
 use crate::guide::{
     BuildSnapshotLite, FetchedGuide, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta,
@@ -37,14 +38,6 @@ use waystone::{build_waystone_comparison, evaluate_waystone};
 const COMPARE_CACHE_CAP: usize = 512;
 const BATCH_CHUNK_SIZE: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct CompareCacheKey {
-    loaded_path: PathBuf,
-    loaded_mtime: SystemTime,
-    stage_override: Option<usize>,
-    item_text: String,
-}
-
 pub struct PobEngine {
     pub config: AppConfig,
     config_mtime: Option<SystemTime>,
@@ -56,11 +49,12 @@ pub struct PobEngine {
     pub(crate) bridge_lua: PathBuf,
     pub(crate) luajit: String,
     pub(crate) zlib_path: String,
-    state_writer: mpsc::Sender<(String, String)>,
+    state_writer: mpsc::Sender<Arc<ComparisonResult>>,
     pub(crate) child: Option<Child>,
     pub(crate) stdin: Option<ChildStdin>,
     pub(crate) stdout_rx: Option<mpsc::Receiver<std::io::Result<String>>>,
     pub(crate) stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    pub(crate) rpc_write_buf: Vec<u8>,
     pub(crate) in_rpc_recovery: bool,
     pub(crate) next_id: u64,
     pub(crate) loaded_path: Option<PathBuf>,
@@ -82,8 +76,9 @@ pub struct PobEngine {
     guide_gem_meta: HashMap<String, ResolvedGemMeta>,
     stage_override: Option<usize>,
     cached_guide_progress: Option<GuideProgress>,
-    // O(1) comparison LRU cache (key -> (monotonic tick, Arc<ComparisonResult>))
-    pub(crate) compare_cache: HashMap<CompareCacheKey, (u64, Arc<ComparisonResult>)>,
+    // O(1) zero-alloc comparison LRU cache (item_text -> (monotonic tick, Arc<ComparisonResult>))
+    pub(crate) cache_stamp: Option<(PathBuf, SystemTime, Option<usize>)>,
+    pub(crate) compare_cache: HashMap<String, (u64, Arc<ComparisonResult>)>,
     cache_tick: u64,
     // Sync state
     resolved_char_name: Option<String>,
@@ -124,6 +119,7 @@ impl PobEngine {
             stdin: None,
             stdout_rx: None,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
+            rpc_write_buf: Vec::with_capacity(2048),
             in_rpc_recovery: false,
             next_id: 1,
             loaded_path: None,
@@ -143,6 +139,7 @@ impl PobEngine {
             guide_gem_meta: HashMap::new(),
             stage_override: None,
             cached_guide_progress: None,
+            cache_stamp: None,
             compare_cache: HashMap::with_capacity(COMPARE_CACHE_CAP),
             cache_tick: 0,
             resolved_char_name: None,
@@ -247,19 +244,44 @@ impl PobEngine {
         self.last_sync_status = format!("Sync failed: {err}");
     }
 
-    fn cache_get(&mut self, key: &CompareCacheKey) -> Option<Arc<ComparisonResult>> {
+    fn cache_stamp_matches(&self, xml_path: &Path, mtime: SystemTime) -> bool {
+        matches!(
+            &self.cache_stamp,
+            Some((p, mt, st)) if p == xml_path && *mt == mtime && *st == self.stage_override
+        )
+    }
+
+    fn cache_get(
+        &mut self,
+        xml_path: &Path,
+        mtime: SystemTime,
+        item_text: &str,
+    ) -> Option<Arc<ComparisonResult>> {
+        if !self.cache_stamp_matches(xml_path, mtime) {
+            return None;
+        }
         self.cache_tick = self.cache_tick.wrapping_add(1);
         let tick = self.cache_tick;
-        if let Some(entry) = self.compare_cache.get_mut(key) {
+        if let Some(entry) = self.compare_cache.get_mut(item_text) {
             entry.0 = tick;
             return Some(Arc::clone(&entry.1));
         }
         None
     }
 
-    fn cache_insert(&mut self, key: CompareCacheKey, res: ComparisonResult) {
+    fn cache_insert(
+        &mut self,
+        xml_path: &Path,
+        mtime: SystemTime,
+        item_text: String,
+        res: Arc<ComparisonResult>,
+    ) {
+        if !self.cache_stamp_matches(xml_path, mtime) {
+            self.compare_cache.clear();
+            self.cache_stamp = Some((xml_path.to_path_buf(), mtime, self.stage_override));
+        }
         if self.compare_cache.len() >= COMPARE_CACHE_CAP
-            && !self.compare_cache.contains_key(&key)
+            && !self.compare_cache.contains_key(&item_text)
             && let Some(oldest_key) = self
                 .compare_cache
                 .iter()
@@ -269,15 +291,11 @@ impl PobEngine {
             self.compare_cache.remove(&oldest_key);
         }
         self.cache_tick = self.cache_tick.wrapping_add(1);
-        self.compare_cache
-            .insert(key, (self.cache_tick, Arc::new(res)));
+        self.compare_cache.insert(item_text, (self.cache_tick, res));
     }
 
-    fn persist_comparison(&self, result: &ComparisonResult) {
-        if let Ok(json_str) = serde_json::to_string(result) {
-            let md_str = render_markdown(result);
-            let _ = self.state_writer.send((json_str, md_str));
-        }
+    fn persist_comparison(&self, result: Arc<ComparisonResult>) {
+        let _ = self.state_writer.send(result);
     }
 
     fn refresh_snapshot(&mut self) -> Result<()> {
@@ -564,11 +582,20 @@ impl PobEngine {
         })
     }
 
-    pub fn ensure_build_fresh(&mut self) -> Result<(PathBuf, bool)> {
+    fn ensure_build_fresh_in_place(&mut self) -> Result<bool> {
         self.reload_config_if_changed();
 
         // Fast path: if watched build directories haven't changed (within 2s) and loaded_path
-        // still exists, skip recursive directory walking and just stat `loaded_path`.
+        // still exists, skip recursive directory walking and just stat `loaded_path` without cloning.
+        if self.build_dirs_unchanged()
+            && let Some(ref lp) = self.loaded_path
+            && let Ok(md) = fs::metadata(lp)
+            && let Ok(mtime) = md.modified()
+            && self.loaded_mtime == Some(mtime)
+        {
+            return Ok(false);
+        }
+
         let xml_path = if let Some(ref lp) = self.loaded_path {
             if lp.exists() && self.build_dirs_unchanged() {
                 lp.clone()
@@ -605,13 +632,23 @@ impl PobEngine {
                 self.resolved_char_name = None;
                 self.stage_override = None;
             }
-            self.loaded_path = Some(xml_path.clone());
+            self.loaded_path = Some(xml_path);
             self.loaded_mtime = Some(mtime);
+            self.cache_stamp = None;
             self.compare_cache.clear();
             self.refresh_snapshot()?;
             self.sync_local_or_cached_guide();
         }
-        Ok((xml_path, needs_reload))
+        Ok(needs_reload)
+    }
+
+    pub fn ensure_build_fresh(&mut self) -> Result<(PathBuf, bool)> {
+        let reloaded = self.ensure_build_fresh_in_place()?;
+        let xml_path = self
+            .loaded_path
+            .clone()
+            .with_context(|| format!("No saved PoB 2 build (.xml) found in {:?}", self.builds_dir))?;
+        Ok((xml_path, reloaded))
     }
 
     fn resolve_guide_metadata_for(&mut self, parsed: &ParsedGuide) {
@@ -836,6 +873,7 @@ impl PobEngine {
             {
                 self.resolve_guide_metadata_for(&parsed);
                 self.rebuild_guide_progress_cache();
+                self.compare_cache.clear();
             }
             return;
         }
@@ -1158,7 +1196,7 @@ impl PobEngine {
         let archetype_report = self.current_archetype_report();
 
         let mut results: Vec<Option<ComparisonResult>> = vec![None; items.len()];
-        let mut uncached: Vec<(usize, String, Option<CompareCacheKey>)> = Vec::new();
+        let mut uncached: Vec<(usize, String)> = Vec::new();
 
         for (idx, raw) in items.iter().enumerate() {
             if is_unidentified_item(raw) {
@@ -1169,7 +1207,7 @@ impl PobEngine {
                 continue;
             }
             let header = parse_item_header(raw);
-            if header.item_class.to_lowercase().contains("waystone") {
+            if contains_ascii_ci(&header.item_class, "waystone") {
                 let t0 = Instant::now();
                 let report = evaluate_waystone(
                     raw,
@@ -1208,23 +1246,20 @@ impl PobEngine {
                 raw.clone()
             };
 
-            let cache_key = loaded_mtime.map(|mt| CompareCacheKey {
-                loaded_path: xml_path.clone(),
-                loaded_mtime: mt,
-                stage_override: self.stage_override,
-                item_text: eval_text.clone(),
-            });
-
-            if let Some(ref key) = cache_key
-                && let Some(arc_res) = self.cache_get(key)
+            if let Some(mt) = loaded_mtime
+                && let Some(arc_res) = self.cache_get(&xml_path, mt, &eval_text)
             {
                 let mut cached = (*arc_res).clone();
                 cached.reloaded_build = false;
                 cached.elapsed_ms = 0.0;
                 cached.timestamp = now_epoch_f64();
                 cached.sync_info = sync_info.clone();
-                cached.guide_progress = guide_progress.clone();
-                cached.archetype_report = archetype_report.clone();
+                if cached.guide_progress.is_none() && guide_progress.is_some() {
+                    cached.guide_progress = guide_progress.clone();
+                }
+                if cached.archetype_report.is_none() && archetype_report.is_some() {
+                    cached.archetype_report = archetype_report.clone();
+                }
                 if cached.item_demand.is_none() {
                     cached.item_demand = Some(
                         archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(raw),
@@ -1234,7 +1269,7 @@ impl PobEngine {
                 continue;
             }
 
-            uncached.push((idx, eval_text, cache_key));
+            uncached.push((idx, eval_text));
         }
 
         let mut use_batch_rpc = true;
@@ -1246,7 +1281,7 @@ impl PobEngine {
             let mut fallback_sequential = !use_batch_rpc;
 
             if use_batch_rpc {
-                let texts: Vec<&str> = chunk.iter().map(|(_, t, _)| t.as_str()).collect();
+                let texts: Vec<&str> = chunk.iter().map(|(_, t)| t.as_str()).collect();
                 match self.rpc(
                     "compare_batch_raw",
                     json!({
@@ -1271,9 +1306,7 @@ impl PobEngine {
                                 / (chunk.len().max(1) as f64))
                                 .round()
                                 / 10.0;
-                            for ((orig_idx, eval_text, cache_key), raw_entry) in
-                                chunk.iter().zip(arr.iter())
-                            {
+                            for ((orig_idx, eval_text), raw_entry) in chunk.iter().zip(arr.iter()) {
                                 if raw_entry.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                                     let emsg = raw_entry
                                         .get("error")
@@ -1297,8 +1330,13 @@ impl PobEngine {
                                     per_item_ms,
                                 ) {
                                     Ok(res) => {
-                                        if let Some(key) = cache_key.clone() {
-                                            self.cache_insert(key, res.clone());
+                                        if let Some(mt) = loaded_mtime {
+                                            self.cache_insert(
+                                                &xml_path,
+                                                mt,
+                                                eval_text.clone(),
+                                                Arc::new(res.clone()),
+                                            );
                                         }
                                         results[*orig_idx] = Some(res);
                                     }
@@ -1312,7 +1350,7 @@ impl PobEngine {
                         } else {
                             let emsg =
                                 "compare_batch_raw returned unexpected result count".to_string();
-                            for (orig_idx, _, _) in chunk {
+                            for (orig_idx, _) in chunk {
                                 results[*orig_idx] = Some(
                                     self.make_error_result(&items[*orig_idx], emsg.clone()),
                                 );
@@ -1325,7 +1363,7 @@ impl PobEngine {
                             use_batch_rpc = false;
                             fallback_sequential = true;
                         } else {
-                            for (orig_idx, _, _) in chunk {
+                            for (orig_idx, _) in chunk {
                                 results[*orig_idx] = Some(
                                     self.make_error_result(&items[*orig_idx], emsg.clone()),
                                 );
@@ -1336,7 +1374,7 @@ impl PobEngine {
             }
 
             if fallback_sequential {
-                for (orig_idx, eval_text, cache_key) in chunk {
+                for (orig_idx, eval_text) in chunk {
                     if cancel_check() {
                         break;
                     }
@@ -1360,8 +1398,13 @@ impl PobEngine {
                                 elapsed_ms,
                             ) {
                                 Ok(res) => {
-                                    if let Some(key) = cache_key.clone() {
-                                        self.cache_insert(key, res.clone());
+                                    if let Some(mt) = loaded_mtime {
+                                        self.cache_insert(
+                                            &xml_path,
+                                            mt,
+                                            eval_text.clone(),
+                                            Arc::new(res.clone()),
+                                        );
                                     }
                                     results[*orig_idx] = Some(res);
                                 }
@@ -1423,11 +1466,16 @@ impl PobEngine {
             ));
         }
 
-        let header = parse_item_header(item_text);
-
         // Instant pure-Rust Waystone Risk Scanner (< 1 ms, zero LuaJIT calls)
-        if header.item_class.to_lowercase().contains("waystone") {
-            let _ = self.ensure_build_fresh();
+        if let Some(first_line) = item_text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            && first_line.starts_with("Item Class:")
+            && contains_ascii_ci(first_line, "waystone")
+        {
+            let header = parse_item_header(item_text);
+            let _ = self.ensure_build_fresh_in_place();
             let report = evaluate_waystone(
                 item_text,
                 &header,
@@ -1458,50 +1506,72 @@ impl PobEngine {
             );
             result.archetype_report = self.current_archetype_report();
             if persist_state {
-                self.persist_comparison(&result);
+                self.persist_comparison(Arc::new(result.clone()));
             }
             return Ok(result);
         }
 
-        let (xml_path, reloaded) = self.ensure_build_fresh()?;
-        let cache_key = self.loaded_mtime.map(|mt| CompareCacheKey {
-            loaded_path: xml_path.clone(),
-            loaded_mtime: mt,
-            stage_override: self.stage_override,
-            item_text: item_text.to_string(),
-        });
+        let reloaded = self.ensure_build_fresh_in_place()?;
+        let loaded_mtime = self.loaded_mtime;
 
-        // O(1) LRU cache check
-        if let Some(ref key) = cache_key
-            && let Some(arc_cached) = self.cache_get(key)
-        {
-            let mut cached = (*arc_cached).clone();
-            cached.reloaded_build = false;
-            cached.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
-            cached.timestamp = now_epoch_f64();
-            cached.sync_info = self.sync_info();
-            cached.guide_progress = self.current_guide_progress();
-            cached.archetype_report = self.current_archetype_report();
-            if cached.item_demand.is_none() {
-                cached.item_demand = Some(
-                    archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(item_text),
-                );
+        // O(1) zero-allocation LRU cache check
+        if let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime) {
+            let stamp_ok = self.cache_stamp_matches(lp, mt);
+            if stamp_ok {
+                self.cache_tick = self.cache_tick.wrapping_add(1);
+                let tick = self.cache_tick;
+                if let Some(entry) = self.compare_cache.get_mut(item_text) {
+                    entry.0 = tick;
+                    let arc_cached = Arc::clone(&entry.1);
+                    let mut cached = (*arc_cached).clone();
+                    cached.reloaded_build = false;
+                    cached.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+                    cached.timestamp = now_epoch_f64();
+                    cached.sync_info = self.sync_info();
+                    if cached.guide_progress.is_none() && self.cached_guide_progress.is_some() {
+                        cached.guide_progress = self.current_guide_progress();
+                    }
+                    if cached.archetype_report.is_none() && self.cached_archetype_report.is_some() {
+                        cached.archetype_report = self.current_archetype_report();
+                    }
+                    let mut mutated = false;
+                    if cached.item_demand.is_none() {
+                        cached.item_demand = Some(
+                            archetypes::BuildArchetypeAtlas::embedded()
+                                .match_clipboard_item(item_text),
+                        );
+                        mutated = true;
+                    }
+                    // Still attach potential if single-item compare requested it and cached entry came from batch
+                    if compute_potential
+                        && cached.slots.iter().any(|s| s.potential.is_none())
+                        && self.attach_item_potentials(
+                            item_text,
+                            Some(cached.item_meta.props.rune_count),
+                            &mut cached.slots,
+                        )
+                    {
+                        mutated = true;
+                    }
+                    if mutated {
+                        let updated_arc = Arc::new(cached.clone());
+                        if let Some(xml_path) = self.loaded_path.clone() {
+                            self.cache_insert(
+                                &xml_path,
+                                mt,
+                                item_text.to_string(),
+                                Arc::clone(&updated_arc),
+                            );
+                        }
+                        if persist_state {
+                            self.persist_comparison(updated_arc);
+                        }
+                    } else if persist_state {
+                        self.persist_comparison(arc_cached);
+                    }
+                    return Ok(cached);
+                }
             }
-            // Still attach potential if single-item compare requested it and cached entry came from batch
-            if compute_potential
-                && cached.slots.iter().any(|s| s.potential.is_none())
-                && self.attach_item_potentials(
-                    item_text,
-                    Some(cached.item_meta.props.rune_count),
-                    &mut cached.slots,
-                )
-            {
-                self.cache_insert(key.clone(), cached.clone());
-            }
-            if persist_state {
-                self.persist_comparison(&cached);
-            }
-            return Ok(cached);
         }
 
         let profile = self.active_profile();
@@ -1519,6 +1589,7 @@ impl PobEngine {
             json!({ "text": item_text, "fields": STAT_FIELDS }),
         )?;
 
+        let xml_path = self.loaded_path.clone().unwrap_or_default();
         let build_file = xml_path.to_string_lossy().to_string();
         let build_name = self.active_build_name();
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
@@ -1542,12 +1613,14 @@ impl PobEngine {
             result.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
         }
 
-        if let Some(key) = cache_key {
-            self.cache_insert(key, result.clone());
-        }
-
-        if persist_state {
-            self.persist_comparison(&result);
+        if loaded_mtime.is_some() || persist_state {
+            let arc = Arc::new(result.clone());
+            if let Some(mt) = loaded_mtime {
+                self.cache_insert(&xml_path, mt, item_text.to_string(), Arc::clone(&arc));
+            }
+            if persist_state {
+                self.persist_comparison(arc);
+            }
         }
 
         Ok(result)
@@ -1555,7 +1628,8 @@ impl PobEngine {
 
     /// Evaluates the Q20 + Iron Rune normalized potential of `item_text` once and attaches it to
     /// every matching compatible slot in `slots` (zero extra Lua calls across multi-slot items).
-    /// Cached in `compare_cache` via `compare_inner(..., false, false)` (no disk I/O, no recursion).
+    /// Uses `potentialMode: true, skipBaseStats: true` on Lua and skips unused guide/affix/archetype
+    /// analysis in Rust while producing bit-for-bit identical `PotentialSummary` & `potential_tier_label`.
     fn attach_item_potentials(
         &mut self,
         item_text: &str,
@@ -1568,29 +1642,196 @@ impl PobEngine {
         else {
             return false;
         };
-        let Ok(pot_res) = self.compare_inner(&norm_text, false, false) else {
+
+        // Fast path: if norm_text is already cached (e.g. from Trade Page Ranker batch Q20), reuse it!
+        if let (Some(lp), Some(mt)) = (self.loaded_path.clone(), self.loaded_mtime)
+            && let Some(arc_pot) = self.cache_get(&lp, mt, &norm_text)
+        {
+            return apply_potential_from_slots(
+                &arc_pot.slots,
+                arc_pot.item_meta.props.armour,
+                arc_pot.item_meta.props.phys_dps,
+                &label,
+                slots,
+            );
+        }
+
+        let Ok((pot_slots, armour_new, phys_dps_new)) = self.compare_potential_light(&norm_text)
+        else {
             return false;
         };
-        let mut attached = false;
-        for slot_mut in slots.iter_mut() {
-            if let Some(pot_slot) = pot_res.slots.iter().find(|s| s.slot == slot_mut.slot) {
-                slot_mut.potential = Some(PotentialSummary {
-                    label: label.clone(),
-                    dps_pct: pot_slot.deltas.dps_pct,
-                    ehp_pct: pot_slot.deltas.ehp_pct,
-                    armour_new: pot_res.item_meta.props.armour,
-                    phys_dps_new: pot_res.item_meta.props.phys_dps,
-                });
-                if let (Some(base_tr), Some(pot_tr)) =
-                    (slot_mut.tier_report.as_mut(), pot_slot.tier_report.as_ref())
-                {
-                    base_tr.potential_tier_label =
-                        tiering::compute_potential_tier_label(base_tr, pot_tr, &label);
-                }
-                attached = true;
-            }
+        apply_potential_from_slots(&pot_slots, armour_new, phys_dps_new, &label, slots)
+    }
+
+    fn compare_potential_light(
+        &mut self,
+        norm_text: &str,
+    ) -> Result<(Vec<SlotEvaluation>, f64, f64)> {
+        let skip_base = !self.last_base_stats.is_empty();
+        let raw = self.rpc(
+            "compare_item_raw",
+            json!({
+                "text": norm_text,
+                "fields": STAT_FIELDS,
+                "potentialMode": true,
+                "skipBaseStats": skip_base,
+            }),
+        )?;
+
+        let owned_base_stats = raw
+            .get("baseStats")
+            .filter(|v| v.is_object())
+            .map(f64_map)
+            .filter(|m| !m.is_empty());
+        let base_stats: &HashMap<String, f64> = owned_base_stats
+            .as_ref()
+            .unwrap_or(&self.last_base_stats);
+
+        let ip = raw.get("itemProps").unwrap_or(&Value::Null);
+        let armour_new = ip.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let phys_dps_new = ip.get("pDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+        let item_meta = ItemMeta {
+            item_name: raw
+                .get("itemName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            base_name: raw
+                .get("baseName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            item_type: raw
+                .get("itemType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            rarity: raw
+                .get("rarity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            req_level: raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_str: raw.get("reqStr").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_dex: raw.get("reqDex").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_int: raw.get("reqInt").and_then(|v| v.as_i64()).unwrap_or(0),
+            props: ItemProps {
+                armour: armour_new,
+                phys_dps: phys_dps_new,
+                ..Default::default()
+            },
+        };
+
+        let comps = raw
+            .get("comparisons")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if comps.is_empty() {
+            return Err(anyhow!("no compatible equipment slot found"));
         }
-        attached
+
+        let profile = self.active_profile();
+        let weights = profile.effective_weights();
+        let mut pot_slots = Vec::with_capacity(comps.len());
+
+        for comp in comps {
+            let simulated_socket = comp
+                .get("simulatedSocket")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let slot_name = if simulated_socket {
+                "Jewel Socket (Preview)".to_string()
+            } else {
+                comp.get("slot")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Slot")
+                    .to_string()
+            };
+            let equipped_name = comp
+                .get("equippedItemName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(empty)")
+                .to_string();
+            let new_stats = f64_map(comp.get("newStats").unwrap_or(&Value::Null));
+            let skills = parse_comp_skills(comp);
+
+            let comp_base_stats_owned = comp
+                .get("baseStats")
+                .filter(|v| v.is_object())
+                .map(f64_map)
+                .filter(|m| !m.is_empty());
+            let slot_base_stats: &HashMap<String, f64> =
+                comp_base_stats_owned.as_ref().unwrap_or(base_stats);
+
+            let slot_req_str = comp
+                .get("reqStr")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_str);
+            let slot_req_dex = comp
+                .get("reqDex")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_dex);
+            let slot_req_int = comp
+                .get("reqInt")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(item_meta.req_int);
+            let slot_meta_owned;
+            let slot_meta = if slot_req_str != item_meta.req_str
+                || slot_req_dex != item_meta.req_dex
+                || slot_req_int != item_meta.req_int
+            {
+                slot_meta_owned = ItemMeta {
+                    req_str: slot_req_str,
+                    req_dex: slot_req_dex,
+                    req_int: slot_req_int,
+                    ..item_meta.clone()
+                };
+                &slot_meta_owned
+            } else {
+                &item_meta
+            };
+
+            let mut eval = evaluate_slot(
+                &self.character,
+                slot_meta,
+                &weights,
+                None,
+                Vec::new(),
+                slot_name,
+                equipped_name,
+                None,
+                slot_base_stats,
+                new_stats,
+                skills,
+            );
+            eval.simulated_socket = simulated_socket;
+            if simulated_socket {
+                eval.blockers.insert(
+                    0,
+                    "No Jewel socket allocated on passive tree yet — simulated for 1 socket"
+                        .to_string(),
+                );
+            }
+            eval.tier_report = Some(tiering::evaluate_upgrade_tier_with_stats(
+                &self.character,
+                slot_meta,
+                &eval.slot,
+                &eval.deltas,
+                &eval.skills,
+                &eval.blockers,
+                None,
+                &profile.preset,
+                Some(&self.encounter_bench),
+                &self.slot_leverage,
+                Some(slot_base_stats),
+                Some(&eval.new_stats),
+            ));
+            pot_slots.push(eval);
+        }
+
+        Ok((pot_slots, armour_new, phys_dps_new))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1621,8 +1862,12 @@ impl PobEngine {
         };
 
         let ip = raw.get("itemProps").unwrap_or(&Value::Null);
-        let mut raw_mods = Vec::new();
-        let mut flat_mods = Vec::new();
+        let mods_len = ip
+            .get("mods")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let mut raw_mods = Vec::with_capacity(mods_len);
+        let mut flat_mods = Vec::with_capacity(mods_len);
         let mut rune_mod_count = 0i64;
         if let Some(arr) = ip.get("mods").and_then(|v| v.as_array()) {
             for x in arr {
@@ -1747,13 +1992,12 @@ impl PobEngine {
         let comps = raw
             .get("comparisons")
             .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         // Deduplicate guide_match and ranked_affixes across symmetric slots (e.g. Ring 1 & Ring 2)
         let mut guide_match_cache: HashMap<String, Option<GuideItemMatch>> = HashMap::new();
         let mut affix_cache: HashMap<String, Vec<RankedAffix>> = HashMap::new();
-        let item_type_low = item_meta.item_type.to_lowercase();
 
         // Pure-Rust cross-build meta demand & per-slot archetype focus (< 0.1 ms, zero Lua calls)
         let atlas = archetypes::BuildArchetypeAtlas::embedded();
@@ -1794,10 +2038,10 @@ impl PobEngine {
                 }
                 Some(v) if v.is_null() => None,
                 _ => {
-                    if slot_name == "Weapon 1" && is_two_hand_type(&item_type_low) {
+                    if slot_name == "Weapon 1" && is_two_hand_type(&item_meta.item_type) {
                         if let Some((oh_name, oh_type)) = self.equipped_items.get("Weapon 2") {
-                            let bow_quiver = item_type_low.contains("bow")
-                                && !item_type_low.contains("crossbow")
+                            let bow_quiver = contains_ascii_ci(&item_meta.item_type, "bow")
+                                && !contains_ascii_ci(&item_meta.item_type, "crossbow")
                                 && oh_type.eq_ignore_ascii_case("quiver");
                             if !oh_name.is_empty() && !bow_quiver {
                                 Some(oh_name.clone())
@@ -1813,102 +2057,7 @@ impl PobEngine {
                 }
             };
 
-            let mut skills = Vec::new();
-            if let Some(arr) = comp.get("skills").and_then(|v| v.as_array()) {
-                for sk in arr {
-                    let base_dps = sk.get("baseDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let new_dps = sk.get("newDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let delta = new_dps - base_dps;
-                    let pct = if base_dps > 0.0 {
-                        delta / base_dps * 100.0
-                    } else if new_dps > 0.0 {
-                        100.0
-                    } else {
-                        0.0
-                    };
-                    skills.push(SkillDelta {
-                        index: sk.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
-                        name: sk
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Skill")
-                            .to_string(),
-                        is_main: sk.get("isMain").and_then(|v| v.as_bool()).unwrap_or(false),
-                        include_in_full_dps: sk
-                            .get("includeInFullDPS")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        base_dps,
-                        new_dps,
-                        dps_delta: delta,
-                        dps_pct: pct,
-                        base_avg_hit: sk.get("baseAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        new_avg_hit: sk.get("newAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        base_ignite_dps: sk
-                            .get("baseIgniteDps")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        new_ignite_dps: sk
-                            .get("newIgniteDps")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        base_bleed_dps: sk
-                            .get("baseBleedDps")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        new_bleed_dps: sk
-                            .get("newBleedDps")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        base_poison_dps: sk
-                            .get("basePoisonDps")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        new_poison_dps: sk
-                            .get("newPoisonDps")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        base_dot_dps: sk.get("baseDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        new_dot_dps: sk.get("newDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        base_speed: sk.get("baseSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        new_speed: sk.get("newSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        base_hit_chance: sk
-                            .get("baseHitChance")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        new_hit_chance: sk
-                            .get("newHitChance")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        base_crit_chance: sk
-                            .get("baseCritChance")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        new_crit_chance: sk
-                            .get("newCritChance")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        base_crit_multi: sk
-                            .get("baseCritMulti")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        new_crit_multi: sk
-                            .get("newCritMulti")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        base_mana_cost: sk
-                            .get("baseManaCost")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        new_mana_cost: sk
-                            .get("newManaCost")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0),
-                        base_aoe_mod: sk.get("baseAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
-                        new_aoe_mod: sk.get("newAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
-                    });
-                }
-            }
+            let skills = parse_comp_skills(comp);
 
             let comp_base_stats_owned = comp
                 .get("baseStats")
@@ -2125,6 +2274,136 @@ impl Drop for PobEngine {
     }
 }
 
+fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
+    let Some(arr) = comp.get("skills").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut skills = Vec::with_capacity(arr.len());
+    for sk in arr {
+        let base_dps = sk.get("baseDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let new_dps = sk.get("newDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let delta = new_dps - base_dps;
+        let pct = if base_dps > 0.0 {
+            delta / base_dps * 100.0
+        } else if new_dps > 0.0 {
+            100.0
+        } else {
+            0.0
+        };
+        skills.push(SkillDelta {
+            index: sk.get("index").and_then(|v| v.as_i64()).unwrap_or(0),
+            name: sk
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Skill")
+                .to_string(),
+            is_main: sk.get("isMain").and_then(|v| v.as_bool()).unwrap_or(false),
+            include_in_full_dps: sk
+                .get("includeInFullDPS")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            base_dps,
+            new_dps,
+            dps_delta: delta,
+            dps_pct: pct,
+            base_avg_hit: sk.get("baseAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            new_avg_hit: sk.get("newAvgHit").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_ignite_dps: sk
+                .get("baseIgniteDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            new_ignite_dps: sk
+                .get("newIgniteDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_bleed_dps: sk
+                .get("baseBleedDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            new_bleed_dps: sk
+                .get("newBleedDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_poison_dps: sk
+                .get("basePoisonDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            new_poison_dps: sk
+                .get("newPoisonDps")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_dot_dps: sk.get("baseDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            new_dot_dps: sk.get("newDotDps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_speed: sk.get("baseSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            new_speed: sk.get("newSpeed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            base_hit_chance: sk
+                .get("baseHitChance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            new_hit_chance: sk
+                .get("newHitChance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_crit_chance: sk
+                .get("baseCritChance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            new_crit_chance: sk
+                .get("newCritChance")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_crit_multi: sk
+                .get("baseCritMulti")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            new_crit_multi: sk
+                .get("newCritMulti")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_mana_cost: sk
+                .get("baseManaCost")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            new_mana_cost: sk
+                .get("newManaCost")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            base_aoe_mod: sk.get("baseAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
+            new_aoe_mod: sk.get("newAoeMod").and_then(|v| v.as_f64()).unwrap_or(1.0),
+        });
+    }
+    skills
+}
+
+fn apply_potential_from_slots(
+    pot_slots: &[SlotEvaluation],
+    armour_new: f64,
+    phys_dps_new: f64,
+    label: &str,
+    slots: &mut [SlotEvaluation],
+) -> bool {
+    let mut attached = false;
+    for slot_mut in slots.iter_mut() {
+        if let Some(pot_slot) = pot_slots.iter().find(|s| s.slot == slot_mut.slot) {
+            slot_mut.potential = Some(PotentialSummary {
+                label: label.to_string(),
+                dps_pct: pot_slot.deltas.dps_pct,
+                ehp_pct: pot_slot.deltas.ehp_pct,
+                armour_new,
+                phys_dps_new,
+            });
+            if let (Some(base_tr), Some(pot_tr)) =
+                (slot_mut.tier_report.as_mut(), pot_slot.tier_report.as_ref())
+            {
+                base_tr.potential_tier_label =
+                    tiering::compute_potential_tier_label(base_tr, pot_tr, label);
+            }
+            attached = true;
+        }
+    }
+    attached
+}
+
 fn now_epoch_f64() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2238,6 +2517,7 @@ mod tests {
             stdin: None,
             stdout_rx: None,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
+            rpc_write_buf: Vec::new(),
             in_rpc_recovery: false,
             next_id: 1,
             loaded_path,
@@ -2261,6 +2541,7 @@ mod tests {
             guide_gem_meta: HashMap::new(),
             stage_override: None,
             cached_guide_progress: None,
+            cache_stamp: None,
             compare_cache: HashMap::new(),
             cache_tick: 0,
             resolved_char_name: None,

@@ -21,6 +21,7 @@ use crate::ui::tooltip_content::{
 use crate::ui::tooltip_style::eu5_keyword_markup_colors;
 use gtk4::gdk;
 use gtk4::glib;
+use gtk4::glib::translate::ToGlibPtr;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
@@ -29,11 +30,37 @@ use gtk4::{
     Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::ffi::CStr;
 use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[inline]
+fn add_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
+    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
+    unsafe {
+        gtk4::ffi::gtk_widget_add_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
+    }
+}
+
+#[inline]
+fn has_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) -> bool {
+    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
+    unsafe {
+        gtk4::ffi::gtk_widget_has_css_class(w.as_ref().to_glib_none().0, cls.as_ptr()) != 0
+    }
+}
+
+#[inline]
+fn remove_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
+    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
+    unsafe {
+        gtk4::ffi::gtk_widget_remove_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
+    }
+}
 
 /// Maximum nested tooltip stack depth (`0` = primary HUD tooltip, `1..=3` = nested glossary cards).
 pub(crate) const MAX_DEPTH: usize = 4;
@@ -70,7 +97,118 @@ fn next_trigger_id() -> u64 {
     NEXT_TRIGGER_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-type TooltipBuilder = Rc<dyn Fn() -> Option<RichTooltip>>;
+const DEPTH_CSS_CLASSES: [&CStr; MAX_DEPTH] = [
+    c"eu5-depth-0",
+    c"eu5-depth-1",
+    c"eu5-depth-2",
+    c"eu5-depth-3",
+];
+
+enum TooltipSource {
+    Static(RichTooltip),
+    Dynamic(Box<dyn Fn() -> Option<RichTooltip>>),
+}
+
+struct RootTrigger {
+    mgr: Weak<RefCell<TooltipState>>,
+    trigger_id: u64,
+    source: TooltipSource,
+}
+
+enum RenderedTooltipText {
+    /// Text contains no `[[key]]` or `**bold**` markers -> use `Label::set_text` directly
+    /// (zero allocations, skips GMarkup XML parsing and PangoAttrList construction).
+    Plain,
+    Markup {
+        markup: String,
+        links: Vec<(Range<usize>, &'static str)>,
+    },
+}
+
+/// Appends Pango-escaped text directly into `out` in contiguous slices (zero intermediate Strings).
+fn push_escaped_pango(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut copy_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if copy_start < i {
+            out.push_str(&s[copy_start..i]);
+        }
+        out.push_str(esc);
+        copy_start = i + 1;
+    }
+    if copy_start < s.len() {
+        out.push_str(&s[copy_start..]);
+    }
+}
+
+/// Fast single-pass Pango markup renderer for bold-only text (`**...**` with no `[[key]]` links),
+/// avoiding `plain_text` allocation, intermediate `escape_pango` Strings, and `links` Vec.
+fn render_bold_only_markup(seg: &str) -> String {
+    let mut markup = String::with_capacity(seg.len() + 32);
+    let mut rest = seg;
+    while let Some(open) = rest.find("**") {
+        let before = &rest[..open];
+        push_escaped_pango(before, &mut markup);
+
+        let after = &rest[open + 2..];
+        if let Some(close) = after.find("**") {
+            let bold_txt = &after[..close];
+            markup.push_str("<b>");
+            push_escaped_pango(bold_txt, &mut markup);
+            markup.push_str("</b>");
+            rest = &after[close + 2..];
+        } else {
+            markup.push_str("**");
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        push_escaped_pango(rest, &mut markup);
+    }
+    markup
+}
+
+/// Renders tooltip body text with two fast paths before invoking `parse_rich_text_filtered`:
+/// - Neither `[[` nor `**` -> `Plain` (`Label::set_text`, zero allocations, skips GMarkup XML).
+/// - Bold-only (`**` without `[[`) -> single-pass `render_bold_only_markup` (no `links` / `plain`).
+/// - Contains `[[` -> delegates to `parse_rich_text_filtered` for inline keyword hit-testing.
+fn render_tooltip_text<F: FnMut(&str) -> bool>(
+    text: &str,
+    kw_fg_hex: &str,
+    kw_underline_hex: &str,
+    is_interactive: F,
+) -> RenderedTooltipText {
+    let has_links = text.contains("[[");
+    if !has_links {
+        if !text.contains("**") {
+            return RenderedTooltipText::Plain;
+        }
+        return RenderedTooltipText::Markup {
+            markup: render_bold_only_markup(text),
+            links: Vec::new(),
+        };
+    }
+    let parsed = parse_rich_text_filtered(text, kw_fg_hex, kw_underline_hex, is_interactive);
+    RenderedTooltipText::Markup {
+        markup: parsed.markup,
+        links: parsed.links,
+    }
+}
+
+/// Returns `true` if any text field of `tip` contains an inline `[[...]]` marker.
+fn tooltip_has_inline_links(tip: &RichTooltip) -> bool {
+    tip.summary.contains("[[")
+        || tip.sections.iter().any(|s| s.body.contains("[["))
+        || tip.note.as_deref().is_some_and(|n| n.contains("[["))
+}
 
 /// Pure-Rust positioning calculator for Wayland layer-shell tooltip windows.
 ///
@@ -194,10 +332,10 @@ pub(crate) fn trigger_leave_grace_ms(
 fn should_add_hoverable_class(w: &Widget) -> bool {
     !w.is::<Button>()
         && !w.is::<Entry>()
-        && !w.has_css_class("header-plate")
-        && !w.has_css_class("drag-grip")
-        && !w.has_css_class("resize-grip")
-        && !w.has_css_class("prop-chip")
+        && !has_css_class_cstr(w, c"header-plate")
+        && !has_css_class_cstr(w, c"drag-grip")
+        && !has_css_class_cstr(w, c"resize-grip")
+        && !has_css_class_cstr(w, c"prop-chip")
 }
 
 /// Filters `candidates` to unique keywords not already open in `active_keys[..=depth]`,
@@ -209,7 +347,7 @@ pub(crate) fn filter_unvisited_keywords(
 ) -> Vec<&'static str> {
     let ancestor_end = (depth + 1).min(active_keys.len());
     let ancestors = &active_keys[..ancestor_end];
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(candidates.len());
     for &kw in candidates {
         let already_ancestor = ancestors.contains(&Some(kw));
         if !already_ancestor && !out.contains(&kw) {
@@ -250,18 +388,53 @@ fn hit_test_inline_keyword(
     find_link_at_byte_index(links, inside, index)
 }
 
-fn category_short_label(category: &str) -> String {
-    match category.trim().to_ascii_lowercase().as_str() {
-        "modifier" => "MOD".to_string(),
-        "stat" => "STAT".to_string(),
-        "defense" => "DEF".to_string(),
-        "offense" => "OFF".to_string(),
-        "pricing" => "PRICE".to_string(),
-        "build" => "BUILD".to_string(),
-        "mechanic" => "MECH".to_string(),
-        "control" => "CTRL".to_string(),
-        "waystone" => "MAP".to_string(),
-        other => other.to_ascii_uppercase(),
+fn category_short_label(category: &str) -> Cow<'static, str> {
+    let trimmed = category.trim();
+    if trimmed.eq_ignore_ascii_case("modifier") {
+        Cow::Borrowed("MOD")
+    } else if trimmed.eq_ignore_ascii_case("stat") {
+        Cow::Borrowed("STAT")
+    } else if trimmed.eq_ignore_ascii_case("defense") {
+        Cow::Borrowed("DEF")
+    } else if trimmed.eq_ignore_ascii_case("offense") {
+        Cow::Borrowed("OFF")
+    } else if trimmed.eq_ignore_ascii_case("pricing") {
+        Cow::Borrowed("PRICE")
+    } else if trimmed.eq_ignore_ascii_case("build") {
+        Cow::Borrowed("BUILD")
+    } else if trimmed.eq_ignore_ascii_case("mechanic") {
+        Cow::Borrowed("MECH")
+    } else if trimmed.eq_ignore_ascii_case("control") {
+        Cow::Borrowed("CTRL")
+    } else if trimmed.eq_ignore_ascii_case("waystone") {
+        Cow::Borrowed("MAP")
+    } else {
+        Cow::Owned(trimmed.to_ascii_uppercase())
+    }
+}
+
+fn add_category_css_class(lbl: &Label, category: &str) {
+    let trimmed = category.trim();
+    if trimmed.eq_ignore_ascii_case("modifier") {
+        add_css_class_cstr(lbl, c"cat-modifier");
+    } else if trimmed.eq_ignore_ascii_case("stat") {
+        add_css_class_cstr(lbl, c"cat-stat");
+    } else if trimmed.eq_ignore_ascii_case("defense") {
+        add_css_class_cstr(lbl, c"cat-defense");
+    } else if trimmed.eq_ignore_ascii_case("offense") {
+        add_css_class_cstr(lbl, c"cat-offense");
+    } else if trimmed.eq_ignore_ascii_case("pricing") {
+        add_css_class_cstr(lbl, c"cat-pricing");
+    } else if trimmed.eq_ignore_ascii_case("build") {
+        add_css_class_cstr(lbl, c"cat-build");
+    } else if trimmed.eq_ignore_ascii_case("mechanic") {
+        add_css_class_cstr(lbl, c"cat-mechanic");
+    } else if trimmed.eq_ignore_ascii_case("control") {
+        add_css_class_cstr(lbl, c"cat-control");
+    } else if trimmed.eq_ignore_ascii_case("waystone") {
+        add_css_class_cstr(lbl, c"cat-waystone");
+    } else {
+        lbl.add_css_class(&format!("cat-{}", trimmed.to_ascii_lowercase()));
     }
 }
 
@@ -302,8 +475,8 @@ fn populate_lock_pill(pill: &GtkBox, locked: bool, scale: f64) {
         pill.remove(&child);
     }
     if locked {
-        pill.remove_css_class("locking");
-        pill.add_css_class("locked");
+        remove_css_class_cstr(pill, c"locking");
+        add_css_class_cstr(pill, c"locked");
         let icon = assets::icon_widget(assets::ICON_LOCK, scale_px(11, scale, 9));
         icon.set_valign(Align::Center);
         let lbl = Label::new(Some("Locked"));
@@ -311,8 +484,8 @@ fn populate_lock_pill(pill: &GtkBox, locked: bool, scale: f64) {
         pill.append(&icon);
         pill.append(&lbl);
     } else {
-        pill.remove_css_class("locked");
-        pill.add_css_class("locking");
+        remove_css_class_cstr(pill, c"locked");
+        add_css_class_cstr(pill, c"locking");
         let lbl = Label::new(Some("Locking…"));
         lbl.set_valign(Align::Center);
         pill.append(&lbl);
@@ -396,6 +569,9 @@ struct TooltipState {
     suppressed: bool,
     slots: [TooltipSlot; MAX_DEPTH],
     hovered_triggers: [Option<(u64, glib::WeakRef<Widget>)>; MAX_DEPTH],
+    /// Currently hovered depth-0 trigger payload for the single shared middle-click controller
+    /// on `host_win` (avoids attaching a separate `GestureClick` to every HUD widget).
+    hovered_root_trigger: Option<Rc<RootTrigger>>,
     close_timer: Option<glib::SourceId>,
     hover_cb: Option<Rc<dyn Fn(bool)>>,
     open_url_cb: Option<Rc<dyn Fn(String)>>,
@@ -403,12 +579,15 @@ struct TooltipState {
 }
 
 fn prune_dead_hovered_triggers(st: &mut TooltipState) {
-    for entry in &mut st.hovered_triggers {
+    for (idx, entry) in st.hovered_triggers.iter_mut().enumerate() {
         let alive = entry
             .as_ref()
             .is_some_and(|(_, w)| w.upgrade().is_some_and(|widget| widget.is_mapped()));
         if !alive {
             *entry = None;
+            if idx == 0 {
+                st.hovered_root_trigger = None;
+            }
         }
     }
 }
@@ -464,7 +643,7 @@ impl TooltipManager {
         mon: MonitorMetrics,
         hud_origin: Rc<Cell<(i32, i32)>>,
     ) -> Self {
-        Self {
+        let mgr = Self {
             inner: Rc::new(RefCell::new(TooltipState {
                 app: app.downgrade(),
                 host_win: host_win.downgrade(),
@@ -475,12 +654,45 @@ impl TooltipManager {
                 suppressed: false,
                 slots: std::array::from_fn(|_| TooltipSlot::new()),
                 hovered_triggers: std::array::from_fn(|_| None),
+                hovered_root_trigger: None,
                 close_timer: None,
                 hover_cb: None,
                 open_url_cb: None,
                 last_reported_hovered: false,
             })),
+        };
+
+        // One shared button-2 (middle-click) instant-lock gesture on `host_win` replaces
+        // allocating a separate `GestureClick` + closure on every tooltipped HUD widget.
+        let click = GestureClick::new();
+        click.set_button(gdk::BUTTON_MIDDLE);
+        {
+            let mgr_w = Rc::downgrade(&mgr.inner);
+            click.connect_pressed(move |_, _, _, _| {
+                let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                    return;
+                };
+                let target = {
+                    let Ok(st) = mgr.inner.try_borrow() else {
+                        return;
+                    };
+                    if st.suppressed {
+                        return;
+                    }
+                    let widget = st.hovered_triggers[0]
+                        .as_ref()
+                        .and_then(|(_, w)| w.upgrade());
+                    let trigger = st.hovered_root_trigger.clone();
+                    widget.zip(trigger)
+                };
+                if let Some((widget, trigger)) = target {
+                    mgr.on_root_trigger_middle_click(widget, trigger);
+                }
+            });
         }
+        host_win.add_controller(click);
+
+        mgr
     }
 
     fn from_weak(w: &Weak<RefCell<TooltipState>>) -> Option<Self> {
@@ -556,8 +768,7 @@ impl TooltipManager {
     /// containers, binds hover delay + middle-click instant-lock without interfering with
     /// left-click button behavior).
     pub(crate) fn attach(&self, widget: &impl IsA<Widget>, tip: RichTooltip) {
-        let tip = Rc::new(tip);
-        self.attach_dynamic(widget, move || Some((*tip).clone()));
+        self.attach_source(widget.as_ref(), TooltipSource::Static(tip));
     }
 
     /// Attaches a dynamically built [`RichTooltip`] to `widget`, calling `builder()` on hover or
@@ -567,47 +778,41 @@ impl TooltipManager {
         widget: &impl IsA<Widget>,
         builder: impl Fn() -> Option<RichTooltip> + 'static,
     ) {
-        let w: Widget = widget.as_ref().clone();
-        if should_add_hoverable_class(&w) {
-            w.add_css_class("eu5-hoverable");
+        self.attach_source(widget.as_ref(), TooltipSource::Dynamic(Box::new(builder)));
+    }
+
+    fn attach_source(&self, w: &Widget, source: TooltipSource) {
+        if should_add_hoverable_class(w) {
+            add_css_class_cstr(w, c"eu5-hoverable");
         }
 
         let trigger_id = next_trigger_id();
-        let builder: TooltipBuilder = Rc::new(builder);
+        let mgr_w = Rc::downgrade(&self.inner);
+        let trigger = Rc::new(RootTrigger {
+            mgr: mgr_w.clone(),
+            trigger_id,
+            source,
+        });
 
         let motion = EventControllerMotion::new();
         {
-            let mgr = self.clone();
-            let w_weak = w.downgrade();
-            let builder_c = builder.clone();
-            motion.connect_enter(move |_, _, _| {
-                if let Some(widget) = w_weak.upgrade() {
-                    mgr.on_root_trigger_enter(trigger_id, widget, builder_c.clone());
+            let trig = trigger;
+            motion.connect_enter(move |ctrl, _, _| {
+                if let Some(mgr) = TooltipManager::from_weak(&trig.mgr)
+                    && let Some(widget) = ctrl.widget()
+                {
+                    mgr.on_root_trigger_enter(widget, Rc::clone(&trig));
                 }
             });
         }
         {
-            let mgr = self.clone();
             motion.connect_leave(move |_| {
-                mgr.on_trigger_leave(0, trigger_id);
+                if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
+                    mgr.on_trigger_leave(0, trigger_id);
+                }
             });
         }
         w.add_controller(motion);
-
-        // Button-2 (middle-click) instant-lock only; never touches primary left-click!
-        let click = GestureClick::new();
-        click.set_button(gdk::BUTTON_MIDDLE);
-        {
-            let mgr = self.clone();
-            let w_weak = w.downgrade();
-            let builder_c = builder;
-            click.connect_pressed(move |_, _, _, _| {
-                if let Some(widget) = w_weak.upgrade() {
-                    mgr.on_root_trigger_middle_click(trigger_id, widget, builder_c.clone());
-                }
-            });
-        }
-        w.add_controller(click);
     }
 
     fn is_slot_open(&self, depth: usize) -> bool {
@@ -648,7 +853,8 @@ impl TooltipManager {
         }
     }
 
-    fn on_root_trigger_enter(&self, trigger_id: u64, widget: Widget, builder: TooltipBuilder) {
+    fn on_root_trigger_enter(&self, widget: Widget, trigger: Rc<RootTrigger>) {
+        let trigger_id = trigger.trigger_id;
         let (old_show, old_close, already_showing, should_start_lock, delay_ms) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
@@ -657,6 +863,7 @@ impl TooltipManager {
                 return;
             }
             st.hovered_triggers[0] = Some((trigger_id, widget.downgrade()));
+            st.hovered_root_trigger = Some(Rc::clone(&trigger));
             let old_close = st.close_timer.take();
             let old_show = st.slots[0].show_timer.take();
             let already = st.slots[0].visible && st.slots[0].trigger_id == Some(trigger_id);
@@ -711,9 +918,17 @@ impl TooltipManager {
                 if w.root().is_none() || !w.is_mapped() {
                     return;
                 }
-                // Call user builder completely outside RefCell borrow!
-                if let Some(tip) = builder() {
-                    mgr.open_slot(0, trigger_id, None, tip, w, false);
+                // Static tooltips pass by reference with zero deep-clone; dynamic builders run
+                // completely outside RefCell borrow!
+                match &trigger.source {
+                    TooltipSource::Static(tip) => {
+                        mgr.open_slot(0, trigger_id, None, tip, w, false);
+                    }
+                    TooltipSource::Dynamic(builder) => {
+                        if let Some(tip) = builder() {
+                            mgr.open_slot(0, trigger_id, None, &tip, w, false);
+                        }
+                    }
                 }
             });
 
@@ -737,12 +952,8 @@ impl TooltipManager {
         }
     }
 
-    fn on_root_trigger_middle_click(
-        &self,
-        trigger_id: u64,
-        widget: Widget,
-        builder: TooltipBuilder,
-    ) {
+    fn on_root_trigger_middle_click(&self, widget: Widget, trigger: Rc<RootTrigger>) {
+        let trigger_id = trigger.trigger_id;
         let (already_showing, old_show, old_close) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
@@ -768,8 +979,15 @@ impl TooltipManager {
         if widget.root().is_none() {
             return;
         }
-        if let Some(tip) = builder() {
-            self.open_slot(0, trigger_id, None, tip, widget, true);
+        match &trigger.source {
+            TooltipSource::Static(tip) => {
+                self.open_slot(0, trigger_id, None, tip, widget, true);
+            }
+            TooltipSource::Dynamic(builder) => {
+                if let Some(tip) = builder() {
+                    self.open_slot(0, trigger_id, None, &tip, widget, true);
+                }
+            }
         }
     }
 
@@ -854,7 +1072,7 @@ impl TooltipManager {
                     return;
                 }
                 if let Some(tip) = glossary_tooltip(kw) {
-                    mgr.open_slot(depth, trigger_id, Some(kw), tip, w, false);
+                    mgr.open_slot(depth, trigger_id, Some(kw), &tip, w, false);
                 }
             });
 
@@ -925,7 +1143,7 @@ impl TooltipManager {
                 depth,
                 trigger_id,
                 Some(kw),
-                tip,
+                &tip,
                 anchor_widget,
                 start_locked,
             );
@@ -947,6 +1165,9 @@ impl TooltipManager {
                 return;
             }
             st.hovered_triggers[depth] = None;
+            if depth == 0 {
+                st.hovered_root_trigger = None;
+            }
             let old_show = st.slots[depth].show_timer.take();
             let any_visible = st.slots.iter().any(|s| s.visible);
             let grace_ms = trigger_leave_grace_ms(
@@ -984,11 +1205,9 @@ impl TooltipManager {
             let old_close = st.close_timer.take();
             // Moving diagonally from HUD -> tooltip 0 (or tooltip 0 -> tooltip 1) may brush another
             // trigger on the way; cancel pending shows at 0..=depth so the destination isn't hijacked!
-            let mut shows = Vec::new();
-            for s in &mut st.slots[..=depth] {
-                if let Some(id) = s.show_timer.take() {
-                    shows.push(id);
-                }
+            let mut shows: [Option<glib::SourceId>; MAX_DEPTH] = std::array::from_fn(|_| None);
+            for (dst, s) in shows.iter_mut().zip(st.slots[..=depth].iter_mut()) {
+                *dst = s.show_timer.take();
             }
             let need_lock = !st.slots[depth].locked && st.slots[depth].lock_timer.is_none();
             let slot_gen = st.slots[depth].generation;
@@ -998,7 +1217,7 @@ impl TooltipManager {
         if let Some(id) = old_close {
             id.remove();
         }
-        for id in cancelled_shows {
+        for id in cancelled_shows.into_iter().flatten() {
             id.remove();
         }
         if let Some(slot_gen) = need_lock_gen {
@@ -1110,15 +1329,21 @@ impl TooltipManager {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
+            if st.slots[parent_depth].active_child_kw == kw {
+                return;
+            }
             st.slots[parent_depth].active_child_kw = kw;
+            if st.slots[parent_depth].chip_buttons.is_empty() {
+                return;
+            }
             st.slots[parent_depth].chip_buttons.clone()
         };
         for (chip_kw, btn_w) in buttons {
             if let Some(btn) = btn_w.upgrade() {
                 if kw == Some(chip_kw) {
-                    btn.add_css_class("eu5-kw-active");
+                    add_css_class_cstr(&btn, c"eu5-kw-active");
                 } else {
-                    btn.remove_css_class("eu5-kw-active");
+                    remove_css_class_cstr(&btn, c"eu5-kw-active");
                 }
             }
         }
@@ -1214,10 +1439,10 @@ impl TooltipManager {
             id.remove();
         }
         if let Some(card) = card_w.and_then(|w| w.upgrade()) {
-            card.add_css_class("eu5-locked");
+            add_css_class_cstr(&card, c"eu5-locked");
         }
         if let Some(bar) = bar_w.and_then(|w| w.upgrade()) {
-            bar.add_css_class("eu5-locked");
+            add_css_class_cstr(&bar, c"eu5-locked");
             bar.set_fraction(1.0);
         }
         if let Some(pill) = pill_w.and_then(|w| w.upgrade()) {
@@ -1235,6 +1460,32 @@ impl TooltipManager {
     fn hide_from(&self, from_depth: usize, clear_triggers: bool) {
         if from_depth >= MAX_DEPTH {
             return;
+        }
+
+        // Fast-path: `hide_all()` is called on every HUD redraw even when nothing is open.
+        // Avoid cloning cached layer windows or invoking GTK FFI when already completely idle.
+        {
+            let Ok(st) = self.inner.try_borrow() else {
+                return;
+            };
+            let has_close = from_depth == 0 && st.close_timer.is_some();
+            let has_parent_chip = from_depth > 0 && st.slots[from_depth - 1].active_child_kw.is_some();
+            let any_active = has_close
+                || has_parent_chip
+                || st.last_reported_hovered
+                || (from_depth..MAX_DEPTH).any(|d| {
+                    let s = &st.slots[d];
+                    s.visible
+                        || s.hovered
+                        || s.lock_timer.is_some()
+                        || s.show_timer.is_some()
+                        || s.popover.is_some()
+                        || s.anchor_widget.is_some()
+                        || ((clear_triggers || d > 0) && st.hovered_triggers[d].is_some())
+                });
+            if !any_active {
+                return;
+            }
         }
 
         let mut timers: Vec<glib::SourceId> = Vec::new();
@@ -1270,8 +1521,12 @@ impl TooltipManager {
             for d in (from_depth..MAX_DEPTH).rev() {
                 if clear_triggers || d > 0 {
                     st.hovered_triggers[d] = None;
+                    if d == 0 {
+                        st.hovered_root_trigger = None;
+                    }
                 }
                 let slot = &mut st.slots[d];
+                let was_visible = slot.visible;
                 slot.generation = slot.generation.wrapping_add(1);
                 slot.visible = false;
                 slot.hovered = false;
@@ -1305,7 +1560,9 @@ impl TooltipManager {
                 {
                     parent.disconnect(sig_id);
                 }
-                if let Some(ref win) = slot.layer_win {
+                if was_visible
+                    && let Some(ref win) = slot.layer_win
+                {
                     wins.push(win.clone());
                 }
             }
@@ -1323,12 +1580,12 @@ impl TooltipManager {
         }
         for aw in anchors_to_unhighlight {
             if let Some(w) = aw.upgrade() {
-                w.remove_css_class("eu5-kw-active");
+                remove_css_class_cstr(&w, c"eu5-kw-active");
             }
         }
         for btn_w in parent_chips_to_clear {
             if let Some(btn) = btn_w.upgrade() {
-                btn.remove_css_class("eu5-kw-active");
+                remove_css_class_cstr(&btn, c"eu5-kw-active");
             }
         }
 
@@ -1352,17 +1609,17 @@ impl TooltipManager {
         let allow_nested = depth + 1 < MAX_DEPTH;
 
         let card = GtkBox::new(Orientation::Vertical, 0);
-        card.add_css_class("eu5-tip-card");
-        card.add_css_class(&format!("eu5-depth-{depth}"));
+        add_css_class_cstr(&card, c"eu5-tip-card");
+        add_css_class_cstr(&card, DEPTH_CSS_CLASSES[depth.min(MAX_DEPTH - 1)]);
         if start_locked {
-            card.add_css_class("eu5-locked");
+            add_css_class_cstr(&card, c"eu5-locked");
         }
 
         let lock_bar = ProgressBar::new();
-        lock_bar.add_css_class("eu5-lock-bar");
+        add_css_class_cstr(&lock_bar, c"eu5-lock-bar");
         lock_bar.set_hexpand(true);
         if start_locked {
-            lock_bar.add_css_class("eu5-locked");
+            add_css_class_cstr(&lock_bar, c"eu5-locked");
             lock_bar.set_fraction(1.0);
         } else {
             lock_bar.set_fraction(0.0);
@@ -1370,12 +1627,12 @@ impl TooltipManager {
         card.append(&lock_bar);
 
         let body = GtkBox::new(Orientation::Vertical, 4);
-        body.add_css_class("eu5-tip-body");
+        add_css_class_cstr(&body, c"eu5-tip-body");
         card.append(&body);
 
         if depth >= 1 && !breadcrumb.is_empty() {
             let bc_lbl = Label::new(Some(breadcrumb));
-            bc_lbl.add_css_class("eu5-breadcrumb");
+            add_css_class_cstr(&bc_lbl, c"eu5-breadcrumb");
             bc_lbl.set_xalign(0.0);
             bc_lbl.set_wrap(true);
             bc_lbl.set_wrap_mode(pango::WrapMode::WordChar);
@@ -1386,12 +1643,12 @@ impl TooltipManager {
         // Compact meta row: [CAT] [spacer] [Badge] [Lock pill] above full-width Title so both
         // Wayland Layer-Shell and X11 GtkPopover stay strictly within clamp_tooltip_width.
         let hdr = GtkBox::new(Orientation::Vertical, 3);
-        hdr.add_css_class("eu5-tip-hdr");
+        add_css_class_cstr(&hdr, c"eu5-tip-hdr");
 
         let meta_row = GtkBox::new(Orientation::Horizontal, 5);
         let cat_lbl = Label::new(Some(&category_short_label(tip.category)));
-        cat_lbl.add_css_class("eu5-tip-cat");
-        cat_lbl.add_css_class(&format!("cat-{}", tip.category.trim().to_ascii_lowercase()));
+        add_css_class_cstr(&cat_lbl, c"eu5-tip-cat");
+        add_category_css_class(&cat_lbl, tip.category);
         cat_lbl.set_valign(Align::Center);
         meta_row.append(&cat_lbl);
 
@@ -1406,7 +1663,7 @@ impl TooltipManager {
             .filter(|s| !s.is_empty())
         {
             let badge_lbl = Label::new(Some(badge));
-            badge_lbl.add_css_class("eu5-tip-badge");
+            add_css_class_cstr(&badge_lbl, c"eu5-tip-badge");
             badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
             badge_lbl.set_max_width_chars(20);
             badge_lbl.set_hexpand(false);
@@ -1416,7 +1673,7 @@ impl TooltipManager {
         }
 
         let lock_pill = GtkBox::new(Orientation::Horizontal, 3);
-        lock_pill.add_css_class("eu5-tip-lock-pill");
+        add_css_class_cstr(&lock_pill, c"eu5-tip-lock-pill");
         lock_pill.set_valign(Align::Center);
         lock_pill.set_halign(Align::End);
         populate_lock_pill(&lock_pill, start_locked, scale);
@@ -1424,7 +1681,7 @@ impl TooltipManager {
         hdr.append(&meta_row);
 
         let title_lbl = Label::new(Some(&tip.title));
-        title_lbl.add_css_class("eu5-tip-title");
+        add_css_class_cstr(&title_lbl, c"eu5-tip-title");
         title_lbl.set_wrap(true);
         title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
         title_lbl.set_max_width_chars(32);
@@ -1436,25 +1693,29 @@ impl TooltipManager {
 
         // Divider
         let divider = GtkBox::new(Orientation::Horizontal, 0);
-        divider.add_css_class("eu5-tip-divider");
+        add_css_class_cstr(&divider, c"eu5-tip-divider");
         divider.set_hexpand(true);
         body.append(&divider);
 
         // Summary
         if !tip.summary.trim().is_empty() {
-            let parsed = parse_rich_text_filtered(&tip.summary, kw_fg, kw_ul, |key| {
-                allow_nested && !ancestors.contains(&Some(key))
-            });
             let sum_lbl = Label::new(None);
-            sum_lbl.add_css_class("eu5-tip-summary");
-            sum_lbl.set_markup(&parsed.markup);
+            add_css_class_cstr(&sum_lbl, c"eu5-tip-summary");
+            match render_tooltip_text(&tip.summary, kw_fg, kw_ul, |key| {
+                allow_nested && !ancestors.contains(&Some(key))
+            }) {
+                RenderedTooltipText::Plain => sum_lbl.set_text(&tip.summary),
+                RenderedTooltipText::Markup { markup, links } => {
+                    sum_lbl.set_markup(&markup);
+                    if !links.is_empty() && allow_nested {
+                        attach_inline_keyword_hover(&sum_lbl, links, depth, self.clone());
+                    }
+                }
+            }
             sum_lbl.set_wrap(true);
             sum_lbl.set_wrap_mode(pango::WrapMode::WordChar);
             sum_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
             sum_lbl.set_xalign(0.0);
-            if !parsed.links.is_empty() && allow_nested {
-                attach_inline_keyword_hover(&sum_lbl, parsed.links, depth, self.clone());
-            }
             body.append(&sum_lbl);
         }
 
@@ -1464,67 +1725,95 @@ impl TooltipManager {
                 continue;
             }
             let sec_box = GtkBox::new(Orientation::Vertical, 2);
-            sec_box.add_css_class("eu5-tip-section");
+            add_css_class_cstr(&sec_box, c"eu5-tip-section");
             if !sec.heading.trim().is_empty() {
-                let sec_hdr = Label::new(Some(&sec.heading.to_ascii_uppercase()));
-                sec_hdr.add_css_class("eu5-tip-sec-hdr");
+                let sec_hdr_txt: Cow<'_, str> = if sec
+                    .heading
+                    .bytes()
+                    .any(|b| b.is_ascii_lowercase())
+                {
+                    Cow::Owned(sec.heading.to_ascii_uppercase())
+                } else {
+                    Cow::Borrowed(&sec.heading)
+                };
+                let sec_hdr = Label::new(Some(&sec_hdr_txt));
+                add_css_class_cstr(&sec_hdr, c"eu5-tip-sec-hdr");
                 sec_hdr.set_xalign(0.0);
                 sec_hdr.set_wrap(true);
                 sec_hdr.set_wrap_mode(pango::WrapMode::WordChar);
                 sec_hdr.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
                 sec_box.append(&sec_hdr);
             }
-            let parsed = parse_rich_text_filtered(&sec.body, kw_fg, kw_ul, |key| {
-                allow_nested && !ancestors.contains(&Some(key))
-            });
             let sec_body = Label::new(None);
-            sec_body.add_css_class("eu5-tip-sec-body");
-            sec_body.set_markup(&parsed.markup);
+            add_css_class_cstr(&sec_body, c"eu5-tip-sec-body");
+            match render_tooltip_text(&sec.body, kw_fg, kw_ul, |key| {
+                allow_nested && !ancestors.contains(&Some(key))
+            }) {
+                RenderedTooltipText::Plain => sec_body.set_text(&sec.body),
+                RenderedTooltipText::Markup { markup, links } => {
+                    sec_body.set_markup(&markup);
+                    if !links.is_empty() && allow_nested {
+                        attach_inline_keyword_hover(&sec_body, links, depth, self.clone());
+                    }
+                }
+            }
             sec_body.set_wrap(true);
             sec_body.set_wrap_mode(pango::WrapMode::WordChar);
             sec_body.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
             sec_body.set_xalign(0.0);
-            if !parsed.links.is_empty() && allow_nested {
-                attach_inline_keyword_hover(&sec_body, parsed.links, depth, self.clone());
-            }
             sec_box.append(&sec_body);
             body.append(&sec_box);
         }
 
         // Optional actionable note
         if let Some(note) = tip.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let parsed = parse_rich_text_filtered(note, kw_fg, kw_ul, |key| {
-                allow_nested && !ancestors.contains(&Some(key))
-            });
             let note_lbl = Label::new(None);
-            note_lbl.add_css_class("eu5-tip-note");
-            note_lbl.set_markup(&parsed.markup);
+            add_css_class_cstr(&note_lbl, c"eu5-tip-note");
+            match render_tooltip_text(note, kw_fg, kw_ul, |key| {
+                allow_nested && !ancestors.contains(&Some(key))
+            }) {
+                RenderedTooltipText::Plain => note_lbl.set_text(note),
+                RenderedTooltipText::Markup { markup, links } => {
+                    note_lbl.set_markup(&markup);
+                    if !links.is_empty() && allow_nested {
+                        attach_inline_keyword_hover(&note_lbl, links, depth, self.clone());
+                    }
+                }
+            }
             note_lbl.set_wrap(true);
             note_lbl.set_wrap_mode(pango::WrapMode::WordChar);
             note_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
             note_lbl.set_xalign(0.0);
-            if !parsed.links.is_empty() && allow_nested {
-                attach_inline_keyword_hover(&note_lbl, parsed.links, depth, self.clone());
-            }
             body.append(&note_lbl);
         }
 
         // Interactive nested concepts chip bar
         let mut chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)> = Vec::new();
         if allow_nested {
-            let all_kws = tip.all_keyword_keys();
-            let unvisited = filter_unvisited_keywords(&all_kws, active_keys, depth);
+            let unvisited = if tooltip_has_inline_links(tip) {
+                let all_kws = tip.all_keyword_keys();
+                filter_unvisited_keywords(&all_kws, active_keys, depth)
+            } else if tip.keywords.is_empty() {
+                Vec::new()
+            } else {
+                let canonical: Vec<&'static str> = tip
+                    .keywords
+                    .iter()
+                    .filter_map(|k| canonical_glossary_key(k))
+                    .collect();
+                filter_unvisited_keywords(&canonical, active_keys, depth)
+            };
             if !unvisited.is_empty() {
                 let kw_wrap = GtkBox::new(Orientation::Vertical, 3);
-                kw_wrap.add_css_class("eu5-kw-wrap");
+                add_css_class_cstr(&kw_wrap, c"eu5-kw-wrap");
 
                 let kw_lbl = Label::new(Some("NESTED CONCEPTS · HOVER TO INSPECT"));
-                kw_lbl.add_css_class("eu5-kw-lbl");
+                add_css_class_cstr(&kw_lbl, c"eu5-kw-lbl");
                 kw_lbl.set_xalign(0.0);
                 kw_wrap.append(&kw_lbl);
 
                 let kw_flow = FlowBox::new();
-                kw_flow.add_css_class("eu5-kw-flow");
+                add_css_class_cstr(&kw_flow, c"eu5-kw-flow");
                 kw_flow.set_selection_mode(SelectionMode::None);
                 kw_flow.set_row_spacing(3);
                 kw_flow.set_column_spacing(4);
@@ -1532,13 +1821,15 @@ impl TooltipManager {
                 kw_flow.set_max_children_per_line(2);
 
                 let child_depth = depth + 1;
+                let chip_count = unvisited.len().min(MAX_KEYWORD_CHIPS);
+                chip_buttons.reserve(chip_count);
                 for kw in unvisited.into_iter().take(MAX_KEYWORD_CHIPS) {
                     let chip_lbl = Label::new(Some(glossary_short_label(kw)));
                     chip_lbl.set_ellipsize(pango::EllipsizeMode::End);
                     chip_lbl.set_max_width_chars(18);
                     let chip = Button::new();
                     chip.set_child(Some(&chip_lbl));
-                    chip.add_css_class("eu5-kw-chip");
+                    add_css_class_cstr(&chip, c"eu5-kw-chip");
                     chip.set_focus_on_click(false);
                     chip.set_cursor_from_name(Some("pointer"));
 
@@ -1546,17 +1837,16 @@ impl TooltipManager {
                     let motion = EventControllerMotion::new();
                     {
                         let mgr_w = Rc::downgrade(&self.inner);
-                        let chip_w = chip.downgrade();
-                        motion.connect_enter(move |_, _, _| {
+                        motion.connect_enter(move |ctrl, _, _| {
                             let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
                                 return;
                             };
-                            if let Some(c) = chip_w.upgrade() {
+                            if let Some(c) = ctrl.widget() {
                                 mgr.schedule_nested_keyword(
                                     child_depth,
                                     chip_tid,
                                     kw,
-                                    c.upcast(),
+                                    c,
                                     false,
                                 );
                             }
@@ -1574,20 +1864,17 @@ impl TooltipManager {
 
                     {
                         let mgr_w = Rc::downgrade(&self.inner);
-                        let chip_w = chip.downgrade();
-                        chip.connect_clicked(move |_| {
+                        chip.connect_clicked(move |btn| {
                             let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
                                 return;
                             };
-                            if let Some(c) = chip_w.upgrade() {
-                                mgr.open_nested_keyword_now(
-                                    child_depth,
-                                    chip_tid,
-                                    kw,
-                                    c.upcast(),
-                                    true,
-                                );
-                            }
+                            mgr.open_nested_keyword_now(
+                                child_depth,
+                                chip_tid,
+                                kw,
+                                btn.clone().upcast(),
+                                true,
+                            );
                         });
                     }
 
@@ -1605,7 +1892,7 @@ impl TooltipManager {
 
         // Footer row: hint + optional clickable PoE 2 Wiki reference button
         let footer_row = GtkBox::new(Orientation::Horizontal, 6);
-        footer_row.add_css_class("eu5-tip-footer-row");
+        add_css_class_cstr(&footer_row, c"eu5-tip-footer-row");
 
         let footer_text = if !allow_nested {
             FOOTER_MAX_DEPTH
@@ -1615,7 +1902,7 @@ impl TooltipManager {
             FOOTER_UNLOCKED
         };
         let footer_lbl = Label::new(Some(footer_text));
-        footer_lbl.add_css_class("eu5-tip-footer");
+        add_css_class_cstr(&footer_lbl, c"eu5-tip-footer");
         footer_lbl.set_xalign(0.0);
         footer_lbl.set_hexpand(true);
         footer_lbl.set_valign(Align::Center);
@@ -1626,7 +1913,7 @@ impl TooltipManager {
 
         if let Some(url) = tip.wiki_url.map(str::trim).filter(|s| !s.is_empty()) {
             let wiki_btn = Button::with_label("↗ PoE 2 Wiki");
-            wiki_btn.add_css_class("eu5-wiki-btn");
+            add_css_class_cstr(&wiki_btn, c"eu5-wiki-btn");
             wiki_btn.set_focusable(false);
             wiki_btn.set_focus_on_click(false);
             wiki_btn.set_cursor_from_name(Some("pointer"));
@@ -1726,7 +2013,7 @@ impl TooltipManager {
         depth: usize,
         trigger_id: u64,
         active_key: Option<&'static str>,
-        tip: RichTooltip,
+        tip: &RichTooltip,
         anchor_widget: Widget,
         start_locked: bool,
     ) {
@@ -1798,13 +2085,29 @@ impl TooltipManager {
             active_keys[depth] = effective_key;
 
             let breadcrumb = if depth >= 1 {
-                let mut parts: Vec<String> = st.slots[..depth]
-                    .iter()
-                    .filter(|s| !s.title.is_empty())
-                    .map(|s| s.title.clone())
-                    .collect();
-                parts.push(tip.title.clone());
-                parts.join(" › ")
+                let mut total_len = tip.title.len();
+                let mut count = 0usize;
+                for s in &st.slots[..depth] {
+                    if !s.title.is_empty() {
+                        total_len += s.title.len() + 5;
+                        count += 1;
+                    }
+                }
+                let mut bc = String::with_capacity(total_len);
+                let _ = count;
+                for s in &st.slots[..depth] {
+                    if !s.title.is_empty() {
+                        if !bc.is_empty() {
+                            bc.push_str(" › ");
+                        }
+                        bc.push_str(&s.title);
+                    }
+                }
+                if !bc.is_empty() {
+                    bc.push_str(" › ");
+                }
+                bc.push_str(&tip.title);
+                bc
             } else {
                 String::new()
             };
@@ -1882,7 +2185,7 @@ impl TooltipManager {
 
         let built = self.build_card(
             depth,
-            &tip,
+            tip,
             start_locked,
             &snap.cfg,
             snap.scale,
@@ -1998,7 +2301,8 @@ impl TooltipManager {
                     slot.locked = start_locked;
                     slot.trigger_id = Some(trigger_id);
                     slot.active_key = effective_key;
-                    slot.title = tip.title;
+                    slot.title.clear();
+                    slot.title.push_str(&tip.title);
                     slot.origin = (x, y);
                     slot.size = (meas_w, meas_h);
                     slot.placed_left = placed_left;
@@ -2131,7 +2435,8 @@ impl TooltipManager {
                     slot.locked = start_locked;
                     slot.trigger_id = Some(trigger_id);
                     slot.active_key = effective_key;
-                    slot.title = tip.title;
+                    slot.title.clear();
+                    slot.title.push_str(&tip.title);
                     slot.placed_left = placed_left;
                     slot.anchor_widget = Some(anchor_widget.downgrade());
                     slot.card = Some(built.card.downgrade());
@@ -2183,13 +2488,12 @@ fn attach_inline_keyword_hover(
 
     let motion = EventControllerMotion::new();
     {
-        let lbl_w = label.downgrade();
         let links_c = links.clone();
         let last_kw_c = last_kw.clone();
         let last_tid_c = last_tid.clone();
         let mgr_w_c = mgr_w.clone();
-        motion.connect_motion(move |_, x, y| {
-            let Some(lbl) = lbl_w.upgrade() else {
+        motion.connect_motion(move |ctrl, x, y| {
+            let Some(lbl) = ctrl.widget().and_downcast::<Label>() else {
                 return;
             };
             let Some(mgr) = TooltipManager::from_weak(&mgr_w_c) else {
@@ -2220,12 +2524,11 @@ fn attach_inline_keyword_hover(
         });
     }
     {
-        let lbl_w = label.downgrade();
         let last_kw_c = last_kw.clone();
         let last_tid_c = last_tid.clone();
         let mgr_w_c = mgr_w.clone();
-        motion.connect_leave(move |_| {
-            if let Some(lbl) = lbl_w.upgrade() {
+        motion.connect_leave(move |ctrl| {
+            if let Some(lbl) = ctrl.widget().and_downcast::<Label>() {
                 lbl.set_cursor_from_name(None);
             }
             last_kw_c.set(None);
@@ -2242,13 +2545,12 @@ fn attach_inline_keyword_hover(
     let click = GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
     {
-        let lbl_w = label.downgrade();
         let links_c = links;
         let last_kw_c = last_kw;
         let last_tid_c = last_tid;
         let mgr_w_c = mgr_w;
-        click.connect_pressed(move |_, _, x, y| {
-            let Some(lbl) = lbl_w.upgrade() else {
+        click.connect_pressed(move |gesture, _, x, y| {
+            let Some(lbl) = gesture.widget().and_downcast::<Label>() else {
                 return;
             };
             let Some(mgr) = TooltipManager::from_weak(&mgr_w_c) else {
@@ -2517,5 +2819,71 @@ mod tests {
             opened.borrow().as_slice(),
             &["https://www.poe2wiki.net/wiki/Armour".to_string()]
         );
+    }
+
+    #[test]
+    fn fast_tooltip_renderer_matches_reference_exactly() {
+        let samples = [
+            "Plain text with <angle> & \"quotes\" 'apos' and no markup.",
+            "Bold-only **emphasis & <tag>** plus unclosed **tail.",
+            "Pair [[armour]] with [[block|Block Chance]] and **bold & <tag>** for slams.",
+            "Unclosed **bold and unclosed [[armour tail",
+            "Unknown [[not_a_real_key]] and [[not_a_real_key|Custom Label]]",
+            "Multiple **bold** spans & [[life]] + [[energy_shield]] + [[armour]].",
+        ];
+        for text in samples {
+            for allow_armour in [true, false] {
+                let reference = parse_rich_text_filtered(text, "#e6cc80", "#8c682b", |k| {
+                    allow_armour || k != "armour"
+                });
+                match render_tooltip_text(text, "#e6cc80", "#8c682b", |k| {
+                    allow_armour || k != "armour"
+                }) {
+                    RenderedTooltipText::Plain => {
+                        assert!(
+                            reference.links.is_empty(),
+                            "plain fast-path missed links for {text}"
+                        );
+                        assert!(!text.contains("[[") && !text.contains("**"));
+                    }
+                    RenderedTooltipText::Markup { markup, links } => {
+                        assert_eq!(markup, reference.markup, "markup mismatch for {text}");
+                        assert_eq!(links, reference.links, "links mismatch for {text}");
+                    }
+                }
+            }
+        }
+
+        // Verify parity across real glossary entries.
+        for key in [
+            "armour",
+            "pdr",
+            "armour_vs_ele",
+            "evasion",
+            "energy_shield",
+            "block",
+            "ehp",
+            "max_hit",
+            "resistances",
+            "combo_dps",
+            "spirit",
+        ] {
+            let tip = glossary_tooltip(key).expect("glossary entry");
+            for field in std::iter::once(tip.summary.as_str())
+                .chain(tip.sections.iter().map(|s| s.body.as_str()))
+                .chain(tip.note.as_deref())
+            {
+                let ref_parsed =
+                    parse_rich_text_filtered(field, "#e6cc80", "#8c682b", |k| k != "armour");
+                if let RenderedTooltipText::Markup { markup, links } =
+                    render_tooltip_text(field, "#e6cc80", "#8c682b", |k| k != "armour")
+                {
+                    assert_eq!(markup, ref_parsed.markup, "{key} field mismatch");
+                    assert_eq!(links, ref_parsed.links, "{key} links mismatch");
+                } else {
+                    assert!(ref_parsed.links.is_empty(), "{key} missed links");
+                }
+            }
+        }
     }
 }

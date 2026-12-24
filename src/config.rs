@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -91,8 +91,11 @@ impl Default for ScoringWeights {
 
 impl ScoringWeights {
     pub fn for_preset(preset: &str) -> Self {
-        match preset.to_lowercase().as_str() {
-            "tank" | "hc" | "hardcore" => Self {
+        if preset.eq_ignore_ascii_case("tank")
+            || preset.eq_ignore_ascii_case("hc")
+            || preset.eq_ignore_ascii_case("hardcore")
+        {
+            Self {
                 dps: 0.75,
                 ehp: 1.5,
                 max_hit: 1.2,
@@ -103,8 +106,12 @@ impl ScoringWeights {
                 light_radius: 0.15,
                 guide_match: 0.25,
                 resist_cap_penalty: 12.0,
-            },
-            "dps" | "boss" | "glass" => Self {
+            }
+        } else if preset.eq_ignore_ascii_case("dps")
+            || preset.eq_ignore_ascii_case("boss")
+            || preset.eq_ignore_ascii_case("glass")
+        {
+            Self {
                 dps: 1.8,
                 ehp: 0.45,
                 max_hit: 0.35,
@@ -115,8 +122,12 @@ impl ScoringWeights {
                 light_radius: 0.2,
                 guide_match: 0.20,
                 resist_cap_penalty: 5.0,
-            },
-            "speed" | "mapper" | "rf" => Self {
+            }
+        } else if preset.eq_ignore_ascii_case("speed")
+            || preset.eq_ignore_ascii_case("mapper")
+            || preset.eq_ignore_ascii_case("rf")
+        {
+            Self {
                 dps: 1.1,
                 ehp: 0.75,
                 max_hit: 0.55,
@@ -127,8 +138,9 @@ impl ScoringWeights {
                 light_radius: 0.85,
                 guide_match: 0.25,
                 resist_cap_penalty: 7.0,
-            },
-            _ => Self {
+            }
+        } else {
+            Self {
                 dps: 1.2,
                 ehp: 0.95,
                 max_hit: 0.65,
@@ -139,7 +151,7 @@ impl ScoringWeights {
                 light_radius: 0.25,
                 guide_match: 0.25,
                 resist_cap_penalty: 8.0,
-            },
+            }
         }
     }
 }
@@ -178,6 +190,10 @@ pub struct UiConfig {
     /// Optional Wayland output connector name (e.g. "DP-1") to pin overlay to
     #[serde(default)]
     pub monitor: Option<String>,
+    /// GTK4 GSK renderer: `"cairo"` (default, saves 60–180 MB RAM & keeps GPU VRAM free for PoE 2),
+    /// `"auto"` (GTK4 default), `"vulkan"`, `"ngl"`, or `"gl"`. Explicit `GSK_RENDERER` env var wins.
+    #[serde(default = "default_ui_renderer")]
+    pub renderer: String,
 }
 
 fn default_ui_scale() -> f64 {
@@ -190,6 +206,10 @@ fn default_ui_auto_scale() -> bool {
 
 fn default_hide_on_focus_loss() -> bool {
     true
+}
+
+fn default_ui_renderer() -> String {
+    "cairo".to_string()
 }
 
 impl Default for UiConfig {
@@ -209,6 +229,7 @@ impl Default for UiConfig {
             compact_default: false,
             opacity: 0.96,
             monitor: None,
+            renderer: default_ui_renderer(),
         }
     }
 }
@@ -219,6 +240,31 @@ impl UiConfig {
             scale.clamp(0.65, 2.25)
         } else {
             1.0
+        }
+    }
+
+    /// Normalizes `[ui] renderer` into one of `"cairo"`, `"auto"`, `"vulkan"`, `"ngl"`, or `"gl"`.
+    /// Unknown or empty values safely default to `"cairo"`.
+    pub fn normalized_renderer(&self) -> &'static str {
+        let trimmed = self.renderer.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            "auto"
+        } else if trimmed.eq_ignore_ascii_case("vulkan") {
+            "vulkan"
+        } else if trimmed.eq_ignore_ascii_case("ngl") {
+            "ngl"
+        } else if trimmed.eq_ignore_ascii_case("gl") {
+            "gl"
+        } else {
+            "cairo"
+        }
+    }
+
+    /// Returns the `GSK_RENDERER` value to apply at daemon startup, or `None` when `"auto"`.
+    pub fn gsk_renderer_override(&self) -> Option<&'static str> {
+        match self.normalized_renderer() {
+            "auto" => None,
+            other => Some(other),
         }
     }
 }
@@ -461,32 +507,40 @@ impl AppConfig {
     /// Strict loader that never overwrites an existing config file on read/parse error.
     pub fn try_load() -> Result<(Self, Option<SystemTime>)> {
         let path = config_path();
-        let raw = fs::read_to_string(&path)?;
+        let mut file = fs::File::open(&path)?;
+        let meta = file.metadata().ok();
+        let cap = meta.as_ref().map_or(0, |m| m.len().min(1_048_576) as usize);
+        let mt = meta.and_then(|m| m.modified().ok());
+        let mut raw = String::with_capacity(cap);
+        file.read_to_string(&mut raw)?;
         let cfg = toml::from_str::<AppConfig>(&raw)?;
-        let mt = fs::metadata(&path).and_then(|m| m.modified()).ok();
         Ok((cfg, mt))
     }
 
     pub fn load_or_create() -> (Self, Option<SystemTime>) {
-        let path = config_path();
-        if path.exists() {
-            match Self::try_load() {
-                Ok(res) => return res,
-                Err(e) => {
-                    // Never overwrite an existing user config file on syntax error or mid-edit read!
-                    eprintln!(
-                        "Warning: failed to parse {:?} ({e}); using defaults in memory without overwriting file",
-                        path
-                    );
-                    let mt = fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    return (Self::default(), mt);
-                }
+        match Self::try_load() {
+            Ok(res) => res,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                let cfg = Self::default();
+                let _ = cfg.save();
+                let path = config_path();
+                let mt = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                (cfg, mt)
+            }
+            Err(e) => {
+                // Never overwrite an existing user config file on syntax error or mid-edit read!
+                let path = config_path();
+                eprintln!(
+                    "Warning: failed to parse {:?} ({e}); using defaults in memory without overwriting file",
+                    path
+                );
+                let mt = fs::metadata(&path).and_then(|m| m.modified()).ok();
+                (Self::default(), mt)
             }
         }
-        let cfg = Self::default();
-        let _ = cfg.save();
-        let mt = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        (cfg, mt)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -505,6 +559,7 @@ impl AppConfig {
 #   - Local Path of Building 2 .xml reference file path\n\
 # Presets: \"balanced\", \"tank\", \"dps\", \"speed\"\n\
 # Themes:  \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\
+# Renderer: [ui] renderer = \"cairo\" (default, low-RAM 2D; or \"auto\" / \"vulkan\" / \"ngl\" / \"gl\")\n\
 # Lifecycle: [sync] exit_when_game_closes = true (auto-stops when PoE 2 closes; pass --always-on to stay running)\n\n";
         let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
@@ -516,12 +571,15 @@ impl AppConfig {
             seq
         );
         let tmp_path = path.with_file_name(tmp_name);
-        let content = format!("{header}{body}");
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+        if let Err(e) = f
+            .write_all(header.as_bytes())
+            .and_then(|_| f.write_all(body.as_bytes()))
+            .and_then(|_| f.sync_all())
+        {
             drop(f);
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
@@ -592,14 +650,27 @@ impl AppConfig {
             Err(e) => return Err(e),
         };
 
-        let norm_preset = match preset.trim().to_ascii_lowercase().as_str() {
-            "relaxed" | "loose" | "low" => "relaxed".to_string(),
-            "strict" | "high" => "strict".to_string(),
-            "uber_strict" | "uber-strict" | "uber strict" | "uberstrict" | "uber" => {
-                "uber_strict".to_string()
-            }
-            "custom" => "custom".to_string(),
-            _ => "balanced".to_string(),
+        let trimmed_preset = preset.trim();
+        let norm_preset = if trimmed_preset.eq_ignore_ascii_case("relaxed")
+            || trimmed_preset.eq_ignore_ascii_case("loose")
+            || trimmed_preset.eq_ignore_ascii_case("low")
+        {
+            "relaxed"
+        } else if trimmed_preset.eq_ignore_ascii_case("strict")
+            || trimmed_preset.eq_ignore_ascii_case("high")
+        {
+            "strict"
+        } else if trimmed_preset.eq_ignore_ascii_case("uber_strict")
+            || trimmed_preset.eq_ignore_ascii_case("uber-strict")
+            || trimmed_preset.eq_ignore_ascii_case("uber strict")
+            || trimmed_preset.eq_ignore_ascii_case("uberstrict")
+            || trimmed_preset.eq_ignore_ascii_case("uber")
+        {
+            "uber_strict"
+        } else if trimmed_preset.eq_ignore_ascii_case("custom") {
+            "custom"
+        } else {
+            "balanced"
         };
         let norm_mult = custom_mult
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -628,7 +699,7 @@ impl AppConfig {
             return Ok(());
         }
 
-        cfg.price.sell_strictness = norm_preset;
+        cfg.price.sell_strictness = norm_preset.to_string();
         cfg.price.sell_strictness_mult = norm_mult;
         cfg.price.min_sell_ex = norm_min;
         cfg.price.max_sell_ex = norm_max;
@@ -713,36 +784,67 @@ impl AppConfig {
     }
 
     pub fn profile_for_build(&self, build_name: &str) -> BuildProfile {
+        if self.profiles.is_empty() {
+            return self.default_profile.clone();
+        }
+        // Zero-allocation single-pass ASCII fast path (covers virtually all PoB build filenames).
+        if build_name.is_ascii() && self.profiles.iter().all(|p| p.build_match.is_ascii()) {
+            let mut best_sub: Option<(usize, &BuildProfile)> = None;
+            let mut wildcard: Option<&BuildProfile> = None;
+            for p in &self.profiles {
+                let m = p.build_match.as_str();
+                if m.is_empty() {
+                    continue;
+                }
+                if m == "*" {
+                    if wildcard.is_none() {
+                        wildcard = Some(p);
+                    }
+                    continue;
+                }
+                if m.len() == build_name.len() && m.eq_ignore_ascii_case(build_name) {
+                    return p.clone();
+                }
+                if best_sub.is_none_or(|(len, _)| m.len() > len)
+                    && contains_ascii_ci(build_name, m)
+                {
+                    best_sub = Some((m.len(), p));
+                }
+            }
+            return best_sub
+                .map(|(_, p)| p)
+                .or(wildcard)
+                .unwrap_or(&self.default_profile)
+                .clone();
+        }
+
+        // Full Unicode fallback for non-ASCII build or profile names.
         let low = build_name.to_lowercase();
-        // 1. Exact case-insensitive match (excluding "*")
+        let mut best_sub: Option<(usize, &BuildProfile)> = None;
+        let mut wildcard: Option<&BuildProfile> = None;
         for p in &self.profiles {
+            if p.build_match == "*" {
+                if wildcard.is_none() {
+                    wildcard = Some(p);
+                }
+                continue;
+            }
             let m = p.build_match.to_lowercase();
-            if !m.is_empty() && m != "*" && m == low {
+            if m.is_empty() {
+                continue;
+            }
+            if m == low {
                 return p.clone();
             }
-        }
-        // 2. Longest substring match (so "warrior_shield_wall" beats "warrior")
-        let mut best_sub: Option<(usize, &BuildProfile)> = None;
-        for p in &self.profiles {
-            let m = p.build_match.to_lowercase();
-            if !m.is_empty()
-                && m != "*"
-                && low.contains(&m)
-                && best_sub.is_none_or(|(len, _)| m.len() > len)
-            {
+            if low.contains(&m) && best_sub.is_none_or(|(len, _)| m.len() > len) {
                 best_sub = Some((m.len(), p));
             }
         }
-        if let Some((_, p)) = best_sub {
-            return p.clone();
-        }
-        // 3. Explicit "*" profile
-        for p in &self.profiles {
-            if p.build_match == "*" {
-                return p.clone();
-            }
-        }
-        self.default_profile.clone()
+        best_sub
+            .map(|(_, p)| p)
+            .or(wildcard)
+            .unwrap_or(&self.default_profile)
+            .clone()
     }
 
     pub fn resolve_pob_dir(&self) -> PathBuf {
@@ -753,14 +855,14 @@ impl AppConfig {
             return absolutize_path(expand_tilde(v));
         }
         let home = home_dir();
-        let candidates = [
-            home.join(".local/share/RustyPathOfBuilding2"),
-            home.join(".local/share/PathOfBuilding2"),
-            home.join(".local/share/Path of Building (PoE2)"),
-            home.join(".var/app/community.pathofbuilding.PathOfBuilding/data/RustyPathOfBuilding2"),
-            home.join(".var/app/community.pathofbuilding.PathOfBuilding2/data/RustyPathOfBuilding2"),
-        ];
-        for c in candidates {
+        for rel in [
+            ".local/share/RustyPathOfBuilding2",
+            ".local/share/PathOfBuilding2",
+            ".local/share/Path of Building (PoE2)",
+            ".var/app/community.pathofbuilding.PathOfBuilding/data/RustyPathOfBuilding2",
+            ".var/app/community.pathofbuilding.PathOfBuilding2/data/RustyPathOfBuilding2",
+        ] {
+            let c = home.join(rel);
             if c.is_dir() {
                 return absolutize_path(c);
             }
@@ -872,13 +974,42 @@ impl AppConfig {
             }
         }
         let home = home_dir();
-        let candidates = [
-            home.join(".local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt"),
-            home.join(".steam/steam/steamapps/common/Path of Exile 2/logs/Client.txt"),
-            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt"),
-        ];
-        candidates.into_iter().find(|c| c.exists())
+        for rel in [
+            ".local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+            ".steam/steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
+        ] {
+            let c = home.join(rel);
+            if c.exists() {
+                return Some(c);
+            }
+        }
+        None
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first_lo = nb[0].to_ascii_lowercase();
+    let first_hi = nb[0].to_ascii_uppercase();
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first_lo || b == first_hi) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn resolve_bridge_lua_from_candidates(
@@ -896,36 +1027,53 @@ fn resolve_bridge_lua_from_candidates(
         return absolutize_path(expand_tilde_with_home(v, home));
     }
 
+    let check_file = |c: PathBuf| -> Option<PathBuf> {
+        c.is_file()
+            .then(|| fs::canonicalize(&c).unwrap_or_else(|_| absolutize_path(c)))
+    };
+
+    // Prefer the binary's own bundled sibling bridge (AUR, Nix, cargo run, portable)
+    // before falling back to potentially stale user-local copies in $XDG_DATA_HOME.
+    if let Some(dir) = exe_dir {
+        for rel in [
+            "../share/poe2-pob-overlay/lua/pob_bridge.lua",
+            "../../lua/pob_bridge.lua",
+            "lua/pob_bridge.lua",
+        ] {
+            if let Some(found) = check_file(dir.join(rel)) {
+                return found;
+            }
+        }
+    }
+
     let data_base = xdg_data_home
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join(".local/share"));
     let xdg_default = data_base.join("poe2-pob-overlay/lua/pob_bridge.lua");
+    if let Some(found) = check_file(xdg_default.clone()) {
+        return found;
+    }
+
     let home_default = home.join(".local/share/poe2-pob-overlay/lua/pob_bridge.lua");
+    if home_default != xdg_default
+        && let Some(found) = check_file(home_default)
+    {
+        return found;
+    }
+    if let Some(found) = check_file(PathBuf::from("/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"))
+    {
+        return found;
+    }
+    if let Some(c) = cwd
+        && let Some(found) = check_file(c.join("lua/pob_bridge.lua"))
+    {
+        return found;
+    }
+    if let Some(found) = check_file(home.join(".local/share/pob-mcp/lua/pob_bridge.lua")) {
+        return found;
+    }
 
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(9);
-    // Prefer the binary's own bundled sibling bridge (AUR, Nix, cargo run, portable)
-    // before falling back to potentially stale user-local copies in $XDG_DATA_HOME.
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("../share/poe2-pob-overlay/lua/pob_bridge.lua"));
-        candidates.push(dir.join("../../lua/pob_bridge.lua"));
-        candidates.push(dir.join("lua/pob_bridge.lua"));
-    }
-    candidates.push(xdg_default.clone());
-    if home_default != xdg_default {
-        candidates.push(home_default);
-    }
-    candidates.push(PathBuf::from("/usr/share/poe2-pob-overlay/lua/pob_bridge.lua"));
-    if let Some(c) = cwd {
-        candidates.push(c.join("lua/pob_bridge.lua"));
-    }
-    candidates.push(home.join(".local/share/pob-mcp/lua/pob_bridge.lua"));
-
-    for c in &candidates {
-        if c.is_file() {
-            return fs::canonicalize(c).unwrap_or_else(|_| absolutize_path(c.clone()));
-        }
-    }
     absolutize_path(xdg_default)
 }
 
@@ -1728,5 +1876,38 @@ exit_when_game_closes = false
         assert!(AppConfig::persist_ui_scale(1.2).is_err());
         assert!(AppConfig::persist_ui_anchor("top-right").is_err());
         assert_eq!(fs::read_to_string(&tmp).unwrap(), bad);
+    }
+
+    #[test]
+    fn ui_renderer_defaults_to_cairo_backcompat_and_normalizes_cleanly() {
+        let def = UiConfig::default();
+        assert_eq!(def.renderer, "cairo");
+        assert_eq!(def.normalized_renderer(), "cairo");
+        assert_eq!(def.gsk_renderer_override(), Some("cairo"));
+
+        // Older config.toml without `renderer` must deserialize cleanly to `"cairo"`.
+        let legacy: AppConfig = toml::from_str("[ui]\ntheme = \"poe2\"\n").unwrap();
+        assert_eq!(legacy.ui.renderer, "cairo");
+        assert_eq!(legacy.ui.gsk_renderer_override(), Some("cairo"));
+
+        for (raw, norm, ov) in [
+            ("cairo", "cairo", Some("cairo")),
+            ("  CAIRO  ", "cairo", Some("cairo")),
+            ("auto", "auto", None),
+            (" AUTO ", "auto", None),
+            ("vulkan", "vulkan", Some("vulkan")),
+            ("Vulkan", "vulkan", Some("vulkan")),
+            ("ngl", "ngl", Some("ngl")),
+            ("gl", "gl", Some("gl")),
+            ("", "cairo", Some("cairo")),
+            ("bogus", "cairo", Some("cairo")),
+        ] {
+            let cfg = UiConfig {
+                renderer: raw.to_string(),
+                ..UiConfig::default()
+            };
+            assert_eq!(cfg.normalized_renderer(), norm, "raw={raw:?}");
+            assert_eq!(cfg.gsk_renderer_override(), ov, "raw={raw:?}");
+        }
     }
 }

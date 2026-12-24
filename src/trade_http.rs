@@ -9,8 +9,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -18,6 +20,56 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn contains_ascii_ci_any(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0].to_ascii_lowercase();
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 pub const DEFAULT_TRADE_HTTP_PORT: u16 = 47621;
 pub const DEFAULT_DIVINE_EXALT_RATE: f64 = 100.0;
@@ -270,6 +322,41 @@ struct RankedTradeItem {
     error: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct RankSuccessResponse {
+    ok: bool,
+    bookmarklet_version: u32,
+    build_rev: String,
+    normalize_q20: bool,
+    divine_exalt_rate: f64,
+    live_divine_exalt_rate: f64,
+    chaos_exalt_rate: f64,
+    elapsed_ms: f64,
+    evaluated: usize,
+    total_submitted: usize,
+    truncated: bool,
+    build_name: String,
+    character_class: String,
+    level: i64,
+    main_skill: String,
+    active_focus: String,
+    sort_by: String,
+    available_skills: Vec<String>,
+    items: Vec<RankedTradeItem>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum RankResponse {
+    Cancelled {
+        ok: bool,
+        cancelled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
+    Success(Box<RankSuccessResponse>),
+}
+
 #[derive(Debug, Deserialize)]
 struct InspectRequest {
     #[serde(default)]
@@ -356,22 +443,52 @@ pub fn spawn_trade_http_server(
         });
 }
 
+#[inline]
+fn matches_host_opt_port(h: &str, expected: &str, port: u16) -> bool {
+    if h.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    if h.len() > expected.len() + 1
+        && h.get(..expected.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(expected))
+        && let Some(p_str) = h[expected.len()..].strip_prefix(':')
+    {
+        return !p_str.is_empty()
+            && !p_str.starts_with('0')
+            && p_str.bytes().all(|b| b.is_ascii_digit())
+            && p_str.parse::<u16>() == Ok(port);
+    }
+    false
+}
+
+#[inline]
+fn matches_prefix_port(s: &str, prefix: &str, port: u16) -> bool {
+    if s.len() > prefix.len()
+        && s.get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    {
+        let p_str = &s[prefix.len()..];
+        return !p_str.is_empty()
+            && !p_str.starts_with('0')
+            && p_str.bytes().all(|b| b.is_ascii_digit())
+            && p_str.parse::<u16>() == Ok(port);
+    }
+    false
+}
+
 fn is_allowed_host(host: &str, port: u16) -> bool {
     let h = host.trim();
-    h.eq_ignore_ascii_case("127.0.0.1")
-        || h.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
-        || h.eq_ignore_ascii_case("localhost")
-        || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
-        || h.eq_ignore_ascii_case("[::1]")
-        || h.eq_ignore_ascii_case(&format!("[::1]:{port}"))
+    matches_host_opt_port(h, "127.0.0.1", port)
+        || matches_host_opt_port(h, "localhost", port)
+        || matches_host_opt_port(h, "[::1]", port)
 }
 
 fn is_allowed_origin(origin: &str, port: u16) -> bool {
     let o = origin.trim();
     o.eq_ignore_ascii_case("https://www.pathofexile.com")
         || o.eq_ignore_ascii_case("https://pathofexile.com")
-        || o.eq_ignore_ascii_case(&format!("http://127.0.0.1:{port}"))
-        || o.eq_ignore_ascii_case(&format!("http://localhost:{port}"))
+        || matches_prefix_port(o, "http://127.0.0.1:", port)
+        || matches_prefix_port(o, "http://localhost:", port)
 }
 
 fn is_sec_fetch_allowed(hdrs: &HttpHeaders) -> bool {
@@ -676,11 +793,16 @@ fn handle_connection(
                     res.price = Some(est);
                 } else if res.waystone.is_none() {
                     let opts = default_price_options(&price_cfg);
-                    let mut placeholder =
-                        price_svc.build_loading_placeholder(&parsed.raw_text, &league, &opts);
-                    placeholder.loading = false;
-                    placeholder.ok = false;
-                    res.price = Some(placeholder);
+                    if let Some(cached) =
+                        price_svc.try_cached_live_price(&parsed.raw_text, &league, &opts)
+                    {
+                        res.price = Some(cached);
+                    } else {
+                        let mut placeholder =
+                            price_svc.build_loading_placeholder(&parsed.raw_text, &league, &opts);
+                        placeholder.loading = false;
+                        res.price = Some(placeholder);
+                    }
                 }
             }
             price_dispatcher.cancel_pending();
@@ -724,13 +846,14 @@ fn is_json_content_type(ct: Option<&str>) -> bool {
     })
 }
 
-fn read_bounded_line<R: BufRead>(
+fn read_bounded_line_into<R: BufRead>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
     deadline: Instant,
     mut set_timeout: impl FnMut(&mut R, Duration),
-) -> Result<Option<String>, (u16, &'static str, &'static str)> {
-    let mut buf = Vec::new();
+) -> Result<bool, (u16, &'static str, &'static str)> {
+    buf.clear();
     let mut total = 0usize;
     loop {
         let now = Instant::now();
@@ -748,7 +871,7 @@ fn read_bounded_line<R: BufRead>(
         };
         if avail.is_empty() {
             if buf.is_empty() {
-                return Ok(None);
+                return Ok(false);
             }
             return Err((400, "Bad Request", "premature EOF in headers"));
         }
@@ -759,7 +882,7 @@ fn read_bounded_line<R: BufRead>(
             }
             buf.extend_from_slice(&avail[..take]);
             reader.consume(take);
-            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+            return Ok(true);
         }
         let len = avail.len();
         if total + len > max_bytes {
@@ -785,24 +908,33 @@ fn read_http_headers_from<R: BufRead>(
     deadline: Instant,
     mut set_timeout: impl FnMut(&mut R, Duration),
 ) -> Result<HttpHeaders, (u16, &'static str, &'static str)> {
-    let request_line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES, deadline, &mut set_timeout) {
-        Ok(Some(l)) => l,
-        Ok(None) => return Err((0, "", "")),
-        Err(e) => return Err(e),
-    };
-    let mut parts = request_line.split_whitespace();
-    let Some(method) = parts.next().map(str::to_string) else {
-        return Err((400, "Bad Request", "missing method"));
-    };
-    let Some(path) = parts.next().map(str::to_string) else {
-        return Err((400, "Bad Request", "missing path"));
-    };
-    let Some(version) = parts.next() else {
-        return Err((400, "Bad Request", "missing HTTP version"));
-    };
-    if !version.starts_with("HTTP/1.") || parts.next().is_some() {
-        return Err((400, "Bad Request", "malformed request line"));
+    let mut line_buf: Vec<u8> = Vec::with_capacity(256);
+    if !read_bounded_line_into(
+        reader,
+        &mut line_buf,
+        MAX_HEADER_LINE_BYTES,
+        deadline,
+        &mut set_timeout,
+    )? {
+        return Err((0, "", ""));
     }
+    let (method, path) = {
+        let request_line = String::from_utf8_lossy(&line_buf);
+        let mut parts = request_line.split_whitespace();
+        let Some(method) = parts.next().map(str::to_string) else {
+            return Err((400, "Bad Request", "missing method"));
+        };
+        let Some(path) = parts.next().map(str::to_string) else {
+            return Err((400, "Bad Request", "missing path"));
+        };
+        let Some(version) = parts.next() else {
+            return Err((400, "Bad Request", "missing HTTP version"));
+        };
+        if !version.starts_with("HTTP/1.") || parts.next().is_some() {
+            return Err((400, "Bad Request", "malformed request line"));
+        }
+        (method, path)
+    };
 
     let mut content_len: Option<usize> = None;
     let mut host: Option<String> = None;
@@ -814,12 +946,16 @@ fn read_http_headers_from<R: BufRead>(
     let mut expect_continue = false;
 
     for _ in 0..MAX_HEADER_COUNT {
-        let line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES, deadline, &mut set_timeout) {
-            Ok(Some(l)) => l,
-            Ok(None) => return Err((400, "Bad Request", "truncated headers")),
-            Err(e) => return Err(e),
-        };
-        if line == "\r\n" || line == "\n" {
+        if !read_bounded_line_into(
+            reader,
+            &mut line_buf,
+            MAX_HEADER_LINE_BYTES,
+            deadline,
+            &mut set_timeout,
+        )? {
+            return Err((400, "Bad Request", "truncated headers"));
+        }
+        if line_buf == b"\r\n" || line_buf == b"\n" {
             if has_transfer_encoding {
                 return Err((501, "Not Implemented", "transfer-encoding not supported"));
             }
@@ -835,6 +971,7 @@ fn read_http_headers_from<R: BufRead>(
                 expect_continue,
             });
         }
+        let line = String::from_utf8_lossy(&line_buf);
         let Some((k, v)) = line.split_once(':') else {
             return Err((400, "Bad Request", "malformed header line"));
         };
@@ -928,28 +1065,29 @@ fn read_http_body_from<R: BufRead>(
     if hdrs.expect_continue && len > 0 {
         on_continue(reader);
     }
-    let mut body = Vec::with_capacity(len.min(16 * 1024));
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
     let mut remaining = len;
-    let mut chunk = [0u8; 8192];
     while remaining > 0 {
         let now = Instant::now();
         if now >= deadline {
             return Err((408, "Request Timeout", "request body timed out"));
         }
         set_timeout(reader, deadline.saturating_duration_since(now));
-        let to_read = remaining.min(chunk.len());
-        match reader.read(&mut chunk[..to_read]) {
-            Ok(0) => return Err((400, "Bad Request", "incomplete request body")),
-            Ok(n) => {
-                body.extend_from_slice(&chunk[..n]);
-                remaining -= n;
-            }
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 return Err((408, "Request Timeout", "request body timed out"));
             }
             Err(_) => return Err((400, "Bad Request", "incomplete request body")),
+        };
+        if avail.is_empty() {
+            return Err((400, "Bad Request", "incomplete request body"));
         }
+        let take = avail.len().min(remaining);
+        body.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        remaining -= take;
     }
     Ok(body)
 }
@@ -973,33 +1111,31 @@ fn write_http_response_to<W: Write>(
     allowed_origin: Option<&str>,
     body: &[u8],
 ) {
-    let cors_origin = match allowed_origin {
-        Some(o) => format!(
+    let mut hdr = String::with_capacity(384);
+    let _ = write!(hdr, "HTTP/1.1 {status} {reason}\r\n");
+    if status != 204 {
+        let _ = write!(
+            hdr,
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+    }
+    if let Some(o) = allowed_origin {
+        let _ = write!(
+            hdr,
             "Access-Control-Allow-Origin: {o}\r\n\
              Vary: Origin\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
              Access-Control-Allow-Headers: Content-Type\r\n\
              Access-Control-Allow-Private-Network: true\r\n"
-        ),
-        None => String::new(),
-    };
-    let content_headers = if status == 204 {
-        String::new()
-    } else {
-        format!(
-            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
-            body.len()
-        )
-    };
-    let hdr = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         {content_headers}\
-         {cors_origin}\
-         X-Content-Type-Options: nosniff\r\n\
+        );
+    }
+    hdr.push_str(
+        "X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Content-Security-Policy: frame-ancestors 'none'\r\n\
          Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n"
+         Connection: close\r\n\r\n",
     );
     let _ = stream.write_all(hdr.as_bytes());
     if status != 204 && !body.is_empty() {
@@ -1093,7 +1229,7 @@ fn handle_rank_batch(
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: &PriceService,
     req: RankRequest,
-) -> Value {
+) -> RankResponse {
     let t0 = Instant::now();
     // Per-tab single-flight cancellation generation so Tab 2 never cancels/freezes Tab 1.
     let client_key = req
@@ -1118,15 +1254,21 @@ fn handle_rank_batch(
         .to_lowercase();
     let normalize_q20 = req.normalize_q20;
 
-    let non_empty: Vec<TradeItemInput> = req
-        .items
-        .into_iter()
-        .filter(|it| !it.raw_text.trim().is_empty())
-        .collect();
-    let total_submitted = non_empty.len();
+    let mut total_submitted = 0usize;
+    let mut valid_items: Vec<TradeItemInput> =
+        Vec::with_capacity(req.items.len().min(MAX_BATCH_ITEMS));
+    let mut raw_texts: Vec<String> = Vec::with_capacity(req.items.len().min(MAX_BATCH_ITEMS));
+    for mut it in req.items {
+        if it.raw_text.trim().is_empty() {
+            continue;
+        }
+        total_submitted += 1;
+        if valid_items.len() < MAX_BATCH_ITEMS {
+            raw_texts.push(std::mem::take(&mut it.raw_text));
+            valid_items.push(it);
+        }
+    }
     let truncated = total_submitted > MAX_BATCH_ITEMS;
-    let valid_items: Vec<TradeItemInput> = non_empty.into_iter().take(MAX_BATCH_ITEMS).collect();
-    let raw_texts: Vec<String> = valid_items.iter().map(|it| it.raw_text.clone()).collect();
 
     // Release engine lock between small chunks so in-game Ctrl+C hotkeys and /status never
     // starve behind a large batch. Capture weights, config, league, rates, and build_rev AFTER
@@ -1148,7 +1290,11 @@ fn handle_rank_batch(
     if raw_texts.is_empty() {
         let mut eng = lock_engine(engine);
         if !is_rank_gen_current(&client_key, my_gen) {
-            return json!({ "ok": false, "cancelled": true });
+            return RankResponse::Cancelled {
+                ok: false,
+                cancelled: true,
+                reason: None,
+            };
         }
         reload_config_and_notify_ui(&mut eng, Some(price_svc));
         let _ = eng.ensure_build_fresh();
@@ -1177,12 +1323,20 @@ fn handle_rank_batch(
                 thread::yield_now();
             }
             if !is_rank_gen_current(&client_key, my_gen) {
-                return json!({ "ok": false, "cancelled": true });
+                return RankResponse::Cancelled {
+                    ok: false,
+                    cancelled: true,
+                    reason: None,
+                };
             }
             let (chunk_comps, build_changed, chunk0_pending) = {
                 let mut eng = lock_engine(engine);
                 if !is_rank_gen_current(&client_key, my_gen) {
-                    return json!({ "ok": false, "cancelled": true });
+                    return RankResponse::Cancelled {
+                        ok: false,
+                        cancelled: true,
+                        reason: None,
+                    };
                 }
                 if chunk_idx == 0 {
                     reload_config_and_notify_ui(&mut eng, Some(price_svc));
@@ -1193,11 +1347,11 @@ fn handle_rank_batch(
                     && (&eng.loaded_path, &eng.loaded_mtime, &pre_preset)
                         != (&expected.0, &expected.1, &expected.2)
                 {
-                    return json!({
-                        "ok": false,
-                        "cancelled": true,
-                        "reason": "build_changed"
-                    });
+                    return RankResponse::Cancelled {
+                        ok: false,
+                        cancelled: true,
+                        reason: Some("build_changed"),
+                    };
                 }
                 let comps = eng.compare_batch_items(chunk, normalize_q20, || {
                     !is_rank_gen_current(&client_key, my_gen)
@@ -1259,18 +1413,22 @@ fn handle_rank_batch(
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
             if build_changed {
-                return json!({
-                    "ok": false,
-                    "cancelled": true,
-                    "reason": "build_changed"
-                });
+                return RankResponse::Cancelled {
+                    ok: false,
+                    cancelled: true,
+                    reason: Some("build_changed"),
+                };
             }
             comparisons.extend(chunk_comps);
         }
     }
 
     if !is_rank_gen_current(&client_key, my_gen) {
-        return json!({ "ok": false, "cancelled": true });
+        return RankResponse::Cancelled {
+            ok: false,
+            cancelled: true,
+            reason: None,
+        };
     }
 
     let CapturedBatchMeta {
@@ -1314,12 +1472,18 @@ fn handle_rank_batch(
     let mut char_level = 0i64;
     let mut main_skill_name = String::new();
 
-    for (item, cmp) in valid_items.into_iter().zip(comparisons) {
+    for ((item, raw_text), cmp) in valid_items
+        .into_iter()
+        .zip(raw_texts.iter())
+        .zip(comparisons)
+    {
         latch_build_meta_from_comparison(&mut build_name, &mut char_class, &mut char_level, &cmp);
 
         if !cmp.ok || cmp.slots.is_empty() {
-            let (age_hours, freshness) = parse_age_hours(&item.age_text, &item.online_status);
-            let fresh_bonus = freshness_bonus(&freshness);
+            let (age_hours, freshness_str) =
+                parse_age_hours_static(&item.age_text, &item.online_status);
+            let freshness = freshness_str.to_string();
+            let fresh_bonus = freshness_bonus(freshness_str);
             let (price_exalt, price_raw_divines) =
                 parse_price_exalt_with_rates(&item.price_text, div_rate, chaos_rate);
             let focus_label = focus_skill.clone().unwrap_or_else(|| "Main".to_string());
@@ -1390,7 +1554,9 @@ fn handle_rank_batch(
         for ev in &cmp.slots {
             for sk in &ev.skills {
                 if !sk.name.is_empty() {
-                    available_skills.insert(sk.name.clone());
+                    if !available_skills.contains(sk.name.as_str()) {
+                        available_skills.insert(sk.name.clone());
+                    }
                     if sk.is_main && main_skill_name.is_empty() {
                         main_skill_name = sk.name.clone();
                     }
@@ -1398,7 +1564,7 @@ fn handle_rank_batch(
             }
         }
 
-        ranked.push(score_trade_item(&item, &cmp, &rank_ctx));
+        ranked.push(score_trade_item(item, raw_text, &cmp, &rank_ctx));
     }
 
     if req.fresh_only {
@@ -1433,27 +1599,27 @@ fn handle_rank_batch(
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0).round();
     let skills_vec: Vec<String> = available_skills.into_iter().collect();
 
-    json!({
-        "ok": true,
-        "bookmarklet_version": BOOKMARKLET_VER,
-        "build_rev": build_rev,
-        "normalize_q20": normalize_q20,
-        "divine_exalt_rate": div_rate,
-        "live_divine_exalt_rate": default_div_rate,
-        "chaos_exalt_rate": chaos_rate,
-        "elapsed_ms": elapsed_ms,
-        "evaluated": ranked.len(),
-        "total_submitted": total_submitted,
-        "truncated": truncated,
-        "build_name": build_name,
-        "character_class": char_class,
-        "level": char_level,
-        "main_skill": main_skill_name,
-        "active_focus": focus_skill.unwrap_or_else(|| "auto".to_string()),
-        "sort_by": sort_by,
-        "available_skills": skills_vec,
-        "items": ranked,
-    })
+    RankResponse::Success(Box::new(RankSuccessResponse {
+        ok: true,
+        bookmarklet_version: BOOKMARKLET_VER,
+        build_rev,
+        normalize_q20,
+        divine_exalt_rate: div_rate,
+        live_divine_exalt_rate: default_div_rate,
+        chaos_exalt_rate: chaos_rate,
+        elapsed_ms,
+        evaluated: ranked.len(),
+        total_submitted,
+        truncated,
+        build_name,
+        character_class: char_class,
+        level: char_level,
+        main_skill: main_skill_name,
+        active_focus: focus_skill.unwrap_or_else(|| "auto".to_string()),
+        sort_by,
+        available_skills: skills_vec,
+        items: ranked,
+    }))
 }
 
 fn freshness_bonus(freshness: &str) -> f64 {
@@ -1560,15 +1726,14 @@ fn extract_focus_dps(ev: &SlotEvaluation, focus_skill: Option<&str>) -> (String,
                 ev.deltas.new_dps,
             );
         }
-        let f_low = focus.to_lowercase();
         if let Some(sk) = ev
             .skills
             .iter()
-            .find(|s| s.name.to_lowercase() == f_low)
+            .find(|s| s.name.eq_ignore_ascii_case(focus))
             .or_else(|| {
                 ev.skills
                     .iter()
-                    .find(|s| s.name.to_lowercase().contains(&f_low))
+                    .find(|s| contains_ascii_ci_any(&s.name, focus))
             })
         {
             return (sk.name.clone(), sk.base_dps, sk.dps_pct, sk.new_dps);
@@ -1588,6 +1753,18 @@ fn extract_focus_dps(ev: &SlotEvaluation, focus_skill: Option<&str>) -> (String,
     )
 }
 
+struct ItemParsedSignals {
+    has_mana_on_kill: bool,
+    has_mana_leech: bool,
+    has_life_sustain: bool,
+    has_armour_to_ele: bool,
+    age_hours: Option<f64>,
+    freshness: &'static str,
+    fresh_bonus: f64,
+    price_exalt: Option<f64>,
+    price_raw_divines: Option<f64>,
+}
+
 struct ScoredSlotCandidate {
     option: TradeSlotOption,
     effective_decision: String,
@@ -1605,7 +1782,7 @@ struct ScoredSlotCandidate {
 }
 
 fn score_slot_candidate(
-    item: &TradeItemInput,
+    signals: &ItemParsedSignals,
     cmp: &ComparisonResult,
     ev: &SlotEvaluation,
     ctx: &RankContext<'_>,
@@ -1634,7 +1811,7 @@ fn score_slot_candidate(
 
     // Resist cap progress (fixing uncapped resists is huge in PoE 2 campaign & endgame)
     let mut res_bonus = 0.0;
-    let mut res_parts = Vec::new();
+    let mut res_summary = String::new();
     for (label, old_r, new_r, old_cap_raw, new_cap_raw) in [
         ("Fire", d.old_fire_res, d.new_fire_res, d.fire_res_max_old, d.fire_res_max_new),
         ("Cold", d.old_cold_res, d.new_cold_res, d.cold_res_max_old, d.cold_res_max_new),
@@ -1645,7 +1822,10 @@ fn score_slot_candidate(
         let new_cap = if new_cap_raw > 1.0 { new_cap_raw } else { 75.0 };
         let diff = new_r - old_r;
         if diff.abs() >= 1.0 {
-            res_parts.push(format!("{diff:+.0}% {label}"));
+            if !res_summary.is_empty() {
+                res_summary.push_str(" · ");
+            }
+            let _ = write!(res_summary, "{diff:+.0}% {label}");
             let old_eff = old_r.min(old_cap);
             let new_eff = new_r.min(new_cap);
             res_bonus += (new_eff - old_eff) * if label == "Chaos" { 0.35 } else { 0.45 };
@@ -1654,8 +1834,7 @@ fn score_slot_candidate(
 
     // Build-agnostic utility & QoL tiebreakers
     let mut qol_bonus = 0.0;
-    let mut highlights: Vec<String> = Vec::new();
-    let raw_low = item.raw_text.to_lowercase();
+    let mut highlights: Vec<String> = Vec::with_capacity(4);
     if d.life >= 10.0 {
         qol_bonus += (d.life * 0.14).min(12.0);
     }
@@ -1669,19 +1848,18 @@ fn score_slot_candidate(
     if d.spirit.abs() >= 1.0 {
         qol_bonus += d.spirit * 0.5;
     }
-    let (has_mana_on_kill, has_mana_leech, has_life_sustain) = detect_sustain_mods(&raw_low);
-    if has_mana_on_kill || has_mana_leech {
+    if signals.has_mana_on_kill || signals.has_mana_leech {
         qol_bonus += 4.0;
-        highlights.push(if has_mana_on_kill {
+        highlights.push(if signals.has_mana_on_kill {
             "Mana on kill".to_string()
         } else {
             "Mana leech".to_string()
         });
     }
-    if has_life_sustain {
+    if signals.has_life_sustain {
         qol_bonus += 2.0;
     }
-    if d.old_armour > 500.0 && raw_low.contains("applies to elemental damage") {
+    if d.old_armour > 500.0 && signals.has_armour_to_ele {
         qol_bonus += 6.0;
         highlights.push("Armour->Ele".to_string());
     }
@@ -1703,14 +1881,10 @@ fn score_slot_candidate(
         }
     }
 
-    let (age_hours, freshness) = parse_age_hours(&item.age_text, &item.online_status);
-    let fresh_bonus = freshness_bonus(&freshness);
-
-    let mut blockers: Vec<String> = ev
-        .blockers
-        .iter()
-        .map(|b| b.trim_start_matches('!').trim().to_string())
-        .collect();
+    let mut blockers: Vec<String> = Vec::with_capacity(ev.blockers.len());
+    for b in &ev.blockers {
+        blockers.push(b.trim_start_matches('!').trim().to_string());
+    }
     let hard_equip_blocked = ev.blockers.iter().any(|b| is_hard_equip_blocker(b));
     let hard_unusable = !slot_usable_for_focus(ev, ctx.focus_skill);
     let blocker_penalty = if !ev.blockers.is_empty() {
@@ -1759,12 +1933,10 @@ fn score_slot_candidate(
     }
     let score_r1 = round1(score);
 
-    let (price_exalt, price_raw_divines) =
-        parse_price_exalt_with_rates(&item.price_text, ctx.div_rate, ctx.chaos_rate);
     // Penalize/exclude unpriced items in Value/Ex (never fabricate a 1.0 Ex denominator!).
     let value_score = if hard_unusable {
         -1000.0
-    } else if let Some(px) = price_exalt.filter(|p| p.is_finite() && *p > 0.0) {
+    } else if let Some(px) = signals.price_exalt.filter(|p| p.is_finite() && *p > 0.0) {
         let denom = px.max(0.5);
         if score_r1 > 0.0 {
             round2(score_r1 / denom.powf(0.65))
@@ -1775,7 +1947,7 @@ fn score_slot_candidate(
         -1000.0
     };
 
-    if blockers.is_empty() && freshness == "STALE" {
+    if blockers.is_empty() && signals.freshness == "STALE" {
         blockers.push("Stale listing".to_string());
     }
 
@@ -1787,18 +1959,18 @@ fn score_slot_candidate(
         ev.decision.clone()
     };
 
-    let skills: Vec<TradeSkillSnap> = ev
-        .skills
-        .iter()
-        .filter(|s| !s.name.is_empty())
-        .map(|s| TradeSkillSnap {
-            name: s.name.clone(),
-            is_main: s.is_main,
-            dps_old: round1(s.base_dps),
-            dps_new: round1(s.new_dps),
-            dps_pct: round1(s.dps_pct),
-        })
-        .collect();
+    let mut skills: Vec<TradeSkillSnap> = Vec::with_capacity(ev.skills.len());
+    for s in &ev.skills {
+        if !s.name.is_empty() {
+            skills.push(TradeSkillSnap {
+                name: s.name.clone(),
+                is_main: s.is_main,
+                dps_old: round1(s.base_dps),
+                dps_new: round1(s.new_dps),
+                dps_pct: round1(s.dps_pct),
+            });
+        }
+    }
 
     let base_score_parts = BaseScoreParts {
         ehp_pct: round1(ehp_pct),
@@ -1807,10 +1979,10 @@ fn score_slot_candidate(
         res_bonus: round2(res_bonus),
         qol_bonus: round2(qol_bonus),
         guide_bonus: round2(guide_bonus),
-        fresh_bonus: round2(fresh_bonus),
+        fresh_bonus: round2(signals.fresh_bonus),
         blocker_penalty: round2(blocker_penalty),
-        price_exalt,
-        price_raw_divines,
+        price_exalt: signals.price_exalt,
+        price_raw_divines: signals.price_raw_divines,
         weights: ScoreWeightsSnap {
             dps: w_dps,
             ehp: w_ehp,
@@ -1818,8 +1990,8 @@ fn score_slot_candidate(
         },
         unusable: ev.decision == "unusable",
         hard_equip_blocked,
-        freshness,
-        age_hours,
+        freshness: signals.freshness.to_string(),
+        age_hours: signals.age_hours,
         main_label,
         main_dps_old: round1(d.old_dps),
         main_dps_new: round1(d.new_dps),
@@ -1849,7 +2021,7 @@ fn score_slot_candidate(
         decision: ev.decision.clone(),
         verdict: ev.verdict.clone(),
         life_diff,
-        res_summary: res_parts.join(" · "),
+        res_summary,
         guide_pct: ev.guide_match.as_ref().map(|g| g.match_pct as f64),
         highlights,
         blockers,
@@ -1874,23 +2046,23 @@ fn score_slot_candidate(
     }
 }
 
-fn detect_sustain_mods(raw_low: &str) -> (bool, bool, bool) {
+fn detect_sustain_mods(raw_text: &str) -> (bool, bool, bool) {
     let mut mana_on_kill = false;
     let mut mana_leech = false;
     let mut life_sustain = false;
-    for line in raw_low.lines() {
+    for line in raw_text.lines() {
         let l = line.trim();
-        if l.contains("mana per enemy killed") {
+        if contains_ascii_ci(l, "mana per enemy killed") {
             mana_on_kill = true;
         }
-        if l.contains("life per enemy killed") {
+        if contains_ascii_ci(l, "life per enemy killed") {
             life_sustain = true;
         }
-        if !l.contains("cannot leech") {
-            if l.contains("leech") && l.contains("mana") {
+        if contains_ascii_ci(l, "leech") && !contains_ascii_ci(l, "cannot leech") {
+            if contains_ascii_ci(l, "mana") {
                 mana_leech = true;
             }
-            if l.contains("leech") && l.contains("life") {
+            if contains_ascii_ci(l, "life") {
                 life_sustain = true;
             }
         }
@@ -1899,15 +2071,33 @@ fn detect_sustain_mods(raw_low: &str) -> (bool, bool, bool) {
 }
 
 fn score_trade_item(
-    item: &TradeItemInput,
+    item: TradeItemInput,
+    raw_text: &str,
     cmp: &ComparisonResult,
     ctx: &RankContext<'_>,
 ) -> RankedTradeItem {
-    let mut candidates: Vec<ScoredSlotCandidate> = cmp
-        .slots
-        .iter()
-        .map(|ev| score_slot_candidate(item, cmp, ev, ctx))
-        .collect();
+    let (has_mana_on_kill, has_mana_leech, has_life_sustain) = detect_sustain_mods(raw_text);
+    let has_armour_to_ele = contains_ascii_ci(raw_text, "applies to elemental damage");
+    let (age_hours, freshness_str) = parse_age_hours_static(&item.age_text, &item.online_status);
+    let fresh_bonus = freshness_bonus(freshness_str);
+    let (price_exalt, price_raw_divines) =
+        parse_price_exalt_with_rates(&item.price_text, ctx.div_rate, ctx.chaos_rate);
+    let signals = ItemParsedSignals {
+        has_mana_on_kill,
+        has_mana_leech,
+        has_life_sustain,
+        has_armour_to_ele,
+        age_hours,
+        freshness: freshness_str,
+        fresh_bonus,
+        price_exalt,
+        price_raw_divines,
+    };
+
+    let mut candidates: Vec<ScoredSlotCandidate> = Vec::with_capacity(cmp.slots.len());
+    for ev in &cmp.slots {
+        candidates.push(score_slot_candidate(&signals, cmp, ev, ctx));
+    }
 
     let best_idx = candidates
         .iter()
@@ -1921,19 +2111,33 @@ fn score_trade_item(
         .map(|(i, _)| i)
         .unwrap_or(0);
 
-    let slot_options: Vec<TradeSlotOption> = if candidates.len() > 1 {
-        candidates.iter().map(|c| c.option.clone()).collect()
+    let (best, slot_options) = if candidates.len() > 1 {
+        let mut opts = Vec::with_capacity(candidates.len());
+        let mut best_cand: Option<ScoredSlotCandidate> = None;
+        for (i, c) in candidates.into_iter().enumerate() {
+            if i == best_idx {
+                opts.push(c.option.clone());
+                best_cand = Some(c);
+            } else {
+                opts.push(c.option);
+            }
+        }
+        (best_cand.expect("non-empty candidates"), opts)
     } else {
-        Vec::new()
+        (candidates.swap_remove(best_idx), Vec::new())
     };
 
-    let best = candidates.swap_remove(best_idx);
     let display_name = if !item.name.is_empty() {
-        item.name.clone()
+        item.name
     } else if !cmp.item_meta.item_name.is_empty() {
         cmp.item_meta.item_name.clone()
     } else {
         item.base.clone()
+    };
+    let display_base = if !item.base.is_empty() {
+        item.base
+    } else {
+        cmp.item_meta.base_name.clone()
     };
 
     let price_exalt = best.option.base_score_parts.price_exalt;
@@ -1941,26 +2145,22 @@ fn score_trade_item(
     let freshness = best.option.base_score_parts.freshness.clone();
 
     RankedTradeItem {
-        id: item.id.clone(),
+        id: item.id,
         rank: 0,
         tier: String::new(),
         score: best.score,
         value_score: best.value_score,
         name: display_name,
-        base: if !item.base.is_empty() {
-            item.base.clone()
-        } else {
-            cmp.item_meta.base_name.clone()
-        },
+        base: display_base,
         rarity: cmp.item_meta.rarity.clone(),
         slot: best.option.slot,
-        price_text: item.price_text.clone(),
+        price_text: item.price_text,
         price_exalt,
-        seller: item.seller.clone(),
-        age_text: item.age_text.clone(),
+        seller: item.seller,
+        age_text: item.age_text,
         age_hours,
         freshness,
-        online_status: item.online_status.clone(),
+        online_status: item.online_status,
         decision: best.effective_decision,
         verdict: best.option.verdict,
         focus_label: best.focus_label,
@@ -2113,45 +2313,60 @@ fn assign_tiers(items: &mut [RankedTradeItem], sort_by: &str) {
     }
 }
 
-fn parse_trade_number(chars: &[char], start: usize) -> Option<(f64, usize)> {
+fn parse_trade_number_bytes(bytes: &[u8], start: usize) -> Option<(f64, usize)> {
     let mut i = start;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit()
-            || (chars[i] == '.' && chars.get(i + 1).is_some_and(char::is_ascii_digit))
-        {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
             break;
         }
         i += 1;
     }
-    if i >= chars.len() {
+    if i >= bytes.len() {
         return None;
     }
-    let mut num_str = String::new();
-    if chars[i] == '.' {
-        num_str.push('0');
+    let mut stack = [0u8; 48];
+    let mut len = 0usize;
+    let mut overflow: Option<String> = None;
+    let mut has_dot = false;
+    let mut push_byte = |b: u8| {
+        if let Some(ref mut s) = overflow {
+            s.push(b as char);
+        } else if len < stack.len() {
+            stack[len] = b;
+            len += 1;
+        } else {
+            let mut s = String::with_capacity(64);
+            s.push_str(std::str::from_utf8(&stack[..len]).unwrap_or(""));
+            s.push(b as char);
+            overflow = Some(s);
+        }
+    };
+    if bytes[i] == b'.' {
+        push_byte(b'0');
     }
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch.is_ascii_digit() {
-            num_str.push(ch);
-        } else if ch == '.' {
-            if num_str.contains('.') {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            push_byte(b);
+        } else if b == b'.' {
+            if has_dot {
                 break;
             }
-            num_str.push('.');
-        } else if ch == ',' {
-            let is_thousands = i + 3 < chars.len()
-                && chars[i + 1].is_ascii_digit()
-                && chars[i + 2].is_ascii_digit()
-                && chars[i + 3].is_ascii_digit()
-                && !chars.get(i + 4).is_some_and(char::is_ascii_digit);
+            has_dot = true;
+            push_byte(b'.');
+        } else if b == b',' {
+            let is_thousands = i + 3 < bytes.len()
+                && bytes[i + 1].is_ascii_digit()
+                && bytes[i + 2].is_ascii_digit()
+                && bytes[i + 3].is_ascii_digit()
+                && !bytes.get(i + 4).is_some_and(u8::is_ascii_digit);
             if is_thousands {
                 // strip thousands separator
-            } else if chars.get(i + 1).is_some_and(char::is_ascii_digit)
-                && !num_str.contains('.')
-            {
+            } else if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) && !has_dot {
                 // European decimal comma (e.g. "1,5 div")
-                num_str.push('.');
+                has_dot = true;
+                push_byte(b'.');
             } else {
                 break;
             }
@@ -2160,6 +2375,10 @@ fn parse_trade_number(chars: &[char], start: usize) -> Option<(f64, usize)> {
         }
         i += 1;
     }
+    let num_str: &str = match overflow.as_deref() {
+        Some(s) => s,
+        None => std::str::from_utf8(&stack[..len]).ok()?,
+    };
     let val = num_str.parse::<f64>().ok()?;
     if val.is_finite() && val > 0.0 {
         Some((val, i))
@@ -2173,25 +2392,24 @@ pub fn parse_price_exalt_with_rates(
     div_rate: f64,
     chaos_rate: f64,
 ) -> (Option<f64>, Option<f64>) {
-    let low = price_text.to_lowercase();
-    let chars: Vec<char> = low.chars().collect();
-    let Some((mut val, i)) = parse_trade_number(&chars, 0) else {
+    let bytes = price_text.as_bytes();
+    let Some((mut val, i)) = parse_trade_number_bytes(bytes, 0) else {
         return (None, None);
     };
     // Support fractional prices such as "1/2 divine" or "3 / 4 div"
     let mut j = i;
-    while j < chars.len() && chars[j].is_ascii_whitespace() {
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
         j += 1;
     }
-    if j < chars.len() && chars[j] == '/' {
+    if j < bytes.len() && bytes[j] == b'/' {
         j += 1;
-        while j < chars.len() && chars[j].is_ascii_whitespace() {
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
             j += 1;
         }
-        if j < chars.len()
-            && (chars[j].is_ascii_digit()
-                || (chars[j] == '.' && chars.get(j + 1).is_some_and(char::is_ascii_digit)))
-            && let Some((den, _)) = parse_trade_number(&chars, j)
+        if j < bytes.len()
+            && (bytes[j].is_ascii_digit()
+                || (bytes[j] == b'.' && bytes.get(j + 1).is_some_and(u8::is_ascii_digit)))
+            && let Some((den, _)) = parse_trade_number_bytes(bytes, j)
             && den > 0.0
         {
             val /= den;
@@ -2212,46 +2430,92 @@ pub fn parse_price_exalt_with_rates(
         DEFAULT_CHAOS_EXALT_RATE
     };
 
-    let words: Vec<&str> = low
+    const B_SHARD: u16 = 1 << 0;
+    const B_DIVINE: u16 = 1 << 1;
+    const B_MIRROR: u16 = 1 << 2;
+    const B_ANNUL: u16 = 1 << 3;
+    const B_EXALT: u16 = 1 << 4;
+    const B_CHAOS: u16 = 1 << 5;
+    const B_CHANCE: u16 = 1 << 6;
+    const B_VAAL: u16 = 1 << 7;
+    const B_REGAL: u16 = 1 << 8;
+    const B_ALCH: u16 = 1 << 9;
+    const B_SMALL: u16 = 1 << 10;
+
+    let mut mask: u16 = 0;
+    for w in price_text
         .split(|c: char| !c.is_ascii_alphabetic())
         .filter(|w| !w.is_empty())
-        .collect();
-    let has_word = |target: &str| words.contains(&target);
-    let shard_div = if has_word("shard") || has_word("shards") {
-        20.0
-    } else {
-        1.0
-    };
+    {
+        if w.eq_ignore_ascii_case("shard") || w.eq_ignore_ascii_case("shards") {
+            mask |= B_SHARD;
+        } else if w.eq_ignore_ascii_case("divine")
+            || w.eq_ignore_ascii_case("divines")
+            || w.eq_ignore_ascii_case("div")
+        {
+            mask |= B_DIVINE;
+        } else if w.eq_ignore_ascii_case("mirror") || w.eq_ignore_ascii_case("mirrors") {
+            mask |= B_MIRROR;
+        } else if w.eq_ignore_ascii_case("annul")
+            || w.eq_ignore_ascii_case("annulment")
+            || w.eq_ignore_ascii_case("annuls")
+        {
+            mask |= B_ANNUL;
+        } else if w.eq_ignore_ascii_case("exalted")
+            || w.eq_ignore_ascii_case("exalt")
+            || w.eq_ignore_ascii_case("exalts")
+            || w.eq_ignore_ascii_case("ex")
+        {
+            mask |= B_EXALT;
+        } else if w.eq_ignore_ascii_case("chaos") {
+            mask |= B_CHAOS;
+        } else if w.eq_ignore_ascii_case("chance") {
+            mask |= B_CHANCE;
+        } else if w.eq_ignore_ascii_case("vaal") || w.eq_ignore_ascii_case("vaals") {
+            mask |= B_VAAL;
+        } else if w.eq_ignore_ascii_case("regal") || w.eq_ignore_ascii_case("regals") {
+            mask |= B_REGAL;
+        } else if w.eq_ignore_ascii_case("alchemy")
+            || w.eq_ignore_ascii_case("alch")
+            || w.eq_ignore_ascii_case("alchs")
+        {
+            mask |= B_ALCH;
+        } else if w.eq_ignore_ascii_case("augmentation")
+            || w.eq_ignore_ascii_case("transmutation")
+            || w.eq_ignore_ascii_case("transmute")
+            || w.eq_ignore_ascii_case("transmutes")
+            || w.eq_ignore_ascii_case("aug")
+            || w.eq_ignore_ascii_case("augs")
+        {
+            mask |= B_SMALL;
+        }
+    }
+
+    let shard_div = if (mask & B_SHARD) != 0 { 20.0 } else { 1.0 };
     // Check trade currencies BEFORE rejecting "gold" so instant-buyout DOM strings like
     // "20× Exalted Orb Fee: 1,500 Gold" still parse as 20.0 Ex while pure "50000 Gold" returns None.
-    if has_word("divine") || has_word("divines") || has_word("div") {
+    if (mask & B_DIVINE) != 0 {
         let eff_div = val / shard_div;
         let raw_div = (eff_div * 10_000.0).round() / 10_000.0;
         return (Some((eff_div * d_rate * 100.0).round() / 100.0), Some(raw_div));
     }
-    let mult = if has_word("mirror") || has_word("mirrors") {
+    let mult = if (mask & B_MIRROR) != 0 {
         50000.0
-    } else if has_word("annul") || has_word("annulment") || has_word("annuls") {
+    } else if (mask & B_ANNUL) != 0 {
         15.0
-    } else if has_word("exalted") || has_word("exalt") || has_word("exalts") || has_word("ex") {
+    } else if (mask & B_EXALT) != 0 {
         1.0
-    } else if has_word("chaos") {
+    } else if (mask & B_CHAOS) != 0 {
         c_rate
-    } else if has_word("chance") {
+    } else if (mask & B_CHANCE) != 0 {
         0.4
-    } else if has_word("vaal") || has_word("vaals") {
+    } else if (mask & B_VAAL) != 0 {
         0.35
-    } else if has_word("regal") || has_word("regals") {
+    } else if (mask & B_REGAL) != 0 {
         0.25
-    } else if has_word("alchemy") || has_word("alch") || has_word("alchs") {
+    } else if (mask & B_ALCH) != 0 {
         0.2
-    } else if has_word("augmentation")
-        || has_word("transmutation")
-        || has_word("transmute")
-        || has_word("transmutes")
-        || has_word("aug")
-        || has_word("augs")
-    {
+    } else if (mask & B_SMALL) != 0 {
         0.05
     } else {
         // Pure Gold prices (e.g. "50000 Gold") and unknown currencies fall through here.
@@ -2260,25 +2524,24 @@ pub fn parse_price_exalt_with_rates(
     (Some((val * (mult / shard_div) * 100.0).round() / 100.0), None)
 }
 
-pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, String) {
-    let status_low = online_status.to_lowercase();
+fn parse_age_hours_static(age_text: &str, online_status: &str) -> (Option<f64>, &'static str) {
     let hours = extract_hours_only(age_text);
     // Prioritize Instant Buyout (merchant) over AFK/DND/Offline since buyouts work regardless of seller status.
-    if status_low.contains("instant") {
-        return (hours, "INSTANT".to_string());
+    if contains_ascii_ci(online_status, "instant") {
+        return (hours, "INSTANT");
     }
-    if status_low.contains("offline") {
-        return (hours, "OFFLINE".to_string());
+    if contains_ascii_ci(online_status, "offline") {
+        return (hours, "OFFLINE");
     }
-    if status_low.contains("do not disturb")
-        || status_low
+    if contains_ascii_ci(online_status, "do not disturb")
+        || online_status
             .split(|c: char| !c.is_ascii_alphabetic())
-            .any(|w| w == "dnd")
+            .any(|w| w.eq_ignore_ascii_case("dnd"))
     {
-        return (hours, "DND".to_string());
+        return (hours, "DND");
     }
-    if status_low.contains("afk") {
-        return (hours, "AFK".to_string());
+    if contains_ascii_ci(online_status, "afk") {
+        return (hours, "AFK");
     }
     let tag = match hours {
         Some(h) if h <= 3.0 => "HOT",
@@ -2287,81 +2550,99 @@ pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, Str
         Some(_) => "STALE",
         None => "RECENT",
     };
-    (hours, tag.to_string())
+    (hours, tag)
+}
+
+#[allow(dead_code)]
+pub fn parse_age_hours(age_text: &str, online_status: &str) -> (Option<f64>, String) {
+    let (h, tag) = parse_age_hours_static(age_text, online_status);
+    (h, tag.to_string())
 }
 
 fn extract_hours_only(age_text: &str) -> Option<f64> {
-    let low = age_text.to_lowercase();
-    if low.contains("just now") || low.contains("few moments") || low.contains("a few seconds") {
+    if contains_ascii_ci(age_text, "just now")
+        || contains_ascii_ci(age_text, "few moments")
+        || contains_ascii_ci(age_text, "a few seconds")
+    {
         return Some(0.05);
     }
-    let tokens: Vec<&str> = low
+    let mut prev: Option<&str> = None;
+    let mut saw_a_min = false;
+    let mut saw_an_hour = false;
+    let mut saw_a_day = false;
+    let mut saw_a_week = false;
+    let mut saw_a_month = false;
+    let mut saw_a_year = false;
+
+    for tok in age_text
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
         .filter(|t| !t.is_empty())
-        .collect();
-    for w in tokens.windows(2) {
-        if let Ok(n) = w[0].parse::<f64>()
-            && n.is_finite()
-            && n >= 0.0
-        {
-            if w[1].starts_with("sec") {
-                return Some(n / 3600.0);
-            } else if w[1].starts_with("min") {
-                return Some(n / 60.0);
-            } else if w[1].starts_with("hour") || w[1].starts_with("hr") {
-                return Some(n);
-            } else if w[1].starts_with("day") {
-                return Some(n * 24.0);
-            } else if w[1].starts_with("week") {
-                return Some(n * 168.0);
-            } else if w[1].starts_with("month") {
-                return Some(n * 720.0);
-            } else if w[1].starts_with("year") || w[1] == "yr" || w[1] == "yrs" {
-                return Some(n * 8760.0);
+    {
+        if let Some(p) = prev {
+            if p.as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+                && let Ok(n) = p.parse::<f64>()
+                && n.is_finite()
+                && n >= 0.0
+            {
+                if starts_with_ascii_ci(tok, "sec") {
+                    return Some(n / 3600.0);
+                } else if starts_with_ascii_ci(tok, "min") {
+                    return Some(n / 60.0);
+                } else if starts_with_ascii_ci(tok, "hour") || starts_with_ascii_ci(tok, "hr") {
+                    return Some(n);
+                } else if starts_with_ascii_ci(tok, "day") {
+                    return Some(n * 24.0);
+                } else if starts_with_ascii_ci(tok, "week") {
+                    return Some(n * 168.0);
+                } else if starts_with_ascii_ci(tok, "month") {
+                    return Some(n * 720.0);
+                } else if starts_with_ascii_ci(tok, "year")
+                    || tok.eq_ignore_ascii_case("yr")
+                    || tok.eq_ignore_ascii_case("yrs")
+                {
+                    return Some(n * 8760.0);
+                }
+            } else if p.eq_ignore_ascii_case("a") {
+                if starts_with_ascii_ci(tok, "min") {
+                    saw_a_min = true;
+                } else if starts_with_ascii_ci(tok, "day") {
+                    saw_a_day = true;
+                } else if starts_with_ascii_ci(tok, "week") {
+                    saw_a_week = true;
+                } else if starts_with_ascii_ci(tok, "month") {
+                    saw_a_month = true;
+                } else if starts_with_ascii_ci(tok, "year") || tok.eq_ignore_ascii_case("yr") {
+                    saw_a_year = true;
+                }
+            } else if p.eq_ignore_ascii_case("an")
+                && (starts_with_ascii_ci(tok, "hour") || starts_with_ascii_ci(tok, "hr"))
+            {
+                saw_an_hour = true;
             }
         }
+        prev = Some(tok);
     }
-    if low.contains("second") {
+    if contains_ascii_ci(age_text, "second") {
         return Some(0.05);
     }
-    if tokens
-        .windows(2)
-        .any(|w| w[0] == "a" && w[1].starts_with("min"))
-    {
+    if saw_a_min {
         return Some(1.0 / 60.0);
     }
-    if tokens
-        .windows(2)
-        .any(|w| w[0] == "an" && (w[1].starts_with("hour") || w[1].starts_with("hr")))
-    {
+    if saw_an_hour {
         return Some(1.0);
     }
-    if low.contains("yesterday")
-        || tokens
-            .windows(2)
-            .any(|w| w[0] == "a" && w[1].starts_with("day"))
-    {
+    if saw_a_day || contains_ascii_ci(age_text, "yesterday") {
         return Some(24.0);
     }
-    if low.contains("last week")
-        || tokens
-            .windows(2)
-            .any(|w| w[0] == "a" && w[1].starts_with("week"))
-    {
+    if saw_a_week || contains_ascii_ci(age_text, "last week") {
         return Some(168.0);
     }
-    if low.contains("last month")
-        || tokens
-            .windows(2)
-            .any(|w| w[0] == "a" && w[1].starts_with("month"))
-    {
+    if saw_a_month || contains_ascii_ci(age_text, "last month") {
         return Some(720.0);
     }
-    if low.contains("last year")
-        || tokens
-            .windows(2)
-            .any(|w| w[0] == "a" && (w[1].starts_with("year") || w[1] == "yr"))
-    {
+    if saw_a_year || contains_ascii_ci(age_text, "last year") {
         return Some(8760.0);
     }
     None
@@ -2768,26 +3049,49 @@ fn build_bookmarklet_js(port: u16, div_rate: f64) -> String {
 }
 
 fn percent_encode_bookmarklet(js: &str) -> String {
-    let mut out = String::with_capacity(js.len() * 2);
-    out.push_str("javascript:");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(11 + js.len() + js.len() / 2);
+    out.extend_from_slice(b"javascript:");
     for &b in js.as_bytes() {
         if !(0x20..0x7F).contains(&b)
             || matches!(b, b' ' | b'"' | b'\'' | b'<' | b'>' | b'#' | b'%' | b'&' | b'\\')
         {
-            out.push_str(&format!("%{b:02X}"));
+            out.push(b'%');
+            out.push(HEX[(b >> 4) as usize]);
+            out.push(HEX[(b & 0x0F) as usize]);
         } else {
-            out.push(b as char);
+            out.push(b);
         }
     }
-    out
+    // SAFETY: Every byte pushed is pure 7-bit ASCII.
+    String::from_utf8(out).unwrap_or_default()
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+fn html_escape(s: &str) -> Cow<'_, str> {
+    if !s
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut last = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+    Cow::Owned(out)
 }
 
 fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {

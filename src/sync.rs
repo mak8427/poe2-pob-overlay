@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+#[cfg(test)]
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -48,23 +50,10 @@ pub fn sha1_hex(input: &[u8]) -> String {
     let mut h3: u32 = 0x10325476;
     let mut h4: u32 = 0xC3D2E1F0;
 
-    let bit_len = (input.len() as u64) * 8;
-    let mut msg = input.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
+    let mut compress = |chunk: &[u8; 64]| {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
+        for (slot, word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -94,8 +83,31 @@ pub fn sha1_hex(input: &[u8]) -> String {
         h2 = h2.wrapping_add(c);
         h3 = h3.wrapping_add(d);
         h4 = h4.wrapping_add(e);
+    };
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let (full_chunks, rem) = input.as_chunks::<64>();
+    for chunk in full_chunks {
+        compress(chunk);
     }
-    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in tail[..total_tail].as_chunks::<64>().0 {
+        compress(chunk);
+    }
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(40);
+    for w in [h0, h1, h2, h3, h4] {
+        for shift in (0..8).rev() {
+            out.push(HEX[((w >> (shift * 4)) & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 fn xml_escape_attr(s: &str) -> String {
@@ -145,27 +157,46 @@ fn xml_unescape_attr(s: &str) -> String {
     out
 }
 
+fn find_attr_value_bounds(xml: &str, attr: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(rel) = xml[offset..].find(attr) {
+        let start = offset + rel;
+        let after_name = start + attr.len();
+        if let Some(rest) = xml[after_name..].strip_prefix("=\"")
+            && let Some(val_len) = rest.find('"')
+        {
+            let val_start = after_name + 2;
+            return Some((val_start, val_start + val_len));
+        }
+        offset = after_name;
+    }
+    None
+}
+
 fn extract_attr(xml: &str, attr: &str) -> Option<String> {
-    let needle = format!("{attr}=\"");
-    let (_, rest) = xml.split_once(&needle)?;
-    let (val, _) = rest.split_once('"')?;
-    Some(xml_unescape_attr(val))
+    let (val_start, val_end) = find_attr_value_bounds(xml, attr)?;
+    Some(xml_unescape_attr(&xml[val_start..val_end]))
 }
 
 fn set_or_insert_attr(xml: &str, attr: &str, new_val: &str, anchor_attr: &str) -> String {
     let escaped = xml_escape_attr(new_val);
-    let needle = format!("{attr}=\"");
-    if let Some((before, rest)) = xml.split_once(&needle)
-        && let Some((_, after)) = rest.split_once('"')
-    {
-        return format!("{before}{needle}{escaped}\"{after}");
+    if let Some((val_start, val_end)) = find_attr_value_bounds(xml, attr) {
+        let mut out = String::with_capacity(xml.len() + escaped.len());
+        out.push_str(&xml[..val_start]);
+        out.push_str(&escaped);
+        out.push_str(&xml[val_end..]);
+        return out;
     }
-    // Insert right after anchor attribute (e.g. lastToken="...") if missing
-    let anchor = format!("{anchor_attr}=\"");
-    if let Some((before, rest)) = xml.split_once(&anchor)
-        && let Some((aval, after)) = rest.split_once('"')
-    {
-        return format!("{before}{anchor}{aval}\" {attr}=\"{escaped}\"{after}");
+    if let Some((_, anchor_end)) = find_attr_value_bounds(xml, anchor_attr) {
+        let mut out = String::with_capacity(xml.len() + attr.len() + escaped.len() + 4);
+        out.push_str(&xml[..anchor_end + 1]);
+        out.push(' ');
+        out.push_str(attr);
+        out.push_str("=\"");
+        out.push_str(&escaped);
+        out.push('"');
+        out.push_str(&xml[anchor_end + 1..]);
+        return out;
     }
     xml.to_string()
 }
@@ -177,8 +208,9 @@ fn curl_escape_cfg(s: &str) -> String {
 }
 
 fn sanitize_error_snippet(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(max_chars));
     let mut prev_space = true;
+    let mut count = 0usize;
     for ch in raw.chars() {
         let mapped = if ch.is_control() || ch.is_whitespace() {
             ' '
@@ -189,24 +221,36 @@ fn sanitize_error_snippet(raw: &str, max_chars: usize) -> String {
             if !prev_space {
                 out.push(' ');
                 prev_space = true;
+                count += 1;
             }
         } else {
             out.push(mapped);
             prev_space = false;
+            count += 1;
         }
-        if out.chars().count() >= max_chars {
+        if count >= max_chars {
             break;
         }
     }
-    out.trim().to_string()
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
+}
+
+#[derive(Deserialize)]
+struct OAuthErrorDto {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
 }
 
 fn sanitize_oauth_error(code: u16, body: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(body)
-        && let Some(err) = val.get("error").and_then(|v| v.as_str())
+    if let Ok(dto) = serde_json::from_str::<OAuthErrorDto>(body)
+        && let Some(err) = dto.error.as_deref()
     {
         let err_clean = sanitize_error_snippet(err, 80);
-        if let Some(desc) = val.get("error_description").and_then(|v| v.as_str()) {
+        if let Some(desc) = dto.error_description.as_deref() {
             let desc_clean = sanitize_error_snippet(desc, 160);
             if !desc_clean.is_empty() {
                 return format!("HTTP {code}: {err_clean} ({desc_clean})");
@@ -400,24 +444,27 @@ fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAu
         ));
     }
 
-    let val: Value = serde_json::from_str(&body)
+    #[derive(Deserialize)]
+    struct OAuthTokenDto {
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        expires_in: Option<u64>,
+    }
+
+    let dto: OAuthTokenDto = serde_json::from_str(&body)
         .map_err(|_| anyhow!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)))?;
-    let access = val
-        .get("access_token")
-        .and_then(|v| v.as_str())
+    let access = dto
+        .access_token
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)))?
-        .to_string();
-    let new_refresh = val
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("OAuth refresh failed: {}", sanitize_oauth_error(code, &body)))?;
+    let new_refresh = dto
+        .refresh_token
         .filter(|s| !s.is_empty())
-        .unwrap_or(refresh_token)
-        .to_string();
-    let expires_in = val
-        .get("expires_in")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(28800);
+        .unwrap_or_else(|| refresh_token.to_string());
+    let expires_in = dto.expires_in.unwrap_or(28800);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -458,19 +505,22 @@ fn ensure_valid_token(settings_xml: &Path) -> Result<PobOAuthTokens> {
 }
 
 fn url_encode_segment(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
 }
 
-fn match_character_by_hash(
-    chars: &[Value],
+fn match_character_name_by_hash<'a>(
+    names: impl Iterator<Item = &'a str>,
     expected_hash: &str,
     expected_league: &str,
 ) -> Result<String> {
@@ -481,10 +531,8 @@ fn match_character_by_hash(
         ));
     }
 
-    for c in chars {
-        if let Some(name) = c.get("name").and_then(|v| v.as_str())
-            && sha1_hex(name.as_bytes()).eq_ignore_ascii_case(hash)
-        {
+    for name in names {
+        if sha1_hex(name.as_bytes()).eq_ignore_ascii_case(hash) {
             return Ok(name.to_string());
         }
     }
@@ -499,6 +547,31 @@ fn match_character_by_hash(
     ))
 }
 
+#[cfg(test)]
+fn match_character_by_hash(
+    chars: &[Value],
+    expected_hash: &str,
+    expected_league: &str,
+) -> Result<String> {
+    match_character_name_by_hash(
+        chars.iter().filter_map(|c| c.get("name").and_then(|v| v.as_str())),
+        expected_hash,
+        expected_league,
+    )
+}
+
+#[derive(Deserialize)]
+struct CharacterEntryDto {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CharacterListDto {
+    #[serde(default)]
+    characters: Option<Vec<CharacterEntryDto>>,
+}
+
 fn resolve_character_name_with_token(
     settings_xml: &Path,
     tok: &mut PobOAuthTokens,
@@ -506,7 +579,7 @@ fn resolve_character_name_with_token(
     expected_league: &str,
 ) -> Result<String> {
     if expected_hash.trim().is_empty() {
-        return match_character_by_hash(&[], expected_hash, expected_league);
+        return match_character_name_by_hash(std::iter::empty(), expected_hash, expected_league);
     }
 
     let (mut code, mut body) =
@@ -523,14 +596,17 @@ fn resolve_character_name_with_token(
     if code != 200 {
         return Err(anyhow!("GGG character list API returned HTTP {code}"));
     }
-    let val: Value = serde_json::from_str(&body)
+    let dto: CharacterListDto = serde_json::from_str(&body)
         .map_err(|_| anyhow!("GGG character list API returned invalid JSON"))?;
-    let chars = val
-        .get("characters")
-        .and_then(|v| v.as_array())
+    let chars = dto
+        .characters
         .ok_or_else(|| anyhow!("No characters in GGG API response"))?;
 
-    match_character_by_hash(chars, expected_hash, expected_league)
+    match_character_name_by_hash(
+        chars.iter().filter_map(|c| c.name.as_deref()),
+        expected_hash,
+        expected_league,
+    )
 }
 
 fn fetch_character_json_with_token(

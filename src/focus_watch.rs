@@ -9,13 +9,42 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let first_lo = nb[0].to_ascii_lowercase();
+    let first_hi = nb[0].to_ascii_uppercase();
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first_lo || b == first_hi) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn eq_u64_decimal(s: &str, val: u64) -> bool {
+    s.parse::<u64>().ok() == Some(val)
+}
 
 /// Identity of the currently focused application window + virtual desktop / workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -49,12 +78,12 @@ impl FocusContext {
     /// Returns true if this context represents our own overlay process (which must never trigger
     /// a self-hide when gaining on-demand keyboard focus on a filter `Entry`).
     pub fn is_self_overlay(&self) -> bool {
-        let app = self.app_id.trim().to_ascii_lowercase();
-        let title = self.title.trim().to_ascii_lowercase();
-        app.contains("poe2-pob-overlay")
-            || app == "dev.poe2.pob.overlay"
-            || app.contains("pob-compare-overlay")
-            || title.contains("poe2-pob-overlay")
+        let app = self.app_id.trim();
+        let title = self.title.trim();
+        contains_ascii_ci(app, "poe2-pob-overlay")
+            || app.eq_ignore_ascii_case("dev.poe2.pob.overlay")
+            || contains_ascii_ci(app, "pob-compare-overlay")
+            || contains_ascii_ci(title, "poe2-pob-overlay")
     }
 
     /// Returns true if `current` is still on the same application window AND virtual desktop
@@ -241,7 +270,53 @@ struct NiriState {
     has_windows_snapshot: bool,
 }
 
+/// Fast top-level JSON key filter for Niri `EventStream` lines.
+///
+/// Niri emits high-frequency events like `WindowLayoutsChanged` (60–144 Hz during scrolling/resize),
+/// `KeyboardLayoutsChanged`, and `OverviewOpenedOrClosed` that `NiriState` ignores. Checking the
+/// first JSON object key before `serde_json::from_str` skips 100% of irrelevant traffic with
+/// zero JSON parsing and zero heap allocations.
+fn niri_line_is_relevant(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return false;
+    }
+    let key_start = i + 1;
+    let Some(rel_end) = bytes[key_start..].iter().position(|&b| b == b'"') else {
+        return false;
+    };
+    let key = &trimmed[key_start..key_start + rel_end];
+    matches!(
+        key,
+        "WindowsChanged"
+            | "WorkspacesChanged"
+            | "WorkspaceActivated"
+            | "WindowFocusChanged"
+            | "WindowOpenedOrChanged"
+            | "WindowClosed"
+    )
+}
+
 impl NiriState {
+    fn apply_line(&mut self, line: &str) -> bool {
+        let trimmed = line.trim();
+        if !niri_line_is_relevant(trimmed) {
+            return false;
+        }
+        serde_json::from_str::<Value>(trimmed).is_ok_and(|val| self.apply_event(&val))
+    }
+
     fn parse_window(v: &Value) -> Option<(u64, FocusContext, bool)> {
         let id = v.get("id")?.as_u64()?;
         let app_id = v
@@ -309,7 +384,7 @@ impl NiriState {
                     if let Some(fid) = self.focused_window_id
                         && let Some(w) = self.windows.get(&fid)
                         && !w.workspace_id.is_empty()
-                        && w.workspace_id != id.to_string()
+                        && !eq_u64_decimal(&w.workspace_id, id)
                     {
                         self.focused_window_id = None;
                     }
@@ -328,7 +403,7 @@ impl NiriState {
                 if let Some(fid) = self.focused_window_id
                     && let Some(w) = self.windows.get(&fid)
                     && !w.workspace_id.is_empty()
-                    && w.workspace_id != id.to_string()
+                    && !eq_u64_decimal(&w.workspace_id, id)
                 {
                     self.focused_window_id = None;
                 }
@@ -405,17 +480,18 @@ where
         {
             let mut reader = BufReader::new(stream);
             let mut state = NiriState::default();
-            let mut line = String::new();
+            let mut line = String::with_capacity(512);
             while let Ok(n) = reader.read_line(&mut line) {
                 if n == 0 {
                     break;
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(line.trim())
-                    && state.apply_event(&val)
-                {
+                if state.apply_line(&line) {
                     update_focus_and_notify(state.snapshot(), on_change);
                 }
                 line.clear();
+                if line.capacity() > 16_384 {
+                    line.shrink_to(1024);
+                }
             }
         }
         thread::sleep(Duration::from_secs(2));
@@ -449,16 +525,15 @@ fn discover_hyprland_socket2() -> Option<PathBuf> {
     (tmp.exists() && UnixStream::connect(&tmp).is_ok()).then_some(tmp)
 }
 
-fn normalize_hypr_address(raw: &str) -> String {
+fn normalize_hypr_address_into(raw: &str, dst: &mut String) {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
-    if stripped.is_empty() || stripped.chars().all(|c| c == '0') {
-        String::new()
-    } else {
-        stripped.to_string()
+    dst.clear();
+    if !stripped.is_empty() && !stripped.bytes().all(|b| b == b'0') {
+        dst.push_str(stripped);
     }
 }
 
@@ -478,15 +553,19 @@ impl HyprState {
         match ev {
             "activewindow" => {
                 let (class, title) = payload.split_once(',').unwrap_or((payload, ""));
-                self.app_id = class.trim().to_string();
-                self.title = title.trim().to_string();
+                let class = class.trim();
+                let title = title.trim();
+                self.app_id.clear();
+                self.app_id.push_str(class);
+                self.title.clear();
+                self.title.push_str(title);
                 if self.app_id.is_empty() && self.title.is_empty() {
                     self.window_id.clear();
                 }
                 true
             }
             "activewindowv2" => {
-                self.window_id = normalize_hypr_address(payload);
+                normalize_hypr_address_into(payload, &mut self.window_id);
                 if self.window_id.is_empty() {
                     self.app_id.clear();
                     self.title.clear();
@@ -498,7 +577,8 @@ impl HyprState {
                 // `hyprctl activeworkspace -j` (ignore legacy `workspace` which sends NAME).
                 let ws_id = payload.split(',').next().unwrap_or("").trim();
                 if !ws_id.is_empty() && ws_id.parse::<i64>().is_ok() {
-                    self.workspace_id = ws_id.to_string();
+                    self.workspace_id.clear();
+                    self.workspace_id.push_str(ws_id);
                     return true;
                 }
                 false
@@ -508,11 +588,30 @@ impl HyprState {
                 if let Some((_, ws_raw)) = payload.rsplit_once(',') {
                     let ws_id = ws_raw.trim();
                     if !ws_id.is_empty() && ws_id.parse::<i64>().is_ok() {
-                        self.workspace_id = ws_id.to_string();
+                        self.workspace_id.clear();
+                        self.workspace_id.push_str(ws_id);
                         return true;
                     }
                 }
                 false
+            }
+            _ => false,
+        }
+    }
+
+    fn matches_snapshot(&self, snap: &FocusSnapshot) -> bool {
+        if snap.active_workspace_id != self.workspace_id {
+            return false;
+        }
+        let has_win =
+            !self.window_id.is_empty() || !self.app_id.is_empty() || !self.title.is_empty();
+        match (&snap.window, has_win) {
+            (None, false) => true,
+            (Some(w), true) => {
+                w.window_id == self.window_id
+                    && w.app_id == self.app_id
+                    && w.title == self.title
+                    && w.workspace_id == self.workspace_id
             }
             _ => false,
         }
@@ -537,24 +636,47 @@ impl HyprState {
     }
 }
 
-fn seed_hyprland_state(state: &mut HyprState) {
-    if let Ok(out) = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
+/// Sends a single Hyprland JSON IPC command (e.g. `b"j/activewindow"`) over `.socket.sock`
+/// without spawning a `hyprctl` subprocess.
+fn query_hyprland_ipc_json(sock1: &Path, cmd: &[u8]) -> Option<Value> {
+    let mut stream = UnixStream::connect(sock1).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    stream.write_all(cmd).ok()?;
+    let mut buf = Vec::with_capacity(512);
+    stream.read_to_end(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn query_hyprctl_json(subcmd: &str) -> Option<Value> {
+    let out = Command::new("hyprctl")
+        .args([subcmd, "-j"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        && out.status.success()
-        && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
-    {
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn seed_hyprland_state(state: &mut HyprState, sock2: &Path) {
+    let sock1 = sock2.with_file_name(".socket.sock");
+    let active_win = query_hyprland_ipc_json(&sock1, b"j/activewindow")
+        .or_else(|| query_hyprctl_json("activewindow"));
+    if let Some(v) = active_win {
         if let Some(addr) = v.get("address").and_then(|x| x.as_str()) {
-            state.window_id = normalize_hypr_address(addr);
+            normalize_hypr_address_into(addr, &mut state.window_id);
         }
         if !state.window_id.is_empty() {
             if let Some(c) = v.get("class").and_then(|x| x.as_str()) {
-                state.app_id = c.to_string();
+                state.app_id.clear();
+                state.app_id.push_str(c);
             }
             if let Some(t) = v.get("title").and_then(|x| x.as_str()) {
-                state.title = t.to_string();
+                state.title.clear();
+                state.title.push_str(t);
             }
         }
         if let Some(ws) = v
@@ -566,16 +688,30 @@ fn seed_hyprland_state(state: &mut HyprState) {
         }
     }
     if state.workspace_id.is_empty()
-        && let Ok(out) = Command::new("hyprctl")
-            .args(["activeworkspace", "-j"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        && out.status.success()
-        && let Ok(v) = serde_json::from_slice::<Value>(&out.stdout)
+        && let Some(v) = query_hyprland_ipc_json(&sock1, b"j/activeworkspace")
+            .or_else(|| query_hyprctl_json("activeworkspace"))
         && let Some(ws) = v.get("id").and_then(|x| x.as_i64())
     {
         state.workspace_id = ws.to_string();
+    }
+}
+
+fn update_focus_from_hypr<F>(state: &HyprState, on_change: &F)
+where
+    F: Fn(FocusSnapshot),
+{
+    let next_to_emit = {
+        let mut guard = focus_store().lock().unwrap_or_else(|e| e.into_inner());
+        if state.matches_snapshot(&guard) {
+            None
+        } else {
+            let snap = state.snapshot();
+            *guard = snap.clone();
+            Some(snap)
+        }
+    };
+    if let Some(snap) = next_to_emit {
+        on_change(snap);
     }
 }
 
@@ -585,20 +721,23 @@ where
 {
     loop {
         let mut state = HyprState::default();
-        seed_hyprland_state(&mut state);
-        update_focus_and_notify(state.snapshot(), on_change);
+        seed_hyprland_state(&mut state, &sock);
+        update_focus_from_hypr(&state, on_change);
 
         if let Ok(stream) = UnixStream::connect(&sock) {
             let mut reader = BufReader::new(stream);
-            let mut line = String::new();
+            let mut line = String::with_capacity(256);
             while let Ok(n) = reader.read_line(&mut line) {
                 if n == 0 {
                     break;
                 }
                 if state.apply_line(&line) {
-                    update_focus_and_notify(state.snapshot(), on_change);
+                    update_focus_from_hypr(&state, on_change);
                 }
                 line.clear();
+                if line.capacity() > 8192 {
+                    line.shrink_to(512);
+                }
             }
         }
         thread::sleep(Duration::from_secs(2));
@@ -790,6 +929,8 @@ where
     F: Fn(FocusSnapshot),
 {
     let own_pid = std::process::id();
+    let mut cached_wid = String::new();
+    let mut cached_app_id = String::new();
     loop {
         let ws = Command::new("xdotool")
             .args(["get_desktop"])
@@ -811,7 +952,18 @@ where
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|id| !id.is_empty())
             .map(|id| {
-                let app_id = query_x11_window_app_id(&id, own_pid);
+                // Avoid re-spawning getwindowpid + getwindowclassname every 350 ms when focus
+                // remains on the same X11 window ID.
+                let app_id = if id == cached_wid {
+                    cached_app_id.clone()
+                } else {
+                    let fresh = query_x11_window_app_id(&id, own_pid);
+                    cached_wid.clear();
+                    cached_wid.push_str(&id);
+                    cached_app_id.clear();
+                    cached_app_id.push_str(&fresh);
+                    fresh
+                };
                 FocusContext {
                     window_id: id,
                     app_id,
@@ -819,6 +971,10 @@ where
                     workspace_id: ws.clone(),
                 }
             });
+        if window.is_none() {
+            cached_wid.clear();
+            cached_app_id.clear();
+        }
 
         update_focus_and_notify(
             FocusSnapshot {
@@ -991,5 +1147,71 @@ mod tests {
             cands[2].0,
             PathBuf::from("/run/user/1000/niri.wayland-2.999.sock")
         );
+    }
+
+    #[test]
+    fn niri_fast_filter_skips_high_freq_irrelevant_events_and_accepts_all_handled_events() {
+        for relevant in [
+            r#"{"WindowsChanged":{"windows":[]}}"#,
+            r#" { "WorkspacesChanged" : {"workspaces":[]} }"#,
+            r#"{"WorkspaceActivated":{"id":2,"focused":true}}"#,
+            r#"{"WindowFocusChanged":{"id":8}}"#,
+            r#"{"WindowOpenedOrChanged":{"window":{}}}"#,
+            r#"{"WindowClosed":{"id":8}}"#,
+        ] {
+            assert!(niri_line_is_relevant(relevant), "should accept {relevant}");
+        }
+        for ignored in [
+            r#"{"WindowLayoutsChanged":{"changes":[]}}"#,
+            r#"{"KeyboardLayoutsChanged":{"keyboard_layouts":{}}}"#,
+            r#"{"OverviewOpenedOrClosed":{"is_open":false}}"#,
+            r#"{"ConfigLoaded":{"failed":false}}"#,
+            "",
+            "not json",
+        ] {
+            assert!(!niri_line_is_relevant(ignored), "should skip {ignored}");
+        }
+
+        let mut st = NiriState::default();
+        assert!(st.apply_line(
+            r#"{"WindowsChanged":{"windows":[{"id":8,"title":"Path of Exile 2","app_id":"steam_app_2694490","workspace_id":2,"is_focused":true}]}}"#
+        ));
+        assert!(!st.apply_line(r#"{"WindowLayoutsChanged":{"changes":[]}}"#));
+        assert_eq!(st.snapshot().window.as_ref().map(|w| w.window_id.as_str()), Some("8"));
+    }
+
+    #[test]
+    fn hyprland_ipc_socket_seeds_state_without_spawning_hyprctl() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = env::temp_dir().join(format!("poe2_hypr_ipc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock1 = dir.join(".socket.sock");
+        let sock2 = dir.join(".socket2.sock");
+        let listener = UnixListener::bind(&sock1).unwrap();
+
+        let srv = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 64];
+                let n = conn.read(&mut req).unwrap_or(0);
+                if &req[..n] == b"j/activewindow" {
+                    let _ = conn.write_all(
+                        br#"{"address":"0x55a8f","class":"steam_app_2694490","title":"Path of Exile 2","workspace":{"id":3,"name":"3"}}"#,
+                    );
+                }
+            }
+        });
+
+        let mut state = HyprState::default();
+        seed_hyprland_state(&mut state, &sock2);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(state.window_id, "55a8f");
+        assert_eq!(state.app_id, "steam_app_2694490");
+        assert_eq!(state.title, "Path of Exile 2");
+        assert_eq!(state.workspace_id, "3");
+        assert!(state.matches_snapshot(&state.snapshot()));
     }
 }

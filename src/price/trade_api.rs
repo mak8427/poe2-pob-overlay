@@ -3,16 +3,18 @@ use crate::config::cache_dir;
 use crate::price::economy::{atomic_write_file, percent_encode_component};
 use crate::price::estimator::{
     ItemFeatures, MarketListing, clean_mod_line, first_signed_number, format_age_hours,
-    format_price_ex, is_ignored_special_mod, strip_ascii_suffix_ci,
+    format_price_ex, strip_ascii_suffix_ci,
 };
 use crate::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const STATS_CACHE_TTL_SECS: u64 = 24 * 3600;
@@ -24,21 +26,860 @@ const TRADE_UA: &str = concat!(
 const TRADE_API_BASE: &str = "https://www.pathofexile.com/api/trade2";
 const TRADE_WEB_BASE: &str = "https://www.pathofexile.com/trade2/search/poe2";
 
+const EMPTY_REC: u32 = u32::MAX;
+
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    // Fast word-at-a-time 64-bit FxHash with Murmur3 finalizer (~5x faster than byte-by-byte FNV).
+    const K: u64 = 0x517cc1b727220a95;
+    let bytes = s.as_bytes();
+    let mut h: u64 = bytes.len() as u64;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if rem.len() >= 4 {
+        let word = u32::from_ne_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        for &b in &rem[4..] {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+    } else {
+        for &b in rem {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h
+}
+
+#[inline]
+fn fast_is_property_line(trimmed: &str) -> bool {
+    let Some(&b0) = trimmed.as_bytes().first() else {
+        return true;
+    };
+    if (b0 == b'+' || b0.is_ascii_digit()) && !trimmed.ends_with(':') {
+        return false;
+    }
+    if b0 == b'-' && !trimmed.starts_with("---") && !trimmed.contains(':') {
+        return false;
+    }
+    is_property_line(trimmed)
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StatRec {
+    id_off: u32,
+    disp_off: u32,
+    id_len: u16,
+    disp_len: u16,
+}
+
+impl StatRec {
+    #[inline]
+    fn id<'a>(&self, arena: &'a str) -> &'a str {
+        let off = self.id_off as usize;
+        &arena[off..off + self.id_len as usize]
+    }
+
+    #[inline]
+    fn display<'a>(&self, arena: &'a str) -> &'a str {
+        let off = self.disp_off as usize;
+        &arena[off..off + self.disp_len as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MapSlot {
+    key_off: u32,
+    rec_idx: u32,
+    key_len: u16,
+    hash_tag: u16,
+}
+
+impl MapSlot {
+    const EMPTY: Self = Self {
+        key_off: 0,
+        rec_idx: EMPTY_REC,
+        key_len: 0,
+        hash_tag: 0,
+    };
+}
+
+/// Compact power-of-2 open-addressed string map whose keys live in a shared contiguous `arena`.
+#[derive(Debug)]
+struct CompactStrMap {
+    slots: Box<[MapSlot]>,
+}
+
+impl CompactStrMap {
+    fn empty() -> Self {
+        Self {
+            slots: Box::new([]),
+        }
+    }
+
+    fn from_entries(arena: &str, entries: &[(u32, u16, u32)]) -> Self {
+        if entries.is_empty() {
+            return Self::empty();
+        }
+        let cap = ((entries.len() * 10) / 7 + 1).max(4).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![MapSlot::EMPTY; cap];
+        for &(key_off, key_len, rec_idx) in entries {
+            let key = &arena[key_off as usize..key_off as usize + key_len as usize];
+            let h = hash_str(key);
+            let tag = (h >> 48) as u16;
+            let mut idx = (h as usize) & mask;
+            while slots[idx].rec_idx != EMPTY_REC {
+                idx = (idx + 1) & mask;
+            }
+            slots[idx] = MapSlot {
+                key_off,
+                rec_idx,
+                key_len,
+                hash_tag: tag,
+            };
+        }
+        Self {
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, arena: &str, key: &str) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let key_bytes = key.as_bytes();
+        let key_len = u16::try_from(key_bytes.len()).ok()?;
+        let h = hash_str(key);
+        let tag = (h >> 48) as u16;
+        let mask = self.slots.len() - 1;
+        let arena_bytes = arena.as_bytes();
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.rec_idx == EMPTY_REC {
+                return None;
+            }
+            if slot.hash_tag == tag && slot.key_len == key_len {
+                let off = slot.key_off as usize;
+                if &arena_bytes[off..off + key_len as usize] == key_bytes {
+                    return Some(slot.rec_idx);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+/// Growable open-addressed map used only transiently during `TradeStatsIndex` construction.
+struct BuildMap {
+    slots: Vec<MapSlot>,
+    len: usize,
+}
+
+impl BuildMap {
+    fn with_capacity(expected: usize) -> Self {
+        if expected == 0 {
+            return Self {
+                slots: Vec::new(),
+                len: 0,
+            };
+        }
+        let cap = ((expected * 10) / 7 + 1).max(8).next_power_of_two();
+        Self {
+            slots: vec![MapSlot::EMPTY; cap],
+            len: 0,
+        }
+    }
+
+    fn grow(&mut self, arena: &str) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut new_slots = vec![MapSlot::EMPTY; new_cap];
+        for slot in &self.slots {
+            if slot.rec_idx == EMPTY_REC {
+                continue;
+            }
+            let key = &arena[slot.key_off as usize..slot.key_off as usize + slot.key_len as usize];
+            let h = hash_str(key);
+            let mut idx = (h as usize) & mask;
+            while new_slots[idx].rec_idx != EMPTY_REC {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = *slot;
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline]
+    fn get_with_hash(&self, arena: &str, key: &str, h: u64) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let key_bytes = key.as_bytes();
+        let key_len = u16::try_from(key_bytes.len()).ok()?;
+        let tag = (h >> 48) as u16;
+        let mask = self.slots.len() - 1;
+        let arena_bytes = arena.as_bytes();
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.rec_idx == EMPTY_REC {
+                return None;
+            }
+            if slot.hash_tag == tag && slot.key_len == key_len {
+                let off = slot.key_off as usize;
+                if &arena_bytes[off..off + key_len as usize] == key_bytes {
+                    return Some(slot.rec_idx);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, arena: &str, key: &str) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        self.get_with_hash(arena, key, hash_str(key))
+    }
+
+    #[inline]
+    fn insert_with_hash(
+        &mut self,
+        arena: &mut String,
+        key: &str,
+        h: u64,
+        rec_idx: u32,
+        overwrite: bool,
+    ) {
+        let Ok(key_len) = u16::try_from(key.len()) else {
+            return;
+        };
+        if self.slots.is_empty() || (self.len + 1) * 10 > self.slots.len() * 7 {
+            self.grow(arena);
+        }
+        let key_bytes = key.as_bytes();
+        let tag = (h >> 48) as u16;
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.rec_idx == EMPTY_REC {
+                let Ok(key_off) = u32::try_from(arena.len()) else {
+                    return;
+                };
+                arena.push_str(key);
+                self.slots[idx] = MapSlot {
+                    key_off,
+                    rec_idx,
+                    key_len,
+                    hash_tag: tag,
+                };
+                self.len += 1;
+                return;
+            }
+            if slot.hash_tag == tag && slot.key_len == key_len {
+                let off = slot.key_off as usize;
+                if &arena.as_bytes()[off..off + key_len as usize] == key_bytes {
+                    if overwrite {
+                        self.slots[idx].rec_idx = rec_idx;
+                    }
+                    return;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn iter_occupied(&self) -> impl Iterator<Item = MapSlot> + '_ {
+        self.slots.iter().copied().filter(|s| s.rec_idx != EMPTY_REC)
+    }
+}
+
+#[derive(Debug)]
+struct TradeStatsTables {
+    arena: Box<str>,
+    records: Box<[StatRec]>,
+    by_norm: CompactStrMap,
+    by_unsigned_fallback: CompactStrMap,
+    local_explicit_norm: CompactStrMap,
+    local_explicit_unsigned_fallback: CompactStrMap,
+    implicit_norm: CompactStrMap,
+    implicit_unsigned_fallback: CompactStrMap,
+}
+
+impl TradeStatsTables {
+    #[inline]
+    fn lookup_pair(
+        &self,
+        norm_map: &CompactStrMap,
+        uns_fallback: &CompactStrMap,
+        norm: &str,
+    ) -> Option<(&str, &str)> {
+        let rec_idx = if let Some(idx) = norm_map.get(&self.arena, norm) {
+            idx
+        } else {
+            let unsigned = norm.trim_start_matches('+');
+            if let Some(idx) = uns_fallback.get(&self.arena, unsigned) {
+                idx
+            } else if unsigned.len() != norm.len() {
+                norm_map.get(&self.arena, unsigned)?
+            } else {
+                return None;
+            }
+        };
+        let rec = self.records[rec_idx as usize];
+        Some((rec.id(&self.arena), rec.display(&self.arena)))
+    }
+}
+
+struct TradeStatsBuilder {
+    key_arena: String,
+    val_arena: String,
+    records: Vec<StatRec>,
+    by_norm: BuildMap,
+    by_unsigned: BuildMap,
+    local_norm: BuildMap,
+    local_unsigned: BuildMap,
+    implicit_norm: BuildMap,
+    implicit_unsigned: BuildMap,
+    disp_buf: String,
+    clean_buf: String,
+    norm_buf: String,
+    signed_buf: String,
+}
+
+impl TradeStatsBuilder {
+    fn new(estimated_entries: usize) -> Self {
+        let est_norm = estimated_entries.min(5000);
+        Self {
+            key_arena: String::with_capacity(est_norm * 48),
+            val_arena: String::with_capacity(est_norm * 96),
+            records: Vec::with_capacity(est_norm + 64),
+            by_norm: BuildMap::with_capacity(est_norm),
+            by_unsigned: BuildMap::with_capacity(est_norm),
+            local_norm: BuildMap::with_capacity(16),
+            local_unsigned: BuildMap::with_capacity(16),
+            implicit_norm: BuildMap::with_capacity(if estimated_entries > 100 { 300 } else { 0 }),
+            implicit_unsigned: BuildMap::with_capacity(if estimated_entries > 100 {
+                300
+            } else {
+                0
+            }),
+            disp_buf: String::with_capacity(128),
+            clean_buf: String::with_capacity(128),
+            norm_buf: String::with_capacity(128),
+            signed_buf: String::with_capacity(128),
+        }
+    }
+
+    #[inline]
+    fn push_record_disp(&mut self, id: &str) -> Option<u32> {
+        let id_len = u16::try_from(id.len()).ok()?;
+        let disp_len = u16::try_from(self.disp_buf.len()).ok()?;
+        let id_off = u32::try_from(self.val_arena.len()).ok()?;
+        self.val_arena.push_str(id);
+        let disp_off = u32::try_from(self.val_arena.len()).ok()?;
+        self.val_arena.push_str(&self.disp_buf);
+        let rec_idx = u32::try_from(self.records.len()).ok()?;
+        self.records.push(StatRec {
+            id_off,
+            disp_off,
+            id_len,
+            disp_len,
+        });
+        Some(rec_idx)
+    }
+
+    #[inline]
+    fn record_is_explicit(&self, rec_idx: u32) -> bool {
+        self.records[rec_idx as usize]
+            .id(&self.val_arena)
+            .starts_with("explicit.")
+    }
+
+    #[inline]
+    fn prepare_disp_and_norm(&mut self, raw_text: &str) {
+        strip_bracket_markup_into(raw_text, &mut self.disp_buf);
+        // `disp_buf` has brackets already stripped; only invoke `clean_mod_line` if `(` exists.
+        if !self.disp_buf.contains('(') {
+            normalize_cleaned_into(&self.disp_buf, &mut self.norm_buf);
+        } else {
+            normalize_mod_template_into(&self.disp_buf, &mut self.clean_buf, &mut self.norm_buf);
+        }
+    }
+
+    fn insert_entry(&mut self, id: &str, raw_text: &str, overwrite: bool) {
+        self.prepare_disp_and_norm(raw_text);
+        self.insert_entry_prepared(id, overwrite, false);
+    }
+
+    fn insert_entry_and_maybe_implicit(&mut self, id: &str, raw_text: &str, is_implicit: bool) {
+        self.prepare_disp_and_norm(raw_text);
+        self.insert_entry_prepared(id, false, is_implicit);
+    }
+
+    fn insert_entry_prepared(&mut self, id: &str, overwrite: bool, also_implicit: bool) {
+        if self.norm_buf.is_empty() {
+            return;
+        }
+        let unsigned_start = self.norm_buf.len() - self.norm_buf.trim_start_matches('+').len();
+        let h_norm = hash_str(&self.norm_buf);
+        let h_uns = if unsigned_start == 0 {
+            h_norm
+        } else {
+            hash_str(&self.norm_buf[unsigned_start..])
+        };
+
+        let need_norm = overwrite
+            || self
+                .by_norm
+                .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
+                .is_none();
+        let need_uns = overwrite
+            || self
+                .by_unsigned
+                .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+                .is_none();
+        let need_imp_norm = also_implicit
+            && self
+                .implicit_norm
+                .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
+                .is_none();
+        let need_imp_uns = also_implicit
+            && self
+                .implicit_unsigned
+                .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+                .is_none();
+
+        if !need_norm && !need_uns && !need_imp_norm && !need_imp_uns {
+            return;
+        }
+        let Some(rec_idx) = self.push_record_disp(id) else {
+            return;
+        };
+        if need_norm {
+            self.by_norm
+                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, overwrite);
+        }
+        if need_uns {
+            self.by_unsigned.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf[unsigned_start..],
+                h_uns,
+                rec_idx,
+                overwrite,
+            );
+        }
+        if need_imp_norm {
+            self.implicit_norm
+                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, false);
+        }
+        if need_imp_uns {
+            self.implicit_unsigned.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf[unsigned_start..],
+                h_uns,
+                rec_idx,
+                false,
+            );
+        }
+    }
+
+    fn insert_explicit_canonical(&mut self, id: &str, raw_text: &str) {
+        self.prepare_disp_and_norm(raw_text);
+        if self.norm_buf.is_empty() {
+            return;
+        }
+        let unsigned_start = self.norm_buf.len() - self.norm_buf.trim_start_matches('+').len();
+        let h_norm = hash_str(&self.norm_buf);
+        let h_uns = if unsigned_start == 0 {
+            h_norm
+        } else {
+            hash_str(&self.norm_buf[unsigned_start..])
+        };
+
+        let replace_norm = self
+            .by_norm
+            .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
+            .is_none_or(|existing| !self.record_is_explicit(existing));
+        let replace_uns_in_norm = if unsigned_start == 0 {
+            false
+        } else {
+            self.by_norm
+                .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+                .is_some_and(|existing| !self.record_is_explicit(existing))
+        };
+
+        let (replace_signed_in_norm, h_signed) = if unsigned_start == 1 {
+            // `norm_buf` IS already `+{unsigned}`, already handled by `replace_norm`.
+            (false, h_norm)
+        } else {
+            self.signed_buf.clear();
+            self.signed_buf.push('+');
+            self.signed_buf.push_str(&self.norm_buf[unsigned_start..]);
+            let hs = hash_str(&self.signed_buf);
+            let rep = self
+                .by_norm
+                .get_with_hash(&self.key_arena, &self.signed_buf, hs)
+                .is_some_and(|existing| !self.record_is_explicit(existing));
+            (rep, hs)
+        };
+
+        let replace_uns = self
+            .by_unsigned
+            .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+            .is_none_or(|existing| !self.record_is_explicit(existing));
+
+        if !replace_norm && !replace_uns_in_norm && !replace_signed_in_norm && !replace_uns {
+            return;
+        }
+        let Some(rec_idx) = self.push_record_disp(id) else {
+            return;
+        };
+        if replace_norm {
+            self.by_norm
+                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, true);
+        }
+        if replace_uns_in_norm {
+            self.by_norm.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf[unsigned_start..],
+                h_uns,
+                rec_idx,
+                true,
+            );
+        }
+        if replace_signed_in_norm {
+            self.by_norm.insert_with_hash(
+                &mut self.key_arena,
+                &self.signed_buf,
+                h_signed,
+                rec_idx,
+                true,
+            );
+        }
+        if replace_uns {
+            self.by_unsigned.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf[unsigned_start..],
+                h_uns,
+                rec_idx,
+                true,
+            );
+        }
+    }
+
+    fn insert_local_explicit_entry(&mut self, id: &str, raw_text: &str) {
+        strip_bracket_markup_into(raw_text, &mut self.disp_buf);
+        let Some(base_len) = strip_local_suffix(&self.disp_buf).map(str::len) else {
+            return;
+        };
+        if !self.disp_buf[..base_len].contains('(') {
+            normalize_cleaned_into(&self.disp_buf[..base_len], &mut self.norm_buf);
+        } else {
+            normalize_mod_template_into(
+                &self.disp_buf[..base_len],
+                &mut self.clean_buf,
+                &mut self.norm_buf,
+            );
+        }
+        if self.norm_buf.is_empty() {
+            return;
+        }
+        let unsigned_start = self.norm_buf.len() - self.norm_buf.trim_start_matches('+').len();
+        let h_norm = hash_str(&self.norm_buf);
+        let h_uns = if unsigned_start == 0 {
+            h_norm
+        } else {
+            hash_str(&self.norm_buf[unsigned_start..])
+        };
+        let need_norm = self
+            .local_norm
+            .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
+            .is_none();
+        let need_uns = self
+            .local_unsigned
+            .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+            .is_none();
+        if !need_norm && !need_uns {
+            return;
+        }
+        let Some(rec_idx) = self.push_record_disp(id) else {
+            return;
+        };
+        if need_norm {
+            self.local_norm
+                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, false);
+        }
+        if need_uns {
+            self.local_unsigned.insert_with_hash(
+                &mut self.key_arena,
+                &self.norm_buf[unsigned_start..],
+                h_uns,
+                rec_idx,
+                false,
+            );
+        }
+    }
+
+    fn finish(self) -> Arc<TradeStatsTables> {
+        // Deduplicate unsigned maps against their paired norm maps: only store entries where
+        // `norm_map.get(k) != Some(rec_idx)`, cutting ~93% of unsigned table entries & keys!
+        let collect_filtered_uns =
+            |norm_map: &BuildMap, uns_map: &BuildMap, key_arena: &str| -> Vec<MapSlot> {
+                let mut out = Vec::new();
+                for slot in uns_map.iter_occupied() {
+                    let key = &key_arena
+                        [slot.key_off as usize..slot.key_off as usize + slot.key_len as usize];
+                    if norm_map.get(key_arena, key) != Some(slot.rec_idx) {
+                        out.push(slot);
+                    }
+                }
+                out
+            };
+
+        let by_norm_slots: Vec<MapSlot> = self.by_norm.iter_occupied().collect();
+        let by_uns_slots = collect_filtered_uns(&self.by_norm, &self.by_unsigned, &self.key_arena);
+        let local_norm_slots: Vec<MapSlot> = self.local_norm.iter_occupied().collect();
+        let local_uns_slots =
+            collect_filtered_uns(&self.local_norm, &self.local_unsigned, &self.key_arena);
+        let imp_norm_slots: Vec<MapSlot> = self.implicit_norm.iter_occupied().collect();
+        let imp_uns_slots =
+            collect_filtered_uns(&self.implicit_norm, &self.implicit_unsigned, &self.key_arena);
+
+        // Compute exact reachable records & exact final arena byte count for zero slack!
+        let mut remap = vec![EMPTY_REC; self.records.len()];
+        let mut live_rec_count = 0usize;
+        let mut total_bytes = 0usize;
+
+        let all_lists: [&[MapSlot]; 6] = [
+            &by_norm_slots,
+            &by_uns_slots,
+            &local_norm_slots,
+            &local_uns_slots,
+            &imp_norm_slots,
+            &imp_uns_slots,
+        ];
+        for list in all_lists {
+            for slot in list {
+                total_bytes += slot.key_len as usize;
+                let old_idx = slot.rec_idx as usize;
+                if remap[old_idx] == EMPTY_REC {
+                    remap[old_idx] = live_rec_count as u32;
+                    live_rec_count += 1;
+                    let rec = self.records[old_idx];
+                    total_bytes += rec.id_len as usize + rec.disp_len as usize;
+                }
+            }
+        }
+
+        let mut arena = String::with_capacity(total_bytes);
+        let mut final_records = vec![
+            StatRec {
+                id_off: 0,
+                disp_off: 0,
+                id_len: 0,
+                disp_len: 0,
+            };
+            live_rec_count
+        ];
+
+        for (old_idx, &new_idx) in remap.iter().enumerate() {
+            if new_idx == EMPTY_REC {
+                continue;
+            }
+            let old = self.records[old_idx];
+            let id_off = arena.len() as u32;
+            arena.push_str(old.id(&self.val_arena));
+            let disp_off = arena.len() as u32;
+            arena.push_str(old.display(&self.val_arena));
+            final_records[new_idx as usize] = StatRec {
+                id_off,
+                disp_off,
+                id_len: old.id_len,
+                disp_len: old.disp_len,
+            };
+        }
+
+        let mut pack_map = |slots: &[MapSlot]| -> CompactStrMap {
+            let mut entries = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let key = &self.key_arena
+                    [slot.key_off as usize..slot.key_off as usize + slot.key_len as usize];
+                let key_off = arena.len() as u32;
+                arena.push_str(key);
+                entries.push((key_off, slot.key_len, remap[slot.rec_idx as usize]));
+            }
+            CompactStrMap::from_entries(&arena, &entries)
+        };
+
+        let by_norm = pack_map(&by_norm_slots);
+        let by_unsigned_fallback = pack_map(&by_uns_slots);
+        let local_explicit_norm = pack_map(&local_norm_slots);
+        let local_explicit_unsigned_fallback = pack_map(&local_uns_slots);
+        let implicit_norm = pack_map(&imp_norm_slots);
+        let implicit_unsigned_fallback = pack_map(&imp_uns_slots);
+
+        Arc::new(TradeStatsTables {
+            arena: arena.into_boxed_str(),
+            records: final_records.into_boxed_slice(),
+            by_norm,
+            by_unsigned_fallback,
+            local_explicit_norm,
+            local_explicit_unsigned_fallback,
+            implicit_norm,
+            implicit_unsigned_fallback,
+        })
+    }
+}
+
+struct CowStrVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CowStrVisitor {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(v))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v))
+    }
+}
+
+fn de_opt_cow_str<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'de, str>>, D::Error> {
+    struct OptCowVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptCowVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            d.deserialize_str(CowStrVisitor).map(Some)
+        }
+
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+    }
+
+    deserializer.deserialize_option(OptCowVisitor)
+}
+
+fn de_has_non_null_option<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    let opt: Option<serde::de::IgnoredAny> = Option::deserialize(deserializer)?;
+    Ok(opt.is_some())
+}
+
+#[derive(Deserialize)]
+struct RawStatsPayload<'a> {
+    #[serde(borrow, default)]
+    result: Vec<RawStatsGroup<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsGroup<'a> {
+    #[serde(borrow, default, deserialize_with = "de_opt_cow_str")]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    entries: Vec<RawStatsEntry<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawStatsEntry<'a> {
+    #[serde(borrow, default, deserialize_with = "de_opt_cow_str")]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow, default, deserialize_with = "de_opt_cow_str")]
+    text: Option<Cow<'a, str>>,
+    #[serde(
+        default,
+        rename = "option",
+        deserialize_with = "de_has_non_null_option"
+    )]
+    has_option: bool,
+}
+
 /// Indexed lookup table built from GGG's `/api/trade2/data/stats` payload.
+/// Internal tables are stored in a compact contiguous arena behind `Arc` so cloning on every
+/// `Ctrl+C` is O(1) (~100 ns, zero table copies).
 #[derive(Debug, Clone)]
 pub struct TradeStatsIndex {
-    /// Normalized mod text (with `#` placeholders) -> `(stat_id, canonical_label)`.
-    by_norm_text: HashMap<String, (String, String)>,
-    /// Sign-stripped normalized mod text (`+` removed) -> `(stat_id, canonical_label)`.
-    by_unsigned_text: HashMap<String, (String, String)>,
-    /// Local-only explicit normalized mod text (`(Local)` stripped) -> `(explicit.stat_*, canonical_label)`.
-    local_explicit_by_norm_text: HashMap<String, (String, String)>,
-    /// Local-only explicit sign-stripped normalized mod text (`(Local)` stripped) -> `(explicit.stat_*, canonical_label)`.
-    local_explicit_by_unsigned_text: HashMap<String, (String, String)>,
-    /// Implicit-only normalized mod text -> `(implicit.stat_*, canonical_label)`.
-    implicit_by_norm_text: HashMap<String, (String, String)>,
-    /// Implicit-only sign-stripped normalized mod text -> `(implicit.stat_*, canonical_label)`.
-    implicit_by_unsigned_text: HashMap<String, (String, String)>,
+    tables: Arc<TradeStatsTables>,
     pub pseudo_life: Option<String>,
     pub pseudo_ele_res: Option<String>,
     pub pseudo_chaos_res: Option<String>,
@@ -164,65 +1005,257 @@ pub(crate) fn validate_live_trade_target(
 }
 
 fn should_prefer_local_explicit(norm: &str, category: &str) -> bool {
-    let cat = category.trim().to_ascii_lowercase();
-    if cat.starts_with("armour.") && cat != "armour.quiver" {
+    let cat = category.trim();
+    if strip_ascii_prefix_ci(cat, "armour.").is_some() && !cat.eq_ignore_ascii_case("armour.quiver")
+    {
         norm.contains("armour")
             || norm.contains("evasion")
             || norm.contains("energy shield")
             || norm.contains("block")
-    } else if cat.starts_with("weapon.") || cat == "weapon" {
+    } else if strip_ascii_prefix_ci(cat, "weapon.").is_some() || cat.eq_ignore_ascii_case("weapon")
+    {
         norm.contains("attack speed") || norm.contains("accuracy")
     } else {
         false
     }
 }
 
+fn fill_missing_builtin_stats(builder: &mut TradeStatsBuilder) {
+    for &(id, text) in BUILTIN_EXPLICIT_STATS {
+        strip_bracket_markup_into(text, &mut builder.disp_buf);
+        normalize_mod_template_into(&builder.disp_buf, &mut builder.clean_buf, &mut builder.norm_buf);
+        if builder.norm_buf.is_empty() {
+            continue;
+        }
+        let uns_start = builder.norm_buf.len() - builder.norm_buf.trim_start_matches('+').len();
+        if builder.by_norm.get(&builder.key_arena, &builder.norm_buf).is_none()
+            && builder
+                .by_unsigned
+                .get(&builder.key_arena, &builder.norm_buf[uns_start..])
+                .is_none()
+        {
+            builder.insert_entry(id, text, false);
+        }
+    }
+    for &(id, text) in BUILTIN_LOCAL_EXPLICIT_STATS {
+        strip_bracket_markup_into(text, &mut builder.disp_buf);
+        if let Some(base_len) = strip_local_suffix(&builder.disp_buf).map(str::len) {
+            normalize_mod_template_into(
+                &builder.disp_buf[..base_len],
+                &mut builder.clean_buf,
+                &mut builder.norm_buf,
+            );
+            if builder.norm_buf.is_empty() {
+                continue;
+            }
+            let uns_start = builder.norm_buf.len() - builder.norm_buf.trim_start_matches('+').len();
+            if builder
+                .local_norm
+                .get(&builder.key_arena, &builder.norm_buf)
+                .is_none()
+                && builder
+                    .local_unsigned
+                    .get(&builder.key_arena, &builder.norm_buf[uns_start..])
+                    .is_none()
+            {
+                builder.insert_local_explicit_entry(id, text);
+            }
+        }
+    }
+}
+
+fn update_pseudo_from_entry(
+    id: &str,
+    raw_text: &str,
+    disp_buf: &mut String,
+    pseudo_life: &mut Option<String>,
+    pseudo_ele_res: &mut Option<String>,
+    pseudo_chaos_res: &mut Option<String>,
+    pseudo_attrs: &mut Option<String>,
+) {
+    strip_bracket_markup_into(raw_text, disp_buf);
+    if id == "pseudo.pseudo_total_life" {
+        *pseudo_life = Some(id.to_string());
+    } else if pseudo_life.as_deref() != Some("pseudo.pseudo_total_life")
+        && (contains_ascii_ci(disp_buf, "total maximum life")
+            || contains_ascii_ci(disp_buf, "total to maximum life"))
+    {
+        pseudo_life.get_or_insert_with(|| id.to_string());
+    } else if id == "pseudo.pseudo_total_elemental_resistance" {
+        *pseudo_ele_res = Some(id.to_string());
+    } else if pseudo_ele_res.as_deref() != Some("pseudo.pseudo_total_elemental_resistance")
+        && contains_ascii_ci(disp_buf, "total elemental resistance")
+    {
+        pseudo_ele_res.get_or_insert_with(|| id.to_string());
+    } else if id == "pseudo.pseudo_total_chaos_resistance" {
+        *pseudo_chaos_res = Some(id.to_string());
+    } else if pseudo_chaos_res.as_deref() != Some("pseudo.pseudo_total_chaos_resistance")
+        && (contains_ascii_ci(disp_buf, "total chaos resistance")
+            || contains_ascii_ci(disp_buf, "total to chaos resistance"))
+    {
+        pseudo_chaos_res.get_or_insert_with(|| id.to_string());
+    } else if id == "pseudo.pseudo_total_attributes" {
+        *pseudo_attrs = Some(id.to_string());
+    } else if pseudo_attrs.as_deref() != Some("pseudo.pseudo_total_attributes")
+        && (contains_ascii_ci(disp_buf, "total attributes")
+            || contains_ascii_ci(disp_buf, "total to attributes")
+            || contains_ascii_ci(disp_buf, "total to all attributes"))
+    {
+        pseudo_attrs.get_or_insert_with(|| id.to_string());
+    }
+}
+
+struct BuiltTradeStats {
+    builder: TradeStatsBuilder,
+    pseudo_life: Option<String>,
+    pseudo_ele_res: Option<String>,
+    pseudo_chaos_res: Option<String>,
+    pseudo_attrs: Option<String>,
+}
+
 impl TradeStatsIndex {
     /// Built-in PoE 2 stat IDs so filter construction & offline tests always work cleanly even
     /// before `/api/trade2/data/stats` has been downloaded.
     pub fn builtin_fallback() -> Self {
-        let mut idx = Self {
-            by_norm_text: HashMap::new(),
-            by_unsigned_text: HashMap::new(),
-            local_explicit_by_norm_text: HashMap::new(),
-            local_explicit_by_unsigned_text: HashMap::new(),
-            implicit_by_norm_text: HashMap::new(),
-            implicit_by_unsigned_text: HashMap::new(),
-            pseudo_life: Some("pseudo.pseudo_total_life".to_string()),
-            pseudo_ele_res: Some("pseudo.pseudo_total_elemental_resistance".to_string()),
-            pseudo_chaos_res: Some("pseudo.pseudo_total_chaos_resistance".to_string()),
-            pseudo_attrs: Some("pseudo.pseudo_total_attributes".to_string()),
-            loaded_from_api: false,
-        };
+        static BUILTIN: OnceLock<TradeStatsIndex> = OnceLock::new();
+        BUILTIN
+            .get_or_init(|| {
+                let mut builder = TradeStatsBuilder::new(
+                    BUILTIN_EXPLICIT_STATS.len() + BUILTIN_LOCAL_EXPLICIT_STATS.len(),
+                );
+                for &(id, text) in BUILTIN_EXPLICIT_STATS {
+                    builder.insert_entry(id, text, false);
+                }
+                for &(id, text) in BUILTIN_LOCAL_EXPLICIT_STATS {
+                    builder.insert_local_explicit_entry(id, text);
+                }
+                Self {
+                    tables: builder.finish(),
+                    pseudo_life: Some("pseudo.pseudo_total_life".to_string()),
+                    pseudo_ele_res: Some("pseudo.pseudo_total_elemental_resistance".to_string()),
+                    pseudo_chaos_res: Some("pseudo.pseudo_total_chaos_resistance".to_string()),
+                    pseudo_attrs: Some("pseudo.pseudo_total_attributes".to_string()),
+                    loaded_from_api: false,
+                }
+            })
+            .clone()
+    }
 
-        for &(id, text) in BUILTIN_EXPLICIT_STATS {
-            idx.insert_entry(id, text, false);
+    /// Parses GGG's `/api/trade2/data/stats` JSON string directly via zero-copy borrowed serde
+    /// structs (uses `serde_json`'s fastest `StrRead` path and avoids an ~8 MB `Value` DOM).
+    pub(crate) fn from_stats_str(raw: &str) -> Option<Self> {
+        let built = Self::build_from_stats_str(raw)?;
+        Some(Self {
+            tables: built.builder.finish(),
+            pseudo_life: built.pseudo_life,
+            pseudo_ele_res: built.pseudo_ele_res,
+            pseudo_chaos_res: built.pseudo_chaos_res,
+            pseudo_attrs: built.pseudo_attrs,
+            loaded_from_api: true,
+        })
+    }
+
+    fn build_from_stats_str(raw: &str) -> Option<BuiltTradeStats> {
+        let payload: RawStatsPayload<'_> = serde_json::from_str(raw).ok()?;
+        if payload.result.is_empty() {
+            return None;
         }
-        for &(id, text) in BUILTIN_LOCAL_EXPLICIT_STATS {
-            idx.insert_local_explicit_entry(id, text);
+
+        let total_entries: usize = payload.result.iter().map(|g| g.entries.len()).sum();
+        let mut builder = TradeStatsBuilder::new(total_entries);
+        let mut pseudo_life = None;
+        let mut pseudo_ele_res = None;
+        let mut pseudo_chaos_res = None;
+        let mut pseudo_attrs = None;
+
+        // First pass: non-explicit, non-pseudo groups as lower priority
+        for group in &payload.result {
+            let gid = group.id.as_deref().unwrap_or("");
+            if gid == "explicit" || gid == "pseudo" {
+                continue;
+            }
+            let is_implicit = gid == "implicit";
+            for entry in &group.entries {
+                if entry.has_option {
+                    continue;
+                }
+                if let (Some(id), Some(text)) = (entry.id.as_deref(), entry.text.as_deref()) {
+                    builder.insert_entry_and_maybe_implicit(id, text, is_implicit);
+                }
+            }
         }
-        idx
+
+        // Second pass: explicit group overwrites non-explicit only + populates `(Local)` explicit map
+        for group in &payload.result {
+            if group.id.as_deref().unwrap_or("") != "explicit" {
+                continue;
+            }
+            for entry in &group.entries {
+                if entry.has_option {
+                    continue;
+                }
+                if let (Some(id), Some(text)) = (entry.id.as_deref(), entry.text.as_deref()) {
+                    builder.insert_explicit_canonical(id, text);
+                    if strip_local_suffix(&builder.disp_buf).is_some() {
+                        builder.insert_local_explicit_entry(id, text);
+                    }
+                }
+            }
+        }
+
+        fill_missing_builtin_stats(&mut builder);
+
+        // Third pass: exact pseudo stat IDs strictly from the API `pseudo` group
+        for group in &payload.result {
+            if group.id.as_deref().unwrap_or("") != "pseudo" {
+                continue;
+            }
+            for entry in &group.entries {
+                if entry.has_option {
+                    continue;
+                }
+                let Some(id) = entry.id.as_deref() else {
+                    continue;
+                };
+                let text = entry.text.as_deref().unwrap_or("");
+                update_pseudo_from_entry(
+                    id,
+                    text,
+                    &mut builder.disp_buf,
+                    &mut pseudo_life,
+                    &mut pseudo_ele_res,
+                    &mut pseudo_chaos_res,
+                    &mut pseudo_attrs,
+                );
+            }
+        }
+
+        // `payload` drops here before `builder.finish()` runs, slashing peak transient heap!
+        Some(BuiltTradeStats {
+            builder,
+            pseudo_life,
+            pseudo_ele_res,
+            pseudo_chaos_res,
+            pseudo_attrs,
+        })
     }
 
     /// Parses GGG's `/api/trade2/data/stats` JSON into an indexed lookup table.
+    #[allow(dead_code)]
     pub fn from_stats_json(val: &Value) -> Option<Self> {
         let groups = val.get("result").and_then(Value::as_array)?;
         if groups.is_empty() {
             return None;
         }
-        let mut idx = Self {
-            by_norm_text: HashMap::new(),
-            by_unsigned_text: HashMap::new(),
-            local_explicit_by_norm_text: HashMap::new(),
-            local_explicit_by_unsigned_text: HashMap::new(),
-            implicit_by_norm_text: HashMap::new(),
-            implicit_by_unsigned_text: HashMap::new(),
-            pseudo_life: None,
-            pseudo_ele_res: None,
-            pseudo_chaos_res: None,
-            pseudo_attrs: None,
-            loaded_from_api: true,
-        };
+        let total_entries: usize = groups
+            .iter()
+            .filter_map(|g| g.get("entries").and_then(Value::as_array).map(Vec::len))
+            .sum();
+        let mut builder = TradeStatsBuilder::new(total_entries);
+        let mut pseudo_life = None;
+        let mut pseudo_ele_res = None;
+        let mut pseudo_chaos_res = None;
+        let mut pseudo_attrs = None;
 
         let has_non_null_option = |entry: &Value| entry.get("option").is_some_and(|v| !v.is_null());
 
@@ -233,6 +1266,7 @@ impl TradeStatsIndex {
             if group_id == "explicit" || group_id == "pseudo" {
                 continue;
             }
+            let is_implicit = group_id == "implicit";
             if let Some(entries) = group.get("entries").and_then(Value::as_array) {
                 for entry in entries {
                     if has_non_null_option(entry) {
@@ -242,10 +1276,7 @@ impl TradeStatsIndex {
                         entry.get("id").and_then(Value::as_str),
                         entry.get("text").and_then(Value::as_str),
                     ) {
-                        idx.insert_entry(id, text, false);
-                        if group_id == "implicit" {
-                            idx.insert_implicit_entry(id, text);
-                        }
+                        builder.insert_entry_and_maybe_implicit(id, text, is_implicit);
                     }
                 }
             }
@@ -268,38 +1299,16 @@ impl TradeStatsIndex {
                         entry.get("id").and_then(Value::as_str),
                         entry.get("text").and_then(Value::as_str),
                     ) {
-                        idx.insert_explicit_canonical(id, text);
-                        if strip_local_suffix(&strip_bracket_markup(text)).is_some() {
-                            idx.insert_local_explicit_entry(id, text);
+                        builder.insert_explicit_canonical(id, text);
+                        if strip_local_suffix(&builder.disp_buf).is_some() {
+                            builder.insert_local_explicit_entry(id, text);
                         }
                     }
                 }
             }
         }
 
-        // Fill any absent built-in stats without overriding anything already provided by the API.
-        for &(id, text) in BUILTIN_EXPLICIT_STATS {
-            let display = strip_bracket_markup(text);
-            let norm = normalize_mod_template(&display);
-            let unsigned = norm.trim_start_matches('+').to_string();
-            if !idx.by_norm_text.contains_key(&norm)
-                && !idx.by_unsigned_text.contains_key(&unsigned)
-            {
-                idx.insert_entry(id, text, false);
-            }
-        }
-        for &(id, text) in BUILTIN_LOCAL_EXPLICIT_STATS {
-            let display = strip_bracket_markup(text);
-            if let Some(base_text) = strip_local_suffix(&display) {
-                let norm = normalize_mod_template(base_text);
-                let unsigned = norm.trim_start_matches('+').to_string();
-                if !idx.local_explicit_by_norm_text.contains_key(&norm)
-                    && !idx.local_explicit_by_unsigned_text.contains_key(&unsigned)
-                {
-                    idx.insert_local_explicit_entry(id, text);
-                }
-            }
-        }
+        fill_missing_builtin_stats(&mut builder);
 
         // Third pass: resolve exact pseudo stat IDs strictly from the API `pseudo` group
         // (never let a loose substring match overwrite an exact canonical ID).
@@ -316,203 +1325,114 @@ impl TradeStatsIndex {
                     let Some(id) = entry.get("id").and_then(Value::as_str) else {
                         continue;
                     };
-                    let text_low = strip_bracket_markup(
-                        entry.get("text").and_then(Value::as_str).unwrap_or(""),
-                    )
-                    .to_lowercase();
-                    if id == "pseudo.pseudo_total_life" {
-                        idx.pseudo_life = Some(id.to_string());
-                    } else if idx.pseudo_life.as_deref() != Some("pseudo.pseudo_total_life")
-                        && (text_low.contains("total maximum life")
-                            || text_low.contains("total to maximum life"))
-                    {
-                        idx.pseudo_life.get_or_insert_with(|| id.to_string());
-                    } else if id == "pseudo.pseudo_total_elemental_resistance" {
-                        idx.pseudo_ele_res = Some(id.to_string());
-                    } else if idx.pseudo_ele_res.as_deref()
-                        != Some("pseudo.pseudo_total_elemental_resistance")
-                        && text_low.contains("total elemental resistance")
-                    {
-                        idx.pseudo_ele_res.get_or_insert_with(|| id.to_string());
-                    } else if id == "pseudo.pseudo_total_chaos_resistance" {
-                        idx.pseudo_chaos_res = Some(id.to_string());
-                    } else if idx.pseudo_chaos_res.as_deref()
-                        != Some("pseudo.pseudo_total_chaos_resistance")
-                        && (text_low.contains("total chaos resistance")
-                            || text_low.contains("total to chaos resistance"))
-                    {
-                        idx.pseudo_chaos_res.get_or_insert_with(|| id.to_string());
-                    } else if id == "pseudo.pseudo_total_attributes" {
-                        idx.pseudo_attrs = Some(id.to_string());
-                    } else if idx.pseudo_attrs.as_deref() != Some("pseudo.pseudo_total_attributes")
-                        && (text_low.contains("total attributes")
-                            || text_low.contains("total to attributes")
-                            || text_low.contains("total to all attributes"))
-                    {
-                        idx.pseudo_attrs.get_or_insert_with(|| id.to_string());
-                    }
+                    let text = entry.get("text").and_then(Value::as_str).unwrap_or("");
+                    update_pseudo_from_entry(
+                        id,
+                        text,
+                        &mut builder.disp_buf,
+                        &mut pseudo_life,
+                        &mut pseudo_ele_res,
+                        &mut pseudo_chaos_res,
+                        &mut pseudo_attrs,
+                    );
                 }
             }
         }
 
-        Some(idx)
+        Some(Self {
+            tables: builder.finish(),
+            pseudo_life,
+            pseudo_ele_res,
+            pseudo_chaos_res,
+            pseudo_attrs,
+            loaded_from_api: true,
+        })
     }
 
-    fn insert_entry(&mut self, id: &str, raw_text: &str, overwrite: bool) {
-        let display = strip_bracket_markup(raw_text);
-        let norm = normalize_mod_template(&display);
+    #[inline]
+    fn lookup_norm_for_category_ref(&self, norm: &str, category: &str) -> Option<(&str, &str)> {
         if norm.is_empty() {
-            return;
+            return None;
         }
-        let unsigned = norm.trim_start_matches('+').to_string();
-        let entry = (id.to_string(), display);
-        if overwrite {
-            self.by_norm_text.insert(norm, entry.clone());
-            self.by_unsigned_text.insert(unsigned, entry);
-        } else {
-            self.by_norm_text.entry(norm).or_insert_with(|| entry.clone());
-            self.by_unsigned_text.entry(unsigned).or_insert(entry);
+        if should_prefer_local_explicit(norm, category)
+            && let Some(local_hit) = self.tables.lookup_pair(
+                &self.tables.local_explicit_norm,
+                &self.tables.local_explicit_unsigned_fallback,
+                norm,
+            )
+        {
+            return Some(local_hit);
         }
+        self.tables
+            .lookup_pair(&self.tables.by_norm, &self.tables.by_unsigned_fallback, norm)
     }
 
-    fn insert_explicit_canonical(&mut self, id: &str, raw_text: &str) {
-        let display = strip_bracket_markup(raw_text);
-        let norm = normalize_mod_template(&display);
+    #[inline]
+    fn lookup_implicit_norm_ref(&self, norm: &str) -> Option<(&str, &str)> {
         if norm.is_empty() {
-            return;
+            return None;
         }
-        let unsigned = norm.trim_start_matches('+').to_string();
-        let signed = format!("+{unsigned}");
-        let entry = (id.to_string(), display);
-        let replace_norm = self
-            .by_norm_text
-            .get(&norm)
-            .is_none_or(|(existing_id, _)| !existing_id.starts_with("explicit."));
-        if replace_norm {
-            self.by_norm_text.insert(norm, entry.clone());
-        }
-        // Replace any stale non-`explicit.` entry (e.g. `rune.*`/`implicit.*`/`enchant.*`)
-        // in `by_norm_text` for BOTH `unsigned` (`"# to spirit"`) AND `signed` (`"+# to spirit"`)
-        // so signed clipboard lines like `"+30 to Spirit"` never hit a shadowed non-explicit ID.
-        for key in [&unsigned, &signed] {
-            if self
-                .by_norm_text
-                .get(key.as_str())
-                .is_some_and(|(existing_id, _)| !existing_id.starts_with("explicit."))
-            {
-                self.by_norm_text.insert(key.clone(), entry.clone());
-            }
-        }
-        let replace_unsigned = self
-            .by_unsigned_text
-            .get(&unsigned)
-            .is_none_or(|(existing_id, _)| !existing_id.starts_with("explicit."));
-        if replace_unsigned {
-            self.by_unsigned_text.insert(unsigned, entry);
-        }
-    }
-
-    fn insert_local_explicit_entry(&mut self, id: &str, raw_text: &str) {
-        let display = strip_bracket_markup(raw_text);
-        let Some(base_display) = strip_local_suffix(&display) else {
-            return;
-        };
-        let norm = normalize_mod_template(base_display);
-        if norm.is_empty() {
-            return;
-        }
-        let unsigned = norm.trim_start_matches('+').to_string();
-        let entry = (id.to_string(), display);
-        self.local_explicit_by_norm_text
-            .entry(norm)
-            .or_insert_with(|| entry.clone());
-        self.local_explicit_by_unsigned_text
-            .entry(unsigned)
-            .or_insert(entry);
-    }
-
-    fn insert_implicit_entry(&mut self, id: &str, raw_text: &str) {
-        let display = strip_bracket_markup(raw_text);
-        let norm = normalize_mod_template(&display);
-        if norm.is_empty() {
-            return;
-        }
-        let unsigned = norm.trim_start_matches('+').to_string();
-        let entry = (id.to_string(), display);
-        self.implicit_by_norm_text
-            .entry(norm)
-            .or_insert_with(|| entry.clone());
-        self.implicit_by_unsigned_text.entry(unsigned).or_insert(entry);
+        self.tables.lookup_pair(
+            &self.tables.implicit_norm,
+            &self.tables.implicit_unsigned_fallback,
+            norm,
+        )
     }
 
     /// Maps any raw PoE 2 clipboard modifier line to `(stat_id, display_template)`.
     #[cfg(test)]
     pub fn lookup_mod(&self, raw_mod_line: &str) -> Option<(String, String)> {
-        let cleaned = clean_mod_line(raw_mod_line);
-        let norm = normalize_mod_template(&cleaned);
-        if norm.is_empty() {
+        let mut clean_buf = String::new();
+        let mut norm_buf = String::new();
+        normalize_mod_template_into(raw_mod_line, &mut clean_buf, &mut norm_buf);
+        if norm_buf.is_empty() {
             return None;
         }
-        self.by_norm_text
-            .get(&norm)
-            .or_else(|| self.by_unsigned_text.get(norm.trim_start_matches('+')))
-            .cloned()
+        self.tables
+            .lookup_pair(
+                &self.tables.by_norm,
+                &self.tables.by_unsigned_fallback,
+                &norm_buf,
+            )
+            .map(|(id, disp)| (id.to_string(), disp.to_string()))
     }
 
     /// Category-aware modifier lookup disambiguating `(Local)` explicit stats from global stats:
     /// - `armour.*` (excluding `armour.quiver`): prefers `(Local)` for Armour / Evasion / ES / Block.
     /// - `weapon.*`: prefers `(Local)` for Attack Speed / Accuracy Rating.
     /// - `accessory.*` / `jewel` / `armour.quiver` / other: prefers global stats.
+    #[allow(dead_code)]
     pub fn lookup_mod_for_category(
         &self,
         raw_mod_line: &str,
         category: &str,
     ) -> Option<(String, String)> {
-        let cleaned = clean_mod_line(raw_mod_line);
-        let norm = normalize_mod_template(&cleaned);
-        if norm.is_empty() {
-            return None;
-        }
-        if should_prefer_local_explicit(&norm, category)
-            && let Some(local_hit) = self
-                .local_explicit_by_norm_text
-                .get(&norm)
-                .or_else(|| {
-                    self.local_explicit_by_unsigned_text
-                        .get(norm.trim_start_matches('+'))
-                })
-        {
-            return Some(local_hit.clone());
-        }
-        self.by_norm_text
-            .get(&norm)
-            .or_else(|| self.by_unsigned_text.get(norm.trim_start_matches('+')))
-            .cloned()
+        let mut clean_buf = String::new();
+        let mut norm_buf = String::new();
+        normalize_mod_template_into(raw_mod_line, &mut clean_buf, &mut norm_buf);
+        self.lookup_norm_for_category_ref(&norm_buf, category)
+            .map(|(id, disp)| (id.to_string(), disp.to_string()))
     }
 
     /// Maps a PoE 2 `(implicit)` clipboard modifier line strictly to an `implicit.*` stat ID.
+    #[allow(dead_code)]
     pub fn lookup_implicit_mod(&self, raw_mod_line: &str) -> Option<(String, String)> {
-        let cleaned = clean_mod_line(raw_mod_line);
-        let norm = normalize_mod_template(&cleaned);
-        if norm.is_empty() {
-            return None;
-        }
-        self.implicit_by_norm_text
-            .get(&norm)
-            .or_else(|| {
-                self.implicit_by_unsigned_text
-                    .get(norm.trim_start_matches('+'))
-            })
-            .cloned()
+        let mut clean_buf = String::new();
+        let mut norm_buf = String::new();
+        normalize_mod_template_into(raw_mod_line, &mut clean_buf, &mut norm_buf);
+        self.lookup_implicit_norm_ref(&norm_buf)
+            .map(|(id, disp)| (id.to_string(), disp.to_string()))
     }
 }
 
-/// Strips PoE 2 trade stat bracket markup: `[Fire|Fire]` -> `Fire`, `[Attack]` -> `Attack`.
-pub(crate) fn strip_bracket_markup(s: &str) -> String {
+/// Strips PoE 2 trade stat bracket markup into `out`: `[Fire|Fire]` -> `Fire`, `[Attack]` -> `Attack`.
+fn strip_bracket_markup_into(s: &str, out: &mut String) {
+    out.clear();
     if !s.contains('[') {
-        return s.to_string();
+        out.push_str(s);
+        return;
     }
-    let mut out = String::with_capacity(s.len());
+    out.reserve(s.len());
     let mut rest = s;
     while let Some(open) = rest.find('[') {
         out.push_str(&rest[..open]);
@@ -528,16 +1448,45 @@ pub(crate) fn strip_bracket_markup(s: &str) -> String {
         }
     }
     out.push_str(rest);
+}
+
+/// Strips PoE 2 trade stat bracket markup: `[Fire|Fire]` -> `Fire`, `[Attack]` -> `Attack`.
+pub(crate) fn strip_bracket_markup(s: &str) -> String {
+    if !s.contains('[') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    strip_bracket_markup_into(s, &mut out);
     out
 }
 
-/// Normalizes a PoE 2 mod line by replacing numeric values with `#` and lowercasing.
-pub fn normalize_mod_template(line: &str) -> String {
-    let cleaned = strip_bracket_markup(&clean_mod_line(line));
-    let mut out = String::with_capacity(cleaned.len());
-    let bytes = cleaned.as_bytes();
+/// Buffer-reusing mirror of `estimator::clean_mod_line` that avoids heap allocation when the
+/// line contains neither `[` nor `(` (the common case for >95% of trade stats & clipboard mods).
+fn clean_mod_line_cow<'a>(line: &'a str, buf: &'a mut String) -> &'a str {
+    let trimmed = line.trim();
+    if !trimmed.as_bytes().iter().any(|&b| b == b'[' || b == b'(') {
+        return trimmed;
+    }
+    *buf = clean_mod_line(trimmed);
+    if buf.contains('[') {
+        let stripped = strip_bracket_markup(buf);
+        *buf = stripped;
+    }
+    buf.as_str()
+}
+
+/// Normalizes an already-cleaned mod line into `out` in a single pass (no pre-scan, zero extra alloc).
+fn normalize_cleaned_into(cleaned: &str, out: &mut String) {
+    out.clear();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    out.reserve(bytes.len());
     let mut i = 0;
     let mut prev_space = false;
+    let mut any_non_ascii = false;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -562,28 +1511,54 @@ pub fn normalize_mod_template(line: &str) -> String {
             i += 1;
             continue;
         }
-        let ch = cleaned[i..].chars().next().unwrap_or(' ');
+        if b < 0x80 {
+            out.push(b.to_ascii_lowercase() as char);
+            prev_space = false;
+            i += 1;
+            continue;
+        }
+        any_non_ascii = true;
+        let ch = trimmed[i..].chars().next().unwrap_or(' ');
         for lc in ch.to_lowercase() {
             out.push(lc);
         }
         prev_space = false;
         i += ch.len_utf8();
     }
-    out.trim().to_string()
+
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if any_non_ascii {
+        let trim_len = out.trim_end().len();
+        out.truncate(trim_len);
+    }
 }
 
-/// Extracts numeric value for a mod filter: returns midpoint `(a + b) / 2` for `"Adds A to B ..."`
-/// flat damage mods, or the first numeric roll otherwise.
-fn extract_mod_filter_value(line: &str) -> Option<f64> {
-    let cleaned = clean_mod_line(line);
-    let low = cleaned.to_lowercase();
+fn normalize_mod_template_into(line: &str, clean_buf: &mut String, out: &mut String) {
+    let cleaned = clean_mod_line_cow(line, clean_buf);
+    normalize_cleaned_into(cleaned, out);
+}
+
+/// Normalizes a PoE 2 mod line by replacing numeric values with `#` and lowercasing.
+#[allow(dead_code)]
+pub fn normalize_mod_template(line: &str) -> String {
+    let mut clean_buf = String::new();
+    let mut out = String::with_capacity(line.len());
+    normalize_mod_template_into(line, &mut clean_buf, &mut out);
+    out
+}
+
+/// Extracts numeric value from an already-cleaned, already-lowercased mod line.
+#[inline]
+fn extract_mod_filter_value_cleaned(cleaned: &str, low: &str) -> Option<f64> {
     if low.starts_with("adds ")
         && let Some((left, right)) = low.split_once(" to ")
         && let (Some(a), Some(b)) = (first_signed_number(left), first_signed_number(right))
     {
         return Some(0.5 * (a + b));
     }
-    first_signed_number(&cleaned)
+    first_signed_number(cleaned)
 }
 
 fn trade_stats_cache_path() -> PathBuf {
@@ -593,13 +1568,28 @@ fn trade_stats_cache_path() -> PathBuf {
 /// Loads `trade2_stats.json` from local disk cache along with its age (elapsed since mtime).
 pub(crate) fn load_cached_trade_stats_with_age() -> Option<(TradeStatsIndex, Option<Duration>)> {
     let path = trade_stats_cache_path();
-    let raw = fs::read_to_string(&path).ok()?;
-    let val = serde_json::from_str::<Value>(&raw).ok()?;
-    let idx = TradeStatsIndex::from_stats_json(&val)?;
-    let age = fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
+    let mut file = File::open(&path).ok()?;
+    let meta = file.metadata().ok();
+    let age = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
         .and_then(|mt| SystemTime::now().duration_since(mt).ok());
+    // +1 prevents `read_to_end` from doubling capacity on EOF check!
+    let cap = meta.map_or(0, |m| (m.len() as usize).saturating_add(1));
+    let mut raw = Vec::with_capacity(cap);
+    file.read_to_end(&mut raw).ok()?;
+    let raw_str = String::from_utf8(raw).ok()?;
+    let built = TradeStatsIndex::build_from_stats_str(&raw_str)?;
+    // Free the ~1 MB raw JSON buffer BEFORE `builder.finish()` allocates the final arena!
+    drop(raw_str);
+    let idx = TradeStatsIndex {
+        tables: built.builder.finish(),
+        pseudo_life: built.pseudo_life,
+        pseudo_ele_res: built.pseudo_ele_res,
+        pseudo_chaos_res: built.pseudo_chaos_res,
+        pseudo_attrs: built.pseudo_attrs,
+        loaded_from_api: true,
+    };
     Some((idx, age))
 }
 
@@ -632,47 +1622,17 @@ fn is_non_player_target_mod(low: &str) -> bool {
         || low.contains("enemies")
 }
 
-/// Computes explicit-only Movement Speed from clipboard explicit mod lines (excluding `(implicit)`,
-/// `(rune)`, `(enchant)`, downsides, and minion/ally lines).
-fn sum_explicit_move_speed(mod_lines: &[String]) -> f64 {
-    let mut total = 0.0f64;
-    for line in mod_lines {
-        let low = line.to_lowercase();
-        if low.contains("movement speed")
-            && !low.contains("penalty")
-            && !is_non_player_target_mod(&low)
-            && let Some(val) = first_signed_number(line)
-        {
-            if is_downside_mod(&low) {
-                total -= val.abs();
-            } else {
-                total += val;
-            }
-        }
-    }
-    total.max(0.0)
+#[inline]
+fn is_ignored_cleaned_mod(cleaned: &str) -> bool {
+    strip_ascii_prefix_ci(cleaned, "bonded:").is_some()
+        || strip_ascii_prefix_ci(cleaned, "grants skill:").is_some()
 }
 
-/// Computes explicit-only flat `+Spirit` from clipboard explicit mod lines (excluding `(implicit)`,
-/// `(rune)`, `(enchant)`, downsides, reservation/efficiency, and minion/ally lines).
-fn sum_explicit_spirit(mod_lines: &[String]) -> f64 {
-    let mut total = 0.0f64;
-    for line in mod_lines {
-        let low = line.to_lowercase();
-        if low.contains("to spirit")
-            && !low.contains("reservation")
-            && !low.contains("efficiency")
-            && !is_non_player_target_mod(&low)
-            && let Some(val) = first_signed_number(line)
-        {
-            if is_downside_mod(&low) {
-                total -= val.abs();
-            } else {
-                total += val;
-            }
-        }
-    }
-    total.max(0.0)
+struct ParsedExplicitMod<'a> {
+    low: String,
+    is_downside: bool,
+    val: Option<f64>,
+    stat: Option<(&'a str, &'a str)>,
 }
 
 /// Builds smart, non-over-restricted default Trade2 filters for an item:
@@ -701,22 +1661,27 @@ pub fn build_default_filters(
     } else {
         0.75
     };
-    let mut filters: Vec<PriceFilterSpec> = Vec::new();
-    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut filters: Vec<PriceFilterSpec> = Vec::with_capacity(8);
     let mut anchor_count = 0usize;
     let mut enabled_count = 0usize;
 
-    let push_filter = |list: &mut Vec<PriceFilterSpec>,
-                       seen: &mut HashSet<String>,
-                       spec: PriceFilterSpec|
-     -> bool {
-        if list.len() < MAX_TOTAL_FILTERS && !spec.id.is_empty() && seen.insert(spec.id.clone()) {
+    #[inline]
+    fn has_filter_id(list: &[PriceFilterSpec], id: &str) -> bool {
+        list.iter().any(|f| f.id == id)
+    }
+
+    #[inline]
+    fn push_filter(list: &mut Vec<PriceFilterSpec>, spec: PriceFilterSpec) -> bool {
+        if list.len() < MAX_TOTAL_FILTERS
+            && !spec.id.is_empty()
+            && !has_filter_id(list, &spec.id)
+        {
             list.push(spec);
             true
         } else {
             false
         }
-    };
+    }
 
     let cat = features.category.as_str();
     let is_boots = cat == "armour.boots";
@@ -728,12 +1693,106 @@ pub fn build_default_filters(
     let is_caster_weapon = matches!(cat, "weapon.wand" | "weapon.staff" | "weapon.sceptre");
     let is_martial_weapon = cat.starts_with("weapon") && !is_caster_weapon;
 
-    // Collect explicit-only and implicit mod lines upfront so explicit-only stat filters
-    // (Boots Movement Speed, Body Armour / Amulet Spirit) never use total implicit+rune rolls!
-    let mod_lines = extract_clipboard_mod_lines(raw_text, hdr);
-    let implicit_lines = extract_clipboard_implicit_lines(raw_text, hdr);
-    let explicit_move_speed = sum_explicit_move_speed(&mod_lines);
-    let explicit_spirit = sum_explicit_spirit(&mod_lines);
+    // Single-pass extraction + pre-parsing of explicit & implicit mod lines:
+    // avoids redundant section Vecs, repeated lowercasing, repeated `clean_mod_line`,
+    // and duplicate `stats_idx` lookups across Sections 1, 2, and 3.
+    let mut clean_buf = String::with_capacity(96);
+    let mut norm_buf = String::with_capacity(96);
+    let mut explicit_mods: Vec<ParsedExplicitMod<'_>> = Vec::with_capacity(8);
+    let mut implicit_lines: Vec<String> = Vec::new();
+    let mut explicit_ms_sum = 0.0f64;
+    let mut explicit_spirit_sum = 0.0f64;
+
+    let mut seen_first_non_empty = false;
+    for sec_str in raw_text.split("--------") {
+        let mut sec_has_line = false;
+        for raw_l in sec_str.lines() {
+            let l = raw_l.trim();
+            if l.is_empty() {
+                continue;
+            }
+            if !seen_first_non_empty {
+                sec_has_line = true;
+                break;
+            }
+            if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
+                continue;
+            }
+            if fast_is_property_line(l) || l == hdr.name || l == hdr.base {
+                continue;
+            }
+            if strip_ascii_suffix_ci(l, "(implicit)").is_some() {
+                let cleaned = clean_mod_line_cow(l, &mut clean_buf);
+                if !cleaned.is_empty() && !is_ignored_cleaned_mod(cleaned) {
+                    implicit_lines.push(cleaned.to_string());
+                }
+                continue;
+            }
+            if strip_ascii_suffix_ci(l, "(rune)").is_some()
+                || strip_ascii_suffix_ci(l, "(enchant)").is_some()
+            {
+                continue;
+            }
+            let cleaned = clean_mod_line_cow(l, &mut clean_buf);
+            if cleaned.is_empty() || is_ignored_cleaned_mod(cleaned) {
+                continue;
+            }
+
+            let low = cleaned.to_lowercase();
+            let is_downside = is_downside_mod(&low);
+            let non_player = is_non_player_target_mod(&low);
+
+            if low.contains("movement speed")
+                && !low.contains("penalty")
+                && !non_player
+                && let Some(val) = first_signed_number(cleaned)
+            {
+                if is_downside {
+                    explicit_ms_sum -= val.abs();
+                } else {
+                    explicit_ms_sum += val;
+                }
+            }
+            if low.contains("to spirit")
+                && !low.contains("reservation")
+                && !low.contains("efficiency")
+                && !non_player
+                && let Some(val) = first_signed_number(cleaned)
+            {
+                if is_downside {
+                    explicit_spirit_sum -= val.abs();
+                } else {
+                    explicit_spirit_sum += val;
+                }
+            }
+
+            let val = if !is_downside {
+                extract_mod_filter_value_cleaned(cleaned, &low)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            } else {
+                None
+            };
+            let stat = if val.is_some() {
+                normalize_cleaned_into(cleaned, &mut norm_buf);
+                stats_idx.lookup_norm_for_category_ref(&norm_buf, cat)
+            } else {
+                None
+            };
+
+            explicit_mods.push(ParsedExplicitMod {
+                low,
+                is_downside,
+                val,
+                stat,
+            });
+        }
+        if !seen_first_non_empty && sec_has_line {
+            seen_first_non_empty = true;
+        }
+    }
+
+    let explicit_move_speed = explicit_ms_sum.max(0.0);
+    let explicit_spirit = explicit_spirit_sum.max(0.0);
 
     // -------------------------------------------------------------------------
     // 1. Smart Default Anchors (`enabled: true`, `is_anchor: true`, max 2)
@@ -744,7 +1803,6 @@ pub fn build_default_filters(
             && anchor_count < 2
             && push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.pdps".to_string(),
                     label: "Physical DPS".to_string(),
@@ -763,7 +1821,6 @@ pub fn build_default_filters(
             && anchor_count < 2
             && push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.edps".to_string(),
                     label: "Elemental DPS".to_string(),
@@ -784,7 +1841,6 @@ pub fn build_default_filters(
         && anchor_count < 2
         && push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
                 id: "equip.spirit".to_string(),
                 label: "Spirit".to_string(),
@@ -806,7 +1862,6 @@ pub fn build_default_filters(
         if features.es >= es_min && features.es * 2.0 >= features.armour.max(features.evasion) {
             if push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.es".to_string(),
                     label: "Energy Shield".to_string(),
@@ -822,7 +1877,6 @@ pub fn build_default_filters(
         } else if features.armour >= ar_ev_min && features.armour >= features.evasion {
             if push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.ar".to_string(),
                     label: "Armour".to_string(),
@@ -838,7 +1892,6 @@ pub fn build_default_filters(
         } else if features.evasion >= ar_ev_min
             && push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.ev".to_string(),
                     label: "Evasion Rating".to_string(),
@@ -859,14 +1912,14 @@ pub fn build_default_filters(
         && explicit_move_speed >= 15.0
         && anchor_count < 2
         && let Some((ms_id, _)) =
-            stats_idx.lookup_mod_for_category("30% increased Movement Speed", &features.category)
+            stats_idx.lookup_norm_for_category_ref("#% increased movement speed", cat)
+        && !has_filter_id(&filters, ms_id)
     {
         let min_ms = (explicit_move_speed * ratio).floor().max(10.0);
         if push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
-                id: ms_id,
+                id: ms_id.to_string(),
                 label: "Movement Speed".to_string(),
                 item_value: explicit_move_speed.round(),
                 min_value: Some(min_ms),
@@ -881,15 +1934,14 @@ pub fn build_default_filters(
 
     // +Level of all ... Skills anchor on Weapons / Amulets / Gloves / Shields / Focus / Quivers / Helms
     if anchor_count < 2 {
-        for line in &mod_lines {
-            let low = line.to_lowercase();
-            if low.contains("to level of all")
-                && (low.contains("skill") || low.contains("gem"))
-                && !is_downside_mod(&low)
-                && let Some(val) = extract_mod_filter_value(line)
+        for m in &explicit_mods {
+            if !m.is_downside
+                && m.low.contains("to level of all")
+                && (m.low.contains("skill") || m.low.contains("gem"))
+                && let Some(val) = m.val
                 && val >= 1.0
-                && let Some((stat_id, label)) =
-                    stats_idx.lookup_mod_for_category(line, &features.category)
+                && let Some((stat_id, label)) = m.stat
+                && !has_filter_id(&filters, stat_id)
             {
                 let min_s = if val <= 2.0 {
                     val
@@ -898,10 +1950,9 @@ pub fn build_default_filters(
                 };
                 if push_filter(
                     &mut filters,
-                    &mut used_ids,
                     PriceFilterSpec {
-                        id: stat_id,
-                        label,
+                        id: stat_id.to_string(),
+                        label: label.to_string(),
                         item_value: val,
                         min_value: Some(min_s),
                         enabled: true,
@@ -923,13 +1974,12 @@ pub fn build_default_filters(
     if (is_chest || cat == "accessory.amulet")
         && explicit_spirit >= 25.0
         && anchor_count < 2
-        && let Some((sp_id, _)) =
-            stats_idx.lookup_mod_for_category("+30 to Spirit", &features.category)
+        && let Some((sp_id, _)) = stats_idx.lookup_norm_for_category_ref("+# to spirit", cat)
+        && !has_filter_id(&filters, sp_id)
         && push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
-                id: sp_id,
+                id: sp_id.to_string(),
                 label: "+Spirit".to_string(),
                 item_value: explicit_spirit.round(),
                 min_value: Some((explicit_spirit * ratio).floor().max(10.0)),
@@ -956,7 +2006,6 @@ pub fn build_default_filters(
         && let Some(ref id) = stats_idx.pseudo_life
         && push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
                 id: id.clone(),
                 label: "Total Maximum Life".to_string(),
@@ -976,7 +2025,6 @@ pub fn build_default_filters(
         && let Some(ref id) = stats_idx.pseudo_ele_res
         && push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
                 id: id.clone(),
                 label: "Total Elemental Resistance".to_string(),
@@ -996,7 +2044,6 @@ pub fn build_default_filters(
         && let Some(ref id) = stats_idx.pseudo_chaos_res
         && push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
                 id: id.clone(),
                 label: "Total Chaos Resistance".to_string(),
@@ -1016,7 +2063,6 @@ pub fn build_default_filters(
         && let Some(ref id) = stats_idx.pseudo_attrs
         && push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
                 id: id.clone(),
                 label: "Total Attributes".to_string(),
@@ -1033,12 +2079,14 @@ pub fn build_default_filters(
 
     // Score remaining high-priority explicit mods to fill up to `MAX_AUTO_ENABLED` (2–3 total)
     if enabled_count < MAX_AUTO_ENABLED {
-        let mut scored_mods: Vec<(i32, String, String, f64)> = Vec::new();
-        for line in &mod_lines {
-            let low = line.to_lowercase();
-            if is_downside_mod(&low) {
+        let has_weapon_dps_anchor = is_martial_weapon
+            && (has_filter_id(&filters, "equip.pdps") || has_filter_id(&filters, "equip.edps"));
+        let mut scored_mods: Vec<(i32, &str, &str, f64)> = Vec::with_capacity(explicit_mods.len());
+        for m in &explicit_mods {
+            if m.is_downside {
                 continue;
             }
+            let low = m.low.as_str();
             if covered_life && low.contains("to maximum life") {
                 continue;
             }
@@ -1062,29 +2110,24 @@ pub fn build_default_filters(
                 continue;
             }
             // Skip local weapon damage mods already anchored via equip.pdps / equip.edps
-            if is_martial_weapon
-                && (used_ids.contains("equip.pdps") || used_ids.contains("equip.edps"))
+            if has_weapon_dps_anchor
                 && (low.contains("increased physical damage")
                     || (low.starts_with("adds ") && low.contains("damage")))
             {
                 continue;
             }
 
-            let Some(val) = extract_mod_filter_value(line) else {
+            let Some(val) = m.val else {
                 continue;
             };
-            if !val.is_finite() || val <= 0.0 {
-                continue;
-            }
-            let Some((stat_id, label)) = stats_idx.lookup_mod_for_category(line, &features.category)
-            else {
+            let Some((stat_id, label)) = m.stat else {
                 continue;
             };
-            if used_ids.contains(&stat_id) {
+            if has_filter_id(&filters, stat_id) {
                 continue;
             }
 
-            let score = explicit_mod_market_priority(&low);
+            let score = explicit_mod_market_priority(low);
             if score >= 50 {
                 scored_mods.push((score, stat_id, label, val));
             }
@@ -1095,13 +2138,15 @@ pub fn build_default_filters(
             if enabled_count >= MAX_AUTO_ENABLED {
                 break;
             }
+            if has_filter_id(&filters, stat_id) {
+                continue;
+            }
             let min_v = scaled_filter_min(val, ratio);
             if push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
-                    id: stat_id,
-                    label,
+                    id: stat_id.to_string(),
+                    label: label.to_string(),
                     item_value: val,
                     min_value: Some(min_v),
                     enabled: true,
@@ -1119,11 +2164,10 @@ pub fn build_default_filters(
     //    then unchecked explicit/implicit/pseudo modifiers (capped at 16 total).
     // -------------------------------------------------------------------------
     if is_martial_weapon {
-        if features.pdps > 0.0 {
+        if features.pdps > 0.0 && !has_filter_id(&filters, "equip.pdps") {
             let v = features.pdps.round();
             push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.pdps".to_string(),
                     label: "Physical DPS".to_string(),
@@ -1134,11 +2178,10 @@ pub fn build_default_filters(
                 },
             );
         }
-        if features.edps > 0.0 {
+        if features.edps > 0.0 && !has_filter_id(&filters, "equip.edps") {
             let v = features.edps.round();
             push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.edps".to_string(),
                     label: "Elemental DPS".to_string(),
@@ -1151,11 +2194,10 @@ pub fn build_default_filters(
         }
     }
 
-    if is_sceptre && features.spirit > 0.0 {
+    if is_sceptre && features.spirit > 0.0 && !has_filter_id(&filters, "equip.spirit") {
         let v = features.spirit.round();
         push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
                 id: "equip.spirit".to_string(),
                 label: "Spirit".to_string(),
@@ -1168,11 +2210,10 @@ pub fn build_default_filters(
     }
 
     if is_armour_piece {
-        if features.armour > 0.0 {
+        if features.armour > 0.0 && !has_filter_id(&filters, "equip.ar") {
             let v = features.armour.round();
             push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.ar".to_string(),
                     label: "Armour".to_string(),
@@ -1183,11 +2224,10 @@ pub fn build_default_filters(
                 },
             );
         }
-        if features.evasion > 0.0 {
+        if features.evasion > 0.0 && !has_filter_id(&filters, "equip.ev") {
             let v = features.evasion.round();
             push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.ev".to_string(),
                     label: "Evasion Rating".to_string(),
@@ -1198,11 +2238,10 @@ pub fn build_default_filters(
                 },
             );
         }
-        if features.es > 0.0 {
+        if features.es > 0.0 && !has_filter_id(&filters, "equip.es") {
             let v = features.es.round();
             push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.es".to_string(),
                     label: "Energy Shield".to_string(),
@@ -1213,11 +2252,10 @@ pub fn build_default_filters(
                 },
             );
         }
-        if features.block > 0.0 {
+        if features.block > 0.0 && !has_filter_id(&filters, "equip.block") {
             let v = features.block.round();
             push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: "equip.block".to_string(),
                     label: "Block Chance".to_string(),
@@ -1230,11 +2268,10 @@ pub fn build_default_filters(
         }
     }
 
-    if features.ilvl >= 1 {
+    if features.ilvl >= 1 && !has_filter_id(&filters, "type.ilvl") {
         let v = features.ilvl as f64;
         push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
                 id: "type.ilvl".to_string(),
                 label: "Item Level".to_string(),
@@ -1247,28 +2284,28 @@ pub fn build_default_filters(
     }
 
     // Remaining parseable explicit modifiers on the item (in tooltip order)
-    for line in &mod_lines {
-        let low = line.to_lowercase();
-        if is_downside_mod(&low) {
+    for m in &explicit_mods {
+        if filters.len() >= MAX_TOTAL_FILTERS {
+            break;
+        }
+        if m.is_downside {
             continue;
         }
-        let Some(val) = extract_mod_filter_value(line) else {
+        let Some(val) = m.val else {
             continue;
         };
-        if !val.is_finite() || val <= 0.0 {
+        let Some((stat_id, label)) = m.stat else {
+            continue;
+        };
+        if has_filter_id(&filters, stat_id) {
             continue;
         }
-        let Some((stat_id, label)) = stats_idx.lookup_mod_for_category(line, &features.category)
-        else {
-            continue;
-        };
         let min_v = scaled_filter_min(val, ratio);
         push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
-                id: stat_id,
-                label,
+                id: stat_id.to_string(),
+                label: label.to_string(),
                 item_value: val,
                 min_value: Some(min_v),
                 enabled: false,
@@ -1279,30 +2316,36 @@ pub fn build_default_filters(
 
     // Remaining parseable implicit modifiers on the item (strictly via `implicit.*` stat IDs)
     for line in &implicit_lines {
+        if filters.len() >= MAX_TOTAL_FILTERS {
+            break;
+        }
         let low = line.to_lowercase();
         if is_downside_mod(&low) {
             continue;
         }
-        let Some(val) = extract_mod_filter_value(line) else {
+        let Some(val) = extract_mod_filter_value_cleaned(line, &low) else {
             continue;
         };
         if !val.is_finite() || val <= 0.0 {
             continue;
         }
-        let Some((stat_id, raw_label)) = stats_idx.lookup_implicit_mod(line) else {
+        normalize_cleaned_into(line, &mut norm_buf);
+        let Some((stat_id, raw_label)) = stats_idx.lookup_implicit_norm_ref(&norm_buf) else {
             continue;
         };
-        let label = if raw_label.to_lowercase().ends_with("(implicit)") {
-            raw_label
+        if has_filter_id(&filters, stat_id) {
+            continue;
+        }
+        let label = if strip_ascii_suffix_ci(raw_label, "(implicit)").is_some() {
+            raw_label.to_string()
         } else {
             format!("{raw_label} (implicit)")
         };
         let min_v = scaled_filter_min(val, ratio);
         push_filter(
             &mut filters,
-            &mut used_ids,
             PriceFilterSpec {
-                id: stat_id,
+                id: stat_id.to_string(),
                 label,
                 item_value: val,
                 min_value: Some(min_v),
@@ -1332,13 +2375,16 @@ pub fn build_default_filters(
             "Total Attributes",
         ),
     ] {
+        if filters.len() >= MAX_TOTAL_FILTERS {
+            break;
+        }
         if val > 0.0
             && let Some(id) = id_opt
+            && !has_filter_id(&filters, id)
         {
             let v = val.round();
             push_filter(
                 &mut filters,
-                &mut used_ids,
                 PriceFilterSpec {
                     id: id.clone(),
                     label: label.to_string(),
@@ -1405,80 +2451,41 @@ fn explicit_mod_market_priority(low: &str) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn extract_clipboard_mod_lines(raw_text: &str, hdr: &ItemHeader) -> Vec<String> {
     let mut lines = Vec::new();
-    let sections: Vec<Vec<&str>> = raw_text
-        .split("--------")
-        .map(|s| {
-            s.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty())
-        .collect();
-
-    for (sec_idx, sec) in sections.iter().enumerate() {
-        if sec_idx == 0 {
-            continue;
-        }
-        for &l in sec {
+    let mut clean_buf = String::with_capacity(96);
+    let mut seen_first_non_empty = false;
+    for sec_str in raw_text.split("--------") {
+        let mut sec_has_line = false;
+        for raw_l in sec_str.lines() {
+            let l = raw_l.trim();
+            if l.is_empty() {
+                continue;
+            }
+            if !seen_first_non_empty {
+                sec_has_line = true;
+                break;
+            }
             if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
                 continue;
             }
-            if is_property_line(l) || l == hdr.name || l == hdr.base {
+            if fast_is_property_line(l) || l == hdr.name || l == hdr.base {
                 continue;
             }
-            // Exclude non-explicit / special mods from explicit-only stat filters.
-            let low_raw = l.to_lowercase();
-            if low_raw.ends_with("(implicit)")
-                || low_raw.ends_with("(rune)")
-                || low_raw.ends_with("(enchant)")
-                || is_ignored_special_mod(l)
+            if strip_ascii_suffix_ci(l, "(implicit)").is_some()
+                || strip_ascii_suffix_ci(l, "(rune)").is_some()
+                || strip_ascii_suffix_ci(l, "(enchant)").is_some()
             {
                 continue;
             }
-            let cleaned = clean_mod_line(l);
-            if !cleaned.is_empty() && !is_ignored_special_mod(&cleaned) {
-                lines.push(cleaned);
+            let cleaned = clean_mod_line_cow(l, &mut clean_buf);
+            if !cleaned.is_empty() && !is_ignored_cleaned_mod(cleaned) {
+                lines.push(cleaned.to_string());
             }
         }
-    }
-    lines
-}
-
-fn extract_clipboard_implicit_lines(raw_text: &str, hdr: &ItemHeader) -> Vec<String> {
-    let mut lines = Vec::new();
-    let sections: Vec<Vec<&str>> = raw_text
-        .split("--------")
-        .map(|s| {
-            s.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty())
-        .collect();
-
-    for (sec_idx, sec) in sections.iter().enumerate() {
-        if sec_idx == 0 {
-            continue;
-        }
-        for &l in sec {
-            if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
-                continue;
-            }
-            if is_property_line(l) || l == hdr.name || l == hdr.base {
-                continue;
-            }
-            let low_raw = l.to_lowercase();
-            if !low_raw.ends_with("(implicit)") || is_ignored_special_mod(l) {
-                continue;
-            }
-            let cleaned = clean_mod_line(l);
-            if !cleaned.is_empty() && !is_ignored_special_mod(&cleaned) {
-                lines.push(cleaned);
-            }
+        if !seen_first_non_empty && sec_has_line {
+            seen_first_non_empty = true;
         }
     }
     lines
@@ -1667,10 +2674,10 @@ pub fn build_trade_query(
             continue;
         }
 
-        let mut stat_val = Map::new();
+        let mut stat_val = Map::with_capacity(1);
         if let Some(min_v) = spec.min_value {
             let adj = if relax_step == 1 {
-                if spec.label.to_lowercase().contains("level of all") {
+                if contains_ascii_ci(&spec.label, "level of all") {
                     (min_v - 1.0).max(1.0)
                 } else if min_v >= 5.0 {
                     (min_v * relax_mult).floor().max(1.0)
@@ -1683,10 +2690,10 @@ pub fn build_trade_query(
             stat_val.insert("min".to_string(), json!(adj));
         }
 
-        let entry = json!({
-            "id": spec.id,
-            "value": Value::Object(stat_val)
-        });
+        let mut entry_map = Map::with_capacity(2);
+        entry_map.insert("id".to_string(), Value::String(spec.id.clone()));
+        entry_map.insert("value".to_string(), Value::Object(stat_val));
+        let entry = Value::Object(entry_map);
 
         if strict_custom_and || spec.is_anchor {
             and_stats.push(entry);
@@ -1774,7 +2781,7 @@ fn relax_single_min_value(spec: &PriceFilterSpec, mult: f64) -> Option<f64> {
             || spec.id.starts_with("misc.")
         {
             (min_v * mult).floor().max(1.0)
-        } else if spec.label.to_lowercase().contains("level of all") {
+        } else if contains_ascii_ci(&spec.label, "level of all") {
             (min_v - 1.0).max(1.0)
         } else if min_v >= 5.0 {
             (min_v * mult).floor().max(1.0)
@@ -2415,8 +3422,7 @@ pub fn fetch_or_load_trade_stats(limiter: &Mutex<TradeRateLimiter>) -> TradeStat
     let url = format!("{TRADE_API_BASE}/data/stats");
     if let Ok(resp) = trade_http_request(limiter, "static", "GET", &url, None)
         && resp.status == 200
-        && let Ok(val) = serde_json::from_str::<Value>(&resp.body)
-        && let Some(idx) = TradeStatsIndex::from_stats_json(&val)
+        && let Some(idx) = TradeStatsIndex::from_stats_str(&resp.body)
     {
         let _ = atomic_write_file(&trade_stats_cache_path(), &resp.body);
         return idx;
@@ -2445,6 +3451,32 @@ pub struct LiveTradeComps {
     pub active_filters: Vec<PriceFilterSpec>,
 }
 
+#[derive(Deserialize)]
+struct TradeSearchRespDto {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    result: Vec<String>,
+    #[serde(default)]
+    total: Option<u64>,
+}
+
+fn parse_trade_search_body(body: &str) -> Result<(String, Vec<String>, u64), serde_json::Error> {
+    let dto: TradeSearchRespDto = serde_json::from_str(body)?;
+    let query_id = dto
+        .id
+        .filter(|s| is_valid_trade_query_id(s))
+        .unwrap_or_default();
+    let ids: Vec<String> = dto
+        .result
+        .into_iter()
+        .filter(|s| is_valid_trade_listing_id(s))
+        .collect();
+    let total_matches = dto.total.unwrap_or(ids.len() as u64);
+    Ok((query_id, ids, total_matches))
+}
+
+#[cfg(test)]
 fn parse_trade_search_response(val: &Value) -> (String, Vec<String>, u64) {
     let query_id = val
         .get("id")
@@ -2452,10 +3484,17 @@ fn parse_trade_search_response(val: &Value) -> (String, Vec<String>, u64) {
         .filter(|s| is_valid_trade_query_id(s))
         .unwrap_or("")
         .to_string();
-    let ids: Vec<String> = extract_string_array(val.get("result"))
-        .into_iter()
-        .filter(|s| is_valid_trade_listing_id(s))
-        .collect();
+    let ids: Vec<String> = val
+        .get("result")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| is_valid_trade_listing_id(s))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let total_matches = val
         .get("total")
         .and_then(Value::as_u64)
@@ -2510,10 +3549,8 @@ pub fn fetch_live_comps(
         ));
     }
 
-    let search_val_0: Value = serde_json::from_str(&resp_0.body)
+    let (mut query_id, mut ids, mut total_matches) = parse_trade_search_body(&resp_0.body)
         .map_err(|e| format!("Invalid JSON from GGG Trade search: {e}"))?;
-
-    let (mut query_id, mut ids, mut total_matches) = parse_trade_search_response(&search_val_0);
     let mut relaxation_note: Option<String> = None;
 
     // Step 1 Automatic Relaxation when < 5 matches and user didn't lock custom filters:
@@ -2535,19 +3572,18 @@ pub fn fetch_live_comps(
                 Some(&payload_1_str),
             )
             && resp_1.status == 200
-            && let Ok(search_val_1) = serde_json::from_str::<Value>(&resp_1.body)
+            && let Ok((qid_1, ids_1, total_1)) = parse_trade_search_body(&resp_1.body)
+            && ids_1.len() > initial_count
+            && (!qid_1.is_empty() || query_id.is_empty())
         {
-            let (qid_1, ids_1, total_1) = parse_trade_search_response(&search_val_1);
-            if ids_1.len() > initial_count && (!qid_1.is_empty() || query_id.is_empty()) {
-                query_id = qid_1;
-                total_matches = total_1;
-                relaxation_note = Some(format!(
-                    "Auto-relaxed filters ({initial_count} -> {} matches)",
-                    ids_1.len()
-                ));
-                active_filters = relaxed_filter_specs(&base_filters);
-                ids = ids_1;
-            }
+            query_id = qid_1;
+            total_matches = total_1;
+            relaxation_note = Some(format!(
+                "Auto-relaxed filters ({initial_count} -> {} matches)",
+                ids_1.len()
+            ));
+            active_filters = relaxed_filter_specs(&base_filters);
+            ids = ids_1;
         }
     }
 
@@ -2571,19 +3607,18 @@ pub fn fetch_live_comps(
                 Some(&payload_2_str),
             )
             && resp_2.status == 200
-            && let Ok(search_val_2) = serde_json::from_str::<Value>(&resp_2.body)
+            && let Ok((qid_2, ids_2, total_2)) = parse_trade_search_body(&resp_2.body)
+            && ids_2.len() > prev_count
+            && (!qid_2.is_empty() || query_id.is_empty())
         {
-            let (qid_2, ids_2, total_2) = parse_trade_search_response(&search_val_2);
-            if ids_2.len() > prev_count && (!qid_2.is_empty() || query_id.is_empty()) {
-                query_id = qid_2;
-                total_matches = total_2;
-                relaxation_note = Some(format!(
-                    "{step2_label} ({prev_count} -> {} matches)",
-                    ids_2.len()
-                ));
-                active_filters = step2_filters;
-                ids = ids_2;
-            }
+            query_id = qid_2;
+            total_matches = total_2;
+            relaxation_note = Some(format!(
+                "{step2_label} ({prev_count} -> {} matches)",
+                ids_2.len()
+            ));
+            active_filters = step2_filters;
+            ids = ids_2;
         }
     }
 
@@ -2675,17 +3710,6 @@ pub(crate) fn select_stratified_batches(ids: &[String]) -> Vec<Vec<String>> {
     vec![b1, b2]
 }
 
-fn extract_string_array(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Converts a single GGG Trade2 `/fetch` result entry into a normalized [`MarketListing`].
 pub fn parse_trade_listing(
     entry: &Value,
@@ -2702,19 +3726,31 @@ pub fn parse_trade_listing(
     if !amount.is_finite() || amount <= 0.0 {
         return None;
     }
-    let currency = price_obj
+    let currency_raw = price_obj
         .get("currency")
         .and_then(Value::as_str)
         .unwrap_or("exalted")
-        .trim()
-        .to_lowercase();
+        .trim();
+    let mut cur_stack = [0u8; 32];
+    let cur_owned: String;
+    let currency: &str = if currency_raw.bytes().all(|b| !b.is_ascii_uppercase()) && currency_raw.is_ascii() {
+        currency_raw
+    } else if currency_raw.is_ascii() && currency_raw.len() <= cur_stack.len() {
+        for (dst, &src) in cur_stack.iter_mut().zip(currency_raw.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&cur_stack[..currency_raw.len()]).unwrap_or(currency_raw)
+    } else {
+        cur_owned = currency_raw.to_lowercase();
+        &cur_owned
+    };
 
-    let unit_ex = currency_to_exalted(&currency, rates_in_ex, divine_ex)?;
+    let unit_ex = currency_to_exalted(currency, rates_in_ex, divine_ex)?;
     let price_ex = amount * unit_ex;
     if !price_ex.is_finite() || price_ex <= 0.0 {
         return None;
     }
-    let price_display = format_raw_trade_price(amount, &currency, price_ex, divine_ex);
+    let price_display = format_raw_trade_price(amount, currency, price_ex, divine_ex);
 
     // Instant Buyout (securable / merchant gold fee) detection
     let has_gold_fee = listing
@@ -2739,7 +3775,7 @@ pub fn parse_trade_listing(
     let seller_hash = if account_name.is_empty() {
         String::new()
     } else {
-        sha256_hex(account_name.as_bytes())[..16].to_string()
+        sha256_hex_prefix16(account_name.as_bytes())
     };
 
     let online_val = account.and_then(|a| a.get("online"));
@@ -2911,8 +3947,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 returning a 64-char lowercase hex digest.
-pub fn sha256_hex(input: &[u8]) -> String {
+fn sha256_digest(input: &[u8]) -> [u32; 8] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -2931,15 +3966,7 @@ pub fn sha256_hex(input: &[u8]) -> String {
         0x5be0cd19,
     ];
 
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut msg = input.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
+    let compress = |h: &mut [u32; 8], chunk: &[u8; 64]| {
         let mut w = [0u32; 64];
         for (slot, word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
             *slot = u32::from_be_bytes(*word);
@@ -2953,7 +3980,7 @@ pub fn sha256_hex(input: &[u8]) -> String {
                 .wrapping_add(s1);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for (&ki, &wi) in K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -2984,12 +4011,47 @@ pub fn sha256_hex(input: &[u8]) -> String {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+    };
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let (full_chunks, rem) = input.as_chunks::<64>();
+    for chunk in full_chunks {
+        compress(&mut h, chunk);
     }
 
-    format!(
-        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
-    )
+    // Zero-allocation stack padding for the final 1 or 2 blocks
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in tail[..total_tail].as_chunks::<64>().0 {
+        compress(&mut h, chunk);
+    }
+    h
+}
+
+fn encode_u32_hex(words: &[u32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(words.len() * 8);
+    for &w in words {
+        for shift in (0..8).rev() {
+            let nibble = ((w >> (shift * 4)) & 0x0f) as usize;
+            out.push(HEX[nibble] as char);
+        }
+    }
+    out
+}
+
+fn sha256_hex_prefix16(input: &[u8]) -> String {
+    let h = sha256_digest(input);
+    encode_u32_hex(&h[..2])
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 returning a 64-char lowercase hex digest.
+pub fn sha256_hex(input: &[u8]) -> String {
+    let h = sha256_digest(input);
+    encode_u32_hex(&h)
 }
 
 #[cfg(test)]
@@ -4531,5 +5593,75 @@ Item Level: 82
             q_ur["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
             json!("unique")
         );
+    }
+
+    #[test]
+    fn from_stats_str_matches_from_stats_json_identically() {
+        let payload = json!({
+            "result": [
+                {
+                    "id": "rune",
+                    "entries": [
+                        { "id": "rune.stat_3981240776", "text": "+# to Spirit" }
+                    ]
+                },
+                {
+                    "id": "implicit",
+                    "entries": [
+                        { "id": "implicit.stat_3981240776", "text": "+# to Spirit" },
+                        { "id": "implicit.stat_opt", "text": "Allocates #", "option": { "options": [{"id": 1}] } }
+                    ]
+                },
+                {
+                    "id": "explicit",
+                    "entries": [
+                        { "id": "explicit.stat_3981240776", "text": "# to Spirit" },
+                        { "id": "explicit.stat_dup_spirit", "text": "# to Spirit" },
+                        { "id": "explicit.stat_3299347043", "text": "+# to maximum [Life|Life]" },
+                        { "id": "explicit.stat_3484657501", "text": "+# to Armour (Local)" },
+                        { "id": "explicit.stat_809229260", "text": "+# to Armour" },
+                        { "id": "explicit.stat_null_opt", "text": "#% increased Thorns Damage", "option": null }
+                    ]
+                },
+                {
+                    "id": "pseudo",
+                    "entries": [
+                        { "id": "pseudo.pseudo_total_life", "text": "+# total maximum Life" },
+                        { "id": "pseudo.pseudo_total_elemental_resistance", "text": "+#% total Elemental Resistance" },
+                        { "id": "pseudo.pseudo_total_chaos_resistance", "text": "+#% total Chaos Resistance" },
+                        { "id": "pseudo.pseudo_total_attributes", "text": "+# total Attributes" }
+                    ]
+                }
+            ]
+        });
+        let raw = serde_json::to_string(&payload).unwrap();
+        let idx_str = TradeStatsIndex::from_stats_str(&raw).expect("from_stats_str");
+        let idx_val = TradeStatsIndex::from_stats_json(&payload).expect("from_stats_json");
+
+        assert_eq!(idx_str.pseudo_life, idx_val.pseudo_life);
+        assert_eq!(idx_str.pseudo_ele_res, idx_val.pseudo_ele_res);
+        assert_eq!(idx_str.pseudo_chaos_res, idx_val.pseudo_chaos_res);
+        assert_eq!(idx_str.pseudo_attrs, idx_val.pseudo_attrs);
+
+        for (line, cat) in [
+            ("+30 to Spirit", "armour.chest"),
+            ("30 to Spirit", "accessory.amulet"),
+            ("+92 to maximum Life", "armour.boots"),
+            ("+78 to Armour", "armour.shield"),
+            ("+78 to Armour", "accessory.ring"),
+            ("Allocates 1", "accessory.amulet"),
+            ("15% increased Thorns Damage", "armour.shield"),
+        ] {
+            assert_eq!(
+                idx_str.lookup_mod_for_category(line, cat),
+                idx_val.lookup_mod_for_category(line, cat),
+                "mismatch for ({line}, {cat})"
+            );
+            assert_eq!(
+                idx_str.lookup_implicit_mod(line),
+                idx_val.lookup_implicit_mod(line),
+                "implicit mismatch for {line}"
+            );
+        }
     }
 }

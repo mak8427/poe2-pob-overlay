@@ -1,7 +1,8 @@
-use crate::affix::is_property_line;
+use crate::affix::{contains_ascii_ci, is_property_line, lowercase_into};
 use crate::types::{ItemHeader, ItemMeta, ItemProps};
+use std::borrow::Cow;
 
-fn is_non_equippable_class(item_class_low: &str) -> bool {
+fn is_non_equippable_class(item_class: &str) -> bool {
     const NON_GEAR: &[&str] = &[
         "currency",
         "skill gem",
@@ -36,7 +37,7 @@ fn is_non_equippable_class(item_class_low: &str) -> bool {
         "idol",
         "liquid emotion",
     ];
-    NON_GEAR.iter().any(|k| item_class_low.contains(k))
+    NON_GEAR.iter().any(|k| contains_ascii_ci(item_class, k))
 }
 
 pub fn is_poe_item(text: &str) -> bool {
@@ -46,7 +47,7 @@ pub fn is_poe_item(text: &str) -> bool {
     }
     if let Some(first_line) = t.lines().next()
         && let Some((_, cls)) = first_line.split_once("Item Class:")
-        && is_non_equippable_class(&cls.trim().to_lowercase())
+        && is_non_equippable_class(cls.trim())
     {
         return false;
     }
@@ -58,33 +59,38 @@ pub(crate) fn is_unidentified_item(item_text: &str) -> bool {
 }
 
 pub fn parse_item_header(item_text: &str) -> ItemHeader {
-    let lines: Vec<&str> = item_text
+    let mut lines = item_text
         .lines()
-        .map(|l| l.trim())
+        .map(str::trim)
         .filter(|l| !l.is_empty())
-        .collect();
+        .peekable();
     let mut header = ItemHeader::default();
-    let mut idx = 0;
-    if idx < lines.len() && lines[idx].starts_with("Item Class:") {
-        header.item_class = lines[idx]
-            .split_once(':')
-            .map(|(_, v)| v.trim().to_string())
-            .unwrap_or_default();
-        idx += 1;
+    if let Some(&first) = lines.peek()
+        && first.starts_with("Item Class:")
+    {
+        if let Some((_, v)) = first.split_once(':') {
+            header.item_class = v.trim().to_string();
+        }
+        lines.next();
     }
-    if idx < lines.len() && lines[idx].starts_with("Rarity:") {
-        header.rarity = lines[idx]
-            .split_once(':')
-            .map(|(_, v)| v.trim().to_string())
-            .unwrap_or_default();
-        idx += 1;
+    if let Some(&next) = lines.peek()
+        && next.starts_with("Rarity:")
+    {
+        if let Some((_, v)) = next.split_once(':') {
+            header.rarity = v.trim().to_string();
+        }
+        lines.next();
     }
-    if idx < lines.len() && !lines[idx].starts_with("--------") {
-        header.name = lines[idx].to_string();
-        idx += 1;
+    if let Some(&next) = lines.peek()
+        && !next.starts_with("--------")
+    {
+        header.name = next.to_string();
+        lines.next();
     }
-    if idx < lines.len() && !lines[idx].starts_with("--------") {
-        header.base = lines[idx].to_string();
+    if let Some(&next) = lines.peek()
+        && !next.starts_with("--------")
+    {
+        header.base = next.to_string();
     }
     header
 }
@@ -129,8 +135,8 @@ pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> (bool, i64, i64, i
             rune_lines += 1;
         }
     }
-    let est_runes = if sockets > 0 {
-        estimate_used_rune_sockets(item_text, sockets)
+    let est_runes = if sockets > 0 && rune_lines > 0 {
+        estimate_used_rune_sockets_with_header(item_text, sockets, None)
     } else {
         rune_lines
     };
@@ -212,13 +218,13 @@ pub(crate) fn parse_leading_f64(s: &str) -> Option<f64> {
     t[..end].parse::<f64>().ok()
 }
 
-pub(crate) fn is_two_hand_type(item_type_low: &str) -> bool {
-    item_type_low.contains("two hand")
-        || item_type_low.contains("bow")
-        || item_type_low.contains("crossbow")
-        || item_type_low.contains("quarterstaff")
-        || item_type_low.contains("staff")
-        || item_type_low.contains("talisman")
+pub(crate) fn is_two_hand_type(item_type: &str) -> bool {
+    contains_ascii_ci(item_type, "two hand")
+        || contains_ascii_ci(item_type, "bow")
+        || contains_ascii_ci(item_type, "crossbow")
+        || contains_ascii_ci(item_type, "quarterstaff")
+        || contains_ascii_ci(item_type, "staff")
+        || contains_ascii_ci(item_type, "talisman")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,72 +233,78 @@ enum PotentialClass {
     ArmourOrOffhand,
 }
 
-fn classify_potential_item(item_class_low: &str) -> Option<PotentialClass> {
-    if item_class_low.is_empty() {
+fn classify_potential_item(item_class: &str) -> Option<PotentialClass> {
+    if item_class.is_empty() {
         return None;
     }
-    if item_class_low.contains("mace")
-        || item_class_low.contains("axe")
-        || item_class_low.contains("sword")
-        || item_class_low.contains("bow")
-        || item_class_low.contains("crossbow")
-        || item_class_low.contains("quartersta")
-        || item_class_low.contains("warstaff")
-        || item_class_low.contains("spear")
-        || item_class_low.contains("flail")
-        || item_class_low.contains("dagger")
-        || item_class_low.contains("claw")
-        || item_class_low.contains("talisman")
+    if contains_ascii_ci(item_class, "mace")
+        || contains_ascii_ci(item_class, "axe")
+        || contains_ascii_ci(item_class, "sword")
+        || contains_ascii_ci(item_class, "bow")
+        || contains_ascii_ci(item_class, "crossbow")
+        || contains_ascii_ci(item_class, "quartersta")
+        || contains_ascii_ci(item_class, "warstaff")
+        || contains_ascii_ci(item_class, "spear")
+        || contains_ascii_ci(item_class, "flail")
+        || contains_ascii_ci(item_class, "dagger")
+        || contains_ascii_ci(item_class, "claw")
+        || contains_ascii_ci(item_class, "talisman")
     {
         return Some(PotentialClass::MartialWeapon);
     }
-    if item_class_low.contains("body armour")
-        || item_class_low.contains("helmet")
-        || item_class_low.contains("gloves")
-        || item_class_low.contains("boots")
-        || item_class_low.contains("shield")
-        || item_class_low.contains("buckler")
-        || item_class_low.contains("focus")
-        || item_class_low.contains("foci")
+    if contains_ascii_ci(item_class, "body armour")
+        || contains_ascii_ci(item_class, "helmet")
+        || contains_ascii_ci(item_class, "gloves")
+        || contains_ascii_ci(item_class, "boots")
+        || contains_ascii_ci(item_class, "shield")
+        || contains_ascii_ci(item_class, "buckler")
+        || contains_ascii_ci(item_class, "focus")
+        || contains_ascii_ci(item_class, "foci")
     {
         return Some(PotentialClass::ArmourOrOffhand);
     }
     None
 }
 
-fn has_whole_phrase(haystack: &str, phrase: &str) -> bool {
+fn has_whole_phrase_ci(haystack: &str, phrase_lower: &str) -> bool {
     let h = haystack.as_bytes();
-    let plen = phrase.len();
+    let p = phrase_lower.as_bytes();
+    let plen = p.len();
     if plen == 0 || plen > h.len() {
         return false;
     }
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(phrase) {
-        let idx = start + rel;
-        let left_ok = idx == 0 || !h[idx - 1].is_ascii_alphanumeric();
-        let right_idx = idx + plen;
-        let right_ok = right_idx == h.len() || !h[right_idx].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            return true;
+    let first = p[0];
+    let first_upper = first.to_ascii_uppercase();
+    let limit = h.len() - plen;
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if (b == first || b == first_upper) && h[i..i + plen].eq_ignore_ascii_case(p) {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_idx = i + plen;
+            let right_ok = right_idx == h.len() || !h[right_idx].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
         }
-        start = idx + 1;
+        i += 1;
     }
     false
 }
 
 fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<PotentialClass> {
     if !header.item_class.is_empty() {
-        return classify_potential_item(&header.item_class.to_lowercase());
+        return classify_potential_item(&header.item_class);
     }
 
     // Fallback when `Item Class:` is absent (e.g., Trade Page Ranker scrapes):
     // inspect base name and native property lines using whole-word exclusion matching
     // so names like "Dualstring Bow", "Ringmail", "Flaring", or "Wandering" are never
     // falsely rejected as Rings/Wands.
-    let base_low = if !header.base.is_empty() {
-        header.base.to_lowercase()
+    let base_src = if !header.base.is_empty() {
+        header.base.as_str()
     } else {
-        header.name.to_lowercase()
+        header.name.as_str()
     };
     const EXCLUDED_BASE_PHRASES: &[&str] = &[
         "staff",
@@ -328,12 +340,12 @@ fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<Potentia
     ];
     if EXCLUDED_BASE_PHRASES
         .iter()
-        .any(|p| has_whole_phrase(&base_low, p))
+        .any(|p| has_whole_phrase_ci(base_src, p))
     {
         return None;
     }
 
-    if let Some(cls) = classify_potential_item(&base_low) {
+    if let Some(cls) = classify_potential_item(base_src) {
         return Some(cls);
     }
 
@@ -366,40 +378,40 @@ fn infer_potential_class(raw_text: &str, header: &ItemHeader) -> Option<Potentia
         return Some(PotentialClass::ArmourOrOffhand);
     }
 
-    if base_low.contains("hammer")
-        || base_low.contains("maul")
-        || base_low.contains("club")
-        || base_low.contains("cleaver")
-        || base_low.contains("blade")
-        || base_low.contains("sabre")
-        || base_low.contains("rapier")
-        || base_low.contains("pike")
-        || base_low.contains("lance")
+    if contains_ascii_ci(base_src, "hammer")
+        || contains_ascii_ci(base_src, "maul")
+        || contains_ascii_ci(base_src, "club")
+        || contains_ascii_ci(base_src, "cleaver")
+        || contains_ascii_ci(base_src, "blade")
+        || contains_ascii_ci(base_src, "sabre")
+        || contains_ascii_ci(base_src, "rapier")
+        || contains_ascii_ci(base_src, "pike")
+        || contains_ascii_ci(base_src, "lance")
     {
         return Some(PotentialClass::MartialWeapon);
     }
-    if base_low.contains("plate")
-        || base_low.contains("mail")
-        || base_low.contains("vestment")
-        || base_low.contains("robe")
-        || base_low.contains("brigandine")
-        || base_low.contains("garb")
-        || base_low.contains("jacket")
-        || base_low.contains("helm")
-        || base_low.contains("crown")
-        || base_low.contains("mask")
-        || base_low.contains("hood")
-        || base_low.contains("cap")
-        || base_low.contains("circlet")
-        || base_low.contains("gauntlets")
-        || base_low.contains("mitts")
-        || base_low.contains("bracers")
-        || base_low.contains("wraps")
-        || base_low.contains("greaves")
-        || base_low.contains("sabatons")
-        || base_low.contains("shoes")
-        || base_low.contains("slippers")
-        || base_low.contains("sandals")
+    if contains_ascii_ci(base_src, "plate")
+        || contains_ascii_ci(base_src, "mail")
+        || contains_ascii_ci(base_src, "vestment")
+        || contains_ascii_ci(base_src, "robe")
+        || contains_ascii_ci(base_src, "brigandine")
+        || contains_ascii_ci(base_src, "garb")
+        || contains_ascii_ci(base_src, "jacket")
+        || contains_ascii_ci(base_src, "helm")
+        || contains_ascii_ci(base_src, "crown")
+        || contains_ascii_ci(base_src, "mask")
+        || contains_ascii_ci(base_src, "hood")
+        || contains_ascii_ci(base_src, "cap")
+        || contains_ascii_ci(base_src, "circlet")
+        || contains_ascii_ci(base_src, "gauntlets")
+        || contains_ascii_ci(base_src, "mitts")
+        || contains_ascii_ci(base_src, "bracers")
+        || contains_ascii_ci(base_src, "wraps")
+        || contains_ascii_ci(base_src, "greaves")
+        || contains_ascii_ci(base_src, "sabatons")
+        || contains_ascii_ci(base_src, "shoes")
+        || contains_ascii_ci(base_src, "slippers")
+        || contains_ascii_ci(base_src, "sandals")
     {
         return Some(PotentialClass::ArmourOrOffhand);
     }
@@ -419,37 +431,44 @@ enum RuneSlotContext {
     Unknown,
 }
 
-fn infer_rune_slot_context(raw_text: &str) -> RuneSlotContext {
-    let header = parse_item_header(raw_text);
-    let cls_low = header.item_class.to_lowercase();
-    let base_low = if !header.base.is_empty() {
-        header.base.to_lowercase()
+fn infer_rune_slot_context(raw_text: &str, header_opt: Option<&ItemHeader>) -> RuneSlotContext {
+    let owned_header;
+    let header = match header_opt {
+        Some(h) => h,
+        None => {
+            owned_header = parse_item_header(raw_text);
+            &owned_header
+        }
+    };
+    let cls = header.item_class.as_str();
+    let base_src = if !header.base.is_empty() {
+        header.base.as_str()
     } else {
-        header.name.to_lowercase()
+        header.name.as_str()
     };
 
-    if !cls_low.is_empty() {
-        if cls_low.contains("quartersta") || cls_low.contains("warstaff") {
+    if !cls.is_empty() {
+        if contains_ascii_ci(cls, "quartersta") || contains_ascii_ci(cls, "warstaff") {
             return RuneSlotContext::MartialWeapon;
         }
-        if cls_low.contains("wand")
-            || cls_low.contains("staff")
-            || cls_low.contains("staves")
-            || cls_low.contains("sceptre")
+        if contains_ascii_ci(cls, "wand")
+            || contains_ascii_ci(cls, "staff")
+            || contains_ascii_ci(cls, "staves")
+            || contains_ascii_ci(cls, "sceptre")
         {
             return RuneSlotContext::CasterWeapon;
         }
-    } else if has_whole_phrase(&base_low, "wand")
-        || has_whole_phrase(&base_low, "wands")
-        || has_whole_phrase(&base_low, "staff")
-        || has_whole_phrase(&base_low, "staves")
-        || has_whole_phrase(&base_low, "sceptre")
-        || has_whole_phrase(&base_low, "sceptres")
+    } else if has_whole_phrase_ci(base_src, "wand")
+        || has_whole_phrase_ci(base_src, "wands")
+        || has_whole_phrase_ci(base_src, "staff")
+        || has_whole_phrase_ci(base_src, "staves")
+        || has_whole_phrase_ci(base_src, "sceptre")
+        || has_whole_phrase_ci(base_src, "sceptres")
     {
         return RuneSlotContext::CasterWeapon;
     }
 
-    match infer_potential_class(raw_text, &header) {
+    match infer_potential_class(raw_text, header) {
         Some(PotentialClass::ArmourOrOffhand) => RuneSlotContext::Armour,
         Some(PotentialClass::MartialWeapon) => RuneSlotContext::MartialWeapon,
         None => RuneSlotContext::Unknown,
@@ -543,19 +562,30 @@ fn single_rune_cap(low: &str, ctx: RuneSlotContext) -> Option<(f64, bool)> {
 /// Estimates how many sockets are currently occupied by `(rune)` lines.
 /// Accounts for PoE 2 combining identical runes onto a single summed line
 /// (e.g. `40% increased Physical Damage (rune)` or `24% to Fire Resistance (rune)` occupies 2 sockets).
+#[cfg(test)]
 fn estimate_used_rune_sockets(raw_text: &str, total_sockets: i64) -> i64 {
+    estimate_used_rune_sockets_with_header(raw_text, total_sockets, None)
+}
+
+fn estimate_used_rune_sockets_with_header(
+    raw_text: &str,
+    total_sockets: i64,
+    header_opt: Option<&ItemHeader>,
+) -> i64 {
     if total_sockets <= 0 {
         return 0;
     }
-    let ctx = infer_rune_slot_context(raw_text);
+    let mut ctx_opt: Option<RuneSlotContext> = None;
+    let mut low_buf = String::new();
     let mut used = 0i64;
     for raw in raw_text.lines() {
         let l = raw.trim();
         if !l.ends_with("(rune)") || l.starts_with("Bonded:") {
             continue;
         }
-        let low = l.to_lowercase();
-        let count = if let Some((cap, use_upper)) = single_rune_cap(&low, ctx) {
+        let ctx = *ctx_opt.get_or_insert_with(|| infer_rune_slot_context(raw_text, header_opt));
+        lowercase_into(l, &mut low_buf);
+        let count = if let Some((cap, use_upper)) = single_rune_cap(&low_buf, ctx) {
             let val = if use_upper {
                 parse_range_upper_f64(l)
                     .or_else(|| parse_leading_f64(l))
@@ -633,7 +663,7 @@ pub(crate) fn normalize_item_potential_with_runes(
 
     let used_runes = known_used_runes
         .map(|u| u.clamp(0, sockets))
-        .unwrap_or_else(|| estimate_used_rune_sockets(raw_text, sockets));
+        .unwrap_or_else(|| estimate_used_rune_sockets_with_header(raw_text, sockets, Some(&header)));
     let empty_sockets = (sockets - used_runes).max(0);
     let needs_q20 = quality < 20;
 
@@ -647,17 +677,17 @@ pub(crate) fn normalize_item_potential_with_runes(
         (false, n) => format!("+{n}× Iron Rune"),
     };
 
-    let mut lines: Vec<String> = raw_text.lines().map(|l| l.to_string()).collect();
+    let mut lines: Vec<Cow<'_, str>> = raw_text.lines().map(Cow::Borrowed).collect();
 
     // 1. Set Quality: +20% in the properties section (before explicit mods)
     if needs_q20 {
         lines.retain(|l| !l.trim().starts_with("Quality:"));
         if let Some(first_sep) = lines.iter().position(|l| l.trim() == "--------") {
-            lines.insert(first_sep + 1, "Quality: +20% (augmented)".to_string());
+            lines.insert(first_sep + 1, Cow::Borrowed("Quality: +20% (augmented)"));
         } else {
             let insert_at = lines.len().min(4);
-            lines.insert(insert_at, "--------".to_string());
-            lines.insert(insert_at + 1, "Quality: +20% (augmented)".to_string());
+            lines.insert(insert_at, Cow::Borrowed("--------"));
+            lines.insert(insert_at + 1, Cow::Borrowed("Quality: +20% (augmented)"));
         }
     }
 
@@ -690,14 +720,14 @@ pub(crate) fn normalize_item_potential_with_runes(
             let t = l.trim();
             t.ends_with("(rune)")
                 && !t.starts_with("Bonded:")
-                && t.to_lowercase().contains(rune_stat_needle)
+                && contains_ascii_ci(t, rune_stat_needle)
         });
 
         if let Some(idx) = existing_idx {
             let cur_val = parse_leading_f64(lines[idx].trim()).unwrap_or(0.0).round() as i64;
-            lines[idx] = format!("{}% {} (rune)", cur_val + bonus_pct, rune_stat_text);
+            lines[idx] = Cow::Owned(format!("{}% {} (rune)", cur_val + bonus_pct, rune_stat_text));
         } else {
-            let new_rune_line = format!("{bonus_pct}% {rune_stat_text} (rune)");
+            let new_rune_line = Cow::Owned(format!("{bonus_pct}% {rune_stat_text} (rune)"));
             if let Some(last_rune_idx) = lines.iter().rposition(|l| l.trim().ends_with("(rune)")) {
                 lines.insert(last_rune_idx + 1, new_rune_line);
             } else {
@@ -714,20 +744,27 @@ pub(crate) fn normalize_item_potential_with_runes(
                     {
                         let sep_idx = anchor_idx + 1 + rel_sep;
                         lines.insert(sep_idx + 1, new_rune_line);
-                        lines.insert(sep_idx + 2, "--------".to_string());
+                        lines.insert(sep_idx + 2, Cow::Borrowed("--------"));
                     } else {
-                        lines.push("--------".to_string());
+                        lines.push(Cow::Borrowed("--------"));
                         lines.push(new_rune_line);
                     }
                 } else {
-                    lines.push("--------".to_string());
+                    lines.push(Cow::Borrowed("--------"));
                     lines.push(new_rune_line);
                 }
             }
         }
     }
 
-    Some((lines.join("\n"), label))
+    let mut out = String::with_capacity(raw_text.len() + 96);
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    Some((out, label))
 }
 
 #[cfg(test)]

@@ -1,6 +1,9 @@
 use super::PobEngine;
+use super::scoring::render_markdown;
+use crate::types::ComparisonResult;
 use anyhow::{Context, Result, anyhow};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -9,6 +12,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Serialize)]
+struct RpcRequest<'a> {
+    id: u64,
+    method: &'a str,
+    params: &'a Value,
+}
 
 pub(crate) const STAT_FIELDS: &[&str] = &[
     // Offense
@@ -134,44 +144,47 @@ pub(crate) fn scan_newest_build_xml(
 }
 
 pub(crate) fn f64_map(val: &Value) -> HashMap<String, f64> {
-    let mut out = HashMap::new();
-    if let Some(obj) = val.as_object() {
-        for (k, v) in obj {
-            if let Some(n) = v.as_f64() {
-                if n.is_finite() {
-                    out.insert(k.clone(), n);
-                }
-            } else if let Some(s) = v.as_str() {
-                let t = s.trim();
-                if t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity") {
-                    out.insert(k.clone(), 1e15);
-                } else if let Ok(n) = t.parse::<f64>()
-                    && n.is_finite()
-                {
-                    out.insert(k.clone(), n);
-                }
+    let Some(obj) = val.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        if let Some(n) = v.as_f64() {
+            if n.is_finite() {
+                out.insert(k.clone(), n);
+            }
+        } else if let Some(s) = v.as_str() {
+            let t = s.trim();
+            if t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity") {
+                out.insert(k.clone(), 1e15);
+            } else if let Ok(n) = t.parse::<f64>()
+                && n.is_finite()
+            {
+                out.insert(k.clone(), n);
             }
         }
     }
     out
 }
 
-pub(crate) fn spawn_state_writer(state_dir: PathBuf) -> mpsc::Sender<(String, String)> {
-    let (tx, rx) = mpsc::channel::<(String, String)>();
+pub(crate) fn spawn_state_writer(state_dir: PathBuf) -> mpsc::Sender<Arc<ComparisonResult>> {
+    let (tx, rx) = mpsc::channel::<Arc<ComparisonResult>>();
     thread::spawn(move || {
         let json_path = state_dir.join("last_comparison.json");
         let md_path = state_dir.join("last_comparison.md");
         let json_tmp = state_dir.join(".last_comparison.json.tmp");
         let md_tmp = state_dir.join(".last_comparison.md.tmp");
-        while let Ok((mut json_str, mut md_str)) = rx.recv() {
-            // Drain any queued older writes so rapid Ctrl+C only persists the latest
+        while let Ok(mut latest) = rx.recv() {
+            // Drain any queued older writes BEFORE serializing so rapid Ctrl+C only formats & persists the latest
             while let Ok(newer) = rx.try_recv() {
-                json_str = newer.0;
-                md_str = newer.1;
+                latest = newer;
             }
-            if fs::write(&json_tmp, &json_str).is_ok() {
+            if let Ok(json_str) = serde_json::to_string(latest.as_ref())
+                && fs::write(&json_tmp, &json_str).is_ok()
+            {
                 let _ = fs::rename(&json_tmp, &json_path);
             }
+            let md_str = render_markdown(latest.as_ref());
             if fs::write(&md_tmp, &md_str).is_ok() {
                 let _ = fs::rename(&md_tmp, &md_path);
             }
@@ -236,6 +249,7 @@ impl PobEngine {
         }
         self.loaded_path = None;
         self.loaded_mtime = None;
+        self.cache_stamp = None;
         self.compare_cache.clear();
     }
 
@@ -287,14 +301,17 @@ impl PobEngine {
         let (stdout_tx, stdout_rx) = mpsc::channel::<std::io::Result<String>>();
         if let Some(stdout) = child.stdout.take() {
             thread::spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                let mut raw_buf = Vec::new();
+                let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+                let mut raw_buf = Vec::with_capacity(16 * 1024);
                 loop {
                     raw_buf.clear();
                     match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) => break,
                         Ok(_) => {
-                            let line = String::from_utf8_lossy(&raw_buf).into_owned();
+                            let line = match std::str::from_utf8(&raw_buf) {
+                                Ok(s) => s.to_owned(),
+                                Err(_) => String::from_utf8_lossy(&raw_buf).into_owned(),
+                            };
                             if stdout_tx.send(Ok(line)).is_err() {
                                 break;
                             }
@@ -317,7 +334,7 @@ impl PobEngine {
 
     /// Low-level RPC over the LuaJIT bridge. Enforces a per-RPC timeout and cleans up
     /// dead or hung bridge state on timeout/pipe/EOF errors.
-    pub(crate) fn rpc_raw(&mut self, method: &str, params: Value) -> Result<(Value, bool)> {
+    pub(crate) fn rpc_raw(&mut self, method: &str, params: &Value) -> Result<(Value, bool)> {
         let mut restarted = false;
         if self.child.is_none() {
             if !is_no_build_method(method) {
@@ -328,11 +345,14 @@ impl PobEngine {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let frame = json!({ "id": id, "method": method, "params": params });
-        let line = serde_json::to_string(&frame)? + "\n";
+        self.rpc_write_buf.clear();
+        serde_json::to_writer(&mut self.rpc_write_buf, &RpcRequest { id, method, params })?;
+        self.rpc_write_buf.push(b'\n');
 
         let write_ok = if let Some(stdin) = self.stdin.as_mut() {
-            stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush())
+            stdin
+                .write_all(&self.rpc_write_buf)
+                .and_then(|_| stdin.flush())
         } else {
             Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -350,7 +370,7 @@ impl PobEngine {
             self.start_bridge()?;
             restarted = true;
             let stdin = self.stdin.as_mut().context("bridge stdin missing")?;
-            stdin.write_all(line.as_bytes())?;
+            stdin.write_all(&self.rpc_write_buf)?;
             stdin.flush()?;
         }
 
@@ -400,7 +420,7 @@ impl PobEngine {
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            let Ok(mut v) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -415,13 +435,14 @@ impl PobEngine {
                 continue;
             }
             if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
-                return Ok((v.get("result").cloned().unwrap_or(Value::Null), restarted));
+                let result = v.get_mut("result").map(Value::take).unwrap_or(Value::Null);
+                return Ok((result, restarted));
             }
         }
     }
 
     pub(crate) fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
-        match self.rpc_raw(method, params.clone()) {
+        match self.rpc_raw(method, &params) {
             Ok((v, _)) => Ok(v),
             Err(e) => {
                 let msg = e.to_string();
@@ -443,12 +464,12 @@ impl PobEngine {
                     let res = (|| -> Result<Value> {
                         if is_no_build_method(method) {
                             self.start_bridge()?;
-                            return self.rpc_raw(method, params).map(|(v, _)| v);
+                            return self.rpc_raw(method, &params).map(|(v, _)| v);
                         }
                         // Restart bridge, reload the build XML, then retry the RPC once
                         self.start_bridge()?;
                         self.ensure_build_fresh()?;
-                        self.rpc_raw(method, params).map(|(v, _)| v)
+                        self.rpc_raw(method, &params).map(|(v, _)| v)
                     })();
                     self.in_rpc_recovery = false;
                     return res.map_err(|e2| {

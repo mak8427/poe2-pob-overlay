@@ -17,16 +17,45 @@
 //! present and fall back instantly to the embedded SVG orbs otherwise (offline, first launch,
 //! opt-out via `POE2_OVERLAY_NO_CDN_ICONS=1`).
 
+use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Image, Label, Orientation, Picture, gdk, gio};
+use gtk4::{Box as GtkBox, Image, Label, Orientation, Picture, Widget, gdk, gio};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Zero-allocation static `CStr` CSS class helpers (avoids `CString` heap allocation per call
+/// inside `gtk4-rs` `WidgetExt::add_css_class` / `has_css_class` / `remove_css_class`).
+#[inline]
+fn add_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
+    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
+    unsafe {
+        gtk4::ffi::gtk_widget_add_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
+    }
+}
+
+#[inline]
+fn has_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) -> bool {
+    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
+    unsafe {
+        gtk4::ffi::gtk_widget_has_css_class(w.as_ref().to_glib_none().0, cls.as_ptr()) != 0
+    }
+}
+
+#[inline]
+fn remove_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
+    // SAFETY: `w` is a live `GtkWidget` and `cls` is a NUL-terminated C string.
+    unsafe {
+        gtk4::ffi::gtk_widget_remove_css_class(w.as_ref().to_glib_none().0, cls.as_ptr());
+    }
+}
 
 /// Versioned cache sub-directory; bump together with the crate version when assets change so
 /// stale files from older releases are never reused.
@@ -46,7 +75,10 @@ static CDN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CDN_WARM_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn cdn_icons_opted_out() -> bool {
-    std::env::var_os(CDN_OPT_OUT_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+    static OPTED_OUT: OnceLock<bool> = OnceLock::new();
+    *OPTED_OUT.get_or_init(|| {
+        std::env::var_os(CDN_OPT_OUT_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+    })
 }
 
 macro_rules! svg {
@@ -115,8 +147,47 @@ pub(crate) const ORB_EXALTED: &str = "orb-exalted.svg";
 pub(crate) const ORB_CHAOS: &str = "orb-chaos.svg";
 pub(crate) const DIVIDER_ORNATE: &str = "divider-ornate.svg";
 
+/// O(1) index into [`ASSETS`] so lookup and paintable caching never scan or allocate.
+fn asset_index(name: &str) -> Option<usize> {
+    match name {
+        "header-rare-l.svg" => Some(0),
+        "header-rare-r.svg" => Some(1),
+        "header-unique-l.svg" => Some(2),
+        "header-unique-r.svg" => Some(3),
+        "header-magic-l.svg" => Some(4),
+        "header-magic-r.svg" => Some(5),
+        "header-currency-l.svg" => Some(6),
+        "header-currency-r.svg" => Some(7),
+        "header-waystone-l.svg" => Some(8),
+        "header-waystone-r.svg" => Some(9),
+        "divider-ornate.svg" => Some(10),
+        "corner-tl.svg" => Some(11),
+        "corner-tr.svg" => Some(12),
+        "corner-bl.svg" => Some(13),
+        "corner-br.svg" => Some(14),
+        "corner-tl-slate.svg" => Some(15),
+        "corner-tr-slate.svg" => Some(16),
+        "corner-bl-slate.svg" => Some(17),
+        "corner-br-slate.svg" => Some(18),
+        "orb-divine.svg" => Some(19),
+        "orb-exalted.svg" => Some(20),
+        "orb-chaos.svg" => Some(21),
+        "icon-merchant.svg" => Some(22),
+        "icon-fixer-warn.svg" => Some(23),
+        "icon-pin.svg" => Some(24),
+        "icon-sync.svg" => Some(25),
+        "icon-vs.svg" => Some(26),
+        "icon-price.svg" => Some(27),
+        "icon-trade-ext.svg" => Some(28),
+        "icon-drag-grip.svg" => Some(29),
+        "icon-resize-grip.svg" => Some(30),
+        "icon-lock.svg" => Some(31),
+        _ => None,
+    }
+}
+
 fn embedded(name: &str) -> Option<&'static [u8]> {
-    ASSETS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+    asset_index(name).map(|idx| ASSETS[idx].1)
 }
 
 /// `$XDG_CACHE_HOME` (absolute) or `$HOME/.cache`.
@@ -139,18 +210,45 @@ fn cache_root() -> Option<PathBuf> {
 pub(crate) fn materialize_into(dir: &Path) -> io::Result<usize> {
     fs::create_dir_all(dir)?;
     let mut written = 0;
+    // All 32 embedded SVGs are < 4.1 KiB, so a single 8 KiB stack buffer verifies exact byte
+    // equality (detecting shorter, longer, and same-length tampering) with zero fstat syscalls
+    // and zero heap buffer allocations.
+    let mut stack_buf = [0u8; 8192];
+    let mut target = PathBuf::with_capacity(dir.as_os_str().len() + 32);
+    target.push(dir);
     for (name, bytes) in ASSETS {
-        let target = dir.join(name);
-        let up_to_date = fs::read(&target).is_ok_and(|existing| existing.as_slice() == *bytes);
-        if up_to_date {
-            continue;
+        target.push(name);
+        let up_to_date = fs::File::open(&target).is_ok_and(|mut f| {
+            if bytes.len() < stack_buf.len() {
+                let mut total = 0usize;
+                loop {
+                    match f.read(&mut stack_buf[total..]) {
+                        Ok(0) => return total == bytes.len() && &stack_buf[..total] == *bytes,
+                        Ok(n) => {
+                            total += n;
+                            if total > bytes.len() {
+                                return false;
+                            }
+                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => return false,
+                    }
+                }
+            } else {
+                let mut buf = Vec::with_capacity(bytes.len());
+                f.read_to_end(&mut buf).is_ok() && buf.as_slice() == *bytes
+            }
+        });
+        if !up_to_date {
+            let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+            if let Err(e) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &target)) {
+                let _ = fs::remove_file(&tmp);
+                target.pop();
+                return Err(e);
+            }
+            written += 1;
         }
-        let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-        if let Err(e) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &target)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        written += 1;
+        target.pop();
     }
     Ok(written)
 }
@@ -185,14 +283,30 @@ pub(crate) fn asset_path(name: &str) -> Option<PathBuf> {
 /// so it is safe inside a GTK CSS `url("…")` string.
 pub(crate) fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
-    let mut out = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(b as char)
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity(7 + bytes.len());
+    out.push_str("file://");
+    let mut copy_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let safe = matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/'
+        );
+        if !safe {
+            if copy_start < i {
+                // SAFETY: all bytes in copy_start..i are printable ASCII.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[copy_start..i]) });
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+            copy_start = i + 1;
         }
+    }
+    if copy_start < bytes.len() {
+        // SAFETY: all remaining bytes are printable ASCII.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[copy_start..]) });
     }
     out
 }
@@ -203,14 +317,16 @@ pub(crate) fn asset_uri(name: &str) -> Option<String> {
 }
 
 thread_local! {
-    /// Cached embedded SVG paintables (GTK main thread only) so repeated HUD renders never
-    /// re-open or re-parse SVG files from disk.
-    static SVG_PAINTABLES: RefCell<HashMap<String, Option<gdk::Paintable>>> =
-        RefCell::new(HashMap::new());
+    /// Fixed-size cache of embedded SVG paintables (GTK main thread only), indexed directly by
+    /// [`asset_index`] so repeated HUD renders reuse vector `GtkSvg` paintables in O(1) with
+    /// zero hashing, zero allocations, and a hard bound of `ASSETS.len()` entries.
+    static SVG_PAINTABLES: RefCell<[Option<Option<gdk::Paintable>>; ASSETS.len()]> =
+        const { RefCell::new([const { None }; ASSETS.len()]) };
 }
 
 fn svg_paintable(name: &str) -> Option<gdk::Paintable> {
-    if let Some(cached) = SVG_PAINTABLES.with(|c| c.borrow().get(name).cloned()) {
+    let idx = asset_index(name)?;
+    if let Some(cached) = SVG_PAINTABLES.with(|c| c.borrow()[idx].clone()) {
         return cached;
     }
     let paintable = asset_path(name).and_then(|p| {
@@ -220,7 +336,7 @@ fn svg_paintable(name: &str) -> Option<gdk::Paintable> {
                 .map(|t| t.upcast())
         })
     });
-    SVG_PAINTABLES.with(|c| c.borrow_mut().insert(name.to_string(), paintable.clone()));
+    SVG_PAINTABLES.with(|c| c.borrow_mut()[idx] = Some(paintable.clone()));
     paintable
 }
 
@@ -232,7 +348,7 @@ pub(crate) fn icon_widget(name: &str, size_px: i32) -> Image {
         None => Image::new(),
     };
     img.set_pixel_size(size_px);
-    img.add_css_class("asset-icon");
+    add_css_class_cstr(&img, c"asset-icon");
     img.set_can_target(false);
     img
 }
@@ -255,7 +371,7 @@ pub(crate) fn picture_widget(name: &str, width: i32, height: i32) -> Picture {
     pic.set_can_shrink(true);
     pic.set_size_request(width, height);
     pic.set_can_target(false);
-    pic.add_css_class("asset-picture");
+    add_css_class_cstr(&pic, c"asset-picture");
     pic
 }
 
@@ -263,7 +379,7 @@ pub(crate) fn picture_widget(name: &str, width: i32, height: i32) -> Picture {
 /// update the text later without `Button::set_label` (which would drop the icon).
 pub(crate) fn icon_label(name: &str, size_px: i32, text: &str) -> (GtkBox, Label) {
     let row = GtkBox::new(Orientation::Horizontal, 4);
-    row.add_css_class("icon-label");
+    add_css_class_cstr(&row, c"icon-label");
     let img = icon_widget(name, size_px);
     img.set_valign(gtk4::Align::Center);
     let lbl = Label::new(Some(text));
@@ -294,12 +410,17 @@ pub(crate) fn currency_orb_for(ex: f64, divine_ex_rate: f64) -> &'static str {
 
 /// Header plate accent for an item rarity (`waystone` is passed explicitly by the caller).
 pub(crate) fn plate_variant(rarity: &str) -> &'static str {
-    match rarity.trim().to_ascii_lowercase().as_str() {
-        "unique" => "unique",
-        "rare" => "rare",
-        "magic" => "magic",
-        "waystone" => "waystone",
-        _ => "currency",
+    let trimmed = rarity.trim();
+    if trimmed.eq_ignore_ascii_case("unique") {
+        "unique"
+    } else if trimmed.eq_ignore_ascii_case("rare") {
+        "rare"
+    } else if trimmed.eq_ignore_ascii_case("magic") {
+        "magic"
+    } else if trimmed.eq_ignore_ascii_case("waystone") {
+        "waystone"
+    } else {
+        "currency"
     }
 }
 
@@ -339,10 +460,9 @@ pub(crate) fn validate_cdn_url(url: &str) -> Option<&'static str> {
     {
         return None;
     }
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".webp") {
+    if path.len() >= 5 && path.as_bytes()[path.len() - 5..].eq_ignore_ascii_case(b".webp") {
         Some("webp")
-    } else if lower.ends_with(".png") {
+    } else if path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".png") {
         Some("png")
     } else {
         None
@@ -361,29 +481,45 @@ pub(crate) fn is_valid_icon_bytes(head: &[u8], len: u64) -> bool {
 }
 
 fn file_is_valid_icon(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
-    if !meta.is_file() {
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > CDN_MAX_BYTES {
         return false;
     }
     let mut head = [0u8; 12];
-    let n = fs::File::open(path)
-        .and_then(|mut f| f.read(&mut head))
-        .unwrap_or(0);
+    let n = f.read(&mut head).unwrap_or(0);
     is_valid_icon_bytes(&head[..n], meta.len())
 }
 
-/// Sanitized stable cache key (`[a-z0-9_-]`, max 48 chars); `None` if nothing usable remains.
-fn sanitize_icon_key(key: &str) -> Option<String> {
-    let k: String = key
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(48)
-        .collect();
-    (!k.is_empty()).then_some(k)
+/// Sanitized stable cache key (`[a-z0-9_-]`, max 48 chars); borrows without allocating when
+/// already clean lowercase ASCII (the hot path for `"divine"`, `"exalted"`, `"chaos"`, `"mirror"`).
+fn sanitize_icon_key_cow(key: &str) -> Option<Cow<'_, str>> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= 48
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Some(Cow::Borrowed(trimmed));
+    }
+    let mut out = String::with_capacity(trimmed.len().min(48));
+    for ch in trimmed.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || matches!(lower, '-' | '_') {
+            out.push(lower);
+        }
+    }
+    (!out.is_empty()).then_some(Cow::Owned(out))
 }
 
 /// `~/.cache/poe2-pob-overlay/cdn-icons` (not created here).
@@ -393,11 +529,19 @@ pub(crate) fn cdn_dir() -> Option<PathBuf> {
 
 /// Locally cached artwork for `key` inside `dir` (`<key>.webp` preferred, then `<key>.png`).
 pub(crate) fn cached_icon_in(dir: &Path, key: &str) -> Option<PathBuf> {
-    let k = sanitize_icon_key(key)?;
-    ["webp", "png"]
-        .iter()
-        .map(|ext| dir.join(format!("{k}.{ext}")))
-        .find(|p| file_is_valid_icon(p))
+    let k = sanitize_icon_key_cow(key)?;
+    // `sanitize_icon_key_cow` restricts `k` to `[a-z0-9_-]` (never contains `.`), so
+    // `set_extension` safely appends/replaces `.webp` and `.png` in a single PathBuf.
+    let mut candidate = PathBuf::with_capacity(dir.as_os_str().len() + 1 + k.len() + 5);
+    candidate.push(dir);
+    candidate.push(k.as_ref());
+    for ext in ["webp", "png"] {
+        candidate.set_extension(ext);
+        if file_is_valid_icon(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Downloads one allow-listed CDN image into `dir/<key>.<ext>` (atomic temp file + rename).
@@ -406,7 +550,7 @@ pub(crate) fn cached_icon_in(dir: &Path, key: &str) -> Option<PathBuf> {
 pub(crate) fn download_icon_into(dir: &Path, key: &str, url: &str) -> io::Result<PathBuf> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
     let ext = validate_cdn_url(url).ok_or_else(|| invalid("CDN URL not allow-listed"))?;
-    let k = sanitize_icon_key(key).ok_or_else(|| invalid("empty icon key"))?;
+    let k = sanitize_icon_key_cow(key).ok_or_else(|| invalid("empty icon key"))?;
     fs::create_dir_all(dir)?;
     let target = dir.join(format!("{k}.{ext}"));
     let tmp = dir.join(format!(
@@ -518,24 +662,38 @@ pub(crate) fn svg_fallback_for(key: &str) -> &'static str {
     }
 }
 
+struct CdnTextureCache {
+    warm_gen: u64,
+    map: HashMap<String, Option<gdk::Texture>>,
+}
+
 thread_local! {
-    /// Decoded official textures keyed by `(sanitized_key, warm_generation)` (GTK main thread only).
-    /// Stores `Option<gdk::Texture>` so both hits and misses/decode-failures are cached with zero
-    /// main-thread filesystem I/O on repeated renders, while bumping `CDN_WARM_GEN` invalidates
-    /// entries automatically once background warm-up downloads finish.
-    static TEXTURES: RefCell<HashMap<(String, u64), Option<gdk::Texture>>> =
-        RefCell::new(HashMap::new());
+    /// Decoded official textures keyed by sanitized key (GTK main thread only) with generation
+    /// invalidation. Lookup borrows `&str` with zero heap allocations on cache hit, and clears
+    /// stale entries immediately when `CDN_WARM_GEN` advances after background warm-up finishes.
+    static TEXTURES: RefCell<CdnTextureCache> = RefCell::new(CdnTextureCache {
+        warm_gen: 0,
+        map: HashMap::new(),
+    });
 }
 
 fn cdn_texture(key: &str) -> Option<gdk::Texture> {
     if cdn_icons_opted_out() {
         return None;
     }
-    let sanitized = sanitize_icon_key(key)?;
+    let sanitized = sanitize_icon_key_cow(key)?;
     let warm_gen = CDN_WARM_GEN.load(Ordering::Acquire);
-    let cache_key = (sanitized.clone(), warm_gen);
-    if let Some(cached) = TEXTURES.with(|c| c.borrow().get(&cache_key).cloned()) {
-        return cached;
+    let cached = TEXTURES.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.warm_gen != warm_gen {
+            cache.map.clear();
+            cache.warm_gen = warm_gen;
+            return None;
+        }
+        cache.map.get(sanitized.as_ref()).cloned()
+    });
+    if let Some(hit) = cached {
+        return hit;
     }
     // Try .webp first, falling back to .png if .webp is missing or cannot be decoded
     // (e.g. systems without a WebP gdk-pixbuf loader).
@@ -549,11 +707,14 @@ fn cdn_texture(key: &str) -> Option<gdk::Texture> {
         })
     });
     TEXTURES.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() > 64 {
-            map.retain(|(_, g), _| *g == warm_gen);
+        let mut cache = c.borrow_mut();
+        if cache.warm_gen != warm_gen {
+            cache.map.clear();
+            cache.warm_gen = warm_gen;
+        } else if cache.map.len() >= 64 {
+            cache.map.clear();
         }
-        map.insert(cache_key, tex.clone());
+        cache.map.insert(sanitized.into_owned(), tex.clone());
     });
     tex
 }
@@ -566,8 +727,8 @@ pub(crate) fn cdn_or_svg_icon(key: &str, svg: &str, size_px: i32) -> Image {
     };
     let img = Image::from_paintable(Some(&tex));
     img.set_pixel_size(size_px);
-    img.add_css_class("asset-icon");
-    img.add_css_class("cdn-icon");
+    add_css_class_cstr(&img, c"asset-icon");
+    add_css_class_cstr(&img, c"cdn-icon");
     img.set_can_target(false);
     img
 }
@@ -577,11 +738,15 @@ pub(crate) fn set_cdn_or_svg(img: &Image, key: &str, svg: &str) {
     match cdn_texture(key) {
         Some(tex) => {
             img.set_paintable(Some(&tex));
-            img.add_css_class("cdn-icon");
+            if !has_css_class_cstr(img, c"cdn-icon") {
+                add_css_class_cstr(img, c"cdn-icon");
+            }
         }
         None => {
             set_icon(img, svg);
-            img.remove_css_class("cdn-icon");
+            if has_css_class_cstr(img, c"cdn-icon") {
+                remove_css_class_cstr(img, c"cdn-icon");
+            }
         }
     }
 }
@@ -658,6 +823,10 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), ASSETS.len());
+        for (i, (name, _)) in ASSETS.iter().enumerate() {
+            assert_eq!(asset_index(name), Some(i), "asset_index mismatch for {name}");
+        }
+        assert_eq!(asset_index("nope.svg"), None);
         for n in [
             ICON_PIN,
             ICON_SYNC,

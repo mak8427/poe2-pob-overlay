@@ -14,8 +14,8 @@ use crate::ui::assets::{
 use crate::ui::format::{
     add_table_row, clean_zero, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num, fmt_pct,
     fmt_signed, format_age_hours, format_price_alt, format_price_ex, has_price_spread,
-    is_sell_callout_threshold, key_changes, make_kpi, new_table_grid, res_cap, rule,
-    section_header_with_tip, wrap_scroll_scaled,
+    is_offline_estimate, is_sell_callout_threshold, key_changes, make_kpi, new_table_grid,
+    res_cap, rule, section_header_with_tip, wrap_scroll_scaled,
 };
 use crate::ui::scaling::scale_px;
 use crate::ui::tooltip::TooltipManager;
@@ -33,12 +33,39 @@ use gtk4::{
     Align, Box as GtkBox, Button, Entry, EventControllerFocus, FlowBox, Grid, Label, Orientation,
     ProgressBar, SelectionMode,
 };
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-fn attach_row_tooltip(cells: [Label; 4], tips: &TooltipManager, tip: RichTooltip) {
+/// Lazily builds `explain_stat_metric` ONLY when a user hovers one of the 4 cells in a stat row,
+/// sharing one `Rc` payload across all 4 cells instead of eagerly constructing and 4× cloning a
+/// full `RichTooltip` on every render.
+fn attach_stat_row_tooltip(
+    cells: [Label; 4],
+    tips: &TooltipManager,
+    name: Cow<'static, str>,
+    now_s: String,
+    new_s: String,
+) {
+    let data = Rc::new((name, now_s, new_s));
     for cell in cells {
-        tips.attach(&cell, tip.clone());
+        let d = Rc::clone(&data);
+        tips.attach_dynamic(&cell, move || {
+            Some(explain_stat_metric(&d.0, Some(&d.1), Some(&d.2)))
+        });
+    }
+}
+
+/// Lazily builds `explain_skill_row` ONLY on hover, sharing one `Rc<SkillDelta>` across all 4 cells.
+fn attach_skill_row_tooltip(
+    cells: [Label; 4],
+    tips: &TooltipManager,
+    sk: &crate::types::SkillDelta,
+) {
+    let data = Rc::new(sk.clone());
+    for cell in cells {
+        let d = Rc::clone(&data);
+        tips.attach_dynamic(&cell, move || Some(explain_skill_row(&d)));
     }
 }
 
@@ -236,11 +263,17 @@ fn append_affix_rows(
     tips: &TooltipManager,
 ) {
     let iter_len = limit.map_or(affixes.len(), |n| n.min(affixes.len()));
+    let slot_rc: Option<Rc<str>> = slot_hint.map(Rc::from);
     for af in &affixes[..iter_len] {
-        let tier_cls = format!("tier-{}", af.tier);
+        let tier_cls = match af.tier.as_str() {
+            "unique" => "tier-unique",
+            "rare" => "tier-rare",
+            "magic" => "tier-magic",
+            _ => "tier-normal",
+        };
         let row_w = GtkBox::new(Orientation::Horizontal, 6);
         row_w.add_css_class("affix-row");
-        row_w.add_css_class(&tier_cls);
+        row_w.add_css_class(tier_cls);
 
         let kind_l = Label::new(Some(&af.affix_type));
         kind_l.add_css_class("affix-kind");
@@ -260,7 +293,7 @@ fn append_affix_rows(
         if let Some(t) = af.mod_tier {
             let tier_l = Label::new(Some(&format!("T{t}")));
             tier_l.add_css_class("affix-tier");
-            tier_l.add_css_class(&tier_cls);
+            tier_l.add_css_class(tier_cls);
             if let Some(c) = side_cls {
                 tier_l.add_css_class(c);
             }
@@ -271,7 +304,7 @@ fn append_affix_rows(
 
         let txt_l = Label::new(Some(&af.text));
         txt_l.add_css_class("affix-text");
-        txt_l.add_css_class(&tier_cls);
+        txt_l.add_css_class(tier_cls);
         txt_l.set_xalign(0.0);
         txt_l.set_hexpand(true);
         txt_l.set_wrap(true);
@@ -287,11 +320,13 @@ fn append_affix_rows(
         if let Some(tag_txt) = meta_tag {
             let tag_l = Label::new(Some(&tag_txt));
             tag_l.add_css_class("affix-tag");
-            tag_l.add_css_class(&tier_cls);
+            tag_l.add_css_class(tier_cls);
             tag_l.set_valign(Align::Center);
             row_w.append(&tag_l);
         }
-        tips.attach(&row_w, explain_affix(af, slot_hint));
+        let af_owned = af.clone();
+        let slot_c = slot_rc.clone();
+        tips.attach_dynamic(&row_w, move || Some(explain_affix(&af_owned, slot_c.as_deref())));
         abox.append(&row_w);
     }
 }
@@ -678,7 +713,12 @@ pub(crate) fn build_summary_body(
             sell_left.append(&w);
         }
 
-        let sl = Label::new(Some(&format!("SELL! Worth {val_str} — don't vendor")));
+        let sl_txt = if is_offline_estimate(p) {
+            format!("SELL! Est. {val_str} (offline est — verify on Trade)")
+        } else {
+            format!("SELL! Worth {val_str} — don't vendor")
+        };
+        let sl = Label::new(Some(&sl_txt));
         sl.set_xalign(0.0);
         sl.set_hexpand(true);
         sl.set_wrap(true);
@@ -718,19 +758,19 @@ pub(crate) fn build_summary_body(
         g.set_column_homogeneous(true);
         g.set_column_spacing(18);
         g.set_row_spacing(1);
-        for (i, (name, val, tone)) in changes.iter().take(6).enumerate() {
+        for (i, (name, val, tone)) in changes.into_iter().take(6).enumerate() {
             let pair = GtkBox::new(Orientation::Horizontal, 6);
-            let n = Label::new(Some(name));
+            let n = Label::new(Some(&name));
             n.set_xalign(0.0);
             n.set_hexpand(true);
             n.add_css_class("chg-name");
-            let v = Label::new(Some(val));
+            let v = Label::new(Some(&val));
             v.set_xalign(1.0);
             v.add_css_class("chg-val");
             v.add_css_class(tone);
             pair.append(&n);
             pair.append(&v);
-            tips.attach(&pair, explain_stat_metric(name, None, Some(val)));
+            tips.attach_dynamic(&pair, move || Some(explain_stat_metric(&name, None, Some(&val))));
             g.attach(&pair, (i % 2) as i32, (i / 2) as i32, 1, 1);
         }
         body.append(&g);
@@ -983,7 +1023,7 @@ fn build_breakdown_tables(
                 &d_txt,
                 d_cls,
             );
-            attach_row_tooltip(cells, tips, explain_skill_row(sk));
+            attach_skill_row_tooltip(cells, tips, sk);
             row += 1;
 
             // Show significant DoT (Ignite / Bleed / Poison) sub-row
@@ -1003,7 +1043,7 @@ fn build_breakdown_tables(
                     &fmt_diff(dot_d, "", None),
                     diff_cls(dot_d, 0.5),
                 );
-                attach_row_tooltip(cells, tips, explain_stat_metric("DoT / Ailment", Some(&b_s), Some(&n_s)));
+                attach_stat_row_tooltip(cells, tips, Cow::Borrowed("DoT / Ailment"), b_s, n_s);
                 row += 1;
             }
         }
@@ -1021,7 +1061,7 @@ fn build_breakdown_tables(
                 &fmt_diff(d.rotation_dps_delta, "", Some(d.rotation_dps_pct)),
                 diff_cls(d.rotation_dps_delta, 0.05),
             );
-            attach_row_tooltip(cells, tips, explain_stat_metric("Combo Total DPS", Some(&b_s), Some(&n_s)));
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Combo Total DPS"), b_s, n_s);
             row += 1;
         }
 
@@ -1046,7 +1086,7 @@ fn build_breakdown_tables(
                     diff_cls(hit_d, 0.5)
                 },
             );
-            attach_row_tooltip(cells, tips, explain_stat_metric("Hit Chance", Some(&b_s), Some(&n_s)));
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Hit Chance"), b_s, n_s);
             row += 1;
         }
         let spd_d = d.new_speed - d.old_speed;
@@ -1063,7 +1103,7 @@ fn build_breakdown_tables(
                 &fmt_signed(spd_d, 2, 0.005, "/s"),
                 diff_cls(spd_d, 0.01),
             );
-            attach_row_tooltip(cells, tips, explain_stat_metric("Attack / Cast Rate", Some(&b_s), Some(&n_s)));
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Attack / Cast Rate"), b_s, n_s);
             row += 1;
         }
         let crit_d = d.new_crit - d.old_crit;
@@ -1080,7 +1120,7 @@ fn build_breakdown_tables(
                 &fmt_signed(crit_d, 1, 0.05, "%"),
                 diff_cls(crit_d, 0.1),
             );
-            attach_row_tooltip(cells, tips, explain_stat_metric("Crit Chance", Some(&b_s), Some(&n_s)));
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Crit Chance"), b_s, n_s);
             row += 1;
         }
         let cm_d = d.new_crit_multi - d.old_crit_multi;
@@ -1097,7 +1137,7 @@ fn build_breakdown_tables(
                 &fmt_signed(cm_d, 0, 0.5, "%"),
                 diff_cls(cm_d, 0.5),
             );
-            attach_row_tooltip(cells, tips, explain_stat_metric("Crit Damage", Some(&b_s), Some(&n_s)));
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Crit Damage"), b_s, n_s);
         }
 
         box_w.append(&g);
@@ -1115,9 +1155,9 @@ fn build_breakdown_tables(
     let pinned = &res.pinned_stats;
     let is_pinned = |k: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(k));
 
-    let mut add_def_row = |lbl: &str, name_cls: &str, now_s: String, new_s: String, diff_s: String, diff_c: &str| {
+    let mut add_def_row = |lbl: &'static str, name_cls: &str, now_s: String, new_s: String, diff_s: String, diff_c: &str| {
         let cells = add_table_row(&dg, r, lbl, name_cls, &now_s, &new_s, &diff_s, diff_c);
-        attach_row_tooltip(cells, tips, explain_stat_metric(lbl, Some(&now_s), Some(&new_s)));
+        attach_stat_row_tooltip(cells, tips, Cow::Borrowed(lbl), now_s, new_s);
         r += 1;
     };
 
@@ -1363,12 +1403,10 @@ fn build_breakdown_tables(
     body.append(&dbox);
 }
 
-fn add_pob_section(
-    container: &GtkBox,
-    title: &str,
-    rows: Vec<(String, String, String, String, &'static str)>,
-    tips: &TooltipManager,
-) {
+fn add_pob_section<I>(container: &GtkBox, title: &str, rows: I, tips: &TooltipManager)
+where
+    I: IntoIterator<Item = (Cow<'static, str>, String, String, String, &'static str)>,
+{
     container.append(&section_header_with_tip(title, tips));
 
     let box_w = GtkBox::new(Orientation::Vertical, 0);
@@ -1376,7 +1414,7 @@ fn add_pob_section(
     let g = new_table_grid(tips);
     for (i, (name, now_s, new_s, diff_s, cls)) in rows.into_iter().enumerate() {
         let cells = add_table_row(&g, (i + 1) as i32, &name, "", &now_s, &new_s, &diff_s, cls);
-        attach_row_tooltip(cells, tips, explain_stat_metric(&name, Some(&now_s), Some(&new_s)));
+        attach_stat_row_tooltip(cells, tips, name, now_s, new_s);
     }
     box_w.append(&g);
     container.append(&box_w);
@@ -1392,51 +1430,51 @@ pub(crate) fn build_full_pob_body(
     let inner = GtkBox::new(Orientation::Vertical, 6);
 
     // 1. Offense
-    let off_rows = vec![
+    let off_rows = [
         (
-            format!("Primary DPS ({})", d.dps_key),
+            Cow::Owned(format!("Primary DPS ({})", d.dps_key)),
             fmt_num(d.old_dps),
             fmt_num(d.new_dps),
             fmt_diff(d.dps_delta, "", Some(d.dps_pct)),
             diff_cls(d.dps_delta, 0.05),
         ),
         (
-            "Combo Total DPS".into(),
+            Cow::Borrowed("Combo Total DPS"),
             fmt_num(d.rotation_old_dps),
             fmt_num(d.rotation_new_dps),
             fmt_diff(d.rotation_dps_delta, "", Some(d.rotation_dps_pct)),
             diff_cls(d.rotation_dps_delta, 0.05),
         ),
         (
-            "Average Hit".into(),
+            Cow::Borrowed("Average Hit"),
             fmt_num(d.old_avg_hit),
             fmt_num(d.new_avg_hit),
             fmt_diff(d.new_avg_hit - d.old_avg_hit, "", None),
             diff_cls(d.new_avg_hit - d.old_avg_hit, 0.1),
         ),
         (
-            "Total DoT DPS".into(),
+            Cow::Borrowed("Total DoT DPS"),
             fmt_num(d.old_dot_dps),
             fmt_num(d.new_dot_dps),
             fmt_diff(d.new_dot_dps - d.old_dot_dps, "", None),
             diff_cls(d.new_dot_dps - d.old_dot_dps, 0.1),
         ),
         (
-            "Attack / Cast Rate".into(),
+            Cow::Borrowed("Attack / Cast Rate"),
             format!("{:.2}/s", d.old_speed),
             format!("{:.2}/s", d.new_speed),
             fmt_signed(d.new_speed - d.old_speed, 2, 0.005, "/s"),
             diff_cls(d.new_speed - d.old_speed, 0.01),
         ),
         (
-            "Hit Chance".into(),
+            Cow::Borrowed("Hit Chance"),
             format!("{:.1}%", d.old_hit_chance),
             format!("{:.1}%", d.new_hit_chance),
             fmt_signed(d.new_hit_chance - d.old_hit_chance, 1, 0.05, "%"),
             diff_cls(d.new_hit_chance - d.old_hit_chance, 0.1),
         ),
         (
-            "Crit Chance / Multi".into(),
+            Cow::Borrowed("Crit Chance / Multi"),
             format!("{:.1}% / {:.0}%", d.old_crit, d.old_crit_multi),
             format!("{:.1}% / {:.0}%", d.new_crit, d.new_crit_multi),
             format!(
@@ -1450,14 +1488,14 @@ pub(crate) fn build_full_pob_body(
             ),
         ),
         (
-            "Area of Effect".into(),
+            Cow::Borrowed("Area of Effect"),
             format!("{:.0}%", d.old_aoe_mod),
             format!("{:.0}%", d.new_aoe_mod),
             fmt_signed(d.new_aoe_mod - d.old_aoe_mod, 0, 0.5, "%"),
             diff_cls(d.new_aoe_mod - d.old_aoe_mod, 0.5),
         ),
         (
-            "Mana Cost".into(),
+            Cow::Borrowed("Mana Cost"),
             format!("{:.0}", d.old_mana_cost),
             format!("{:.0}", d.new_mana_cost),
             fmt_signed(d.new_mana_cost - d.old_mana_cost, 0, 0.5, ""),
@@ -1467,30 +1505,30 @@ pub(crate) fn build_full_pob_body(
     add_pob_section(&inner, "OFFENSE & SKILL MECHANICS", off_rows, tips);
 
     // 2. Pools & Resources
-    let pool_rows = vec![
+    let pool_rows = [
         (
-            "Life".into(),
+            Cow::Borrowed("Life"),
             fmt_num(d.old_life),
             fmt_num(d.new_life),
             fmt_diff(d.life, "", None),
             diff_cls(d.life, 0.5),
         ),
         (
-            "Energy Shield".into(),
+            Cow::Borrowed("Energy Shield"),
             fmt_num(d.old_es),
             fmt_num(d.new_es),
             fmt_diff(d.es, "", None),
             diff_cls(d.es, 0.5),
         ),
         (
-            "Mana".into(),
+            Cow::Borrowed("Mana"),
             fmt_num(d.old_mana),
             fmt_num(d.new_mana),
             fmt_diff(d.mana, "", None),
             diff_cls(d.mana, 0.5),
         ),
         (
-            "Spirit (Unreserved)".into(),
+            Cow::Borrowed("Spirit (Unreserved)"),
             format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
             format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
             fmt_diff(d.spirit, "", None),
@@ -1523,72 +1561,72 @@ pub(crate) fn build_full_pob_body(
         let cd = d.new_chaos_max - d.old_chaos_max;
         (fmt_diff(cd, "", None), diff_cls(cd, 0.5))
     };
-    let def_rows = vec![
+    let def_rows = [
         (
-            "Total EHP".into(),
+            Cow::Borrowed("Total EHP"),
             fmt_inf(d.old_ehp, d.old_ehp_inf),
             fmt_inf(d.new_ehp, d.new_ehp_inf),
             ehp_diff_s,
             ehp_cls,
         ),
         (
-            "Phys Max Hit".into(),
+            Cow::Borrowed("Phys Max Hit"),
             fmt_num(d.old_phys_max),
             fmt_num(d.new_phys_max),
             fmt_diff(d.new_phys_max - d.old_phys_max, "", None),
             diff_cls(d.new_phys_max - d.old_phys_max, 0.5),
         ),
         (
-            "Fire Max Hit".into(),
+            Cow::Borrowed("Fire Max Hit"),
             fmt_num(d.old_fire_max),
             fmt_num(d.new_fire_max),
             fmt_diff(d.new_fire_max - d.old_fire_max, "", None),
             diff_cls(d.new_fire_max - d.old_fire_max, 0.5),
         ),
         (
-            "Cold Max Hit".into(),
+            Cow::Borrowed("Cold Max Hit"),
             fmt_num(d.old_cold_max),
             fmt_num(d.new_cold_max),
             fmt_diff(d.new_cold_max - d.old_cold_max, "", None),
             diff_cls(d.new_cold_max - d.old_cold_max, 0.5),
         ),
         (
-            "Light Max Hit".into(),
+            Cow::Borrowed("Light Max Hit"),
             fmt_num(d.old_light_max),
             fmt_num(d.new_light_max),
             fmt_diff(d.new_light_max - d.old_light_max, "", None),
             diff_cls(d.new_light_max - d.old_light_max, 0.5),
         ),
         (
-            "Chaos Max Hit".into(),
+            Cow::Borrowed("Chaos Max Hit"),
             fmt_inf(d.old_chaos_max, d.old_chaos_max_hit_inf),
             fmt_inf(d.new_chaos_max, d.new_chaos_max_hit_inf),
             chaos_diff_s,
             chaos_cls,
         ),
         (
-            "Armour (PDR)".into(),
+            Cow::Borrowed("Armour (PDR)"),
             format!("{} ({:.0}%)", fmt_num(d.old_armour), d.old_pdr),
             format!("{} ({:.0}%)", fmt_num(d.new_armour), d.new_pdr),
             fmt_diff(d.armour, "", None),
             diff_cls(d.armour, 0.5),
         ),
         (
-            "Armour vs Ele".into(),
+            Cow::Borrowed("Armour vs Ele"),
             fmt_num(d.old_ele_armour),
             fmt_num(d.new_ele_armour),
             fmt_diff(d.new_ele_armour - d.old_ele_armour, "", None),
             diff_cls(d.new_ele_armour - d.old_ele_armour, 0.5),
         ),
         (
-            "Evasion (Evade%)".into(),
+            Cow::Borrowed("Evasion (Evade%)"),
             format!("{} ({:.0}%)", fmt_num(d.old_evasion), d.old_evade_chance),
             format!("{} ({:.0}%)", fmt_num(d.new_evasion), d.new_evade_chance),
             fmt_diff(d.evasion, "", None),
             diff_cls(d.evasion, 0.5),
         ),
         (
-            "Block / Deflect".into(),
+            Cow::Borrowed("Block / Deflect"),
             format!("{:.0}% / {:.0}%", d.old_block, d.old_deflect_chance),
             format!("{:.0}% / {:.0}%", d.new_block, d.new_deflect_chance),
             format!(
@@ -1599,7 +1637,7 @@ pub(crate) fn build_full_pob_body(
             diff_cls(d.block + (d.new_deflect_chance - d.old_deflect_chance), 0.5),
         ),
         (
-            "Stun / Ailment Thr".into(),
+            Cow::Borrowed("Stun / Ailment Thr"),
             format!(
                 "{} / {}",
                 fmt_num(d.old_stun_thresh),
@@ -1617,37 +1655,37 @@ pub(crate) fn build_full_pob_body(
     add_pob_section(&inner, "MITIGATION, MAX HITS & THRESHOLDS", def_rows, tips);
 
     // 4. Resists & Sustain
-    let res_rows = vec![
+    let res_rows = [
         (
-            "Fire Resist".into(),
+            Cow::Borrowed("Fire Resist"),
             format!("{:.0}%", d.old_fire_res),
             format!("{:.0}% (+{:.0})", d.new_fire_res, d.new_fire_overcap),
             fmt_diff(d.fire_res, "%", None),
             diff_cls(d.fire_res, 0.5),
         ),
         (
-            "Cold Resist".into(),
+            Cow::Borrowed("Cold Resist"),
             format!("{:.0}%", d.old_cold_res),
             format!("{:.0}% (+{:.0})", d.new_cold_res, d.new_cold_overcap),
             fmt_diff(d.cold_res, "%", None),
             diff_cls(d.cold_res, 0.5),
         ),
         (
-            "Lightning Resist".into(),
+            Cow::Borrowed("Lightning Resist"),
             format!("{:.0}%", d.old_light_res),
             format!("{:.0}% (+{:.0})", d.new_light_res, d.new_light_overcap),
             fmt_diff(d.light_res, "%", None),
             diff_cls(d.light_res, 0.5),
         ),
         (
-            "Chaos Resist".into(),
+            Cow::Borrowed("Chaos Resist"),
             format!("{:.0}%", d.old_chaos_res),
             format!("{:.0}% (+{:.0})", d.new_chaos_res, d.new_chaos_overcap),
             fmt_diff(d.chaos_res, "%", None),
             diff_cls(d.chaos_res, 0.5),
         ),
         (
-            "Life Regen / Leech".into(),
+            Cow::Borrowed("Life Regen / Leech"),
             format!("{:.1} / {:.1}", d.old_life_regen, d.old_life_leech),
             format!("{:.1} / {:.1}", d.new_life_regen, d.new_life_leech),
             fmt_signed(
@@ -1662,14 +1700,14 @@ pub(crate) fn build_full_pob_body(
             ),
         ),
         (
-            "Life On Hit / Recoup".into(),
+            Cow::Borrowed("Life On Hit / Recoup"),
             format!("{:.1} / {:.0}%", d.old_life_on_hit, d.old_life_recoup),
             format!("{:.1} / {:.0}%", d.new_life_on_hit, d.new_life_recoup),
             fmt_signed(d.new_life_on_hit - d.old_life_on_hit, 1, 0.05, ""),
             diff_cls(d.new_life_on_hit - d.old_life_on_hit, 0.2),
         ),
         (
-            "Mana Regen / Leech".into(),
+            Cow::Borrowed("Mana Regen / Leech"),
             format!("{:.1} / {:.1}", d.old_mana_regen, d.old_mana_leech),
             format!("{:.1} / {:.1}", d.new_mana_regen, d.new_mana_leech),
             fmt_signed(
@@ -1687,9 +1725,9 @@ pub(crate) fn build_full_pob_body(
     add_pob_section(&inner, "RESISTANCES (OVERCAP) & RECOVERY", res_rows, tips);
 
     // 5. Attributes & Utility
-    let util_rows = vec![
+    let util_rows = [
         (
-            "Strength (Req)".into(),
+            Cow::Borrowed("Strength (Req)"),
             format!("{:.0}", d.old_str),
             format!("{:.0} ({:.0})", d.new_str, d.build_req_str),
             fmt_diff(d.str_delta, "", None),
@@ -1700,7 +1738,7 @@ pub(crate) fn build_full_pob_body(
             },
         ),
         (
-            "Dexterity (Req)".into(),
+            Cow::Borrowed("Dexterity (Req)"),
             format!("{:.0}", d.old_dex),
             format!("{:.0} ({:.0})", d.new_dex, d.build_req_dex),
             fmt_diff(d.dex_delta, "", None),
@@ -1711,7 +1749,7 @@ pub(crate) fn build_full_pob_body(
             },
         ),
         (
-            "Intelligence (Req)".into(),
+            Cow::Borrowed("Intelligence (Req)"),
             format!("{:.0}", d.old_int),
             format!("{:.0} ({:.0})", d.new_int, d.build_req_int),
             fmt_diff(d.int_delta, "", None),
@@ -1722,28 +1760,28 @@ pub(crate) fn build_full_pob_body(
             },
         ),
         (
-            "Move Speed".into(),
+            Cow::Borrowed("Move Speed"),
             fmt_signed(d.old_ms_pct, 0, 0.5, "%"),
             fmt_signed(d.new_ms_pct, 0, 0.5, "%"),
             fmt_diff(d.move_speed_pct, "%", None),
             diff_cls(d.move_speed_pct, 0.5),
         ),
         (
-            "Light Radius".into(),
+            Cow::Borrowed("Light Radius"),
             format!("{:.0}%", d.old_light_radius_pct),
             format!("{:.0}%", d.new_light_radius_pct),
             fmt_diff(d.light_radius_pct, "%", None),
             diff_cls(d.light_radius_pct, 0.5),
         ),
         (
-            "Item Rarity".into(),
+            Cow::Borrowed("Item Rarity"),
             format!("{:.0}%", d.old_rarity_pct),
             format!("{:.0}%", d.new_rarity_pct),
             fmt_diff(d.new_rarity_pct - d.old_rarity_pct, "%", None),
             diff_cls(d.new_rarity_pct - d.old_rarity_pct, 0.5),
         ),
         (
-            "Presence Radius".into(),
+            Cow::Borrowed("Presence Radius"),
             format!("{:.1}m", d.old_presence_m),
             format!("{:.1}m", d.new_presence_m),
             fmt_signed(d.new_presence_m - d.old_presence_m, 1, 0.05, "m"),
@@ -1798,7 +1836,8 @@ fn append_optimization_tip_group(
             dl.set_max_width_chars(54);
             row.append(&dl);
         }
-        tips.attach(&row, explain_opt_tip(tip));
+        let tip_owned = tip.clone();
+        tips.attach_dynamic(&row, move || Some(explain_opt_tip(&tip_owned)));
         tbox.append(&row);
     }
     inner.append(&tbox);
@@ -1923,7 +1962,8 @@ fn build_archetype_section(
                 mech.set_max_width_chars(60);
                 card.append(&mech);
             }
-            tips.attach(&card, explain_combo_card(combo));
+            let combo_owned = combo.clone();
+            tips.attach_dynamic(&card, move || Some(explain_combo_card(&combo_owned)));
             cbox.append(&card);
         }
         inner.append(&cbox);
@@ -2164,7 +2204,8 @@ pub(crate) fn build_guide_body(
                 st.add_css_class("node-stat");
                 nrow.append(&st);
             }
-            tips.attach(&nrow, explain_guide_node(node));
+            let node_owned = node.clone();
+            tips.attach_dynamic(&nrow, move || Some(explain_guide_node(&node_owned)));
             nbox.append(&nrow);
         }
     }
@@ -2200,7 +2241,8 @@ pub(crate) fn build_guide_body(
             } else {
                 l.add_css_class("subtitle");
             }
-            tips.attach(&l, explain_guide_skill_group(grp));
+            let grp_owned = grp.clone();
+            tips.attach_dynamic(&l, move || Some(explain_guide_skill_group(&grp_owned)));
             skbox.append(&l);
         }
         inner.append(&skbox);
@@ -2536,7 +2578,7 @@ pub(crate) fn build_price_kpis(
     tips: &TooltipManager,
     scale: f64,
 ) {
-    if p.loading {
+    if p.loading && !p.ok {
         let sub = if p.league.is_empty() {
             "searching market"
         } else {
@@ -2825,7 +2867,8 @@ fn build_comps_section(
             row.append(&rl);
         }
 
-        tips.attach(&row, explain_comp_listing(comp, rate));
+        let comp_owned = comp.clone();
+        tips.attach_dynamic(&row, move || Some(explain_comp_listing(&comp_owned, rate)));
         list_box.append(&row);
     }
 
@@ -2881,77 +2924,13 @@ pub(crate) fn build_price_body(
         return false;
     };
 
-    // 1. Clean loading state showing pre-selected mod filters being queried
-    if p.loading {
-        let inner = GtkBox::new(Orientation::Vertical, 4);
-        let lbox = GtkBox::new(Orientation::Vertical, 2);
-        lbox.add_css_class("price-loading-box");
-        let headline = if res.price_only {
-            "⏳ Checking PoE 2 Market prices…"
-        } else {
-            "⏳ Searching PoE 2 Trade comparables…"
-        };
-        let ll = Label::new(Some(headline));
-        ll.add_css_class("price-loading-text");
-        ll.set_xalign(0.0);
-        lbox.append(&ll);
-        if !p.league.is_empty() {
-            let lg = Label::new(Some(&format!("League: {}", p.league)));
-            lg.add_css_class("subtitle");
-            lg.set_xalign(0.0);
-            lbox.append(&lg);
-        }
-        inner.append(&lbox);
-
-        let enabled_filters: Vec<&PriceFilterSpec> =
-            p.active_filters.iter().filter(|f| f.enabled).collect();
-        if !enabled_filters.is_empty() {
-            inner.append(&section_header_with_tip("QUERYING MOD FILTERS", tips));
-            let flow = FlowBox::new();
-            flow.add_css_class("filter-flow");
-            flow.set_selection_mode(SelectionMode::None);
-            flow.set_homogeneous(false);
-            flow.set_row_spacing(4);
-            flow.set_column_spacing(4);
-            flow.set_min_children_per_line(1);
-            flow.set_max_children_per_line(4);
-            for f in enabled_filters {
-                let chip = Label::new(Some(&format_filter_pill_label(f)));
-                chip.add_css_class("filter-pill");
-                chip.add_css_class("filter-pill-on");
-                tips.attach(&chip, explain_price_filter_row(f, slot_hint));
-                flow.insert(&chip, -1);
-            }
-            inner.append(&flow);
-        }
-
-        if let Some(url) = p
-            .trade_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-        {
-            let row = GtkBox::new(Orientation::Horizontal, 6);
-            row.add_css_class("price-actions-row");
-            let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Open on Trade");
-            trade_btn.add_css_class("equip-btn");
-            trade_btn.add_css_class("price-trade-btn");
-            trade_btn.add_css_class("trade-btn");
-            tips.attach(&trade_btn, explain_control("act_open_trade", None));
-            let url_owned = url.to_string();
-            trade_btn.connect_clicked(move |_| ui.request_open_url(url_owned.clone()));
-            row.append(&trade_btn);
-            inner.append(&row);
-        }
-
-        body.append(&inner);
-        return false;
-    }
-
     let inner = GtkBox::new(Orientation::Vertical, 4);
     let rate = p.divine_ex_rate;
+    let offline_est = is_offline_estimate(p);
 
-    // 2. Headline Valuation Strip (3 KPI cards: Quick-Sell Q25 · Fair Value Q50 · Patient Q75)
+    // 1. Headline Valuation Strip (3 KPI cards: Quick-Sell Q25 · Fair Value Q50 · Patient Q75)
+    // Shown immediately even while `p.loading == true` whenever an instant offline estimate
+    // (or previous live estimate during Re-price) is available!
     if show_headline_kpis && p.ok {
         let q25 = if p.quick_sell_ex > 0.0 {
             p.quick_sell_ex
@@ -2964,12 +2943,18 @@ pub(crate) fn build_price_body(
             p.fair_ex
         };
 
+        let (q25_hdr, q50_hdr, q75_hdr) = if offline_est {
+            ("EST. QUICK-SELL", "OFFLINE EST.", "EST. PATIENT")
+        } else {
+            ("QUICK-SELL (Q25)", "FAIR VALUE (Q50)", "PATIENT (Q75)")
+        };
+
         let kpi_row = GtkBox::new(Orientation::Horizontal, 0);
         kpi_row.add_css_class("price-kpi-strip");
         kpi_row.set_homogeneous(true);
 
         let q25_k = make_kpi(
-            "QUICK-SELL (Q25)",
+            q25_hdr,
             &format_price_ex(q25, rate),
             &price_alt_or_fallback(q25, rate, "25th pct"),
             "",
@@ -2979,9 +2964,9 @@ pub(crate) fn build_price_body(
         kpi_row.append(&q25_k);
 
         let fair_kpi = make_kpi(
-            "FAIR VALUE (Q50)",
+            q50_hdr,
             &format!("~{}", format_price_ex(p.fair_ex, rate)),
-            &price_alt_or_fallback(p.fair_ex, rate, "median"),
+            &price_alt_or_fallback(p.fair_ex, rate, if offline_est { "local model" } else { "median" }),
             "price-fair-val",
             false,
         );
@@ -2991,7 +2976,7 @@ pub(crate) fn build_price_body(
         kpi_row.append(&fair_kpi);
 
         let q75_k = make_kpi(
-            "PATIENT (Q75)",
+            q75_hdr,
             &format_price_ex(q75, rate),
             &price_alt_or_fallback(q75, rate, "75th pct"),
             "",
@@ -3044,6 +3029,88 @@ pub(crate) fn build_price_body(
         }
     }
 
+    // 2. Loading state banner + active filter preview while live Trade2 comps fetch in background
+    if p.loading {
+        let lbox = GtkBox::new(Orientation::Vertical, 2);
+        lbox.add_css_class("price-loading-box");
+        let headline = if offline_est {
+            "⏳ Offline assessment ready — checking live PoE 2 Trade listings…"
+        } else if p.ok {
+            "⏳ Updating live PoE 2 Trade comparables…"
+        } else if res.price_only {
+            "⏳ Checking PoE 2 Market prices…"
+        } else {
+            "⏳ Searching PoE 2 Trade comparables…"
+        };
+        let ll = Label::new(Some(headline));
+        ll.add_css_class("price-loading-text");
+        ll.set_xalign(0.0);
+        ll.set_wrap(true);
+        ll.set_max_width_chars(60);
+        lbox.append(&ll);
+
+        let sub_txt = match (offline_est, p.league.is_empty()) {
+            (true, false) => format!("Auto-updates when live comps load · League: {}", p.league),
+            (true, true) => "Auto-updates when live comps load".to_string(),
+            (false, false) => format!("League: {}", p.league),
+            (false, true) => String::new(),
+        };
+        if !sub_txt.is_empty() {
+            let lg = Label::new(Some(&sub_txt));
+            lg.add_css_class("subtitle");
+            lg.set_xalign(0.0);
+            lbox.append(&lg);
+        }
+        if offline_est && let Some(t) = glossary_tooltip("offline_estimate") {
+            tips.attach(&lbox, t);
+        }
+        inner.append(&lbox);
+
+        let enabled_filters: Vec<&PriceFilterSpec> =
+            p.active_filters.iter().filter(|f| f.enabled).collect();
+        if !enabled_filters.is_empty() {
+            inner.append(&section_header_with_tip("QUERYING MOD FILTERS", tips));
+            let flow = FlowBox::new();
+            flow.add_css_class("filter-flow");
+            flow.set_selection_mode(SelectionMode::None);
+            flow.set_homogeneous(false);
+            flow.set_row_spacing(4);
+            flow.set_column_spacing(4);
+            flow.set_min_children_per_line(1);
+            flow.set_max_children_per_line(4);
+            for f in enabled_filters {
+                let chip = Label::new(Some(&format_filter_pill_label(f)));
+                chip.add_css_class("filter-pill");
+                chip.add_css_class("filter-pill-on");
+                tips.attach(&chip, explain_price_filter_row(f, slot_hint));
+                flow.insert(&chip, -1);
+            }
+            inner.append(&flow);
+        }
+
+        if let Some(url) = p
+            .trade_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let row = GtkBox::new(Orientation::Horizontal, 6);
+            row.add_css_class("price-actions-row");
+            let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Open on Trade");
+            trade_btn.add_css_class("equip-btn");
+            trade_btn.add_css_class("price-trade-btn");
+            trade_btn.add_css_class("trade-btn");
+            tips.attach(&trade_btn, explain_control("act_open_trade", None));
+            let url_owned = url.to_string();
+            trade_btn.connect_clicked(move |_| ui.request_open_url(url_owned.clone()));
+            row.append(&trade_btn);
+            inner.append(&row);
+        }
+
+        body.append(&inner);
+        return false;
+    }
+
     // 2b. Compact 1-line Meta Demand chip explaining cross-build demand behind the valuation
     if let Some(demand) = res
         .item_demand
@@ -3084,7 +3151,13 @@ pub(crate) fn build_price_body(
     // 3. Metadata & Anti-Fixer Trust Row
     let meta_row = GtkBox::new(Orientation::Horizontal, 6);
     meta_row.add_css_class("price-meta-row");
-    if p.ok || p.confidence_pct > 0 {
+    if offline_est {
+        let conf_lbl = Label::new(Some(&format!("OFFLINE EST. · {}%", p.confidence_pct)));
+        conf_lbl.add_css_class("price-conf-badge");
+        conf_lbl.add_css_class("conf-offline");
+        conf_lbl.set_valign(Align::Center);
+        meta_row.append(&conf_lbl);
+    } else if p.ok || p.confidence_pct > 0 {
         let conf_lbl = Label::new(Some(&format!(
             "{} {}%",
             short_confidence(&p.confidence),
@@ -3096,7 +3169,13 @@ pub(crate) fn build_price_body(
         meta_row.append(&conf_lbl);
     }
 
-    let source_summary = if p.comp_count > 0 {
+    let source_summary = if offline_est {
+        if !p.league.is_empty() {
+            format!("Local model estimate (0 live comps) · {}", p.league)
+        } else {
+            "Local model estimate (0 live comps)".to_string()
+        }
+    } else if p.comp_count > 0 {
         let mut s = format!(
             "{} unique comps: {}⚡ Instant · {} In-Person",
             p.comp_count, p.instant_count, p.in_person_count
@@ -3187,9 +3266,17 @@ pub(crate) fn build_price_body(
         .filter(|s| !s.is_empty())
     {
         let ebox = GtkBox::new(Orientation::Horizontal, 4);
-        ebox.add_css_class("price-err-banner");
+        ebox.add_css_class(if offline_est {
+            "price-warn-banner"
+        } else {
+            "price-err-banner"
+        });
         let el = Label::new(Some(err));
-        el.add_css_class("price-err-text");
+        el.add_css_class(if offline_est {
+            "price-warn-text"
+        } else {
+            "price-err-text"
+        });
         el.set_xalign(0.0);
         el.set_wrap(true);
         el.set_max_width_chars(60);
@@ -3248,7 +3335,8 @@ pub(crate) fn build_price_body(
             cnt.set_valign(Align::Center);
             row.append(&cnt);
 
-            tips.attach(&row, explain_histogram_bucket(bucket, is_fair));
+            let bucket_owned = bucket.clone();
+            tips.attach_dynamic(&row, move || Some(explain_histogram_bucket(&bucket_owned, is_fair)));
             hbox.append(&row);
         }
         inner.append(&hbox);
@@ -3732,6 +3820,8 @@ pub(crate) fn build_price_body(
 
     let reprice_lbl = if p.error.is_some() || !p.ok {
         "Retry"
+    } else if offline_est {
+        "Check Live"
     } else {
         "Re-price"
     };

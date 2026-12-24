@@ -11,6 +11,7 @@
 
 use crate::config::UiConfig;
 use crate::ui::theme::{POE2_TITLE_FONT, Palette};
+use std::fmt::Write as _;
 
 /// Theme family for this layer (mirrors `theme.rs` matching rules).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,10 +22,16 @@ enum Family {
 }
 
 fn family(cfg: &UiConfig) -> Family {
-    match cfg.theme.trim().to_ascii_lowercase().as_str() {
-        "poe2" | "poe-gold" | "poe" => Family::Poe2,
-        "obsidian" => Family::Obsidian,
-        _ => Family::Noctalia,
+    let t = cfg.theme.trim();
+    if t.eq_ignore_ascii_case("poe2")
+        || t.eq_ignore_ascii_case("poe-gold")
+        || t.eq_ignore_ascii_case("poe")
+    {
+        Family::Poe2
+    } else if t.eq_ignore_ascii_case("obsidian") {
+        Family::Obsidian
+    } else {
+        Family::Noctalia
     }
 }
 
@@ -179,21 +186,22 @@ pub(crate) fn eu5_tooltip_and_chrome_css(cfg: &UiConfig, pal: &Palette) -> Strin
     let fam = family(cfg);
     let t = tokens(fam, pal);
     let (kw_fg, kw_ul) = eu5_keyword_markup_colors(cfg);
-    let mut css = String::with_capacity(16_384);
+    let mut css = String::with_capacity(14_336);
 
-    css.push_str(&chrome_css(pal, &t));
-    css.push_str(&card_css(fam, pal, &t));
-    css.push_str(&content_css(pal, &t, kw_fg, kw_ul));
+    write_chrome_css(&mut css, pal, &t);
+    write_card_css(&mut css, fam, pal, &t);
+    write_content_css(&mut css, pal, &t, kw_fg, kw_ul);
     for (cat, fg, rgb) in CATEGORIES {
-        css.push_str(&format!(
+        let _ = write!(
+            css,
             ".eu5-tip-cat.cat-{cat} {{\n    color: {fg};\n    background-color: rgba({rgb}, 0.14);\n    border-color: rgba({rgb}, 0.50);\n}}\n"
-        ));
+        );
     }
     css
 }
 
 /// Drag grip, footer row, scale badge, resize grip, property chips, hover affordance.
-fn chrome_css(pal: &Palette, t: &Tokens) -> String {
+fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
     let Tokens {
         rim_rgb,
         lock,
@@ -210,7 +218,8 @@ fn chrome_css(pal: &Palette, t: &Tokens) -> String {
         pal.accent_bg,
         pal.hair_soft,
     );
-    format!(
+    let _ = write!(
+        css,
         r#"
 /* ── HUD window chrome: free-drag grip · scale badge · corner resize grip ── */
 .drag-grip {{
@@ -335,11 +344,11 @@ fn chrome_css(pal: &Palette, t: &Tokens) -> String {
     opacity: 0.5;
 }}
 "#
-    )
+    );
 }
 
 /// Tooltip window/popover shell, card, depth cascade, locked state, lock progress bar.
-fn card_css(fam: Family, pal: &Palette, t: &Tokens) -> String {
+fn write_card_css(css: &mut String, fam: Family, pal: &Palette, t: &Tokens) {
     let Tokens {
         rim_rgb,
         lock,
@@ -369,7 +378,8 @@ fn card_css(fam: Family, pal: &Palette, t: &Tokens) -> String {
             "0 8px 22px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.60)",
         ),
     };
-    let mut css = format!(
+    let _ = write!(
+        css,
         r#"
 /* ── EU5 nested hover tooltips ── */
 window.eu5-tip-win {{
@@ -441,26 +451,27 @@ progressbar.eu5-lock-bar.eu5-locked trough > progress {{
     // Depth cascade: each nested level gets a brighter top rim and a slightly richer glow.
     for (depth, (rim_top, a)) in depth_rims.iter().zip(rim_alpha).enumerate() {
         let glow = 0.06 * depth as f64;
-        css.push_str(&format!(
+        let _ = write!(
+            css,
             ".eu5-tip-card.eu5-depth-{depth} {{\n    border-top-color: {rim_top};\n    box-shadow: {rim_base}, inset 0 1px 0 rgba({lock_rgb}, {a:.2}), 0 0 {spread}px rgba({lock_rgb}, {glow:.2}), {outer_shadow};\n}}\n",
             rim_base = rim,
             spread = 2 + depth * 2,
-        ));
+        );
     }
     // Locked state comes after the depth rules so it wins the (equal-specificity) cascade.
-    css.push_str(&format!(
+    let _ = write!(
+        css,
         r#".eu5-tip-card.eu5-locked {{
     border-color: {lock};
     border-top-color: {lock};
     box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.90), inset 0 0 0 2px rgba({lock_rgb}, 0.42), inset 0 0 10px rgba({lock_rgb}, 0.10), 0 0 8px rgba({lock_rgb}, 0.28), {outer_shadow};
 }}
 "#
-    ));
-    css
+    );
 }
 
 /// Breadcrumb, header, title, badges, divider, body sections, note, keyword chips, footer.
-fn content_css(pal: &Palette, t: &Tokens, kw_fg: &str, kw_ul: &str) -> String {
+fn write_content_css(css: &mut String, pal: &Palette, t: &Tokens, kw_fg: &str, kw_ul: &str) {
     let Tokens {
         rim_rgb,
         lock,
@@ -486,7 +497,8 @@ fn content_css(pal: &Palette, t: &Tokens, kw_fg: &str, kw_ul: &str) -> String {
         pal.accent_dim,
         pal.hair_soft,
     );
-    format!(
+    let _ = write!(
+        css,
         r#".eu5-breadcrumb {{
     font-size: 9px;
     font-weight: 600;
@@ -689,7 +701,7 @@ fn content_css(pal: &Palette, t: &Tokens, kw_fg: &str, kw_ul: &str) -> String {
     border-color: {accent};
 }}
 "#
-    )
+    );
 }
 
 #[cfg(test)]

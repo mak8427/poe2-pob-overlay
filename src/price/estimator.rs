@@ -1,13 +1,163 @@
 use crate::affix::{is_downside_mod, is_property_line};
-use crate::pob::parse_item_header;
-use crate::types::{ComparableListing, PriceBucket};
+use crate::types::{ComparableListing, ItemHeader, PriceBucket};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 const METRIC_KNN_MODEL_JSON: &str = include_str!("../../assets/pricing/metric_knn_v051.json");
 const N_NONLINEAR_FEATS: usize = 46;
+
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-allocation header slice parser matching `crate::pob::parse_item_header` identically.
+#[inline]
+fn parse_item_header_slices(item_text: &str) -> (&str, &str, &str, &str) {
+    let mut lines = item_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    let mut item_class = "";
+    let mut rarity = "";
+    let mut name = "";
+    let mut base = "";
+    if let Some(&first) = lines.peek()
+        && first.starts_with("Item Class:")
+    {
+        if let Some((_, v)) = first.split_once(':') {
+            item_class = v.trim();
+        }
+        lines.next();
+    }
+    if let Some(&next) = lines.peek()
+        && next.starts_with("Rarity:")
+    {
+        if let Some((_, v)) = next.split_once(':') {
+            rarity = v.trim();
+        }
+        lines.next();
+    }
+    if let Some(&next) = lines.peek()
+        && !next.starts_with("--------")
+    {
+        name = next;
+        lines.next();
+    }
+    if let Some(&next) = lines.peek()
+        && !next.starts_with("--------")
+    {
+        base = next;
+    }
+    (item_class, rarity, name, base)
+}
+
+/// Canonical `PriceEstimate::source` value for the instant `<1 ms` pure-Rust offline model.
+pub const SOURCE_OFFLINE_MODEL: &str = "offline-model";
+
+/// Output of [`estimate_offline_price`]: `<1 ms` pure-Rust offline market prior + Split-CQR band.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OfflinePriceEstimate {
+    pub quick_sell_ex: f64,
+    pub fair_ex: f64,
+    pub patient_ex: f64,
+    pub confidence: &'static str,
+    pub confidence_pct: u8,
+}
+
+/// Returns `true` for PoE 2 equipment categories modeled by the embedded offline pricing prior.
+pub fn is_offline_model_category(category: &str) -> bool {
+    let cat = category.trim();
+    starts_with_ascii_ci(cat, "armour.")
+        || starts_with_ascii_ci(cat, "weapon.")
+        || starts_with_ascii_ci(cat, "accessory.")
+        || cat.eq_ignore_ascii_case("jewel")
+}
+
+/// Produces an instant `<1 ms` pure-Rust offline market estimate (Q25 Quick-Sell, Q50 Fair Value,
+/// Q75 Patient) using the embedded Divine-equivariant learned-Huber prior and Split-CQR margin.
+///
+/// Returns `None` for Uniques/Relics (priced via economy index or live Trade2 by exact name),
+/// non-equipment categories (Currency/Gems/Waystones/Flasks), or invalid outputs.
+pub fn estimate_offline_price(
+    target: &ItemFeatures,
+    rates: &CurrencyRates,
+) -> Option<OfflinePriceEstimate> {
+    if target.is_unique || !is_offline_model_category(&target.category) {
+        return None;
+    }
+    let model = learned_metric_model()?;
+    let cm = model.category_model(&target.category);
+    let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+        rates.divine_ex
+    } else {
+        100.0
+    };
+    let shift = (live_div / model.ref_divine_ex).ln();
+    let x_t = target.nonlinear_features();
+    let y50_raw = cm.score(&x_t) + shift;
+    if !y50_raw.is_finite() {
+        return None;
+    }
+
+    let prior_sigma = cm.sigma_res.max(0.25);
+    // Exact zero-comp limit of `estimate_market_price`'s Split-CQR predictive interval:
+    // `half_prior + cqr_margin`, clamped to a sane readable spread.
+    let half_band = (0.6745 * prior_sigma + model.cqr_margin.max(0.0)).clamp(0.18, 1.35);
+    let q50_ln = y50_raw.clamp(-10.0, 20.0);
+    let q25_ln = (q50_ln - half_band).clamp(-10.0, 20.0);
+    let q75_ln = (q50_ln + half_band).clamp(-10.0, 20.0);
+
+    let quick_sell_ex = q25_ln.exp();
+    let fair_ex = q50_ln.exp();
+    let patient_ex = q75_ln.exp();
+    if !fair_ex.is_finite()
+        || fair_ex <= 0.0
+        || !quick_sell_ex.is_finite()
+        || quick_sell_ex <= 0.0
+        || !patient_ex.is_finite()
+        || patient_ex <= 0.0
+    {
+        return None;
+    }
+
+    // Honest offline-only confidence: clearly capped in LOW range until live comps confirm it.
+    let confidence_pct = (((-0.55 * prior_sigma).exp() * 65.0).round() as u8).clamp(20, 42);
+    Some(OfflinePriceEstimate {
+        quick_sell_ex: quick_sell_ex.min(fair_ex),
+        fair_ex,
+        patient_ex: patient_ex.max(fair_ex),
+        confidence: "LOW",
+        confidence_pct,
+    })
+}
 
 /// Live exchange rates normalized into Exalted Orbs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,146 +176,207 @@ impl Default for CurrencyRates {
     }
 }
 
+#[inline]
+fn write_price_ex_into(out: &mut String, ex: f64, div_rate: f64) {
+    if !ex.is_finite() || ex <= 0.0 {
+        out.push_str("0 Ex");
+        return;
+    }
+    if div_rate.is_finite() && div_rate > 1.0 && ex >= div_rate {
+        let div = ex / div_rate;
+        if div >= 100.0 {
+            let _ = write!(out, "{div:.0} Div");
+        } else if div >= 10.0 {
+            let start = out.len();
+            let _ = write!(out, "{div:.1}");
+            trim_trailing_zero_from(out, start);
+            out.push_str(" Div");
+        } else {
+            let start = out.len();
+            let _ = write!(out, "{div:.2}");
+            trim_trailing_zero_from(out, start);
+            out.push_str(" Div");
+        }
+    } else if ex >= 10.0 {
+        let _ = write!(out, "{ex:.0} Ex");
+    } else if ex >= 1.0 {
+        let start = out.len();
+        let _ = write!(out, "{ex:.1}");
+        trim_trailing_zero_from(out, start);
+        out.push_str(" Ex");
+    } else {
+        let _ = write!(out, "{ex:.2} Ex");
+    }
+}
+
 /// Formats a price in Exalted Orbs into a compact, player-friendly PoE 2 label (`45 Ex`, `1.5 Div`).
 pub fn format_price_ex(ex: f64, div_rate: f64) -> String {
     if !ex.is_finite() || ex <= 0.0 {
         return "0 Ex".to_string();
     }
-    if div_rate.is_finite() && div_rate > 1.0 && ex >= div_rate {
-        let div = ex / div_rate;
-        if div >= 100.0 {
-            format!("{div:.0} Div")
-        } else if div >= 10.0 {
-            let s = format!("{div:.1}");
-            format!("{} Div", trim_trailing_zero(&s))
-        } else {
-            let s = format!("{div:.2}");
-            format!("{} Div", trim_trailing_zero(&s))
-        }
-    } else if ex >= 10.0 {
-        format!("{ex:.0} Ex")
-    } else if ex >= 1.0 {
-        let s = format!("{ex:.1}");
-        format!("{} Ex", trim_trailing_zero(&s))
-    } else {
-        format!("{ex:.2} Ex")
-    }
+    let mut out = String::with_capacity(16);
+    write_price_ex_into(&mut out, ex, div_rate);
+    out
 }
 
-fn trim_trailing_zero(s: &str) -> &str {
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        s
+#[inline]
+fn trim_trailing_zero_from(s: &mut String, start: usize) {
+    if s[start..].contains('.') {
+        let trimmed_len = start + s[start..].trim_end_matches('0').trim_end_matches('.').len();
+        s.truncate(trimmed_len);
     }
 }
 
 /// Maps a PoE 2 `Item Class:` string to the official GGG Trade2 category slug.
 pub fn map_item_class_to_category(item_class: &str) -> &'static str {
-    let low = item_class.trim().to_lowercase();
-    if low.is_empty() {
+    let s = item_class.trim();
+    if s.is_empty() {
         return "";
     }
-    if low.contains("body armour") {
+    // Fast exact path for standard PoE 2 English Item Class strings (zero scan).
+    match s {
+        "Body Armours" => return "armour.chest",
+        "Helmets" => return "armour.helmet",
+        "Gloves" => return "armour.gloves",
+        "Boots" => return "armour.boots",
+        "Bucklers" => return "armour.buckler",
+        "Shields" => return "armour.shield",
+        "Foci" => return "armour.focus",
+        "Quivers" => return "armour.quiver",
+        "Rings" => return "accessory.ring",
+        "Amulets" => return "accessory.amulet",
+        "Belts" => return "accessory.belt",
+        "Two Hand Maces" => return "weapon.twomace",
+        "One Hand Maces" => return "weapon.onemace",
+        "Two Hand Axes" => return "weapon.twoaxe",
+        "One Hand Axes" => return "weapon.oneaxe",
+        "Two Hand Swords" => return "weapon.twosword",
+        "One Hand Swords" => return "weapon.onesword",
+        "Crossbows" => return "weapon.crossbow",
+        "Bows" => return "weapon.bow",
+        "Quarterstaves" => return "weapon.warstaff",
+        "Wands" => return "weapon.wand",
+        "Sceptres" => return "weapon.sceptre",
+        "Staves" => return "weapon.staff",
+        "Spears" => return "weapon.spear",
+        "Flails" => return "weapon.flail",
+        "Daggers" => return "weapon.dagger",
+        "Claws" => return "weapon.claw",
+        "Talismans" => return "weapon.talisman",
+        "Jewels" => return "jewel",
+        "Waystones" => return "map.waystone",
+        "Stackable Currency" => return "currency",
+        _ => {}
+    }
+    if contains_ascii_ci(s, "body armour") {
         return "armour.chest";
     }
-    if low.contains("helmet") {
+    if contains_ascii_ci(s, "helmet") {
         return "armour.helmet";
     }
-    if low.contains("glove") {
+    if contains_ascii_ci(s, "glove") {
         return "armour.gloves";
     }
-    if low.contains("boot") {
+    if contains_ascii_ci(s, "boot") {
         return "armour.boots";
     }
-    if low.contains("buckler") {
+    if contains_ascii_ci(s, "buckler") {
         return "armour.buckler";
     }
-    if low.contains("shield") {
+    if contains_ascii_ci(s, "shield") {
         return "armour.shield";
     }
-    if low.contains("foci") || low.contains("focus") {
+    if contains_ascii_ci(s, "foci") || contains_ascii_ci(s, "focus") {
         return "armour.focus";
     }
-    if low.contains("quiver") {
+    if contains_ascii_ci(s, "quiver") {
         return "armour.quiver";
     }
-    if low.contains("ring") {
+    if contains_ascii_ci(s, "ring") {
         return "accessory.ring";
     }
-    if low.contains("amulet") {
+    if contains_ascii_ci(s, "amulet") {
         return "accessory.amulet";
     }
-    if low.contains("belt") {
+    if contains_ascii_ci(s, "belt") {
         return "accessory.belt";
     }
-    if low.contains("two hand mace") {
+    if contains_ascii_ci(s, "two hand mace") {
         return "weapon.twomace";
     }
-    if low.contains("one hand mace") || low == "maces" || low == "mace" {
+    if contains_ascii_ci(s, "one hand mace")
+        || s.eq_ignore_ascii_case("maces")
+        || s.eq_ignore_ascii_case("mace")
+    {
         return "weapon.onemace";
     }
-    if low.contains("two hand axe") {
+    if contains_ascii_ci(s, "two hand axe") {
         return "weapon.twoaxe";
     }
-    if low.contains("one hand axe") || low == "axes" || low == "axe" {
+    if contains_ascii_ci(s, "one hand axe")
+        || s.eq_ignore_ascii_case("axes")
+        || s.eq_ignore_ascii_case("axe")
+    {
         return "weapon.oneaxe";
     }
-    if low.contains("two hand sword") {
+    if contains_ascii_ci(s, "two hand sword") {
         return "weapon.twosword";
     }
-    if low.contains("one hand sword") || low == "swords" || low == "sword" {
+    if contains_ascii_ci(s, "one hand sword")
+        || s.eq_ignore_ascii_case("swords")
+        || s.eq_ignore_ascii_case("sword")
+    {
         return "weapon.onesword";
     }
-    if low.contains("crossbow") {
+    if contains_ascii_ci(s, "crossbow") {
         return "weapon.crossbow";
     }
-    if low.contains("bow") {
+    if contains_ascii_ci(s, "bow") {
         return "weapon.bow";
     }
-    if low.contains("quartersta") || low.contains("warsta") {
+    if contains_ascii_ci(s, "quartersta") || contains_ascii_ci(s, "warsta") {
         return "weapon.warstaff";
     }
-    if low.contains("wand") {
+    if contains_ascii_ci(s, "wand") {
         return "weapon.wand";
     }
-    if low.contains("sceptre") {
+    if contains_ascii_ci(s, "sceptre") {
         return "weapon.sceptre";
     }
-    if low.contains("staves") || low.contains("staff") {
+    if contains_ascii_ci(s, "staves") || contains_ascii_ci(s, "staff") {
         return "weapon.staff";
     }
-    if low.contains("spear") {
+    if contains_ascii_ci(s, "spear") {
         return "weapon.spear";
     }
-    if low.contains("flail") {
+    if contains_ascii_ci(s, "flail") {
         return "weapon.flail";
     }
-    if low.contains("dagger") {
+    if contains_ascii_ci(s, "dagger") {
         return "weapon.dagger";
     }
-    if low.contains("claw") {
+    if contains_ascii_ci(s, "claw") {
         return "weapon.claw";
     }
-    if low.contains("talisman") {
+    if contains_ascii_ci(s, "talisman") {
         return "weapon.talisman";
     }
-    if low.contains("jewel") {
+    if contains_ascii_ci(s, "jewel") {
         return "jewel";
     }
-    if low.contains("waystone") {
+    if contains_ascii_ci(s, "waystone") {
         return "map.waystone";
     }
-    if low.contains("tablet") {
+    if contains_ascii_ci(s, "tablet") {
         return "map.tablet";
     }
-    if low.contains("flask") || low.contains("charm") {
+    if contains_ascii_ci(s, "flask") || contains_ascii_ci(s, "charm") {
         return "flask";
     }
-    if low.contains("gem") {
+    if contains_ascii_ci(s, "gem") {
         return "gem";
     }
-    if low.contains("currency") {
+    if contains_ascii_ci(s, "currency") {
         return "currency";
     }
     ""
@@ -230,19 +441,35 @@ impl ItemFeatures {
 
     /// Extracts normalized features from raw PoE 2 clipboard item text.
     pub fn from_clipboard(raw: &str) -> Self {
-        let hdr = parse_item_header(raw);
-        let category = map_item_class_to_category(&hdr.item_class).to_string();
-        let base_type = if !hdr.base.is_empty() {
-            hdr.base.clone()
+        let (item_class, rarity, name, base) = parse_item_header_slices(raw);
+        Self::from_clipboard_parts(raw, item_class, rarity, name, base)
+    }
+
+    /// Extracts normalized features from raw PoE 2 clipboard item text reusing an already-parsed
+    /// [`ItemHeader`] so `PriceService` avoids parsing the header twice on every `Ctrl+C`.
+    pub(crate) fn from_clipboard_with_header(raw: &str, hdr: &ItemHeader) -> Self {
+        Self::from_clipboard_parts(raw, &hdr.item_class, &hdr.rarity, &hdr.name, &hdr.base)
+    }
+
+    fn from_clipboard_parts(
+        raw: &str,
+        hdr_item_class: &str,
+        hdr_rarity: &str,
+        hdr_name: &str,
+        hdr_base: &str,
+    ) -> Self {
+        let category = map_item_class_to_category(hdr_item_class).to_string();
+        let base_type = if !hdr_base.is_empty() {
+            hdr_base.to_string()
         } else {
-            hdr.name.clone()
+            hdr_name.to_string()
         };
 
         let mut feat = Self {
             category,
             base_type,
-            is_unique: hdr.rarity.eq_ignore_ascii_case("unique")
-                || hdr.rarity.eq_ignore_ascii_case("relic"),
+            is_unique: hdr_rarity.eq_ignore_ascii_case("unique")
+                || hdr_rarity.eq_ignore_ascii_case("relic"),
             ..Default::default()
         };
 
@@ -258,18 +485,26 @@ impl ItemFeatures {
         let mut in_flavor_or_note = false;
         let mut unidentified = false;
 
-        let sections: Vec<Vec<&str>> = raw
-            .split("--------")
-            .map(|sec| {
-                sec.lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty())
-            .collect();
+        let mut b_stack = [0u8; 256];
+        let mut c_stack = [0u8; 256];
+        let mut bracket_buf = String::new();
+        let mut clean_buf = String::new();
+        let mut low_buf = String::new();
+        let mut non_empty_sec_idx = 0usize;
 
-        for (sec_idx, sec) in sections.iter().enumerate() {
+        for raw_sec in raw.split("--------") {
+            let mut has_any = false;
+            for line in raw_sec.lines().map(str::trim) {
+                if !line.is_empty() {
+                    has_any = true;
+                    break;
+                }
+            }
+            if !has_any {
+                continue;
+            }
+            let sec_idx = non_empty_sec_idx;
+            non_empty_sec_idx += 1;
             // Skip header block (section 0)
             if sec_idx == 0 {
                 continue;
@@ -277,27 +512,35 @@ impl ItemFeatures {
             // Skip pure unique flavor-text block (prose with no digits), but NEVER skip
             // `Sockets:` sections (e.g. `Sockets: S S` has no digits!) or item status flags.
             if feat.is_unique
-                && sec.iter().all(|l| {
-                    !l.chars().any(|c| c.is_ascii_digit())
-                        && !l.to_ascii_lowercase().starts_with("sockets:")
-                        && !l.eq_ignore_ascii_case("corrupted")
-                        && !l.eq_ignore_ascii_case("twice corrupted")
-                        && !l.eq_ignore_ascii_case("mirrored")
-                        && !l.eq_ignore_ascii_case("sanctified")
-                })
+                && raw_sec
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .all(|l| {
+                        !l.as_bytes().iter().any(u8::is_ascii_digit)
+                            && !starts_with_ascii_ci(l, "sockets:")
+                            && !l.eq_ignore_ascii_case("corrupted")
+                            && !l.eq_ignore_ascii_case("twice corrupted")
+                            && !l.eq_ignore_ascii_case("mirrored")
+                            && !l.eq_ignore_ascii_case("sanctified")
+                    })
             {
                 continue;
             }
 
-            for &line in sec {
-                if line.starts_with('{') && line.ends_with('}') {
-                    let low = line.to_lowercase();
-                    if low.contains("prefix modifier") || low.contains("suffix modifier") {
+            for line in raw_sec.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let bytes = line.as_bytes();
+                let first_b = bytes[0];
+                let last_b = bytes[bytes.len() - 1];
+                if first_b == b'{' && last_b == b'}' {
+                    if contains_ascii_ci(line, "prefix modifier")
+                        || contains_ascii_ci(line, "suffix modifier")
+                    {
                         adv_block_count += 1;
                     }
                     continue;
                 }
-                if line.starts_with('(') && line.ends_with(')') {
+                if first_b == b'(' && last_b == b')' {
                     // Reminder text
                     continue;
                 }
@@ -319,84 +562,85 @@ impl ItemFeatures {
                     unidentified = true;
                     continue;
                 }
-                if let Some((prop_key, rest)) = line.split_once(':') {
-                    match prop_key.trim().to_ascii_lowercase().as_str() {
-                        "note" => {
-                            in_flavor_or_note = true;
-                            continue;
+                if let Some((prop_key_raw, rest)) = line.split_once(':') {
+                    let prop_key = prop_key_raw.trim();
+                    if prop_key.eq_ignore_ascii_case("note") {
+                        in_flavor_or_note = true;
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("item level") {
+                        if let Some(v) = parse_leading_number(rest) {
+                            feat.ilvl = v.round() as i64;
                         }
-                        "item level" => {
-                            if let Some(v) = parse_leading_number(rest) {
-                                feat.ilvl = v.round() as i64;
-                            }
-                            continue;
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("sockets") {
+                        // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens;
+                        // ignore 'J' jewel sockets (matching `pob::item_parse`).
+                        let sa_count = rest
+                            .split(|c: char| c.is_whitespace() || c == '-')
+                            .filter(|tok| matches!(*tok, "S" | "A"))
+                            .count() as i64;
+                        feat.sockets = feat.sockets.max(sa_count);
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("armour") {
+                        if let Some(v) = parse_leading_number(rest) {
+                            feat.armour = v;
                         }
-                        "sockets" => {
-                            // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens;
-                            // ignore 'J' jewel sockets (matching `pob::item_parse`).
-                            let sa_count = rest
-                                .split(|c: char| c.is_whitespace() || c == '-')
-                                .filter(|tok| matches!(*tok, "S" | "A"))
-                                .count() as i64;
-                            feat.sockets = feat.sockets.max(sa_count);
-                            continue;
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("evasion rating")
+                        || prop_key.eq_ignore_ascii_case("evasion")
+                    {
+                        if let Some(v) = parse_leading_number(rest) {
+                            feat.evasion = v;
                         }
-                        "armour" => {
-                            if let Some(v) = parse_leading_number(rest) {
-                                feat.armour = v;
-                            }
-                            continue;
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("energy shield") {
+                        if let Some(v) = parse_leading_number(rest) {
+                            prop_es = v;
                         }
-                        "evasion rating" | "evasion" => {
-                            if let Some(v) = parse_leading_number(rest) {
-                                feat.evasion = v;
-                            }
-                            continue;
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("block chance")
+                        || prop_key.eq_ignore_ascii_case("chance to block")
+                    {
+                        if let Some(v) = parse_leading_number(rest) {
+                            feat.block = v;
                         }
-                        "energy shield" => {
-                            if let Some(v) = parse_leading_number(rest) {
-                                prop_es = v;
-                            }
-                            continue;
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("spirit") {
+                        if let Some(v) = parse_leading_number(rest) {
+                            prop_spirit = v;
                         }
-                        "block chance" | "chance to block" => {
-                            if let Some(v) = parse_leading_number(rest) {
-                                feat.block = v;
-                            }
-                            continue;
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("physical damage") {
+                        phys_avg += parse_damage_ranges_avg(rest);
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("elemental damage")
+                        || prop_key.eq_ignore_ascii_case("fire damage")
+                        || prop_key.eq_ignore_ascii_case("cold damage")
+                        || prop_key.eq_ignore_ascii_case("lightning damage")
+                    {
+                        ele_avg += parse_damage_ranges_avg(rest);
+                        continue;
+                    } else if prop_key.eq_ignore_ascii_case("attacks per second") {
+                        if let Some(v) = parse_leading_number(rest) {
+                            aps = v;
                         }
-                        "spirit" => {
-                            if let Some(v) = parse_leading_number(rest) {
-                                prop_spirit = v;
-                            }
-                            continue;
-                        }
-                        "physical damage" => {
-                            phys_avg += parse_damage_ranges_avg(rest);
-                            continue;
-                        }
-                        "elemental damage"
-                        | "fire damage"
-                        | "cold damage"
-                        | "lightning damage" => {
-                            ele_avg += parse_damage_ranges_avg(rest);
-                            continue;
-                        }
-                        "attacks per second" => {
-                            if let Some(v) = parse_leading_number(rest) {
-                                aps = v;
-                            }
-                            continue;
-                        }
-                        _ => {}
+                        continue;
                     }
                 }
 
-                if in_flavor_or_note || is_property_line(line) || line == hdr.name || line == hdr.base
+                if in_flavor_or_note || is_property_line(line) || line == hdr_name || line == hdr_base
                 {
                     continue;
                 }
-                if is_ignored_special_mod(line) {
+
+                let cleaned = clean_mod_line_fast(
+                    line,
+                    &mut b_stack,
+                    &mut c_stack,
+                    &mut bracket_buf,
+                    &mut clean_buf,
+                );
+                if is_ignored_clean_mod(cleaned) {
                     continue;
                 }
 
@@ -406,7 +650,13 @@ impl ItemFeatures {
                 if !is_non_explicit {
                     explicit_mod_count += 1;
                 }
-                accumulate_mod_line(&mut feat, line, &mut mod_spirit, &mut mod_es);
+                accumulate_mod_line_clean(
+                    &mut feat,
+                    cleaned,
+                    &mut mod_spirit,
+                    &mut mod_es,
+                    &mut low_buf,
+                );
             }
         }
 
@@ -424,7 +674,7 @@ impl ItemFeatures {
             mod_spirit
         };
 
-        let affix_cap = affix_cap_for(&hdr.rarity, &feat.category);
+        let affix_cap = affix_cap_for(hdr_rarity, &feat.category);
         if affix_cap > 0 && !unidentified {
             let used = if adv_block_count > 0 {
                 adv_block_count
@@ -510,6 +760,12 @@ impl ItemFeatures {
         let mut ele_avg = 0.0f64;
         let mut aps = 0.0f64;
 
+        let mut b_stack = [0u8; 256];
+        let mut c_stack = [0u8; 256];
+        let mut bracket_buf = String::new();
+        let mut clean_buf = String::new();
+        let mut low_buf = String::new();
+
         if let Some(props) = item.get("properties").and_then(Value::as_array) {
             for prop in props {
                 let raw_name = prop
@@ -517,8 +773,11 @@ impl ItemFeatures {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                let clean_name = strip_bracket_markup(raw_name);
-                let name_low = clean_name.trim().to_ascii_lowercase();
+                let clean_name = if raw_name.contains('[') {
+                    strip_bracket_markup_fast(raw_name, &mut b_stack, &mut bracket_buf).trim()
+                } else {
+                    raw_name
+                };
                 let values = prop.get("values").and_then(Value::as_array);
                 let first_val = values
                     .and_then(|arr| arr.first())
@@ -527,70 +786,69 @@ impl ItemFeatures {
                     .and_then(Value::as_str)
                     .unwrap_or("");
 
-                match name_low.as_str() {
-                    "armour" => {
-                        if let Some(v) = parse_leading_number(first_val) {
-                            feat.armour = v;
-                        }
+                if clean_name.eq_ignore_ascii_case("armour") {
+                    if let Some(v) = parse_leading_number(first_val) {
+                        feat.armour = v;
                     }
-                    "evasion rating" | "evasion" => {
-                        if let Some(v) = parse_leading_number(first_val) {
-                            feat.evasion = v;
-                        }
+                } else if clean_name.eq_ignore_ascii_case("evasion rating")
+                    || clean_name.eq_ignore_ascii_case("evasion")
+                {
+                    if let Some(v) = parse_leading_number(first_val) {
+                        feat.evasion = v;
                     }
-                    "energy shield" => {
-                        if let Some(v) = parse_leading_number(first_val) {
-                            prop_es = v;
-                        }
+                } else if clean_name.eq_ignore_ascii_case("energy shield") {
+                    if let Some(v) = parse_leading_number(first_val) {
+                        prop_es = v;
                     }
-                    "block chance" | "chance to block" => {
-                        if let Some(v) = parse_leading_number(first_val) {
-                            feat.block = v;
-                        }
+                } else if clean_name.eq_ignore_ascii_case("block chance")
+                    || clean_name.eq_ignore_ascii_case("chance to block")
+                {
+                    if let Some(v) = parse_leading_number(first_val) {
+                        feat.block = v;
                     }
-                    "spirit" => {
-                        if let Some(v) = parse_leading_number(first_val) {
-                            prop_spirit = v;
-                        }
+                } else if clean_name.eq_ignore_ascii_case("spirit") {
+                    if let Some(v) = parse_leading_number(first_val) {
+                        prop_spirit = v;
                     }
-                    "physical damage" => {
-                        if let Some(arr) = values {
-                            for pair in arr {
-                                if let Some(s) = pair
-                                    .as_array()
-                                    .and_then(|p| p.first())
-                                    .and_then(Value::as_str)
-                                {
-                                    phys_avg += parse_damage_ranges_avg(s);
-                                }
+                } else if clean_name.eq_ignore_ascii_case("physical damage") {
+                    if let Some(arr) = values {
+                        for pair in arr {
+                            if let Some(s) = pair
+                                .as_array()
+                                .and_then(|p| p.first())
+                                .and_then(Value::as_str)
+                            {
+                                phys_avg += parse_damage_ranges_avg(s);
                             }
                         }
                     }
-                    "elemental damage" | "fire damage" | "cold damage" | "lightning damage" => {
-                        if let Some(arr) = values {
-                            for pair in arr {
-                                if let Some(s) = pair
-                                    .as_array()
-                                    .and_then(|p| p.first())
-                                    .and_then(Value::as_str)
-                                {
-                                    ele_avg += parse_damage_ranges_avg(s);
-                                }
+                } else if clean_name.eq_ignore_ascii_case("elemental damage")
+                    || clean_name.eq_ignore_ascii_case("fire damage")
+                    || clean_name.eq_ignore_ascii_case("cold damage")
+                    || clean_name.eq_ignore_ascii_case("lightning damage")
+                {
+                    if let Some(arr) = values {
+                        for pair in arr {
+                            if let Some(s) = pair
+                                .as_array()
+                                .and_then(|p| p.first())
+                                .and_then(Value::as_str)
+                            {
+                                ele_avg += parse_damage_ranges_avg(s);
                             }
                         }
                     }
-                    "attacks per second" => {
-                        if let Some(v) = parse_leading_number(first_val) {
-                            aps = v;
-                        }
-                    }
-                    _ => {}
+                } else if clean_name.eq_ignore_ascii_case("attacks per second")
+                    && let Some(v) = parse_leading_number(first_val)
+                {
+                    aps = v;
                 }
             }
         }
 
         // Prefer GGG's precomputed `extended` stats when available and positive.
-        if let Some(ext) = item.get("extended") {
+        let ext_obj = item.get("extended");
+        if let Some(ext) = ext_obj {
             if let Some(v) = ext.get("pdps").and_then(Value::as_f64)
                 && v > 0.0
             {
@@ -627,33 +885,42 @@ impl ItemFeatures {
         }
 
         let mut explicit_count = 0usize;
-        for key in [
-            "implicitMods",
-            "enchantMods",
-            "runeMods",
-            "fracturedMods",
-            "explicitMods",
-            "craftedMods",
-            "desecratedMods",
+        for (key, is_explicit_key) in [
+            ("implicitMods", false),
+            ("enchantMods", false),
+            ("runeMods", false),
+            ("fracturedMods", true),
+            ("explicitMods", true),
+            ("craftedMods", true),
+            ("desecratedMods", true),
         ] {
             if let Some(arr) = item.get(key).and_then(Value::as_array) {
-                let is_explicit_key = matches!(
-                    key,
-                    "explicitMods" | "fracturedMods" | "craftedMods" | "desecratedMods"
-                );
                 for m in arr {
                     let mod_str = m
                         .as_str()
                         .or_else(|| m.get("description").and_then(Value::as_str))
                         .or_else(|| m.get("text").and_then(Value::as_str));
                     if let Some(line) = mod_str {
-                        if is_ignored_special_mod(line) {
+                        let cleaned = clean_mod_line_fast(
+                            line,
+                            &mut b_stack,
+                            &mut c_stack,
+                            &mut bracket_buf,
+                            &mut clean_buf,
+                        );
+                        if is_ignored_clean_mod(cleaned) {
                             continue;
                         }
                         if is_explicit_key {
                             explicit_count += 1;
                         }
-                        accumulate_mod_line(&mut feat, line, &mut mod_spirit, &mut mod_es);
+                        accumulate_mod_line_clean(
+                            &mut feat,
+                            cleaned,
+                            &mut mod_spirit,
+                            &mut mod_es,
+                            &mut low_buf,
+                        );
                     }
                 }
             }
@@ -678,12 +945,10 @@ impl ItemFeatures {
             .unwrap_or(true);
         let affix_cap = affix_cap_for(rarity_label, &feat.category);
         if affix_cap > 0 && identified && explicit_count > 0 {
-            let ext_prefixes = item
-                .get("extended")
+            let ext_prefixes = ext_obj
                 .and_then(|e| e.get("prefixes"))
                 .and_then(Value::as_u64);
-            let ext_suffixes = item
-                .get("extended")
+            let ext_suffixes = ext_obj
                 .and_then(|e| e.get("suffixes"))
                 .and_then(Value::as_u64);
             if let (Some(p), Some(s)) = (ext_prefixes, ext_suffixes) {
@@ -721,226 +986,256 @@ impl ItemFeatures {
         self.open_affixes = non_neg_finite(self.open_affixes);
     }
 
+    #[inline]
     fn archetype(&self) -> ItemArchetype {
-        let cat = self.category.to_lowercase();
-        if cat == "armour.boots" || cat.contains("boot") {
+        let cat = self.category.as_str();
+        // Fast exact path for canonical lowercase Trade2 category slugs (zero allocation).
+        match cat {
+            "armour.boots" => return ItemArchetype::Boots,
+            "armour.chest" => return ItemArchetype::BodyArmour,
+            "armour.helmet" => return ItemArchetype::Helmet,
+            "armour.gloves" => return ItemArchetype::Gloves,
+            "armour.shield" | "armour.buckler" | "armour.focus" => {
+                return ItemArchetype::ShieldOrFocus;
+            }
+            "armour.quiver" => return ItemArchetype::Quiver,
+            "weapon.wand" | "weapon.staff" | "weapon.sceptre" => {
+                return ItemArchetype::CasterWeapon;
+            }
+            "weapon.onemace" | "weapon.twomace" | "weapon.oneaxe" | "weapon.twoaxe"
+            | "weapon.onesword" | "weapon.twosword" | "weapon.bow" | "weapon.crossbow"
+            | "weapon.warstaff" | "weapon.quarterstaff" | "weapon.spear" | "weapon.flail"
+            | "weapon.dagger" | "weapon.claw" | "weapon.talisman" => {
+                return ItemArchetype::MartialWeapon;
+            }
+            "accessory.amulet" => return ItemArchetype::Amulet,
+            "accessory.ring" => return ItemArchetype::Ring,
+            "accessory.belt" => return ItemArchetype::Belt,
+            "jewel" => return ItemArchetype::Jewel,
+            _ => {}
+        }
+        if contains_ascii_ci(cat, "boot") {
             ItemArchetype::Boots
-        } else if cat == "armour.chest" || cat.contains("chest") || cat.contains("body") {
+        } else if contains_ascii_ci(cat, "chest") || contains_ascii_ci(cat, "body") {
             ItemArchetype::BodyArmour
-        } else if cat == "armour.helmet" || cat.contains("helmet") {
+        } else if contains_ascii_ci(cat, "helmet") {
             ItemArchetype::Helmet
-        } else if cat == "armour.gloves" || cat.contains("glove") {
+        } else if contains_ascii_ci(cat, "glove") {
             ItemArchetype::Gloves
-        } else if cat == "armour.shield"
-            || cat == "armour.buckler"
-            || cat == "armour.focus"
-            || cat.contains("shield")
-            || cat.contains("buckler")
-            || cat.contains("focus")
+        } else if contains_ascii_ci(cat, "shield")
+            || contains_ascii_ci(cat, "buckler")
+            || contains_ascii_ci(cat, "focus")
         {
             ItemArchetype::ShieldOrFocus
-        } else if cat == "armour.quiver" || cat.contains("quiver") {
+        } else if contains_ascii_ci(cat, "quiver") {
             ItemArchetype::Quiver
-        } else if cat == "weapon.wand"
-            || cat == "weapon.staff"
-            || cat == "weapon.sceptre"
-            || cat.contains("wand")
-            || cat.contains("sceptre")
-            || (cat.contains("staff") && !cat.contains("warstaff") && !cat.contains("quarter"))
+        } else if contains_ascii_ci(cat, "wand")
+            || contains_ascii_ci(cat, "sceptre")
+            || (contains_ascii_ci(cat, "staff")
+                && !contains_ascii_ci(cat, "warstaff")
+                && !contains_ascii_ci(cat, "quarter"))
         {
             ItemArchetype::CasterWeapon
-        } else if cat.starts_with("weapon") {
+        } else if starts_with_ascii_ci(cat, "weapon") {
             ItemArchetype::MartialWeapon
-        } else if cat == "accessory.amulet" || cat.contains("amulet") {
+        } else if contains_ascii_ci(cat, "amulet") {
             ItemArchetype::Amulet
-        } else if cat == "accessory.ring" || cat.contains("ring") {
+        } else if contains_ascii_ci(cat, "ring") {
             ItemArchetype::Ring
-        } else if cat == "accessory.belt" || cat.contains("belt") {
+        } else if contains_ascii_ci(cat, "belt") {
             ItemArchetype::Belt
-        } else if cat.starts_with("jewel") {
+        } else if starts_with_ascii_ci(cat, "jewel") {
             ItemArchetype::Jewel
         } else {
             ItemArchetype::Generic
         }
     }
 
-    /// Returns `(value_self, value_other, scale, weight)` entries strictly for features relevant
-    /// to this item's category archetype. Irrelevant stats (e.g. pDPS on boots, Armour on rings)
-    /// are completely excluded.
-    fn relevant_profile(&self, other: Option<&Self>) -> Vec<(f64, f64, f64, f64)> {
-        let pick = |f: fn(&Self) -> f64, scale: f64, weight: f64| {
-            let a = f(self);
-            let b = other.map_or(0.0, f);
-            (a, b, scale, weight)
+    /// Visits `(value_self, value_other, scale, weight)` entries strictly for features relevant
+    /// to this item's category archetype with zero heap allocations.
+    #[inline]
+    fn for_each_relevant_feature(
+        &self,
+        other: Option<&Self>,
+        mut visit: impl FnMut(f64, f64, f64, f64),
+    ) {
+        let mut emit = |a: f64, b: f64, scale: f64, weight: f64| {
+            visit(a, b, scale, weight);
         };
         let sockets = |s: &Self| s.sockets.max(0) as f64;
         let ilvl_bonus = |s: &Self| (s.ilvl.saturating_sub(65)).max(0) as f64;
 
+        macro_rules! p {
+            ($field:ident, $scale:expr, $weight:expr) => {
+                emit(self.$field, other.map_or(0.0, |o| o.$field), $scale, $weight);
+            };
+        }
+
         match self.archetype() {
-            ItemArchetype::Boots => vec![
-                pick(|s| s.move_speed, 35.0, 3.0),
-                pick(|s| s.life, 120.0, 2.0),
-                pick(|s| s.total_ele_res, 90.0, 2.0),
-                pick(|s| s.chaos_res, 30.0, 1.4),
-                pick(|s| s.es, 200.0, 1.2),
-                pick(|s| s.armour, 400.0, 0.8),
-                pick(|s| s.evasion, 400.0, 0.8),
-                pick(|s| s.mana, 120.0, 0.5),
-                pick(|s| s.total_attrs, 50.0, 0.6),
-                pick(|s| s.rarity_pct, 25.0, 0.8),
-                pick(|s| s.open_affixes, 2.0, 0.35),
-                pick(ilvl_bonus, 20.0, 0.2),
-            ],
-            ItemArchetype::BodyArmour => vec![
-                pick(|s| s.es, 650.0, 2.2),
-                pick(|s| s.armour, 1400.0, 1.5),
-                pick(|s| s.evasion, 1400.0, 1.5),
-                pick(|s| s.spirit, 60.0, 2.0),
-                pick(|s| s.life, 160.0, 2.2),
-                pick(|s| s.total_ele_res, 100.0, 2.0),
-                pick(|s| s.chaos_res, 35.0, 1.4),
-                pick(|s| s.total_attrs, 60.0, 0.7),
-                pick(sockets, 2.0, 0.5),
-                pick(|s| s.open_affixes, 2.0, 0.35),
-                pick(ilvl_bonus, 20.0, 0.2),
-            ],
-            ItemArchetype::Helmet => vec![
-                pick(|s| s.plus_skills, 2.0, 2.5),
-                pick(|s| s.es, 350.0, 2.0),
-                pick(|s| s.life, 140.0, 2.0),
-                pick(|s| s.total_ele_res, 90.0, 1.8),
-                pick(|s| s.chaos_res, 30.0, 1.3),
-                pick(|s| s.rarity_pct, 30.0, 1.5),
-                pick(|s| s.armour, 500.0, 1.0),
-                pick(|s| s.evasion, 500.0, 1.0),
-                pick(|s| s.crit, 30.0, 1.0),
-                pick(|s| s.mana, 140.0, 0.7),
-                pick(|s| s.total_attrs, 50.0, 0.6),
-                pick(|s| s.open_affixes, 2.0, 0.35),
-            ],
-            ItemArchetype::Gloves => vec![
-                pick(|s| s.plus_skills, 2.0, 2.8),
-                pick(|s| s.attack_cast_speed, 16.0, 1.8),
-                pick(|s| s.life, 120.0, 1.8),
-                pick(|s| s.total_ele_res, 90.0, 1.7),
-                pick(|s| s.chaos_res, 30.0, 1.2),
-                pick(|s| s.es, 220.0, 1.3),
-                pick(|s| s.armour, 400.0, 0.8),
-                pick(|s| s.evasion, 400.0, 0.8),
-                pick(|s| s.crit, 30.0, 0.9),
-                pick(|s| s.rarity_pct, 25.0, 0.9),
-                pick(|s| s.total_attrs, 50.0, 0.6),
-                pick(|s| s.open_affixes, 2.0, 0.35),
-            ],
-            ItemArchetype::ShieldOrFocus => vec![
-                pick(|s| s.plus_skills, 2.0, 2.6),
-                pick(|s| s.es, 350.0, 2.0),
-                pick(|s| s.block, 35.0, 1.8),
-                pick(|s| s.armour, 700.0, 1.4),
-                pick(|s| s.evasion, 600.0, 1.2),
-                pick(|s| s.life, 140.0, 1.8),
-                pick(|s| s.total_ele_res, 90.0, 1.8),
-                pick(|s| s.chaos_res, 30.0, 1.2),
-                pick(|s| s.attack_cast_speed, 20.0, 1.2),
-                pick(|s| s.crit, 40.0, 1.0),
-                pick(|s| s.spirit, 40.0, 1.0),
-                pick(|s| s.open_affixes, 2.0, 0.35),
-            ],
-            ItemArchetype::Quiver => vec![
-                pick(|s| s.plus_skills, 2.0, 3.0),
-                pick(|s| s.attack_cast_speed, 16.0, 1.8),
-                pick(|s| s.crit, 40.0, 1.6),
-                pick(|s| s.pdps, 40.0, 1.2),
-                pick(|s| s.edps, 60.0, 1.2),
-                pick(|s| s.life, 100.0, 1.2),
-                pick(|s| s.total_attrs, 50.0, 0.8),
-                pick(|s| s.open_affixes, 2.0, 0.35),
-            ],
-            ItemArchetype::MartialWeapon => vec![
-                pick(|s| s.pdps, 450.0, 3.2),
-                pick(|s| s.edps, 450.0, 2.8),
-                pick(|s| s.plus_skills, 4.0, 2.5),
-                pick(|s| s.crit, 40.0, 1.5),
-                pick(|s| s.attack_cast_speed, 25.0, 1.2),
-                pick(sockets, 2.0, 0.6),
-                pick(|s| s.total_attrs, 50.0, 0.5),
-                pick(|s| s.open_affixes, 2.0, 0.3),
-                pick(ilvl_bonus, 20.0, 0.25),
-            ],
-            ItemArchetype::CasterWeapon => vec![
-                pick(|s| s.plus_skills, 4.0, 3.5),
-                pick(|s| s.spirit, 140.0, 2.4),
-                pick(|s| s.attack_cast_speed, 25.0, 1.8),
-                pick(|s| s.crit, 60.0, 1.5),
-                pick(|s| s.mana, 150.0, 1.0),
-                pick(|s| s.total_attrs, 50.0, 0.7),
-                pick(|s| s.open_affixes, 2.0, 0.3),
-                pick(ilvl_bonus, 20.0, 0.25),
-            ],
-            ItemArchetype::Amulet => vec![
-                pick(|s| s.plus_skills, 3.0, 3.5),
-                pick(|s| s.spirit, 50.0, 2.6),
-                pick(|s| s.life, 130.0, 1.8),
-                pick(|s| s.total_ele_res, 90.0, 1.6),
-                pick(|s| s.total_attrs, 70.0, 1.5),
-                pick(|s| s.rarity_pct, 35.0, 1.4),
-                pick(|s| s.chaos_res, 30.0, 1.3),
-                pick(|s| s.es, 60.0, 1.2),
-                pick(|s| s.crit, 35.0, 1.0),
-                pick(|s| s.mana, 140.0, 0.8),
-                pick(|s| s.open_affixes, 2.0, 0.35),
-            ],
-            ItemArchetype::Ring => vec![
-                pick(|s| s.total_ele_res, 100.0, 2.2),
-                pick(|s| s.life, 120.0, 2.0),
-                pick(|s| s.rarity_pct, 35.0, 1.8),
-                pick(|s| s.chaos_res, 30.0, 1.6),
-                pick(|s| s.total_attrs, 65.0, 1.5),
-                pick(|s| s.attack_cast_speed, 12.0, 1.2),
-                pick(|s| s.mana, 130.0, 1.0),
-                pick(|s| s.pdps, 30.0, 0.8),
-                pick(|s| s.edps, 40.0, 0.8),
-                pick(|s| s.open_affixes, 2.0, 0.3),
-            ],
-            ItemArchetype::Belt => vec![
-                pick(|s| s.life, 140.0, 2.2),
-                pick(|s| s.total_ele_res, 90.0, 2.0),
-                pick(|s| s.chaos_res, 30.0, 1.5),
-                pick(|s| s.total_attrs, 50.0, 1.2),
-                pick(|s| s.mana, 120.0, 0.8),
-                pick(|s| s.rarity_pct, 25.0, 0.8),
-                pick(|s| s.armour, 250.0, 0.6),
-                pick(|s| s.open_affixes, 2.0, 0.3),
-            ],
-            ItemArchetype::Jewel => vec![
-                pick(|s| s.crit, 30.0, 1.8),
-                pick(|s| s.attack_cast_speed, 8.0, 1.8),
-                pick(|s| s.es, 20.0, 1.6),
-                pick(|s| s.move_speed, 5.0, 1.5),
-                pick(|s| s.life, 20.0, 1.4),
-                pick(|s| s.total_ele_res, 30.0, 1.2),
-                pick(|s| s.chaos_res, 15.0, 1.2),
-                pick(|s| s.total_attrs, 20.0, 1.0),
-                pick(|s| s.rarity_pct, 15.0, 1.0),
-                pick(|s| s.open_affixes, 2.0, 0.3),
-            ],
-            ItemArchetype::Generic => vec![
-                pick(|s| s.plus_skills, 3.0, 2.5),
-                pick(|s| s.pdps, 450.0, 2.0),
-                pick(|s| s.edps, 450.0, 2.0),
-                pick(|s| s.move_speed, 35.0, 2.0),
-                pick(|s| s.spirit, 60.0, 2.0),
-                pick(|s| s.life, 130.0, 1.8),
-                pick(|s| s.total_ele_res, 90.0, 1.8),
-                pick(|s| s.chaos_res, 30.0, 1.3),
-                pick(|s| s.es, 300.0, 1.2),
-                pick(|s| s.armour, 600.0, 1.0),
-                pick(|s| s.evasion, 600.0, 1.0),
-                pick(|s| s.attack_cast_speed, 20.0, 1.2),
-                pick(|s| s.crit, 40.0, 1.2),
-                pick(|s| s.total_attrs, 60.0, 1.0),
-                pick(|s| s.rarity_pct, 30.0, 1.0),
-            ],
+            ItemArchetype::Boots => {
+                p!(move_speed, 35.0, 3.0);
+                p!(life, 120.0, 2.0);
+                p!(total_ele_res, 90.0, 2.0);
+                p!(chaos_res, 30.0, 1.4);
+                p!(es, 200.0, 1.2);
+                p!(armour, 400.0, 0.8);
+                p!(evasion, 400.0, 0.8);
+                p!(mana, 120.0, 0.5);
+                p!(total_attrs, 50.0, 0.6);
+                p!(rarity_pct, 25.0, 0.8);
+                p!(open_affixes, 2.0, 0.35);
+                emit(ilvl_bonus(self), other.map_or(0.0, ilvl_bonus), 20.0, 0.2);
+            }
+            ItemArchetype::BodyArmour => {
+                p!(es, 650.0, 2.2);
+                p!(armour, 1400.0, 1.5);
+                p!(evasion, 1400.0, 1.5);
+                p!(spirit, 60.0, 2.0);
+                p!(life, 160.0, 2.2);
+                p!(total_ele_res, 100.0, 2.0);
+                p!(chaos_res, 35.0, 1.4);
+                p!(total_attrs, 60.0, 0.7);
+                emit(sockets(self), other.map_or(0.0, sockets), 2.0, 0.5);
+                p!(open_affixes, 2.0, 0.35);
+                emit(ilvl_bonus(self), other.map_or(0.0, ilvl_bonus), 20.0, 0.2);
+            }
+            ItemArchetype::Helmet => {
+                p!(plus_skills, 2.0, 2.5);
+                p!(es, 350.0, 2.0);
+                p!(life, 140.0, 2.0);
+                p!(total_ele_res, 90.0, 1.8);
+                p!(chaos_res, 30.0, 1.3);
+                p!(rarity_pct, 30.0, 1.5);
+                p!(armour, 500.0, 1.0);
+                p!(evasion, 500.0, 1.0);
+                p!(crit, 30.0, 1.0);
+                p!(mana, 140.0, 0.7);
+                p!(total_attrs, 50.0, 0.6);
+                p!(open_affixes, 2.0, 0.35);
+            }
+            ItemArchetype::Gloves => {
+                p!(plus_skills, 2.0, 2.8);
+                p!(attack_cast_speed, 16.0, 1.8);
+                p!(life, 120.0, 1.8);
+                p!(total_ele_res, 90.0, 1.7);
+                p!(chaos_res, 30.0, 1.2);
+                p!(es, 220.0, 1.3);
+                p!(armour, 400.0, 0.8);
+                p!(evasion, 400.0, 0.8);
+                p!(crit, 30.0, 0.9);
+                p!(rarity_pct, 25.0, 0.9);
+                p!(total_attrs, 50.0, 0.6);
+                p!(open_affixes, 2.0, 0.35);
+            }
+            ItemArchetype::ShieldOrFocus => {
+                p!(plus_skills, 2.0, 2.6);
+                p!(es, 350.0, 2.0);
+                p!(block, 35.0, 1.8);
+                p!(armour, 700.0, 1.4);
+                p!(evasion, 600.0, 1.2);
+                p!(life, 140.0, 1.8);
+                p!(total_ele_res, 90.0, 1.8);
+                p!(chaos_res, 30.0, 1.2);
+                p!(attack_cast_speed, 20.0, 1.2);
+                p!(crit, 40.0, 1.0);
+                p!(spirit, 40.0, 1.0);
+                p!(open_affixes, 2.0, 0.35);
+            }
+            ItemArchetype::Quiver => {
+                p!(plus_skills, 2.0, 3.0);
+                p!(attack_cast_speed, 16.0, 1.8);
+                p!(crit, 40.0, 1.6);
+                p!(pdps, 40.0, 1.2);
+                p!(edps, 60.0, 1.2);
+                p!(life, 100.0, 1.2);
+                p!(total_attrs, 50.0, 0.8);
+                p!(open_affixes, 2.0, 0.35);
+            }
+            ItemArchetype::MartialWeapon => {
+                p!(pdps, 450.0, 3.2);
+                p!(edps, 450.0, 2.8);
+                p!(plus_skills, 4.0, 2.5);
+                p!(crit, 40.0, 1.5);
+                p!(attack_cast_speed, 25.0, 1.2);
+                emit(sockets(self), other.map_or(0.0, sockets), 2.0, 0.6);
+                p!(total_attrs, 50.0, 0.5);
+                p!(open_affixes, 2.0, 0.3);
+                emit(ilvl_bonus(self), other.map_or(0.0, ilvl_bonus), 20.0, 0.25);
+            }
+            ItemArchetype::CasterWeapon => {
+                p!(plus_skills, 4.0, 3.5);
+                p!(spirit, 140.0, 2.4);
+                p!(attack_cast_speed, 25.0, 1.8);
+                p!(crit, 60.0, 1.5);
+                p!(mana, 150.0, 1.0);
+                p!(total_attrs, 50.0, 0.7);
+                p!(open_affixes, 2.0, 0.3);
+                emit(ilvl_bonus(self), other.map_or(0.0, ilvl_bonus), 20.0, 0.25);
+            }
+            ItemArchetype::Amulet => {
+                p!(plus_skills, 3.0, 3.5);
+                p!(spirit, 50.0, 2.6);
+                p!(life, 130.0, 1.8);
+                p!(total_ele_res, 90.0, 1.6);
+                p!(total_attrs, 70.0, 1.5);
+                p!(rarity_pct, 35.0, 1.4);
+                p!(chaos_res, 30.0, 1.3);
+                p!(es, 60.0, 1.2);
+                p!(crit, 35.0, 1.0);
+                p!(mana, 140.0, 0.8);
+                p!(open_affixes, 2.0, 0.35);
+            }
+            ItemArchetype::Ring => {
+                p!(total_ele_res, 100.0, 2.2);
+                p!(life, 120.0, 2.0);
+                p!(rarity_pct, 35.0, 1.8);
+                p!(chaos_res, 30.0, 1.6);
+                p!(total_attrs, 65.0, 1.5);
+                p!(attack_cast_speed, 12.0, 1.2);
+                p!(mana, 130.0, 1.0);
+                p!(pdps, 30.0, 0.8);
+                p!(edps, 40.0, 0.8);
+                p!(open_affixes, 2.0, 0.3);
+            }
+            ItemArchetype::Belt => {
+                p!(life, 140.0, 2.2);
+                p!(total_ele_res, 90.0, 2.0);
+                p!(chaos_res, 30.0, 1.5);
+                p!(total_attrs, 50.0, 1.2);
+                p!(mana, 120.0, 0.8);
+                p!(rarity_pct, 25.0, 0.8);
+                p!(armour, 250.0, 0.6);
+                p!(open_affixes, 2.0, 0.3);
+            }
+            ItemArchetype::Jewel => {
+                p!(crit, 30.0, 1.8);
+                p!(attack_cast_speed, 8.0, 1.8);
+                p!(es, 20.0, 1.6);
+                p!(move_speed, 5.0, 1.5);
+                p!(life, 20.0, 1.4);
+                p!(total_ele_res, 30.0, 1.2);
+                p!(chaos_res, 15.0, 1.2);
+                p!(total_attrs, 20.0, 1.0);
+                p!(rarity_pct, 15.0, 1.0);
+                p!(open_affixes, 2.0, 0.3);
+            }
+            ItemArchetype::Generic => {
+                p!(plus_skills, 3.0, 2.5);
+                p!(pdps, 450.0, 2.0);
+                p!(edps, 450.0, 2.0);
+                p!(move_speed, 35.0, 2.0);
+                p!(spirit, 60.0, 2.0);
+                p!(life, 130.0, 1.8);
+                p!(total_ele_res, 90.0, 1.8);
+                p!(chaos_res, 30.0, 1.3);
+                p!(es, 300.0, 1.2);
+                p!(armour, 600.0, 1.0);
+                p!(evasion, 600.0, 1.0);
+                p!(attack_cast_speed, 20.0, 1.2);
+                p!(crit, 40.0, 1.2);
+                p!(total_attrs, 60.0, 1.0);
+                p!(rarity_pct, 30.0, 1.0);
+            }
         }
     }
 
@@ -948,11 +1243,10 @@ impl ItemFeatures {
     /// Typically ranges from ~0.3 (low rare) to ~3.5 (mirror-tier rare), so roll upgrades
     /// cleanly exceed the `0.12` Theil-Sen separation threshold.
     pub fn quality_score(&self) -> f64 {
-        let profile = self.relevant_profile(None);
-        let weighted_sum: f64 = profile
-            .iter()
-            .map(|&(val, _, scale, weight)| weight * (val / scale).clamp(0.0, 3.0))
-            .sum();
+        let mut weighted_sum = 0.0f64;
+        self.for_each_relevant_feature(None, |val, _, scale, weight| {
+            weighted_sum += weight * (val / scale).clamp(0.0, 3.0);
+        });
         // Divide by a stable category normalization constant (~4.5) so typical items span ~0.5..3.0.
         weighted_sum / 4.5
     }
@@ -960,16 +1254,15 @@ impl ItemFeatures {
     /// Weighted normalized L2 distance across category-relevant features, ignoring irrelevant
     /// stats (like pDPS on boots or Armour on rings).
     pub fn feature_distance(&self, other: &ItemFeatures) -> f64 {
-        let profile = self.relevant_profile(Some(other));
         let mut sq_sum = 0.0f64;
         let mut active_w = 0.0f64;
-        for (a, b, scale, weight) in profile {
+        self.for_each_relevant_feature(Some(other), |a, b, scale, weight| {
             if a > 0.0 || b > 0.0 {
                 let diff = (a - b) / scale;
                 sq_sum += weight * diff * diff;
                 active_w += weight;
             }
-        }
+        });
         // Mild structural penalty for uncraftable mismatch or base-type mismatch on defense/weapon bases
         if self.is_uncraftable() != other.is_uncraftable() {
             sq_sum += 0.25;
@@ -1078,90 +1371,102 @@ impl ItemFeatures {
 
     /// Concise one-line stat summary for display in comparable listing rows.
     pub fn summarize(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        let mut out = String::with_capacity(32);
+        let mut count = 0usize;
+        macro_rules! push_part {
+            ($($arg:tt)*) => {
+                if count < 4 {
+                    if count > 0 {
+                        out.push_str(" · ");
+                    }
+                    let _ = write!(out, $($arg)*);
+                    count += 1;
+                }
+            };
+        }
         match self.archetype() {
             ItemArchetype::MartialWeapon => {
                 if self.pdps >= 20.0 {
-                    parts.push(format!("{:.0} pDPS", self.pdps));
+                    push_part!("{:.0} pDPS", self.pdps);
                 }
                 if self.edps >= 20.0 {
-                    parts.push(format!("{:.0} eDPS", self.edps));
+                    push_part!("{:.0} eDPS", self.edps);
                 }
                 if self.plus_skills >= 1.0 {
-                    parts.push(format!("+{:.0} Skills", self.plus_skills));
+                    push_part!("+{:.0} Skills", self.plus_skills);
                 }
                 if self.crit >= 10.0 {
-                    parts.push(format!("{:.0} Crit", self.crit));
+                    push_part!("{:.0} Crit", self.crit);
                 }
             }
             ItemArchetype::CasterWeapon => {
                 if self.plus_skills >= 1.0 {
-                    parts.push(format!("+{:.0} Skills", self.plus_skills));
+                    push_part!("+{:.0} Skills", self.plus_skills);
                 }
                 if self.spirit >= 10.0 {
-                    parts.push(format!("{:.0} Spirit", self.spirit));
+                    push_part!("{:.0} Spirit", self.spirit);
                 }
                 if self.attack_cast_speed >= 5.0 {
-                    parts.push(format!("{:.0}% Speed", self.attack_cast_speed));
+                    push_part!("{:.0}% Speed", self.attack_cast_speed);
                 }
                 if self.crit >= 10.0 {
-                    parts.push(format!("{:.0} Crit", self.crit));
+                    push_part!("{:.0} Crit", self.crit);
                 }
             }
             _ => {
                 if self.move_speed >= 5.0 {
-                    parts.push(format!("{:.0}% MS", self.move_speed));
+                    push_part!("{:.0}% MS", self.move_speed);
                 }
                 if self.plus_skills >= 1.0 {
-                    parts.push(format!("+{:.0} Skills", self.plus_skills));
+                    push_part!("+{:.0} Skills", self.plus_skills);
                 }
                 if self.spirit >= 10.0 {
-                    parts.push(format!("{:.0} Spirit", self.spirit));
+                    push_part!("{:.0} Spirit", self.spirit);
                 }
                 if self.life >= 20.0 {
-                    parts.push(format!("{:.0} Life", self.life));
+                    push_part!("{:.0} Life", self.life);
                 }
                 if self.es >= 80.0 {
-                    parts.push(format!("{:.0} ES", self.es));
+                    push_part!("{:.0} ES", self.es);
                 } else if self.armour >= 200.0 {
-                    parts.push(format!("{:.0} AR", self.armour));
+                    push_part!("{:.0} AR", self.armour);
                 } else if self.evasion >= 200.0 {
-                    parts.push(format!("{:.0} EV", self.evasion));
+                    push_part!("{:.0} EV", self.evasion);
                 }
                 if self.block >= 20.0 {
-                    parts.push(format!("{:.0}% Blk", self.block));
+                    push_part!("{:.0}% Blk", self.block);
                 }
                 if self.total_ele_res >= 15.0 {
-                    parts.push(format!("{:.0}% Res", self.total_ele_res));
+                    push_part!("{:.0}% Res", self.total_ele_res);
                 }
                 if self.chaos_res >= 10.0 {
-                    parts.push(format!("{:.0}% Chaos", self.chaos_res));
+                    push_part!("{:.0}% Chaos", self.chaos_res);
                 }
-                if self.rarity_pct >= 12.0 && parts.len() < 4 {
-                    parts.push(format!("{:.0}% IIR", self.rarity_pct));
+                if self.rarity_pct >= 12.0 {
+                    push_part!("{:.0}% IIR", self.rarity_pct);
                 }
-                if self.total_attrs >= 25.0 && parts.len() < 4 {
-                    parts.push(format!("{:.0} Attrs", self.total_attrs));
+                if self.total_attrs >= 25.0 {
+                    push_part!("{:.0} Attrs", self.total_attrs);
                 }
             }
         }
-        if self.corrupted && parts.len() < 5 {
-            parts.push("Corrupted".to_string());
-        } else if self.mirrored && parts.len() < 5 {
-            parts.push("Mirrored".to_string());
-        } else if self.sanctified && parts.len() < 5 {
-            parts.push("Sanctified".to_string());
+        if count < 4 {
+            if self.corrupted {
+                push_part!("Corrupted");
+            } else if self.mirrored {
+                push_part!("Mirrored");
+            } else if self.sanctified {
+                push_part!("Sanctified");
+            }
         }
-        if parts.is_empty() {
+        if count == 0 {
             if !self.base_type.is_empty() {
-                format!("{} (iLvl {})", self.base_type, self.ilvl)
+                let _ = write!(out, "{} (iLvl {})", self.base_type, self.ilvl);
             } else {
-                "Comparable listing".to_string()
+                out.push_str("Comparable listing");
             }
-        } else {
-            parts.truncate(4);
-            parts.join(" · ")
         }
+        out
     }
 }
 
@@ -1238,10 +1543,56 @@ pub struct EstimatorOutput {
     pub comps: Vec<ComparableListing>,
 }
 
-struct DedupEntry {
-    listing: MarketListing,
+struct DedupEntry<'a> {
+    listing: &'a MarketListing,
     seller_count: usize,
-    rejected_reason: Option<String>,
+    rejected_reason: Option<&'static str>,
+}
+
+struct WeightedInlier {
+    ln_price: f64,
+    price_ex: f64,
+    weight: f64,
+    quality: f64,
+    h_score: f64,
+    is_instant: bool,
+    is_fresh_or_instant: bool,
+}
+
+/// Reusable scratch buffers shared across Stages 2–5 of `estimate_market_price` to eliminate
+/// repeated per-stage temporary `Vec` allocations.
+struct EstScratch {
+    idx_a: Vec<usize>,
+    idx_b: Vec<usize>,
+    order: Vec<usize>,
+    f_a: Vec<f64>,
+    f_b: Vec<f64>,
+    f_c: Vec<f64>,
+    f_d: Vec<f64>,
+    res: Vec<f64>,
+    sort_buf: Vec<f64>,
+    dev_buf: Vec<f64>,
+    slopes: Vec<f64>,
+    pairs: Vec<(f64, f64)>,
+}
+
+impl EstScratch {
+    fn with_capacity(n: usize, is_unique: bool) -> Self {
+        Self {
+            idx_a: Vec::with_capacity(n),
+            idx_b: Vec::with_capacity(n),
+            order: if is_unique { Vec::new() } else { Vec::with_capacity(n) },
+            f_a: Vec::with_capacity(n),
+            f_b: if is_unique { Vec::new() } else { Vec::with_capacity(n) },
+            f_c: if is_unique { Vec::new() } else { Vec::with_capacity(n) },
+            f_d: if is_unique { Vec::new() } else { Vec::with_capacity(n) },
+            res: Vec::with_capacity(n),
+            sort_buf: Vec::with_capacity(n),
+            dev_buf: Vec::with_capacity(n),
+            slopes: Vec::new(),
+            pairs: Vec::with_capacity(n),
+        }
+    }
 }
 
 // =============================================================================
@@ -1445,26 +1796,44 @@ impl LearnedMetricModel {
     }
 
     fn category_model(&self, category: &str) -> &CategoryMetricModel {
-        let key = normalize_category_key(category);
-        if let Some(m) = self.categories.get(&key) {
-            return m;
+        let trimmed = category.trim();
+        if trimmed.is_empty() {
+            return &self.global;
         }
-        if key == "armour.buckler"
-            && let Some(m) = self.categories.get("armour.shield")
-        {
-            return m;
+        // Zero-allocation lookup via stack ASCII lowercasing (all fitted category keys are ASCII <= 24 B).
+        if trimmed.is_ascii() && trimmed.len() <= 64 {
+            let mut buf = [0u8; 64];
+            let bytes = trimmed.as_bytes();
+            let len = bytes.len();
+            for i in 0..len {
+                buf[i] = bytes[i].to_ascii_lowercase();
+            }
+            let low = std::str::from_utf8(&buf[..len]).unwrap_or("");
+            let key = if low == "weapon.quarterstaff" {
+                "weapon.warstaff"
+            } else {
+                low
+            };
+            if let Some(m) = self.categories.get(key) {
+                return m;
+            }
+            if key == "armour.buckler"
+                && let Some(m) = self.categories.get("armour.shield")
+            {
+                return m;
+            }
+            return &self.global;
         }
         &self.global
     }
 }
 
 fn normalize_category_key(category: &str) -> String {
-    let low = category.trim().to_lowercase();
-    if low == "weapon.quarterstaff" {
-        "weapon.warstaff".to_string()
-    } else {
-        low
+    let trimmed = category.trim();
+    if trimmed.eq_ignore_ascii_case("weapon.quarterstaff") {
+        return "weapon.warstaff".to_string();
     }
+    trimmed.to_lowercase()
 }
 
 fn non_neg_finite(v: f64) -> f64 {
@@ -1501,13 +1870,46 @@ pub fn estimate_market_price(
     rates: &CurrencyRates,
     params: &EstimatorParams,
 ) -> EstimatorOutput {
-    let valid: Vec<(usize, &MarketListing)> = listings
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.price_ex.is_finite() && l.price_ex > 0.0)
-        .collect();
+    // -------------------------------------------------------------------------
+    // Stage 1: Deterministic Account Deduplication (1 vote per seller_hash)
+    //          Zero seller-hash String clones & zero MarketListing clones!
+    // -------------------------------------------------------------------------
+    struct SellerGroup<'a> {
+        first: &'a MarketListing,
+        extra: Option<Vec<&'a MarketListing>>,
+    }
 
-    if valid.is_empty() {
+    let mut groups: Vec<SellerGroup<'_>> = Vec::with_capacity(listings.len());
+    let mut seller_idx: HashMap<&str, usize> = HashMap::with_capacity(listings.len());
+    let mut valid_count = 0usize;
+
+    for l in listings {
+        if !(l.price_ex.is_finite() && l.price_ex > 0.0) {
+            continue;
+        }
+        valid_count += 1;
+        let seller_key = l.seller_hash.trim();
+        if seller_key.is_empty() {
+            groups.push(SellerGroup {
+                first: l,
+                extra: None,
+            });
+        } else if let Some(&g_idx) = seller_idx.get(seller_key) {
+            groups[g_idx]
+                .extra
+                .get_or_insert_with(|| Vec::with_capacity(4))
+                .push(l);
+        } else {
+            let g_idx = groups.len();
+            seller_idx.insert(seller_key, g_idx);
+            groups.push(SellerGroup {
+                first: l,
+                extra: None,
+            });
+        }
+    }
+
+    if valid_count == 0 {
         return EstimatorOutput {
             ok: false,
             confidence: "LOW".to_string(),
@@ -1516,57 +1918,55 @@ pub fn estimate_market_price(
         };
     }
 
-    // -------------------------------------------------------------------------
-    // Stage 1: Deterministic Account Deduplication (1 vote per seller_hash)
-    // -------------------------------------------------------------------------
-    let mut by_seller: BTreeMap<String, Vec<(usize, &MarketListing)>> = BTreeMap::new();
-    for (idx, l) in valid {
-        let key = if l.seller_hash.trim().is_empty() {
-            format!("__anon_{idx:06}")
-        } else {
-            l.seller_hash.trim().to_string()
-        };
-        by_seller.entry(key).or_default().push((idx, l));
-    }
-
     let mut deduped_total = 0usize;
     let mut deduped_max_per_seller = 1usize;
-    let mut dedup_with_order: Vec<(usize, DedupEntry)> = Vec::with_capacity(by_seller.len());
+    let mut entries: Vec<DedupEntry<'_>> = Vec::with_capacity(groups.len());
+    let mut seller_scratch: Vec<&MarketListing> = Vec::new();
 
-    for (_seller, mut group) in by_seller {
-        let first_idx = group.iter().map(|(i, _)| *i).min().unwrap_or(0);
-        let group_len = group.len();
+    for grp in groups {
+        let Some(extra) = grp.extra else {
+            entries.push(DedupEntry {
+                listing: grp.first,
+                seller_count: 1,
+                rejected_reason: None,
+            });
+            continue;
+        };
+        let group_len = 1 + extra.len();
         deduped_max_per_seller = deduped_max_per_seller.max(group_len);
-        deduped_total += group_len.saturating_sub(1);
+        deduped_total += extra.len();
 
         // When a seller has ANY binding Instant Buyout listings, take the median strictly among
         // their Instant Buyouts; NEVER promote a non-binding In-Person listing to `is_instant = true`!
-        let mut instant_group: Vec<(usize, &MarketListing)> = group
-            .iter()
-            .copied()
-            .filter(|(_, l)| l.is_instant)
-            .collect();
-        let rep = if !instant_group.is_empty() {
-            instant_group.sort_by(|(_, a), (_, b)| a.price_ex.total_cmp(&b.price_ex));
-            instant_group[instant_group.len() / 2].1.clone()
+        let has_instant = grp.first.is_instant || extra.iter().any(|l| l.is_instant);
+        seller_scratch.clear();
+        if has_instant {
+            if grp.first.is_instant {
+                seller_scratch.push(grp.first);
+            }
+            for &l in &extra {
+                if l.is_instant {
+                    seller_scratch.push(l);
+                }
+            }
         } else {
-            group.sort_by(|(_, a), (_, b)| a.price_ex.total_cmp(&b.price_ex));
-            group[group_len / 2].1.clone()
-        };
-        dedup_with_order.push((
-            first_idx,
-            DedupEntry {
-                listing: rep,
-                seller_count: group_len,
-                rejected_reason: None,
-            },
-        ));
+            seller_scratch.push(grp.first);
+            seller_scratch.extend_from_slice(&extra);
+        }
+        seller_scratch.sort_by(|a, b| a.price_ex.total_cmp(&b.price_ex));
+        let rep = seller_scratch[seller_scratch.len() / 2];
+        entries.push(DedupEntry {
+            listing: rep,
+            seller_count: group_len,
+            rejected_reason: None,
+        });
     }
-    dedup_with_order.sort_by_key(|(idx, _)| *idx);
-    let mut entries: Vec<DedupEntry> = dedup_with_order.into_iter().map(|(_, e)| e).collect();
+
+    let n_entries = entries.len();
+    let mut scratch = EstScratch::with_capacity(n_entries, target.is_unique);
 
     // -------------------------------------------------------------------------
-    // Precompute Learned Hedonic Scores, Mahalanobis d^2 & Domain Quality Scores
+    // Precompute Learned Hedonic Scores, Mahalanobis d^2, Log Prices & Quality
     // -------------------------------------------------------------------------
     // Skip Rare-trained Huber model / EB prior on Uniques (`target.is_unique`) so live
     // Unique comps are never distorted or pulled toward a Rare-item prior!
@@ -1576,100 +1976,105 @@ pub fn estimate_market_price(
         learned_metric_model()
     };
     let target_q = target.quality_score();
+    let all_logs: Vec<f64> = entries.iter().map(|e| e.listing.price_ex.ln()).collect();
     let entry_quals: Vec<f64> = entries
         .iter()
         .map(|e| e.listing.features.quality_score())
         .collect();
-    let entry_arch_dists: Vec<f64> = entries
-        .iter()
-        .map(|e| target.feature_distance(&e.listing.features))
-        .collect();
 
-    let (div_shift, h_target, entry_hs, entry_d2_mahal, prior_sigma) =
-        if let Some(model) = model_opt {
-            let cm = model.category_model(&target.category);
-            let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
-                rates.divine_ex
-            } else {
-                100.0
-            };
-            let shift = (live_div / model.ref_divine_ex).ln();
-            let x_t = target.nonlinear_features();
-            let ht = cm.score(&x_t) + shift;
-            let mut hs = Vec::with_capacity(entries.len());
-            let mut d2s = Vec::with_capacity(entries.len());
-            for e in &entries {
-                let x_c = e.listing.features.nonlinear_features();
-                hs.push(cm.score(&x_c) + shift);
-                d2s.push(cm.mahal_d2(&x_t, &x_c));
-            }
-            (shift, ht, hs, d2s, cm.sigma_res)
+    let (h_target, entry_hs, entry_d2_mahal, prior_sigma) = if let Some(model) = model_opt {
+        let cm = model.category_model(&target.category);
+        let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+            rates.divine_ex
         } else {
-            (
-                0.0,
-                0.0,
-                vec![0.0; entries.len()],
-                vec![0.0; entries.len()],
-                1.0,
-            )
+            100.0
         };
-    let _ = div_shift;
+        let shift = (live_div / model.ref_divine_ex).ln();
+        let x_t = target.nonlinear_features();
+        let ht = cm.score(&x_t) + shift;
+        let mut hs = Vec::with_capacity(n_entries);
+        let mut d2s = Vec::with_capacity(n_entries);
+        for e in &entries {
+            let x_c = e.listing.features.nonlinear_features();
+            hs.push(cm.score(&x_c) + shift);
+            d2s.push(cm.mahal_d2(&x_t, &x_c));
+        }
+        (ht, hs, d2s, cm.sigma_res)
+    } else {
+        (0.0, Vec::new(), Vec::new(), 1.0)
+    };
     let max_slope_cap = params.theil_sen_max_slope.max(0.0);
 
     // -------------------------------------------------------------------------
     // Stage 2: Hedonic-Residualized Binding Anchor & Asymmetric Stale/AFK Fixer Killer
     // -------------------------------------------------------------------------
     let mut filtered_fixers = 0usize;
-    if entries.len() >= 3 {
-        let inst_indices: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.listing.is_instant)
-            .map(|(i, _)| i)
-            .collect();
-        let fresh_online_indices: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                e.listing.is_online
-                    && !e.listing.is_afk
-                    && clean_age_hours(e.listing.age_hours, 96.0) < 2.0
-            })
-            .map(|(i, _)| i)
-            .collect();
+    if n_entries >= 3 {
+        scratch.idx_a.clear();
+        scratch.idx_b.clear();
+        for (i, e) in entries.iter().enumerate() {
+            if e.listing.is_instant {
+                scratch.idx_a.push(i);
+            }
+            if e.listing.is_online
+                && !e.listing.is_afk
+                && clean_age_hours(e.listing.age_hours, 96.0) < 2.0
+            {
+                scratch.idx_b.push(i);
+            }
+        }
 
-        let all_logs: Vec<f64> = entries.iter().map(|e| e.listing.price_ex.ln()).collect();
-        let bind_slice: Option<&[usize]> = if inst_indices.len() >= 3 {
-            Some(&inst_indices)
-        } else if fresh_online_indices.len() >= 3 {
-            Some(&fresh_online_indices)
-        } else {
-            None
-        };
+        let use_inst_bind = scratch.idx_a.len() >= 3;
+        let use_fresh_bind = !use_inst_bind && scratch.idx_b.len() >= 3;
 
         // Pick tighter residualizer on the fixer-immune binding subset (Instant Buyouts / fresh online)
-        let (res_all, anchor_r) = if let Some(b_idxs) = bind_slice {
-            let res: Vec<f64> = if target.is_unique {
-                all_logs.clone()
+        scratch.res.clear();
+        let anchor_r = if use_inst_bind || use_fresh_bind {
+            let b_idxs: &[usize] = if use_inst_bind {
+                &scratch.idx_a
             } else {
-                let b_logs: Vec<f64> = b_idxs.iter().map(|&i| all_logs[i]).collect();
-                let b_qs: Vec<f64> = b_idxs.iter().map(|&i| entry_quals[i]).collect();
-                let bq_b =
-                    two_step_core_theil_sen_slope(&b_logs, &b_qs, max_slope_cap.min(2.2), 0.75);
+                &scratch.idx_b
+            };
+            if target.is_unique {
+                scratch.res.extend_from_slice(&all_logs);
+            } else {
+                scratch.f_a.clear();
+                scratch.f_b.clear();
+                for &i in b_idxs {
+                    scratch.f_a.push(all_logs[i]);
+                    scratch.f_b.push(entry_quals[i]);
+                }
+                let bq_b = two_step_core_theil_sen_slope_scratch(
+                    &scratch.f_a,
+                    &scratch.f_b,
+                    max_slope_cap.min(2.2),
+                    0.75,
+                    &mut scratch.order,
+                    &mut scratch.slopes,
+                    &mut scratch.pairs,
+                );
 
                 let use_q_s2 = if model_opt.is_some() && b_idxs.len() >= 4 {
-                    let b_rh: Vec<f64> = b_idxs
-                        .iter()
-                        .map(|&i| all_logs[i] - (entry_hs[i] - h_target))
-                        .collect();
-                    let b_rq: Vec<f64> = b_idxs
-                        .iter()
-                        .map(|&i| {
-                            all_logs[i] - bq_b * (entry_quals[i] - target_q).clamp(-1.25, 1.25)
-                        })
-                        .collect();
-                    let (_, _, sl_hb, _) = robust_half_mads(&b_rh, 0.14);
-                    let (_, _, sl_qb, _) = robust_half_mads(&b_rq, 0.14);
+                    scratch.f_c.clear();
+                    scratch.f_d.clear();
+                    for &i in b_idxs {
+                        scratch.f_c.push(all_logs[i] - (entry_hs[i] - h_target));
+                        scratch
+                            .f_d
+                            .push(all_logs[i] - bq_b * (entry_quals[i] - target_q).clamp(-1.25, 1.25));
+                    }
+                    let (_, _, sl_hb, _) = robust_half_mads_scratch(
+                        &scratch.f_c,
+                        0.14,
+                        &mut scratch.sort_buf,
+                        &mut scratch.dev_buf,
+                    );
+                    let (_, _, sl_qb, _) = robust_half_mads_scratch(
+                        &scratch.f_d,
+                        0.14,
+                        &mut scratch.sort_buf,
+                        &mut scratch.dev_buf,
+                    );
                     // Require sl_qb to genuinely beat sl_hb so narrow live Trade2 queries stay
                     // on Learned-Huber-Metric-kNN instead of falling back blindly.
                     bq_b > 0.20
@@ -1680,50 +2085,54 @@ pub fn estimate_market_price(
                 };
 
                 if use_q_s2 {
-                    (0..entries.len())
-                        .map(|i| {
-                            all_logs[i] - bq_b * (entry_quals[i] - target_q).clamp(-1.25, 1.25)
-                        })
-                        .collect()
+                    for i in 0..n_entries {
+                        scratch
+                            .res
+                            .push(all_logs[i] - bq_b * (entry_quals[i] - target_q).clamp(-1.25, 1.25));
+                    }
                 } else {
-                    (0..entries.len())
-                        .map(|i| all_logs[i] - (entry_hs[i] - h_target))
-                        .collect()
+                    for i in 0..n_entries {
+                        scratch.res.push(all_logs[i] - (entry_hs[i] - h_target));
+                    }
                 }
-            };
+            }
 
-            let anchor = if inst_indices.len() >= 3 {
+            if use_inst_bind {
                 let decay = params.instant_age_decay.clamp(0.04, 0.18);
-                let mut adj_lw: Vec<(f64, f64)> = inst_indices
-                    .iter()
-                    .map(|&i| {
-                        let w = (-decay * clean_age_hours(entries[i].listing.age_hours, 72.0)).exp();
-                        (res[i], w)
-                    })
-                    .collect();
-                adj_lw.sort_by(|a, b| a.0.total_cmp(&b.0));
-                weighted_quantile(&adj_lw, 0.50)
+                scratch.pairs.clear();
+                for &i in &scratch.idx_a {
+                    let w = (-decay * clean_age_hours(entries[i].listing.age_hours, 72.0)).exp();
+                    scratch.pairs.push((scratch.res[i], w));
+                }
+                scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                weighted_quantile(&scratch.pairs, 0.50)
             } else {
-                let f_res: Vec<f64> = fresh_online_indices.iter().map(|&i| res[i]).collect();
-                median_f64(&f_res)
-            };
-            (res, anchor)
+                scratch.sort_buf.clear();
+                for &i in &scratch.idx_b {
+                    scratch.sort_buf.push(scratch.res[i]);
+                }
+                median_f64_in_place(&mut scratch.sort_buf)
+            }
         } else {
-            let res: Vec<f64> = if model_opt.is_some() {
-                (0..entries.len())
-                    .map(|i| all_logs[i] - (entry_hs[i] - h_target))
-                    .collect()
+            if model_opt.is_some() {
+                for i in 0..n_entries {
+                    scratch.res.push(all_logs[i] - (entry_hs[i] - h_target));
+                }
             } else {
-                all_logs.clone()
-            };
-            let mut lw: Vec<(f64, f64)> = res.iter().map(|&r| (r, 1.0)).collect();
-            lw.sort_by(|a, b| a.0.total_cmp(&b.0));
-            (res, weighted_quantile(&lw, 0.60))
+                scratch.res.extend_from_slice(&all_logs);
+            }
+            scratch.pairs.clear();
+            for &r in &scratch.res {
+                scratch.pairs.push((r, 1.0));
+            }
+            scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            weighted_quantile(&scratch.pairs, 0.60)
         };
 
         let stale_log_thresh = params.fixer_ratio.clamp(0.10, 0.90).ln();
-        let is_fixer = |idx: usize, e: &DedupEntry| {
-            let l = &e.listing;
+        let res_all = &scratch.res;
+        let is_fixer = |idx: usize, e: &DedupEntry<'_>| {
+            let l = e.listing;
             let delta = res_all[idx] - anchor_r;
             let spam_lowball = e.seller_count >= 3 && delta < -0.60;
             let stale_or_afk_lowball = !l.is_instant
@@ -1741,14 +2150,9 @@ pub fn estimate_market_price(
             .count();
 
         if would_survive >= 1 {
-            let flags: Vec<bool> = entries
-                .iter()
-                .enumerate()
-                .map(|(idx, e)| is_fixer(idx, e))
-                .collect();
-            for (e, flagged) in entries.iter_mut().zip(flags) {
-                if flagged {
-                    e.rejected_reason = Some("Likely price-fixer (stale/AFK lowball)".to_string());
+            for (idx, e) in entries.iter_mut().enumerate() {
+                if is_fixer(idx, e) {
+                    e.rejected_reason = Some("Likely price-fixer (stale/AFK lowball)");
                     filtered_fixers += 1;
                 }
             }
@@ -1761,33 +2165,51 @@ pub fn estimate_market_price(
     // Compares Attack-D-immune left half-MAD of learned h(x) residuals vs domain quality_score
     // residuals. Stays on Learned-Huber-Metric k-NN across real PoE 2 leagues (including tight
     // filtered Trade2 searches), and adapts seamlessly if a shifted meta or synthetic economy
-    // follows drastically tighter local quality elasticities (`sl_q < 0.90 * sl_h && sl_q < 0.48 * sigma_res`).
+    // follows drastically tighter local quality elasticities (`sl_q < 0.72 * sl_h && sl_q < 0.45 * sigma_res`).
     let use_domain_q = if model_opt.is_some() {
-        let s2_indices: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.rejected_reason.is_none())
-            .map(|(i, _)| i)
-            .collect();
-        if s2_indices.len() >= 5 {
-            let s2_logs: Vec<f64> = s2_indices
-                .iter()
-                .map(|&i| entries[i].listing.price_ex.ln())
-                .collect();
-            let s2_qs: Vec<f64> = s2_indices.iter().map(|&i| entry_quals[i]).collect();
-            let rh2: Vec<f64> = s2_indices
-                .iter()
-                .zip(s2_logs.iter())
-                .map(|(&i, &y)| y - (entry_hs[i] - h_target))
-                .collect();
-            let bq2 = two_step_core_theil_sen_slope(&s2_logs, &s2_qs, max_slope_cap.max(2.5), 0.75);
-            let rq2: Vec<f64> = s2_logs
-                .iter()
-                .zip(s2_qs.iter())
-                .map(|(&y, &q)| y - bq2 * (q - target_q).clamp(-1.25, 1.25))
-                .collect();
-            let (_, _, sl_h, _) = robust_half_mads(&rh2, 0.14);
-            let (_, _, sl_q, _) = robust_half_mads(&rq2, 0.14);
+        scratch.idx_a.clear();
+        for (i, e) in entries.iter().enumerate() {
+            if e.rejected_reason.is_none() {
+                scratch.idx_a.push(i);
+            }
+        }
+        if scratch.idx_a.len() >= 5 {
+            scratch.f_a.clear();
+            scratch.f_b.clear();
+            scratch.f_c.clear();
+            for &i in &scratch.idx_a {
+                let y = all_logs[i];
+                scratch.f_a.push(y);
+                scratch.f_b.push(entry_quals[i]);
+                scratch.f_c.push(y - (entry_hs[i] - h_target));
+            }
+            let bq2 = two_step_core_theil_sen_slope_scratch(
+                &scratch.f_a,
+                &scratch.f_b,
+                max_slope_cap.max(2.5),
+                0.75,
+                &mut scratch.order,
+                &mut scratch.slopes,
+                &mut scratch.pairs,
+            );
+            scratch.f_d.clear();
+            for (&y, &q) in scratch.f_a.iter().zip(scratch.f_b.iter()) {
+                scratch
+                    .f_d
+                    .push(y - bq2 * (q - target_q).clamp(-1.25, 1.25));
+            }
+            let (_, _, sl_h, _) = robust_half_mads_scratch(
+                &scratch.f_c,
+                0.14,
+                &mut scratch.sort_buf,
+                &mut scratch.dev_buf,
+            );
+            let (_, _, sl_q, _) = robust_half_mads_scratch(
+                &scratch.f_d,
+                0.14,
+                &mut scratch.sort_buf,
+                &mut scratch.dev_buf,
+            );
             // Require a meaningful positive quality-price slope (bq2 > 0.20) AND `sl_q`
             // genuinely beating `sl_h` so narrow live Trade2 queries stay on Learned-Huber-Metric k-NN.
             bq2 > 0.20 && sl_q < 0.72 * sl_h && sl_q < (0.45 * prior_sigma).min(0.88)
@@ -1808,58 +2230,77 @@ pub fn estimate_market_price(
 
     for pass_no in 0..2usize {
         let min_surv = if pass_no == 0 { 3 } else { 5 };
-        let survivor_indices: Vec<usize> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.rejected_reason.is_none())
-            .map(|(i, _)| i)
-            .collect();
-        if survivor_indices.len() < min_surv {
+        scratch.idx_a.clear();
+        for (i, e) in entries.iter().enumerate() {
+            if e.rejected_reason.is_none() {
+                scratch.idx_a.push(i);
+            }
+        }
+        if scratch.idx_a.len() < min_surv {
             break;
         }
-        let surv_lns: Vec<f64> = survivor_indices
-            .iter()
-            .map(|&i| entries[i].listing.price_ex.ln())
-            .collect();
+        scratch.f_a.clear();
+        for &i in &scratch.idx_a {
+            scratch.f_a.push(all_logs[i]);
+        }
 
-        let (res, prior_cap, z_lo_base, z_hi_base) = if !use_domain_q {
-            let surv_hs: Vec<f64> = survivor_indices.iter().map(|&i| entry_hs[i]).collect();
-            let raw_b = residual_core_theil_sen_slope(&surv_lns, &surv_hs, 0.10, 0.75);
+        scratch.res.clear();
+        let (prior_cap, z_lo_base, z_hi_base) = if !use_domain_q {
+            scratch.f_b.clear();
+            for &i in &scratch.idx_a {
+                scratch.f_b.push(entry_hs[i]);
+            }
+            let raw_b = residual_core_theil_sen_slope_scratch(
+                &scratch.f_a,
+                &scratch.f_b,
+                0.10,
+                0.75,
+                &mut scratch.order,
+                &mut scratch.pairs,
+            );
             let beta_mad = match raw_b {
                 Some(rb) => ((1.0 - ts_shrink_model) * 1.0 + ts_shrink_model * rb).clamp(0.40, 1.45),
                 None => 1.0,
             };
-            let r: Vec<f64> = surv_lns
-                .iter()
-                .zip(surv_hs.iter())
-                .map(|(&y, &h)| y - beta_mad * (h - h_target) - h_target)
-                .collect();
-            (r, 1.25 * prior_sigma.max(0.25), 2.20, 2.35)
+            for (&y, &h) in scratch.f_a.iter().zip(scratch.f_b.iter()) {
+                scratch.res.push(y - beta_mad * (h - h_target) - h_target);
+            }
+            (1.25 * prior_sigma.max(0.25), 2.20, 2.35)
         } else if target.is_unique {
             let z_lo = params.mad_z_low.clamp(1.8, 2.8);
             let z_hi = params.mad_z_high.max(2.65).min(z_lo + 0.65);
-            (surv_lns, 9.0, z_lo, z_hi)
+            scratch.res.extend_from_slice(&scratch.f_a);
+            (9.0, z_lo, z_hi)
         } else {
-            let surv_qs: Vec<f64> = survivor_indices.iter().map(|&i| entry_quals[i]).collect();
-            let beta_mad = two_step_core_theil_sen_slope(
-                &surv_lns,
-                &surv_qs,
+            scratch.f_b.clear();
+            for &i in &scratch.idx_a {
+                scratch.f_b.push(entry_quals[i]);
+            }
+            let beta_mad = two_step_core_theil_sen_slope_scratch(
+                &scratch.f_a,
+                &scratch.f_b,
                 max_slope_cap.max(2.5),
                 0.75,
+                &mut scratch.order,
+                &mut scratch.slopes,
+                &mut scratch.pairs,
             );
-            let r: Vec<f64> = surv_lns
-                .iter()
-                .zip(surv_qs.iter())
-                .map(|(&y, &q)| y - beta_mad * (q - target_q))
-                .collect();
+            for (&y, &q) in scratch.f_a.iter().zip(scratch.f_b.iter()) {
+                scratch.res.push(y - beta_mad * (q - target_q));
+            }
             let z_lo = params.mad_z_low.clamp(1.8, 2.8);
             let z_hi = params.mad_z_high.max(2.65).min(z_lo + 0.65);
-            (r, 9.0, z_lo, z_hi)
+            (9.0, z_lo, z_hi)
         };
 
         // Unbloated one-sided half-MAD protection: 25% Attack D upper trolls cannot inflate
         // sig_hi, and 25% lower fixers cannot inflate sig_lo!
-        let (med_r, sig_all, sig_left, sig_right) = robust_half_mads(&res, mad_floor);
+        let (med_r, sig_all, sig_left, sig_right) = robust_half_mads_scratch(
+            &scratch.res,
+            mad_floor,
+            &mut scratch.sort_buf,
+            &mut scratch.dev_buf,
+        );
         let sig_hi = sig_all
             .min(1.05 * sig_left)
             .min(prior_cap)
@@ -1877,36 +2318,28 @@ pub fn estimate_market_price(
         let upper_attack_skew = pass_no == 0 && sig_right > 1.65 * sig_left;
         let lower_attack_skew = pass_no == 0 && sig_left > 1.65 * sig_right;
 
-        let mut flags: Vec<(usize, Option<&'static str>)> =
-            Vec::with_capacity(survivor_indices.len());
         let mut remaining = 0usize;
-        for (&idx, &r) in survivor_indices.iter().zip(res.iter()) {
-            if r < med_r {
-                if !upper_attack_skew && (r - med_r) / sig_lo < -z_low {
-                    flags.push((idx, Some("Outlier (lowball tail)")));
-                } else {
-                    flags.push((idx, None));
-                    remaining += 1;
-                }
-            } else if !lower_attack_skew && (r - med_r) / sig_hi > z_high {
-                flags.push((idx, Some("Outlier (extreme high listing)")));
-            } else {
-                flags.push((idx, None));
+        for &r in &scratch.res {
+            let is_low = r < med_r && !upper_attack_skew && (r - med_r) / sig_lo < -z_low;
+            let is_high = r >= med_r && !lower_attack_skew && (r - med_r) / sig_hi > z_high;
+            if !is_low && !is_high {
                 remaining += 1;
             }
         }
 
         let mut dropped = 0usize;
         if remaining >= 1 {
-            for (idx, reason) in flags {
-                if let Some(msg) = reason {
-                    entries[idx].rejected_reason = Some(msg.to_string());
-                    dropped += 1;
-                    if msg.contains("lowball") {
+            for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
+                if r < med_r {
+                    if !upper_attack_skew && (r - med_r) / sig_lo < -z_low {
+                        entries[idx].rejected_reason = Some("Outlier (lowball tail)");
+                        dropped += 1;
                         filtered_low_outliers += 1;
-                    } else {
-                        filtered_high_outliers += 1;
                     }
+                } else if !lower_attack_skew && (r - med_r) / sig_hi > z_high {
+                    entries[idx].rejected_reason = Some("Outlier (extreme high listing)");
+                    dropped += 1;
+                    filtered_high_outliers += 1;
                 }
             }
         }
@@ -1944,19 +2377,9 @@ pub fn estimate_market_price(
     let sigma_arch = params.sim_sigma.max(0.15);
     let two_sa_sq = 2.0 * sigma_arch * sigma_arch;
 
-    struct WeightedInlier {
-        ln_price: f64,
-        price_ex: f64,
-        weight: f64,
-        quality: f64,
-        h_score: f64,
-        is_instant: bool,
-        is_fresh_or_instant: bool,
-    }
-
-    let mut inliers: Vec<WeightedInlier> = Vec::new();
-    let mut comps_inlier: Vec<ComparableListing> = Vec::new();
-    let mut comps_rejected: Vec<ComparableListing> = Vec::new();
+    let mut inliers: Vec<WeightedInlier> = Vec::with_capacity(n_entries);
+    let mut comps_inlier: Vec<ComparableListing> = Vec::with_capacity(n_entries);
+    let mut comps_rejected: Vec<ComparableListing> = Vec::with_capacity(filtered_outliers);
     let mut instant_count = 0usize;
     let mut in_person_count = 0usize;
 
@@ -1968,46 +2391,47 @@ pub fn estimate_market_price(
             // prevents cloned-feature fresh snipes (Attack C) from hijacking weight!
             (0.25 + 0.75 * rbf, (-d2 / two_sm_sq).exp())
         } else {
-            let d = entry_arch_dists[idx];
+            let d = target.feature_distance(&e.listing.features);
             let rbf = (-d * d / two_sa_sq).exp();
             // Hardened fallback bounded RBF floor (0.25) so cloned-feature snipes cannot hijack weight
             (0.25 + 0.75 * rbf, rbf)
         };
         let similarity_pct = (sim_display * 100.0).round().clamp(1.0, 100.0) as u8;
 
-        let safe_age_raw = if e.listing.age_hours.is_finite() {
-            e.listing.age_hours.max(0.0)
+        let l = e.listing;
+        let safe_age_raw = if l.age_hours.is_finite() {
+            l.age_hours.max(0.0)
         } else {
             0.0
         };
-        let price_display = if e.listing.price_display.trim().is_empty() {
-            format_price_ex(e.listing.price_ex, rates.divine_ex)
+        let price_display = if l.price_display.trim().is_empty() {
+            format_price_ex(l.price_ex, rates.divine_ex)
         } else {
-            e.listing.price_display.clone()
+            l.price_display.clone()
         };
-        let summary = if e.listing.summary.trim().is_empty() {
-            e.listing.features.summarize()
+        let summary = if l.summary.trim().is_empty() {
+            l.features.summarize()
         } else {
-            e.listing.summary.clone()
+            l.summary.clone()
         };
-        let age_label = if e.listing.age_label.trim().is_empty() {
+        let age_label = if l.age_label.trim().is_empty() {
             format_age_hours(safe_age_raw)
         } else {
-            e.listing.age_label.clone()
+            l.age_label.clone()
         };
 
         let comp = ComparableListing {
-            price_ex: e.listing.price_ex,
+            price_ex: l.price_ex,
             price_display,
             similarity_pct,
-            is_instant: e.listing.is_instant,
-            is_afk: e.listing.is_afk,
+            is_instant: l.is_instant,
+            is_afk: l.is_afk,
             age_label,
             age_hours: safe_age_raw,
-            seller_hash: e.listing.seller_hash.clone(),
-            base_type: e.listing.features.base_type.clone(),
+            seller_hash: l.seller_hash.clone(),
+            base_type: l.features.base_type.clone(),
             summary,
-            rejected_reason: e.rejected_reason.clone(),
+            rejected_reason: e.rejected_reason.map(str::to_string),
         };
 
         if e.rejected_reason.is_some() {
@@ -2015,7 +2439,7 @@ pub fn estimate_market_price(
             continue;
         }
 
-        if e.listing.is_instant {
+        if l.is_instant {
             instant_count += 1;
         } else {
             in_person_count += 1;
@@ -2026,18 +2450,18 @@ pub fn estimate_market_price(
         } else {
             params.in_person_weight
         };
-        let w_bind = if e.listing.is_instant {
+        let w_bind = if l.is_instant {
             1.0
-        } else if e.listing.is_afk {
+        } else if l.is_afk {
             params.afk_weight.min(0.45 * ip_w)
-        } else if e.listing.is_online {
+        } else if l.is_online {
             ip_w
         } else {
             params.afk_weight.min(0.25 * ip_w)
         };
 
-        let age = clean_age_hours(e.listing.age_hours, 96.0);
-        let w_survival = if e.listing.is_instant {
+        let age = clean_age_hours(l.age_hours, 96.0);
+        let w_survival = if l.is_instant {
             let decay = if !use_domain_q {
                 0.08
             } else {
@@ -2054,16 +2478,15 @@ pub fn estimate_market_price(
         };
 
         let weight = (w_bind * w_survival * sim_weight).max(1e-9);
-        let is_fresh_or_instant =
-            e.listing.is_instant || (e.listing.is_online && !e.listing.is_afk && age < 2.0);
+        let is_fresh_or_instant = l.is_instant || (l.is_online && !l.is_afk && age < 2.0);
 
         inliers.push(WeightedInlier {
-            ln_price: e.listing.price_ex.ln(),
-            price_ex: e.listing.price_ex,
+            ln_price: all_logs[idx],
+            price_ex: l.price_ex,
             weight,
             quality: entry_quals[idx],
-            h_score: entry_hs[idx],
-            is_instant: e.listing.is_instant,
+            h_score: if entry_hs.is_empty() { 0.0 } else { entry_hs[idx] },
+            is_instant: l.is_instant,
             is_fresh_or_instant,
         });
         comps_inlier.push(comp);
@@ -2109,11 +2532,22 @@ pub fn estimate_market_price(
     // Stage 5: Core-Trimmed [10%, 80%] Residual Theil-Sen + Precision-Adaptive
     //          Empirical-Bayes Fusion + Locally-Scaled Split-CQR [Q25, Q75]
     // -------------------------------------------------------------------------
-    let mut sorted_lw: Vec<(f64, f64)> = if !use_domain_q {
-        let logs_s: Vec<f64> = inliers.iter().map(|x| x.ln_price).collect();
-        let hs_s: Vec<f64> = inliers.iter().map(|x| x.h_score).collect();
+    if !use_domain_q {
         let beta_use = if ts_shrink_model > 1e-9 && n_surv >= 5 {
-            match residual_core_theil_sen_slope(&logs_s, &hs_s, 0.08, 0.80) {
+            scratch.f_a.clear();
+            scratch.f_b.clear();
+            for x in &inliers {
+                scratch.f_a.push(x.ln_price);
+                scratch.f_b.push(x.h_score);
+            }
+            match residual_core_theil_sen_slope_scratch(
+                &scratch.f_a,
+                &scratch.f_b,
+                0.08,
+                0.80,
+                &mut scratch.order,
+                &mut scratch.pairs,
+            ) {
                 Some(raw_ts) => {
                     ((1.0 - ts_shrink_model) * 1.0 + ts_shrink_model * raw_ts).clamp(0.35, 1.45)
                 }
@@ -2122,50 +2556,57 @@ pub fn estimate_market_price(
         } else {
             1.0
         };
-        inliers
-            .iter()
-            .map(|x| {
-                let adj = x.ln_price + beta_use * (h_target - x.h_score).clamp(-2.5, 2.5);
-                (adj, x.weight)
-            })
-            .collect()
+        scratch.pairs.clear();
+        for x in &inliers {
+            let adj = x.ln_price + beta_use * (h_target - x.h_score).clamp(-2.5, 2.5);
+            scratch.pairs.push((adj, x.weight));
+        }
     } else if target.is_unique {
         // Unique comps already match the exact Unique item; skip Rare quality extrapolation.
-        inliers.iter().map(|x| (x.ln_price, x.weight)).collect()
+        scratch.pairs.clear();
+        for x in &inliers {
+            scratch.pairs.push((x.ln_price, x.weight));
+        }
     } else {
-        let logs_s: Vec<f64> = inliers.iter().map(|x| x.ln_price).collect();
-        let quals_s: Vec<f64> = inliers.iter().map(|x| x.quality).collect();
-        let ws_s: Vec<f64> = inliers.iter().map(|x| x.weight).collect();
         let beta = if n_surv >= 5 && max_slope_cap > 0.0 {
-            weighted_core_theil_sen_slope(
-                &logs_s,
-                &quals_s,
-                &ws_s,
+            scratch.f_a.clear();
+            scratch.f_b.clear();
+            scratch.f_c.clear();
+            for x in &inliers {
+                scratch.f_a.push(x.ln_price);
+                scratch.f_b.push(x.quality);
+                scratch.f_c.push(x.weight);
+            }
+            weighted_core_theil_sen_slope_scratch(
+                &scratch.f_a,
+                &scratch.f_b,
+                &scratch.f_c,
                 params.theil_sen_min_dq.max(0.01),
                 max_slope_cap,
                 0.80,
+                &mut scratch.order,
+                &mut scratch.slopes,
+                &mut scratch.pairs,
             )
         } else {
             0.0
         };
         let dq_clamp = params.theil_sen_max_shift.abs().max(0.45);
-        inliers
-            .iter()
-            .map(|x| {
-                let adj = if beta > 1e-9 {
-                    x.ln_price + beta * (target_q - x.quality).clamp(-dq_clamp, dq_clamp)
-                } else {
-                    x.ln_price
-                };
-                (adj, x.weight)
-            })
-            .collect()
-    };
-    sorted_lw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        scratch.pairs.clear();
+        for x in &inliers {
+            let adj = if beta > 1e-9 {
+                x.ln_price + beta * (target_q - x.quality).clamp(-dq_clamp, dq_clamp)
+            } else {
+                x.ln_price
+            };
+            scratch.pairs.push((adj, x.weight));
+        }
+    }
+    scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let raw_q25_ln = weighted_quantile(&sorted_lw, 0.25);
-    let q50_live_ln = weighted_quantile(&sorted_lw, 0.50);
-    let raw_q75_ln = weighted_quantile(&sorted_lw, 0.75);
+    let raw_q25_ln = weighted_quantile(&scratch.pairs, 0.25);
+    let q50_live_ln = weighted_quantile(&scratch.pairs, 0.50);
+    let raw_q75_ln = weighted_quantile(&scratch.pairs, 0.75);
 
     let sum_w: f64 = inliers.iter().map(|x| x.weight).sum();
     let sum_w2: f64 = inliers.iter().map(|x| x.weight * x.weight).sum();
@@ -2261,11 +2702,7 @@ pub fn estimate_market_price(
     // -------------------------------------------------------------------------
     // Stage 6: 6-Bucket Price Histogram + Calibrated Confidence
     // -------------------------------------------------------------------------
-    let hist_points: Vec<(f64, bool)> = inliers
-        .iter()
-        .map(|x| (x.price_ex, x.is_instant))
-        .collect();
-    let histogram = build_price_histogram(&hist_points, rates.divine_ex);
+    let histogram = build_price_histogram_inliers(&inliers, rates.divine_ex);
 
     let log_iqr = (q75_ln - q25_ln).max(0.0);
 
@@ -2318,21 +2755,23 @@ pub fn estimate_market_price(
     }
 }
 
-fn build_price_histogram(inliers: &[(f64, bool)], div_rate: f64) -> Vec<PriceBucket> {
+fn build_price_histogram_inliers(inliers: &[WeightedInlier], div_rate: f64) -> Vec<PriceBucket> {
     if inliers.is_empty() {
         return Vec::new();
     }
-    let min_p = inliers
-        .iter()
-        .map(|(p, _)| *p)
-        .fold(f64::INFINITY, f64::min);
-    let max_p = inliers
-        .iter()
-        .map(|(p, _)| *p)
-        .fold(0.0f64, f64::max);
+    let mut min_p = f64::INFINITY;
+    let mut max_p = 0.0f64;
+    for x in inliers {
+        if x.price_ex < min_p {
+            min_p = x.price_ex;
+        }
+        if x.price_ex > max_p {
+            max_p = x.price_ex;
+        }
+    }
 
     if inliers.len() == 1 || (max_p - min_p).abs() <= 1e-6 * max_p.max(1.0) {
-        let instant_count = inliers.iter().filter(|(_, inst)| *inst).count();
+        let instant_count = inliers.iter().filter(|x| x.is_instant).count();
         return vec![PriceBucket {
             label: format_price_ex(min_p, div_rate),
             min_ex: min_p,
@@ -2348,31 +2787,36 @@ fn build_price_histogram(inliers: &[(f64, bool)], div_rate: f64) -> Vec<PriceBuc
     let hi_coord = if use_log { max_p.ln() } else { max_p };
     let span = (hi_coord - lo_coord).max(1e-9);
 
-    let mut buckets: Vec<PriceBucket> = (0..NUM_BUCKETS)
-        .map(|i| {
-            let c0 = lo_coord + span * (i as f64) / (NUM_BUCKETS as f64);
-            let c1 = lo_coord + span * ((i + 1) as f64) / (NUM_BUCKETS as f64);
-            let b_min = if use_log { c0.exp() } else { c0 };
-            let b_max = if use_log { c1.exp() } else { c1 };
-            let l0 = format_price_ex(b_min, div_rate);
-            let l1 = format_price_ex(b_max, div_rate);
-            let label = if l0 == l1 { l0 } else { format!("{l0}–{l1}") };
-            PriceBucket {
-                label,
-                min_ex: b_min,
-                max_ex: b_max,
-                count: 0,
-                instant_count: 0,
-            }
-        })
-        .collect();
+    let mut buckets: Vec<PriceBucket> = Vec::with_capacity(NUM_BUCKETS);
+    for i in 0..NUM_BUCKETS {
+        let c0 = lo_coord + span * (i as f64) / (NUM_BUCKETS as f64);
+        let c1 = lo_coord + span * ((i + 1) as f64) / (NUM_BUCKETS as f64);
+        let b_min = if use_log { c0.exp() } else { c0 };
+        let b_max = if use_log { c1.exp() } else { c1 };
+        let mut label = String::with_capacity(20);
+        write_price_ex_into(&mut label, b_min, div_rate);
+        let l0_len = label.len();
+        label.push('–');
+        let l1_start = label.len();
+        write_price_ex_into(&mut label, b_max, div_rate);
+        if label[..l0_len] == label[l1_start..] {
+            label.truncate(l0_len);
+        }
+        buckets.push(PriceBucket {
+            label,
+            min_ex: b_min,
+            max_ex: b_max,
+            count: 0,
+            instant_count: 0,
+        });
+    }
 
-    for &(p, is_instant) in inliers {
-        let c = if use_log { p.ln() } else { p };
+    for x in inliers {
+        let c = if use_log { x.ln_price } else { x.price_ex };
         let frac = ((c - lo_coord) / span).clamp(0.0, 1.0);
         let idx = ((frac * (NUM_BUCKETS as f64)).floor() as usize).min(NUM_BUCKETS - 1);
         buckets[idx].count += 1;
-        if is_instant {
+        if x.is_instant {
             buckets[idx].instant_count += 1;
         }
     }
@@ -2398,22 +2842,27 @@ pub(crate) fn format_age_hours(age_hours: f64) -> String {
 
 /// Outlier-immune Theil-Sen slope on the `[10%, trim_hi]` residual core of `logs - scores`.
 /// Trimming top 20–25% of residuals guarantees immunity to Attack D (25% upper trolls).
-fn residual_core_theil_sen_slope(
+fn residual_core_theil_sen_slope_scratch(
     logs: &[f64],
     scores: &[f64],
     min_dx: f64,
     trim_hi: f64,
+    order: &mut Vec<usize>,
+    pair_sw: &mut Vec<(f64, f64)>,
 ) -> Option<f64> {
     let n = logs.len();
     if n < 5 {
         return None;
     }
-    let mut order: Vec<usize> = (0..n).collect();
+    order.clear();
+    order.extend(0..n);
     order.sort_by(|&a, &b| (logs[a] - scores[a]).total_cmp(&(logs[b] - scores[b])));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
     let core = &order[lo..hi];
-    let mut pair_sw: Vec<(f64, f64)> = Vec::new();
+    let k = core.len();
+    pair_sw.clear();
+    pair_sw.reserve((k * k.saturating_sub(1)) / 2);
     for (a, &ia) in core.iter().enumerate() {
         let ha = scores[ia];
         let ya = logs[ia];
@@ -2428,29 +2877,36 @@ fn residual_core_theil_sen_slope(
         return None;
     }
     pair_sw.sort_by(|a, b| a.0.total_cmp(&b.0));
-    Some(weighted_quantile(&pair_sw, 0.50))
+    Some(weighted_quantile(pair_sw, 0.50))
 }
 
 /// Weighted core-trimmed `[10%, trim_hi]` residual Theil-Sen slope for the hardened fallback path.
-fn weighted_core_theil_sen_slope(
+#[allow(clippy::too_many_arguments)]
+fn weighted_core_theil_sen_slope_scratch(
     logs: &[f64],
     quals: &[f64],
     weights: &[f64],
     min_dq: f64,
     max_slope: f64,
     trim_hi: f64,
+    order: &mut Vec<usize>,
+    slopes: &mut Vec<f64>,
+    pair_sw: &mut Vec<(f64, f64)>,
 ) -> f64 {
     let n = logs.len();
     if n < 5 || max_slope <= 0.0 {
         return 0.0;
     }
-    let b0 = core_trimmed_theil_sen_slope(logs, quals, max_slope);
-    let mut order: Vec<usize> = (0..n).collect();
+    let b0 = core_trimmed_theil_sen_slope_scratch(logs, quals, max_slope, order, slopes);
+    order.clear();
+    order.extend(0..n);
     order.sort_by(|&a, &b| (logs[a] - b0 * quals[a]).total_cmp(&(logs[b] - b0 * quals[b])));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
     let core = &order[lo..hi];
-    let mut pair_sw: Vec<(f64, f64)> = Vec::new();
+    let k = core.len();
+    pair_sw.clear();
+    pair_sw.reserve((k * k.saturating_sub(1)) / 2);
     for (a, &ia) in core.iter().enumerate() {
         let qa = quals[ia];
         let ya = logs[ia];
@@ -2470,22 +2926,33 @@ fn weighted_core_theil_sen_slope(
         return b0;
     }
     pair_sw.sort_by(|a, b| a.0.total_cmp(&b.0));
-    weighted_quantile(&pair_sw, 0.50).clamp(0.0, max_slope)
+    weighted_quantile(pair_sw, 0.50).clamp(0.0, max_slope)
 }
 
 /// Unattenuated AND Attack-D-immune 2-step residual-core Theil-Sen slope for domain quality scores.
-fn two_step_core_theil_sen_slope(logs: &[f64], quals: &[f64], max_slope: f64, trim_hi: f64) -> f64 {
+fn two_step_core_theil_sen_slope_scratch(
+    logs: &[f64],
+    quals: &[f64],
+    max_slope: f64,
+    trim_hi: f64,
+    order: &mut Vec<usize>,
+    slopes: &mut Vec<f64>,
+    pair_sw: &mut Vec<(f64, f64)>,
+) -> f64 {
     let n = logs.len();
     if n < 5 || max_slope <= 0.0 {
         return 0.0;
     }
-    let b0 = core_trimmed_theil_sen_slope(logs, quals, max_slope);
-    let mut order: Vec<usize> = (0..n).collect();
+    let b0 = core_trimmed_theil_sen_slope_scratch(logs, quals, max_slope, order, slopes);
+    order.clear();
+    order.extend(0..n);
     order.sort_by(|&a, &b| (logs[a] - b0 * quals[a]).total_cmp(&(logs[b] - b0 * quals[b])));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((trim_hi * (n as f64)) as usize).max(lo + 4).min(n);
     let core = &order[lo..hi];
-    let mut pair_sw: Vec<(f64, f64)> = Vec::new();
+    let k = core.len();
+    pair_sw.clear();
+    pair_sw.reserve((k * k.saturating_sub(1)) / 2);
     for (a, &ia) in core.iter().enumerate() {
         let qa = quals[ia];
         let ya = logs[ia];
@@ -2500,43 +2967,108 @@ fn two_step_core_theil_sen_slope(logs: &[f64], quals: &[f64], max_slope: f64, tr
         return b0;
     }
     pair_sw.sort_by(|a, b| a.0.total_cmp(&b.0));
-    weighted_quantile(&pair_sw, 0.50).clamp(0.0, max_slope)
+    weighted_quantile(pair_sw, 0.50).clamp(0.0, max_slope)
 }
 
-/// Returns `(median, sig_all, sig_left, sig_right)` using unbloated one-sided half-MAD scales.
-fn robust_half_mads(res: &[f64], floor: f64) -> (f64, f64, f64, f64) {
-    let med = median_f64(res);
-    let abs_devs: Vec<f64> = res.iter().map(|&r| (r - med).abs()).collect();
-    let sig_all = (1.4826 * median_f64(&abs_devs)).max(floor);
-    let left_devs: Vec<f64> = res.iter().filter(|&&r| r <= med).map(|&r| med - r).collect();
-    let right_devs: Vec<f64> = res.iter().filter(|&&r| r >= med).map(|&r| r - med).collect();
-    let sig_left = if left_devs.len() >= 3 {
-        (1.4826 * median_f64(&left_devs)).max(floor)
+#[cfg(test)]
+fn two_step_core_theil_sen_slope(logs: &[f64], quals: &[f64], max_slope: f64, trim_hi: f64) -> f64 {
+    let mut order = Vec::with_capacity(logs.len());
+    let mut slopes = Vec::new();
+    let mut pair_sw = Vec::new();
+    two_step_core_theil_sen_slope_scratch(
+        logs,
+        quals,
+        max_slope,
+        trim_hi,
+        &mut order,
+        &mut slopes,
+        &mut pair_sw,
+    )
+}
+
+/// Returns `(median, sig_all, sig_left, sig_right)` using unbloated one-sided half-MAD scales,
+/// reusing scratch buffers and computing one-sided medians in O(log N) directly from sorted values.
+fn robust_half_mads_scratch(
+    res: &[f64],
+    floor: f64,
+    sort_buf: &mut Vec<f64>,
+    dev_buf: &mut Vec<f64>,
+) -> (f64, f64, f64, f64) {
+    sort_buf.clear();
+    sort_buf.extend_from_slice(res);
+    sort_buf.sort_by(f64::total_cmp);
+    let med = median_sorted(sort_buf);
+
+    dev_buf.clear();
+    for &r in sort_buf.iter() {
+        dev_buf.push((r - med).abs());
+    }
+    dev_buf.sort_by(f64::total_cmp);
+    let sig_all = (1.4826 * median_sorted(dev_buf)).max(floor);
+
+    // For sorted ascending values `s[i] <= med`, `med - s[i]` is descending, so its ascending
+    // order is exact reverse of `sort_buf[0..left_len]`.
+    let left_len = sort_buf.partition_point(|&r| r <= med);
+    let sig_left = if left_len >= 3 {
+        let mid = left_len / 2;
+        let med_l = if !left_len.is_multiple_of(2) {
+            med - sort_buf[mid]
+        } else {
+            0.5 * ((med - sort_buf[mid]) + (med - sort_buf[mid - 1]))
+        };
+        (1.4826 * med_l).max(floor)
     } else {
         sig_all
     };
-    let sig_right = if right_devs.len() >= 3 {
-        (1.4826 * median_f64(&right_devs)).max(floor)
+
+    // For sorted ascending values `s[i] >= med`, `s[i] - med` is already ascending!
+    let right_start = sort_buf.partition_point(|&r| r < med);
+    let right_len = sort_buf.len() - right_start;
+    let sig_right = if right_len >= 3 {
+        let mid = right_len / 2;
+        let med_r = if !right_len.is_multiple_of(2) {
+            sort_buf[right_start + mid] - med
+        } else {
+            0.5 * ((sort_buf[right_start + mid - 1] - med) + (sort_buf[right_start + mid] - med))
+        };
+        (1.4826 * med_r).max(floor)
     } else {
         sig_all
     };
+
     (med, sig_all, sig_left, sig_right)
+}
+
+#[cfg(test)]
+fn robust_half_mads(res: &[f64], floor: f64) -> (f64, f64, f64, f64) {
+    let mut sort_buf = Vec::with_capacity(res.len());
+    let mut dev_buf = Vec::with_capacity(res.len());
+    robust_half_mads_scratch(res, floor, &mut sort_buf, &mut dev_buf)
 }
 
 /// Outlier-immune preliminary Theil-Sen slope estimated on the `[10%, 75%]` price core.
 /// Excluding the bottom 10% (lowball snipes) and top 25% (upper-tail troll dump tabs)
 /// prevents large coordinated attacks from contaminating hedonic residual MAD estimation.
-fn core_trimmed_theil_sen_slope(logs: &[f64], quals: &[f64], max_slope: f64) -> f64 {
+fn core_trimmed_theil_sen_slope_scratch(
+    logs: &[f64],
+    quals: &[f64],
+    max_slope: f64,
+    order: &mut Vec<usize>,
+    slopes: &mut Vec<f64>,
+) -> f64 {
     let n = logs.len();
     if n < 5 || max_slope <= 0.0 {
         return 0.0;
     }
-    let mut order: Vec<usize> = (0..n).collect();
+    order.clear();
+    order.extend(0..n);
     order.sort_by(|&a, &b| logs[a].total_cmp(&logs[b]));
     let lo = (0.10 * (n as f64)) as usize;
     let hi = ((0.75 * (n as f64)) as usize).max(lo + 4).min(n);
     let core = &order[lo..hi];
-    let mut slopes: Vec<f64> = Vec::new();
+    let k = core.len();
+    slopes.clear();
+    slopes.reserve((k * k.saturating_sub(1)) / 2);
     for (a, &ia) in core.iter().enumerate() {
         let qa = quals[ia];
         let ya = logs[ia];
@@ -2550,7 +3082,29 @@ fn core_trimmed_theil_sen_slope(logs: &[f64], quals: &[f64], max_slope: f64) -> 
     if slopes.is_empty() {
         return 0.0;
     }
-    median_f64(&slopes).clamp(0.0, max_slope)
+    median_f64_in_place(slopes).clamp(0.0, max_slope)
+}
+
+#[inline]
+fn median_sorted(sorted: &[f64]) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let mid = sorted.len() / 2;
+    if !sorted.len().is_multiple_of(2) {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    }
+}
+
+#[inline]
+fn median_f64_in_place(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    median_sorted(values)
 }
 
 fn median_f64(values: &[f64]) -> f64 {
@@ -2558,13 +3112,7 @@ fn median_f64(values: &[f64]) -> f64 {
         return 0.0;
     }
     let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mid = sorted.len() / 2;
-    if !sorted.len().is_multiple_of(2) {
-        sorted[mid]
-    } else {
-        0.5 * (sorted[mid - 1] + sorted[mid])
-    }
+    median_f64_in_place(&mut sorted)
 }
 
 /// Symmetric midpoint-interpolated weighted quantile over ascending `(value, weight)` pairs.
@@ -2632,34 +3180,52 @@ fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String 
     {
         return normalize_category_key(cat_str);
     }
-    if let Some(ext_cat) = item
-        .get("extended")
-        .and_then(|e| e.get("category"))
-        .and_then(Value::as_str)
+    if let Some(ext) = item.get("extended")
+        && let Some(ext_cat) = ext.get("category").and_then(Value::as_str)
         && !ext_cat.is_empty()
     {
-        if let Some(sub) = item
-            .get("extended")
-            .and_then(|e| e.get("subcategories"))
+        if let Some(sub) = ext
+            .get("subcategories")
             .and_then(Value::as_array)
             .and_then(|a| a.first())
             .and_then(Value::as_str)
             && !sub.is_empty()
         {
-            return normalize_category_key(&format!("{ext_cat}.{sub}"));
+            let ec = ext_cat.trim();
+            let sc = sub.trim();
+            if ec.eq_ignore_ascii_case("weapon") && sc.eq_ignore_ascii_case("quarterstaff") {
+                return "weapon.warstaff".to_string();
+            }
+            let mut out = String::with_capacity(ec.len() + 1 + sc.len());
+            if ec.is_ascii() && sc.is_ascii() {
+                out.push_str(ec);
+                out.push('.');
+                out.push_str(sc);
+                out.make_ascii_lowercase();
+                return out;
+            }
+            for ch in ec.chars() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            out.push('.');
+            for ch in sc.chars() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            return out;
         }
         return normalize_category_key(ext_cat);
     }
     normalize_category_key(fallback_category)
 }
 
-/// Strips PoE 2 trade2 bracket wiki-link markup: `[Resistances|Fire Resistance]` -> `Fire Resistance`,
-/// `[Physical] Damage` -> `Physical Damage`.
-fn strip_bracket_markup(s: &str) -> String {
-    if !s.contains('[') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
+/// Strips PoE 2 trade2 bracket wiki-link markup into `out`:
+/// `[Resistances|Fire Resistance]` -> `Fire Resistance`, `[Physical] Damage` -> `Physical Damage`.
+fn strip_bracket_markup_into(s: &str, out: &mut String) {
+    out.clear();
     let mut rest = s;
     while let Some(open) = rest.find('[') {
         out.push_str(&rest[..open]);
@@ -2675,7 +3241,41 @@ fn strip_bracket_markup(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+}
+
+/// Zero-heap stack-backed bracket markup stripper for lines <= 256 bytes (output <= input len).
+fn strip_bracket_markup_fast<'a>(
+    s: &'a str,
+    stack: &'a mut [u8; 256],
+    heap: &'a mut String,
+) -> &'a str {
+    if s.len() <= stack.len() {
+        let mut len = 0usize;
+        let mut rest = s;
+        while let Some(open) = rest.find('[') {
+            let head = &rest.as_bytes()[..open];
+            stack[len..len + head.len()].copy_from_slice(head);
+            len += head.len();
+            let after_open = &rest[open + 1..];
+            if let Some(close) = after_open.find(']') {
+                let inside = &after_open[..close];
+                let display = inside.rsplit('|').next().unwrap_or(inside).as_bytes();
+                stack[len..len + display.len()].copy_from_slice(display);
+                len += display.len();
+                rest = &after_open[close + 1..];
+            } else {
+                stack[len] = b'[';
+                len += 1;
+                rest = after_open;
+            }
+        }
+        let tail = rest.as_bytes();
+        stack[len..len + tail.len()].copy_from_slice(tail);
+        len += tail.len();
+        return std::str::from_utf8(&stack[..len]).unwrap_or("");
+    }
+    strip_bracket_markup_into(s, heap);
+    heap.as_str()
 }
 
 /// Case-insensitively strips an ASCII suffix without unchecked UTF-8 byte slicing.
@@ -2689,38 +3289,91 @@ pub(crate) fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a 
     }
 }
 
-/// Strips PoE 2 `Alt+Ctrl+C` advanced roll ranges like `(80-89)`, fixed single-value
-/// annotations like `+3(3)` / `35(35)%`, `(unscalable)` markers, trailing tags like `(implicit)`,
-/// and PoE 2 trade2 bracket markup like `[Resistances|Fire Resistance]`.
-pub(crate) fn clean_mod_line(line: &str) -> String {
-    let owned = strip_bracket_markup(line.trim());
-    let mut s = owned.as_str();
-    loop {
-        let mut stripped_any = false;
-        for tag in [
-            "(implicit)",
-            "(rune)",
-            "(enchant)",
-            "(fractured)",
-            "(crafted)",
-            "(desecrated)",
-            "(augmented)",
-            "(unscalable)",
-        ] {
-            if let Some(prefix) = strip_ascii_suffix_ci(s, tag) {
-                s = prefix.trim_end();
-                stripped_any = true;
+/// Stack-backed zero-heap mirror of `clean_mod_line` for lines <= 256 bytes.
+fn clean_mod_line_fast<'a>(
+    line: &'a str,
+    b_stack: &'a mut [u8; 256],
+    c_stack: &'a mut [u8; 256],
+    bracket_buf: &'a mut String,
+    clean_buf: &'a mut String,
+) -> &'a str {
+    let trimmed = line.trim();
+    let mut s: &str = if trimmed.contains('[') {
+        strip_bracket_markup_fast(trimmed, b_stack, bracket_buf)
+    } else {
+        trimmed
+    };
+    if s.ends_with(')') {
+        loop {
+            let mut stripped_any = false;
+            for tag in [
+                "(implicit)",
+                "(rune)",
+                "(enchant)",
+                "(fractured)",
+                "(crafted)",
+                "(desecrated)",
+                "(augmented)",
+                "(unscalable)",
+            ] {
+                if let Some(prefix) = strip_ascii_suffix_ci(s, tag) {
+                    s = prefix.trim_end();
+                    stripped_any = true;
+                }
+            }
+            if !stripped_any || !s.ends_with(')') {
+                break;
             }
         }
-        if !stripped_any {
-            break;
-        }
+    }
+    if !s.contains('(') {
+        return s.trim();
     }
     // Strip numeric range annotations such as `(80-89)` / `(-10--5)`, fixed single-value
     // annotations such as `+3(3)` / `35(35)%`, and inline `(unscalable)` markers embedded
-    // by Alt+Ctrl+C.
-    let mut out = String::with_capacity(s.len());
+    // by Alt+Ctrl+C. Since output length is always <= `s.len()`, lines <= 256 B stay on stack.
     let bytes = s.as_bytes();
+    if bytes.len() <= c_stack.len() {
+        let mut out_len = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'('
+                && let Some(rel_close) = s[i + 1..].find(')')
+            {
+                let inside = s[i + 1..i + 1 + rel_close].trim();
+                let is_range = !inside.is_empty()
+                    && inside.contains('-')
+                    && inside
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b' '));
+                let is_fixed_num = !inside.is_empty()
+                    && inside.bytes().any(|b| b.is_ascii_digit())
+                    && inside.parse::<f64>().is_ok_and(f64::is_finite);
+                let is_unscalable = inside.eq_ignore_ascii_case("unscalable");
+                if is_range || is_fixed_num || is_unscalable {
+                    let next_i = i + rel_close + 2;
+                    if is_unscalable
+                        && out_len > 0
+                        && c_stack[out_len - 1] == b' '
+                        && s[next_i..].starts_with(' ')
+                    {
+                        out_len -= 1;
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            c_stack[out_len..out_len + ch_len].copy_from_slice(&bytes[i..i + ch_len]);
+            out_len += ch_len;
+            i += ch_len;
+        }
+        return std::str::from_utf8(&c_stack[..out_len])
+            .unwrap_or("")
+            .trim();
+    }
+
+    clean_buf.clear();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'('
@@ -2739,20 +3392,38 @@ pub(crate) fn clean_mod_line(line: &str) -> String {
             if is_range || is_fixed_num || is_unscalable {
                 let next_i = i + rel_close + 2;
                 if is_unscalable
-                    && out.ends_with(' ')
+                    && clean_buf.ends_with(' ')
                     && s[next_i..].starts_with(' ')
                 {
-                    out.pop();
+                    clean_buf.pop();
                 }
                 i = next_i;
                 continue;
             }
         }
         let ch = s[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
+        clean_buf.push(ch);
         i += ch.len_utf8();
     }
-    out.trim().to_string()
+    clean_buf.trim()
+}
+
+/// Strips PoE 2 `Alt+Ctrl+C` advanced roll ranges like `(80-89)`, fixed single-value
+/// annotations like `+3(3)` / `35(35)%`, `(unscalable)` markers, trailing tags like `(implicit)`,
+/// and PoE 2 trade2 bracket markup like `[Resistances|Fire Resistance]`.
+pub(crate) fn clean_mod_line(line: &str) -> String {
+    let mut b_stack = [0u8; 256];
+    let mut c_stack = [0u8; 256];
+    let mut bracket_buf = String::new();
+    let mut clean_buf = String::new();
+    clean_mod_line_fast(
+        line,
+        &mut b_stack,
+        &mut c_stack,
+        &mut bracket_buf,
+        &mut clean_buf,
+    )
+    .to_string()
 }
 
 pub(crate) fn parse_leading_number(s: &str) -> Option<f64> {
@@ -2852,45 +3523,83 @@ fn is_jewel_socket_json(sock: &Value) -> bool {
     is_jewel_type || is_jewel_attr || is_jewel_colour
 }
 
-/// Returns `true` for PoE 2 `Bonded:` and `Grants Skill:` mod lines (case-insensitive after
-/// stripping Trade2 bracket markup and trailing tags).
-pub(crate) fn is_ignored_special_mod(raw_line: &str) -> bool {
-    let cleaned = clean_mod_line(raw_line);
-    let low = cleaned.to_lowercase();
-    low.starts_with("bonded:") || low.starts_with("grants skill:")
+#[inline]
+fn is_ignored_clean_mod(cleaned: &str) -> bool {
+    starts_with_ascii_ci(cleaned, "bonded:") || starts_with_ascii_ci(cleaned, "grants skill:")
 }
 
-/// Extracts and accumulates normalized PoE 2 modifier contributions into `feat`.
-/// Shared identically by `ItemFeatures::from_clipboard`, `ItemFeatures::from_trade_json`,
-/// and Python `tests/validate_pricing.py::extract_features_from_trade_item`.
-fn accumulate_mod_line(
-    feat: &mut ItemFeatures,
-    raw_line: &str,
-    mod_spirit: &mut f64,
-    mod_es: &mut f64,
-) {
-    let cleaned = clean_mod_line(raw_line);
-    if cleaned.is_empty() {
-        return;
+/// Returns `true` for PoE 2 `Bonded:` and `Grants Skill:` mod lines (case-insensitive after
+/// stripping Trade2 bracket markup and trailing tags).
+#[allow(dead_code)]
+pub(crate) fn is_ignored_special_mod(raw_line: &str) -> bool {
+    let trimmed = raw_line.trim();
+    if !trimmed.contains('[') && !trimmed.contains('(') {
+        return is_ignored_clean_mod(trimmed);
     }
-    let low = cleaned.to_lowercase();
-    if low.starts_with("bonded:") || low.starts_with("grants skill:") {
-        return;
-    }
-    let Some(val) = first_signed_number(&cleaned) else {
-        return;
-    };
-    let downside = is_downside_mod(&low);
-    let signed = if downside { -val.abs() } else { val };
-    let is_non_player_target = low.contains("minion")
+    let mut b_stack = [0u8; 256];
+    let mut c_stack = [0u8; 256];
+    let mut b_buf = String::new();
+    let mut c_buf = String::new();
+    let cleaned = clean_mod_line_fast(trimmed, &mut b_stack, &mut c_stack, &mut b_buf, &mut c_buf);
+    is_ignored_clean_mod(cleaned)
+}
+
+#[inline]
+fn is_non_player_target_mod(low: &str) -> bool {
+    low.contains("minion")
         || low.contains("allies")
         || low.contains("ally")
         || low.contains("totem")
         || low.contains("enemy")
-        || low.contains("enemies");
+        || low.contains("enemies")
+}
+
+/// Extracts and accumulates normalized PoE 2 modifier contributions into `feat` from an
+/// already-cleaned mod line with zero heap allocations for ASCII lines <= 256 bytes.
+fn accumulate_mod_line_clean(
+    feat: &mut ItemFeatures,
+    cleaned: &str,
+    mod_spirit: &mut f64,
+    mod_es: &mut f64,
+    low_buf: &mut String,
+) {
+    if cleaned.is_empty() || is_ignored_clean_mod(cleaned) {
+        return;
+    }
+    let Some(val) = first_signed_number(cleaned) else {
+        return;
+    };
+
+    let mut stack_low = [0u8; 256];
+    let low: &str = if cleaned.is_ascii() && cleaned.len() <= stack_low.len() {
+        let bytes = cleaned.as_bytes();
+        let len = bytes.len();
+        for i in 0..len {
+            stack_low[i] = bytes[i].to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack_low[..len]).unwrap_or("")
+    } else {
+        low_buf.clear();
+        for ch in cleaned.chars() {
+            if ch.is_ascii() {
+                low_buf.push(ch.to_ascii_lowercase());
+            } else {
+                for lc in ch.to_lowercase() {
+                    low_buf.push(lc);
+                }
+            }
+        }
+        low_buf.as_str()
+    };
+
+    let downside = is_downside_mod(low);
+    let signed = if downside { -val.abs() } else { val };
 
     // Movement speed
-    if low.contains("movement speed") && !low.contains("penalty") && !is_non_player_target {
+    if low.contains("movement speed")
+        && !low.contains("penalty")
+        && !is_non_player_target_mod(low)
+    {
         feat.move_speed += signed;
         return;
     }
@@ -2903,23 +3612,34 @@ fn accumulate_mod_line(
         return;
     }
 
-    // Maximum Life / Mana / flat Energy Shield (Amulets, Rings, Jewels)
-    if low.contains("to maximum life") && !is_non_player_target && !low.contains("leech") {
-        feat.life += signed;
-        return;
-    }
-    if low.contains("to maximum mana") && !is_non_player_target && !low.contains("leech") {
-        feat.mana += signed;
-        return;
-    }
-    if low.contains("to maximum energy shield") && !is_non_player_target && !low.contains("leech") {
-        *mod_es += signed;
-        return;
+    // Maximum Life / Mana / flat Energy Shield (Amulets, Rings, Jewels) — guarded by single scan.
+    if low.contains("to maximum ") {
+        if low.contains("to maximum life")
+            && !is_non_player_target_mod(low)
+            && !low.contains("leech")
+        {
+            feat.life += signed;
+            return;
+        }
+        if low.contains("to maximum mana")
+            && !is_non_player_target_mod(low)
+            && !low.contains("leech")
+        {
+            feat.mana += signed;
+            return;
+        }
+        if low.contains("to maximum energy shield")
+            && !is_non_player_target_mod(low)
+            && !low.contains("leech")
+        {
+            *mod_es += signed;
+            return;
+        }
     }
 
     // Spirit
     if low.contains("to spirit")
-        && !is_non_player_target
+        && !is_non_player_target_mod(low)
         && !low.contains("reservation")
         && !low.contains("efficiency")
     {
@@ -2931,7 +3651,7 @@ fn accumulate_mod_line(
     if low.contains("resistance")
         && !low.contains("maximum")
         && !low.contains("penetrates")
-        && !is_non_player_target
+        && !is_non_player_target_mod(low)
     {
         let mut matched_res = false;
         if low.contains("all elemental resistances") {
@@ -2957,26 +3677,28 @@ fn accumulate_mod_line(
         }
     }
 
-    // Attack / Cast / Skill speed
-    if (low.contains("attack speed")
-        || low.contains("cast speed")
-        || low.contains("skill speed"))
-        && !is_non_player_target
+    // Attack / Cast / Skill speed — guarded by single `" speed"` check.
+    if low.contains(" speed")
+        && (low.contains("attack speed")
+            || low.contains("cast speed")
+            || low.contains("skill speed"))
+        && !is_non_player_target_mod(low)
     {
         feat.attack_cast_speed += signed;
         return;
     }
 
-    // Critical hit / strike / spell chance & damage bonus (matches Python scaling identically!)
-    if (low.contains("critical hit chance")
-        || low.contains("critical strike chance")
-        || low.contains("critical spell chance")
-        || low.contains("critical damage bonus")
-        || low.contains("critical spell damage bonus")
-        || low.contains("critical strike multiplier"))
+    // Critical hit / strike / spell chance & damage bonus — guarded by single `"critical "` check.
+    if low.contains("critical ")
+        && (low.contains("critical hit chance")
+            || low.contains("critical strike chance")
+            || low.contains("critical spell chance")
+            || low.contains("critical damage bonus")
+            || low.contains("critical spell damage bonus")
+            || low.contains("critical strike multiplier"))
         && !low.contains("taken")
         && !low.contains("against you")
-        && !is_non_player_target
+        && !is_non_player_target_mod(low)
     {
         if !downside {
             if low.contains("to critical hit chance")
@@ -2991,8 +3713,8 @@ fn accumulate_mod_line(
         return;
     }
 
-    // Attributes
-    if !low.contains("requirement") && !is_non_player_target {
+    // Attributes — all attribute mods contain `"to "`, avoiding 8 scans on non-attribute lines.
+    if low.contains("to ") && !low.contains("requirement") && !is_non_player_target_mod(low) {
         if low.contains("to all attributes") {
             feat.total_attrs += signed * 3.0;
             return;
@@ -3003,7 +3725,7 @@ fn accumulate_mod_line(
             || low.contains("and dexterity");
         let has_int = low.contains("to intelligence") || low.contains("and intelligence");
         let attr_hits = usize::from(has_str) + usize::from(has_dex) + usize::from(has_int);
-        if attr_hits > 0 && low.contains("to ") {
+        if attr_hits > 0 {
             feat.total_attrs += signed * (attr_hits as f64);
             return;
         }
@@ -4196,5 +4918,86 @@ Erhöhte Rüstung
         let feat = ItemFeatures::from_clipboard(german_clip);
         assert_eq!(feat.armour, 420.0);
         assert_eq!(feat.life, 85.0);
+    }
+
+    #[test]
+    fn estimate_offline_price_orders_bands_preserves_divine_equivariance_and_guards_categories() {
+        let boots_good = ItemFeatures::from_clipboard(
+            "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Expert Silk Slippers
+--------
+Energy Shield: 210 (augmented)
+--------
+Item Level: 82
+--------
+35% increased Movement Speed
++110 to maximum Life
++42% to Fire Resistance
++38% to Cold Resistance
++25% to Chaos Resistance
+",
+        );
+        let boots_weak = ItemFeatures::from_clipboard(
+            "\
+Item Class: Boots
+Rarity: Rare
+Mud Treads
+Straw Sandals
+--------
+Energy Shield: 12
+--------
+Item Level: 12
+--------
++12 to maximum Life
+",
+        );
+
+        let r100 = CurrencyRates {
+            divine_ex: 100.0,
+            chaos_ex: 3.0,
+        };
+        let r250 = CurrencyRates {
+            divine_ex: 250.0,
+            chaos_ex: 7.5,
+        };
+
+        let est_good = estimate_offline_price(&boots_good, &r100)
+            .expect("rare boots must produce an offline estimate");
+        let est_weak = estimate_offline_price(&boots_weak, &r100)
+            .expect("weak rare boots must produce an offline estimate");
+        assert!(est_good.quick_sell_ex > 0.0);
+        assert!(est_good.quick_sell_ex <= est_good.fair_ex);
+        assert!(est_good.fair_ex <= est_good.patient_ex);
+        assert_eq!(est_good.confidence, "LOW");
+        assert!((20..=42).contains(&est_good.confidence_pct));
+        assert!(
+            est_good.fair_ex > est_weak.fair_ex * 2.0,
+            "endgame boots ({}) should outprice low campaign boots ({})",
+            est_good.fair_ex,
+            est_weak.fair_ex
+        );
+
+        // Exact Divine equivariance: scaling divine_ex by 2.5x scales all bands by 2.5x
+        let est_250 = estimate_offline_price(&boots_good, &r250).unwrap();
+        assert!(((est_250.fair_ex / est_good.fair_ex) - 2.5).abs() < 1e-6);
+        assert!(((est_250.quick_sell_ex / est_good.quick_sell_ex) - 2.5).abs() < 1e-6);
+        assert!(((est_250.patient_ex / est_good.patient_ex) - 2.5).abs() < 1e-6);
+
+        // Strict guards: never fabricate offline Rare prices for Uniques, Flasks, or non-gear
+        let mut uniq = boots_good.clone();
+        uniq.is_unique = true;
+        assert!(estimate_offline_price(&uniq, &r100).is_none());
+
+        let flask = ItemFeatures {
+            category: "flask".to_string(),
+            ..Default::default()
+        };
+        assert!(estimate_offline_price(&flask, &r100).is_none());
+
+        let empty = ItemFeatures::default();
+        assert!(estimate_offline_price(&empty, &r100).is_none());
     }
 }
