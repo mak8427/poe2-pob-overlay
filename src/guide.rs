@@ -560,14 +560,12 @@ fn parse_allowed_url(url: &str) -> Option<ParsedAllowedUrl> {
         if !path.starts_with('/') {
             return None;
         }
+        let is_ninja = matches!(host.as_str(), "poe.ninja" | "poe2.ninja");
         for seg in path.split('/').skip(1) {
-            if seg.is_empty()
-                || seg == "."
-                || seg == ".."
-                || !seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
-            {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+            if !is_safe_path_segment(seg, is_ninja) {
                 return None;
             }
         }
@@ -577,6 +575,33 @@ fn parse_allowed_url(url: &str) -> Option<ParsedAllowedUrl> {
         host,
         path: path.to_string(),
     })
+}
+
+fn is_safe_path_segment(seg: &str, allow_safe_percent_encoding: bool) -> bool {
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            i += 1;
+        } else if allow_safe_percent_encoding
+            && b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = &seg[i + 1..i + 3];
+            let decoded = u8::from_str_radix(hex, 16).unwrap_or(0);
+            // Reject encoded path traversal / separators / control chars (`.`, `/`, `\`, <= 0x1F, 0x7F)
+            if decoded <= 0x1F || decoded == 0x7F || matches!(decoded, b'.' | b'/' | b'\\') {
+                return false;
+            }
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -791,21 +816,17 @@ where
         } else if let Some((provider, raw_url)) = resolve_pob_site_raw_url_parsed(&parsed_url) {
             http_fetch(&raw_url)
                 .and_then(|(code, body)| parse_pob_site_response(src, &provider, code, &body))
+        } else if let Some(char_ref) = parse_poe_ninja_character_url(&parsed_url) {
+            fetch_poe_ninja_character_with(&char_ref, src, &mut http_fetch)
         } else if parsed_url.host == "mobalytics.gg" {
             let safe_url = format!("https://mobalytics.gg{}", parsed_url.path);
             http_fetch(&safe_url).and_then(|(code, body)| {
                 if code == 200 {
                     try_parse_mobalytics_html(&body, src)
                         .map(FetchedGuide::Parsed)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "Mobalytics page could not be parsed directly. Click 'Download Build File' (.build) or Export PoB on Mobalytics and set guide_source to that file/code."
-                            )
-                        })
+                        .ok_or_else(|| anyhow!(MOBALYTICS_BLOCKED_ERR))
                 } else {
-                    Err(anyhow!(
-                        "Mobalytics returned HTTP {code} (protected page). On Mobalytics, click 'Download Build File' (.build) or export a PoB code and point guide_source to it."
-                    ))
+                    Err(anyhow!(MOBALYTICS_BLOCKED_ERR))
                 }
             })
         } else {
@@ -967,10 +988,196 @@ fn resolve_pob_site_raw_url(url: &str) -> Option<(String, String)> {
     resolve_pob_site_raw_url_parsed(&parsed)
 }
 
+const MOBALYTICS_BLOCKED_ERR: &str = "Mobalytics blocked direct fetch — export your build as PoB/pobb.in or download the .build folder and paste the link/path here.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PoeNinjaCharacterRef {
+    league: String,
+    account: String,
+    character: String,
+}
+
+fn parse_poe_ninja_character_url(u: &ParsedAllowedUrl) -> Option<PoeNinjaCharacterRef> {
+    if !matches!(u.host.as_str(), "poe.ninja" | "poe2.ninja") {
+        return None;
+    }
+    let segs: Vec<&str> = u.path.split('/').filter(|s| !s.is_empty()).collect();
+    let tail = match segs.as_slice() {
+        ["poe2", "builds", league, "character", account, character, ..] => {
+            (*league, *account, *character)
+        }
+        ["builds", league, "character", account, character, ..] if u.host == "poe2.ninja" => {
+            (*league, *account, *character)
+        }
+        _ => return None,
+    };
+    if tail.0.is_empty() || tail.1.is_empty() || tail.2.is_empty() {
+        return None;
+    }
+    Some(PoeNinjaCharacterRef {
+        league: tail.0.to_string(),
+        account: tail.1.to_string(),
+        character: tail.2.to_string(),
+    })
+}
+
+fn url_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Preserve existing valid %XX escapes from the user URL instead of double-encoding them.
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push_str(&s[i..i + 3]);
+            i += 3;
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let _ = write!(out, "%{b:02X}");
+            i += 1;
+        }
+    }
+    out
+}
+
+fn extract_poe_ninja_snapshot_name(html: &str) -> Option<String> {
+    let decoded = if html.contains("&quot;") {
+        Cow::Owned(html.replace("&quot;", "\""))
+    } else {
+        Cow::Borrowed(html)
+    };
+    for needle in ["\"snapshotName\":[0,\"", "\"snapshotName\":\""] {
+        if let Some((_, rest)) = decoded.split_once(needle)
+            && let Some((val, _)) = rest.split_once('"')
+        {
+            let trimmed = val.trim();
+            if is_safe_id(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_poe_ninja_embedded_pob_id(html: &str) -> Option<String> {
+    for needle in ["/poe2/pob/raw/", "/poe2/pob/"] {
+        let mut cursor = html;
+        while let Some((_, rest)) = cursor.split_once(needle) {
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if id.len() >= 4
+                && is_safe_id(&id)
+                && !matches!(id.as_str(), "raw" | "api" | "overview" | "upload")
+            {
+                return Some(id);
+            }
+            cursor = rest;
+        }
+    }
+    None
+}
+
+fn fetch_poe_ninja_character_with<H>(
+    char_ref: &PoeNinjaCharacterRef,
+    orig_url: &str,
+    http_fetch: &mut H,
+) -> Result<FetchedGuide>
+where
+    H: FnMut(&str) -> Result<(u16, String)>,
+{
+    let char_page_url = format!(
+        "https://poe.ninja/poe2/builds/{}/character/{}/{}",
+        char_ref.league, char_ref.account, char_ref.character
+    );
+    let mut snapshot_name: Option<String> = None;
+
+    if let Ok((page_code, html)) = http_fetch(&char_page_url) {
+        if page_code == 200
+            && let Some(pob_id) = extract_poe_ninja_embedded_pob_id(&html)
+        {
+            let raw_url = format!("https://poe.ninja/poe2/pob/raw/{pob_id}");
+            if let Ok((pob_code, pob_body)) = http_fetch(&raw_url)
+                && let Ok(parsed) =
+                    parse_pob_site_response(orig_url, "poe.ninja", pob_code, &pob_body)
+            {
+                return Ok(parsed);
+            }
+        }
+        snapshot_name = extract_poe_ninja_snapshot_name(&html);
+    }
+
+    if snapshot_name.is_none() {
+        let league_page_url = format!("https://poe.ninja/poe2/builds/{}", char_ref.league);
+        if let Ok((code, html)) = http_fetch(&league_page_url)
+            && code == 200
+        {
+            snapshot_name = extract_poe_ninja_snapshot_name(&html);
+        }
+    }
+
+    let mut candidate_overviews = Vec::with_capacity(2);
+    if let Some(sn) = snapshot_name {
+        candidate_overviews.push(sn);
+    }
+    if !candidate_overviews
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(&char_ref.league))
+    {
+        candidate_overviews.push(char_ref.league.clone());
+    }
+
+    let enc_account = url_encode_query_value(&char_ref.account);
+    let enc_char = url_encode_query_value(&char_ref.character);
+    let mut last_err = String::new();
+    for overview in candidate_overviews {
+        let enc_overview = url_encode_query_value(&overview);
+        let raw_url = format!(
+            "https://poe.ninja/poe2/pob/raw/overview/code?account={enc_account}&name={enc_char}&overview={enc_overview}"
+        );
+        match http_fetch(&raw_url) {
+            Ok((code, body)) => {
+                match parse_pob_site_response(orig_url, "poe.ninja", code, &body) {
+                    Ok(fetched) => return Ok(fetched),
+                    Err(e) => last_err = format!("HTTP {code} ({e})"),
+                }
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+
+    Err(anyhow!(
+        "Could not fetch PoB export for poe.ninja character '{}' in '{}' ({last_err}). Open the character on poe.ninja, click 'Copy PoB code', and paste the code or /pob/ link here.",
+        char_ref.character,
+        char_ref.league
+    ))
+}
+
 fn is_generic_planner_slug(id: &str) -> bool {
     matches!(
         id.to_lowercase().as_str(),
-        "create" | "build" | "builds" | "new" | "guides" | "poe2" | "planner" | "import"
+        "create"
+            | "build"
+            | "builds"
+            | "community"
+            | "community-builds"
+            | "new"
+            | "guides"
+            | "poe2"
+            | "planner"
+            | "import"
+            | "search"
+            | "browse"
+            | "my-builds"
+            | "profile"
+            | "profiles"
     )
 }
 
@@ -1154,15 +1361,71 @@ fn infer_stage_level_range(name: &str, idx: usize, total: usize) -> (i64, i64) {
     if let Some(range) = parse_explicit_level_range(&low) {
         return range;
     }
-    if low.contains("endgame") || low.contains("t15") || low.contains("pinnacle") {
+    // Check multi-act ranges (e.g. "Act 1-3 Campaign") before single-act labels.
+    if low.contains("act 1-3")
+        || low.contains("acts 1-3")
+        || low.contains("act 1 - 3")
+        || low.contains("act 1 to 3")
+    {
+        return (1, 42);
+    }
+    if low.contains("act 4-6") || low.contains("acts 4-6") || low.contains("act 4 - 6") {
+        return (43, 64);
+    }
+    // Distinct non-overlapping Act & Endgame progression bands (aligned with poe2_build_stage_rank_and_levels).
+    if low.contains("act 1") || low.contains("act1") {
+        return (1, 15);
+    }
+    if low.contains("act 2") || low.contains("act2") {
+        return (16, 28);
+    }
+    if low.contains("act 3") || low.contains("act3") {
+        return (29, 42);
+    }
+    if low.contains("act 4") || low.contains("act4") {
+        return (43, 52);
+    }
+    if low.contains("act 5") || low.contains("act5") {
+        return (53, 58);
+    }
+    if low.contains("act 6") || low.contains("act6") || low.contains("cruel") {
+        return (59, 64);
+    }
+    if low.contains("early endgame")
+        || low.contains("starter endgame")
+        || low.contains("pre endgame")
+        || low.contains("pre-endgame")
+        || low.contains("white map")
+        || low.contains("early map")
+    {
+        return (65, 74);
+    }
+    if low.contains("pinnacle")
+        || low.contains("uber")
+        || low.contains("high budget")
+        || low.contains("min-max")
+        || low.contains("minmax")
+    {
+        return (91, 100);
+    }
+    if low.contains("midgame")
+        || low.contains("mid-game")
+        || low.contains("mid endgame")
+        || low.contains("mid-endgame")
+        || low.contains("mid budget")
+        || low.contains("yellow map")
+        || has_word(&low, "mid")
+    {
+        return (83, 90);
+    }
+    if low.contains("endgame") || low.contains("t15") || low.contains("t16") {
         return (65, 100);
     }
-    if low.contains("campaign")
-        || low.contains("swap")
-        || low.contains("act")
-        || low.contains("cruel")
-    {
+    if low.contains("campaign") {
         return (22, 64);
+    }
+    if low.contains("swap") {
+        return (75, 82);
     }
     if idx == 0 && total > 1 {
         return (1, 21);
@@ -1205,44 +1468,118 @@ pub fn normalize_pob_slot(slot: &str) -> String {
 
 fn humanize_maxroll_stat_key(key: &str) -> Option<&'static str> {
     let k = key.to_lowercase();
+    // Skip enemy/penetration/break/recovery noise before matching player stats.
+    if k.contains("penetration")
+        || k.contains("broken_armour")
+        || k.contains("armour_break")
+        || k.contains("block_recovery")
+        || k.contains("stun_recovery")
+    {
+        return None;
+    }
+
+    // Check Armour-applies-to-Elemental BEFORE generic Armour / physical_damage_reduction_rating!
+    if (k.contains("physical_damage_reduction_rating") || k.contains("armour"))
+        && (k.contains("elemental") || k.contains("fire_cold_lightning"))
+    {
+        return Some("Armour applies to Ele");
+    }
+
+    // Specific +Skill Levels before generic +Skill Levels or damage categories.
+    if k.contains("melee_skill") && (k.contains("level") || k.contains("gem")) {
+        return Some("+Melee Skill Levels");
+    }
+    if (k.contains("spell_skill") || (k.contains("spell") && (k.contains("skill_level") || k.contains("gem_level"))))
+        && !k.contains("triggered")
+    {
+        return Some("+Spell Skill Levels");
+    }
+    if k.contains("minion_skill")
+        || (k.contains("minion") && (k.contains("skill_level") || k.contains("gem_level")))
+    {
+        return Some("+Minion Skill Levels");
+    }
+    if k.contains("projectile_skill")
+        || (k.contains("projectile") && (k.contains("skill_level") || k.contains("gem_level")))
+    {
+        return Some("+Projectile Skill Levels");
+    }
+    if k.contains("skill_level") || k.contains("gem_level") || k.contains("melee_skill") {
+        return Some("+Skill Levels");
+    }
+
+    // Leech & recoup before physical_damage (e.g. base_life_leech_from_physical_attack_damage_permyriad).
+    if k.contains("life_leech") || (k.contains("leech") && k.contains("life")) {
+        return Some("Life Leech");
+    }
+    if k.contains("mana_leech") || (k.contains("leech") && k.contains("mana")) {
+        return Some("Mana Leech");
+    }
+    if k.contains("recoup") {
+        return Some("Recoup");
+    }
+
     if k.contains("maximum_life") || k == "base_life" {
         Some("Maximum Life")
-    } else if k.contains("physical_damage_reduction_rating")
-        || (k.contains("armour") && !k.contains("elemental"))
-    {
+    } else if k.contains("maximum_mana") || k == "base_mana" {
+        Some("Maximum Mana")
+    } else if k.contains("physical_damage_reduction_rating") || k.contains("armour") {
         Some("Armour")
-    } else if k.contains("armour") && k.contains("elemental") {
-        Some("Armour applies to Ele")
     } else if k.contains("block") {
         Some("Block Chance")
+    } else if k.contains("deflect") {
+        Some("Deflection")
     } else if k.contains("movement_velocity") || k.contains("movement_speed") {
         Some("Movement Speed")
-    } else if k.contains("fire_damage_resistance") {
-        Some("Fire Resistance")
-    } else if k.contains("cold_damage_resistance") {
-        Some("Cold Resistance")
-    } else if k.contains("lightning_damage_resistance") {
-        Some("Lightning Resistance")
-    } else if k.contains("chaos_damage_resistance") {
-        Some("Chaos Resistance")
     } else if k.contains("all_elemental_resistances") || k.contains("resist_all_elements") {
         Some("Elemental Resistances")
+    } else if k.contains("fire_damage_resistance") || k.contains("fire_resistance") {
+        Some("Fire Resistance")
+    } else if k.contains("cold_damage_resistance") || k.contains("cold_resistance") {
+        Some("Cold Resistance")
+    } else if k.contains("lightning_damage_resistance") || k.contains("lightning_resistance") {
+        Some("Lightning Resistance")
+    } else if k.contains("chaos_damage_resistance") || k.contains("chaos_resistance") {
+        Some("Chaos Resistance")
     } else if k.contains("spirit") {
         Some("Spirit")
+    } else if k.contains("charm_slot") {
+        Some("Charm Slots")
     } else if k.contains("energy_shield") {
         Some("Energy Shield")
     } else if k.contains("evasion") {
         Some("Evasion")
-    } else if k.contains("attack_speed") {
+    } else if k.contains("attack_speed") || k.contains("skill_speed") {
         Some("Attack Speed")
     } else if k.contains("cast_speed") {
         Some("Cast Speed")
-    } else if k.contains("critical_strike_chance") {
+    } else if k.contains("cooldown_recovery") || k.contains("cooldown_speed") {
+        Some("Cooldown Recovery")
+    } else if k.contains("projectile_speed") {
+        Some("Projectile Speed")
+    } else if k.contains("critical_strike_chance")
+        || k.contains("critical_hit_chance")
+        || k.contains("critical_chance")
+    {
         Some("Critical Chance")
     } else if k.contains("critical_strike_multiplier") || k.contains("critical_damage") {
         Some("Critical Damage")
     } else if k.contains("accuracy") {
         Some("Accuracy")
+    } else if k.contains("minion") && k.contains("damage") {
+        Some("Minion Damage")
+    } else if k.contains("spell_damage") {
+        Some("Spell Damage")
+    } else if k.contains("damage_over_time")
+        || k.contains("bleed_damage")
+        || k.contains("bleeding_damage")
+        || k.contains("poison_damage")
+        || k.contains("ignite_damage")
+        || k.contains("ailment_damage")
+    {
+        Some("Damage over Time")
+    } else if k.contains("to_gain_as_") || k.contains("gain_as_extra") {
+        Some("Gain Extra Damage")
     } else if k.contains("physical_damage") {
         Some("Physical Damage")
     } else if k.contains("fire_damage")
@@ -1251,23 +1588,19 @@ fn humanize_maxroll_stat_key(key: &str) -> Option<&'static str> {
         || k.contains("elemental_damage")
     {
         Some("Elemental Damage")
-    } else if k.contains("skill_level") || k.contains("gem_level") || k.contains("melee_skill") {
-        Some("+Skill Levels")
+    } else if k.contains("all_attributes") {
+        Some("All Attributes")
     } else if k.contains("strength") {
         Some("Strength")
     } else if k.contains("dexterity") {
         Some("Dexterity")
     } else if k.contains("intelligence") {
         Some("Intelligence")
-    } else if k.contains("all_attributes") {
-        Some("All Attributes")
     } else if k.contains("light_radius") {
         Some("Light Radius")
     } else if k.contains("life_regeneration") || k.contains("life_regen") {
         Some("Life Regen")
-    } else if k.contains("life_leech") {
-        Some("Life Leech")
-    } else if k.contains("mana_regeneration") {
+    } else if k.contains("mana_regeneration") || k.contains("mana_regen") {
         Some("Mana Regen")
     } else if k.contains("item_found_rarity") || k.contains("rarity") {
         Some("Item Rarity")
@@ -1287,6 +1620,14 @@ fn has_word(text: &str, word: &str) -> bool {
         .any(|tok| tok == word)
 }
 
+fn is_minion_mod_line(m: &str) -> bool {
+    m.starts_with("minions ")
+        || m.contains("minions have ")
+        || m.contains("minions gain ")
+        || m.contains("minions deal ")
+        || m.contains("minions take ")
+}
+
 fn is_enemy_or_penetration_res_line(m: &str) -> bool {
     m.contains("penetrates")
         || m.contains("penetrate ")
@@ -1294,6 +1635,7 @@ fn is_enemy_or_penetration_res_line(m: &str) -> bool {
         || (m.contains("enemies ") && m.contains("resistance"))
         || (m.contains("enemy ") && m.contains("resistance"))
         || (m.contains("ignore ") && m.contains("resistance"))
+        || is_minion_mod_line(m)
 }
 
 const RES_FIRE: u8 = 1 << 0;
@@ -1402,6 +1744,42 @@ fn line_is_stun_mod(m: &str) -> bool {
         && !m.contains("block recovery")
 }
 
+fn line_is_skill_level_mod(m: &str) -> bool {
+    m.contains("level of all")
+        || (m.contains("to level of") && (m.contains("skill") || m.contains("gem")))
+}
+
+fn classify_skill_level_tag(m: &str) -> &'static str {
+    if m.contains("melee") {
+        "+Melee Skill Levels"
+    } else if m.contains("spell") {
+        "+Spell Skill Levels"
+    } else if m.contains("minion") {
+        "+Minion Skill Levels"
+    } else if m.contains("projectile") {
+        "+Projectile Skill Levels"
+    } else {
+        "+Skill Levels"
+    }
+}
+
+fn line_is_dot_damage_mod(m: &str) -> bool {
+    m.contains("damage over time")
+        || (m.contains("bleed") && m.contains("damage"))
+        || (m.contains("bleeding") && m.contains("damage"))
+        || (m.contains("poison") && m.contains("damage"))
+        || (m.contains("ignite") && m.contains("damage"))
+        || (m.contains("magnitude of")
+            && (m.contains("bleed")
+                || m.contains("poison")
+                || m.contains("ignite")
+                || m.contains("ailment")))
+}
+
+fn line_is_gain_extra_damage_mod(m: &str) -> bool {
+    m.contains("gain ") && m.contains("as extra ") && m.contains("damage")
+}
+
 fn humanize_pob_mod_lower_stack(m: &str) -> ([&'static str; 4], usize) {
     if m.is_empty() || m.starts_with('-') || m.starts_with('{') {
         return ([""; 4], 0);
@@ -1420,6 +1798,15 @@ fn humanize_pob_mod_lower_stack(m: &str) -> ([&'static str; 4], usize) {
         return ([""; 4], 0);
     }
 
+    // Minion-scoped lines (e.g. "Minions have +20% to all Elemental Resistances") must NEVER
+    // pollute player resistances or defenses; map offensive minion lines to Minion Damage.
+    if is_minion_mod_line(m) {
+        if m.contains("damage") || m.contains("attack and cast speed") || m.contains("attack speed") {
+            return (["Minion Damage", "", "", ""], 1);
+        }
+        return ([""; 4], 0);
+    }
+
     let res_mask = extract_resist_mask(m);
     if res_mask != 0 {
         return resist_mask_to_stack(res_mask);
@@ -1428,34 +1815,58 @@ fn humanize_pob_mod_lower_stack(m: &str) -> ([&'static str; 4], usize) {
         return ([""; 4], 0);
     }
 
-    let tag = if m.contains("maximum life") {
+    let tag = if line_is_skill_level_mod(m) {
+        Some(classify_skill_level_tag(m))
+    } else if m.contains("maximum life") {
         Some("Maximum Life")
+    } else if m.contains("maximum mana") {
+        Some("Maximum Mana")
     } else if line_is_armour_mod(m) && m.contains("elemental") {
         Some("Armour applies to Ele")
     } else if line_is_armour_mod(m) {
         Some("Armour")
     } else if line_is_block_chance_mod(m) {
         Some("Block Chance")
+    } else if m.contains("deflect") {
+        Some("Deflection")
     } else if m.contains("movement speed") {
         Some("Movement Speed")
     } else if m.contains("spirit") {
         Some("Spirit")
+    } else if m.contains("charm slot") {
+        Some("Charm Slots")
     } else if m.contains("energy shield") {
         Some("Energy Shield")
     } else if m.contains("evasion") {
         Some("Evasion")
-    } else if m.contains("attack speed") {
+    } else if m.contains("attack speed") || m.contains("skill speed") {
         Some("Attack Speed")
     } else if m.contains("cast speed") {
         Some("Cast Speed")
+    } else if m.contains("cooldown recovery") {
+        Some("Cooldown Recovery")
+    } else if m.contains("projectile speed") {
+        Some("Projectile Speed")
     } else if line_is_crit_damage_mod(m) {
         Some("Critical Damage")
     } else if line_is_crit_chance_mod(m) {
         Some("Critical Chance")
     } else if m.contains("accuracy") {
         Some("Accuracy")
-    } else if m.contains("level of all") {
-        Some("+Skill Levels")
+    } else if m.contains("recoup") {
+        Some("Recoup")
+    } else if m.contains("leech") && m.contains("life") {
+        Some("Life Leech")
+    } else if m.contains("leech") && m.contains("mana") {
+        Some("Mana Leech")
+    } else if m.contains("spell damage") {
+        Some("Spell Damage")
+    } else if m.contains("minion") && m.contains("damage") {
+        Some("Minion Damage")
+    } else if line_is_dot_damage_mod(m) {
+        Some("Damage over Time")
+    } else if line_is_gain_extra_damage_mod(m) {
+        Some("Gain Extra Damage")
     } else if m.contains("physical damage") {
         Some("Physical Damage")
     } else if m.contains("fire damage")
@@ -1474,11 +1885,9 @@ fn humanize_pob_mod_lower_stack(m: &str) -> ([&'static str; 4], usize) {
         Some("Intelligence")
     } else if m.contains("light radius") {
         Some("Light Radius")
-    } else if m.contains("regenerate") && m.contains("life") {
+    } else if (m.contains("regenerate") || m.contains("life regeneration")) && m.contains("life") {
         Some("Life Regen")
-    } else if m.contains("leech") && m.contains("life") {
-        Some("Life Leech")
-    } else if m.contains("mana regeneration") {
+    } else if m.contains("mana regeneration") || (m.contains("regenerate") && m.contains("mana")) {
         Some("Mana Regen")
     } else if m.contains("rarity of items") {
         Some("Item Rarity")
@@ -1508,27 +1917,251 @@ fn humanize_pob_mod_lines(line: &str) -> Vec<&'static str> {
     arr[..len].to_vec()
 }
 
-fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<ParsedGuide> {
-    let planner_id = extract_maxroll_planner_id(parsed_url)?;
-    let api_url = format!("https://planners.maxroll.gg/profiles/poe2/{planner_id}");
-    let (code, body) = http_get(&api_url, &[])?;
-    if code != 200 {
-        return Err(anyhow!(
-            "Failed to fetch Maxroll planner {planner_id} (HTTP {code})"
-        ));
+fn push_unique_affix(dst: &mut Vec<String>, label: &str) {
+    if !dst.iter().any(|x| x == label) {
+        dst.push(label.to_string());
     }
-    let outer: Value = serde_json::from_str(&body)?;
+}
+
+fn ring_affix_priority(tag: &str) -> i32 {
+    if tag.starts_with("Unique: ") {
+        100
+    } else {
+        match tag {
+            "Maximum Life" => 95,
+            "Elemental Resistances" | "Chaos Resistance" => 90,
+            "Fire Resistance" | "Cold Resistance" | "Lightning Resistance" => 84,
+            "+Skill Levels"
+            | "+Melee Skill Levels"
+            | "+Spell Skill Levels"
+            | "+Minion Skill Levels"
+            | "+Projectile Skill Levels"
+            | "Spirit" => 88,
+            "Attack Speed" | "Cast Speed" | "Critical Chance" | "Critical Damage" => 82,
+            "Physical Damage"
+            | "Elemental Damage"
+            | "Spell Damage"
+            | "Minion Damage"
+            | "Damage over Time"
+            | "Gain Extra Damage" => 80,
+            "Energy Shield" => 76,
+            "Life Leech" | "Mana Leech" | "Life Regen" | "Mana Regen" | "Recoup" => 72,
+            "All Attributes" | "Strength" | "Dexterity" | "Intelligence" | "Accuracy" => 68,
+            "Maximum Mana" | "Item Rarity" => 62,
+            "Armour" | "Evasion" => 40,
+            _ => 50,
+        }
+    }
+}
+
+/// Merges `Ring 1` / `Ring 2` / `Ring 3` affix lists into a focused <= 6-affix `Ring` priority
+/// list, preferring shared affixes across both rings and stripping stray single-ring defense noise
+/// (e.g. a lone `Evasion` line on one ring in a pure Armour build).
+fn merge_ring_affixes(
+    ring_lists: &[Vec<String>],
+    other_slots: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    if ring_lists.is_empty() {
+        return Vec::new();
+    }
+    let count_defense_across_armour = |def_tag: &str| -> usize {
+        ["Helmet", "Body Armour", "Gloves", "Boots", "Weapon 2"]
+            .iter()
+            .filter(|&&slot| {
+                other_slots
+                    .get(slot)
+                    .is_some_and(|v| v.iter().any(|s| s == def_tag))
+            })
+            .count()
+    };
+    let armour_slots = count_defense_across_armour("Armour");
+    let evasion_slots = count_defense_across_armour("Evasion");
+    let es_slots = count_defense_across_armour("Energy Shield");
+
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut seq = 0usize;
+    for ring in ring_lists {
+        for tag in ring {
+            let e = counts.entry(tag.as_str()).or_insert((0, seq));
+            e.0 += 1;
+            seq += 1;
+        }
+    }
+
+    let multi_ring = ring_lists.len() >= 2;
+    let mut scored: Vec<(&str, usize, i32, usize)> = counts
+        .into_iter()
+        .filter(|&(tag, (cnt, _))| {
+            // Drop single-ring off-archetype defense noise when non-ring armour clearly uses a different defense.
+            if cnt == 1 {
+                if tag == "Evasion" && evasion_slots == 0 && (armour_slots >= 2 || es_slots >= 2) {
+                    return false;
+                }
+                if tag == "Armour" && armour_slots == 0 && (evasion_slots >= 2 || es_slots >= 2) {
+                    return false;
+                }
+                if tag == "Energy Shield" && es_slots == 0 && (armour_slots >= 2 || evasion_slots >= 2) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(tag, (cnt, first_idx))| {
+            let shared_bonus = if multi_ring && cnt >= 2 { 1 } else { 0 };
+            (tag, shared_bonus, ring_affix_priority(tag), first_idx)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    scored.truncate(6);
+    scored.into_iter().map(|(tag, _, _, _)| tag.to_string()).collect()
+}
+
+fn is_innate_maxroll_skill(active_id: &str) -> bool {
+    let base = active_id.rsplit('/').next().unwrap_or(active_id);
+    base.starts_with("SkillGemPlayerDefault") || base == "SkillGemShieldBlock"
+}
+
+fn replay_maxroll_history(hist: &[Value]) -> Vec<i64> {
+    let mut order: Vec<i64> = Vec::with_capacity(hist.len());
+    let mut active: HashSet<i64> = HashSet::with_capacity(hist.len());
+
+    let push_id = |id: i64, order: &mut Vec<i64>, active: &mut HashSet<i64>| {
+        if active.insert(id) {
+            order.push(id);
+        }
+    };
+    let remove_id = |id: i64, order: &mut Vec<i64>, active: &mut HashSet<i64>| {
+        if active.remove(&id) {
+            order.retain(|&x| x != id);
+        }
+    };
+
+    for entry in hist {
+        if let Some(id) = entry.as_i64() {
+            push_id(id, &mut order, &mut active);
+        } else if let Some(obj) = entry.as_object() {
+            if let Some(id) = obj.get("id").and_then(|v| v.as_i64()) {
+                push_id(id, &mut order, &mut active);
+            }
+            if let Some(add_val) = obj.get("add") {
+                if let Some(id) = add_val.as_i64() {
+                    push_id(id, &mut order, &mut active);
+                } else if let Some(arr) = add_val.as_array() {
+                    for item in arr {
+                        if let Some(id) = item.as_i64() {
+                            push_id(id, &mut order, &mut active);
+                        }
+                    }
+                }
+            }
+            if let Some(rem_val) = obj.get("remove") {
+                if let Some(id) = rem_val.as_i64() {
+                    remove_id(id, &mut order, &mut active);
+                } else if let Some(arr) = rem_val.as_array() {
+                    for item in arr {
+                        if let Some(id) = item.as_i64() {
+                            remove_id(id, &mut order, &mut active);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Extracts allocated passive nodes from a Maxroll `passives.variants[i]` entry.
+/// - When `nodes` is present (array or object/map), `nodes` is authoritative for WHICH nodes are
+///   allocated; `history` is used only to preserve allocation order for nodes present in `nodes`,
+///   and any remaining `nodes` not listed in `history` are appended.
+/// - When `nodes` is absent/empty, `history` is replayed completely (including integer IDs,
+///   weapon-set objects `{"id": N, "set": 1|2}`, `{"add": [...]}` and `{"remove": [...]}`).
+fn extract_maxroll_variant_passives(var: &Value) -> (Vec<i64>, bool) {
+    let replayed_hist = var
+        .get("history")
+        .and_then(|v| v.as_array())
+        .map(|arr| replay_maxroll_history(arr))
+        .unwrap_or_default();
+
+    let mut node_list: Vec<i64> = Vec::new();
+    let mut node_set: HashSet<i64> = HashSet::new();
+    if let Some(nodes_val) = var.get("nodes") {
+        if let Some(arr) = nodes_val.as_array() {
+            node_list.reserve(arr.len());
+            for n in arr {
+                let id = n
+                    .as_i64()
+                    .or_else(|| n.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    .or_else(|| n.get("id").and_then(|v| v.as_i64()));
+                if let Some(id) = id
+                    && node_set.insert(id)
+                {
+                    node_list.push(id);
+                }
+            }
+        } else if let Some(map) = nodes_val.as_object() {
+            let mut keys: Vec<i64> = map
+                .iter()
+                .filter(|(_, v)| !v.is_null() && **v != Value::Bool(false))
+                .filter_map(|(k, _)| k.parse::<i64>().ok())
+                .collect();
+            keys.sort_unstable();
+            node_list.reserve(keys.len());
+            for id in keys {
+                if node_set.insert(id) {
+                    node_list.push(id);
+                }
+            }
+        }
+    }
+
+    if !node_set.is_empty() {
+        let mut ordered = Vec::with_capacity(node_set.len());
+        let mut seen = HashSet::with_capacity(node_set.len());
+        for id in replayed_hist {
+            if node_set.contains(&id) && seen.insert(id) {
+                ordered.push(id);
+            }
+        }
+        for id in node_list {
+            if seen.insert(id) {
+                ordered.push(id);
+            }
+        }
+        (ordered, true)
+    } else {
+        (replayed_hist, false)
+    }
+}
+
+fn prop_positive(props: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        props.get(*k).is_some_and(|v| {
+            v.as_f64().is_some_and(|n| n > 0.0)
+                || v.as_str()
+                    .and_then(|s| s.trim_end_matches('%').parse::<f64>().ok())
+                    .is_some_and(|n| n > 0.0)
+        })
+    })
+}
+
+fn parse_maxroll_planner_json(outer: &Value, orig_url: &str) -> Result<ParsedGuide> {
     let title = outer
         .get("name")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Maxroll PoE 2 Guide")
         .to_string();
-    let inner_str = outer
-        .get("data")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("Maxroll planner missing data payload"))?;
-    let data: Value = serde_json::from_str(inner_str)?;
+    let data: Cow<'_, Value> = match outer.get("data") {
+        Some(Value::String(inner_str)) => Cow::Owned(serde_json::from_str(inner_str)?),
+        Some(v @ Value::Object(_)) => Cow::Borrowed(v),
+        _ => return Err(anyhow!("Maxroll planner missing data payload")),
+    };
     let all_items = data.get("items").and_then(|v| v.as_object());
 
     let profiles = data
@@ -1546,134 +2179,177 @@ fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<
             .to_string();
         let (min_level, max_level) = infer_stage_level_range(&name, idx, total);
 
-        // Passive history (ordered node IDs, O(1) dedupe via HashSet)
+        // Extract passives from active variant (`nodes` authoritative with `history` order;
+        // full `history` replay with add/remove/weapon-set nodes; recover from WIP stub active variant).
         let mut passive_order = Vec::new();
-        let mut seen_passives = HashSet::new();
         if let Some(pv) = p.get("passives") {
             let active_idx = pv.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if let Some(variants) = pv.get("variants").and_then(|v| v.as_array())
-                && let Some(var) = variants.get(active_idx).or_else(|| variants.first())
-                    && let Some(hist) = var.get("history").and_then(|v| v.as_array()) {
-                        passive_order.reserve(hist.len());
-                        for n in hist {
-                            if let Some(id) = n.as_i64()
-                                && seen_passives.insert(id) {
-                                    passive_order.push(id);
-                                }
-                        }
+                && let Some(active_var) = variants.get(active_idx).or_else(|| variants.first())
+            {
+                let (active_nodes, had_explicit_nodes) = extract_maxroll_variant_passives(active_var);
+                if !had_explicit_nodes && variants.len() > 1 && active_nodes.len() < 60 {
+                    // Some Maxroll Endgame profiles leave an unfinished secondary variant active
+                    // (e.g. 41 nodes vs a complete 150-node variant); prefer the complete tree.
+                    let best_other = variants
+                        .iter()
+                        .map(|v| extract_maxroll_variant_passives(v).0)
+                        .max_by_key(Vec::len)
+                        .unwrap_or_default();
+                    if best_other.len() >= 80 && best_other.len() >= active_nodes.len() * 2 {
+                        passive_order = best_other;
+                    } else {
+                        passive_order = active_nodes;
                     }
+                } else {
+                    passive_order = active_nodes;
+                }
+            }
         }
 
-        // Skill groups from active step (or first step)
+        // Skill groups from active step (filtering weapon-innate defaults & duplicate active gems)
         let mut skill_groups = Vec::new();
+        let mut seen_active_skills: HashSet<String> = HashSet::new();
         if let Some(sk) = p.get("skills") {
             let step_idx = sk.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if let Some(steps) = sk.get("steps").and_then(|v| v.as_array())
                 && let Some(st) = steps.get(step_idx).or_else(|| steps.first())
-                    && let Some(slist) = st.get("skills").and_then(|v| v.as_array()) {
-                        for grp in slist {
-                            if let Some(gems) = grp.get("gems").and_then(|v| v.as_array()) {
-                                let mut ids: Vec<String> = gems
-                                    .iter()
-                                    .filter_map(|g| g.get("id").and_then(|x| x.as_str()))
-                                    .map(|s| s.to_string())
-                                    .collect();
-                                if !ids.is_empty() {
-                                    let active_id = ids.remove(0);
-                                    skill_groups.push(ParsedGuideSkillGroup {
-                                        active_id,
-                                        support_ids: ids,
-                                    });
-                                }
+                && let Some(slist) = st.get("skills").and_then(|v| v.as_array())
+            {
+                for grp in slist {
+                    if let Some(gems) = grp.get("gems").and_then(|v| v.as_array()) {
+                        let mut ids: Vec<String> = gems
+                            .iter()
+                            .filter_map(|g| g.get("id").and_then(|x| x.as_str()))
+                            .map(|s| s.to_string())
+                            .collect();
+                        if !ids.is_empty() {
+                            let active_id = ids.remove(0);
+                            if is_innate_maxroll_skill(&active_id) {
+                                continue;
                             }
+                            if !seen_active_skills.insert(active_id.clone()) {
+                                continue;
+                            }
+                            skill_groups.push(ParsedGuideSkillGroup {
+                                active_id,
+                                support_ids: ids,
+                            });
                         }
                     }
+                }
+            }
         }
 
         // Slot target affixes from equipment variant -> top-level items
         let mut slot_affixes: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ring_affix_lists: Vec<Vec<String>> = Vec::new();
         if let Some(eq) = p.get("equipment") {
             let active_idx = eq.get("active").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if let Some(variants) = eq.get("variants").and_then(|v| v.as_array())
                 && let Some(var) = variants.get(active_idx).or_else(|| variants.first())
-                    && let Some(map) = var.get("items").and_then(|v| v.as_object()) {
-                        for (slot_key, item_id_val) in map {
-                            if slot_key.starts_with("Flask") || slot_key.starts_with("Charm") {
-                                continue;
-                            }
-                            let item_id_cow: Option<Cow<'_, str>> = item_id_val
-                                .as_str()
-                                .map(Cow::Borrowed)
-                                .or_else(|| item_id_val.as_i64().map(|n| Cow::Owned(n.to_string())));
-                            let Some(id_str) = item_id_cow else {
-                                continue;
-                            };
-                            let Some(item_obj) = all_items.and_then(|m| m.get(id_str.as_ref()))
-                            else {
-                                continue;
-                            };
-                            let norm_slot = normalize_maxroll_slot(slot_key);
-                            let entry = slot_affixes.entry(norm_slot.clone()).or_default();
+                && let Some(map) = var.get("items").and_then(|v| v.as_object())
+            {
+                for (slot_key, item_id_val) in map {
+                    if slot_key.starts_with("Flask") || slot_key.starts_with("Charm") {
+                        continue;
+                    }
+                    let item_id_cow: Option<Cow<'_, str>> = item_id_val
+                        .as_str()
+                        .map(Cow::Borrowed)
+                        .or_else(|| item_id_val.as_i64().map(|n| Cow::Owned(n.to_string())));
+                    let Some(id_str) = item_id_cow else {
+                        continue;
+                    };
+                    let Some(item_obj) = all_items.and_then(|m| m.get(id_str.as_ref())) else {
+                        continue;
+                    };
+                    let norm_slot = normalize_maxroll_slot(slot_key);
+                    let mut item_affixes: Vec<String> = Vec::new();
 
-                            // If unique, record unique base/name hint
-                            if item_obj.get("rarity").and_then(|v| v.as_str()) == Some("unique")
-                                && let Some(uname) = item_obj.get("name").and_then(|v| v.as_str()) {
-                                    let tag = format!("Unique: {uname}");
-                                    if !entry.contains(&tag) {
-                                        entry.push(tag);
-                                    }
-                                }
-                            // Check item properties (armour / block / evasion / es)
-                            if let Some(props) =
-                                item_obj.get("properties").and_then(|v| v.as_object())
-                            {
-                                if props.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0
-                                    && !entry.iter().any(|x| x == "Armour")
-                                {
-                                    entry.push("Armour".to_string());
-                                }
-                                if props.get("block").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0
-                                    && !entry.iter().any(|x| x == "Block Chance")
-                                {
-                                    entry.push("Block Chance".to_string());
-                                }
+                    // Case-insensitive Unique rarity hint
+                    if item_obj
+                        .get("rarity")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|r| r.eq_ignore_ascii_case("unique"))
+                        && let Some(uname) = item_obj
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        push_unique_affix(&mut item_affixes, &format!("Unique: {uname}"));
+                    }
+
+                    // Check item properties (armour / evasion / energy_shield / block / spirit / weapon DPS)
+                    if let Some(props) = item_obj.get("properties").and_then(|v| v.as_object()) {
+                        if prop_positive(props, &["armour", "armor"]) {
+                            push_unique_affix(&mut item_affixes, "Armour");
+                        }
+                        if prop_positive(props, &["evasion", "evasion_rating", "evasionRating"]) {
+                            push_unique_affix(&mut item_affixes, "Evasion");
+                        }
+                        if prop_positive(props, &["energy_shield", "energyShield", "es"]) {
+                            push_unique_affix(&mut item_affixes, "Energy Shield");
+                        }
+                        if prop_positive(props, &["block", "block_chance", "blockChance"]) {
+                            push_unique_affix(&mut item_affixes, "Block Chance");
+                        }
+                        if prop_positive(props, &["spirit"]) {
+                            push_unique_affix(&mut item_affixes, "Spirit");
+                        }
+                        if norm_slot == "Weapon 1" || norm_slot == "Weapon 2" {
+                            if prop_positive(props, &["physical_dps", "phys_dps", "physDps", "physical_damage"]) {
+                                push_unique_affix(&mut item_affixes, "Physical Damage");
                             }
-                            // Extract explicit + implicit + enchant stats
-                            if let Some(stats_obj) =
-                                item_obj.get("stats").and_then(|v| v.as_object())
-                            {
-                                for bucket in ["explicit", "implicit", "fractured", "enchant"] {
-                                    if let Some(bmap) =
-                                        stats_obj.get(bucket).and_then(|v| v.as_object())
-                                    {
-                                        for stat_key in bmap.keys() {
-                                            if let Some(human) = humanize_maxroll_stat_key(stat_key)
-                                                && !entry.iter().any(|x| x == human) {
-                                                    entry.push(human.to_string());
-                                                }
-                                        }
+                            if prop_positive(props, &["elemental_dps", "ele_dps", "eleDps", "elemental_damage"]) {
+                                push_unique_affix(&mut item_affixes, "Elemental Damage");
+                            }
+                        }
+                    }
+
+                    // Shield / Buckler base metadata implies Block Chance even when Maxroll omits properties.block
+                    if norm_slot == "Weapon 2"
+                        && item_obj
+                            .get("base")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|b| b.contains("/Shields/") || b.contains("/Bucklers/"))
+                    {
+                        push_unique_affix(&mut item_affixes, "Block Chance");
+                    }
+
+                    // Extract explicit + implicit + fractured + enchant stats
+                    if let Some(stats_obj) = item_obj.get("stats").and_then(|v| v.as_object()) {
+                        for bucket in ["explicit", "implicit", "fractured", "enchant"] {
+                            if let Some(bmap) = stats_obj.get(bucket).and_then(|v| v.as_object()) {
+                                for stat_key in bmap.keys() {
+                                    if let Some(human) = humanize_maxroll_stat_key(stat_key) {
+                                        push_unique_affix(&mut item_affixes, human);
                                     }
                                 }
                             }
                         }
                     }
+
+                    if norm_slot == "Ring" {
+                        if !item_affixes.is_empty() {
+                            ring_affix_lists.push(item_affixes);
+                        }
+                    } else {
+                        let entry = slot_affixes.entry(norm_slot).or_default();
+                        for tag in item_affixes {
+                            push_unique_affix(entry, &tag);
+                        }
+                    }
+                }
+            }
         }
 
-        // Ensure sensible defaults if a stage had empty equipment stats
-        if slot_affixes
-            .get("Weapon 2")
-            .is_none_or(|v| v.is_empty())
-            && name.to_lowercase().contains("shield")
-        {
-            slot_affixes.insert(
-                "Weapon 2".to_string(),
-                vec![
-                    "Armour".into(),
-                    "Block Chance".into(),
-                    "Maximum Life".into(),
-                    "Elemental Resistances".into(),
-                ],
-            );
+        if !ring_affix_lists.is_empty() {
+            let merged_rings = merge_ring_affixes(&ring_affix_lists, &slot_affixes);
+            if !merged_rings.is_empty() {
+                slot_affixes.insert("Ring".to_string(), merged_rings);
+            }
         }
 
         stages.push(ParsedGuideStage {
@@ -1693,6 +2369,19 @@ fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<
         source_url: orig_url.to_string(),
         stages,
     })
+}
+
+fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<ParsedGuide> {
+    let planner_id = extract_maxroll_planner_id(parsed_url)?;
+    let api_url = format!("https://planners.maxroll.gg/profiles/poe2/{planner_id}");
+    let (code, body) = http_get(&api_url, &[])?;
+    if code != 200 {
+        return Err(anyhow!(
+            "Failed to fetch Maxroll planner {planner_id} (HTTP {code})"
+        ));
+    }
+    let outer: Value = serde_json::from_str(&body)?;
+    parse_maxroll_planner_json(&outer, orig_url)
 }
 
 #[derive(Deserialize)]
@@ -1802,8 +2491,236 @@ fn strip_numbered_prefix(line: &str) -> &str {
     trimmed.trim_start_matches(['-', '*', '•']).trim()
 }
 
+fn humanize_shorthand_affix(clean_lower: &str, out: &mut Vec<&'static str>) {
+    let push_once = |out: &mut Vec<&'static str>, tag: &'static str| {
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    };
+    if has_word(clean_lower, "hp")
+        || clean_lower.contains("flat life")
+        || (has_word(clean_lower, "life")
+            && !clean_lower.contains("leech")
+            && !clean_lower.contains("regen")
+            && !clean_lower.contains("on hit")
+            && !clean_lower.contains("on kill"))
+    {
+        push_once(out, "Maximum Life");
+    }
+    if has_word(clean_lower, "ms")
+        || clean_lower.contains("move speed")
+        || clean_lower.contains("movespeed")
+    {
+        push_once(out, "Movement Speed");
+    }
+    let is_short_as_token = clean_lower
+        .split([',', '/', '|', ';', '+', '&'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .any(|part| part.split_whitespace().count() <= 2 && has_word(part, "as"));
+    if is_short_as_token
+        || has_word(clean_lower, "ias")
+        || clean_lower.contains("atk spd")
+        || clean_lower.contains("atk speed")
+    {
+        push_once(out, "Attack Speed");
+    }
+    if has_word(clean_lower, "cs") || clean_lower.contains("cast spd") {
+        push_once(out, "Cast Speed");
+    }
+    if clean_lower.contains("fire res") {
+        push_once(out, "Fire Resistance");
+    }
+    if clean_lower.contains("cold res") {
+        push_once(out, "Cold Resistance");
+    }
+    if clean_lower.contains("light res") || clean_lower.contains("lightning res") {
+        push_once(out, "Lightning Resistance");
+    }
+    if clean_lower.contains("chaos res") {
+        push_once(out, "Chaos Resistance");
+    }
+    if clean_lower.contains("ele res")
+        || clean_lower.contains("all res")
+        || has_word(clean_lower, "res")
+        || has_word(clean_lower, "resists")
+        || has_word(clean_lower, "resistances")
+    {
+        let has_specific = clean_lower.contains("fire res")
+            || clean_lower.contains("cold res")
+            || clean_lower.contains("light res")
+            || clean_lower.contains("lightning res")
+            || clean_lower.contains("chaos res");
+        if !has_specific || clean_lower.contains("ele res") || clean_lower.contains("all res") {
+            push_once(out, "Elemental Resistances");
+        }
+    }
+    if has_word(clean_lower, "es") {
+        push_once(out, "Energy Shield");
+    }
+    if has_word(clean_lower, "ev") || has_word(clean_lower, "eva") {
+        push_once(out, "Evasion");
+    }
+    if has_word(clean_lower, "ar") || has_word(clean_lower, "armor") {
+        push_once(out, "Armour");
+    }
+    if clean_lower.contains("crit chance") || has_word(clean_lower, "cc") {
+        push_once(out, "Critical Chance");
+    }
+    if clean_lower.contains("crit multi")
+        || clean_lower.contains("crit dmg")
+        || clean_lower.contains("crit damage")
+    {
+        push_once(out, "Critical Damage");
+    }
+    if has_word(clean_lower, "pdps") || clean_lower.contains("phys dmg") {
+        push_once(out, "Physical Damage");
+    }
+    if has_word(clean_lower, "edps") || clean_lower.contains("ele dmg") {
+        push_once(out, "Elemental Damage");
+    }
+    if has_word(clean_lower, "dot") {
+        push_once(out, "Damage over Time");
+    }
+    if has_word(clean_lower, "cdr") {
+        push_once(out, "Cooldown Recovery");
+    }
+    if has_word(clean_lower, "str") {
+        push_once(out, "Strength");
+    }
+    if has_word(clean_lower, "dex") {
+        push_once(out, "Dexterity");
+    }
+    if has_word(clean_lower, "int") {
+        push_once(out, "Intelligence");
+    }
+    if has_word(clean_lower, "attr") || has_word(clean_lower, "attrs") {
+        push_once(out, "All Attributes");
+    }
+    if has_word(clean_lower, "mf") || has_word(clean_lower, "iir") || has_word(clean_lower, "rarity") {
+        push_once(out, "Item Rarity");
+    }
+    if clean_lower.contains("+skills")
+        || clean_lower.contains("+skill")
+        || clean_lower.contains("+gem")
+    {
+        push_once(out, classify_skill_level_tag(clean_lower));
+    }
+}
+
+fn push_build_line_affixes(line: &str, low_buf: &mut String, entry: &mut Vec<String>) {
+    let clean = strip_numbered_prefix(line);
+    if clean.is_empty() || clean.starts_with('-') || clean.starts_with('{') {
+        return;
+    }
+    lowercase_into(clean, low_buf);
+    if crate::affix::is_downside_mod(low_buf) {
+        return;
+    }
+    let (tags, len) = humanize_pob_mod_lower_stack(low_buf);
+    for &human in &tags[..len] {
+        push_unique_affix(entry, human);
+    }
+    if len == 0 {
+        let mut shorthands = Vec::new();
+        humanize_shorthand_affix(low_buf, &mut shorthands);
+        for human in shorthands {
+            push_unique_affix(entry, human);
+        }
+    }
+}
+
+fn extract_poe2_build_item_obj_affixes(
+    obj: &Value,
+    norm_slot: &str,
+    low_buf: &mut String,
+    entry: &mut Vec<String>,
+) {
+    if obj
+        .get("rarity")
+        .and_then(|v| v.as_str())
+        .is_some_and(|r| r.eq_ignore_ascii_case("unique"))
+        && let Some(uname) = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        push_unique_affix(entry, &format!("Unique: {uname}"));
+    }
+
+    if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
+        if prop_positive(props, &["armour", "armor"]) {
+            push_unique_affix(entry, "Armour");
+        }
+        if prop_positive(props, &["evasion", "evasion_rating", "evasionRating"]) {
+            push_unique_affix(entry, "Evasion");
+        }
+        if prop_positive(props, &["energy_shield", "energyShield", "es"]) {
+            push_unique_affix(entry, "Energy Shield");
+        }
+        if prop_positive(props, &["block", "block_chance", "blockChance"]) {
+            push_unique_affix(entry, "Block Chance");
+        }
+        if prop_positive(props, &["spirit"]) {
+            push_unique_affix(entry, "Spirit");
+        }
+        if norm_slot == "Weapon 1" || norm_slot == "Weapon 2" {
+            if prop_positive(props, &["physical_dps", "phys_dps", "physDps"]) {
+                push_unique_affix(entry, "Physical Damage");
+            }
+            if prop_positive(props, &["elemental_dps", "ele_dps", "eleDps"]) {
+                push_unique_affix(entry, "Elemental Damage");
+            }
+        }
+    }
+
+    for key in [
+        "explicit_mods",
+        "implicit_mods",
+        "fractured_mods",
+        "enchant_mods",
+        "crafted_mods",
+        "mods",
+        "affixes",
+        "stats",
+    ] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_build_line_affixes(s, low_buf, entry);
+                } else if let Some(mobj) = item.as_object() {
+                    if let Some(txt) = mobj
+                        .get("text")
+                        .or_else(|| mobj.get("mod"))
+                        .or_else(|| mobj.get("description"))
+                        .or_else(|| mobj.get("label"))
+                        .and_then(|v| v.as_str())
+                    {
+                        push_build_line_affixes(txt, low_buf, entry);
+                    } else if let Some(stat_id) = mobj
+                        .get("stat")
+                        .or_else(|| mobj.get("id"))
+                        .and_then(|v| v.as_str())
+                        && let Some(human) = humanize_maxroll_stat_key(stat_id)
+                    {
+                        push_unique_affix(entry, human);
+                    }
+                }
+            }
+        } else if let Some(map) = obj.get(key).and_then(|v| v.as_object()) {
+            for stat_key in map.keys() {
+                if let Some(human) = humanize_maxroll_stat_key(stat_key) {
+                    push_unique_affix(entry, human);
+                }
+            }
+        }
+    }
+}
+
 fn extract_poe2_build_slot_affixes(val: &Value) -> HashMap<String, Vec<String>> {
     let mut slot_affixes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ring_lists: Vec<Vec<String>> = Vec::new();
     let Some(slots) = val.get("inventory_slots").and_then(|v| v.as_array()) else {
         return slot_affixes;
     };
@@ -1815,27 +2732,32 @@ fn extract_poe2_build_slot_affixes(val: &Value) -> HashMap<String, Vec<String>> 
         let Some(norm_slot) = normalize_poe2_build_slot(inv_id) else {
             continue;
         };
-        let Some(text) = slot.get("additional_text").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let entry = slot_affixes.entry(norm_slot.to_string()).or_default();
-        for raw_line in text.lines() {
-            let clean = strip_numbered_prefix(raw_line);
-            if clean.is_empty() || clean.starts_with('-') || clean.starts_with('{') {
-                continue;
+        let mut item_affixes: Vec<String> = Vec::new();
+        if let Some(item_obj) = slot.get("item") {
+            extract_poe2_build_item_obj_affixes(item_obj, norm_slot, &mut low_buf, &mut item_affixes);
+        }
+        extract_poe2_build_item_obj_affixes(slot, norm_slot, &mut low_buf, &mut item_affixes);
+        if let Some(text) = slot.get("additional_text").and_then(|v| v.as_str()) {
+            for raw_line in text.lines() {
+                push_build_line_affixes(raw_line, &mut low_buf, &mut item_affixes);
             }
-            low_buf.clear();
-            for ch in clean.chars() {
-                for lc in ch.to_lowercase() {
-                    low_buf.push(lc);
-                }
+        }
+
+        if norm_slot == "Ring" {
+            if !item_affixes.is_empty() {
+                ring_lists.push(item_affixes);
             }
-            let (tags, len) = humanize_pob_mod_lower_stack(&low_buf);
-            for &human in &tags[..len] {
-                if !entry.iter().any(|x| x == human) {
-                    entry.push(human.to_string());
-                }
+        } else if !item_affixes.is_empty() {
+            let entry = slot_affixes.entry(norm_slot.to_string()).or_default();
+            for tag in item_affixes {
+                push_unique_affix(entry, &tag);
             }
+        }
+    }
+    if !ring_lists.is_empty() {
+        let merged = merge_ring_affixes(&ring_lists, &slot_affixes);
+        if !merged.is_empty() {
+            slot_affixes.insert("Ring".to_string(), merged);
         }
     }
     slot_affixes
@@ -1851,18 +2773,20 @@ fn poe2_build_stage_rank_and_levels(name: &str) -> (u8, i64, i64) {
         (3, 29, 42)
     } else if low.contains("act 4") || low.contains("act4") {
         (4, 43, 52)
-    } else if low.contains("act 5") || low.contains("act 6") || low.contains("cruel") {
-        (5, 53, 64)
+    } else if low.contains("act 5") || low.contains("act5") {
+        (5, 53, 58)
+    } else if low.contains("act 6") || low.contains("act6") || low.contains("cruel") {
+        (6, 59, 64)
     } else if low.contains("early endgame") || low.contains("pre ") || low.contains("starter") {
-        (6, 65, 74)
+        (7, 65, 74)
     } else if low.contains("swap") {
-        (7, 75, 82)
+        (8, 75, 82)
     } else if low.contains("mid") {
-        (8, 83, 90)
+        (9, 83, 90)
     } else if low.contains("high") || low.contains("pinnacle") || low.contains("uber") {
-        (9, 91, 100)
+        (10, 91, 100)
     } else if low.contains("endgame") {
-        (8, 65, 100)
+        (9, 65, 100)
     } else {
         (50, 1, 100)
     }
@@ -2240,72 +3164,55 @@ fn parse_active_weapon_set(item_set_hdr: Option<&str>, items_hdr: &str) -> u8 {
         .unwrap_or(1)
 }
 
-fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
-    let mut slot_affixes: HashMap<String, Vec<String>> = HashMap::new();
-    let Some((_, items_part)) = xml.split_once("<Items") else {
-        return slot_affixes;
-    };
-    let items_sec = items_part
-        .split_once("</Items>")
-        .map(|(a, _)| a)
-        .unwrap_or(items_part);
-    let items_hdr = items_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
-    let active_set_id = extract_xml_attr(items_hdr, "activeItemSet")
-        .unwrap_or(Cow::Borrowed("1"));
-
-    // 1. Collect all <Item id="N">raw text</Item> (skipping self-closing <Item .../>)
-    let mut items_by_id: HashMap<Cow<'_, str>, &str> = HashMap::with_capacity(24);
-    for chunk in items_sec.split("<Item ").skip(1) {
-        let Some((hdr, rest)) = chunk.split_once('>') else {
-            continue;
-        };
-        if hdr.trim_end().ends_with('/') {
-            continue;
-        }
-        let Some(id) = extract_xml_attr(hdr, "id") else {
-            continue;
-        };
-        let body = rest.split_once("</Item>").map(|(a, _)| a).unwrap_or(rest);
-        items_by_id.insert(id, body);
+fn pob_xml_property_tag(line: &str) -> Option<&'static str> {
+    let (key, val) = line.split_once(':')?;
+    let v = val.trim_start();
+    let num_len = v
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    let num = v[..num_len].parse::<f64>().unwrap_or(0.0);
+    if num <= 0.0 {
+        return None;
     }
-    if items_by_id.is_empty() {
-        return slot_affixes;
-    }
-
-    // 2. Pick active <ItemSet> (skipping self-closing <ItemSet .../>; fallback to first, or direct <Slot>s)
-    let mut slot_scope: &str = items_sec;
-    let mut active_set_hdr: Option<&str> = None;
-    let mut first_set: Option<(&str, &str)> = None;
-    let mut found_active = false;
-    for chunk in items_sec.split("<ItemSet ").skip(1) {
-        let Some((hdr, rest)) = chunk.split_once('>') else {
-            continue;
-        };
-        if hdr.trim_end().ends_with('/') {
-            continue;
-        }
-        let body = rest.split_once("</ItemSet>").map(|(a, _)| a).unwrap_or(rest);
-        if first_set.is_none() {
-            first_set = Some((hdr, body));
-        }
-        if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_ref()) {
-            slot_scope = body;
-            active_set_hdr = Some(hdr);
-            found_active = true;
-            break;
-        }
-    }
-    if !found_active
-        && let Some((fh, fs)) = first_set
+    let k = key.trim();
+    if k.eq_ignore_ascii_case("armour") {
+        Some("Armour")
+    } else if k.eq_ignore_ascii_case("evasion") || k.eq_ignore_ascii_case("evasion rating") {
+        Some("Evasion")
+    } else if k.eq_ignore_ascii_case("energy shield") || k.eq_ignore_ascii_case("energyshield") {
+        Some("Energy Shield")
+    } else if k.eq_ignore_ascii_case("chance to block")
+        || k.eq_ignore_ascii_case("block chance")
+        || k.eq_ignore_ascii_case("block")
     {
-        slot_scope = fs;
-        active_set_hdr = Some(fh);
+        Some("Block Chance")
+    } else if k.eq_ignore_ascii_case("spirit") {
+        Some("Spirit")
+    } else {
+        None
     }
+}
 
-    let active_weapon_set = parse_active_weapon_set(active_set_hdr, items_hdr);
+struct PobItemSetParsed {
+    title: String,
+    slot_affixes: HashMap<String, Vec<String>>,
+}
+
+struct PobSkillSetParsed {
+    title: String,
+    skill_groups: Vec<ParsedGuideSkillGroup>,
+}
+
+fn extract_pob_xml_slot_scope_affixes(
+    slot_scope: &str,
+    items_by_id: &HashMap<Cow<'_, str>, &str>,
+    active_weapon_set: u8,
+) -> HashMap<String, Vec<String>> {
+    let mut slot_affixes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ring_lists: Vec<Vec<String>> = Vec::new();
     let mut low_buf = String::with_capacity(96);
 
-    // 3. Extract target affixes per equipped slot (respecting active Weapon Set 1 / Swap / Set 3)
     for chunk in slot_scope.split("<Slot ").skip(1) {
         let stag = chunk.split_once('>').map(|(a, _)| a).unwrap_or(chunk);
         let Some(slot_name_cow) = extract_xml_attr(stag, "name") else {
@@ -2350,10 +3257,7 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         };
 
         let norm_slot = normalize_pob_slot_str(slot_name);
-        let entry = match slot_affixes.get_mut(norm_slot) {
-            Some(e) => e,
-            None => slot_affixes.entry(norm_slot.to_string()).or_default(),
-        };
+        let mut item_affixes: Vec<String> = Vec::new();
 
         let unescaped = xml_unescape_cow(raw_item);
         let mut iter = unescaped
@@ -2398,10 +3302,7 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
         if is_unique
             && let Some(uname) = name_line
         {
-            let tag = format!("Unique: {uname}");
-            if !entry.contains(&tag) {
-                entry.push(tag);
-            }
+            push_unique_affix(&mut item_affixes, &format!("Unique: {uname}"));
         }
 
         for line in iter {
@@ -2414,11 +3315,14 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
                     break;
                 }
             }
-            if clean.is_empty()
-                || clean.starts_with('<')
-                || is_pob_xml_meta_line(clean)
-                || fast_is_property_line(clean)
-            {
+            if clean.is_empty() || clean.starts_with('<') || is_pob_xml_meta_line(clean) {
+                continue;
+            }
+            if let Some(prop_tag) = pob_xml_property_tag(clean) {
+                push_unique_affix(&mut item_affixes, prop_tag);
+                continue;
+            }
+            if fast_is_property_line(clean) {
                 continue;
             }
             lowercase_into(clean, &mut low_buf);
@@ -2427,14 +3331,343 @@ fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
             }
             let (tags, tag_len) = humanize_pob_mod_lower_stack(&low_buf);
             for &human in &tags[..tag_len] {
-                if !entry.iter().any(|x| x == human) {
-                    entry.push(human.to_string());
-                }
+                push_unique_affix(&mut item_affixes, human);
+            }
+        }
+
+        if norm_slot == "Ring" {
+            if !item_affixes.is_empty() {
+                ring_lists.push(item_affixes);
+            }
+        } else if !item_affixes.is_empty() {
+            let entry = slot_affixes.entry(norm_slot.to_string()).or_default();
+            for tag in item_affixes {
+                push_unique_affix(entry, &tag);
             }
         }
     }
 
+    if !ring_lists.is_empty() {
+        let merged = merge_ring_affixes(&ring_lists, &slot_affixes);
+        if !merged.is_empty() {
+            slot_affixes.insert("Ring".to_string(), merged);
+        }
+    }
+    slot_affixes.shrink_to_fit();
+    for v in slot_affixes.values_mut() {
+        v.shrink_to_fit();
+    }
     slot_affixes
+}
+
+fn extract_pob_xml_item_sets(xml: &str) -> (Vec<PobItemSetParsed>, usize) {
+    let Some((_, items_part)) = xml.split_once("<Items") else {
+        return (Vec::new(), 0);
+    };
+    let items_sec = items_part
+        .split_once("</Items>")
+        .map(|(a, _)| a)
+        .unwrap_or(items_part);
+    let items_hdr = items_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
+    let active_set_id = extract_xml_attr(items_hdr, "activeItemSet").unwrap_or(Cow::Borrowed("1"));
+
+    let mut items_by_id: HashMap<Cow<'_, str>, &str> = HashMap::with_capacity(24);
+    for chunk in items_sec.split("<Item ").skip(1) {
+        let Some((hdr, rest)) = chunk.split_once('>') else {
+            continue;
+        };
+        if hdr.trim_end().ends_with('/') {
+            continue;
+        }
+        let Some(id) = extract_xml_attr(hdr, "id") else {
+            continue;
+        };
+        let body = rest.split_once("</Item>").map(|(a, _)| a).unwrap_or(rest);
+        items_by_id.insert(id, body);
+    }
+    if items_by_id.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let mut sets = Vec::new();
+    let mut active_idx: Option<usize> = None;
+    for chunk in items_sec.split("<ItemSet ").skip(1) {
+        let Some((hdr, rest)) = chunk.split_once('>') else {
+            continue;
+        };
+        if hdr.trim_end().ends_with('/') {
+            continue;
+        }
+        let body = rest.split_once("</ItemSet>").map(|(a, _)| a).unwrap_or(rest);
+        let id = extract_xml_attr(hdr, "id")
+            .map(Cow::into_owned)
+            .unwrap_or_else(|| (sets.len() + 1).to_string());
+        let title = extract_xml_attr(hdr, "title")
+            .map(Cow::into_owned)
+            .unwrap_or_default();
+        let active_ws = parse_active_weapon_set(Some(hdr), items_hdr);
+        let slot_affixes = extract_pob_xml_slot_scope_affixes(body, &items_by_id, active_ws);
+        if id == active_set_id.as_ref() {
+            active_idx = Some(sets.len());
+        }
+        sets.push(PobItemSetParsed {
+            title,
+            slot_affixes,
+        });
+    }
+
+    if sets.is_empty() {
+        let active_ws = parse_active_weapon_set(None, items_hdr);
+        let slot_affixes = extract_pob_xml_slot_scope_affixes(items_sec, &items_by_id, active_ws);
+        sets.push(PobItemSetParsed {
+            title: String::new(),
+            slot_affixes,
+        });
+    }
+    (sets, active_idx.unwrap_or(0))
+}
+
+#[cfg(test)]
+fn extract_pob_xml_slot_affixes(xml: &str) -> HashMap<String, Vec<String>> {
+    let (mut sets, active_idx) = extract_pob_xml_item_sets(xml);
+    if active_idx < sets.len() {
+        sets.swap_remove(active_idx).slot_affixes
+    } else {
+        HashMap::new()
+    }
+}
+
+fn parse_pob_skill_scope(skill_scope: &str) -> Vec<ParsedGuideSkillGroup> {
+    let mut skill_groups = Vec::new();
+    for chunk in skill_scope.split("<Skill ").skip(1) {
+        let Some((skill_tag, rest)) = chunk.split_once('>') else {
+            continue;
+        };
+        if skill_tag.trim_end().ends_with('/') {
+            continue;
+        }
+        // Check enabled="false" ONLY on the opening <Skill ...> tag, not inner <Gem/> elements!
+        if extract_xml_attr(skill_tag, "enabled").as_deref() == Some("false") {
+            continue;
+        }
+        let skill_body = rest.split_once("</Skill>").map(|(a, _)| a).unwrap_or(rest);
+        let mut active = String::new();
+        let mut supports = Vec::new();
+        for gem_chunk in skill_body.split("<Gem ").skip(1) {
+            let gtag = gem_chunk
+                .split_once('>')
+                .map(|(a, _)| a)
+                .unwrap_or(gem_chunk);
+            if extract_xml_attr(gtag, "enabled").as_deref() == Some("false") {
+                continue;
+            }
+            let Some(gname) = extract_xml_attr(gtag, "nameSpec")
+                .or_else(|| extract_xml_attr(gtag, "gemId"))
+            else {
+                continue;
+            };
+            if gname.is_empty() {
+                continue;
+            }
+            let is_sup = gtag.contains("SupportGem") || gname.ends_with("Support");
+            if active.is_empty() && !is_sup {
+                active = gname.into_owned();
+            } else {
+                supports.push(gname.into_owned());
+            }
+        }
+        if !active.is_empty() {
+            skill_groups.push(ParsedGuideSkillGroup {
+                active_id: active,
+                support_ids: supports,
+            });
+        }
+    }
+    skill_groups.shrink_to_fit();
+    skill_groups
+}
+
+fn extract_pob_xml_skill_sets(xml: &str) -> (Vec<PobSkillSetParsed>, usize) {
+    let Some((_, skills_part)) = xml.split_once("<Skills") else {
+        return (Vec::new(), 0);
+    };
+    let skills_sec = skills_part
+        .split_once("</Skills>")
+        .map(|(a, _)| a)
+        .unwrap_or(skills_part);
+    let skills_hdr = skills_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
+    let active_set_id =
+        extract_xml_attr(skills_hdr, "activeSkillSet").unwrap_or(Cow::Borrowed("1"));
+
+    let mut sets = Vec::new();
+    let mut active_idx: Option<usize> = None;
+    for chunk in skills_sec.split("<SkillSet ").skip(1) {
+        let Some((hdr, rest)) = chunk.split_once('>') else {
+            continue;
+        };
+        if hdr.trim_end().ends_with('/') {
+            continue;
+        }
+        let body = rest
+            .split_once("</SkillSet>")
+            .map(|(a, _)| a)
+            .unwrap_or(rest);
+        let id = extract_xml_attr(hdr, "id")
+            .map(Cow::into_owned)
+            .unwrap_or_else(|| (sets.len() + 1).to_string());
+        let title = extract_xml_attr(hdr, "title")
+            .map(Cow::into_owned)
+            .unwrap_or_default();
+        let skill_groups = parse_pob_skill_scope(body);
+        if id == active_set_id.as_ref() {
+            active_idx = Some(sets.len());
+        }
+        sets.push(PobSkillSetParsed {
+            title,
+            skill_groups,
+        });
+    }
+
+    if sets.is_empty() {
+        sets.push(PobSkillSetParsed {
+            title: String::new(),
+            skill_groups: parse_pob_skill_scope(skills_sec),
+        });
+    }
+    (sets, active_idx.unwrap_or(0))
+}
+
+fn normalize_stage_match_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Pairs a `<Spec>` stage to its corresponding `<ItemSet>` or `<SkillSet>`:
+/// 1. Exact normalized title match
+/// 2. Unique substring title match (either direction, min 3 chars)
+/// 3. Positional index match when set count aligns with spec count
+/// 4. Fallback to the active set index
+fn pick_matching_set_index(
+    spec_title: &str,
+    spec_idx: usize,
+    total_specs: usize,
+    set_titles: &[&str],
+    active_set_idx: usize,
+) -> Option<usize> {
+    if set_titles.is_empty() {
+        return None;
+    }
+    if set_titles.len() == 1 {
+        return Some(0);
+    }
+    let spec_key = normalize_stage_match_key(spec_title);
+    if !spec_key.is_empty() {
+        // 1. Exact normalized title match
+        if let Some(i) = set_titles
+            .iter()
+            .position(|t| !t.is_empty() && normalize_stage_match_key(t) == spec_key)
+        {
+            return Some(i);
+        }
+        // 2. Unique substring match
+        if spec_key.len() >= 3 {
+            let sub_matches: Vec<usize> = set_titles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    let tk = normalize_stage_match_key(t);
+                    (tk.len() >= 3 && (tk.contains(&spec_key) || spec_key.contains(&tk)))
+                        .then_some(i)
+                })
+                .collect();
+            if sub_matches.len() == 1 {
+                return Some(sub_matches[0]);
+            }
+        }
+    }
+    // 3. Matching index when counts align
+    if set_titles.len() == total_specs && spec_idx < set_titles.len() {
+        return Some(spec_idx);
+    }
+    // 4. Fallback to active set
+    Some(active_set_idx.min(set_titles.len() - 1))
+}
+
+fn strip_pob_color_codes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'^' && i + 1 < len {
+            let next = bytes[i + 1];
+            if (next == b'x' || next == b'X')
+                && i + 7 < len
+                && bytes[i + 2..i + 8].iter().all(u8::is_ascii_hexdigit)
+            {
+                i += 8;
+                continue;
+            }
+            if next.is_ascii_digit() {
+                i += 2;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_pob_xml_notes(xml: &str) -> Vec<String> {
+    let Some((_, after_open)) = xml.split_once("<Notes") else {
+        return Vec::new();
+    };
+    let Some((hdr, rest)) = after_open.split_once('>') else {
+        return Vec::new();
+    };
+    if hdr.trim_end().ends_with('/') {
+        return Vec::new();
+    }
+    let body = rest.split_once("</Notes>").map(|(a, _)| a).unwrap_or(rest);
+    let unescaped = xml_unescape_cow(body);
+    let mut notes = Vec::new();
+    for raw_line in unescaped.lines() {
+        let stripped = strip_pob_color_codes(raw_line);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '=' | '_' | '*' | '~' | ' '))
+        {
+            continue;
+        }
+        let concise: String = if trimmed.chars().count() > 180 {
+            let mut s: String = trimmed.chars().take(179).collect();
+            s.push('…');
+            s
+        } else {
+            trimmed.to_string()
+        };
+        notes.push(concise);
+        if notes.len() >= 20 {
+            break;
+        }
+    }
+    notes
 }
 
 pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<ParsedGuide> {
@@ -2453,102 +3686,13 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
         })
         .unwrap_or_else(|| format!("{provider} Guide"));
 
-    // Extract skills from <Skills> section, respecting activeSkillSet when <SkillSet> blocks exist
-    let mut skill_groups = Vec::new();
-    if let Some((_, skills_part)) = xml.split_once("<Skills") {
-        let skills_sec = skills_part
-            .split_once("</Skills>")
-            .map(|(a, _)| a)
-            .unwrap_or(skills_part);
-        let skills_hdr = skills_sec.split_once('>').map(|(a, _)| a).unwrap_or("");
-        let active_set_id = extract_xml_attr(skills_hdr, "activeSkillSet")
-            .unwrap_or(Cow::Borrowed("1"));
+    let (skill_sets, active_skill_idx) = extract_pob_xml_skill_sets(xml);
+    let (item_sets, active_item_idx) = extract_pob_xml_item_sets(xml);
+    let xml_notes = extract_pob_xml_notes(xml);
 
-        let mut skill_scope: &str = skills_sec;
-        let mut first_set: Option<&str> = None;
-        let mut found_active = false;
-        for chunk in skills_sec.split("<SkillSet ").skip(1) {
-            let Some((hdr, rest)) = chunk.split_once('>') else {
-                continue;
-            };
-            if hdr.trim_end().ends_with('/') {
-                continue;
-            }
-            let body = rest
-                .split_once("</SkillSet>")
-                .map(|(a, _)| a)
-                .unwrap_or(rest);
-            if first_set.is_none() {
-                first_set = Some(body);
-            }
-            if extract_xml_attr(hdr, "id").as_deref() == Some(active_set_id.as_ref()) {
-                skill_scope = body;
-                found_active = true;
-                break;
-            }
-        }
-        if !found_active
-            && let Some(fs) = first_set
-        {
-            skill_scope = fs;
-        }
+    let skill_titles: Vec<&str> = skill_sets.iter().map(|s| s.title.as_str()).collect();
+    let item_titles: Vec<&str> = item_sets.iter().map(|s| s.title.as_str()).collect();
 
-        for chunk in skill_scope.split("<Skill ").skip(1) {
-            let Some((skill_tag, rest)) = chunk.split_once('>') else {
-                continue;
-            };
-            if skill_tag.trim_end().ends_with('/') {
-                continue;
-            }
-            // Check enabled="false" ONLY on the opening <Skill ...> tag, not inner <Gem/> elements!
-            if extract_xml_attr(skill_tag, "enabled").as_deref() == Some("false") {
-                continue;
-            }
-            let skill_body = rest.split_once("</Skill>").map(|(a, _)| a).unwrap_or(rest);
-            let mut active = String::new();
-            let mut supports = Vec::new();
-            for gem_chunk in skill_body.split("<Gem ").skip(1) {
-                let gtag = gem_chunk
-                    .split_once('>')
-                    .map(|(a, _)| a)
-                    .unwrap_or(gem_chunk);
-                if extract_xml_attr(gtag, "enabled").as_deref() == Some("false") {
-                    continue;
-                }
-                let Some(gname) = extract_xml_attr(gtag, "nameSpec")
-                    .or_else(|| extract_xml_attr(gtag, "gemId"))
-                else {
-                    continue;
-                };
-                if gname.is_empty() {
-                    continue;
-                }
-                let is_sup = gtag.contains("SupportGem") || gname.ends_with("Support");
-                if active.is_empty() && !is_sup {
-                    active = gname.into_owned();
-                } else {
-                    supports.push(gname.into_owned());
-                }
-            }
-            if !active.is_empty() {
-                skill_groups.push(ParsedGuideSkillGroup {
-                    active_id: active,
-                    support_ids: supports,
-                });
-            }
-        }
-    }
-
-    // Extract slot target affixes from <Items> / <Slot>
-    let mut slot_affixes = extract_pob_xml_slot_affixes(xml);
-    skill_groups.shrink_to_fit();
-    slot_affixes.shrink_to_fit();
-    for v in slot_affixes.values_mut() {
-        v.shrink_to_fit();
-    }
-
-    // Extract each <Spec ... nodes="..."> as a stage (slice into `<Tree` when present to avoid
-    // scanning the entire XML twice, and move `skill_groups` + `slot_affixes` into the last stage).
     let tree_scope = xml
         .split_once("<Tree")
         .map(|(_, rest)| rest.split_once("</Tree>").map(|(a, _)| a).unwrap_or(rest))
@@ -2557,18 +3701,24 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
     let total_specs = spec_chunks.len();
     let mut stages = Vec::with_capacity(total_specs.max(1));
     if total_specs == 0 {
+        let sg = skill_sets
+            .get(active_skill_idx)
+            .map(|s| s.skill_groups.clone())
+            .unwrap_or_default();
+        let sa = item_sets
+            .get(active_item_idx)
+            .map(|s| s.slot_affixes.clone())
+            .unwrap_or_default();
         stages.push(ParsedGuideStage {
             name: "Main".into(),
             min_level: 1,
             max_level: 100,
             passive_order: Vec::new(),
-            skill_groups,
-            slot_affixes,
-            notes: Vec::new(),
+            skill_groups: sg,
+            slot_affixes: sa,
+            notes: xml_notes,
         });
     } else {
-        let mut skill_groups_opt = Some(skill_groups);
-        let mut slot_affixes_opt = Some(slot_affixes);
         for (idx, chunk) in spec_chunks.into_iter().enumerate() {
             let stag = chunk.split_once('>').map(|(a, _)| a).unwrap_or(chunk);
             let sname = extract_xml_attr(stag, "title")
@@ -2584,18 +3734,28 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
                 })
                 .unwrap_or_default();
             let (min_l, max_l) = infer_stage_level_range(&sname, idx, total_specs);
-            let is_last = idx + 1 == total_specs;
-            let (sg, sa) = if is_last {
-                (
-                    skill_groups_opt.take().unwrap_or_default(),
-                    slot_affixes_opt.take().unwrap_or_default(),
-                )
-            } else {
-                (
-                    skill_groups_opt.as_ref().cloned().unwrap_or_default(),
-                    slot_affixes_opt.as_ref().cloned().unwrap_or_default(),
-                )
-            };
+
+            let sg = pick_matching_set_index(
+                &sname,
+                idx,
+                total_specs,
+                &skill_titles,
+                active_skill_idx,
+            )
+            .and_then(|i| skill_sets.get(i))
+            .map(|s| s.skill_groups.clone())
+            .unwrap_or_default();
+            let sa = pick_matching_set_index(
+                &sname,
+                idx,
+                total_specs,
+                &item_titles,
+                active_item_idx,
+            )
+            .and_then(|i| item_sets.get(i))
+            .map(|s| s.slot_affixes.clone())
+            .unwrap_or_default();
+
             stages.push(ParsedGuideStage {
                 name: sname,
                 min_level: min_l,
@@ -2603,7 +3763,7 @@ pub fn parse_pob_xml_guide(xml: &str, src: &str, provider: &str) -> Result<Parse
                 passive_order,
                 skill_groups: sg,
                 slot_affixes: sa,
-                notes: Vec::new(),
+                notes: xml_notes.clone(),
             });
         }
     }
@@ -2741,6 +3901,16 @@ pub fn pick_stage_index(
             if char_level >= st.min_level && char_level <= st.max_level {
                 return i;
             }
+        }
+        // Fallback to closest stage range if char_level lands in a gap between non-contiguous stages.
+        if let Some((best_i, _)) = guide.stages.iter().enumerate().min_by_key(|(_, st)| {
+            if char_level < st.min_level {
+                st.min_level - char_level
+            } else {
+                char_level - st.max_level
+            }
+        }) {
+            return best_i;
         }
     }
     0
@@ -2962,19 +4132,28 @@ fn item_has_affix_preparsed(
     meta: &ItemMeta,
     target: &str,
 ) -> bool {
-    let any_contains = |needle: &str| pos_lines.iter().any(|l| l.contains(needle));
-    let any_line = |pred: fn(&str) -> bool| pos_lines.iter().any(|l| pred(l));
+    let is_minion_line =
+        |l: &str| l.contains("minions ") || l.contains("minion ") || l.contains("your minions");
+    let any_player_contains = |needle: &str| {
+        pos_lines
+            .iter()
+            .any(|l| !is_minion_line(l) && l.contains(needle))
+    };
+    let any_player_line = |pred: fn(&str) -> bool| {
+        pos_lines.iter().any(|l| !is_minion_line(l) && pred(l))
+    };
+    let is_all_skills = |l: &str| l.contains("all skills") || l.contains("all skill gems");
 
     match target {
-        "Maximum Life" => any_contains("maximum life"),
-        "Armour" => meta.props.armour > 0.0 || any_line(line_is_armour_mod),
-        "Armour applies to Ele" => {
-            pos_lines
-                .iter()
-                .any(|l| line_is_armour_mod(l) && l.contains("elemental"))
-        }
-        "Block Chance" => meta.props.block_chance > 0.0 || any_line(line_is_block_chance_mod),
-        "Movement Speed" => any_contains("movement speed"),
+        "Maximum Life" => any_player_contains("maximum life"),
+        "Maximum Mana" => any_player_contains("maximum mana"),
+        "Armour" => meta.props.armour > 0.0 || any_player_line(line_is_armour_mod),
+        "Armour applies to Ele" => pos_lines
+            .iter()
+            .any(|l| !is_minion_line(l) && line_is_armour_mod(l) && l.contains("elemental")),
+        "Block Chance" => meta.props.block_chance > 0.0 || any_player_line(line_is_block_chance_mod),
+        "Deflection" => any_player_contains("deflect"),
+        "Movement Speed" => any_player_contains("movement speed"),
         "Fire Resistance" => (resist_union & (RES_FIRE | RES_ALL_ELE)) != 0,
         "Cold Resistance" => (resist_union & (RES_COLD | RES_ALL_ELE)) != 0,
         "Lightning Resistance" => (resist_union & (RES_LIGHT | RES_ALL_ELE)) != 0,
@@ -2982,47 +4161,83 @@ fn item_has_affix_preparsed(
         "Elemental Resistances" => {
             (resist_union & (RES_ALL_ELE | RES_FIRE | RES_COLD | RES_LIGHT)) != 0
         }
-        "Spirit" => any_contains("spirit"),
-        "Energy Shield" => meta.props.energy_shield > 0.0 || any_contains("energy shield"),
-        "Evasion" => meta.props.evasion > 0.0 || any_contains("evasion"),
-        "Attack Speed" => any_contains("attack speed"),
-        "Cast Speed" => any_contains("cast speed"),
-        "Critical Chance" => any_line(line_is_crit_chance_mod),
-        "Critical Damage" => any_line(line_is_crit_damage_mod),
-        "Accuracy" => any_contains("accuracy"),
-        "Physical Damage" => meta.props.phys_dps > 0.0 || any_contains("physical damage"),
+        "Spirit" => any_player_contains("spirit"),
+        "Charm Slots" => any_player_contains("charm slot"),
+        "Energy Shield" => meta.props.energy_shield > 0.0 || any_player_contains("energy shield"),
+        "Evasion" => meta.props.evasion > 0.0 || any_player_contains("evasion"),
+        "Attack Speed" => pos_lines
+            .iter()
+            .any(|l| !is_minion_line(l) && (l.contains("attack speed") || l.contains("skill speed"))),
+        "Cast Speed" => pos_lines
+            .iter()
+            .any(|l| !is_minion_line(l) && (l.contains("cast speed") || l.contains("skill speed"))),
+        "Cooldown Recovery" => any_player_contains("cooldown recovery"),
+        "Projectile Speed" => any_player_contains("projectile speed"),
+        "Critical Chance" => any_player_line(line_is_crit_chance_mod),
+        "Critical Damage" => any_player_line(line_is_crit_damage_mod),
+        "Accuracy" => any_player_contains("accuracy"),
+        "Physical Damage" => meta.props.phys_dps > 0.0 || any_player_contains("physical damage"),
         "Elemental Damage" => {
             meta.props.ele_dps > 0.0
                 || pos_lines.iter().any(|l| {
-                    l.contains("fire damage")
-                        || l.contains("cold damage")
-                        || l.contains("lightning damage")
-                        || l.contains("elemental damage")
+                    !is_minion_line(l)
+                        && (l.contains("fire damage")
+                            || l.contains("cold damage")
+                            || l.contains("lightning damage")
+                            || l.contains("elemental damage"))
                 })
         }
-        "+Skill Levels" => any_contains("level of all"),
+        "Spell Damage" => any_player_contains("spell damage"),
+        "Minion Damage" => pos_lines
+            .iter()
+            .any(|l| l.contains("minion") && (l.contains("damage") || l.contains("attack and cast speed"))),
+        "Damage over Time" => any_player_line(line_is_dot_damage_mod),
+        "Gain Extra Damage" => any_player_line(line_is_gain_extra_damage_mod),
+        "+Melee Skill Levels" => pos_lines
+            .iter()
+            .any(|l| line_is_skill_level_mod(l) && (l.contains("melee") || is_all_skills(l))),
+        "+Spell Skill Levels" => pos_lines
+            .iter()
+            .any(|l| line_is_skill_level_mod(l) && (l.contains("spell") || is_all_skills(l))),
+        "+Minion Skill Levels" => pos_lines
+            .iter()
+            .any(|l| line_is_skill_level_mod(l) && (l.contains("minion") || is_all_skills(l))),
+        "+Projectile Skill Levels" => pos_lines.iter().any(|l| {
+            line_is_skill_level_mod(l) && (l.contains("projectile") || is_all_skills(l))
+        }),
+        "+Skill Levels" => pos_lines.iter().any(|l| line_is_skill_level_mod(l)),
         "Strength" => pos_lines
             .iter()
-            .any(|l| l.contains("strength") || l.contains("all attributes")),
+            .any(|l| !is_minion_line(l) && (l.contains("strength") || l.contains("all attributes"))),
         "Dexterity" => pos_lines
             .iter()
-            .any(|l| l.contains("dexterity") || l.contains("all attributes")),
+            .any(|l| !is_minion_line(l) && (l.contains("dexterity") || l.contains("all attributes"))),
         "Intelligence" => pos_lines
             .iter()
-            .any(|l| l.contains("intelligence") || l.contains("all attributes")),
-        "All Attributes" => any_contains("all attributes"),
-        "Light Radius" => any_contains("light radius"),
-        "Life Regen" => pos_lines
-            .iter()
-            .any(|l| l.contains("regenerate") && l.contains("life")),
+            .any(|l| !is_minion_line(l) && (l.contains("intelligence") || l.contains("all attributes"))),
+        "All Attributes" => any_player_contains("all attributes"),
+        "Light Radius" => any_player_contains("light radius"),
+        "Life Regen" => pos_lines.iter().any(|l| {
+            !is_minion_line(l)
+                && (l.contains("regenerate") || l.contains("life regeneration"))
+                && l.contains("life")
+        }),
         "Life Leech" => pos_lines
             .iter()
-            .any(|l| l.contains("leech") && l.contains("life")),
-        "Mana Regen" => any_contains("mana regeneration"),
-        "Item Rarity" => any_contains("rarity of items"),
-        "Area of Effect" => any_contains("area of effect"),
-        "Thorns" => any_contains("thorns"),
-        "Stun" => any_line(line_is_stun_mod),
+            .any(|l| !is_minion_line(l) && l.contains("leech") && l.contains("life")),
+        "Mana Regen" => pos_lines.iter().any(|l| {
+            !is_minion_line(l)
+                && (l.contains("mana regeneration")
+                    || (l.contains("regenerate") && l.contains("mana")))
+        }),
+        "Mana Leech" => pos_lines
+            .iter()
+            .any(|l| !is_minion_line(l) && l.contains("leech") && l.contains("mana")),
+        "Recoup" => any_player_contains("recoup"),
+        "Item Rarity" => any_player_contains("rarity of items"),
+        "Area of Effect" => any_player_contains("area of effect"),
+        "Thorns" => any_player_contains("thorns"),
+        "Stun" => any_player_line(line_is_stun_mod),
         other => with_lowercase(other, |needle| {
             if needle.contains('\n') {
                 pos_lines.join("\n").contains(needle)
@@ -3231,9 +4446,16 @@ Iron Greaves
     #[test]
     fn stage_level_range_ignores_patches_acts_and_map_tiers() {
         assert_eq!(infer_stage_level_range("0.2 Endgame", 1, 2), (65, 100));
-        assert_eq!(infer_stage_level_range("0.3.1 Pinnacle Boss", 1, 2), (65, 100));
-        assert_eq!(infer_stage_level_range("PoE 2 Act 3", 0, 2), (22, 64));
-        assert_eq!(infer_stage_level_range("Act 1-3 Campaign", 0, 2), (22, 64));
+        assert_eq!(infer_stage_level_range("0.3.1 Pinnacle Boss", 1, 2), (91, 100));
+        assert_eq!(infer_stage_level_range("Act 1", 0, 6), (1, 15));
+        assert_eq!(infer_stage_level_range("Act 2", 1, 6), (16, 28));
+        assert_eq!(infer_stage_level_range("PoE 2 Act 3", 2, 6), (29, 42));
+        assert_eq!(infer_stage_level_range("Act 4", 3, 6), (43, 52));
+        assert_eq!(infer_stage_level_range("Act 5", 4, 6), (53, 58));
+        assert_eq!(infer_stage_level_range("Act 6 Cruel", 5, 6), (59, 64));
+        assert_eq!(infer_stage_level_range("Act 1-3 Campaign", 0, 2), (1, 42));
+        assert_eq!(infer_stage_level_range("Early Endgame", 0, 3), (65, 74));
+        assert_eq!(infer_stage_level_range("Mid Endgame", 1, 3), (83, 90));
         assert_eq!(infer_stage_level_range("Endgame T1-T15", 1, 2), (65, 100));
         assert_eq!(infer_stage_level_range("Lv 22-35", 0, 3), (22, 35));
         assert_eq!(infer_stage_level_range("Lv. 1 - 20", 0, 3), (1, 20));
@@ -3285,10 +4507,10 @@ Item Level: 75
         assert_eq!(g.stages[0].skill_groups[0].support_ids, vec!["Arcane & Surge"]);
 
         let boots = g.stages[0].slot_affixes.get("Boots").unwrap();
+        assert!(boots.contains(&"Armour".to_string()), "positive base defense property 'Armour: 120' should become an Armour target");
         assert!(boots.contains(&"Maximum Life".to_string()));
         assert!(boots.contains(&"Cold Resistance".to_string()));
         assert!(!boots.contains(&"Spirit".to_string()), "item name 'Spirit Crest' must not become an affix");
-        assert!(!boots.contains(&"Armour".to_string()), "property line 'Armour: 120' must not become an affix");
         assert!(!boots.contains(&"Fire Resistance".to_string()), "downside '-15% Fire Res' must be skipped");
         assert!(!boots.contains(&"Movement Speed".to_string()), "downside '10% reduced MS' must be skipped");
     }
@@ -3879,5 +5101,377 @@ Crossbow
         );
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn maxroll_nodes_plus_history_ordering_stat_precedence_skills_and_ring_cap() {
+        // 1. Stat key precedence: Armour-applies-to-Ele MUST beat generic Armour / physical_damage_reduction_rating,
+        //    broken_armour must be ignored, leech must not tag Physical Damage, and PoE 2 stats map cleanly.
+        assert_eq!(
+            humanize_maxroll_stat_key("physical_damage_reduction_rating_applies_to_elemental_damage"),
+            Some("Armour applies to Ele")
+        );
+        assert_eq!(
+            humanize_maxroll_stat_key("armour_%_applies_to_fire_cold_lightning_damage"),
+            Some("Armour applies to Ele")
+        );
+        assert_eq!(
+            humanize_maxroll_stat_key("local_physical_damage_reduction_rating_+%"),
+            Some("Armour")
+        );
+        assert_eq!(
+            humanize_maxroll_stat_key("damage_+%_against_enemies_with_fully_broken_armour"),
+            None
+        );
+        assert_eq!(humanize_maxroll_stat_key("melee_skill_gem_level_+"), Some("+Melee Skill Levels"));
+        assert_eq!(humanize_maxroll_stat_key("spell_skill_gem_level_+"), Some("+Spell Skill Levels"));
+        assert_eq!(humanize_maxroll_stat_key("minion_skill_gem_level_+"), Some("+Minion Skill Levels"));
+        assert_eq!(
+            humanize_maxroll_stat_key("projectile_skill_gem_level_+"),
+            Some("+Projectile Skill Levels")
+        );
+        assert_eq!(humanize_maxroll_stat_key("base_spell_damage_+%"), Some("Spell Damage"));
+        assert_eq!(humanize_maxroll_stat_key("minion_damage_+%"), Some("Minion Damage"));
+        assert_eq!(humanize_maxroll_stat_key("bleed_damage_+%"), Some("Damage over Time"));
+        assert_eq!(humanize_maxroll_stat_key("base_maximum_mana"), Some("Maximum Mana"));
+        assert_eq!(
+            humanize_maxroll_stat_key("base_mana_leech_from_physical_attack_damage_permyriad"),
+            Some("Mana Leech")
+        );
+        assert_eq!(humanize_maxroll_stat_key("damage_taken_recouped_as_life_%"), Some("Recoup"));
+        assert_eq!(humanize_maxroll_stat_key("base_deflection_rating"), Some("Deflection"));
+        assert_eq!(humanize_maxroll_stat_key("base_spirit_from_equipment"), Some("Spirit"));
+        assert_eq!(humanize_maxroll_stat_key("local_charm_slots"), Some("Charm Slots"));
+        assert_eq!(humanize_maxroll_stat_key("cooldown_recovery_rate_+%"), Some("Cooldown Recovery"));
+        assert_eq!(humanize_maxroll_stat_key("projectile_speed_+%"), Some("Projectile Speed"));
+
+        // 2. Maxroll planner with `nodes` array (full allocated tree) + shorter `history` + stray removed node in history
+        let outer = serde_json::json!({
+            "name": "Test Warbringer",
+            "data": serde_json::json!({
+                "items": {
+                    "1": { "rarity": "RARE", "properties": { "armour": 420 }, "stats": { "explicit": { "base_maximum_life": 1 } } },
+                    "2": { "rarity": "RARE", "properties": { "armour": 220 }, "stats": { "explicit": { "base_maximum_life": 1 } } },
+                    "3": { "rarity": "UNIQUE", "name": "Astramentis", "properties": { "spirit": 35 }, "stats": { "explicit": { "all_attributes": 1 } } },
+                    "4": {
+                        "rarity": "rare",
+                        "stats": {
+                            "explicit": {
+                                "base_maximum_life": 1,
+                                "base_fire_damage_resistance_%": 1,
+                                "base_cold_damage_resistance_%": 1,
+                                "base_evasion_rating": 1,
+                                "base_maximum_mana": 1,
+                                "base_item_found_rarity_+%": 1
+                            }
+                        }
+                    },
+                    "5": {
+                        "rarity": "rare",
+                        "stats": {
+                            "explicit": {
+                                "base_maximum_life": 1,
+                                "base_fire_damage_resistance_%": 1,
+                                "base_chaos_damage_resistance_%": 1,
+                                "base_resist_all_elements_%": 1,
+                                "base_life_leech_from_physical_attack_damage_permyriad": 1,
+                                "attack_speed_+%": 1
+                            }
+                        }
+                    },
+                    "6": {
+                        "rarity": "rare",
+                        "properties": { "evasion": 180, "energy_shield": 90 },
+                        "stats": { "explicit": {} }
+                    }
+                },
+                "profiles": [
+                    {
+                        "name": "Endgame",
+                        "passives": {
+                            "active": 0,
+                            "variants": [{
+                                "nodes": [10, 20, 30, 40, 50],
+                                "history": [30, 10, 999, {"id": 50, "set": 1}]
+                            }]
+                        },
+                        "skills": {
+                            "step": 0,
+                            "steps": [{
+                                "skills": [
+                                    { "gems": [{ "id": "Metadata/Items/Gem/SkillGemPlayerDefault1HMace" }] },
+                                    { "gems": [{ "id": "Metadata/Items/Gem/SkillGemShieldBlock" }] },
+                                    { "gems": [{ "id": "Metadata/Items/Gem/SkillGemShieldWall" }, { "id": "Metadata/Items/Gems/SupportGemHeft" }] },
+                                    { "gems": [{ "id": "Metadata/Items/Gem/SkillGemShieldWall" }] }
+                                ]
+                            }]
+                        },
+                        "equipment": {
+                            "active": 0,
+                            "variants": [{
+                                "items": {
+                                    "BodyArmour": "1",
+                                    "Helm": "2",
+                                    "Amulet": "3",
+                                    "Ring": "4",
+                                    "Ring2": "5",
+                                    "Gloves": "6"
+                                }
+                            }]
+                        }
+                    }
+                ]
+            }).to_string()
+        });
+
+        let guide = parse_maxroll_planner_json(&outer, "https://maxroll.gg/poe2/planner/test").unwrap();
+        let st = &guide.stages[0];
+        // Ordered by history for nodes actually in `nodes` (30, 10, 50; skips 999), then appends remaining `nodes` (20, 40)!
+        assert_eq!(st.passive_order, vec![30, 10, 50, 20, 40]);
+        // Drops SkillGemPlayerDefault*, SkillGemShieldBlock, and duplicate SkillGemShieldWall!
+        assert_eq!(st.skill_groups.len(), 1);
+        assert_eq!(st.skill_groups[0].active_id, "Metadata/Items/Gem/SkillGemShieldWall");
+        // Case-insensitive UNIQUE + Spirit property extracted on Amulet!
+        let amu = st.slot_affixes.get("Amulet").unwrap();
+        assert!(amu.contains(&"Unique: Astramentis".to_string()));
+        assert!(amu.contains(&"Spirit".to_string()));
+        // Evasion & Energy Shield properties extracted on Gloves!
+        let gloves = st.slot_affixes.get("Gloves").unwrap();
+        assert!(gloves.contains(&"Evasion".to_string()));
+        assert!(gloves.contains(&"Energy Shield".to_string()));
+        // Rings capped cleanly to <= 6, prioritizing shared affixes (Maximum Life, Fire Resistance)
+        let ring = st.slot_affixes.get("Ring").unwrap();
+        assert!(ring.len() <= 6, "ring affixes should be capped <= 6, got {ring:?}");
+        assert!(ring.contains(&"Maximum Life".to_string()));
+        assert!(ring.contains(&"Fire Resistance".to_string()));
+
+        // Pure Armour build (0 non-ring Evasion slots) drops stray single-ring Evasion noise!
+        let mut armour_only = HashMap::new();
+        armour_only.insert("Body Armour".to_string(), vec!["Armour".to_string()]);
+        armour_only.insert("Helmet".to_string(), vec!["Armour".to_string()]);
+        let merged = merge_ring_affixes(
+            &[
+                vec!["Maximum Life".into(), "Evasion".into(), "Fire Resistance".into()],
+                vec!["Maximum Life".into(), "Chaos Resistance".into()],
+            ],
+            &armour_only,
+        );
+        assert!(
+            !merged.contains(&"Evasion".to_string()),
+            "stray single-ring Evasion must not pollute pure Armour build: {merged:?}"
+        );
+
+        // `extract_maxroll_variant_passives` also handles `nodes` as a JSON object map + `history` remove entries.
+        let map_var = serde_json::json!({
+            "nodes": { "100": true, "200": 1, "300": false, "400": {} },
+            "history": [400, {"add": [100, 300]}, {"remove": [300]}]
+        });
+        assert_eq!(extract_maxroll_variant_passives(&map_var), (vec![400, 100, 200], true));
+
+        // Maxroll HTML extraction skips `community-builds` nav link and finds the real planner ID.
+        let html_nav = r#"<a href="/poe2/planner/community-builds">Community</a><a href="https://maxroll.gg/poe2/planner/m0ghn10i">Plan</a>"#;
+        assert_eq!(
+            extract_maxroll_planner_id_from_html(html_nav),
+            Some("m0ghn10i".to_string())
+        );
+    }
+
+    #[test]
+    fn pob_xml_pairs_multi_stage_item_and_skill_sets_parses_notes_and_poe2_mods() {
+        let xml = r#"
+<PathOfBuilding2>
+  <Build className="Witch" ascendClassName="Infernalist"/>
+  <Notes>
+    ^xFFAA00=== Campaign Tips ===
+    ^7Cap Fire Resistance before Act 2 boss!
+    ---
+    Swap to Minion Sceptre at Lv 30.
+  </Notes>
+  <Tree>
+    <Spec title="Act 1" nodes="1,2"/>
+    <Spec title="Act 2" nodes="1,2,3,4"/>
+    <Spec title="Endgame" nodes="1,2,3,4,5,6"/>
+  </Tree>
+  <Skills activeSkillSet="3">
+    <SkillSet id="1" title="Act 1">
+      <Skill enabled="true"><Gem nameSpec="Unearth" enabled="true"/></Skill>
+    </SkillSet>
+    <SkillSet id="2" title="Act 2">
+      <Skill enabled="true"><Gem nameSpec="Skeletal Arsonist" enabled="true"/></Skill>
+    </SkillSet>
+    <SkillSet id="3" title="Endgame">
+      <Skill enabled="true"><Gem nameSpec="Skeletal Frost Mage" enabled="true"/></Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="3">
+    <Item id="1">
+Rarity: RARE
+Starter Wand
+Bone Wand
++1 to Level of Minion Skills
+40% increased Spell Damage
+    </Item>
+    <Item id="2">
+Rarity: RARE
+Mid Sceptre
+Rattling Sceptre
+Spirit: 165
++2 to Level of Minion Skills
+Minions have +25% to all Elemental Resistances
+Minions deal 35% increased Damage
+Gain 15% of Damage as Extra Lightning Damage
+    </Item>
+    <Item id="3">
+Rarity: RARE
+Endgame Shield
+Tower Shield
+Armour: 410
+Chance to Block: 26%
++80 to maximum Mana
+12% of Damage Taken Recouped as Life
+18% increased Cooldown Recovery Rate
+20% increased Projectile Speed
++200 to Deflection Rating
+    </Item>
+    <ItemSet id="1" title="Act 1">
+      <Slot name="Weapon 1" itemId="1"/>
+    </ItemSet>
+    <ItemSet id="2" title="Act 2">
+      <Slot name="Weapon 1" itemId="2"/>
+    </ItemSet>
+    <ItemSet id="3" title="Endgame">
+      <Slot name="Weapon 2" itemId="3"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>"#;
+
+        let g = parse_pob_xml_guide(xml, "minion.xml", "PoB XML").unwrap();
+        assert_eq!(g.stages.len(), 3);
+        // Distinct non-overlapping Act 1 / Act 2 / Endgame level ranges -> auto-select works!
+        assert_eq!(pick_stage_index(&g, 10, None), 0);
+        assert_eq!(pick_stage_index(&g, 20, None), 1);
+        assert_eq!(pick_stage_index(&g, 80, None), 2);
+
+        // Multi-stage SkillSet pairing
+        assert_eq!(g.stages[0].skill_groups[0].active_id, "Unearth");
+        assert_eq!(g.stages[1].skill_groups[0].active_id, "Skeletal Arsonist");
+        assert_eq!(g.stages[2].skill_groups[0].active_id, "Skeletal Frost Mage");
+
+        // Multi-stage ItemSet pairing + Minion resist exclusion + PoE 2 stats + base properties
+        let act1_w1 = g.stages[0].slot_affixes.get("Weapon 1").unwrap();
+        assert!(act1_w1.contains(&"+Minion Skill Levels".to_string()));
+        assert!(act1_w1.contains(&"Spell Damage".to_string()));
+
+        let act2_w1 = g.stages[1].slot_affixes.get("Weapon 1").unwrap();
+        assert!(act2_w1.contains(&"Spirit".to_string()));
+        assert!(act2_w1.contains(&"+Minion Skill Levels".to_string()));
+        assert!(act2_w1.contains(&"Minion Damage".to_string()));
+        assert!(act2_w1.contains(&"Gain Extra Damage".to_string()));
+        assert!(
+            !act2_w1.contains(&"Elemental Resistances".to_string()),
+            "Minions have +25% Elemental Res must NOT pollute player resistances: {act2_w1:?}"
+        );
+
+        let end_w2 = g.stages[2].slot_affixes.get("Weapon 2").unwrap();
+        assert!(end_w2.contains(&"Armour".to_string()));
+        assert!(end_w2.contains(&"Block Chance".to_string()));
+        assert!(end_w2.contains(&"Maximum Mana".to_string()));
+        assert!(end_w2.contains(&"Recoup".to_string()));
+        assert!(end_w2.contains(&"Cooldown Recovery".to_string()));
+        assert!(end_w2.contains(&"Projectile Speed".to_string()));
+        assert!(end_w2.contains(&"Deflection".to_string()));
+
+        // <Notes> parsed with PoB color codes stripped and divider lines skipped
+        assert_eq!(g.stages[0].notes.len(), 3);
+        assert_eq!(g.stages[0].notes[0], "=== Campaign Tips ===");
+        assert_eq!(g.stages[0].notes[1], "Cap Fire Resistance before Act 2 boss!");
+        assert_eq!(g.stages[0].notes[2], "Swap to Minion Sceptre at Lv 30.");
+    }
+
+    #[test]
+    fn poe_ninja_character_url_and_mobalytics_error_and_build_shorthand() {
+        // 1. poe.ninja regular character URL resolution & fetch via mock HTTP
+        let url = "https://poe.ninja/poe2/builds/conquerorsofwraeclast/character/Player-1234/MyTitan";
+        let parsed_u = parse_allowed_url(url).expect("poe.ninja char URL allowed");
+        let char_ref = parse_poe_ninja_character_url(&parsed_u).expect("parsed char ref");
+        assert_eq!(char_ref.league, "conquerorsofwraeclast");
+        assert_eq!(char_ref.account, "Player-1234");
+        assert_eq!(char_ref.character, "MyTitan");
+
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "poe2_ninja_char_test_{}_{}",
+            std::process::id(),
+            GUIDE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&tmp_cache);
+        let valid_code =
+            "eNrtW21v2zYQ_valid_base64_url_safe_code_0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_==";
+        let fetched = fetch_guide_unlocked_with(&tmp_cache, url, true, |req_url| {
+            if req_url.contains("/builds/conquerorsofwraeclast/character/") {
+                Ok((
+                    200,
+                    r#"<html>"snapshotName":[0,"conquerors-of-wraeclast"]</html>"#.to_string(),
+                ))
+            } else if req_url.contains("/poe2/pob/raw/overview/code?")
+                && req_url.contains("overview=conquerors-of-wraeclast")
+            {
+                Ok((200, valid_code.to_string()))
+            } else {
+                Ok((404, String::new()))
+            }
+        })
+        .unwrap();
+        match fetched {
+            FetchedGuide::PobCode { code, .. } => assert_eq!(code, valid_code),
+            other => panic!("expected PobCode from poe.ninja character URL, got {other:?}"),
+        }
+
+        // Actionable error when remote API fails
+        let ninja_err = fetch_guide_unlocked_with(&tmp_cache, url, true, |_| Ok((404, String::new())))
+            .unwrap_err()
+            .to_string();
+        assert!(ninja_err.contains("Copy PoB code"), "err={ninja_err}");
+
+        // 2. Mobalytics Cloudflare 403 returns crisp gamer-friendly error
+        let moba_err = fetch_guide_unlocked_with(
+            &tmp_cache,
+            "https://mobalytics.gg/poe-2/builds/titan-slam",
+            true,
+            |_| Ok((403, "Forbidden".to_string())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(moba_err, MOBALYTICS_BLOCKED_ERR);
+
+        // 3. .build slot extraction reads structured item mods/properties + shorthand synonyms
+        let build_json = serde_json::json!({
+            "inventory_slots": [
+                {
+                    "inventory_id": "Boots1",
+                    "additional_text": "1. HP\n2. MS\n3. Res",
+                    "item": {
+                        "properties": { "evasion": 240, "energy_shield": 110 },
+                        "explicit_mods": ["12% increased Cooldown Recovery Rate"]
+                    }
+                },
+                {
+                    "inventory_id": "Gloves1",
+                    "additional_text": "- Atk Spd\n- Chaos Res"
+                }
+            ]
+        });
+        let aff = extract_poe2_build_slot_affixes(&build_json);
+        let boots = aff.get("Boots").unwrap();
+        assert!(boots.contains(&"Maximum Life".to_string()));
+        assert!(boots.contains(&"Movement Speed".to_string()));
+        assert!(boots.contains(&"Elemental Resistances".to_string()));
+        assert!(boots.contains(&"Evasion".to_string()));
+        assert!(boots.contains(&"Energy Shield".to_string()));
+        assert!(boots.contains(&"Cooldown Recovery".to_string()));
+        let gloves = aff.get("Gloves").unwrap();
+        assert!(gloves.contains(&"Attack Speed".to_string()));
+        assert!(gloves.contains(&"Chaos Resistance".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp_cache);
     }
 }

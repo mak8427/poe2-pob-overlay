@@ -76,13 +76,70 @@ pub(crate) fn avg_ele_armour(m: &HashMap<String, f64>) -> f64 {
         / 3.0
 }
 
-fn is_dps_rotation_skill(sk: &SkillDelta) -> bool {
-    // Exclude AverageDamage-only / non-rate skills (speed == 0 and dot == 0) unless main or FullDPS
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RotationContext {
+    /// Lowercased skill name -> PoB 2 native `SkillType` names
+    pub skill_types_by_name: HashMap<String, Vec<String>>,
+    /// Lowercased skill name -> explicit user override (`true` = pinned include, `false` = pinned exclude)
+    pub user_overrides: HashMap<String, bool>,
+}
+
+impl RotationContext {
+    pub(crate) fn user_override(&self, skill_name: &str) -> Option<bool> {
+        let key = skill_name.trim().to_ascii_lowercase();
+        self.user_overrides.get(&key).copied()
+    }
+
+    fn skill_types(&self, skill_name: &str) -> Option<&[String]> {
+        let key = skill_name.trim().to_ascii_lowercase();
+        self.skill_types_by_name.get(&key).map(Vec::as_slice)
+    }
+}
+
+fn has_excluded_rotation_skill_type(types: &[String]) -> bool {
+    types.iter().any(|t| {
+        t.eq_ignore_ascii_case("Travel")
+            || t.eq_ignore_ascii_case("Blink")
+            || t.eq_ignore_ascii_case("DodgeReplacement")
+            || t.eq_ignore_ascii_case("Hex")
+            || t.eq_ignore_ascii_case("Mark")
+            || t.eq_ignore_ascii_case("AppliesCurse")
+            || t.eq_ignore_ascii_case("IsBlasphemy")
+            || t.eq_ignore_ascii_case("Aura")
+            || t.eq_ignore_ascii_case("Banner")
+            || t.eq_ignore_ascii_case("Guard")
+            || t.eq_ignore_ascii_case("Offering")
+            || t.eq_ignore_ascii_case("Warcry")
+            || t.eq_ignore_ascii_case("Meta")
+            || t.eq_ignore_ascii_case("Invocation")
+    })
+}
+
+pub(crate) fn is_dps_rotation_skill_with_context(
+    sk: &SkillDelta,
+    rotation: Option<&RotationContext>,
+) -> bool {
+    if let Some(pinned) = rotation.and_then(|r| r.user_override(&sk.name)) {
+        return pinned;
+    }
+    // Always include main skill or skills explicitly ticked in PoB's Include in Full DPS
     if sk.is_main || sk.include_in_full_dps {
         return true;
     }
-    if sk.name.eq_ignore_ascii_case("default attack")
-        || contains_ascii_ci(&sk.name, "leap slam")
+    if sk.name.eq_ignore_ascii_case("default attack") {
+        return false;
+    }
+    // Primary classification: PoB 2 native SkillType roles (zero hardcoded gem name lists!)
+    if let Some(types) = rotation.and_then(|r| r.skill_types(&sk.name))
+        && !types.is_empty()
+    {
+        if has_excluded_rotation_skill_type(types) {
+            return false;
+        }
+        return sk.base_speed > 0.0 || sk.base_dot_dps > 0.0;
+    }
+    // Fallback heuristic when live SkillType metadata is unavailable
+    if contains_ascii_ci(&sk.name, "leap slam")
         || contains_ascii_ci(&sk.name, "shield charge")
         || contains_ascii_ci(&sk.name, "blink")
         || contains_ascii_ci(&sk.name, "dodge")
@@ -92,7 +149,12 @@ fn is_dps_rotation_skill(sk: &SkillDelta) -> bool {
     sk.base_speed > 0.0 || sk.base_dot_dps > 0.0
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+fn is_dps_rotation_skill(sk: &SkillDelta) -> bool {
+    is_dps_rotation_skill_with_context(sk, None)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn evaluate_slot(
     character: &CharacterInfo,
     item_meta: &ItemMeta,
@@ -105,6 +167,37 @@ pub(crate) fn evaluate_slot(
     old: &HashMap<String, f64>,
     new: HashMap<String, f64>,
     skills: Vec<SkillDelta>,
+) -> SlotEvaluation {
+    evaluate_slot_with_rotation(
+        character,
+        item_meta,
+        weights,
+        guide_match,
+        ranked_affixes,
+        slot,
+        equipped_name,
+        unequips_offhand,
+        old,
+        new,
+        skills,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_slot_with_rotation(
+    character: &CharacterInfo,
+    item_meta: &ItemMeta,
+    weights: &crate::config::ScoringWeights,
+    guide_match: Option<GuideItemMatch>,
+    ranked_affixes: Vec<RankedAffix>,
+    slot: String,
+    equipped_name: String,
+    unequips_offhand: Option<String>,
+    old: &HashMap<String, f64>,
+    new: HashMap<String, f64>,
+    mut skills: Vec<SkillDelta>,
+    rotation: Option<&RotationContext>,
 ) -> SlotEvaluation {
     // Compare `new_dps` using the EXACT same metric key as `old_dps` when `old_dps > 0.0`!
     let (dps_key, old_dps) = pick_dps(old);
@@ -122,17 +215,18 @@ pub(crate) fn evaluate_slot(
         0.0
     };
 
-    // Only sum genuine DPS skills (prefer FullDPS-flagged if any are marked, else non-travel DPS skills)
+    // Only sum genuine DPS skills (user overrides win > FullDPS-flagged > live SkillType role filter)
     let has_full_dps_skills = skills.iter().any(|s| s.include_in_full_dps);
     let mut rot_count = 0usize;
     let mut rotation_old_dps = 0.0f64;
     let mut rotation_new_dps = 0.0f64;
-    for s in &skills {
-        let include = if has_full_dps_skills {
-            s.include_in_full_dps
-        } else {
-            is_dps_rotation_skill(s)
+    for s in &mut skills {
+        let include = match rotation.and_then(|r| r.user_override(&s.name)) {
+            Some(pinned) => pinned,
+            None if has_full_dps_skills => s.include_in_full_dps,
+            None => is_dps_rotation_skill_with_context(s, rotation),
         };
+        s.in_rotation = include;
         if include {
             rot_count += 1;
             rotation_old_dps += s.base_dps;
@@ -498,6 +592,7 @@ pub(crate) fn evaluate_slot(
         guide_match,
         ranked_affixes,
         new_stats: new,
+        slot_base_stats: HashMap::new(),
         unequips_offhand,
         potential: None,
         tier_report: None,
@@ -1219,5 +1314,107 @@ mod tests {
         );
         assert!((eval_up.deltas.dps_pct - 20.0).abs() < 1e-6);
         assert_eq!(eval_up.verdict, "UPGRADE");
+    }
+
+    #[test]
+    fn rotation_role_detection_excludes_travel_hex_aura_warcry_by_tag_and_respects_overrides() {
+        let mut ctx = RotationContext::default();
+        ctx.skill_types_by_name.insert(
+            "frost blink".into(),
+            vec!["Spell".into(), "Travel".into(), "Blink".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "custom dash".into(),
+            vec!["Attack".into(), "DodgeReplacement".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "flammability".into(),
+            vec!["Spell".into(), "Hex".into(), "AppliesCurse".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "archmage".into(),
+            vec!["Aura".into(), "Persistent".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "war banner".into(),
+            vec!["Banner".into(), "Area".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "infernal cry".into(),
+            vec!["Warcry".into(), "EmpowersOtherSkill".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "fortifying cry".into(),
+            vec!["Warcry".into(), "Area".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "shield wall".into(),
+            vec!["Wall".into(), "Attack".into(), "Area".into()],
+        );
+        ctx.skill_types_by_name.insert(
+            "sunder".into(),
+            vec!["Slam".into(), "Attack".into(), "Area".into()],
+        );
+
+        let make_sk = |name: &str, is_main: bool, full: bool, dps: f64| SkillDelta {
+            name: name.into(),
+            is_main,
+            include_in_full_dps: full,
+            base_dps: dps,
+            new_dps: dps * 1.1,
+            base_speed: 1.5,
+            ..Default::default()
+        };
+
+        // 1. Tag-based exclusions work on arbitrary skill names (not just 5 hardcoded names!)
+        assert!(!is_dps_rotation_skill_with_context(&make_sk("Frost Blink", false, false, 500.0), Some(&ctx)));
+        assert!(!is_dps_rotation_skill_with_context(&make_sk("Custom Dash", false, false, 500.0), Some(&ctx)));
+        assert!(!is_dps_rotation_skill_with_context(&make_sk("Flammability", false, false, 500.0), Some(&ctx)));
+        assert!(!is_dps_rotation_skill_with_context(&make_sk("Archmage", false, false, 500.0), Some(&ctx)));
+        assert!(!is_dps_rotation_skill_with_context(&make_sk("War Banner", false, false, 500.0), Some(&ctx)));
+        assert!(!is_dps_rotation_skill_with_context(&make_sk("Infernal Cry", false, false, 500.0), Some(&ctx)));
+
+        // 2. Genuine DPS skills AND FullDPS-ticked warcries ARE included
+        assert!(is_dps_rotation_skill_with_context(&make_sk("Shield Wall", true, false, 5000.0), Some(&ctx)));
+        assert!(is_dps_rotation_skill_with_context(&make_sk("Sunder", false, false, 3000.0), Some(&ctx)));
+        assert!(is_dps_rotation_skill_with_context(&make_sk("Fortifying Cry", false, true, 4000.0), Some(&ctx)));
+
+        // 3. Explicit user overrides take top precedence (pinned include & pinned exclude!)
+        ctx.user_overrides.insert("infernal cry".into(), true);
+        ctx.user_overrides.insert("sunder".into(), false);
+        assert!(is_dps_rotation_skill_with_context(&make_sk("Infernal Cry", false, false, 500.0), Some(&ctx)));
+        assert!(!is_dps_rotation_skill_with_context(&make_sk("Sunder", false, true, 3000.0), Some(&ctx)));
+
+        // 4. Verify evaluate_slot_with_rotation sums ONLY the allowed rotation skills
+        let mut old = HashMap::new();
+        old.insert("CombinedDPS".into(), 5000.0);
+        old.insert("TotalEHP".into(), 20000.0);
+        let mut new = old.clone();
+        new.insert("CombinedDPS".into(), 5500.0);
+        let skills = vec![
+            make_sk("Shield Wall", true, false, 5000.0),
+            make_sk("Sunder", false, false, 3000.0),       // excluded by user override
+            make_sk("Infernal Cry", false, false, 1000.0), // included by user override
+            make_sk("Flammability", false, false, 9999.0), // excluded by Hex tag
+            make_sk("Custom Dash", false, false, 8888.0),  // excluded by DodgeReplacement tag
+        ];
+        let eval = evaluate_slot_with_rotation(
+            &CharacterInfo::default(),
+            &ItemMeta::default(),
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Weapon 1".into(),
+            "Old Mace".into(),
+            None,
+            &old,
+            new,
+            skills,
+            Some(&ctx),
+        );
+        // Should sum Shield Wall (5000) + Infernal Cry (1000) = 6000 -> 6600 (+10%)
+        assert!((eval.deltas.rotation_old_dps - 6000.0).abs() < 1e-6);
+        assert!((eval.deltas.rotation_new_dps - 6600.0).abs() < 1e-6);
+        assert!((eval.deltas.rotation_dps_pct - 10.0).abs() < 1e-6);
     }
 }

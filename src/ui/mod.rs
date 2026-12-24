@@ -29,9 +29,10 @@ use crate::ui::scaling::{
     scaled_scroll_max_height,
 };
 use crate::ui::tabs::{
-    PriceDraft, build_breakdown_body, build_full_pob_body, build_guide_body, build_hero_kpis,
-    build_meta_demand_strip, build_price_body, build_price_kpis, build_summary_body,
-    build_waystone_body, build_waystone_kpis, should_show_meta_demand,
+    GuideUiState, PriceDraft, build_breakdown_body, build_full_pob_body, build_guide_body,
+    build_hero_kpis, build_meta_demand_strip, build_price_body, build_price_kpis,
+    build_summary_body, build_waystone_body, build_waystone_kpis, format_preset_display_name,
+    should_show_meta_demand,
 };
 use crate::ui::theme::{build_css_scaled, is_poe2_theme};
 use crate::ui::tooltip::TooltipManager;
@@ -63,8 +64,32 @@ pub enum UiAction {
     SetPosition { x: i32, y: i32 },
     SetScale(f64),
     SetGuideStage {
-        index: usize,
+        index: Option<usize>,
         slots: Vec<String>,
+        candidate_raw: String,
+    },
+    SetGuideSource {
+        source: String,
+        slots: Vec<String>,
+        candidate_raw: String,
+    },
+    PasteAndLoadGuide {
+        slots: Vec<String>,
+        candidate_raw: String,
+    },
+    RefreshGuide {
+        slots: Vec<String>,
+        candidate_raw: String,
+    },
+    ClearGuide {
+        candidate_raw: String,
+    },
+    CyclePreset {
+        candidate_raw: String,
+    },
+    ToggleRotationSkill {
+        skill: String,
+        include: bool,
         candidate_raw: String,
     },
     PriceItem {
@@ -395,6 +420,7 @@ struct UiState {
     owner_focus: Option<FocusContext>,
     hidden_by_focus_loss: bool,
     price_draft: Rc<RefCell<Option<(String, PriceDraft)>>>,
+    guide_state: Rc<RefCell<GuideUiState>>,
     price_generations: HashMap<String, u64>,
     action_tx: mpsc::Sender<UiAction>,
 }
@@ -884,6 +910,7 @@ impl OverlayUi {
                 owner_focus: None,
                 hidden_by_focus_loss: false,
                 price_draft: Rc::new(RefCell::new(None)),
+                guide_state: Rc::new(RefCell::new(GuideUiState::default())),
                 price_generations: HashMap::new(),
                 action_tx,
             })),
@@ -2434,17 +2461,169 @@ impl OverlayUi {
 
     pub(crate) fn request_guide_stage(
         &self,
-        index: usize,
+        index: Option<usize>,
         slots: Vec<String>,
         candidate_raw: String,
     ) {
-        let tx = self.state.borrow().action_tx.clone();
+        let tx = {
+            let st = self.state.borrow();
+            st.guide_state.borrow_mut().stage_manual = index.is_some();
+            st.action_tx.clone()
+        };
         let _ = tx.send(UiAction::SetGuideStage {
             index,
             slots,
             candidate_raw,
         });
         self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_set_guide_source(
+        &self,
+        source: String,
+        slots: Vec<String>,
+        candidate_raw: String,
+    ) {
+        let trimmed = source.trim().to_string();
+        let tx = {
+            let mut st = self.state.borrow_mut();
+            {
+                let mut g = st.guide_state.borrow_mut();
+                if trimmed.is_empty() {
+                    g.loading = false;
+                    g.status = None;
+                    g.error = Some(
+                        "Paste a guide URL, PoB share code, or local .xml/.build path first."
+                            .to_string(),
+                    );
+                    g.source_expanded = None;
+                } else {
+                    g.draft_text = trimmed.clone();
+                    g.active_source = Some(trimmed.clone());
+                    g.loading = true;
+                    g.status = Some("⏳ Loading guide…".to_string());
+                    g.error = None;
+                }
+            }
+            Self::invalidate_tab_panel(&mut st, 3);
+            st.action_tx.clone()
+        };
+        if trimmed.is_empty() {
+            self.render_body_only();
+            self.reset_hide_timer();
+            return;
+        }
+        self.render_body_only();
+        let _ = tx.send(UiAction::SetGuideSource {
+            source: trimmed,
+            slots,
+            candidate_raw,
+        });
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_paste_and_load_guide(
+        &self,
+        slots: Vec<String>,
+        candidate_raw: String,
+    ) {
+        let tx = {
+            let mut st = self.state.borrow_mut();
+            {
+                let mut g = st.guide_state.borrow_mut();
+                g.loading = true;
+                g.status = Some("⏳ Reading clipboard & loading guide…".to_string());
+                g.error = None;
+            }
+            Self::invalidate_tab_panel(&mut st, 3);
+            st.action_tx.clone()
+        };
+        self.render_body_only();
+        let _ = tx.send(UiAction::PasteAndLoadGuide {
+            slots,
+            candidate_raw,
+        });
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_refresh_guide(&self, slots: Vec<String>, candidate_raw: String) {
+        let tx = {
+            let mut st = self.state.borrow_mut();
+            {
+                let mut g = st.guide_state.borrow_mut();
+                g.loading = true;
+                g.status = Some("⏳ Refreshing guide…".to_string());
+                g.error = None;
+            }
+            Self::invalidate_tab_panel(&mut st, 3);
+            st.action_tx.clone()
+        };
+        self.render_body_only();
+        let _ = tx.send(UiAction::RefreshGuide {
+            slots,
+            candidate_raw,
+        });
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_clear_guide(&self) {
+        let (tx, candidate_raw) = {
+            let mut st = self.state.borrow_mut();
+            {
+                let mut g = st.guide_state.borrow_mut();
+                g.loading = false;
+                g.status = None;
+                g.error = None;
+                g.active_source = None;
+                g.draft_text.clear();
+                g.source_expanded = None;
+                g.stage_manual = false;
+                g.notes_expanded = false;
+            }
+            Self::invalidate_tab_panel(&mut st, 3);
+            let cand = st
+                .current_result
+                .as_ref()
+                .map(|r| r.candidate_raw.clone())
+                .unwrap_or_default();
+            (st.action_tx.clone(), cand)
+        };
+        self.render_body_only();
+        let _ = tx.send(UiAction::ClearGuide { candidate_raw });
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_cycle_preset(&self, candidate_raw: String) {
+        let tx = self.state.borrow().action_tx.clone();
+        let _ = tx.send(UiAction::CyclePreset { candidate_raw });
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_toggle_rotation_skill(
+        &self,
+        skill: String,
+        include: bool,
+        candidate_raw: String,
+    ) {
+        let tx = self.state.borrow().action_tx.clone();
+        let _ = tx.send(UiAction::ToggleRotationSkill {
+            skill,
+            include,
+            candidate_raw,
+        });
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn rerender_guide_panel(&self) {
+        let has_current = {
+            let mut st = self.state.borrow_mut();
+            Self::invalidate_tab_panel(&mut st, 3);
+            st.current_result.is_some()
+        };
+        if has_current {
+            self.render_body_only();
+            self.reset_hide_timer();
+        }
     }
 
     pub(crate) fn open_price_tab_pinned(&self) {
@@ -2821,10 +3000,40 @@ impl OverlayUi {
         gp: Option<GuideProgress>,
         slot_matches: Vec<(String, Option<GuideItemMatch>)>,
         candidate_raw: &str,
+        stage_manual: Option<bool>,
+        refreshed: Option<ComparisonResult>,
     ) {
         let has_current = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            {
+                let mut g = st.guide_state.borrow_mut();
+                g.loading = false;
+                g.status = None;
+                g.error = None;
+                if let Some(m) = stage_manual {
+                    g.stage_manual = m;
+                }
+                if let Some(ref prog) = gp {
+                    g.active_source = Some(prog.source_url.clone());
+                    g.draft_text = prog.source_url.clone();
+                    // Auto-collapse source editor once a guide loads cleanly.
+                    g.source_expanded = None;
+                } else {
+                    g.active_source = None;
+                    g.draft_text.clear();
+                    g.source_expanded = None;
+                    g.stage_manual = false;
+                    g.notes_expanded = false;
+                }
+            }
+            let cur_differs = st
+                .current_result
+                .as_ref()
+                .is_some_and(|cur| guide_progress_differs(cur.guide_progress.as_ref(), gp.as_ref()));
+            if cur_differs || refreshed.is_some() {
+                Self::clear_baseline_a(st);
+            }
             apply_guide_update_to_history(
                 &mut st.history,
                 st.history_index,
@@ -2833,9 +3042,197 @@ impl OverlayUi {
                 &slot_matches,
                 candidate_raw,
             );
+            if let Some(mut new_res) = refreshed
+                && st.current_result.as_ref().is_some_and(|cur| {
+                    !cur.candidate_raw.is_empty() && cur.candidate_raw == new_res.candidate_raw
+                })
+            {
+                if let Some(cur) = st.current_result.as_ref() {
+                    if new_res.price.is_none() {
+                        new_res.price = cur.price.clone();
+                    }
+                    if new_res.sell_threshold_ex.is_none() {
+                        new_res.sell_threshold_ex = cur.sell_threshold_ex;
+                    }
+                    if new_res.sell_hint.is_none() {
+                        new_res.sell_hint = cur.sell_hint.clone();
+                    }
+                    if new_res.sell_strictness.is_none() {
+                        new_res.sell_strictness = cur.sell_strictness.clone();
+                    }
+                }
+                let rc = Rc::new(new_res);
+                let h_idx = st.history_index;
+                if let Some(slot_h) = st.history.get_mut(h_idx)
+                    && slot_h.candidate_raw == rc.candidate_raw
+                {
+                    *slot_h = Rc::clone(&rc);
+                }
+                st.current_result = Some(rc);
+                Self::clear_tab_panels(st);
+            } else {
+                Self::invalidate_tab_panel(st, 3);
+            }
             st.current_result.is_some()
         };
         if has_current {
+            self.render_selected();
+            self.reset_hide_timer();
+        }
+    }
+
+    pub fn show_guide_status(
+        &self,
+        loading: bool,
+        source: Option<String>,
+        status: Option<String>,
+        error: Option<String>,
+        stage_manual: Option<bool>,
+    ) {
+        let (has_current, on_guide_tab, had_error_change) = {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+            let prev_has_err = st.guide_state.borrow().error.is_some();
+            {
+                let mut g = st.guide_state.borrow_mut();
+                g.loading = loading;
+                g.status = status;
+                g.error = error.clone();
+                if let Some(src) = source {
+                    g.active_source = Some(src.clone());
+                    if g.draft_text.is_empty() || !loading {
+                        g.draft_text = src;
+                    }
+                }
+                if let Some(m) = stage_manual {
+                    g.stage_manual = m;
+                }
+                if g.error.is_some() {
+                    // Auto-expand Guide Source alongside actionable fetch errors.
+                    g.source_expanded = None;
+                }
+            }
+            let now_has_err = st.guide_state.borrow().error.is_some();
+            Self::invalidate_tab_panel(st, 3);
+            (
+                st.current_result.is_some(),
+                st.active_tab == ActiveTab::Guide,
+                prev_has_err != now_has_err,
+            )
+        };
+        if has_current {
+            if had_error_change {
+                self.render_selected();
+            } else if on_guide_tab {
+                self.render_body_only();
+            }
+        }
+    }
+
+    pub fn apply_preset_update(&self, preset: String, refreshed: Option<ComparisonResult>) {
+        let has_current = {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+            Self::clear_baseline_a(st);
+            let norm = crate::config::AppConfig::normalize_preset_name(&preset).to_string();
+            for hist_rc in st.history.iter_mut() {
+                if !hist_rc.price_only {
+                    Rc::make_mut(hist_rc).preset_name = norm.clone();
+                }
+            }
+            let h_idx = st.history_index;
+            if let Some(mut new_res) = refreshed
+                && st
+                    .current_result
+                    .as_ref()
+                    .is_some_and(|cur| !cur.candidate_raw.is_empty() && cur.candidate_raw == new_res.candidate_raw)
+            {
+                if let Some(cur) = st.current_result.as_ref() {
+                    if new_res.price.is_none() {
+                        new_res.price = cur.price.clone();
+                    }
+                    if new_res.sell_threshold_ex.is_none() {
+                        new_res.sell_threshold_ex = cur.sell_threshold_ex;
+                    }
+                    if new_res.sell_hint.is_none() {
+                        new_res.sell_hint = cur.sell_hint.clone();
+                    }
+                    if new_res.sell_strictness.is_none() {
+                        new_res.sell_strictness = cur.sell_strictness.clone();
+                    }
+                }
+                let rc = Rc::new(new_res);
+                if let Some(slot_h) = st.history.get_mut(h_idx)
+                    && slot_h.candidate_raw == rc.candidate_raw
+                {
+                    *slot_h = Rc::clone(&rc);
+                }
+                st.current_result = Some(rc);
+            } else if let Some(cur_rc) = st.current_result.as_mut()
+                && !cur_rc.price_only
+            {
+                Rc::make_mut(cur_rc).preset_name = norm.clone();
+            }
+            st.status_override = Some((
+                format!("✓ Scoring preset → {}", format_preset_display_name(&norm)),
+                false,
+            ));
+            Self::clear_tab_panels(st);
+            st.current_result.is_some()
+        };
+        if has_current {
+            self.render_selected();
+            self.reset_hide_timer();
+        }
+    }
+
+    pub fn apply_comparison_refresh(
+        &self,
+        mut refreshed: ComparisonResult,
+        status: Option<String>,
+    ) {
+        let updated = {
+            let mut st = self.state.borrow_mut();
+            let st = &mut *st;
+            let matches = st
+                .current_result
+                .as_ref()
+                .is_some_and(|cur| {
+                    !cur.candidate_raw.is_empty() && cur.candidate_raw == refreshed.candidate_raw
+                });
+            if !matches {
+                false
+            } else {
+                if let Some(cur) = st.current_result.as_ref() {
+                    if refreshed.price.is_none() {
+                        refreshed.price = cur.price.clone();
+                    }
+                    if refreshed.sell_threshold_ex.is_none() {
+                        refreshed.sell_threshold_ex = cur.sell_threshold_ex;
+                    }
+                    if refreshed.sell_hint.is_none() {
+                        refreshed.sell_hint = cur.sell_hint.clone();
+                    }
+                    if refreshed.sell_strictness.is_none() {
+                        refreshed.sell_strictness = cur.sell_strictness.clone();
+                    }
+                }
+                let rc = Rc::new(refreshed);
+                let h_idx = st.history_index;
+                if let Some(slot_h) = st.history.get_mut(h_idx)
+                    && slot_h.candidate_raw == rc.candidate_raw
+                {
+                    *slot_h = Rc::clone(&rc);
+                }
+                st.current_result = Some(rc);
+                if let Some(msg) = status {
+                    st.status_override = Some((msg, false));
+                }
+                Self::clear_tab_panels(st);
+                true
+            }
+        };
+        if updated {
             self.render_selected();
             self.reset_hide_timer();
         }
@@ -2973,6 +3370,20 @@ impl OverlayUi {
             st.selected_slot = rc.best_slot_index;
             st.equipped_slot = None;
             st.status_override = None;
+            if let Some(ref gp) = rc.guide_progress {
+                let mut g = st.guide_state.borrow_mut();
+                if g.active_source.as_deref() == Some(gp.source_url.as_str()) {
+                    g.loading = false;
+                    g.status = None;
+                    g.error = None;
+                }
+                if g.active_source.is_none() {
+                    g.active_source = Some(gp.source_url.clone());
+                }
+                if g.draft_text.is_empty() {
+                    g.draft_text = gp.source_url.clone();
+                }
+            }
             // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price
             // can Ctrl+C multiple items without getting bounced back to Summary.
             if !st.pinned {
@@ -3250,7 +3661,7 @@ impl OverlayUi {
         }
         tips_pre_hide.hide_all();
 
-        let (res, idx, active_tab, compact, baseline_a, price_draft) = {
+        let (res, idx, active_tab, compact, baseline_a, price_draft, guide_state) = {
             let st = self.state.borrow();
             let Some(r) = st.current_result.clone() else {
                 return;
@@ -3262,6 +3673,7 @@ impl OverlayUi {
                 st.compact,
                 st.baseline_a.clone(),
                 Rc::clone(&st.price_draft),
+                Rc::clone(&st.guide_state),
             )
         };
 
@@ -3395,17 +3807,22 @@ impl OverlayUi {
                         false
                     }
                     ActiveTab::Breakdown => {
-                        build_breakdown_body(&panel, &res, eval, &tips, scroll_max_h);
+                        build_breakdown_body(&panel, &res, eval, self.clone(), &tips, scroll_max_h);
                         false
                     }
                     ActiveTab::FullPob => {
                         build_full_pob_body(&panel, eval, &tips, scroll_max_h);
                         false
                     }
-                    ActiveTab::Guide => {
-                        build_guide_body(&panel, &res, eval, self.clone(), &tips, scroll_max_h);
-                        false
-                    }
+                    ActiveTab::Guide => build_guide_body(
+                        &panel,
+                        &res,
+                        eval,
+                        self.clone(),
+                        Rc::clone(&guide_state),
+                        &tips,
+                        scroll_max_h,
+                    ),
                     ActiveTab::Price => build_price_body(
                         &panel,
                         &res,
@@ -3562,6 +3979,7 @@ impl OverlayUi {
             hist_len,
             baseline_a,
             price_draft,
+            guide_state,
         ) = {
             let st = self.state.borrow();
             let Some(r) = st.current_result.clone() else {
@@ -3580,6 +3998,7 @@ impl OverlayUi {
                 st.history.len(),
                 st.baseline_a.clone(),
                 Rc::clone(&st.price_draft),
+                Rc::clone(&st.guide_state),
             )
         };
 
@@ -4215,7 +4634,10 @@ impl OverlayUi {
         let is_sell = res.price.as_ref().is_some_and(|p| {
             is_sell_callout_threshold(false, raw_sell_decision, p, sell_thresh)
         });
-        let guide_tab_label = if res.guide_progress.is_some() {
+        let guide_has_error = guide_state.borrow().error.is_some();
+        let guide_tab_label = if guide_has_error {
+            "Guide !"
+        } else if res.guide_progress.is_some() {
             "Guide ★"
         } else if res
             .archetype_report
@@ -4278,17 +4700,22 @@ impl OverlayUi {
                 false
             }
             ActiveTab::Breakdown => {
-                build_breakdown_body(&panel, &res, eval, &tips, scroll_max_h);
+                build_breakdown_body(&panel, &res, eval, self.clone(), &tips, scroll_max_h);
                 false
             }
             ActiveTab::FullPob => {
                 build_full_pob_body(&panel, eval, &tips, scroll_max_h);
                 false
             }
-            ActiveTab::Guide => {
-                build_guide_body(&panel, &res, eval, self.clone(), &tips, scroll_max_h);
-                false
-            }
+            ActiveTab::Guide => build_guide_body(
+                &panel,
+                &res,
+                eval,
+                self.clone(),
+                Rc::clone(&guide_state),
+                &tips,
+                scroll_max_h,
+            ),
             ActiveTab::Price => build_price_body(
                 &panel,
                 &res,

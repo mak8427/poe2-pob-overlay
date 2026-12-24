@@ -133,6 +133,23 @@ pub(crate) enum UiEvent {
         guide_progress: Option<GuideProgress>,
         slot_matches: Vec<(String, Option<GuideItemMatch>)>,
         candidate_raw: String,
+        stage_manual: Option<bool>,
+        refreshed: Option<Box<ComparisonResult>>,
+    },
+    GuideStatus {
+        loading: bool,
+        source: Option<String>,
+        status: Option<String>,
+        error: Option<String>,
+        stage_manual: Option<bool>,
+    },
+    PresetUpdate {
+        preset: String,
+        refreshed: Option<Box<ComparisonResult>>,
+    },
+    ComparisonRefreshed {
+        result: Box<ComparisonResult>,
+        status: Option<String>,
     },
     PriceUpdate {
         candidate_raw: String,
@@ -220,7 +237,28 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 guide_progress,
                 slot_matches,
                 candidate_raw,
-            } => ui.show_guide_update(guide_progress, slot_matches, &candidate_raw),
+                stage_manual,
+                refreshed,
+            } => ui.show_guide_update(
+                guide_progress,
+                slot_matches,
+                &candidate_raw,
+                stage_manual,
+                refreshed.map(|b| *b),
+            ),
+            UiEvent::GuideStatus {
+                loading,
+                source,
+                status,
+                error,
+                stage_manual,
+            } => ui.show_guide_status(loading, source, status, error, stage_manual),
+            UiEvent::PresetUpdate { preset, refreshed } => {
+                ui.apply_preset_update(preset, refreshed.map(|b| *b))
+            }
+            UiEvent::ComparisonRefreshed { result, status } => {
+                ui.apply_comparison_refresh(*result, status)
+            }
             UiEvent::PriceUpdate {
                 candidate_raw,
                 estimate,
@@ -294,13 +332,23 @@ fn record_guide_fetch_failure(source: &str) {
 }
 
 /// Single-flight background remote guide fetcher: performs ALL network HTTP (`curl`) and
-/// file I/O completely unlocked via `guide::fetch_guide_unlocked`, then briefly locks
-/// `PobEngine` only to verify `desired` still matches (or `force`), call
-/// `eng.apply_fetched_guide`, and dispatch `UiEvent::GuideUpdate`.
+/// file I/O completely unlocked via `guide::fetch_guide_unlocked`, dispatches live loading &
+/// actionable error status to the HUD, then briefly locks `PobEngine` only to verify `desired`
+/// still matches (or `force`), call `eng.apply_fetched_guide`, and dispatch `UiEvent::GuideUpdate`.
 pub(crate) fn spawn_background_guide_fetch(
     engine: Arc<Mutex<PobEngine>>,
     source: String,
     force: bool,
+) {
+    spawn_background_guide_fetch_with_item(engine, source, force, Vec::new(), String::new());
+}
+
+fn spawn_background_guide_fetch_with_item(
+    engine: Arc<Mutex<PobEngine>>,
+    source: String,
+    force: bool,
+    slots: Vec<String>,
+    candidate_raw: String,
 ) {
     let trimmed = source.trim().to_string();
     if trimmed.is_empty() {
@@ -328,13 +376,30 @@ pub(crate) fn spawn_background_guide_fetch(
         next
     };
 
+    dispatch_ui(UiEvent::GuideStatus {
+        loading: true,
+        source: Some(trimmed.clone()),
+        status: Some(if force {
+            "⏳ Refreshing guide…".to_string()
+        } else {
+            "⏳ Loading guide…".to_string()
+        }),
+        error: None,
+        stage_manual: None,
+    });
+
+    let trimmed_thread = trimmed.clone();
     let spawned = thread::Builder::new()
         .name("guide-fetch".to_string())
         .spawn(move || {
+            let trimmed = trimmed_thread;
             let _guard = GuideFetchGuard { generation: my_gen };
             match crate::guide::fetch_guide_unlocked(&trimmed, force) {
                 Ok(fetched) => {
-                    let applied_gp = {
+                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    let applied = {
                         let mut eng = lock_engine(&engine);
                         let desired = eng
                             .active_profile()
@@ -344,40 +409,124 @@ pub(crate) fn spawn_background_guide_fetch(
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
                         let still_desired = desired.as_deref() == Some(trimmed.as_str());
-                        if !still_desired && !force {
+                        if !still_desired || GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
                             return;
                         }
                         if !force
                             && eng.loaded_guide_source().map(str::trim) == Some(trimmed.as_str())
                             && eng.current_guide_progress().is_some()
                         {
-                            return;
-                        }
-                        match eng.apply_fetched_guide_opts(&trimmed, fetched, !force) {
-                            Ok(()) => {
-                                clear_guide_fetch_failure(&trimmed);
-                                eng.current_guide_progress()
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "Warning: failed to apply fetched guide {trimmed}: {e}"
-                                );
-                                record_guide_fetch_failure(&trimmed);
-                                None
+                            let gp = eng.current_guide_progress();
+                            let stage_manual = eng.active_profile().guide_stage.is_some();
+                            let refreshed =
+                                eng.mutate_and_reevaluate_cached(&candidate_raw, |_| {});
+                            let matches = if !candidate_raw.is_empty() {
+                                slots
+                                    .iter()
+                                    .map(|s| (s.clone(), eng.evaluate_slot_guide_match(s, &candidate_raw)))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            Ok((gp, matches, stage_manual, refreshed))
+                        } else {
+                            let mut apply_err: Option<String> = None;
+                            let refreshed =
+                                eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
+                                    if let Err(e) =
+                                        eng.apply_fetched_guide_opts(&trimmed, fetched, !force)
+                                    {
+                                        apply_err = Some(e.to_string());
+                                    }
+                                });
+                            match apply_err {
+                                None => {
+                                    clear_guide_fetch_failure(&trimmed);
+                                    let gp = eng.current_guide_progress();
+                                    let stage_manual = eng.active_profile().guide_stage.is_some();
+                                    let matches = if !candidate_raw.is_empty() {
+                                        slots
+                                            .iter()
+                                            .map(|s| {
+                                                (s.clone(), eng.evaluate_slot_guide_match(s, &candidate_raw))
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    Ok((gp, matches, stage_manual, refreshed))
+                                }
+                                Some(err_str) => {
+                                    eprintln!(
+                                        "Warning: failed to apply fetched guide {trimmed}: {err_str}"
+                                    );
+                                    record_guide_fetch_failure(&trimmed);
+                                    Err(err_str)
+                                }
                             }
                         }
                     };
-                    if let Some(gp) = applied_gp {
-                        dispatch_ui(UiEvent::GuideUpdate {
-                            guide_progress: Some(gp),
-                            slot_matches: Vec::new(),
-                            candidate_raw: String::new(),
-                        });
+                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    match applied {
+                        Ok((Some(gp), slot_matches, stage_manual, refreshed)) => {
+                            dispatch_ui(UiEvent::GuideUpdate {
+                                guide_progress: Some(gp),
+                                slot_matches,
+                                candidate_raw,
+                                stage_manual: Some(stage_manual),
+                                refreshed: refreshed.map(Box::new),
+                            });
+                        }
+                        Ok((None, _, _, _)) => {
+                            dispatch_ui(UiEvent::GuideStatus {
+                                loading: false,
+                                source: Some(trimmed),
+                                status: None,
+                                error: Some(
+                                    "Guide loaded but contained no passive tree, skills, or gear."
+                                        .to_string(),
+                                ),
+                                stage_manual: None,
+                            });
+                        }
+                        Err(err_msg) => {
+                            dispatch_ui(UiEvent::GuideStatus {
+                                loading: false,
+                                source: Some(trimmed),
+                                status: None,
+                                error: Some(err_msg),
+                                stage_manual: None,
+                            });
+                        }
                     }
                 }
                 Err(e) => {
-                    eprintln!("Warning: background guide fetch failed for {trimmed}: {e}");
+                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    let still_desired = {
+                        let eng = lock_engine(&engine);
+                        eng.active_profile()
+                            .guide_source
+                            .as_deref()
+                            .map(str::trim)
+                            == Some(trimmed.as_str())
+                    };
+                    if !still_desired || GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    let err_msg = e.to_string();
+                    eprintln!("Warning: background guide fetch failed for {trimmed}: {err_msg}");
                     record_guide_fetch_failure(&trimmed);
+                    dispatch_ui(UiEvent::GuideStatus {
+                        loading: false,
+                        source: Some(trimmed),
+                        status: None,
+                        error: Some(err_msg),
+                        stage_manual: None,
+                    });
                 }
             }
         });
@@ -387,6 +536,13 @@ pub(crate) fn spawn_background_guide_fetch(
             st.in_flight = None;
         }
         eprintln!("Warning: failed to spawn background guide fetch thread: {e}");
+        dispatch_ui(UiEvent::GuideStatus {
+            loading: false,
+            source: Some(trimmed),
+            status: None,
+            error: Some(format!("Failed to start guide loader: {e}")),
+            stage_manual: None,
+        });
     }
 }
 
@@ -405,10 +561,13 @@ pub(crate) fn reload_config_and_notify_ui(
         let new_gp = eng.current_guide_progress();
         let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
         if new_src != prev_src || new_stage != prev_stage {
+            let stage_manual = eng.active_profile().guide_stage.is_some();
             dispatch_ui(UiEvent::GuideUpdate {
                 guide_progress: new_gp,
                 slot_matches: Vec::new(),
                 candidate_raw: String::new(),
+                stage_manual: Some(stage_manual),
+                refreshed: None,
             });
         }
         true
@@ -434,10 +593,13 @@ fn sync_engine_after_ui_self_persist(
         let new_gp = eng.current_guide_progress();
         let new_stage = new_gp.as_ref().map(|g| g.active_stage_index);
         if new_src != prev_src || new_stage != prev_stage {
+            let stage_manual = eng.active_profile().guide_stage.is_some();
             dispatch_ui(UiEvent::GuideUpdate {
                 guide_progress: new_gp,
                 slot_matches: Vec::new(),
                 candidate_raw: String::new(),
+                stage_manual: Some(stage_manual),
+                refreshed: None,
             });
         }
         true
@@ -734,6 +896,204 @@ fn is_valid_anchor(s: &str) -> bool {
     )
 }
 
+fn detect_active_build_name_for_cli(cfg: &AppConfig) -> Option<String> {
+    if let Ok(v) = send_daemon_rpc(json!({ "action": "ping" }))
+        && let Some(build_path) = v.get("build").and_then(|b| b.as_str()).filter(|s| !s.is_empty())
+        && let Some(stem) = Path::new(build_path).file_stem().and_then(|s| s.to_str())
+        && !stem.is_empty()
+    {
+        return Some(stem.to_string());
+    }
+    let builds_dir = cfg.resolve_builds_dir();
+    let rd = fs::read_dir(&builds_dir).ok()?;
+    let mut newest: Option<(SystemTime, String)> = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("xml") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let mt = fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(best_t, _)| mt > *best_t) {
+            newest = Some((mt, stem.to_string()));
+        }
+    }
+    newest.map(|(_, stem)| stem)
+}
+
+fn percent_decode_file_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(val) = u8::from_str_radix(&raw[i + 1..i + 3], 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalizes text pasted from clipboard or typed into the HUD Guide Source box:
+/// trims surrounding whitespace/quotes and converts `file://` URIs copied from Linux file managers
+/// into plain local filesystem paths.
+fn normalize_pasted_guide_source(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    // If the user copied multiple lines (e.g. a file manager URI list), take the first non-empty line
+    // unless it looks like a multi-line raw PoB code / XML.
+    if trimmed.contains('\n') && !trimmed.starts_with('<') {
+        let first = trimmed.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        if first.starts_with("http://")
+            || first.starts_with("https://")
+            || first.starts_with("file://")
+            || first.starts_with('/')
+            || first.starts_with("~/")
+        {
+            return normalize_pasted_guide_source(first);
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+    {
+        return percent_decode_file_uri_path(rest);
+    }
+    trimmed.to_string()
+}
+
+fn read_clipboard_guide_source() -> Result<String, String> {
+    let out = match Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/plain"])
+        .output()
+    {
+        Ok(o) if o.status.success() && !o.stdout.is_empty() => o,
+        _ => Command::new("wl-paste")
+            .arg("--no-newline")
+            .output()
+            .map_err(|e| {
+                format!(
+                    "Could not read clipboard via wl-paste ({e}) — paste directly into the text box and press Enter."
+                )
+            })?,
+    };
+    if !out.status.success() {
+        return Err(
+            "Clipboard is empty — copy a Maxroll/pobb.in/poe.ninja link, PoB code, or .xml/.build path first."
+                .to_string(),
+        );
+    }
+    let normalized = normalize_pasted_guide_source(&String::from_utf8_lossy(&out.stdout));
+    if normalized.is_empty() {
+        return Err(
+            "Clipboard is empty — copy a Maxroll/pobb.in/poe.ninja link, PoB code, or .xml/.build path first."
+                .to_string(),
+        );
+    }
+    Ok(normalized)
+}
+
+fn handle_ui_set_guide_source(
+    engine: &Arc<Mutex<PobEngine>>,
+    price_svc: &Arc<PriceService>,
+    raw_source: String,
+    slots: Vec<String>,
+    candidate_raw: String,
+) {
+    let trimmed = normalize_pasted_guide_source(&raw_source);
+    if trimmed.is_empty() {
+        dispatch_ui(UiEvent::GuideStatus {
+            loading: false,
+            source: None,
+            status: None,
+            error: Some(
+                "Paste a guide URL, PoB share code, or local .xml/.build path first.".to_string(),
+            ),
+            stage_manual: None,
+        });
+        return;
+    }
+
+    dispatch_ui(UiEvent::GuideStatus {
+        loading: true,
+        source: Some(trimmed.clone()),
+        status: Some("⏳ Loading guide…".to_string()),
+        error: None,
+        stage_manual: Some(false),
+    });
+
+    let build_name = lock_engine(engine).active_build_name();
+    if let Err(e) = AppConfig::persist_guide_source(Some(&trimmed), None, Some(&build_name)) {
+        dispatch_ui(UiEvent::GuideStatus {
+            loading: false,
+            source: Some(trimmed),
+            status: None,
+            error: Some(format!("Failed to save guide to config.toml: {e}")),
+            stage_manual: None,
+        });
+        return;
+    }
+
+    let instant_loaded = {
+        let mut eng = lock_engine(engine);
+        let refreshed = eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
+            let _ = eng.reload_config_if_changed();
+            eng.set_stage_override(None);
+            price_svc.update_config(&eng.config.price);
+        });
+        if eng.loaded_guide_source().map(str::trim) == Some(trimmed.as_str())
+            && let Some(gp) = eng.current_guide_progress()
+        {
+            GUIDE_FETCH_GEN.fetch_add(1, Ordering::AcqRel);
+            clear_guide_fetch_failure(&trimmed);
+            let matches = if !candidate_raw.is_empty() {
+                slots
+                    .iter()
+                    .map(|s| (s.clone(), eng.evaluate_slot_guide_match(s, &candidate_raw)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some((gp, matches, refreshed))
+        } else {
+            None
+        }
+    };
+
+    if let Some((gp, slot_matches, refreshed)) = instant_loaded {
+        dispatch_ui(UiEvent::GuideUpdate {
+            guide_progress: Some(gp),
+            slot_matches,
+            candidate_raw,
+            stage_manual: Some(false),
+            refreshed: refreshed.map(Box::new),
+        });
+    } else {
+        // Explicit user submit bypasses failure cooldown so invalid URLs/files always show their exact error!
+        spawn_background_guide_fetch_with_item(
+            engine.clone(),
+            trimmed,
+            true,
+            slots,
+            candidate_raw,
+        );
+    }
+}
+
 fn load_config_for_cli_mutation() -> Result<AppConfig, String> {
     let p = config_path();
     if p.exists() {
@@ -804,6 +1164,7 @@ Usage:\n  \
   poe2-pob-overlay price [item|file|-]      Price check clipboard item (or arg/file/stdin) as JSON\n  \
   poe2-pob-overlay validate-pricing <json>  Run offline Rust pricing estimator on a JSON snapshot\n  \
   poe2-pob-overlay set-guide <url|path> [build_match]  Attach Maxroll / pobb.in / poe.ninja / .build / .xml guide\n  \
+  poe2-pob-overlay clear-guide [build_match]           Remove linked build guide from active/target profile\n  \
   poe2-pob-overlay preset <balanced|tank|dps|speed> [build_match]  Change scoring preset\n  \
   poe2-pob-overlay theme <poe2|noctalia|obsidian>  Change overlay visual theme (live hot-reload)\n  \
   poe2-pob-overlay anchor <top-right|top-left|bottom-right|bottom-left>  Change HUD corner (live hot-reload)\n  \
@@ -995,7 +1356,7 @@ Usage:\n  \
                 eprintln!("Usage: poe2-pob-overlay set-guide <url|path> [build_match]");
                 return Some(2);
             };
-            let target = args.get(3).map(String::as_str).unwrap_or("*");
+            let explicit_match = args.get(3).map(String::as_str);
             let mut cfg = match load_config_for_cli_mutation() {
                 Ok(c) => c,
                 Err(e) => {
@@ -1003,25 +1364,12 @@ Usage:\n  \
                     return Some(1);
                 }
             };
-            if target == "*" {
-                cfg.default_profile.guide_source = Some(url.clone());
-                for p in &mut cfg.profiles {
-                    if p.build_match == "*" {
-                        p.guide_source = Some(url.clone());
-                    }
-                }
-            } else if let Some(p) = cfg
-                .profiles
-                .iter_mut()
-                .find(|p| p.build_match.eq_ignore_ascii_case(target))
-            {
-                p.guide_source = Some(url.clone());
+            let active_build = if explicit_match.is_none() {
+                detect_active_build_name_for_cli(&cfg)
             } else {
-                let mut new_prof = cfg.default_profile.clone();
-                new_prof.build_match = target.to_string();
-                new_prof.guide_source = Some(url.clone());
-                cfg.profiles.push(new_prof);
-            }
+                None
+            };
+            let target = cfg.set_guide_source(url, explicit_match, active_build.as_deref());
             if let Err(e) = cfg.save() {
                 eprintln!("Failed to save config: {e}");
                 return Some(1);
@@ -1032,6 +1380,31 @@ Usage:\n  \
                 if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
                     return Some(1);
                 }
+            }
+            Some(0)
+        }
+        "clear-guide" => {
+            let explicit_match = args.get(2).map(String::as_str);
+            let mut cfg = match load_config_for_cli_mutation() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return Some(1);
+                }
+            };
+            let active_build = if explicit_match.is_none() {
+                detect_active_build_name_for_cli(&cfg)
+            } else {
+                None
+            };
+            let target = cfg.clear_guide_source(explicit_match, active_build.as_deref());
+            if let Err(e) = cfg.save() {
+                eprintln!("Failed to save config: {e}");
+                return Some(1);
+            }
+            println!("Cleared build guide for profile '{target}'");
+            if let Ok(v) = send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             }
             Some(0)
         }
@@ -1046,8 +1419,8 @@ Usage:\n  \
                 );
                 return Some(2);
             }
-            let norm_preset = preset.to_lowercase();
-            let target = args.get(3).map(String::as_str).unwrap_or("*");
+            let norm_preset = AppConfig::normalize_preset_name(preset);
+            let explicit_match = args.get(3).map(String::as_str);
             let mut cfg = match load_config_for_cli_mutation() {
                 Ok(c) => c,
                 Err(e) => {
@@ -1055,29 +1428,12 @@ Usage:\n  \
                     return Some(1);
                 }
             };
-            if target == "*" {
-                cfg.default_profile.preset = norm_preset.clone();
-                cfg.default_profile.weights = None;
-                for p in &mut cfg.profiles {
-                    if p.build_match == "*" {
-                        p.preset = norm_preset.clone();
-                        p.weights = None;
-                    }
-                }
-            } else if let Some(p) = cfg
-                .profiles
-                .iter_mut()
-                .find(|p| p.build_match.eq_ignore_ascii_case(target))
-            {
-                p.preset = norm_preset.clone();
-                p.weights = None;
+            let active_build = if explicit_match.is_none() {
+                detect_active_build_name_for_cli(&cfg)
             } else {
-                let mut new_prof = cfg.default_profile.clone();
-                new_prof.build_match = target.to_string();
-                new_prof.preset = norm_preset.clone();
-                new_prof.weights = None;
-                cfg.profiles.push(new_prof);
-            }
+                None
+            };
+            let target = cfg.set_preset(norm_preset, explicit_match, active_build.as_deref());
             if let Err(e) = cfg.save() {
                 eprintln!("Failed to save config: {e}");
                 return Some(1);
@@ -1959,20 +2315,192 @@ fn spawn_ui_action_worker(
                     slots,
                     candidate_raw,
                 } => {
-                    let (gp, slot_matches) = {
+                    let (gp, slot_matches, refreshed) = {
                         let mut eng = lock_engine(&engine);
-                        eng.set_stage_override(Some(index));
+                        let build_name = eng.active_build_name();
+                        let refreshed = eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
+                            if let Err(e) = AppConfig::persist_guide_stage(&build_name, index) {
+                                eprintln!("Warning: failed to persist guide_stage: {e}");
+                            } else {
+                                let _ = eng.reload_config_if_changed();
+                                price_svc.update_config(&eng.config.price);
+                            }
+                            eng.set_stage_override(index);
+                        });
                         let gp = eng.current_guide_progress();
                         let matches = slots
                             .iter()
                             .map(|s| (s.clone(), eng.evaluate_slot_guide_match(s, &candidate_raw)))
                             .collect();
-                        (gp, matches)
+                        (gp, matches, refreshed)
                     };
                     dispatch_ui(UiEvent::GuideUpdate {
                         guide_progress: gp,
                         slot_matches,
                         candidate_raw,
+                        stage_manual: Some(index.is_some()),
+                        refreshed: refreshed.map(Box::new),
+                    });
+                }
+                UiAction::SetGuideSource {
+                    source,
+                    slots,
+                    candidate_raw,
+                } => {
+                    handle_ui_set_guide_source(
+                        &engine,
+                        &price_svc,
+                        source,
+                        slots,
+                        candidate_raw,
+                    );
+                }
+                UiAction::PasteAndLoadGuide {
+                    slots,
+                    candidate_raw,
+                } => match read_clipboard_guide_source() {
+                    Ok(pasted) => {
+                        handle_ui_set_guide_source(
+                            &engine,
+                            &price_svc,
+                            pasted,
+                            slots,
+                            candidate_raw,
+                        );
+                    }
+                    Err(err_msg) => {
+                        dispatch_ui(UiEvent::GuideStatus {
+                            loading: false,
+                            source: None,
+                            status: None,
+                            error: Some(err_msg),
+                            stage_manual: None,
+                        });
+                    }
+                },
+                UiAction::RefreshGuide {
+                    slots,
+                    candidate_raw,
+                } => {
+                    let desired = {
+                        let mut eng = lock_engine(&engine);
+                        let _ = eng.reload_config_if_changed();
+                        eng.active_profile()
+                            .guide_source
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| eng.loaded_guide_source().map(|s| s.trim().to_string()))
+                    };
+                    if let Some(src) = desired {
+                        spawn_background_guide_fetch_with_item(
+                            engine.clone(),
+                            src,
+                            true,
+                            slots,
+                            candidate_raw,
+                        );
+                    } else {
+                        dispatch_ui(UiEvent::GuideStatus {
+                            loading: false,
+                            source: None,
+                            status: None,
+                            error: Some("No build guide linked to refresh.".to_string()),
+                            stage_manual: None,
+                        });
+                    }
+                }
+                UiAction::ClearGuide { candidate_raw } => {
+                    let build_name = lock_engine(&engine).active_build_name();
+                    if let Err(e) = AppConfig::persist_guide_source(None, None, Some(&build_name)) {
+                        dispatch_ui(UiEvent::GuideStatus {
+                            loading: false,
+                            source: None,
+                            status: None,
+                            error: Some(format!("Failed to clear guide in config.toml: {e}")),
+                            stage_manual: None,
+                        });
+                    } else {
+                        GUIDE_FETCH_GEN.fetch_add(1, Ordering::AcqRel);
+                        let refreshed = {
+                            let mut eng = lock_engine(&engine);
+                            eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
+                                let _ = eng.reload_config_if_changed();
+                                eng.set_stage_override(None);
+                                price_svc.update_config(&eng.config.price);
+                            })
+                        };
+                        dispatch_ui(UiEvent::GuideUpdate {
+                            guide_progress: None,
+                            slot_matches: Vec::new(),
+                            candidate_raw: String::new(),
+                            stage_manual: Some(false),
+                            refreshed: refreshed.map(Box::new),
+                        });
+                    }
+                }
+                UiAction::ToggleRotationSkill {
+                    skill,
+                    include,
+                    candidate_raw,
+                } => {
+                    let refreshed = {
+                        let mut eng = lock_engine(&engine);
+                        let cached = eng.mutate_and_reevaluate_cached(&candidate_raw, |eng| {
+                            eng.set_rotation_override(&skill, Some(include));
+                        });
+                        match cached {
+                            Some(res) => Some(res),
+                            None if !candidate_raw.is_empty() && is_poe_item(&candidate_raw) => {
+                                Some(eng.compare(&candidate_raw)).filter(|r| r.ok)
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(res) = refreshed {
+                        let msg = if include {
+                            format!("✓ Included {skill} in Σ Combo DPS")
+                        } else {
+                            format!("· Excluded {skill} from Σ Combo DPS")
+                        };
+                        dispatch_ui(UiEvent::ComparisonRefreshed {
+                            result: Box::new(res),
+                            status: Some(msg),
+                        });
+                    }
+                }
+                UiAction::CyclePreset { candidate_raw } => {
+                    let (next_preset, refreshed) = {
+                        let mut eng = lock_engine(&engine);
+                        let _ = eng.reload_config_if_changed();
+                        let build_name = eng.active_build_name();
+                        let cur = eng.active_profile().preset;
+                        let next = AppConfig::next_preset_name(&cur).to_string();
+                        if let Err(e) = AppConfig::persist_preset(&build_name, &next) {
+                            eprintln!("Warning: failed to persist scoring preset: {e}");
+                        } else {
+                            let _ = eng.reload_config_if_changed();
+                            price_svc.update_config(&eng.config.price);
+                        }
+                        let refreshed = if !candidate_raw.is_empty() && is_poe_item(&candidate_raw) {
+                            let mut res = eng.compare(&candidate_raw);
+                            let price_cfg = eng.config.price.clone();
+                            if price_cfg.enabled {
+                                let league = if !res.character.last_league.trim().is_empty() {
+                                    resolve_league_with_hint(&price_cfg, &res.character.last_league)
+                                } else {
+                                    resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                                };
+                                attach_sell_policy(&mut res, &price_svc, &price_cfg, &league);
+                            }
+                            Some(Box::new(res))
+                        } else {
+                            None
+                        };
+                        (next, refreshed)
+                    };
+                    dispatch_ui(UiEvent::PresetUpdate {
+                        preset: next_preset,
+                        refreshed,
                     });
                 }
                 UiAction::PriceItem {
@@ -2316,14 +2844,28 @@ fn handle_control_connection(
                 }
             };
 
-            let (v, updated_gp, should_dispatch_guide) = match plan {
+            let (v, updated_gp, should_dispatch_guide, stage_manual, err_status) = match plan {
                 ReloadPlan::AlreadyUpToDate(gp) => {
                     let gp = *gp;
                     let dispatch = gp.is_some();
-                    (json!({ "ok": true, "guide": gp }), gp, dispatch)
+                    let sm = lock_engine(&engine).active_profile().guide_stage.is_some();
+                    (json!({ "ok": true, "guide": gp }), gp, dispatch, Some(sm), None)
                 }
-                ReloadPlan::Cleared => (json!({ "ok": true, "guide": Value::Null }), None, true),
+                ReloadPlan::Cleared => (
+                    json!({ "ok": true, "guide": Value::Null }),
+                    None,
+                    true,
+                    Some(false),
+                    None,
+                ),
                 ReloadPlan::Fetch { desired, force } => {
+                    dispatch_ui(UiEvent::GuideStatus {
+                        loading: true,
+                        source: Some(desired.clone()),
+                        status: Some("⏳ Loading guide…".to_string()),
+                        error: None,
+                        stage_manual: None,
+                    });
                     // Perform ALL network HTTP and file I/O completely unlocked!
                     match crate::guide::fetch_guide_unlocked(&desired, force) {
                         Ok(fetched) => {
@@ -2344,28 +2886,47 @@ fn handle_control_connection(
                                     }),
                                     None,
                                     false,
+                                    None,
+                                    None,
                                 )
                             } else {
                                 match eng.apply_fetched_guide_opts(&desired, fetched, !force) {
                                     Ok(()) => {
                                         clear_guide_fetch_failure(&desired);
                                         let gp = eng.current_guide_progress();
+                                        let sm = eng.active_profile().guide_stage.is_some();
                                         let dispatch = gp.is_some();
-                                        (json!({ "ok": true, "guide": gp }), gp, dispatch)
+                                        (
+                                            json!({ "ok": true, "guide": gp }),
+                                            gp,
+                                            dispatch,
+                                            Some(sm),
+                                            None,
+                                        )
                                     }
-                                    Err(e) => (
-                                        json!({ "ok": false, "error": e.to_string() }),
-                                        None,
-                                        false,
-                                    ),
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        (
+                                            json!({ "ok": false, "error": msg }),
+                                            None,
+                                            false,
+                                            None,
+                                            Some((desired, msg)),
+                                        )
+                                    }
                                 }
                             }
                         }
-                        Err(e) => (
-                            json!({ "ok": false, "error": e.to_string() }),
-                            None,
-                            false,
-                        ),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            (
+                                json!({ "ok": false, "error": msg }),
+                                None,
+                                false,
+                                None,
+                                Some((desired, msg)),
+                            )
+                        }
                     }
                 }
             };
@@ -2375,6 +2936,16 @@ fn handle_control_connection(
                     guide_progress: updated_gp,
                     slot_matches: Vec::new(),
                     candidate_raw: String::new(),
+                    stage_manual,
+                    refreshed: None,
+                });
+            } else if let Some((src, err_msg)) = err_status {
+                dispatch_ui(UiEvent::GuideStatus {
+                    loading: false,
+                    source: Some(src),
+                    status: None,
+                    error: Some(err_msg),
+                    stage_manual: None,
                 });
             }
             serde_json::to_vec(&v).unwrap_or_default()
@@ -2749,21 +3320,44 @@ fn main() {
                 return;
             }
 
-            let (ui_cfg, sync_cfg, price_cfg, active_league, client_log, trade_port, pending_guide) =
-                {
-                    let mut eng = lock_engine(&engine);
-                    let league = resolve_active_league(&mut eng, None);
-                    (
-                        eng.config.ui.clone(),
-                        eng.config.sync.clone(),
-                        eng.config.price.clone(),
-                        league,
-                        eng.config.resolve_client_log(),
-                        trade_http::resolve_port(&eng.config),
-                        eng.pending_remote_guide_source(),
-                    )
-                };
+            let (
+                ui_cfg,
+                sync_cfg,
+                price_cfg,
+                active_league,
+                client_log,
+                trade_port,
+                pending_guide,
+                init_guide_src,
+                init_stage_manual,
+            ) = {
+                let mut eng = lock_engine(&engine);
+                let league = resolve_active_league(&mut eng, None);
+                let prof = eng.active_profile();
+                (
+                    eng.config.ui.clone(),
+                    eng.config.sync.clone(),
+                    eng.config.price.clone(),
+                    league,
+                    eng.config.resolve_client_log(),
+                    trade_http::resolve_port(&eng.config),
+                    eng.pending_remote_guide_source(),
+                    prof.guide_source
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    prof.guide_stage.is_some(),
+                )
+            };
             dispatch_ui(UiEvent::ReloadUiConfig(ui_cfg));
+            if init_guide_src.is_some() || init_stage_manual {
+                dispatch_ui(UiEvent::GuideStatus {
+                    loading: false,
+                    source: init_guide_src,
+                    status: None,
+                    error: None,
+                    stage_manual: Some(init_stage_manual),
+                });
+            }
             if let Some(src) = pending_guide {
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
@@ -3260,5 +3854,21 @@ mod tests {
         };
         assert_eq!(resolve_effective_gsk_renderer(None, &vk_ui), Some("vulkan"));
         assert_eq!(resolve_effective_gsk_renderer(Some("cairo"), &vk_ui), None);
+    }
+
+    #[test]
+    fn normalize_pasted_guide_source_strips_file_uri_quotes_and_newlines() {
+        assert_eq!(
+            normalize_pasted_guide_source("  \"https://pobb.in/abc123\"  \n"),
+            "https://pobb.in/abc123"
+        );
+        assert_eq!(
+            normalize_pasted_guide_source("file:///home/user/My%20Builds/Titan.xml\n"),
+            "/home/user/My Builds/Titan.xml"
+        );
+        assert_eq!(
+            normalize_pasted_guide_source("file://localhost/home/user/stages\nfile:///ignored"),
+            "/home/user/stages"
+        );
     }
 }

@@ -2421,7 +2421,7 @@ pub(crate) fn explain_footer(res: &ComparisonResult) -> RichTooltip {
     )
     .section(
         "Scoring Presets",
-        "balanced = all-rounder · tank = favors EHP/Max Hit/Resists · dps = favors raw damage · speed = favors Move Speed & clear. Change with: poe2-pob-overlay preset <name>.",
+        "Balanced = all-rounder · Tank = favors EHP/Max Hit/Resists · DPS = favors raw damage · Speed = favors Move Speed & clear. Click the Preset pill inside the Guide tab to switch anytime.",
     )
     .keywords(&["hud_sync", "verdict_tiers"]);
     if !res.sync_info.last_sync_status.is_empty() {
@@ -2513,6 +2513,13 @@ pub(crate) fn explain_section_header(title: &str) -> RichTooltip {
             "Checks which active skills (✓) and Support Gems from your linked guide are already socketed on your character.",
         )
         .keywords(&["build_guide", "skill_combo"])
+    } else if up.contains("GUIDE NOTES") {
+        RichTooltip::new(
+            "Build Guide Notes",
+            "build",
+            "Author tips, leveling breakpoints, and gearing notes parsed from your [[build_guide|Linked Build Guide]].",
+        )
+        .keywords(&["build_guide"])
     } else if up.contains("NOTES") {
         RichTooltip::new(
             "PoB 2 Evaluation Notes",
@@ -3407,7 +3414,13 @@ pub(crate) fn explain_skill_row(sk: &SkillDelta) -> RichTooltip {
             fmt_pct(sk.dps_pct)
         ),
     )
-    .badge(if sk.is_main { "Main Skill" } else { "Rotation Skill" })
+    .badge(if sk.is_main && sk.in_rotation {
+        "Main · In Combo"
+    } else if sk.in_rotation {
+        "In Combo DPS"
+    } else {
+        "Excluded (Utility / Off)"
+    })
     .section(
         "Combat Snapshot",
         format!(
@@ -3421,6 +3434,14 @@ pub(crate) fn explain_skill_row(sk: &SkillDelta) -> RichTooltip {
             sk.base_crit_chance,
             sk.new_crit_chance
         ),
+    )
+    .section(
+        "Combo Rotation Toggle",
+        if sk.in_rotation {
+            "Currently counted in Σ Combo Total (auto-detected from PoB 2 SkillType tags or pinned by you). Click the skill name to exclude it from Combo DPS."
+        } else {
+            "Currently excluded from Σ Combo Total (e.g., travel, warcry, curse, or manually unchecked). Click the skill name to include it in Combo DPS."
+        },
     )
     .keywords(&["combo_dps", "average_hit", "attack_cast_speed", "hit_chance", "crit_chance"]);
 
@@ -4021,6 +4042,76 @@ pub(crate) fn explain_control(control_id: &str, detail: Option<&str>) -> RichToo
             }
             tip
         }
+        "guide_toggle_source" => RichTooltip::new(
+            "Link or Change Build Guide",
+            "build",
+            "Opens the in-HUD guide bar so you can paste any Maxroll, pobb.in, poe.ninja, poe2db, PoB share code, or local .xml/.build path without touching the terminal.",
+        )
+        .note("Automatically saves to your active character profile.")
+        .keywords(&["build_guide"]),
+        "guide_source_entry" => RichTooltip::new(
+            "Build Guide URL, Code, or File Path",
+            "control",
+            "Paste a Maxroll guide/planner link, pobb.in, poe.ninja character or PoB URL, poe2db, pob.codes, raw PoB code, or local .xml/.build path, then press Enter to load.",
+        )
+        .note("Click Paste & Load right below to grab whatever you copied in 1 click.")
+        .keywords(&["build_guide"]),
+        "guide_paste_load" => RichTooltip::new(
+            "Paste & Load From Clipboard",
+            "build",
+            "Reads your clipboard and immediately links + loads the build guide onto your active PoE 2 character profile in 1 click.",
+        )
+        .note("Works with Maxroll links, pobb.in, poe.ninja character URLs, raw PoB share codes, and copied .xml/.build file paths.")
+        .keywords(&["build_guide"]),
+        "guide_load" => RichTooltip::new(
+            "Load Entered Guide Source",
+            "build",
+            "Saves and loads the guide URL, PoB share code, or local file path typed in the box above.",
+        )
+        .keywords(&["build_guide"]),
+        "guide_refresh" => RichTooltip::new(
+            "Refresh Linked Guide",
+            "build",
+            "Re-downloads or re-reads your linked [[build_guide|Linked Build Guide]] right now, bypassing the 24-hour local cache so recent author updates appear immediately.",
+        )
+        .keywords(&["build_guide"]),
+        "guide_clear" => RichTooltip::new(
+            "Unlink Build Guide",
+            "control",
+            "Removes the linked [[build_guide|Linked Build Guide]] and saved stage pin from your active character profile.",
+        )
+        .note("You can link a different guide anytime from this tab.")
+        .keywords(&["build_guide"]),
+        "guide_stage_auto" => RichTooltip::new(
+            "Auto-Select Stage By Level",
+            "build",
+            "Unlocks manual stage pinning so your [[build_guide|Linked Build Guide]] automatically advances through Campaign Acts and Endgame tiers as your character levels up.",
+        )
+        .note("Click any stage pill beside Auto to pin a specific stage permanently across restarts.")
+        .keywords(&["build_guide"]),
+        "guide_preset" => {
+            let mut tip = RichTooltip::new(
+                "Cycle Scoring Preset",
+                "control",
+                "Switches how upgrade verdicts weigh damage, tankiness, and clear speed for your active character profile (Balanced → Tank → DPS → Speed).",
+            )
+            .section(
+                "Presets",
+                "Balanced = all-rounder · Tank = favors EHP, Max Hit & Resists · DPS = favors raw damage & bossing · Speed = favors Movement Speed & clear.",
+            )
+            .note("Saved automatically to your active build profile and immediately re-scores the current item.")
+            .keywords(&["verdict_tiers", "ehp", "max_hit"]);
+            if let Some(d) = detail {
+                tip = tip.badge(d);
+            }
+            tip
+        }
+        "guide_notes_toggle" => RichTooltip::new(
+            "Expand / Collapse Guide Notes",
+            "build",
+            "Shows or hides the full author notes parsed from your [[build_guide|Linked Build Guide]].",
+        )
+        .keywords(&["build_guide"]),
         _ => RichTooltip::new(control_id, "control", detail.unwrap_or("HUD control.")),
     }
 }
@@ -4306,11 +4397,17 @@ mod tests {
             "tab_summary", "tab_breakdown", "tab_full_pob", "tab_guide", "tab_price",
             "opt_same_base", "opt_instant", "opt_corrupted", "opt_roll",
             "act_reprice", "act_open_trade", "act_sell_strict",
+            "guide_toggle_source", "guide_source_entry", "guide_paste_load", "guide_load",
+            "guide_refresh", "guide_clear", "guide_stage_auto", "guide_preset", "guide_notes_toggle",
         ] {
             let t = explain_control(ctl, Some("1920×1080 · Auto 1.00×"));
             assert!(!t.summary.is_empty(), "{ctl}");
             assert!(!t.summary.contains('`'), "{ctl}");
         }
+        assert_eq!(
+            explain_section_header("GUIDE NOTES (4)").title,
+            "Build Guide Notes"
+        );
     }
 
     #[test]

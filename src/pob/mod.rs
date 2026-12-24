@@ -12,10 +12,10 @@ pub use scoring::render_markdown;
 use crate::affix::{contains_ascii_ci, count_open_affixes, is_property_line, rank_item_affixes};
 use crate::config::{AppConfig, BuildProfile, ScoringWeights, config_path, state_dir};
 use crate::guide::{
-    BuildSnapshotLite, FetchedGuide, ParsedGuide, ResolvedGemMeta, ResolvedNodeMeta,
-    cache_parsed_guide, compute_guide_progress, evaluate_item_against_guide, fetch_guide_unlocked,
-    normalize_pob_slot, parse_pob_xml_guide, pick_stage_index, provider_for_pob_source,
-    try_load_cached_or_local_guide,
+    BuildSnapshotLite, FetchedGuide, ParsedGuide, ParsedGuideStage, ResolvedGemMeta,
+    ResolvedNodeMeta, cache_parsed_guide, compute_guide_progress, evaluate_item_against_guide,
+    fetch_guide_unlocked, normalize_pob_slot, parse_pob_xml_guide, pick_stage_index,
+    provider_for_pob_source, try_load_cached_or_local_guide,
 };
 use crate::sync::{FetchedCharacter, SyncRequest};
 use crate::types::*;
@@ -25,7 +25,7 @@ use item_parse::{
     is_two_hand_type, is_unidentified_item, normalize_item_potential_with_runes,
     parse_clipboard_item_extras, parse_lightweight_item_meta,
 };
-use scoring::evaluate_slot;
+use scoring::{RotationContext, evaluate_slot_with_rotation};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -65,6 +65,10 @@ pub struct PobEngine {
     last_base_stats: HashMap<String, f64>,
     encounter_bench: EncounterBench,
     slot_leverage: HashMap<String, SlotLeverage>,
+    stat_sensitivities: Vec<archetypes::StatSensitivity>,
+    // Live rotation role metadata & explicit user rotation overrides (skill_lower -> include)
+    cached_skill_types: HashMap<String, Vec<String>>,
+    rotation_overrides: HashMap<String, bool>,
     // Build archetype & combo analysis cache
     archetype_input: archetypes::BuildDetectionInput,
     cached_archetype_report: Option<archetypes::BuildArchetypeReport>,
@@ -130,6 +134,9 @@ impl PobEngine {
             last_base_stats: HashMap::new(),
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
+            stat_sensitivities: Vec::new(),
+            cached_skill_types: HashMap::new(),
+            rotation_overrides: HashMap::new(),
             archetype_input: archetypes::BuildDetectionInput::default(),
             cached_archetype_report: None,
             loaded_guide_src: None,
@@ -156,6 +163,55 @@ impl PobEngine {
         Ok(eng)
     }
 
+    fn apply_reloaded_config(&mut self, cfg: AppConfig, new_mt: Option<SystemTime>) {
+        let prev_prof = self.active_profile();
+        let prev_guide_src = prev_prof
+            .guide_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let prev_guide_stage = prev_prof.guide_stage;
+        self.config = cfg;
+        self.config_mtime = new_mt;
+        let new_prof = self.active_profile();
+        let new_guide_src = new_prof
+            .guide_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let new_guide_stage = new_prof.guide_stage;
+        if new_guide_src != prev_guide_src || new_guide_stage != prev_guide_stage {
+            self.stage_override = None;
+        }
+        let new_builds_dir = self.config.resolve_builds_dir();
+        if new_builds_dir != self.builds_dir {
+            self.builds_dir = new_builds_dir;
+            self.watched_build_dirs.clear();
+            self.last_dir_scan = None;
+        }
+        self.settings_xml = self.config.resolve_settings_xml();
+        let new_pob_dir = self.config.resolve_pob_dir();
+        let new_bridge_lua = self.config.resolve_bridge_lua();
+        let new_luajit = self.config.resolve_luajit();
+        let new_zlib_path = self.config.resolve_zlib();
+        if new_pob_dir != self.pob_dir
+            || new_bridge_lua != self.bridge_lua
+            || new_luajit != self.luajit
+            || new_zlib_path != self.zlib_path
+        {
+            self.pob_dir = new_pob_dir;
+            self.bridge_lua = new_bridge_lua;
+            self.luajit = new_luajit;
+            self.zlib_path = new_zlib_path;
+            self.kill_bridge();
+        }
+        self.compare_cache.clear();
+        self.sync_local_or_cached_guide();
+        self.rebuild_guide_progress_cache();
+    }
+
     pub fn reload_config_if_changed(&mut self) -> bool {
         #[cfg(test)]
         if self.skip_config_reload {
@@ -166,33 +222,7 @@ impl PobEngine {
         if mt != self.config_mtime {
             match AppConfig::try_load() {
                 Ok((cfg, new_mt)) => {
-                    self.config = cfg;
-                    self.config_mtime = new_mt;
-                    let new_builds_dir = self.config.resolve_builds_dir();
-                    if new_builds_dir != self.builds_dir {
-                        self.builds_dir = new_builds_dir;
-                        self.watched_build_dirs.clear();
-                        self.last_dir_scan = None;
-                    }
-                    self.settings_xml = self.config.resolve_settings_xml();
-                    let new_pob_dir = self.config.resolve_pob_dir();
-                    let new_bridge_lua = self.config.resolve_bridge_lua();
-                    let new_luajit = self.config.resolve_luajit();
-                    let new_zlib_path = self.config.resolve_zlib();
-                    if new_pob_dir != self.pob_dir
-                        || new_bridge_lua != self.bridge_lua
-                        || new_luajit != self.luajit
-                        || new_zlib_path != self.zlib_path
-                    {
-                        self.pob_dir = new_pob_dir;
-                        self.bridge_lua = new_bridge_lua;
-                        self.luajit = new_luajit;
-                        self.zlib_path = new_zlib_path;
-                        self.kill_bridge();
-                    }
-                    self.compare_cache.clear();
-                    self.sync_local_or_cached_guide();
-                    self.rebuild_guide_progress_cache();
+                    self.apply_reloaded_config(cfg, new_mt);
                     return true;
                 }
                 Err(e) => {
@@ -389,14 +419,11 @@ impl PobEngine {
                 if grp.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
                     continue;
                 }
-                let is_main = grp
-                    .get("isMain")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| {
-                        grp.get("index").and_then(|v| v.as_i64())
-                            == Some(self.character.main_socket_group)
-                            && self.character.main_socket_group > 0
-                    });
+                let grp_idx = grp.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+                let is_main = grp.get("isMain").and_then(|v| v.as_bool()).unwrap_or(
+                    grp_idx == self.character.main_socket_group
+                        && self.character.main_socket_group > 0,
+                );
                 let weapon_set = grp
                     .get("weaponSet")
                     .and_then(|v| v.as_u64())
@@ -441,8 +468,21 @@ impl PobEngine {
                         enabled: true,
                         weapon_set,
                         is_main: is_main && ai == 0,
+                        socket_group_index: grp_idx,
                     });
                 }
+            }
+        }
+
+        let live_skills: Vec<archetypes::LiveSkill> = snap
+            .get("liveSkills")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        self.cached_skill_types.clear();
+        for ls in &live_skills {
+            let key = ls.name.trim().to_ascii_lowercase();
+            if !key.is_empty() && !ls.skill_types.is_empty() {
+                self.cached_skill_types.insert(key, ls.skill_types.clone());
             }
         }
 
@@ -476,6 +516,17 @@ impl PobEngine {
 
         let mut weapon_set1_types = Vec::new();
         let mut weapon_set2_types = Vec::new();
+        let push_wep_type = |dst: &mut Vec<String>, info: &Value, itype: &str| {
+            dst.push(itype.to_string());
+            let base = info
+                .get("base")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if itype.eq_ignore_ascii_case("shield") && contains_ascii_ci(base, "buckler") {
+                dst.push("Buckler".to_string());
+            }
+        };
         if let Some(ws_obj) = snap.get("weaponSetItems").and_then(|v| v.as_object()) {
             for (sname, info) in ws_obj {
                 push_unique(info);
@@ -498,8 +549,8 @@ impl PobEngine {
                         }
                     });
                 match ws {
-                    1 => weapon_set1_types.push(itype.to_string()),
-                    2 => weapon_set2_types.push(itype.to_string()),
+                    1 => push_wep_type(&mut weapon_set1_types, info, itype),
+                    2 => push_wep_type(&mut weapon_set2_types, info, itype),
                     _ => {}
                 }
             }
@@ -517,9 +568,9 @@ impl PobEngine {
                     continue;
                 }
                 if sname.ends_with("Swap") || sname.ends_with("Set 2") {
-                    weapon_set2_types.push(itype.to_string());
+                    push_wep_type(&mut weapon_set2_types, info, itype);
                 } else {
-                    weapon_set1_types.push(itype.to_string());
+                    push_wep_type(&mut weapon_set1_types, info, itype);
                 }
             }
         }
@@ -534,6 +585,8 @@ impl PobEngine {
             weapon_set1_types,
             weapon_set2_types,
             base_stats: self.last_base_stats.clone(),
+            live_skills,
+            stat_sensitivities: self.stat_sensitivities.clone(),
         };
         self.cached_archetype_report = Some(
             archetypes::BuildArchetypeAtlas::embedded()
@@ -542,12 +595,13 @@ impl PobEngine {
     }
 
     /// Queries Lua once per build load/reload for PoB 2's live encounter scaling tables
-    /// (`Data/Misc.lua`) and Leave-One-Out slot leverage map, caching both on `PobEngine`.
-    /// Falls back gracefully to embedded PoE 2 level tables if the RPC is unavailable.
+    /// (`Data/Misc.lua`), Leave-One-Out slot leverage map, and live Stat Sensitivity probes,
+    /// caching all three on `PobEngine` and refreshing the live build archetype report.
     fn refresh_profile_metrics(&mut self) {
         let fallback_bench = tiering::encounter_bench_for_level(self.character.level.max(1));
         self.encounter_bench = fallback_bench;
         self.slot_leverage.clear();
+        self.stat_sensitivities.clear();
 
         if let Ok(resp) = self.rpc("build_profile_metrics", json!({})) {
             if let Some(bench_val) = resp.get("encounter_bench")
@@ -563,6 +617,21 @@ impl PobEngine {
             {
                 self.slot_leverage = parsed_lev;
             }
+            if let Some(sens_val) = resp.get("statSensitivities")
+                && let Ok(parsed_sens) =
+                    serde_json::from_value::<Vec<archetypes::StatSensitivity>>(sens_val.clone())
+            {
+                self.stat_sensitivities = parsed_sens;
+            }
+        }
+        self.archetype_input.stat_sensitivities = self.stat_sensitivities.clone();
+        if !self.archetype_input.live_skills.is_empty()
+            || !self.archetype_input.stat_sensitivities.is_empty()
+        {
+            self.cached_archetype_report = Some(
+                archetypes::BuildArchetypeAtlas::embedded()
+                    .detect_build_archetype(&self.archetype_input),
+            );
         }
     }
 
@@ -627,10 +696,11 @@ impl PobEngine {
                 .unwrap_or("Build");
             self.rpc("load_build_xml", json!({ "xml": xml_text, "name": stem }))?;
             if path_changed {
-                // Switching builds resets cached character name & stage override so auto-sync
-                // never overwrites Build B with Character A.
+                // Switching builds resets cached character name, stage override, and rotation pins
+                // so auto-sync and rotation overrides never leak from Build A onto Build B.
                 self.resolved_char_name = None;
                 self.stage_override = None;
+                self.rotation_overrides.clear();
             }
             self.loaded_path = Some(xml_path);
             self.loaded_mtime = Some(mtime);
@@ -766,6 +836,7 @@ impl PobEngine {
         self.guide_gem_meta.clear();
         self.cached_guide_progress = None;
         if had_guide {
+            self.stage_override = None;
             self.compare_cache.clear();
         }
     }
@@ -842,6 +913,9 @@ impl PobEngine {
             }
         };
 
+        if self.loaded_guide_src.as_deref().map(str::trim) != Some(trimmed) {
+            self.stage_override = None;
+        }
         self.guide_meta_resolved = false;
         self.resolve_guide_metadata_for(&parsed);
         self.loaded_guide_src = Some(trimmed.to_string());
@@ -942,8 +1016,71 @@ impl PobEngine {
     }
 
     pub fn set_stage_override(&mut self, idx: Option<usize>) {
-        self.stage_override = idx;
+        if self.stage_override != idx {
+            self.stage_override = idx;
+            self.compare_cache.clear();
+        }
         self.rebuild_guide_progress_cache();
+    }
+
+    /// Explicitly pin a skill into (`Some(true)`) or out of (`Some(false)`) the COMBO DPS
+    /// rotation sum, or clear the user override (`None`) to return to PoB 2 SkillType auto-detection.
+    pub fn set_rotation_override(&mut self, skill: &str, include: Option<bool>) {
+        let key = skill.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        match include {
+            Some(v) => {
+                self.rotation_overrides.insert(key, v);
+            }
+            None => {
+                self.rotation_overrides.remove(&key);
+            }
+        }
+        self.compare_cache.clear();
+    }
+
+    /// Snapshots a cached comparison for `candidate_raw` (if present), applies `mutate(self)`
+    /// (e.g., changing guide stage, clearing guide, or toggling a rotation skill), and
+    /// re-evaluates the comparison in-memory with zero LuaJIT calls.
+    pub fn mutate_and_reevaluate_cached<F>(
+        &mut self,
+        candidate_raw: &str,
+        mutate: F,
+    ) -> Option<ComparisonResult>
+    where
+        F: FnOnce(&mut Self),
+    {
+        let prev = if candidate_raw.is_empty() {
+            None
+        } else {
+            self.compare_cache
+                .get(candidate_raw)
+                .map(|(_, rc)| (**rc).clone())
+        };
+        let prev_stamp = self.cache_stamp.clone();
+        mutate(self);
+        let mut res = prev?;
+        res.guide_progress = self.current_guide_progress();
+        res.archetype_report = self.current_archetype_report();
+        self.reevaluate_comparison_for_stage(&mut res);
+        if let Some((xml_path, mtime, _)) = prev_stamp {
+            self.cache_insert(
+                &xml_path,
+                mtime,
+                candidate_raw.to_string(),
+                Arc::new(res.clone()),
+            );
+        }
+        Some(res)
+    }
+
+    fn build_rotation_context(&self) -> RotationContext {
+        RotationContext {
+            skill_types_by_name: self.cached_skill_types.clone(),
+            user_overrides: self.rotation_overrides.clone(),
+        }
     }
 
     pub fn current_guide_progress(&self) -> Option<GuideProgress> {
@@ -954,18 +1091,197 @@ impl PobEngine {
         self.cached_archetype_report.clone()
     }
 
-    /// Re-evaluates how `raw_item` fits the currently selected guide stage for `slot`,
-    /// without invoking LuaJIT (used when switching Guide stages in the HUD).
-    pub fn evaluate_slot_guide_match(&self, slot: &str, raw_item: &str) -> Option<GuideMatch> {
-        let guide = self.parsed_guide.as_ref()?;
-        let profile = self.active_profile();
-        let idx = pick_stage_index(
-            guide,
-            self.character.level,
-            self.stage_override.or(profile.guide_stage),
+    fn evaluate_slot_guide_or_auto_match(
+        &self,
+        slot: &str,
+        item_meta: &ItemMeta,
+        guide_stage_idx: Option<usize>,
+    ) -> Option<GuideItemMatch> {
+        if let (Some(g), Some(st_i)) = (&self.parsed_guide, guide_stage_idx)
+            && let Some(gm) = evaluate_item_against_guide(g, st_i, slot, item_meta)
+        {
+            return Some(gm);
+        }
+        if self.stat_sensitivities.is_empty() {
+            return None;
+        }
+        let norm_slot = normalize_pob_slot(slot);
+        let auto_targets = archetypes::auto_target_affixes_from_sensitivities(
+            &norm_slot,
+            &self.stat_sensitivities,
+            &self.last_base_stats,
+            &self.archetype_input.live_skills,
         );
+        if auto_targets.is_empty() {
+            return None;
+        }
+        let mut slot_affixes = HashMap::with_capacity(1);
+        slot_affixes.insert(norm_slot, auto_targets);
+        let auto_guide = ParsedGuide {
+            title: "PoB Live Scaling".to_string(),
+            provider: "pob2-live".to_string(),
+            source_url: String::new(),
+            stages: vec![ParsedGuideStage {
+                name: "Auto Targets".to_string(),
+                min_level: 1,
+                max_level: 100,
+                passive_order: Vec::new(),
+                skill_groups: Vec::new(),
+                slot_affixes,
+                notes: Vec::new(),
+            }],
+        };
+        evaluate_item_against_guide(&auto_guide, 0, slot, item_meta)
+    }
+
+    /// Re-evaluates how `raw_item` fits the currently selected guide stage for `slot`
+    /// (falling back to live PoB sensitivity auto targets when no guide covers `slot`),
+    /// without invoking LuaJIT.
+    pub fn evaluate_slot_guide_match(&self, slot: &str, raw_item: &str) -> Option<GuideMatch> {
+        let profile = self.active_profile();
+        let stage_idx = self.parsed_guide.as_ref().map(|guide| {
+            pick_stage_index(
+                guide,
+                self.character.level,
+                self.stage_override.or(profile.guide_stage),
+            )
+        });
         let meta = parse_lightweight_item_meta(raw_item);
-        evaluate_item_against_guide(guide, idx, slot, &meta)
+        self.evaluate_slot_guide_or_auto_match(slot, &meta, stage_idx)
+    }
+
+    /// Cleanly recomputes `guide_match`, `ranked_affixes`, `advice`, `score`, `verdict`,
+    /// `badge`, `decision`, `blockers`, `tier_report`, and `best_slot_index` across an
+    /// existing `ComparisonResult` when the active guide stage or rotation overrides change
+    /// (zero LuaJIT calls!).
+    pub fn reevaluate_comparison_for_stage(&self, result: &mut ComparisonResult) {
+        let profile = self.active_profile();
+        let weights = profile.effective_weights();
+        let stage_idx = self.parsed_guide.as_ref().map(|guide| {
+            pick_stage_index(
+                guide,
+                self.character.level,
+                self.stage_override.or(profile.guide_stage),
+            )
+        });
+        let rot_ctx = self.build_rotation_context();
+        let base_stats = if !result.base_stats.is_empty() {
+            &result.base_stats
+        } else {
+            &self.last_base_stats
+        };
+
+        for eval in &mut result.slots {
+            let eff_base_stats = if !eval.slot_base_stats.is_empty() {
+                &eval.slot_base_stats
+            } else {
+                base_stats
+            };
+            let guide_match =
+                self.evaluate_slot_guide_or_auto_match(&eval.slot, &result.item_meta, stage_idx);
+            let ranked_affixes = rank_item_affixes(
+                &eval.slot,
+                &result.item_meta,
+                eff_base_stats,
+                &profile.pinned_stats,
+                guide_match.as_ref(),
+                &result.candidate_raw,
+            );
+            let prev_potential = eval.potential.clone();
+            let prev_sim = eval.simulated_socket;
+            let prev_focus = eval.upgrade_focus.clone();
+            let prev_slot_base = eval.slot_base_stats.clone();
+            let prev_pot_label = eval
+                .tier_report
+                .as_ref()
+                .and_then(|tr| tr.potential_tier_label.clone());
+
+            let mut updated = evaluate_slot_with_rotation(
+                &self.character,
+                &result.item_meta,
+                &weights,
+                guide_match,
+                ranked_affixes,
+                eval.slot.clone(),
+                eval.equipped_name.clone(),
+                eval.unequips_offhand.clone(),
+                eff_base_stats,
+                eval.new_stats.clone(),
+                eval.skills.clone(),
+                Some(&rot_ctx),
+            );
+            updated.slot_base_stats = prev_slot_base;
+            updated.simulated_socket = prev_sim;
+            if prev_sim {
+                updated.blockers.insert(
+                    0,
+                    "No Jewel socket allocated on passive tree yet — simulated for 1 socket"
+                        .to_string(),
+                );
+            }
+            updated.potential = prev_potential;
+            let mut tr = tiering::evaluate_upgrade_tier_with_stats(
+                &self.character,
+                &result.item_meta,
+                &updated.slot,
+                &updated.deltas,
+                &updated.skills,
+                &updated.blockers,
+                updated.potential.as_ref(),
+                &profile.preset,
+                Some(&self.encounter_bench),
+                &self.slot_leverage,
+                Some(eff_base_stats),
+                Some(&updated.new_stats),
+            );
+            tr.potential_tier_label = prev_pot_label;
+            updated.tier_report = Some(tr);
+            updated.upgrade_focus = prev_focus;
+            *eval = updated;
+        }
+
+        if !result.slots.is_empty() {
+            result.best_slot_index = result
+                .slots
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    let a_usable = a.decision != "unusable"
+                        && a.tier_report
+                            .as_ref()
+                            .is_none_or(|tr| tr.tier_code != "BLOCKED");
+                    let b_usable = b.decision != "unusable"
+                        && b.tier_report
+                            .as_ref()
+                            .is_none_or(|tr| tr.tier_code != "BLOCKED");
+                    a_usable.cmp(&b_usable).then_with(|| {
+                        let raw_a = a
+                            .tier_report
+                            .as_ref()
+                            .map(|tr| tr.net_score)
+                            .unwrap_or(a.score);
+                        let raw_b = b
+                            .tier_report
+                            .as_ref()
+                            .map(|tr| tr.net_score)
+                            .unwrap_or(b.score);
+                        let sa = if raw_a.is_finite() {
+                            raw_a
+                        } else {
+                            f64::NEG_INFINITY
+                        };
+                        let sb = if raw_b.is_finite() {
+                            raw_b
+                        } else {
+                            f64::NEG_INFINITY
+                        };
+                        sa.total_cmp(&sb)
+                    })
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+        result.guide_progress = self.current_guide_progress();
     }
 
     pub fn ping(&mut self) -> Value {
@@ -1793,7 +2109,8 @@ impl PobEngine {
                 &item_meta
             };
 
-            let mut eval = evaluate_slot(
+            let rot_ctx = self.build_rotation_context();
+            let mut eval = evaluate_slot_with_rotation(
                 &self.character,
                 slot_meta,
                 &weights,
@@ -1805,6 +2122,7 @@ impl PobEngine {
                 slot_base_stats,
                 new_stats,
                 skills,
+                Some(&rot_ctx),
             );
             eval.simulated_socket = simulated_socket;
             if simulated_socket {
@@ -1828,6 +2146,9 @@ impl PobEngine {
                 Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
+            if let Some(sb) = comp_base_stats_owned {
+                eval.slot_base_stats = sb;
+            }
             pot_slots.push(eval);
         }
 
@@ -2070,11 +2391,8 @@ impl PobEngine {
             let norm_slot = normalize_pob_slot(&slot_name);
             let guide_match = guide_match_cache
                 .entry(norm_slot.clone())
-                .or_insert_with(|| match (&self.parsed_guide, guide_stage_idx) {
-                    (Some(g), Some(st_i)) => {
-                        evaluate_item_against_guide(g, st_i, &slot_name, &item_meta)
-                    }
-                    _ => None,
+                .or_insert_with(|| {
+                    self.evaluate_slot_guide_or_auto_match(&slot_name, &item_meta, guide_stage_idx)
                 })
                 .clone();
 
@@ -2143,7 +2461,8 @@ impl PobEngine {
                 &item_meta
             };
 
-            let mut eval = evaluate_slot(
+            let rot_ctx = self.build_rotation_context();
+            let mut eval = evaluate_slot_with_rotation(
                 &self.character,
                 slot_meta,
                 weights,
@@ -2155,6 +2474,7 @@ impl PobEngine {
                 slot_base_stats,
                 new_stats,
                 skills,
+                Some(&rot_ctx),
             );
             eval.simulated_socket = simulated_socket;
             if simulated_socket {
@@ -2178,6 +2498,9 @@ impl PobEngine {
                 Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
+            if let Some(sb) = comp_base_stats_owned {
+                eval.slot_base_stats = sb;
+            }
             eval.upgrade_focus = self.cached_archetype_report.as_ref().map(|rep| {
                 atlas.classify_upgrade_focus(
                     rep,
@@ -2302,6 +2625,7 @@ fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
                 .get("includeInFullDPS")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
+            in_rotation: false,
             base_dps,
             new_dps,
             dps_delta: delta,
@@ -2532,6 +2856,9 @@ mod tests {
             last_base_stats: HashMap::new(),
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
+            stat_sensitivities: Vec::new(),
+            cached_skill_types: HashMap::new(),
+            rotation_overrides: HashMap::new(),
             archetype_input: archetypes::BuildDetectionInput::default(),
             cached_archetype_report: None,
             loaded_guide_src: None,
@@ -3231,5 +3558,290 @@ Item Level: 27
                 .iter()
                 .any(|b| b.contains("No Jewel socket allocated"))
         );
+    }
+
+    #[test]
+    fn config_reload_resets_stage_override_on_guide_source_change() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.config.default_profile.guide_source = Some("https://pobb.in/guide-a".into());
+        eng.set_stage_override(Some(3));
+        assert_eq!(eng.stage_override, Some(3));
+
+        // Same guide_source -> stage_override preserved!
+        let mut same_cfg = eng.config.clone();
+        same_cfg.ui.scale = 1.1;
+        eng.apply_reloaded_config(same_cfg, None);
+        assert_eq!(eng.stage_override, Some(3));
+
+        // Different guide_source -> stage_override MUST reset to None!
+        let mut changed_cfg = eng.config.clone();
+        changed_cfg.default_profile.guide_source = Some("https://pobb.in/guide-b".into());
+        eng.apply_reloaded_config(changed_cfg, None);
+        assert_eq!(
+            eng.stage_override, None,
+            "stage_override must reset when guide_source changes"
+        );
+    }
+
+    #[test]
+    fn stage_switch_recomputes_ranked_affixes_advice_and_score_plus_zero_guide_sensitivity_fallback() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.character = CharacterInfo {
+            level: 45,
+            class_name: "Warrior".into(),
+            ascend_class_name: Some("Warbringer".into()),
+            main_socket_group: 1,
+            ..Default::default()
+        };
+        eng.last_base_stats.insert("FireResist".into(), 40.0);
+        eng.last_base_stats.insert("FireResistMax".into(), 75.0);
+        eng.stat_sensitivities = vec![
+            archetypes::StatSensitivity {
+                key: "ele_res".into(),
+                label: "+25% Ele Res".into(),
+                unit: "+25% Ele Res".into(),
+                dps_pct: 0.0,
+                ehp_pct: 25.0,
+                max_hit_pct: 0.0,
+            },
+            archetypes::StatSensitivity {
+                key: "life".into(),
+                label: "+100 Max Life".into(),
+                unit: "+100 max Life".into(),
+                dps_pct: 0.0,
+                ehp_pct: 11.0,
+                max_hit_pct: 11.0,
+            },
+        ];
+
+        // 1. Zero-guide fallback: NO guide attached yet, but statSensitivities populates Auto Targets!
+        let ring_text = r#"Item Class: Rings
+Rarity: Rare
+Storm Band
+Iron Ring
+--------
+Item Level: 45
+--------
++80 to maximum Life
++35% to Fire Resistance"#;
+        let auto_gm = eng
+            .evaluate_slot_guide_match("Ring 1", ring_text)
+            .expect("zero-guide sensitivity fallback should synthesize auto target affixes");
+        assert_eq!(auto_gm.guide_name, "PoB Live Scaling");
+        assert!(auto_gm.matched_affixes.iter().any(|a| a == "Maximum Life"));
+        assert!(
+            auto_gm
+                .matched_affixes
+                .iter()
+                .any(|a| a == "Elemental Resistances")
+        );
+
+        // 2. Attach a 2-stage guide where Stage 0 wants Life+Fire Res (100% match) and
+        //    Stage 1 wants Energy Shield+Intelligence (0% match), while Helmet slot is empty -> fallback!
+        let mut st0_aff = HashMap::new();
+        st0_aff.insert(
+            "Ring".to_string(),
+            vec!["Maximum Life".to_string(), "Fire Resistance".to_string()],
+        );
+        let mut st1_aff = HashMap::new();
+        st1_aff.insert(
+            "Ring".to_string(),
+            vec!["Energy Shield".to_string(), "Intelligence".to_string()],
+        );
+        let guide = ParsedGuide {
+            title: "Two-Stage Test Guide".into(),
+            provider: "local".into(),
+            source_url: "local.xml".into(),
+            stages: vec![
+                ParsedGuideStage {
+                    name: "Campaign Life".into(),
+                    min_level: 1,
+                    max_level: 50,
+                    passive_order: Vec::new(),
+                    skill_groups: Vec::new(),
+                    slot_affixes: st0_aff,
+                    notes: Vec::new(),
+                },
+                ParsedGuideStage {
+                    name: "Endgame CI ES".into(),
+                    min_level: 51,
+                    max_level: 100,
+                    passive_order: Vec::new(),
+                    skill_groups: Vec::new(),
+                    slot_affixes: st1_aff,
+                    notes: Vec::new(),
+                },
+            ],
+        };
+        eng.apply_fetched_guide("local.xml", FetchedGuide::Parsed(guide))
+            .expect("guide applied");
+        eng.set_stage_override(Some(0));
+
+        // Empty guide slot (Helmet) falls back to live sensitivity auto targets!
+        let helm_text = r#"Item Class: Helmets
+Rarity: Rare
+Iron Visage
+Greathelm
+--------
+Armour: 240
+--------
++85 to maximum Life
++30% to Fire Resistance"#;
+        let helm_gm = eng
+            .evaluate_slot_guide_match("Helmet", helm_text)
+            .expect("empty guide slot should fall back to statSensitivities targets");
+        assert_eq!(helm_gm.guide_name, "PoB Live Scaling");
+
+        // Build ComparisonResult under Stage 0 (100% guide match)
+        let raw = json!({
+            "ok": true,
+            "itemName": "Storm Band",
+            "baseName": "Iron Ring",
+            "itemType": "Ring",
+            "rarity": "RARE",
+            "reqLevel": 35,
+            "reqStr": 0,
+            "reqDex": 0,
+            "reqInt": 0,
+            "baseStats": { "CombinedDPS": 2000.0, "TotalEHP": 5000.0, "Life": 1200.0, "FireResist": 40.0, "ColdResist": 75.0, "LightningResist": 75.0 },
+            "itemProps": {
+                "itemLevel": 45,
+                "mods": [
+                    { "line": "+80 to maximum Life", "kind": "explicit" },
+                    { "line": "+35% to Fire Resistance", "kind": "explicit" }
+                ]
+            },
+            "comparisons": [{
+                "slot": "Ring 1",
+                "equippedItemName": "Old Ring",
+                "newStats": { "CombinedDPS": 2000.0, "TotalEHP": 5600.0, "Life": 1280.0, "FireResist": 75.0, "ColdResist": 75.0, "LightningResist": 75.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let mut res = eng
+            .build_comparison_from_raw(
+                ring_text,
+                &raw,
+                None,
+                &profile,
+                &weights,
+                Some(0),
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("stage 0 comparison succeeds");
+
+        let score_s0 = res.slots[0].score;
+        let life_prio_s0 = res.slots[0]
+            .ranked_affixes
+            .iter()
+            .find(|a| a.text.contains("maximum Life"))
+            .unwrap()
+            .priority;
+        assert_eq!(res.slots[0].guide_match.as_ref().unwrap().match_pct, 100);
+        assert!(res.slots[0].advice.iter().any(|t| t.contains("Campaign Life")));
+
+        // Switch to Stage 1 (0% match!) and re-evaluate cleanly without LuaJIT!
+        eng.set_stage_override(Some(1));
+        eng.reevaluate_comparison_for_stage(&mut res);
+
+        let score_s1 = res.slots[0].score;
+        let life_prio_s1 = res.slots[0]
+            .ranked_affixes
+            .iter()
+            .find(|a| a.text.contains("maximum Life"))
+            .unwrap()
+            .priority;
+        assert_eq!(res.slots[0].guide_match.as_ref().unwrap().match_pct, 0);
+        assert!(
+            score_s1 < score_s0 - 3.0,
+            "score must decrease when guide match drops 100% -> 0%: s0={score_s0}, s1={score_s1}"
+        );
+        assert!(
+            life_prio_s1 < life_prio_s0,
+            "ranked_affixes priority must drop when Life is no longer a stage goal: s0={life_prio_s0}, s1={life_prio_s1}"
+        );
+        assert!(
+            res.slots[0].advice.iter().any(|t| t.contains("Endgame CI ES")),
+            "advice must reflect new stage name, got {:?}",
+            res.slots[0].advice
+        );
+    }
+
+    #[test]
+    fn rotation_overrides_and_live_skill_types_control_combo_dps_in_engine() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        let snap = json!({
+            "skills": [],
+            "liveSkills": [
+                { "name": "Shield Wall", "isMain": true, "skillTypes": ["Wall", "Attack", "Area"] },
+                { "name": "Frost Blink", "isMain": false, "skillTypes": ["Spell", "Travel", "Blink"] },
+                { "name": "Infernal Cry", "isMain": false, "skillTypes": ["Warcry", "EmpowersOtherSkill"] },
+                { "name": "Sunder", "isMain": false, "skillTypes": ["Slam", "Attack", "Area"] }
+            ],
+            "items": {}
+        });
+        eng.update_archetype_from_snapshot(&snap);
+
+        let raw = json!({
+            "ok": true,
+            "itemName": "Test Mace",
+            "baseName": "Warpick",
+            "itemType": "One Hand Mace",
+            "rarity": "RARE",
+            "baseStats": { "CombinedDPS": 1000.0, "TotalEHP": 5000.0 },
+            "itemProps": { "mods": [] },
+            "comparisons": [{
+                "slot": "Weapon 1",
+                "equippedItemName": "Old Mace",
+                "newStats": { "CombinedDPS": 1200.0, "TotalEHP": 5000.0 },
+                "skills": [
+                    { "index": 1, "name": "Shield Wall", "isMain": true, "includeInFullDPS": false, "baseDps": 1000.0, "newDps": 1200.0, "baseSpeed": 1.4, "newSpeed": 1.4 },
+                    { "index": 2, "name": "Frost Blink", "isMain": false, "includeInFullDPS": false, "baseDps": 500.0, "newDps": 500.0, "baseSpeed": 1.5, "newSpeed": 1.5 },
+                    { "index": 3, "name": "Infernal Cry", "isMain": false, "includeInFullDPS": false, "baseDps": 400.0, "newDps": 440.0, "baseSpeed": 1.0, "newSpeed": 1.0 },
+                    { "index": 4, "name": "Sunder", "isMain": false, "includeInFullDPS": false, "baseDps": 600.0, "newDps": 720.0, "baseSpeed": 1.1, "newSpeed": 1.1 }
+                ],
+                "unequipsOffhand": ""
+            }]
+        });
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+
+        // Default: Shield Wall (1000) + Sunder (600) = 1600; Frost Blink (Travel) & Infernal Cry (Warcry) excluded!
+        let mut res = eng
+            .build_comparison_from_raw(
+                "Item Class: One Hand Maces\nRarity: Rare\nTest Mace\nWarpick",
+                &raw,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("comparison succeeds");
+        assert!((res.slots[0].deltas.rotation_old_dps - 1600.0).abs() < 1e-6);
+
+        // User pins Infernal Cry IN and Sunder OUT -> Shield Wall (1000) + Infernal Cry (400) = 1400!
+        eng.set_rotation_override("Infernal Cry", Some(true));
+        eng.set_rotation_override("Sunder", Some(false));
+        eng.reevaluate_comparison_for_stage(&mut res);
+        assert!((res.slots[0].deltas.rotation_old_dps - 1400.0).abs() < 1e-6);
     }
 }

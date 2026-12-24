@@ -96,6 +96,8 @@ pub struct SkillDelta {
     pub name: String,
     pub is_main: bool,
     pub include_in_full_dps: bool,
+    #[serde(default)]
+    pub in_rotation: bool,
     pub base_dps: f64,
     pub new_dps: f64,
     pub dps_delta: f64,
@@ -471,6 +473,8 @@ pub struct SlotEvaluation {
     #[serde(default)]
     pub ranked_affixes: Vec<RankedAffix>,
     pub new_stats: HashMap<String, f64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub slot_base_stats: HashMap<String, f64>,
     #[serde(default)]
     pub unequips_offhand: Option<String>,
     #[serde(default)]

@@ -250,6 +250,11 @@ local B = {
 	captureMinionEnv = nil,
 	captureMinionSkill = nil,
 	capturedMinionSnap = nil,
+	probeCaptureDefEnv = nil,
+	probePreDefModDB = nil,
+	probePreDefConds = nil,
+	probePreDefMults = nil,
+	probePreDefOut = nil,
 	emptyRunes = { },
 	dummyNodeTargetSize = { width = 1, height = 1 },
 	dummyTreeAsset = { handle = nil, width = 1, height = 1, found = false, [1] = 0, [2] = 0, [3] = 1, [4] = 1 },
@@ -718,6 +723,29 @@ local function patchCalcsRuntimeHooks()
 	if type(calcs.defence) == "function" then
 		local origDefence = calcs.defence
 		calcs.defence = function(envArg, actorArg)
+			if B.probeCaptureDefEnv ~= nil and envArg == B.probeCaptureDefEnv and actorArg == envArg.player then
+				B.probeCaptureDefEnv = nil
+				B.probePreDefModDB = actorArg.modDB
+				local cCopy = { }
+				for k, v in pairs(actorArg.modDB.conditions) do cCopy[k] = v end
+				B.probePreDefConds = cCopy
+				local mCopy = { }
+				for k, v in pairs(actorArg.modDB.multipliers) do mCopy[k] = v end
+				B.probePreDefMults = mCopy
+				local oCopy = { }
+				for k, v in pairs(actorArg.output) do oCopy[k] = v end
+				B.probePreDefOut = oCopy
+				local childDB = new("ModDB"):ModDB(B.probePreDefModDB)
+				childDB.actor = actorArg
+				for k, v in pairs(cCopy) do childDB.conditions[k] = v end
+				for k, v in pairs(mCopy) do childDB.multipliers[k] = v end
+				actorArg.modDB = childDB
+				envArg.modDB = childDB
+				local ms = actorArg.mainSkill
+				if ms and ms.baseSkillModList then
+					ms.baseSkillModList.parent = childDB
+				end
+			end
 			if B.captureMinionEnv ~= nil and envArg == B.captureMinionEnv and actorArg == envArg.minion and B.capturedMinionSnap == nil then
 				B.capturedMinionSnap = captureMinionSnapshotPreDefence(envArg, actorArg, B.captureMinionSkill)
 			end
@@ -4993,6 +5021,869 @@ local function computeSlotLeverage()
 	return leverage
 end
 
+B.LIVE_SKILL_TYPE_NAMES = {
+	"Warcry", "Banner", "Slam", "Hex", "Mark", "AppliesCurse", "IsBlasphemy",
+	"Meta", "Invocation", "Triggered", "Triggers", "TriggersOtherSkill", "Triggerable", "InbuiltTrigger",
+	"Herald", "Aura", "Persistent", "Guard", "Buff", "HasReservation",
+	"SummonsTotem", "SummonsAttackTotem", "CreatesMinion", "Minion", "Offering", "CommandsMinions",
+	"CreatesSkeletonMinion", "CreatesUndeadMinion", "CreatesDemonMinion", "CreatesCompanion", "Companion", "CommandableMinion",
+	"Travel", "Blink", "DodgeReplacement", "Movement",
+	"Wall", "IceCrystal", "CreatesFissure", "CreatesGroundEffect", "CreatesGroundRune", "CreatesGasCloud",
+	"CreatesBuriedBlades", "BuriedBlade", "IceFragment", "Hazard", "Detonator", "DetonatesAfterTime",
+	"EmpowersOtherSkill", "ModifiesNextSkill",
+	"GeneratesCharges", "ConsumesCharges", "RequiresCharges",
+	"SkillConsumesPowerChargesOnUse", "SkillConsumesFrenzyChargesOnUse", "SkillConsumesEnduranceChargesOnUse",
+	"ConsumesFullyBrokenArmour", "NonDamageArmourBreak",
+	"SkillConsumesFreeze", "SkillConsumesIgnite", "SkillConsumesShock", "SkillConsumesBleeding", "SkillConsumesPoison",
+	"SkillConsumesParried", "SkillConsumesDazed", "AppliesParried", "AppliesCoating", "ConsumesCoating",
+	"GeneratesInfusion", "ConsumesInfusion", "GeneratesRemnants",
+	"EntersReadiedStance", "ReadiedSkill", "RequiresReadiedStance", "ReadiedStance",
+	"ComboStacking", "IsTempestBell", "SupportedByComboFinisher",
+	"GeneratesEnergy", "CanGainGlory", "ConsumesRage",
+	"TargetsDestructibleCorpses", "InteractsWithElementalGround",
+	"Attack", "Spell", "Projectile", "Area", "Melee", "Strike", "Duration", "Channel",
+	"Grenade", "ThrowsTrap", "Shapeshift", "Bear", "Wolf", "Wyvern",
+	"DamageOverTime", "CausesBurning", "ChillingArea", "NonHitChill", "ElementalStatus",
+	"ShieldSkill", "RequiresBuckler", "CrossbowSkill", "Bow", "Spear", "Vaal", "Retaliation",
+	"Physical", "Fire", "Cold", "Lightning", "Chaos",
+}
+
+B.round2 = function(v)
+	if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+		return 0
+	end
+	return math.floor(v * 100 + 0.5) / 100
+end
+
+B.round3 = function(v)
+	if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+		return 0
+	end
+	return math.floor(v * 1000 + 0.5) / 1000
+end
+
+B.resolveGroupWeaponSetCode = function(grp)
+	if type(grp) ~= "table" then
+		return 0
+	end
+	if type(grp.weaponSet) == "number" then
+		if grp.weaponSet == 1 or grp.weaponSet == 2 then
+			return grp.weaponSet
+		end
+		return 0
+	end
+	local s1 = (grp.set1 ~= false)
+	local s2 = (grp.set2 ~= false)
+	if s1 and not s2 then
+		return 1
+	elseif s2 and not s1 then
+		return 2
+	elseif type(grp.slot) == "string" then
+		if grp.slot:match("Swap$") or grp.slot:match("Set 2$") then
+			return 2
+		elseif grp.slot == "Weapon 1" or grp.slot == "Weapon 2" then
+			return 1
+		end
+	end
+	return 0
+end
+
+B.sumHitDamageTypes = function(tbl)
+	if type(tbl) ~= "table" then
+		return 0, 0, 0, 0, 0
+	end
+	local p = finitePosOrZero(tbl.PhysicalHitAverage)
+	local f = finitePosOrZero(tbl.FireHitAverage)
+	local c = finitePosOrZero(tbl.ColdHitAverage)
+	local l = finitePosOrZero(tbl.LightningHitAverage)
+	local ch = finitePosOrZero(tbl.ChaosHitAverage)
+	if (p + f + c + l + ch) <= 0 then
+		p = (finitePosOrZero(tbl.PhysicalMin) + finitePosOrZero(tbl.PhysicalMax)) * 0.5
+		f = (finitePosOrZero(tbl.FireMin) + finitePosOrZero(tbl.FireMax)) * 0.5
+		c = (finitePosOrZero(tbl.ColdMin) + finitePosOrZero(tbl.ColdMax)) * 0.5
+		l = (finitePosOrZero(tbl.LightningMin) + finitePosOrZero(tbl.LightningMax)) * 0.5
+		ch = (finitePosOrZero(tbl.ChaosMin) + finitePosOrZero(tbl.ChaosMax)) * 0.5
+	end
+	return p, f, c, l, ch
+end
+
+B.extractDamageShares = function(out, skillTypes)
+	local p, f, c, l, ch = 0, 0, 0, 0, 0
+	if type(out) == "table" then
+		p, f, c, l, ch = B.sumHitDamageTypes(out)
+		if (p + f + c + l + ch) <= 0 then
+			if type(out.MainHand) == "table" then
+				local mp, mf, mc, ml, mch = B.sumHitDamageTypes(out.MainHand)
+				p, f, c, l, ch = p + mp, f + mf, c + mc, l + ml, ch + mch
+			end
+			if type(out.OffHand) == "table" then
+				local op, of, oc, ol, och = B.sumHitDamageTypes(out.OffHand)
+				p, f, c, l, ch = p + op, f + of, c + oc, l + ol, ch + och
+			end
+		end
+		-- Blend DoT contributions when hit damage is negligible
+		if (p + f + c + l + ch) <= 0 then
+			p = p + finitePosOrZero(out.BleedDPS) + finitePosOrZero(out.PhysicalDot)
+			f = f + finitePosOrZero(out.IgniteDPS) + finitePosOrZero(out.FireDot) + finitePosOrZero(out.BurningGroundDPS)
+			c = c + finitePosOrZero(out.ColdDot)
+			l = l + finitePosOrZero(out.LightningDot)
+			ch = ch + finitePosOrZero(out.PoisonDPS) + finitePosOrZero(out.ChaosDot) + finitePosOrZero(out.DecayDPS) + finitePosOrZero(out.CausticGroundDPS)
+		end
+	end
+	local total = p + f + c + l + ch
+	if total <= 0 and type(skillTypes) == "table" and SkillType then
+		if SkillType.Physical and skillTypes[SkillType.Physical] then p = 1 end
+		if SkillType.Fire and skillTypes[SkillType.Fire] then f = 1 end
+		if SkillType.Cold and skillTypes[SkillType.Cold] then c = 1 end
+		if SkillType.Lightning and skillTypes[SkillType.Lightning] then l = 1 end
+		if SkillType.Chaos and skillTypes[SkillType.Chaos] then ch = 1 end
+		total = p + f + c + l + ch
+	end
+	if total > 0 then
+		return {
+			phys = B.round3(p / total),
+			fire = B.round3(f / total),
+			cold = B.round3(c / total),
+			lightning = B.round3(l / total),
+			chaos = B.round3(ch / total),
+		}
+	end
+	return { phys = 0, fire = 0, cold = 0, lightning = 0, chaos = 0 }
+end
+
+B.extractAilmentStat = function(out, ailmentName)
+	if type(out) ~= "table" then
+		return 0
+	end
+	local direct = finitePosOrZero(out[ailmentName .. "Chance"])
+	if direct > 0 then
+		return direct
+	end
+	local perHit = finitePosOrZero(out[ailmentName .. "ChancePerHit"])
+	if perHit > 0 then
+		return perHit
+	end
+	local onHit = finitePosOrZero(out[ailmentName .. "ChanceOnHit"])
+	local onCrit = finitePosOrZero(out[ailmentName .. "ChanceOnCrit"])
+	if onHit > 0 or onCrit > 0 then
+		local cc = clampNum(tonumber(out.CritChance) or 0, 0, 100) / 100
+		return onHit * (1 - cc) + onCrit * cc
+	end
+	return 0
+end
+
+B.extractLiveSkills = function()
+	local liveSkills = json.array({ })
+	local mainEnv = build and build.calcsTab and build.calcsTab.mainEnv
+	local groups = (build and build.skillsTab and build.skillsTab.socketGroupList) or { }
+	local calcs = build and build.calcsTab and build.calcsTab.calcs
+	local mainOut = build and build.calcsTab and build.calcsTab.mainOutput
+
+	local groupIndexMap = { }
+	for gi, grp in ipairs(groups) do
+		groupIndexMap[grp] = gi
+	end
+
+	-- Gather activeSkill list from mainEnv (safely falling back to displaySkillList when mainEnv isn't built yet)
+	local sourceSkills = { }
+	local seenGroups = { }
+	local seenSkillKeys = { }
+	if type(mainEnv) == "table" and mainEnv.player and type(mainEnv.player.activeSkillList) == "table" then
+		for _, as in ipairs(mainEnv.player.activeSkillList) do
+			if type(as) == "table" and as.activeEffect and as.activeEffect.grantedEffect then
+				sourceSkills[#sourceSkills + 1] = as
+				if as.socketGroup then
+					seenGroups[as.socketGroup] = true
+				end
+			end
+		end
+	end
+	-- Also include enabled Weapon Set 2 (or non-active) skills from socketGroupList.displaySkillList
+	for _, grp in ipairs(groups) do
+		if grp.enabled ~= false and not seenGroups[grp] and type(grp.displaySkillList) == "table" then
+			for _, as in ipairs(grp.displaySkillList) do
+				if type(as) == "table" and as.activeEffect and as.activeEffect.grantedEffect then
+					sourceSkills[#sourceSkills + 1] = as
+				end
+			end
+		end
+	end
+	if #sourceSkills == 0 then
+		return liveSkills
+	end
+
+	-- Index Meta/Trigger skills per socketGroup so we can resolve triggeredBy even for displaySkillList entries
+	local groupMetaName = { }
+	for _, as in ipairs(sourceSkills) do
+		local grp = as.socketGroup
+		local st = as.skillTypes
+		if grp and st and SkillType then
+			if (SkillType.Meta and st[SkillType.Meta])
+				or (SkillType.Invocation and st[SkillType.Invocation])
+				or (SkillType.IsBlasphemy and st[SkillType.IsBlasphemy])
+			then
+				local ge = as.activeEffect.grantedEffect
+				local gname = (calcs and calcs.getActiveSkillDisplayName and pcall(calcs.getActiveSkillDisplayName, as) and calcs.getActiveSkillDisplayName(as))
+					or (ge and ge.name) or ""
+				if gname ~= "" and not groupMetaName[grp] then
+					groupMetaName[grp] = gname
+				end
+			end
+		end
+	end
+
+	-- Build ONE fast transient CALCULATOR env (reusing cached templateEnv when safe) to run
+	-- lightweight directOffence (~0.15ms/skill) for non-main skills so ailment chances,
+	-- armourBreak, DPS, and damageShares are live & exact with minimal snapshot latency.
+	local evalEnv = nil
+	local evalSkillByKey = { }
+	local t0 = os.clock()
+	if calcs and mainEnv and mainEnv.player then
+		local activeWS = getActiveWeaponSet()
+		local tplEntry = A.getOrBuildTemplateEnv(calcs, activeWS)
+		local e
+		if tplEntry and tplEntry.safe and tplEntry.env and tplEntry.mainSkill then
+			local te = tplEntry.env
+			te.player.mainSkill = tplEntry.mainSkill
+			te.minion = nil
+			if type(te.requirementsTableGems) == "table" then
+				for gi = #te.requirementsTableGems, tplEntry.baseGemsLen + 1, -1 do
+					te.requirementsTableGems[gi] = nil
+				end
+			end
+			local okAcc, eAcc = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWS }, {
+				cachedPlayerDB = tplEntry.cp,
+				cachedEnemyDB = tplEntry.ce,
+				cachedMinionDB = tplEntry.cm,
+				env = te,
+				accelerate = A.itemSwapAccel,
+			})
+			if okAcc and eAcc and eAcc.player then
+				A.restoreTemplateSkillsAfterAccelInit(tplEntry, eAcc)
+				eAcc.player.mainSkill = tplEntry.mainSkill
+				e = eAcc
+			else
+				cachedTemplateEnvByWS[activeWS] = nil
+			end
+		end
+		if not e then
+			local specEnv = getBaseDBSpecEnv()
+			local okInit, eFull, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWS }, specEnv)
+			if okInit and eFull and eFull.player then
+				if not specEnv then
+					storeBaseDBCache(cp, ce, cm)
+				end
+				e = eFull
+			end
+		end
+		if e and e.player then
+			e.triggerSourceCache = { }
+			local okPerf = runPerformCapturingPreOffence(calcs, e, true)
+			if okPerf and e._bridgePreOffOut then
+				evalEnv = e
+				for _, eas in ipairs(e.player.activeSkillList or { }) do
+					local ege = eas.activeEffect and eas.activeEffect.grantedEffect
+					local ek = tostring(groupIndexMap[eas.socketGroup] or 0) .. ":" .. tostring(ege and ege.id or "") .. ":" .. tostring(eas.activeEffect and eas.activeEffect.srcInstance or "")
+					evalSkillByKey[ek] = eas
+				end
+			end
+		end
+	end
+
+	local mainSkillObj = mainEnv and mainEnv.player and mainEnv.player.mainSkill or nil
+	local mainGroupIdx = build and build.mainSocketGroup or 0
+
+	for _, as in ipairs(sourceSkills) do
+		local ae = as.activeEffect
+		local ge = ae and ae.grantedEffect
+		local srcInst = ae and ae.srcInstance
+		if ge and (not srcInst or srcInst.enabled ~= false) then
+			local grp = as.socketGroup
+			local gIdx = grp and groupIndexMap[grp] or 0
+			local dedupKey = tostring(gIdx) .. ":" .. tostring(ge.id or ge.name or "") .. ":" .. tostring(srcInst or "")
+			if not seenSkillKeys[dedupKey] then
+				seenSkillKeys[dedupKey] = true
+
+				local displayName = ge.name or ""
+				if calcs and calcs.getActiveSkillDisplayName then
+					local okN, dn = pcall(calcs.getActiveSkillDisplayName, as)
+					if okN and type(dn) == "string" and dn ~= "" then
+						displayName = dn
+					end
+				end
+				if displayName == "" and ae.gemData and ae.gemData.name then
+					displayName = ae.gemData.name
+				end
+
+				local gemId = (srcInst and srcInst.gemId)
+					or (ae.gemData and ae.gemData.id)
+					or ge.id
+					or ""
+
+				local wsCode = B.resolveGroupWeaponSetCode(grp)
+				local incFull = (grp and grp.includeInFullDPS == true) or false
+				local fullCount = 1
+				if calcs and calcs.getActiveSkillCount then
+					local okC, cnt = pcall(calcs.getActiveSkillCount, as)
+					if okC and type(cnt) == "number" and cnt > 0 then
+						fullCount = cnt
+					end
+				elseif srcInst and type(srcInst.count) == "number" and srcInst.count > 0 then
+					fullCount = srcInst.count
+				end
+
+				local isMain = (as == mainSkillObj) or (gIdx > 0 and gIdx == mainGroupIdx and as == (grp and grp.displaySkillList and grp.displaySkillList[grp.mainActiveSkill or 1]))
+
+				-- Active PoE 2 engine SkillTypes (canonical names)
+				local skillTypesArr = json.array({ })
+				local st = as.skillTypes
+				if type(st) == "table" and SkillType then
+					for _, stName in ipairs(B.LIVE_SKILL_TYPE_NAMES) do
+						local code = SkillType[stName]
+						if code and st[code] then
+							skillTypesArr[#skillTypesArr + 1] = stName
+						end
+					end
+				end
+
+				-- Actually supporting gems (verified via supportEffect.isSupporting[srcInstance] == true!)
+				local linkedSupports = json.array({ })
+				local seenSup = { }
+				local function addSupportName(supEff)
+					if type(supEff) ~= "table" then return end
+					local sge = supEff.grantedEffect
+					if not sge or not sge.support or sge.hidden then return end
+					local sname = (supEff.gemData and supEff.gemData.name) or sge.name or ""
+					if sname ~= "" and not seenSup[sname] then
+						seenSup[sname] = true
+						linkedSupports[#linkedSupports + 1] = sname
+					end
+				end
+				if srcInst and type(as.supportList) == "table" then
+					for _, supEff in ipairs(as.supportList) do
+						if type(supEff.isSupporting) == "table" and supEff.isSupporting[srcInst] == true then
+							addSupportName(supEff)
+						end
+					end
+				end
+				if #linkedSupports == 0 and type(as.effectList) == "table" then
+					for ei = 2, #as.effectList do
+						addSupportName(as.effectList[ei])
+					end
+				end
+
+				-- Triggered-by resolution (exact as.triggeredBy, plus same-group Meta/Trigger check)
+				local triggeredBy = json.null
+				if type(as.triggeredBy) == "table" then
+					local tb = as.triggeredBy
+					local tbName = (tb.gemData and tb.gemData.name) or (tb.grantedEffect and tb.grantedEffect.name)
+					if type(tbName) == "string" and tbName ~= "" then
+						triggeredBy = tbName
+					end
+				elseif grp and groupMetaName[grp] and groupMetaName[grp] ~= displayName then
+					local isTrig = (st and SkillType and SkillType.Triggered and st[SkillType.Triggered])
+						or (as.skillData and as.skillData.triggered)
+						or (srcInst and srcInst.triggered)
+					if isTrig then
+						triggeredBy = groupMetaName[grp]
+					end
+				end
+
+				-- Compute live offence/ailment/damageShare stats for this skill
+				local skOut = nil
+				if isMain and type(mainOut) == "table" then
+					skOut = mainOut
+				elseif evalEnv and (os.clock() - t0) < 0.025 then
+					local eas = evalSkillByKey[dedupKey]
+					if eas then
+						if eas == evalEnv.player.mainSkill then
+							skOut = evalEnv.player.output
+						elseif isSkillStatSafeForDirectOffence(eas, calcs) then
+							skOut = runDirectOffence(calcs, evalEnv, eas, true)
+						end
+					end
+				end
+
+				local preferMinion = skOut and isMinionDominant(skOut) or false
+				local effOut = (preferMinion and skOut and type(skOut.Minion) == "table") and skOut.Minion or skOut
+				local dpsVal = 0
+				if skOut then
+					dpsVal = pickPrimaryDps(skOut)
+				end
+				local dotDps = effOut and finitePosOrZero(effOut.TotalDotDPS) or 0
+				local avgDmg = effOut and finitePosOrZero(effOut.AverageDamage) or 0
+
+				local armourBreak = effOut and finitePosOrZero(effOut.ArmourBreakPerHit) or 0
+				if armourBreak <= 0 and as.skillModList and calcLib and calcLib.val then
+					local okAB, abv = pcall(calcLib.val, as.skillModList, "ArmourBreakPerHit", as.skillCfg)
+					if okAB and type(abv) == "number" and abv > 0 then
+						armourBreak = abv
+					end
+				end
+
+				local shockChance = B.extractAilmentStat(effOut, "Shock")
+				local igniteChance = B.extractAilmentStat(effOut, "Ignite")
+				local bleedChance = B.extractAilmentStat(effOut, "Bleed")
+				local poisonChance = B.extractAilmentStat(effOut, "Poison")
+				local freezeBuildup = 0
+				if type(effOut) == "table" then
+					freezeBuildup = finitePosOrZero(effOut.FreezeBuildupAvg)
+					if freezeBuildup <= 0 then
+						freezeBuildup = B.extractAilmentStat(effOut, "Freeze")
+					end
+				end
+
+				local geLevel = (ae.grantedEffectLevel) or (ge.levels and ge.levels[ae.level or 1])
+				local cooldown = effOut and finitePosOrZero(effOut.Cooldown) or 0
+				if cooldown <= 0 then
+					cooldown = finitePosOrZero((as.skillData and as.skillData.cooldown) or (geLevel and geLevel.cooldown))
+				end
+				local castTime = effOut and finitePosOrZero(effOut.Time) or 0
+				if castTime <= 0 and effOut and finitePosOrZero(effOut.Speed) > 0 then
+					castTime = 1.0 / effOut.Speed
+				end
+				if castTime <= 0 then
+					castTime = finitePosOrZero(ge.castTime)
+				end
+
+				local spiritCost = 0
+				if geLevel and type(geLevel.spiritReservationFlat) == "number" and geLevel.spiritReservationFlat > 0 then
+					spiritCost = spiritCost + geLevel.spiritReservationFlat
+				end
+				if type(as.effectList) == "table" then
+					for ei = 2, #as.effectList do
+						local se = as.effectList[ei]
+						local sge = se and se.grantedEffect
+						local slvl = sge and sge.levels and sge.levels[se.level or 1]
+						if slvl and type(slvl.spiritReservationFlat) == "number" and slvl.spiritReservationFlat > 0 then
+							spiritCost = spiritCost + slvl.spiritReservationFlat
+						end
+					end
+				end
+
+				local damageShares = B.extractDamageShares(effOut, st)
+
+				liveSkills[#liveSkills + 1] = {
+					name = displayName,
+					gemId = gemId,
+					socketGroupIndex = gIdx,
+					weaponSet = wsCode,
+					includeInFullDPS = incFull,
+					fullDpsCount = fullCount,
+					isMain = isMain,
+					skillTypes = skillTypesArr,
+					linkedSupports = linkedSupports,
+					triggeredBy = triggeredBy,
+					armourBreak = B.round2(armourBreak),
+					shockChance = B.round2(shockChance),
+					freezeBuildup = B.round2(freezeBuildup),
+					igniteChance = B.round2(igniteChance),
+					bleedChance = B.round2(bleedChance),
+					poisonChance = B.round2(poisonChance),
+					dps = B.round2(dpsVal),
+					dotDps = B.round2(dotDps),
+					averageDamage = B.round2(avgDmg),
+					cooldown = B.round3(cooldown),
+					castTime = B.round3(castTime),
+					spiritCost = B.round2(spiritCost),
+					damageShares = damageShares,
+				}
+			end
+		end
+	end
+
+	wipeCalcGlobalCache()
+	return liveSkills
+end
+
+B.computeStatSensitivities = function()
+	local results = json.array({ })
+	local calcs = build and build.calcsTab and build.calcsTab.calcs
+	if not calcs or not modLib or not modLib.createMod then
+		return results
+	end
+	local activeWeaponSet = getActiveWeaponSet()
+	local specEnv = getBaseDBSpecEnv()
+	-- Allocate an isolated probeEnv (NEVER reuse cachedTemplateEnvByWS!) so defence/offence
+	-- hooks, ModDB overlays, and +1 skill level probes cannot pollute compare_item_raw's
+	-- accelerated template environment.
+	local okInit, probeEnv, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWeaponSet }, specEnv)
+	if not okInit or not probeEnv or not probeEnv.player then
+		return results
+	end
+	if not specEnv then
+		storeBaseDBCache(cp, ce, cm)
+	end
+	probeEnv.triggerSourceCache = { }
+
+	local preMainSkill = probeEnv.player.mainSkill
+	local origBaseParent = preMainSkill and preMainSkill.baseSkillModList and preMainSkill.baseSkillModList.parent or nil
+	local origSkillModList = preMainSkill and preMainSkill.skillModList or nil
+
+	B.probeCaptureDefEnv = probeEnv
+	B.probePreDefModDB = nil
+	B.probePreDefConds = nil
+	B.probePreDefMults = nil
+	B.probePreDefOut = nil
+
+	local okBase = runPerformCapturingPreOffence(calcs, probeEnv, false)
+	local preDefModDB = B.probePreDefModDB
+	local preDefConds = B.probePreDefConds
+	local preDefMults = B.probePreDefMults
+	local preDefOut = B.probePreDefOut
+	B.probeCaptureDefEnv = nil
+	B.probePreDefModDB = nil
+	B.probePreDefConds = nil
+	B.probePreDefMults = nil
+	B.probePreDefOut = nil
+
+	if not okBase or not preDefModDB or not preDefOut or not probeEnv.player.output then
+		if preDefModDB then
+			probeEnv.player.modDB = preDefModDB
+			probeEnv.modDB = preDefModDB
+		end
+		if preMainSkill and preMainSkill.baseSkillModList then
+			preMainSkill.baseSkillModList.parent = origBaseParent or preDefModDB
+			preMainSkill.skillModList = origSkillModList
+		end
+		return results
+	end
+
+	local baseOut = probeEnv.player.output
+	local basePostDefModDB = probeEnv.player.modDB
+	local basePreOffOut = probeEnv._bridgePreOffOut
+	local mainSkill = probeEnv.player.mainSkill
+	local baseDps, dpsKey, dpsPreferMinion = pickLeverageDps(baseOut)
+	local rawBaseEhp = tonumber(baseOut.TotalEHP) or 0
+	local baseEhpInf = (rawBaseEhp == math.huge or rawBaseEhp >= 1e14)
+	local baseEhp = baseEhpInf and 0 or finitePosOrZero(rawBaseEhp)
+	local baseMaxHit = computeWorstMaxHitForLeverage(baseOut)
+	local baseHasBlock = (finitePosOrZero(baseOut.BlockChance) > 0) or (finitePosOrZero(baseOut.ShieldBlockChance) > 0)
+	if mainSkill and mainSkill ~= preMainSkill then
+		origBaseParent = preDefModDB
+		origSkillModList = mainSkill.skillModList
+	end
+
+	local function pctGain(newV, oldV)
+		if oldV <= 0 or newV ~= newV or newV == math.huge then
+			return 0
+		end
+		return B.round2(((newV - oldV) / oldV) * 100.0)
+	end
+
+	local function computeDpsPct(out)
+		if not out or baseDps <= 0 then
+			return 0
+		end
+		local newDps = dpsKey and pickLeverageDps(out, dpsKey, dpsPreferMinion) or pickLeverageDps(out)
+		return pctGain(newDps, baseDps)
+	end
+
+	local function computeEhpPct(out)
+		if not out or baseEhpInf or baseEhp <= 0 then
+			return 0
+		end
+		local rawNew = tonumber(out.TotalEHP) or 0
+		if rawNew == math.huge or rawNew >= 1e14 then
+			return 100.0
+		end
+		return pctGain(finitePosOrZero(rawNew), baseEhp)
+	end
+
+	local overlayDB = new("ModDB"):ModDB(preDefModDB)
+	overlayDB.actor = probeEnv.player
+	local probeOutBuf = { }
+	local pooledSkillML = (mainSkill and mainSkill.baseSkillModList) and new("ModList"):ModList(mainSkill.baseSkillModList) or nil
+
+	local function resetPooledSkillML()
+		if mainSkill and mainSkill.baseSkillModList and pooledSkillML then
+			mainSkill.baseSkillModList.parent = overlayDB
+			for i = #pooledSkillML, 1, -1 do
+				pooledSkillML[i] = nil
+			end
+			if pooledSkillML.conditions then tableClear(pooledSkillML.conditions) end
+			if pooledSkillML.multipliers then tableClear(pooledSkillML.multipliers) end
+			pooledSkillML.parent = mainSkill.baseSkillModList
+			mainSkill.skillModList = pooledSkillML
+		end
+	end
+
+	local function runDefAndOffProbe(mods, runOff)
+		tableClear(overlayDB.mods)
+		tableClear(overlayDB.conditions)
+		tableClear(overlayDB.multipliers)
+		overlayDB.parent = preDefModDB
+		for k, v in pairs(preDefConds) do overlayDB.conditions[k] = v end
+		for k, v in pairs(preDefMults) do overlayDB.multipliers[k] = v end
+		for _, m in ipairs(mods) do overlayDB:AddMod(m) end
+
+		tableClear(probeOutBuf)
+		for k, v in pairs(preDefOut) do probeOutBuf[k] = v end
+
+		probeEnv.player.modDB = overlayDB
+		probeEnv.modDB = overlayDB
+		probeEnv.player.output = probeOutBuf
+		resetPooledSkillML()
+
+		local okD = pcall(calcs.defence, probeEnv, probeEnv.player)
+		if not okD then
+			return 0, 0, 0
+		end
+		if type(calcs.buildDefenceEstimations) == "function" then
+			local okE = pcall(calcs.buildDefenceEstimations, probeEnv, probeEnv.player)
+			if not okE then
+				return 0, 0, 0
+			end
+		end
+		local ehpPct = computeEhpPct(probeOutBuf)
+		local maxHitPct = pctGain(computeWorstMaxHitForLeverage(probeOutBuf), baseMaxHit)
+		local dpsPct = 0
+		if runOff and mainSkill and not dpsPreferMinion then
+			local okO = pcall(calcs.offence, probeEnv, probeEnv.player, mainSkill)
+			if okO then
+				dpsPct = computeDpsPct(probeOutBuf)
+			end
+		end
+		return dpsPct, ehpPct, maxHitPct
+	end
+
+	local function runOffOnlyProbe(mods)
+		if not mainSkill or not basePreOffOut then
+			return 0
+		end
+		tableClear(overlayDB.mods)
+		tableClear(overlayDB.conditions)
+		tableClear(overlayDB.multipliers)
+		overlayDB.parent = basePostDefModDB
+		for k, v in pairs(basePostDefModDB.conditions) do overlayDB.conditions[k] = v end
+		for k, v in pairs(basePostDefModDB.multipliers) do overlayDB.multipliers[k] = v end
+		for _, m in ipairs(mods) do overlayDB:AddMod(m) end
+
+		tableClear(probeOutBuf)
+		for k, v in pairs(basePreOffOut) do probeOutBuf[k] = v end
+
+		probeEnv.player.modDB = overlayDB
+		probeEnv.modDB = overlayDB
+		probeEnv.player.output = probeOutBuf
+		resetPooledSkillML()
+
+		local okO = pcall(calcs.offence, probeEnv, probeEnv.player, mainSkill)
+		if not okO then
+			return 0
+		end
+		return computeDpsPct(probeOutBuf)
+	end
+
+	local function runMinionDmgProbe()
+		local m = probeEnv.minion
+		if m and m.modDB and m.mainSkill and m.output then
+			local mChild = new("ModDB"):ModDB(m.modDB)
+			mChild.actor = m
+			for k, v in pairs(m.modDB.conditions) do mChild.conditions[k] = v end
+			for k, v in pairs(m.modDB.multipliers) do mChild.multipliers[k] = v end
+			mChild:AddMod(modLib.createMod("Damage", "INC", 40, "Probe"))
+			local savedDB = m.modDB
+			local savedOut = m.output
+			local savedBParent = m.mainSkill.baseSkillModList and m.mainSkill.baseSkillModList.parent
+			local savedSML = m.mainSkill.skillModList
+			local mOutCopy = { }
+			for k, v in pairs(savedOut) do mOutCopy[k] = v end
+			m.modDB = mChild
+			m.output = mOutCopy
+			if m.mainSkill.baseSkillModList then
+				m.mainSkill.baseSkillModList.parent = mChild
+				m.mainSkill.skillModList = new("ModList"):ModList(m.mainSkill.baseSkillModList)
+			end
+			local okM = pcall(calcs.offence, probeEnv, m, m.mainSkill)
+			m.modDB = savedDB
+			m.output = savedOut
+			if m.mainSkill.baseSkillModList then
+				m.mainSkill.baseSkillModList.parent = savedBParent
+				m.mainSkill.skillModList = savedSML
+			end
+			if okM then
+				local combinedOut = { Minion = mOutCopy }
+				if dpsKey and baseOut[dpsKey] ~= nil then
+					combinedOut[dpsKey] = baseOut[dpsKey]
+				elseif baseOut.CombinedDPS ~= nil then
+					combinedOut.CombinedDPS = baseOut.CombinedDPS
+				end
+				return computeDpsPct(combinedOut)
+			end
+		end
+		if basePostDefModDB:Flag(nil, "MinionDamageAppliesToPlayer") then
+			return runOffOnlyProbe({ modLib.createMod("Damage", "INC", 40, "Probe") })
+		end
+		return 0
+	end
+
+	local function addProbeResult(key, label, unit, dpsPct, ehpPct, maxHitPct)
+		results[#results + 1] = {
+			key = key,
+			label = label,
+			unit = unit,
+			dpsPct = B.round2(dpsPct),
+			ehpPct = B.round2(ehpPct),
+			maxHitPct = B.round2(maxHitPct),
+		}
+	end
+
+	local allEleCapped = (tonumber(baseOut.FireResist) or 0) >= (synthResistMax(baseOut, "Fire") or 75)
+		and (tonumber(baseOut.ColdResist) or 0) >= (synthResistMax(baseOut, "Cold") or 75)
+		and (tonumber(baseOut.LightningResist) or 0) >= (synthResistMax(baseOut, "Lightning") or 75)
+	local chaosCappedOrCI = (baseOut.ChaosInoculation == true)
+		or (basePostDefModDB:Flag(nil, "ChaosInoculation"))
+		or ((tonumber(baseOut.ChaosResist) or 0) >= (synthResistMax(baseOut, "Chaos") or 75))
+	local hasArmour = finitePosOrZero(baseOut.Armour) > 0
+	local hasSpiritScaling = (tonumber(baseOut.SpiritUnreserved) or 0) < 0
+		or basePostDefModDB:HasMod("INC", nil, "Spirit")
+
+	local defProbes = {
+		{ "life", "+100 Max Life", "+100 max Life", { modLib.createMod("Life", "BASE", 100, "Probe") }, false, true },
+		{ "es", "+200 Energy Shield", "+200 Energy Shield", { modLib.createMod("EnergyShield", "BASE", 200, "Probe") }, false, true },
+		{ "armour", "+500 Armour", "+500 Armour", { modLib.createMod("Armour", "BASE", 500, "Probe") }, false, true },
+		{ "evasion", "+500 Evasion", "+500 Evasion", { modLib.createMod("Evasion", "BASE", 500, "Probe") }, false, true },
+		{ "armour_ele", "+20% Armour to Ele", "+20% Armour applies to Ele", { modLib.createMod("ArmourAppliesToElementalDamageTaken", "BASE", 20, "Probe") }, false, hasArmour },
+		{ "spirit", "+30 Spirit", "+30 Spirit", { modLib.createMod("Spirit", "BASE", 30, "Probe") }, true, hasSpiritScaling },
+		{ "ele_res", "+25% Ele Res", "+25% Ele Res", { modLib.createMod("ElementalResist", "BASE", 25, "Probe") }, false, not allEleCapped },
+		{ "chaos_res", "+20% Chaos Res", "+20% Chaos Res", { modLib.createMod("ChaosResist", "BASE", 20, "Probe") }, false, not chaosCappedOrCI },
+	}
+	for _, p in ipairs(defProbes) do
+		if p[6] then
+			local dP, eP, mP = runDefAndOffProbe(p[4], p[5])
+			addProbeResult(p[1], p[2], p[3], dP, eP, mP)
+		else
+			addProbeResult(p[1], p[2], p[3], 0, 0, 0)
+		end
+	end
+	if baseHasBlock then
+		local dP, eP, mP = runDefAndOffProbe({ modLib.createMod("BlockChance", "BASE", 10, "Probe") }, false)
+		addProbeResult("block", "+10% Block Chance", "+10% Block Chance", dP, eP, mP)
+	else
+		addProbeResult("block", "+10% Block Chance", "+10% Block Chance", 0, 0, 0)
+	end
+
+	local mainSF = mainSkill and mainSkill.activeEffect and mainSkill.activeEffect.statSet and mainSkill.activeEffect.statSet.skillFlags or { }
+	local mainST = mainSkill and mainSkill.skillTypes or { }
+	local isAtkSkill = (mainSF.attack == true) or (SkillType and SkillType.Attack and mainST[SkillType.Attack] == true)
+	local isSpellSkill = (mainSF.spell == true) or (mainSF.cast == true) or (SkillType and SkillType.Spell and mainST[SkillType.Spell] == true)
+	local spellAppliesToAtk = basePostDefModDB:Flag(nil, "SpellDamageAppliesToAttacks")
+	local canCrit = finitePosOrZero(baseOut.CritChance) > 0 and not (mainSkill and mainSkill.skillModList and mainSkill.skillModList:Flag(mainSkill.skillCfg, "NeverCrit"))
+	local hasDot = finitePosOrZero(baseOut.TotalDotDPS) > 0 or finitePosOrZero(baseOut.TotalDot) > 0
+		or finitePosOrZero(baseOut.IgniteDPS) > 0 or finitePosOrZero(baseOut.BleedDPS) > 0 or finitePosOrZero(baseOut.PoisonDPS) > 0
+
+	local offProbes = {
+		{ "atk_spd", "+15% Attack Speed", "+15% Attack Speed", { modLib.createMod("Speed", "INC", 15, "Probe", ModFlag.Attack) }, isAtkSkill },
+		{ "cast_spd", "+15% Cast Speed", "+15% Cast Speed", { modLib.createMod("Speed", "INC", 15, "Probe", ModFlag.Cast) }, isSpellSkill },
+		{ "crit", "+40% Crit Chance", "+40% Crit Chance", { modLib.createMod("CritChance", "INC", 40, "Probe") }, canCrit },
+		{ "crit_dmg", "+35% Crit Damage", "+35% Crit Damage", { modLib.createMod("CritMultiplier", "BASE", 35, "Probe") }, canCrit },
+		{ "phys_dmg", "+40% Phys Damage", "+40% Phys Damage", { modLib.createMod("PhysicalDamage", "INC", 40, "Probe") }, true },
+		{ "ele_dmg", "+40% Ele Damage", "+40% Ele Damage", { modLib.createMod("ElementalDamage", "INC", 40, "Probe") }, true },
+		{ "spell_dmg", "+40% Spell Damage", "+40% Spell Damage", { modLib.createMod("Damage", "INC", 40, "Probe", ModFlag.Spell) }, isSpellSkill or spellAppliesToAtk },
+		{ "dot_dmg", "+40% DoT Damage", "+40% DoT Damage", { modLib.createMod("Damage", "INC", 40, "Probe", ModFlag.Dot) }, hasDot },
+	}
+	for _, p in ipairs(offProbes) do
+		local dP = (dpsPreferMinion or not p[5]) and 0 or runOffOnlyProbe(p[4])
+		addProbeResult(p[1], p[2], p[3], dP, 0, 0)
+	end
+	addProbeResult("minion_dmg", "+40% Minion Damage", "+40% Minion Damage", runMinionDmgProbe(), 0, 0)
+
+	-- Restore probeEnv cleanly before running the single +1 Level of All Skills probe
+	probeEnv.player.modDB = preDefModDB
+	probeEnv.modDB = preDefModDB
+	probeEnv.player.output = baseOut
+	if mainSkill and mainSkill.baseSkillModList then
+		mainSkill.baseSkillModList.parent = origBaseParent
+		mainSkill.skillModList = origSkillModList
+	end
+
+	-- +1 Level of All Skills: ultra-fast single-skill level+1 rebuild (~0.5ms) with exact
+	-- fallback to accelerated initEnv for minion/triggered/multi-part skills.
+	local lvlDpsPct = 0
+	local usedFastLvl = false
+	if mainSkill and not dpsPreferMinion and not mainSkill.minion and not mainSkill.triggeredBy
+		and mainSkill.activeEffect and mainSkill.activeEffect.grantedEffect
+		and type(calcs.createActiveSkill) == "function" and type(calcs.buildActiveSkillModList) == "function"
+		and basePreOffOut
+	then
+		local ae = mainSkill.activeEffect
+		local ge = ae.grantedEffect
+		local nextLvl = (tonumber(ae.level) or 1) + 1
+		if type(ge.levels) == "table" and ge.levels[nextLvl] then
+			local savedSupportLvls = { }
+			if type(mainSkill.supportList) == "table" then
+				for si, se in ipairs(mainSkill.supportList) do
+					if type(se) == "table" then
+						savedSupportLvls[si] = se.activeSkillLevel
+					end
+				end
+			end
+			local okFastLvl, fastPct = pcall(function()
+				local aeCopy = {
+					grantedEffect = ge,
+					level = nextLvl,
+					quality = ae.quality or 0,
+					srcInstance = ae.srcInstance,
+					gemData = ae.gemData,
+					statSet = ae.statSet and { index = ae.statSet.index or 1 } or { index = 1 },
+					statSetCalcs = ae.statSetCalcs and { index = ae.statSetCalcs.index or 1 } or { index = 1 },
+				}
+				local lvlSkill = calcs.createActiveSkill(aeCopy, mainSkill.supportList or { }, probeEnv, probeEnv.player, mainSkill.socketGroup, mainSkill.summonSkill)
+				calcs.buildActiveSkillModList(probeEnv, lvlSkill)
+				if lvlSkill.baseSkillModList then
+					lvlSkill.baseSkillModList.parent = basePostDefModDB
+					lvlSkill.skillModList = new("ModList"):ModList(lvlSkill.baseSkillModList)
+				end
+				tableClear(probeOutBuf)
+				for k, v in pairs(basePreOffOut) do probeOutBuf[k] = v end
+				probeEnv.player.modDB = basePostDefModDB
+				probeEnv.modDB = basePostDefModDB
+				probeEnv.player.output = probeOutBuf
+				probeEnv.player.mainSkill = lvlSkill
+				calcs.offence(probeEnv, probeEnv.player, lvlSkill)
+				return computeDpsPct(probeOutBuf)
+			end)
+			if type(mainSkill.supportList) == "table" then
+				for si, se in ipairs(mainSkill.supportList) do
+					if type(se) == "table" then
+						se.activeSkillLevel = savedSupportLvls[si]
+					end
+				end
+			end
+			probeEnv.player.modDB = preDefModDB
+			probeEnv.modDB = preDefModDB
+			probeEnv.player.mainSkill = mainSkill
+			probeEnv.player.output = baseOut
+			if okFastLvl and type(fastPct) == "number" then
+				lvlDpsPct = fastPct
+				usedFastLvl = true
+			end
+		end
+	end
+	if not usedFastLvl and cp then
+		local lvlCP = new("ModDB"):ModDB(cp)
+		for k, v in pairs(cp.conditions) do lvlCP.conditions[k] = v end
+		for k, v in pairs(cp.multipliers) do lvlCP.multipliers[k] = v end
+		lvlCP:AddMod(modLib.createMod("GemProperty", "LIST", { keyword = "all", key = "level", value = 1, keyOfScaledMod = "value" }, "Probe"))
+		local okLvl, lvlEnv = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWeaponSet }, {
+			cachedPlayerDB = lvlCP,
+			cachedEnemyDB = ce,
+			cachedMinionDB = cm,
+			accelerate = { nodeAlloc = true, requirementsItems = true, requirementsGems = true },
+		})
+		if okLvl and lvlEnv then
+			lvlEnv.triggerSourceCache = { }
+			local okLP = pcall(calcs.perform, lvlEnv, true)
+			if okLP and lvlEnv.player and lvlEnv.player.output then
+				lvlDpsPct = computeDpsPct(lvlEnv.player.output)
+			end
+		end
+	end
+	addProbeResult("all_lvls", "+1 All Skill Levels", "+1 Level of All Skills", lvlDpsPct, 0, 0)
+
+	return results
+end
+
 methods.build_profile_metrics = function()
 	ensureBuildLoaded()
 	local rev = build.outputRevision or 0
@@ -5001,6 +5892,9 @@ methods.build_profile_metrics = function()
 	end
 	local t0 = os.clock()
 	local bench = buildEncounterBench()
+	local tSens = os.clock()
+	local sensitivities = B.computeStatSensitivities()
+	local sensMs = math.floor((os.clock() - tSens) * 10000 + 0.5) / 10
 	local leverage = computeSlotLeverage()
 	wipeCalcGlobalCache()
 	local elapsedMs = math.floor((os.clock() - t0) * 10000 + 0.5) / 10
@@ -5008,6 +5902,8 @@ methods.build_profile_metrics = function()
 		ok = true,
 		encounter_bench = bench,
 		slot_leverage = leverage,
+		statSensitivities = sensitivities,
+		sensitivity_ms = sensMs,
 		elapsed_ms = elapsedMs,
 	}
 	cachedProfileBuild = build
@@ -5169,6 +6065,7 @@ methods.get_build_snapshot = function(params)
 		build.calcsTab and build.calcsTab.mainOutput,
 		snapFields
 	)
+	local liveSkills = B.extractLiveSkills()
 
 	return {
 		ok = true,
@@ -5176,6 +6073,7 @@ methods.get_build_snapshot = function(params)
 		allocatedNodeIds = allocIds,
 		allocatedKeystones = allocatedKeystones,
 		skills = skills,
+		liveSkills = liveSkills,
 		items = items,
 		weaponSetItems = weaponSetItems,
 		baseStats = baseStats,

@@ -569,8 +569,74 @@ pub(crate) fn diff_eval_vs_baseline(
 
     let dps_delta = b.new_dps - a.new_dps;
     let dps_pct = pct_delta(a.new_dps, b.new_dps);
-    let rotation_dps_delta = b.rotation_new_dps - a.rotation_new_dps;
-    let rotation_dps_pct = pct_delta(a.rotation_new_dps, b.rotation_new_dps);
+
+    let skills: Vec<SkillDelta> = eval_b
+        .skills
+        .iter()
+        .map(|sb| {
+            let matching_a = eval_a
+                .skills
+                .iter()
+                .find(|sa| sa.index == sb.index && sa.name == sb.name)
+                .or_else(|| eval_a.skills.iter().find(|sa| sa.name == sb.name))
+                .or_else(|| eval_a.skills.iter().find(|sa| sa.index == sb.index));
+            if let Some(sa) = matching_a {
+                SkillDelta {
+                    index: sb.index,
+                    name: sb.name.clone(),
+                    is_main: sb.is_main,
+                    include_in_full_dps: sb.include_in_full_dps,
+                    in_rotation: sb.in_rotation,
+                    base_dps: sa.new_dps,
+                    new_dps: sb.new_dps,
+                    dps_delta: sb.new_dps - sa.new_dps,
+                    dps_pct: pct_delta(sa.new_dps, sb.new_dps),
+                    base_avg_hit: sa.new_avg_hit,
+                    new_avg_hit: sb.new_avg_hit,
+                    base_ignite_dps: sa.new_ignite_dps,
+                    new_ignite_dps: sb.new_ignite_dps,
+                    base_bleed_dps: sa.new_bleed_dps,
+                    new_bleed_dps: sb.new_bleed_dps,
+                    base_poison_dps: sa.new_poison_dps,
+                    new_poison_dps: sb.new_poison_dps,
+                    base_dot_dps: sa.new_dot_dps,
+                    new_dot_dps: sb.new_dot_dps,
+                    base_speed: sa.new_speed,
+                    new_speed: sb.new_speed,
+                    base_hit_chance: sa.new_hit_chance,
+                    new_hit_chance: sb.new_hit_chance,
+                    base_crit_chance: sa.new_crit_chance,
+                    new_crit_chance: sb.new_crit_chance,
+                    base_crit_multi: sa.new_crit_multi,
+                    new_crit_multi: sb.new_crit_multi,
+                    base_mana_cost: sa.new_mana_cost,
+                    new_mana_cost: sb.new_mana_cost,
+                    base_aoe_mod: sa.new_aoe_mod,
+                    new_aoe_mod: sb.new_aoe_mod,
+                }
+            } else {
+                sb.clone()
+            }
+        })
+        .collect();
+
+    // Sum A and B over the EXACT same `sb.in_rotation` skill subset so toggling rotation
+    // skills while VS is active always produces an apples-to-apples Σ Combo Total diff!
+    let (rotation_old_dps, rotation_new_dps) = if !skills.is_empty() {
+        let mut r_old = 0.0;
+        let mut r_new = 0.0;
+        for sk in &skills {
+            if sk.in_rotation {
+                r_old += sk.base_dps;
+                r_new += sk.new_dps;
+            }
+        }
+        (r_old, r_new)
+    } else {
+        (a.rotation_new_dps, b.rotation_new_dps)
+    };
+    let rotation_dps_delta = rotation_new_dps - rotation_old_dps;
+    let rotation_dps_pct = pct_delta(rotation_old_dps, rotation_new_dps);
     let (ehp, ehp_pct) = match (a.new_ehp_inf, b.new_ehp_inf) {
         (true, true) => (0.0, 0.0),
         (true, false) => (-1.0, -100.0),
@@ -585,8 +651,8 @@ pub(crate) fn diff_eval_vs_baseline(
         new_dps: b.new_dps,
         dps_delta,
         dps_pct,
-        rotation_old_dps: a.rotation_new_dps,
-        rotation_new_dps: b.rotation_new_dps,
+        rotation_old_dps,
+        rotation_new_dps,
         rotation_dps_delta,
         rotation_dps_pct,
         old_avg_hit: a.new_avg_hit,
@@ -753,55 +819,6 @@ pub(crate) fn diff_eval_vs_baseline(
         old_chaos_max_hit_inf: a.new_chaos_max_hit_inf,
         new_chaos_max_hit_inf: b.new_chaos_max_hit_inf,
     };
-
-    let skills: Vec<SkillDelta> = eval_b
-        .skills
-        .iter()
-        .map(|sb| {
-            let matching_a = eval_a
-                .skills
-                .iter()
-                .find(|sa| sa.index == sb.index && sa.name == sb.name)
-                .or_else(|| eval_a.skills.iter().find(|sa| sa.name == sb.name))
-                .or_else(|| eval_a.skills.iter().find(|sa| sa.index == sb.index));
-            if let Some(sa) = matching_a {
-                SkillDelta {
-                    index: sb.index,
-                    name: sb.name.clone(),
-                    is_main: sb.is_main,
-                    include_in_full_dps: sb.include_in_full_dps,
-                    base_dps: sa.new_dps,
-                    new_dps: sb.new_dps,
-                    dps_delta: sb.new_dps - sa.new_dps,
-                    dps_pct: pct_delta(sa.new_dps, sb.new_dps),
-                    base_avg_hit: sa.new_avg_hit,
-                    new_avg_hit: sb.new_avg_hit,
-                    base_ignite_dps: sa.new_ignite_dps,
-                    new_ignite_dps: sb.new_ignite_dps,
-                    base_bleed_dps: sa.new_bleed_dps,
-                    new_bleed_dps: sb.new_bleed_dps,
-                    base_poison_dps: sa.new_poison_dps,
-                    new_poison_dps: sb.new_poison_dps,
-                    base_dot_dps: sa.new_dot_dps,
-                    new_dot_dps: sb.new_dot_dps,
-                    base_speed: sa.new_speed,
-                    new_speed: sb.new_speed,
-                    base_hit_chance: sa.new_hit_chance,
-                    new_hit_chance: sb.new_hit_chance,
-                    base_crit_chance: sa.new_crit_chance,
-                    new_crit_chance: sb.new_crit_chance,
-                    base_crit_multi: sa.new_crit_multi,
-                    new_crit_multi: sb.new_crit_multi,
-                    base_mana_cost: sa.new_mana_cost,
-                    new_mana_cost: sb.new_mana_cost,
-                    base_aoe_mod: sa.new_aoe_mod,
-                    new_aoe_mod: sb.new_aoe_mod,
-                }
-            } else {
-                sb.clone()
-            }
-        })
-        .collect();
 
     let score_diff = eval_b.score - eval_a.score;
     let a_unusable = decision_of(eval_a) == "unusable" || canonical_decision(eval_a) == "unusable";
@@ -1531,5 +1548,64 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_price_pill_text(&loading_empty, false), "Pricing…");
+    }
+
+    #[test]
+    fn vs_baseline_diff_uses_eval_b_rotation_subset_for_apples_to_apples_combo_dps() {
+        let eval_a = SlotEvaluation {
+            slot: "Weapon 1".into(),
+            deltas: StatDeltas {
+                new_dps: 1000.0,
+                rotation_new_dps: 1500.0, // stale N=2 sum (1000 + 500)
+                ..Default::default()
+            },
+            skills: vec![
+                SkillDelta {
+                    name: "Shield Wall".into(),
+                    is_main: true,
+                    in_rotation: true,
+                    new_dps: 1000.0,
+                    ..Default::default()
+                },
+                SkillDelta {
+                    name: "Sunder".into(),
+                    in_rotation: true,
+                    new_dps: 500.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // User unchecked Sunder while VS is active -> eval_b refreshed with Sunder in_rotation = false
+        let eval_b = SlotEvaluation {
+            slot: "Weapon 1".into(),
+            deltas: StatDeltas {
+                new_dps: 1200.0,
+                rotation_new_dps: 1200.0,
+                ..Default::default()
+            },
+            skills: vec![
+                SkillDelta {
+                    name: "Shield Wall".into(),
+                    is_main: true,
+                    in_rotation: true,
+                    new_dps: 1200.0,
+                    ..Default::default()
+                },
+                SkillDelta {
+                    name: "Sunder".into(),
+                    in_rotation: false,
+                    new_dps: 600.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let diff = diff_eval_vs_baseline(&eval_b, &eval_a, "Item A");
+        assert!(diff.skills[0].in_rotation);
+        assert!(!diff.skills[1].in_rotation, "unchecked skill must stay unchecked in VS mode");
+        assert!((diff.deltas.rotation_old_dps - 1000.0).abs() < 1e-6);
+        assert!((diff.deltas.rotation_new_dps - 1200.0).abs() < 1e-6);
+        assert!((diff.deltas.rotation_dps_delta - 200.0).abs() < 1e-6);
     }
 }

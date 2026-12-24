@@ -783,49 +783,91 @@ impl AppConfig {
         Ok(true)
     }
 
-    pub fn profile_for_build(&self, build_name: &str) -> BuildProfile {
+    pub fn normalize_preset_name(preset: &str) -> &'static str {
+        let p = preset.trim();
+        if p.eq_ignore_ascii_case("tank")
+            || p.eq_ignore_ascii_case("hc")
+            || p.eq_ignore_ascii_case("hardcore")
+        {
+            "tank"
+        } else if p.eq_ignore_ascii_case("dps")
+            || p.eq_ignore_ascii_case("boss")
+            || p.eq_ignore_ascii_case("glass")
+        {
+            "dps"
+        } else if p.eq_ignore_ascii_case("speed")
+            || p.eq_ignore_ascii_case("mapper")
+            || p.eq_ignore_ascii_case("rf")
+        {
+            "speed"
+        } else {
+            "balanced"
+        }
+    }
+
+    pub fn next_preset_name(current: &str) -> &'static str {
+        match Self::normalize_preset_name(current) {
+            "balanced" => "tank",
+            "tank" => "dps",
+            "dps" => "speed",
+            _ => "balanced",
+        }
+    }
+
+    fn load_for_atomic_persist() -> Result<(Self, bool)> {
+        match Self::try_load() {
+            Ok((cfg, _)) => Ok((cfg, true)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok((Self::default(), false))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Returns the index in `self.profiles` that `profile_for_build(build_name)` selects,
+    /// or `None` when `default_profile` is used.
+    pub fn matching_profile_index(&self, build_name: &str) -> Option<usize> {
         if self.profiles.is_empty() {
-            return self.default_profile.clone();
+            return None;
         }
         // Zero-allocation single-pass ASCII fast path (covers virtually all PoB build filenames).
         if build_name.is_ascii() && self.profiles.iter().all(|p| p.build_match.is_ascii()) {
-            let mut best_sub: Option<(usize, &BuildProfile)> = None;
-            let mut wildcard: Option<&BuildProfile> = None;
-            for p in &self.profiles {
+            let mut best_sub: Option<(usize, usize)> = None;
+            let mut wildcard: Option<usize> = None;
+            for (idx, p) in self.profiles.iter().enumerate() {
                 let m = p.build_match.as_str();
                 if m.is_empty() {
                     continue;
                 }
                 if m == "*" {
                     if wildcard.is_none() {
-                        wildcard = Some(p);
+                        wildcard = Some(idx);
                     }
                     continue;
                 }
                 if m.len() == build_name.len() && m.eq_ignore_ascii_case(build_name) {
-                    return p.clone();
+                    return Some(idx);
                 }
                 if best_sub.is_none_or(|(len, _)| m.len() > len)
                     && contains_ascii_ci(build_name, m)
                 {
-                    best_sub = Some((m.len(), p));
+                    best_sub = Some((m.len(), idx));
                 }
             }
-            return best_sub
-                .map(|(_, p)| p)
-                .or(wildcard)
-                .unwrap_or(&self.default_profile)
-                .clone();
+            return best_sub.map(|(_, idx)| idx).or(wildcard);
         }
 
         // Full Unicode fallback for non-ASCII build or profile names.
         let low = build_name.to_lowercase();
-        let mut best_sub: Option<(usize, &BuildProfile)> = None;
-        let mut wildcard: Option<&BuildProfile> = None;
-        for p in &self.profiles {
+        let mut best_sub: Option<(usize, usize)> = None;
+        let mut wildcard: Option<usize> = None;
+        for (idx, p) in self.profiles.iter().enumerate() {
             if p.build_match == "*" {
                 if wildcard.is_none() {
-                    wildcard = Some(p);
+                    wildcard = Some(idx);
                 }
                 continue;
             }
@@ -834,17 +876,185 @@ impl AppConfig {
                 continue;
             }
             if m == low {
-                return p.clone();
+                return Some(idx);
             }
             if low.contains(&m) && best_sub.is_none_or(|(len, _)| m.len() > len) {
-                best_sub = Some((m.len(), p));
+                best_sub = Some((m.len(), idx));
             }
         }
-        best_sub
-            .map(|(_, p)| p)
-            .or(wildcard)
+        best_sub.map(|(_, idx)| idx).or(wildcard)
+    }
+
+    pub fn profile_for_build(&self, build_name: &str) -> BuildProfile {
+        self.matching_profile_index(build_name)
+            .and_then(|idx| self.profiles.get(idx))
             .unwrap_or(&self.default_profile)
             .clone()
+    }
+
+    /// Resolves which profile should be mutated for `set_guide_source` / `clear_guide_source` / `set_preset`:
+    /// - Explicit `Some(match_name)` (not `"*"`) -> updates existing matching profile or creates a new one.
+    /// - Omitted `None`: updates the active profile matched by `active_build_name` (preventing silent
+    ///   shadowing by `[[profiles]]`!), or the sole `[[profiles]]` entry if exactly one exists; otherwise
+    ///   updates `default_profile` (+ any `"*"` wildcard profiles).
+    /// - Explicit `Some("*")` -> updates `default_profile` (+ any `"*"` wildcard profiles).
+    fn apply_profile_mutation<F>(
+        &mut self,
+        explicit_match: Option<&str>,
+        active_build_name: Option<&str>,
+        mut mutate: F,
+    ) -> String
+    where
+        F: FnMut(&mut BuildProfile),
+    {
+        let explicit = explicit_match.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(target) = explicit
+            && target != "*"
+        {
+            if let Some(p) = self
+                .profiles
+                .iter_mut()
+                .find(|p| p.build_match.eq_ignore_ascii_case(target))
+            {
+                mutate(p);
+                return p.build_match.clone();
+            }
+            let mut new_prof = self.default_profile.clone();
+            new_prof.build_match = target.to_string();
+            mutate(&mut new_prof);
+            self.profiles.push(new_prof);
+            return target.to_string();
+        }
+
+        if explicit.is_none() {
+            let active_idx = match active_build_name.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(b) => self.matching_profile_index(b),
+                None => (self.profiles.len() == 1).then_some(0),
+            };
+            if let Some(idx) = active_idx {
+                let p = &mut self.profiles[idx];
+                mutate(p);
+                return p.build_match.clone();
+            }
+        }
+
+        mutate(&mut self.default_profile);
+        for p in &mut self.profiles {
+            if p.build_match == "*" {
+                mutate(p);
+            }
+        }
+        "*".to_string()
+    }
+
+    /// Links `source` to the target profile (active profile when `explicit_match` is `None`,
+    /// avoiding silent shadowing by `[[profiles]]`) and resets `guide_stage` to `None` (Auto).
+    pub fn set_guide_source(
+        &mut self,
+        source: &str,
+        explicit_match: Option<&str>,
+        active_build_name: Option<&str>,
+    ) -> String {
+        let trimmed = source.trim().to_string();
+        self.apply_profile_mutation(explicit_match, active_build_name, |p| {
+            p.guide_source = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.clone())
+            };
+            p.guide_stage = None;
+        })
+    }
+
+    /// Removes `guide_source` and `guide_stage` from the target profile (active profile when
+    /// `explicit_match` is `None`).
+    pub fn clear_guide_source(
+        &mut self,
+        explicit_match: Option<&str>,
+        active_build_name: Option<&str>,
+    ) -> String {
+        self.apply_profile_mutation(explicit_match, active_build_name, |p| {
+            p.guide_source = None;
+            p.guide_stage = None;
+        })
+    }
+
+    /// Updates `preset` (and clears custom `weights`) on the target profile (active profile when
+    /// `explicit_match` is `None`).
+    pub fn set_preset(
+        &mut self,
+        preset: &str,
+        explicit_match: Option<&str>,
+        active_build_name: Option<&str>,
+    ) -> String {
+        let norm = Self::normalize_preset_name(preset).to_string();
+        self.apply_profile_mutation(explicit_match, active_build_name, |p| {
+            p.preset = norm.clone();
+            p.weights = None;
+        })
+    }
+
+    /// Atomically persists linking or clearing a build guide in `config.toml`.
+    pub fn persist_guide_source(
+        source: Option<&str>,
+        explicit_match: Option<&str>,
+        active_build_name: Option<&str>,
+    ) -> Result<String> {
+        let (mut cfg, _) = Self::load_for_atomic_persist()?;
+        let profile_label = match source.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(src) => cfg.set_guide_source(src, explicit_match, active_build_name),
+            None => cfg.clear_guide_source(explicit_match, active_build_name),
+        };
+        cfg.save()?;
+        Ok(profile_label)
+    }
+
+    /// Atomically persists the selected guide stage (`Some(idx)` for pinned stage, `None` for Auto)
+    /// onto the active profile matching `build_name` (never overwriting malformed `config.toml`).
+    pub fn persist_guide_stage(build_name: &str, stage: Option<usize>) -> Result<bool> {
+        let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+        let active_idx = if !build_name.trim().is_empty() {
+            cfg.matching_profile_index(build_name.trim())
+        } else if cfg.profiles.len() == 1 {
+            Some(0)
+        } else {
+            None
+        };
+        let target_prof = match active_idx {
+            Some(i) => &mut cfg.profiles[i],
+            None => &mut cfg.default_profile,
+        };
+        if existed && target_prof.guide_stage == stage {
+            return Ok(false);
+        }
+        target_prof.guide_stage = stage;
+        cfg.save()?;
+        Ok(true)
+    }
+
+    /// Atomically persists the scoring preset (`balanced` / `tank` / `dps` / `speed`) onto the
+    /// active profile matching `build_name` (never overwriting malformed `config.toml`).
+    pub fn persist_preset(build_name: &str, preset: &str) -> Result<bool> {
+        let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+        let norm = Self::normalize_preset_name(preset);
+        let active_idx = if !build_name.trim().is_empty() {
+            cfg.matching_profile_index(build_name.trim())
+        } else if cfg.profiles.len() == 1 {
+            Some(0)
+        } else {
+            None
+        };
+        let target_prof = match active_idx {
+            Some(i) => &mut cfg.profiles[i],
+            None => &mut cfg.default_profile,
+        };
+        if existed && target_prof.preset == norm && target_prof.weights.is_none() {
+            return Ok(false);
+        }
+        target_prof.preset = norm.to_string();
+        target_prof.weights = None;
+        cfg.save()?;
+        Ok(true)
     }
 
     pub fn resolve_pob_dir(&self) -> PathBuf {
@@ -1909,5 +2119,141 @@ exit_when_game_closes = false
             assert_eq!(cfg.normalized_renderer(), norm, "raw={raw:?}");
             assert_eq!(cfg.gsk_renderer_override(), ov, "raw={raw:?}");
         }
+    }
+
+    #[test]
+    fn guide_source_stage_and_preset_update_active_profile_without_shadowing() {
+        let _lock = test_env_lock();
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = env::temp_dir().join(format!(
+            "poe2_overlay_test_guide_profile_{}_{}.toml",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_file(&tmp);
+        let _env = ConfigEnvGuard::new(tmp.clone());
+
+        // Seed config with a specific [[profiles]] entry ("The Wall") that shadows default_profile.
+        let mut seed = AppConfig::default();
+        seed.profiles.push(BuildProfile {
+            build_match: "The Wall".to_string(),
+            guide_source: Some("https://old.example/guide".to_string()),
+            guide_stage: Some(2),
+            preset: "balanced".to_string(),
+            ..Default::default()
+        });
+        seed.save().unwrap();
+
+        // 1. Omitting explicit_match updates the active matched profile ("The Wall"), NOT shadowed default_profile!
+        let label = AppConfig::persist_guide_source(
+            Some("https://pobb.in/newguide"),
+            None,
+            Some("The Wall"),
+        )
+        .unwrap();
+        assert_eq!(label, "The Wall");
+        let (r1, _) = AppConfig::try_load().unwrap();
+        assert_eq!(
+            r1.profile_for_build("The Wall").guide_source.as_deref(),
+            Some("https://pobb.in/newguide")
+        );
+        assert_eq!(
+            r1.profile_for_build("The Wall").guide_stage,
+            None,
+            "switching guide_source must reset pinned guide_stage back to Auto (None)"
+        );
+        assert!(r1.default_profile.guide_source.is_none());
+
+        // 2. Single-profile fallback also updates "The Wall" even when active_build_name is None (offline CLI).
+        let label2 =
+            AppConfig::persist_guide_source(Some("https://pobb.in/offline"), None, None).unwrap();
+        assert_eq!(label2, "The Wall");
+        let (r2, _) = AppConfig::try_load().unwrap();
+        assert_eq!(
+            r2.profile_for_build("The Wall").guide_source.as_deref(),
+            Some("https://pobb.in/offline")
+        );
+
+        // 3. persist_guide_stage round-trips Some(idx) and None (Auto) on the active profile + skips no-ops.
+        assert!(AppConfig::persist_guide_stage("The Wall", Some(1)).unwrap());
+        assert!(!AppConfig::persist_guide_stage("The Wall", Some(1)).unwrap());
+        let (r3, _) = AppConfig::try_load().unwrap();
+        assert_eq!(r3.profile_for_build("The Wall").guide_stage, Some(1));
+
+        assert!(AppConfig::persist_guide_stage("The Wall", None).unwrap());
+        let (r4, _) = AppConfig::try_load().unwrap();
+        assert_eq!(r4.profile_for_build("The Wall").guide_stage, None);
+
+        // 4. persist_preset updates the active profile and normalizes aliases + cycle order.
+        assert_eq!(AppConfig::next_preset_name("balanced"), "tank");
+        assert_eq!(AppConfig::next_preset_name("tank"), "dps");
+        assert_eq!(AppConfig::next_preset_name("dps"), "speed");
+        assert_eq!(AppConfig::next_preset_name("speed"), "balanced");
+
+        assert!(AppConfig::persist_preset("The Wall", "hc").unwrap());
+        let (r5, _) = AppConfig::try_load().unwrap();
+        assert_eq!(r5.profile_for_build("The Wall").preset, "tank");
+        assert_eq!(r5.default_profile.preset, "balanced");
+
+        // 5. clear_guide_source clears the active profile cleanly.
+        let cleared_label =
+            AppConfig::persist_guide_source(None, None, Some("The Wall")).unwrap();
+        assert_eq!(cleared_label, "The Wall");
+        let (r6, _) = AppConfig::try_load().unwrap();
+        assert!(r6.profile_for_build("The Wall").guide_source.is_none());
+        assert!(r6.profile_for_build("The Wall").guide_stage.is_none());
+
+        // 6. Explicit "*" targets default_profile explicitly even when [[profiles]] exists.
+        let mut multi = r6;
+        multi.profiles.push(BuildProfile {
+            build_match: "Spark Stormweaver".to_string(),
+            preset: "dps".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(
+            multi.set_guide_source("https://pobb.in/spark", None, Some("Spark Stormweaver")),
+            "Spark Stormweaver"
+        );
+        assert_eq!(
+            multi.profile_for_build("Spark Stormweaver").guide_source.as_deref(),
+            Some("https://pobb.in/spark")
+        );
+        assert!(multi.profile_for_build("The Wall").guide_source.is_none());
+
+        // 6b. Active unrelated build with 1 named [[profiles]] entry MUST update default_profile, NOT clobber the unrelated profile!
+        let mut single_prof = AppConfig::default();
+        single_prof.profiles.push(BuildProfile {
+            build_match: "The Wall".to_string(),
+            preset: "tank".to_string(),
+            guide_source: Some("https://maxroll.gg/wall".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            single_prof.set_guide_source(
+                "https://pobb.in/spark",
+                None,
+                Some("Spark Stormweaver")
+            ),
+            "*"
+        );
+        assert_eq!(
+            single_prof.profile_for_build("The Wall").guide_source.as_deref(),
+            Some("https://maxroll.gg/wall")
+        );
+        assert_eq!(
+            single_prof
+                .profile_for_build("Spark Stormweaver")
+                .guide_source
+                .as_deref(),
+            Some("https://pobb.in/spark")
+        );
+
+        // 7. Corrupt config.toml is never overwritten by guide/stage/preset persistence helpers.
+        let bad = "this is [not valid toml ===\n";
+        fs::write(&tmp, bad).unwrap();
+        assert!(AppConfig::persist_guide_source(Some("https://pobb.in/x"), None, None).is_err());
+        assert!(AppConfig::persist_guide_stage("The Wall", Some(0)).is_err());
+        assert!(AppConfig::persist_preset("The Wall", "dps").is_err());
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), bad);
     }
 }

@@ -729,6 +729,7 @@ window {{
     color: {soft};
 }}
 .tbl-name.main-skill {{ font-weight: 700; color: {text}; }}
+.tbl-name.tbl-muted {{ color: {muted}; opacity: 0.72; }}
 .tbl-name.combo-row {{ font-weight: 700; color: {accent}; }}
 .tbl-name.pinned {{ font-weight: 700; color: {accent}; }}
 .tbl-name.poe-unique {{ color: {text}; font-weight: 700; }}

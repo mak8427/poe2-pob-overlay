@@ -941,11 +941,12 @@ pub(crate) fn build_breakdown_body(
     body: &GtkBox,
     res: &ComparisonResult,
     eval: &SlotEvaluation,
+    ui: OverlayUi,
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) {
     let inner = GtkBox::new(Orientation::Vertical, 3);
-    build_breakdown_tables(&inner, res, eval, tips);
+    build_breakdown_tables(&inner, res, eval, ui, tips);
     if !eval.ranked_affixes.is_empty() {
         inner.append(&section_header_with_tip("ALL AFFIXES", tips));
         let abox = GtkBox::new(Orientation::Vertical, 1);
@@ -983,6 +984,7 @@ fn build_breakdown_tables(
     body: &GtkBox,
     res: &ComparisonResult,
     eval: &SlotEvaluation,
+    ui: OverlayUi,
     tips: &TooltipManager,
 ) {
     let d = &eval.deltas;
@@ -996,13 +998,20 @@ fn build_breakdown_tables(
         let g = new_table_grid(tips);
         let mut row = 1;
 
-        for sk in eval.skills.iter().take(5) {
+        for sk in eval.skills.iter().take(6) {
+            let check = if sk.in_rotation { "✓" } else { "·" };
             let label = if sk.is_main {
-                format!("★ {}", sk.name)
+                format!("[{check}] ★ {}", sk.name)
             } else {
-                sk.name.clone()
+                format!("[{check}] {}", sk.name)
             };
-            let cls = if sk.is_main { "main-skill" } else { "" };
+            let cls = if sk.is_main {
+                "main-skill"
+            } else if !sk.in_rotation {
+                "tbl-muted"
+            } else {
+                ""
+            };
             let d_txt = if sk.base_dps > 0.0 && sk.new_dps == 0.0 {
                 "DISABLED".to_string()
             } else {
@@ -1023,6 +1032,19 @@ fn build_breakdown_tables(
                 &d_txt,
                 d_cls,
             );
+            cells[0].add_css_class("eu5-hoverable");
+            cells[0].set_cursor_from_name(Some("pointer"));
+            {
+                let click = gtk4::GestureClick::new();
+                let ui_c = ui.clone();
+                let skill_name = sk.name.clone();
+                let next_inc = !sk.in_rotation;
+                let cand = res.candidate_raw.clone();
+                click.connect_released(move |_, _, _, _| {
+                    ui_c.request_toggle_rotation_skill(skill_name.clone(), next_inc, cand.clone());
+                });
+                cells[0].add_controller(click);
+            }
             attach_skill_row_tooltip(cells, tips, sk);
             row += 1;
 
@@ -2026,50 +2048,295 @@ fn build_archetype_section(
     true
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GuideUiState {
+    /// `None` = auto (expanded when no guide is linked or when a fetch error is displayed).
+    pub source_expanded: Option<bool>,
+    pub draft_text: String,
+    pub loading: bool,
+    pub status: Option<String>,
+    pub error: Option<String>,
+    pub active_source: Option<String>,
+    pub stage_manual: bool,
+    pub notes_expanded: bool,
+}
+
+pub(crate) fn guide_source_is_expanded(has_guide: bool, state: &GuideUiState) -> bool {
+    state
+        .source_expanded
+        .unwrap_or(!has_guide || state.error.is_some())
+}
+
+pub(crate) fn guide_body_has_editable_entries(has_guide: bool, state: &GuideUiState) -> bool {
+    guide_source_is_expanded(has_guide, state)
+}
+
+pub(crate) fn format_preset_display_name(preset: &str) -> &'static str {
+    match crate::config::AppConfig::normalize_preset_name(preset) {
+        "tank" => "Tank",
+        "dps" => "DPS",
+        "speed" => "Speed",
+        _ => "Balanced",
+    }
+}
+
+pub(crate) fn format_preset_pill_label(preset: &str) -> String {
+    format!("Preset: {}", format_preset_display_name(preset))
+}
+
 pub(crate) fn build_guide_body(
     body: &GtkBox,
     res: &ComparisonResult,
     eval: &SlotEvaluation,
     ui: OverlayUi,
+    guide_state: Rc<RefCell<GuideUiState>>,
     tips: &TooltipManager,
     scroll_max_h: i32,
-) {
-    let has_arch = res
-        .archetype_report
-        .as_ref()
-        .is_some_and(|r| r.primary.is_some());
-    if !has_arch && res.guide_progress.is_none() {
-        let box_w = GtkBox::new(Orientation::Vertical, 4);
-        box_w.add_css_class("advice-box");
-        let l = Label::new(Some(
-            "No build guide linked to this profile yet.\nRun: poe2-pob-overlay set-guide <maxroll / pobb.in / poe.ninja / .build / .xml>",
-        ));
-        l.set_xalign(0.0);
-        l.set_wrap(true);
-        l.add_css_class("advice-text");
-        box_w.append(&l);
-        body.append(&box_w);
-        return;
+) -> bool {
+    let inner = GtkBox::new(Orientation::Vertical, 6);
+    let has_guide = res.guide_progress.is_some();
+    let slots_vec: Vec<String> = res.slots.iter().map(|s| s.slot.clone()).collect();
+    let raw_item = res.candidate_raw.clone();
+
+    let state_snap = guide_state.borrow().clone();
+    let source_expanded = guide_source_is_expanded(has_guide, &state_snap);
+    let mut built_editable_entries = false;
+
+    // 1. Compact Top Controls Bar: 1-click Preset Cycler Pill + Collapsible Guide Source Toggle
+    let ctrl_row = GtkBox::new(Orientation::Horizontal, 6);
+    let preset_display = format_preset_display_name(&res.preset_name);
+    let preset_btn = Button::with_label(&format_preset_pill_label(&res.preset_name));
+    preset_btn.add_css_class("sell-strict-btn");
+    preset_btn.set_valign(Align::Center);
+    tips.attach(
+        &preset_btn,
+        explain_control("guide_preset", Some(preset_display)),
+    );
+    {
+        let ui_c = ui.clone();
+        let raw_c = raw_item.clone();
+        preset_btn.connect_clicked(move |_| {
+            ui_c.request_cycle_preset(raw_c.clone());
+        });
+    }
+    ctrl_row.append(&preset_btn);
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    ctrl_row.append(&spacer);
+
+    let toggle_lbl = if source_expanded {
+        "Guide Source ▴"
+    } else if has_guide {
+        "Change Guide ▾"
+    } else {
+        "Link Guide ▾"
+    };
+    let toggle_src_btn = Button::with_label(toggle_lbl);
+    toggle_src_btn.add_css_class("hdr-btn");
+    if source_expanded {
+        toggle_src_btn.add_css_class("active");
+    }
+    toggle_src_btn.set_valign(Align::Center);
+    tips.attach(&toggle_src_btn, explain_control("guide_toggle_source", None));
+    {
+        let gs_c = Rc::clone(&guide_state);
+        let ui_c = ui.clone();
+        toggle_src_btn.connect_clicked(move |_| {
+            {
+                let mut g = gs_c.borrow_mut();
+                let currently_open = guide_source_is_expanded(has_guide, &g);
+                g.source_expanded = Some(!currently_open);
+            }
+            ui_c.rerender_guide_panel();
+        });
+    }
+    ctrl_row.append(&toggle_src_btn);
+    inner.append(&ctrl_row);
+
+    // 2. Live Guide Fetch Status / Actionable Error Banner (never hides fetch failures!)
+    if state_snap.loading
+        && let Some(status_txt) = state_snap
+            .status
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(Some("⏳ Loading guide…"))
+    {
+        let sbox = GtkBox::new(Orientation::Horizontal, 6);
+        sbox.add_css_class("price-warn-banner");
+        let sl = Label::new(Some(status_txt));
+        sl.add_css_class("price-warn-text");
+        sl.set_xalign(0.0);
+        sl.set_wrap(true);
+        sl.set_max_width_chars(60);
+        sbox.append(&sl);
+        inner.append(&sbox);
+    }
+    if let Some(err_txt) = state_snap
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ebox = GtkBox::new(Orientation::Horizontal, 6);
+        ebox.add_css_class("price-err-banner");
+        let el = Label::new(Some(err_txt));
+        el.add_css_class("price-err-text");
+        el.set_xalign(0.0);
+        el.set_wrap(true);
+        el.set_max_width_chars(60);
+        ebox.append(&el);
+        inner.append(&ebox);
     }
 
-    let inner = GtkBox::new(Orientation::Vertical, 6);
+    // 3. Collapsible "Guide Source" Bar (URL / PoB share code / .xml / .build path + 1-click actions)
+    if source_expanded {
+        let sbox = GtkBox::new(Orientation::Vertical, 5);
+        sbox.add_css_class("table-box");
 
+        let entry_row = GtkBox::new(Orientation::Horizontal, 5);
+        let src_entry = Entry::new();
+        src_entry.add_css_class("filter-min-entry");
+        src_entry.set_hexpand(true);
+        src_entry.set_valign(Align::Center);
+        src_entry.set_placeholder_text(Some(
+            "Maxroll, pobb.in, poe.ninja, PoB code, or .xml/.build path…",
+        ));
+        let initial_txt = if !state_snap.draft_text.is_empty() {
+            state_snap.draft_text.clone()
+        } else if let Some(gp) = &res.guide_progress {
+            gp.source_url.clone()
+        } else {
+            state_snap.active_source.clone().unwrap_or_default()
+        };
+        if !initial_txt.is_empty() {
+            src_entry.set_text(&initial_txt);
+        }
+        tips.attach(&src_entry, explain_control("guide_source_entry", None));
+
+        // Grant Wayland layer-shell keyboard input on Entry focus (same proven pattern as Price tab).
+        {
+            let focus_ctrl = EventControllerFocus::new();
+            let ui_focus = ui.clone();
+            focus_ctrl.connect_enter(move |_| {
+                ui_focus.ensure_keyboard_on_demand();
+            });
+            src_entry.add_controller(focus_ctrl);
+        }
+        {
+            let gs_c = Rc::clone(&guide_state);
+            src_entry.connect_changed(move |e| {
+                gs_c.borrow_mut().draft_text = e.text().to_string();
+            });
+        }
+        {
+            let ui_c = ui.clone();
+            let slots_c = slots_vec.clone();
+            let raw_c = raw_item.clone();
+            src_entry.connect_activate(move |e| {
+                let txt = e.text().trim().to_string();
+                if !txt.is_empty() {
+                    ui_c.request_set_guide_source(txt, slots_c.clone(), raw_c.clone());
+                }
+            });
+        }
+        entry_row.append(&src_entry);
+
+        let load_btn = Button::with_label("Load");
+        load_btn.add_css_class("hdr-btn");
+        load_btn.add_css_class("price-action-btn");
+        load_btn.set_valign(Align::Center);
+        load_btn.set_sensitive(!state_snap.loading);
+        tips.attach(&load_btn, explain_control("guide_load", None));
+        {
+            let entry_w = src_entry.downgrade();
+            let gs_c = Rc::clone(&guide_state);
+            let ui_c = ui.clone();
+            let slots_c = slots_vec.clone();
+            let raw_c = raw_item.clone();
+            load_btn.connect_clicked(move |_| {
+                let txt = entry_w
+                    .upgrade()
+                    .map(|e| e.text().trim().to_string())
+                    .unwrap_or_else(|| gs_c.borrow().draft_text.trim().to_string());
+                ui_c.request_set_guide_source(txt, slots_c.clone(), raw_c.clone());
+            });
+        }
+        entry_row.append(&load_btn);
+        sbox.append(&entry_row);
+
+        let act_row = GtkBox::new(Orientation::Horizontal, 5);
+        let paste_btn = Button::with_label("Paste & Load");
+        paste_btn.add_css_class("hdr-btn");
+        paste_btn.add_css_class("price-action-btn");
+        paste_btn.set_sensitive(!state_snap.loading);
+        tips.attach(&paste_btn, explain_control("guide_paste_load", None));
+        {
+            let ui_c = ui.clone();
+            let slots_c = slots_vec.clone();
+            let raw_c = raw_item.clone();
+            paste_btn.connect_clicked(move |_| {
+                ui_c.request_paste_and_load_guide(slots_c.clone(), raw_c.clone());
+            });
+        }
+        act_row.append(&paste_btn);
+
+        let has_any_source = has_guide
+            || state_snap
+                .active_source
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        let refresh_btn = Button::with_label("↻ Refresh");
+        refresh_btn.add_css_class("hdr-btn");
+        refresh_btn.set_sensitive(has_any_source && !state_snap.loading);
+        tips.attach(&refresh_btn, explain_control("guide_refresh", None));
+        {
+            let ui_c = ui.clone();
+            let slots_c = slots_vec.clone();
+            let raw_c = raw_item.clone();
+            refresh_btn.connect_clicked(move |_| {
+                ui_c.request_refresh_guide(slots_c.clone(), raw_c.clone());
+            });
+        }
+        act_row.append(&refresh_btn);
+
+        let clear_btn = Button::with_label("✕ Clear");
+        clear_btn.add_css_class("hdr-btn");
+        clear_btn.set_sensitive((has_any_source || state_snap.error.is_some()) && !state_snap.loading);
+        tips.attach(&clear_btn, explain_control("guide_clear", None));
+        {
+            let ui_c = ui.clone();
+            clear_btn.connect_clicked(move |_| {
+                ui_c.request_clear_guide();
+            });
+        }
+        act_row.append(&clear_btn);
+        sbox.append(&act_row);
+
+        inner.append(&sbox);
+        built_editable_entries = true;
+    }
+
+    // 4. Auto-detected Build Archetype, Skill Combos & Optimization Tips
     let showed_arch = res
         .archetype_report
         .as_ref()
         .is_some_and(|rep| build_archetype_section(&inner, rep, tips));
 
     let Some(gp) = &res.guide_progress else {
-        let hint = Label::new(Some(
-            "Optional: link a build guide via poe2-pob-overlay set-guide <maxroll / pobb.in / .xml>",
-        ));
-        hint.set_xalign(0.0);
-        hint.set_wrap(true);
-        hint.set_max_width_chars(60);
-        hint.add_css_class("subtitle");
-        inner.append(&hint);
+        if !state_snap.loading && state_snap.error.is_none() {
+            let hint = Label::new(Some(
+                "No build guide linked yet — copy any Maxroll, pobb.in, poe.ninja link or PoB code and click Paste & Load above.",
+            ));
+            hint.set_xalign(0.0);
+            hint.set_wrap(true);
+            hint.set_max_width_chars(60);
+            hint.add_css_class("subtitle");
+            inner.append(&hint);
+        }
         wrap_scroll_scaled(body, &inner, scroll_max_h);
-        return;
+        return built_editable_entries;
     };
 
     if showed_arch {
@@ -2077,7 +2344,7 @@ pub(crate) fn build_guide_body(
         inner.append(&section_header_with_tip("LINKED BUILD GUIDE", tips));
     }
 
-    // Guide header & wrapping Stage Selector Pills (FlowBox so 6+ stages never widen HUD)
+    // 5. Guide header & wrapping Stage Selector Pills (Auto + Stage 0..N)
     let ghdr = Label::new(Some(&format!(
         "{} ({})  ·  Passives {}/{}",
         gp.guide_title, gp.provider, gp.allocated_in_stage, gp.total_in_stage
@@ -2101,12 +2368,38 @@ pub(crate) fn build_guide_body(
         flow.set_min_children_per_line(1);
         flow.set_max_children_per_line(6);
 
-        let slots_vec: Vec<String> = res.slots.iter().map(|s| s.slot.clone()).collect();
-        let raw_item = res.candidate_raw.clone();
+        // Auto stage pill unlocks manual pinning back to character-level auto-advance.
+        let auto_lbl = if !state_snap.stage_manual && res.character.level > 0 {
+            format!("Auto (Lv {})", res.character.level)
+        } else {
+            "Auto".to_string()
+        };
+        let auto_btn = Button::with_label(&auto_lbl);
+        auto_btn.add_css_class("slot-tab");
+        if !state_snap.stage_manual {
+            auto_btn.add_css_class("active");
+        }
+        tips.attach(&auto_btn, explain_control("guide_stage_auto", None));
+        {
+            let ui_c = ui.clone();
+            let slots_c = slots_vec.clone();
+            let raw_c = raw_item.clone();
+            auto_btn.connect_clicked(move |_| {
+                ui_c.request_guide_stage(None, slots_c.clone(), raw_c.clone());
+            });
+        }
+        flow.insert(&auto_btn, -1);
+
         for (i, sname) in gp.stage_names.iter().enumerate() {
-            let b = Button::with_label(sname);
+            let is_active = i == gp.active_stage_index;
+            let pill_txt = if is_active && !state_snap.stage_manual {
+                format!("• {sname}")
+            } else {
+                sname.clone()
+            };
+            let b = Button::with_label(&pill_txt);
             b.add_css_class("slot-tab");
-            if i == gp.active_stage_index {
+            if is_active {
                 b.add_css_class("active");
             }
             tips.attach(
@@ -2114,22 +2407,71 @@ pub(crate) fn build_guide_body(
                 RichTooltip::new(
                     format!("Guide Stage: {sname}"),
                     "build",
-                    "Click to switch your [[build_guide|Linked Build Guide]]'s target affixes, next passive nodes, and gem checklist to this progression stage.",
+                    "Click to pin your [[build_guide|Linked Build Guide]]'s target affixes, next passive nodes, and gem checklist to this progression stage (saved across restarts).",
                 )
+                .note("Click Auto to return to automatic character-level stage selection.")
                 .keywords(&["build_guide"]),
             );
             let ui_c = ui.clone();
             let slots_c = slots_vec.clone();
             let raw_c = raw_item.clone();
             b.connect_clicked(move |_| {
-                ui_c.request_guide_stage(i, slots_c.clone(), raw_c.clone());
+                ui_c.request_guide_stage(Some(i), slots_c.clone(), raw_c.clone());
             });
             flow.insert(&b, -1);
         }
         inner.append(&flow);
     }
 
-    // Current Slot Target Affixes
+    // 6. Collapsible Guide Notes (when PoB XML or guide provides author notes)
+    if !gp.notes.is_empty() {
+        let nhdr = GtkBox::new(Orientation::Horizontal, 6);
+        let nsh = section_header_with_tip(&format!("GUIDE NOTES ({})", gp.notes.len()), tips);
+        nsh.set_hexpand(true);
+        nhdr.append(&nsh);
+        if gp.notes.len() > 3 {
+            let expanded = state_snap.notes_expanded;
+            let nbtn = Button::with_label(if expanded { "Show less ▴" } else { "Show all ▾" });
+            nbtn.add_css_class("hdr-btn");
+            if expanded {
+                nbtn.add_css_class("active");
+            }
+            nbtn.set_valign(Align::Center);
+            tips.attach(&nbtn, explain_control("guide_notes_toggle", None));
+            {
+                let gs_c = Rc::clone(&guide_state);
+                let ui_c = ui.clone();
+                nbtn.connect_clicked(move |_| {
+                    {
+                        let mut g = gs_c.borrow_mut();
+                        g.notes_expanded = !g.notes_expanded;
+                    }
+                    ui_c.rerender_guide_panel();
+                });
+            }
+            nhdr.append(&nbtn);
+        }
+        inner.append(&nhdr);
+
+        let notes_box = GtkBox::new(Orientation::Vertical, 2);
+        notes_box.add_css_class("table-box");
+        let show_limit = if state_snap.notes_expanded {
+            gp.notes.len()
+        } else {
+            3
+        };
+        for note in gp.notes.iter().take(show_limit) {
+            let nl = Label::new(Some(&format!("• {note}")));
+            nl.set_xalign(0.0);
+            nl.set_wrap(true);
+            nl.set_max_width_chars(62);
+            nl.add_css_class("advice-text");
+            notes_box.append(&nl);
+        }
+        inner.append(&notes_box);
+    }
+
+    // 7. Current Slot Target Affixes
     if let Some(gm) = &eval.guide_match {
         inner.append(&section_header_with_tip(
             &format!(
@@ -2174,7 +2516,7 @@ pub(crate) fn build_guide_body(
         inner.append(&abox);
     }
 
-    // Next Passive Nodes
+    // 8. Next Passive Nodes
     inner.append(&section_header_with_tip("NEXT PASSIVE NODES TO ALLOCATE", tips));
 
     let nbox = GtkBox::new(Orientation::Vertical, 4);
@@ -2211,7 +2553,7 @@ pub(crate) fn build_guide_body(
     }
     inner.append(&nbox);
 
-    // Skill & Support Gem Checklist
+    // 9. Skill & Support Gem Checklist
     if !gp.skill_groups.is_empty() {
         inner.append(&section_header_with_tip("SKILL & SUPPORT CHECKLIST", tips));
 
@@ -2249,6 +2591,11 @@ pub(crate) fn build_guide_body(
     }
 
     wrap_scroll_scaled(body, &inner, scroll_max_h);
+    debug_assert_eq!(
+        built_editable_entries,
+        guide_body_has_editable_entries(has_guide, &state_snap)
+    );
+    built_editable_entries
 }
 
 #[derive(Clone)]
@@ -4291,5 +4638,38 @@ Armour: 40
             "raw-item-1",
             &est_diff_len
         ));
+    }
+
+    #[test]
+    fn guide_source_expansion_and_editable_entries_gating_and_preset_labels() {
+        let mut st = GuideUiState::default();
+        // Auto-expanded (with editable Entry) when no guide is linked
+        assert!(guide_source_is_expanded(false, &st));
+        assert!(guide_body_has_editable_entries(false, &st));
+
+        // Auto-collapsed (zero editable Entry, never steals PoE 2 keyboard) when guide is linked cleanly
+        assert!(!guide_source_is_expanded(true, &st));
+        assert!(!guide_body_has_editable_entries(true, &st));
+
+        // Auto-expanded when a fetch error is active even if a previous guide exists
+        st.error = Some("Mobalytics blocked direct fetch".to_string());
+        assert!(guide_source_is_expanded(true, &st));
+        assert!(guide_body_has_editable_entries(true, &st));
+
+        // Explicit manual collapse/expand overrides auto rules cleanly
+        st.source_expanded = Some(false);
+        assert!(!guide_source_is_expanded(false, &st));
+        assert!(!guide_body_has_editable_entries(false, &st));
+
+        st.error = None;
+        st.source_expanded = Some(true);
+        assert!(guide_source_is_expanded(true, &st));
+        assert!(guide_body_has_editable_entries(true, &st));
+
+        // Preset display labels normalize aliases cleanly
+        assert_eq!(format_preset_pill_label("balanced"), "Preset: Balanced");
+        assert_eq!(format_preset_pill_label("hc"), "Preset: Tank");
+        assert_eq!(format_preset_pill_label("boss"), "Preset: DPS");
+        assert_eq!(format_preset_pill_label("mapper"), "Preset: Speed");
     }
 }

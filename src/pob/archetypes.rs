@@ -368,7 +368,7 @@ pub struct WeaponSetRole {
 }
 
 /// Tuple `(canonical_affix_key, concise_reason)` serialized compactly as `["key", "reason"]`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScalingPriority(pub String, pub String);
 
 impl ScalingPriority {
@@ -397,6 +397,153 @@ impl SlotAffixCombo {
 }
 
 // =============================================================================
+// =============================================================================
+// Live PoB 2 Engine Skill Graph & Stat Sensitivity Types (Zero-AI)
+// =============================================================================
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DamageShares {
+    pub phys: f64,
+    pub fire: f64,
+    pub cold: f64,
+    pub lightning: f64,
+    pub chaos: f64,
+}
+
+impl DamageShares {
+    pub fn total(&self) -> f64 {
+        self.phys + self.fire + self.cold + self.lightning + self.chaos
+    }
+
+    pub fn dominant(&self) -> Option<(&'static str, f64)> {
+        let pairs = [
+            ("Physical", self.phys),
+            ("Fire", self.fire),
+            ("Cold", self.cold),
+            ("Lightning", self.lightning),
+            ("Chaos", self.chaos),
+        ];
+        pairs
+            .into_iter()
+            .filter(|(_, v)| *v > 0.01)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveSkill {
+    pub name: String,
+    #[serde(rename = "gemId")]
+    pub gem_id: String,
+    #[serde(rename = "socketGroupIndex")]
+    pub socket_group_index: i64,
+    /// `1` = Weapon Set 1, `2` = Weapon Set 2, `0` = both.
+    #[serde(rename = "weaponSet")]
+    pub weapon_set: u8,
+    #[serde(rename = "includeInFullDPS")]
+    pub include_in_full_dps: bool,
+    #[serde(rename = "fullDpsCount")]
+    pub full_dps_count: f64,
+    #[serde(rename = "isMain")]
+    pub is_main: bool,
+    #[serde(rename = "skillTypes")]
+    pub skill_types: Vec<String>,
+    #[serde(rename = "linkedSupports")]
+    pub linked_supports: Vec<String>,
+    #[serde(rename = "triggeredBy")]
+    pub triggered_by: Option<String>,
+    #[serde(rename = "armourBreak")]
+    pub armour_break: f64,
+    #[serde(rename = "shockChance")]
+    pub shock_chance: f64,
+    #[serde(rename = "freezeBuildup")]
+    pub freeze_buildup: f64,
+    #[serde(rename = "igniteChance")]
+    pub ignite_chance: f64,
+    #[serde(rename = "bleedChance")]
+    pub bleed_chance: f64,
+    #[serde(rename = "poisonChance")]
+    pub poison_chance: f64,
+    pub dps: f64,
+    #[serde(rename = "dotDps")]
+    pub dot_dps: f64,
+    #[serde(rename = "averageDamage")]
+    pub average_damage: f64,
+    pub cooldown: f64,
+    #[serde(rename = "castTime")]
+    pub cast_time: f64,
+    #[serde(rename = "spiritCost")]
+    pub spirit_cost: f64,
+    #[serde(rename = "damageShares")]
+    pub damage_shares: DamageShares,
+}
+
+impl LiveSkill {
+    #[inline]
+    pub fn has_type(&self, needle: &str) -> bool {
+        self.skill_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(needle))
+    }
+
+    #[inline]
+    pub fn has_any_type(&self, needles: &[&str]) -> bool {
+        needles.iter().any(|n| self.has_type(n))
+    }
+
+    #[inline]
+    pub fn has_support_ci(&self, needle_lower: &str) -> bool {
+        self.linked_supports
+            .iter()
+            .any(|s| contains_ascii_ci(s, needle_lower))
+    }
+
+    #[inline]
+    pub fn is_travel_or_utility(&self) -> bool {
+        self.has_any_type(&[
+            "Travel",
+            "Blink",
+            "DodgeReplacement",
+            "Hex",
+            "Mark",
+            "AppliesCurse",
+            "Aura",
+            "Banner",
+            "Guard",
+            "Offering",
+            "Meta",
+            "Invocation",
+        ])
+    }
+
+    #[inline]
+    pub fn is_meta_trigger(&self) -> bool {
+        self.has_any_type(&["Meta", "Invocation", "IsBlasphemy"])
+            && !self.has_type("InbuiltTrigger")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatSensitivity {
+    /// Canonical key: `"life"`, `"es"`, `"armour"`, `"evasion"`, `"block"`, `"armour_ele"`,
+    /// `"spirit"`, `"all_lvls"`, `"atk_spd"`, `"cast_spd"`, `"crit"`, `"crit_dmg"`,
+    /// `"phys_dmg"`, `"ele_dmg"`, `"spell_dmg"`, `"minion_dmg"`, `"dot_dmg"`,
+    /// `"ele_res"`, `"chaos_res"`.
+    pub key: String,
+    pub label: String,
+    pub unit: String,
+    #[serde(rename = "dpsPct")]
+    pub dps_pct: f64,
+    #[serde(rename = "ehpPct")]
+    pub ehp_pct: f64,
+    #[serde(rename = "maxHitPct")]
+    pub max_hit_pct: f64,
+}
+
+// =============================================================================
 // Build Detection Input & Report Types
 // =============================================================================
 
@@ -412,6 +559,8 @@ pub struct EquippedSkillGroup {
     pub weapon_set: Option<u8>,
     #[serde(default)]
     pub is_main: bool,
+    #[serde(default)]
+    pub socket_group_index: i64,
 }
 
 fn default_true() -> bool {
@@ -435,6 +584,10 @@ pub struct BuildDetectionInput {
     pub weapon_set2_types: Vec<String>,
     #[serde(default)]
     pub base_stats: HashMap<String, f64>,
+    #[serde(default)]
+    pub live_skills: Vec<LiveSkill>,
+    #[serde(default)]
+    pub stat_sensitivities: Vec<StatSensitivity>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +660,12 @@ pub struct BuildArchetypeReport {
     pub aoe_clear_tips: Vec<OptimizationTip>,
     pub single_target_tips: Vec<OptimizationTip>,
     pub defense_sustain_tips: Vec<OptimizationTip>,
+    #[serde(default)]
+    pub aoe_clear_priorities: Vec<ScalingPriority>,
+    #[serde(default)]
+    pub single_target_priorities: Vec<ScalingPriority>,
+    #[serde(default)]
+    pub stat_sensitivities: Vec<StatSensitivity>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -638,19 +797,157 @@ impl BuildArchetypeAtlas {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Auto-Detect Build Archetype, Active/Missing Combos & AoE/Boss Tips
+    // 1. Live Zero-AI Build Analysis + Fixed Secondary Static Atlas Matcher
     // -------------------------------------------------------------------------
 
+    /// Primary entrypoint for evaluating the loaded PoB 2 build.
+    /// When PoB 2 live engine data (`live_skills` or `stat_sensitivities`) is present,
+    /// delegates to the deterministic Zero-AI `analyze_live_build` engine and uses the
+    /// static atlas strictly as an optional secondary meta label (never hallucinating an
+    /// archetype from ascendancy alone).
     pub fn detect_build_archetype(&self, input: &BuildDetectionInput) -> BuildArchetypeReport {
-        let index = self.embedded_index();
-        let active_skills = collect_enabled_skills(&input.skill_groups);
-        let main_skills = collect_main_skills(&input.skill_groups);
-        let supports = collect_enabled_supports(&input.skill_groups);
-        let uniques = normalize_set(&input.equipped_uniques);
+        if !input.live_skills.is_empty() || !input.stat_sensitivities.is_empty() {
+            return self.analyze_live_build(input);
+        }
+        self.detect_static_atlas_only(input)
+    }
+
+    /// Deterministic Zero-AI mechanic combo & sensitivity engine operating directly on
+    /// PoB 2's live `SkillType` graph, link verification, damage shares, and measured
+    /// marginal stat sensitivities — works for all 572+ current & future gems, all
+    /// Lineage supports, and every homebrew build with zero hand-authored JSON.
+    pub fn analyze_live_build(&self, input: &BuildDetectionInput) -> BuildArchetypeReport {
         let keystones = normalize_set(&input.allocated_keystones);
         let defense_layers = infer_defense_layers(&input.base_stats, &keystones);
+
+        // Optional secondary meta label from fixed static atlas (requires >=1 matched skill or unique)
+        let (atlas_candidates, _top_idx) = self.match_static_atlas_candidates(input, &defense_layers);
+        let meta_primary = atlas_candidates.first().cloned();
+
+        let live = &input.live_skills;
+        let primary_skill = pick_live_primary_skill(live);
+        let asc_or_cls = if !input.ascendancy.trim().is_empty() {
+            input.ascendancy.trim()
+        } else if !input.class_name.trim().is_empty() {
+            input.class_name.trim()
+        } else {
+            "Character"
+        };
+
+        let live_skill_names: Vec<String> = live
+            .iter()
+            .filter(|s| !s.name.trim().is_empty() && !s.name.eq_ignore_ascii_case("thorns"))
+            .map(|s| s.name.clone())
+            .collect();
+
+        let primary = if let Some(mut mp) = meta_primary {
+            // Keep the genuine static meta label as secondary metadata while listing live skills
+            if mp.matched_skills.is_empty() {
+                mp.matched_skills = live_skill_names.iter().take(6).cloned().collect();
+            }
+            Some(mp)
+        } else if !live_skill_names.is_empty() || !input.stat_sensitivities.is_empty() {
+            let lead_name = primary_skill
+                .map(|s| s.name.as_str())
+                .or_else(|| live_skill_names.first().map(String::as_str))
+                .unwrap_or("Custom");
+            Some(ArchetypeMatch {
+                id: "live_build".to_string(),
+                name: format!("{lead_name} {asc_or_cls} (Live)"),
+                ascendancy: asc_or_cls.to_string(),
+                meta_share_pct: 0.0,
+                confidence: 100.0,
+                matched_skills: live_skill_names.iter().take(6).cloned().collect(),
+                matched_supports: Vec::new(),
+                matched_uniques: input.equipped_uniques.clone(),
+                matched_keystones: input.allocated_keystones.clone(),
+                defense_fit_pct: 100.0,
+            })
+        } else {
+            None
+        };
+
+        let mut combos = Vec::new();
+        let mut aoe_clear_tips = Vec::new();
+        let mut single_target_tips = Vec::new();
+        let mut defense_sustain_tips = Vec::new();
+
+        // 1. Discover live mechanic combos from PoB 2 engine SkillTypes, links, ailments & damage shares
+        discover_live_combos(
+            live,
+            input,
+            &keystones,
+            &mut combos,
+            &mut aoe_clear_tips,
+            &mut single_target_tips,
+            &mut defense_sustain_tips,
+        );
+
+        // 2. Live Weapon Set 1 <-> Set 2 Audit from actual weaponSet bindings
+        let weapon_set_audit = build_live_weapon_set_audit(live, input, &mut single_target_tips);
+
+        // 3. Derive AoE Clear & Single-Target priorities directly from PoB statSensitivities + live skills
+        let (aoe_clear_priorities, single_target_priorities) = derive_live_scaling_priorities(
+            live,
+            &input.stat_sensitivities,
+            &defense_layers,
+            &mut aoe_clear_tips,
+            &mut single_target_tips,
+        );
+
+        // 4. Live Defense & Sustain diagnostics from base_stats + defensive sensitivities
+        collect_live_defense_diagnostics(
+            input,
+            &defense_layers,
+            &input.stat_sensitivities,
+            &mut defense_sustain_tips,
+        );
+
+        BuildArchetypeReport {
+            primary,
+            candidates: atlas_candidates,
+            detected_defense_layers: defense_layers,
+            weapon_set_audit,
+            combos,
+            aoe_clear_tips,
+            single_target_tips,
+            defense_sustain_tips,
+            aoe_clear_priorities,
+            single_target_priorities,
+            stat_sensitivities: input.stat_sensitivities.clone(),
+        }
+    }
+
+    fn match_static_atlas_candidates(
+        &self,
+        input: &BuildDetectionInput,
+        defense_layers: &[String],
+    ) -> (Vec<ArchetypeMatch>, Option<usize>) {
+        let index = self.embedded_index();
+        let mut active_skills = collect_enabled_skills(&input.skill_groups);
+        let mut main_skills = collect_main_skills(&input.skill_groups);
+        let mut supports = collect_enabled_supports(&input.skill_groups);
+        for ls in &input.live_skills {
+            if !ls.name.trim().is_empty() {
+                let norm = normalize_gem_token(&ls.name);
+                if !norm.is_empty() {
+                    if ls.is_main {
+                        main_skills.insert(norm.clone());
+                    }
+                    active_skills.insert(norm);
+                }
+            }
+            for sup in &ls.linked_supports {
+                let norm = normalize_gem_token(sup);
+                if !norm.is_empty() {
+                    supports.insert(norm);
+                }
+            }
+        }
+        let uniques = normalize_set(&input.equipped_uniques);
+        let keystones = normalize_set(&input.allocated_keystones);
         let mut detected_def_bits = 0u8;
-        for d in &defense_layers {
+        for d in defense_layers {
             detected_def_bits |= defense_layer_bit(d);
         }
         let weapon_types_all: Vec<&str> = input
@@ -700,6 +997,37 @@ impl BuildArchetypeAtlas {
                     }
                 }
             }
+
+            // D. Key uniques (up to 12 pts — huge signal for Radiant Grief, Greentusk, Voltaxic, etc.)
+            let mut matched_uniques_cnt = 0usize;
+            if !uniques.is_empty() {
+                if let Some(ie) = idx_entry {
+                    for norm in &ie.key_uniques_norm {
+                        if norm_token_present_in_set(norm, &uniques) {
+                            matched_uniques_cnt += 1;
+                        }
+                    }
+                } else {
+                    for u in &arch.key_uniques {
+                        if token_present_in_set(u, &uniques) {
+                            matched_uniques_cnt += 1;
+                        }
+                    }
+                }
+            }
+
+            // CRITICAL GUARD: Require >= 1 matched primary skill OR >= 1 build-defining unique!
+            // Eliminates Ascendancy-only false-positive hallucinations on homebrew/off-meta builds.
+            if matched_skills_cnt == 0 && matched_uniques_cnt == 0 {
+                continue;
+            }
+            // When player already has an ascendancy and it does NOT match this archetype,
+            // don't cross-match a completely different ascendancy from 1 shared utility skill (e.g. Seismic Cry).
+            let asc_mismatch = !asc_trim.is_empty() && !asc_trim.eq_ignore_ascii_case(&arch.ascendancy);
+            if asc_mismatch && !main_hit && matched_skills_cnt < 2 && matched_uniques_cnt == 0 {
+                continue;
+            }
+
             if !arch.primary_skills.is_empty() && matched_skills_cnt > 0 {
                 let denom = (arch.primary_skills.len().min(4)) as f64;
                 let ratio = (matched_skills_cnt as f64 / denom).min(1.0);
@@ -733,23 +1061,6 @@ impl BuildArchetypeAtlas {
                 raw_pts += ratio * 12.0;
             }
 
-            // D. Key uniques (up to 12 pts — huge signal for Radiant Grief, Greentusk, Voltaxic, etc.)
-            let mut matched_uniques_cnt = 0usize;
-            if !uniques.is_empty() {
-                if let Some(ie) = idx_entry {
-                    for norm in &ie.key_uniques_norm {
-                        if norm_token_present_in_set(norm, &uniques) {
-                            matched_uniques_cnt += 1;
-                        }
-                    }
-                } else {
-                    for u in &arch.key_uniques {
-                        if token_present_in_set(u, &uniques) {
-                            matched_uniques_cnt += 1;
-                        }
-                    }
-                }
-            }
             if matched_uniques_cnt > 0 {
                 raw_pts += (matched_uniques_cnt as f64 * 7.5).min(12.0);
             }
@@ -791,21 +1102,21 @@ impl BuildArchetypeAtlas {
             };
             raw_pts += (def_fit_pct / 100.0) * 6.0;
 
-            // G. Weapon type hint (up to 4 pts) — exact case-insensitive match so
-            // "crossbow" never matches "bow" and "quarterstaff" never matches "staff".
-            if !weapon_types_all.is_empty() {
+            // G. Weapon type / unique / Buckler subtype hint (up to 4 pts):
+            // Exact match prevents Crossbow->Bow / Quarterstaff->Staff false hits while
+            // properly matching Buckler subtypes and unique weapon names like Greentusk.
+            if !weapon_types_all.is_empty() || !uniques.is_empty() {
                 let wants_wep = if let Some(ie) = idx_entry {
                     ie.weapon_types_low
                         .iter()
-                        .any(|wl| weapon_types_all.iter().any(|ew| ew.eq_ignore_ascii_case(wl)))
+                        .any(|wl| weapon_token_matches(wl, &weapon_types_all, &uniques))
                 } else if let Some(ref wsr) = arch.weapon_sets {
                     wsr.set1_weapons
                         .iter()
                         .chain(wsr.set2_weapons.iter())
                         .any(|w| {
-                            let wt = w.trim();
-                            !wt.is_empty()
-                                && weapon_types_all.iter().any(|ew| ew.eq_ignore_ascii_case(wt))
+                            let wt = w.trim().to_ascii_lowercase();
+                            !wt.is_empty() && weapon_token_matches(&wt, &weapon_types_all, &uniques)
                         })
                 } else {
                     false
@@ -828,9 +1139,7 @@ impl BuildArchetypeAtlas {
         }
 
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-
         let top_idx = scored.first().map(|&(_, idx, _, _)| idx);
-        let top_arch = top_idx.map(|i| &self.archetypes[i]);
 
         // Materialize matched token lists ONLY for the top 3 candidates!
         let candidates: Vec<ArchetypeMatch> = scored
@@ -920,6 +1229,21 @@ impl BuildArchetypeAtlas {
                 }
             })
             .collect();
+
+        (candidates, top_idx)
+    }
+
+    fn detect_static_atlas_only(&self, input: &BuildDetectionInput) -> BuildArchetypeReport {
+        let index = self.embedded_index();
+        let active_skills = collect_enabled_skills(&input.skill_groups);
+        let supports = collect_enabled_supports(&input.skill_groups);
+        let uniques = normalize_set(&input.equipped_uniques);
+        let keystones = normalize_set(&input.allocated_keystones);
+        let defense_layers = infer_defense_layers(&input.base_stats, &keystones);
+        let token_groups = collect_token_socket_groups(&input.skill_groups);
+
+        let (candidates, top_idx) = self.match_static_atlas_candidates(input, &defense_layers);
+        let top_arch = top_idx.map(|i| &self.archetypes[i]);
         let primary = candidates.first().cloned();
 
         let mut combos = Vec::new();
@@ -927,6 +1251,8 @@ impl BuildArchetypeAtlas {
         let mut single_target_tips = Vec::new();
         let mut defense_sustain_tips = Vec::new();
         let mut weapon_set_audit = None;
+        let mut aoe_clear_priorities = Vec::new();
+        let mut single_target_priorities = Vec::new();
 
         if let (Some(arch), Some(t_idx)) = (top_arch, top_idx) {
             let ie = index.map(|ix| &ix.entries[t_idx]);
@@ -937,56 +1263,139 @@ impl BuildArchetypeAtlas {
                     || norm_token_present_in_set(norm, &keystones)
             };
 
-            // 1. Evaluate every combo chain for active/partial/missing pieces
+            // 1. Evaluate every combo chain with OR-vs-AND semantics & link-awareness for triggers
             for (ci, chain) in arch.combo_chains.iter().enumerate() {
+                let (setup_part, payoff_part) = chain
+                    .name
+                    .split_once("->")
+                    .unwrap_or((chain.name.as_str(), ""));
+                let setup_min_req = if chain.trigger_or_setup.is_empty() {
+                    0
+                } else if setup_part.contains(" + ") && !setup_part.contains('/') {
+                    setup_part
+                        .split(" + ")
+                        .count()
+                        .min(chain.trigger_or_setup.len())
+                } else {
+                    1
+                };
+                let payoff_min_req = if chain.payoff.is_empty() {
+                    0
+                } else if payoff_part.contains(" + ") && !payoff_part.contains('/') {
+                    payoff_part.split(" + ").count().min(chain.payoff.len())
+                } else {
+                    1
+                };
+
                 let mut matched_setup = Vec::new();
                 let mut missing_setup = Vec::new();
+                let mut setup_norms = Vec::with_capacity(chain.trigger_or_setup.len());
                 for (ti, tok) in chain.trigger_or_setup.iter().enumerate() {
-                    let present = if let Some(ie) = ie {
-                        has_token(&ie.combo_setup_norm[ci][ti])
+                    let norm = if let Some(ie) = ie {
+                        ie.combo_setup_norm[ci][ti].clone()
                     } else {
-                        let norm = normalize_gem_token(tok);
-                        has_token(&norm)
+                        normalize_gem_token(tok)
                     };
-                    if present {
+                    if has_token(&norm) {
                         matched_setup.push(tok.clone());
                     } else {
                         missing_setup.push(tok.clone());
                     }
+                    setup_norms.push((tok.as_str(), norm));
                 }
+
                 let mut matched_payoff = Vec::new();
                 let mut missing_payoff = Vec::new();
+                let mut payoff_norms = Vec::with_capacity(chain.payoff.len());
                 for (ti, tok) in chain.payoff.iter().enumerate() {
-                    let present = if let Some(ie) = ie {
-                        has_token(&ie.combo_payoff_norm[ci][ti])
+                    let norm = if let Some(ie) = ie {
+                        ie.combo_payoff_norm[ci][ti].clone()
                     } else {
-                        let norm = normalize_gem_token(tok);
-                        has_token(&norm)
+                        normalize_gem_token(tok)
                     };
-                    if present {
+                    if has_token(&norm) {
                         matched_payoff.push(tok.clone());
                     } else {
                         missing_payoff.push(tok.clone());
                     }
+                    payoff_norms.push((tok.as_str(), norm));
                 }
 
-                let has_setup = !matched_setup.is_empty() || chain.trigger_or_setup.is_empty();
-                let has_payoff = !matched_payoff.is_empty() || chain.payoff.is_empty();
-                let state = if has_setup && has_payoff {
+                let has_setup = matched_setup.len() >= setup_min_req;
+                let has_payoff = matched_payoff.len() >= payoff_min_req;
+
+                // Enforce trigger/meta gem presence & same-socket-group link verification!
+                let mut trigger_unlinked_msg: Option<String> = None;
+                let trigger_tokens: Vec<(&str, &str)> = setup_norms
+                    .iter()
+                    .chain(payoff_norms.iter())
+                    .filter(|(_, n)| is_trigger_or_meta_token(n))
+                    .map(|(raw, n)| (*raw, n.as_str()))
+                    .collect();
+
+                let mut trigger_ok = true;
+                if !trigger_tokens.is_empty() {
+                    let matched_trigs: Vec<(&str, &str)> = trigger_tokens
+                        .iter()
+                        .copied()
+                        .filter(|(_, n)| has_token(n))
+                        .collect();
+                    if matched_trigs.is_empty() {
+                        trigger_ok = false;
+                    } else if !token_groups.is_empty() {
+                        // When socketGroupIndex is known, verify trigger & at least one payoff share a group!
+                        let mut linked = false;
+                        for (_, tn) in &matched_trigs {
+                            if let Some(t_groups) = token_groups.get(*tn) {
+                                for (_, pn) in &payoff_norms {
+                                    if *pn == *tn || is_trigger_or_meta_token(pn) {
+                                        continue;
+                                    }
+                                    if let Some(p_groups) = token_groups.get(pn.as_str())
+                                        && t_groups.iter().any(|g| p_groups.contains(g))
+                                    {
+                                        linked = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if linked {
+                                break;
+                            }
+                        }
+                        if !linked && !matched_payoff.is_empty() {
+                            trigger_ok = false;
+                            let t_name = matched_trigs[0].0;
+                            let p_name = matched_payoff[0].clone();
+                            trigger_unlinked_msg = Some(format!(
+                                "{t_name} and {p_name} are in different socket groups — link them in the same group!"
+                            ));
+                            matched_payoff.clear();
+                            missing_payoff.push(format!("Link {p_name} inside {t_name}"));
+                        }
+                    }
+                }
+
+                let state = if has_setup && has_payoff && trigger_ok {
                     ComboState::Active
-                } else if has_setup || has_payoff {
+                } else if !matched_setup.is_empty() || !matched_payoff.is_empty() || trigger_unlinked_msg.is_some() {
                     ComboState::Partial
                 } else {
                     ComboState::Missing
                 };
 
                 // Emit targeted gap tip into the exact axis!
+                let mechanics = if let Some(ref unlinked) = trigger_unlinked_msg {
+                    unlinked.clone()
+                } else {
+                    chain.mechanics.clone()
+                };
                 if state != ComboState::Active {
                     let mut missing_all: Vec<&str> = Vec::new();
                     if !has_setup {
                         missing_all.extend(missing_setup.iter().map(String::as_str));
                     }
-                    if !has_payoff {
+                    if !has_payoff || !trigger_ok {
                         missing_all.extend(missing_payoff.iter().map(String::as_str));
                     }
                     if !missing_all.is_empty() {
@@ -995,11 +1404,16 @@ impl BuildArchetypeAtlas {
                         } else {
                             "medium"
                         };
+                        let title = if trigger_unlinked_msg.is_some() {
+                            format!("Unlinked trigger in {}: {}", chain.name, missing_all.join(" + "))
+                        } else {
+                            format!("Missing {} combo piece: {}", chain.name, missing_all.join(" + "))
+                        };
                         let tip = OptimizationTip {
                             kind: "combo_gap".to_string(),
                             severity: severity.to_string(),
-                            title: format!("Missing {} combo piece: {}", chain.name, missing_all.join(" + ")),
-                            detail: chain.mechanics.clone(),
+                            title,
+                            detail: mechanics.clone(),
                         };
                         match chain.role.as_str() {
                             "clear" => aoe_clear_tips.push(tip),
@@ -1018,7 +1432,7 @@ impl BuildArchetypeAtlas {
                     missing_setup,
                     matched_payoff,
                     missing_payoff,
-                    mechanics: chain.mechanics.clone(),
+                    mechanics,
                     scaling_keys: chain.scaling_keys.clone(),
                 });
             }
@@ -1057,6 +1471,7 @@ impl BuildArchetypeAtlas {
             }
 
             // 3. Emit AoE / Clear scaling priorities
+            aoe_clear_priorities = arch.aoe_clear_priorities.clone();
             for pr in &arch.aoe_clear_priorities {
                 aoe_clear_tips.push(OptimizationTip {
                     kind: "scaling".to_string(),
@@ -1067,6 +1482,7 @@ impl BuildArchetypeAtlas {
             }
 
             // 4. Emit Single-Target / Bossing scaling priorities
+            single_target_priorities = arch.single_target_priorities.clone();
             for pr in &arch.single_target_priorities {
                 single_target_tips.push(OptimizationTip {
                     kind: "scaling".to_string(),
@@ -1089,11 +1505,14 @@ impl BuildArchetypeAtlas {
             aoe_clear_tips,
             single_target_tips,
             defense_sustain_tips,
+            aoe_clear_priorities,
+            single_target_priorities,
+            stat_sensitivities: Vec::new(),
         }
     }
 
     /// Explains whether a hovered upgrade moves Clear/AoE, Single-Target Bossing, Combo-Enabler,
-    /// or Defense/EHP relative to the player's detected archetype.
+    /// or Defense/EHP relative to the player's live build or detected archetype.
     pub fn classify_upgrade_focus(
         &self,
         report: &BuildArchetypeReport,
@@ -1109,34 +1528,59 @@ impl BuildArchetypeAtlas {
         let mut boss_score = 0.0f64;
         let mut def_score = 0.0f64;
 
-        if let Some(arch) = report.primary.as_ref().and_then(|p| self.get(&p.id)) {
-            for pr in &arch.aoe_clear_priorities {
-                if let Some(&v) = item.affixes.get(pr.key())
-                    && v >= 0.35
-                {
-                    matched_clear.push(human_affix_label(pr.key()).to_string());
-                    clear_score += v * 2.0;
+        let arch_fallback = report.primary.as_ref().and_then(|p| self.get(&p.id));
+        let clear_prios: &[ScalingPriority] = if !report.aoe_clear_priorities.is_empty() {
+            &report.aoe_clear_priorities
+        } else if let Some(arch) = arch_fallback {
+            &arch.aoe_clear_priorities
+        } else {
+            &[]
+        };
+        let boss_prios: &[ScalingPriority] = if !report.single_target_priorities.is_empty() {
+            &report.single_target_priorities
+        } else if let Some(arch) = arch_fallback {
+            &arch.single_target_priorities
+        } else {
+            &[]
+        };
+        let def_layers: &[String] = if !report.detected_defense_layers.is_empty() {
+            &report.detected_defense_layers
+        } else if let Some(arch) = arch_fallback {
+            &arch.defense_layer
+        } else {
+            &[]
+        };
+
+        for pr in clear_prios {
+            let v = lookup_affix_strength(&item.affixes, pr.key());
+            if v >= 0.35 {
+                let lbl = human_affix_label(pr.key()).to_string();
+                if !matched_clear.contains(&lbl) {
+                    matched_clear.push(lbl);
                 }
+                clear_score += v * 2.0;
             }
-            for pr in &arch.single_target_priorities {
-                if let Some(&v) = item.affixes.get(pr.key())
-                    && v >= 0.35
-                {
-                    matched_boss.push(human_affix_label(pr.key()).to_string());
-                    boss_score += v * 2.0;
+        }
+        for pr in boss_prios {
+            let v = lookup_affix_strength(&item.affixes, pr.key());
+            if v >= 0.35 {
+                let lbl = human_affix_label(pr.key()).to_string();
+                if !matched_boss.contains(&lbl) {
+                    matched_boss.push(lbl);
                 }
+                boss_score += v * 2.0;
             }
-            for dl in &arch.defense_layer {
-                let dk = match dl.as_str() {
-                    "ci" => "es",
-                    "mom" => "mana",
-                    other => other,
-                };
-                if let Some(&v) = item.affixes.get(dk)
-                    && v >= 0.35
-                {
-                    def_score += v * 1.5;
-                }
+        }
+        for dl in def_layers {
+            let dk = match dl.as_str() {
+                "ci" => "es",
+                "mom" => "mana",
+                other => other,
+            };
+            if let Some(&v) = item.affixes.get(dk)
+                && v >= 0.35
+            {
+                def_score += v * 1.5;
             }
         }
 
@@ -2219,6 +2663,2076 @@ impl ParsedDemandItem {
 }
 
 // =============================================================================
+// Zero-AI Live Mechanic Discovery, Weapon-Set Audit & Sensitivity Scaling
+// =============================================================================
+
+fn weapon_token_matches(wanted_low: &str, weapon_types_all: &[&str], uniques: &HashSet<String>) -> bool {
+    if wanted_low.is_empty() {
+        return false;
+    }
+    // 1. Exact case-insensitive weapon type match ("crossbow" never matches "bow", "quarterstaff" never matches "staff")
+    if weapon_types_all
+        .iter()
+        .any(|ew| ew.eq_ignore_ascii_case(wanted_low))
+    {
+        return true;
+    }
+    // 2. Buckler subtype / base-tag match (PoB 2 reports Bucklers as type="Shield" + baseName="... Buckler")
+    if wanted_low == "buckler"
+        && weapon_types_all
+            .iter()
+            .any(|ew| contains_ascii_ci(ew, "buckler"))
+    {
+        return true;
+    }
+    // 3. Unique item names listed in weapon_sets (e.g. "Greentusk")
+    let norm = normalize_gem_token(wanted_low);
+    norm_token_present_in_set(&norm, uniques)
+}
+
+fn is_trigger_or_meta_token(norm: &str) -> bool {
+    matches!(
+        norm,
+        "cast on critical"
+            | "cast on freeze"
+            | "cast on shock"
+            | "cast on ignite"
+            | "cast on minion death"
+            | "cast on elemental ailment"
+            | "cast on dodge"
+            | "elemental invocation"
+            | "reaper's invocation"
+            | "barrier invocation"
+            | "blasphemy"
+    )
+}
+
+fn collect_token_socket_groups(groups: &[EquippedSkillGroup]) -> HashMap<String, Vec<i64>> {
+    let mut map: HashMap<String, Vec<i64>> = HashMap::new();
+    for g in groups {
+        if !g.enabled || g.socket_group_index <= 0 {
+            continue;
+        }
+        let idx = g.socket_group_index;
+        if !g.active_skill.trim().is_empty() {
+            let norm = normalize_gem_token(&g.active_skill);
+            if !norm.is_empty() {
+                let entry = map.entry(norm).or_default();
+                if !entry.contains(&idx) {
+                    entry.push(idx);
+                }
+            }
+        }
+        for s in &g.supports {
+            if !s.trim().is_empty() {
+                let norm = normalize_gem_token(s);
+                if !norm.is_empty() {
+                    let entry = map.entry(norm).or_default();
+                    if !entry.contains(&idx) {
+                        entry.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn pick_live_primary_skill(live: &[LiveSkill]) -> Option<&LiveSkill> {
+    if let Some(m) = live.iter().find(|s| s.is_main && !s.name.trim().is_empty()) {
+        return Some(m);
+    }
+    live.iter()
+        .filter(|s| {
+            !s.name.trim().is_empty()
+                && !s.name.eq_ignore_ascii_case("thorns")
+                && !s.is_travel_or_utility()
+        })
+        .max_by(|a, b| (a.dps + a.dot_dps).total_cmp(&(b.dps + b.dot_dps)))
+        .or_else(|| {
+            live.iter()
+                .find(|s| !s.name.trim().is_empty() && !s.name.eq_ignore_ascii_case("thorns"))
+        })
+}
+
+fn dedup_names(iter: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for s in iter {
+        let t = s.trim();
+        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn join_short(names: &[String], max_items: usize) -> String {
+    if names.len() <= max_items {
+        names.join(" / ")
+    } else {
+        format!(
+            "{} +{} more",
+            names[..max_items].join(" / "),
+            names.len() - max_items
+        )
+    }
+}
+
+fn main_build_damage_shares(live: &[LiveSkill]) -> DamageShares {
+    // Prefer FullDPS skills if marked, else main skill, else highest-DPS non-utility skill
+    let full_skills: Vec<&LiveSkill> = live
+        .iter()
+        .filter(|s| s.include_in_full_dps && s.damage_shares.total() > 0.0)
+        .collect();
+    if !full_skills.is_empty() {
+        let mut p = 0.0;
+        let mut f = 0.0;
+        let mut c = 0.0;
+        let mut l = 0.0;
+        let mut ch = 0.0;
+        let mut w_sum = 0.0;
+        for s in full_skills {
+            let w = (s.dps + s.dot_dps).max(1.0) * s.full_dps_count.max(1.0);
+            p += s.damage_shares.phys * w;
+            f += s.damage_shares.fire * w;
+            c += s.damage_shares.cold * w;
+            l += s.damage_shares.lightning * w;
+            ch += s.damage_shares.chaos * w;
+            w_sum += w;
+        }
+        if w_sum > 0.0 {
+            return DamageShares {
+                phys: p / w_sum,
+                fire: f / w_sum,
+                cold: c / w_sum,
+                lightning: l / w_sum,
+                chaos: ch / w_sum,
+            };
+        }
+    }
+    if let Some(m) = pick_live_primary_skill(live)
+        && m.damage_shares.total() > 0.0
+    {
+        return m.damage_shares.clone();
+    }
+    DamageShares::default()
+}
+
+fn curse_target_elements(skill: &LiveSkill) -> Option<(&'static str, &'static [&'static str])> {
+    let n = skill.name.trim();
+    if contains_ascii_ci(n, "enfeeble") || contains_ascii_ci(n, "temporal chains") {
+        return None; // Defensive / utility curse
+    }
+    if contains_ascii_ci(n, "elemental weakness") {
+        return Some(("Elemental", &["fire", "cold", "lightning"]));
+    }
+    if contains_ascii_ci(n, "flammability") || skill.has_type("Fire") {
+        return Some(("Fire", &["fire"]));
+    }
+    if contains_ascii_ci(n, "hypothermia")
+        || contains_ascii_ci(n, "frostbite")
+        || contains_ascii_ci(n, "freezing mark")
+        || skill.has_type("Cold")
+    {
+        return Some(("Cold", &["cold"]));
+    }
+    if contains_ascii_ci(n, "conductivity")
+        || contains_ascii_ci(n, "voltaic mark")
+        || skill.has_type("Lightning")
+    {
+        return Some(("Lightning", &["lightning"]));
+    }
+    if contains_ascii_ci(n, "despair") || skill.has_type("Chaos") {
+        return Some(("Chaos", &["chaos"]));
+    }
+    if contains_ascii_ci(n, "vulnerability") || skill.has_type("Physical") {
+        return Some(("Physical", &["phys"]));
+    }
+    None
+}
+
+fn share_for_elements(shares: &DamageShares, elems: &[&str]) -> f64 {
+    let mut sum = 0.0;
+    for e in elems {
+        sum += match *e {
+            "phys" => shares.phys,
+            "fire" => shares.fire,
+            "cold" => shares.cold,
+            "lightning" => shares.lightning,
+            "chaos" => shares.chaos,
+            _ => 0.0,
+        };
+    }
+    sum
+}
+
+fn recommended_curse_for_element(elem: &str) -> &'static str {
+    match elem {
+        "Physical" => "Vulnerability",
+        "Fire" => "Flammability",
+        "Cold" => "Hypothermia",
+        "Lightning" => "Conductivity",
+        "Chaos" => "Despair",
+        _ => "Elemental Weakness",
+    }
+}
+
+fn push_live_combo_gap(
+    role: &str,
+    severity: &str,
+    title: String,
+    detail: String,
+    aoe_clear_tips: &mut Vec<OptimizationTip>,
+    single_target_tips: &mut Vec<OptimizationTip>,
+    defense_sustain_tips: &mut Vec<OptimizationTip>,
+) {
+    let tip = OptimizationTip {
+        kind: "combo_gap".to_string(),
+        severity: severity.to_string(),
+        title,
+        detail,
+    };
+    match role {
+        "clear" => aoe_clear_tips.push(tip),
+        "defense" => defense_sustain_tips.push(tip),
+        _ => single_target_tips.push(tip),
+    }
+}
+
+fn discover_live_combos(
+    live: &[LiveSkill],
+    input: &BuildDetectionInput,
+    keystones: &HashSet<String>,
+    combos: &mut Vec<ComboStatus>,
+    aoe_clear_tips: &mut Vec<OptimizationTip>,
+    single_target_tips: &mut Vec<OptimizationTip>,
+    defense_sustain_tips: &mut Vec<OptimizationTip>,
+) {
+    if live.is_empty() {
+        return;
+    }
+
+    let real_skills: Vec<&LiveSkill> = live
+        .iter()
+        .filter(|s| !s.name.trim().is_empty() && !s.name.eq_ignore_ascii_case("thorns"))
+        .collect();
+    if real_skills.is_empty() {
+        return;
+    }
+
+    let primary_skill = pick_live_primary_skill(live);
+    let main_shares = main_build_damage_shares(live);
+
+    // -------------------------------------------------------------------------
+    // Rule 1: Wall / Fissure / Ice Crystal / Hazard / Gas Cloud -> Detonator / Slam / Warcry
+    // -------------------------------------------------------------------------
+    let wall_or_crystal: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_any_type(&["Wall", "IceCrystal", "IceFragment"]))
+        .collect();
+    if !wall_or_crystal.is_empty() {
+        let setup_names = dedup_names(wall_or_crystal.iter().map(|s| s.name.clone()));
+        let wall_set: HashSet<String> = setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+
+        let warcry_shatterers = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| s.has_type("Warcry") && !wall_set.contains(&s.name.to_ascii_lowercase()))
+                .map(|s| s.name.clone()),
+        );
+        let slam_or_det_shatterers = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| {
+                    !wall_set.contains(&s.name.to_ascii_lowercase())
+                        && (s.has_any_type(&["Detonator", "Slam"])
+                            || (s.has_type("ShieldSkill")
+                                && s.has_any_type(&["Travel", "Movement"]))
+                            || (wall_or_crystal.iter().any(|w| w.has_type("IceCrystal"))
+                                && s.has_type("Spell")
+                                && s.has_type("Area")))
+                })
+                .map(|s| s.name.clone()),
+        );
+
+        if !warcry_shatterers.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "{} -> {}",
+                    join_short(&setup_names, 2),
+                    join_short(&warcry_shatterers, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: setup_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: warcry_shatterers.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} shatters {} segments for overlapping AoE boss bursts.",
+                    join_short(&warcry_shatterers, 2),
+                    join_short(&setup_names, 2)
+                ),
+                scaling_keys: vec!["all_lvls".into(), "aoe".into(), "armour".into()],
+            });
+        }
+        if !slam_or_det_shatterers.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "{} -> {}",
+                    join_short(&setup_names, 2),
+                    join_short(&slam_or_det_shatterers, 2)
+                ),
+                role: "clear".to_string(),
+                state: ComboState::Active,
+                matched_setup: setup_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: slam_or_det_shatterers.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} detonates {} segments on contact for instant AoE clear.",
+                    join_short(&slam_or_det_shatterers, 2),
+                    join_short(&setup_names, 2)
+                ),
+                scaling_keys: vec!["aoe".into(), "atk_spd".into(), "ms".into()],
+            });
+        }
+        if warcry_shatterers.is_empty() && slam_or_det_shatterers.is_empty() {
+            let mech = format!(
+                "{} creates destructible segments — pair with a Warcry, Slam, or Detonator skill to shatter them on demand.",
+                join_short(&setup_names, 2)
+            );
+            combos.push(ComboStatus {
+                name: format!("{} -> Shatter Payoff", join_short(&setup_names, 2)),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                matched_setup: setup_names,
+                missing_setup: Vec::new(),
+                matched_payoff: Vec::new(),
+                missing_payoff: vec!["Warcry / Slam / Detonator".to_string()],
+                mechanics: mech.clone(),
+                scaling_keys: vec!["aoe".into(), "all_lvls".into()],
+            });
+            push_live_combo_gap(
+                "boss",
+                "high",
+                "Wall / Ice Crystal has no shatter skill".to_string(),
+                mech,
+                aoe_clear_tips,
+                single_target_tips,
+                defense_sustain_tips,
+            );
+        }
+    }
+
+    let fissures_or_hazards: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.has_any_type(&[
+                "CreatesFissure",
+                "Hazard",
+                "CreatesBuriedBlades",
+                "CreatesGasCloud",
+            ])
+        })
+        .collect();
+    if !fissures_or_hazards.is_empty() {
+        let setup_names = dedup_names(fissures_or_hazards.iter().map(|s| s.name.clone()));
+        let haz_set: HashSet<String> = setup_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let has_gas = fissures_or_hazards.iter().any(|s| s.has_type("CreatesGasCloud"));
+        let detonators = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| {
+                    !haz_set.contains(&s.name.to_ascii_lowercase())
+                        && (s.has_any_type(&["Detonator", "Slam", "Warcry"])
+                            || (has_gas && (s.has_type("Fire") || s.ignite_chance > 0.0)))
+                })
+                .map(|s| s.name.clone()),
+        );
+        if !detonators.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Hazard / Fissure -> {}",
+                    join_short(&detonators, 2)
+                ),
+                role: "clear".to_string(),
+                state: ComboState::Active,
+                matched_setup: setup_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: detonators.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} triggers/detonates {} for chained area bursts.",
+                    join_short(&detonators, 2),
+                    join_short(&setup_names, 2)
+                ),
+                scaling_keys: vec!["aoe".into(), "all_lvls".into()],
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 2: Warcry / Empower / ModifiesNextSkill -> Slam / Attack / Spell
+    // -------------------------------------------------------------------------
+    let warcries: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("Warcry"))
+        .collect();
+    if !warcries.is_empty() {
+        let wc_names = dedup_names(warcries.iter().map(|s| s.name.clone()));
+        let slams_or_atks = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| {
+                    !s.has_type("Warcry")
+                        && !s.is_travel_or_utility()
+                        && (s.has_type("Slam") || s.has_type("Attack"))
+                })
+                .map(|s| s.name.clone()),
+        );
+        if !slams_or_atks.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Warcry Empower: {} -> {}",
+                    join_short(&wc_names, 2),
+                    join_short(&slams_or_atks, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: wc_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: slams_or_atks.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} empowers {} hits with amplified damage and warcry bonuses.",
+                    join_short(&wc_names, 2),
+                    join_short(&slams_or_atks, 2)
+                ),
+                scaling_keys: vec!["all_lvls".into(), "phys_dmg".into(), "cdr".into()],
+            });
+        }
+    }
+
+    let non_wc_empowers: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| !s.has_type("Warcry") && s.has_any_type(&["EmpowersOtherSkill", "ModifiesNextSkill"]))
+        .collect();
+    if !non_wc_empowers.is_empty() {
+        let emp_names = dedup_names(non_wc_empowers.iter().map(|s| s.name.clone()));
+        let emp_set: HashSet<String> = emp_names.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let targets = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| {
+                    !emp_set.contains(&s.name.to_ascii_lowercase())
+                        && !s.is_travel_or_utility()
+                        && s.has_any_type(&["Attack", "Spell", "Projectile", "Slam"])
+                })
+                .map(|s| s.name.clone()),
+        );
+        if !targets.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Empower: {} -> {}",
+                    join_short(&emp_names, 2),
+                    join_short(&targets, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: emp_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: targets.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} empowers the next cast/attack of {} for burst windows.",
+                    join_short(&emp_names, 2),
+                    join_short(&targets, 2)
+                ),
+                scaling_keys: vec!["all_lvls".into(), "cdr".into()],
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 3: Armour Break Producer -> Armour Break Consumer
+    // -------------------------------------------------------------------------
+    let has_anvils_weight = keystones
+        .iter()
+        .any(|k| k.contains("anvil's weight") || k.contains("anvils weight"));
+    let ab_producers: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.armour_break > 0.0
+                || s.has_type("NonDamageArmourBreak")
+                || s.has_support_ci("splinter")
+                || s.has_support_ci("corrosion")
+                || s.has_support_ci("demolisher")
+                || s.has_support_ci("armour break")
+                || (has_anvils_weight && s.has_any_type(&["Attack", "Spell"]) && !s.is_travel_or_utility())
+        })
+        .collect();
+    let ab_consumers: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.has_type("ConsumesFullyBrokenArmour")
+                || s.has_support_ci("exploit weakness")
+                || s.has_support_ci("armour explosion")
+                || s.has_support_ci("break endurance")
+        })
+        .collect();
+
+    if !ab_consumers.is_empty() {
+        let cons_names = dedup_names(ab_consumers.iter().map(|s| s.name.clone()));
+        let prod_names = dedup_names(ab_producers.iter().map(|s| s.name.clone()));
+        if !prod_names.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Armour Break -> {}",
+                    join_short(&cons_names, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: prod_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: cons_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} breaks enemy armour for {} to consume for massive amplified damage.",
+                    join_short(&prod_names, 2),
+                    join_short(&cons_names, 2)
+                ),
+                scaling_keys: vec!["stun_brk".into(), "phys_dmg".into(), "all_lvls".into()],
+            });
+        } else {
+            let mech = format!(
+                "{} consumes Fully Broken Armour, but no equipped skill/support breaks Armour — add Armour Breaker, Splinter/Corrosion support, or Anvil's Weight.",
+                join_short(&cons_names, 2)
+            );
+            combos.push(ComboStatus {
+                name: format!("Armour Break -> {}", join_short(&cons_names, 2)),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                matched_setup: Vec::new(),
+                missing_setup: vec!["Armour Break skill or support".to_string()],
+                matched_payoff: cons_names,
+                missing_payoff: Vec::new(),
+                mechanics: mech.clone(),
+                scaling_keys: vec!["stun_brk".into(), "phys_dmg".into()],
+            });
+            push_live_combo_gap(
+                "boss",
+                "high",
+                "Armour Break consumer missing a break source".to_string(),
+                mech,
+                aoe_clear_tips,
+                single_target_tips,
+                defense_sustain_tips,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 4: Charge Generator -> Charge Spender (flags RequiresCharges gap!)
+    // -------------------------------------------------------------------------
+    let charge_gens: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.has_type("GeneratesCharges")
+                || s.has_support_ci("break endurance")
+                || s.has_support_ci("profusion")
+                || s.has_support_ci("perpetual charge")
+                || s.has_support_ci("power charge on")
+        })
+        .collect();
+    let charge_spenders: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.has_any_type(&[
+                "RequiresCharges",
+                "ConsumesCharges",
+                "SkillConsumesPowerChargesOnUse",
+                "SkillConsumesFrenzyChargesOnUse",
+                "SkillConsumesEnduranceChargesOnUse",
+            ]) || s.has_support_ci("ferocity")
+                || s.has_support_ci("potential")
+                || s.has_support_ci("charge infusion")
+        })
+        .collect();
+    let has_charge_keystone = keystones
+        .iter()
+        .any(|k| k.contains("resonance") || k.contains("redblade"));
+
+    if !charge_spenders.is_empty() {
+        let gen_names = dedup_names(charge_gens.iter().map(|s| s.name.clone()));
+        let spend_names = dedup_names(charge_spenders.iter().map(|s| s.name.clone()));
+        let requires_hard = charge_spenders.iter().any(|s| s.has_type("RequiresCharges"));
+
+        if !gen_names.is_empty() || has_charge_keystone {
+            let setup_list = if !gen_names.is_empty() {
+                gen_names.clone()
+            } else {
+                vec!["Passive/Keystone Charge Gen".to_string()]
+            };
+            combos.push(ComboStatus {
+                name: format!(
+                    "Charge Loop: {} -> {}",
+                    join_short(&setup_list, 2),
+                    join_short(&spend_names, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: setup_list.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: spend_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} generates charges consumed by {} for empowered scaling.",
+                    join_short(&setup_list, 2),
+                    join_short(&spend_names, 2)
+                ),
+                scaling_keys: vec!["all_lvls".into(), "atk_spd".into()],
+            });
+        } else if requires_hard {
+            let req_names = dedup_names(
+                charge_spenders
+                    .iter()
+                    .filter(|s| s.has_type("RequiresCharges"))
+                    .map(|s| s.name.clone()),
+            );
+            let mech = format!(
+                "{} requires charges to cast/trigger, but no charge generator is equipped — add a GeneratesCharges skill (e.g. Combat Frenzy, Siphoning Strike, Profane Ritual) or charge-generating support.",
+                join_short(&req_names, 2)
+            );
+            combos.push(ComboStatus {
+                name: format!("Charge Loop -> {}", join_short(&req_names, 2)),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                matched_setup: Vec::new(),
+                missing_setup: vec!["Charge generator (GeneratesCharges skill/support)".to_string()],
+                matched_payoff: req_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: mech.clone(),
+                scaling_keys: vec!["all_lvls".into()],
+            });
+            push_live_combo_gap(
+                "boss",
+                "high",
+                format!("{} requires charges — no generator equipped", join_short(&req_names, 2)),
+                mech,
+                aoe_clear_tips,
+                single_target_tips,
+                defense_sustain_tips,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 5: Ailment Inflictor -> Ailment Consumer / Matching Herald
+    // -------------------------------------------------------------------------
+    struct AilmentSpec {
+        label: &'static str,
+        consume_tag: &'static str,
+        herald_elem_tag: &'static str,
+        herald_name_hint: &'static str,
+    }
+    const AILMENTS: [AilmentSpec; 5] = [
+        AilmentSpec { label: "Freeze", consume_tag: "SkillConsumesFreeze", herald_elem_tag: "Cold", herald_name_hint: "ice" },
+        AilmentSpec { label: "Shock", consume_tag: "SkillConsumesShock", herald_elem_tag: "Lightning", herald_name_hint: "thunder" },
+        AilmentSpec { label: "Ignite", consume_tag: "SkillConsumesIgnite", herald_elem_tag: "Fire", herald_name_hint: "ash" },
+        AilmentSpec { label: "Bleed", consume_tag: "SkillConsumesBleeding", herald_elem_tag: "Physical", herald_name_hint: "blood" },
+        AilmentSpec { label: "Poison", consume_tag: "SkillConsumesPoison", herald_elem_tag: "Chaos", herald_name_hint: "plague" },
+    ];
+    for ail in &AILMENTS {
+        let is_self_enabling_support = |s: &LiveSkill| match ail.label {
+            "Freeze" => s.has_support_ci("ice bite"),
+            "Shock" => s.has_support_ci("innervate"),
+            "Ignite" => s.has_support_ci("immolate"),
+            _ => false,
+        };
+        let is_external_consumer = |s: &LiveSkill| {
+            s.has_type(ail.consume_tag)
+                || (s.has_type("Herald")
+                    && (s.has_type(ail.herald_elem_tag)
+                        || contains_ascii_ci(&s.name, ail.herald_name_hint)))
+                || (ail.label == "Freeze" && s.has_support_ci("biting frost"))
+        };
+        let consumers: Vec<&LiveSkill> = real_skills
+            .iter()
+            .copied()
+            .filter(|s| is_external_consumer(s) || is_self_enabling_support(s))
+            .collect();
+        if consumers.is_empty() {
+            continue;
+        }
+        let cons_names = dedup_names(consumers.iter().map(|s| s.name.clone()));
+        let ext_cons_set: HashSet<String> = consumers
+            .iter()
+            .filter(|s| is_external_consumer(s))
+            .map(|s| s.name.to_ascii_lowercase())
+            .collect();
+        let inflictors: Vec<&LiveSkill> = real_skills
+            .iter()
+            .copied()
+            .filter(|s| {
+                !ext_cons_set.contains(&s.name.to_ascii_lowercase())
+                    && !s.has_type("Herald")
+                    && match ail.label {
+                        "Freeze" => {
+                            s.freeze_buildup > 0.0
+                                || (s.damage_shares.cold >= 0.25 && (s.dps > 0.0 || s.average_damage > 0.0))
+                                || s.has_any_type(&["ChillingArea", "NonHitChill"])
+                        }
+                        "Shock" => {
+                            s.shock_chance > 0.0
+                                || (s.damage_shares.lightning >= 0.25 && (s.dps > 0.0 || s.average_damage > 0.0))
+                        }
+                        "Ignite" => {
+                            s.ignite_chance > 0.0
+                                || s.has_type("CausesBurning")
+                                || (s.damage_shares.fire >= 0.25 && (s.dps > 0.0 || s.average_damage > 0.0))
+                                || (s.damage_shares.phys >= 0.25 && s.dps > 0.0 && consumers.iter().any(|c| c.has_type("Herald")))
+                        }
+                        "Bleed" => {
+                            s.bleed_chance > 0.0
+                                || s.has_support_ci("lacerate")
+                                || s.has_support_ci("deep cuts")
+                                || (s.damage_shares.phys >= 0.40 && (s.dps > 0.0 || s.average_damage > 0.0) && consumers.iter().any(|c| c.has_type("Herald")))
+                        }
+                        "Poison" => {
+                            s.poison_chance > 0.0
+                                || s.has_support_ci("envenom")
+                                || s.has_support_ci("bursting plague")
+                                || (s.damage_shares.chaos >= 0.25 && (s.dps > 0.0 || s.average_damage > 0.0))
+                        }
+                        _ => false,
+                    }
+            })
+            .collect();
+
+        let is_herald_clear = consumers.iter().any(|s| s.has_type("Herald"));
+        let role = if is_herald_clear { "clear" } else { "boss" };
+        if !inflictors.is_empty() {
+            let inf_names = dedup_names(inflictors.iter().map(|s| s.name.clone()));
+            combos.push(ComboStatus {
+                name: format!(
+                    "{}: {} -> {}",
+                    ail.label,
+                    join_short(&inf_names, 2),
+                    join_short(&cons_names, 2)
+                ),
+                role: role.to_string(),
+                state: ComboState::Active,
+                matched_setup: inf_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: cons_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} applies {} to fuel {} explosions/payoffs.",
+                    join_short(&inf_names, 2),
+                    ail.label,
+                    join_short(&cons_names, 2)
+                ),
+                scaling_keys: vec!["aoe".into(), "ailment".into()],
+            });
+        } else {
+            let mech = format!(
+                "{} relies on {}, but no active skill reliably inflicts {} — check damage conversion or ailment chance.",
+                join_short(&cons_names, 2),
+                ail.label,
+                ail.label
+            );
+            combos.push(ComboStatus {
+                name: format!("{} -> {}", ail.label, join_short(&cons_names, 2)),
+                role: role.to_string(),
+                state: ComboState::Partial,
+                matched_setup: Vec::new(),
+                missing_setup: vec![format!("{} inflictor skill", ail.label)],
+                matched_payoff: cons_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: mech.clone(),
+                scaling_keys: vec!["ailment".into()],
+            });
+            push_live_combo_gap(
+                role,
+                "high",
+                format!("{} has no {} inflictor", join_short(&cons_names, 2), ail.label),
+                mech,
+                aoe_clear_tips,
+                single_target_tips,
+                defense_sustain_tips,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 6: Verified Trigger / Meta Loop (same socketGroupIndex or triggeredBy!)
+    // -------------------------------------------------------------------------
+    let meta_skills: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.is_meta_trigger())
+        .collect();
+    for meta in &meta_skills {
+        let linked_payoffs: Vec<&LiveSkill> = real_skills
+            .iter()
+            .copied()
+            .filter(|s| {
+                !s.name.eq_ignore_ascii_case(&meta.name)
+                    && (s.triggered_by
+                        .as_deref()
+                        .is_some_and(|tb| tb.eq_ignore_ascii_case(&meta.name))
+                        || (meta.socket_group_index > 0
+                            && s.socket_group_index == meta.socket_group_index
+                            && !s.is_meta_trigger()))
+            })
+            .collect();
+
+        if !linked_payoffs.is_empty() {
+            let p_names = dedup_names(linked_payoffs.iter().map(|s| s.name.clone()));
+            let energy_gens = dedup_names(
+                real_skills
+                    .iter()
+                    .filter(|s| {
+                        !s.name.eq_ignore_ascii_case(&meta.name)
+                            && !linked_payoffs.iter().any(|p| p.name == s.name)
+                            && (s.has_type("GeneratesEnergy")
+                                || (!s.is_travel_or_utility() && (s.dps > 0.0 || s.average_damage > 0.0)))
+                    })
+                    .map(|s| s.name.clone()),
+            );
+            let mut setup = vec![meta.name.clone()];
+            if let Some(eg) = energy_gens.first() {
+                setup.push(eg.clone());
+            }
+            combos.push(ComboStatus {
+                name: format!("Trigger: {} -> {}", meta.name, join_short(&p_names, 2)),
+                role: if meta.has_type("IsBlasphemy") {
+                    "defense".to_string()
+                } else {
+                    "boss".to_string()
+                },
+                state: ComboState::Active,
+                matched_setup: setup,
+                missing_setup: Vec::new(),
+                matched_payoff: p_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "Verified link (group #{}): {} automatically triggers {}.",
+                    meta.socket_group_index,
+                    meta.name,
+                    join_short(&p_names, 2)
+                ),
+                scaling_keys: vec!["all_lvls".into(), "crit".into(), "cast_spd".into()],
+            });
+        } else {
+            // Find any unlinked candidate spells/curses in OTHER socket groups for a helpful hint
+            let unlinked_hint = real_skills
+                .iter()
+                .find(|s| {
+                    !s.name.eq_ignore_ascii_case(&meta.name)
+                        && s.socket_group_index != meta.socket_group_index
+                        && if meta.has_type("IsBlasphemy") {
+                            s.has_any_type(&["Hex", "AppliesCurse"])
+                        } else {
+                            s.has_type("Spell") && !s.is_meta_trigger()
+                        }
+                })
+                .map(|s| format!(" (e.g. move {} into group #{})", s.name, meta.socket_group_index))
+                .unwrap_or_default();
+            let mech = format!(
+                "{} (socket group #{}) has NO linked triggered skill in the same socket group{} — link the payoff gem directly inside {}!",
+                meta.name, meta.socket_group_index, unlinked_hint, meta.name
+            );
+            combos.push(ComboStatus {
+                name: format!("Unlinked Trigger: {}", meta.name),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                matched_setup: vec![meta.name.clone()],
+                missing_setup: Vec::new(),
+                matched_payoff: Vec::new(),
+                missing_payoff: vec![format!("Link triggered skill inside {}", meta.name)],
+                mechanics: mech.clone(),
+                scaling_keys: vec!["all_lvls".into()],
+            });
+            push_live_combo_gap(
+                "boss",
+                "high",
+                format!("Unlinked Meta trigger: {}", meta.name),
+                mech,
+                aoe_clear_tips,
+                single_target_tips,
+                defense_sustain_tips,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 7: Readied Stance -> Readied Skill
+    // -------------------------------------------------------------------------
+    let stance_enters: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_any_type(&["EntersReadiedStance", "ReadiedStance"]))
+        .collect();
+    let readied_skills: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_any_type(&["ReadiedSkill", "RequiresReadiedStance"]))
+        .collect();
+    if !readied_skills.is_empty() {
+        let enter_names = dedup_names(stance_enters.iter().map(|s| s.name.clone()));
+        let ready_names = dedup_names(readied_skills.iter().map(|s| s.name.clone()));
+        if !enter_names.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Readied Stance: {} -> {}",
+                    join_short(&enter_names, 2),
+                    join_short(&ready_names, 2)
+                ),
+                role: "clear".to_string(),
+                state: ComboState::Active,
+                matched_setup: enter_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: ready_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} enters Readied Stance to unleash {}.",
+                    join_short(&enter_names, 2),
+                    join_short(&ready_names, 2)
+                ),
+                scaling_keys: vec!["atk_spd".into(), "all_lvls".into()],
+            });
+        } else if readied_skills.iter().any(|s| s.has_type("RequiresReadiedStance")) {
+            let mech = format!(
+                "{} requires Readied Stance, but no Readied Stance enabler skill is equipped.",
+                join_short(&ready_names, 2)
+            );
+            combos.push(ComboStatus {
+                name: format!("Readied Stance -> {}", join_short(&ready_names, 2)),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                matched_setup: Vec::new(),
+                missing_setup: vec!["EntersReadiedStance skill".to_string()],
+                matched_payoff: ready_names,
+                missing_payoff: Vec::new(),
+                mechanics: mech.clone(),
+                scaling_keys: vec!["atk_spd".into()],
+            });
+            push_live_combo_gap(
+                "boss",
+                "high",
+                "Readied skill missing Readied Stance enabler".to_string(),
+                mech,
+                aoe_clear_tips,
+                single_target_tips,
+                defense_sustain_tips,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 8: Curse / Mark / Exposure / Wither <-> Main Skill Damage Share
+    // -------------------------------------------------------------------------
+    let curses_and_marks: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_any_type(&["Hex", "Mark", "AppliesCurse"]))
+        .collect();
+    let has_exposure_or_wither = real_skills.iter().any(|s| {
+        s.has_support_ci("exposure")
+            || s.has_support_ci("wither")
+            || contains_ascii_ci(&s.name, "frost bomb")
+            || contains_ascii_ci(&s.name, "withering")
+    }) || keystones.iter().any(|k| k.contains("wither"));
+
+    if !curses_and_marks.is_empty() {
+        let target_name = primary_skill
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Main Skill".to_string());
+        for cm in &curses_and_marks {
+            if let Some((elem_lbl, elems)) = curse_target_elements(cm) {
+                let share = share_for_elements(&main_shares, elems);
+                if main_shares.total() > 0.0 && share < 0.15 {
+                    let dom_hint = main_shares
+                        .dominant()
+                        .map(|(d, p)| {
+                            format!(
+                                "{} deals {:.0}% {} — consider {} instead.",
+                                target_name,
+                                p * 100.0,
+                                d,
+                                recommended_curse_for_element(d)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let mech = format!(
+                        "{} lowers {} resistance, but {} only deals {:.0}% {} damage. {}",
+                        cm.name,
+                        elem_lbl,
+                        target_name,
+                        share * 100.0,
+                        elem_lbl,
+                        dom_hint
+                    );
+                    combos.push(ComboStatus {
+                        name: format!("Mismatched Curse: {} -> {}", cm.name, target_name),
+                        role: "boss".to_string(),
+                        state: ComboState::Partial,
+                        matched_setup: Vec::new(),
+                        missing_setup: vec![format!("Matching {} curse", main_shares.dominant().map(|(d, _)| d).unwrap_or("element"))],
+                        matched_payoff: vec![target_name.clone()],
+                        missing_payoff: Vec::new(),
+                        mechanics: mech.clone(),
+                        scaling_keys: vec!["all_lvls".into()],
+                    });
+                    push_live_combo_gap(
+                        "boss",
+                        "high",
+                        format!("Mismatched Curse: {} vs {}", cm.name, target_name),
+                        mech,
+                        aoe_clear_tips,
+                        single_target_tips,
+                        defense_sustain_tips,
+                    );
+                } else {
+                    let share_note = if share >= 0.25 {
+                        format!(" (matches {:.0}% {} damage share)", share * 100.0, elem_lbl)
+                    } else {
+                        String::new()
+                    };
+                    combos.push(ComboStatus {
+                        name: format!("Boss Debuff: {} -> {}", cm.name, target_name),
+                        role: "boss".to_string(),
+                        state: ComboState::Active,
+                        matched_setup: vec![cm.name.clone()],
+                        missing_setup: Vec::new(),
+                        matched_payoff: vec![target_name.clone()],
+                        missing_payoff: Vec::new(),
+                        mechanics: format!(
+                            "{} amplifies {} boss damage{}.",
+                            cm.name, target_name, share_note
+                        ),
+                        scaling_keys: vec!["all_lvls".into()],
+                    });
+                }
+            } else {
+                // Defensive curse (Enfeeble / Temporal Chains) or generic Mark (Assassin's/Sniper's Mark)
+                let role = if cm.has_type("Mark") { "boss" } else { "defense" };
+                combos.push(ComboStatus {
+                    name: format!(
+                        "{}: {} -> {}",
+                        if cm.has_type("Mark") { "Mark" } else { "Curse" },
+                        cm.name,
+                        target_name
+                    ),
+                    role: role.to_string(),
+                    state: ComboState::Active,
+                    matched_setup: vec![cm.name.clone()],
+                    missing_setup: Vec::new(),
+                    matched_payoff: vec![target_name.clone()],
+                    missing_payoff: Vec::new(),
+                    mechanics: format!("{} debuffs bosses alongside {}.", cm.name, target_name),
+                    scaling_keys: vec!["all_lvls".into()],
+                });
+            }
+        }
+    } else if input.level >= 65
+        && !has_exposure_or_wither
+        && let Some(prim) = primary_skill
+        && (prim.dps > 0.0 || prim.dot_dps > 0.0 || prim.average_damage > 0.0)
+    {
+        let (rec, elem_txt) = main_shares
+            .dominant()
+            .map(|(d, p)| (recommended_curse_for_element(d), format!("{:.0}% {d}", p * 100.0)))
+            .unwrap_or(("a Curse / Mark", "your main damage type".to_string()));
+        push_live_combo_gap(
+            "boss",
+            "medium",
+            format!("No Boss Curse / Exposure at Lv {}", input.level),
+            format!(
+                "{} ({}) has no Curse, Mark, Exposure, or Wither — adding {} gives a huge single-target multiplier.",
+                prim.name, elem_txt, rec
+            ),
+            aoe_clear_tips,
+            single_target_tips,
+            defense_sustain_tips,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 9: Offering / Minion Command -> Minions
+    // -------------------------------------------------------------------------
+    let minions: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.has_any_type(&[
+                "CreatesMinion",
+                "Minion",
+                "CreatesSkeletonMinion",
+                "CreatesUndeadMinion",
+                "CreatesDemonMinion",
+                "CreatesCompanion",
+                "Companion",
+            ]) && !s.has_type("Offering")
+        })
+        .collect();
+    let minion_buffers: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_any_type(&["Offering", "CommandsMinions", "CommandableMinion"]))
+        .collect();
+    if !minion_buffers.is_empty() {
+        let buf_names = dedup_names(minion_buffers.iter().map(|s| s.name.clone()));
+        let min_names = dedup_names(minions.iter().map(|s| s.name.clone()));
+        if !min_names.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Minion Loop: {} -> {}",
+                    join_short(&buf_names, 2),
+                    join_short(&min_names, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: buf_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: min_names.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} buffs/commands {} for sustained boss & clear DPS.",
+                    join_short(&buf_names, 2),
+                    join_short(&min_names, 2)
+                ),
+                scaling_keys: vec!["minion_lvls".into(), "minion_dmg".into(), "spirit".into()],
+            });
+        } else if minion_buffers.iter().any(|s| s.has_type("Offering")) {
+            let mech = format!(
+                "{} is socketed without any active Minion skill.",
+                join_short(&buf_names, 2)
+            );
+            combos.push(ComboStatus {
+                name: format!("Offering: {} (No Minions)", join_short(&buf_names, 2)),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                matched_setup: buf_names,
+                missing_setup: Vec::new(),
+                matched_payoff: Vec::new(),
+                missing_payoff: vec!["Minion skill".to_string()],
+                mechanics: mech,
+                scaling_keys: vec!["minion_lvls".into()],
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 10: Banner -> Attack / Slam
+    // -------------------------------------------------------------------------
+    let banners: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("Banner"))
+        .collect();
+    if !banners.is_empty() {
+        let ban_names = dedup_names(banners.iter().map(|s| s.name.clone()));
+        let targets = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| {
+                    !s.has_type("Banner")
+                        && !s.is_travel_or_utility()
+                        && s.has_any_type(&["Attack", "Slam", "Melee", "Minion"])
+                })
+                .map(|s| s.name.clone()),
+        );
+        if !targets.is_empty() {
+            let role = if ban_names.iter().any(|b| contains_ascii_ci(b, "defiance") || contains_ascii_ci(b, "dread"))
+                && !ban_names.iter().any(|b| contains_ascii_ci(b, "war"))
+            {
+                "defense"
+            } else {
+                "boss"
+            };
+            combos.push(ComboStatus {
+                name: format!(
+                    "Banner: {} -> {}",
+                    join_short(&ban_names, 2),
+                    join_short(&targets, 2)
+                ),
+                role: role.to_string(),
+                state: ComboState::Active,
+                matched_setup: ban_names.clone(),
+                missing_setup: Vec::new(),
+                matched_payoff: targets.clone(),
+                missing_payoff: Vec::new(),
+                mechanics: format!(
+                    "{} builds Valour from attacks and plants a high-uptime burst aura for {}.",
+                    join_short(&ban_names, 2),
+                    join_short(&targets, 2)
+                ),
+                scaling_keys: vec!["all_lvls".into(), "aoe".into()],
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 11: Infusion Generator -> Infusion Consumer
+    // -------------------------------------------------------------------------
+    let inf_gens: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("GeneratesInfusion"))
+        .collect();
+    let inf_cons: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("ConsumesInfusion"))
+        .collect();
+    if !inf_cons.is_empty() {
+        let g_names = dedup_names(inf_gens.iter().map(|s| s.name.clone()));
+        let c_names = dedup_names(inf_cons.iter().map(|s| s.name.clone()));
+        if !g_names.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Infusion: {} -> {}",
+                    join_short(&g_names, 2),
+                    join_short(&c_names, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: g_names,
+                missing_setup: Vec::new(),
+                matched_payoff: c_names,
+                missing_payoff: Vec::new(),
+                mechanics: "Generates elemental Infusions consumed for empowered skill variants.".to_string(),
+                scaling_keys: vec!["all_lvls".into(), "ele_dmg".into()],
+            });
+        } else {
+            let mech = format!(
+                "{} consumes Infusions, but no GeneratesInfusion skill is equipped.",
+                join_short(&c_names, 2)
+            );
+            combos.push(ComboStatus {
+                name: format!("Infusion -> {}", join_short(&c_names, 2)),
+                role: "boss".to_string(),
+                state: ComboState::Partial,
+                matched_setup: Vec::new(),
+                missing_setup: vec!["GeneratesInfusion skill".to_string()],
+                matched_payoff: c_names,
+                missing_payoff: Vec::new(),
+                mechanics: mech.clone(),
+                scaling_keys: vec!["ele_dmg".into()],
+            });
+            push_live_combo_gap(
+                "boss",
+                "high",
+                "Infusion consumer missing Infusion generator".to_string(),
+                mech,
+                aoe_clear_tips,
+                single_target_tips,
+                defense_sustain_tips,
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 12: Ground Effect -> Elemental Ground Consumer
+    // -------------------------------------------------------------------------
+    let ground_prods: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_any_type(&["CreatesGroundEffect", "CreatesGroundRune", "ChillingArea"]))
+        .collect();
+    let ground_cons: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("InteractsWithElementalGround"))
+        .collect();
+    if !ground_cons.is_empty() {
+        let p_names = dedup_names(ground_prods.iter().map(|s| s.name.clone()));
+        let c_names = dedup_names(ground_cons.iter().map(|s| s.name.clone()));
+        if !p_names.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Ground Synergy: {} -> {}",
+                    join_short(&p_names, 2),
+                    join_short(&c_names, 2)
+                ),
+                role: "clear".to_string(),
+                state: ComboState::Active,
+                matched_setup: p_names,
+                missing_setup: Vec::new(),
+                matched_payoff: c_names,
+                missing_payoff: Vec::new(),
+                mechanics: "Elemental ground surfaces empower and spread payoff skills.".to_string(),
+                scaling_keys: vec!["aoe".into(), "dur".into()],
+            });
+        } else {
+            combos.push(ComboStatus {
+                name: format!("Elemental Ground -> {}", join_short(&c_names, 2)),
+                role: "clear".to_string(),
+                state: ComboState::Partial,
+                matched_setup: Vec::new(),
+                missing_setup: vec!["Elemental ground generator".to_string()],
+                matched_payoff: c_names,
+                missing_payoff: Vec::new(),
+                mechanics: "Interacts with elemental ground, but no ground-creating skill is socketed.".to_string(),
+                scaling_keys: vec!["aoe".into()],
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 13: ComboStacking -> Tempest Bell / Combo Finisher
+    // -------------------------------------------------------------------------
+    let combo_builders: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("ComboStacking"))
+        .collect();
+    let combo_payoffs: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| {
+            s.has_type("IsTempestBell")
+                || (s.has_type("SupportedByComboFinisher") && s.has_support_ci("culmination"))
+        })
+        .collect();
+    if !combo_payoffs.is_empty() {
+        let b_names = dedup_names(
+            combo_builders
+                .iter()
+                .map(|s| s.name.clone())
+                .chain(real_skills.iter().filter(|s| s.has_type("Strike") && !s.has_type("IsTempestBell")).map(|s| s.name.clone())),
+        );
+        let p_names = dedup_names(combo_payoffs.iter().map(|s| s.name.clone()));
+        if !b_names.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Combo Stack: {} -> {}",
+                    join_short(&b_names, 2),
+                    join_short(&p_names, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: b_names,
+                missing_setup: Vec::new(),
+                matched_payoff: p_names,
+                missing_payoff: Vec::new(),
+                mechanics: "Fast melee strikes stack Combo and ring/detonate the finisher on bosses.".to_string(),
+                scaling_keys: vec!["atk_spd".into(), "all_lvls".into()],
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 14: Glory / Rage Loop
+    // -------------------------------------------------------------------------
+    let glory_skills: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("CanGainGlory"))
+        .collect();
+    if !glory_skills.is_empty() {
+        let g_names = dedup_names(glory_skills.iter().map(|s| s.name.clone()));
+        let builders = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| !s.has_type("CanGainGlory") && !s.is_travel_or_utility() && (s.dps > 0.0 || s.has_type("Attack")))
+                .map(|s| s.name.clone()),
+        );
+        combos.push(ComboStatus {
+            name: format!("Glory Burst: {}", join_short(&g_names, 2)),
+            role: "boss".to_string(),
+            state: ComboState::Active,
+            matched_setup: builders,
+            missing_setup: Vec::new(),
+            matched_payoff: g_names,
+            missing_payoff: Vec::new(),
+            mechanics: "Builds Glory during combat to unleash high-impact Glory skills.".to_string(),
+            scaling_keys: vec!["all_lvls".into(), "aoe".into()],
+        });
+    }
+
+    let rage_spenders: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("ConsumesRage"))
+        .collect();
+    if !rage_spenders.is_empty() {
+        let rs_names = dedup_names(rage_spenders.iter().map(|s| s.name.clone()));
+        let rage_gens = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| {
+                    s.has_support_ci("rage")
+                        || s.has_support_ci("raging cry")
+                        || contains_ascii_ci(&s.name, "maul")
+                        || contains_ascii_ci(&s.name, "berserk")
+                })
+                .map(|s| s.name.clone()),
+        );
+        if !rage_gens.is_empty() {
+            combos.push(ComboStatus {
+                name: format!(
+                    "Rage Loop: {} -> {}",
+                    join_short(&rage_gens, 2),
+                    join_short(&rs_names, 2)
+                ),
+                role: "boss".to_string(),
+                state: ComboState::Active,
+                matched_setup: rage_gens,
+                missing_setup: Vec::new(),
+                matched_payoff: rs_names,
+                missing_payoff: Vec::new(),
+                mechanics: "Generates Rage spent for amplified bursts.".to_string(),
+                scaling_keys: vec!["atk_spd".into(), "phys_dmg".into()],
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rule 15: Coating / Parry / Corpse Consumers
+    // -------------------------------------------------------------------------
+    let coat_gens: Vec<&LiveSkill> = real_skills.iter().copied().filter(|s| s.has_type("AppliesCoating")).collect();
+    let coat_cons: Vec<&LiveSkill> = real_skills.iter().copied().filter(|s| s.has_type("ConsumesCoating")).collect();
+    if !coat_cons.is_empty() {
+        let g = dedup_names(coat_gens.iter().map(|s| s.name.clone()));
+        let c = dedup_names(coat_cons.iter().map(|s| s.name.clone()));
+        let active = !g.is_empty();
+        combos.push(ComboStatus {
+            name: format!("Coating -> {}", join_short(&c, 2)),
+            role: "boss".to_string(),
+            state: if active { ComboState::Active } else { ComboState::Partial },
+            matched_setup: g,
+            missing_setup: if active { Vec::new() } else { vec!["AppliesCoating skill".to_string()] },
+            matched_payoff: c,
+            missing_payoff: Vec::new(),
+            mechanics: "Consumes weapon Coating stacks for bonus damage.".to_string(),
+            scaling_keys: vec!["all_lvls".into()],
+        });
+    }
+
+    let parry_cons: Vec<&LiveSkill> = real_skills.iter().copied().filter(|s| s.has_type("SkillConsumesParried")).collect();
+    if !parry_cons.is_empty() {
+        let parry_gens = dedup_names(
+            real_skills
+                .iter()
+                .filter(|s| s.has_any_type(&["AppliesParried", "RequiresBuckler"]))
+                .map(|s| s.name.clone()),
+        );
+        let c = dedup_names(parry_cons.iter().map(|s| s.name.clone()));
+        let active = !parry_gens.is_empty()
+            || input
+                .weapon_set1_types
+                .iter()
+                .chain(input.weapon_set2_types.iter())
+                .any(|w| contains_ascii_ci(w, "buckler"));
+        combos.push(ComboStatus {
+            name: format!("Parry Payoff -> {}", join_short(&c, 2)),
+            role: "boss".to_string(),
+            state: if active { ComboState::Active } else { ComboState::Partial },
+            matched_setup: if active && parry_gens.is_empty() {
+                vec!["Buckler Parry".to_string()]
+            } else {
+                parry_gens
+            },
+            missing_setup: if active { Vec::new() } else { vec!["Buckler / AppliesParried skill".to_string()] },
+            matched_payoff: c,
+            missing_payoff: Vec::new(),
+            mechanics: "Consumes Parried debuff for guaranteed burst payoff.".to_string(),
+            scaling_keys: vec!["block".into(), "all_lvls".into()],
+        });
+    }
+
+    let corpse_cons: Vec<&LiveSkill> = real_skills
+        .iter()
+        .copied()
+        .filter(|s| s.has_type("TargetsDestructibleCorpses") && !s.has_type("Offering"))
+        .collect();
+    if !corpse_cons.is_empty() {
+        let c = dedup_names(corpse_cons.iter().map(|s| s.name.clone()));
+        let has_boss_corpses = !minions.is_empty()
+            || real_skills
+                .iter()
+                .any(|s| contains_ascii_ci(&s.name, "sacrifice") || contains_ascii_ci(&s.name, "unearth"));
+        combos.push(ComboStatus {
+            name: format!("Corpse Payoff: {}", join_short(&c, 2)),
+            role: "clear".to_string(),
+            state: ComboState::Active,
+            matched_setup: if has_boss_corpses {
+                vec!["Corpses / Minions".to_string()]
+            } else {
+                vec!["Enemy Corpses".to_string()]
+            },
+            missing_setup: Vec::new(),
+            matched_payoff: c,
+            missing_payoff: Vec::new(),
+            mechanics: if has_boss_corpses {
+                "Consumes corpses/minions reliably in both clear and boss arenas.".to_string()
+            } else {
+                "Explodes enemy corpses on clear; consider Sacrifice/Unearth for single-target boss arenas.".to_string()
+            },
+            scaling_keys: vec!["aoe".into(), "all_lvls".into()],
+        });
+    }
+}
+
+fn build_live_weapon_set_audit(
+    live: &[LiveSkill],
+    input: &BuildDetectionInput,
+    single_target_tips: &mut Vec<OptimizationTip>,
+) -> Option<WeaponSetAudit> {
+    let set1_skills: Vec<String> = dedup_names(
+        live.iter()
+            .filter(|s| s.weapon_set == 1 && !s.name.eq_ignore_ascii_case("thorns"))
+            .map(|s| s.name.clone()),
+    );
+    let set2_skills: Vec<String> = dedup_names(
+        live.iter()
+            .filter(|s| s.weapon_set == 2 && !s.name.eq_ignore_ascii_case("thorns"))
+            .map(|s| s.name.clone()),
+    );
+    let has_set2_wep = !input.weapon_set2_types.is_empty();
+    let has_set2_skill = !set2_skills.is_empty()
+        || input
+            .skill_groups
+            .iter()
+            .any(|g| g.enabled && g.weapon_set == Some(2));
+    let swap_configured = has_set2_wep || has_set2_skill;
+
+    if swap_configured {
+        let set1_wep = if input.weapon_set1_types.is_empty() {
+            "Set 1".to_string()
+        } else {
+            input.weapon_set1_types.join(" + ")
+        };
+        let set2_wep = if input.weapon_set2_types.is_empty() {
+            "Set 2".to_string()
+        } else {
+            input.weapon_set2_types.join(" + ")
+        };
+        let s1_role = if set1_skills.is_empty() {
+            "main_clear".to_string()
+        } else {
+            join_short(&set1_skills, 2)
+        };
+        let s2_role = if set2_skills.is_empty() {
+            "boss_swap".to_string()
+        } else {
+            join_short(&set2_skills, 2)
+        };
+        return Some(WeaponSetAudit {
+            set1_role: s1_role,
+            set2_role: s2_role,
+            swap_mechanic: format!("Set 1 ({set1_wep}) ↔ Set 2 ({set2_wep}) active swap."),
+            swap_configured: true,
+            tip: None,
+        });
+    }
+
+    // Only suggest configuring Weapon Set 2 in endgame (>= Lv 60) when the player has real
+    // utility/boss swap candidates (Curses, Warcries, Banners, Marks, Charge Generators).
+    if input.level >= 60 {
+        let swap_candidates: Vec<String> = dedup_names(
+            live.iter()
+                .filter(|s| {
+                    !s.is_main
+                        && s.has_any_type(&[
+                            "Hex",
+                            "Mark",
+                            "AppliesCurse",
+                            "Warcry",
+                            "Banner",
+                            "GeneratesCharges",
+                            "Offering",
+                        ])
+                })
+                .map(|s| s.name.clone()),
+        );
+        if !swap_candidates.is_empty() {
+            let msg = format!(
+                "Bind {} to Weapon Set 2 with specialized Weapon Set passive points (Curse/Warcry/Duration/AoE) for free boss scaling.",
+                join_short(&swap_candidates, 3)
+            );
+            single_target_tips.push(OptimizationTip {
+                kind: "weapon_swap".to_string(),
+                severity: "medium".to_string(),
+                title: "Unused Weapon Set 2 Specialization".to_string(),
+                detail: msg.clone(),
+            });
+            return Some(WeaponSetAudit {
+                set1_role: "main_dps".to_string(),
+                set2_role: "boss_debuff_swap".to_string(),
+                swap_mechanic: msg.clone(),
+                swap_configured: false,
+                tip: Some(msg),
+            });
+        }
+    }
+
+    None
+}
+
+fn sensitivity_to_affix_key(sens_key: &str, primary_skill: Option<&LiveSkill>) -> &'static str {
+    match sens_key {
+        "all_lvls" => {
+            if let Some(s) = primary_skill {
+                if s.has_any_type(&["CreatesMinion", "Minion"]) {
+                    "minion_lvls"
+                } else if s.has_type("Spell") {
+                    "spell_lvls"
+                } else if s.has_type("Melee") {
+                    "melee_lvls"
+                } else if s.has_type("Projectile") {
+                    "proj_lvls"
+                } else {
+                    "all_lvls"
+                }
+            } else {
+                "all_lvls"
+            }
+        }
+        "phys_dmg" => "pdps",
+        "ele_dmg" => "edps",
+        "spell_dmg" => "spell_dmg",
+        "minion_dmg" => "minion_dmg",
+        "dot_dmg" => "ailment",
+        "atk_spd" => "atk_spd",
+        "cast_spd" => "cast_spd",
+        "crit" => "crit",
+        "crit_dmg" => "crit_dmg",
+        "life" => "life",
+        "es" => "es",
+        "armour" => "armour",
+        "evasion" => "evasion",
+        "block" => "block",
+        "armour_ele" => "armour_ele",
+        "spirit" => "spirit",
+        "ele_res" => "ele_res",
+        "chaos_res" => "chaos_res",
+        _ => "all_lvls",
+    }
+}
+
+fn derive_live_scaling_priorities(
+    live: &[LiveSkill],
+    sensitivities: &[StatSensitivity],
+    _defense_layers: &[String],
+    aoe_clear_tips: &mut Vec<OptimizationTip>,
+    single_target_tips: &mut Vec<OptimizationTip>,
+) -> (Vec<ScalingPriority>, Vec<ScalingPriority>) {
+    let primary = pick_live_primary_skill(live);
+    let mut clear_prios: Vec<ScalingPriority> = Vec::new();
+    let mut boss_prios: Vec<ScalingPriority> = Vec::new();
+
+    // 1. Single-Target priorities ranked directly by live PoB measured % DPS gain!
+    let mut off_ranked: Vec<&StatSensitivity> = sensitivities
+        .iter()
+        .filter(|s| s.dps_pct >= 0.8)
+        .collect();
+    off_ranked.sort_by(|a, b| b.dps_pct.total_cmp(&a.dps_pct));
+
+    for s in off_ranked.iter().take(4) {
+        let key = sensitivity_to_affix_key(&s.key, primary);
+        let reason = format!("{} yields {:+.1}% DPS (live PoB probe)", s.unit, s.dps_pct);
+        if !boss_prios.iter().any(|p| p.key() == key) {
+            boss_prios.push(ScalingPriority(key.to_string(), reason.clone()));
+        }
+        single_target_tips.push(OptimizationTip {
+            kind: "scaling".to_string(),
+            severity: "info".to_string(),
+            title: format!("Top DPS Scaler: {} ({:+.1}% DPS)", s.label, s.dps_pct),
+            detail: reason,
+        });
+    }
+
+    // Fallback when sensitivities weren't provided (e.g. liveSkills-only unit tests)
+    if boss_prios.is_empty()
+        && let Some(p) = primary
+    {
+        let lvl_key = sensitivity_to_affix_key("all_lvls", Some(p));
+        boss_prios.push(ScalingPriority(
+            lvl_key.to_string(),
+            format!("Scales {} base skill damage", p.name),
+        ));
+        if p.has_type("Attack") {
+            let dmg_key = if p.damage_shares.phys >= 0.45 { "pdps" } else { "edps" };
+            boss_prios.push(ScalingPriority(
+                dmg_key.to_string(),
+                format!("Primary damage scaler for {}", p.name),
+            ));
+            boss_prios.push(ScalingPriority(
+                "atk_spd".to_string(),
+                format!("Faster {} attack rate", p.name),
+            ));
+        } else if p.has_type("Spell") {
+            boss_prios.push(ScalingPriority(
+                "spell_dmg".to_string(),
+                format!("Scales {} spell hits", p.name),
+            ));
+            boss_prios.push(ScalingPriority(
+                "cast_spd".to_string(),
+                format!("Faster {} cast rate", p.name),
+            ));
+        } else if p.has_any_type(&["CreatesMinion", "Minion"]) {
+            boss_prios.push(ScalingPriority(
+                "minion_dmg".to_string(),
+                "Multiplies minion output".to_string(),
+            ));
+            boss_prios.push(ScalingPriority(
+                "spirit".to_string(),
+                "Raises active minion count".to_string(),
+            ));
+        }
+        for pr in &boss_prios {
+            single_target_tips.push(OptimizationTip {
+                kind: "scaling".to_string(),
+                severity: "info".to_string(),
+                title: format!("Boss Priority: {}", human_affix_label(pr.key())),
+                detail: pr.reason().to_string(),
+            });
+        }
+    }
+
+    // 2. AoE / Clear priorities derived from live skill tags + measured speed/damage sensitivities
+    let speed_sens = sensitivities
+        .iter()
+        .filter(|s| matches!(s.key.as_str(), "atk_spd" | "cast_spd") && s.dps_pct >= 0.8)
+        .max_by(|a, b| a.dps_pct.total_cmp(&b.dps_pct));
+    if let Some(sp) = speed_sens {
+        let reason = format!("{} gives {:+.1}% faster clear cadence (live PoB)", sp.unit, sp.dps_pct);
+        clear_prios.push(ScalingPriority(sp.key.clone(), reason.clone()));
+        aoe_clear_tips.push(OptimizationTip {
+            kind: "scaling".to_string(),
+            severity: "info".to_string(),
+            title: format!("Clear Cadence: {} ({:+.1}% DPS)", sp.label, sp.dps_pct),
+            detail: reason,
+        });
+    }
+
+    let has_area_or_herald = live.iter().any(|s| {
+        s.has_any_type(&["Area", "Slam", "Wall", "Herald", "CreatesFissure", "Hazard"])
+            && !s.has_any_type(&["Aura", "Hex", "Mark"])
+    });
+    let has_proj = primary.is_some_and(|p| p.has_type("Projectile"));
+    let has_minion = primary.is_some_and(|p| p.has_any_type(&["CreatesMinion", "Minion"]));
+
+    if has_area_or_herald {
+        let reason = "Expands AoE coverage and overlap across packs.".to_string();
+        clear_prios.push(ScalingPriority("aoe".to_string(), reason.clone()));
+        aoe_clear_tips.push(OptimizationTip {
+            kind: "scaling".to_string(),
+            severity: "info".to_string(),
+            title: "Clear Coverage: Area of Effect".to_string(),
+            detail: reason,
+        });
+    }
+    if has_proj {
+        let reason = "Improves projectile screen reach, chain, and pack clear.".to_string();
+        clear_prios.push(ScalingPriority("proj_spd".to_string(), reason.clone()));
+        aoe_clear_tips.push(OptimizationTip {
+            kind: "scaling".to_string(),
+            severity: "info".to_string(),
+            title: "Clear Reach: Projectile Speed / Chain".to_string(),
+            detail: reason,
+        });
+    }
+    if has_minion {
+        let reason = "More Spirit unlocks extra summons and aura coverage while mapping.".to_string();
+        clear_prios.push(ScalingPriority("spirit".to_string(), reason.clone()));
+        aoe_clear_tips.push(OptimizationTip {
+            kind: "scaling".to_string(),
+            severity: "info".to_string(),
+            title: "Clear Army: Spirit & Minion Speed".to_string(),
+            detail: reason,
+        });
+    }
+
+    let ms_reason = "Movement Speed on boots shortens pack-to-pack travel time.".to_string();
+    clear_prios.push(ScalingPriority("ms".to_string(), ms_reason.clone()));
+    aoe_clear_tips.push(OptimizationTip {
+        kind: "scaling".to_string(),
+        severity: "info".to_string(),
+        title: "Clear Tempo: Movement Speed".to_string(),
+        detail: ms_reason,
+    });
+
+    (clear_prios, boss_prios)
+}
+
+fn collect_live_defense_diagnostics(
+    input: &BuildDetectionInput,
+    detected: &[String],
+    sensitivities: &[StatSensitivity],
+    tips: &mut Vec<OptimizationTip>,
+) {
+    let s = &input.base_stats;
+    if !s.is_empty() {
+        for (lbl, key, cap_key) in [
+            ("Fire", "FireResist", "FireResistMax"),
+            ("Cold", "ColdResist", "ColdResistMax"),
+            ("Lightning", "LightningResist", "LightningResistMax"),
+        ] {
+            if let Some(&v) = s.get(key) {
+                let cap = s.get(cap_key).copied().filter(|&c| c > 0.0).unwrap_or(75.0);
+                if v < cap {
+                    tips.push(OptimizationTip {
+                        kind: "defense".to_string(),
+                        severity: "high".to_string(),
+                        title: format!("{lbl} Resistance uncapped ({v:.0}%/{cap:.0}%)"),
+                        detail: "Cap elemental resists first for the largest survival jump.".to_string(),
+                    });
+                }
+            }
+        }
+        let is_ci = detected.iter().any(|d| d == "ci");
+        if !is_ci
+            && let Some(&ch) = s.get("ChaosResist")
+            && ch < 0.0
+            && input.level >= 65
+        {
+            tips.push(OptimizationTip {
+                kind: "defense".to_string(),
+                severity: "medium".to_string(),
+                title: format!("Negative Chaos Resistance ({ch:.0}%)"),
+                detail: "Endgame rituals & delirium spike Chaos damage — target 35%+.".to_string(),
+            });
+        }
+        if let Some(&unres) = s.get("SpiritUnreserved") {
+            if unres < 0.0 {
+                tips.push(OptimizationTip {
+                    kind: "defense".to_string(),
+                    severity: "high".to_string(),
+                    title: format!("Spirit overflow ({unres:.0})"),
+                    detail: "A persistent buff/herald/trigger is disabled — add Spirit on Body/Amulet/Sceptre.".to_string(),
+                });
+            } else if unres >= 30.0 {
+                tips.push(OptimizationTip {
+                    kind: "defense".to_string(),
+                    severity: "info".to_string(),
+                    title: format!("{unres:.0} unreserved Spirit unused"),
+                    detail: "Slot an extra persistent buff, Herald, or support reservation.".to_string(),
+                });
+            }
+        }
+    }
+
+    // Surface top live defensive scalers directly from PoB's statSensitivities!
+    let mut def_ranked: Vec<&StatSensitivity> = sensitivities
+        .iter()
+        .filter(|p| p.ehp_pct >= 1.0 || p.max_hit_pct >= 2.0)
+        .collect();
+    def_ranked.sort_by(|a, b| {
+        let sa = a.ehp_pct.max(0.0) + a.max_hit_pct.max(0.0) * 0.65;
+        let sb = b.ehp_pct.max(0.0) + b.max_hit_pct.max(0.0) * 0.65;
+        sb.total_cmp(&sa)
+    });
+    for p in def_ranked.into_iter().take(3) {
+        let metric = if p.max_hit_pct >= 1.0 && p.ehp_pct >= 1.0 {
+            format!("{:+.1}% EHP, {:+.1}% Max Hit", p.ehp_pct, p.max_hit_pct)
+        } else if p.max_hit_pct >= 1.0 {
+            format!("{:+.1}% Max Hit", p.max_hit_pct)
+        } else {
+            format!("{:+.1}% EHP", p.ehp_pct)
+        };
+        tips.push(OptimizationTip {
+            kind: "defense".to_string(),
+            severity: "info".to_string(),
+            title: format!("Top Defense Scaler: {} ({metric})", p.label),
+            detail: format!("{} measured directly on your PoB 2 build.", p.unit),
+        });
+    }
+}
+
+/// Derives slot-specific canonical target affixes (matching `crate::guide`'s exact affix matcher)
+/// directly from PoB 2's live `statSensitivities`, serving as a zero-guide fallback whenever
+/// no guide is linked or a guide leaves a slot empty.
+pub(crate) fn auto_target_affixes_from_sensitivities(
+    norm_slot: &str,
+    sensitivities: &[StatSensitivity],
+    base_stats: &HashMap<String, f64>,
+    live_skills: &[LiveSkill],
+) -> Vec<String> {
+    if sensitivities.is_empty() {
+        return Vec::new();
+    }
+
+    let mut targets: Vec<String> = Vec::with_capacity(4);
+    let mut push_unique = |label: &str| {
+        if targets.len() < 4 && !targets.iter().any(|t| t == label) {
+            targets.push(label.to_string());
+        }
+    };
+
+    let sens_map: HashMap<&str, &StatSensitivity> = sensitivities
+        .iter()
+        .map(|s| (s.key.as_str(), s))
+        .collect();
+    let dps_of = |k: &str| sens_map.get(k).map(|s| s.dps_pct).unwrap_or(0.0);
+    let ehp_of = |k: &str| {
+        sens_map
+            .get(k)
+            .map(|s| s.ehp_pct + s.max_hit_pct * 0.65)
+            .unwrap_or(0.0)
+    };
+
+    let any_ele_uncapped = ["FireResist", "ColdResist", "LightningResist"]
+        .iter()
+        .zip(["FireResistMax", "ColdResistMax", "LightningResistMax"])
+        .any(|(rk, ck)| {
+            base_stats
+                .get(*rk)
+                .is_some_and(|&v| v < base_stats.get(ck).copied().filter(|&c| c > 0.0).unwrap_or(75.0))
+        });
+
+    let mut off_ranked: Vec<(&str, f64)> = [
+        ("+Skill Levels", dps_of("all_lvls")),
+        ("Physical Damage", dps_of("phys_dmg")),
+        ("Elemental Damage", dps_of("ele_dmg")),
+        ("Spell Damage", dps_of("spell_dmg")),
+        ("Minion Damage", dps_of("minion_dmg")),
+        ("Attack Speed", dps_of("atk_spd")),
+        ("Cast Speed", dps_of("cast_spd")),
+        ("Critical Chance", dps_of("crit")),
+        ("Critical Damage", dps_of("crit_dmg")),
+        ("Damage over Time", dps_of("dot_dmg")),
+    ]
+    .into_iter()
+    .filter(|(_, v)| *v >= 0.8)
+    .collect();
+    off_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut def_ranked: Vec<(&str, f64)> = [
+        ("Elemental Resistances", ehp_of("ele_res") + if any_ele_uncapped { 5.0 } else { 0.0 }),
+        ("Maximum Life", ehp_of("life")),
+        ("Energy Shield", ehp_of("es")),
+        ("Block Chance", ehp_of("block")),
+        ("Armour", ehp_of("armour")),
+        ("Armour applies to Ele", ehp_of("armour_ele")),
+        ("Evasion", ehp_of("evasion")),
+        ("Chaos Resistance", ehp_of("chaos_res")),
+    ]
+    .into_iter()
+    .filter(|(_, v)| *v >= 1.0)
+    .collect();
+    def_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let uses_shield_wall = live_skills
+        .iter()
+        .any(|s| s.has_type("Wall") && s.has_type("ShieldSkill"));
+
+    match norm_slot {
+        "Weapon 1" => {
+            for (lbl, _) in &off_ranked {
+                push_unique(lbl);
+            }
+            if dps_of("minion_dmg") >= 1.0 {
+                push_unique("Spirit");
+            }
+        }
+        "Weapon 2" => {
+            if uses_shield_wall {
+                push_unique("Armour");
+                push_unique("Block Chance");
+            }
+            if ehp_of("block") >= 1.0 {
+                push_unique("Block Chance");
+            }
+            if dps_of("spell_dmg") >= 1.0 || dps_of("cast_spd") >= 1.0 {
+                for (lbl, _) in off_ranked.iter().take(2) {
+                    push_unique(lbl);
+                }
+            }
+            for (lbl, _) in &def_ranked {
+                push_unique(lbl);
+            }
+        }
+        "Boots" => {
+            push_unique("Movement Speed");
+            for (lbl, _) in &def_ranked {
+                push_unique(lbl);
+            }
+        }
+        "Body Armour" | "Helmet" | "Belt" => {
+            if norm_slot == "Body Armour" && base_stats.get("SpiritUnreserved").is_some_and(|&u| u < 30.0) {
+                push_unique("Spirit");
+            }
+            if norm_slot == "Helmet" && dps_of("minion_dmg") >= 1.0 {
+                push_unique("+Skill Levels");
+            }
+            for (lbl, _) in &def_ranked {
+                push_unique(lbl);
+            }
+        }
+        "Gloves" => {
+            for (lbl, _) in off_ranked.iter().filter(|(l, _)| {
+                matches!(
+                    *l,
+                    "+Skill Levels" | "Attack Speed" | "Physical Damage" | "Elemental Damage" | "Critical Damage"
+                )
+            }).take(2) {
+                push_unique(lbl);
+            }
+            for (lbl, _) in &def_ranked {
+                push_unique(lbl);
+            }
+        }
+        "Amulet" => {
+            if dps_of("all_lvls") >= 1.0 {
+                push_unique("+Skill Levels");
+            }
+            if base_stats.get("SpiritUnreserved").is_some_and(|&u| u < 30.0)
+                || dps_of("minion_dmg") >= 1.0
+            {
+                push_unique("Spirit");
+            }
+            for (lbl, _) in def_ranked.iter().take(2) {
+                push_unique(lbl);
+            }
+            for (lbl, _) in &off_ranked {
+                push_unique(lbl);
+            }
+        }
+        "Ring" => {
+            if any_ele_uncapped {
+                push_unique("Elemental Resistances");
+            }
+            for (lbl, _) in off_ranked.iter().filter(|(l, _)| {
+                matches!(
+                    *l,
+                    "Physical Damage" | "Elemental Damage" | "Cast Speed" | "Attack Speed"
+                )
+            }).take(1) {
+                push_unique(lbl);
+            }
+            for (lbl, _) in &def_ranked {
+                push_unique(lbl);
+            }
+        }
+        _ => {
+            for (lbl, _) in off_ranked.iter().take(2) {
+                push_unique(lbl);
+            }
+            for (lbl, _) in def_ranked.iter().take(2) {
+                push_unique(lbl);
+            }
+        }
+    }
+
+    targets
+}
+
+// =============================================================================
 // Internal Helpers
 // =============================================================================
 
@@ -2615,6 +5129,9 @@ pub fn human_affix_label(key: &str) -> &'static str {
     match key {
         "pdps" => "Physical DPS",
         "edps" => "Elemental DPS",
+        "phys_dmg" => "Physical Damage",
+        "ele_dmg" => "Elemental Damage",
+        "dot_dmg" => "Damage over Time",
         "melee_lvls" => "+Melee Skill Levels",
         "spell_lvls" => "+Spell Skill Levels",
         "proj_lvls" => "+Projectile Skill Levels",
@@ -2711,6 +5228,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: true,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Herald of Blood".into(),
@@ -2718,6 +5236,7 @@ mod tests {
                     enabled: true,
                     weapon_set: None,
                     is_main: false,
+                    ..Default::default()
                 },
             ],
             equipped_uniques: vec!["Headhunter".into()],
@@ -2725,6 +5244,7 @@ mod tests {
             weapon_set1_types: vec!["Two Hand Sword".into()],
             weapon_set2_types: vec![], // Missing Set 2 Greentusk + Engage!
             base_stats: stats,
+            ..Default::default()
         };
 
         let rep = atlas.detect_build_archetype(&input);
@@ -2770,6 +5290,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: true,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Herald of Plague".into(),
@@ -2777,6 +5298,7 @@ mod tests {
                     enabled: true,
                     weapon_set: None,
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Archon of Chayula".into(),
@@ -2784,6 +5306,7 @@ mod tests {
                     enabled: true,
                     weapon_set: None,
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Toxic Growth".into(),
@@ -2791,6 +5314,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(2),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Despair".into(),
@@ -2798,6 +5322,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(2),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Ghost Dance".into(),
@@ -2805,6 +5330,7 @@ mod tests {
                     enabled: true,
                     weapon_set: None,
                     is_main: false,
+                    ..Default::default()
                 },
             ],
             equipped_uniques: vec!["Voltaxic Rift".into()],
@@ -2812,6 +5338,7 @@ mod tests {
             weapon_set1_types: vec!["Bow".into()],
             weapon_set2_types: vec!["Bow".into()],
             base_stats: stats,
+            ..Default::default()
         };
 
         let rep = atlas.detect_build_archetype(&input);
@@ -2842,6 +5369,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: true,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Fortifying Cry".into(),
@@ -2849,6 +5377,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Infernal Cry".into(),
@@ -2856,6 +5385,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Sunder".into(),
@@ -2863,6 +5393,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Leap Slam".into(),
@@ -2870,6 +5401,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Shield Charge".into(),
@@ -2877,6 +5409,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "War Banner".into(),
@@ -2884,6 +5417,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Herald of Ash".into(),
@@ -2891,6 +5425,7 @@ mod tests {
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
             ],
             allocated_keystones: vec!["Resolute Technique".into()],
@@ -2953,6 +5488,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: true,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Infernal Cry".into(),
@@ -2960,6 +5496,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Shield Charge".into(),
@@ -2967,6 +5504,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Herald of Ash".into(),
@@ -2974,6 +5512,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Shockwave Totem".into(),
@@ -2981,6 +5520,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Boneshatter".into(),
@@ -2988,6 +5528,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
             ],
             weapon_set1_types: vec!["One Hand Mace".into(), "Shield".into()],
@@ -3165,6 +5706,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: true,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Spectre: Vaal Guard".into(),
@@ -3172,6 +5714,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Flame Wall".into(),
@@ -3179,6 +5722,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Raging Spirits".into(),
@@ -3186,6 +5730,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: None,
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Summon Infernal Hound".into(),
@@ -3193,6 +5738,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: None,
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Pain Offering".into(),
@@ -3200,6 +5746,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(2),
                     is_main: false,
+                    ..Default::default()
                 },
             ],
             equipped_uniques: vec!["Trenchtimbre".into()],
@@ -3229,6 +5776,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: true,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Archmage".into(),
@@ -3236,6 +5784,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: None,
                     is_main: false,
+                    ..Default::default()
                 },
                 EquippedSkillGroup {
                     active_skill: "Orb of Storms".into(),
@@ -3243,6 +5792,7 @@ Item Level: 82
                     enabled: true,
                     weapon_set: Some(1),
                     is_main: false,
+                    ..Default::default()
                 },
             ],
             equipped_uniques: vec!["Dream Fragments".into()],
@@ -3250,6 +5800,7 @@ Item Level: 82
             weapon_set1_types: vec!["Wand".into(), "Focus".into()],
             weapon_set2_types: vec![],
             base_stats: sw_stats,
+            ..Default::default()
         };
         let sw_rep = atlas.detect_build_archetype(&sw_input);
         assert_eq!(sw_rep.primary.as_ref().unwrap().id, "spark_arc_comet_stormweaver");
@@ -3467,6 +6018,12 @@ Adds 14(12-16) to 28(24-31) Fire Damage to Attacks
             class_name: "Monk".into(),
             ascendancy: "Acolyte of Chayula".into(),
             level: 90,
+            skill_groups: vec![EquippedSkillGroup {
+                active_skill: "Poisonburst Arrow".into(),
+                enabled: true,
+                is_main: true,
+                ..Default::default()
+            }],
             weapon_set1_types: vec!["Bow".into()],
             ..Default::default()
         };
@@ -3496,5 +6053,466 @@ Energy Shield: 200
 +40% to Cold Resistance"#;
         let demand = mini_atlas.match_clipboard_item(boots);
         assert!(demand.features.meta_demand_share.is_finite());
+    }
+
+    #[test]
+    fn homebrew_unlisted_warbringer_does_not_hallucinate_shield_wall_and_gets_live_analysis() {
+        let atlas = BuildArchetypeAtlas::embedded();
+
+        // 1. Legacy static input with ONLY Warbringer ascendancy & unlisted skills (0 matched atlas skills/uniques)
+        let static_homebrew = BuildDetectionInput {
+            class_name: "Warrior".into(),
+            ascendancy: "Warbringer".into(),
+            level: 80,
+            skill_groups: vec![
+                EquippedSkillGroup {
+                    active_skill: "Rolling Slam".into(),
+                    enabled: true,
+                    is_main: true,
+                    socket_group_index: 1,
+                    ..Default::default()
+                },
+                EquippedSkillGroup {
+                    active_skill: "Seismic Cry".into(),
+                    enabled: true,
+                    socket_group_index: 2,
+                    ..Default::default()
+                },
+            ],
+            weapon_set1_types: vec!["Two Hand Mace".into()],
+            ..Default::default()
+        };
+        let static_rep = atlas.detect_build_archetype(&static_homebrew);
+        assert!(
+            static_rep.primary.is_none(),
+            "Ascendancy-only homebrew build must NOT hallucinate an atlas archetype, got {:?}",
+            static_rep.primary
+        );
+        assert!(static_rep.candidates.is_empty());
+
+        // 2. Live PoB 2 input for the SAME homebrew Warbringer build: zero atlas hallucination,
+        //    real tag-derived combos (Warcry Empower + Phys Curse alignment), and live sensitivity priorities!
+        let mut base_stats = HashMap::new();
+        base_stats.insert("Life".into(), 2900.0);
+        base_stats.insert("Armour".into(), 12000.0);
+        base_stats.insert("FireResist".into(), 75.0);
+        base_stats.insert("ColdResist".into(), 75.0);
+        base_stats.insert("LightningResist".into(), 58.0);
+        base_stats.insert("ChaosResist".into(), -20.0);
+
+        let live_homebrew = BuildDetectionInput {
+            class_name: "Warrior".into(),
+            ascendancy: "Warbringer".into(),
+            level: 80,
+            weapon_set1_types: vec!["Two Hand Mace".into()],
+            base_stats,
+            live_skills: vec![
+                LiveSkill {
+                    name: "Rolling Slam".into(),
+                    socket_group_index: 1,
+                    weapon_set: 1,
+                    is_main: true,
+                    include_in_full_dps: true,
+                    full_dps_count: 1.0,
+                    skill_types: vec!["Slam".into(), "Attack".into(), "Area".into(), "Melee".into(), "Physical".into()],
+                    dps: 65000.0,
+                    average_damage: 45000.0,
+                    damage_shares: DamageShares { phys: 1.0, ..Default::default() },
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Seismic Cry".into(),
+                    socket_group_index: 2,
+                    weapon_set: 0,
+                    skill_types: vec!["Warcry".into(), "EmpowersOtherSkill".into(), "Area".into()],
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Vulnerability".into(),
+                    socket_group_index: 3,
+                    weapon_set: 0,
+                    skill_types: vec!["Hex".into(), "AppliesCurse".into(), "Physical".into()],
+                    ..Default::default()
+                },
+            ],
+            stat_sensitivities: vec![
+                StatSensitivity { key: "all_lvls".into(), label: "+1 All Skill Levels".into(), unit: "+1 Level of All Skills".into(), dps_pct: 14.5, ehp_pct: 0.0, max_hit_pct: 0.0 },
+                StatSensitivity { key: "phys_dmg".into(), label: "+40% Phys Damage".into(), unit: "+40% Phys Damage".into(), dps_pct: 12.2, ehp_pct: 0.0, max_hit_pct: 0.0 },
+                StatSensitivity { key: "atk_spd".into(), label: "+15% Attack Speed".into(), unit: "+15% Attack Speed".into(), dps_pct: 9.8, ehp_pct: 0.0, max_hit_pct: 0.0 },
+                StatSensitivity { key: "ele_res".into(), label: "+25% Ele Res".into(), unit: "+25% Ele Res".into(), dps_pct: 0.0, ehp_pct: 19.4, max_hit_pct: 0.0 },
+                StatSensitivity { key: "life".into(), label: "+100 Max Life".into(), unit: "+100 max Life".into(), dps_pct: 0.0, ehp_pct: 4.8, max_hit_pct: 4.8 },
+            ],
+            ..Default::default()
+        };
+
+        let live_rep = atlas.detect_build_archetype(&live_homebrew);
+        assert!(
+            live_rep.candidates.is_empty(),
+            "Homebrew Warbringer must not match Shield Wall Warbringer in candidates, got {:?}",
+            live_rep.candidates
+        );
+        let prim = live_rep.primary.as_ref().expect("live build primary synthesized");
+        assert_eq!(prim.id, "live_build");
+        assert!(prim.name.contains("Rolling Slam"));
+        assert!(!prim.name.contains("Shield Wall"));
+
+        assert!(
+            live_rep.combos.iter().any(|c| c.state == ComboState::Active && c.name.contains("Seismic Cry") && c.name.contains("Rolling Slam")),
+            "expected Warcry Empower combo discovered from tags, got {:?}",
+            live_rep.combos
+        );
+        assert!(
+            live_rep.combos.iter().any(|c| c.state == ComboState::Active && c.name.contains("Vulnerability") && c.mechanics.contains("100% Physical")),
+            "expected Vulnerability curse match combo, got {:?}",
+            live_rep.combos
+        );
+        assert!(
+            live_rep.single_target_tips.iter().any(|t| t.title.contains("+1 All Skill Levels") && t.title.contains("+14.5%")),
+            "expected live sensitivity DPS scaler tip, got {:?}",
+            live_rep.single_target_tips
+        );
+        assert!(
+            live_rep.defense_sustain_tips.iter().any(|t| t.title.contains("Lightning Resistance")),
+            "expected uncapped Lightning Res tip"
+        );
+        assert!(
+            live_rep.defense_sustain_tips.iter().any(|t| t.title.contains("+25% Ele Res")),
+            "expected live defensive sensitivity scaler"
+        );
+    }
+
+    #[test]
+    fn shield_wall_fortifying_infernal_sunder_banner_discovered_purely_from_pob2_tags() {
+        // Use an EMPTY atlas (zero JSON archetypes!) to prove 100% zero-JSON mechanic discovery!
+        let empty_atlas = BuildArchetypeAtlas {
+            schema_version: 1,
+            patch: "1.0".into(),
+            league: "Test".into(),
+            snapshot_date: "2026-12-24".into(),
+            total_ladder_chars: 0,
+            archetypes: Vec::new(),
+        };
+
+        let input = BuildDetectionInput {
+            class_name: "Warrior".into(),
+            ascendancy: "Warbringer".into(),
+            level: 85,
+            allocated_keystones: vec!["Anvil's Weight".into()],
+            weapon_set1_types: vec!["One Hand Mace".into(), "Shield".into()],
+            live_skills: vec![
+                LiveSkill {
+                    name: "Shield Wall".into(),
+                    socket_group_index: 1,
+                    weapon_set: 1,
+                    is_main: true,
+                    include_in_full_dps: true,
+                    full_dps_count: 3.0,
+                    skill_types: vec!["Wall".into(), "Attack".into(), "Area".into(), "Melee".into(), "Duration".into(), "ShieldSkill".into(), "Physical".into()],
+                    armour_break: 420.0,
+                    dps: 120000.0,
+                    average_damage: 45000.0,
+                    damage_shares: DamageShares { phys: 0.80, fire: 0.20, ..Default::default() },
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Fortifying Cry".into(),
+                    socket_group_index: 2,
+                    weapon_set: 1,
+                    skill_types: vec!["Warcry".into(), "EmpowersOtherSkill".into(), "Area".into(), "Physical".into()],
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Infernal Cry".into(),
+                    socket_group_index: 3,
+                    weapon_set: 1,
+                    skill_types: vec!["Warcry".into(), "EmpowersOtherSkill".into(), "Area".into(), "Fire".into()],
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Sunder".into(),
+                    socket_group_index: 4,
+                    weapon_set: 1,
+                    skill_types: vec!["Slam".into(), "Attack".into(), "Area".into(), "Melee".into(), "ConsumesFullyBrokenArmour".into(), "Physical".into()],
+                    dps: 85000.0,
+                    damage_shares: DamageShares { phys: 1.0, ..Default::default() },
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "War Banner".into(),
+                    socket_group_index: 5,
+                    weapon_set: 1,
+                    skill_types: vec!["Banner".into(), "Area".into(), "Duration".into(), "Buff".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let rep = empty_atlas.analyze_live_build(&input);
+        assert!(
+            rep.combos.iter().any(|c| c.state == ComboState::Active && c.matched_setup.contains(&"Shield Wall".to_string()) && c.matched_payoff.contains(&"Fortifying Cry".to_string())),
+            "expected Wall -> Fortifying Cry / Infernal Cry shatter combo, got {:?}",
+            rep.combos
+        );
+        assert!(
+            rep.combos.iter().any(|c| c.state == ComboState::Active && c.matched_setup.contains(&"Shield Wall".to_string()) && c.matched_payoff.contains(&"Sunder".to_string()) && c.name.contains("Armour Break")),
+            "expected Armour Break -> Sunder combo, got {:?}",
+            rep.combos
+        );
+        assert!(
+            rep.combos.iter().any(|c| c.state == ComboState::Active && c.matched_setup.contains(&"Fortifying Cry".to_string()) && c.matched_setup.contains(&"Infernal Cry".to_string()) && c.name.contains("Warcry Empower")),
+            "expected Warcry Empower combo, got {:?}",
+            rep.combos
+        );
+        assert!(
+            rep.combos.iter().any(|c| c.state == ComboState::Active && c.matched_setup.contains(&"War Banner".to_string()) && c.name.contains("Banner")),
+            "expected War Banner combo, got {:?}",
+            rep.combos
+        );
+    }
+
+    #[test]
+    fn unlinked_cast_on_critical_comet_is_flagged_partial_and_linked_is_active() {
+        let atlas = BuildArchetypeAtlas::embedded();
+
+        // 1. Live mode: Cast on Critical in group 2, Comet in group 3 (UNLINKED!)
+        let unlinked_live = BuildDetectionInput {
+            class_name: "Monk".into(),
+            ascendancy: "Invoker".into(),
+            level: 88,
+            live_skills: vec![
+                LiveSkill {
+                    name: "Ice Strike".into(),
+                    socket_group_index: 1,
+                    is_main: true,
+                    skill_types: vec!["Attack".into(), "Melee".into(), "Cold".into()],
+                    dps: 95000.0,
+                    freeze_buildup: 45.0,
+                    damage_shares: DamageShares { cold: 0.85, phys: 0.15, ..Default::default() },
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Cast on Critical".into(),
+                    socket_group_index: 2,
+                    skill_types: vec!["Meta".into(), "Triggers".into(), "Persistent".into()],
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Comet".into(),
+                    socket_group_index: 3, // DIFFERENT socket group!
+                    triggered_by: None,
+                    skill_types: vec!["Spell".into(), "Area".into(), "Cold".into()],
+                    dps: 40000.0,
+                    damage_shares: DamageShares { cold: 1.0, ..Default::default() },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rep_unlinked = atlas.analyze_live_build(&unlinked_live);
+        let trig_unlinked = rep_unlinked
+            .combos
+            .iter()
+            .find(|c| c.name.contains("Cast on Critical"))
+            .expect("should emit trigger combo status");
+        assert_eq!(
+            trig_unlinked.state,
+            ComboState::Partial,
+            "unlinked Cast on Critical + Comet must NEVER be Active, got {trig_unlinked:?}"
+        );
+        assert!(
+            trig_unlinked.mechanics.contains("NO linked triggered skill"),
+            "mechanics should explain unlinked socket group: {}",
+            trig_unlinked.mechanics
+        );
+        assert!(
+            rep_unlinked
+                .single_target_tips
+                .iter()
+                .any(|t| t.kind == "combo_gap" && t.title.contains("Unlinked")),
+            "should emit high-severity unlinked trigger tip"
+        );
+
+        // 2. Live mode: Cast on Critical and Comet in the SAME socket group (group 2) -> Active!
+        let mut linked_live = unlinked_live;
+        linked_live.live_skills[2].socket_group_index = 2;
+        linked_live.live_skills[2].triggered_by = Some("Cast on Critical".into());
+        linked_live.live_skills[2].skill_types.push("Triggered".into());
+        let rep_linked = atlas.analyze_live_build(&linked_live);
+        let trig_linked = rep_linked
+            .combos
+            .iter()
+            .find(|c| c.name.contains("Cast on Critical"))
+            .expect("should emit linked trigger combo");
+        assert_eq!(trig_linked.state, ComboState::Active);
+        assert!(trig_linked.matched_payoff.contains(&"Comet".to_string()));
+
+        // 3. Static atlas link-aware check: unlinked CoC (group 2) + Comet (group 3) must NOT be Active
+        let unlinked_static = BuildDetectionInput {
+            class_name: "Monk".into(),
+            ascendancy: "Invoker".into(),
+            level: 88,
+            skill_groups: vec![
+                EquippedSkillGroup {
+                    active_skill: "Ice Strike".into(),
+                    is_main: true,
+                    enabled: true,
+                    socket_group_index: 1,
+                    ..Default::default()
+                },
+                EquippedSkillGroup {
+                    active_skill: "Cast on Critical".into(),
+                    enabled: true,
+                    socket_group_index: 2,
+                    ..Default::default()
+                },
+                EquippedSkillGroup {
+                    active_skill: "Comet".into(),
+                    enabled: true,
+                    socket_group_index: 3,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let static_rep = atlas.detect_build_archetype(&unlinked_static);
+        let coc_combo = static_rep
+            .combos
+            .iter()
+            .find(|c| c.name.contains("CoC"))
+            .expect("Invoker atlas has CoC combo");
+        assert_eq!(
+            coc_combo.state,
+            ComboState::Partial,
+            "static atlas must flag unlinked CoC + Comet as Partial, got {coc_combo:?}"
+        );
+    }
+
+    #[test]
+    fn requires_charges_without_generator_and_mismatched_curse_flag_real_gaps() {
+        let atlas = BuildArchetypeAtlas::embedded();
+        let input = BuildDetectionInput {
+            class_name: "Monk".into(),
+            ascendancy: "Invoker".into(),
+            level: 82,
+            live_skills: vec![
+                LiveSkill {
+                    name: "Flicker Strike".into(),
+                    socket_group_index: 1,
+                    is_main: true,
+                    skill_types: vec![
+                        "Attack".into(),
+                        "Melee".into(),
+                        "RequiresCharges".into(),
+                        "SkillConsumesPowerChargesOnUse".into(),
+                        "Physical".into(),
+                    ],
+                    dps: 140000.0,
+                    damage_shares: DamageShares { phys: 1.0, ..Default::default() },
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Conductivity".into(),
+                    socket_group_index: 2,
+                    skill_types: vec!["Hex".into(), "AppliesCurse".into(), "Lightning".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let rep = atlas.analyze_live_build(&input);
+        let ch_combo = rep
+            .combos
+            .iter()
+            .find(|c| c.name.contains("Charge Loop"))
+            .expect("should flag RequiresCharges gap");
+        assert_eq!(ch_combo.state, ComboState::Partial);
+        assert!(ch_combo.matched_setup.is_empty());
+        assert!(!ch_combo.missing_setup.is_empty());
+        assert!(
+            rep.single_target_tips
+                .iter()
+                .any(|t| t.severity == "high" && t.title.contains("requires charges"))
+        );
+
+        let curse_combo = rep
+            .combos
+            .iter()
+            .find(|c| c.name.contains("Mismatched Curse"))
+            .expect("should flag Conductivity on 100% Physical build");
+        assert_eq!(curse_combo.state, ComboState::Partial);
+        assert!(curse_combo.mechanics.contains("Vulnerability"));
+    }
+
+    #[test]
+    fn buckler_and_greentusk_weapon_matching_and_auto_sensitivity_targets_work() {
+        let uniques = normalize_set(&["Greentusk".to_string()]);
+        assert!(weapon_token_matches("greentusk", &["Two Hand Sword"], &uniques));
+        assert!(weapon_token_matches("buckler", &["Painted Buckler"], &HashSet::new()));
+        assert!(!weapon_token_matches("bow", &["Crossbow"], &HashSet::new()));
+        assert!(!weapon_token_matches("staff", &["Quarterstaff"], &HashSet::new()));
+
+        let sens = vec![
+            StatSensitivity { key: "all_lvls".into(), label: "+1 All Skill Levels".into(), unit: "+1 Level of All Skills".into(), dps_pct: 16.7, ehp_pct: 0.0, max_hit_pct: 0.0 },
+            StatSensitivity { key: "phys_dmg".into(), label: "+40% Phys Damage".into(), unit: "+40% Phys Damage".into(), dps_pct: 18.4, ehp_pct: 0.0, max_hit_pct: 0.0 },
+            StatSensitivity { key: "atk_spd".into(), label: "+15% Attack Speed".into(), unit: "+15% Attack Speed".into(), dps_pct: 11.1, ehp_pct: 0.0, max_hit_pct: 0.0 },
+            StatSensitivity { key: "ele_res".into(), label: "+25% Ele Res".into(), unit: "+25% Ele Res".into(), dps_pct: 0.0, ehp_pct: 26.1, max_hit_pct: 0.0 },
+            StatSensitivity { key: "block".into(), label: "+10% Block Chance".into(), unit: "+10% Block Chance".into(), dps_pct: 0.0, ehp_pct: 15.6, max_hit_pct: 0.0 },
+            StatSensitivity { key: "life".into(), label: "+100 Max Life".into(), unit: "+100 max Life".into(), dps_pct: 0.0, ehp_pct: 10.8, max_hit_pct: 10.8 },
+        ];
+        let mut stats = HashMap::new();
+        stats.insert("FireResist".into(), 41.0);
+        stats.insert("FireResistMax".into(), 75.0);
+
+        let wep_targets = auto_target_affixes_from_sensitivities("Weapon 1", &sens, &stats, &[]);
+        assert_eq!(wep_targets[0], "Physical Damage");
+        assert!(wep_targets.contains(&"+Skill Levels".to_string()));
+        assert!(wep_targets.contains(&"Attack Speed".to_string()));
+
+        let boot_targets = auto_target_affixes_from_sensitivities("Boots", &sens, &stats, &[]);
+        assert_eq!(boot_targets[0], "Movement Speed");
+        assert!(boot_targets.contains(&"Elemental Resistances".to_string()));
+        assert!(boot_targets.contains(&"Maximum Life".to_string()));
+    }
+
+    #[test]
+    fn standalone_traps_and_self_enabling_ailment_supports_do_not_emit_false_warnings() {
+        let atlas = BuildArchetypeAtlas::embedded();
+        let input = BuildDetectionInput {
+            class_name: "Ranger".into(),
+            ascendancy: "Deadeye".into(),
+            level: 82,
+            live_skills: vec![
+                LiveSkill {
+                    name: "Lightning Arrow".into(),
+                    socket_group_index: 1,
+                    is_main: true,
+                    skill_types: vec!["Attack".into(), "Projectile".into(), "Lightning".into()],
+                    linked_supports: vec!["Innervate".into()],
+                    shock_chance: 35.0,
+                    dps: 85_000.0,
+                    damage_shares: DamageShares { lightning: 0.9, phys: 0.1, ..Default::default() },
+                    ..Default::default()
+                },
+                LiveSkill {
+                    name: "Shrapnel Trap".into(),
+                    socket_group_index: 2,
+                    skill_types: vec!["Trap".into(), "TriggersOtherSkill".into(), "Triggers".into()],
+                    dps: 12_000.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rep = atlas.analyze_live_build(&input);
+        assert!(
+            !rep.combos.iter().any(|c| c.name.contains("Unlinked Meta")),
+            "standalone Traps with TriggersOtherSkill must NOT trigger Unlinked Meta warning"
+        );
+        assert!(
+            !rep.combos.iter().any(|c| c.state == ComboState::Partial && c.name.contains("Shock")),
+            "1-button Lightning Arrow + Innervate inflicts Shock itself and must NOT flag Partial"
+        );
     }
 }
