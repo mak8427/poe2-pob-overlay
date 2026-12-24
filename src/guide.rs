@@ -630,8 +630,13 @@ fn try_load_cached_or_local_guide_in(base_cache_dir: &Path, source: &str) -> Opt
         return None;
     }
 
-    // 1. Local file (.xml / .build)
+    // 1. Local file (.xml / .build) or directory of .build stages
     let local_path = expand_tilde(src);
+    if !src.contains("://") && local_path.is_dir() {
+        return parse_poe2_build_dir(&local_path, src)
+            .ok()
+            .map(FetchedGuide::Parsed);
+    }
     if !src.contains("://")
         && let Ok(Some(raw)) = read_local_guide_file(&local_path)
     {
@@ -684,8 +689,11 @@ where
         return Err(anyhow!("empty guide source"));
     }
 
-    // Check local files first (no HTTP caching needed; expands leading ~/, rejects special files & >20 MiB)
+    // Check local files/directories first (no HTTP caching needed; expands leading ~/, rejects special files & >20 MiB)
     let local_path = expand_tilde(src);
+    if !src.contains("://") && local_path.is_dir() {
+        return Ok(FetchedGuide::Parsed(parse_poe2_build_dir(&local_path, src)?));
+    }
     if !src.contains("://")
         && let Some(raw) = read_local_guide_file(&local_path)?
     {
@@ -1585,20 +1593,189 @@ fn fetch_maxroll_guide(parsed_url: &ParsedAllowedUrl, orig_url: &str) -> Result<
     })
 }
 
-fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
+fn load_pob_tree_string_ids() -> HashMap<String, i64> {
+    let mut map = HashMap::new();
+    let tree_root = crate::config::AppConfig::load_or_create()
+        .0
+        .resolve_pob_dir()
+        .join("TreeData");
+    let Ok(entries) = fs::read_dir(&tree_root) else {
+        return map;
+    };
+
+    let mut best: Option<((u32, u32), PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let tree_json = path.join("tree.json");
+        if !tree_json.is_file() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().to_string();
+        let mut parts = dir_name.split(['_', '.']);
+        let maj = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let min = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let ver = (maj, min);
+        if best.as_ref().is_none_or(|(bv, _)| ver >= *bv) {
+            best = Some((ver, tree_json));
+        }
+    }
+
+    let Some((_, tree_json)) = best else {
+        return map;
+    };
+    let Ok(raw) = fs::read_to_string(&tree_json) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    if let Some(nodes) = val.get("nodes").and_then(|v| v.as_object()) {
+        for (k, node) in nodes {
+            if let Some(sid) = node.get("stringId").and_then(|v| v.as_str()) {
+                let skill_id = node
+                    .get("skill")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| k.parse::<i64>().ok());
+                if let Some(id) = skill_id {
+                    map.insert(sid.to_lowercase(), id);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn normalize_poe2_build_slot(slot: &str) -> Option<String> {
+    let norm = match slot {
+        "Helm" | "Helm1" | "Helmet" => "Helmet",
+        "BodyArmour" | "BodyArmour1" | "Body Armour" => "Body Armour",
+        "Weapon" | "Weapon1" | "Weapon 1" => "Weapon 1",
+        "Weapon2" | "Weapon 2" | "Offhand" | "Offhand1" | "Offhand2" => "Weapon 2",
+        "Ring" | "Ring1" | "Ring2" | "Ring 1" | "Ring 2" => "Ring",
+        "Amulet" | "Amulet1" => "Amulet",
+        "Belt" | "Belt1" => "Belt",
+        "Gloves" | "Gloves1" => "Gloves",
+        "Boots" | "Boots1" => "Boots",
+        _ => return None,
+    };
+    Some(norm.to_string())
+}
+
+fn strip_numbered_prefix(line: &str) -> &str {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && matches!(bytes[i], b'.' | b')' | b':') {
+        return trimmed[i + 1..].trim();
+    }
+    trimmed.trim_start_matches(['-', '*', '•']).trim()
+}
+
+fn extract_poe2_build_slot_affixes(val: &Value) -> HashMap<String, Vec<String>> {
+    let mut slot_affixes: HashMap<String, Vec<String>> = HashMap::new();
+    let Some(slots) = val.get("inventory_slots").and_then(|v| v.as_array()) else {
+        return slot_affixes;
+    };
+    for slot in slots {
+        let Some(inv_id) = slot.get("inventory_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(norm_slot) = normalize_poe2_build_slot(inv_id) else {
+            continue;
+        };
+        let Some(text) = slot.get("additional_text").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let entry = slot_affixes.entry(norm_slot).or_default();
+        for raw_line in text.lines() {
+            let clean = strip_numbered_prefix(raw_line);
+            for human in humanize_pob_mod_lines(clean) {
+                if !entry.iter().any(|x| x == human) {
+                    entry.push(human.to_string());
+                }
+            }
+        }
+    }
+    slot_affixes
+}
+
+fn poe2_build_stage_rank_and_levels(name: &str) -> (u8, i64, i64) {
+    let low = name.to_lowercase();
+    if low.contains("act 1") || low.contains("act1") {
+        (1, 1, 15)
+    } else if low.contains("act 2") || low.contains("act2") {
+        (2, 16, 28)
+    } else if low.contains("act 3") || low.contains("act3") {
+        (3, 29, 42)
+    } else if low.contains("act 4") || low.contains("act4") {
+        (4, 43, 52)
+    } else if low.contains("act 5") || low.contains("act 6") || low.contains("cruel") {
+        (5, 53, 64)
+    } else if low.contains("early endgame") || low.contains("pre ") || low.contains("starter") {
+        (6, 65, 74)
+    } else if low.contains("swap") {
+        (7, 75, 82)
+    } else if low.contains("mid") {
+        (8, 83, 90)
+    } else if low.contains("high") || low.contains("pinnacle") || low.contains("uber") {
+        (9, 91, 100)
+    } else if low.contains("endgame") {
+        (8, 65, 100)
+    } else {
+        (50, 1, 100)
+    }
+}
+
+fn parse_poe2_build_stage_with_map(
+    raw: &str,
+    string_ids: &HashMap<String, i64>,
+    compact_stage_name: bool,
+) -> Result<(String, u8, ParsedGuideStage)> {
     let val: Value = serde_json::from_str(raw).context("invalid .build JSON")?;
-    let title = val
+    let full_name = val
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("PoE 2 Build File")
+        .trim()
         .to_string();
 
+    let stage_name = if compact_stage_name {
+        full_name
+            .split_once(" - ")
+            .map(|(left, _)| left.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| full_name.clone())
+    } else {
+        full_name.clone()
+    };
+
     let mut passive_order = Vec::new();
+    let mut seen_passives = HashSet::new();
     if let Some(arr) = val.get("passives").and_then(|v| v.as_array()) {
         for p in arr {
-            if let Some(id) = p.as_i64() {
-                passive_order.push(id);
-            } else if let Some(id) = p.get("hash").and_then(|v| v.as_i64()) {
+            let resolved = p
+                .as_i64()
+                .or_else(|| p.get("hash").and_then(|v| v.as_i64()))
+                .or_else(|| {
+                    p.get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|sid| string_ids.get(&sid.to_lowercase()).copied())
+                });
+            if let Some(id) = resolved
+                && seen_passives.insert(id)
+            {
                 passive_order.push(id);
             }
         }
@@ -1614,7 +1791,8 @@ fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
                 .unwrap_or("")
                 .to_string();
             let supports: Vec<String> = grp
-                .get("supports")
+                .get("support_skills")
+                .or_else(|| grp.get("supports"))
                 .and_then(|v| v.as_array())
                 .map(|a| {
                     a.iter()
@@ -1636,19 +1814,83 @@ fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
         }
     }
 
-    Ok(ParsedGuide {
-        title: title.clone(),
-        provider: "PoE2 .build".to_string(),
-        source_url: src.to_string(),
-        stages: vec![ParsedGuideStage {
-            name: title,
-            min_level: 1,
-            max_level: 100,
+    let slot_affixes = extract_poe2_build_slot_affixes(&val);
+    let (rank, min_level, max_level) = poe2_build_stage_rank_and_levels(&full_name);
+
+    Ok((
+        full_name,
+        rank,
+        ParsedGuideStage {
+            name: stage_name,
+            min_level,
+            max_level,
             passive_order,
             skill_groups,
-            slot_affixes: HashMap::new(),
+            slot_affixes,
             notes: Vec::new(),
-        }],
+        },
+    ))
+}
+
+fn parse_poe2_build_file(raw: &str, src: &str) -> Result<ParsedGuide> {
+    let string_ids = load_pob_tree_string_ids();
+    let (title, _, stage) = parse_poe2_build_stage_with_map(raw, &string_ids, false)?;
+    Ok(ParsedGuide {
+        title,
+        provider: "PoE2 .build".to_string(),
+        source_url: src.to_string(),
+        stages: vec![stage],
+    })
+}
+
+fn parse_poe2_build_dir(dir: &Path, src: &str) -> Result<ParsedGuide> {
+    let string_ids = load_pob_tree_string_ids();
+    let mut parsed_stages: Vec<(u8, usize, String, ParsedGuideStage)> = Vec::new();
+    let mut guide_title: Option<String> = None;
+
+    for entry in fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_build = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("build"));
+        if !is_build {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)?;
+        let (full_name, rank, stage) = parse_poe2_build_stage_with_map(&raw, &string_ids, true)?;
+        if guide_title.is_none()
+            && let Some((_, right)) = full_name.split_once(" - ")
+        {
+            let cleaned = right.trim();
+            if cleaned.len() >= 6 {
+                guide_title = Some(cleaned.to_string());
+            }
+        }
+        parsed_stages.push((rank, stage.passive_order.len(), full_name, stage));
+    }
+
+    if parsed_stages.is_empty() {
+        return Err(anyhow!("No .build files found in {}", dir.display()));
+    }
+
+    parsed_stages.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let stages: Vec<ParsedGuideStage> = parsed_stages.into_iter().map(|(_, _, _, s)| s).collect();
+    let title = guide_title.unwrap_or_else(|| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("PoE 2 Build Guide")
+            .to_string()
+    });
+
+    Ok(ParsedGuide {
+        title,
+        provider: "PoE2 .build".to_string(),
+        source_url: src.to_string(),
+        stages,
     })
 }
 
@@ -2236,6 +2478,16 @@ pub fn humanize_gem_id(raw: &str) -> String {
             out.push(' ');
         }
         out.push(ch);
+    }
+    for (word, roman) in [
+        (" Two", " II"),
+        (" Three", " III"),
+        (" Four", " IV"),
+        (" Five", " V"),
+    ] {
+        if let Some(prefix) = out.strip_suffix(word) {
+            return format!("{prefix}{roman}");
+        }
     }
     out
 }
