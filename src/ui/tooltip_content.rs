@@ -1576,6 +1576,44 @@ const GLOSSARY: &[GlossaryEntry] = &[
         note: Some("Toggle Opportunity Cost vs Owned = Free on the Wallet sub-tab to decide whether owned orbs count at their Alva resale price."),
         wiki: None,
     },
+
+    // ── Wave 3: Endgame Mapping Suite (Regex, Session Tracker, Tablets & Relics) ──
+    GlossaryEntry {
+        key: "stash_regex",
+        label: "PoE 2 Stash & Vendor Regex",
+        category: "waystone",
+        summary: "Compiles a native Path of Exile 2 search string (hard capped at **250 bytes**) that highlights safe Waystones, high-value Tablets, Sekhema Relics, or Town Vendor gear.",
+        in_practice: "Quoted exclusions like **\"!mum pl|penetrate\"** dim every item containing a brick modifier, while quoted OR groups like **\"pack size|quantity\"** highlight your target juice rolls. The compiler packs high-priority bricks first so you never overrun PoE 2's 250-character search box.",
+        note: Some("Click Copy Regex, then press Ctrl+F and Ctrl+V inside your Stash Tab or Town Vendor window in PoE 2."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Waystone"),
+    },
+    GlossaryEntry {
+        key: "map_session",
+        label: "Map Session & Div/hr Tracker",
+        category: "waystone",
+        summary: "Reads Path of Exile 2's local Client.txt log incrementally to measure map clear pace, hideout downtime, deaths, and passive Ctrl+C loot value per hour.",
+        in_practice: "Returning to your Hideout for up to **90 seconds** to dump loot pauses the active map timer and resumes the same run when you step back through the portal. Valued items copied with Ctrl+C (1 Exalt or higher) are added to session loot once with automatic duplicate filtering.",
+        note: Some("Pure local file reading — zero game memory access and zero external API logins."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "precursor_tablet",
+        label: "Precursor Tablet",
+        category: "waystone",
+        summary: "Endgame Atlas item slotted into Lost Towers to add Breach, Delirium, Ritual, Expedition, Irradiated, or Map Boss modifiers to surrounding maps.",
+        in_practice: "**Item Quantity**, **Mechanic Juice**, **Item Rarity**, **Pack Size**, and **Rare Monsters** scale every map inside Tower range (6–10 maps). Pairing two S/A-tier rolls on a high-reach Tablet beats rolling a single map alone.",
+        note: Some("Toss low C-tier filler Tablets into the [[reforge_3to1|Reforging Bench (3:1)]] for fresh rolls — never reforge Unique Tablets."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Precursor_Tablet"),
+    },
+    GlossaryEntry {
+        key: "sekhema_relic",
+        label: "Trial of the Sekhemas Relic",
+        category: "waystone",
+        summary: "Placed on the Relic Altar before starting a Trial of the Sekhemas to boost Honour defense, Merchant options, Boss damage, and Relic drops.",
+        in_practice: "Capping **Honour Resistance at 75%** is mandatory for smooth Floor 4 runs. After cap, prioritize **Merchant Choices**, **Bosses Take Increased Damage**, **Quantity of Relics**, and **Movement Speed**. Compact 1×2 Urns and 2×1 Seals fit more strong mods onto your Altar.",
+        note: Some("Combine unwanted Magic Relics 3:1 at the [[reforge_3to1|Reforging Bench]] to fish for dual S-tier rolls."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Relic"),
+    },
 ];
 
 /// Resolves a glossary key (including common aliases) to its canonical static key.
@@ -1641,6 +1679,10 @@ pub(crate) fn canonical_glossary_key(raw: &str) -> Option<&'static str> {
         "es_stun" | "ci_stun" | "freeze_threshold" => "ci_stun_freeze",
         "weight_provenance" | "craft_provenance" | "provenance" => "craft_weights_provenance",
         "wallet" | "crafting_wallet" => "craft_wallet",
+        "regex" | "maps_regex" | "vendor_regex" => "stash_regex",
+        "session_tracker" | "div_per_hour" | "maps_session" => "map_session",
+        "tablet" | "tablets" | "precursor_tablets" => "precursor_tablet",
+        "relic" | "relics" | "sekhema_relics" => "sekhema_relic",
         "other" => return None,
         s => s,
     };
@@ -4309,6 +4351,7 @@ pub(crate) fn explain_control(control_id: &str, detail: Option<&str>) -> RichToo
         )
         .keywords(&["build_guide"]),
         "tab_craft" => explain_craft_tab_button(),
+        "maps" => explain_maps_header_btn(false, "", 0.0, 0, 100.0),
         _ => RichTooltip::new(control_id, "control", detail.unwrap_or("HUD control.")),
     }
 }
@@ -5841,6 +5884,323 @@ pub(crate) fn explain_dump_queue_button(count: usize) -> RichTooltip {
     ])
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 7. WAVE 3 TOOLTIPS (MAPS REGEX, SESSION DIV/HR, PRECURSOR TABLETS & RELICS)
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub(crate) fn explain_maps_header_btn(
+    in_map: bool,
+    active_zone: &str,
+    div_per_hour: f64,
+    maps_completed: usize,
+    div_rate: f64,
+) -> RichTooltip {
+    let zone = active_zone.trim();
+    let mut tip = RichTooltip::new(
+        "Maps & Session Drawer",
+        "waystone",
+        "Opens the build-aware 250-char [[stash_regex|Stash & Vendor Regex]] builder, live [[map_session|Map Pace & Div/hr]] tracker, and [[precursor_tablet]] / [[sekhema_relic]] scanner.",
+    )
+    .badge(if in_map {
+        "● In Map"
+    } else if maps_completed > 0 {
+        "Session Active"
+    } else {
+        "Endgame Suite"
+    })
+    .keywords(&[
+        "stash_regex",
+        "map_session",
+        "precursor_tablet",
+        "sekhema_relic",
+    ]);
+
+    if in_map || maps_completed > 0 {
+        let rate_str = if div_per_hour.is_finite() && div_per_hour > 0.01 {
+            if div_per_hour >= 1.0 {
+                format!("{div_per_hour:.1} Div/hr")
+            } else {
+                let rate = if div_rate.is_finite() && div_rate > 1.0 {
+                    div_rate
+                } else {
+                    100.0
+                };
+                format!("{:.0} Ex/hr", div_per_hour * rate)
+            }
+        } else {
+            "0 Ex/hr".to_string()
+        };
+        let z_txt = if zone.is_empty() { "Hideout" } else { zone };
+        tip = tip.section(
+            "Current Session",
+            format!("Zone: **{z_txt}** · Maps completed: **{maps_completed}** · Pace: **{rate_str}**"),
+        );
+    }
+
+    tip.note("Zero text inputs — click chips to build your regex and paste directly into PoE 2's Ctrl+F box.")
+}
+
+pub(crate) fn explain_maps_regex_mode(mode: crate::maps::RegexMode) -> RichTooltip {
+    use crate::maps::RegexMode;
+    match mode {
+        RegexMode::Waystones => RichTooltip::new(
+            "Waystone Stash Regex",
+            "waystone",
+            "Builds a 250-char [[stash_regex]] that hides Waystones with your build's lethal brick mods and highlights high-juice Pack Size, Quantity, Rarity, and Rare Monster maps.",
+        )
+        .badge("Build-Seeded")
+        .section(
+            "Auto-Seeding",
+            "Reads your PoB 2 defenses (Armour, Evasion, ES/CI, Regen, Leech, Block, Overcap, Chaos Res) plus your config danger_mods to pre-select personal bricks.",
+        )
+        .note("Paste into your Waystone stash tab with Ctrl+F to roll a full quad tab in seconds.")
+        .wiki("https://www.poe2wiki.net/wiki/Waystone")
+        .keywords(&["stash_regex", "waystone", "resistance_cap"]),
+        RegexMode::PrecursorTablets => RichTooltip::new(
+            "Precursor Tablet Regex",
+            "waystone",
+            "Highlights top [[precursor_tablet|Precursor Tablets]] (Quantity, Rarity, Pack Size, Rare Monsters, Breach, Delirium, Ritual, Expedition) while excluding hazard ground mods.",
+        )
+        .badge("Atlas Towers")
+        .note("Great for pulling your best Tower tablets out of a dump tab before juicing an Atlas cluster.")
+        .wiki("https://www.poe2wiki.net/wiki/Precursor_Tablet")
+        .keywords(&["stash_regex", "precursor_tablet", "reforge_3to1"]),
+        RegexMode::SekhemaRelics => RichTooltip::new(
+            "Sekhema Relic Regex",
+            "waystone",
+            "Highlights high-value [[sekhema_relic|Trial of the Sekhemas Relics]] (Honour Resistance, Merchant Choices, Boss Damage, Relic Quantity, Movement Speed) and hides filler.",
+        )
+        .badge("Trial Altar")
+        .note("Use after a Trial run to separate keeper Relics from 3:1 Reforge fodder fast.")
+        .wiki("https://www.poe2wiki.net/wiki/Relic")
+        .keywords(&["stash_regex", "sekhema_relic", "reforge_3to1"]),
+        RegexMode::VendorGear => RichTooltip::new(
+            "Town Vendor & Dump Gear Regex",
+            "waystone",
+            "Highlights useful Town Vendor and dump-tab gear: Movement Speed boots, +Skill Level weapons/amulets, Spirit, Life/ES, and salvageable Sockets & Quality.",
+        )
+        .badge("1-Click Vendor Check")
+        .section(
+            "Archetype Aware",
+            "Automatically seeds your build's weapon class and defense layer (Life vs ES), plus Socket/Quality salvage chips during leveling.",
+        )
+        .note("Paste once into every Act vendor window after leveling up — vendors refresh every level.")
+        .keywords(&["stash_regex", "move_speed", "skill_level", "spirit"]),
+    }
+}
+
+pub(crate) fn explain_maps_regex_chip(
+    rule: &crate::maps::RegexRule,
+    selected: bool,
+    dropped: bool,
+) -> RichTooltip {
+    let state_badge = if dropped {
+        "Dropped (250ch Cap)"
+    } else if selected && rule.exclude {
+        "Blocking Brick"
+    } else if selected {
+        "Highlighting"
+    } else if rule.exclude {
+        "Click To Block"
+    } else {
+        "Click To Match"
+    };
+
+    let mut tip = RichTooltip::new(rule.label, "waystone", rule.plain_tip)
+        .badge(state_badge)
+        .section(
+            "Compiled Pattern",
+            format!(
+                "{} fragment: **{}** (priority {})",
+                if rule.exclude { "Exclusion (!)" } else { "Include" },
+                rule.pattern,
+                rule.priority
+            ),
+        )
+        .keywords(&["stash_regex", "waystone"]);
+
+    if dropped {
+        tip = tip.note(
+            "This chip is selected, but higher-priority bricks used up the 250-byte PoE 2 search box first. Uncheck a lower-value chip to make room.",
+        );
+    } else if rule.exclude {
+        tip = tip.note("Any item matching this fragment stays dimmed out in your stash tab.");
+    } else {
+        tip = tip.note("Items matching this fragment glow bright in your stash or vendor window.");
+    }
+    tip
+}
+
+pub(crate) fn explain_maps_regex_budget(
+    byte_len: usize,
+    max_len: usize,
+    dropped_count: usize,
+) -> RichTooltip {
+    let remaining = max_len.saturating_sub(byte_len);
+    let badge = if dropped_count > 0 {
+        format!("{dropped_count} Dropped")
+    } else {
+        format!("{byte_len} / {max_len} ch")
+    };
+    let summary = format!(
+        "Path of Exile 2's stash and vendor Ctrl+F box truncates anything past **{max_len} bytes**. Current query uses **{byte_len}** bytes ({remaining} remaining)."
+    );
+    let mut tip = RichTooltip::new("PoE 2 250-Character Search Cap", "waystone", summary)
+        .badge(badge)
+        .keywords(&["stash_regex"]);
+    if dropped_count > 0 {
+        tip = tip.section(
+            "Priority Packing Active",
+            format!(
+                "{dropped_count} lower-priority chip(s) were skipped automatically so your top build bricks always fit cleanly inside the 250-byte limit."
+            ),
+        );
+    }
+    tip.note("Exclusions (bricks) pack ahead of positive juice filters whenever space gets tight.")
+}
+
+pub(crate) fn explain_maps_session_kpi(
+    kpi: &str,
+    snap: &crate::maps::MapSessionSnapshot,
+) -> RichTooltip {
+    let rate = if snap.divine_exalt_rate.is_finite() && snap.divine_exalt_rate > 1.0 {
+        snap.divine_exalt_rate
+    } else {
+        100.0
+    };
+    match kpi {
+        "MAPS/HR" => RichTooltip::new(
+            "Maps Completed Per Hour",
+            "waystone",
+            format!(
+                "Completed **{}** map(s) this session across {:.1} minutes of tracked play ([[map_session]]).",
+                snap.maps_completed,
+                (snap.total_map_secs + snap.total_hideout_secs) as f64 / 60.0
+            ),
+        )
+        .badge(if snap.maps_per_hour > 0.0 {
+            format!("{:.1}/hr", snap.maps_per_hour)
+        } else {
+            "Waiting".to_string()
+        })
+        .section(
+            "How Runs Count",
+            "Counts every combat map run lasting at least 15 seconds. Quick hideout dumps under 90 seconds resume the same map instead of splitting it.",
+        )
+        .keywords(&["map_session", "mapping_axis"]),
+        "AVG TIME" => RichTooltip::new(
+            "Average Map Clear Time",
+            "waystone",
+            format!(
+                "Average combat time per completed map, excluding hideout downtime (currently **{:.0}%** of session spent in Hideout/Town).",
+                snap.hideout_pct.clamp(0.0, 100.0)
+            ),
+        )
+        .badge(format!("HO {:.0}%", snap.hideout_pct.clamp(0.0, 100.0)))
+        .note("Cutting Hideout time between maps raises real Div/hr faster than most small DPS upgrades.")
+        .keywords(&["map_session", "mapping_axis"]),
+        "DIV/HR" => RichTooltip::new(
+            "Session Loot Pace (Div/hr)",
+            "pricing",
+            format!(
+                "Estimated **{}** total loot logged from **{}** Ctrl+C valued drop(s) at **1 Div ≈ {:.0} Ex** ([[map_session]]).",
+                format_price_ex(snap.gross_ex, rate),
+                snap.drops_logged,
+                rate.round()
+            ),
+        )
+        .badge(format!("{} drops", snap.drops_logged))
+        .section(
+            "Passive Ctrl+C Tracking",
+            "Every time you press Ctrl+C on an item valued at 1 Exalt or higher, it logs once into this session (re-copying the same item within 3 minutes is ignored).",
+        )
+        .keywords(&["map_session", "divine_exalt_rate", "fair_value"]),
+        _ => RichTooltip::new(
+            "Session Deaths",
+            "defense",
+            format!(
+                "Total player deaths parsed from Client.txt this session (**{}**). Each completed map row marks deaths with a red ✕ rail.",
+                snap.deaths
+            ),
+        )
+        .badge(if snap.deaths == 0 {
+            "Deathless".to_string()
+        } else {
+            format!("{} Deaths", snap.deaths)
+        })
+        .note("Repeated deaths in maps usually point to a low [[max_hit]] or an unchecked Waystone brick mod.")
+        .keywords(&["map_session", "max_hit", "waystone"]),
+    }
+}
+
+pub(crate) fn explain_tablet_relic_report(
+    rep: &crate::maps::TabletRelicReport,
+    div_rate: f64,
+) -> RichTooltip {
+    let is_tablet = rep.kind == crate::maps::TabletRelicKind::PrecursorTablet;
+    let concept = if is_tablet {
+        "precursor_tablet"
+    } else {
+        "sekhema_relic"
+    };
+    let wiki = if is_tablet {
+        "https://www.poe2wiki.net/wiki/Precursor_Tablet"
+    } else {
+        "https://www.poe2wiki.net/wiki/Relic"
+    };
+
+    let mut tip = RichTooltip::new(
+        format!("{} ({}-Tier)", rep.name, rep.tier),
+        "waystone",
+        format!("{} ([[{concept}]]).", rep.plain_summary.trim_end_matches('.')),
+    )
+    .badge(format!("{} · {}/100", rep.verdict, rep.juice_score))
+    .wiki(wiki)
+    .keywords(&[concept, "reforge_3to1", "fair_value"]);
+
+    if !rep.synergies.is_empty() {
+        let lines: Vec<String> = rep.synergies.iter().map(|s| format!("• {s}")).collect();
+        tip = tip.section("Detected Synergies", lines.join("\n"));
+    }
+    if let Some(ex) = rep.economy_price_ex.filter(|v| v.is_finite() && *v > 0.0) {
+        let rate = if div_rate.is_finite() && div_rate > 1.0 {
+            div_rate
+        } else {
+            100.0
+        };
+        tip = tip.section(
+            "League Market Quote",
+            format!("~**{}** from cached economy rates.", format_price_ex(ex, rate)),
+        );
+    }
+
+    let note = if rep.verdict.contains("REFORGE") {
+        "Low endgame value — combine 3 of these at the [[reforge_3to1|Reforging Bench]] to roll a fresh one."
+    } else if rep.verdict.contains("JUICE") {
+        "Top-tier roll — save this for a high-reach Atlas Tower cluster or Floor 4 Sekhema run."
+    } else {
+        "Solid usable roll — run it yourself or price-check comparable rolls before listing."
+    };
+    tip.note(note)
+}
+
+pub(crate) fn explain_tablet_relic_mod(m: &crate::maps::TabletRelicModScore) -> RichTooltip {
+    let title = if m.tag.trim().is_empty() {
+        "Scored Modifier"
+    } else {
+        m.tag.trim()
+    };
+    let summary = if m.note.trim().is_empty() {
+        m.text.clone()
+    } else {
+        m.note.clone()
+    };
+    RichTooltip::new(title, "waystone", summary)
+        .badge(format!("{}-Tier · {} pts", m.tier, m.points))
+        .section("Modifier Text", &m.text)
+        .keywords(&["precursor_tablet", "sekhema_relic", "reforge_3to1"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6976,6 +7336,106 @@ mod tests {
 
         for (label, tip) in cases.drain(..) {
             assert_clean_tooltip(label, &tip);
+        }
+    }
+
+    #[test]
+    fn wave3_maps_glossary_and_tooltips_are_clean_and_zero_slop() {
+        use crate::maps::{
+            MapSessionSnapshot, RegexMode, TabletMechanic, TabletRelicKind, TabletRelicModScore,
+            TabletRelicReport, rules_for_mode,
+        };
+
+        for key in [
+            "stash_regex",
+            "map_session",
+            "precursor_tablet",
+            "sekhema_relic",
+        ] {
+            let tip = glossary_tooltip(key)
+                .unwrap_or_else(|| panic!("missing wave 3 glossary key '{key}'"));
+            assert_clean_tooltip(key, &tip);
+        }
+        for (alias, expected) in [
+            ("regex", "stash_regex"),
+            ("maps_regex", "stash_regex"),
+            ("div_per_hour", "map_session"),
+            ("tablet", "precursor_tablet"),
+            ("relic", "sekhema_relic"),
+        ] {
+            assert_eq!(canonical_glossary_key(alias), Some(expected));
+        }
+
+        let snap = MapSessionSnapshot {
+            league: "Standard".into(),
+            active_zone: "Steaming Springs".into(),
+            in_map: true,
+            active_map_secs: 134,
+            maps_completed: 6,
+            maps_per_hour: 14.5,
+            avg_map_secs: 185.0,
+            hideout_pct: 18.0,
+            deaths: 1,
+            gross_ex: 420.0,
+            gross_div: 4.2,
+            ex_per_hour: 630.0,
+            div_per_hour: 6.3,
+            divine_exalt_rate: 100.0,
+            drops_logged: 4,
+            total_map_secs: 1110,
+            total_hideout_secs: 240,
+            ..Default::default()
+        };
+        let tablet_rep = TabletRelicReport {
+            kind: TabletRelicKind::PrecursorTablet,
+            name: "Bountiful Breach Precursor Tablet of the Hoard".into(),
+            base: "Breach Precursor Tablet".into(),
+            rarity: "Magic".into(),
+            mechanic: TabletMechanic::Breach,
+            relic_shape: None,
+            maps_in_range: Some(8),
+            item_level: Some(82),
+            unidentified: false,
+            corrupted: false,
+            tier: "S".into(),
+            verdict: "KEEP / JUICE".into(),
+            juice_score: 94,
+            synergies: vec!["Combo: Quantity + Rarity across 8 maps".into()],
+            plain_summary: "Breach Tablet (S-tier · 94/100) — Combo: Quantity + Rarity across 8 maps.".into(),
+            mods: vec![TabletRelicModScore {
+                text: "7% increased Quantity of Items found in your Maps".into(),
+                tag: "Item Quantity".into(),
+                tier: "S".into(),
+                rolled_value: Some(7.0),
+                points: 46,
+                note: "Top Tower multiplier — directly scales raw currency and splinter drops.".into(),
+            }],
+            economy_price_ex: Some(85.0),
+        };
+
+        let mut cases = vec![
+            ("maps_ctl", explain_control("maps", None)),
+            ("maps_hdr_live", explain_maps_header_btn(true, "Steaming Springs", 6.3, 6, 100.0)),
+            ("maps_hdr_idle", explain_maps_header_btn(false, "", 0.0, 0, f64::NAN)),
+            ("maps_budget_ok", explain_maps_regex_budget(142, 250, 0)),
+            ("maps_budget_drop", explain_maps_regex_budget(248, 250, 2)),
+            ("maps_kpi_mhr", explain_maps_session_kpi("MAPS/HR", &snap)),
+            ("maps_kpi_avg", explain_maps_session_kpi("AVG TIME", &snap)),
+            ("maps_kpi_dhr", explain_maps_session_kpi("DIV/HR", &snap)),
+            ("maps_kpi_rip", explain_maps_session_kpi("DEATHS", &snap)),
+            ("tablet_report", explain_tablet_relic_report(&tablet_rep, 100.0)),
+            ("tablet_mod", explain_tablet_relic_mod(&tablet_rep.mods[0])),
+        ];
+        for &mode in RegexMode::ALL {
+            cases.push(("mode", explain_maps_regex_mode(mode)));
+            if let Some(first_rule) = rules_for_mode(mode).first() {
+                cases.push(("chip_on", explain_maps_regex_chip(first_rule, true, false)));
+                cases.push(("chip_off", explain_maps_regex_chip(first_rule, false, false)));
+                cases.push(("chip_drop", explain_maps_regex_chip(first_rule, true, true)));
+            }
+        }
+        for (lbl, tip) in cases {
+            assert_clean_tooltip(lbl, &tip);
         }
     }
 }

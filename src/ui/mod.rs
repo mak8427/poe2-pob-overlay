@@ -2,6 +2,7 @@ mod assets;
 mod build_drawer;
 mod craft_tab;
 pub(crate) mod format;
+mod maps_drawer;
 mod scaling;
 mod tabs;
 mod theme;
@@ -12,13 +13,16 @@ mod tooltip_style;
 use crate::config::UiConfig;
 use crate::craft::{BudgetMode, WalletState, WalletValuationMode};
 use crate::focus_watch::{self, FocusContext, FocusSnapshot};
+use crate::maps::{
+    BuildRegexContext, MapSessionSnapshot, RegexMode, TabletRelicKind, TabletRelicReport,
+};
 use crate::types::{
     BuildDoctorReport, ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate,
     PriceQueryOptions, SlotEvaluation,
 };
 use crate::ui::assets::{
-    ICON_DRAG_GRIP, ICON_FIXER_WARN, ICON_PIN, ICON_PRICE, ICON_RESIZE_GRIP, ICON_SYNC, ICON_VS,
-    header_endcaps, icon_label, icon_widget, plate_variant, set_currency_orb, set_icon,
+    ICON_DRAG_GRIP, ICON_FIXER_WARN, ICON_MAPS, ICON_PIN, ICON_PRICE, ICON_RESIZE_GRIP, ICON_SYNC,
+    ICON_VS, header_endcaps, icon_label, icon_widget, plate_variant, set_currency_orb, set_icon,
 };
 use crate::ui::build_drawer::BuildDoctorUiState;
 use crate::ui::format::{
@@ -27,6 +31,7 @@ use crate::ui::format::{
     item_title_lines, pct_delta, rule, sell_decision_of, slot_family, slots_compatible,
     visual_decision,
 };
+use crate::ui::maps_drawer::{MapsDrawerUiState, build_maps_drawer};
 use crate::ui::scaling::{
     MonitorMetrics, clamp_window_pos, compute_monitor_auto_scale, effective_scale,
     resolved_window_top_left, scale_from_resize_drag, scale_px, scaled_card_width,
@@ -40,14 +45,15 @@ use crate::ui::tabs::{
     DumpQueueSort, GuideUiState, PriceDraft, PriceQueueUiState, build_base_hint_strip,
     build_breakdown_body, build_full_pob_body, build_guide_body, build_hero_kpis,
     build_meta_demand_strip, build_price_body, build_price_kpis, build_summary_body,
-    build_waystone_body, build_waystone_kpis, format_preset_display_name,
-    should_show_base_craft_hint, should_show_meta_demand,
+    build_tablet_relic_body, build_tablet_relic_kpis, build_waystone_body, build_waystone_kpis,
+    format_preset_display_name, should_show_base_craft_hint, should_show_meta_demand,
 };
 use crate::ui::theme::{build_css_scaled, is_poe2_theme};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_control, explain_footer, explain_item_plate, explain_price_pill,
-    explain_prop_chip, explain_slot_badge, explain_subtitle, explain_verdict, explain_verdict_hint,
+    RichTooltip, explain_control, explain_footer, explain_item_plate, explain_maps_header_btn,
+    explain_price_pill, explain_prop_chip, explain_slot_badge, explain_subtitle, explain_verdict,
+    explain_verdict_hint,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -126,6 +132,9 @@ pub enum UiAction {
         generation: u64,
     },
     CopyPriceText(String),
+    CopyRegexText(String),
+    ResetMapSession,
+    RequestMapSession,
     OpenUrl(String),
 }
 
@@ -234,18 +243,22 @@ pub(crate) enum ActiveTab {
 fn error_has_craft_tab(res: &ComparisonResult) -> bool {
     !res.price_only
         && res.waystone.is_none()
+        && !crate::maps::is_tablet_or_relic(&res.candidate_raw)
         && !res.candidate_raw.is_empty()
         && !res.item_header.item_class.trim().is_empty()
 }
 
-/// Enforces the invariant that ONLY the active tab's in-place drawer can expand the HUD window.
+/// Enforces the invariant that ONLY the active tab's in-place drawer (or the Maps header drawer)
+/// can expand the HUD window.
 fn any_drawer_expanded_for(
     active_tab: ActiveTab,
     craft_expanded: bool,
     doctor_expanded: bool,
     queue_expanded: bool,
+    maps_open: bool,
 ) -> bool {
-    (active_tab == ActiveTab::Craft && craft_expanded)
+    maps_open
+        || (active_tab == ActiveTab::Craft && craft_expanded)
         || (active_tab == ActiveTab::Guide && doctor_expanded)
         || (active_tab == ActiveTab::Price && queue_expanded)
 }
@@ -470,6 +483,8 @@ struct UiState {
     vs_btn: Button,
     vs_icon: Image,
     vs_lbl: Label,
+    maps_btn: Button,
+    maps_icon: Image,
     dock_btn: Button,
     pin_btn: Button,
     pin_icon: Image,
@@ -477,6 +492,7 @@ struct UiState {
     sync_icon: Image,
     sync_lbl: Label,
     compact_btn: Button,
+    title_row: GtkBox,
     plate: GtkBox,
     endcap_l: Image,
     endcap_r: Image,
@@ -492,6 +508,7 @@ struct UiState {
     slot_tabs_wrap: ScrolledWindow,
     slot_tabs_box: FlowBox,
     blockers_box: GtkBox,
+    divider_widget: Widget,
     divider_pic: Option<Picture>,
     corner_icons: Option<[Image; 4]>,
     corner_is_poe2: bool,
@@ -504,6 +521,7 @@ struct UiState {
     body_box: GtkBox,
     tab_panels: [Option<GtkBox>; 6],
     tab_has_entries: [bool; 6],
+    maps_panel: Option<GtkBox>,
     chrome_rendered: bool,
     footer_lbl: Label,
     scale_badge: Button,
@@ -539,6 +557,8 @@ struct UiState {
     craft_state: Rc<RefCell<CraftUiState>>,
     build_doctor_state: Rc<RefCell<BuildDoctorUiState>>,
     price_queue_state: Rc<RefCell<PriceQueueUiState>>,
+    maps_state: Rc<RefCell<MapsDrawerUiState>>,
+    tablet_relics: HashMap<String, TabletRelicReport>,
     wallet_state: Rc<RefCell<WalletState>>,
     pending_wallet_ops: Cell<usize>,
     last_divine_ex_rate: f64,
@@ -547,12 +567,20 @@ struct UiState {
 }
 
 impl UiState {
+    fn tablet_relic_for(&self, res: &ComparisonResult) -> Option<TabletRelicReport> {
+        if res.candidate_raw.is_empty() {
+            return None;
+        }
+        self.tablet_relics.get(&res.candidate_raw).cloned()
+    }
+
     fn is_any_drawer_expanded(&self) -> bool {
         any_drawer_expanded_for(
             self.active_tab,
             self.craft_state.borrow().expanded,
             self.build_doctor_state.borrow().expanded,
             self.price_queue_state.borrow().expanded,
+            self.maps_state.borrow().open,
         )
     }
 
@@ -698,6 +726,14 @@ impl OverlayUi {
         vs_btn.set_valign(Align::Center);
         tips.attach(&vs_btn, explain_control("vs", None));
 
+        let maps_btn = Button::new();
+        let maps_icon = icon_widget(ICON_MAPS, scale_px(12, eff_scale, 10));
+        maps_btn.set_child(Some(&maps_icon));
+        maps_btn.add_css_class("hdr-btn");
+        maps_btn.add_css_class("icon-only");
+        maps_btn.add_css_class("maps-btn");
+        maps_btn.set_valign(Align::Center);
+
         let dock_btn = Button::with_label(dock_flip_glyph(&cfg.anchor));
         dock_btn.add_css_class("hdr-btn");
         dock_btn.add_css_class("dock-btn");
@@ -705,7 +741,7 @@ impl OverlayUi {
         tips.attach(&dock_btn, explain_control("dock", None));
 
         let pin_btn = Button::new();
-        let pin_icon = icon_widget(ICON_PIN, scale_px(14, eff_scale, 11));
+        let pin_icon = icon_widget(ICON_PIN, scale_px(12, eff_scale, 10));
         pin_btn.set_child(Some(&pin_icon));
         pin_btn.add_css_class("hdr-btn");
         pin_btn.add_css_class("icon-only");
@@ -742,6 +778,7 @@ impl OverlayUi {
         band.append(&hist_next_btn);
         band.append(&slot_lbl);
         band.append(&vs_btn);
+        band.append(&maps_btn);
         band.append(&dock_btn);
         band.append(&pin_btn);
         band.append(&sync_btn);
@@ -843,11 +880,16 @@ impl OverlayUi {
         slot_tabs_box.set_column_spacing(4);
         slot_tabs_box.set_min_children_per_line(1);
         slot_tabs_box.set_max_children_per_line(4);
+        slot_tabs_box.set_valign(Align::Start);
+        slot_tabs_box.set_vexpand(false);
         let slot_tabs_wrap = ScrolledWindow::new();
-        slot_tabs_wrap.set_policy(PolicyType::Never, PolicyType::Automatic);
+        slot_tabs_wrap.set_policy(PolicyType::Never, PolicyType::Never);
         slot_tabs_wrap.set_propagate_natural_width(false);
         slot_tabs_wrap.set_propagate_natural_height(true);
+        slot_tabs_wrap.set_min_content_height(0);
         slot_tabs_wrap.set_max_content_height(scale_px(84, eff_scale, 64));
+        slot_tabs_wrap.set_valign(Align::Start);
+        slot_tabs_wrap.set_vexpand(false);
         slot_tabs_wrap.set_has_frame(false);
         slot_tabs_wrap.set_child(Some(&slot_tabs_box));
         slot_tabs_wrap.set_visible(false);
@@ -1001,6 +1043,8 @@ impl OverlayUi {
                 vs_btn: vs_btn.clone(),
                 vs_icon,
                 vs_lbl,
+                maps_btn: maps_btn.clone(),
+                maps_icon,
                 dock_btn: dock_btn.clone(),
                 pin_btn: pin_btn.clone(),
                 pin_icon,
@@ -1008,6 +1052,7 @@ impl OverlayUi {
                 sync_icon,
                 sync_lbl,
                 compact_btn: compact_btn.clone(),
+                title_row,
                 plate: plate.clone(),
                 endcap_l,
                 endcap_r,
@@ -1023,6 +1068,7 @@ impl OverlayUi {
                 slot_tabs_wrap,
                 slot_tabs_box,
                 blockers_box,
+                divider_widget: div_widget,
                 divider_pic,
                 corner_icons,
                 corner_is_poe2,
@@ -1035,6 +1081,7 @@ impl OverlayUi {
                 body_box,
                 tab_panels: [None, None, None, None, None, None],
                 tab_has_entries: [false; 6],
+                maps_panel: None,
                 chrome_rendered: false,
                 footer_lbl: footer_lbl.clone(),
                 scale_badge: scale_badge.clone(),
@@ -1070,6 +1117,8 @@ impl OverlayUi {
                 craft_state: Rc::new(RefCell::new(CraftUiState::default())),
                 build_doctor_state: Rc::new(RefCell::new(BuildDoctorUiState::default())),
                 price_queue_state: Rc::new(RefCell::new(PriceQueueUiState::default())),
+                maps_state: Rc::new(RefCell::new(MapsDrawerUiState::default())),
+                tablet_relics: HashMap::new(),
                 wallet_state: Rc::new(RefCell::new(WalletState::default())),
                 pending_wallet_ops: Cell::new(0),
                 last_divine_ex_rate: 100.0,
@@ -1186,6 +1235,27 @@ impl OverlayUi {
                     )
                     .badge(format!("Keeps last {HISTORY_CAP} items")),
                 )
+            });
+        }
+        {
+            let state_w = Rc::downgrade(&ui.state);
+            tips.attach_dynamic(&maps_btn, move || {
+                let state_rc = state_w.upgrade()?;
+                let st = state_rc.try_borrow().ok()?;
+                let ms = st.maps_state.borrow();
+                let s = &ms.session;
+                let rate = if s.divine_exalt_rate.is_finite() && s.divine_exalt_rate > 1.0 {
+                    s.divine_exalt_rate
+                } else {
+                    st.last_divine_ex_rate
+                };
+                Some(explain_maps_header_btn(
+                    s.in_map,
+                    &s.active_zone,
+                    s.div_per_hour,
+                    s.maps_completed,
+                    rate,
+                ))
             });
         }
         {
@@ -1819,6 +1889,11 @@ impl OverlayUi {
             let ui_c = ui.clone();
             vs_btn.connect_clicked(move |_| ui_c.toggle_baseline_a());
         }
+        // Maps & Session header drawer toggle
+        {
+            let ui_c = ui.clone();
+            maps_btn.connect_clicked(move |_| ui_c.toggle_maps_drawer());
+        }
         // 1-click Dock Position Flip (Left <-> Right)
         {
             let ui_c = ui.clone();
@@ -1902,20 +1977,23 @@ impl OverlayUi {
         for (tab_id, btn) in ALL_TABS.into_iter().zip(nav_tab_btns.iter()) {
             let ui_c = ui.clone();
             btn.connect_clicked(move |_| {
-                let (changed, collapsed_width, entered_craft) = {
+                let (changed, collapsed_width, maps_was_open, entered_craft) = {
                     let mut s = ui_c.state.borrow_mut();
-                    if s.active_tab == tab_id {
-                        (false, false, false)
+                    let was_maps = s.maps_state.borrow().open;
+                    if !was_maps && s.active_tab == tab_id {
+                        (false, false, false, false)
                     } else {
                         let collapsed = Self::collapse_all_drawers_in_state(&mut s);
                         s.active_tab = tab_id;
-                        (true, collapsed, tab_id == ActiveTab::Craft)
+                        (true, collapsed, was_maps, tab_id == ActiveTab::Craft)
                     }
                 };
                 if entered_craft {
                     ui_c.ensure_craft_report_requested();
                 }
-                if changed {
+                if maps_was_open {
+                    ui_c.render_selected();
+                } else if changed {
                     ui_c.render_body_only();
                 }
                 if collapsed_width {
@@ -2051,7 +2129,13 @@ impl OverlayUi {
         }
     }
 
-    /// Collapses ALL in-place drawers (Craft Bench, Build Doctor, Dump Queue) and invalidates
+    fn clear_maps_panel(st: &mut UiState) {
+        if let Some(panel) = st.maps_panel.take() {
+            st.body_box.remove(&panel);
+        }
+    }
+
+    /// Collapses ALL in-place drawers (Craft Bench, Build Doctor, Dump Queue, Maps) and invalidates
     /// their cached expanded widget trees so GTK frees them immediately.
     fn collapse_all_drawers_in_state(st: &mut UiState) -> bool {
         let mut any = false;
@@ -2074,6 +2158,11 @@ impl OverlayUi {
         }
         if st.price_queue_state.borrow_mut().collapse() {
             Self::invalidate_tab_panel(st, 4);
+            any = true;
+        }
+        if st.maps_state.borrow_mut().collapse() {
+            Self::clear_maps_panel(st);
+            st.maps_btn.remove_css_class("active");
             any = true;
         }
         any
@@ -2103,6 +2192,11 @@ impl OverlayUi {
         }
         if st.active_tab != ActiveTab::Price && st.price_queue_state.borrow_mut().collapse() {
             Self::invalidate_tab_panel(st, 4);
+            any = true;
+        }
+        if st.maps_state.borrow_mut().collapse() {
+            Self::clear_maps_panel(st);
+            st.maps_btn.remove_css_class("active");
             any = true;
         }
         any
@@ -2154,6 +2248,10 @@ impl OverlayUi {
                 }
                 if st.price_queue_state.borrow_mut().collapse() {
                     Self::invalidate_tab_panel(&mut st, 4);
+                }
+                if st.maps_state.borrow_mut().collapse() {
+                    Self::clear_maps_panel(&mut st);
+                    st.maps_btn.remove_css_class("active");
                 }
                 st.pinned = true;
                 st.pin_btn.add_css_class("active");
@@ -2209,6 +2307,10 @@ impl OverlayUi {
                 }
                 if st.price_queue_state.borrow_mut().collapse() {
                     Self::invalidate_tab_panel(&mut st, 4);
+                }
+                if st.maps_state.borrow_mut().collapse() {
+                    Self::clear_maps_panel(&mut st);
+                    st.maps_btn.remove_css_class("active");
                 }
                 st.pinned = true;
                 st.pin_btn.add_css_class("active");
@@ -2306,6 +2408,10 @@ impl OverlayUi {
                 if st.build_doctor_state.borrow_mut().collapse() {
                     Self::invalidate_tab_panel(&mut st, 3);
                 }
+                if st.maps_state.borrow_mut().collapse() {
+                    Self::clear_maps_panel(&mut st);
+                    st.maps_btn.remove_css_class("active");
+                }
                 st.pinned = true;
                 st.pin_btn.add_css_class("active");
                 if let Some(id) = st.hide_timer.take() {
@@ -2367,6 +2473,407 @@ impl OverlayUi {
         };
         let _ = tx.send(UiAction::CopyPriceText(copy_num));
         self.reset_hide_timer();
+    }
+
+    pub(crate) fn toggle_maps_drawer(&self) {
+        let (now_open, has_current, tx, win) = {
+            let mut st = self.state.borrow_mut();
+            let next = {
+                let mut ms = st.maps_state.borrow_mut();
+                ms.open = !ms.open;
+                ms.open
+            };
+            if next {
+                let craft_was = {
+                    let mut cs = st.craft_state.borrow_mut();
+                    if cs.expanded {
+                        cs.expanded = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if craft_was {
+                    Self::invalidate_tab_panel(&mut st, 5);
+                }
+                if st.build_doctor_state.borrow_mut().collapse() {
+                    Self::invalidate_tab_panel(&mut st, 3);
+                }
+                if st.price_queue_state.borrow_mut().collapse() {
+                    Self::invalidate_tab_panel(&mut st, 4);
+                }
+                st.maps_btn.add_css_class("active");
+                st.pinned = true;
+                st.pin_btn.add_css_class("active");
+                if let Some(id) = st.hide_timer.take() {
+                    id.remove();
+                }
+                if let Some(cur) = st.current_result.as_ref()
+                    && !cur.base_stats.is_empty()
+                {
+                    let mut ms = st.maps_state.borrow_mut();
+                    if !ms.build_ctx.defense.has_stats {
+                        let extra = ms.build_ctx.extra_danger_mods.clone();
+                        let ctx = BuildRegexContext::from_build_state(
+                            &cur.base_stats,
+                            cur.character.level.max(0) as u32,
+                            cur.archetype_report.as_ref(),
+                            &extra,
+                        );
+                        ms.apply_build_context(ctx);
+                    }
+                }
+            } else {
+                st.maps_btn.remove_css_class("active");
+                Self::clear_maps_panel(&mut st);
+            }
+            (
+                next,
+                st.current_result.is_some(),
+                st.action_tx.clone(),
+                st.win.clone(),
+            )
+        };
+        if now_open {
+            let _ = tx.send(UiAction::RequestMapSession);
+            self.refresh_window_width_only();
+            self.render_maps_drawer_view();
+            if win.is_layer_window() {
+                win.present();
+            } else {
+                win.set_visible(true);
+            }
+        } else if has_current {
+            self.render_selected();
+            self.refresh_window_width_only();
+            self.reset_hide_timer();
+        } else {
+            self.hide();
+        }
+    }
+
+    pub(crate) fn set_maps_regex_mode(&self, mode: RegexMode) {
+        let is_open = {
+            let st = self.state.borrow();
+            let mut ms = st.maps_state.borrow_mut();
+            ms.set_mode(mode);
+            ms.open
+        };
+        if is_open {
+            self.render_maps_drawer_view();
+        }
+    }
+
+    pub(crate) fn toggle_maps_regex_rule(&self, id: &str) {
+        let is_open = {
+            let st = self.state.borrow();
+            let mut ms = st.maps_state.borrow_mut();
+            ms.toggle_rule(id);
+            ms.open
+        };
+        if is_open {
+            self.render_maps_drawer_view();
+        }
+    }
+
+    pub(crate) fn reset_maps_regex_to_build(&self) {
+        let is_open = {
+            let st = self.state.borrow();
+            let mut ms = st.maps_state.borrow_mut();
+            ms.reset_mode_to_build();
+            ms.open
+        };
+        if is_open {
+            self.render_maps_drawer_view();
+        }
+    }
+
+    pub(crate) fn clear_maps_regex_mode(&self) {
+        let is_open = {
+            let st = self.state.borrow();
+            let mut ms = st.maps_state.borrow_mut();
+            ms.clear_mode();
+            ms.open
+        };
+        if is_open {
+            self.render_maps_drawer_view();
+        }
+    }
+
+    pub(crate) fn copy_regex_text(&self, regex: String) {
+        let tx = {
+            let mut st = self.state.borrow_mut();
+            let toast = format!("✓ Copied PoE 2 regex ({} ch) to clipboard", regex.len());
+            st.status_override = Some((toast.clone(), false));
+            st.footer_lbl.remove_css_class("err");
+            st.footer_lbl.add_css_class("ok");
+            st.footer_lbl.set_text(&toast);
+            st.action_tx.clone()
+        };
+        let _ = tx.send(UiAction::CopyRegexText(regex));
+    }
+
+    pub(crate) fn reset_map_session(&self) {
+        let tx = self.state.borrow().action_tx.clone();
+        let _ = tx.send(UiAction::ResetMapSession);
+    }
+
+    pub fn update_map_session(&self, snap: MapSessionSnapshot, log_configured: bool) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            if snap.divine_exalt_rate.is_finite() && snap.divine_exalt_rate > 1.0 {
+                st.last_divine_ex_rate = snap.divine_exalt_rate;
+            }
+            if snap.in_map {
+                st.maps_btn.add_css_class("maps-live");
+            } else {
+                st.maps_btn.remove_css_class("maps-live");
+            }
+            let mut ms = st.maps_state.borrow_mut();
+            ms.session = snap;
+            ms.client_log_configured = log_configured;
+            ms.open && st.win.is_visible()
+        };
+        if should_rerender {
+            self.render_maps_drawer_view();
+        }
+    }
+
+    pub fn update_build_regex_context(&self, ctx: BuildRegexContext) {
+        let should_rerender = {
+            let st = self.state.borrow();
+            let mut ms = st.maps_state.borrow_mut();
+            ms.apply_build_context(ctx);
+            ms.open && st.win.is_visible()
+        };
+        if should_rerender {
+            self.render_maps_drawer_view();
+        }
+    }
+
+    pub fn show_tablet_relic_scanned(&self, raw_text: String, report: TabletRelicReport) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            if st.tablet_relics.len() >= 64 {
+                st.tablet_relics.clear();
+            }
+            if !raw_text.is_empty() {
+                st.tablet_relics.insert(raw_text, report.clone());
+            }
+            let mut ms = st.maps_state.borrow_mut();
+            ms.last_tablet_relic = Some(report);
+            ms.open && st.win.is_visible()
+        };
+        if should_rerender {
+            self.render_maps_drawer_view();
+        }
+    }
+
+    /// Programmatic RPC drawer controller (`set_drawer`: `"none" | "craft" | "doctor" | "queue" | "maps"`
+    /// with optional `sub_tab`), used by automated live GTK4 verification and power-user keybinds.
+    pub fn apply_set_drawer(&self, drawer: &str, sub_tab: Option<&str>) {
+        let d_low = drawer.trim().to_ascii_lowercase();
+        let st_low = sub_tab.map(|s| s.trim().to_ascii_lowercase());
+        match d_low.as_str() {
+            "none" | "close" | "compact" => {
+                let (has_cur, collapsed) = {
+                    let mut st = self.state.borrow_mut();
+                    let c = Self::collapse_all_drawers_in_state(&mut st);
+                    (st.current_result.is_some(), c)
+                };
+                if has_cur {
+                    self.render_selected();
+                }
+                if collapsed {
+                    self.refresh_window_width_only();
+                }
+                self.reset_hide_timer();
+            }
+            "maps" => {
+                if let Some(ref mode_s) = st_low {
+                    let mode = match mode_s.as_str() {
+                        "tablets" | "tablet" => Some(RegexMode::PrecursorTablets),
+                        "relics" | "relic" => Some(RegexMode::SekhemaRelics),
+                        "vendors" | "vendor" => Some(RegexMode::VendorGear),
+                        "waystones" | "waystone" => Some(RegexMode::Waystones),
+                        _ => None,
+                    };
+                    if let Some(m) = mode {
+                        self.state.borrow().maps_state.borrow_mut().set_mode(m);
+                    }
+                }
+                let already_open = self.state.borrow().maps_state.borrow().open;
+                if already_open {
+                    let tx = self.state.borrow().action_tx.clone();
+                    let _ = tx.send(UiAction::RequestMapSession);
+                    self.refresh_window_width_only();
+                    self.render_maps_drawer_view();
+                    let win = self.state.borrow().win.clone();
+                    if win.is_layer_window() {
+                        win.present();
+                    } else {
+                        win.set_visible(true);
+                    }
+                } else {
+                    self.toggle_maps_drawer();
+                }
+            }
+            "craft" => {
+                let (win, has_cur) = {
+                    let mut st = self.state.borrow_mut();
+                    let _ = Self::collapse_all_drawers_in_state(&mut st);
+                    st.active_tab = ActiveTab::Craft;
+                    {
+                        let mut cs = st.craft_state.borrow_mut();
+                        cs.expanded = true;
+                        if let Some(ref sub) = st_low {
+                            cs.sub_tab = match sub.as_str() {
+                                "pool" => CraftSubTab::Pool,
+                                "essences" | "essence" => CraftSubTab::Essences,
+                                "wallet" => CraftSubTab::Wallet,
+                                "audit" | "plan" | "bench" => CraftSubTab::Audit,
+                                _ => cs.sub_tab,
+                            };
+                        }
+                    }
+                    st.pinned = true;
+                    st.pin_btn.add_css_class("active");
+                    if let Some(id) = st.hide_timer.take() {
+                        id.remove();
+                    }
+                    Self::invalidate_tab_panel(&mut st, 5);
+                    (st.win.clone(), st.current_result.is_some())
+                };
+                self.ensure_craft_report_requested();
+                self.refresh_window_width_only();
+                if has_cur {
+                    self.render_selected();
+                }
+                if win.is_layer_window() {
+                    win.present();
+                } else {
+                    win.set_visible(true);
+                }
+            }
+            "doctor" | "guide" => {
+                let (win, has_cur, req) = {
+                    let mut st = self.state.borrow_mut();
+                    let _ = Self::collapse_all_drawers_in_state(&mut st);
+                    st.active_tab = ActiveTab::Guide;
+                    let g = {
+                        let mut ds = st.build_doctor_state.borrow_mut();
+                        ds.expanded = true;
+                        ds.begin_request_if_needed()
+                    };
+                    st.pinned = true;
+                    st.pin_btn.add_css_class("active");
+                    if let Some(id) = st.hide_timer.take() {
+                        id.remove();
+                    }
+                    Self::invalidate_tab_panel(&mut st, 3);
+                    let req = g.map(|gen_id| (st.action_tx.clone(), gen_id));
+                    (st.win.clone(), st.current_result.is_some(), req)
+                };
+                if let Some((tx, generation)) = req {
+                    let _ = tx.send(UiAction::RequestBuildDoctor { generation });
+                }
+                self.refresh_window_width_only();
+                if has_cur {
+                    self.render_selected();
+                }
+                if win.is_layer_window() {
+                    win.present();
+                } else {
+                    win.set_visible(true);
+                }
+            }
+            "queue" | "price" => {
+                let (win, has_cur) = {
+                    let mut st = self.state.borrow_mut();
+                    let _ = Self::collapse_all_drawers_in_state(&mut st);
+                    st.active_tab = ActiveTab::Price;
+                    st.price_queue_state.borrow_mut().expanded = true;
+                    st.pinned = true;
+                    st.pin_btn.add_css_class("active");
+                    if let Some(id) = st.hide_timer.take() {
+                        id.remove();
+                    }
+                    Self::invalidate_tab_panel(&mut st, 4);
+                    (st.win.clone(), st.current_result.is_some())
+                };
+                self.refresh_window_width_only();
+                if has_cur {
+                    self.render_selected();
+                }
+                if win.is_layer_window() {
+                    win.present();
+                } else {
+                    win.set_visible(true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_maps_drawer_view(&self) {
+        let tips_pre_hide = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            st.tips.clone()
+        };
+        tips_pre_hide.hide_all();
+
+        let (win, hovered) = {
+            let mut st = self.state.borrow_mut();
+            let eff_scale = st.eff_scale;
+            let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
+            let expanded_scroll_h =
+                compute_expanded_scroll_max_height(scroll_max_h, eff_scale, st.mon_metrics);
+            let tips = st.tips.clone();
+            let maps_state = Rc::clone(&st.maps_state);
+            let has_item = st.current_result.is_some();
+
+            // Hide item-specific mid chrome so Maps & Session has clean, uncrowded height.
+            st.title_row.set_visible(false);
+            st.props_box.set_visible(false);
+            st.sub_lbl.set_visible(false);
+            st.slot_tabs_wrap.set_visible(false);
+            st.blockers_box.set_visible(false);
+            st.divider_widget.set_visible(false);
+            st.kpi_box.set_visible(false);
+
+            if has_item {
+                // Keep nav row visible with no main tab marked active; clicking any tab closes Maps.
+                for b in &st.nav_tab_btns {
+                    b.remove_css_class("active");
+                }
+            } else {
+                st.nav_row.set_visible(false);
+                Self::set_decision_class(&mut st, Some("analyze"));
+                st.badge_lbl.set_text("MAPS");
+                st.hint_lbl.set_text("endgame suite");
+                st.slot_lbl.set_visible(false);
+                st.vs_btn.set_visible(false);
+                st.hist_prev_btn.set_visible(false);
+                st.hist_lbl.set_visible(false);
+                st.hist_next_btn.set_visible(false);
+            }
+
+            // Hide any mounted item tab panels and rebuild Maps panel cleanly.
+            for p in st.tab_panels.iter().flatten() {
+                p.set_visible(false);
+            }
+            Self::clear_maps_panel(&mut st);
+            let panel = GtkBox::new(Orientation::Vertical, 3);
+            build_maps_drawer(&panel, maps_state, self.clone(), &tips, expanded_scroll_h);
+            st.body_box.append(&panel);
+            st.maps_panel = Some(panel);
+            st.has_editable_entries = false;
+            (st.win.clone(), st.hovered)
+        };
+        // Zero text inputs -> always KeyboardMode::None!
+        Self::apply_layer_keyboard_mode(&win, hovered, false);
     }
 
     pub fn show_status_toast(&self, msg: &str, is_err: bool) {
@@ -2510,17 +3017,24 @@ impl OverlayUi {
     }
 
     pub(crate) fn collapse_any_drawer_if_expanded(&self) -> bool {
-        let (collapsed, has_current) = {
+        let (collapsed, maps_was_open, has_current) = {
             let mut st = self.state.borrow_mut();
+            let was_maps = st.maps_state.borrow().open;
             let c = Self::collapse_all_drawers_in_state(&mut st);
-            (c, st.current_result.is_some())
+            (c, was_maps, st.current_result.is_some())
         };
         if collapsed {
             if has_current {
-                self.render_body_only();
+                if maps_was_open {
+                    self.render_selected();
+                } else {
+                    self.render_body_only();
+                }
+                self.refresh_window_width_only();
+                self.reset_hide_timer();
+            } else {
+                self.hide();
             }
-            self.refresh_window_width_only();
-            self.reset_hide_timer();
         }
         collapsed
     }
@@ -2707,6 +3221,7 @@ impl OverlayUi {
             endcap_r: Image,
             drag_grip_icon: Image,
             vs_icon: Image,
+            maps_icon: Image,
             pin_icon: Image,
             sync_icon: Image,
             nav_price_icon: Image,
@@ -2714,6 +3229,7 @@ impl OverlayUi {
             price_pill_warn: Image,
             resize_grip_icon: Image,
             has_res: bool,
+            maps_open: bool,
             layout_scale_changed: bool,
             resizing: bool,
             craft_expanded: bool,
@@ -2750,6 +3266,7 @@ impl OverlayUi {
                 endcap_r: st.endcap_r.clone(),
                 drag_grip_icon: st.drag_grip_icon.clone(),
                 vs_icon: st.vs_icon.clone(),
+                maps_icon: st.maps_icon.clone(),
                 pin_icon: st.pin_icon.clone(),
                 sync_icon: st.sync_icon.clone(),
                 nav_price_icon: st.nav_price_icon.clone(),
@@ -2757,6 +3274,7 @@ impl OverlayUi {
                 price_pill_warn: st.price_pill_warn.clone(),
                 resize_grip_icon: st.resize_grip_icon.clone(),
                 has_res: st.current_result.is_some(),
+                maps_open: st.maps_state.borrow().open,
                 layout_scale_changed,
                 resizing: st.resizing,
                 craft_expanded: st.is_any_drawer_expanded(),
@@ -2799,7 +3317,8 @@ impl OverlayUi {
         snap.drag_grip_icon
             .set_pixel_size(scale_px(13, eff_scale, 10));
         snap.vs_icon.set_pixel_size(scale_px(13, eff_scale, 10));
-        snap.pin_icon.set_pixel_size(scale_px(14, eff_scale, 11));
+        snap.maps_icon.set_pixel_size(scale_px(12, eff_scale, 10));
+        snap.pin_icon.set_pixel_size(scale_px(12, eff_scale, 10));
         snap.sync_icon.set_pixel_size(scale_px(13, eff_scale, 10));
         snap.nav_price_icon
             .set_pixel_size(scale_px(12, eff_scale, 10));
@@ -2820,8 +3339,12 @@ impl OverlayUi {
             snap.craft_expanded,
         );
         snap.tips.update_context(&snap.cfg, eff_scale, snap.mon);
-        if (rerender || (snap.layout_scale_changed && !snap.resizing)) && snap.has_res {
-            self.render_selected();
+        if rerender || (snap.layout_scale_changed && !snap.resizing) {
+            if snap.maps_open {
+                self.render_maps_drawer_view();
+            } else if snap.has_res {
+                self.render_selected();
+            }
         }
     }
 
@@ -3203,18 +3726,20 @@ impl OverlayUi {
     }
 
     pub fn step_tab(&self, delta: i32) {
-        let (should_rerender, collapsed_width, entered_craft) = {
+        let (should_rerender, collapsed_width, maps_was_open, entered_craft) = {
             let mut st = self.state.borrow_mut();
             if !st.win.is_visible() {
                 return;
             }
-            let Some((is_price_only, is_waystone, is_error, has_price, has_err_craft)) = st
+            let was_maps = st.maps_state.borrow().open;
+            let Some((is_price_only, is_two_tab, is_error, has_price, has_err_craft)) = st
                 .current_result
                 .as_ref()
                 .map(|r| {
+                    let has_tr = st.tablet_relic_for(r).is_some();
                     (
                         r.price_only,
-                        r.waystone.is_some(),
+                        r.waystone.is_some() || (has_tr && r.slots.is_empty()),
                         !r.ok || r.slots.is_empty(),
                         r.price.is_some(),
                         error_has_craft_tab(r),
@@ -3226,7 +3751,7 @@ impl OverlayUi {
             let prev_tab = st.active_tab;
             let next_tab = if is_price_only {
                 prev_tab
-            } else if is_waystone {
+            } else if is_two_tab {
                 if !has_price {
                     prev_tab
                 } else if prev_tab == ActiveTab::Price {
@@ -3255,18 +3780,20 @@ impl OverlayUi {
                     .unwrap_or(0) as i32;
                 ALL_TABS[(cur + delta).rem_euclid(ALL_TABS.len() as i32) as usize]
             };
-            if next_tab == prev_tab {
-                (false, false, false)
+            if !was_maps && next_tab == prev_tab {
+                (false, false, false, false)
             } else {
                 let collapsed = Self::collapse_all_drawers_in_state(&mut st);
                 st.active_tab = next_tab;
-                (true, collapsed, next_tab == ActiveTab::Craft)
+                (true, collapsed, was_maps, next_tab == ActiveTab::Craft)
             }
         };
         if entered_craft {
             self.ensure_craft_report_requested();
         }
-        if should_rerender {
+        if maps_was_open {
+            self.render_selected();
+        } else if should_rerender {
             self.render_body_only();
         }
         if collapsed_width {
@@ -3297,17 +3824,22 @@ impl OverlayUi {
                             ActiveTab::Summary
                         };
                     }
+                    let has_tr = st.tablet_relic_for(&rc).is_some();
                     let is_err_item = !rc.price_only
                         && rc.waystone.is_none()
+                        && !has_tr
                         && (!rc.ok || rc.slots.is_empty());
                     if st.active_tab == ActiveTab::Price
                         && rc.price.is_none()
-                        && (rc.waystone.is_some() || is_err_item)
+                        && (rc.waystone.is_some() || has_tr || is_err_item)
                     {
                         st.active_tab = ActiveTab::Summary;
                     }
                     if st.active_tab == ActiveTab::Guide
-                        && (rc.price_only || rc.waystone.is_some() || is_err_item)
+                        && (rc.price_only
+                            || rc.waystone.is_some()
+                            || has_tr
+                            || is_err_item)
                     {
                         st.active_tab = if rc.price_only {
                             ActiveTab::Price
@@ -3318,6 +3850,7 @@ impl OverlayUi {
                     if st.active_tab == ActiveTab::Craft
                         && (rc.price_only
                             || rc.waystone.is_some()
+                            || has_tr
                             || (is_err_item && !error_has_craft_tab(&rc)))
                     {
                         st.active_tab = if rc.price_only {
@@ -4439,20 +4972,41 @@ impl OverlayUi {
                     g.draft_text = gp.source_url.clone();
                 }
             }
+            let tr_opt = st.tablet_relic_for(&rc);
+            let has_tr = tr_opt.is_some();
             let is_err_item = !rc.price_only
                 && rc.waystone.is_none()
+                && !has_tr
                 && (!rc.ok || rc.slots.is_empty());
+            if let Some(tr) = tr_opt {
+                st.maps_state.borrow_mut().last_tablet_relic = Some(tr);
+            }
+            if !rc.base_stats.is_empty() {
+                let mut ms = st.maps_state.borrow_mut();
+                let extra = ms.build_ctx.extra_danger_mods.clone();
+                let ctx = BuildRegexContext::from_build_state(
+                    &rc.base_stats,
+                    rc.character.level.max(0) as u32,
+                    rc.archetype_report.as_ref(),
+                    &extra,
+                );
+                ms.apply_build_context(ctx);
+            }
+            // If Maps drawer is open and user just scanned a Tablet/Relic, keep Maps open and
+            // refresh its conditional Scanner Card in place! For all other items, close Maps.
+            let keep_maps_open = st.maps_state.borrow().open && has_tr;
             // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price/Craft
             // can Ctrl+C multiple items without getting bounced back to Summary.
             if !st.pinned
                 || (st.active_tab == ActiveTab::Price
                     && rc.price.is_none()
-                    && (rc.waystone.is_some() || is_err_item))
+                    && (rc.waystone.is_some() || has_tr || is_err_item))
                 || (st.active_tab == ActiveTab::Guide
-                    && (rc.price_only || rc.waystone.is_some() || is_err_item))
+                    && (rc.price_only || rc.waystone.is_some() || has_tr || is_err_item))
                 || (st.active_tab == ActiveTab::Craft
                     && (rc.price_only
                         || rc.waystone.is_some()
+                        || has_tr
                         || (is_err_item && !error_has_craft_tab(&rc))))
             {
                 st.active_tab = if rc.price_only {
@@ -4461,12 +5015,15 @@ impl OverlayUi {
                     ActiveTab::Summary
                 };
             }
-            let collapsed = if is_err_item {
+            let collapsed = if keep_maps_open {
+                false
+            } else if is_err_item {
                 Self::collapse_all_drawers_in_state(st)
             } else {
                 Self::collapse_non_active_drawers_in_state(st)
             };
             let doctor_req = if build_changed
+                && !keep_maps_open
                 && st.active_tab == ActiveTab::Guide
                 && st.build_doctor_state.borrow().expanded
             {
@@ -4477,12 +5034,12 @@ impl OverlayUi {
             } else {
                 None
             };
-            let on_craft = st.active_tab == ActiveTab::Craft;
+            let on_craft = !keep_maps_open && st.active_tab == ActiveTab::Craft;
             st.current_result = Some(rc);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            (st.win.clone(), collapsed, on_craft, doctor_req)
+            (st.win.clone(), collapsed, on_craft, doctor_req, keep_maps_open)
         };
-        let (win, collapsed, on_craft, doctor_req) = win;
+        let (win, collapsed, on_craft, doctor_req, keep_maps_open) = win;
         if let Some((tx, generation)) = doctor_req {
             let _ = tx.send(UiAction::RequestBuildDoctor { generation });
         }
@@ -4490,8 +5047,12 @@ impl OverlayUi {
         if on_craft {
             self.ensure_craft_report_requested();
         }
-        // `render_selected()` calls `tips.hide_all()` once before rebuilding chrome/body.
-        self.render_selected();
+        if keep_maps_open {
+            self.render_maps_drawer_view();
+        } else {
+            // `render_selected()` calls `tips.hide_all()` once before rebuilding chrome/body.
+            self.render_selected();
+        }
         if collapsed {
             self.refresh_window_width_only();
         }
@@ -4747,6 +5308,7 @@ impl OverlayUi {
         clear_box(&st.body_box);
         st.tab_panels = [None, None, None, None, None, None];
         st.tab_has_entries = [false; 6];
+        st.maps_panel = None;
         st.has_editable_entries = false;
     }
 
@@ -4851,10 +5413,11 @@ impl OverlayUi {
             scroll_max_h
         };
         let tips = st.tips.clone();
+        let tr_opt = st.tablet_relic_for(&res);
 
         let panel_idx = if res.price_only {
             4
-        } else if res.waystone.is_some() {
+        } else if res.waystone.is_some() || (tr_opt.is_some() && res.slots.is_empty()) {
             if res.price.is_some() {
                 Self::set_nav_active_classes(&st, active_tab, true);
             }
@@ -4906,6 +5469,26 @@ impl OverlayUi {
                     )
                 } else {
                     build_waystone_body(&panel, ws, compact, &tips, scroll_max_h);
+                    false
+                }
+            } else if let Some(ref tr) = tr_opt
+                && res.slots.is_empty()
+            {
+                if panel_idx == 4 {
+                    build_price_body(
+                        &panel,
+                        &res,
+                        self.clone(),
+                        Rc::clone(&price_draft),
+                        Rc::clone(&price_queue_state),
+                        true,
+                        false,
+                        &tips,
+                        eff_scale,
+                        price_scroll_h,
+                    )
+                } else {
+                    build_tablet_relic_body(&panel, tr, div_rate, compact, &tips);
                     false
                 }
             } else if res.price_only {
@@ -5001,6 +5584,7 @@ impl OverlayUi {
                             eval,
                             res.item_demand.as_ref(),
                             res.base_craft_hint.as_ref(),
+                            tr_opt.as_ref(),
                             raw_sell_decision,
                             res.price.as_ref(),
                             res.sell_threshold_ex.unwrap_or(30.0),
@@ -5234,6 +5818,12 @@ impl OverlayUi {
 
         let mut st = self.state.borrow_mut();
 
+        // Restore item chrome whenever leaving Maps drawer view
+        st.title_row.set_visible(true);
+        st.divider_widget.set_visible(true);
+        st.kpi_box.set_visible(true);
+        Self::clear_maps_panel(&mut st);
+
         // Sync button reflects live syncing state (never clobber in-flight indicator)
         if syncing {
             st.sync_lbl.set_text("Syncing…");
@@ -5370,6 +5960,109 @@ impl OverlayUi {
                 )
             } else {
                 build_waystone_body(&panel, ws, compact, &tips, scroll_max_h);
+                (0, false)
+            };
+            Self::mount_tab_panel(&mut st, pidx, panel, has_entries);
+
+            Self::render_footer(&mut st, &res, status_override);
+            st.chrome_rendered = true;
+            let (win, hovered, has_entries) =
+                (st.win.clone(), st.hovered, st.has_editable_entries);
+            drop(st);
+            Self::apply_layer_keyboard_mode(&win, hovered, has_entries);
+            return;
+        }
+
+        // ── Instant Precursor Tablet / Sekhema Relic Scanner Card ──
+        let tr_opt = st.tablet_relic_for(&res);
+        if let Some(ref tr) = tr_opt
+            && res.slots.is_empty()
+        {
+            let tr_dec = match tr.tier.as_str() {
+                "S" => "massive",
+                "A" => "good",
+                "B" => "analyze",
+                _ => "bad",
+            };
+            Self::set_decision_class(&mut st, Some(tr_dec));
+            st.badge_lbl.set_text(&format!("{}-TIER · {}", tr.tier, tr.verdict));
+            st.hint_lbl.set_text(&format!("score {}/100", tr.juice_score));
+            st.slot_lbl.set_visible(true);
+            st.slot_lbl.set_text(match tr.kind {
+                TabletRelicKind::PrecursorTablet => "PRECURSOR TABLET",
+                TabletRelicKind::SekhemaRelic => "SEKHEMA RELIC",
+            });
+            st.vs_btn.set_visible(baseline_a.is_some());
+
+            let (disp_name, disp_base) = item_title_lines(&res);
+            let title = if !disp_name.trim().is_empty() {
+                disp_name
+            } else {
+                tr.name.clone()
+            };
+            Self::set_title_lines(&mut st, &title, disp_base.as_deref());
+            Self::set_rarity_class(&mut st, &tr.rarity, Some("waystone"));
+            Self::update_price_pill(&mut st, &res, None);
+
+            let mut tr_props = Vec::new();
+            match tr.kind {
+                TabletRelicKind::PrecursorTablet => {
+                    tr_props.push(tr.mechanic.label().to_string());
+                    if let Some(m) = tr.maps_in_range {
+                        tr_props.push(format!("{m} maps in range"));
+                    }
+                }
+                TabletRelicKind::SekhemaRelic => {
+                    if let Some(shape) = tr.relic_shape {
+                        tr_props.push(format!("Footprint {}", shape.footprint()));
+                    }
+                }
+            }
+            if let Some(ilv) = tr.item_level {
+                tr_props.push(format!("iLv {ilv}"));
+            }
+            if tr.corrupted {
+                tr_props.push("Corrupted".to_string());
+            }
+            Self::set_prop_chips(&st, &tr_props);
+
+            st.sub_lbl.remove_css_class("vs-diff");
+            st.sub_lbl.set_visible(true);
+            st.sub_lbl.set_text(&tr.plain_summary);
+
+            clear_flow_box(&st.slot_tabs_box);
+            st.slot_tabs_wrap.set_visible(false);
+            clear_box(&st.blockers_box);
+            st.blockers_box.set_visible(false);
+            if res.price.is_some() {
+                Self::configure_nav_two_tab(&st, "Scanner", active_tab);
+            } else {
+                st.nav_row.set_visible(false);
+            }
+
+            clear_box(&st.kpi_box);
+            build_tablet_relic_kpis(&st.kpi_box, tr, div_rate, &tips);
+
+            Self::clear_tab_panels(&mut st);
+            let panel = GtkBox::new(Orientation::Vertical, 3);
+            let (pidx, has_entries) = if res.price.is_some() && active_tab == ActiveTab::Price {
+                (
+                    4,
+                    build_price_body(
+                        &panel,
+                        &res,
+                        self.clone(),
+                        Rc::clone(&price_draft),
+                        Rc::clone(&price_queue_state),
+                        true,
+                        false,
+                        &tips,
+                        eff_scale,
+                        price_scroll_h,
+                    ),
+                )
+            } else {
+                build_tablet_relic_body(&panel, tr, div_rate, compact, &tips);
                 (0, false)
             };
             Self::mount_tab_panel(&mut st, pidx, panel, has_entries);
@@ -5809,8 +6502,16 @@ impl OverlayUi {
         // ── 3. Multi-slot switcher ──
         clear_flow_box(&st.slot_tabs_box);
         if res.slots.len() > 1 {
-            st.slot_tabs_wrap
-                .set_max_content_height(scale_px(84, eff_scale, 64));
+            if res.slots.len() <= 4 {
+                st.slot_tabs_wrap
+                    .set_policy(PolicyType::Never, PolicyType::Never);
+            } else {
+                st.slot_tabs_wrap
+                    .set_policy(PolicyType::Never, PolicyType::Automatic);
+                st.slot_tabs_wrap
+                    .set_max_content_height(scale_px(84, eff_scale, 64));
+            }
+            st.slot_tabs_wrap.set_min_content_height(0);
             st.slot_tabs_wrap.set_visible(true);
             for (i, s) in res.slots.iter().enumerate() {
                 let star = if i == res.best_slot_index { "★ " } else { "" };
@@ -5831,6 +6532,7 @@ impl OverlayUi {
                 };
                 let btn = Button::with_label(&format!("{star}{}{dps_tag}", s.slot));
                 btn.add_css_class("slot-tab");
+                btn.set_valign(Align::Center);
                 if i == clamped_idx {
                     btn.add_css_class("active");
                 }
@@ -5858,6 +6560,7 @@ impl OverlayUi {
                 st.slot_tabs_box.insert(&btn, -1);
                 if let Some(fc) = btn.parent() {
                     fc.set_focusable(false);
+                    fc.set_valign(Align::Start);
                 }
             }
         } else {
@@ -5965,6 +6668,7 @@ impl OverlayUi {
                     eval,
                     res.item_demand.as_ref(),
                     res.base_craft_hint.as_ref(),
+                    tr_opt.as_ref(),
                     raw_sell_decision,
                     res.price.as_ref(),
                     res.sell_threshold_ex.unwrap_or(30.0),
@@ -6648,18 +7352,22 @@ mod tests {
 
     #[test]
     fn unified_drawer_expansion_requires_matching_active_tab() {
-        assert!(!any_drawer_expanded_for(ActiveTab::Summary, true, true, true));
-        assert!(!any_drawer_expanded_for(ActiveTab::Breakdown, true, true, true));
-        assert!(!any_drawer_expanded_for(ActiveTab::FullPob, true, true, true));
+        assert!(!any_drawer_expanded_for(ActiveTab::Summary, true, true, true, false));
+        assert!(!any_drawer_expanded_for(ActiveTab::Breakdown, true, true, true, false));
+        assert!(!any_drawer_expanded_for(ActiveTab::FullPob, true, true, true, false));
 
-        assert!(any_drawer_expanded_for(ActiveTab::Craft, true, false, false));
-        assert!(!any_drawer_expanded_for(ActiveTab::Craft, false, true, true));
+        assert!(any_drawer_expanded_for(ActiveTab::Craft, true, false, false, false));
+        assert!(!any_drawer_expanded_for(ActiveTab::Craft, false, true, true, false));
 
-        assert!(any_drawer_expanded_for(ActiveTab::Guide, false, true, false));
-        assert!(!any_drawer_expanded_for(ActiveTab::Guide, true, false, true));
+        assert!(any_drawer_expanded_for(ActiveTab::Guide, false, true, false, false));
+        assert!(!any_drawer_expanded_for(ActiveTab::Guide, true, false, true, false));
 
-        assert!(any_drawer_expanded_for(ActiveTab::Price, false, false, true));
-        assert!(!any_drawer_expanded_for(ActiveTab::Price, true, true, false));
+        assert!(any_drawer_expanded_for(ActiveTab::Price, false, false, true, false));
+        assert!(!any_drawer_expanded_for(ActiveTab::Price, true, true, false, false));
+
+        // Maps header drawer expands regardless of which item tab was last active
+        assert!(any_drawer_expanded_for(ActiveTab::Summary, false, false, false, true));
+        assert!(any_drawer_expanded_for(ActiveTab::Breakdown, false, false, false, true));
     }
 
     #[test]

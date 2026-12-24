@@ -1,0 +1,1309 @@
+//! Precursor Tablet & Trial of the Sekhemas Relic Scanner.
+//!
+//! Fast (`< 0.02 ms`) clipboard detector and endgame value evaluator for PoE 2
+//! Atlas Precursor Tablets (Breach, Delirium, Ritual, Expedition, Overseer, Precursor)
+//! and Trial of the Sekhemas Relics (Urn, Amphora, Vase, Seal, Coffer, Tapestry, Incense).
+
+use crate::affix::{contains_ascii_ci, ends_with_ascii_ci, lowercase_into, starts_with_ascii_ci};
+use crate::pob::parse_item_header;
+use crate::price::economy::EconomySnapshot;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+/// Distinguishes Atlas Precursor Tablets from Trial of the Sekhemas Relics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabletRelicKind {
+    PrecursorTablet,
+    SekhemaRelic,
+}
+
+/// Endgame Atlas mechanic associated with a Precursor Tablet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabletMechanic {
+    Breach,
+    Delirium,
+    Ritual,
+    Expedition,
+    Overseer,
+    Precursor,
+    None,
+}
+
+impl TabletMechanic {
+    pub fn label(self) -> &'static str {
+        match self {
+            TabletMechanic::Breach => "Breach",
+            TabletMechanic::Delirium => "Delirium",
+            TabletMechanic::Ritual => "Ritual",
+            TabletMechanic::Expedition => "Expedition",
+            TabletMechanic::Overseer => "Overseer (Map Boss)",
+            TabletMechanic::Precursor => "Precursor (Irradiated)",
+            TabletMechanic::None => "Sekhema Relic",
+        }
+    }
+}
+
+/// Trial of the Sekhemas Relic altar footprint shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelicShape {
+    Urn,      // 1x2
+    Amphora,  // 1x3
+    Vase,     // 1x4
+    Seal,     // 2x1
+    Coffer,   // 2x2
+    Tapestry, // 2x3
+    Incense,  // 3x1
+    Unknown,
+}
+
+impl RelicShape {
+    pub fn footprint(self) -> &'static str {
+        match self {
+            RelicShape::Urn => "1×2",
+            RelicShape::Amphora => "1×3",
+            RelicShape::Vase => "1×4",
+            RelicShape::Seal => "2×1",
+            RelicShape::Coffer => "2×2",
+            RelicShape::Tapestry => "2×3",
+            RelicShape::Incense => "3×1",
+            RelicShape::Unknown => "?",
+        }
+    }
+
+    pub fn is_compact(self) -> bool {
+        matches!(self, RelicShape::Urn | RelicShape::Seal)
+    }
+}
+
+/// Individual scored modifier on a Precursor Tablet or Sekhema Relic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabletRelicModScore {
+    pub text: String,
+    pub tag: String,
+    /// `"S"` | `"A"` | `"B"` | `"C"`
+    pub tier: String,
+    pub rolled_value: Option<f64>,
+    pub points: u8,
+    pub note: String,
+}
+
+/// Full endgame evaluation report for a PoE 2 Precursor Tablet or Sekhema Relic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabletRelicReport {
+    pub kind: TabletRelicKind,
+    pub name: String,
+    pub base: String,
+    pub rarity: String,
+    pub mechanic: TabletMechanic,
+    pub relic_shape: Option<RelicShape>,
+    pub maps_in_range: Option<u32>,
+    pub item_level: Option<u32>,
+    pub unidentified: bool,
+    pub corrupted: bool,
+    /// `"S"` | `"A"` | `"B"` | `"C"`
+    pub tier: String,
+    /// `"KEEP / JUICE"` | `"SELLABLE"` | `"SOLID"` | `"REFORGE 3:1"`
+    pub verdict: String,
+    /// Normalized endgame quality score (`0..=100`).
+    pub juice_score: u8,
+    pub synergies: Vec<String>,
+    pub plain_summary: String,
+    pub mods: Vec<TabletRelicModScore>,
+    pub economy_price_ex: Option<f64>,
+}
+
+const RELIC_BASES: &[(&str, RelicShape)] = &[
+    ("urn relic", RelicShape::Urn),
+    ("amphora relic", RelicShape::Amphora),
+    ("vase relic", RelicShape::Vase),
+    ("seal relic", RelicShape::Seal),
+    ("coffer relic", RelicShape::Coffer),
+    ("tapestry relic", RelicShape::Tapestry),
+    ("incense relic", RelicShape::Incense),
+];
+
+const CHASE_UNIQUE_NAMES: &[&str] = &[
+    "the last flame",
+    "the desperate alliance",
+    "the burden of leadership",
+    "the peacemaker's draught",
+    "the changing seasons",
+    "grand project",
+    "visions of paradise",
+    "overseer's tablet",
+];
+
+/// Fast (`< 0.02 ms`, zero-allocation) detector for PoE 2 Precursor Tablets and
+/// Trial of the Sekhemas Relics.
+///
+/// Explicitly rejects foil Reliquary gear (`Rarity: Relic` on Belts/Armour/Weapons),
+/// Waystones, Jewels, Currency, Gems, and normal equipment.
+pub fn is_tablet_or_relic(raw_text: &str) -> bool {
+    detect_kind_fast(raw_text).is_some()
+}
+
+fn detect_kind_fast(raw_text: &str) -> Option<TabletRelicKind> {
+    let trimmed = raw_text.trim_start();
+    if !(starts_with_ascii_ci(trimmed, "item class:") || starts_with_ascii_ci(trimmed, "rarity:")) {
+        return None;
+    }
+
+    let mut title_lines_checked = 0usize;
+
+    for raw_line in trimmed.lines().take(12) {
+        let l = raw_line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if l.starts_with("--------") {
+            break;
+        }
+        if let Some(cls) = strip_prefix_ci(l, "Item Class:") {
+            let c = cls.trim();
+            if contains_ascii_ci(c, "tablet") {
+                return Some(TabletRelicKind::PrecursorTablet);
+            }
+            if contains_ascii_ci(c, "relic") {
+                return Some(TabletRelicKind::SekhemaRelic);
+            }
+            // Explicit non-tablet/non-relic Item Class (e.g. Rings, Belts, Waystones, Jewels)
+            return None;
+        }
+        if strip_prefix_ci(l, "Rarity:").is_some() {
+            // Never inspect Rarity value here (foil unique gear has `Rarity: Relic`!)
+            continue;
+        }
+
+        // Only reached when `Item Class:` was omitted (e.g. trade scrape)
+        if title_lines_checked < 2 {
+            title_lines_checked += 1;
+            if contains_ascii_ci(l, "precursor tablet") || ends_with_ascii_ci(l, " tablet") {
+                return Some(TabletRelicKind::PrecursorTablet);
+            }
+            if RELIC_BASES.iter().any(|&(b, _)| contains_ascii_ci(l, b)) {
+                return Some(TabletRelicKind::SekhemaRelic);
+            }
+        }
+    }
+
+    None
+}
+
+/// Evaluates a PoE 2 Precursor Tablet or Trial of the Sekhemas Relic from clipboard text.
+/// Returns `None` for any item that is not a Precursor Tablet or Sekhema Relic.
+pub fn evaluate_tablet_or_relic(
+    raw_text: &str,
+    economy: Option<&EconomySnapshot>,
+) -> Option<TabletRelicReport> {
+    let kind = detect_kind_fast(raw_text)?;
+    let header = parse_item_header(raw_text);
+
+    let mut item_level: Option<u32> = None;
+    let mut maps_in_range: Option<u32> = None;
+    let mut unidentified = false;
+    let mut corrupted = false;
+    let mut implicit_lines: Vec<String> = Vec::new();
+    let mut explicit_lines: Vec<String> = Vec::new();
+
+    for raw_line in raw_text.lines() {
+        let l = raw_line.trim();
+        if l.is_empty() || l.starts_with("--------") || l.starts_with("{ ") {
+            continue;
+        }
+        if l == header.name || l == header.base {
+            continue;
+        }
+        if l.eq_ignore_ascii_case("unidentified") {
+            unidentified = true;
+            continue;
+        }
+        if l.eq_ignore_ascii_case("corrupted")
+            || l.eq_ignore_ascii_case("twice corrupted")
+            || l.eq_ignore_ascii_case("mirrored")
+        {
+            corrupted = true;
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ci(l, "Item Level:") {
+            if let Some(v) = parse_first_positive_f64(rest) {
+                item_level = Some(v.round() as u32);
+            }
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ci(l, "Uses Remaining:")
+            .or_else(|| strip_prefix_ci(l, "Uses:"))
+        {
+            if let Some(v) = parse_first_positive_f64(rest) {
+                maps_in_range = Some(v.round() as u32);
+            }
+            continue;
+        }
+        if is_non_mod_metadata_line(l) {
+            continue;
+        }
+
+        let is_implicit = ends_with_ascii_ci(l, "(implicit)");
+        let clean = strip_trailing_tags(l);
+        if clean.is_empty() {
+            continue;
+        }
+
+        if kind == TabletRelicKind::PrecursorTablet && maps_in_range.is_none()
+            && let Some(n) = parse_maps_in_range_line(clean)
+        {
+            maps_in_range = Some(n);
+            implicit_lines.push(clean.to_string());
+            continue;
+        }
+
+        if is_implicit {
+            implicit_lines.push(clean.to_string());
+        } else {
+            explicit_lines.push(clean.to_string());
+        }
+    }
+
+    let mechanic = match kind {
+        TabletRelicKind::PrecursorTablet => {
+            detect_tablet_mechanic(&header.name, &header.base, &implicit_lines, &explicit_lines)
+        }
+        TabletRelicKind::SekhemaRelic => TabletMechanic::None,
+    };
+
+    let relic_shape = match kind {
+        TabletRelicKind::SekhemaRelic => Some(detect_relic_shape(&header.name, &header.base)),
+        TabletRelicKind::PrecursorTablet => None,
+    };
+
+    let economy_price_ex = economy
+        .and_then(|eco| {
+            eco.lookup_item(
+                &header.name,
+                &header.base,
+                &header.rarity,
+                &header.item_class,
+            )
+        })
+        .map(|hit| hit.total_price_ex);
+
+    if unidentified {
+        return Some(TabletRelicReport {
+            kind,
+            name: display_name(&header.name, &header.base),
+            base: header.base,
+            rarity: header.rarity,
+            mechanic,
+            relic_shape,
+            maps_in_range,
+            item_level,
+            unidentified: true,
+            corrupted,
+            tier: "B".to_string(),
+            verdict: "SOLID".to_string(),
+            juice_score: 50,
+            synergies: Vec::new(),
+            plain_summary: "Unidentified — identify this before running or 3:1 reforging."
+                .to_string(),
+            mods: Vec::new(),
+            economy_price_ex,
+        });
+    }
+
+    let is_unique = header.rarity.eq_ignore_ascii_case("unique");
+    let mut low_buf = String::with_capacity(96);
+
+    match kind {
+        TabletRelicKind::PrecursorTablet => {
+            let mut mods: Vec<TabletRelicModScore> = explicit_lines
+                .iter()
+                .map(|line| score_tablet_mod(line, &mut low_buf))
+                .collect();
+            mods.sort_by_key(|m| std::cmp::Reverse(m.points));
+
+            let (juice_score, synergies, tier, verdict, plain_summary) = finalize_tablet_score(
+                &header.name,
+                mechanic,
+                maps_in_range,
+                is_unique,
+                &mods,
+                economy_price_ex,
+            );
+
+            Some(TabletRelicReport {
+                kind,
+                name: display_name(&header.name, &header.base),
+                base: header.base,
+                rarity: header.rarity,
+                mechanic,
+                relic_shape: None,
+                maps_in_range,
+                item_level,
+                unidentified: false,
+                corrupted,
+                tier: tier.to_string(),
+                verdict: verdict.to_string(),
+                juice_score,
+                synergies,
+                plain_summary,
+                mods,
+                economy_price_ex,
+            })
+        }
+        TabletRelicKind::SekhemaRelic => {
+            let mut mods: Vec<TabletRelicModScore> = explicit_lines
+                .iter()
+                .map(|line| score_relic_mod(line, &mut low_buf))
+                .collect();
+            mods.sort_by_key(|m| std::cmp::Reverse(m.points));
+
+            let shape = relic_shape.unwrap_or(RelicShape::Unknown);
+            let (juice_score, synergies, tier, verdict, plain_summary) = finalize_relic_score(
+                &header.name,
+                shape,
+                is_unique,
+                &mods,
+                economy_price_ex,
+            );
+
+            Some(TabletRelicReport {
+                kind,
+                name: display_name(&header.name, &header.base),
+                base: header.base,
+                rarity: header.rarity,
+                mechanic: TabletMechanic::None,
+                relic_shape: Some(shape),
+                maps_in_range: None,
+                item_level,
+                unidentified: false,
+                corrupted,
+                tier: tier.to_string(),
+                verdict: verdict.to_string(),
+                juice_score,
+                synergies,
+                plain_summary,
+                mods,
+                economy_price_ex,
+            })
+        }
+    }
+}
+
+// =============================================================================
+// Precursor Tablet Scoring
+// =============================================================================
+
+fn detect_tablet_mechanic(
+    name: &str,
+    base: &str,
+    implicits: &[String],
+    explicits: &[String],
+) -> TabletMechanic {
+    let check_all = |needle: &str| {
+        contains_ascii_ci(name, needle)
+            || contains_ascii_ci(base, needle)
+            || implicits.iter().any(|s| contains_ascii_ci(s, needle))
+    };
+
+    if check_all("breach") {
+        TabletMechanic::Breach
+    } else if check_all("delirium") {
+        TabletMechanic::Delirium
+    } else if check_all("ritual") {
+        TabletMechanic::Ritual
+    } else if check_all("expedition") {
+        TabletMechanic::Expedition
+    } else if check_all("overseer") || check_all("map boss") {
+        TabletMechanic::Overseer
+    } else if explicits.iter().any(|s| contains_ascii_ci(s, "breach")) {
+        TabletMechanic::Breach
+    } else if explicits.iter().any(|s| contains_ascii_ci(s, "delirium")) {
+        TabletMechanic::Delirium
+    } else if explicits.iter().any(|s| contains_ascii_ci(s, "ritual")) {
+        TabletMechanic::Ritual
+    } else if explicits.iter().any(|s| contains_ascii_ci(s, "expedition")) {
+        TabletMechanic::Expedition
+    } else {
+        TabletMechanic::Precursor
+    }
+}
+
+fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
+    let stripped = strip_numeric_ranges(line);
+    lowercase_into(&stripped, low_buf);
+    let m = low_buf.as_str();
+    let val = parse_first_positive_f64(&stripped);
+
+    // Hazard downsides on tablets
+    if m.contains("burning ground")
+        || m.contains("ignited ground")
+        || m.contains("chilled ground")
+        || m.contains("shocked ground")
+    {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Hazard Ground".to_string(),
+            tier: "C".to_string(),
+            rolled_value: val,
+            points: 0,
+            note: "Adds annoying ground hazards across Tower range.".to_string(),
+        };
+    }
+
+    // S-tier: Item Quantity
+    if m.contains("quantity of items") {
+        let roll = val.unwrap_or(5.0);
+        let pts = (34.0 + (roll * 1.8).min(14.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Item Quantity".to_string(),
+            tier: "S".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Top Tower multiplier — directly scales raw currency and splinter drops."
+                .to_string(),
+        };
+    }
+
+    // S-tier: Additional mechanic encounters / high-value mechanic reward rolls
+    if (m.contains("additional breach")
+        || (m.contains("breach") && (m.contains("splinter") || m.contains("monster density") || m.contains("hands"))))
+        || (m.contains("additional ritual")
+            || (m.contains("ritual") && (m.contains("defer") || m.contains("omen") || m.contains("reroll"))))
+        || (m.contains("additional delirium")
+            || (m.contains("delirium") && (m.contains("splinter") || m.contains("reward"))))
+        || (m.contains("expedition")
+            && (m.contains("logbook") || m.contains("runic") || m.contains("explosive")))
+        || (m.contains("map boss") && (m.contains("drop") || m.contains("quantity") || m.contains("rarity")))
+    {
+        let roll = val.unwrap_or(10.0);
+        let pts = (32.0 + (roll * 0.4).min(10.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Mechanic Juice".to_string(),
+            tier: "S".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Premium mechanic reward modifier for dedicated Tower stacking.".to_string(),
+        };
+    }
+
+    // A-tier: Item Rarity
+    if m.contains("rarity of items") {
+        let roll = val.unwrap_or(12.0);
+        let pts = (24.0 + (roll * 0.6).min(12.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Item Rarity".to_string(),
+            tier: "A".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Strong currency & unique upgrade multiplier in PoE 2.".to_string(),
+        };
+    }
+
+    // A-tier: Pack Size
+    if m.contains("pack size") {
+        let roll = val.unwrap_or(6.0);
+        let pts = (24.0 + (roll * 1.3).min(12.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Pack Size".to_string(),
+            tier: "A".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "More monsters per map — scales loot, XP, and Breach/Delirium density."
+                .to_string(),
+        };
+    }
+
+    // B+/A-tier: Rare Monsters
+    if m.contains("rare monster") {
+        let roll = val.unwrap_or(15.0);
+        let pts = (22.0 + (roll * 0.35).min(10.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Rare Monsters".to_string(),
+            tier: if roll >= 15.0 { "A" } else { "B" }.to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Extra Rare monsters drive raw Exalt/Divine and high-tier rare drops.".to_string(),
+        };
+    }
+
+    // B-tier: Magic Monsters, Waystones, Gold, XP, Shrines, Strongboxes, Essences
+    if m.contains("magic monster") {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Magic Monsters".to_string(),
+            tier: "B".to_string(),
+            rolled_value: val,
+            points: 16,
+            note: "Good pack density & XP filler mod.".to_string(),
+        };
+    }
+    if m.contains("waystone") {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Waystones".to_string(),
+            tier: "B".to_string(),
+            rolled_value: val,
+            points: 16,
+            note: "Helps sustain T15 Waystone drops.".to_string(),
+        };
+    }
+    if m.contains("gold") {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Gold".to_string(),
+            tier: "B".to_string(),
+            rolled_value: val,
+            points: 13,
+            note: "Useful for Alva exchange fees and vendor gambles.".to_string(),
+        };
+    }
+    if m.contains("experience")
+        || m.contains("shrine")
+        || m.contains("strongbox")
+        || m.contains("essence")
+        || m.contains("wisp")
+    {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Map Extra".to_string(),
+            tier: "B".to_string(),
+            rolled_value: val,
+            points: 15,
+            note: "Decent bonus encounter / XP modifier.".to_string(),
+        };
+    }
+
+    // C-tier filler
+    TabletRelicModScore {
+        text: line.to_string(),
+        tag: "Filler".to_string(),
+        tier: "C".to_string(),
+        rolled_value: val,
+        points: 8,
+        note: "Low-impact tablet modifier — consider 3:1 reforging.".to_string(),
+    }
+}
+
+fn finalize_tablet_score(
+    name: &str,
+    mechanic: TabletMechanic,
+    maps_in_range: Option<u32>,
+    is_unique: bool,
+    mods: &[TabletRelicModScore],
+    economy_price_ex: Option<f64>,
+) -> (u8, Vec<String>, &'static str, &'static str, String) {
+    let mut score: f64 = mods.iter().map(|m| f64::from(m.points)).sum();
+    let mut synergies: Vec<String> = Vec::new();
+
+    let has = |tag: &str| mods.iter().any(|m| m.tag == tag);
+    let map_suffix = maps_in_range
+        .map(|n| format!(" across {n} maps"))
+        .unwrap_or_default();
+
+    if has("Item Quantity") && has("Item Rarity") {
+        score += 18.0;
+        synergies.push(format!("Combo: Quantity + Rarity{map_suffix}"));
+    } else if has("Item Quantity") && has("Rare Monsters") {
+        score += 16.0;
+        synergies.push(format!("Combo: Quantity + Rare Monsters{map_suffix}"));
+    } else if has("Item Quantity") && has("Pack Size") {
+        score += 16.0;
+        synergies.push(format!("Combo: Quantity + Pack Size{map_suffix}"));
+    } else if has("Item Quantity") && has("Mechanic Juice") {
+        score += 18.0;
+        synergies.push(format!("Combo: Quantity + Mechanic Juice{map_suffix}"));
+    } else if has("Item Rarity") && (has("Rare Monsters") || has("Pack Size")) {
+        score += 12.0;
+        synergies.push(format!("Combo: Rarity + Monster Density{map_suffix}"));
+    } else if has("Pack Size") && has("Rare Monsters") {
+        score += 10.0;
+        synergies.push(format!("Combo: Pack Size + Rare Monsters{map_suffix}"));
+    }
+
+    if let Some(maps) = maps_in_range {
+        if maps >= 8 {
+            score *= 1.18;
+            synergies.push(format!("High Tower reach: {maps} maps in range"));
+        } else if maps >= 6 {
+            score *= 1.05;
+        } else if maps <= 4 {
+            score *= 0.85;
+        }
+    }
+
+    let is_chase_unique = is_unique
+        && (CHASE_UNIQUE_NAMES.iter().any(|&u| contains_ascii_ci(name, u))
+            || economy_price_ex.is_some_and(|ex| ex >= 50.0));
+    if is_chase_unique {
+        score = score.max(85.0);
+        synergies.push("Chase Unique Precursor Tablet".to_string());
+    } else if is_unique {
+        score = score.max(62.0);
+    }
+
+    let final_score = score.round().clamp(0.0, 100.0) as u8;
+    let (tier, verdict) = score_to_tier_verdict(final_score, is_unique);
+
+    let plain_summary = if is_unique {
+        format!(
+            "Unique {} Tablet ({tier}-tier · {final_score}/100) — never 3:1 reforge uniques.",
+            mechanic.label()
+        )
+    } else if !synergies.is_empty() {
+        format!(
+            "{} Tablet ({tier}-tier · {final_score}/100) — {}.",
+            mechanic.label(),
+            synergies[0]
+        )
+    } else if tier == "C" {
+        format!(
+            "Low-value {} Tablet ({final_score}/100) — toss into the Reforging Bench 3:1 for fresh rolls.",
+            mechanic.label()
+        )
+    } else {
+        format!(
+            "{} Tablet ({tier}-tier · {final_score}/100){map_suffix} — {}.",
+            mechanic.label(),
+            verdict
+        )
+    };
+
+    (final_score, synergies, tier, verdict, plain_summary)
+}
+
+// =============================================================================
+// Trial of the Sekhemas Relic Scoring
+// =============================================================================
+
+fn detect_relic_shape(name: &str, base: &str) -> RelicShape {
+    for &(needle, shape) in RELIC_BASES {
+        if contains_ascii_ci(base, needle) || contains_ascii_ci(name, needle) {
+            return shape;
+        }
+    }
+    RelicShape::Unknown
+}
+
+fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
+    let stripped = strip_numeric_ranges(line);
+    lowercase_into(&stripped, low_buf);
+    let m = low_buf.as_str();
+    let val = parse_first_positive_f64(&stripped);
+
+    // S-tier: Honour Resistance (mandatory 75% cap)
+    if m.contains("honour resistance") {
+        let roll = val.unwrap_or(25.0);
+        let pts = (32.0 + (roll * 0.35).min(14.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Honour Resistance".to_string(),
+            tier: "S".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Mandatory until you hit the 75% Honour Resistance cap.".to_string(),
+        };
+    }
+
+    // S-tier: Merchant additional Choices
+    if m.contains("merchant") && m.contains("choice") {
+        let roll = val.unwrap_or(1.0);
+        let pts = (34.0 + (roll * 4.0).min(10.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Merchant Choices".to_string(),
+            tier: "S".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Extra Merchant choices let you snowball Boons every floor.".to_string(),
+        };
+    }
+
+    // S-tier: Bosses take increased Damage
+    if m.contains("bosses take") && m.contains("increased damage") {
+        let roll = val.unwrap_or(15.0);
+        let pts = (32.0 + (roll * 0.5).min(12.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Boss Damage".to_string(),
+            tier: "S".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Directly melts Trial bosses including Zarokh on Floor 4.".to_string(),
+        };
+    }
+
+    // S-tier: Quantity of Relics dropped
+    if m.contains("quantity of relics") {
+        let roll = val.unwrap_or(15.0);
+        let pts = (34.0 + (roll * 0.6).min(12.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Relic Quantity".to_string(),
+            tier: "S".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Top profit stat for farming Vase / Desperate Alliance / Last Flame drops."
+                .to_string(),
+        };
+    }
+
+    // A-tier: Maximum Honour
+    if m.contains("maximum honour") {
+        let roll = val.unwrap_or(20.0);
+        let pts = (24.0 + (roll * 0.3).min(10.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Maximum Honour".to_string(),
+            tier: "A".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Bigger Honour pool gives more breathing room for traps and Floor 4.".to_string(),
+        };
+    }
+
+    // A-tier: Movement Speed
+    if m.contains("movement speed") {
+        let roll = val.unwrap_or(7.0);
+        let pts = (25.0 + (roll * 1.1).min(10.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Movement Speed".to_string(),
+            tier: "A".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Huge for Gauntlet traps, Hourglass trials, and faster clears.".to_string(),
+        };
+    }
+
+    // A-tier: Reduced Merchant prices / Revealed Rooms
+    if m.contains("merchant") && (m.contains("price") || m.contains("reduced")) {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Merchant Discount".to_string(),
+            tier: "A".to_string(),
+            rolled_value: val,
+            points: 26,
+            note: "Pairs with Merchant Choices to buy every strong Boon.".to_string(),
+        };
+    }
+    if m.contains("additional room") || m.contains("rooms ahead") {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Room Vision".to_string(),
+            tier: "A".to_string(),
+            rolled_value: val,
+            points: 24,
+            note: "Avoids brick Afflictions by revealing paths ahead.".to_string(),
+        };
+    }
+
+    // B-tier: Sacred Water, Defences, Fountains, Honour Restored
+    if m.contains("sacred water") || m.contains("fountain") {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Sacred Water".to_string(),
+            tier: "B".to_string(),
+            rolled_value: val,
+            points: 17,
+            note: "Funds Merchant Boon purchases across the Trial.".to_string(),
+        };
+    }
+    if m.contains("increased defences") || m.contains("increased armour") || m.contains("energy shield") {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Defences".to_string(),
+            tier: "B".to_string(),
+            rolled_value: val,
+            points: 18,
+            note: "Boosts Armour/Evasion/ES inside the Trial to shrink Honour hits.".to_string(),
+        };
+    }
+    if m.contains("honour restored") {
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Honour Restored".to_string(),
+            tier: "B".to_string(),
+            rolled_value: val,
+            points: 15,
+            note: "Extra recovery from shrines and rooms.".to_string(),
+        };
+    }
+
+    // C-tier filler (trap damage reduction, keys, gold, etc.)
+    TabletRelicModScore {
+        text: line.to_string(),
+        tag: "Filler".to_string(),
+        tier: "C".to_string(),
+        rolled_value: val,
+        points: 7,
+        note: "Low-demand Sekhema relic mod — good candidate for 3:1 reforging.".to_string(),
+    }
+}
+
+fn finalize_relic_score(
+    name: &str,
+    shape: RelicShape,
+    is_unique: bool,
+    mods: &[TabletRelicModScore],
+    economy_price_ex: Option<f64>,
+) -> (u8, Vec<String>, &'static str, &'static str, String) {
+    let mut score: f64 = mods.iter().map(|m| f64::from(m.points)).sum();
+    let mut synergies: Vec<String> = Vec::new();
+
+    let has = |tag: &str| mods.iter().any(|m| m.tag == tag);
+
+    if has("Honour Resistance") && has("Merchant Choices") {
+        score += 18.0;
+        synergies.push("Combo: Honour Res + Merchant Choices".to_string());
+    } else if has("Honour Resistance") && has("Maximum Honour") {
+        score += 15.0;
+        synergies.push("Combo: Honour Res + Max Honour (core survival relic)".to_string());
+    } else if has("Relic Quantity") && (has("Boss Damage") || has("Movement Speed") || has("Merchant Choices")) {
+        score += 18.0;
+        synergies.push("Combo: Relic Quantity + Speed/Boss/Merchant (Zarokh farm BiS)".to_string());
+    } else if has("Boss Damage") && (has("Movement Speed") || has("Honour Resistance")) {
+        score += 15.0;
+        synergies.push("Combo: Boss Damage + Utility/Defense".to_string());
+    } else if has("Merchant Choices") && has("Merchant Discount") {
+        score += 16.0;
+        synergies.push("Combo: Merchant Choices + Discount (Boon printer)".to_string());
+    }
+
+    if shape.is_compact() && score >= 45.0 {
+        score += 5.0;
+        synergies.push(format!("Compact {} altar footprint", shape.footprint()));
+    }
+
+    let is_chase_unique = is_unique
+        && (CHASE_UNIQUE_NAMES.iter().any(|&u| contains_ascii_ci(name, u))
+            || economy_price_ex.is_some_and(|ex| ex >= 50.0));
+    if is_chase_unique {
+        score = score.max(92.0);
+        synergies.push("Chase Unique Sekhema Relic (boss-altering run)".to_string());
+    } else if is_unique {
+        score = score.max(65.0);
+    }
+
+    let final_score = score.round().clamp(0.0, 100.0) as u8;
+    let (tier, verdict) = score_to_tier_verdict(final_score, is_unique);
+
+    let plain_summary = if is_unique {
+        format!(
+            "Unique {} Sekhema Relic ({tier}-tier · {final_score}/100) — check trade price before running.",
+            shape.footprint()
+        )
+    } else if !synergies.is_empty() {
+        format!(
+            "{} Sekhema Relic ({tier}-tier · {final_score}/100) — {}.",
+            shape.footprint(),
+            synergies[0]
+        )
+    } else if tier == "C" {
+        format!(
+            "Low-value {} Sekhema Relic ({final_score}/100) — reforge 3:1 at the Bench.",
+            shape.footprint()
+        )
+    } else {
+        format!(
+            "{} Sekhema Relic ({tier}-tier · {final_score}/100) — {}.",
+            shape.footprint(),
+            verdict
+        )
+    };
+
+    (final_score, synergies, tier, verdict, plain_summary)
+}
+
+fn score_to_tier_verdict(score: u8, is_unique: bool) -> (&'static str, &'static str) {
+    if score >= 78 {
+        ("S", "KEEP / JUICE")
+    } else if score >= 58 || is_unique {
+        ("A", "SELLABLE")
+    } else if score >= 36 {
+        ("B", "SOLID")
+    } else {
+        ("C", "REFORGE 3:1")
+    }
+}
+
+// =============================================================================
+// Parsing Helpers
+// =============================================================================
+
+fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    if starts_with_ascii_ci(line, prefix) {
+        Some(&line[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn display_name(name: &str, base: &str) -> String {
+    if !name.is_empty() && !base.is_empty() && !name.eq_ignore_ascii_case(base) {
+        format!("{name} ({base})")
+    } else if !name.is_empty() {
+        name.to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+fn is_non_mod_metadata_line(l: &str) -> bool {
+    starts_with_ascii_ci(l, "item class:")
+        || starts_with_ascii_ci(l, "rarity:")
+        || starts_with_ascii_ci(l, "item level:")
+        || starts_with_ascii_ci(l, "quality:")
+        || starts_with_ascii_ci(l, "note:")
+        || starts_with_ascii_ci(l, "can be used in")
+        || starts_with_ascii_ci(l, "place this item")
+        || starts_with_ascii_ci(l, "place in a")
+        || starts_with_ascii_ci(l, "tablets are consumed")
+        || starts_with_ascii_ci(l, "right click")
+        || (l.starts_with('(') && l.ends_with(')'))
+}
+
+fn strip_trailing_tags(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        let mut stripped = false;
+        for tag in [
+            "(implicit)",
+            "(enchant)",
+            "(fractured)",
+            "(corrupted)",
+            "(augmented)",
+            "(unscalable)",
+        ] {
+            if ends_with_ascii_ci(s, tag) {
+                s = s[..s.len() - tag.len()].trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_numeric_ranges(line: &str) -> Cow<'_, str> {
+    if !line.as_bytes().contains(&b'(') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'('
+            && let Some(rel_end) = line[i + 1..].find(')')
+        {
+            let inner = line[i + 1..i + 1 + rel_end].trim();
+            let is_range = !inner.is_empty()
+                && inner.chars().any(|c| c.is_ascii_digit())
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-' || c == '.' || c == ' ');
+            if is_range {
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
+fn parse_first_positive_f64(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i].is_ascii_digit() {
+            let mut end = i + 1;
+            let mut seen_dot = false;
+            while end < len {
+                let b = bytes[end];
+                if b.is_ascii_digit() {
+                    end += 1;
+                } else if b == b'.' && !seen_dot && end + 1 < len && bytes[end + 1].is_ascii_digit()
+                {
+                    seen_dot = true;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            return s[i..end].parse::<f64>().ok();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_maps_in_range_line(line: &str) -> Option<u32> {
+    if contains_ascii_ci(line, "maps in range")
+        || contains_ascii_ci(line, "map in range")
+        || (starts_with_ascii_ci(line, "affects ") && contains_ascii_ci(line, "map"))
+    {
+        let n = parse_first_positive_f64(line)?.round() as u32;
+        if (1..=30).contains(&n) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breach_delirium_ritual_expedition_and_overseer_tablets_score_accurately() {
+        // S-tier Breach Tablet: Quant + Rare Monsters across 9 maps
+        let s_breach = "\
+Item Class: Tablet
+Rarity: Magic
+Bountiful Breach Precursor Tablet of the Hoard
+--------
+Item Level: 81
+--------
+9 Maps in Range contain a Breach (implicit)
+--------
+7% increased Quantity of Items found in your Maps
+18% increased Rare Monsters in your Maps
+--------
+Can be used in a completed Tower on your Atlas to influence surrounding Maps.";
+
+        assert!(is_tablet_or_relic(s_breach));
+        let rep = evaluate_tablet_or_relic(s_breach, None).unwrap();
+        assert_eq!(rep.kind, TabletRelicKind::PrecursorTablet);
+        assert_eq!(rep.mechanic, TabletMechanic::Breach);
+        assert_eq!(rep.maps_in_range, Some(9));
+        assert_eq!(rep.tier, "S");
+        assert_eq!(rep.verdict, "KEEP / JUICE");
+        assert!(rep.juice_score >= 85);
+        assert!(rep.synergies.iter().any(|s| s.contains("Quantity + Rare Monsters across 9 maps")));
+
+        // Delirium Tablet
+        let del = "\
+Item Class: Precursor Tablets
+Rarity: Magic
+Delirium Precursor Tablet
+--------
+8 Maps in Range contain a Delirium Mirror (implicit)
+--------
+6% increased Quantity of Items found in your Maps
+20% increased Simulacrum Splinters dropped by Delirium Monsters in your Maps";
+        let del_rep = evaluate_tablet_or_relic(del, None).unwrap();
+        assert_eq!(del_rep.mechanic, TabletMechanic::Delirium);
+        assert_eq!(del_rep.tier, "S");
+        assert_eq!(del_rep.verdict, "KEEP / JUICE");
+
+        // Ritual Tablet
+        let rit = "\
+Item Class: Tablet
+Rarity: Magic
+Ritual Precursor Tablet
+--------
+7 Maps in Range contain Ritual Altars (implicit)
+--------
+14% increased Rarity of Items found in your Maps
+7% increased Pack Size in your Maps";
+        let rit_rep = evaluate_tablet_or_relic(rit, None).unwrap();
+        assert_eq!(rit_rep.mechanic, TabletMechanic::Ritual);
+        assert!(matches!(rit_rep.tier.as_str(), "S" | "A"));
+
+        // Expedition Tablet (junk filler -> C-tier REFORGE 3:1)
+        let junk_exp = "\
+Item Class: Tablet
+Rarity: Magic
+Expedition Precursor Tablet
+--------
+4 Maps in Range contain an Expedition Encounter (implicit)
+--------
+12% increased Chests in your Maps";
+        let exp_rep = evaluate_tablet_or_relic(junk_exp, None).unwrap();
+        assert_eq!(exp_rep.mechanic, TabletMechanic::Expedition);
+        assert_eq!(exp_rep.tier, "C");
+        assert_eq!(exp_rep.verdict, "REFORGE 3:1");
+
+        // Overseer Tablet
+        let overseer = "\
+Item Class: Tablet
+Rarity: Magic
+Overseer Precursor Tablet
+--------
+8 Maps in Range contain a Map Boss (implicit)
+--------
+15% increased Rarity of Items found in your Maps
+18% increased Waystones found in your Maps";
+        let ov_rep = evaluate_tablet_or_relic(overseer, None).unwrap();
+        assert_eq!(ov_rep.mechanic, TabletMechanic::Overseer);
+        assert!(matches!(ov_rep.tier.as_str(), "A" | "B"));
+    }
+
+    #[test]
+    fn sekhema_relics_detect_s_tier_combos_shapes_and_c_tier_reforge() {
+        // S-tier Urn Relic: Honour Res + Merchant Choices (compact 1x2)
+        let urn = "\
+Item Class: Relics
+Rarity: Magic
+Sanctified Urn Relic of the Merchant
+--------
+Item Level: 80
+--------
++38% to Honour Resistance
+The Merchant has 2 additional Choices
+--------
+Place this item on the Relic Altar at the start of the Trial of the Sekhemas";
+        assert!(is_tablet_or_relic(urn));
+        let rep = evaluate_tablet_or_relic(urn, None).unwrap();
+        assert_eq!(rep.kind, TabletRelicKind::SekhemaRelic);
+        assert_eq!(rep.relic_shape, Some(RelicShape::Urn));
+        assert_eq!(rep.tier, "S");
+        assert_eq!(rep.verdict, "KEEP / JUICE");
+        assert!(rep.synergies.iter().any(|s| s.contains("Honour Res + Merchant Choices")));
+
+        // S-tier Vase Relic for Zarokh Relic Quantity + Boss Damage farming
+        let vase = "\
+Item Class: Relic
+Rarity: Magic
+Vase Relic of the Slayer
+--------
+18% increased Quantity of Relics dropped by Monsters
+Bosses take 20% increased Damage";
+        let vase_rep = evaluate_tablet_or_relic(vase, None).unwrap();
+        assert_eq!(vase_rep.relic_shape, Some(RelicShape::Vase));
+        assert_eq!(vase_rep.tier, "S");
+        assert_eq!(vase_rep.verdict, "KEEP / JUICE");
+
+        // Solid Amphora Relic (Movement Speed + Defences)
+        let amphora = "\
+Item Class: Relics
+Rarity: Magic
+Amphora Relic
+--------
+8% increased Movement Speed
+18% increased Defences";
+        let amp_rep = evaluate_tablet_or_relic(amphora, None).unwrap();
+        assert_eq!(amp_rep.relic_shape, Some(RelicShape::Amphora));
+        assert!(matches!(amp_rep.tier.as_str(), "B" | "A"));
+
+        // Junk Tapestry Relic -> REFORGE 3:1
+        let junk_tap = "\
+Item Class: Relics
+Rarity: Magic
+Tapestry Relic of Keys
+--------
+Traps deal 14% reduced Damage
+15% increased Keys dropped by Monsters";
+        let tap_rep = evaluate_tablet_or_relic(junk_tap, None).unwrap();
+        assert_eq!(tap_rep.relic_shape, Some(RelicShape::Tapestry));
+        assert_eq!(tap_rep.tier, "C");
+        assert_eq!(tap_rep.verdict, "REFORGE 3:1");
+
+        // Chase Unique Incense Relic (The Last Flame) MUST NEVER be recommended for Reforge 3:1!
+        let last_flame = "\
+Item Class: Relics
+Rarity: Unique
+The Last Flame
+Incense Relic
+--------
+Maximum Honour is 1
+The Boss drops Temporalis";
+        let lf_rep = evaluate_tablet_or_relic(last_flame, None).unwrap();
+        assert_eq!(lf_rep.relic_shape, Some(RelicShape::Incense));
+        assert_eq!(lf_rep.tier, "S");
+        assert_eq!(lf_rep.verdict, "KEEP / JUICE");
+    }
+
+    #[test]
+    fn zero_false_positives_on_gear_waystones_jewels_and_foil_reliquary_uniques() {
+        let fixtures = [
+            // Normal Rare Ring with "Relic" in random rare name!
+            "Item Class: Rings\nRarity: Rare\nRelic Band\nRuby Ring\n--------\n+90 to maximum Life",
+            // Foil Reliquary Unique Belt (Rarity: Relic, NOT a Sekhema Relic!)
+            "Item Class: Belts\nRarity: Relic\nHeadhunter\nHeavy Belt\n--------\n+40 to Strength",
+            // Waystone
+            "Item Class: Waystones\nRarity: Rare\nGilded Path\nWaystone (Tier 15)\n--------\n30% increased Rare Monsters",
+            // Jewel
+            "Item Class: Jewels\nRarity: Rare\nPrism Eye\nTime-Lost Emerald\n--------\n10% increased Attack Speed",
+            // Currency
+            "Item Class: Stackable Currency\nRarity: Currency\nExalted Orb\n--------\nStack Size: 10/20",
+            // Random non-PoE clipboard text
+            "https://www.pathofexile.com/trade2/search/poe2",
+        ];
+
+        for raw in fixtures {
+            assert!(!is_tablet_or_relic(raw), "false positive on: {raw}");
+            assert!(evaluate_tablet_or_relic(raw, None).is_none());
+        }
+    }
+
+    #[test]
+    fn handles_alt_ctrl_c_ranges_unidentified_uses_remaining_and_economy_lookup() {
+        // Alt+Ctrl+C advanced clipboard with numeric ranges + Uses Remaining + Precursor (Irradiated)
+        let adv_tab = "\
+Item Class: Tablet
+Rarity: Magic
+Precursor Tablet
+--------
+Uses Remaining: 10
+Item Level: 82
+--------
+{ Prefix Modifier \"Bountiful\" (Tier: 1) }
+7(5-7)% increased Quantity of Items found in your Maps
+{ Suffix Modifier \"of Wealth\" (Tier: 1) }
+18(12-18)% increased Rarity of Items found in your Maps
+--------
+Corrupted";
+        let rep = evaluate_tablet_or_relic(adv_tab, None).unwrap();
+        assert_eq!(rep.mechanic, TabletMechanic::Precursor);
+        assert_eq!(rep.maps_in_range, Some(10));
+        assert!(rep.corrupted);
+        assert_eq!(rep.tier, "S");
+        assert_eq!(rep.verdict, "KEEP / JUICE");
+        assert_eq!(rep.mods[0].rolled_value, Some(7.0));
+
+        // Unidentified relic should NEVER be flagged as REFORGE 3:1
+        let unid = "Item Class: Relics\nRarity: Magic\nSeal Relic\n--------\nUnidentified";
+        let unid_rep = evaluate_tablet_or_relic(unid, None).unwrap();
+        assert!(unid_rep.unidentified);
+        assert_eq!(unid_rep.relic_shape, Some(RelicShape::Seal));
+        assert_ne!(unid_rep.verdict, "REFORGE 3:1");
+
+        // Trade-scrape style fallback (no Item Class line) + EconomySnapshot price lookup
+        let mut eco = EconomySnapshot::default();
+        eco.uniques.insert(
+            "the desperate alliance".to_string(),
+            vec![crate::price::economy::UniqueItemEntry {
+                name: "The Desperate Alliance".to_string(),
+                base_type: "Vase Relic".to_string(),
+                price_ex: 320.0,
+                trend_7d_pct: Some(5.0),
+                quantity: 12,
+                image_url: None,
+            }],
+        );
+        let scrape_relic = "\
+Rarity: Unique
+The Desperate Alliance
+Vase Relic
+--------
+The Boss drops Against the Darkness";
+        assert!(is_tablet_or_relic(scrape_relic));
+        let scrape_rep = evaluate_tablet_or_relic(scrape_relic, Some(&eco)).unwrap();
+        assert_eq!(scrape_rep.kind, TabletRelicKind::SekhemaRelic);
+        assert_eq!(scrape_rep.economy_price_ex, Some(320.0));
+        assert_eq!(scrape_rep.tier, "S");
+        assert_eq!(scrape_rep.verdict, "KEEP / JUICE");
+    }
+}

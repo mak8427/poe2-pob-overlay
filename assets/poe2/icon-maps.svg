@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Maps / Atlas Waystone compass glyph · wrought-gold compass ring & four-point star (reads at 12-14px) -->
+  <defs>
+    <linearGradient id="gilt" gradientUnits="userSpaceOnUse" x1="0" y1="1" x2="0" y2="15">
+      <stop offset="0" stop-color="#fbefc6"/>
+      <stop offset="0.5" stop-color="#d2ad62"/>
+      <stop offset="1" stop-color="#7a5a26"/>
+    </linearGradient>
+    <linearGradient id="iron" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e8e2d2"/>
+      <stop offset="1" stop-color="#7c7361"/>
+    </linearGradient>
+  </defs>
+  <circle cx="8" cy="8" r="6.3" fill="none" stroke="#14110c" stroke-width="2.1"/>
+  <circle cx="8" cy="8" r="6.3" fill="none" stroke="url(#gilt)" stroke-width="1.2"/>
+  <g stroke="#14110c" stroke-width="0.45" stroke-linejoin="round">
+    <path d="M8 1.2 L9.5 6.5 L14.8 8 L9.5 9.5 L8 14.8 L6.5 9.5 L1.2 8 L6.5 6.5 Z" fill="url(#iron)"/>
+    <path d="M8 1.6 L9.3 6.7 L8 8 L6.7 6.7 Z" fill="url(#gilt)"/>
+    <path d="M8 8 L9.3 9.3 L8 14.4 L6.7 9.3 Z" fill="#6f5222"/>
+    <circle cx="8" cy="8" r="1.45" fill="url(#gilt)"/>
+  </g>
+  <circle cx="7.6" cy="7.6" r="0.45" fill="#fff7dc" fill-opacity="0.8"/>
+</svg>

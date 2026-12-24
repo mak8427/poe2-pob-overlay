@@ -804,3 +804,13 @@ pub struct ComparisonResult {
     #[serde(default)]
     pub base_craft_hint: Option<BaseCraftHint>,
 }
+
+/// Clean RPC/UI DTO pairing a `ComparisonResult` with an optional Precursor Tablet /
+/// Sekhema Relic scan report (`#[serde(flatten)]` keeps JSON shape flat with `"tablet_relic"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComparisonEnvelope {
+    #[serde(flatten)]
+    pub result: ComparisonResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tablet_relic: Option<crate::maps::TabletRelicReport>,
+}

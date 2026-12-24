@@ -138,6 +138,11 @@ fn format_cost_tag(ex: f64, div_rate: f64) -> String {
     }
 }
 
+/// Formats a Build Doctor finding fix line without repeating the top-right cost badge.
+fn format_doctor_fix_line(fix: &str) -> String {
+    format!("↳ Fix: {}", fix.trim())
+}
+
 fn build_finding_card(
     finding: &DoctorFinding,
     div_rate: f64,
@@ -151,6 +156,7 @@ fn build_finding_card(
     };
 
     let card = GtkBox::new(Orientation::Vertical, 2);
+    card.add_css_class("drawer-card");
     card.add_css_class("doctor-finding");
     card.add_css_class(sev_cls);
 
@@ -194,10 +200,7 @@ fn build_finding_card(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let fix_txt = match finding.fix_cost_ex.filter(|c| c.is_finite() && *c > 0.05) {
-            Some(c) => format!("↳ Fix: {fix} (~{})", format_price_ex(c, div_rate)),
-            None => format!("↳ Fix: {fix}"),
-        };
+        let fix_txt = format_doctor_fix_line(fix);
         let fl = Label::new(Some(&fix_txt));
         fl.set_xalign(0.0);
         fl.set_wrap(true);
@@ -218,6 +221,7 @@ fn build_roi_row(
     tips: &TooltipManager,
 ) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, 6);
+    row.add_css_class("drawer-row");
     row.add_css_class("roi-row");
 
     let left = GtkBox::new(Orientation::Vertical, 1);
@@ -282,6 +286,7 @@ fn build_anoint_row(
     tips: &TooltipManager,
 ) -> GtkBox {
     let row = GtkBox::new(Orientation::Vertical, 1);
+    row.add_css_class("drawer-row");
     row.add_css_class("roi-row");
 
     let top = GtkBox::new(Orientation::Horizontal, 6);
@@ -373,12 +378,12 @@ pub(crate) fn build_doctor_drawer(
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) {
-    // Top bar: Title + Collapse button
+    // Top bar: Title + Collapse button (unified .drawer-* chrome)
     let top_bar = GtkBox::new(Orientation::Horizontal, 6);
-    top_bar.set_margin_bottom(2);
+    top_bar.add_css_class("drawer-topbar");
 
     let hdr_lbl = Label::new(Some("BUILD DOCTOR · UPGRADE ROI & SHOPPING"));
-    hdr_lbl.add_css_class("section-header");
+    hdr_lbl.add_css_class("drawer-title");
     hdr_lbl.set_xalign(0.0);
     hdr_lbl.set_hexpand(true);
     hdr_lbl.set_valign(Align::Center);
@@ -386,7 +391,7 @@ pub(crate) fn build_doctor_drawer(
     top_bar.append(&hdr_lbl);
 
     let collapse_btn = Button::with_label("⤡ Compact Guide");
-    collapse_btn.add_css_class("craft-expand-btn");
+    collapse_btn.add_css_class("drawer-collapse-btn");
     collapse_btn.set_valign(Align::Center);
     tips.attach(&collapse_btn, explain_build_doctor_toggle(true));
     {
@@ -399,7 +404,7 @@ pub(crate) fn build_doctor_drawer(
 
     let Some(rep) = report else {
         let strip = GtkBox::new(Orientation::Horizontal, 6);
-        strip.add_css_class("craft-strip");
+        strip.add_css_class("drawer-card");
         strip.add_css_class("gold");
         let msg = if loading {
             "⏳ Auditing T15 survivability, Upgrade ROI, Liquid Emotion anoints & PoB Trade2 weights…"
@@ -442,14 +447,14 @@ pub(crate) fn build_doctor_drawer(
     };
 
     let cols = GtkBox::new(Orientation::Horizontal, 12);
-    cols.add_css_class("craft-cols");
+    cols.add_css_class("drawer-cols");
     cols.set_homogeneous(true);
 
     // ── Left Column: Character Summary + T15 Survivability & Campaign Audit ──
     let left = GtkBox::new(Orientation::Vertical, 4);
 
     let char_strip = GtkBox::new(Orientation::Vertical, 1);
-    char_strip.add_css_class("craft-strip");
+    char_strip.add_css_class("drawer-card");
     char_strip.add_css_class("gold");
     let char_l = Label::new(Some(&rep.character_summary));
     char_l.set_xalign(0.0);
@@ -595,7 +600,7 @@ pub(crate) fn build_doctor_drawer(
 
     cols.append(&left);
     cols.append(&right);
-    wrap_scroll_scaled(body, &cols, (scroll_max_h - 46).max(200));
+    wrap_scroll_scaled(body, &cols, (scroll_max_h - 48).max(200));
 }
 
 #[cfg(test)]
@@ -742,5 +747,13 @@ mod tests {
         assert!(!exp.summary.contains("510px"));
         assert!(!col.summary.contains("510px"));
         assert!(!col.note.as_deref().unwrap_or("").contains("510px"));
+    }
+
+    #[test]
+    fn doctor_fix_line_does_not_repeat_cost_tag() {
+        assert_eq!(
+            format_doctor_fix_line("Socket Soul Core of Tacati"),
+            "↳ Fix: Socket Soul Core of Tacati"
+        );
     }
 }

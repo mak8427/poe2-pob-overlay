@@ -1,3 +1,4 @@
+use crate::maps::{TabletRelicKind, TabletRelicReport};
 use crate::pob::archetypes::{
     BuildArchetypeReport, ComboState, ItemDemandReport, OptimizationTip, human_affix_label,
 };
@@ -15,6 +16,7 @@ use crate::ui::assets::{
 use crate::ui::build_drawer::{
     BuildDoctorUiState, build_doctor_drawer, explain_build_doctor_toggle,
 };
+use crate::ui::maps_drawer::build_tablet_relic_scanner_card;
 use crate::ui::format::{
     add_table_row, clean_zero, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num, fmt_pct,
     fmt_signed, format_age_hours, format_price_alt, format_price_ex, has_price_spread,
@@ -30,7 +32,8 @@ use crate::ui::tooltip_content::{
     explain_guide_node, explain_guide_skill_group, explain_hero_kpi, explain_histogram_bucket,
     explain_meta_demand, explain_opt_tip, explain_price_error, explain_price_filter_row,
     explain_price_kpi, explain_reforge_ev, explain_skill_row, explain_stat_metric,
-    explain_waystone_kpi, explain_waystone_mod, explain_weapon_set_audit, glossary_tooltip,
+    explain_tablet_relic_report, explain_waystone_kpi, explain_waystone_mod,
+    explain_weapon_set_audit, glossary_tooltip,
 };
 use gtk4::glib;
 use gtk4::pango::EllipsizeMode;
@@ -261,6 +264,101 @@ pub(crate) fn build_waystone_kpis(container: &GtkBox, ws: &WaystoneReport, tips:
     container.append(&bw_b);
 }
 
+pub(crate) fn build_tablet_relic_kpis(
+    container: &GtkBox,
+    tr: &TabletRelicReport,
+    div_rate: f64,
+    tips: &TooltipManager,
+) {
+    let tier_tone = match tr.tier.as_str() {
+        "S" | "A" => "pos",
+        "B" => "",
+        _ => "warn",
+    };
+    let tier_k = make_kpi(
+        "TIER",
+        &format!("{}-TIER", tr.tier),
+        if tr.kind == TabletRelicKind::PrecursorTablet {
+            tr.mechanic.label()
+        } else {
+            "Sekhema Relic"
+        },
+        tier_tone,
+        true,
+    );
+    tips.attach(&tier_k, explain_tablet_relic_report(tr, div_rate));
+    container.append(&tier_k);
+
+    let score_k = make_kpi(
+        "JUICE SCORE",
+        &format!("{}/100", tr.juice_score),
+        &format!("{} mods", tr.mods.len()),
+        if tr.juice_score >= 70 { "pos" } else { "" },
+        false,
+    );
+    tips.attach(&score_k, explain_tablet_relic_report(tr, div_rate));
+    container.append(&score_k);
+
+    let (third_lbl, third_val, third_sub) = match tr.kind {
+        TabletRelicKind::PrecursorTablet => (
+            "TOWER REACH",
+            tr.maps_in_range
+                .map(|m| format!("{m} maps"))
+                .unwrap_or_else(|| "—".to_string()),
+            "maps affected",
+        ),
+        TabletRelicKind::SekhemaRelic => (
+            "FOOTPRINT",
+            tr.relic_shape
+                .map(|s| s.footprint().to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            "altar tiles",
+        ),
+    };
+    let reach_k = make_kpi(third_lbl, &third_val, third_sub, "", false);
+    tips.attach(&reach_k, explain_tablet_relic_report(tr, div_rate));
+    container.append(&reach_k);
+
+    let v_tone = if tr.verdict.contains("JUICE") || tr.verdict.contains("SELL") {
+        "pos"
+    } else if tr.verdict.contains("REFORGE") {
+        "warn"
+    } else {
+        ""
+    };
+    let verdict_k = make_kpi(
+        "ACTION",
+        &tr.verdict,
+        &tr.rarity,
+        v_tone,
+        false,
+    );
+    tips.attach(&verdict_k, explain_tablet_relic_report(tr, div_rate));
+    container.append(&verdict_k);
+}
+
+pub(crate) fn build_tablet_relic_body(
+    body: &GtkBox,
+    tr: &TabletRelicReport,
+    div_rate: f64,
+    compact: bool,
+    tips: &TooltipManager,
+) {
+    if !tr.plain_summary.trim().is_empty() {
+        let l = Label::new(Some(&format!("›  {}", tr.plain_summary.trim())));
+        l.set_xalign(0.0);
+        l.set_wrap(true);
+        l.set_max_width_chars(64);
+        l.add_css_class("takeaway");
+        tips.attach(&l, explain_tablet_relic_report(tr, div_rate));
+        body.append(&l);
+    }
+    if compact {
+        return;
+    }
+    build_tablet_relic_scanner_card(body, tr, div_rate, tips);
+}
+
 fn append_affix_rows(
     abox: &GtkBox,
     affixes: &[RankedAffix],
@@ -381,19 +479,47 @@ fn format_price_meta_demand_line(demand: &ItemDemandReport) -> Option<String> {
     ))
 }
 
+fn abbreviate_buyer_affix_tag(label: &str) -> Cow<'_, str> {
+    match label.trim() {
+        "Energy Shield" => Cow::Borrowed("ES"),
+        "Maximum Life" => Cow::Borrowed("Life"),
+        "Movement Speed" => Cow::Borrowed("MS"),
+        "Physical DPS" => Cow::Borrowed("Phys DPS"),
+        "Elemental DPS" => Cow::Borrowed("Ele DPS"),
+        "Attack Speed" => Cow::Borrowed("AS"),
+        "Cast Speed" => Cow::Borrowed("CS"),
+        "Critical Hit Chance" | "Crit Chance" => Cow::Borrowed("Crit"),
+        "Critical Damage Bonus" | "Crit Damage" => Cow::Borrowed("Crit Dmg"),
+        "Spell Damage" => Cow::Borrowed("Spell Dmg"),
+        "Physical Damage" => Cow::Borrowed("Phys Dmg"),
+        "Chaos Resistance" => Cow::Borrowed("Chaos Res"),
+        "Elemental Resistances" | "Fire Resistance" | "Cold Resistance"
+        | "Lightning Resistance" => Cow::Borrowed("Res"),
+        "Item Rarity" => Cow::Borrowed("Rarity"),
+        "+Melee Skill Levels" => Cow::Borrowed("+Melee"),
+        "+Spell Skill Levels" => Cow::Borrowed("+Spell"),
+        "+Minion Skill Levels" => Cow::Borrowed("+Minion"),
+        "+Projectile Skill Levels" => Cow::Borrowed("+Proj"),
+        "+Skill Levels" => Cow::Borrowed("+Skills"),
+        other => Cow::Borrowed(other),
+    }
+}
+
 fn format_buyer_affix_tags(matched: &[String]) -> String {
     if matched.is_empty() {
         return String::new();
     }
-    let items: Vec<&str> = matched
+    let items: Vec<Cow<'_, str>> = matched
         .iter()
         .take(2)
         .map(|a| {
-            a.strip_prefix("Unique: ")
-                .unwrap_or_else(|| human_affix_label(a))
+            let human = a
+                .strip_prefix("Unique: ")
+                .unwrap_or_else(|| human_affix_label(a));
+            abbreviate_buyer_affix_tag(human)
         })
         .collect();
-    format!("[{}]", items.join(", "))
+    items.join(", ")
 }
 
 fn format_weapon_set_role(role: &str) -> String {
@@ -469,13 +595,13 @@ pub(crate) fn build_meta_demand_strip(
         let fit_txt = if tags.is_empty() {
             format!("{:.0}% fit", m.fit_score * 100.0)
         } else {
-            format!("{:.0}% {tags}", m.fit_score * 100.0)
+            format!("{:.0}% · {tags}", m.fit_score * 100.0)
         };
         let fit_lbl = Label::new(Some(&fit_txt));
         fit_lbl.add_css_class("meta-buyer-fit");
         fit_lbl.set_xalign(1.0);
         fit_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        fit_lbl.set_max_width_chars(18);
+        fit_lbl.set_max_width_chars(24);
         row.append(&fit_lbl);
 
         box_w.append(&row);
@@ -544,6 +670,7 @@ pub(crate) fn build_summary_body(
     eval: &SlotEvaluation,
     item_demand: Option<&ItemDemandReport>,
     base_craft_hint: Option<&BaseCraftHint>,
+    tablet_relic: Option<&TabletRelicReport>,
     sell_decision: Option<&str>,
     price: Option<&PriceEstimate>,
     sell_threshold_ex: f64,
@@ -553,6 +680,14 @@ pub(crate) fn build_summary_body(
     tips: &TooltipManager,
     scale: f64,
 ) {
+    // 0. Tablet / Relic Scanner summary card if attached
+    if let Some(tr) = tablet_relic {
+        let div_rate = price
+            .map(|p| p.divine_ex_rate)
+            .filter(|r| r.is_finite() && *r > 1.0)
+            .unwrap_or(100.0);
+        build_tablet_relic_scanner_card(body, tr, div_rate, tips);
+    }
     // 1. One-line takeaway (the headline advice)
     if let Some(first) = eval.advice.first() {
         let l = Label::new(Some(&format!("›  {first}")));
@@ -3091,6 +3226,7 @@ pub(crate) fn build_price_kpis(
             "price-fair-val",
             false,
         );
+        fair_box.remove_css_class("sep");
         fair_box.add_css_class("price-kpi-fair");
         kpi_with_orb(&fair_box, p.fair_ex, rate, scale);
         tips.attach(&fair_box, explain_price_kpi("FAIR VALUE", p));
@@ -3103,6 +3239,7 @@ pub(crate) fn build_price_kpis(
             "",
             false,
         );
+        q75_b.remove_css_class("sep");
         tips.attach(&q75_b, explain_price_kpi("PATIENT", p));
         container.append(&q75_b);
     } else {
@@ -3182,6 +3319,13 @@ pub(crate) fn build_price_kpis(
         let src_b = make_kpi("SOURCE", &val, sub, tone, false);
         tips.attach(&src_b, explain_price_kpi("SOURCE", p));
         container.append(&src_b);
+        // Strip `.sep` from the column immediately following `.price-kpi-fair` to prevent double seams
+        if let Some(first_child) = container.first_child()
+            && first_child.has_css_class("price-kpi-fair")
+            && let Some(next_col) = first_child.next_sibling()
+        {
+            next_col.remove_css_class("sep");
+        }
     } else if !p.trend_7d_pct.is_some_and(f64::is_finite) {
         if let Some(stack) = p.stack_size
             && stack > 1
@@ -3754,6 +3898,37 @@ pub(crate) fn cheapest_breakage_fix(fixes: &[AutoFixOption]) -> Option<&AutoFixO
         })
 }
 
+fn format_breakage_header_text(brk: &BuildBreakageReport) -> String {
+    let issues_txt = brk
+        .issues
+        .iter()
+        .map(|i| i.label.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let summary_txt = if !issues_txt.is_empty() {
+        issues_txt
+    } else {
+        brk.summary.trim().to_string()
+    };
+    let icon = if brk.has_hard_break { "✕" } else { "!" };
+    format!("{icon} BREAKS: {summary_txt}")
+}
+
+fn format_breakage_fix_text(fix: &AutoFixOption, div_rate: f64) -> String {
+    let lbl = fix.label.trim();
+    if !fix.estimated_ex.is_finite() || fix.estimated_ex <= 0.05 {
+        let low = lbl.to_ascii_lowercase();
+        if low.contains("gold only") || low.contains("0 ex") || low.contains("(free)") {
+            format!("↳ Fix: {lbl}")
+        } else {
+            format!("↳ Fix: {lbl} (Free)")
+        }
+    } else {
+        format!("↳ Fix: {lbl} (~{})", format_price_ex(fix.estimated_ex, div_rate))
+    }
+}
+
 fn build_breakage_strip(
     body: &GtkBox,
     brk: &BuildBreakageReport,
@@ -3764,17 +3939,7 @@ fn build_breakage_strip(
     strip.add_css_class("breakage-strip");
     strip.add_css_class(if brk.has_hard_break { "hard" } else { "soft" });
 
-    let summary_txt = if !brk.summary.trim().is_empty() {
-        brk.summary.trim().to_string()
-    } else {
-        brk.issues
-            .iter()
-            .map(|i| i.label.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ")
-    };
-    let head = Label::new(Some(&format!("⚠ BREAKS: {summary_txt}")));
+    let head = Label::new(Some(&format_breakage_header_text(brk)));
     head.set_xalign(0.0);
     head.set_wrap(true);
     head.set_max_width_chars(62);
@@ -3785,12 +3950,7 @@ fn build_breakage_strip(
     strip.append(&head);
 
     if let Some(fix) = cheapest_breakage_fix(&brk.fixes) {
-        let cost_txt = if !fix.estimated_ex.is_finite() || fix.estimated_ex <= 0.05 {
-            "Free".to_string()
-        } else {
-            format!("~{}", format_price_ex(fix.estimated_ex, div_rate))
-        };
-        let fl = Label::new(Some(&format!("↳ Fix: {} ({cost_txt})", fix.label.trim())));
+        let fl = Label::new(Some(&format_breakage_fix_text(fix, div_rate)));
         fl.set_xalign(0.0);
         fl.set_wrap(true);
         fl.set_max_width_chars(62);
@@ -3898,12 +4058,12 @@ fn build_price_queue_view(
         )
     };
 
-    // Top control bar: Title + Sort pills + Clear Queue + Collapse button
+    // Top control bar: Title + Sort pills + Clear Queue + Collapse button (unified .drawer-* chrome)
     let top_bar = GtkBox::new(Orientation::Horizontal, 5);
-    top_bar.set_margin_bottom(2);
+    top_bar.add_css_class("drawer-topbar");
 
     let title_l = Label::new(Some(&format!("DUMP QUEUE ({count}/{DUMP_QUEUE_CAP})")));
-    title_l.add_css_class("section-header");
+    title_l.add_css_class("drawer-title");
     title_l.set_valign(Align::Center);
     tips.attach(&title_l, explain_dump_queue_button(count));
     top_bar.append(&title_l);
@@ -3914,7 +4074,7 @@ fn build_price_queue_view(
         (DumpQueueSort::CraftBase, "Craft Base"),
     ] {
         let btn = Button::with_label(lbl);
-        btn.add_css_class("wallet-pill");
+        btn.add_css_class("drawer-subtab");
         if sort_mode == mode {
             btn.add_css_class("active");
         }
@@ -3950,7 +4110,7 @@ fn build_price_queue_view(
     top_bar.append(&sp);
 
     let clear_btn = Button::with_label("Clear Queue");
-    clear_btn.add_css_class("hdr-btn");
+    clear_btn.add_css_class("drawer-act-btn");
     clear_btn.set_sensitive(count > 0);
     clear_btn.set_valign(Align::Center);
     tips.attach(
@@ -3968,7 +4128,7 @@ fn build_price_queue_view(
     top_bar.append(&clear_btn);
 
     let collapse_btn = Button::with_label("⤡ Compact Price");
-    collapse_btn.add_css_class("craft-expand-btn");
+    collapse_btn.add_css_class("drawer-collapse-btn");
     collapse_btn.set_valign(Align::Center);
     tips.attach(
         &collapse_btn,
@@ -3989,7 +4149,7 @@ fn build_price_queue_view(
 
     if sorted_rows.is_empty() {
         let empty_box = GtkBox::new(Orientation::Vertical, 2);
-        empty_box.add_css_class("craft-strip");
+        empty_box.add_css_class("drawer-card");
         let el = Label::new(Some(
             "No items queued yet this session. Press Ctrl+C on rares in your dump tab to log their Safe Ange prices, Meta Sleepers, and Craft Bases here.",
         ));
@@ -4029,6 +4189,7 @@ fn build_price_queue_view(
         let highlight_gold = entry.is_sleeper || entry.is_divine_plus();
 
         let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.add_css_class("drawer-row");
         row.add_css_class("queue-row");
         if highlight_gold {
             row.add_css_class("sleeper");
@@ -4073,12 +4234,25 @@ fn build_price_queue_view(
         );
         row.append(&id_col);
 
-        // 2. Verdict / Sleeper / Craft-Base badges
+        // 2. Verdict / Sleeper / Craft-Base signals (strictly capped at max 2 bordered badges)
         let sig_box = GtkBox::new(Orientation::Horizontal, 4);
         sig_box.set_valign(Align::Center);
+        let has_signal_badge = entry.is_sleeper || entry.craft_base_badge.is_some();
         if !entry.verdict_badge.is_empty() {
             let vb = Label::new(Some(&entry.verdict_badge));
-            vb.add_css_class("craft-risk-tag");
+            if has_signal_badge {
+                vb.add_css_class("queue-verdict-txt");
+                let up = entry.verdict_badge.to_ascii_uppercase();
+                if up.contains("UPGRADE") || up.contains("MASSIVE") || up.contains("MAJOR") {
+                    vb.add_css_class("diff-pos");
+                } else if up.contains("SIDE") || up.contains("LOOK") || up.contains("MARKET") {
+                    vb.add_css_class("diff-warn");
+                } else {
+                    vb.add_css_class("subtitle");
+                }
+            } else {
+                vb.add_css_class("craft-risk-tag");
+            }
             vb.set_ellipsize(EllipsizeMode::End);
             vb.set_max_width_chars(18);
             sig_box.append(&vb);
@@ -4311,6 +4485,7 @@ pub(crate) fn build_price_body(
             "price-fair-val",
             false,
         );
+        fair_kpi.remove_css_class("sep");
         fair_kpi.add_css_class("price-kpi-fair");
         kpi_with_orb(&fair_kpi, p.fair_ex, rate, scale);
         tips.attach(&fair_kpi, explain_price_kpi("FAIR VALUE", p));
@@ -4323,6 +4498,7 @@ pub(crate) fn build_price_body(
             "",
             false,
         );
+        q75_k.remove_css_class("sep");
         tips.attach(&q75_k, explain_price_kpi("PATIENT", p));
         kpi_row.append(&q75_k);
         inner.append(&kpi_row);
@@ -4566,7 +4742,7 @@ pub(crate) fn build_price_body(
     let meta_row = GtkBox::new(Orientation::Horizontal, 6);
     meta_row.add_css_class("price-meta-row");
     if offline_est {
-        let conf_lbl = Label::new(Some(&format!("OFFLINE EST. · {}%", p.confidence_pct)));
+        let conf_lbl = Label::new(Some(&format!("LOCAL MODEL · {}%", p.confidence_pct)));
         conf_lbl.add_css_class("price-conf-badge");
         conf_lbl.add_css_class("conf-offline");
         conf_lbl.set_valign(Align::Center);
@@ -5243,6 +5419,7 @@ pub(crate) fn build_price_body(
     reprice_btn.add_css_class("equip-btn");
     reprice_btn.add_css_class("price-action-btn");
     reprice_btn.add_css_class("trade-btn");
+    reprice_btn.set_valign(Align::Center);
     tips.attach(&reprice_btn, explain_control("act_reprice", None));
     {
         let ui_c = ui.clone();
@@ -5265,6 +5442,7 @@ pub(crate) fn build_price_body(
         trade_btn.add_css_class("equip-btn");
         trade_btn.add_css_class("price-trade-btn");
         trade_btn.add_css_class("trade-btn");
+        trade_btn.set_valign(Align::Center);
         tips.attach(&trade_btn, explain_control("act_open_trade", None));
         let url_owned = url.to_string();
         let ui_open = ui.clone();
@@ -5621,7 +5799,7 @@ Item Level: 82
         assert_eq!(format_weapon_set_role("frenzy_gen"), "Frenzy Gen");
         assert_eq!(
             format_buyer_affix_tags(&["Unique: Radiant Grief".to_string()]),
-            "[Radiant Grief]"
+            "Radiant Grief"
         );
         assert_eq!(
             format_buyer_affix_tags(&[
@@ -5629,7 +5807,11 @@ Item Level: 82
                 "melee_lvls".to_string(),
                 "atk_spd".to_string()
             ]),
-            "[Physical DPS, +Melee Skill Levels]"
+            "Phys DPS, +Melee"
+        );
+        assert_eq!(
+            format_buyer_affix_tags(&["es".to_string(), "life".to_string()]),
+            "ES, Life"
         );
 
         let junk = r#"Item Class: Boots
@@ -6073,6 +6255,53 @@ Armour: 40
         assert_eq!(
             cheapest_breakage_fix(&fixes).map(|f| f.label.as_str()),
             Some("Full cheap fix")
+        );
+    }
+
+    #[test]
+    fn breakage_header_deduplicates_summary_and_omits_redundant_free() {
+        let brk = BuildBreakageReport {
+            has_hard_break: true,
+            summary: "-93 Int · Fix: Respec 2 nodes (gold only)".to_string(),
+            issues: vec![crate::types::BreakageIssue {
+                kind: "attr".into(),
+                severity: "hard".into(),
+                label: "-93 Int".into(),
+                detail: "Below gem requirement".into(),
+            }],
+            fixes: vec![AutoFixOption {
+                label: "Swap 2 travel nodes to INT (gold only)".into(),
+                estimated_ex: 0.0,
+                solves_all: true,
+                detail: String::new(),
+            }],
+        };
+        assert_eq!(format_breakage_header_text(&brk), "✕ BREAKS: -93 Int");
+        assert_eq!(
+            format_breakage_fix_text(&brk.fixes[0], 100.0),
+            "↳ Fix: Swap 2 travel nodes to INT (gold only)"
+        );
+
+        let soft_brk = BuildBreakageReport {
+            has_hard_break: false,
+            summary: "Cold Res 68%".into(),
+            issues: vec![crate::types::BreakageIssue {
+                kind: "resist".into(),
+                severity: "soft".into(),
+                label: "Cold Res 68%".into(),
+                detail: String::new(),
+            }],
+            fixes: vec![AutoFixOption {
+                label: "Socket Glacial Rune".into(),
+                estimated_ex: 3.0,
+                solves_all: true,
+                detail: String::new(),
+            }],
+        };
+        assert_eq!(format_breakage_header_text(&soft_brk), "! BREAKS: Cold Res 68%");
+        assert_eq!(
+            format_breakage_fix_text(&soft_brk.fixes[0], 100.0),
+            "↳ Fix: Socket Glacial Rune (~3 Ex)"
         );
     }
 }

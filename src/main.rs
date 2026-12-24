@@ -4,6 +4,7 @@ mod craft;
 mod focus_watch;
 mod game_watch;
 mod guide;
+pub mod maps;
 mod pob;
 mod price;
 mod sync;
@@ -198,6 +199,19 @@ pub(crate) enum UiEvent {
         generation: u64,
         message: String,
     },
+    MapSessionUpdate {
+        snapshot: Box<crate::maps::MapSessionSnapshot>,
+        log_configured: bool,
+    },
+    BuildRegexContextReady(Box<crate::maps::BuildRegexContext>),
+    TabletRelicScanned {
+        raw_text: String,
+        report: Box<crate::maps::TabletRelicReport>,
+    },
+    SetDrawer {
+        drawer: String,
+        sub_tab: Option<String>,
+    },
     StatusToast {
         message: String,
         is_err: bool,
@@ -336,6 +350,17 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
             } => {
                 ui.clear_doctor_loading(generation);
                 ui.show_status_toast(&message, true);
+            }
+            UiEvent::MapSessionUpdate {
+                snapshot,
+                log_configured,
+            } => ui.update_map_session(*snapshot, log_configured),
+            UiEvent::BuildRegexContextReady(ctx) => ui.update_build_regex_context(*ctx),
+            UiEvent::TabletRelicScanned { raw_text, report } => {
+                ui.show_tablet_relic_scanned(raw_text, *report)
+            }
+            UiEvent::SetDrawer { drawer, sub_tab } => {
+                ui.apply_set_drawer(&drawer, sub_tab.as_deref())
             }
             UiEvent::StatusToast { message, is_err } => ui.show_status_toast(&message, is_err),
             UiEvent::ReloadUiConfig(cfg) => ui.reload_ui_config(&cfg),
@@ -1510,6 +1535,29 @@ Usage:\n  \
                 }
             }
         }
+        "set-drawer" => {
+            let Some(drawer) = args.get(2) else {
+                eprintln!(
+                    "Usage: poe2-pob-overlay set-drawer <none|craft|doctor|queue|maps> [sub_tab]"
+                );
+                return Some(2);
+            };
+            let mut payload = json!({ "action": "set_drawer", "drawer": drawer });
+            if let Some(sub) = args.get(3) {
+                payload["sub_tab"] = json!(sub);
+            }
+            match send_daemon_rpc(payload) {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
+                    Some(if ok { 0 } else { 1 })
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    Some(1)
+                }
+            }
+        }
         "set-guide" => {
             let Some(url) = args.get(2) else {
                 eprintln!("Usage: poe2-pob-overlay set-guide <url|path> [build_match]");
@@ -1954,7 +2002,10 @@ fn drain_latest_price_job(
     (job, drained)
 }
 
-fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
+fn spawn_price_worker(
+    price_svc: Arc<PriceService>,
+    map_session: Arc<Mutex<DaemonMapSession>>,
+) -> PriceDispatcher {
     let (tx, rx) = mpsc::channel::<PriceJob>();
     let state = Arc::new(Mutex::new(ActivePriceState::default()));
     let worker_state = state.clone();
@@ -2019,6 +2070,14 @@ fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
                 }
             }
             let est = price_svc.price_item_live(&job.candidate_raw, &job.league, job.options);
+            record_session_drop_if_valuable(
+                &map_session,
+                &price_svc,
+                &job.league,
+                &job.candidate_raw,
+                &est,
+                None,
+            );
             if let Some(should_cancel) =
                 check_price_superseded(&worker_state, job.generation, &job.candidate_raw)
             {
@@ -2067,6 +2126,269 @@ fn attach_base_craft_hint(
 struct DaemonWallet {
     loaded_league: Option<String>,
     state: crate::craft::WalletState,
+}
+
+#[derive(Default)]
+struct DaemonMapSession {
+    loaded_league: Option<String>,
+    tracker: crate::maps::SessionTracker,
+    seeded_log_path: Option<PathBuf>,
+    log_configured: bool,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn ensure_map_session_loaded(
+    ms: &mut DaemonMapSession,
+    league: &str,
+    price_svc: &PriceService,
+    client_log: Option<&Path>,
+) {
+    let eff_league = {
+        let resolved = price_svc.effective_league(league);
+        if resolved.trim().is_empty() {
+            "Standard".to_string()
+        } else {
+            resolved
+        }
+    };
+    let div_rate = price_svc
+        .cached_snapshot(&eff_league)
+        .map(|s| s.divine_ex_rate)
+        .filter(|r| r.is_finite() && *r > 1.0)
+        .unwrap_or_else(|| price_svc.live_rates(&eff_league).0);
+
+    let league_changed = !ms
+        .loaded_league
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case(&eff_league));
+    if league_changed {
+        ms.tracker = crate::maps::SessionTracker::load_or_default(&eff_league, div_rate);
+        ms.loaded_league = Some(eff_league);
+        ms.seeded_log_path = None;
+    } else if div_rate.is_finite() && div_rate > 1.0 {
+        ms.tracker.set_divine_exalt_rate(div_rate);
+    }
+
+    if let Some(lp) = client_log {
+        ms.log_configured = true;
+        if ms.seeded_log_path.as_deref() != Some(lp) {
+            ms.tracker.seek_to_end(lp);
+            ms.seeded_log_path = Some(lp.to_path_buf());
+        }
+    }
+}
+
+/// Passively logs a valued `Ctrl+C` drop (`>= 1.0 Ex` from confirmed economy or live pricing)
+/// into the active [`maps::SessionTracker`], with sliding-window dedup preventing double counts.
+fn record_session_drop_if_valuable(
+    map_session: &Arc<Mutex<DaemonMapSession>>,
+    price_svc: &PriceService,
+    league: &str,
+    raw: &str,
+    est: &PriceEstimate,
+    client_log: Option<&Path>,
+) -> bool {
+    if !est.ok || est.loading || est.source == crate::price::SOURCE_OFFLINE_MODEL {
+        return false;
+    }
+    let qty = est.stack_size.unwrap_or(1).max(1) as f64;
+    let total_ex = est.fair_ex * qty;
+    if !total_ex.is_finite() || total_ex < 1.0 {
+        return false;
+    }
+    let now = now_epoch_secs();
+    let update = {
+        let mut ms = map_session.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_map_session_loaded(&mut ms, league, price_svc, client_log);
+        let logged = ms
+            .tracker
+            .record_copied_drop_from_clipboard(raw, total_ex, now);
+        if logged {
+            if let Err(e) = ms.tracker.save() {
+                eprintln!("Warning: failed saving map session: {e}");
+            }
+            Some((ms.tracker.snapshot(now), ms.log_configured))
+        } else {
+            None
+        }
+    };
+    if let Some((snap, log_configured)) = update {
+        dispatch_ui(UiEvent::MapSessionUpdate {
+            snapshot: Box::new(snap),
+            log_configured,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn build_regex_context_for_engine(
+    engine: &Arc<Mutex<PobEngine>>,
+    last_base_stats: &Arc<Mutex<std::collections::HashMap<String, f64>>>,
+) -> crate::maps::BuildRegexContext {
+    let base_stats = last_base_stats
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (char_level, arch_rep, danger_mods) = {
+        let mut eng = lock_engine(engine);
+        let ping = eng.ping();
+        let lv = ping
+            .get("character")
+            .and_then(|c| c.get("level"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        (
+            lv,
+            eng.current_archetype_report(),
+            eng.config.waystone.danger_mods.clone(),
+        )
+    };
+    let mut ctx = crate::maps::BuildRegexContext::from_build_state(
+        &base_stats,
+        char_level,
+        arch_rep.as_ref(),
+        &danger_mods,
+    );
+    // If no item has been compared yet (`base_stats` empty), seed rough defense layers from
+    // the auto-detected archetype report so Waystone bricks still reflect the character.
+    if !ctx.defense.has_stats
+        && let Some(ref rep) = arch_rep
+    {
+        for layer in &rep.detected_defense_layers {
+            let l = layer.to_ascii_lowercase();
+            if l.contains("armour") || l.contains("armor") {
+                ctx.defense.armour = true;
+            }
+            if l.contains("evasion") || l == "ev" {
+                ctx.defense.evasion = true;
+            }
+            if l.contains("energy") || l == "es" {
+                ctx.defense.energy_shield = true;
+            }
+            if l == "ci" || l.contains("chaos inoculation") {
+                ctx.defense.chaos_inoculation = true;
+                ctx.defense.energy_shield = true;
+            }
+            if l.contains("block") {
+                ctx.defense.block = true;
+            }
+        }
+    }
+    ctx
+}
+
+fn spawn_map_session_poller(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    map_session: Arc<Mutex<DaemonMapSession>>,
+    initial_league: String,
+    initial_client_log: Option<PathBuf>,
+) {
+    let _ = thread::Builder::new()
+        .name("map-session-poller".to_string())
+        .spawn(move || {
+            let mut league = initial_league;
+            let mut client_log = initial_client_log;
+            let mut ticks_since_log_probe: u32 = 0;
+
+            // Initial load & broadcast
+            let (mut last_state_key, mut last_broadcast_epoch) = {
+                let now = now_epoch_secs();
+                let mut ms = map_session.lock().unwrap_or_else(|e| e.into_inner());
+                ensure_map_session_loaded(&mut ms, &league, &price_svc, client_log.as_deref());
+                ms.log_configured = client_log.is_some();
+                let snap = ms.tracker.snapshot(now);
+                let init_key = (
+                    snap.in_map,
+                    snap.active_zone.clone(),
+                    snap.maps_completed,
+                    snap.deaths,
+                    snap.drops_logged,
+                );
+                dispatch_ui(UiEvent::MapSessionUpdate {
+                    snapshot: Box::new(snap),
+                    log_configured: ms.log_configured,
+                });
+                (Some(init_key), now)
+            };
+
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    break;
+                }
+
+                ticks_since_log_probe = ticks_since_log_probe.wrapping_add(1);
+                if client_log.is_none() && ticks_since_log_probe.is_multiple_of(15) {
+                    let (found_log, fresh_league) = {
+                        let mut eng = lock_engine(&engine);
+                        let lg = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                        (eng.config.resolve_client_log(), lg)
+                    };
+                    if found_log.is_some() {
+                        client_log = found_log;
+                    }
+                    if !fresh_league.is_empty() {
+                        league = fresh_league;
+                    }
+                }
+
+                let now = now_epoch_secs();
+                let to_broadcast = {
+                    let mut ms = map_session.lock().unwrap_or_else(|e| e.into_inner());
+                    ensure_map_session_loaded(&mut ms, &league, &price_svc, client_log.as_deref());
+                    ms.log_configured = client_log.is_some();
+                    let events = client_log
+                        .as_deref()
+                        .map_or(0, |p| ms.tracker.poll_client_log(p));
+                    ms.tracker.tick(now);
+                    if events > 0
+                        && let Err(e) = ms.tracker.save()
+                    {
+                        eprintln!("Warning: failed saving map session: {e}");
+                    }
+                    let snap = ms.tracker.snapshot(now);
+                    let cur_key = (
+                        snap.in_map,
+                        snap.active_zone.clone(),
+                        snap.maps_completed,
+                        snap.deaths,
+                        snap.drops_logged,
+                    );
+                    let changed = last_state_key.as_ref() != Some(&cur_key);
+                    let periodic_in_map =
+                        snap.in_map && now.saturating_sub(last_broadcast_epoch) >= 5;
+                    if changed || periodic_in_map {
+                        last_state_key = Some(cur_key);
+                        last_broadcast_epoch = now;
+                        Some((snap, ms.log_configured))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((snap, log_configured)) = to_broadcast {
+                    dispatch_ui(UiEvent::MapSessionUpdate {
+                        snapshot: Box::new(snap),
+                        log_configured,
+                    });
+                }
+            }
+        });
+}
+
+fn is_valid_drawer_name(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "none" | "close" | "compact" | "craft" | "doctor" | "guide" | "queue" | "price" | "maps"
+    )
 }
 
 /// Lazily loads `~/.cache/poe2-pob-overlay/wallet_<league>.json` on first currency `Ctrl+C`,
@@ -2485,10 +2807,13 @@ fn process_clipboard_text(
     price_svc: &Arc<PriceService>,
     craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
     wallet: &Arc<Mutex<DaemonWallet>>,
+    map_session: &Arc<Mutex<DaemonMapSession>>,
+    last_base_stats: &Arc<Mutex<std::collections::HashMap<String, f64>>>,
     price_dispatcher: &PriceDispatcher,
 ) {
     let is_gear = is_poe_item(raw);
-    if !is_gear && !PriceService::is_priceable_clipboard(raw) {
+    let is_tab_rel = crate::maps::is_tablet_or_relic(raw);
+    if !is_gear && !is_tab_rel && !PriceService::is_priceable_clipboard(raw) {
         return;
     }
 
@@ -2515,6 +2840,9 @@ fn process_clipboard_text(
             let pending_guide = eng.pending_remote_guide_source();
             (res, price_cfg, league, pending_guide)
         };
+        if !res.base_stats.is_empty() {
+            *last_base_stats.lock().unwrap_or_else(|e| e.into_inner()) = res.base_stats.clone();
+        }
         if let Some(src) = pending_guide {
             spawn_background_guide_fetch(engine.clone(), src, false);
         }
@@ -2526,11 +2854,20 @@ fn process_clipboard_text(
 
             if let Some(est) = price_svc.try_instant_economy_price(raw, &league) {
                 price_dispatcher.cancel_pending();
+                record_session_drop_if_valuable(map_session, price_svc, &league, raw, &est, None);
                 res.price = Some(est);
             } else if res.waystone.is_none() {
                 let default_opts = default_price_options(&price_cfg);
                 if let Some(cached) = price_svc.try_cached_live_price(raw, &league, &default_opts) {
                     price_dispatcher.cancel_pending();
+                    record_session_drop_if_valuable(
+                        map_session,
+                        price_svc,
+                        &league,
+                        raw,
+                        &cached,
+                        None,
+                    );
                     res.price = Some(cached);
                 } else {
                     let mut placeholder =
@@ -2607,6 +2944,65 @@ fn process_clipboard_text(
             None
         };
 
+        // Precursor Tablet / Trial of the Sekhemas Relic Scanner (<0.02 ms)
+        if is_tab_rel {
+            let eff_league = price_svc.effective_league(&league);
+            let econ = price_svc.cached_snapshot(&eff_league);
+            if let Some(tr_report) = crate::maps::evaluate_tablet_or_relic(raw, econ.as_deref()) {
+                price_dispatcher.cancel_pending();
+                if let Some(ref est) = instant_est {
+                    record_session_drop_if_valuable(
+                        map_session,
+                        price_svc,
+                        &league,
+                        raw,
+                        est,
+                        None,
+                    );
+                }
+                dispatch_ui(UiEvent::TabletRelicScanned {
+                    raw_text: raw.to_string(),
+                    report: Box::new(tr_report),
+                });
+                let header = parse_item_header(raw);
+                let item_meta = ItemMeta {
+                    item_name: header.name.clone(),
+                    base_name: if header.base.is_empty() {
+                        header.name.clone()
+                    } else {
+                        header.base.clone()
+                    },
+                    item_type: header.item_class.clone(),
+                    rarity: header.rarity.clone(),
+                    ..Default::default()
+                };
+                let timestamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let elapsed_ms = (t0.elapsed().as_secs_f64() * 10_000.0).round() / 10.0;
+                let res = ComparisonResult {
+                    ok: true,
+                    timestamp,
+                    elapsed_ms,
+                    build_name,
+                    item_header: header,
+                    item_meta,
+                    candidate_raw: raw.to_string(),
+                    sync_info,
+                    price: instant_est,
+                    price_only: false,
+                    archetype_report,
+                    ..Default::default()
+                };
+                dispatch_ui(UiEvent::Show {
+                    result: Box::new(res),
+                    price_gen: None,
+                });
+                return;
+            }
+        }
+
         // Passive zero-toggle Ctrl+C wallet capture (< 0.05 ms, crafting currencies only).
         // Dispatch WalletUpdated whenever the wallet loaded for the first time OR changed;
         // pass `refresh_craft: false` when about to replace the HUD with a `price_only` Show.
@@ -2635,6 +3031,7 @@ fn process_clipboard_text(
 
         if let Some(est) = instant_est {
             price_dispatcher.cancel_pending();
+            record_session_drop_if_valuable(map_session, price_svc, &league, raw, &est, None);
             let header = parse_item_header(raw);
             let item_meta = ItemMeta {
                 item_name: header.name.clone(),
@@ -2681,11 +3078,14 @@ fn process_clipboard_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_clipboard_watcher(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
     wallet: Arc<Mutex<DaemonWallet>>,
+    map_session: Arc<Mutex<DaemonMapSession>>,
+    last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
     price_dispatcher: PriceDispatcher,
 ) {
     thread::spawn(move || {
@@ -2774,6 +3174,8 @@ fn spawn_clipboard_watcher(
                                             &price_svc,
                                             &craft_svc,
                                             &wallet,
+                                            &map_session,
+                                            &last_base_stats,
                                             &price_dispatcher,
                                         );
                                     } else {
@@ -2824,6 +3226,8 @@ fn spawn_ui_action_worker(
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
     wallet: Arc<Mutex<DaemonWallet>>,
+    map_session: Arc<Mutex<DaemonMapSession>>,
+    last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
     craft_tx: mpsc::Sender<CraftJob>,
     doctor_tx: mpsc::Sender<u64>,
     action_rx: mpsc::Receiver<UiAction>,
@@ -3434,6 +3838,84 @@ fn spawn_ui_action_worker(
                         });
                     }
                 }
+                UiAction::CopyRegexText(text) => {
+                    if let Err(err) = copy_text_to_wayland_clipboard(&text) {
+                        eprintln!("Warning: {err}");
+                        dispatch_ui(UiEvent::StatusToast {
+                            message: err,
+                            is_err: true,
+                        });
+                    }
+                }
+                UiAction::ResetMapSession => {
+                    let (league, client_log) = {
+                        let mut eng = lock_engine(&engine);
+                        (
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            eng.config.resolve_client_log(),
+                        )
+                    };
+                    let now = now_epoch_secs();
+                    let (snap, log_configured) = {
+                        let mut ms = map_session.lock().unwrap_or_else(|e| e.into_inner());
+                        ensure_map_session_loaded(
+                            &mut ms,
+                            &league,
+                            &price_svc,
+                            client_log.as_deref(),
+                        );
+                        ms.log_configured = client_log.is_some();
+                        ms.tracker.reset();
+                        if let Err(e) = ms.tracker.save() {
+                            eprintln!("Warning: failed saving reset map session: {e}");
+                        }
+                        (ms.tracker.snapshot(now), ms.log_configured)
+                    };
+                    dispatch_ui(UiEvent::MapSessionUpdate {
+                        snapshot: Box::new(snap),
+                        log_configured,
+                    });
+                    dispatch_ui(UiEvent::StatusToast {
+                        message: "✓ Map session reset".to_string(),
+                        is_err: false,
+                    });
+                }
+                UiAction::RequestMapSession => {
+                    let (league, client_log) = {
+                        let mut eng = lock_engine(&engine);
+                        (
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                            eng.config.resolve_client_log(),
+                        )
+                    };
+                    let now = now_epoch_secs();
+                    let (snap, log_configured) = {
+                        let mut ms = map_session.lock().unwrap_or_else(|e| e.into_inner());
+                        ensure_map_session_loaded(
+                            &mut ms,
+                            &league,
+                            &price_svc,
+                            client_log.as_deref(),
+                        );
+                        ms.log_configured = client_log.is_some();
+                        let events = client_log
+                            .as_deref()
+                            .map_or(0, |p| ms.tracker.poll_client_log(p));
+                        ms.tracker.tick(now);
+                        if events > 0
+                            && let Err(e) = ms.tracker.save()
+                        {
+                            eprintln!("Warning: failed saving map session: {e}");
+                        }
+                        (ms.tracker.snapshot(now), ms.log_configured)
+                    };
+                    let ctx = build_regex_context_for_engine(&engine, &last_base_stats);
+                    dispatch_ui(UiEvent::BuildRegexContextReady(Box::new(ctx)));
+                    dispatch_ui(UiEvent::MapSessionUpdate {
+                        snapshot: Box::new(snap),
+                        log_configured,
+                    });
+                }
                 UiAction::OpenUrl(url) => {
                     if is_safe_open_url(&url) {
                         match Command::new("xdg-open")
@@ -3484,6 +3966,7 @@ fn handle_control_connection(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -3561,6 +4044,37 @@ fn handle_control_connection(
         "hist_next" => {
             dispatch_ui(UiEvent::HistNext);
             br#"{"ok":true}"#.to_vec()
+        }
+        "set_drawer" => {
+            let drawer = req
+                .get("drawer")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sub_tab = req
+                .get("sub_tab")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if !is_valid_drawer_name(&drawer) {
+                serde_json::to_vec(&json!({
+                    "ok": false,
+                    "error": format!("Invalid drawer '{drawer}'; expected none|craft|doctor|queue|maps"),
+                }))
+                .unwrap_or_default()
+            } else {
+                dispatch_ui(UiEvent::SetDrawer {
+                    drawer: drawer.clone(),
+                    sub_tab: sub_tab.clone(),
+                });
+                serde_json::to_vec(&json!({
+                    "ok": true,
+                    "drawer": drawer,
+                    "sub_tab": sub_tab,
+                }))
+                .unwrap_or_default()
+            }
         }
         "sync" => {
             let v = match run_sync_unlocked(&engine, Some(price_svc.as_ref()), "rpc") {
@@ -3823,7 +4337,77 @@ fn handle_control_connection(
                 .get("show_ui")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            if !is_poe_item(item_text) {
+            if crate::maps::is_tablet_or_relic(item_text) {
+                let (price_cfg, league, sync_info, build_name, archetype_report) = {
+                    let mut eng = lock_engine(&engine);
+                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                    let cfg = eng.config.price.clone();
+                    let lg = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                    (
+                        cfg,
+                        lg,
+                        eng.sync_info(),
+                        eng.active_build_name(),
+                        eng.current_archetype_report(),
+                    )
+                };
+                let eff_league = price_svc.effective_league(&league);
+                let econ = price_svc.cached_snapshot(&eff_league);
+                if let Some(tr_report) =
+                    crate::maps::evaluate_tablet_or_relic(item_text, econ.as_deref())
+                {
+                    let instant_est = if price_cfg.enabled {
+                        price_svc.try_instant_economy_price(item_text, &league)
+                    } else {
+                        None
+                    };
+                    let header = parse_item_header(item_text);
+                    let item_meta = ItemMeta {
+                        item_name: header.name.clone(),
+                        base_name: if header.base.is_empty() {
+                            header.name.clone()
+                        } else {
+                            header.base.clone()
+                        },
+                        item_type: header.item_class.clone(),
+                        rarity: header.rarity.clone(),
+                        ..Default::default()
+                    };
+                    let res = ComparisonResult {
+                        ok: true,
+                        build_name,
+                        item_header: header,
+                        item_meta,
+                        candidate_raw: item_text.to_string(),
+                        sync_info,
+                        price: instant_est,
+                        price_only: false,
+                        archetype_report,
+                        ..Default::default()
+                    };
+                    let envelope = types::ComparisonEnvelope {
+                        result: res.clone(),
+                        tablet_relic: Some(tr_report.clone()),
+                    };
+                    let bytes = serde_json::to_vec(&envelope).unwrap_or_else(|e| {
+                        serde_json::to_vec(&json!({ "ok": false, "error": e.to_string() }))
+                            .unwrap_or_default()
+                    });
+                    if show_ui {
+                        dispatch_ui(UiEvent::TabletRelicScanned {
+                            raw_text: item_text.to_string(),
+                            report: Box::new(tr_report),
+                        });
+                        dispatch_ui(UiEvent::Show {
+                            result: Box::new(res),
+                            price_gen: None,
+                        });
+                    }
+                    bytes
+                } else {
+                    br#"{"ok":false,"ignored":true}"#.to_vec()
+                }
+            } else if !is_poe_item(item_text) {
                 br#"{"ok":false,"ignored":true}"#.to_vec()
             } else {
                 let (mut res, price_cfg, league, pending_guide) = {
@@ -3839,6 +4423,10 @@ fn handle_control_connection(
                     let pending = eng.pending_remote_guide_source();
                     (res, price_cfg, league, pending)
                 };
+                if !res.base_stats.is_empty() {
+                    *last_base_stats.lock().unwrap_or_else(|e| e.into_inner()) =
+                        res.base_stats.clone();
+                }
                 if let Some(src) = pending_guide {
                     spawn_background_guide_fetch(engine.clone(), src, false);
                 }
@@ -3883,6 +4471,7 @@ fn spawn_control_socket(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
 ) {
     let sock_path = runtime_sock_path();
     thread::spawn(move || {
@@ -3928,9 +4517,10 @@ fn spawn_control_socket(
             let eng = engine.clone();
             let psvc = price_svc.clone();
             let csvc = craft_svc.clone();
+            let lbs = last_base_stats.clone();
             thread::spawn(move || {
                 let _guard = SocketConnGuard;
-                handle_control_connection(stream, eng, psvc, csvc);
+                handle_control_connection(stream, eng, psvc, csvc, lbs);
             });
         }
     });
@@ -4170,10 +4760,20 @@ fn main() {
             }
 
             let price_svc = Arc::new(PriceService::new(&price_cfg));
+            let map_session = Arc::new(Mutex::new(DaemonMapSession::default()));
+            let last_base_stats =
+                Arc::new(Mutex::new(std::collections::HashMap::<String, f64>::new()));
             if price_cfg.enabled {
-                PriceService::warm_cache_async(price_svc.clone(), active_league);
+                PriceService::warm_cache_async(price_svc.clone(), active_league.clone());
             }
-            let price_dispatcher = spawn_price_worker(price_svc.clone());
+            let price_dispatcher = spawn_price_worker(price_svc.clone(), map_session.clone());
+            spawn_map_session_poller(
+                engine.clone(),
+                price_svc.clone(),
+                map_session.clone(),
+                active_league,
+                client_log.clone(),
+            );
 
             // Optional startup background sync so the character XML is immediately fresh
             if sync_cfg.auto_sync && sync_cfg.sync_on_startup {
@@ -4268,6 +4868,8 @@ fn main() {
                 price_svc.clone(),
                 craft_svc.clone(),
                 wallet.clone(),
+                map_session.clone(),
+                last_base_stats.clone(),
                 price_dispatcher.clone(),
             );
             spawn_ui_action_worker(
@@ -4275,6 +4877,8 @@ fn main() {
                 price_svc.clone(),
                 craft_svc.clone(),
                 wallet,
+                map_session,
+                last_base_stats.clone(),
                 craft_tx,
                 doctor_tx,
                 action_rx,
@@ -4286,7 +4890,7 @@ fn main() {
                 price_dispatcher,
                 trade_port,
             );
-            spawn_control_socket(engine, price_svc, craft_svc);
+            spawn_control_socket(engine, price_svc, craft_svc, last_base_stats);
             // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
             trim_process_heap();
         });
@@ -4823,5 +5427,15 @@ mod tests {
             !TEST_FLAG.load(Ordering::Acquire),
             "AtomicFlagGuard must clear in-flight flag on unwind"
         );
+    }
+
+    #[test]
+    fn drawer_name_validation_accepts_known_drawers_and_rejects_bogus() {
+        for good in ["none", "craft", "doctor", "queue", "maps", "MAPS", " Craft "] {
+            assert!(is_valid_drawer_name(good), "expected valid: {good}");
+        }
+        for bad in ["", "unknown", "../etc", "settings"] {
+            assert!(!is_valid_drawer_name(bad), "expected invalid: {bad}");
+        }
     }
 }

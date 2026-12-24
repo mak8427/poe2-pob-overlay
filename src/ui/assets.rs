@@ -130,6 +130,7 @@ pub(crate) const ASSETS: &[(&str, &[u8])] = &[
     svg!("icon-drag-grip.svg"),
     svg!("icon-resize-grip.svg"),
     svg!("icon-lock.svg"),
+    svg!("icon-maps.svg"),
 ];
 
 pub(crate) const ICON_PIN: &str = "icon-pin.svg";
@@ -142,6 +143,7 @@ pub(crate) const ICON_FIXER_WARN: &str = "icon-fixer-warn.svg";
 pub(crate) const ICON_DRAG_GRIP: &str = "icon-drag-grip.svg";
 pub(crate) const ICON_RESIZE_GRIP: &str = "icon-resize-grip.svg";
 pub(crate) const ICON_LOCK: &str = "icon-lock.svg";
+pub(crate) const ICON_MAPS: &str = "icon-maps.svg";
 pub(crate) const ORB_DIVINE: &str = "orb-divine.svg";
 pub(crate) const ORB_EXALTED: &str = "orb-exalted.svg";
 pub(crate) const ORB_CHAOS: &str = "orb-chaos.svg";
@@ -182,6 +184,7 @@ fn asset_index(name: &str) -> Option<usize> {
         "icon-drag-grip.svg" => Some(29),
         "icon-resize-grip.svg" => Some(30),
         "icon-lock.svg" => Some(31),
+        "icon-maps.svg" => Some(32),
         _ => None,
     }
 }
@@ -210,7 +213,7 @@ fn cache_root() -> Option<PathBuf> {
 pub(crate) fn materialize_into(dir: &Path) -> io::Result<usize> {
     fs::create_dir_all(dir)?;
     let mut written = 0;
-    // All 32 embedded SVGs are < 4.1 KiB, so a single 8 KiB stack buffer verifies exact byte
+    // All 33 embedded SVGs are < 4.1 KiB, so a single 8 KiB stack buffer verifies exact byte
     // equality (detecting shorter, longer, and same-length tampering) with zero fstat syscalls
     // and zero heap buffer allocations.
     let mut stack_buf = [0u8; 8192];
@@ -779,7 +782,7 @@ mod tests {
 
     #[test]
     fn every_embedded_asset_is_non_empty_valid_svg() {
-        assert_eq!(ASSETS.len(), 32);
+        assert_eq!(ASSETS.len(), 33);
         for (name, bytes) in ASSETS {
             assert!(name.ends_with(".svg"), "{name}");
             assert!(bytes.len() > 200, "{name} suspiciously small");
@@ -838,6 +841,7 @@ mod tests {
             ICON_DRAG_GRIP,
             ICON_RESIZE_GRIP,
             ICON_LOCK,
+            ICON_MAPS,
             ORB_DIVINE,
             ORB_EXALTED,
             ORB_CHAOS,

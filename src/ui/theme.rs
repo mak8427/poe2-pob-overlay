@@ -122,7 +122,13 @@ fn write_poe2_trade_css(css: &mut String) {
     border: 1px solid #47443d;
     border-radius: 1px;
 }}
-.price-kpi-fair {{ padding: 2px 8px 3px 8px; }}
+.price-kpi-fair {{
+    padding: 2px 8px 3px 8px;
+    border-top: 1px solid rgba(110, 91, 52, 0.42);
+    border-bottom: 1px solid rgba(110, 91, 52, 0.42);
+    border-left: 1px solid rgba(110, 91, 52, 0.26);
+    border-right: 1px solid rgba(110, 91, 52, 0.26);
+}}
 .price-sell-box {{
     border-left: 2px solid #2a8f3e;
     padding: 4px 6px 4px 8px;
@@ -207,10 +213,61 @@ fn write_poe2_trade_css(css: &mut String) {
     color: #ff9c94;
 }}
 
-/* Craft inspector obsidian & burnished gold skin */
+/* Craft inspector & unified drawer obsidian & burnished gold skin */
 .craft-expand-btn, .craft-subtab {{
     font-family: {font};
     font-variant-caps: small-caps;
+    border-radius: 1px;
+}}
+.drawer-title, .drawer-subtab, .drawer-act-btn, .drawer-collapse-btn, .maps-copy-btn, .sell-strict-btn {{
+    font-family: {font};
+    font-variant-caps: small-caps;
+    border-radius: 1px;
+}}
+.drawer-collapse-btn {{
+    background-color: rgba(28, 28, 32, 0.88);
+    border-color: #6b5530;
+    color: #f0e6d2;
+}}
+.drawer-collapse-btn:hover {{
+    background-color: #5e4419;
+    border-color: #c8a86b;
+    color: #ffffff;
+}}
+.drawer-subtab.active {{
+    background-color: #5e4419;
+    border-color: #8c682b;
+    color: #f3e2b8;
+}}
+.drawer-subtab.active:hover {{
+    background-color: #6e5020;
+    border-color: #b08540;
+    color: #ffffff;
+}}
+.drawer-act-btn:hover {{
+    background-color: #5e4419;
+    border-color: #c8a86b;
+    color: #ffffff;
+}}
+.maps-copy-btn {{
+    background-color: #162d47;
+    background-image: none;
+    border: 1px solid #2c5076;
+    color: #d7e1ee;
+}}
+.maps-copy-btn:hover {{
+    background-color: #1e3d61;
+    border-color: #3d6a99;
+    color: #ffffff;
+}}
+.maps-copy-btn.copied {{
+    background-color: #2a8f3e;
+    border-color: #3fb456;
+    color: #ffffff;
+}}
+.maps-regex-box {{
+    background-color: rgba(12, 12, 16, 0.88);
+    border-color: rgba(110, 91, 52, 0.34);
     border-radius: 1px;
 }}
 .craft-expand-btn {{
@@ -233,17 +290,25 @@ fn write_poe2_trade_css(css: &mut String) {
     border-color: #b08540;
     color: #ffffff;
 }}
-.craft-strip, .base-hint-strip, .reforge-ev-strip, .breakage-strip, .ange-strip, .doctor-finding, .craft-move-row {{
-    background-color: rgba(20, 19, 18, 0.86);
+.drawer-card, .craft-strip, .base-hint-strip, .reforge-ev-strip, .breakage-strip, .ange-strip, .doctor-finding, .craft-move-row {{
+    background-color: rgba(255, 255, 255, 0.022);
+    border-color: rgba(110, 91, 52, 0.26);
     border-radius: 1px;
 }}
-.craft-strip.gold {{
-    border-color: #594726;
+.drawer-card.gold, .craft-strip.gold {{
+    border-color: rgba(110, 91, 52, 0.36);
     border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.055);
+}}
+.drawer-card.scanner {{
+    border-color: rgba(110, 91, 52, 0.36);
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.045);
 }}
 .ange-strip.sleeper {{
-    border-color: #6b5530;
+    border-color: rgba(110, 91, 52, 0.42);
     border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.07);
 }}
 .trade-shop-btn {{
     font-family: {font};
@@ -699,6 +764,8 @@ window {{
     font-weight: 800;
     padding: 1px 10px;
     min-height: 22px;
+}}
+.nav-row .equip-btn {{
     margin-bottom: 3px;
 }}
 .equip-btn:hover {{
@@ -1306,6 +1373,14 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
 }}
 .price-actions-row {{
     margin-top: 4px;
+}}
+.price-actions-row .equip-btn,
+.price-actions-row .craft-expand-btn,
+.price-actions-row .sell-strict-btn {{
+    min-height: 22px;
+    margin-bottom: 0;
+    padding-top: 1px;
+    padding-bottom: 1px;
 }}
 .price-action-btn {{
     border-color: rgba(200, 168, 107, 0.60);
@@ -2068,6 +2143,363 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: {accent_bg};
 }}
 
+/* ── Wave 3: Unified Expanded Drawer Chrome (.drawer-*) & Endgame Mapping Suite (.maps-*) ── */
+.drawer-topbar {{
+    padding-bottom: 2px;
+    margin-bottom: 2px;
+}}
+.drawer-title {{
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 1px;
+    color: {accent_dim};
+}}
+.drawer-subtab {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 1px 8px;
+    min-height: 20px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: {muted};
+}}
+.drawer-subtab:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.drawer-subtab.active {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: {text};
+}}
+.drawer-act-btn {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 0 7px;
+    min-height: 20px;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: {soft};
+}}
+.drawer-act-btn:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.drawer-act-btn:disabled {{
+    opacity: 0.42;
+}}
+.drawer-collapse-btn {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(200, 168, 107, 0.48);
+    background-color: rgba(200, 168, 107, 0.09);
+    border-radius: 2px;
+    color: #e6cc80;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    min-height: 20px;
+    padding: 0 7px;
+}}
+.drawer-collapse-btn:hover {{
+    border-color: #e6cc80;
+    background-color: rgba(200, 168, 107, 0.19);
+    color: #fff3cf;
+}}
+.drawer-cols {{
+    margin-top: 3px;
+    padding: 1px 0;
+}}
+.drawer-card {{
+    padding: 4px 7px;
+    margin-top: 3px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    border-left: 2px solid {hair};
+    background-color: rgba(255, 255, 255, 0.022);
+}}
+.drawer-card.gold {{
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.07);
+}}
+.drawer-card.good {{
+    border-left-color: #7ad36b;
+    background-color: rgba(122, 211, 107, 0.06);
+}}
+.drawer-card.warn {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.08);
+}}
+.drawer-card.danger {{
+    border-left-color: #e8736a;
+    background-color: rgba(232, 115, 106, 0.10);
+}}
+.drawer-card.scanner {{
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.06);
+}}
+.drawer-kpi-strip {{
+    padding: 3px 0 4px 0;
+    border-top: 1px solid {hair_soft};
+    border-bottom: 1px solid {hair_soft};
+    margin-top: 2px;
+}}
+.drawer-row {{
+    border-left: 2px solid {hair_soft};
+    padding: 2px 5px 2px 7px;
+    border-radius: 1px;
+    background-color: rgba(255, 255, 255, 0.018);
+}}
+.drawer-row:hover {{
+    border-left-color: {accent};
+    background-color: {accent_bg};
+}}
+.drawer-row.live {{
+    border-left-color: #7ad36b;
+    background-color: rgba(122, 211, 107, 0.08);
+}}
+.drawer-row.rip {{
+    border-left-color: #e8736a;
+    background-color: rgba(232, 115, 106, 0.07);
+}}
+.drawer-row.divine {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.09);
+}}
+.drawer-row.sleeper {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.09);
+}}
+.queue-verdict-txt {{
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    padding: 0 3px;
+}}
+
+/* ── Maps Header Button, Regex Chips, Budget Bar & Scanner Badges ── */
+.hdr-btn.maps-btn {{
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 4px;
+}}
+.hdr-btn.maps-btn.maps-live {{
+    border-color: rgba(122, 211, 107, 0.78);
+    background-color: rgba(122, 211, 107, 0.14);
+}}
+.hdr-btn.maps-btn.maps-live:hover {{
+    border-color: #8ccf7e;
+    background-color: rgba(122, 211, 107, 0.24);
+}}
+.maps-zone-pill {{
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    padding: 1px 7px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: {muted};
+    background-color: rgba(255, 255, 255, 0.025);
+}}
+.maps-zone-pill.in-map {{
+    border-color: rgba(122, 211, 107, 0.62);
+    background-color: rgba(122, 211, 107, 0.14);
+    color: #9bf2a9;
+}}
+.maps-chip {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 1px 6px;
+    min-height: 19px;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: {muted};
+}}
+.maps-chip:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.maps-chip.brick.active {{
+    border-color: rgba(232, 115, 106, 0.70);
+    background-color: rgba(232, 115, 106, 0.16);
+    color: #ffb8b2;
+    font-weight: 700;
+}}
+.maps-chip.brick.active:hover {{
+    border-color: #ff8e85;
+    background-color: rgba(232, 115, 106, 0.25);
+    color: #ffffff;
+}}
+.maps-chip.juice.active {{
+    border-color: rgba(122, 211, 107, 0.68);
+    background-color: rgba(122, 211, 107, 0.15);
+    color: #a6f2b2;
+    font-weight: 700;
+}}
+.maps-chip.juice.active:hover {{
+    border-color: #8ccf7e;
+    background-color: rgba(122, 211, 107, 0.24);
+    color: #ffffff;
+}}
+.maps-chip.dropped {{
+    border-style: dashed;
+    border-color: rgba(240, 180, 60, 0.58);
+    opacity: 0.72;
+}}
+.maps-char-count {{
+    font-size: 9.5px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    color: {soft};
+}}
+.maps-char-count.warn {{ color: #f0b43c; }}
+.maps-char-count.over {{ color: #ff6a5e; }}
+
+progressbar.maps-budget-bar {{
+    padding: 0;
+    margin: 2px 0;
+    min-height: 4px;
+}}
+progressbar.maps-budget-bar trough {{
+    min-height: 4px;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: none;
+    border-radius: 1px;
+}}
+progressbar.maps-budget-bar trough > progress {{
+    min-height: 4px;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    background-color: #7ad36b;
+    border: none;
+    border-radius: 1px;
+}}
+progressbar.maps-budget-bar.warn trough > progress {{
+    background-color: #f0b43c;
+}}
+progressbar.maps-budget-bar.over trough > progress {{
+    background-color: #ff5a4e;
+}}
+
+.maps-regex-box {{
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    background-color: rgba(0, 0, 0, 0.28);
+    padding: 5px 7px;
+    margin: 2px 0;
+}}
+.maps-regex-text {{
+    font-family: monospace;
+    font-size: 10px;
+    color: {text};
+}}
+.maps-regex-placeholder {{
+    font-size: 10px;
+    font-style: italic;
+    color: {muted};
+}}
+.maps-copy-btn {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {accent};
+    background-color: {accent_bg};
+    border-radius: 2px;
+    color: {text};
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    min-height: 22px;
+    padding: 1px 10px;
+}}
+.maps-copy-btn:hover {{
+    border-color: {accent};
+    color: #ffffff;
+}}
+.maps-copy-btn.copied {{
+    border-color: rgba(122, 211, 107, 0.85);
+    background-color: rgba(122, 211, 107, 0.22);
+    color: #b9f7c4;
+}}
+.maps-copy-btn:disabled {{
+    opacity: 0.42;
+}}
+
+.scanner-tier-badge {{
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: {soft};
+}}
+.scanner-tier-badge.tier-s {{
+    color: #f5d77f;
+    border-color: rgba(245, 215, 127, 0.72);
+    background-color: rgba(245, 215, 127, 0.16);
+}}
+.scanner-tier-badge.tier-a {{
+    color: #8ccf7e;
+    border-color: rgba(140, 207, 126, 0.58);
+    background-color: rgba(140, 207, 126, 0.12);
+}}
+.scanner-tier-badge.tier-b {{
+    color: #8da2ff;
+    border-color: rgba(141, 162, 255, 0.50);
+    background-color: rgba(141, 162, 255, 0.10);
+}}
+.scanner-tier-badge.tier-c {{
+    color: {muted};
+    border-color: {hair_soft};
+}}
+.scanner-verdict-badge {{
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: {soft};
+}}
+.scanner-verdict-badge.juice {{
+    color: #f5d77f;
+    border-color: rgba(245, 215, 127, 0.72);
+    background-color: rgba(245, 215, 127, 0.16);
+}}
+.scanner-verdict-badge.sellable {{
+    color: #9bf2a9;
+    border-color: rgba(122, 211, 107, 0.62);
+    background-color: rgba(122, 211, 107, 0.14);
+}}
+.scanner-verdict-badge.solid {{
+    color: {text};
+    border-color: {hair};
+}}
+.scanner-verdict-badge.reforge {{
+    color: #e8b04a;
+    border-color: rgba(232, 176, 74, 0.45);
+    background-color: rgba(232, 176, 74, 0.10);
+}}
+
 scrollbar slider {{
     min-width: 4px;
     background-color: {hair};
@@ -2456,5 +2888,93 @@ mod tests {
         let poe2 = build_css(&cfg("poe2"));
         assert!(poe2.contains(".wallet-pill, .copy-price-btn {"));
         assert!(poe2.contains(".trade-shop-btn {\n    font-family:"));
+    }
+
+    #[test]
+    fn wave3_drawer_and_maps_classes_styled_with_valid_gtk4_css_across_all_themes() {
+        let required = [
+            ".nav-row .equip-btn {",
+            ".drawer-topbar {",
+            ".drawer-title {",
+            ".drawer-subtab {",
+            ".drawer-subtab.active {",
+            ".drawer-act-btn {",
+            ".drawer-collapse-btn {",
+            ".drawer-cols {",
+            ".drawer-card {",
+            ".drawer-card.scanner {",
+            ".drawer-kpi-strip {",
+            ".drawer-row {",
+            ".drawer-row.live {",
+            ".drawer-row.rip {",
+            ".drawer-row.divine {",
+            ".queue-verdict-txt {",
+            ".hdr-btn.maps-btn {",
+            ".hdr-btn.maps-btn.maps-live {",
+            ".maps-zone-pill {",
+            ".maps-zone-pill.in-map {",
+            ".maps-chip {",
+            ".maps-chip.brick.active {",
+            ".maps-chip.juice.active {",
+            ".maps-char-count {",
+            ".maps-char-count.warn {",
+            ".maps-char-count.over {",
+            "progressbar.maps-budget-bar {",
+            ".maps-regex-box {",
+            ".maps-regex-text {",
+            ".maps-copy-btn {",
+            ".maps-copy-btn.copied {",
+            ".scanner-tier-badge.tier-s {",
+            ".scanner-verdict-badge.juice {",
+        ];
+        for theme in ["poe2", "noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            assert_eq!(
+                css.matches('{').count(),
+                css.matches('}').count(),
+                "{theme}: unbalanced braces"
+            );
+            for cls in required {
+                assert!(css.contains(cls), "{theme} missing {cls}");
+            }
+            assert!(!css.contains("var("), "{theme}: invalid GTK4 CSS var()");
+            // Verify generic `.equip-btn` no longer forces `margin-bottom: 3px` outside `.nav-row`
+            let eq_start = css.find("\n.equip-btn {").expect("equip-btn rule");
+            let eq_end = css[eq_start..].find('}').unwrap() + eq_start;
+            assert!(
+                !css[eq_start..eq_end].contains("margin-bottom"),
+                "{theme}: margin-bottom must be scoped strictly to .nav-row .equip-btn"
+            );
+            let mut rest = css.as_str();
+            while let Some(open) = rest.find('{') {
+                let close = rest[open..].find('}').expect("unclosed block") + open;
+                let body = &rest[open + 1..close];
+                for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                    if let Some((prop, _)) = decl.split_once(':') {
+                        let prop = prop.trim();
+                        assert!(
+                            !matches!(
+                                prop,
+                                "gap"
+                                    | "cursor"
+                                    | "backdrop-filter"
+                                    | "display"
+                                    | "position"
+                                    | "z-index"
+                                    | "line-height"
+                            ),
+                            "{theme}: invalid GTK4 CSS property {prop:?}"
+                        );
+                    }
+                }
+                rest = &rest[close + 1..];
+            }
+        }
+        let poe2 = build_css(&cfg("poe2"));
+        assert!(poe2.contains(
+            ".drawer-title, .drawer-subtab, .drawer-act-btn, .drawer-collapse-btn, .maps-copy-btn, .sell-strict-btn {"
+        ));
+        assert!(poe2.contains("rgba(110, 91, 52, 0.26)"));
+        assert!(poe2.contains("rgba(255, 255, 255, 0.022)"));
     }
 }

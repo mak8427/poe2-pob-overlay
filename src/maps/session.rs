@@ -1,0 +1,1383 @@
+//! Zero-API, ToS-safe `Client.txt` Map Run Timer & Session Div/hr Tracker.
+//!
+//! Incrementally tails Path of Exile 2's local `Client.txt` using `(offset, inode/dev)`
+//! so every poll reads strictly newly appended bytes (`< 0.1 ms`), gracefully handling
+//! rotation, truncation, missing files, CRLF endings, and invalid UTF-8 bytes.
+//!
+//! Tracks map clear times (resuming the same map run across quick `<= 90s` hideout loot
+//! dumps), deaths, level-ups, and passive `Ctrl+C` loot drop value with sliding-window
+//! fingerprint deduplication and atomic `0600` JSON persistence.
+
+use crate::affix::contains_ascii_ci;
+use crate::config::cache_dir;
+use crate::pob::parse_item_header;
+use crate::price::economy::{parse_stack_size, sanitize_league_filename};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum completed map runs kept in rolling session history (strictly bounded RAM).
+pub const MAX_COMPLETED_MAPS: usize = 50;
+/// Maximum recent loot entries kept in rolling session history.
+pub const MAX_NOTABLE_DROPS: usize = 40;
+/// Re-entering the same map zone within this many seconds resumes the active map run.
+pub const PORTAL_RESUME_WINDOW_SECS: u64 = 90;
+/// Minimum active combat duration for a map run to count as a completed map.
+pub const MIN_COMPLETED_MAP_SECS: u64 = 15;
+/// Sliding deduplication window for passive `Ctrl+C` loot drop capture.
+pub const DROP_DEDUP_WINDOW_SECS: u64 = 180;
+const MAX_DEDUP_ENTRIES: usize = 256;
+const MAX_READ_BYTES_PER_POLL: usize = 4 * 1024 * 1024;
+
+static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// High-level zone classification for PoE 2 map timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZoneKind {
+    HideoutOrTown,
+    CombatMap,
+}
+
+/// Parsed PoE 2 `Client.txt` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientLogEvent {
+    ZoneEntered {
+        epoch_secs: u64,
+        zone: String,
+        kind: ZoneKind,
+    },
+    PlayerDied {
+        epoch_secs: u64,
+        character: Option<String>,
+    },
+    LevelUp {
+        epoch_secs: u64,
+        character: String,
+        level: u32,
+    },
+}
+
+/// Currently running map instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveMapRun {
+    pub zone: String,
+    pub started_epoch: u64,
+    pub resumed_epoch: u64,
+    pub accumulated_secs: u64,
+    pub deaths: u32,
+    pub portal_trips: u32,
+    pub loot_ex: f64,
+    pub drops_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PausedMapRun {
+    zone: String,
+    started_epoch: u64,
+    paused_at_epoch: u64,
+    accumulated_secs: u64,
+    deaths: u32,
+    portal_trips: u32,
+    loot_ex: f64,
+    drops_count: usize,
+}
+
+/// Finished map run stored in rolling session history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompletedMapRun {
+    pub zone: String,
+    pub started_epoch: u64,
+    pub completed_epoch: u64,
+    pub duration_secs: u64,
+    pub deaths: u32,
+    pub portal_trips: u32,
+    pub loot_ex: f64,
+    pub drops_count: usize,
+}
+
+/// Passive `Ctrl+C` loot drop recorded during a mapping session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionLootEntry {
+    pub item_name: String,
+    pub base_name: String,
+    pub stack_size: u64,
+    pub value_ex: f64,
+    pub zone: String,
+    pub timestamp_epoch: u64,
+}
+
+/// Read-only HUD / CLI snapshot of the current mapping session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapSessionSnapshot {
+    pub league: String,
+    pub active_zone: String,
+    pub in_map: bool,
+    pub active_map_secs: u64,
+    pub maps_completed: usize,
+    pub maps_per_hour: f64,
+    pub avg_map_secs: f64,
+    pub hideout_pct: f64,
+    pub deaths: u32,
+    pub gross_ex: f64,
+    pub gross_div: f64,
+    pub ex_per_hour: f64,
+    pub div_per_hour: f64,
+    pub divine_exalt_rate: f64,
+    pub drops_logged: usize,
+    pub total_map_secs: u64,
+    pub total_hideout_secs: u64,
+    pub current_level: Option<u32>,
+    pub recent_maps: Vec<CompletedMapRun>,
+    pub notable_drops: Vec<SessionLootEntry>,
+}
+
+/// Incremental `Client.txt` session tracker with map timer, hideout portal resume,
+/// passive `Ctrl+C` drop ledger, and atomic `0600` JSON persistence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionTracker {
+    pub league: String,
+    pub divine_exalt_rate: f64,
+    pub active_zone: String,
+    pub active_map: Option<ActiveMapRun>,
+    paused_map: Option<PausedMapRun>,
+    hideout_since_epoch: Option<u64>,
+    last_event_epoch: u64,
+    pub completed_maps: VecDeque<CompletedMapRun>,
+    completed_maps_total: usize,
+    completed_map_secs_total: u64,
+    pub total_map_secs: u64,
+    pub total_hideout_secs: u64,
+    pub total_deaths: u32,
+    pub current_level: Option<u32>,
+    pub session_loot_ex: f64,
+    pub drops_logged: usize,
+    pub notable_drops: VecDeque<SessionLootEntry>,
+    #[serde(skip)]
+    recent_drop_fingerprints: VecDeque<(u64, u64)>,
+    #[serde(skip)]
+    log_offset: u64,
+    #[cfg(unix)]
+    #[serde(skip)]
+    log_ino_dev: Option<(u64, u64)>,
+}
+
+impl Default for SessionTracker {
+    fn default() -> Self {
+        Self {
+            league: "Standard".to_string(),
+            divine_exalt_rate: 100.0,
+            active_zone: String::new(),
+            active_map: None,
+            paused_map: None,
+            hideout_since_epoch: None,
+            last_event_epoch: 0,
+            completed_maps: VecDeque::new(),
+            completed_maps_total: 0,
+            completed_map_secs_total: 0,
+            total_map_secs: 0,
+            total_hideout_secs: 0,
+            total_deaths: 0,
+            current_level: None,
+            session_loot_ex: 0.0,
+            drops_logged: 0,
+            notable_drops: VecDeque::new(),
+            recent_drop_fingerprints: VecDeque::new(),
+            log_offset: 0,
+            #[cfg(unix)]
+            log_ino_dev: None,
+        }
+    }
+}
+
+impl SessionTracker {
+    pub fn new(league: impl Into<String>, divine_exalt_rate: f64) -> Self {
+        Self {
+            league: league.into(),
+            divine_exalt_rate: sanitize_div_rate(divine_exalt_rate),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_divine_exalt_rate(&mut self, rate: f64) {
+        self.divine_exalt_rate = sanitize_div_rate(rate);
+    }
+
+    /// Resets all session timers, maps, deaths, and loot totals while keeping the active
+    /// league, currency rate, and `Client.txt` tail cursor intact.
+    pub fn reset(&mut self) {
+        self.active_zone.clear();
+        self.active_map = None;
+        self.paused_map = None;
+        self.hideout_since_epoch = None;
+        self.last_event_epoch = 0;
+        self.completed_maps.clear();
+        self.completed_maps_total = 0;
+        self.completed_map_secs_total = 0;
+        self.total_map_secs = 0;
+        self.total_hideout_secs = 0;
+        self.total_deaths = 0;
+        self.current_level = None;
+        self.session_loot_ex = 0.0;
+        self.drops_logged = 0;
+        self.notable_drops.clear();
+        self.recent_drop_fingerprints.clear();
+    }
+
+    /// Seeks the tail cursor to the current end of `log_path` so startup never replays
+    /// historical `Client.txt` sessions. Safe if `log_path` does not exist yet.
+    pub fn seek_to_end(&mut self, log_path: &Path) {
+        if let Ok(meta) = fs::metadata(log_path) {
+            self.log_offset = meta.len();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                self.log_ino_dev = Some((meta.ino(), meta.dev()));
+            }
+        } else {
+            self.log_offset = 0;
+            #[cfg(unix)]
+            {
+                self.log_ino_dev = None;
+            }
+        }
+    }
+
+    /// Incrementally polls newly appended complete lines from `Client.txt` (`< 0.1 ms`
+    /// when idle), handling rotation, truncation, CRLF, and non-UTF8 bytes cleanly.
+    /// Returns the number of PoE 2 session events processed.
+    pub fn poll_client_log(&mut self, log_path: &Path) -> usize {
+        let Ok(meta) = fs::metadata(log_path) else {
+            return 0;
+        };
+        let file_len = meta.len();
+
+        #[cfg(unix)]
+        let rotated = {
+            use std::os::unix::fs::MetadataExt;
+            let cur = (meta.ino(), meta.dev());
+            let changed = self.log_ino_dev.is_some_and(|prev| prev != cur);
+            self.log_ino_dev = Some(cur);
+            changed
+        };
+        #[cfg(not(unix))]
+        let rotated = false;
+
+        if rotated || file_len < self.log_offset {
+            self.log_offset = 0;
+        }
+        if file_len <= self.log_offset {
+            return 0;
+        }
+
+        let Ok(mut file) = File::open(log_path) else {
+            return 0;
+        };
+        if file.seek(SeekFrom::Start(self.log_offset)).is_err() {
+            return 0;
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut line_buf = Vec::with_capacity(512);
+        let mut bytes_read = 0usize;
+        let mut events_processed = 0usize;
+
+        while bytes_read < MAX_READ_BYTES_PER_POLL {
+            line_buf.clear();
+            match reader.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if !line_buf.ends_with(b"\n") {
+                        // Incomplete mid-write line — leave `log_offset` before this line
+                        // so the next poll reads it once PoE 2 finishes flushing `\n`.
+                        break;
+                    }
+                    self.log_offset = self.log_offset.saturating_add(n as u64);
+                    bytes_read = bytes_read.saturating_add(n);
+
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let fallback_ts = if self.last_event_epoch > 0 {
+                        self.last_event_epoch
+                    } else {
+                        now_epoch_secs()
+                    };
+                    if let Some(ev) = parse_client_log_line(&line, fallback_ts) {
+                        self.apply_event(ev);
+                        events_processed += 1;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        events_processed
+    }
+
+    /// Advances idle state (e.g., finalizing a map that has been paused in Hideout for
+    /// longer than [`PORTAL_RESUME_WINDOW_SECS`]).
+    pub fn tick(&mut self, now_epoch: u64) {
+        if let Some(paused) = self.paused_map.as_ref()
+            && now_epoch.saturating_sub(paused.paused_at_epoch) > PORTAL_RESUME_WINDOW_SECS
+            && let Some(finished) = self.paused_map.take()
+        {
+            self.finalize_paused_map(finished);
+        }
+    }
+
+    /// Applies a single parsed [`ClientLogEvent`] to the map timer and session stats.
+    pub fn apply_event(&mut self, event: ClientLogEvent) {
+        match event {
+            ClientLogEvent::ZoneEntered {
+                epoch_secs,
+                zone,
+                kind,
+            } => {
+                let ts = epoch_secs.max(self.last_event_epoch);
+                self.last_event_epoch = ts;
+                self.handle_zone_entered(ts, zone, kind);
+            }
+            ClientLogEvent::PlayerDied { epoch_secs, .. } => {
+                let ts = epoch_secs.max(self.last_event_epoch);
+                self.last_event_epoch = ts;
+                self.total_deaths = self.total_deaths.saturating_add(1);
+                if let Some(ref mut map) = self.active_map {
+                    map.deaths = map.deaths.saturating_add(1);
+                }
+            }
+            ClientLogEvent::LevelUp {
+                epoch_secs, level, ..
+            } => {
+                let ts = epoch_secs.max(self.last_event_epoch);
+                self.last_event_epoch = ts;
+                self.current_level = Some(level);
+            }
+        }
+    }
+
+    fn handle_zone_entered(&mut self, ts: u64, zone: String, kind: ZoneKind) {
+        match kind {
+            ZoneKind::HideoutOrTown => {
+                if let Some(active) = self.active_map.take() {
+                    let seg = ts.saturating_sub(active.resumed_epoch);
+                    self.total_map_secs = self.total_map_secs.saturating_add(seg);
+                    self.paused_map = Some(PausedMapRun {
+                        zone: active.zone,
+                        started_epoch: active.started_epoch,
+                        paused_at_epoch: ts,
+                        accumulated_secs: active.accumulated_secs.saturating_add(seg),
+                        deaths: active.deaths,
+                        portal_trips: active.portal_trips,
+                        loot_ex: active.loot_ex,
+                        drops_count: active.drops_count,
+                    });
+                } else if let Some(since) = self.hideout_since_epoch {
+                    let seg = ts.saturating_sub(since);
+                    self.total_hideout_secs = self.total_hideout_secs.saturating_add(seg);
+                    // Also check if a previously paused map aged past the 90s resume window
+                    self.tick(ts);
+                }
+                self.hideout_since_epoch = Some(ts);
+                self.active_zone = zone;
+            }
+            ZoneKind::CombatMap => {
+                if let Some(since) = self.hideout_since_epoch.take() {
+                    let seg = ts.saturating_sub(since);
+                    self.total_hideout_secs = self.total_hideout_secs.saturating_add(seg);
+                }
+
+                // If transitioning directly from one combat zone to another without hideout
+                if let Some(prev) = self.active_map.take() {
+                    if prev.zone.eq_ignore_ascii_case(&zone) {
+                        // Same zone re-entry (e.g. sub-arena or reconnect) — continue timer
+                        self.active_map = Some(prev);
+                        self.active_zone = zone;
+                        return;
+                    }
+                    let seg = ts.saturating_sub(prev.resumed_epoch);
+                    self.total_map_secs = self.total_map_secs.saturating_add(seg);
+                    let total_dur = prev.accumulated_secs.saturating_add(seg);
+                    if total_dur >= MIN_COMPLETED_MAP_SECS {
+                        self.push_completed_map(CompletedMapRun {
+                            zone: prev.zone,
+                            started_epoch: prev.started_epoch,
+                            completed_epoch: ts,
+                            duration_secs: total_dur,
+                            deaths: prev.deaths,
+                            portal_trips: prev.portal_trips,
+                            loot_ex: prev.loot_ex,
+                            drops_count: prev.drops_count,
+                        });
+                    }
+                }
+
+                // Check whether we are returning through a portal to the paused map within 90s
+                if let Some(paused) = self.paused_map.take() {
+                    let away_secs = ts.saturating_sub(paused.paused_at_epoch);
+                    if paused.zone.eq_ignore_ascii_case(&zone)
+                        && away_secs <= PORTAL_RESUME_WINDOW_SECS
+                    {
+                        self.active_map = Some(ActiveMapRun {
+                            zone: paused.zone,
+                            started_epoch: paused.started_epoch,
+                            resumed_epoch: ts,
+                            accumulated_secs: paused.accumulated_secs,
+                            deaths: paused.deaths,
+                            portal_trips: paused.portal_trips.saturating_add(1),
+                            loot_ex: paused.loot_ex,
+                            drops_count: paused.drops_count,
+                        });
+                        self.active_zone = zone;
+                        return;
+                    }
+                    self.finalize_paused_map(paused);
+                }
+
+                self.active_map = Some(ActiveMapRun {
+                    zone: zone.clone(),
+                    started_epoch: ts,
+                    resumed_epoch: ts,
+                    accumulated_secs: 0,
+                    deaths: 0,
+                    portal_trips: 0,
+                    loot_ex: 0.0,
+                    drops_count: 0,
+                });
+                self.active_zone = zone;
+            }
+        }
+    }
+
+    fn finalize_paused_map(&mut self, paused: PausedMapRun) {
+        if paused.accumulated_secs >= MIN_COMPLETED_MAP_SECS {
+            self.push_completed_map(CompletedMapRun {
+                zone: paused.zone,
+                started_epoch: paused.started_epoch,
+                completed_epoch: paused.paused_at_epoch,
+                duration_secs: paused.accumulated_secs,
+                deaths: paused.deaths,
+                portal_trips: paused.portal_trips,
+                loot_ex: paused.loot_ex,
+                drops_count: paused.drops_count,
+            });
+        }
+    }
+
+    fn push_completed_map(&mut self, run: CompletedMapRun) {
+        self.completed_maps_total = self.completed_maps_total.saturating_add(1);
+        self.completed_map_secs_total = self
+            .completed_map_secs_total
+            .saturating_add(run.duration_secs);
+        self.completed_maps.push_front(run);
+        while self.completed_maps.len() > MAX_COMPLETED_MAPS {
+            self.completed_maps.pop_back();
+        }
+    }
+
+    /// Passively logs a `Ctrl+C` priced loot drop with sliding-window fingerprint deduplication.
+    ///
+    /// Returns `true` if the drop was logged, or `false` if it was invalid or a duplicate
+    /// copy of the same item within [`DROP_DEDUP_WINDOW_SECS`].
+    pub fn record_copied_drop(
+        &mut self,
+        item_name: &str,
+        base_name: &str,
+        mods_signature: &str,
+        stack_size: u64,
+        value_ex: f64,
+        now_epoch: u64,
+    ) -> bool {
+        if !value_ex.is_finite() || value_ex <= 0.0 {
+            return false;
+        }
+        let clean_name = item_name.trim();
+        let clean_base = base_name.trim();
+        if clean_name.is_empty() && clean_base.is_empty() {
+            return false;
+        }
+        let qty = stack_size.max(1);
+        let fp = drop_fingerprint(clean_name, clean_base, mods_signature, qty);
+
+        // Evict stale dedup entries outside the sliding window
+        let cutoff = now_epoch.saturating_sub(DROP_DEDUP_WINDOW_SECS);
+        while let Some(&(_, seen_ts)) = self.recent_drop_fingerprints.front() {
+            if seen_ts < cutoff {
+                self.recent_drop_fingerprints.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self
+            .recent_drop_fingerprints
+            .iter()
+            .any(|&(seen_fp, _)| seen_fp == fp)
+        {
+            return false;
+        }
+
+        self.recent_drop_fingerprints.push_back((fp, now_epoch));
+        while self.recent_drop_fingerprints.len() > MAX_DEDUP_ENTRIES {
+            self.recent_drop_fingerprints.pop_front();
+        }
+
+        self.session_loot_ex += value_ex;
+        self.drops_logged = self.drops_logged.saturating_add(1);
+
+        let drop_zone = if let Some(ref mut active) = self.active_map {
+            active.loot_ex += value_ex;
+            active.drops_count = active.drops_count.saturating_add(1);
+            active.zone.clone()
+        } else if let Some(ref mut paused) = self.paused_map {
+            paused.loot_ex += value_ex;
+            paused.drops_count = paused.drops_count.saturating_add(1);
+            paused.zone.clone()
+        } else if let Some(recent) = self.completed_maps.front_mut()
+            && now_epoch.saturating_sub(recent.completed_epoch) <= 120
+        {
+            recent.loot_ex += value_ex;
+            recent.drops_count = recent.drops_count.saturating_add(1);
+            recent.zone.clone()
+        } else {
+            self.active_zone.clone()
+        };
+
+        let display_name = if !clean_name.is_empty() {
+            clean_name.to_string()
+        } else {
+            clean_base.to_string()
+        };
+
+        self.notable_drops.push_front(SessionLootEntry {
+            item_name: display_name,
+            base_name: clean_base.to_string(),
+            stack_size: qty,
+            value_ex,
+            zone: drop_zone,
+            timestamp_epoch: now_epoch,
+        });
+        while self.notable_drops.len() > MAX_NOTABLE_DROPS {
+            self.notable_drops.pop_back();
+        }
+
+        true
+    }
+
+    /// Convenience wrapper that extracts name, base, stack size, and modifier signature
+    /// straight from PoE 2 `Ctrl+C` clipboard text.
+    pub fn record_copied_drop_from_clipboard(
+        &mut self,
+        raw_text: &str,
+        value_ex: f64,
+        now_epoch: u64,
+    ) -> bool {
+        let hdr = parse_item_header(raw_text);
+        let stack = parse_stack_size(raw_text).unwrap_or(1);
+        let mut mods_sig = String::new();
+        let mut after_first_sep = false;
+        for line in raw_text.lines() {
+            let l = line.trim();
+            if l.starts_with("--------") {
+                after_first_sep = true;
+                continue;
+            }
+            if after_first_sep && !l.is_empty() {
+                if !mods_sig.is_empty() {
+                    mods_sig.push('\n');
+                }
+                mods_sig.push_str(l);
+            }
+        }
+        self.record_copied_drop(&hdr.name, &hdr.base, &mods_sig, stack, value_ex, now_epoch)
+    }
+
+    /// Produces a finite, NaN-free [`MapSessionSnapshot`] at timestamp `now_epoch`.
+    pub fn snapshot(&self, now_epoch: u64) -> MapSessionSnapshot {
+        let now = now_epoch.max(self.last_event_epoch);
+
+        let (in_map, active_map_secs, live_map_seg) = match self.active_map.as_ref() {
+            Some(m) => {
+                let seg = now.saturating_sub(m.resumed_epoch);
+                (true, m.accumulated_secs.saturating_add(seg), seg)
+            }
+            None => (false, 0, 0),
+        };
+        let live_hideout_seg = self
+            .hideout_since_epoch
+            .map_or(0, |since| now.saturating_sub(since));
+
+        let total_map_secs = self.total_map_secs.saturating_add(live_map_seg);
+        let total_hideout_secs = self.total_hideout_secs.saturating_add(live_hideout_seg);
+        let total_session_secs = total_map_secs.saturating_add(total_hideout_secs);
+
+        let maps_completed = self.completed_maps_total;
+        let avg_map_secs = if maps_completed > 0 {
+            finite_or_zero(self.completed_map_secs_total as f64 / maps_completed as f64)
+        } else {
+            0.0
+        };
+
+        let maps_per_hour = if total_session_secs > 0 && maps_completed > 0 {
+            finite_or_zero((maps_completed as f64) * 3600.0 / (total_session_secs as f64))
+        } else {
+            0.0
+        };
+
+        let hideout_pct = if total_session_secs > 0 {
+            finite_or_zero((total_hideout_secs as f64 / total_session_secs as f64) * 100.0)
+                .clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+
+        let div_rate = sanitize_div_rate(self.divine_exalt_rate);
+        let gross_ex = finite_or_zero(self.session_loot_ex).max(0.0);
+        let gross_div = finite_or_zero(gross_ex / div_rate);
+        let ex_per_hour = if total_session_secs > 0 {
+            finite_or_zero(gross_ex * 3600.0 / (total_session_secs as f64))
+        } else {
+            0.0
+        };
+        let div_per_hour = finite_or_zero(ex_per_hour / div_rate);
+
+        MapSessionSnapshot {
+            league: self.league.clone(),
+            active_zone: self.active_zone.clone(),
+            in_map,
+            active_map_secs,
+            maps_completed,
+            maps_per_hour,
+            avg_map_secs,
+            hideout_pct,
+            deaths: self.total_deaths,
+            gross_ex,
+            gross_div,
+            ex_per_hour,
+            div_per_hour,
+            divine_exalt_rate: div_rate,
+            drops_logged: self.drops_logged,
+            total_map_secs,
+            total_hideout_secs,
+            current_level: self.current_level,
+            recent_maps: self.completed_maps.iter().cloned().collect(),
+            notable_drops: self.notable_drops.iter().cloned().collect(),
+        }
+    }
+
+    /// Disk persistence path: `~/.cache/poe2-pob-overlay/map_session_<sanitized_league>.json`.
+    pub fn path_for_league(league: &str) -> PathBuf {
+        cache_dir().join(format!(
+            "map_session_{}.json",
+            sanitize_league_filename(league)
+        ))
+    }
+
+    /// Atomically persists the session tracker JSON to `path` with `0600` permissions on Unix.
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create session dir {}", parent.display()))?;
+        }
+        let body =
+            serde_json::to_string_pretty(self).context("failed to serialize map session JSON")?;
+        let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("map_session.json"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create tmp session {}", tmp_path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+
+        if let Err(err) = file
+            .write_all(body.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).context("failed writing map session tmp file");
+        }
+        drop(file);
+
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).context("failed renaming map session tmp file");
+        }
+        Ok(())
+    }
+
+    /// Saves to `~/.cache/poe2-pob-overlay/map_session_<sanitized_league>.json`.
+    pub fn save(&self) -> Result<PathBuf> {
+        let path = Self::path_for_league(&self.league);
+        self.save_to_path(&path)?;
+        Ok(path)
+    }
+
+    /// Loads a persisted session tracker from `path`, enforcing queue bounds on load.
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(path).ok()?;
+        let mut parsed: Self = serde_json::from_str(&raw).ok()?;
+        parsed.divine_exalt_rate = sanitize_div_rate(parsed.divine_exalt_rate);
+        while parsed.completed_maps.len() > MAX_COMPLETED_MAPS {
+            parsed.completed_maps.pop_back();
+        }
+        while parsed.notable_drops.len() > MAX_NOTABLE_DROPS {
+            parsed.notable_drops.pop_back();
+        }
+        if parsed.completed_maps_total < parsed.completed_maps.len() {
+            parsed.completed_maps_total = parsed.completed_maps.len();
+        }
+        Some(parsed)
+    }
+
+    /// Loads the persisted session for `league`, or creates a fresh tracker.
+    pub fn load_or_default(league: &str, divine_exalt_rate: f64) -> Self {
+        let path = Self::path_for_league(league);
+        match Self::load_from_path(&path) {
+            Some(mut loaded) => {
+                loaded.set_divine_exalt_rate(divine_exalt_rate);
+                loaded
+            }
+            None => Self::new(league, divine_exalt_rate),
+        }
+    }
+}
+
+// =============================================================================
+// Client.txt Parsing, Zone Classification & Helpers
+// =============================================================================
+
+/// Classifies a PoE 2 zone name as a safe Hideout/Town hub or an active Combat/Map/Trial zone.
+pub fn classify_zone(zone: &str) -> ZoneKind {
+    let z = zone.trim();
+    if z.is_empty() {
+        return ZoneKind::HideoutOrTown;
+    }
+    if contains_ascii_ci(z, "hideout")
+        || contains_ascii_ci(z, "encampment")
+        || contains_ascii_ci(z, "refuge")
+        || contains_ascii_ci(z, "caravan")
+    {
+        return ZoneKind::HideoutOrTown;
+    }
+
+    const SAFE_HUBS: &[&str] = &[
+        "kingsmarch",
+        "the kingsmarch",
+        "the realmgate",
+        "realmgate",
+        "karui shores",
+        "lioneye's watch",
+        "the rogue harbour",
+        "oriath",
+    ];
+    if SAFE_HUBS.iter().any(|h| z.eq_ignore_ascii_case(h)) {
+        return ZoneKind::HideoutOrTown;
+    }
+
+    ZoneKind::CombatMap
+}
+
+/// Parses a single PoE 2 `Client.txt` line into a [`ClientLogEvent`].
+///
+/// Rejects player chat lines (`@From`, `@To`, `#`, `$`, `%`, `&`) so chat messages
+/// containing `"You have entered ..."` or `"has been slain."` can never spoof events.
+pub fn parse_client_log_line(raw_line: &str, fallback_epoch: u64) -> Option<ClientLogEvent> {
+    let line = raw_line.trim_end_matches(['\r', '\n']).trim();
+    if line.is_empty() {
+        return None;
+    }
+    let epoch_secs = parse_poe_log_timestamp(line).unwrap_or(fallback_epoch);
+
+    let payload = if let Some((_, after_bracket)) = line.split_once("] ") {
+        after_bracket.trim_start()
+    } else if let Some((_, after_bracket)) = line.split_once(']') {
+        after_bracket.trim_start()
+    } else {
+        line
+    };
+
+    // Reject whisper/global/trade/party/guild chat lines before stripping `: `.
+    let first_byte = payload.as_bytes().first().copied()?;
+    if matches!(first_byte, b'@' | b'#' | b'$' | b'%' | b'&' | b'<') {
+        return None;
+    }
+
+    let msg = payload.strip_prefix(": ").unwrap_or(payload).trim();
+    if msg.is_empty() {
+        return None;
+    }
+
+    // 1. Zone entry: "You have entered <Zone>."
+    if let Some(rest) = msg.strip_prefix("You have entered ") {
+        let zone = rest.trim().trim_end_matches('.').trim();
+        if !zone.is_empty() {
+            let kind = classify_zone(zone);
+            return Some(ClientLogEvent::ZoneEntered {
+                epoch_secs,
+                zone: zone.to_string(),
+                kind,
+            });
+        }
+        return None;
+    }
+
+    // 2. Character death: "You have died." or "<Name> has been slain."
+    if msg.eq_ignore_ascii_case("You have died.") || msg.eq_ignore_ascii_case("You have died") {
+        return Some(ClientLogEvent::PlayerDied {
+            epoch_secs,
+            character: None,
+        });
+    }
+    if let Some(who) = msg
+        .strip_suffix(" has been slain.")
+        .or_else(|| msg.strip_suffix(" has been slain"))
+    {
+        let name = who.trim();
+        if !name.is_empty() && !name.contains(':') {
+            return Some(ClientLogEvent::PlayerDied {
+                epoch_secs,
+                character: Some(name.to_string()),
+            });
+        }
+    }
+
+    // 3. Level up: "<Name> (<Class>) is now level <N>" or "<Name> is now level <N>"
+    if let Some((left, right)) = msg.split_once(" is now level ") {
+        let lvl_digits: String = right
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(level) = lvl_digits.parse::<u32>()
+            && (1..=100).contains(&level)
+        {
+            let character = left
+                .split_once(" (")
+                .map_or(left, |(n, _)| n)
+                .trim()
+                .to_string();
+            if !character.is_empty() {
+                return Some(ClientLogEvent::LevelUp {
+                    epoch_secs,
+                    character,
+                    level,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses a leading `YYYY/MM/DD HH:MM:SS` PoE 2 `Client.txt` timestamp into Unix seconds.
+pub fn parse_poe_log_timestamp(line: &str) -> Option<u64> {
+    let b = line.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    if b[4] != b'/' || b[7] != b'/' || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = line.get(0..4)?.parse().ok()?;
+    let month: u32 = line.get(5..7)?.parse().ok()?;
+    let day: u32 = line.get(8..10)?.parse().ok()?;
+    let hour: u64 = line.get(11..13)?.parse().ok()?;
+    let min: u64 = line.get(14..16)?.parse().ok()?;
+    let sec: u64 = line.get(17..19)?.parse().ok()?;
+
+    if !(1970..=2100).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint over `(name, base, mods, stack_size)`.
+fn drop_fingerprint(name: &str, base: &str, mods: &str, stack_size: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed_str_ci = |s: &str| {
+        for b in s.trim().bytes() {
+            let lb = b.to_ascii_lowercase();
+            h ^= u64::from(lb);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    feed_str_ci(name);
+    feed_str_ci(base);
+    feed_str_ci(mods);
+    for b in stack_size.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn sanitize_div_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        100.0
+    }
+}
+
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_path(tag: &str) -> PathBuf {
+        let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "poe2_maps_session_{}_{}_{}.tmp",
+            tag,
+            std::process::id(),
+            seq
+        ))
+    }
+
+    #[test]
+    fn parses_poe2_client_log_lines_and_blocks_chat_spoofing() {
+        let enter = "2026/04/12 19:42:10 123456 cff [INFO Client 1] : You have entered Blooming Field.\r\n";
+        let ev = parse_client_log_line(enter, 0).unwrap();
+        match ev {
+            ClientLogEvent::ZoneEntered { zone, kind, epoch_secs } => {
+                assert_eq!(zone, "Blooming Field");
+                assert_eq!(kind, ZoneKind::CombatMap);
+                assert!(epoch_secs > 1_700_000_000);
+            }
+            _ => panic!("expected ZoneEntered"),
+        }
+
+        let ho = "2026/04/12 19:45:00 123456 cff [INFO Client 1] : You have entered Limestone Hideout.";
+        assert_eq!(
+            parse_client_log_line(ho, 0).map(|e| match e {
+                ClientLogEvent::ZoneEntered { kind, .. } => kind,
+                _ => panic!("expected ZoneEntered"),
+            }),
+            Some(ZoneKind::HideoutOrTown)
+        );
+        assert_eq!(classify_zone("Ziggurat Refuge"), ZoneKind::HideoutOrTown);
+        assert_eq!(classify_zone("The Ardura Caravan"), ZoneKind::HideoutOrTown);
+        assert_eq!(classify_zone("Clearfell Encampment"), ZoneKind::HideoutOrTown);
+        assert_eq!(classify_zone("Trial of the Sekhemas"), ZoneKind::CombatMap);
+
+        let death1 = "2026/04/12 19:46:12 123456 cff [INFO Client 1] : ExileTitan has been slain.";
+        assert!(matches!(
+            parse_client_log_line(death1, 0),
+            Some(ClientLogEvent::PlayerDied { character: Some(ref c), .. }) if c == "ExileTitan"
+        ));
+
+        let death2 = "2026/04/12 19:46:15 123456 cff [INFO Client 1] : You have died.";
+        assert!(matches!(
+            parse_client_log_line(death2, 0),
+            Some(ClientLogEvent::PlayerDied { character: None, .. })
+        ));
+
+        let lvl = "2026/04/12 19:47:00 123456 cff [INFO Client 1] : ExileTitan (Titan) is now level 93";
+        assert!(matches!(
+            parse_client_log_line(lvl, 0),
+            Some(ClientLogEvent::LevelUp { ref character, level: 93, .. }) if character == "ExileTitan"
+        ));
+
+        // Chat spoofing MUST be ignored
+        let fake_whisper = "2026/04/12 19:48:00 123456 cff [INFO Client 1] @From Troll: You have entered Blooming Field.";
+        let fake_global = "2026/04/12 19:48:01 123456 cff [INFO Client 1] #Troll: ExileTitan has been slain.";
+        assert_eq!(parse_client_log_line(fake_whisper, 0), None);
+        assert_eq!(parse_client_log_line(fake_global, 0), None);
+    }
+
+    #[test]
+    fn incremental_tailing_handles_appends_partial_lines_truncation_and_rotation() {
+        let log_path = temp_test_path("tail");
+        let rotated_path = temp_test_path("tail_old");
+
+        // 1. Initial write with an incomplete trailing line
+        fs::write(
+            &log_path,
+            "2026/04/12 10:00:00 1 1 [INFO Client 1] : You have entered Limestone Hideout.\r\n\
+             2026/04/12 10:00:30 1 1 [INFO Client 1] : You have entered Sand",
+        )
+        .unwrap();
+
+        let mut tracker = SessionTracker::new("Conquerors", 100.0);
+        assert_eq!(tracker.poll_client_log(&log_path), 1);
+        assert_eq!(tracker.active_zone, "Limestone Hideout");
+
+        // 2. Finish flushing the partial line
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(b"spit.\r\n").unwrap();
+        }
+        assert_eq!(tracker.poll_client_log(&log_path), 1);
+        assert_eq!(tracker.active_zone, "Sandspit");
+        assert!(tracker.active_map.is_some());
+
+        // Idle re-poll reads 0 bytes
+        assert_eq!(tracker.poll_client_log(&log_path), 0);
+
+        // 3. Log truncation (shorter file rewritten) resets offset cleanly
+        fs::write(
+            &log_path,
+            "2026/04/12 10:03:00 1 1 [INFO Client 1] : Hero has been slain.\n",
+        )
+        .unwrap();
+        assert_eq!(tracker.poll_client_log(&log_path), 1);
+        assert_eq!(tracker.total_deaths, 1);
+
+        // 4. Log rotation (rename old file + create brand-new inode with longer content)
+        fs::rename(&log_path, &rotated_path).unwrap();
+        fs::write(
+            &log_path,
+            "2026/04/12 10:04:00 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+             2026/04/12 10:04:10 1 1 [INFO Client 1] : Hero (Deadeye) is now level 94\n",
+        )
+        .unwrap();
+        assert_eq!(tracker.poll_client_log(&log_path), 2);
+        assert_eq!(tracker.current_level, Some(94));
+
+        // 5. Missing file returns 0 gracefully without panicking
+        let _ = fs::remove_file(&log_path);
+        let _ = fs::remove_file(&rotated_path);
+        assert_eq!(tracker.poll_client_log(&log_path), 0);
+    }
+
+    #[test]
+    fn hideout_portal_within_90s_resumes_same_map_and_distinct_map_completes_previous() {
+        let mut t = SessionTracker::new("Conquerors", 120.0);
+
+        // Start in hideout -> enter Blooming Field at t=100
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 60,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 100,
+            zone: "Blooming Field".into(),
+            kind: ZoneKind::CombatMap,
+        });
+
+        // Port to hideout at t=200 (100s in map) to dump loot
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 200,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        assert_eq!(t.completed_maps_total, 0);
+
+        // Return to SAME map 45s later (t=245 <= 90s) -> MUST resume, NOT double-count!
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 245,
+            zone: "Blooming Field".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        assert_eq!(t.completed_maps_total, 0);
+        assert_eq!(t.active_map.as_ref().unwrap().portal_trips, 1);
+        assert_eq!(t.active_map.as_ref().unwrap().accumulated_secs, 100);
+
+        // Die once inside map, finish at t=325 (total map time = 100 + 80 = 180s), return to Hideout
+        t.apply_event(ClientLogEvent::PlayerDied {
+            epoch_secs: 290,
+            character: Some("Runner".into()),
+        });
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 325,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+
+        // Enter a DISTINCT map (Sandspit) at t=355 -> completes Blooming Field cleanly!
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 355,
+            zone: "Sandspit".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        assert_eq!(t.completed_maps_total, 1);
+        let first = t.completed_maps.front().unwrap();
+        assert_eq!(first.zone, "Blooming Field");
+        assert_eq!(first.duration_secs, 180);
+        assert_eq!(first.deaths, 1);
+        assert_eq!(first.portal_trips, 1);
+
+        // Direct transition from Sandspit (after 120s >= 15s) to Savannah completes Sandspit
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 475,
+            zone: "Savannah".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        assert_eq!(t.completed_maps_total, 2);
+        assert_eq!(t.completed_maps.front().unwrap().zone, "Sandspit");
+        assert_eq!(t.completed_maps.front().unwrap().duration_secs, 120);
+
+        // Short < 15s zone visit should NOT inflate completed_maps
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 482,
+            zone: "Crypt".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        assert_eq!(t.completed_maps_total, 2);
+    }
+
+    #[test]
+    fn ctrl_c_drop_dedup_and_div_per_hour_math_are_exact_and_nan_free() {
+        let mut t = SessionTracker::new("Conquerors", 100.0);
+
+        // Zero elapsed time MUST NEVER produce NaN or Inf!
+        let zero_snap = t.snapshot(0);
+        assert!(zero_snap.maps_per_hour.is_finite() && zero_snap.maps_per_hour == 0.0);
+        assert!(zero_snap.avg_map_secs.is_finite() && zero_snap.avg_map_secs == 0.0);
+        assert!(zero_snap.hideout_pct.is_finite() && zero_snap.hideout_pct == 0.0);
+        assert!(zero_snap.ex_per_hour.is_finite() && zero_snap.ex_per_hour == 0.0);
+        assert!(zero_snap.div_per_hour.is_finite() && zero_snap.div_per_hour == 0.0);
+
+        // Run a 15-minute (900s) session with 2 completed maps + 300s hideout + 250 Ex loot
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 0,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 150,
+            zone: "Savannah".into(),
+            kind: ZoneKind::CombatMap,
+        });
+
+        let div_clip = "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 2/20\n";
+        assert!(t.record_copied_drop_from_clipboard(div_clip, 200.0, 200));
+        // Pressing Ctrl+C a second time within 180s MUST be deduplicated!
+        assert!(!t.record_copied_drop_from_clipboard(div_clip, 200.0, 205));
+
+        // Different drop logs normally
+        assert!(t.record_copied_drop("Exalted Orb", "", "", 50, 50.0, 210));
+        // Invalid/zero values ignored
+        assert!(!t.record_copied_drop("Trash", "", "", 1, 0.0, 211));
+        assert!(!t.record_copied_drop("NaN", "", "", 1, f64::NAN, 212));
+
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 450,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 600,
+            zone: "Steaming Springs".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 900,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        // Wait >90s so Steaming Springs finalizes
+        t.tick(1000);
+
+        // Total map = 600s, hideout = 300s (0..150, 450..600) + 100s (900..1000) -> 1000s total
+        let snap = t.snapshot(1000);
+        assert_eq!(snap.maps_completed, 2);
+        assert_eq!(snap.drops_logged, 2);
+        assert!((snap.gross_ex - 250.0).abs() < 1e-6);
+        assert!((snap.gross_div - 2.5).abs() < 1e-6);
+        assert!((snap.avg_map_secs - 300.0).abs() < 1e-6);
+        // 2 maps in 1000s = 7.2 maps/hr
+        assert!((snap.maps_per_hour - 7.2).abs() < 1e-6);
+        // 250 Ex in 1000s = 900 Ex/hr = 9.0 Div/hr
+        assert!((snap.ex_per_hour - 900.0).abs() < 1e-6);
+        assert!((snap.div_per_hour - 9.0).abs() < 1e-6);
+        // Hideout = 400 / 1000 = 40%
+        assert!((snap.hideout_pct - 40.0).abs() < 1e-6);
+
+        // Reset clears stats while keeping league
+        t.reset();
+        let reset_snap = t.snapshot(1005);
+        assert_eq!(reset_snap.maps_completed, 0);
+        assert_eq!(reset_snap.gross_ex, 0.0);
+        assert_eq!(reset_snap.league, "Conquerors");
+    }
+
+    #[test]
+    fn league_path_sanitization_and_atomic_0600_persistence() {
+        let safe_path = SessionTracker::path_for_league("../Evil / Conquerors: 2026!");
+        let fname = safe_path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(fname, "map_session_evil_conquerors_2026.json");
+
+        let mut tracker = SessionTracker::new("Conquerors of Wraeclast", 115.0);
+        tracker.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 100,
+            zone: "Savannah".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        tracker.record_copied_drop("Divine Orb", "", "", 1, 115.0, 120);
+        tracker.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 280,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        tracker.tick(400);
+
+        let path = temp_test_path("persist");
+        tracker.save_to_path(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "map session file must have 0600 permissions");
+        }
+
+        let loaded = SessionTracker::load_from_path(&path).unwrap();
+        assert_eq!(loaded.league, "Conquerors of Wraeclast");
+        assert_eq!(loaded.completed_maps_total, 1);
+        assert_eq!(loaded.drops_logged, 1);
+        assert!((loaded.session_loot_ex - 115.0).abs() < 1e-6);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn completed_maps_and_notable_drops_stay_strictly_bounded() {
+        let mut t = SessionTracker::new("Standard", 100.0);
+        let mut ts = 1000u64;
+        for i in 0..70 {
+            let zone = format!("MapZone{i}");
+            t.apply_event(ClientLogEvent::ZoneEntered {
+                epoch_secs: ts,
+                zone,
+                kind: ZoneKind::CombatMap,
+            });
+            ts += 60;
+            t.record_copied_drop(&format!("Item {i}"), "Base", "", 1, 10.0, ts);
+        }
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: ts + 60,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        t.tick(ts + 200);
+
+        assert_eq!(t.completed_maps.len(), MAX_COMPLETED_MAPS);
+        assert_eq!(t.completed_maps_total, 70);
+        assert_eq!(t.notable_drops.len(), MAX_NOTABLE_DROPS);
+        assert_eq!(t.drops_logged, 70);
+    }
+
+    #[test]
+    fn seek_to_end_skips_old_history_and_handles_invalid_utf8_and_90s_timeout_reentry() {
+        let log_path = temp_test_path("seek_utf8");
+        fs::write(
+            &log_path,
+            "2026/04/11 08:00:00 1 1 [INFO Client 1] : You have entered Crypt.\n\
+             2026/04/11 08:05:00 1 1 [INFO Client 1] : OldHero has been slain.\n",
+        )
+        .unwrap();
+
+        let mut tracker = SessionTracker::new("Conquerors", 100.0);
+        tracker.seek_to_end(&log_path);
+        assert_eq!(tracker.poll_client_log(&log_path), 0);
+        assert_eq!(tracker.total_deaths, 0);
+
+        // Append raw non-UTF8 bytes followed by valid PoE 2 map lines
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(b"2026/04/12 12:00:00 1 1 [INFO Client 1] : \xff\xfe invalid\n")
+                .unwrap();
+            f.write_all(
+                b"2026/04/12 12:00:10 1 1 [INFO Client 1] : You have entered Blooming Field.\n\
+                  2026/04/12 12:02:10 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+                  2026/04/12 12:04:00 1 1 [INFO Client 1] : You have entered Blooming Field.\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(tracker.poll_client_log(&log_path), 3);
+        // Away for 110s (> 90s) before re-entering Blooming Field -> completed first run, started fresh second run!
+        assert_eq!(tracker.completed_maps_total, 1);
+        assert_eq!(tracker.completed_maps.front().unwrap().duration_secs, 120);
+        assert_eq!(tracker.active_map.as_ref().unwrap().portal_trips, 0);
+
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn hideout_loot_dump_attributes_drop_to_paused_map() {
+        let mut t = SessionTracker::new("Conquerors", 100.0);
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 100,
+            zone: "Savannah".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 220,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        // Player prices an item in hideout right after porting out (within 90s pause window)
+        assert!(t.record_copied_drop("Perfect Jeweller's Orb", "", "", 1, 80.0, 235));
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 250,
+            zone: "Creek".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        let finished = t.completed_maps.front().unwrap();
+        assert_eq!(finished.zone, "Savannah");
+        assert!((finished.loot_ex - 80.0).abs() < 1e-6);
+        assert_eq!(finished.drops_count, 1);
+    }
+}
