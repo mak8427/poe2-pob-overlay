@@ -1894,6 +1894,15 @@ impl PobEngine {
         }
     }
 
+    /// Evaluates a simulated / virtual item against the loaded PoB 2 build without persisting
+    /// comparison state or running Q20 potential normalization (used by the Virtual Craft Bench).
+    pub fn compare_item_readonly(&mut self, item_text: &str) -> ComparisonResult {
+        match self.compare_inner(item_text, false, false) {
+            Ok(res) => res,
+            Err(e) => self.make_error_result(item_text, e.to_string()),
+        }
+    }
+
     /// Fast batch evaluation for the Trade Page Ranker:
     /// - Hoists build freshness check, profile, weights, and guide stage ONCE for the whole batch.
     /// - Resolves cached hits in O(1).
@@ -2256,8 +2265,11 @@ impl PobEngine {
         let reloaded = self.ensure_build_fresh_in_place()?;
         let loaded_mtime = self.loaded_mtime;
 
-        // O(1) zero-allocation LRU cache check
-        if let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime) {
+        // O(1) zero-allocation LRU cache check (skipped when `!persist_state` so readonly
+        // Virtual Bench diffs never read/mutate `compare_cache` or advance LRU ticks).
+        if persist_state
+            && let (Some(lp), Some(mt)) = (self.loaded_path.as_deref(), loaded_mtime)
+        {
             let stamp_ok = self.cache_stamp_matches(lp, mt);
             if stamp_ok {
                 self.cache_tick = self.cache_tick.wrapping_add(1);
@@ -2305,10 +2317,8 @@ impl PobEngine {
                                 Arc::clone(&updated_arc),
                             );
                         }
-                        if persist_state {
-                            self.persist_comparison(updated_arc);
-                        }
-                    } else if persist_state {
+                        self.persist_comparison(updated_arc);
+                    } else {
                         self.persist_comparison(arc_cached);
                     }
                     return Ok(cached);
@@ -2336,7 +2346,7 @@ impl PobEngine {
         let build_name = self.active_build_name();
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
 
-        let mut result = self.build_comparison_from_raw(
+        let mut result = self.build_comparison_from_raw_inner(
             item_text,
             &raw,
             None,
@@ -2347,6 +2357,7 @@ impl PobEngine {
             &build_name,
             reloaded,
             elapsed_ms,
+            persist_state,
         )?;
 
         if compute_potential {
@@ -2355,14 +2366,12 @@ impl PobEngine {
             result.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
         }
 
-        if loaded_mtime.is_some() || persist_state {
+        if persist_state {
             let arc = Arc::new(result.clone());
             if let Some(mt) = loaded_mtime {
                 self.cache_insert(&xml_path, mt, item_text.to_string(), Arc::clone(&arc));
             }
-            if persist_state {
-                self.persist_comparison(arc);
-            }
+            self.persist_comparison(arc);
         }
 
         Ok(result)
@@ -2642,10 +2651,40 @@ impl PobEngine {
         reloaded: bool,
         elapsed_ms: f64,
     ) -> Result<ComparisonResult> {
+        self.build_comparison_from_raw_inner(
+            item_text,
+            raw,
+            shared_base_stats,
+            profile,
+            weights,
+            guide_stage_idx,
+            build_file,
+            build_name,
+            reloaded,
+            elapsed_ms,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_comparison_from_raw_inner(
+        &mut self,
+        item_text: &str,
+        raw: &Value,
+        shared_base_stats: Option<&HashMap<String, f64>>,
+        profile: &BuildProfile,
+        weights: &ScoringWeights,
+        guide_stage_idx: Option<usize>,
+        build_file: &str,
+        build_name: &str,
+        reloaded: bool,
+        elapsed_ms: f64,
+        update_base_stats: bool,
+    ) -> Result<ComparisonResult> {
         let header = parse_item_header(item_text);
         let base_stats = if let Some(bs) = raw.get("baseStats").filter(|v| v.is_object()) {
             let parsed = f64_map(bs);
-            if !parsed.is_empty() {
+            if !parsed.is_empty() && update_base_stats {
                 self.last_base_stats = parsed.clone();
             }
             parsed
@@ -4875,5 +4914,126 @@ Item Level: 78
             .expect("merged clipboard Str req must trigger hard breakage");
         assert!(brk.has_hard_break);
         assert!(brk.issues.iter().any(|i| i.kind == "attr" && i.label == "-130 Str"));
+    }
+
+    #[test]
+    fn compare_item_readonly_leaves_compare_cache_lru_and_last_base_stats_untouched() {
+        let builds_dir = unique_test_dir("readonly-cache-builds");
+        fs::create_dir_all(&builds_dir).unwrap();
+        let xml_path = builds_dir.join("ReadonlyBuild.xml");
+        fs::write(&xml_path, "<PathOfBuilding2/>").unwrap();
+        let xml_mtime = fs::metadata(&xml_path).unwrap().modified().unwrap();
+        let dir_mtime = fs::metadata(&builds_dir).unwrap().modified().ok();
+
+        let mut eng = make_stub_engine(Some(xml_path.clone()), builds_dir.clone());
+        eng.loaded_mtime = Some(xml_mtime);
+        eng.watched_build_dirs = vec![(builds_dir.clone(), dir_mtime)];
+        eng.last_dir_scan = Some(Instant::now());
+        eng.last_base_stats.insert("Life".into(), 2500.0);
+        eng.last_base_stats.insert("CombinedDPS".into(), 12_000.0);
+
+        let cached_item = "Item Class: Rings\nRarity: Rare\nReal Ring\nRuby Ring\n--------\nItem Level: 82\n--------\n+70 to maximum Life";
+        eng.cache_insert(
+            &xml_path,
+            xml_mtime,
+            cached_item.to_string(),
+            Arc::new(ComparisonResult {
+                ok: true,
+                candidate_raw: cached_item.to_string(),
+                ..Default::default()
+            }),
+        );
+        let tick_before = eng.cache_tick;
+        assert_eq!(eng.compare_cache.len(), 1);
+
+        let synthetic_item = "Item Class: Rings\nRarity: Rare\nVirtual Craft\nRuby Ring\n--------\nItem Level: 82\n--------\n+150 to maximum Life";
+        let mock_result = json!({
+            "ok": true,
+            "itemName": "Virtual Craft",
+            "baseName": "Ruby Ring",
+            "itemType": "Ring",
+            "rarity": "RARE",
+            "reqLevel": 60,
+            "reqStr": 0,
+            "reqDex": 0,
+            "reqInt": 0,
+            "baseStats": { "CombinedDPS": 99_999.0, "TotalEHP": 88_888.0, "Life": 9999.0 },
+            "itemProps": {
+                "itemLevel": 82,
+                "mods": [{ "line": "+150 to maximum Life", "kind": "explicit" }]
+            },
+            "comparisons": [{
+                "slot": "Ring 1",
+                "equippedItemName": "Old Ring",
+                "newStats": { "CombinedDPS": 100_000.0, "TotalEHP": 90_000.0, "Life": 10_149.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+
+        #[cfg(unix)]
+        {
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dummy cat process for readonly RPC test");
+            let stdin = child.stdin.take();
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(json!({ "id": 1, "result": mock_result }).to_string()))
+                .unwrap();
+            tx.send(Ok(json!({ "id": 2, "result": mock_result }).to_string()))
+                .unwrap();
+            eng.child = Some(child);
+            eng.stdin = stdin;
+            eng.stdout_rx = Some(rx);
+
+            // 1. Readonly compare of a brand-new synthetic item must NOT populate compare_cache,
+            //    must NOT advance cache_tick, and must NOT overwrite last_base_stats!
+            let res = eng.compare_item_readonly(synthetic_item);
+            assert!(res.ok, "readonly compare failed: {:?}", res.error);
+            assert_eq!(res.slots.len(), 1);
+            assert_eq!(eng.compare_cache.len(), 1);
+            assert!(!eng.compare_cache.contains_key(synthetic_item));
+            assert_eq!(eng.cache_tick, tick_before);
+            assert_eq!(eng.last_base_stats.get("Life"), Some(&2500.0));
+            assert_eq!(eng.last_base_stats.get("CombinedDPS"), Some(&12_000.0));
+
+            // 2. Readonly compare of an already-cached item text must ALSO bypass compare_cache
+            //    and leave its LRU tick completely untouched!
+            let res2 = eng.compare_item_readonly(cached_item);
+            assert!(res2.ok, "second readonly compare failed: {:?}", res2.error);
+            assert_eq!(eng.compare_cache.len(), 1);
+            assert_eq!(eng.cache_tick, tick_before);
+            assert_eq!(eng.compare_cache.get(cached_item).map(|(t, _)| *t), Some(tick_before));
+            assert_eq!(eng.last_base_stats.get("Life"), Some(&2500.0));
+
+            eng.kill_bridge();
+        }
+
+        // Also verify build_comparison_from_raw_inner(..., false) preserves last_base_stats directly
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let res_direct = eng
+            .build_comparison_from_raw_inner(
+                synthetic_item,
+                &mock_result,
+                None,
+                &profile,
+                &weights,
+                None,
+                &xml_path.to_string_lossy(),
+                "ReadonlyBuild",
+                false,
+                1.0,
+                false,
+            )
+            .expect("direct readonly build_comparison_from_raw_inner succeeds");
+        assert_eq!(res_direct.base_stats.get("Life"), Some(&9999.0));
+        assert_eq!(eng.last_base_stats.get("Life"), Some(&2500.0));
+
+        let _ = fs::remove_dir_all(&builds_dir);
     }
 }

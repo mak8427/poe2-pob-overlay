@@ -217,6 +217,8 @@ fn write_poe2_trade_css(css: &mut String) {
 .craft-expand-btn, .craft-subtab {{
     font-family: {font};
     font-variant-caps: small-caps;
+}}
+.craft-expand-btn {{
     border-radius: 1px;
 }}
 .drawer-title, .drawer-subtab, .drawer-act-btn, .drawer-collapse-btn, .maps-copy-btn, .sell-strict-btn {{
@@ -280,23 +282,39 @@ fn write_poe2_trade_css(css: &mut String) {
     border-color: #c8a86b;
     color: #ffffff;
 }}
-.craft-subtab.active, .craft-filter-pill.active {{
+.craft-subtab.active {{
+    color: #f3e2b8;
+    border-bottom-color: #c8a86b;
+}}
+.craft-filter-pill.active, .craft-omen-toggle.active, .craft-target-chip.active {{
     background-color: #5e4419;
     border-color: #8c682b;
     color: #f3e2b8;
 }}
-.craft-filter-pill.active:hover {{
+.craft-filter-pill.active:hover, .craft-omen-toggle.active:hover, .craft-target-chip.active:hover {{
     background-color: #6e5020;
     border-color: #b08540;
     color: #ffffff;
 }}
-.drawer-card, .craft-strip, .base-hint-strip, .reforge-ev-strip, .breakage-strip, .ange-strip, .doctor-finding, .craft-move-row {{
+.craft-bench-orb {{
+    font-family: {font};
+    font-variant-caps: small-caps;
+    border-radius: 1px;
+}}
+.drawer-card, .reforge-ev-strip, .breakage-strip, .ange-strip, .doctor-finding {{
     background-color: rgba(255, 255, 255, 0.022);
     border-color: rgba(110, 91, 52, 0.26);
     border-radius: 1px;
 }}
-.drawer-card.gold, .craft-strip.gold {{
+.reforge-ev-strip {{
+    border-left-color: #7ad36b;
+}}
+.drawer-card.gold {{
     border-color: rgba(110, 91, 52, 0.36);
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.055);
+}}
+.craft-strip.gold {{
     border-left-color: #c8a86b;
     background-color: rgba(200, 168, 107, 0.055);
 }}
@@ -1659,30 +1677,103 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     color: #e8736a;
 }}
 
-/* ── Craft Tab: Deterministic Craft Inspector ── */
+/* ── Craft Tab: De-Boxed Craft Inspector & Craft M3 Bench ── */
+.craft-status-bar {{
+    padding: 1px 0 3px 0;
+    margin-bottom: 1px;
+    border-bottom: 1px solid {hair_soft};
+}}
+.craft-status-txt {{
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: {soft};
+}}
+.craft-status-txt.ok {{
+    color: {accent};
+}}
+.craft-status-txt.locked {{
+    color: #e8736a;
+}}
+.craft-plan-tracker {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    border-left: 2px solid {accent};
+    border-radius: 1px;
+    padding: 3px 7px;
+    margin-top: 2px;
+    background-color: {accent_bg};
+    color: {text};
+}}
+.craft-plan-tracker:hover {{
+    background-color: rgba(200, 168, 107, 0.16);
+}}
+.craft-diag-strip {{
+    border-top: 1px solid {hair_soft};
+    border-bottom: 1px solid {hair_soft};
+    padding: 3px 0;
+    margin-top: 2px;
+}}
+.craft-diag-cell {{
+    padding: 0 6px;
+}}
+.craft-diag-cell.first {{
+    padding-left: 2px;
+}}
+.craft-diag-cell.sep {{
+    border-left: 1px solid {hair_soft};
+    padding-left: 8px;
+}}
+.craft-diag-hdr {{
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+    font-feature-settings: "tnum";
+    color: {muted};
+}}
+.craft-diag-val {{
+    font-size: 10.5px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {text};
+}}
+.craft-diag-val.good {{
+    color: #8ccf7e;
+}}
+.craft-diag-val.warn {{
+    color: #f0b43c;
+}}
+.craft-diag-val.danger {{
+    color: #e8736a;
+}}
+.craft-diag-val.muted {{
+    color: {muted};
+}}
 .craft-strip {{
-    padding: 4px 7px;
-    margin-top: 3px;
-    border-radius: 2px;
-    border: 1px solid {hair_soft};
+    padding: 3px 7px;
+    margin-top: 2px;
+    border-radius: 1px;
+    border: none;
     border-left: 2px solid {hair};
-    background-color: rgba(255, 255, 255, 0.025);
+    background-color: rgba(255, 255, 255, 0.02);
 }}
 .craft-strip.good {{
     border-left-color: #7ad36b;
-    background-color: rgba(122, 211, 107, 0.07);
+    background-color: rgba(122, 211, 107, 0.06);
 }}
 .craft-strip.warn {{
     border-left-color: #f0b43c;
-    background-color: rgba(240, 180, 60, 0.08);
+    background-color: rgba(240, 180, 60, 0.07);
 }}
 .craft-strip.danger {{
     border-left-color: #e8736a;
-    background-color: rgba(232, 115, 106, 0.10);
+    background-color: rgba(232, 115, 106, 0.09);
 }}
 .craft-strip.gold {{
     border-left-color: #c8a86b;
-    background-color: rgba(200, 168, 107, 0.09);
+    background-color: rgba(200, 168, 107, 0.06);
 }}
 .craft-expand-btn {{
     background: none;
@@ -1703,28 +1794,29 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: rgba(200, 168, 107, 0.19);
     color: #fff3cf;
 }}
+.craft-expand-btn:disabled {{
+    opacity: 0.45;
+}}
 .craft-subtab {{
     background: none;
     background-image: none;
     box-shadow: none;
-    border: 1px solid {hair_soft};
-    border-radius: 2px;
-    padding: 1px 8px;
-    min-height: 20px;
-    font-size: 10px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 2px 7px;
+    min-height: 21px;
+    font-size: 10.5px;
     font-weight: 700;
     letter-spacing: 0.4px;
     color: {muted};
 }}
 .craft-subtab:hover {{
     color: {text};
-    border-color: {accent};
-    background-color: {accent_bg};
 }}
 .craft-subtab.active {{
-    border-color: {accent};
-    background-color: {accent_bg};
     color: {text};
+    border-bottom-color: {accent};
 }}
 .craft-filter-pill {{
     background: none;
@@ -1806,6 +1898,68 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     border-color: rgba(200, 168, 107, 0.62);
     background-color: rgba(200, 168, 107, 0.13);
 }}
+.craft-risk-row {{
+    border: none;
+    border-left: 2px solid {hair_soft};
+    padding: 2px 4px 2px 6px;
+    border-radius: 0;
+    background-color: transparent;
+}}
+.craft-risk-row:hover {{
+    background-color: {accent_bg};
+}}
+.craft-risk-row.risk-safe {{
+    border-left-color: rgba(140, 207, 126, 0.55);
+}}
+.craft-risk-row.risk-caution {{
+    border-left-color: rgba(240, 180, 60, 0.72);
+}}
+.craft-risk-row.risk-whittle {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.055);
+}}
+.craft-risk-row.risk-protect {{
+    border-left-color: #e8736a;
+    background-color: rgba(232, 115, 106, 0.05);
+}}
+.craft-risk-row.risk-locked {{
+    border-left-color: #c8a86b;
+    background-color: rgba(200, 168, 107, 0.055);
+    opacity: 1.0;
+}}
+.craft-risk-ilv {{
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    min-width: 24px;
+    color: {muted};
+}}
+.craft-risk-ilv.whittle-min {{
+    color: #f0b43c;
+    font-weight: 800;
+}}
+.craft-risk-flag {{
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    min-width: 46px;
+    color: {muted};
+}}
+.craft-risk-flag.keep {{
+    color: #ff8e85;
+}}
+.craft-risk-flag.whittle {{
+    color: #f0b43c;
+}}
+.craft-risk-flag.locked {{
+    color: #e6cc80;
+}}
+.craft-risk-flag.safe {{
+    color: #8ccf7e;
+}}
+.craft-risk-flag.caution {{
+    color: #e8b04a;
+}}
 .craft-pool-row {{
     border-left: 2px solid {hair_soft};
     padding: 2px 5px 2px 7px;
@@ -1829,14 +1983,14 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     font-size: 9px;
     font-weight: 800;
     font-feature-settings: "tnum";
-    min-width: 24px;
+    min-width: 58px;
     color: #e6cc80;
 }}
 .craft-pool-ilvl {{
     font-size: 9px;
     font-weight: 700;
     font-feature-settings: "tnum";
-    min-width: 34px;
+    min-width: 52px;
     color: {muted};
 }}
 .craft-pool-tags {{
@@ -1858,13 +2012,159 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     margin-top: 3px;
     padding: 1px 0;
 }}
+.craft-col-right {{
+    border-left: 1px solid {hair_soft};
+    padding-left: 10px;
+}}
+.craft-verdict-strip {{
+    border: none;
+    border-left: 2px solid {accent};
+    border-radius: 1px;
+    padding: 4px 7px;
+    margin-top: 2px;
+    background-color: rgba(255, 255, 255, 0.02);
+}}
+.craft-verdict-strip.craft-wins {{
+    border-left-color: #7ad36b;
+    background-color: rgba(122, 211, 107, 0.07);
+}}
+.craft-verdict-strip.buy-instead {{
+    border-left-color: #e8736a;
+    background-color: rgba(232, 115, 106, 0.08);
+}}
+.craft-verdict-strip.close-call {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.07);
+}}
+.craft-step-row {{
+    border: none;
+    border-left: 2px solid {hair_soft};
+    border-bottom: 1px solid {hair_soft};
+    padding: 3px 5px 3px 7px;
+    border-radius: 0;
+    background-color: transparent;
+}}
+.craft-step-row.step-first {{
+    border-left-color: {accent};
+    background-color: {accent_bg};
+}}
+.craft-step-row:hover {{
+    background-color: {accent_bg};
+}}
+.craft-omen-toggle {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 1px 6px;
+    min-height: 20px;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: {muted};
+}}
+.craft-omen-toggle:hover {{
+    color: {text};
+    border-color: {accent};
+    background-color: {accent_bg};
+}}
+.craft-omen-toggle.active {{
+    border-color: rgba(200, 168, 107, 0.72);
+    background-color: rgba(200, 168, 107, 0.14);
+    color: #e6cc80;
+    font-weight: 700;
+}}
+.craft-bench-orb {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 3px 6px;
+    min-height: 28px;
+    font-size: 9.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {text};
+    background-color: rgba(255, 255, 255, 0.022);
+}}
+.craft-bench-orb:hover {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: #ffffff;
+}}
+.craft-bench-orb:disabled {{
+    opacity: 0.36;
+}}
+.craft-target-chip {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 1px 5px;
+    min-height: 20px;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: {soft};
+}}
+.craft-target-chip:hover {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: {text};
+}}
+.craft-target-chip.active {{
+    border-color: rgba(200, 168, 107, 0.72);
+    background-color: rgba(200, 168, 107, 0.13);
+    color: #e6cc80;
+    font-weight: 700;
+}}
+.craft-mini-btn {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 0 5px;
+    min-height: 17px;
+    font-size: 8.5px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: {soft};
+}}
+.craft-mini-btn:hover {{
+    border-color: {accent};
+    background-color: {accent_bg};
+    color: {text};
+}}
+.craft-mini-btn.active {{
+    border-color: rgba(200, 168, 107, 0.70);
+    color: #e6cc80;
+}}
+.craft-mini-btn:disabled {{
+    opacity: 0.45;
+}}
+.craft-mc-canvas {{
+    margin-top: 2px;
+    margin-bottom: 1px;
+}}
+.craft-bench-kpi {{
+    border-top: 1px solid {hair_soft};
+    border-bottom: 1px solid {hair_soft};
+    padding: 3px 0;
+    margin-top: 2px;
+}}
+.craft-log-row {{
+    border-left: 2px solid {hair_soft};
+    padding: 2px 5px 2px 7px;
+}}
 
 /* ── Base iLv Hint Strip, Carried-Over Anoint & Reforge 3-to-1 EV ── */
 .base-hint-strip {{
     padding: 3px 7px;
     margin-top: 3px;
-    border-radius: 2px;
-    border: 1px solid {hair_soft};
+    border-radius: 1px;
+    border: none;
     border-left: 2px solid {accent};
     background-color: {accent_bg};
 }}
@@ -2027,6 +2327,9 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: {accent_bg};
     color: {text};
 }}
+.trade-shop-btn:disabled {{
+    opacity: 0.45;
+}}
 
 .wallet-pill {{
     background: none;
@@ -2130,17 +2433,33 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
 }}
 
 .craft-move-row {{
-    border-left: 2px solid {accent};
-    border-top: 1px solid {hair_soft};
-    border-right: 1px solid {hair_soft};
+    border: none;
+    border-left: 2px solid transparent;
     border-bottom: 1px solid {hair_soft};
-    border-radius: 2px;
-    padding: 3px 6px 3px 7px;
-    margin-top: 2px;
-    background-color: rgba(255, 255, 255, 0.02);
+    border-radius: 0;
+    padding: 3px 4px 3px 7px;
+    background-color: transparent;
+}}
+.craft-move-row.rank-top {{
+    border-left-color: {accent};
+    background-color: {accent_bg};
 }}
 .craft-move-row:hover {{
     background-color: {accent_bg};
+}}
+.craft-move-hit {{
+    min-width: 54px;
+    font-size: 10px;
+    font-weight: 700;
+    font-feature-settings: "tnum";
+    color: #8ccf7e;
+}}
+.craft-move-cost {{
+    min-width: 46px;
+    font-size: 10px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {soft};
 }}
 
 /* ── Wave 3: Unified Expanded Drawer Chrome (.drawer-*) & Endgame Mapping Suite (.maps-*) ── */
@@ -2797,11 +3116,46 @@ mod tests {
 
         let poe2 = build_css(&cfg("poe2"));
         assert!(poe2.contains(".craft-expand-btn, .craft-subtab {"));
-        assert!(poe2.contains(".craft-subtab.active, .craft-filter-pill.active {"));
+        assert!(poe2.contains(".craft-subtab.active {\n    color: #f3e2b8;\n    border-bottom-color: #c8a86b;\n}"));
+        assert!(poe2.contains(".craft-filter-pill.active, .craft-omen-toggle.active, .craft-target-chip.active {"));
 
-        // Verify blocked row contrast and fractured full-opacity highlight across all 3 themes
+        // Verify Craft M3 de-boxed classes & underline subtabs across all 3 themes
+        let m3_required = [
+            ".craft-status-bar {",
+            ".craft-plan-tracker {",
+            ".craft-diag-strip {",
+            ".craft-diag-cell {",
+            ".craft-diag-val {",
+            ".craft-move-row.rank-top {",
+            ".craft-move-hit {",
+            ".craft-move-cost {",
+            ".craft-risk-row {",
+            ".craft-risk-row.risk-safe {",
+            ".craft-risk-row.risk-caution {",
+            ".craft-risk-row.risk-whittle {",
+            ".craft-risk-row.risk-protect {",
+            ".craft-risk-row.risk-locked {",
+            ".craft-risk-ilv {",
+            ".craft-risk-ilv.whittle-min {",
+            ".craft-risk-flag {",
+            ".craft-col-right {",
+            ".craft-verdict-strip {",
+            ".craft-verdict-strip.craft-wins {",
+            ".craft-verdict-strip.buy-instead {",
+            ".craft-verdict-strip.close-call {",
+            ".craft-step-row {",
+            ".craft-omen-toggle {",
+            ".craft-bench-orb {",
+            ".craft-target-chip {",
+            ".craft-mini-btn {",
+            "min-width: 58px;",
+            "min-width: 52px;",
+        ];
         for theme in ["poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
+            for cls in m3_required {
+                assert!(css.contains(cls), "{theme}: missing M3 CSS {cls}");
+            }
             assert!(
                 css.contains(".craft-pool-row.blocked {\n    border-left-color: rgba(155, 160, 175, 0.28);\n    opacity: 0.68;\n}"),
                 "{theme}: expected .craft-pool-row.blocked at 0.68 opacity"
@@ -2976,5 +3330,35 @@ mod tests {
         ));
         assert!(poe2.contains("rgba(110, 91, 52, 0.26)"));
         assert!(poe2.contains("rgba(255, 255, 255, 0.022)"));
+    }
+
+    #[test]
+    fn reforge_ev_strip_green_rail_and_disabled_buttons_styled_correctly() {
+        for theme in ["poe2", "noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            assert_eq!(
+                css.matches('{').count(),
+                css.matches('}').count(),
+                "{theme}: unbalanced braces"
+            );
+            for rule in [
+                ".craft-expand-btn:disabled {\n    opacity: 0.45;\n}",
+                ".trade-shop-btn:disabled {\n    opacity: 0.45;\n}",
+                ".craft-mini-btn:disabled {\n    opacity: 0.45;\n}",
+            ] {
+                assert!(css.contains(rule), "{theme}: missing disabled rule {rule}");
+            }
+        }
+        let poe2 = build_css(&cfg("poe2"));
+        let shared_pos = poe2
+            .rfind(".drawer-card, .reforge-ev-strip,")
+            .expect("poe2 shared card border override");
+        let rail_pos = poe2
+            .rfind(".reforge-ev-strip {\n    border-left-color: #7ad36b;\n}")
+            .expect("poe2 green profit left rail override on .reforge-ev-strip");
+        assert!(
+            rail_pos > shared_pos,
+            "poe2 .reforge-ev-strip green left rail must come after shared brown border-color rule"
+        );
     }
 }

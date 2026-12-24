@@ -44,6 +44,8 @@ const MAX_SOCKET_CONNS: usize = 16;
 static ACTIVE_SOCKET_CONNS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PRICE_GEN: AtomicU64 = AtomicU64::new(1);
 static CRAFT_REQ_GEN: AtomicU64 = AtomicU64::new(0);
+static CRAFT_PLAN_GEN: AtomicU64 = AtomicU64::new(0);
+static BENCH_POB_GEN: AtomicU64 = AtomicU64::new(0);
 static DOCTOR_REQ_GEN: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SOCKET_IDENTITY: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
@@ -109,6 +111,14 @@ pub(crate) fn next_price_generation() -> u64 {
 
 pub(crate) fn next_craft_generation() -> u64 {
     CRAFT_REQ_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn next_craft_plan_generation() -> u64 {
+    CRAFT_PLAN_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub(crate) fn next_bench_pob_generation() -> u64 {
+    BENCH_POB_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 pub(crate) fn next_doctor_generation() -> u64 {
@@ -182,10 +192,29 @@ pub(crate) enum UiEvent {
         slot: String,
         generation: u64,
         report: Box<crate::craft::DeterministicCraftReport>,
+        pool: Option<Arc<crate::craft::CraftPool>>,
+        weights: Option<Arc<crate::craft::WeightTable>>,
+        economy: Option<Arc<crate::price::economy::EconomySnapshot>>,
     },
     CraftReportError {
         generation: u64,
         message: String,
+    },
+    CraftPlanReady {
+        candidate_raw: String,
+        generation: u64,
+        plan: Box<crate::craft::CraftPlanReport>,
+    },
+    CraftPlanError {
+        generation: u64,
+        message: String,
+    },
+    BenchPobDeltaReady {
+        generation: u64,
+        dps_pct: f64,
+        ehp_pct: f64,
+        max_hit_delta: f64,
+        summary: String,
     },
     WalletUpdated {
         wallet: Box<crate::craft::WalletState>,
@@ -329,13 +358,39 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 slot,
                 generation,
                 report,
-            } => ui.show_craft_report(candidate_raw, slot, generation, *report),
+                pool,
+                weights,
+                economy,
+            } => ui.show_craft_report(candidate_raw, slot, generation, *report, pool, weights, economy),
             UiEvent::CraftReportError {
                 generation,
                 message,
             } => {
                 ui.clear_craft_loading(generation);
                 ui.show_status_toast(&message, true);
+            }
+            UiEvent::CraftPlanReady {
+                candidate_raw,
+                generation,
+                plan,
+            } => {
+                ui.show_craft_plan_ready(candidate_raw, generation, *plan);
+            }
+            UiEvent::CraftPlanError {
+                generation,
+                message,
+            } => {
+                ui.show_craft_plan_error(generation, message.clone());
+                ui.show_status_toast(&message, true);
+            }
+            UiEvent::BenchPobDeltaReady {
+                generation,
+                dps_pct,
+                ehp_pct,
+                max_hit_delta,
+                summary,
+            } => {
+                ui.show_bench_pob_delta(generation, dps_pct, ehp_pct, max_hit_delta, summary);
             }
             UiEvent::WalletUpdated {
                 wallet,
@@ -2168,9 +2223,30 @@ fn ensure_map_session_loaded(
         .as_deref()
         .is_some_and(|l| l.eq_ignore_ascii_case(&eff_league));
     if league_changed {
+        let prev_log_path = ms.seeded_log_path.clone();
+        if ms.loaded_league.is_some() {
+            // Drain any pending Client.txt lines into the outgoing league's tracker and persist
+            // it to disk before swapping trackers so no runs or events are lost on league switch.
+            if let Some(prev_lp) = prev_log_path.as_deref() {
+                let _ = ms.tracker.poll_client_log(prev_lp);
+            }
+            if let Err(e) = ms.tracker.save() {
+                eprintln!("Warning: failed saving map session before league switch: {e}");
+            }
+        }
         ms.tracker = crate::maps::SessionTracker::load_or_default(&eff_league, div_rate);
         ms.loaded_league = Some(eff_league);
-        ms.seeded_log_path = None;
+        // Preserve the already-tracked Client.txt path across non-poller league switches
+        // (e.g. `record_session_drop_if_valuable` passing `client_log = None`) and seed the
+        // new tracker at current EOF immediately so lines written before the next poller tick
+        // are never dropped and historical Client.txt content is never replayed.
+        let target_lp = client_log.or(prev_log_path.as_deref());
+        if let Some(lp) = target_lp {
+            ms.tracker.seek_to_end(lp);
+            ms.seeded_log_path = Some(lp.to_path_buf());
+        } else {
+            ms.seeded_log_path = None;
+        }
     } else if div_rate.is_finite() && div_rate > 1.0 {
         ms.tracker.set_divine_exalt_rate(div_rate);
     }
@@ -2327,7 +2403,8 @@ fn spawn_map_session_poller(
                 }
 
                 ticks_since_log_probe = ticks_since_log_probe.wrapping_add(1);
-                if client_log.is_none() && ticks_since_log_probe.is_multiple_of(15) {
+                let probed_engine = ticks_since_log_probe.is_multiple_of(15);
+                if probed_engine {
                     let (found_log, fresh_league) = {
                         let mut eng = lock_engine(&engine);
                         let lg = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
@@ -2344,6 +2421,15 @@ fn spawn_map_session_poller(
                 let now = now_epoch_secs();
                 let to_broadcast = {
                     let mut ms = map_session.lock().unwrap_or_else(|e| e.into_inner());
+                    // Between 30s engine probes, follow any league change already applied by
+                    // foreground handlers so the poller never ping-pongs back to an older league.
+                    if !probed_engine
+                        && let Some(ref loaded) = ms.loaded_league
+                        && !loaded.is_empty()
+                        && !loaded.eq_ignore_ascii_case(&league)
+                    {
+                        league = loaded.clone();
+                    }
                     ensure_map_session_loaded(&mut ms, &league, &price_svc, client_log.as_deref());
                     ms.log_configured = client_log.is_some();
                     let events = client_log
@@ -2552,10 +2638,25 @@ fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct CraftJob {
-    generation: u64,
-    candidate_raw: String,
-    slot: String,
+enum CraftJob {
+    Report {
+        generation: u64,
+        candidate_raw: String,
+        slot: String,
+    },
+    SolvePlan {
+        generation: u64,
+        candidate_raw: String,
+        slot: String,
+        targets: Vec<crate::craft::solver::CraftTargetSpec>,
+        mode: crate::craft::solver::SolveMode,
+        budget_ex: Option<f64>,
+    },
+    EvalBenchPob {
+        generation: u64,
+        virtual_raw: String,
+        slot: String,
+    },
 }
 
 fn spawn_craft_worker(
@@ -2568,155 +2669,356 @@ fn spawn_craft_worker(
     if let Err(e) = thread::Builder::new()
         .name("craft-worker".to_string())
         .spawn(move || {
-            while let Ok(mut job) = rx.recv() {
-                while let Ok(newer) = rx.try_recv() {
-                    if newer.generation >= job.generation {
-                        job = newer;
-                    }
-                }
-                let job_gen = job.generation;
-                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
-                    continue;
-                }
+            while let Ok(first_job) = rx.recv() {
+                // Coalesce queued jobs per kind so a newer Report never drops a SolvePlan or
+                // EvalBenchPob job (and vice versa).
+                type PendingPlanJob = (
+                    u64,
+                    String,
+                    String,
+                    Vec<crate::craft::solver::CraftTargetSpec>,
+                    crate::craft::solver::SolveMode,
+                    Option<f64>,
+                );
+                let mut latest_report: Option<(u64, String, String)> = None;
+                let mut latest_plan: Option<PendingPlanJob> = None;
+                let mut latest_bench: Option<(u64, String, String)> = None;
 
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    // 1. Lazily load PoB 2 craft pool once; release PobEngine lock BEFORE JSON parse!
-                    ensure_craft_pool_loaded(&engine, &craft_svc);
-                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
-                        return;
-                    }
-
-                    // 2. Gather live PoB stat sensitivities, active guide slot targets, league & build path.
-                    let (league, build_path, sensitivities, guide_targets) = {
-                        let mut eng = lock_engine(&engine);
-                        let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
-                        let build_path = eng.active_build_path();
-                        let sensitivities = eng
-                            .current_archetype_report()
-                            .map(|r| r.stat_sensitivities)
-                            .unwrap_or_default();
-                        let mut targets: Vec<String> = Vec::new();
-                        if let Some(gp) = eng.current_guide_progress()
-                            && !job.slot.is_empty()
-                            && let Some(list) = gp.slot_target_affixes.get(&job.slot).or_else(|| {
-                                gp.slot_target_affixes
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&job.slot))
-                                    .map(|(_, v)| v)
-                            })
-                        {
-                            targets.extend(list.iter().cloned());
+                let mut push_job = |j: CraftJob| match j {
+                    CraftJob::Report {
+                        generation,
+                        candidate_raw,
+                        slot,
+                    } => {
+                        if latest_report.as_ref().is_none_or(|(g, _, _)| generation >= *g) {
+                            latest_report = Some((generation, candidate_raw, slot));
                         }
-                        if targets.is_empty()
-                            && !job.slot.is_empty()
-                            && let Some(gm) =
-                                eng.evaluate_slot_guide_match(&job.slot, &job.candidate_raw)
-                        {
-                            if !gm.slot_priorities.is_empty() {
-                                targets.extend(gm.slot_priorities);
-                            } else {
-                                targets.extend(gm.matched_affixes);
-                                targets.extend(gm.missing_affixes);
+                    }
+                    CraftJob::SolvePlan {
+                        generation,
+                        candidate_raw,
+                        slot,
+                        targets,
+                        mode,
+                        budget_ex,
+                    } => {
+                        if latest_plan.as_ref().is_none_or(|(g, ..)| generation >= *g) {
+                            latest_plan =
+                                Some((generation, candidate_raw, slot, targets, mode, budget_ex));
+                        }
+                    }
+                    CraftJob::EvalBenchPob {
+                        generation,
+                        virtual_raw,
+                        slot,
+                    } => {
+                        if latest_bench.as_ref().is_none_or(|(g, _, _)| generation >= *g) {
+                            latest_bench = Some((generation, virtual_raw, slot));
+                        }
+                    }
+                };
+                push_job(first_job);
+                while let Ok(more) = rx.try_recv() {
+                    push_job(more);
+                }
+
+                // ── 1. Deterministic + M2 Craft Report ──
+                if let Some((job_gen, candidate_raw, slot)) = latest_report
+                    && CRAFT_REQ_GEN.load(Ordering::Acquire) == job_gen
+                {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ensure_craft_pool_loaded(&engine, &craft_svc);
+                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                            return;
+                        }
+
+                        let (league, build_path, sensitivities, guide_targets) = {
+                            let mut eng = lock_engine(&engine);
+                            let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                            let build_path = eng.active_build_path();
+                            let sensitivities = eng
+                                .current_archetype_report()
+                                .map(|r| r.stat_sensitivities)
+                                .unwrap_or_default();
+                            let mut targets: Vec<String> = Vec::new();
+                            if let Some(gp) = eng.current_guide_progress()
+                                && !slot.is_empty()
+                                && let Some(list) = gp.slot_target_affixes.get(&slot).or_else(|| {
+                                    gp.slot_target_affixes
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&slot))
+                                        .map(|(_, v)| v)
+                                })
+                            {
+                                targets.extend(list.iter().cloned());
                             }
-                        }
-                        (league, build_path, sensitivities, targets)
-                    };
-
-                    let eff_league = price_svc.effective_league(&league);
-                    let economy_opt = price_svc.cached_snapshot(&eff_league);
-                    let (wallet_snap, newly_loaded) = {
-                        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-                        let loaded = ensure_wallet_loaded(
-                            &mut w,
-                            &eff_league,
-                            &price_svc,
-                            build_path.as_deref(),
-                        );
-                        (w.state.clone(), loaded)
-                    };
-                    if newly_loaded {
-                        dispatch_ui(UiEvent::WalletUpdated {
-                            wallet: Box::new(wallet_snap.clone()),
-                            refresh_craft: false,
-                        });
-                    }
-
-                    // Re-check generation right before running the crafting solver.
-                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
-                        return;
-                    }
-
-                    // 3. Build deterministic + build-aware M2 crafting report (pool, essences,
-                    //    Whittling, Fracture, safety, and ranked Next Moves).
-                    let mut report = {
-                        let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
-                        svc.ensure_weights_loaded();
-                        svc.analyze_item_with_context(
-                            &job.candidate_raw,
-                            Some(&wallet_snap),
-                            economy_opt.as_deref(),
-                            &sensitivities,
-                            &guide_targets,
-                        )
-                    };
-                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
-                        return;
-                    }
-
-                    // 4. Exact PoB 2 Leave-One-Mod-Out removal deltas (<= 6 explicit mods).
-                    if !job.slot.is_empty()
-                        && !report.item.explicit_mods.is_empty()
-                        && !report.item.unidentified
-                    {
-                        let mods: Vec<(usize, String)> = report
-                            .item
-                            .explicit_mods
-                            .iter()
-                            .filter(|m| !m.is_unrevealed_desecrated && !m.line.trim().is_empty())
-                            .take(6)
-                            .map(|m| {
-                                let target_line = if m.is_fractured
-                                    && !m.line.to_ascii_lowercase().ends_with("(fractured)")
-                                {
-                                    format!("{} (fractured)", m.line)
+                            if targets.is_empty()
+                                && !slot.is_empty()
+                                && let Some(gm) =
+                                    eng.evaluate_slot_guide_match(&slot, &candidate_raw)
+                            {
+                                if !gm.slot_priorities.is_empty() {
+                                    targets.extend(gm.slot_priorities);
                                 } else {
-                                    m.line.clone()
+                                    targets.extend(gm.matched_affixes);
+                                    targets.extend(gm.missing_affixes);
+                                }
+                            }
+                            (league, build_path, sensitivities, targets)
+                        };
+
+                        let eff_league = price_svc.effective_league(&league);
+                        let economy_opt = price_svc.cached_snapshot(&eff_league);
+                        let (wallet_snap, newly_loaded) = {
+                            let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                            let loaded = ensure_wallet_loaded(
+                                &mut w,
+                                &eff_league,
+                                &price_svc,
+                                build_path.as_deref(),
+                            );
+                            (w.state.clone(), loaded)
+                        };
+                        if newly_loaded {
+                            dispatch_ui(UiEvent::WalletUpdated {
+                                wallet: Box::new(wallet_snap.clone()),
+                                refresh_craft: false,
+                            });
+                        }
+
+                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                            return;
+                        }
+
+                        let (mut report, pool_arc, weights_arc) = {
+                            let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
+                            let wt = svc.ensure_weights_arc();
+                            let rep = svc.analyze_item_with_context(
+                                &candidate_raw,
+                                Some(&wallet_snap),
+                                economy_opt.as_deref(),
+                                &sensitivities,
+                                &guide_targets,
+                            );
+                            (rep, svc.pool_arc(), Some(wt))
+                        };
+                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                            return;
+                        }
+
+                        if !slot.is_empty()
+                            && !report.item.explicit_mods.is_empty()
+                            && !report.item.unidentified
+                        {
+                            let mods: Vec<(usize, String)> = report
+                                .item
+                                .explicit_mods
+                                .iter()
+                                .filter(|m| {
+                                    !m.is_unrevealed_desecrated && !m.line.trim().is_empty()
+                                })
+                                .take(6)
+                                .map(|m| {
+                                    let target_line = if m.is_fractured
+                                        && !m.line.to_ascii_lowercase().ends_with("(fractured)")
+                                    {
+                                        format!("{} (fractured)", m.line)
+                                    } else {
+                                        m.line.clone()
+                                    };
+                                    (m.index, target_line)
+                                })
+                                .collect();
+                            if !mods.is_empty() {
+                                let risks = {
+                                    let mut eng = lock_engine(&engine);
+                                    eng.eval_item_mod_removals(&candidate_raw, &slot, &mods)
                                 };
-                                (m.index, target_line)
-                            })
-                            .collect();
-                        if !mods.is_empty() {
-                            let risks = {
-                                let mut eng = lock_engine(&engine);
-                                eng.eval_item_mod_removals(&job.candidate_raw, &job.slot, &mods)
-                            };
-                            match risks {
-                                Ok(deltas) => report.mod_removal_risks = deltas,
-                                Err(e) => {
-                                    eprintln!("Warning: eval_item_mod_removals failed: {e}");
+                                match risks {
+                                    Ok(deltas) => report.mod_removal_risks = deltas,
+                                    Err(e) => {
+                                        eprintln!("Warning: eval_item_mod_removals failed: {e}");
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
-                        return;
-                    }
+                        if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                            return;
+                        }
 
-                    dispatch_ui(UiEvent::CraftReportReady {
-                        candidate_raw: job.candidate_raw,
-                        slot: job.slot,
-                        generation: job_gen,
-                        report: Box::new(report),
-                    });
-                }));
-                if let Err(payload) = run {
-                    let msg = panic_payload_message(payload.as_ref());
-                    eprintln!("Error: craft-worker panicked on generation {job_gen}: {msg}");
-                    dispatch_ui(UiEvent::CraftReportError {
-                        generation: job_gen,
-                        message: format!("Craft analysis failed: {msg}"),
-                    });
+                        dispatch_ui(UiEvent::CraftReportReady {
+                            candidate_raw,
+                            slot,
+                            generation: job_gen,
+                            report: Box::new(report),
+                            pool: pool_arc,
+                            weights: weights_arc,
+                            economy: economy_opt,
+                        });
+                    }));
+                    if let Err(payload) = run {
+                        let msg = panic_payload_message(payload.as_ref());
+                        eprintln!("Error: craft-worker panicked on report gen {job_gen}: {msg}");
+                        dispatch_ui(UiEvent::CraftReportError {
+                            generation: job_gen,
+                            message: format!("Craft analysis failed: {msg}"),
+                        });
+                    }
+                }
+
+                // ── 2. Craft M3 Dual MDP Solver + 10k Concrete MC Verification ──
+                if let Some((plan_gen, candidate_raw, _slot, targets, mode, budget_ex)) =
+                    latest_plan
+                    && CRAFT_PLAN_GEN.load(Ordering::Acquire) == plan_gen
+                {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ensure_craft_pool_loaded(&engine, &craft_svc);
+                        if CRAFT_PLAN_GEN.load(Ordering::Acquire) != plan_gen {
+                            return;
+                        }
+
+                        let (pool_opt, weights_arc, rules_config) = {
+                            let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
+                            let wt = svc.ensure_weights_arc();
+                            (svc.pool_arc(), wt, svc.rules_config)
+                        };
+                        let Some(pool) = pool_opt else {
+                            dispatch_ui(UiEvent::CraftPlanError {
+                                generation: plan_gen,
+                                message: "Craft modifier pool failed to load from PoB 2."
+                                    .to_string(),
+                            });
+                            return;
+                        };
+
+                        let (league, build_path) = {
+                            let mut eng = lock_engine(&engine);
+                            (
+                                resolve_active_league(&mut eng, Some(price_svc.as_ref())),
+                                eng.active_build_path(),
+                            )
+                        };
+                        let eff_league = price_svc.effective_league(&league);
+                        let economy_opt = price_svc.cached_snapshot(&eff_league);
+                        let mut wallet_snap = {
+                            let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = ensure_wallet_loaded(
+                                &mut w,
+                                &eff_league,
+                                &price_svc,
+                                build_path.as_deref(),
+                            );
+                            w.state.clone()
+                        };
+                        wallet_snap.budget_ex =
+                            budget_ex.filter(|b| b.is_finite() && *b > 0.0);
+                        if mode == crate::craft::SolveMode::SsfOwnedOnly {
+                            wallet_snap.mode = crate::craft::BudgetMode::SsfOwnedOnly;
+                        }
+
+                        let item =
+                            crate::craft::CraftItemState::parse(&candidate_raw, Some(&pool));
+                        let cfg = crate::craft::CraftSolverConfig {
+                            mode,
+                            rules_config,
+                            ..Default::default()
+                        };
+                        let seed = 0xC4AF_7133_9001u64 ^ (targets.len() as u64);
+                        let (plan_report, _policy) = crate::craft::solve_and_verify_plan(
+                            &pool,
+                            &item,
+                            &targets,
+                            &weights_arc,
+                            &wallet_snap,
+                            economy_opt.as_deref(),
+                            &cfg,
+                            10_000,
+                            seed,
+                        );
+
+                        if CRAFT_PLAN_GEN.load(Ordering::Acquire) != plan_gen {
+                            return;
+                        }
+
+                        dispatch_ui(UiEvent::CraftPlanReady {
+                            candidate_raw,
+                            generation: plan_gen,
+                            plan: Box::new(plan_report),
+                        });
+                    }));
+                    if let Err(payload) = run {
+                        let msg = panic_payload_message(payload.as_ref());
+                        eprintln!("Error: craft-worker panicked on plan gen {plan_gen}: {msg}");
+                        dispatch_ui(UiEvent::CraftPlanError {
+                            generation: plan_gen,
+                            message: format!("Craft planner failed: {msg}"),
+                        });
+                    }
+                }
+
+                // ── 3. Virtual Bench Readonly PoB 2 Diff ──
+                if let Some((bench_gen, virtual_raw, slot)) = latest_bench
+                    && BENCH_POB_GEN.load(Ordering::Acquire) == bench_gen
+                {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cmp = {
+                            let mut eng = lock_engine(&engine);
+                            eng.compare_item_readonly(&virtual_raw)
+                        };
+                        if BENCH_POB_GEN.load(Ordering::Acquire) != bench_gen {
+                            return;
+                        }
+                        if let Some(ev) = cmp
+                            .slots
+                            .iter()
+                            .find(|s| !slot.is_empty() && s.slot.eq_ignore_ascii_case(&slot))
+                            .or_else(|| cmp.slots.first())
+                        {
+                            let d = &ev.deltas;
+                            let dps_pct =
+                                if ev.skills.len() > 1 && d.rotation_old_dps > 0.0 {
+                                    d.rotation_dps_pct
+                                } else {
+                                    d.dps_pct
+                                };
+                            let ehp_pct = d.ehp_pct;
+                            let max_hit_delta = d.new_worst_max_hit - d.old_worst_max_hit;
+                            let summary = if !ev.blockers.is_empty() {
+                                ev.blockers.join(" · ")
+                            } else {
+                                format!("Slot: {} · {}", ev.slot, ev.verdict)
+                            };
+                            dispatch_ui(UiEvent::BenchPobDeltaReady {
+                                generation: bench_gen,
+                                dps_pct,
+                                ehp_pct,
+                                max_hit_delta,
+                                summary,
+                            });
+                        } else {
+                            dispatch_ui(UiEvent::BenchPobDeltaReady {
+                                generation: bench_gen,
+                                dps_pct: 0.0,
+                                ehp_pct: 0.0,
+                                max_hit_delta: 0.0,
+                                summary: cmp
+                                    .error
+                                    .unwrap_or_else(|| "Could not compare virtual item in PoB 2.".to_string()),
+                            });
+                        }
+                    }));
+                    if let Err(payload) = run {
+                        let msg = panic_payload_message(payload.as_ref());
+                        eprintln!("Error: craft-worker panicked on bench PoB gen {bench_gen}: {msg}");
+                        dispatch_ui(UiEvent::BenchPobDeltaReady {
+                            generation: bench_gen,
+                            dps_pct: 0.0,
+                            ehp_pct: 0.0,
+                            max_hit_delta: 0.0,
+                            summary: format!("Virtual PoB eval failed: {msg}"),
+                        });
+                    }
                 }
             }
         })
@@ -3749,7 +4051,7 @@ fn spawn_ui_action_worker(
                     generation,
                 } => {
                     if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation
-                        && let Err(e) = craft_tx.send(CraftJob {
+                        && let Err(e) = craft_tx.send(CraftJob::Report {
                             generation,
                             candidate_raw,
                             slot,
@@ -3761,6 +4063,96 @@ fn spawn_ui_action_worker(
                             message: "Craft worker unavailable — please restart overlay"
                                 .to_string(),
                         });
+                    }
+                }
+                UiAction::SolveCraftPlan {
+                    candidate_raw,
+                    slot,
+                    targets,
+                    mode,
+                    budget_ex,
+                    generation,
+                } => {
+                    if CRAFT_PLAN_GEN.load(Ordering::Acquire) == generation
+                        && let Err(e) = craft_tx.send(CraftJob::SolvePlan {
+                            generation,
+                            candidate_raw,
+                            slot,
+                            targets,
+                            mode,
+                            budget_ex,
+                        })
+                    {
+                        eprintln!("Error: craft-worker channel closed on SolveCraftPlan: {e}");
+                        dispatch_ui(UiEvent::CraftPlanError {
+                            generation,
+                            message: "Craft planner unavailable — please restart overlay"
+                                .to_string(),
+                        });
+                    }
+                }
+                UiAction::EvalVirtualBenchPob {
+                    virtual_raw,
+                    slot,
+                    generation,
+                } => {
+                    if BENCH_POB_GEN.load(Ordering::Acquire) == generation
+                        && let Err(e) = craft_tx.send(CraftJob::EvalBenchPob {
+                            generation,
+                            virtual_raw,
+                            slot,
+                        })
+                    {
+                        eprintln!("Error: craft-worker channel closed on EvalVirtualBenchPob: {e}");
+                        dispatch_ui(UiEvent::BenchPobDeltaReady {
+                            generation,
+                            dps_pct: 0.0,
+                            ehp_pct: 0.0,
+                            max_hit_delta: 0.0,
+                            summary: "Virtual PoB worker unavailable.".to_string(),
+                        });
+                    }
+                }
+                UiAction::OpenCraftBuySearch {
+                    item_type,
+                    base_name,
+                    min_ilvl,
+                    targets,
+                } => {
+                    let league = {
+                        let mut eng = lock_engine(&engine);
+                        resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                    };
+                    let eff_league = price_svc.effective_league(&league);
+                    let base_opt = (!base_name.trim().is_empty()).then_some(base_name.as_str());
+                    match crate::craft::build_craft_target_trade_query(
+                        &item_type,
+                        base_opt,
+                        min_ilvl,
+                        &targets,
+                        &eff_league,
+                    ) {
+                        Ok((_, url)) => {
+                            if is_safe_open_url(&url) {
+                                open_safe_url_detached(&url);
+                                dispatch_ui(UiEvent::StatusToast {
+                                    message: "✓ Opened Trade2 Buy-Similar search".to_string(),
+                                    is_err: false,
+                                });
+                            } else {
+                                eprintln!("Refusing to open non-allowlisted craft buy URL: {url}");
+                                dispatch_ui(UiEvent::StatusToast {
+                                    message: "Blocked unsafe Trade2 URL.".to_string(),
+                                    is_err: true,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            dispatch_ui(UiEvent::StatusToast {
+                                message: e,
+                                is_err: true,
+                            });
+                        }
                     }
                 }
                 UiAction::UpdateWallet {
@@ -3918,40 +4310,7 @@ fn spawn_ui_action_worker(
                 }
                 UiAction::OpenUrl(url) => {
                     if is_safe_open_url(&url) {
-                        match Command::new("xdg-open")
-                            .arg(&url)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            Ok(child) => {
-                                let child_slot = Arc::new(Mutex::new(Some(child)));
-                                let child_bg = Arc::clone(&child_slot);
-                                let spawned = thread::Builder::new()
-                                    .name("xdg-open-reaper".to_string())
-                                    .spawn(move || {
-                                        if let Some(mut c) =
-                                            child_bg.lock().ok().and_then(|mut g| g.take())
-                                        {
-                                            let _ = c.wait();
-                                        }
-                                    });
-                                if spawned.is_err()
-                                    && let Some(mut c) =
-                                        child_slot.lock().ok().and_then(|mut g| g.take())
-                                {
-                                    let _ = c.wait();
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("Warning: failed to run xdg-open: {e}");
-                                dispatch_ui(UiEvent::StatusToast {
-                                    message: format!("Failed to open browser: {e}"),
-                                    is_err: true,
-                                });
-                            }
-                        }
+                        open_safe_url_detached(&url);
                     } else {
                         eprintln!("Refusing to open non-allowlisted URL: {url}");
                     }
@@ -3959,6 +4318,40 @@ fn spawn_ui_action_worker(
             }
         }
     });
+}
+
+fn open_safe_url_detached(url: &str) {
+    match Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            let child_slot = Arc::new(Mutex::new(Some(child)));
+            let child_bg = Arc::clone(&child_slot);
+            let spawned = thread::Builder::new()
+                .name("xdg-open-reaper".to_string())
+                .spawn(move || {
+                    if let Some(mut c) = child_bg.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = c.wait();
+                    }
+                });
+            if spawned.is_err()
+                && let Some(mut c) = child_slot.lock().ok().and_then(|mut g| g.take())
+            {
+                let _ = c.wait();
+            }
+        }
+        Err(e) => {
+            eprintln!("Warning: failed to run xdg-open: {e}");
+            dispatch_ui(UiEvent::StatusToast {
+                message: format!("Failed to open browser: {e}"),
+                is_err: true,
+            });
+        }
+    }
 }
 
 fn handle_control_connection(
@@ -5437,5 +5830,101 @@ mod tests {
         for bad in ["", "unknown", "../etc", "settings"] {
             assert!(!is_valid_drawer_name(bad), "expected invalid: {bad}");
         }
+    }
+
+    #[test]
+    fn craft_target_trade_query_url_passes_is_safe_open_url() {
+        let targets = vec![crate::craft::CraftTargetSpec {
+            group: "IncreasedLife".into(),
+            label: "Max Life".into(),
+            affix_type: crate::craft::AffixSlot::Prefix,
+            min_tier: 2,
+            min_ilvl: 54,
+            essence_mod_id: None,
+            trade_hashes: vec!["3299347043".into()],
+            min_roll_floor: Some(100.0),
+        }];
+        let (_, url) = crate::craft::build_craft_target_trade_query(
+            "Ring",
+            Some("Ruby Ring"),
+            82,
+            &targets,
+            "Dawn of the Hunt",
+        )
+        .expect("craft buy query should build");
+        assert!(
+            is_safe_open_url(&url),
+            "craft target trade2 URL must pass is_safe_open_url: {url}"
+        );
+    }
+
+    #[test]
+    fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail() {
+        use std::io::Write as _;
+
+        let pid = std::process::id();
+        let league_a = format!("TestWave3FixA_{pid}");
+        let league_b = format!("TestWave3FixB_{pid}");
+        let log_path = std::env::temp_dir().join(format!("poe2_overlay_h1_test_{pid}.txt"));
+        let _ = std::fs::write(
+            &log_path,
+            "2026/01/01 10:00:00 1000 a [INFO Client 1] : You have entered Ancient History.\n",
+        );
+
+        let price_svc = PriceService::new(&config::PriceConfig::default());
+        let mut ms = DaemonMapSession::default();
+
+        // Initial load seeds at EOF (ignores historical line)
+        ensure_map_session_loaded(&mut ms, &league_a, &price_svc, Some(&log_path));
+        assert_eq!(ms.seeded_log_path.as_deref(), Some(log_path.as_path()));
+        assert_eq!(ms.tracker.poll_client_log(&log_path), 0);
+
+        // Append an event before switching leagues (not yet polled!)
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .expect("open log");
+            writeln!(
+                f,
+                "2026/01/01 10:05:00 1001 a [INFO Client 1] : You have entered Crimson Temple."
+            )
+            .expect("write log");
+        }
+
+        // Switch leagues via a non-poller call (`client_log = None`)
+        ensure_map_session_loaded(&mut ms, &league_b, &price_svc, None);
+        assert_eq!(ms.seeded_log_path.as_deref(), Some(log_path.as_path()));
+
+        // Verify League A drained & saved the pending event before switching
+        let saved_a = crate::maps::SessionTracker::load_from_path(
+            &crate::maps::SessionTracker::path_for_league(&league_a),
+        )
+        .expect("outgoing league session must be saved before league switch");
+        assert_eq!(saved_a.active_zone, "Crimson Temple");
+
+        // Append a new event in League B BEFORE the next poller call arrives
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .expect("open log");
+            writeln!(
+                f,
+                "2026/01/01 10:06:00 1002 a [INFO Client 1] : You have entered Vaal Foundry."
+            )
+            .expect("write log");
+        }
+
+        // Poller runs with `Some(&log_path)` — must NOT re-seek to EOF and drop Vaal Foundry!
+        ensure_map_session_loaded(&mut ms, &league_b, &price_svc, Some(&log_path));
+        let events = ms.tracker.poll_client_log(&log_path);
+        assert_eq!(events, 1, "event written right after league switch must not be dropped");
+        assert_eq!(ms.tracker.active_zone, "Vaal Foundry");
+
+        // Cleanup temporary files
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(crate::maps::SessionTracker::path_for_league(&league_a));
+        let _ = std::fs::remove_file(crate::maps::SessionTracker::path_for_league(&league_b));
     }
 }

@@ -1614,6 +1614,53 @@ const GLOSSARY: &[GlossaryEntry] = &[
         note: Some("Combine unwanted Magic Relics 3:1 at the [[reforge_3to1|Reforging Bench]] to fish for dual S-tier rolls."),
         wiki: Some("https://www.poe2wiki.net/wiki/Relic"),
     },
+
+    // ── Craft M3: Multi-Step MDP Planner, Budget DP, 10k MC & Virtual Bench ──
+    GlossaryEntry {
+        key: "craft_mdp_plan",
+        label: "Multi-Step Craft Plan (MDP)",
+        category: "mechanic",
+        summary: "Finds the cheapest legal PoE 2 1.0 crafting sequence to hit your chosen target modifiers, including when to restart on a fresh base instead of sinking more orbs.",
+        in_practice: "Evaluates Transmutes, Augments, Regals, Alchemy, Greater/Perfect Exalts, [[whittling|Whittling]], Annulments, Essences, Abyssal Bones, and [[fracturing_orb|Fracturing Orbs]] across every reachable state. Because PoE 2 has no Orb of Scouring, the planner checks whether starting over on a fresh base beats trying to salvage a bricked rare.",
+        note: Some("Pin a solved plan to track your next step directly in Compact Craft as you Ctrl+C updated items mid-craft."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "budget_survival_dp",
+        label: "Max Budget Survival Mode",
+        category: "mechanic",
+        summary: "Optimizes your crafting steps to maximize the chance of finishing inside your Exalt/Divine cap instead of chasing the lowest average cost.",
+        in_practice: "A line with lower average cost can still bust a small stash on a single bad Fracture or Chaos streak. **Max Budget Survival** shifts toward safer Essences, tiered Exalts, and earlier bailouts whenever remaining funds drop low, showing your exact finish odds inside the cap.",
+        note: Some("Switch to Max Budget % when crafting on a fixed stash budget you cannot afford to bust."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "mc_percentiles",
+        label: "10,000-Trial Cost Distribution",
+        category: "mechanic",
+        summary: "Verifies a solved plan by simulating 10,000 full crafts on the exact concrete PoE 2 modifier pool, reporting lucky (**p10**), typical (**p50**), average (**mean**), and unlucky (**p90**) costs.",
+        in_practice: "Crafting costs are right-skewed: half of crafts finish below **p50**, while an unlucky 1-in-10 run reaches **p90** or higher. If you only hold the median cost in stash, you still have roughly a 50% chance of running dry before finishing.",
+        note: Some("Look at **p75–p90** and **P(<=Budget)** before starting an expensive endgame craft."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "virtual_craft_bench",
+        label: "Virtual Crafting Bench",
+        category: "mechanic",
+        summary: "Risk-free in-HUD PoE 2 1.0 crafting sandbox where you can click real orbs, toggle Omens, edit rolls, and run live Path of Building 2 DPS/EHP diffs without spending a single orb in game.",
+        in_practice: "Uses the same concrete modifier pools, required mod levels, [[whittling]] rules, and [[fracturing_orb]] odds as the real game, with 50-step Undo and Reset. Click **PoB Diff** at any point to measure your simulated item's exact Combo DPS, EHP, and Max Hit change without touching your real HUD item.",
+        note: Some("Great for checking whether landing one extra T1 roll actually moves your build before buying expensive Omens."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "craft_vs_buy_trade",
+        label: "Craft vs. Buy Trade2 Check",
+        category: "pricing",
+        summary: "Compares your simulated crafting cost against buying a finished item with the same target modifiers on Path of Exile 2 Trade2 instant buyout.",
+        in_practice: "Builds a live Trade2 search straight from each target modifier's official stat hash, item category, and minimum iLvl. Crafting wins when finished listings are scarce or overpriced; buying wins when common 2–3 mod rares already sit cheaper on Trade2 than expected orb spend.",
+        note: Some("Always click Buy Similar before committing Divines to a common base — finished rares often trade below raw craft cost."),
+        wiki: None,
+    },
 ];
 
 /// Resolves a glossary key (including common aliases) to its canonical static key.
@@ -1683,6 +1730,11 @@ pub(crate) fn canonical_glossary_key(raw: &str) -> Option<&'static str> {
         "session_tracker" | "div_per_hour" | "maps_session" => "map_session",
         "tablet" | "tablets" | "precursor_tablets" => "precursor_tablet",
         "relic" | "relics" | "sekhema_relics" => "sekhema_relic",
+        "mdp_plan" | "craft_plan" | "craft_solver" => "craft_mdp_plan",
+        "budget_dp" | "budget_survival" | "max_budget" => "budget_survival_dp",
+        "monte_carlo" | "mc_bar" | "cost_distribution" => "mc_percentiles",
+        "virtual_bench" | "craft_sandbox" | "craft_sim" => "virtual_craft_bench",
+        "craft_vs_buy" | "buy_similar" => "craft_vs_buy_trade",
         "other" => return None,
         s => s,
     };
@@ -6201,6 +6253,276 @@ pub(crate) fn explain_tablet_relic_mod(m: &crate::maps::TabletRelicModScore) -> 
         .keywords(&["precursor_tablet", "sekhema_relic", "reforge_3to1"])
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Craft M3 Dynamic Tooltips (Plan & Risk, 10k MC, Craft-vs-Buy, Virtual Bench)
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub(crate) fn explain_craft_target_chip(
+    label: &str,
+    slot_code: &str,
+    min_tier: u8,
+    min_ilvl: u8,
+    active: bool,
+) -> RichTooltip {
+    let tier_txt = match min_tier {
+        1 => "T1 only".to_string(),
+        n if n > 1 => format!("T{n}+"),
+        _ => "Any tier".to_string(),
+    };
+    let summary = if active {
+        format!(
+            "Target modifier for the [[craft_mdp_plan|Multi-Step Craft Plan]] (**{tier_txt}**, required mod iLv **{min_ilvl}+**). Click the tier badge to cycle T1 / T2+ / T3+, or click × to remove."
+        )
+    } else {
+        format!(
+            "Click to add **{label}** ({slot_code}, {tier_txt}) as a crafting target (up to 4 targets)."
+        )
+    };
+    RichTooltip::new(label, "modifier", summary)
+        .badge(format!("{slot_code} · {tier_txt}"))
+        .keywords(&["craft_mdp_plan", "mod_tier", "ilvl_breakpoints"])
+}
+
+pub(crate) fn explain_craft_solve_mode(mode: crate::craft::SolveMode) -> RichTooltip {
+    match mode {
+        crate::craft::SolveMode::MinExpectedCost => RichTooltip::new(
+            "Min Expected Cost (EV)",
+            "control",
+            "Finds the legal PoE 2 1.0 crafting path with the lowest average Exalt spend, including restarting on a fresh base when salvaging a bad roll costs more.",
+        )
+        .badge("Lowest Avg Cost")
+        .keywords(&["craft_mdp_plan", "mc_percentiles", "craft_weights_provenance"]),
+        crate::craft::SolveMode::MaxBudgetSurvival => RichTooltip::new(
+            "Max Budget Survival %",
+            "control",
+            "Maximizes the probability of finishing inside your [[craft_wallet|Wallet]] Exalt/Divine budget cap instead of chasing a volatile average.",
+        )
+        .badge("Fixed Budget")
+        .keywords(&["budget_survival_dp", "mc_percentiles", "craft_wallet"]),
+        crate::craft::SolveMode::SsfOwnedOnly => RichTooltip::new(
+            "SSF Owned-Only Plan",
+            "control",
+            "Restricts every crafting step strictly to currency, Omen, Essence, and Bone stacks tracked in your [[craft_wallet|Crafting Wallet]] — zero trade purchases assumed.",
+        )
+        .badge("Zero Trade")
+        .keywords(&["craft_wallet", "craft_mdp_plan", "mc_percentiles"]),
+    }
+}
+
+pub(crate) fn explain_craft_mc_bar(
+    mc: &crate::craft::McVerificationReport,
+    budget_ex: f64,
+    div_rate: f64,
+) -> RichTooltip {
+    let rate = if div_rate.is_finite() && div_rate > 1.0 {
+        div_rate
+    } else {
+        100.0
+    };
+    let mut body = format!(
+        "Lucky (p10): **{}**  ·  Typical (p50): **{}**\nAverage (mean): **{}**  ·  Unlucky (p90): **{}**\nFinished across {} concrete trials: **{:.1}%**",
+        format_price_ex(mc.p10_ex, rate),
+        format_price_ex(mc.p50_ex, rate),
+        format_price_ex(mc.mean_ex, rate),
+        format_price_ex(mc.p90_ex, rate),
+        mc.trials,
+        (mc.success_rate * 100.0).clamp(0.0, 100.0),
+    );
+    if budget_ex.is_finite() && budget_ex > 0.0 {
+        body.push_str(&format!(
+            "\nChance to finish within **{}** budget: **{:.1}%**",
+            format_price_ex(budget_ex, rate),
+            (mc.prob_within_budget * 100.0).clamp(0.0, 100.0),
+        ));
+    }
+    let mut tip = RichTooltip::new(
+        "10,000-Trial Concrete Cost Spread",
+        "mechanic",
+        "Simulated directly against PoE 2's concrete modifier pool, required mod iLvls, dynamic element blockers, and real Fracturing/Whittling rules.",
+    )
+    .badge(format!("p50 {}", format_price_ex(mc.p50_ex, rate)))
+    .section("Simulated Percentiles", body)
+    .keywords(&[
+        "mc_percentiles",
+        "craft_mdp_plan",
+        "budget_survival_dp",
+        "craft_weights_provenance",
+    ]);
+    if let Some(ref w) = mc.gap_warning {
+        tip = tip.note(w.clone());
+    } else {
+        tip = tip.note(
+            "Bring closer to p75–p90 than p50 if you want a high chance of finishing without running out of currency.",
+        );
+    }
+    tip
+}
+
+pub(crate) fn explain_craft_recipe_step(
+    step: &crate::craft::CraftRecipeStep,
+    div_rate: f64,
+) -> RichTooltip {
+    let rate = if div_rate.is_finite() && div_rate > 1.0 {
+        div_rate
+    } else {
+        100.0
+    };
+    let hit_txt = if let Some((lo, hi)) = step.hit_prob_range {
+        format!(
+            "{:.0}–{:.0}%",
+            (lo * 100.0).clamp(0.0, 100.0),
+            (hi * 100.0).clamp(0.0, 100.0)
+        )
+    } else {
+        format!("{:.0}%", (step.hit_prob * 100.0).clamp(0.0, 100.0))
+    };
+    let summary = if step.plain_tip.trim().is_empty() {
+        format!(
+            "Step {} — **{}** (~{}, hit odds **{}**).",
+            step.step_num,
+            step.action_label,
+            format_price_ex(step.cost_ex, rate),
+            hit_txt,
+        )
+    } else {
+        step.plain_tip.trim().to_string()
+    };
+    let branches = format!(
+        "On Hit: {}\nOn Miss: {}\nStash: {}",
+        step.on_hit_summary, step.on_miss_summary, step.wallet_owned_note
+    );
+    RichTooltip::new(
+        format!("Step {}: {}", step.step_num, step.action_label),
+        "mechanic",
+        summary,
+    )
+    .badge(format!("{hit_txt} · {}", format_price_ex(step.cost_ex, rate)))
+    .section("Branches & Materials", branches)
+    .keywords(&[
+        "craft_mdp_plan",
+        "craft_weights_provenance",
+        "craft_wallet",
+        "whittling",
+        "fracturing_orb",
+    ])
+}
+
+pub(crate) fn explain_craft_vs_buy(
+    verdict: &crate::craft::CraftVsBuyVerdict,
+    div_rate: f64,
+) -> RichTooltip {
+    let rate = if div_rate.is_finite() && div_rate > 1.0 {
+        div_rate
+    } else {
+        100.0
+    };
+    match verdict {
+        crate::craft::CraftVsBuyVerdict::CraftWins {
+            expected_craft_ex,
+            market_buy_ex,
+            savings_ex,
+            summary,
+        } => RichTooltip::new("Craft Wins vs. Market", "pricing", summary.clone())
+            .badge(format!("Save ~{}", format_price_ex(*savings_ex, rate)))
+            .section(
+                "Comparison",
+                format!(
+                    "Expected Craft: **{}**\nMarket Estimate: **{}**",
+                    format_price_ex(*expected_craft_ex, rate),
+                    format_price_ex(*market_buy_ex, rate),
+                ),
+            )
+            .note("Click Buy Similar to verify current instant-buyout listings on Trade2 before starting.")
+            .keywords(&["craft_vs_buy_trade", "mc_percentiles"]),
+        crate::craft::CraftVsBuyVerdict::BuyInstead {
+            expected_craft_ex,
+            market_buy_ex,
+            extra_cost_ex,
+            summary,
+        } => RichTooltip::new("Buy Instead of Crafting", "pricing", summary.clone())
+            .badge(format!("+{} to craft", format_price_ex(*extra_cost_ex, rate)))
+            .section(
+                "Comparison",
+                format!(
+                    "Expected Craft: **{}**\nMarket Estimate: **{}**",
+                    format_price_ex(*expected_craft_ex, rate),
+                    format_price_ex(*market_buy_ex, rate),
+                ),
+            )
+            .note("Click Buy Similar to open live Trade2 instant-buyout matches for these exact target mods.")
+            .keywords(&["craft_vs_buy_trade", "mc_percentiles"]),
+        crate::craft::CraftVsBuyVerdict::CloseCall {
+            expected_craft_ex,
+            market_buy_ex,
+            summary,
+        } => RichTooltip::new("Craft vs. Buy — Close Call", "pricing", summary.clone())
+            .badge("Close Call")
+            .section(
+                "Comparison",
+                format!(
+                    "Expected Craft: **{}**\nMarket Estimate: **{}**",
+                    format_price_ex(*expected_craft_ex, rate),
+                    format_price_ex(*market_buy_ex, rate),
+                ),
+            )
+            .keywords(&["craft_vs_buy_trade", "mc_percentiles"]),
+        crate::craft::CraftVsBuyVerdict::UnpricedCheckTrade2 {
+            expected_craft_ex,
+            reason,
+        } => RichTooltip::new("Check Live Trade2 Before Crafting", "pricing", reason.clone())
+            .badge(format!("Est {}", format_price_ex(*expected_craft_ex, rate)))
+            .note("Click Buy Similar to search live PoE 2 Trade2 instant buyouts using these target mods' official stat hashes.")
+            .keywords(&["craft_vs_buy_trade", "mc_percentiles"]),
+    }
+}
+
+pub(crate) fn explain_virtual_bench_orb(
+    name: &str,
+    cost_ex: f64,
+    detail: &str,
+    div_rate: f64,
+) -> RichTooltip {
+    let rate = if div_rate.is_finite() && div_rate > 1.0 {
+        div_rate
+    } else {
+        100.0
+    };
+    RichTooltip::new(name, "control", detail)
+        .badge(format!("~{}", format_price_ex(cost_ex, rate)))
+        .note("Simulated only — spends zero currency in game. Use Undo or Reset at any time.")
+        .keywords(&["virtual_craft_bench", "whittling", "fracturing_orb"])
+}
+
+pub(crate) fn explain_virtual_bench_omen(name: &str, active: bool, detail: &str) -> RichTooltip {
+    RichTooltip::new(name, "control", detail)
+        .badge(if active { "Active" } else { "Off" })
+        .note("Toggle Omens on before clicking Exalt, Chaos, Annul, or Abyssal Bone on the Virtual Bench.")
+        .keywords(&[
+            "virtual_craft_bench",
+            "whittling",
+            "crystallisation",
+            "abyssal_echoes",
+        ])
+}
+
+pub(crate) fn explain_compact_plan_tracker(
+    tracker_line: &str,
+    outcome_note: Option<&str>,
+) -> RichTooltip {
+    let mut tip = RichTooltip::new(
+        "Pinned Craft Plan Tracker",
+        "mechanic",
+        "Tracks your pinned [[craft_mdp_plan|Multi-Step Craft Plan]] directly in Compact Craft. Re-copying the item with Ctrl+C after each orb automatically diffs added/removed mods and highlights the next step.",
+    )
+    .badge("Click to Open Bench")
+    .section("Current Step", tracker_line)
+    .keywords(&["craft_mdp_plan", "mc_percentiles", "craft_wallet"]);
+    if let Some(note) = outcome_note.filter(|s| !s.trim().is_empty()) {
+        tip = tip.note(note.trim());
+    }
+    tip
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7436,6 +7758,87 @@ mod tests {
         }
         for (lbl, tip) in cases {
             assert_clean_tooltip(lbl, &tip);
+        }
+    }
+
+    #[test]
+    fn craft_m3_glossary_and_tooltips_are_clean() {
+        for key in [
+            "craft_mdp_plan",
+            "budget_survival_dp",
+            "mc_percentiles",
+            "virtual_craft_bench",
+            "craft_vs_buy_trade",
+        ] {
+            let tip = glossary_tooltip(key)
+                .unwrap_or_else(|| panic!("missing craft m3 glossary key '{key}'"));
+            assert_clean_tooltip(key, &tip);
+        }
+        for (alias, expected) in [
+            ("mdp_plan", "craft_mdp_plan"),
+            ("budget_dp", "budget_survival_dp"),
+            ("monte_carlo", "mc_percentiles"),
+            ("virtual_bench", "virtual_craft_bench"),
+            ("craft_vs_buy", "craft_vs_buy_trade"),
+        ] {
+            assert_eq!(canonical_glossary_key(alias), Some(expected));
+        }
+
+        let mc = crate::craft::McVerificationReport {
+            trials: 10_000,
+            p10_ex: 12.0,
+            p25_ex: 22.0,
+            p50_ex: 38.0,
+            p75_ex: 64.0,
+            p90_ex: 105.0,
+            mean_ex: 46.5,
+            success_rate: 1.0,
+            prob_within_budget: 0.78,
+            abstract_ev_ex: 45.0,
+            abstract_vs_concrete_gap_pct: 3.2,
+            gap_warning: None,
+            avg_currency_used: vec![("Exalted Orb".into(), 6.2)],
+            elapsed_ms: 4.1,
+        };
+        let step = crate::craft::CraftRecipeStep {
+            step_num: 1,
+            action: crate::craft::CraftPlanAction::GreaterExalt,
+            action_label: "Greater Exalt".into(),
+            cost_ex: 5.5,
+            hit_prob: 0.32,
+            hit_prob_range: Some((0.27, 0.37)),
+            provenance: crate::craft::WeightProvenance::CalibratedEst,
+            on_hit_summary: "Proceed to Step 2".into(),
+            on_miss_summary: "Whittle lowest iLv mod".into(),
+            wallet_owned_note: "Owned (4 ready in stash)".into(),
+            plain_tip: "Slam Greater Exalt (mod floor iLv 35) for a 32% target hit.".into(),
+        };
+        let verdict = crate::craft::CraftVsBuyVerdict::UnpricedCheckTrade2 {
+            expected_craft_ex: 46.5,
+            reason: "No live price cached — click Buy Similar to compare Trade2 instant buyouts."
+                .into(),
+        };
+
+        let cases = [
+            ("tgt_on", explain_craft_target_chip("T2+ Life", "PRE", 2, 54, true)),
+            ("tgt_off", explain_craft_target_chip("Fire Res", "SUF", 1, 82, false)),
+            ("mode_ev", explain_craft_solve_mode(crate::craft::SolveMode::MinExpectedCost)),
+            ("mode_bud", explain_craft_solve_mode(crate::craft::SolveMode::MaxBudgetSurvival)),
+            ("mode_ssf", explain_craft_solve_mode(crate::craft::SolveMode::SsfOwnedOnly)),
+            ("mc_bar", explain_craft_mc_bar(&mc, 80.0, 100.0)),
+            ("step", explain_craft_recipe_step(&step, 100.0)),
+            ("verdict", explain_craft_vs_buy(&verdict, 100.0)),
+            ("orb", explain_virtual_bench_orb("Exalted Orb", 1.0, "Adds 1 random affix to a Rare.", 100.0)),
+            ("omen", explain_virtual_bench_omen("Whittling", true, "Removes lowest required mod iLvl on Chaos.")),
+            ("tracker", explain_compact_plan_tracker("Step 1/3: Greater Exalt (6 Ex) -> 32%", Some("Hit! +112 Life"))),
+        ];
+        for (lbl, tip) in cases {
+            assert_clean_tooltip(lbl, &tip);
+            assert!(
+                !tip.summary.contains("Press Esc")
+                    && !tip.note.as_deref().unwrap_or("").contains("Press Esc"),
+                "{lbl}: must not contain false Press Esc claim"
+            );
         }
     }
 }

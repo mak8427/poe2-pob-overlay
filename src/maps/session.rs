@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,6 +31,9 @@ pub const PORTAL_RESUME_WINDOW_SECS: u64 = 90;
 pub const MIN_COMPLETED_MAP_SECS: u64 = 15;
 /// Sliding deduplication window for passive `Ctrl+C` loot drop capture.
 pub const DROP_DEDUP_WINDOW_SECS: u64 = 180;
+/// Idle gap beyond which persisted/live map and hideout timers are cleared instead of
+/// poisoning `MAPS/HR`, `DIV/HR`, and `HO %` (e.g. closing overnight).
+pub const STALE_LIVE_TIMER_SECS: u64 = 1800;
 const MAX_DEDUP_ENTRIES: usize = 256;
 const MAX_READ_BYTES_PER_POLL: usize = 4 * 1024 * 1024;
 
@@ -249,10 +252,44 @@ impl SessionTracker {
         }
     }
 
+    /// Clears stale live Hideout/Map timers whenever `now_epoch` is more than
+    /// [`STALE_LIVE_TIMER_SECS`] (30 min) past `last_event_epoch`, preventing overnight
+    /// restarts or long AFK gaps from adding hours of idle time to `MAPS/HR`, `DIV/HR`,
+    /// or `HO %`.
+    pub fn clear_stale_live_timers(&mut self, now_epoch: u64) {
+        if self.last_event_epoch == 0
+            || now_epoch.saturating_sub(self.last_event_epoch) <= STALE_LIVE_TIMER_SECS
+        {
+            return;
+        }
+        self.hideout_since_epoch = None;
+        if let Some(active) = self.active_map.take()
+            && active.accumulated_secs >= MIN_COMPLETED_MAP_SECS
+        {
+            self.push_completed_map(CompletedMapRun {
+                zone: active.zone,
+                started_epoch: active.started_epoch,
+                completed_epoch: active.resumed_epoch.max(self.last_event_epoch),
+                duration_secs: active.accumulated_secs,
+                deaths: active.deaths,
+                portal_trips: active.portal_trips,
+                loot_ex: active.loot_ex,
+                drops_count: active.drops_count,
+            });
+        }
+        if let Some(paused) = self.paused_map.take() {
+            self.finalize_paused_map(paused);
+        }
+    }
+
     /// Incrementally polls newly appended complete lines from `Client.txt` (`< 0.1 ms`
     /// when idle), handling rotation, truncation, CRLF, and non-UTF8 bytes cleanly.
     /// Returns the number of PoE 2 session events processed.
     pub fn poll_client_log(&mut self, log_path: &Path) -> usize {
+        self.poll_client_log_with_cap(log_path, MAX_READ_BYTES_PER_POLL)
+    }
+
+    fn poll_client_log_with_cap(&mut self, log_path: &Path, max_read_bytes: usize) -> usize {
         let Ok(meta) = fs::metadata(log_path) else {
             return 0;
         };
@@ -283,19 +320,26 @@ impl SessionTracker {
             return 0;
         }
 
+        let cap = max_read_bytes.max(1);
         let mut reader = BufReader::new(file);
         let mut line_buf = Vec::with_capacity(512);
         let mut bytes_read = 0usize;
         let mut events_processed = 0usize;
 
-        while bytes_read < MAX_READ_BYTES_PER_POLL {
+        while bytes_read < cap {
             line_buf.clear();
-            match reader.read_until(b'\n', &mut line_buf) {
+            let remaining = (cap - bytes_read) as u64;
+            match Read::take(&mut reader, remaining).read_until(b'\n', &mut line_buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if !line_buf.ends_with(b"\n") {
                         // Incomplete mid-write line — leave `log_offset` before this line
                         // so the next poll reads it once PoE 2 finishes flushing `\n`.
+                        // If a single corrupted newline-free chunk fills the entire per-poll
+                        // cap (`bytes_read == 0`), advance past it so we never livelock.
+                        if (n as u64) >= remaining && bytes_read == 0 {
+                            self.log_offset = self.log_offset.saturating_add(n as u64);
+                        }
                         break;
                     }
                     self.log_offset = self.log_offset.saturating_add(n as u64);
@@ -307,7 +351,7 @@ impl SessionTracker {
                     } else {
                         now_epoch_secs()
                     };
-                    if let Some(ev) = parse_client_log_line(&line, fallback_ts) {
+                    if let Some(ev) = parse_client_log_line_local(&line, fallback_ts) {
                         self.apply_event(ev);
                         events_processed += 1;
                     }
@@ -319,9 +363,10 @@ impl SessionTracker {
         events_processed
     }
 
-    /// Advances idle state (e.g., finalizing a map that has been paused in Hideout for
-    /// longer than [`PORTAL_RESUME_WINDOW_SECS`]).
+    /// Advances idle state (e.g., clearing stale overnight timers and finalizing a map
+    /// that has been paused in Hideout for longer than [`PORTAL_RESUME_WINDOW_SECS`]).
     pub fn tick(&mut self, now_epoch: u64) {
+        self.clear_stale_live_timers(now_epoch);
         if let Some(paused) = self.paused_map.as_ref()
             && now_epoch.saturating_sub(paused.paused_at_epoch) > PORTAL_RESUME_WINDOW_SECS
             && let Some(finished) = self.paused_map.take()
@@ -332,6 +377,12 @@ impl SessionTracker {
 
     /// Applies a single parsed [`ClientLogEvent`] to the map timer and session stats.
     pub fn apply_event(&mut self, event: ClientLogEvent) {
+        let ev_epoch = match &event {
+            ClientLogEvent::ZoneEntered { epoch_secs, .. }
+            | ClientLogEvent::PlayerDied { epoch_secs, .. }
+            | ClientLogEvent::LevelUp { epoch_secs, .. } => *epoch_secs,
+        };
+        self.clear_stale_live_timers(ev_epoch);
         match event {
             ClientLogEvent::ZoneEntered {
                 epoch_secs,
@@ -598,17 +649,26 @@ impl SessionTracker {
     /// Produces a finite, NaN-free [`MapSessionSnapshot`] at timestamp `now_epoch`.
     pub fn snapshot(&self, now_epoch: u64) -> MapSessionSnapshot {
         let now = now_epoch.max(self.last_event_epoch);
+        let stale_gap = self.last_event_epoch > 0
+            && now.saturating_sub(self.last_event_epoch) > STALE_LIVE_TIMER_SECS;
 
-        let (in_map, active_map_secs, live_map_seg) = match self.active_map.as_ref() {
-            Some(m) => {
-                let seg = now.saturating_sub(m.resumed_epoch);
-                (true, m.accumulated_secs.saturating_add(seg), seg)
+        let (in_map, active_map_secs, live_map_seg) = if stale_gap {
+            (false, 0, 0)
+        } else {
+            match self.active_map.as_ref() {
+                Some(m) => {
+                    let seg = now.saturating_sub(m.resumed_epoch);
+                    (true, m.accumulated_secs.saturating_add(seg), seg)
+                }
+                None => (false, 0, 0),
             }
-            None => (false, 0, 0),
         };
-        let live_hideout_seg = self
-            .hideout_since_epoch
-            .map_or(0, |since| now.saturating_sub(since));
+        let live_hideout_seg = if stale_gap {
+            0
+        } else {
+            self.hideout_since_epoch
+                .map_or(0, |since| now.saturating_sub(since))
+        };
 
         let total_map_secs = self.total_map_secs.saturating_add(live_map_seg);
         let total_hideout_secs = self.total_hideout_secs.saturating_add(live_hideout_seg);
@@ -753,6 +813,7 @@ impl SessionTracker {
         if parsed.completed_maps_total < parsed.completed_maps.len() {
             parsed.completed_maps_total = parsed.completed_maps.len();
         }
+        parsed.clear_stale_live_timers(now_epoch_secs());
         Some(parsed)
     }
 
@@ -762,6 +823,7 @@ impl SessionTracker {
         match Self::load_from_path(&path) {
             Some(mut loaded) => {
                 loaded.set_divine_exalt_rate(divine_exalt_rate);
+                loaded.clear_stale_live_timers(now_epoch_secs());
                 loaded
             }
             None => Self::new(league, divine_exalt_rate),
@@ -804,16 +866,36 @@ pub fn classify_zone(zone: &str) -> ZoneKind {
     ZoneKind::CombatMap
 }
 
-/// Parses a single PoE 2 `Client.txt` line into a [`ClientLogEvent`].
+/// Parses a single PoE 2 `Client.txt` line into a [`ClientLogEvent`] using deterministic
+/// civil UTC timestamp parsing (ideal for pure unit tests and timezone-independent replay).
 ///
 /// Rejects player chat lines (`@From`, `@To`, `#`, `$`, `%`, `&`) so chat messages
 /// containing `"You have entered ..."` or `"has been slain."` can never spoof events.
 pub fn parse_client_log_line(raw_line: &str, fallback_epoch: u64) -> Option<ClientLogEvent> {
+    parse_client_log_line_with_tz(raw_line, fallback_epoch, false)
+}
+
+/// Like [`parse_client_log_line`], converting PoE 2's OS-local wall-clock `Client.txt`
+/// timestamp into UTC Unix seconds so live timers match `SystemTime::now()` in every timezone.
+pub fn parse_client_log_line_local(raw_line: &str, fallback_epoch: u64) -> Option<ClientLogEvent> {
+    parse_client_log_line_with_tz(raw_line, fallback_epoch, true)
+}
+
+fn parse_client_log_line_with_tz(
+    raw_line: &str,
+    fallback_epoch: u64,
+    use_local_tz: bool,
+) -> Option<ClientLogEvent> {
     let line = raw_line.trim_end_matches(['\r', '\n']).trim();
     if line.is_empty() {
         return None;
     }
-    let epoch_secs = parse_poe_log_timestamp(line).unwrap_or(fallback_epoch);
+    let epoch_secs = if use_local_tz {
+        parse_poe_log_timestamp_local(line)
+    } else {
+        parse_poe_log_timestamp(line)
+    }
+    .unwrap_or(fallback_epoch);
 
     let payload = if let Some((_, after_bracket)) = line.split_once("] ") {
         after_bracket.trim_start()
@@ -896,8 +978,7 @@ pub fn parse_client_log_line(raw_line: &str, fallback_epoch: u64) -> Option<Clie
     None
 }
 
-/// Parses a leading `YYYY/MM/DD HH:MM:SS` PoE 2 `Client.txt` timestamp into Unix seconds.
-pub fn parse_poe_log_timestamp(line: &str) -> Option<u64> {
+fn parse_poe_log_civil(line: &str) -> Option<(i64, u32, u32, u64, u64, u64)> {
     let b = line.as_bytes();
     if b.len() < 19 {
         return None;
@@ -922,11 +1003,100 @@ pub fn parse_poe_log_timestamp(line: &str) -> Option<u64> {
         return None;
     }
 
+    Some((year, month, day, hour, min, sec))
+}
+
+/// Parses a leading `YYYY/MM/DD HH:MM:SS` PoE 2 `Client.txt` timestamp into deterministic
+/// civil UTC Unix seconds.
+pub fn parse_poe_log_timestamp(line: &str) -> Option<u64> {
+    let (year, month, day, hour, min, sec) = parse_poe_log_civil(line)?;
     let days = days_from_civil(year, month, day);
     if days < 0 {
         return None;
     }
     Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+/// Parses a leading `YYYY/MM/DD HH:MM:SS` PoE 2 `Client.txt` timestamp written in OS local
+/// wall-clock time into true UTC Unix seconds matching `SystemTime::now()`.
+pub fn parse_poe_log_timestamp_local(line: &str) -> Option<u64> {
+    let (year, month, day, hour, min, sec) = parse_poe_log_civil(line)?;
+    local_civil_to_utc_epoch(year, month, day, hour, min, sec)
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct LibcTm {
+    tm_sec: std::ffi::c_int,
+    tm_min: std::ffi::c_int,
+    tm_hour: std::ffi::c_int,
+    tm_mday: std::ffi::c_int,
+    tm_mon: std::ffi::c_int,
+    tm_year: std::ffi::c_int,
+    tm_wday: std::ffi::c_int,
+    tm_yday: std::ffi::c_int,
+    tm_isdst: std::ffi::c_int,
+    tm_gmtoff: std::ffi::c_long,
+    tm_zone: *const std::ffi::c_char,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn mktime(tm: *mut LibcTm) -> std::ffi::c_long;
+}
+
+/// Converts a local civil wall-clock date/time (`YYYY-MM-DD HH:MM:SS`) into UTC Unix
+/// seconds via POSIX `mktime` (`tm_isdst = -1`, DST-safe across all timezones UTC-12..UTC+14
+/// with zero external crate dependencies), falling back to civil UTC on non-Unix targets.
+pub fn local_civil_to_utc_epoch(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u64,
+    min: u64,
+    sec: u64,
+) -> Option<u64> {
+    if !(1970..=2100).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut tm = LibcTm {
+            tm_sec: sec as std::ffi::c_int,
+            tm_min: min as std::ffi::c_int,
+            tm_hour: hour as std::ffi::c_int,
+            tm_mday: day as std::ffi::c_int,
+            tm_mon: (month - 1) as std::ffi::c_int,
+            tm_year: (year - 1900) as std::ffi::c_int,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: -1,
+            tm_gmtoff: 0,
+            tm_zone: std::ptr::null(),
+        };
+        let t = unsafe { mktime(&mut tm) };
+        if t >= 0 {
+            Some(t as u64)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let days = days_from_civil(year, month, day);
+        if days < 0 {
+            return None;
+        }
+        Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
+    }
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -1379,5 +1549,193 @@ mod tests {
         assert_eq!(finished.zone, "Savannah");
         assert!((finished.loot_ex - 80.0).abs() < 1e-6);
         assert_eq!(finished.drops_count, 1);
+    }
+
+    #[test]
+    fn local_civil_to_utc_epoch_matches_system_clock_and_poll_avoids_tz_skew() {
+        let now = now_epoch_secs();
+        assert!(now > 1_700_000_000);
+
+        // Format `now` in OS local wall-clock time (exactly how PoE 2 writes Client.txt)
+        // and verify `local_civil_to_utc_epoch` + `poll_client_log` roundtrip cleanly to UTC!
+        #[cfg(unix)]
+        let local_stamp = {
+            unsafe extern "C" {
+                fn localtime_r(
+                    timep: *const std::ffi::c_long,
+                    result: *mut LibcTm,
+                ) -> *mut LibcTm;
+            }
+            let raw_t = now as std::ffi::c_long;
+            let mut tm = LibcTm {
+                tm_sec: 0,
+                tm_min: 0,
+                tm_hour: 0,
+                tm_mday: 0,
+                tm_mon: 0,
+                tm_year: 0,
+                tm_wday: 0,
+                tm_yday: 0,
+                tm_isdst: 0,
+                tm_gmtoff: 0,
+                tm_zone: std::ptr::null(),
+            };
+            let ptr = unsafe { localtime_r(&raw_t, &mut tm) };
+            assert!(!ptr.is_null(), "localtime_r must succeed for current epoch");
+            let converted = local_civil_to_utc_epoch(
+                (tm.tm_year + 1900) as i64,
+                (tm.tm_mon + 1) as u32,
+                tm.tm_mday as u32,
+                tm.tm_hour as u64,
+                tm.tm_min as u64,
+                tm.tm_sec as u64,
+            )
+            .expect("local_civil_to_utc_epoch must convert local wall clock");
+            assert_eq!(
+                converted, now,
+                "local wall-clock roundtrip must match exact UTC epoch without timezone skew"
+            );
+            format!(
+                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            )
+        };
+        #[cfg(not(unix))]
+        let local_stamp = {
+            let converted = local_civil_to_utc_epoch(2026, 4, 12, 19, 42, 10).unwrap();
+            assert_eq!(
+                converted,
+                parse_poe_log_timestamp("2026/04/12 19:42:10").unwrap()
+            );
+            "2026/04/12 19:42:10".to_string()
+        };
+
+        let log_path = temp_test_path("local_tz");
+        fs::write(
+            &log_path,
+            format!("{local_stamp} 1 1 [INFO Client 1] : You have entered Blooming Field.\n"),
+        )
+        .unwrap();
+
+        let mut tracker = SessionTracker::new("Conquerors", 100.0);
+        assert_eq!(tracker.poll_client_log(&log_path), 1);
+
+        #[cfg(unix)]
+        {
+            // Snapshot 15s later MUST report exactly 15s elapsed (never +18,000s or frozen 0s!)
+            let snap = tracker.snapshot(now + 15);
+            assert!(snap.in_map);
+            assert_eq!(snap.active_map_secs, 15);
+            assert_eq!(snap.total_map_secs, 15);
+        }
+
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn clear_stale_live_timers_prevents_overnight_idle_poisoning() {
+        let mut t = SessionTracker::new("Conquerors", 100.0);
+        // Complete one 300s map + 60s hideout, then stay in Hideout and close app overnight (20h).
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 1000,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 1060,
+            zone: "Savannah".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        t.record_copied_drop("Divine Orb", "", "", 1, 100.0, 1200);
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 1360,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        t.tick(1500);
+        assert_eq!(t.completed_maps_total, 1);
+        assert_eq!(t.total_map_secs, 300);
+        assert_eq!(t.total_hideout_secs, 60);
+
+        // 20 hours (72,000s) later — snapshot, tick, and reload must NOT add 20h of Hideout!
+        let next_day = 1360 + 72_000;
+        let snap_before_tick = t.snapshot(next_day);
+        assert_eq!(snap_before_tick.total_hideout_secs, 60);
+        assert!(snap_before_tick.maps_per_hour > 5.0);
+        assert!(snap_before_tick.div_per_hour > 5.0);
+        assert!(snap_before_tick.hideout_pct < 25.0);
+
+        t.tick(next_day);
+        assert!(t.hideout_since_epoch.is_none());
+        assert_eq!(t.total_hideout_secs, 60);
+
+        // Also verify stale active_map is cleared without adding overnight duration on load_from_path
+        let mut t_map = SessionTracker::new("Conquerors", 100.0);
+        t_map.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 1000,
+            zone: "Sandspit".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        let path = temp_test_path("overnight_map");
+        t_map.save_to_path(&path).unwrap();
+        let loaded = SessionTracker::load_from_path(&path).unwrap();
+        assert!(
+            loaded.active_map.is_none(),
+            "stale persisted active_map must be cleared on load"
+        );
+        assert!(loaded.hideout_since_epoch.is_none());
+        assert_eq!(loaded.total_map_secs, 0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poll_client_log_bounds_single_line_read_on_huge_newline_free_chunk() {
+        let log_path = temp_test_path("bounded_read");
+        // Write 600 bytes of corrupted newline-free data followed by a newline and a valid line
+        let mut payload = vec![b'X'; 600];
+        payload.push(b'\n');
+        payload.extend_from_slice(
+            b"2026/04/12 10:00:00 1 1 [INFO Client 1] : You have entered Blooming Field.\n",
+        );
+        fs::write(&log_path, &payload).unwrap();
+
+        let mut tracker = SessionTracker::new("Conquerors", 100.0);
+        // Poll 1 with 256-byte cap MUST NOT read more than 256 bytes!
+        assert_eq!(tracker.poll_client_log_with_cap(&log_path, 256), 0);
+        assert_eq!(tracker.log_offset, 256);
+        assert!(tracker.active_zone.is_empty());
+
+        // Subsequent polls drain the corrupted chunk safely and then parse the valid line cleanly!
+        assert_eq!(tracker.poll_client_log_with_cap(&log_path, 256), 0);
+        assert_eq!(tracker.log_offset, 512);
+        assert_eq!(tracker.poll_client_log_with_cap(&log_path, 256), 1);
+        assert_eq!(tracker.active_zone, "Blooming Field");
+
+        // Verify a normal line straddling the cap boundary is NOT skipped or truncated
+        let valid_line =
+            b"2026/04/12 10:01:00 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n";
+        let valid_line2 =
+            b"2026/04/12 10:02:00 1 1 [INFO Client 1] : Hero has been slain.\n";
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(valid_line).unwrap();
+            f.write_all(valid_line2).unwrap();
+        }
+        // Cap fits line 1 (78 bytes) plus only part of line 2 -> reads line 1, preserves line 2 for next poll!
+        assert_eq!(
+            tracker.poll_client_log_with_cap(&log_path, valid_line.len() + 10),
+            1
+        );
+        assert_eq!(tracker.active_zone, "Limestone Hideout");
+        assert_eq!(tracker.total_deaths, 0);
+        assert_eq!(tracker.poll_client_log_with_cap(&log_path, 256), 1);
+        assert_eq!(tracker.total_deaths, 1);
+
+        let _ = fs::remove_file(&log_path);
     }
 }

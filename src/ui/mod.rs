@@ -38,7 +38,7 @@ use crate::ui::scaling::{
     scaled_scroll_max_height,
 };
 use crate::ui::craft_tab::{
-    CraftSubTab, CraftUiState, build_craft_body, compute_expanded_card_width,
+    CraftPoolFilter, CraftSubTab, CraftUiState, build_craft_body, compute_expanded_card_width,
     compute_expanded_scroll_max_height, expanded_chrome_headroom,
 };
 use crate::ui::tabs::{
@@ -118,6 +118,25 @@ pub enum UiAction {
         candidate_raw: String,
         slot: String,
         generation: u64,
+    },
+    SolveCraftPlan {
+        candidate_raw: String,
+        slot: String,
+        targets: Vec<crate::craft::solver::CraftTargetSpec>,
+        mode: crate::craft::solver::SolveMode,
+        budget_ex: Option<f64>,
+        generation: u64,
+    },
+    EvalVirtualBenchPob {
+        virtual_raw: String,
+        slot: String,
+        generation: u64,
+    },
+    OpenCraftBuySearch {
+        item_type: String,
+        base_name: String,
+        min_ilvl: u8,
+        targets: Vec<crate::craft::solver::CraftTargetSpec>,
     },
     UpdateWallet {
         mode: BudgetMode,
@@ -246,6 +265,28 @@ fn error_has_craft_tab(res: &ComparisonResult) -> bool {
         && !crate::maps::is_tablet_or_relic(&res.candidate_raw)
         && !res.candidate_raw.is_empty()
         && !res.item_header.item_class.trim().is_empty()
+}
+
+fn result_supports_drawer(res: &ComparisonResult, has_tablet_relic: bool, drawer: &str) -> bool {
+    let is_waystone = res.waystone.is_some();
+    match drawer {
+        "craft" => {
+            !res.price_only
+                && !is_waystone
+                && !has_tablet_relic
+                && ((res.ok && !res.slots.is_empty()) || error_has_craft_tab(res))
+        }
+        "doctor" | "guide" => {
+            !res.price_only && !is_waystone && !has_tablet_relic && res.ok && !res.slots.is_empty()
+        }
+        "queue" | "price" => {
+            !is_waystone
+                && (res.price_only
+                    || res.price.is_some()
+                    || (!has_tablet_relic && res.ok && !res.slots.is_empty()))
+        }
+        _ => false,
+    }
 }
 
 /// Enforces the invariant that ONLY the active tab's in-place drawer (or the Maps header drawer)
@@ -2683,11 +2724,13 @@ impl OverlayUi {
                 };
                 if has_cur {
                     self.render_selected();
+                    if collapsed {
+                        self.refresh_window_width_only();
+                    }
+                    self.reset_hide_timer();
+                } else {
+                    self.hide();
                 }
-                if collapsed {
-                    self.refresh_window_width_only();
-                }
-                self.reset_hide_timer();
             }
             "maps" => {
                 if let Some(ref mode_s) = st_low {
@@ -2719,36 +2762,52 @@ impl OverlayUi {
                 }
             }
             "craft" => {
-                let (win, has_cur) = {
+                let Some(win) = ({
                     let mut st = self.state.borrow_mut();
-                    let _ = Self::collapse_all_drawers_in_state(&mut st);
-                    st.active_tab = ActiveTab::Craft;
-                    {
-                        let mut cs = st.craft_state.borrow_mut();
-                        cs.expanded = true;
-                        if let Some(ref sub) = st_low {
-                            cs.sub_tab = match sub.as_str() {
-                                "pool" => CraftSubTab::Pool,
-                                "essences" | "essence" => CraftSubTab::Essences,
-                                "wallet" => CraftSubTab::Wallet,
-                                "audit" | "plan" | "bench" => CraftSubTab::Audit,
-                                _ => cs.sub_tab,
-                            };
+                    let supported = st.current_result.as_ref().is_some_and(|r| {
+                        result_supports_drawer(r, st.tablet_relic_for(r).is_some(), "craft")
+                    });
+                    if !supported {
+                        None
+                    } else {
+                        let _ = Self::collapse_all_drawers_in_state(&mut st);
+                        st.active_tab = ActiveTab::Craft;
+                        {
+                            let mut cs = st.craft_state.borrow_mut();
+                            cs.expanded = true;
+                            if let Some(ref sub) = st_low {
+                                match sub.as_str() {
+                                    "plan" | "audit" => cs.sub_tab = CraftSubTab::PlanAndRisk,
+                                    "bench" => cs.sub_tab = CraftSubTab::VirtualBench,
+                                    "pool" => {
+                                        cs.sub_tab = CraftSubTab::PoolAndEssences;
+                                        if cs.pool_filter == CraftPoolFilter::Essences {
+                                            cs.pool_filter = CraftPoolFilter::All;
+                                        }
+                                    }
+                                    "essences" | "essence" => {
+                                        cs.sub_tab = CraftSubTab::PoolAndEssences;
+                                        cs.pool_filter = CraftPoolFilter::Essences;
+                                    }
+                                    "wallet" => cs.sub_tab = CraftSubTab::Wallet,
+                                    _ => {}
+                                }
+                            }
                         }
+                        st.pinned = true;
+                        st.pin_btn.add_css_class("active");
+                        if let Some(id) = st.hide_timer.take() {
+                            id.remove();
+                        }
+                        Self::invalidate_tab_panel(&mut st, 5);
+                        Some(st.win.clone())
                     }
-                    st.pinned = true;
-                    st.pin_btn.add_css_class("active");
-                    if let Some(id) = st.hide_timer.take() {
-                        id.remove();
-                    }
-                    Self::invalidate_tab_panel(&mut st, 5);
-                    (st.win.clone(), st.current_result.is_some())
+                }) else {
+                    return;
                 };
                 self.ensure_craft_report_requested();
                 self.refresh_window_width_only();
-                if has_cur {
-                    self.render_selected();
-                }
+                self.render_selected();
                 if win.is_layer_window() {
                     win.present();
                 } else {
@@ -2756,31 +2815,38 @@ impl OverlayUi {
                 }
             }
             "doctor" | "guide" => {
-                let (win, has_cur, req) = {
+                let Some((win, req)) = ({
                     let mut st = self.state.borrow_mut();
-                    let _ = Self::collapse_all_drawers_in_state(&mut st);
-                    st.active_tab = ActiveTab::Guide;
-                    let g = {
-                        let mut ds = st.build_doctor_state.borrow_mut();
-                        ds.expanded = true;
-                        ds.begin_request_if_needed()
-                    };
-                    st.pinned = true;
-                    st.pin_btn.add_css_class("active");
-                    if let Some(id) = st.hide_timer.take() {
-                        id.remove();
+                    let supported = st.current_result.as_ref().is_some_and(|r| {
+                        result_supports_drawer(r, st.tablet_relic_for(r).is_some(), "doctor")
+                    });
+                    if !supported {
+                        None
+                    } else {
+                        let _ = Self::collapse_all_drawers_in_state(&mut st);
+                        st.active_tab = ActiveTab::Guide;
+                        let g = {
+                            let mut ds = st.build_doctor_state.borrow_mut();
+                            ds.expanded = true;
+                            ds.begin_request_if_needed()
+                        };
+                        st.pinned = true;
+                        st.pin_btn.add_css_class("active");
+                        if let Some(id) = st.hide_timer.take() {
+                            id.remove();
+                        }
+                        Self::invalidate_tab_panel(&mut st, 3);
+                        let req = g.map(|gen_id| (st.action_tx.clone(), gen_id));
+                        Some((st.win.clone(), req))
                     }
-                    Self::invalidate_tab_panel(&mut st, 3);
-                    let req = g.map(|gen_id| (st.action_tx.clone(), gen_id));
-                    (st.win.clone(), st.current_result.is_some(), req)
+                }) else {
+                    return;
                 };
                 if let Some((tx, generation)) = req {
                     let _ = tx.send(UiAction::RequestBuildDoctor { generation });
                 }
                 self.refresh_window_width_only();
-                if has_cur {
-                    self.render_selected();
-                }
+                self.render_selected();
                 if win.is_layer_window() {
                     win.present();
                 } else {
@@ -2788,23 +2854,30 @@ impl OverlayUi {
                 }
             }
             "queue" | "price" => {
-                let (win, has_cur) = {
+                let Some(win) = ({
                     let mut st = self.state.borrow_mut();
-                    let _ = Self::collapse_all_drawers_in_state(&mut st);
-                    st.active_tab = ActiveTab::Price;
-                    st.price_queue_state.borrow_mut().expanded = true;
-                    st.pinned = true;
-                    st.pin_btn.add_css_class("active");
-                    if let Some(id) = st.hide_timer.take() {
-                        id.remove();
+                    let supported = st.current_result.as_ref().is_some_and(|r| {
+                        result_supports_drawer(r, st.tablet_relic_for(r).is_some(), "queue")
+                    });
+                    if !supported {
+                        None
+                    } else {
+                        let _ = Self::collapse_all_drawers_in_state(&mut st);
+                        st.active_tab = ActiveTab::Price;
+                        st.price_queue_state.borrow_mut().expanded = true;
+                        st.pinned = true;
+                        st.pin_btn.add_css_class("active");
+                        if let Some(id) = st.hide_timer.take() {
+                            id.remove();
+                        }
+                        Self::invalidate_tab_panel(&mut st, 4);
+                        Some(st.win.clone())
                     }
-                    Self::invalidate_tab_panel(&mut st, 4);
-                    (st.win.clone(), st.current_result.is_some())
+                }) else {
+                    return;
                 };
                 self.refresh_window_width_only();
-                if has_cur {
-                    self.render_selected();
-                }
+                self.render_selected();
                 if win.is_layer_window() {
                     win.present();
                 } else {
@@ -2835,6 +2908,7 @@ impl OverlayUi {
             let has_item = st.current_result.is_some();
 
             // Hide item-specific mid chrome so Maps & Session has clean, uncrowded height.
+            st.chrome_rendered = false;
             st.title_row.set_visible(false);
             st.props_box.set_visible(false);
             st.sub_lbl.set_visible(false);
@@ -3091,12 +3165,196 @@ impl OverlayUi {
         }
     }
 
+    pub(crate) fn open_craft_subtab_expanded(&self, target: CraftSubTab) {
+        let (has_current, was_maps) = {
+            let mut st = self.state.borrow_mut();
+            let was_maps = st.maps_state.borrow().open;
+            if st.active_tab != ActiveTab::Craft {
+                st.active_tab = ActiveTab::Craft;
+            }
+            if st.build_doctor_state.borrow_mut().collapse() {
+                Self::invalidate_tab_panel(&mut st, 3);
+            }
+            if st.price_queue_state.borrow_mut().collapse() {
+                Self::invalidate_tab_panel(&mut st, 4);
+            }
+            if st.maps_state.borrow_mut().collapse() {
+                Self::clear_maps_panel(&mut st);
+                st.maps_btn.remove_css_class("active");
+            }
+            {
+                let mut cs = st.craft_state.borrow_mut();
+                cs.expanded = true;
+                cs.sub_tab = target;
+            }
+            st.pinned = true;
+            st.pin_btn.add_css_class("active");
+            if let Some(id) = st.hide_timer.take() {
+                id.remove();
+            }
+            Self::invalidate_tab_panel(&mut st, 5);
+            (st.current_result.is_some(), was_maps)
+        };
+        self.ensure_craft_report_requested();
+        self.refresh_window_width_only();
+        if has_current {
+            if was_maps {
+                self.render_selected();
+            } else {
+                self.render_body_only();
+            }
+        }
+    }
+
+    pub(crate) fn request_solve_craft_plan(
+        &self,
+        candidate_raw: String,
+        slot: String,
+        targets: Vec<crate::craft::solver::CraftTargetSpec>,
+        mode: crate::craft::solver::SolveMode,
+        budget_ex: Option<f64>,
+    ) {
+        let (tx, generation) = {
+            let mut st = self.state.borrow_mut();
+            let generation = st.craft_state.borrow_mut().begin_plan_solve();
+            Self::invalidate_tab_panel(&mut st, 5);
+            (st.action_tx.clone(), generation)
+        };
+        let _ = tx.send(UiAction::SolveCraftPlan {
+            candidate_raw,
+            slot,
+            targets,
+            mode,
+            budget_ex,
+            generation,
+        });
+        self.render_body_only();
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_eval_virtual_bench_pob(&self, virtual_raw: String, slot: String) {
+        let (tx, generation) = {
+            let mut st = self.state.borrow_mut();
+            let generation = st.craft_state.borrow_mut().begin_bench_pob_eval();
+            Self::invalidate_tab_panel(&mut st, 5);
+            (st.action_tx.clone(), generation)
+        };
+        let _ = tx.send(UiAction::EvalVirtualBenchPob {
+            virtual_raw,
+            slot,
+            generation,
+        });
+        self.render_body_only();
+        self.reset_hide_timer();
+    }
+
+    pub(crate) fn request_open_craft_buy_search(
+        &self,
+        item_type: String,
+        base_name: String,
+        min_ilvl: u8,
+        targets: Vec<crate::craft::solver::CraftTargetSpec>,
+    ) {
+        let tx = self.state.borrow().action_tx.clone();
+        let _ = tx.send(UiAction::OpenCraftBuySearch {
+            item_type,
+            base_name,
+            min_ilvl,
+            targets,
+        });
+        self.reset_hide_timer();
+    }
+
+    pub fn show_craft_plan_ready(
+        &self,
+        candidate_raw: String,
+        generation: u64,
+        plan: crate::craft::CraftPlanReport,
+    ) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let matches_current = st
+                .current_result
+                .as_ref()
+                .is_some_and(|r| !candidate_raw.is_empty() && r.candidate_raw == candidate_raw);
+            if !matches_current {
+                false
+            } else {
+                let accepted = st
+                    .craft_state
+                    .borrow_mut()
+                    .apply_plan_ready(candidate_raw, generation, plan);
+                if accepted {
+                    Self::invalidate_tab_panel(&mut st, 5);
+                    st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+                } else {
+                    false
+                }
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
+        }
+    }
+
+    pub fn show_craft_plan_error(&self, generation: u64, message: String) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let accepted = st
+                .craft_state
+                .borrow_mut()
+                .apply_plan_error(generation, message);
+            if accepted {
+                Self::invalidate_tab_panel(&mut st, 5);
+                st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+            } else {
+                false
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
+        }
+    }
+
+    pub fn show_bench_pob_delta(
+        &self,
+        generation: u64,
+        dps_pct: f64,
+        ehp_pct: f64,
+        max_hit_delta: f64,
+        summary: String,
+    ) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let accepted = st.craft_state.borrow_mut().apply_bench_pob_delta(
+                generation,
+                dps_pct,
+                ehp_pct,
+                max_hit_delta,
+                summary,
+            );
+            if accepted {
+                Self::invalidate_tab_panel(&mut st, 5);
+                st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+            } else {
+                false
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn show_craft_report(
         &self,
         candidate_raw: String,
         slot: String,
         generation: u64,
         report: crate::craft::DeterministicCraftReport,
+        pool: Option<std::sync::Arc<crate::craft::CraftPool>>,
+        weights: Option<std::sync::Arc<crate::craft::WeightTable>>,
+        economy: Option<std::sync::Arc<crate::price::economy::EconomySnapshot>>,
     ) {
         let should_rerender = {
             let mut st = self.state.borrow_mut();
@@ -3116,9 +3374,19 @@ impl OverlayUi {
                     cs.loading_raw = None;
                     cs.loading_slot = None;
                 }
+                if pool.is_some() {
+                    cs.pool = pool;
+                }
+                if weights.is_some() {
+                    cs.weights = weights;
+                }
+                if economy.is_some() {
+                    cs.economy = economy;
+                }
                 if !matches_current || active_slot != slot {
                     false
                 } else {
+                    cs.update_pinned_plan_diff(&candidate_raw, &report);
                     cs.report = Some((candidate_raw, Rc::new(report)));
                     cs.report_slot = Some(slot);
                     let viewing_wallet = st.active_tab == ActiveTab::Craft
@@ -3441,7 +3709,7 @@ impl OverlayUi {
                                 id.remove();
                             }
                             st.hovered = false;
-                            st.hidden_by_focus_loss = st.pinned;
+                            st.hidden_by_focus_loss = st.pinned && st.current_result.is_some();
                             let _ = Self::collapse_all_drawers_in_state(&mut st);
                             Action::Hide {
                                 win: st.win.clone(),
@@ -3453,8 +3721,9 @@ impl OverlayUi {
                             id.remove();
                         }
                         st.hovered = false;
-                        // Restore automatically when returning to PoE 2 ONLY if the user pinned the HUD.
-                        st.hidden_by_focus_loss = st.pinned;
+                        // Restore automatically when returning to PoE 2 ONLY if the user pinned
+                        // an active item HUD (never restore an empty window after Maps collapses).
+                        st.hidden_by_focus_loss = st.pinned && st.current_result.is_some();
                         let _ = Self::collapse_all_drawers_in_state(&mut st);
                         Action::Hide {
                             win: st.win.clone(),
@@ -3513,7 +3782,8 @@ impl OverlayUi {
                                         hid.remove();
                                     }
                                     st.hovered = false;
-                                    st.hidden_by_focus_loss = st.pinned;
+                                    st.hidden_by_focus_loss =
+                                        st.pinned && st.current_result.is_some();
                                     let _ = Self::collapse_all_drawers_in_state(&mut st);
                                     Some((st.win.clone(), st.tips.clone()))
                                 } else {
@@ -3548,13 +3818,29 @@ impl OverlayUi {
                 crate::trim_process_heap();
             }
             Action::Restore { win } => {
-                let need_rebuild = self.state.try_borrow().is_ok_and(|st| {
-                    matches!(
-                        st.active_tab,
-                        ActiveTab::Craft | ActiveTab::Guide | ActiveTab::Price
-                    ) && st.tab_panels[tab_index(st.active_tab)].is_none()
-                });
-                if need_rebuild {
+                let (has_current, need_full, need_body) = self
+                    .state
+                    .try_borrow()
+                    .map(|st| {
+                        let has_cur = st.current_result.is_some();
+                        let need_full =
+                            has_cur && (!st.chrome_rendered || !st.title_row.is_visible());
+                        let need_body = has_cur
+                            && !need_full
+                            && matches!(
+                                st.active_tab,
+                                ActiveTab::Craft | ActiveTab::Guide | ActiveTab::Price
+                            )
+                            && st.tab_panels[tab_index(st.active_tab)].is_none();
+                        (has_cur, need_full, need_body)
+                    })
+                    .unwrap_or((false, false, false));
+                if !has_current {
+                    return;
+                }
+                if need_full {
+                    self.render_selected();
+                } else if need_body {
                     self.render_body_only();
                 }
                 if win.is_layer_window() {
@@ -3660,7 +3946,7 @@ impl OverlayUi {
     }
 
     pub fn toggle_compact(&self) {
-        let collapsed = {
+        let (collapsed, has_current) = {
             let mut st = self.state.borrow_mut();
             if !st.win.is_visible() {
                 return;
@@ -3668,12 +3954,18 @@ impl OverlayUi {
             st.compact = !st.compact;
             st.compact_btn
                 .set_label(if st.compact { "⊞" } else { "⊟" });
-            if st.compact {
+            let maps_open = st.maps_state.borrow().open;
+            let collapsed = if st.compact || maps_open {
                 Self::collapse_all_drawers_in_state(&mut st)
             } else {
                 false
-            }
+            };
+            (collapsed, st.current_result.is_some())
         };
+        if !has_current {
+            self.hide();
+            return;
+        }
         self.render_selected();
         if collapsed {
             self.refresh_window_width_only();
@@ -3865,6 +4157,8 @@ impl OverlayUi {
                         Self::collapse_non_active_drawers_in_state(&mut st)
                     };
                     *st.price_draft.borrow_mut() = None;
+                    st.craft_state.borrow_mut().reset_pool_search();
+                    Self::invalidate_tab_panel(&mut st, 5);
                     st.history_index = target;
                     st.selected_slot = rc.best_slot_index;
                     st.current_result = Some(rc);
@@ -4058,8 +4352,9 @@ impl OverlayUi {
     }
 
     pub(crate) fn open_price_tab_pinned(&self) {
-        let (should_rerender, collapsed) = {
+        let (should_rerender, collapsed, was_maps) = {
             let mut st = self.state.borrow_mut();
+            let was_maps = st.maps_state.borrow().open;
             st.pinned = true;
             st.pin_btn.add_css_class("active");
             if let Some(id) = st.hide_timer.take() {
@@ -4067,10 +4362,14 @@ impl OverlayUi {
             }
             let collapsed = Self::collapse_all_drawers_in_state(&mut st);
             st.active_tab = ActiveTab::Price;
-            (st.current_result.is_some(), collapsed)
+            (st.current_result.is_some(), collapsed, was_maps)
         };
         if should_rerender {
-            self.render_body_only();
+            if was_maps {
+                self.render_selected();
+            } else {
+                self.render_body_only();
+            }
         }
         if collapsed {
             self.refresh_window_width_only();
@@ -5346,7 +5645,7 @@ impl OverlayUi {
             let Ok(st) = self.state.try_borrow() else {
                 return;
             };
-            if st.current_result.is_none() {
+            if st.maps_state.borrow().open || st.current_result.is_none() {
                 return;
             }
             (st.tips.clone(), st.chrome_rendered)
@@ -5758,16 +6057,25 @@ impl OverlayUi {
     fn render_selected(&self) {
         // Hide any open tooltip stack BEFORE acquiring `self.state.borrow_mut()` so unmapping
         // child widgets / hover callbacks can never re-entrantly panic on RefCell::borrow_mut().
-        let tips_pre_hide = {
+        let (tips_pre_hide, maps_open) = {
             let Ok(st) = self.state.try_borrow() else {
                 return;
             };
-            if st.current_result.is_none() {
+            if st.maps_state.borrow().open {
+                (None, true)
+            } else if st.current_result.is_none() {
                 return;
+            } else {
+                (Some(st.tips.clone()), false)
             }
-            st.tips.clone()
         };
-        tips_pre_hide.hide_all();
+        if maps_open {
+            self.render_maps_drawer_view();
+            return;
+        }
+        if let Some(tips) = tips_pre_hide {
+            tips.hide_all();
+        }
 
         let (
             res,
@@ -7511,5 +7819,44 @@ Item Level: 82
         assert_eq!(finalized.len(), 1);
         assert!(finalized[0].1.ange_safety.is_some());
         assert!(finalized[0].1.ange_safety.as_ref().unwrap().is_meta_sleeper);
+    }
+
+    #[test]
+    fn result_supports_drawer_gates_waystone_price_only_and_tablet_items() {
+        let gear = ComparisonResult {
+            ok: true,
+            slots: vec![crate::types::SlotEvaluation::default()],
+            ..Default::default()
+        };
+        assert!(result_supports_drawer(&gear, false, "craft"));
+        assert!(result_supports_drawer(&gear, false, "doctor"));
+        assert!(result_supports_drawer(&gear, false, "queue"));
+
+        let price_only = ComparisonResult {
+            ok: true,
+            price_only: true,
+            price: Some(PriceEstimate::default()),
+            ..Default::default()
+        };
+        assert!(!result_supports_drawer(&price_only, false, "craft"));
+        assert!(!result_supports_drawer(&price_only, false, "doctor"));
+        assert!(result_supports_drawer(&price_only, false, "queue"));
+
+        let waystone = ComparisonResult {
+            ok: true,
+            waystone: Some(crate::types::WaystoneReport::default()),
+            ..Default::default()
+        };
+        assert!(!result_supports_drawer(&waystone, false, "craft"));
+        assert!(!result_supports_drawer(&waystone, false, "doctor"));
+        assert!(!result_supports_drawer(&waystone, false, "queue"));
+
+        let tablet_unpriced = ComparisonResult {
+            ok: true,
+            ..Default::default()
+        };
+        assert!(!result_supports_drawer(&tablet_unpriced, true, "craft"));
+        assert!(!result_supports_drawer(&tablet_unpriced, true, "doctor"));
+        assert!(!result_supports_drawer(&tablet_unpriced, true, "queue"));
     }
 }

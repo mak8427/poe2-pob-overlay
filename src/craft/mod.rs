@@ -12,6 +12,8 @@ pub mod base_eval;
 pub mod data;
 pub mod item_state;
 pub mod rules;
+pub mod sim;
+pub mod solver;
 pub mod wallet;
 pub mod weights;
 
@@ -44,6 +46,19 @@ pub use rules::{
     filter_homogenising_pool, filter_mods_with_floor_and_retention, mod_matches_abyssal_lord,
     orb_level_floor, unveil_3_without_replacement_prob, validate_action,
     validate_essence_with_pool,
+};
+pub use sim::{
+    CraftDatabase, McVerificationReport, SplitMix64, VirtualBenchLogEntry, VirtualBenchSnapshot,
+    VirtualBenchState, VirtualBenchStepResult, evaluate_mc_gap_warning, render_mod_stats_at_roll,
+    verify_policy_mc,
+};
+pub use solver::{
+    CraftAbstractState, CraftPlanAction, CraftPlanReport, CraftProgressDiff, CraftProgressOutcome,
+    CraftRecipeStep, CraftSolverConfig, CraftTargetSpec, CraftVsBuyVerdict, MAX_TARGETS, SolveMode,
+    SolvedCraftPolicy, action_cost_ex, build_craft_target_trade_query, concrete_mod_matches_target,
+    diff_craft_progress, evaluate_craft_vs_buy, extract_plan_report, solve_and_verify_plan,
+    solve_budget_survival, solve_craft_policy, solve_min_ev, solve_ssf_lagrangian,
+    solver_price_material_ex,
 };
 pub use wallet::{
     BudgetMode, WalletState, WalletSyncProvider, WalletValuationMode, canonicalize_currency_name,
@@ -121,7 +136,7 @@ pub struct DeterministicCraftReport {
 #[derive(Debug, Clone, Default)]
 pub struct CraftService {
     pool: Option<Arc<CraftPool>>,
-    weights: Option<WeightTable>,
+    weights: Option<Arc<WeightTable>>,
     pub rules_config: RulesConfig,
 }
 
@@ -159,15 +174,24 @@ impl CraftService {
 
     /// Lazily loads built-in clean-room weights + optional user override JSON from disk.
     pub fn ensure_weights_loaded(&mut self) -> &WeightTable {
-        self.weights.get_or_insert_with(WeightTable::load_default)
+        self.weights
+            .get_or_insert_with(|| Arc::new(WeightTable::load_default()))
+    }
+
+    /// Returns a cheap cloned `Arc<WeightTable>` after ensuring weights are loaded.
+    pub fn ensure_weights_arc(&mut self) -> Arc<WeightTable> {
+        Arc::clone(
+            self.weights
+                .get_or_insert_with(|| Arc::new(WeightTable::load_default())),
+        )
     }
 
     pub fn set_weights(&mut self, weights: WeightTable) {
-        self.weights = Some(weights);
+        self.weights = Some(Arc::new(weights));
     }
 
     pub fn weights(&self) -> Option<&WeightTable> {
-        self.weights.as_ref()
+        self.weights.as_deref()
     }
 
     /// Instant (`< 0.5 ms`) base & iLvl breakpoint hint for Summary / Craft badges.
@@ -226,7 +250,7 @@ impl CraftService {
             if let Some(p) = pool_ref {
                 let wt = self
                     .weights
-                    .as_ref()
+                    .as_deref()
                     .unwrap_or_else(|| BUILTIN_WEIGHTS_CACHE.get_or_init(WeightTable::builtin_clean_room));
                 let default_wallet = WalletState::default();
                 let active_wallet = wallet.unwrap_or(&default_wallet);

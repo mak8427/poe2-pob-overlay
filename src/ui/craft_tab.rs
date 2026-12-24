@@ -1,41 +1,59 @@
-//! Native in-game GTK4 `⚒ Craft` inspector & in-place expandable Craft Bench.
+//! Native in-game GTK4 `⚒ Craft` inspector & 4-tab in-place expandable Craft Bench.
 //!
 //! Operates in two modes inside the same Wayland `Layer::Overlay` HUD window:
-//! 1. **Compact (`510px`, `KeyboardMode::None`)**: instant status strip, destructive safety
-//!    guards, deterministic Whittling & Fracturing Orb odds, PoB 2 Leave-One-Mod-Out risk
-//!    ladder (Cheapest → Costliest to lose), ranked Top 3 Next Moves, 4-point Pre-Lock guard,
-//!    and top Essences.
-//! 2. **Expanded Craft Bench (`~840px × 68%h`, auto-pinned)**: 4 sub-tabs — Mod Pool Explorer
-//!    with filter pills & live search (`KeyboardMode::OnDemand` ONLY when focused on Pool),
-//!    Essences & Guarantees, 2-column Full Risk & Next-Move Audit, and 2-Tier Crafting Wallet.
+//! 1. **Compact (`510px`, `KeyboardMode::None`)**: de-boxed quiet status bar, conditional safety
+//!    warnings & pinned plan tracker, combined 2-column Whittling | Fracture hairline strip,
+//!    deduplicated Top 3 Next Moves, clean fixed-column Mod Risk Ladder (`Safest → Costliest`),
+//!    conditional full-item Pre-Vaal warning, and a quiet Craft Bench footer caption.
+//! 2. **Expanded Craft Bench (`~840px × ~68%h`, auto-pinned, unified `.drawer-topbar`)**:
+//!    4 cohesive workflow tabs with underline `.craft-subtab` navigation:
+//!    - `1. Plan & Risk` (default 58/42 split, `KeyboardMode::None`): target mod selector,
+//!      Min-EV / Max Budget % / SSF MDP solver, Craft-vs-Buy + Trade2 `Buy Similar ↗`,
+//!      Cairo 10k concrete MC percentile bar, branching step recipe + full right-column audit.
+//!    - `2. Virtual Bench` (46/54 split, `KeyboardMode::None`): interactive PoE 2 1.0 orb/omen
+//!      sandbox, What-If roll/mod editor, 50-step Undo/Reset, live PoB 2 `% DPS / % EHP / Max Hit`
+//!      diff, and newest-first Bench Log.
+//!    - `3. Pool & Essences` (100% width, `KeyboardMode::OnDemand` for search `Entry`):
+//!      fixed-width tabular mod pool + Essences view with 1-click `[+Plan]` and `[+Sim]`.
+//!    - `4. Wallet` (38/62 split, `KeyboardMode::None`): Policy & Budget controls + stash stacks
+//!      with `Need ~N` badges from the active craft plan.
 
 use crate::craft::{
-    AffixSlot, BudgetMode, DeterministicCraftReport, EssenceGuaranteeView, EssenceTier,
-    ModPoolKind, NextMoveRecommendation, PoolEntryView, PreLockCheckItem, ResolvedCraftMod,
-    SafetySeverity, SafetyWarning, WalletState, WalletValuationMode, WeightProvenance,
-    WhittlingAssessment,
+    AbyssalBoneTier, AffixSlot, BudgetMode, CraftItemState, CraftPlanAction, CraftPlanReport,
+    CraftPool, CraftProgressDiff, CraftProgressOutcome, CraftRecipeStep, CraftTargetSpec,
+    CraftVsBuyVerdict, DeterministicCraftReport, EssenceGuaranteeView, EssenceTier, ItemRarity,
+    McVerificationReport, ModPoolKind, NextMoveRecommendation, PoolEntryView, PreLockCheckItem,
+    ResolvedCraftMod, SafetySeverity, SafetyWarning, SolveMode, VirtualBenchLogEntry,
+    VirtualBenchState, WalletState, WalletValuationMode, WeightProvenance, WeightTable,
+    WhittlingAssessment, canonicalize_currency_name, diff_craft_progress, evaluate_fracturing_orb,
 };
+use crate::price::economy::EconomySnapshot;
 use crate::types::{ComparisonResult, ModRemovalDelta};
 use crate::ui::OverlayUi;
-use crate::ui::format::{clear_box, fmt_num, fmt_pct, format_price_ex, rule};
+use crate::ui::format::{clear_box, fmt_diff, fmt_num, fmt_pct, format_price_ex, rule};
 use crate::ui::scaling::{MonitorMetrics, scale_px};
 use crate::ui::tabs::{build_base_hint_strip, should_show_base_craft_hint};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_base_craft_hint, explain_craft_expand_button, explain_essence_guarantee,
+    RichTooltip, explain_base_craft_hint, explain_compact_plan_tracker, explain_craft_expand_button,
+    explain_craft_mc_bar, explain_craft_recipe_step, explain_craft_solve_mode,
+    explain_craft_target_chip, explain_craft_vs_buy, explain_essence_guarantee,
     explain_fracture_odds, explain_mod_risk_row, explain_next_craft_move, explain_pool_entry,
-    explain_pre_lock_item, explain_safety_warning, explain_wallet_mode, explain_whittling_target,
+    explain_pre_lock_item, explain_safety_warning, explain_virtual_bench_omen,
+    explain_virtual_bench_orb, explain_wallet_mode, explain_whittling_target,
 };
+use gtk4::cairo;
 use gtk4::glib;
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Entry, EventControllerFocus, FlowBox, Label, Orientation,
-    PolicyType, ScrolledWindow, SelectionMode,
+    Align, Box as GtkBox, Button, DrawingArea, Entry, EventControllerFocus, FlowBox, Grid, Label,
+    Orientation, PolicyType, ScrolledWindow, SelectionMode,
 };
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Cap rendered pool rows so GTK4 layout & paint stays `< 5 ms` even on huge weapon pools.
 const MAX_POOL_ROWS: usize = 120;
@@ -43,9 +61,9 @@ const MAX_POOL_ROWS: usize = 120;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CraftSubTab {
     #[default]
-    Pool,
-    Essences,
-    Audit,
+    PlanAndRisk,
+    VirtualBench,
+    PoolAndEssences,
     Wallet,
 }
 
@@ -57,6 +75,40 @@ pub(crate) enum CraftPoolFilter {
     Suffix,
     Bloodmarked,
     Desecrated,
+    Essences,
+}
+
+/// Active Omen toggles on the interactive Virtual Crafting Bench.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VirtualBenchOmens {
+    pub whittling: bool,
+    pub sinistral: bool,
+    pub dextral: bool,
+    pub greater_ex: bool,
+    pub crystallisation: bool,
+    pub abyssal_echoes: bool,
+}
+
+/// Live PoB 2 comparison delta returned asynchronously for the Virtual Crafting Bench item.
+#[derive(Debug, Clone)]
+pub(crate) struct BenchPobDelta {
+    pub dps_pct: f64,
+    pub ehp_pct: f64,
+    pub max_hit_delta: f64,
+    pub summary: String,
+}
+
+/// Pinned MDP Craft Plan preserved across `Ctrl+C` copies on the same base so Compact Craft
+/// tracks mid-craft Hit / Miss / Bricked progress automatically via `diff_craft_progress`.
+#[derive(Debug, Clone)]
+pub(crate) struct PinnedCraftPlan {
+    pub base_name: String,
+    pub item_type: String,
+    pub item_raw: String,
+    pub item_state: CraftItemState,
+    pub targets: Vec<CraftTargetSpec>,
+    pub plan: Rc<CraftPlanReport>,
+    pub last_diff: Option<CraftProgressDiff>,
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +125,30 @@ pub(crate) struct CraftUiState {
     pub report: Option<(String, Rc<DeterministicCraftReport>)>,
     /// Slot name the cached `report` had its PoB 2 mod-removal deltas computed against.
     pub report_slot: Option<String>,
+    /// Shared immutable CraftPool + WeightTable + cached EconomySnapshot for Virtual Bench actions.
+    pub pool: Option<Arc<CraftPool>>,
+    pub weights: Option<Arc<WeightTable>>,
+    pub economy: Option<Arc<EconomySnapshot>>,
+
+    // ── Plan & Risk (MDP + 10k MC) state ──
+    pub selected_targets: Vec<CraftTargetSpec>,
+    pub targets_seeded_for_raw: Option<String>,
+    pub solve_mode: SolveMode,
+    pub plan_loading: bool,
+    pub plan_generation: u64,
+    pub plan_report: Option<(String, Rc<CraftPlanReport>)>,
+    pub plan_error: Option<String>,
+    pub last_pinned_plan: Option<PinnedCraftPlan>,
+
+    // ── Virtual Crafting Bench state ──
+    pub bench: Option<VirtualBenchState>,
+    pub bench_for_raw: Option<String>,
+    pub bench_omens: VirtualBenchOmens,
+    pub bench_picker_open: bool,
+    pub bench_status: Option<(String, bool)>,
+    pub bench_pob_loading: bool,
+    pub bench_pob_gen: u64,
+    pub bench_pob_delta: Option<BenchPobDelta>,
 }
 
 impl CraftUiState {
@@ -103,12 +179,29 @@ impl CraftUiState {
             && self.loading_slot.as_deref().unwrap_or("") == slot
     }
 
+    pub(crate) fn plan_report_for(&self, candidate_raw: &str) -> Option<Rc<CraftPlanReport>> {
+        if candidate_raw.is_empty() {
+            return None;
+        }
+        self.plan_report
+            .as_ref()
+            .filter(|(raw, _)| raw == candidate_raw)
+            .map(|(_, plan)| Rc::clone(plan))
+    }
+
     pub(crate) fn invalidate_report(&mut self) {
         self.requested_generation = crate::next_craft_generation();
+        self.plan_generation = crate::next_craft_plan_generation();
+        self.bench_pob_gen = crate::next_bench_pob_generation();
         self.report = None;
         self.report_slot = None;
         self.loading_raw = None;
         self.loading_slot = None;
+        self.plan_loading = false;
+        self.plan_report = None;
+        self.plan_error = None;
+        self.bench_pob_loading = false;
+        self.bench_pob_delta = None;
     }
 
     /// Bumps generation to trigger a silent background craft re-analysis (e.g. after a wallet edit)
@@ -134,11 +227,223 @@ impl CraftUiState {
         }
     }
 
-    /// Resets Mod Pool filter & search text when inspecting a different item.
+    /// Resets item-specific transient state (pool search, current plan, virtual bench) when
+    /// inspecting a different item, while keeping `last_pinned_plan` alive for auto-diff tracking.
     pub(crate) fn reset_pool_search(&mut self) {
         self.search_query.clear();
         self.pool_filter = CraftPoolFilter::All;
+        self.plan_generation = crate::next_craft_plan_generation();
+        self.plan_loading = false;
+        self.plan_report = None;
+        self.plan_error = None;
+        self.targets_seeded_for_raw = None;
+        self.bench = None;
+        self.bench_for_raw = None;
+        self.bench_picker_open = false;
+        self.bench_status = None;
+        self.bench_pob_gen = crate::next_bench_pob_generation();
+        self.bench_pob_loading = false;
+        self.bench_pob_delta = None;
     }
+
+    /// Updates `last_pinned_plan` mid-craft progress diff when a newly copied item matches the
+    /// pinned plan's base name. Ignores Unique items and unrelated locked/corrupted drops that
+    /// share zero explicit mod lines or groups with the pinned craft item.
+    pub(crate) fn update_pinned_plan_diff(
+        &mut self,
+        candidate_raw: &str,
+        report: &DeterministicCraftReport,
+    ) {
+        let Some(ref mut pinned) = self.last_pinned_plan else {
+            return;
+        };
+        if pinned.item_raw == candidate_raw {
+            return;
+        }
+        let curr = &report.item;
+        if curr.rarity == ItemRarity::Unique {
+            return;
+        }
+        if !pinned.base_name.eq_ignore_ascii_case(&curr.base_name)
+            || !pinned.item_type.eq_ignore_ascii_case(&curr.item_type)
+        {
+            return;
+        }
+        if !curr.is_craftable() && !pinned.item_state.explicit_mods.is_empty() {
+            let shares_any_mod = curr.explicit_mods.iter().any(|cm| {
+                pinned.item_state.explicit_mods.iter().any(|pm| {
+                    (!cm.line.trim().is_empty() && cm.line.eq_ignore_ascii_case(&pm.line))
+                        || (!cm.group.is_empty() && cm.group.eq_ignore_ascii_case(&pm.group))
+                })
+            });
+            if !shares_any_mod {
+                return;
+            }
+        }
+        let diff = diff_craft_progress(
+            &pinned.item_state,
+            curr,
+            &pinned.plan,
+            &pinned.targets,
+        );
+        pinned.last_diff = Some(diff);
+        pinned.item_raw = candidate_raw.to_string();
+        pinned.item_state = curr.clone();
+    }
+
+    /// Ensures `selected_targets` are seeded for `candidate_raw` on first load.
+    pub(crate) fn ensure_targets_seeded(
+        &mut self,
+        candidate_raw: &str,
+        report: &DeterministicCraftReport,
+    ) {
+        if self.targets_seeded_for_raw.as_deref() == Some(candidate_raw) {
+            return;
+        }
+        // If we have a pinned plan for this exact base, inherit its targets!
+        if let Some(ref pinned) = self.last_pinned_plan
+            && pinned.base_name.eq_ignore_ascii_case(&report.item.base_name)
+            && !pinned.targets.is_empty()
+        {
+            self.selected_targets = pinned.targets.clone();
+            self.targets_seeded_for_raw = Some(candidate_raw.to_string());
+            return;
+        }
+        self.selected_targets = seed_default_targets(report);
+        self.targets_seeded_for_raw = Some(candidate_raw.to_string());
+    }
+
+    /// Ensures `VirtualBenchState` is initialized for `candidate_raw`.
+    pub(crate) fn ensure_bench_initialized(
+        &mut self,
+        candidate_raw: &str,
+        report: &DeterministicCraftReport,
+    ) {
+        if self.bench_for_raw.as_deref() == Some(candidate_raw) && self.bench.is_some() {
+            return;
+        }
+        let seed = stable_seed_from_str(candidate_raw) ^ 0x51A7_BEEF_1337;
+        self.bench = Some(VirtualBenchState::from_item(report.item.clone(), seed));
+        self.bench_for_raw = Some(candidate_raw.to_string());
+        self.bench_status = None;
+        self.bench_pob_loading = false;
+        self.bench_pob_delta = None;
+    }
+
+    /// Adds a target mod to `selected_targets` (up to `MAX_TARGETS = 4`, deduped by group+slot).
+    /// Returns `Ok(true)` if added, `Ok(false)` if already present, or `Err` if cap reached.
+    pub(crate) fn add_plan_target(&mut self, spec: CraftTargetSpec) -> Result<bool, String> {
+        if self.selected_targets.iter().any(|t| {
+            t.group.eq_ignore_ascii_case(&spec.group) && t.affix_type == spec.affix_type
+        }) {
+            return Ok(false);
+        }
+        if self.selected_targets.len() >= crate::craft::MAX_TARGETS {
+            return Err(format!(
+                "Maximum {} target mods per plan — remove one first.",
+                crate::craft::MAX_TARGETS
+            ));
+        }
+        self.selected_targets.push(spec);
+        self.plan_report = None;
+        self.plan_error = None;
+        Ok(true)
+    }
+
+    pub(crate) fn remove_plan_target(&mut self, idx: usize) {
+        if idx < self.selected_targets.len() {
+            self.selected_targets.remove(idx);
+            self.plan_report = None;
+            self.plan_error = None;
+        }
+    }
+
+    pub(crate) fn cycle_plan_target_tier(
+        &mut self,
+        idx: usize,
+        report: &DeterministicCraftReport,
+    ) {
+        let Some(spec) = self.selected_targets.get_mut(idx) else {
+            return;
+        };
+        spec.min_tier = match spec.min_tier {
+            1 => 2,
+            2 => 3,
+            _ => 1,
+        };
+        spec.min_ilvl = resolve_target_min_ilvl(report, &spec.group, spec.affix_type, spec.min_tier);
+        self.plan_report = None;
+        self.plan_error = None;
+    }
+
+    pub(crate) fn begin_plan_solve(&mut self) -> u64 {
+        let generation = crate::next_craft_plan_generation();
+        self.plan_generation = generation;
+        self.plan_loading = true;
+        self.plan_error = None;
+        generation
+    }
+
+    pub(crate) fn apply_plan_ready(
+        &mut self,
+        candidate_raw: String,
+        generation: u64,
+        plan: CraftPlanReport,
+    ) -> bool {
+        if generation != self.plan_generation || candidate_raw.is_empty() {
+            return false;
+        }
+        self.plan_loading = false;
+        self.plan_error = None;
+        self.plan_report = Some((candidate_raw, Rc::new(plan)));
+        true
+    }
+
+    pub(crate) fn apply_plan_error(&mut self, generation: u64, message: String) -> bool {
+        if generation != 0 && generation != self.plan_generation {
+            return false;
+        }
+        self.plan_loading = false;
+        self.plan_error = Some(message);
+        true
+    }
+
+    pub(crate) fn begin_bench_pob_eval(&mut self) -> u64 {
+        let generation = crate::next_bench_pob_generation();
+        self.bench_pob_gen = generation;
+        self.bench_pob_loading = true;
+        generation
+    }
+
+    pub(crate) fn apply_bench_pob_delta(
+        &mut self,
+        generation: u64,
+        dps_pct: f64,
+        ehp_pct: f64,
+        max_hit_delta: f64,
+        summary: String,
+    ) -> bool {
+        if generation != self.bench_pob_gen {
+            return false;
+        }
+        self.bench_pob_loading = false;
+        self.bench_pob_delta = Some(BenchPobDelta {
+            dps_pct,
+            ehp_pct,
+            max_hit_delta,
+            summary,
+        });
+        true
+    }
+}
+
+fn stable_seed_from_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 0x9E37_79B9_7F4A_7C15 } else { h }
 }
 
 /// Wraps Craft tab content in a vertical `ScrolledWindow` that never propagates horizontal
@@ -197,14 +502,14 @@ pub(crate) fn compute_expanded_scroll_max_height(
 }
 
 /// Strict gating for Wayland `KeyboardMode::OnDemand`: ONLY `true` when the Craft Bench is
-/// expanded with a loaded report AND on the `Pool` sub-tab (where the search `Entry` lives).
-/// Compact mode (`!expanded`) ALWAYS returns `false` -> `KeyboardMode::None`.
+/// expanded with a loaded report AND on the `PoolAndEssences` sub-tab (where the search `Entry` lives).
+/// Compact mode (`!expanded`), `PlanAndRisk`, `VirtualBench`, and `Wallet` ALWAYS return `false`.
 pub(crate) fn craft_has_editable_entries(
     expanded: bool,
     sub_tab: CraftSubTab,
     has_report: bool,
 ) -> bool {
-    has_report && expanded && sub_tab == CraftSubTab::Pool
+    has_report && expanded && sub_tab == CraftSubTab::PoolAndEssences
 }
 
 /// Pure, sortable risk entry combining a `ResolvedCraftMod` with its PoB 2 Leave-One-Mod-Out delta.
@@ -228,6 +533,7 @@ pub(crate) struct RankedModRisk {
     pub loss_score: f64,
     pub role_label: &'static str,
     pub role_css: &'static str,
+    pub row_risk_css: &'static str,
 }
 
 #[inline]
@@ -235,9 +541,10 @@ fn sanitize_f64(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-/// Sorts explicit modifiers from **Cheapest → Costliest to Lose** (with permanently locked
-/// Fractured mods placed after removable mods) and assigns deterministic role tags
-/// (`Locked`, `Uncaps Res`, `Whittle`, `★ Protect`, `Caution`, `Safe`).
+/// Sorts explicit modifiers from **Safest → Costliest to Lose** (with permanently locked
+/// Fractured mods placed after removable mods) and assigns clean plain-text role flags
+/// (`Locked`, `! Whittle`, `Whittle`, `★ Keep`, `Caution`, `Safe`) — zero `⚠` glyphs and
+/// zero redundant `Uncaps Res` text when the PoB delta already reports `Uncaps <Elem>`.
 pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedModRisk> {
     let mut rows: Vec<RankedModRisk> = report
         .item
@@ -282,13 +589,11 @@ pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedMod
                 loss_score,
                 role_label: "",
                 role_css: "",
+                row_risk_css: "risk-safe",
             }
         })
         .collect();
 
-    // Sort removable mods ascending by loss_score (cheapest -> costliest to lose),
-    // tie-breaking by lowest required iLv (Whittling order), then original mod index.
-    // Permanently Fractured (`Locked`) mods appear cleanly at the end of the ladder.
     rows.sort_by(|a, b| {
         a.is_fractured
             .cmp(&b.is_fractured)
@@ -301,8 +606,6 @@ pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedMod
             .then_with(|| a.mod_index.cmp(&b.mod_index))
     });
 
-    // Identify the single costliest removable mod (when meaningful >= 3.0 loss) so the player
-    // always gets a clear `★ Protect` callout on their biggest non-uncap stat.
     let top_removable_idx = rows
         .iter()
         .enumerate()
@@ -318,33 +621,35 @@ pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedMod
             || r.ehp_delta_pct <= -2.0
             || r.max_hit_delta <= -150.0;
 
-        let (lbl, css) = if r.is_fractured {
-            ("Locked", "locked")
+        let (lbl, flag_css, row_css) = if r.is_fractured {
+            ("Locked", "locked", "risk-locked")
         } else if !r.res_uncapped.is_empty() {
+            // Delta column already displays "Uncaps Fire/Cold/Light", so NEVER duplicate "Uncaps Res"!
             if r.is_whittle_target {
-                ("⚠ Whittle · Uncaps", "protect")
+                ("! Whittle", "keep", "risk-protect")
             } else {
-                ("Uncaps Res", "protect")
+                ("★ Keep", "keep", "risk-protect")
             }
         } else if r.is_whittle_target {
             if high_loss {
-                ("⚠ Whittle", "protect")
+                ("! Whittle", "keep", "risk-protect")
             } else {
-                ("Whittle", "warn")
+                ("Whittle", "whittle", "risk-whittle")
             }
         } else if high_loss || top_removable_idx == Some(idx) {
-            ("★ Protect", "protect")
+            ("★ Keep", "keep", "risk-protect")
         } else if med_loss {
-            ("Caution", "warn")
+            ("Caution", "caution", "risk-caution")
         } else if r.has_pob_delta {
-            ("Safe", "safe")
+            ("Safe", "safe", "risk-safe")
         } else if r.is_unrevealed_desecrated {
-            ("Unrevealed", "warn")
+            ("Unrev", "whittle", "risk-whittle")
         } else {
-            ("", "")
+            ("", "", "risk-safe")
         };
         r.role_label = lbl;
-        r.role_css = css;
+        r.role_css = flag_css;
+        r.row_risk_css = row_css;
     }
 
     rows
@@ -366,6 +671,7 @@ fn find_mod_removal_delta<'a>(
 /// Aggregated mod-group entry for the Mod Pool Explorer (one row per rollable group).
 #[derive(Debug, Clone)]
 pub(crate) struct GroupedPoolEntry {
+    pub best_mod_id: String,
     pub slot: AffixSlot,
     pub pool: ModPoolKind,
     pub group: String,
@@ -378,6 +684,7 @@ pub(crate) struct GroupedPoolEntry {
     pub best_ilvl: u8,
     pub min_ilvl: u8,
     pub mod_tags: Vec<String>,
+    pub trade_hashes: Vec<u64>,
     pub already_on_item_group: bool,
 }
 
@@ -388,6 +695,7 @@ pub(crate) struct PoolFilterCounts {
     pub suffix: usize,
     pub bloodmarked: usize,
     pub desecrated: usize,
+    pub essences: usize,
 }
 
 fn pool_kind_label(pool: ModPoolKind) -> &'static str {
@@ -457,6 +765,7 @@ fn group_pool_entries<'a>(
         let min_ilvl = tiers.iter().map(|e| e.required_ilvl).min().unwrap_or(best.required_ilvl);
         let blocked = tiers.iter().any(|e| e.already_on_item_group);
         out.push(GroupedPoolEntry {
+            best_mod_id: best.mod_id.clone(),
             slot: best.slot,
             pool: best.pool,
             group: best.group.clone(),
@@ -469,6 +778,7 @@ fn group_pool_entries<'a>(
             best_ilvl: best.required_ilvl,
             min_ilvl,
             mod_tags: best.mod_tags.clone(),
+            trade_hashes: best.trade_hashes.clone(),
             already_on_item_group: blocked,
         });
     }
@@ -483,7 +793,7 @@ fn group_pool_entries<'a>(
     out
 }
 
-/// Computes grouped counts for every Pool Explorer filter pill.
+/// Computes grouped counts for every Pool & Essences filter pill.
 pub(crate) fn compute_pool_counts(report: &DeterministicCraftReport) -> PoolFilterCounts {
     let pre = group_pool_entries(report.prefix_pool.iter());
     let suf = group_pool_entries(report.suffix_pool.iter());
@@ -499,6 +809,7 @@ pub(crate) fn compute_pool_counts(report: &DeterministicCraftReport) -> PoolFilt
         suffix: suf.len(),
         bloodmarked: blood.len(),
         desecrated: desec,
+        essences: report.available_essences.len(),
     }
 }
 
@@ -527,6 +838,7 @@ pub(crate) fn filter_grouped_pool(
                 .chain(report.suffix_pool.iter())
                 .filter(|e| e.pool == ModPoolKind::Veiled),
         ),
+        CraftPoolFilter::Essences => return Vec::new(),
     };
 
     let tokens: Vec<String> = query
@@ -561,6 +873,295 @@ fn matches_pool_tokens(entry: &GroupedPoolEntry, tokens: &[String]) -> bool {
                 .iter()
                 .any(|tag| tag.to_ascii_lowercase().contains(tok))
     })
+}
+
+fn matches_essence_query(ess: &EssenceGuaranteeView, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let name_low = ess.essence_name.to_ascii_lowercase();
+    let stat_low = ess.guaranteed_stat.to_ascii_lowercase();
+    let slot_low = ess.mod_slot.short_label().to_ascii_lowercase();
+    let tier_low = essence_tier_label(ess.tier).to_ascii_lowercase();
+    tokens.iter().all(|tok| {
+        name_low.contains(tok)
+            || stat_low.contains(tok)
+            || slot_low.contains(tok)
+            || tier_low.contains(tok)
+    })
+}
+
+/// Converts a grouped pool entry into a clean `CraftTargetSpec` for the MDP planner.
+pub(crate) fn pool_entry_to_target_spec(
+    entry: &GroupedPoolEntry,
+    report: &DeterministicCraftReport,
+    min_tier: u8,
+) -> CraftTargetSpec {
+    let tier = if entry.total_tiers <= 1 {
+        1
+    } else {
+        min_tier.clamp(1, 3)
+    };
+    let min_ilvl = resolve_target_min_ilvl(report, &entry.group, entry.slot, tier);
+    CraftTargetSpec {
+        group: entry.group.clone(),
+        label: short_target_label(&entry.stat_line, &entry.group),
+        affix_type: entry.slot,
+        min_tier: tier,
+        min_ilvl,
+        essence_mod_id: None,
+        trade_hashes: entry
+            .trade_hashes
+            .iter()
+            .map(|h| format!("explicit.stat_{h}"))
+            .collect(),
+        min_roll_floor: None,
+    }
+}
+
+fn resolve_target_min_ilvl(
+    report: &DeterministicCraftReport,
+    group: &str,
+    slot: AffixSlot,
+    min_tier: u8,
+) -> u8 {
+    let pool_iter = match slot {
+        AffixSlot::Prefix => report.prefix_pool.iter(),
+        AffixSlot::Suffix => report.suffix_pool.iter(),
+        _ => report.prefix_pool.iter(),
+    };
+    let mut min_lvl = 0u8;
+    for e in pool_iter {
+        if e.group.eq_ignore_ascii_case(group)
+            && (min_tier == 0 || e.tier_rank == 0 || e.tier_rank <= min_tier)
+            && (min_lvl == 0 || e.required_ilvl < min_lvl)
+        {
+            min_lvl = e.required_ilvl;
+        }
+    }
+    min_lvl
+}
+
+/// Replaces raw GGG/PoB Lua stat format placeholders (e.g. `{0:+}%` -> `+#%`, `{0}` -> `#`)
+/// so Desecrated/pool/Essence descriptions read cleanly in the HUD.
+pub(crate) fn clean_pool_stat_display(s: &str) -> String {
+    if !s.contains('{') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some(rel_close) = s[i + 1..].find('}')
+        {
+            let close = i + 1 + rel_close;
+            let inner = &s[i + 1..close];
+            let (idx_part, fmt_opt) = match inner.split_once(':') {
+                Some((a, b)) => (a, Some(b)),
+                None => (inner, None),
+            };
+            let valid_idx = !idx_part.is_empty() && idx_part.bytes().all(|b| b.is_ascii_digit());
+            let valid_fmt = fmt_opt.is_none_or(|f| !f.contains(' ') && !f.contains('{'));
+            if valid_idx && valid_fmt {
+                if fmt_opt.is_some_and(|f| f.starts_with('+')) {
+                    out.push_str("+#");
+                } else {
+                    out.push('#');
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn short_target_label(stat_line: &str, group: &str) -> String {
+    let sanitized = clean_pool_stat_display(stat_line);
+    let stat_line = sanitized.as_str();
+    let low = stat_line.to_ascii_lowercase();
+    if low.contains("movement speed") {
+        return "Move Speed".to_string();
+    }
+    if low.contains("maximum life") && !low.contains("energy shield") {
+        return "Max Life".to_string();
+    }
+    if low.contains("to spirit") {
+        return "Spirit".to_string();
+    }
+    if low.contains("fire resistance") && !low.contains("all elemental") {
+        return "Fire Res".to_string();
+    }
+    if low.contains("cold resistance") && !low.contains("all elemental") {
+        return "Cold Res".to_string();
+    }
+    if low.contains("lightning resistance") && !low.contains("all elemental") {
+        return "Light Res".to_string();
+    }
+    if low.contains("chaos resistance") {
+        return "Chaos Res".to_string();
+    }
+    if low.contains("all elemental resistances") {
+        return "All Ele Res".to_string();
+    }
+    if low.contains("to level of all") {
+        if let Some(pos) = stat_line.find("all ") {
+            let tail = &stat_line[pos + 4..];
+            let clean = tail
+                .trim_end_matches("Skills")
+                .trim_end_matches("Gems")
+                .trim();
+            if !clean.is_empty() {
+                return format!("+{clean} Lvl");
+            }
+        }
+        return "+Skill Lvl".to_string();
+    }
+    if low.contains("increased physical damage") && !low.contains("accuracy") {
+        return "Phys %".to_string();
+    }
+    if low.contains("increased energy shield") && !low.contains("evasion") && !low.contains("armour")
+    {
+        return "ES %".to_string();
+    }
+    if low.contains("increased armour") && !low.contains("evasion") && !low.contains("energy") {
+        return "Armour %".to_string();
+    }
+    if low.contains("increased evasion") && !low.contains("armour") && !low.contains("energy") {
+        return "Evasion %".to_string();
+    }
+    if low.contains("attack speed") {
+        return "Atk Speed".to_string();
+    }
+    if low.contains("cast speed") {
+        return "Cast Speed".to_string();
+    }
+    if low.contains("critical hit chance") {
+        return "Crit Chance".to_string();
+    }
+    if low.contains("critical damage bonus") {
+        return "Crit Bonus".to_string();
+    }
+    if low.contains("maximum mana") {
+        return "Max Mana".to_string();
+    }
+    if low.contains("spell damage") {
+        return "Spell Dmg".to_string();
+    }
+    let clean = stat_line
+        .split(" / ")
+        .next()
+        .unwrap_or(group)
+        .trim();
+    let trimmed: String = clean.chars().take(24).collect();
+    if trimmed.is_empty() {
+        group.to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn target_priority_score(entry: &GroupedPoolEntry) -> i32 {
+    let low = entry.stat_line.to_ascii_lowercase();
+    let mut score = 0;
+    if entry.pool == ModPoolKind::Item {
+        score += 30;
+    } else if entry.pool == ModPoolKind::Veiled {
+        score += 5;
+    } else {
+        score -= 40;
+    }
+    if !entry.trade_hashes.is_empty() {
+        score += 20;
+    }
+    if entry.already_on_item_group {
+        score += 15;
+    }
+    if low.contains("to level of all") || low.contains("movement speed") || low.contains("to spirit")
+    {
+        score += 60;
+    } else if low.contains("maximum life")
+        || low.contains("increased physical damage")
+        || low.contains("increased energy shield")
+        || low.contains("increased armour")
+        || low.contains("increased evasion")
+        || low.contains("spell damage")
+    {
+        score += 45;
+    } else if low.contains("chaos resistance")
+        || low.contains("all elemental resistances")
+        || low.contains("fire resistance")
+        || low.contains("cold resistance")
+        || low.contains("lightning resistance")
+        || low.contains("attack speed")
+        || low.contains("cast speed")
+        || low.contains("critical")
+    {
+        score += 35;
+    } else if low.contains("light radius") || low.contains("thorns") || low.contains("reduced attribute")
+    {
+        score -= 50;
+    }
+    score + (entry.best_ilvl as i32) / 4
+}
+
+/// Auto-seeds 2–3 high-value craft target specs from the item's rollable pool so the player can
+/// click `Solve Plan` immediately.
+pub(crate) fn seed_default_targets(report: &DeterministicCraftReport) -> Vec<CraftTargetSpec> {
+    let mut pre = group_pool_entries(
+        report
+            .prefix_pool
+            .iter()
+            .filter(|e| e.pool == ModPoolKind::Item),
+    );
+    let mut suf = group_pool_entries(
+        report
+            .suffix_pool
+            .iter()
+            .filter(|e| e.pool == ModPoolKind::Item),
+    );
+    pre.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
+    suf.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
+
+    let mut out = Vec::new();
+    for entry in pre.into_iter().take(2) {
+        out.push(pool_entry_to_target_spec(&entry, report, 2));
+    }
+    if let Some(entry) = suf.into_iter().next() {
+        out.push(pool_entry_to_target_spec(&entry, report, 2));
+    }
+    out.truncate(3);
+    out
+}
+
+fn suggest_extra_targets(
+    report: &DeterministicCraftReport,
+    selected: &[CraftTargetSpec],
+    limit: usize,
+) -> Vec<GroupedPoolEntry> {
+    let mut all = group_pool_entries(
+        report
+            .prefix_pool
+            .iter()
+            .chain(report.suffix_pool.iter())
+            .filter(|e| e.pool == ModPoolKind::Item),
+    );
+    all.retain(|e| {
+        !selected
+            .iter()
+            .any(|t| t.group.eq_ignore_ascii_case(&e.group) && t.affix_type == e.slot)
+    });
+    all.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
+    all.into_iter().take(limit).collect()
 }
 
 fn essence_tier_label(tier: EssenceTier) -> &'static str {
@@ -633,7 +1234,7 @@ fn format_compact_delta(r: &RankedModRisk) -> (String, &'static str) {
 
 fn short_prelock_pill_text(item: &PreLockCheckItem) -> String {
     let low = item.label.to_ascii_lowercase();
-    let icon = if item.passed { "✓" } else { "⚠" };
+    let icon = if item.passed { "✓" } else { "!" };
     if low.contains("quality") {
         let pct = item
             .label
@@ -654,6 +1255,90 @@ fn short_prelock_pill_text(item: &PreLockCheckItem) -> String {
     }
 }
 
+/// Concise compact status string dropping redundant `1/3P · 1/3S open` and `iLv N` already shown
+/// in `.item-props` right above; preserves asymmetric base caps (e.g. `Craftable · 4P/2S Dusk`).
+pub(crate) fn format_compact_craft_status(report: &DeterministicCraftReport) -> (String, &'static str) {
+    if !report.craftable {
+        return (report.status_label.clone(), "locked");
+    }
+    let rp = if report.item.rare_max_prefixes > 0 || report.item.rare_max_suffixes > 0 {
+        report.item.rare_max_prefixes
+    } else {
+        report.item.max_prefixes
+    };
+    let rs = if report.item.rare_max_prefixes > 0 || report.item.rare_max_suffixes > 0 {
+        report.item.rare_max_suffixes
+    } else {
+        report.item.max_suffixes
+    };
+    if rp != 3 || rs != 3 {
+        let short_base = report
+            .item
+            .base_name
+            .split_whitespace()
+            .next()
+            .unwrap_or(&report.item.base_name);
+        (format!("Craftable · {rp}P/{rs}S {short_base}"), "ok")
+    } else {
+        ("Craftable".to_string(), "ok")
+    }
+}
+
+fn compact_hit_column(mv: &NextMoveRecommendation) -> String {
+    let lo = (mv.hit_prob_low * 100.0).clamp(0.0, 100.0);
+    let hi = (mv.hit_prob_high * 100.0).clamp(0.0, 100.0);
+    let mid = (mv.hit_prob_mid * 100.0).clamp(0.0, 100.0);
+    if mv.provenance == WeightProvenance::Deterministic || (hi - lo).abs() < 0.8 {
+        if mid >= 99.5 {
+            "100%".to_string()
+        } else if mid >= 10.0 {
+            format!("{mid:.0}%")
+        } else {
+            format!("{mid:.1}%")
+        }
+    } else {
+        format!("{lo:.0}–{hi:.0}%")
+    }
+}
+
+fn short_risk_cue(risk_note: &str) -> Option<&'static str> {
+    let low = risk_note.to_ascii_lowercase();
+    if low.contains("adds 2") {
+        Some("Safe (+2)")
+    } else if low.starts_with("safe") {
+        Some("Safe")
+    } else if low.contains("removes lowest") || low.contains("whittl") {
+        Some("Whittles low iLv")
+    } else if low.contains("removes 1 of") {
+        Some("Tie remove")
+    } else if low.contains("removes 1 random") {
+        Some("Swaps 1 mod")
+    } else if low.contains("upgrades normal") {
+        Some("Normal→Rare")
+    } else if low.contains("upgrades magic") {
+        Some("Magic→Rare")
+    } else {
+        None
+    }
+}
+
+/// Detects a shared target summary across Top Next Moves so Compact Craft prints `Targets: ...`
+/// ONCE under the section header instead of repeating it on every row.
+pub(crate) fn extract_shared_move_targets(moves: &[&NextMoveRecommendation]) -> Option<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for mv in moves {
+        let g = mv.gain_note.trim();
+        if !g.is_empty() {
+            *counts.entry(g).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, c)| *c >= 2)
+        .max_by_key(|(_, c)| *c)
+        .map(|(s, _)| s.to_string())
+}
+
 fn craft_section_header(title: &str, tip: RichTooltip, tips: &TooltipManager) -> Label {
     let l = Label::new(Some(title));
     l.set_xalign(0.0);
@@ -662,10 +1347,11 @@ fn craft_section_header(title: &str, tip: RichTooltip, tips: &TooltipManager) ->
     l
 }
 
-/// Renders the `⚒ Craft` tab body (Loading state, Compact Mode 1, or Expanded Craft Bench Mode 2).
+/// Renders the `⚒ Craft` tab body (Loading state, De-Boxed Compact Mode 1, or 4-Tab Expanded
+/// Craft Bench Mode 2).
 ///
 /// Returns `has_editable_entries` — strictly `true` ONLY when a report is loaded AND
-/// `expanded && sub_tab == CraftSubTab::Pool`, keeping Compact mode and Wallet at `KeyboardMode::None`.
+/// `expanded && sub_tab == CraftSubTab::PoolAndEssences`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_craft_body(
     body: &GtkBox,
@@ -678,7 +1364,7 @@ pub(crate) fn build_craft_body(
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) -> bool {
-    let (expanded, sub_tab, pool_filter, search_query, is_loading, report_opt) = {
+    let (expanded, sub_tab, pool_filter, search_query, is_loading, report_opt, pinned_opt) = {
         let st = craft_state.borrow();
         (
             st.expanded,
@@ -687,6 +1373,7 @@ pub(crate) fn build_craft_body(
             st.search_query.clone(),
             st.is_loading_for(&res.candidate_raw, slot_name),
             st.report_for(&res.candidate_raw, slot_name),
+            st.last_pinned_plan.clone(),
         )
     };
     let wallet_snap = wallet_state.borrow().clone();
@@ -695,22 +1382,22 @@ pub(crate) fn build_craft_body(
     let Some(report) = report_opt else {
         if expanded {
             let top_bar = GtkBox::new(Orientation::Horizontal, 6);
-            top_bar.set_margin_bottom(2);
+            top_bar.add_css_class("drawer-topbar");
 
             let hdr_lbl = Label::new(Some(if is_loading {
                 "CRAFT BENCH · LOADING"
             } else {
                 "CRAFT BENCH"
             }));
-            hdr_lbl.add_css_class("section-header");
+            hdr_lbl.add_css_class("drawer-title");
             hdr_lbl.set_xalign(0.0);
             hdr_lbl.set_hexpand(true);
             hdr_lbl.set_valign(Align::Center);
             tips.attach(&hdr_lbl, explain_craft_expand_button(true));
             top_bar.append(&hdr_lbl);
 
-            let collapse_btn = Button::with_label("⤡ Compact Craft");
-            collapse_btn.add_css_class("craft-expand-btn");
+            let collapse_btn = Button::with_label("⤡ Compact");
+            collapse_btn.add_css_class("drawer-collapse-btn");
             collapse_btn.set_valign(Align::Center);
             tips.attach(&collapse_btn, explain_craft_expand_button(true));
             {
@@ -726,7 +1413,7 @@ pub(crate) fn build_craft_body(
         strip.add_css_class("craft-strip");
         strip.add_css_class("gold");
         let msg = if is_loading {
-            "⏳ Inspecting PoE 2 1.0 mod pool & exact PoB mod risk…"
+            "Inspecting PoE 2 1.0 mod pool & exact PoB mod risk…"
         } else {
             "Craft inspection did not finish — switch tabs or Ctrl+C this item again to retry."
         };
@@ -762,13 +1449,32 @@ pub(crate) fn build_craft_body(
         return false;
     };
 
+    // Ensure targets & bench are lazily seeded for this item.
+    {
+        let mut st = craft_state.borrow_mut();
+        st.ensure_targets_seeded(&res.candidate_raw, &report);
+        if expanded && sub_tab == CraftSubTab::VirtualBench {
+            st.ensure_bench_initialized(&res.candidate_raw, &report);
+        }
+    }
+
     if !expanded {
-        build_compact_craft_view(body, &report, ui, tips, scroll_max_h);
+        build_compact_craft_view(
+            body,
+            &report,
+            pinned_opt.as_ref(),
+            divine_ex_rate,
+            ui,
+            tips,
+            scroll_max_h,
+        );
         return false;
     }
 
     build_expanded_craft_bench(
         body,
+        &res.candidate_raw,
+        slot_name,
         report,
         sub_tab,
         pool_filter,
@@ -783,11 +1489,7 @@ pub(crate) fn build_craft_body(
     craft_has_editable_entries(true, sub_tab, true)
 }
 
-fn build_safety_warnings(
-    container: &GtkBox,
-    warnings: &[SafetyWarning],
-    tips: &TooltipManager,
-) {
+fn build_safety_warnings(container: &GtkBox, warnings: &[SafetyWarning], tips: &TooltipManager) {
     for w in warnings {
         let strip = GtkBox::new(Orientation::Vertical, 1);
         strip.add_css_class("craft-strip");
@@ -799,7 +1501,7 @@ fn build_safety_warnings(
 
         let icon = match w.severity {
             SafetySeverity::Critical => "✕",
-            SafetySeverity::Warn => "⚠",
+            SafetySeverity::Warn => "!",
             SafetySeverity::Info => "ℹ",
         };
         let title_l = Label::new(Some(&format!("{icon} {}", w.title)));
@@ -828,11 +1530,141 @@ fn build_safety_warnings(
     }
 }
 
+/// Combined 2-Column `Whittling | Fracture` Hairline Strip for Compact Craft (`~38px`).
+fn build_compact_diag_strip(
+    container: &GtkBox,
+    report: &DeterministicCraftReport,
+    tips: &TooltipManager,
+) {
+    let strip = GtkBox::new(Orientation::Horizontal, 0);
+    strip.add_css_class("craft-diag-strip");
+
+    // ── Left Cell (~58%): Whittling ──
+    let left = GtkBox::new(Orientation::Vertical, 1);
+    left.add_css_class("craft-diag-cell");
+    left.add_css_class("first");
+    left.set_hexpand(true);
+
+    let w = &report.whittling;
+    let w_hdr_txt = if w.blocked_by_unrevealed_desecrated {
+        "WHITTLING · DESYNCED".to_string()
+    } else if w.is_ambiguous {
+        "WHITTLING · ALT+CTRL+C".to_string()
+    } else if let Some(ilv) = w.target_ilvl {
+        if w.is_tie {
+            format!("WHITTLING · iLv {ilv} · TIE")
+        } else {
+            format!("WHITTLING · iLv {ilv}")
+        }
+    } else {
+        "WHITTLING".to_string()
+    };
+    let w_hdr = Label::new(Some(&w_hdr_txt));
+    w_hdr.set_xalign(0.0);
+    w_hdr.add_css_class("craft-diag-hdr");
+    left.append(&w_hdr);
+
+    let w_val_txt = if !w.target_lines.is_empty() {
+        w.target_lines.join(" | ")
+    } else {
+        w.summary.clone()
+    };
+    let w_val = Label::new(Some(&w_val_txt));
+    w_val.set_xalign(0.0);
+    w_val.set_ellipsize(EllipsizeMode::End);
+    w_val.set_max_width_chars(28);
+    w_val.add_css_class("craft-diag-val");
+    if w.blocked_by_unrevealed_desecrated {
+        w_val.add_css_class("danger");
+    } else if w.is_tie || w.is_ambiguous {
+        w_val.add_css_class("warn");
+    } else if w.target_indices.is_empty() {
+        w_val.add_css_class("muted");
+    }
+    left.append(&w_val);
+
+    // Rich hover tooltip includes Sinistral Prefix & Dextral Suffix erasure targets!
+    let mut tip_detail = w.summary.clone();
+    if let Some(ref sin) = report.whittling_sinistral
+        && let Some(line) = sin.target_lines.first()
+    {
+        let lvl = sin.target_ilvl.map(|l| format!(" (iLv {l})")).unwrap_or_default();
+        tip_detail.push_str(&format!("\nSinistral Prefix: {line}{lvl}"));
+    }
+    if let Some(ref dex) = report.whittling_dextral
+        && let Some(line) = dex.target_lines.first()
+    {
+        let lvl = dex.target_ilvl.map(|l| format!(" (iLv {l})")).unwrap_or_default();
+        tip_detail.push_str(&format!("\nDextral Suffix: {line}{lvl}"));
+    }
+    if let Some(ref warn) = w.warning {
+        tip_detail.push('\n');
+        tip_detail.push_str(warn);
+    }
+    let tip_title = format!("{w_hdr_txt} — {}", w.summary);
+    let is_ambig = w.is_ambiguous;
+    let is_desec = w.blocked_by_unrevealed_desecrated;
+    tips.attach_dynamic(&left, move || {
+        Some(explain_whittling_target(&tip_title, &tip_detail, is_ambig, is_desec))
+    });
+    strip.append(&left);
+
+    // ── Right Cell (~42%): Fracture ──
+    let right = GtkBox::new(Orientation::Vertical, 1);
+    right.add_css_class("craft-diag-cell");
+    right.add_css_class("sep");
+
+    let f = &report.fracture;
+    let f_hdr = Label::new(Some("FRACTURE"));
+    f_hdr.set_xalign(0.0);
+    f_hdr.add_css_class("craft-diag-hdr");
+    right.append(&f_hdr);
+
+    let denom = f.fracturable_mod_indices.len();
+    let (f_val_txt, f_val_cls) = if f.eligible && f.uses_unrevealed_desecrated_trick {
+        (format!("1/{denom} · 33.3% ★"), Some("good"))
+    } else if f.eligible && denom > 0 {
+        (
+            format!("1/{denom} · {:.1}%", f.per_mod_probability * 100.0),
+            None,
+        )
+    } else {
+        let short = f
+            .ineligible_reason
+            .as_deref()
+            .unwrap_or(&f.summary)
+            .split('(')
+            .next()
+            .unwrap_or("Not eligible")
+            .trim()
+            .to_string();
+        (short, Some("muted"))
+    };
+    let f_val = Label::new(Some(&f_val_txt));
+    f_val.set_xalign(0.0);
+    f_val.set_ellipsize(EllipsizeMode::End);
+    f_val.set_max_width_chars(20);
+    f_val.add_css_class("craft-diag-val");
+    if let Some(cls) = f_val_cls {
+        f_val.add_css_class(cls);
+    }
+    right.append(&f_val);
+
+    let eligible = f.eligible;
+    let trick = f.uses_unrevealed_desecrated_trick;
+    let detail = f.summary.clone();
+    tips.attach_dynamic(&right, move || {
+        Some(explain_fracture_odds(eligible, denom, trick, &detail))
+    });
+    strip.append(&right);
+
+    container.append(&strip);
+}
+
 fn build_whittling_strip(
     container: &GtkBox,
     label: &str,
     assess: &WhittlingAssessment,
-    extra_side_note: Option<String>,
     tips: &TooltipManager,
 ) {
     let strip = GtkBox::new(Orientation::Vertical, 1);
@@ -887,18 +1719,9 @@ fn build_whittling_strip(
     let body_l = Label::new(Some(&main_txt));
     body_l.set_xalign(0.0);
     body_l.set_wrap(true);
-    body_l.set_max_width_chars(46);
+    body_l.set_max_width_chars(44);
     body_l.add_css_class("advice-text");
     strip.append(&body_l);
-
-    if let Some(note) = extra_side_note.filter(|s| !s.trim().is_empty()) {
-        let nl = Label::new(Some(&note));
-        nl.set_xalign(0.0);
-        nl.set_wrap(true);
-        nl.set_max_width_chars(46);
-        nl.add_css_class("subtitle");
-        strip.append(&nl);
-    }
 
     let tip_title = format!("{label} — {}", assess.summary);
     let mut tip_detail = assess.summary.clone();
@@ -909,12 +1732,7 @@ fn build_whittling_strip(
     let is_ambig = assess.is_ambiguous;
     let is_desec = assess.blocked_by_unrevealed_desecrated;
     tips.attach_dynamic(&strip, move || {
-        Some(explain_whittling_target(
-            &tip_title,
-            &tip_detail,
-            is_ambig,
-            is_desec,
-        ))
+        Some(explain_whittling_target(&tip_title, &tip_detail, is_ambig, is_desec))
     });
     container.append(&strip);
 }
@@ -958,14 +1776,6 @@ fn build_fracture_strip(container: &GtkBox, report: &DeterministicCraftReport, t
     });
     strip.append(&val_l);
 
-    if f.eligible && f.uses_unrevealed_desecrated_trick {
-        let badge = Label::new(Some("★ 33.3%"));
-        badge.add_css_class("craft-risk-tag");
-        badge.add_css_class("safe");
-        badge.set_valign(Align::Center);
-        strip.append(&badge);
-    }
-
     let eligible = f.eligible;
     let trick = f.uses_unrevealed_desecrated_trick;
     let detail = f.summary.clone();
@@ -975,6 +1785,7 @@ fn build_fracture_strip(container: &GtkBox, report: &DeterministicCraftReport, t
     container.append(&strip);
 }
 
+/// Clean Fixed-Column `MOD RISK LADDER · SAFEST → COSTLIEST TO LOSE`.
 fn build_mod_risk_ladder(
     container: &GtkBox,
     report: &DeterministicCraftReport,
@@ -982,7 +1793,7 @@ fn build_mod_risk_ladder(
     tips: &TooltipManager,
 ) {
     container.append(&craft_section_header(
-        "MOD RISK LADDER · CHEAPEST → COSTLIEST TO LOSE",
+        "MOD RISK LADDER · SAFEST → COSTLIEST TO LOSE",
         RichTooltip::new(
             "Exact PoB 2 Mod Removal Risk Ladder",
             "mechanic",
@@ -1008,15 +1819,15 @@ fn build_mod_risk_ladder(
         return;
     }
 
-    let list = GtkBox::new(Orientation::Vertical, 2);
+    let list = GtkBox::new(Orientation::Vertical, 1);
     for r in ranked {
         let row = GtkBox::new(Orientation::Vertical, 1);
-        row.add_css_class("craft-pool-row");
-        if r.is_fractured {
-            row.add_css_class("fractured");
-        }
+        row.add_css_class("craft-risk-row");
+        row.add_css_class(r.row_risk_css);
 
-        let top = GtkBox::new(Orientation::Horizontal, 5);
+        let top = GtkBox::new(Orientation::Horizontal, 4);
+
+        // Fixed Col 1: PRE / SUF
         let (slot_code, side_cls) = slot_short_code(r.slot);
         let slot_l = Label::new(Some(slot_code));
         slot_l.add_css_class("affix-kind");
@@ -1026,18 +1837,40 @@ fn build_mod_risk_ladder(
         slot_l.set_valign(Align::Center);
         top.append(&slot_l);
 
-        let meta_suffix = match (r.tier_rank, r.tier_ilvl) {
-            (Some(t), Some(ilv)) => format!(" (T{t} · iLv {ilv})"),
-            (Some(t), None) => format!(" (T{t})"),
-            (None, Some(ilv)) => format!(" (iLv {ilv})"),
-            (None, None) => String::new(),
-        };
-        let line_l = Label::new(Some(&format!("{}{meta_suffix}", r.line)));
+        // Fixed Col 2: T#
+        let tier_txt = r
+            .tier_rank
+            .map(|t| format!("T{t}"))
+            .unwrap_or_else(|| "—".to_string());
+        let tier_l = Label::new(Some(&tier_txt));
+        tier_l.add_css_class("affix-tier");
+        if let Some(c) = side_cls {
+            tier_l.add_css_class(c);
+        }
+        tier_l.set_valign(Align::Center);
+        top.append(&tier_l);
+
+        // Fixed Col 3: i# (gold highlight when lowest Whittling iLv!)
+        let ilv_txt = r
+            .tier_ilvl
+            .map(|l| format!("i{l}"))
+            .unwrap_or_else(|| "—".to_string());
+        let ilv_l = Label::new(Some(&ilv_txt));
+        ilv_l.add_css_class("craft-risk-ilv");
+        if r.is_whittle_target {
+            ilv_l.add_css_class("whittle-min");
+        }
+        ilv_l.set_xalign(0.0);
+        ilv_l.set_valign(Align::Center);
+        top.append(&ilv_l);
+
+        // Flexible Col 4: Clean stat line (NO duplicate `(T2 · iLv 72)` suffix!)
+        let line_l = Label::new(Some(&r.line));
         line_l.set_xalign(0.0);
         line_l.set_hexpand(true);
         if detailed {
             line_l.set_wrap(true);
-            line_l.set_max_width_chars(42);
+            line_l.set_max_width_chars(30);
         } else {
             line_l.set_ellipsize(EllipsizeMode::End);
             line_l.set_max_width_chars(24);
@@ -1045,20 +1878,7 @@ fn build_mod_risk_ladder(
         line_l.add_css_class("advice-text");
         top.append(&line_l);
 
-        if r.is_bloodmarked {
-            let bl = Label::new(Some("BLOOD"));
-            bl.add_css_class("craft-risk-tag");
-            bl.add_css_class("protect");
-            bl.set_valign(Align::Center);
-            top.append(&bl);
-        } else if r.is_desecrated {
-            let dl = Label::new(Some("DESEC"));
-            dl.add_css_class("craft-risk-tag");
-            dl.add_css_class("locked");
-            dl.set_valign(Align::Center);
-            top.append(&dl);
-        }
-
+        // Right Col 5: PoB Delta
         let (delta_txt, delta_cls) = format_compact_delta(&r);
         let delta_l = Label::new(Some(&delta_txt));
         delta_l.add_css_class(delta_cls);
@@ -1066,12 +1886,14 @@ fn build_mod_risk_ladder(
         delta_l.set_valign(Align::Center);
         top.append(&delta_l);
 
+        // Right Col 6: Plain right-aligned role flag (ZERO bordered box, ZERO `⚠`!)
         if !r.role_label.is_empty() {
             let role_l = Label::new(Some(r.role_label));
-            role_l.add_css_class("craft-risk-tag");
+            role_l.add_css_class("craft-risk-flag");
             if !r.role_css.is_empty() {
                 role_l.add_css_class(r.role_css);
             }
+            role_l.set_xalign(1.0);
             role_l.set_valign(Align::Center);
             top.append(&role_l);
         }
@@ -1090,6 +1912,11 @@ fn build_mod_risk_ladder(
             );
             if !r.res_uncapped.is_empty() {
                 sub.push_str(&format!("  ·  Uncaps {}", r.res_uncapped.join(", ")));
+            }
+            if r.is_bloodmarked {
+                sub.push_str("  ·  Bloodmarked");
+            } else if r.is_desecrated {
+                sub.push_str("  ·  Desecrated");
             }
             let sub_l = Label::new(Some(&sub));
             sub_l.set_xalign(0.0);
@@ -1175,899 +2002,6 @@ fn build_pre_lock_guard(
     }
 }
 
-fn build_essence_row(ess: &EssenceGuaranteeView, tips: &TooltipManager) -> GtkBox {
-    let row = GtkBox::new(Orientation::Horizontal, 6);
-    row.add_css_class("craft-ess-row");
-    if !ess.applies_to_current_rarity {
-        row.add_css_class("dim");
-    }
-
-    let (slot_code, side_cls) = slot_short_code(ess.mod_slot);
-    let slot_l = Label::new(Some(slot_code));
-    slot_l.add_css_class("affix-kind");
-    if let Some(c) = side_cls {
-        slot_l.add_css_class(c);
-    }
-    slot_l.set_valign(Align::Center);
-    row.append(&slot_l);
-
-    let text_col = GtkBox::new(Orientation::Vertical, 0);
-    text_col.set_hexpand(true);
-
-    let name_l = Label::new(Some(&ess.essence_name));
-    name_l.set_xalign(0.0);
-    name_l.set_ellipsize(EllipsizeMode::End);
-    name_l.set_max_width_chars(28);
-    name_l.add_css_class("tbl-new");
-    text_col.append(&name_l);
-
-    let stat_l = Label::new(Some(&ess.guaranteed_stat));
-    stat_l.set_xalign(0.0);
-    stat_l.set_wrap(true);
-    stat_l.set_max_width_chars(40);
-    stat_l.add_css_class("advice-text");
-    text_col.append(&stat_l);
-    row.append(&text_col);
-
-    let tier_lbl = essence_tier_label(ess.tier);
-    let tag_txt = if ess.applies_to_current_rarity {
-        format!("{tier_lbl} · Now")
-    } else if ess.tier.is_magic_only() {
-        "Magic".to_string()
-    } else {
-        "Rare".to_string()
-    };
-    let tag_l = Label::new(Some(&tag_txt));
-    tag_l.add_css_class("craft-risk-tag");
-    if ess.applies_to_current_rarity {
-        tag_l.add_css_class("locked");
-    }
-    tag_l.set_valign(Align::Center);
-    row.append(&tag_l);
-
-    let e_name = ess.essence_name.clone();
-    let e_stat = ess.guaranteed_stat.clone();
-    let e_note = ess.note.clone();
-    let applies = ess.applies_to_current_rarity;
-    tips.attach_dynamic(&row, move || {
-        Some(explain_essence_guarantee(
-            &e_name, tier_lbl, &e_stat, applies, &e_note,
-        ))
-    });
-    row
-}
-
-/// **Mode 1 — Compact `⚒ Craft` View** (`510px × <=48%h`, ZERO text inputs, `KeyboardMode::None`).
-fn build_compact_craft_view(
-    body: &GtkBox,
-    report: &DeterministicCraftReport,
-    ui: OverlayUi,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    let inner = GtkBox::new(Orientation::Vertical, 4);
-
-    // 1. Craft Status Strip + `⤢ Expand Pool & Bench` button
-    let status_strip = GtkBox::new(Orientation::Horizontal, 6);
-    status_strip.add_css_class("craft-strip");
-    status_strip.add_css_class(if report.craftable { "gold" } else { "warn" });
-
-    let status_l = Label::new(Some(&report.status_label));
-    status_l.set_xalign(0.0);
-    status_l.set_hexpand(true);
-    status_l.set_ellipsize(EllipsizeMode::End);
-    status_l.set_max_width_chars(22);
-    status_l.add_css_class("tbl-new");
-    tips.attach(
-        &status_l,
-        RichTooltip::new(
-            format!("Craft Status: {}", report.status_label),
-            "mechanic",
-            format!(
-                "{} (iLv {}) · Affix cap {}P / {}S ({}P / {}S open).",
-                report.item.base_name,
-                report.item.ilvl,
-                report.item.max_prefixes,
-                report.item.max_suffixes,
-                report.item.open_prefixes,
-                report.item.open_suffixes,
-            ),
-        )
-        .keywords(&["craft_base_caps", "ilvl_breakpoints"]),
-    );
-    status_strip.append(&status_l);
-
-    if report.item.ilvl > 0 {
-        let ilv_chip = Label::new(Some(&format!("iLv {}", report.item.ilvl)));
-        ilv_chip.add_css_class("base-hint-badge");
-        if report.base_hint.worth_crafting {
-            ilv_chip.add_css_class("good");
-        }
-        ilv_chip.set_valign(Align::Center);
-        tips.attach(&ilv_chip, explain_base_craft_hint(&report.base_hint));
-        status_strip.append(&ilv_chip);
-    }
-
-    let expand_btn = Button::with_label("⤢ Expand Pool & Bench");
-    expand_btn.add_css_class("craft-expand-btn");
-    expand_btn.set_valign(Align::Center);
-    tips.attach(&expand_btn, explain_craft_expand_button(false));
-    {
-        let ui_c = ui.clone();
-        expand_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
-    }
-    status_strip.append(&expand_btn);
-    inner.append(&status_strip);
-
-    // 2. Safety Warnings (ONLY if non-empty)
-    if !report.safety_warnings.is_empty() {
-        build_safety_warnings(&inner, &report.safety_warnings, tips);
-    }
-
-    // 3. Whittling & Fracture Snapshot (2 compact rows)
-    let mut side_notes = Vec::new();
-    if let Some(ref sin) = report.whittling_sinistral
-        && sin.target_indices != report.whittling.target_indices
-        && let Some(line) = sin.target_lines.first()
-    {
-        let lvl = sin
-            .target_ilvl
-            .map(|l| format!(" (iLv {l})"))
-            .unwrap_or_default();
-        side_notes.push(format!("Sinistral Prefix: {line}{lvl}"));
-    }
-    if let Some(ref dex) = report.whittling_dextral
-        && dex.target_indices != report.whittling.target_indices
-        && let Some(line) = dex.target_lines.first()
-    {
-        let lvl = dex
-            .target_ilvl
-            .map(|l| format!(" (iLv {l})"))
-            .unwrap_or_default();
-        side_notes.push(format!("Dextral Suffix: {line}{lvl}"));
-    }
-    let side_note = (!side_notes.is_empty()).then(|| side_notes.join("  ·  "));
-    build_whittling_strip(&inner, "WHITTLING TARGET", &report.whittling, side_note, tips);
-    build_fracture_strip(&inner, report, tips);
-
-    // 4. Exact PoB Mod Risk Ladder (Cheapest -> Costliest to Lose)
-    build_mod_risk_ladder(&inner, report, false, tips);
-
-    // 4b. Ranked Top 3 Next Crafting Moves + Weight Provenance Badge
-    if !report.next_moves.is_empty() {
-        build_next_moves_section(
-            &inner,
-            &report.next_moves,
-            report.weight_provenance,
-            3,
-            false,
-            tips,
-        );
-    }
-
-    // 5. Pre-Sanctify / Pre-Vaal 4-Point Guard
-    build_pre_lock_guard(&inner, &report.pre_lock_checklist, false, tips);
-
-    // 6. Applicable Essences Preview (top 3) + Expand CTA
-    let counts = compute_pool_counts(report);
-    if !report.available_essences.is_empty() || counts.all > 0 {
-        inner.append(&craft_section_header(
-            &format!("GUARANTEED ESSENCES ({})", report.available_essences.len()),
-            RichTooltip::new(
-                "Applicable Essences Preview",
-                "mechanic",
-                "Guaranteed Essences for this item base. Lesser/Normal/Greater upgrade Magic items to Rare; Perfect/Corrupted replace 1 mod on Rares.",
-            )
-            .keywords(&["crystallisation", "magic_item", "rare_item"]),
-            tips,
-        ));
-
-        let mut ordered: Vec<&EssenceGuaranteeView> = report.available_essences.iter().collect();
-        ordered.sort_by_key(|e| (!e.applies_to_current_rarity, e.essence_name.as_str()));
-
-        let ebox = GtkBox::new(Orientation::Vertical, 2);
-        for ess in ordered.into_iter().take(3) {
-            ebox.append(&build_essence_row(ess, tips));
-        }
-        inner.append(&ebox);
-
-        let cta = Button::with_label(&format!(
-            "Browse all {} mod groups & {} essences in ⤢",
-            counts.all,
-            report.available_essences.len()
-        ));
-        cta.add_css_class("craft-expand-btn");
-        cta.set_halign(Align::Start);
-        cta.set_margin_top(2);
-        tips.attach(&cta, explain_craft_expand_button(false));
-        {
-            let ui_c = ui;
-            cta.connect_clicked(move |_| ui_c.toggle_craft_expand());
-        }
-        inner.append(&cta);
-    }
-
-    wrap_craft_scroll_scaled(body, &inner, scroll_max_h);
-}
-
-/// **Mode 2 — In-Place Expanded Craft Bench** (auto-pinned).
-#[allow(clippy::too_many_arguments)]
-fn build_expanded_craft_bench(
-    body: &GtkBox,
-    report: Rc<DeterministicCraftReport>,
-    sub_tab: CraftSubTab,
-    pool_filter: CraftPoolFilter,
-    search_query: &str,
-    wallet: &WalletState,
-    divine_ex_rate: f64,
-    ui: OverlayUi,
-    craft_state: Rc<RefCell<CraftUiState>>,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    let counts = compute_pool_counts(&report);
-
-    // Top bar: Sub-tab pills + `⤡ Compact Craft` collapse button
-    let top_bar = GtkBox::new(Orientation::Horizontal, 5);
-    top_bar.set_margin_bottom(2);
-
-    let subtab_specs = [
-        (
-            CraftSubTab::Pool,
-            format!("1. Mod Pool ({})", counts.all),
-            "Browse every legal modifier group rollable at this item's iLvl, with best rollable tier, required iLv, and group-blocking status.",
-        ),
-        (
-            CraftSubTab::Essences,
-            format!("2. Essences ({})", report.available_essences.len()),
-            "Inspect every Essence applicable to this base, split cleanly between Magic→Rare upgrades and Rare Perfect/Corrupted swaps.",
-        ),
-        (
-            CraftSubTab::Audit,
-            "3. Audit".to_string(),
-            "Full 2-column crafting audit: Top 5 Next Moves, exact PoB 2 mod-removal deltas, Safety Guards, Pre-Lock checks, Sinistral/Dextral Whittling, Fracture odds, and iLv breakpoints.",
-        ),
-        (
-            CraftSubTab::Wallet,
-            format!("4. Wallet ({})", wallet.owned.len()),
-            "Configure Trade Liquid budget vs SSF Owned-Only mode, Opportunity Cost vs Owned=Free valuation, and manage currency stacks passively captured via Ctrl+C in stash.",
-        ),
-    ];
-
-    for (tab_id, lbl, tip_body) in subtab_specs {
-        let btn = Button::with_label(&lbl);
-        btn.add_css_class("craft-subtab");
-        if sub_tab == tab_id {
-            btn.add_css_class("active");
-        }
-        tips.attach(
-            &btn,
-            RichTooltip::new(lbl.clone(), "control", tip_body)
-                .keywords(&["whittling", "fracturing_orb", "ilvl_breakpoints"]),
-        );
-        let st_c = Rc::clone(&craft_state);
-        let ui_c = ui.clone();
-        btn.connect_clicked(move |_| {
-            let changed = {
-                let mut st = st_c.borrow_mut();
-                if st.sub_tab == tab_id {
-                    false
-                } else {
-                    st.sub_tab = tab_id;
-                    true
-                }
-            };
-            if changed {
-                ui_c.rerender_craft_panel();
-            }
-        });
-        top_bar.append(&btn);
-    }
-
-    let spacer = GtkBox::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    top_bar.append(&spacer);
-
-    let status_lbl = Label::new(Some(&format!(
-        "{} · iLv {}",
-        report.status_label, report.item.ilvl
-    )));
-    status_lbl.add_css_class("subtitle");
-    status_lbl.set_valign(Align::Center);
-    tips.attach(
-        &status_lbl,
-        RichTooltip::new(
-            format!("Craft Status: {}", report.status_label),
-            "mechanic",
-            format!(
-                "{} (iLv {}) · Affix cap {}P / {}S ({}P / {}S open).",
-                report.item.base_name,
-                report.item.ilvl,
-                report.item.max_prefixes,
-                report.item.max_suffixes,
-                report.item.open_prefixes,
-                report.item.open_suffixes,
-            ),
-        )
-        .keywords(&["craft_base_caps", "ilvl_breakpoints"]),
-    );
-    top_bar.append(&status_lbl);
-
-    let collapse_btn = Button::with_label("⤡ Compact Craft");
-    collapse_btn.add_css_class("craft-expand-btn");
-    collapse_btn.set_valign(Align::Center);
-    tips.attach(&collapse_btn, explain_craft_expand_button(true));
-    {
-        let ui_c = ui.clone();
-        collapse_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
-    }
-    top_bar.append(&collapse_btn);
-    body.append(&top_bar);
-    body.append(&rule());
-
-    match sub_tab {
-        CraftSubTab::Pool => build_pool_explorer_subtab(
-            body,
-            report,
-            counts,
-            pool_filter,
-            search_query,
-            ui,
-            craft_state,
-            tips,
-            scroll_max_h,
-        ),
-        CraftSubTab::Essences => build_essences_subtab(body, &report, tips, scroll_max_h),
-        CraftSubTab::Audit => build_audit_subtab(body, &report, tips, scroll_max_h),
-        CraftSubTab::Wallet => build_wallet_subtab(body, wallet, divine_ex_rate, ui, tips, scroll_max_h),
-    }
-}
-
-/// Sub-tab 1: Mod Pool Explorer with filter pills and live in-place search `Entry`.
-#[allow(clippy::too_many_arguments)]
-fn build_pool_explorer_subtab(
-    body: &GtkBox,
-    report: Rc<DeterministicCraftReport>,
-    counts: PoolFilterCounts,
-    initial_filter: CraftPoolFilter,
-    initial_query: &str,
-    ui: OverlayUi,
-    craft_state: Rc<RefCell<CraftUiState>>,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    let controls = GtkBox::new(Orientation::Horizontal, 5);
-    controls.set_margin_top(2);
-    controls.set_margin_bottom(2);
-
-    let filter_specs = [
-        (CraftPoolFilter::All, format!("All ({})", counts.all)),
-        (CraftPoolFilter::Prefix, format!("Prefix ({})", counts.prefix)),
-        (CraftPoolFilter::Suffix, format!("Suffix ({})", counts.suffix)),
-        (
-            CraftPoolFilter::Bloodmarked,
-            format!("Bloodmarked ({})", counts.bloodmarked),
-        ),
-        (
-            CraftPoolFilter::Desecrated,
-            format!("Desecrated ({})", counts.desecrated),
-        ),
-    ];
-
-    let mut filter_btns: Vec<(CraftPoolFilter, Button)> = Vec::with_capacity(filter_specs.len());
-    for (fid, flbl) in filter_specs {
-        let btn = Button::with_label(&flbl);
-        btn.add_css_class("craft-filter-pill");
-        if initial_filter == fid {
-            btn.add_css_class("active");
-        }
-        let tip_summary = match fid {
-            CraftPoolFilter::All => "Show all legal Prefix, Suffix, Desecrated, and Bloodmarked modifier groups for this base and iLvl.",
-            CraftPoolFilter::Prefix => "Filter to rollable Prefix modifier groups (standard + Desecrated Prefixes).",
-            CraftPoolFilter::Suffix => "Filter to rollable Suffix modifier groups (standard + Desecrated Suffixes).",
-            CraftPoolFilter::Bloodmarked => "Filter to PoE 2 1.0 [[bloodmarked|Bloodmarked]] suffix modifiers from Bloodvials.",
-            CraftPoolFilter::Desecrated => "Filter to [[desecrated_mods|Desecrated / Abyssal]] Well of Souls unveil modifiers.",
-        };
-        tips.attach(
-            &btn,
-            RichTooltip::new(flbl, "control", tip_summary)
-                .keywords(&["ilvl_breakpoints", "bloodmarked", "desecrated_mods"]),
-        );
-        controls.append(&btn);
-        filter_btns.push((fid, btn));
-    }
-
-    let search_entry = Entry::new();
-    search_entry.add_css_class("filter-min-entry");
-    search_entry.set_hexpand(true);
-    search_entry.set_width_chars(18);
-    gtk4::prelude::EntryExt::set_alignment(&search_entry, 0.0);
-    search_entry.set_placeholder_text(Some("Filter mod, stat, or tag…"));
-    if !initial_query.is_empty() {
-        search_entry.set_text(initial_query);
-    }
-    tips.attach(
-        &search_entry,
-        RichTooltip::new(
-            "Filter Legal Mod Pool",
-            "control",
-            "Type space-separated keywords (e.g. **life**, **fire res**, **speed**, **chaos**, **prefix**) to filter legal mod groups live. Press **Esc** while typing in this box to collapse back to compact HUD.",
-        )
-        .keywords(&["ilvl_breakpoints", "mod_tier"]),
-    );
-    {
-        let focus_ctrl = EventControllerFocus::new();
-        let ui_f = ui;
-        focus_ctrl.connect_enter(move |_| {
-            ui_f.ensure_keyboard_on_demand();
-        });
-        search_entry.add_controller(focus_ctrl);
-    }
-    controls.append(&search_entry);
-    body.append(&controls);
-
-    let count_lbl = Label::new(None);
-    count_lbl.set_xalign(0.0);
-    count_lbl.add_css_class("subtitle");
-    body.append(&count_lbl);
-
-    let list_box = GtkBox::new(Orientation::Vertical, 2);
-    populate_pool_rows(
-        &list_box,
-        &count_lbl,
-        &report,
-        initial_filter,
-        initial_query,
-        tips,
-    );
-
-    // Wire filter pill clicks to repopulate ONLY `list_box` + `count_lbl` in-place (keeps Entry focus!).
-    let weak_btns: Vec<(CraftPoolFilter, glib::WeakRef<Button>)> = filter_btns
-        .iter()
-        .map(|(fid, b)| (*fid, b.downgrade()))
-        .collect();
-    for (fid, btn) in filter_btns {
-        let st_c = Rc::clone(&craft_state);
-        let rep_c = Rc::clone(&report);
-        let tips_c = tips.clone();
-        let list_w = list_box.downgrade();
-        let cnt_w = count_lbl.downgrade();
-        let btns_w = weak_btns.clone();
-        btn.connect_clicked(move |_| {
-            let query = {
-                let mut st = st_c.borrow_mut();
-                st.pool_filter = fid;
-                st.search_query.clone()
-            };
-            for (other_id, bw) in &btns_w {
-                if let Some(b) = bw.upgrade() {
-                    if *other_id == fid {
-                        b.add_css_class("active");
-                    } else {
-                        b.remove_css_class("active");
-                    }
-                }
-            }
-            if let (Some(lb), Some(cl)) = (list_w.upgrade(), cnt_w.upgrade()) {
-                populate_pool_rows(&lb, &cl, &rep_c, fid, &query, &tips_c);
-            }
-        });
-    }
-
-    // Debounced live search repopulating ONLY `list_box` + `count_lbl` in-place.
-    let debounce_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    {
-        let st_c = Rc::clone(&craft_state);
-        let rep_c = Rc::clone(&report);
-        let tips_c = tips.clone();
-        let list_w = list_box.downgrade();
-        let cnt_w = count_lbl.downgrade();
-        let deb_c = Rc::clone(&debounce_id);
-        search_entry.connect_changed(move |entry| {
-            let q = entry.text().to_string();
-            let active_filter = {
-                let mut st = st_c.borrow_mut();
-                st.search_query = q.clone();
-                st.pool_filter
-            };
-            if let Some(prev) = deb_c.borrow_mut().take() {
-                prev.remove();
-            }
-            let rep_t = Rc::clone(&rep_c);
-            let tips_t = tips_c.clone();
-            let list_t = list_w.clone();
-            let cnt_t = cnt_w.clone();
-            let deb_clear = Rc::clone(&deb_c);
-            let id = glib::timeout_add_local_once(
-                std::time::Duration::from_millis(45),
-                move || {
-                    *deb_clear.borrow_mut() = None;
-                    if let (Some(lb), Some(cl)) = (list_t.upgrade(), cnt_t.upgrade()) {
-                        populate_pool_rows(&lb, &cl, &rep_t, active_filter, &q, &tips_t);
-                    }
-                },
-            );
-            *deb_c.borrow_mut() = Some(id);
-        });
-    }
-
-    wrap_craft_scroll_scaled(body, &list_box, (scroll_max_h - 86).max(200));
-}
-
-fn populate_pool_rows(
-    list_box: &GtkBox,
-    count_lbl: &Label,
-    report: &DeterministicCraftReport,
-    filter: CraftPoolFilter,
-    query: &str,
-    tips: &TooltipManager,
-) {
-    clear_box(list_box);
-    let matches = filter_grouped_pool(report, filter, query);
-    let total = matches.len();
-    let shown = total.min(MAX_POOL_ROWS);
-
-    if total == 0 {
-        count_lbl.set_text("0 matching mod groups");
-        let empty = Label::new(Some(
-            "No legal modifiers match the active filter and search query at this item's iLvl.",
-        ));
-        empty.set_xalign(0.0);
-        empty.set_wrap(true);
-        empty.add_css_class("subtitle");
-        list_box.append(&empty);
-        return;
-    }
-
-    if total > MAX_POOL_ROWS {
-        count_lbl.set_text(&format!(
-            "Showing {shown} of {total} legal mod groups at iLv {} (type to narrow · dimmed = group already on item)",
-            report.item.ilvl
-        ));
-    } else {
-        count_lbl.set_text(&format!(
-            "Showing {total} legal mod groups at iLv {} (dimmed = group already on item)",
-            report.item.ilvl
-        ));
-    }
-
-    for entry in matches.into_iter().take(MAX_POOL_ROWS) {
-        let row = GtkBox::new(Orientation::Horizontal, 6);
-        row.add_css_class("craft-pool-row");
-        if entry.already_on_item_group {
-            row.add_css_class("blocked");
-        }
-
-        let (slot_code, side_cls) = slot_short_code(entry.slot);
-        let slot_l = Label::new(Some(slot_code));
-        slot_l.add_css_class("affix-kind");
-        if let Some(c) = side_cls {
-            slot_l.add_css_class(c);
-        }
-        slot_l.set_valign(Align::Center);
-        row.append(&slot_l);
-
-        let tier_txt = if entry.best_tier_rank > 0 && entry.total_tiers > 0 {
-            if entry.worst_tier_rank > entry.best_tier_rank {
-                format!("T{}-T{}/{}", entry.best_tier_rank, entry.worst_tier_rank, entry.total_tiers)
-            } else {
-                format!("T{}/{}", entry.best_tier_rank, entry.total_tiers)
-            }
-        } else {
-            format!("{}t", entry.rollable_tiers)
-        };
-        let tier_l = Label::new(Some(&tier_txt));
-        tier_l.add_css_class("craft-pool-tier");
-        tier_l.set_xalign(0.0);
-        tier_l.set_valign(Align::Center);
-        row.append(&tier_l);
-
-        let ilv_txt = if entry.min_ilvl < entry.best_ilvl {
-            format!("iLv {}-{}", entry.min_ilvl, entry.best_ilvl)
-        } else {
-            format!("iLv {}", entry.best_ilvl)
-        };
-        let ilv_l = Label::new(Some(&ilv_txt));
-        ilv_l.add_css_class("craft-pool-ilvl");
-        ilv_l.set_xalign(0.0);
-        ilv_l.set_valign(Align::Center);
-        row.append(&ilv_l);
-
-        let stat_l = Label::new(Some(&entry.stat_line));
-        stat_l.set_xalign(0.0);
-        stat_l.set_hexpand(true);
-        stat_l.set_wrap(true);
-        stat_l.set_max_width_chars(62);
-        stat_l.add_css_class("advice-text");
-        row.append(&stat_l);
-
-        if entry.pool == ModPoolKind::Bloodmarked {
-            let b = Label::new(Some("BLOOD"));
-            b.add_css_class("craft-risk-tag");
-            b.add_css_class("protect");
-            b.set_valign(Align::Center);
-            row.append(&b);
-        } else if entry.pool == ModPoolKind::Veiled {
-            let b = Label::new(Some("DESEC"));
-            b.add_css_class("craft-risk-tag");
-            b.add_css_class("locked");
-            b.set_valign(Align::Center);
-            row.append(&b);
-        }
-
-        if !entry.mod_tags.is_empty() {
-            let tag_str = entry
-                .mod_tags
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let tags_l = Label::new(Some(&tag_str));
-            tags_l.add_css_class("craft-pool-tags");
-            tags_l.set_valign(Align::Center);
-            row.append(&tags_l);
-        }
-
-        if entry.already_on_item_group {
-            let on_l = Label::new(Some("ON ITEM"));
-            on_l.add_css_class("craft-risk-tag");
-            on_l.set_valign(Align::Center);
-            row.append(&on_l);
-        }
-
-        let stat_owned = entry.stat_line.clone();
-        let group_owned = entry.group.clone();
-        let best_ilvl = entry.best_ilvl;
-        let best_rank = entry.best_tier_rank;
-        let total_tiers = entry.total_tiers;
-        let pk_label = pool_kind_label(entry.pool);
-        let tags_owned = entry.mod_tags.clone();
-        let blocked = entry.already_on_item_group;
-        tips.attach_dynamic(&row, move || {
-            Some(explain_pool_entry(
-                &stat_owned,
-                &group_owned,
-                best_ilvl,
-                best_rank,
-                total_tiers,
-                pk_label,
-                &tags_owned,
-                blocked,
-            ))
-        });
-        list_box.append(&row);
-    }
-}
-
-/// Sub-tab 2: Grouped Essences & Guarantees (Magic→Rare vs Rare Perfect/Corrupted + Crystallisation).
-fn build_essences_subtab(
-    body: &GtkBox,
-    report: &DeterministicCraftReport,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    let inner = GtkBox::new(Orientation::Vertical, 4);
-
-    let note_strip = GtkBox::new(Orientation::Vertical, 1);
-    note_strip.add_css_class("craft-strip");
-    note_strip.add_css_class("gold");
-    let nl = Label::new(Some(
-        "Magic → Rare: Lesser / Normal / Greater add 1 guaranteed mod with 0 extra random mods.  Rare Only: Perfect / Corrupted remove 1 random non-fractured mod (pair with Sinistral or Dextral Crystallisation to protect Prefixes or Suffixes).",
-    ));
-    nl.set_xalign(0.0);
-    nl.set_wrap(true);
-    nl.set_max_width_chars(92);
-    nl.add_css_class("advice-text");
-    note_strip.append(&nl);
-    tips.attach(
-        &note_strip,
-        RichTooltip::new(
-            "PoE 2 Essence Crafting Rules",
-            "mechanic",
-            "Lesser, Normal, and Greater Essences upgrade a [[magic_item|Magic]] base to Rare with 1 guaranteed mod and zero extra random mods. Perfect and Corrupted Essences target [[rare_item|Rare]] items, swapping 1 random non-fractured mod (pair with Sinistral or Dextral [[crystallisation]] to lock one side).",
-        )
-        .keywords(&["crystallisation", "magic_item", "rare_item"]),
-    );
-    inner.append(&note_strip);
-
-    if report.available_essences.is_empty() {
-        let empty = Label::new(Some("No Essences target this item base."));
-        empty.set_xalign(0.0);
-        empty.add_css_class("subtitle");
-        inner.append(&empty);
-        wrap_craft_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
-        return;
-    }
-
-    let mut magic_ess: Vec<&EssenceGuaranteeView> = report
-        .available_essences
-        .iter()
-        .filter(|e| e.tier.is_magic_only())
-        .collect();
-    let mut rare_ess: Vec<&EssenceGuaranteeView> = report
-        .available_essences
-        .iter()
-        .filter(|e| e.tier.is_rare_only())
-        .collect();
-    magic_ess.sort_by(|a, b| a.essence_name.cmp(&b.essence_name));
-    rare_ess.sort_by(|a, b| a.essence_name.cmp(&b.essence_name));
-
-    // Put the section matching current item rarity first so immediately usable Essences sit on top!
-    let rare_first = rare_ess.iter().any(|e| e.applies_to_current_rarity)
-        && !magic_ess.iter().any(|e| e.applies_to_current_rarity);
-
-    let sections: [(&str, &[&EssenceGuaranteeView]); 2] = if rare_first {
-        [
-            ("RARE ONLY · PERFECT & CORRUPTED ESSENCES (USE WITH CRYSTALLISATION)", &rare_ess),
-            ("MAGIC → RARE · LESSER / NORMAL / GREATER ESSENCES", &magic_ess),
-        ]
-    } else {
-        [
-            ("MAGIC → RARE · LESSER / NORMAL / GREATER ESSENCES", &magic_ess),
-            ("RARE ONLY · PERFECT & CORRUPTED ESSENCES (USE WITH CRYSTALLISATION)", &rare_ess),
-        ]
-    };
-
-    for (heading, items) in sections {
-        if items.is_empty() {
-            continue;
-        }
-        inner.append(&craft_section_header(
-            &format!("{heading} ({})", items.len()),
-            RichTooltip::new(
-                heading,
-                "mechanic",
-                "Guaranteed Essence outcomes resolved directly from PoB 2's PoE 2 1.0 Essence tables for this base.",
-            )
-            .keywords(&["crystallisation", "magic_item", "rare_item"]),
-            tips,
-        ));
-        let box_w = GtkBox::new(Orientation::Vertical, 2);
-        for ess in items {
-            box_w.append(&build_essence_row(ess, tips));
-        }
-        inner.append(&box_w);
-    }
-
-    wrap_craft_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
-}
-
-/// Sub-tab 3: Full 2-Column Risk & Lock Audit (`.craft-cols`).
-fn build_audit_subtab(
-    body: &GtkBox,
-    report: &DeterministicCraftReport,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    let cols = GtkBox::new(Orientation::Horizontal, 12);
-    cols.add_css_class("craft-cols");
-    cols.set_homogeneous(true);
-
-    // ── Left Column: Safety Warnings + Full Mod Risk Ladder + Pre-Lock 4-Point Guard ──
-    let left = GtkBox::new(Orientation::Vertical, 4);
-    if !report.safety_warnings.is_empty() {
-        left.append(&craft_section_header(
-            "CRAFTING SAFETY GUARDS",
-            RichTooltip::new(
-                "Crafting Safety Guards",
-                "mechanic",
-                "Deterministic PoE 2 1.0 warnings that catch irreversible bricks before you spend currency.",
-            )
-            .keywords(&["bloodmarked", "desecrated_mods", "whittling", "sanctification"]),
-            tips,
-        ));
-        build_safety_warnings(&left, &report.safety_warnings, tips);
-    }
-    build_mod_risk_ladder(&left, report, true, tips);
-    build_pre_lock_guard(&left, &report.pre_lock_checklist, true, tips);
-
-    // ── Right Column: Top 5 Next Moves + Whittling + Sinistral/Dextral + Fracture + Base iLvl Breakpoints ──
-    let right = GtkBox::new(Orientation::Vertical, 4);
-    if !report.next_moves.is_empty() {
-        build_next_moves_section(
-            &right,
-            &report.next_moves,
-            report.weight_provenance,
-            5,
-            true,
-            tips,
-        );
-    }
-    right.append(&craft_section_header(
-        "WHITTLING & ERASURE TARGETS",
-        RichTooltip::new(
-            "Omen of Whittling + Erasure Targets",
-            "mechanic",
-            "Shows exact removal targets for plain [[whittling|Omen of Whittling]], Sinistral Erasure (Prefix only), and Dextral Erasure (Suffix only).",
-        )
-        .keywords(&["whittling", "prefix", "suffix", "fracturing_orb"]),
-        tips,
-    ));
-    build_whittling_strip(&right, "OMEN OF WHITTLING (ALL MODS)", &report.whittling, None, tips);
-    if let Some(ref sin) = report.whittling_sinistral {
-        build_whittling_strip(&right, "WHITTLING + SINISTRAL ERASURE (PREFIX)", sin, None, tips);
-    }
-    if let Some(ref dex) = report.whittling_dextral {
-        build_whittling_strip(&right, "WHITTLING + DEXTRAL ERASURE (SUFFIX)", dex, None, tips);
-    }
-
-    right.append(&craft_section_header(
-        "FRACTURING ORB EXACT ODDS",
-        RichTooltip::new(
-            "Fracturing Orb Rules",
-            "mechanic",
-            "Checks PoE 2's 4-mod minimum and the 1-in-3 (33.3%) unrevealed Desecrated mod trick.",
-        )
-        .keywords(&["fracturing_orb", "desecrated_mods"]),
-        tips,
-    ));
-    build_fracture_strip(&right, report, tips);
-
-    // Base & iLvl Breakpoints
-    right.append(&craft_section_header(
-        "BASE & ILVL BREAKPOINTS",
-        explain_base_craft_hint(&report.base_hint),
-        tips,
-    ));
-    let base_box = GtkBox::new(Orientation::Vertical, 2);
-    base_box.add_css_class("craft-strip");
-    if report.base_hint.worth_crafting {
-        base_box.add_css_class("good");
-    } else if !report.base_hint.missed_breakpoints.is_empty() {
-        base_box.add_css_class("warn");
-    }
-
-    let base_hdr = Label::new(Some(&format!(
-        "{} · iLv {} · Cap {}P / {}S ({}P / {}S open)",
-        report.item.base_name,
-        report.item.ilvl,
-        report.item.max_prefixes,
-        report.item.max_suffixes,
-        report.item.open_prefixes,
-        report.item.open_suffixes,
-    )));
-    base_hdr.set_xalign(0.0);
-    base_hdr.set_wrap(true);
-    base_hdr.add_css_class("tbl-new");
-    base_box.append(&base_hdr);
-
-    if !report.base_hint.headline.trim().is_empty() {
-        let hl = Label::new(Some(report.base_hint.headline.trim()));
-        hl.set_xalign(0.0);
-        hl.set_wrap(true);
-        hl.add_css_class("advice-text");
-        base_box.append(&hl);
-    }
-    for u in &report.base_hint.unlocked_highlights {
-        let l = Label::new(Some(&format!("✓ {u}")));
-        l.set_xalign(0.0);
-        l.set_wrap(true);
-        l.add_css_class("diff-pos");
-        base_box.append(&l);
-    }
-    for m in &report.base_hint.missed_breakpoints {
-        let l = Label::new(Some(&format!("⚠ {m}")));
-        l.set_xalign(0.0);
-        l.set_wrap(true);
-        l.add_css_class("diff-warn");
-        base_box.append(&l);
-    }
-    if let Some(ref dt) = report.base_hint.drop_tier_note {
-        let l = Label::new(Some(&format!("ℹ {dt}")));
-        l.set_xalign(0.0);
-        l.set_wrap(true);
-        l.add_css_class("subtitle");
-        base_box.append(&l);
-    }
-    tips.attach(&base_box, explain_base_craft_hint(&report.base_hint));
-    right.append(&base_box);
-
-    cols.append(&left);
-    cols.append(&right);
-    wrap_craft_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
-}
-
 fn provenance_ui_meta(prov: WeightProvenance) -> (&'static str, &'static str, &'static str) {
     match prov {
         WeightProvenance::Deterministic => ("Det", "det", "det"),
@@ -2076,6 +2010,10 @@ fn provenance_ui_meta(prov: WeightProvenance) -> (&'static str, &'static str, &'
     }
 }
 
+/// De-boxed deduplicated `TOP NEXT MOVES` section:
+/// - Row 0 ONLY gets `.rank-top` gold left rail + subtle wash; Rows 1+ are calm borderless hairlines.
+/// - Extracts shared `Targets: ...` into ONE quiet `.subtitle` line under the header!
+/// - Fixed-width tabular `.craft-move-hit` (`54px`) + `.craft-move-cost` (`46px`) right columns.
 fn build_next_moves_section(
     container: &GtkBox,
     moves: &[NextMoveRecommendation],
@@ -2127,38 +2065,48 @@ fn build_next_moves_section(
     hdr_row.append(&prov_pill);
     container.append(&hdr_row);
 
-    let list = GtkBox::new(Orientation::Vertical, 2);
-    for mv in shown {
+    let shared_target = extract_shared_move_targets(&shown);
+    if let Some(ref shared) = shared_target {
+        let tgt_l = Label::new(Some(shared));
+        tgt_l.set_xalign(0.0);
+        tgt_l.set_ellipsize(EllipsizeMode::End);
+        tgt_l.set_max_width_chars(if detailed { 64 } else { 46 });
+        tgt_l.add_css_class("subtitle");
+        container.append(&tgt_l);
+    }
+
+    let list = GtkBox::new(Orientation::Vertical, 0);
+    for (idx, mv) in shown.into_iter().enumerate() {
         let row = GtkBox::new(Orientation::Vertical, 1);
         row.add_css_class("craft-move-row");
+        if idx == 0 {
+            row.add_css_class("rank-top");
+        }
 
         let top = GtkBox::new(Orientation::Horizontal, 5);
-        let act_l = Label::new(Some(&mv.action_label));
+        let left_text = if let Some(cue) = short_risk_cue(&mv.risk_note) {
+            format!("{} · {cue}", mv.action_label)
+        } else {
+            mv.action_label.clone()
+        };
+        let act_l = Label::new(Some(&left_text));
         act_l.set_xalign(0.0);
         act_l.set_hexpand(true);
         act_l.set_ellipsize(EllipsizeMode::End);
-        act_l.set_max_width_chars(if detailed { 28 } else { 20 });
-        act_l.add_css_class("tbl-new");
+        act_l.set_max_width_chars(if detailed { 38 } else { 29 });
+        act_l.add_css_class(if idx == 0 { "tbl-new" } else { "advice-text" });
         top.append(&act_l);
 
-        let hit_l = Label::new(Some(&mv.hit_label));
-        hit_l.add_css_class("diff-pos");
-        hit_l.set_ellipsize(EllipsizeMode::End);
-        hit_l.set_max_width_chars(if detailed { 26 } else { 16 });
+        let hit_str = compact_hit_column(mv);
+        let hit_l = Label::new(Some(&hit_str));
+        hit_l.add_css_class("craft-move-hit");
+        hit_l.set_xalign(1.0);
         hit_l.set_valign(Align::Center);
         top.append(&hit_l);
 
-        let (m_lbl, m_cls, m_key) = provenance_ui_meta(mv.provenance);
-        if mv.provenance != overall_prov {
-            let mp = Label::new(Some(m_lbl));
-            mp.add_css_class("prov-pill");
-            mp.add_css_class(m_cls);
-            mp.set_valign(Align::Center);
-            top.append(&mp);
-        }
-
         let cost_l = Label::new(Some(&mv.cost_label));
-        cost_l.add_css_class("subtitle");
+        cost_l.add_css_class("craft-move-cost");
+        cost_l.set_xalign(1.0);
         cost_l.set_valign(Align::Center);
         top.append(&cost_l);
 
@@ -2170,26 +2118,28 @@ fn build_next_moves_section(
         }
         row.append(&top);
 
-        let note_txt = match (mv.gain_note.trim(), mv.risk_note.trim()) {
-            ("", "") => String::new(),
-            (g, "") => g.to_string(),
-            ("", r) => r.to_string(),
-            (g, r) => format!("{g} · {r}"),
-        };
-        if !note_txt.is_empty() {
-            let nl = Label::new(Some(&note_txt));
-            nl.set_xalign(0.0);
-            if detailed {
-                nl.set_wrap(true);
-                nl.set_max_width_chars(56);
+        // In detailed mode, show non-shared target or risk details on a quiet 2nd line
+        if detailed {
+            let extra = if shared_target.as_deref() == Some(mv.gain_note.trim()) {
+                mv.risk_note.trim().to_string()
             } else {
+                match (mv.gain_note.trim(), mv.risk_note.trim()) {
+                    ("", r) => r.to_string(),
+                    (g, "") => g.to_string(),
+                    (g, r) => format!("{g} · {r}"),
+                }
+            };
+            if !extra.is_empty() {
+                let nl = Label::new(Some(&extra));
+                nl.set_xalign(0.0);
                 nl.set_ellipsize(EllipsizeMode::End);
-                nl.set_max_width_chars(36);
+                nl.set_max_width_chars(62);
+                nl.add_css_class("subtitle");
+                row.append(&nl);
             }
-            nl.add_css_class("subtitle");
-            row.append(&nl);
         }
 
+        let (_, _, m_key) = provenance_ui_meta(mv.provenance);
         let action = mv.action_label.clone();
         let hit = mv.hit_label.clone();
         let cost_ex = mv.cost_ex;
@@ -2205,6 +2155,2729 @@ fn build_next_moves_section(
     }
     container.append(&list);
 }
+
+/// Conditional 1-line Compact Plan Tracker bar (0px when no plan is pinned!).
+fn build_compact_plan_tracker(
+    container: &GtkBox,
+    pinned: &PinnedCraftPlan,
+    div_rate: f64,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+) {
+    let btn = Button::new();
+    btn.add_css_class("craft-plan-tracker");
+    btn.set_hexpand(true);
+
+    let row = GtkBox::new(Orientation::Horizontal, 6);
+    let step_text = pinned
+        .last_diff
+        .as_ref()
+        .map(|d| d.next_step_line.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&pinned.plan.compact_tracker_line);
+    let est_ex = pinned
+        .plan
+        .mc_summary
+        .as_ref()
+        .map(|m| m.p50_ex)
+        .unwrap_or(pinned.plan.expected_cost_ex);
+    let line = format!("PLAN · {step_text} · Est {}", format_price_ex(est_ex, div_rate));
+
+    let lbl = Label::new(Some(&line));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    lbl.set_ellipsize(EllipsizeMode::End);
+    lbl.set_max_width_chars(44);
+    lbl.add_css_class("tbl-new");
+    row.append(&lbl);
+
+    let mut outcome_note: Option<String> = None;
+    if let Some(ref diff) = pinned.last_diff {
+        let (badge_txt, badge_cls) = match diff.outcome {
+            CraftProgressOutcome::Hit => ("✓ Hit!", Some("diff-pos")),
+            CraftProgressOutcome::Miss => ("✗ Miss", Some("diff-warn")),
+            CraftProgressOutcome::Bricked => ("✕ Bricked", Some("diff-neg")),
+            CraftProgressOutcome::Unchanged => ("", None),
+        };
+        if !badge_txt.is_empty() {
+            let b = Label::new(Some(badge_txt));
+            if let Some(cls) = badge_cls {
+                b.add_css_class(cls);
+            }
+            b.set_valign(Align::Center);
+            row.append(&b);
+            let mut parts = Vec::new();
+            if !diff.added_mods.is_empty() {
+                parts.push(format!("Added: {}", diff.added_mods.join(", ")));
+            }
+            if !diff.removed_mods.is_empty() {
+                parts.push(format!("Removed: {}", diff.removed_mods.join(", ")));
+            }
+            if !parts.is_empty() {
+                outcome_note = Some(parts.join(" · "));
+            }
+        }
+    }
+
+    btn.set_child(Some(&row));
+    let tracker_owned = line.clone();
+    tips.attach_dynamic(&btn, move || {
+        Some(explain_compact_plan_tracker(
+            &tracker_owned,
+            outcome_note.as_deref(),
+        ))
+    });
+    btn.connect_clicked(move |_| ui.open_craft_subtab_expanded(CraftSubTab::PlanAndRisk));
+    container.append(&btn);
+}
+
+/// **Mode 1 — De-Boxed Compact `⚒ Craft` View** (`510px`, fits in `<= 365px`, `KeyboardMode::None`).
+fn build_compact_craft_view(
+    body: &GtkBox,
+    report: &DeterministicCraftReport,
+    pinned: Option<&PinnedCraftPlan>,
+    divine_ex_rate: f64,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let inner = GtkBox::new(Orientation::Vertical, 3);
+
+    // 1. Quiet 1-Row Status & Expand Bar (NO 4-sided box!)
+    let status_bar = GtkBox::new(Orientation::Horizontal, 6);
+    status_bar.add_css_class("craft-status-bar");
+
+    let (status_txt, status_cls) = format_compact_craft_status(report);
+    let status_l = Label::new(Some(&status_txt));
+    status_l.set_xalign(0.0);
+    status_l.set_hexpand(true);
+    status_l.set_ellipsize(EllipsizeMode::End);
+    status_l.add_css_class("craft-status-txt");
+    status_l.add_css_class(status_cls);
+    status_l.set_valign(Align::Center);
+    tips.attach(
+        &status_l,
+        RichTooltip::new(
+            format!("Craft Status: {}", report.status_label),
+            "mechanic",
+            format!(
+                "{} (iLv {}) · Affix cap {}P / {}S ({}P / {}S open).",
+                report.item.base_name,
+                report.item.ilvl,
+                report.item.max_prefixes,
+                report.item.max_suffixes,
+                report.item.open_prefixes,
+                report.item.open_suffixes,
+            ),
+        )
+        .keywords(&["craft_base_caps", "ilvl_breakpoints"]),
+    );
+    status_bar.append(&status_l);
+
+    let expand_btn = Button::with_label("⤢ Craft Bench");
+    expand_btn.add_css_class("drawer-collapse-btn");
+    expand_btn.set_valign(Align::Center);
+    tips.attach(&expand_btn, explain_craft_expand_button(false));
+    {
+        let ui_c = ui.clone();
+        expand_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
+    }
+    status_bar.append(&expand_btn);
+    inner.append(&status_bar);
+
+    // 2. Conditional Safety Warnings (0px when clean)
+    if !report.safety_warnings.is_empty() {
+        build_safety_warnings(&inner, &report.safety_warnings, tips);
+    }
+
+    // 3. Conditional 1-Line Compact Plan Tracker (0px when no plan pinned for this base)
+    if let Some(pin) = pinned
+        .filter(|p| p.base_name.eq_ignore_ascii_case(&report.item.base_name))
+    {
+        build_compact_plan_tracker(&inner, pin, divine_ex_rate, ui, tips);
+    }
+
+    // 4. Combined 2-Column Whittling | Fracture Hairline Strip (~38px)
+    build_compact_diag_strip(&inner, report, tips);
+
+    // 5. Deduplicated TOP NEXT MOVES (Top 3, no 4-sided boxes)
+    if !report.next_moves.is_empty() {
+        build_next_moves_section(
+            &inner,
+            &report.next_moves,
+            report.weight_provenance,
+            3,
+            false,
+            tips,
+        );
+    }
+
+    // 6. Clean Fixed-Column MOD RISK LADDER · SAFEST → COSTLIEST TO LOSE
+    build_mod_risk_ladder(&inner, report, false, tips);
+
+    // 7. Conditional 1-line Pre-Vaal warning ONLY when item is full/nearly full (>=5 mods or 0 open)
+    //    AND has >= 1 failing applicable check
+    let is_near_full = report.item.open_prefixes + report.item.open_suffixes == 0
+        || report.item.explicit_mods.len() >= 5;
+    if is_near_full {
+        let failing: Vec<String> = report
+            .pre_lock_checklist
+            .iter()
+            .filter(|c| c.applicable && !c.passed)
+            .map(short_prelock_pill_text)
+            .collect();
+        if !failing.is_empty() {
+            let warn_line = Label::new(Some(&format!("Pre-Vaal: {}", failing.join(" · "))));
+            warn_line.set_xalign(0.0);
+            warn_line.set_ellipsize(EllipsizeMode::End);
+            warn_line.add_css_class("diff-warn");
+            tips.attach(
+                &warn_line,
+                RichTooltip::new(
+                    "Pre-Vaal / Pre-Sanctify Check",
+                    "mechanic",
+                    "Finish Quality, Artificer Sockets, Amulet Anoint, and Runes before permanently locking this item.",
+                )
+                .keywords(&["sanctification", "quality", "sockets_runes", "amulet_anoint"]),
+            );
+            inner.append(&warn_line);
+        }
+    }
+
+    // 8. Quiet 1-line footer caption (replaces old 3-row Essences preview & duplicate CTA!)
+    let counts = compute_pool_counts(report);
+    if counts.all > 0 || !report.available_essences.is_empty() {
+        let foot = Label::new(Some(&format!(
+            "{} mod groups · {} essences in Craft Bench",
+            counts.all,
+            report.available_essences.len()
+        )));
+        foot.set_xalign(0.0);
+        foot.add_css_class("subtitle");
+        foot.set_margin_top(2);
+        inner.append(&foot);
+    }
+
+    wrap_craft_scroll_scaled(body, &inner, scroll_max_h);
+}
+
+/// **Mode 2 — Clean 4-Tab Expanded Craft Bench** (`~840px × ~68%h`, auto-pinned, unified `.drawer-topbar`).
+#[allow(clippy::too_many_arguments)]
+fn build_expanded_craft_bench(
+    body: &GtkBox,
+    candidate_raw: &str,
+    slot_name: &str,
+    report: Rc<DeterministicCraftReport>,
+    sub_tab: CraftSubTab,
+    pool_filter: CraftPoolFilter,
+    search_query: &str,
+    wallet: &WalletState,
+    divine_ex_rate: f64,
+    ui: OverlayUi,
+    craft_state: Rc<RefCell<CraftUiState>>,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let counts = compute_pool_counts(&report);
+
+    // Unified `.drawer-topbar`: CRAFT BENCH + 4 underline `.craft-subtab`s + status + [⤡ Compact]
+    let top_bar = GtkBox::new(Orientation::Horizontal, 5);
+    top_bar.add_css_class("drawer-topbar");
+
+    let title_l = Label::new(Some("CRAFT BENCH"));
+    title_l.add_css_class("drawer-title");
+    title_l.set_valign(Align::Center);
+    title_l.set_margin_end(4);
+    tips.attach(&title_l, explain_craft_expand_button(true));
+    top_bar.append(&title_l);
+
+    let subtab_specs = [
+        (
+            CraftSubTab::PlanAndRisk,
+            "Plan & Risk".to_string(),
+            "Multi-step MDP craft planner, 10,000-trial concrete MC cost spread, Craft-vs-Buy Trade2 check, and full PoB 2 mod risk audit.",
+        ),
+        (
+            CraftSubTab::VirtualBench,
+            "Virtual Bench".to_string(),
+            "Risk-free PoE 2 1.0 orb & Omen crafting simulator with What-If roll editor, 50-step Undo/Reset, and live PoB 2 DPS/EHP diff.",
+        ),
+        (
+            CraftSubTab::PoolAndEssences,
+            format!("Pool & Essences ({})", counts.all),
+            "Browse every legal modifier group and guaranteed Essence at this base's iLvl with 1-click [+Plan] and [+Sim] actions.",
+        ),
+        (
+            CraftSubTab::Wallet,
+            format!("Wallet ({})", wallet.owned.len()),
+            "Configure Trade Liquid budget vs SSF Owned-Only mode, Opportunity Cost vs Owned=Free valuation, and manage stash currency stacks.",
+        ),
+    ];
+
+    for (tab_id, lbl, tip_body) in subtab_specs {
+        let btn = Button::with_label(&lbl);
+        btn.add_css_class("craft-subtab");
+        if sub_tab == tab_id {
+            btn.add_css_class("active");
+        }
+        tips.attach(
+            &btn,
+            RichTooltip::new(lbl.clone(), "control", tip_body).keywords(&[
+                "craft_mdp_plan",
+                "virtual_craft_bench",
+                "whittling",
+                "craft_wallet",
+            ]),
+        );
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        btn.connect_clicked(move |_| {
+            let changed = {
+                let mut st = st_c.borrow_mut();
+                if st.sub_tab == tab_id {
+                    false
+                } else {
+                    st.sub_tab = tab_id;
+                    true
+                }
+            };
+            if changed {
+                ui_c.rerender_craft_panel();
+            }
+        });
+        top_bar.append(&btn);
+    }
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    top_bar.append(&spacer);
+
+    let (status_short, _) = format_compact_craft_status(&report);
+    let status_lbl = Label::new(Some(&format!("{status_short} · iLv {}", report.item.ilvl)));
+    status_lbl.add_css_class("subtitle");
+    status_lbl.set_valign(Align::Center);
+    top_bar.append(&status_lbl);
+
+    let collapse_btn = Button::with_label("⤡ Compact");
+    collapse_btn.add_css_class("drawer-collapse-btn");
+    collapse_btn.set_valign(Align::Center);
+    tips.attach(&collapse_btn, explain_craft_expand_button(true));
+    {
+        let ui_c = ui.clone();
+        collapse_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
+    }
+    top_bar.append(&collapse_btn);
+    body.append(&top_bar);
+    body.append(&rule());
+
+    match sub_tab {
+        CraftSubTab::PlanAndRisk => build_plan_and_risk_subtab(
+            body,
+            candidate_raw,
+            slot_name,
+            report,
+            wallet,
+            divine_ex_rate,
+            ui,
+            craft_state,
+            tips,
+            scroll_max_h,
+        ),
+        CraftSubTab::VirtualBench => build_virtual_bench_subtab(
+            body,
+            candidate_raw,
+            slot_name,
+            report,
+            divine_ex_rate,
+            ui,
+            craft_state,
+            tips,
+            scroll_max_h,
+        ),
+        CraftSubTab::PoolAndEssences => build_pool_and_essences_subtab(
+            body,
+            candidate_raw,
+            report,
+            counts,
+            pool_filter,
+            search_query,
+            ui,
+            craft_state,
+            tips,
+            scroll_max_h,
+        ),
+        CraftSubTab::Wallet => build_wallet_subtab(
+            body,
+            candidate_raw,
+            wallet,
+            divine_ex_rate,
+            craft_state,
+            ui,
+            tips,
+            scroll_max_h,
+        ),
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Expanded Sub-Tab 1: Plan & Risk (58% Left / 42% Right, KeyboardMode::None)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Draws the 44px Cairo 10,000-trial Concrete MC Cost Distribution Bar:
+/// track, `p10..p90` whisker with end ticks, `p25..p75` IQR gradient bar, solid gold `p50`
+/// diamond, hollow `mean` circle, and dashed Budget Cap vertical line (green/amber/crimson).
+fn draw_mc_distribution_bar(
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    mc: &McVerificationReport,
+    budget_ex: f64,
+) {
+    let w = width.max(60) as f64;
+    let h = height.max(28) as f64;
+    let pad_l = 10.0;
+    let pad_r = 10.0;
+    let track_w = (w - pad_l - pad_r).max(20.0);
+    let cy = h * 0.50;
+
+    let has_budget = budget_ex.is_finite() && budget_ex > 0.0;
+    let p10 = sanitize_f64(mc.p10_ex).max(0.0);
+    let p25 = sanitize_f64(mc.p25_ex).max(p10);
+    let p50 = sanitize_f64(mc.p50_ex).max(p25);
+    let p75 = sanitize_f64(mc.p75_ex).max(p50);
+    let p90 = sanitize_f64(mc.p90_ex).max(p75);
+    let mean = sanitize_f64(mc.mean_ex).max(0.0);
+
+    let max_val = p90
+        .max(mean)
+        .max(if has_budget { budget_ex } else { 0.0 })
+        .max(1.0)
+        * 1.12;
+    let map_x = |v: f64| -> f64 { pad_l + (v.clamp(0.0, max_val) / max_val) * track_w };
+
+    // 1. Subtle horizontal background track
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.07);
+    cr.rectangle(pad_l, cy - 3.0, track_w, 6.0);
+    let _ = cr.fill();
+
+    // 2. p10..p90 whisker line + end ticks
+    let x10 = map_x(p10);
+    let x90 = map_x(p90);
+    cr.set_source_rgba(0.78, 0.66, 0.42, 0.65);
+    cr.set_line_width(1.6);
+    cr.move_to(x10, cy);
+    cr.line_to(x90, cy);
+    let _ = cr.stroke();
+
+    cr.set_line_width(1.5);
+    cr.move_to(x10, cy - 6.0);
+    cr.line_to(x10, cy + 6.0);
+    cr.move_to(x90, cy - 6.0);
+    cr.line_to(x90, cy + 6.0);
+    let _ = cr.stroke();
+
+    // 3. p25..p75 IQR burnished-gold gradient bar
+    let x25 = map_x(p25);
+    let x75 = map_x(p75);
+    let iqr_w = (x75 - x25).max(3.0);
+    let bar_h = 12.0;
+    let grad = cairo::LinearGradient::new(x25, 0.0, x25 + iqr_w, 0.0);
+    grad.add_color_stop_rgba(0.0, 0.78, 0.66, 0.42, 0.34);
+    grad.add_color_stop_rgba(1.0, 0.85, 0.72, 0.44, 0.68);
+    let _ = cr.set_source(&grad);
+    cr.rectangle(x25, cy - bar_h * 0.5, iqr_w, bar_h);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(0.86, 0.74, 0.48, 0.85);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    // 4. Dashed Budget Cap vertical line (green >=70%, amber >=35%, crimson <35%)
+    if has_budget {
+        let xb = map_x(budget_ex);
+        let (r, g, b) = if mc.prob_within_budget >= 0.70 {
+            (0.48, 0.83, 0.42)
+        } else if mc.prob_within_budget >= 0.35 {
+            (0.94, 0.71, 0.24)
+        } else {
+            (0.91, 0.45, 0.42)
+        };
+        cr.set_source_rgba(r, g, b, 0.92);
+        cr.set_line_width(1.6);
+        cr.set_dash(&[3.0, 2.5], 0.0);
+        cr.move_to(xb, 4.0);
+        cr.line_to(xb, h - 4.0);
+        let _ = cr.stroke();
+        cr.set_dash(&[], 0.0);
+    }
+
+    // 5. Hollow `mean` circle
+    let xm = map_x(mean);
+    cr.arc(xm, cy, 4.2, 0.0, std::f64::consts::TAU);
+    cr.set_source_rgba(0.06, 0.06, 0.08, 0.92);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(0.92, 0.89, 0.82, 0.95);
+    cr.set_line_width(1.6);
+    let _ = cr.stroke();
+
+    // 6. Solid gold `p50` (median) diamond
+    let x50 = map_x(p50);
+    let d = 5.5;
+    cr.move_to(x50, cy - d);
+    cr.line_to(x50 + d, cy);
+    cr.line_to(x50, cy + d);
+    cr.line_to(x50 - d, cy);
+    cr.close_path();
+    cr.set_source_rgba(0.96, 0.84, 0.50, 1.0);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(0.10, 0.08, 0.05, 0.95);
+    cr.set_line_width(1.1);
+    let _ = cr.stroke();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plan_and_risk_subtab(
+    body: &GtkBox,
+    candidate_raw: &str,
+    slot_name: &str,
+    report: Rc<DeterministicCraftReport>,
+    wallet: &WalletState,
+    divine_ex_rate: f64,
+    ui: OverlayUi,
+    craft_state: Rc<RefCell<CraftUiState>>,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let div_rate = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
+        divine_ex_rate
+    } else {
+        100.0
+    };
+    let (selected_targets, solve_mode, plan_loading, plan_report, plan_error, is_pinned) = {
+        let st = craft_state.borrow();
+        let cur_plan = st.plan_report_for(candidate_raw);
+        let pinned_same = st
+            .last_pinned_plan
+            .as_ref()
+            .zip(cur_plan.as_ref())
+            .is_some_and(|(p, cur)| Rc::ptr_eq(&p.plan, cur));
+        (
+            st.selected_targets.clone(),
+            st.solve_mode,
+            st.plan_loading,
+            cur_plan,
+            st.plan_error.clone(),
+            pinned_same,
+        )
+    };
+
+    let cols = GtkBox::new(Orientation::Horizontal, 10);
+    cols.add_css_class("craft-cols");
+    cols.set_homogeneous(false);
+
+    // ── Left Column (~58%): Targets, Solve Controls, Craft-vs-Buy, 10k MC Bar, Recipe ──
+    let left = GtkBox::new(Orientation::Vertical, 4);
+    left.set_hexpand(true);
+
+    // 1. Target Mod Pills Header + `[+ Pick from Pool]` jump button
+    let tgt_hdr_row = GtkBox::new(Orientation::Horizontal, 6);
+    let tgt_hdr = craft_section_header(
+        &format!("TARGET MODS ({}/{})", selected_targets.len(), crate::craft::MAX_TARGETS),
+        RichTooltip::new(
+            "Crafting Target Modifiers",
+            "mechanic",
+            "Select 1 to 4 target modifiers for the [[craft_mdp_plan|Multi-Step Craft Planner]]. Click any target's tier tag to cycle **T1 / T2+ / T3+**, or pick more mods from Pool & Essences.",
+        )
+        .keywords(&["craft_mdp_plan", "mod_tier", "ilvl_breakpoints"]),
+        tips,
+    );
+    tgt_hdr.set_hexpand(true);
+    tgt_hdr_row.append(&tgt_hdr);
+
+    let pick_btn = Button::with_label("+ Pick from Pool");
+    pick_btn.add_css_class("craft-mini-btn");
+    pick_btn.set_valign(Align::Center);
+    tips.attach(
+        &pick_btn,
+        RichTooltip::new(
+            "Pick Target Mods from Pool",
+            "control",
+            "Opens Pool & Essences so you can search any legal modifier and click [+Plan] to add it here.",
+        )
+        .keywords(&["craft_mdp_plan"]),
+    );
+    {
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        pick_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                st.sub_tab = CraftSubTab::PoolAndEssences;
+                if st.pool_filter == CraftPoolFilter::Essences {
+                    st.pool_filter = CraftPoolFilter::All;
+                }
+            }
+            ui_c.rerender_craft_panel();
+        });
+    }
+    tgt_hdr_row.append(&pick_btn);
+    left.append(&tgt_hdr_row);
+
+    // Active target chips + quick-add suggested chips
+    let tgt_flow = FlowBox::new();
+    tgt_flow.add_css_class("stage-flow");
+    tgt_flow.set_selection_mode(SelectionMode::None);
+    tgt_flow.set_homogeneous(false);
+    tgt_flow.set_row_spacing(4);
+    tgt_flow.set_column_spacing(4);
+    tgt_flow.set_min_children_per_line(1);
+    tgt_flow.set_max_children_per_line(4);
+
+    for (idx, spec) in selected_targets.iter().enumerate() {
+        let chip_box = GtkBox::new(Orientation::Horizontal, 3);
+        chip_box.add_css_class("craft-target-chip");
+        chip_box.add_css_class("active");
+
+        let (slot_code, side_cls) = slot_short_code(spec.affix_type);
+        let sl = Label::new(Some(slot_code));
+        sl.add_css_class("affix-kind");
+        if let Some(c) = side_cls {
+            sl.add_css_class(c);
+        }
+        chip_box.append(&sl);
+
+        let name_l = Label::new(Some(&spec.label));
+        name_l.set_ellipsize(EllipsizeMode::End);
+        name_l.set_max_width_chars(16);
+        chip_box.append(&name_l);
+
+        let tier_txt = match spec.min_tier {
+            1 => "T1",
+            2 => "T2+",
+            3 => "T3+",
+            _ => "Any",
+        };
+        let tier_btn = Button::with_label(tier_txt);
+        tier_btn.add_css_class("craft-mini-btn");
+        tier_btn.add_css_class("active");
+        {
+            let st_c = Rc::clone(&craft_state);
+            let rep_c = Rc::clone(&report);
+            let ui_c = ui.clone();
+            tier_btn.connect_clicked(move |_| {
+                st_c.borrow_mut().cycle_plan_target_tier(idx, &rep_c);
+                ui_c.rerender_craft_panel();
+            });
+        }
+        chip_box.append(&tier_btn);
+
+        let rm_btn = Button::with_label("×");
+        rm_btn.add_css_class("craft-mini-btn");
+        {
+            let st_c = Rc::clone(&craft_state);
+            let ui_c = ui.clone();
+            rm_btn.connect_clicked(move |_| {
+                st_c.borrow_mut().remove_plan_target(idx);
+                ui_c.rerender_craft_panel();
+            });
+        }
+        chip_box.append(&rm_btn);
+
+        let lbl_owned = spec.label.clone();
+        let mt = spec.min_tier;
+        let mi = spec.min_ilvl;
+        tips.attach_dynamic(&chip_box, move || {
+            Some(explain_craft_target_chip(&lbl_owned, slot_code, mt, mi, true))
+        });
+        tgt_flow.insert(&chip_box, -1);
+        if let Some(fc) = chip_box.parent() {
+            fc.set_focusable(false);
+        }
+    }
+
+    if selected_targets.len() < crate::craft::MAX_TARGETS {
+        let extras = suggest_extra_targets(&report, &selected_targets, 3);
+        for extra in extras {
+            let short = short_target_label(&extra.stat_line, &extra.group);
+            let (slot_code, _) = slot_short_code(extra.slot);
+            let add_btn = Button::with_label(&format!("+ {short}"));
+            add_btn.add_css_class("craft-target-chip");
+            let spec = pool_entry_to_target_spec(&extra, &report, 2);
+            let lbl_o = spec.label.clone();
+            let mt = spec.min_tier;
+            let mi = spec.min_ilvl;
+            tips.attach_dynamic(&add_btn, move || {
+                Some(explain_craft_target_chip(&lbl_o, slot_code, mt, mi, false))
+            });
+            {
+                let st_c = Rc::clone(&craft_state);
+                let ui_c = ui.clone();
+                add_btn.connect_clicked(move |_| {
+                    let _ = st_c.borrow_mut().add_plan_target(spec.clone());
+                    ui_c.rerender_craft_panel();
+                });
+            }
+            tgt_flow.insert(&add_btn, -1);
+            if let Some(fc) = add_btn.parent() {
+                fc.set_focusable(false);
+            }
+        }
+    }
+    left.append(&tgt_flow);
+
+    // 2. Solve Mode Row: [Min EV] [Max Budget %] [SSF] + [Solve Plan] + provenance pill
+    let mode_row = GtkBox::new(Orientation::Horizontal, 5);
+    mode_row.set_margin_top(2);
+    for (mode_id, lbl) in [
+        (SolveMode::MinExpectedCost, "Min EV"),
+        (SolveMode::MaxBudgetSurvival, "Max Budget %"),
+        (SolveMode::SsfOwnedOnly, "SSF"),
+    ] {
+        let btn = Button::with_label(lbl);
+        btn.add_css_class("wallet-pill");
+        if solve_mode == mode_id {
+            btn.add_css_class("active");
+        }
+        tips.attach(&btn, explain_craft_solve_mode(mode_id));
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        btn.connect_clicked(move |_| {
+            let changed = {
+                let mut st = st_c.borrow_mut();
+                if st.solve_mode == mode_id {
+                    false
+                } else {
+                    st.solve_mode = mode_id;
+                    true
+                }
+            };
+            if changed {
+                ui_c.rerender_craft_panel();
+            }
+        });
+        mode_row.append(&btn);
+    }
+
+    let solve_spacer = GtkBox::new(Orientation::Horizontal, 0);
+    solve_spacer.set_hexpand(true);
+    mode_row.append(&solve_spacer);
+
+    let solve_btn = Button::with_label(if plan_loading {
+        "Solving…"
+    } else {
+        "Solve Plan"
+    });
+    solve_btn.add_css_class("craft-expand-btn");
+    solve_btn.set_sensitive(!plan_loading && !selected_targets.is_empty() && report.craftable);
+    tips.attach(
+        &solve_btn,
+        RichTooltip::new(
+            "Solve Multi-Step Craft Plan + 10k MC",
+            "control",
+            "Computes the optimal PoE 2 1.0 crafting sequence on a background worker and verifies it across 10,000 concrete pool simulations.",
+        )
+        .keywords(&["craft_mdp_plan", "mc_percentiles", "budget_survival_dp"]),
+    );
+    {
+        let ui_c = ui.clone();
+        let raw_c = candidate_raw.to_string();
+        let slot_c = slot_name.to_string();
+        let tgts_c = selected_targets.clone();
+        let budget_c = wallet.budget_ex;
+        solve_btn.connect_clicked(move |_| {
+            ui_c.request_solve_craft_plan(
+                raw_c.clone(),
+                slot_c.clone(),
+                tgts_c.clone(),
+                solve_mode,
+                budget_c,
+            );
+        });
+    }
+    mode_row.append(&solve_btn);
+
+    let active_prov = plan_report
+        .as_ref()
+        .map(|p| p.provenance)
+        .unwrap_or(report.weight_provenance);
+    let (prov_lbl, prov_cls, _) = provenance_ui_meta(active_prov);
+    let prov_pill = Label::new(Some(prov_lbl));
+    prov_pill.add_css_class("prov-pill");
+    prov_pill.add_css_class(prov_cls);
+    prov_pill.set_valign(Align::Center);
+    tips.attach(
+        &prov_pill,
+        RichTooltip::new(
+            format!("Weight Provenance: {}", active_prov.badge_label()),
+            "mechanic",
+            active_prov.tooltip(),
+        )
+        .keywords(&["craft_weights_provenance"]),
+    );
+    mode_row.append(&prov_pill);
+    left.append(&mode_row);
+
+    if let Some(ref err) = plan_error {
+        let es = GtkBox::new(Orientation::Horizontal, 5);
+        es.add_css_class("craft-strip");
+        es.add_css_class("danger");
+        let el = Label::new(Some(&format!("✕ {err}")));
+        el.set_xalign(0.0);
+        el.set_wrap(true);
+        el.add_css_class("advice-text");
+        es.append(&el);
+        left.append(&es);
+    }
+
+    // 3. Craft-vs-Buy Strip + 1-click `Buy Similar ↗` Trade2 button
+    let verdict_for_strip = plan_report
+        .as_ref()
+        .map(|p| p.craft_vs_buy_verdict.clone())
+        .unwrap_or_else(|| CraftVsBuyVerdict::UnpricedCheckTrade2 {
+            expected_craft_ex: 0.0,
+            reason: "Compare live Trade2 instant buyouts for these target mods before slamming."
+                .to_string(),
+        });
+    build_craft_vs_buy_strip(
+        &left,
+        &verdict_for_strip,
+        &report.item,
+        &selected_targets,
+        div_rate,
+        ui.clone(),
+        tips,
+    );
+
+    // 4. Solved Plan View: Cairo 10k MC Bar + Branching Recipe + Action Buttons
+    if let Some(ref plan) = plan_report {
+        if let Some(ref mc) = plan.mc_summary {
+            build_mc_distribution_section(&left, mc, plan.budget_ex, div_rate, tips);
+        }
+        if let Some(ref w) = plan.warning {
+            let ws = GtkBox::new(Orientation::Horizontal, 5);
+            ws.add_css_class("craft-strip");
+            ws.add_css_class("warn");
+            let wl = Label::new(Some(&format!("! {w}")));
+            wl.set_xalign(0.0);
+            wl.set_wrap(true);
+            wl.add_css_class("advice-text");
+            ws.append(&wl);
+            left.append(&ws);
+        }
+
+        left.append(&craft_section_header(
+            &format!("BRANCHING CRAFT RECIPE ({} STEPS)", plan.steps.len()),
+            RichTooltip::new(
+                "Optimal Branching Recipe",
+                "mechanic",
+                "Step-by-step legal PoE 2 1.0 crafting path with Hit / Miss branches, live Alva costs, and stash ownership.",
+            )
+            .keywords(&["craft_mdp_plan", "mc_percentiles", "craft_wallet"]),
+            tips,
+        ));
+
+        let step_list = GtkBox::new(Orientation::Vertical, 1);
+        for (i, step) in plan.steps.iter().enumerate() {
+            build_recipe_step_row(&step_list, step, i == 0, div_rate, tips);
+        }
+        if plan.steps.is_empty() {
+            let done_l = Label::new(Some(&plan.compact_tracker_line));
+            done_l.set_xalign(0.0);
+            done_l.add_css_class("diff-pos");
+            step_list.append(&done_l);
+        }
+        left.append(&step_list);
+
+        // Action row: [Test in Virtual Bench] + [Pin Plan to Compact]
+        let act_row = GtkBox::new(Orientation::Horizontal, 6);
+        act_row.set_margin_top(3);
+
+        let bench_btn = Button::with_label("Test in Virtual Bench");
+        bench_btn.add_css_class("drawer-act-btn");
+        tips.attach(
+            &bench_btn,
+            RichTooltip::new(
+                "Test Plan in Virtual Bench",
+                "control",
+                "Loads this item into the risk-free [[virtual_craft_bench|Virtual Crafting Bench]] so you can simulate these exact orbs and check PoB 2 DPS/EHP diffs.",
+            )
+            .keywords(&["virtual_craft_bench"]),
+        );
+        {
+            let st_c = Rc::clone(&craft_state);
+            let rep_c = Rc::clone(&report);
+            let raw_c = candidate_raw.to_string();
+            let ui_c = ui.clone();
+            bench_btn.connect_clicked(move |_| {
+                {
+                    let mut st = st_c.borrow_mut();
+                    st.ensure_bench_initialized(&raw_c, &rep_c);
+                    st.sub_tab = CraftSubTab::VirtualBench;
+                }
+                ui_c.rerender_craft_panel();
+            });
+        }
+        act_row.append(&bench_btn);
+
+        let pin_btn = Button::with_label(if is_pinned {
+            "✓ Pinned to Compact"
+        } else {
+            "Pin Plan to Compact"
+        });
+        pin_btn.add_css_class("craft-expand-btn");
+        tips.attach(
+            &pin_btn,
+            RichTooltip::new(
+                "Pin Plan to Compact Craft",
+                "control",
+                "Shows a 1-line plan tracker in Compact Craft and automatically diffs added/removed mods whenever you Ctrl+C this item mid-craft.",
+            )
+            .keywords(&["craft_mdp_plan"]),
+        );
+        {
+            let st_c = Rc::clone(&craft_state);
+            let plan_c = Rc::clone(plan);
+            let rep_c = Rc::clone(&report);
+            let raw_c = candidate_raw.to_string();
+            let tgts_c = selected_targets.clone();
+            let ui_c = ui.clone();
+            pin_btn.connect_clicked(move |_| {
+                {
+                    let mut st = st_c.borrow_mut();
+                    st.last_pinned_plan = Some(PinnedCraftPlan {
+                        base_name: rep_c.item.base_name.clone(),
+                        item_type: rep_c.item.item_type.clone(),
+                        item_raw: raw_c.clone(),
+                        item_state: rep_c.item.clone(),
+                        targets: tgts_c.clone(),
+                        plan: Rc::clone(&plan_c),
+                        last_diff: None,
+                    });
+                }
+                ui_c.show_status_toast("✓ Plan pinned to Compact Craft tracker", false);
+                ui_c.rerender_craft_panel();
+            });
+        }
+        act_row.append(&pin_btn);
+        left.append(&act_row);
+    } else {
+        // Before solving: Top 5 Next Moves + quiet solver hint
+        if !report.next_moves.is_empty() {
+            build_next_moves_section(
+                &left,
+                &report.next_moves,
+                report.weight_provenance,
+                5,
+                true,
+                tips,
+            );
+        }
+        let hint_l = Label::new(Some(
+            "Adjust target mods above and click Solve Plan for 10,000-trial MC percentiles & branching recipe.",
+        ));
+        hint_l.set_xalign(0.0);
+        hint_l.set_wrap(true);
+        hint_l.add_css_class("subtitle");
+        hint_l.set_margin_top(2);
+        left.append(&hint_l);
+    }
+
+    // ── Right Column (~42%): Full Risk Ladder, Mechanics, Pre-Vaal Guard, Base iLv ──
+    let right = GtkBox::new(Orientation::Vertical, 4);
+    right.add_css_class("craft-col-right");
+    right.set_size_request(315, -1);
+
+    if !report.safety_warnings.is_empty() {
+        build_safety_warnings(&right, &report.safety_warnings, tips);
+    }
+    build_mod_risk_ladder(&right, &report, true, tips);
+
+    right.append(&craft_section_header(
+        "DETERMINISTIC MECHANICS",
+        RichTooltip::new(
+            "Whittling & Fracturing Mechanics",
+            "mechanic",
+            "100% deterministic PoE 2 1.0 targeting rules for [[whittling|Omen of Whittling]] (All / Sinistral / Dextral) and [[fracturing_orb|Fracturing Orb]].",
+        )
+        .keywords(&["whittling", "fracturing_orb", "desecrated_mods"]),
+        tips,
+    ));
+    build_whittling_strip(&right, "WHITTLING (ALL)", &report.whittling, tips);
+    if let Some(ref sin) = report.whittling_sinistral {
+        build_whittling_strip(&right, "SINISTRAL ERASURE (PREFIX)", sin, tips);
+    }
+    if let Some(ref dex) = report.whittling_dextral {
+        build_whittling_strip(&right, "DEXTRAL ERASURE (SUFFIX)", dex, tips);
+    }
+    build_fracture_strip(&right, &report, tips);
+
+    build_pre_lock_guard(&right, &report.pre_lock_checklist, true, tips);
+
+    // Base & iLvl Breakpoints
+    right.append(&craft_section_header(
+        "BASE & ILVL BREAKPOINTS",
+        explain_base_craft_hint(&report.base_hint),
+        tips,
+    ));
+    let base_box = GtkBox::new(Orientation::Vertical, 2);
+    base_box.add_css_class("craft-strip");
+    if report.base_hint.worth_crafting {
+        base_box.add_css_class("good");
+    } else if !report.base_hint.missed_breakpoints.is_empty() {
+        base_box.add_css_class("warn");
+    }
+    let base_hdr = Label::new(Some(&format!(
+        "{} · iLv {} · {}P/{}S ({}P/{}S open)",
+        report.item.base_name,
+        report.item.ilvl,
+        report.item.max_prefixes,
+        report.item.max_suffixes,
+        report.item.open_prefixes,
+        report.item.open_suffixes,
+    )));
+    base_hdr.set_xalign(0.0);
+    base_hdr.set_wrap(true);
+    base_hdr.add_css_class("tbl-new");
+    base_box.append(&base_hdr);
+
+    if !report.base_hint.headline.trim().is_empty() {
+        let hl = Label::new(Some(report.base_hint.headline.trim()));
+        hl.set_xalign(0.0);
+        hl.set_wrap(true);
+        hl.add_css_class("advice-text");
+        base_box.append(&hl);
+    }
+    for u in &report.base_hint.unlocked_highlights {
+        let l = Label::new(Some(&format!("✓ {u}")));
+        l.set_xalign(0.0);
+        l.set_wrap(true);
+        l.add_css_class("diff-pos");
+        base_box.append(&l);
+    }
+    for m in &report.base_hint.missed_breakpoints {
+        let l = Label::new(Some(&format!("! {m}")));
+        l.set_xalign(0.0);
+        l.set_wrap(true);
+        l.add_css_class("diff-warn");
+        base_box.append(&l);
+    }
+    tips.attach(&base_box, explain_base_craft_hint(&report.base_hint));
+    right.append(&base_box);
+
+    cols.append(&left);
+    cols.append(&right);
+    wrap_craft_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
+}
+
+fn build_craft_vs_buy_strip(
+    container: &GtkBox,
+    verdict: &CraftVsBuyVerdict,
+    item: &CraftItemState,
+    targets: &[CraftTargetSpec],
+    div_rate: f64,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+) {
+    let strip = GtkBox::new(Orientation::Horizontal, 6);
+    strip.add_css_class("craft-verdict-strip");
+
+    let (css_cls, text) = match verdict {
+        CraftVsBuyVerdict::CraftWins {
+            expected_craft_ex,
+            market_buy_ex,
+            savings_ex,
+            ..
+        } => (
+            Some("craft-wins"),
+            format!(
+                "CRAFT WINS · Est {} vs Market {} (Save ~{})",
+                format_price_ex(*expected_craft_ex, div_rate),
+                format_price_ex(*market_buy_ex, div_rate),
+                format_price_ex(*savings_ex, div_rate),
+            ),
+        ),
+        CraftVsBuyVerdict::BuyInstead {
+            expected_craft_ex,
+            market_buy_ex,
+            ..
+        } => (
+            Some("buy-instead"),
+            format!(
+                "BUY INSTEAD · Market {} beats Craft Est {}",
+                format_price_ex(*market_buy_ex, div_rate),
+                format_price_ex(*expected_craft_ex, div_rate),
+            ),
+        ),
+        CraftVsBuyVerdict::CloseCall {
+            expected_craft_ex,
+            market_buy_ex,
+            ..
+        } => (
+            Some("close-call"),
+            format!(
+                "CLOSE CALL · Craft {} vs Market {}",
+                format_price_ex(*expected_craft_ex, div_rate),
+                format_price_ex(*market_buy_ex, div_rate),
+            ),
+        ),
+        CraftVsBuyVerdict::UnpricedCheckTrade2 {
+            expected_craft_ex,
+            reason,
+        } => {
+            if *expected_craft_ex > 0.0 {
+                (
+                    None,
+                    format!(
+                        "Craft Est {} · Check live Trade2 buyouts",
+                        format_price_ex(*expected_craft_ex, div_rate),
+                    ),
+                )
+            } else {
+                (None, reason.clone())
+            }
+        }
+    };
+    if let Some(cls) = css_cls {
+        strip.add_css_class(cls);
+    }
+
+    let lbl = Label::new(Some(&text));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    lbl.set_wrap(true);
+    lbl.set_max_width_chars(38);
+    lbl.add_css_class("advice-text");
+    strip.append(&lbl);
+
+    let has_hashes = targets.iter().any(|t| !t.trade_hashes.is_empty());
+    let buy_btn = Button::with_label("Buy Similar ↗");
+    buy_btn.add_css_class("trade-shop-btn");
+    buy_btn.set_valign(Align::Center);
+    buy_btn.set_sensitive(has_hashes);
+    tips.attach(
+        &buy_btn,
+        RichTooltip::new(
+            "Open Trade2 Buy-Similar Search",
+            "control",
+            "Opens PoE 2 Trade2 instant-buyout listings matching your active target modifiers' official stat hashes and item category.",
+        )
+        .keywords(&["craft_vs_buy_trade"]),
+    );
+    {
+        let itype = item.item_type.clone();
+        let bname = item.base_name.clone();
+        let min_ilvl = targets.iter().map(|t| t.min_ilvl).max().unwrap_or(0);
+        let tgts = targets.to_vec();
+        buy_btn.connect_clicked(move |_| {
+            ui.request_open_craft_buy_search(itype.clone(), bname.clone(), min_ilvl, tgts.clone());
+        });
+    }
+    strip.append(&buy_btn);
+
+    let v_owned = verdict.clone();
+    tips.attach_dynamic(&strip, move || Some(explain_craft_vs_buy(&v_owned, div_rate)));
+    container.append(&strip);
+}
+
+fn format_mc_distribution_caption(
+    mc: &McVerificationReport,
+    budget_ex: f64,
+    div_rate: f64,
+) -> String {
+    let mut caption = format!(
+        "p10 {}  ·  p50 {}  ·  mean {}  ·  p90 {}",
+        format_price_ex(mc.p10_ex, div_rate),
+        format_price_ex(mc.p50_ex, div_rate),
+        format_price_ex(mc.mean_ex, div_rate),
+        format_price_ex(mc.p90_ex, div_rate),
+    );
+    if budget_ex.is_finite() && budget_ex > 0.0 {
+        caption.push_str(&format!(
+            "  ·  P(≤Budget) {:.0}%",
+            (mc.prob_within_budget * 100.0).clamp(0.0, 100.0)
+        ));
+    } else {
+        caption.push_str("  ·  Uncapped budget");
+    }
+    caption
+}
+
+fn build_mc_distribution_section(
+    container: &GtkBox,
+    mc: &McVerificationReport,
+    budget_ex: f64,
+    div_rate: f64,
+    tips: &TooltipManager,
+) {
+    let hdr = craft_section_header(
+        &format!("10,000-TRIAL CONCRETE MC ({:.1} ms)", mc.elapsed_ms),
+        explain_craft_mc_bar(mc, budget_ex, div_rate),
+        tips,
+    );
+    container.append(&hdr);
+
+    let area = DrawingArea::new();
+    area.add_css_class("craft-mc-canvas");
+    area.set_content_height(44);
+    area.set_hexpand(true);
+    {
+        let mc_draw = mc.clone();
+        area.set_draw_func(move |_da, cr, w, h| {
+            draw_mc_distribution_bar(cr, w, h, &mc_draw, budget_ex);
+        });
+    }
+    tips.attach(&area, explain_craft_mc_bar(mc, budget_ex, div_rate));
+    container.append(&area);
+
+    let caption = format_mc_distribution_caption(mc, budget_ex, div_rate);
+    let cap_l = Label::new(Some(&caption));
+    cap_l.set_xalign(0.0);
+    cap_l.set_ellipsize(EllipsizeMode::End);
+    cap_l.add_css_class("subtitle");
+    tips.attach(&cap_l, explain_craft_mc_bar(mc, budget_ex, div_rate));
+    container.append(&cap_l);
+
+    if let Some(ref gap_warn) = mc.gap_warning {
+        let gw = GtkBox::new(Orientation::Horizontal, 4);
+        gw.add_css_class("craft-strip");
+        gw.add_css_class("warn");
+        let gl = Label::new(Some(&format!("! {gap_warn}")));
+        gl.set_xalign(0.0);
+        gl.set_wrap(true);
+        gl.add_css_class("subtitle");
+        gw.append(&gl);
+        container.append(&gw);
+    }
+}
+
+fn build_recipe_step_row(
+    container: &GtkBox,
+    step: &CraftRecipeStep,
+    is_first: bool,
+    div_rate: f64,
+    tips: &TooltipManager,
+) {
+    let row = GtkBox::new(Orientation::Vertical, 1);
+    row.add_css_class("craft-step-row");
+    if is_first {
+        row.add_css_class("step-first");
+    }
+
+    let top = GtkBox::new(Orientation::Horizontal, 5);
+    let act_l = Label::new(Some(&format!("{}. {}", step.step_num, step.action_label)));
+    act_l.set_xalign(0.0);
+    act_l.set_hexpand(true);
+    act_l.set_ellipsize(EllipsizeMode::End);
+    act_l.set_max_width_chars(34);
+    act_l.add_css_class(if is_first { "tbl-new" } else { "advice-text" });
+    top.append(&act_l);
+
+    let hit_str = if let Some((lo, hi)) = step.hit_prob_range {
+        format!(
+            "{:.0}–{:.0}%",
+            (lo * 100.0).clamp(0.0, 100.0),
+            (hi * 100.0).clamp(0.0, 100.0)
+        )
+    } else {
+        format!("{:.0}%", (step.hit_prob * 100.0).clamp(0.0, 100.0))
+    };
+    let hit_l = Label::new(Some(&hit_str));
+    hit_l.add_css_class("craft-move-hit");
+    hit_l.set_xalign(1.0);
+    hit_l.set_valign(Align::Center);
+    top.append(&hit_l);
+
+    let cost_l = Label::new(Some(&format_price_ex(step.cost_ex, div_rate)));
+    cost_l.add_css_class("craft-move-cost");
+    cost_l.set_xalign(1.0);
+    cost_l.set_valign(Align::Center);
+    top.append(&cost_l);
+
+    if step.wallet_owned_note.starts_with("Owned") {
+        let own = Label::new(Some("✓"));
+        own.add_css_class("wallet-owned-tag");
+        own.set_valign(Align::Center);
+        top.append(&own);
+    }
+    row.append(&top);
+
+    let branch = format!("Hit → {}  ·  Miss → {}", step.on_hit_summary, step.on_miss_summary);
+    let br_l = Label::new(Some(&branch));
+    br_l.set_xalign(0.0);
+    br_l.set_ellipsize(EllipsizeMode::End);
+    br_l.set_max_width_chars(56);
+    br_l.add_css_class("subtitle");
+    row.append(&br_l);
+
+    let step_owned = step.clone();
+    tips.attach_dynamic(&row, move || {
+        Some(explain_craft_recipe_step(&step_owned, div_rate))
+    });
+    container.append(&row);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Expanded Sub-Tab 2: Virtual Bench (46% Left / 54% Right, KeyboardMode::None)
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy)]
+enum BenchOrbButton {
+    Exalt,
+    GreaterExalt,
+    PerfectExalt,
+    Chaos,
+    GreaterChaos,
+    Annul,
+    Fracture,
+    Alchemy,
+    Regal,
+    Transmute,
+    Augment,
+    AbyssalBone,
+}
+
+fn resolve_bench_orb_action(
+    orb: BenchOrbButton,
+    omens: VirtualBenchOmens,
+    item: &CraftItemState,
+) -> (CraftPlanAction, &'static str, &'static str) {
+    let side = if omens.sinistral {
+        Some(AffixSlot::Prefix)
+    } else if omens.dextral {
+        Some(AffixSlot::Suffix)
+    } else {
+        None
+    };
+    match orb {
+        BenchOrbButton::Exalt => {
+            let act = match (omens.greater_ex, side) {
+                (true, Some(AffixSlot::Prefix)) => CraftPlanAction::ExaltGreaterSinistral,
+                (true, Some(AffixSlot::Suffix)) => CraftPlanAction::ExaltGreaterDextral,
+                (true, None) => CraftPlanAction::GreaterExalt,
+                (false, Some(AffixSlot::Prefix)) => CraftPlanAction::ExaltSinistral,
+                (false, Some(AffixSlot::Suffix)) => CraftPlanAction::ExaltDextral,
+                (false, None) => CraftPlanAction::Exalt,
+                _ => CraftPlanAction::Exalt,
+            };
+            (act, "Exalt", "Adds 1 random modifier to a Rare item (combines with Sinistral/Dextral/Greater Ex omens).")
+        }
+        BenchOrbButton::GreaterExalt => {
+            let act = match side {
+                Some(AffixSlot::Prefix) => CraftPlanAction::ExaltGreaterSinistral,
+                Some(AffixSlot::Suffix) => CraftPlanAction::ExaltGreaterDextral,
+                _ => CraftPlanAction::GreaterExalt,
+            };
+            (act, "Greater Ex", "Adds 1 modifier with minimum mod iLv 35 floor (combines with Sinistral/Dextral).")
+        }
+        BenchOrbButton::PerfectExalt => {
+            let act = match side {
+                Some(AffixSlot::Prefix) => CraftPlanAction::ExaltPerfectSinistral,
+                Some(AffixSlot::Suffix) => CraftPlanAction::ExaltPerfectDextral,
+                _ => CraftPlanAction::PerfectExalt,
+            };
+            (act, "Perfect Ex", "Adds 1 modifier with minimum mod iLv 50 floor (combines with Sinistral/Dextral).")
+        }
+        BenchOrbButton::Chaos => {
+            let act = if omens.whittling {
+                match side {
+                    Some(AffixSlot::Prefix) => CraftPlanAction::WhittleSinistralErasure,
+                    Some(AffixSlot::Suffix) => CraftPlanAction::WhittleDextralErasure,
+                    _ => CraftPlanAction::WhittleChaos,
+                }
+            } else {
+                CraftPlanAction::Chaos
+            };
+            (act, "Chaos", "Replaces 1 non-fractured modifier on a Rare (toggle Whittling + Sinistral/Dextral to target lowest iLv).")
+        }
+        BenchOrbButton::GreaterChaos => (
+            CraftPlanAction::GreaterChaos,
+            "Greater Chaos",
+            "Replaces 1 random non-fractured modifier with a minimum mod iLv 35 replacement.",
+        ),
+        BenchOrbButton::Annul => {
+            let act = match side {
+                Some(AffixSlot::Prefix) => CraftPlanAction::AnnulSinistral,
+                Some(AffixSlot::Suffix) => CraftPlanAction::AnnulDextral,
+                _ => CraftPlanAction::Annul,
+            };
+            (act, "Annul", "Removes 1 non-fractured modifier (toggle Sinistral or Dextral to target Prefix or Suffix only).")
+        }
+        BenchOrbButton::Fracture => (
+            CraftPlanAction::FractureOrb,
+            "Fracture",
+            "Locks 1 random eligible explicit modifier permanently (requires 4+ mods; 1/3 odds with unrevealed Desecrated mod).",
+        ),
+        BenchOrbButton::Alchemy => (
+            CraftPlanAction::Alchemy,
+            "Alchemy",
+            "Upgrades a Normal base into a 4-mod Rare.",
+        ),
+        BenchOrbButton::Regal => (
+            CraftPlanAction::Regal,
+            "Regal",
+            "Upgrades a Magic item to Rare and adds 1 modifier.",
+        ),
+        BenchOrbButton::Transmute => (
+            CraftPlanAction::Transmute,
+            "Transmute",
+            "Upgrades a Normal base to a 1-mod Magic item.",
+        ),
+        BenchOrbButton::Augment => (
+            CraftPlanAction::Augment,
+            "Augment",
+            "Adds a second modifier to a 1-mod Magic item.",
+        ),
+        BenchOrbButton::AbyssalBone => {
+            if item.has_unrevealed_desecrated() {
+                (
+                    CraftPlanAction::DesecrateUnveil {
+                        bone_tier: AbyssalBoneTier::Preserved,
+                        echoes: omens.abyssal_echoes,
+                    },
+                    "Unveil Bone",
+                    "Unveils the staged Desecrated modifier at the Well of Souls (uses Abyssal Echoes if toggled).",
+                )
+            } else {
+                (
+                    CraftPlanAction::DesecrateBone {
+                        bone_tier: AbyssalBoneTier::Preserved,
+                        necro: side,
+                        echoes: omens.abyssal_echoes,
+                    },
+                    "Abyssal Bone",
+                    "Applies a Preserved Abyssal Bone and unveils at the Well of Souls (toggle Sinistral/Dextral/Echoes).",
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_virtual_bench_subtab(
+    body: &GtkBox,
+    candidate_raw: &str,
+    slot_name: &str,
+    report: Rc<DeterministicCraftReport>,
+    divine_ex_rate: f64,
+    ui: OverlayUi,
+    craft_state: Rc<RefCell<CraftUiState>>,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let div_rate = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
+        divine_ex_rate
+    } else {
+        100.0
+    };
+
+    let (
+        bench_item,
+        undo_count,
+        total_spent_ex,
+        step_log_len,
+        recent_log,
+        omens,
+        picker_open,
+        bench_status,
+        pob_loading,
+        pob_delta,
+        pool_opt,
+        econ_opt,
+    ) = {
+        let mut st = craft_state.borrow_mut();
+        st.ensure_bench_initialized(candidate_raw, &report);
+        let b = st.bench.as_ref().expect("bench initialized");
+        let recent_log: Vec<VirtualBenchLogEntry> =
+            b.step_log.iter().rev().take(24).cloned().collect();
+        (
+            b.item.clone(),
+            b.undo_stack.len(),
+            b.total_spent_ex,
+            b.step_log.len(),
+            recent_log,
+            st.bench_omens,
+            st.bench_picker_open,
+            st.bench_status.clone(),
+            st.bench_pob_loading,
+            st.bench_pob_delta.clone(),
+            st.pool.clone(),
+            st.economy.clone(),
+        )
+    };
+
+    let cols = GtkBox::new(Orientation::Horizontal, 10);
+    cols.add_css_class("craft-cols");
+    cols.set_homogeneous(false);
+
+    // ── Left Column (~46%): Simulated Item, Toolbar, PoB Diff KPIs, Mods & What-If Editor ──
+    let left = GtkBox::new(Orientation::Vertical, 4);
+    left.set_size_request(355, -1);
+
+    let used_p = bench_item
+        .explicit_mods
+        .iter()
+        .filter(|m| m.slot == AffixSlot::Prefix)
+        .count();
+    let used_s = bench_item
+        .explicit_mods
+        .iter()
+        .filter(|m| m.slot == AffixSlot::Suffix)
+        .count();
+
+    let sim_hdr = Label::new(Some(&format!(
+        "{} · {} · {}/{}P {}/{}S · Spent {}",
+        bench_item.base_name,
+        bench_item.rarity.as_str(),
+        used_p,
+        bench_item.max_prefixes,
+        used_s,
+        bench_item.max_suffixes,
+        format_price_ex(total_spent_ex, div_rate),
+    )));
+    sim_hdr.set_xalign(0.0);
+    sim_hdr.set_ellipsize(EllipsizeMode::End);
+    sim_hdr.add_css_class("tbl-new");
+    left.append(&sim_hdr);
+
+    // Toolbar: [Undo (N)] [Reset] [⚡ PoB Diff]
+    let toolbar = GtkBox::new(Orientation::Horizontal, 5);
+    let undo_btn = Button::with_label(&format!("Undo ({undo_count})"));
+    undo_btn.add_css_class("drawer-act-btn");
+    undo_btn.set_sensitive(undo_count > 0);
+    {
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        undo_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                if let Some(ref mut b) = st.bench {
+                    b.undo();
+                }
+                st.bench_status = None;
+                st.bench_pob_delta = None;
+            }
+            ui_c.rerender_craft_panel();
+        });
+    }
+    toolbar.append(&undo_btn);
+
+    let reset_btn = Button::with_label("Reset");
+    reset_btn.add_css_class("drawer-act-btn");
+    reset_btn.set_sensitive(undo_count > 0 || step_log_len > 0);
+    {
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        reset_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                if let Some(ref mut b) = st.bench {
+                    b.reset();
+                }
+                st.bench_status = None;
+                st.bench_pob_delta = None;
+            }
+            ui_c.rerender_craft_panel();
+        });
+    }
+    toolbar.append(&reset_btn);
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    toolbar.append(&spacer);
+
+    let pob_btn = Button::with_label(if pob_loading {
+        "Evaluating…"
+    } else {
+        "⚡ PoB Diff"
+    });
+    pob_btn.add_css_class("craft-expand-btn");
+    pob_btn.set_sensitive(!pob_loading);
+    tips.attach(
+        &pob_btn,
+        RichTooltip::new(
+            "Evaluate Virtual Item in PoB 2",
+            "control",
+            "Computes live Combo DPS, EHP, and Worst Max Hit deltas for your simulated item against your loaded PoB 2 build without replacing your real HUD item.",
+        )
+        .keywords(&["virtual_craft_bench", "combo_dps", "ehp", "max_hit"]),
+    );
+    {
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        let slot_c = slot_name.to_string();
+        pob_btn.connect_clicked(move |_| {
+            let virt_raw = st_c
+                .borrow()
+                .bench
+                .as_ref()
+                .map(|b| b.to_pob_clipboard_text());
+            if let Some(raw) = virt_raw {
+                ui_c.request_eval_virtual_bench_pob(raw, slot_c.clone());
+            }
+        });
+    }
+    toolbar.append(&pob_btn);
+    left.append(&toolbar);
+
+    // Live PoB Delta KPI Strip
+    let kpi_strip = GtkBox::new(Orientation::Horizontal, 0);
+    kpi_strip.add_css_class("craft-bench-kpi");
+    kpi_strip.set_homogeneous(true);
+    let (dps_val, dps_cls, ehp_val, ehp_cls, mh_val, mh_cls) = if let Some(ref d) = pob_delta {
+        (
+            fmt_pct(d.dps_pct),
+            if d.dps_pct > 0.5 {
+                "pos"
+            } else if d.dps_pct < -0.5 {
+                "neg"
+            } else {
+                ""
+            },
+            fmt_pct(d.ehp_pct),
+            if d.ehp_pct > 0.5 {
+                "pos"
+            } else if d.ehp_pct < -0.5 {
+                "neg"
+            } else {
+                ""
+            },
+            fmt_diff(d.max_hit_delta, "", None),
+            if d.max_hit_delta > 10.0 {
+                "pos"
+            } else if d.max_hit_delta < -10.0 {
+                "neg"
+            } else {
+                ""
+            },
+        )
+    } else {
+        ("—".to_string(), "", "—".to_string(), "", "—".to_string(), "")
+    };
+    for (i, (lbl, val, cls)) in [
+        ("COMBO DPS", dps_val, dps_cls),
+        ("EFF. HP", ehp_val, ehp_cls),
+        ("MAX HIT", mh_val, mh_cls),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cell = GtkBox::new(Orientation::Vertical, 0);
+        cell.add_css_class("craft-diag-cell");
+        cell.add_css_class(if i == 0 { "first" } else { "sep" });
+        let hl = Label::new(Some(lbl));
+        hl.set_xalign(0.0);
+        hl.add_css_class("craft-diag-hdr");
+        cell.append(&hl);
+        let vl = Label::new(Some(&val));
+        vl.set_xalign(0.0);
+        vl.add_css_class("craft-diag-val");
+        match cls {
+            "pos" => vl.add_css_class("good"),
+            "neg" => vl.add_css_class("danger"),
+            _ => {}
+        }
+        cell.append(&vl);
+        kpi_strip.append(&cell);
+    }
+    left.append(&kpi_strip);
+
+    if let Some(ref d) = pob_delta
+        && !d.summary.trim().is_empty()
+    {
+        let sl = Label::new(Some(d.summary.trim()));
+        sl.set_xalign(0.0);
+        sl.set_ellipsize(EllipsizeMode::End);
+        sl.add_css_class("subtitle");
+        left.append(&sl);
+    }
+
+    // Simulated Explicit Mods List with per-mod What-If `[50%]` / `[100%]` / `[×]`
+    let mod_hdr_row = GtkBox::new(Orientation::Horizontal, 6);
+    let mh = craft_section_header(
+        &format!("SIMULATED MODS ({})", bench_item.explicit_mods.len()),
+        RichTooltip::new(
+            "Virtual Item Modifiers & What-If Editor",
+            "mechanic",
+            "Click **50%** or **100%** to adjust a modifier's numeric roll, **×** to strip it, or **+ Add Mod** to test adding a specific modifier from this base's legal pool.",
+        )
+        .keywords(&["virtual_craft_bench"]),
+        tips,
+    );
+    mh.set_hexpand(true);
+    mod_hdr_row.append(&mh);
+
+    let add_toggle = Button::with_label(if picker_open { "Hide Picker" } else { "+ Add Mod" });
+    add_toggle.add_css_class("craft-mini-btn");
+    add_toggle.set_valign(Align::Center);
+    {
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        add_toggle.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                st.bench_picker_open = !st.bench_picker_open;
+            }
+            ui_c.rerender_craft_panel();
+        });
+    }
+    mod_hdr_row.append(&add_toggle);
+    left.append(&mod_hdr_row);
+
+    let sim_whittle = bench_item.whittling_target();
+    let sim_mods_box = GtkBox::new(Orientation::Vertical, 1);
+    if bench_item.explicit_mods.is_empty() {
+        let empty = Label::new(Some("Normal base — click Transmute, Alchemy, or + Add Mod."));
+        empty.set_xalign(0.0);
+        empty.add_css_class("subtitle");
+        sim_mods_box.append(&empty);
+    } else {
+        for (idx, m) in bench_item.explicit_mods.iter().enumerate() {
+            let row = GtkBox::new(Orientation::Horizontal, 4);
+            row.add_css_class("craft-risk-row");
+            let is_wh = !sim_whittle.blocked_by_unrevealed_desecrated
+                && sim_whittle.target_indices.contains(&m.index);
+            if m.is_fractured {
+                row.add_css_class("risk-locked");
+            } else if is_wh {
+                row.add_css_class("risk-whittle");
+            } else {
+                row.add_css_class("risk-safe");
+            }
+
+            let (slot_code, side_cls) = slot_short_code(m.slot);
+            let sl = Label::new(Some(slot_code));
+            sl.add_css_class("affix-kind");
+            if let Some(c) = side_cls {
+                sl.add_css_class(c);
+            }
+            row.append(&sl);
+
+            let ilv_txt = m
+                .tier_ilvl
+                .map(|l| format!("i{l}"))
+                .unwrap_or_else(|| "—".to_string());
+            let il = Label::new(Some(&ilv_txt));
+            il.add_css_class("craft-risk-ilv");
+            if is_wh {
+                il.add_css_class("whittle-min");
+            }
+            row.append(&il);
+
+            let line_l = Label::new(Some(&m.line));
+            line_l.set_xalign(0.0);
+            line_l.set_hexpand(true);
+            line_l.set_ellipsize(EllipsizeMode::End);
+            line_l.set_max_width_chars(24);
+            line_l.add_css_class("advice-text");
+            row.append(&line_l);
+
+            if m.mod_id.is_some() && pool_opt.is_some() {
+                for (lbl, pct) in [("50%", 0.5), ("100%", 1.0)] {
+                    let rb = Button::with_label(lbl);
+                    rb.add_css_class("craft-mini-btn");
+                    let st_c = Rc::clone(&craft_state);
+                    let ui_c = ui.clone();
+                    rb.connect_clicked(move |_| {
+                        {
+                            let mut st = st_c.borrow_mut();
+                            let pool_c = st.pool.clone();
+                            if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                                match b.edit_what_if_roll(idx, pct, p) {
+                                    Ok(()) => {
+                                        st.bench_status =
+                                            Some((format!("Set mod roll to {lbl}"), false));
+                                        st.bench_pob_delta = None;
+                                    }
+                                    Err(e) => st.bench_status = Some((e, true)),
+                                }
+                            }
+                        }
+                        ui_c.rerender_craft_panel();
+                    });
+                    row.append(&rb);
+                }
+            }
+
+            let rm = Button::with_label("×");
+            rm.add_css_class("craft-mini-btn");
+            {
+                let st_c = Rc::clone(&craft_state);
+                let ui_c = ui.clone();
+                rm.connect_clicked(move |_| {
+                    {
+                        let mut st = st_c.borrow_mut();
+                        if let Some(ref mut b) = st.bench {
+                            let _ = b.remove_what_if_mod(idx);
+                        }
+                        st.bench_pob_delta = None;
+                    }
+                    ui_c.rerender_craft_panel();
+                });
+            }
+            row.append(&rm);
+            sim_mods_box.append(&row);
+        }
+    }
+    left.append(&sim_mods_box);
+
+    // Inline click-only Quick Mod Picker (ZERO text inputs -> KeyboardMode::None!)
+    if picker_open {
+        let pick_box = GtkBox::new(Orientation::Vertical, 2);
+        pick_box.add_css_class("craft-strip");
+        pick_box.add_css_class("gold");
+        let existing_groups: HashSet<String> = bench_item
+            .explicit_mods
+            .iter()
+            .map(|m| m.group.to_ascii_lowercase())
+            .collect();
+        let mut quick = group_pool_entries(
+            report
+                .prefix_pool
+                .iter()
+                .chain(report.suffix_pool.iter())
+                .filter(|e| e.pool == ModPoolKind::Item),
+        );
+        quick.retain(|e| !existing_groups.contains(&e.group.to_ascii_lowercase()));
+        quick.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
+
+        let flow = FlowBox::new();
+        flow.add_css_class("stage-flow");
+        flow.set_selection_mode(SelectionMode::None);
+        flow.set_row_spacing(3);
+        flow.set_column_spacing(3);
+        flow.set_min_children_per_line(1);
+        flow.set_max_children_per_line(3);
+
+        for cand in quick.into_iter().take(9) {
+            let short = short_target_label(&cand.stat_line, &cand.group);
+            let (sc, _) = slot_short_code(cand.slot);
+            let btn = Button::with_label(&format!("+ {sc} {short}"));
+            btn.add_css_class("craft-mini-btn");
+            let mid = cand.best_mod_id.clone();
+            let st_c = Rc::clone(&craft_state);
+            let ui_c = ui.clone();
+            btn.connect_clicked(move |_| {
+                {
+                    let mut st = st_c.borrow_mut();
+                    let pool_c = st.pool.clone();
+                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                        match b.add_what_if_mod(&mid, 0.75, p) {
+                            Ok(()) => {
+                                st.bench_status = Some((format!("Added {short} (75% roll)"), false));
+                                st.bench_pob_delta = None;
+                            }
+                            Err(e) => st.bench_status = Some((e, true)),
+                        }
+                    }
+                }
+                ui_c.rerender_craft_panel();
+            });
+            flow.insert(&btn, -1);
+            if let Some(fc) = btn.parent() {
+                fc.set_focusable(false);
+            }
+        }
+        pick_box.append(&flow);
+        left.append(&pick_box);
+    }
+
+    // Live Whittle / Fracture footer line on simulated item
+    let sim_frac = evaluate_fracturing_orb(&bench_item);
+    let wh_short = sim_whittle
+        .target_ilvl
+        .map(|l| format!("iLv {l}"))
+        .unwrap_or_else(|| "—".to_string());
+    let fr_short = if sim_frac.eligible && !sim_frac.fracturable_mod_indices.is_empty() {
+        format!(
+            "1/{} ({:.0}%)",
+            sim_frac.fracturable_mod_indices.len(),
+            sim_frac.per_mod_probability * 100.0
+        )
+    } else {
+        "Need 4 mods".to_string()
+    };
+    let live_foot = Label::new(Some(&format!(
+        "Live Whittle: {wh_short}  ·  Fracture: {fr_short}"
+    )));
+    live_foot.set_xalign(0.0);
+    live_foot.add_css_class("subtitle");
+    live_foot.set_margin_top(2);
+    left.append(&live_foot);
+
+    // ── Right Column (~54%): Active Omens, 3-Column Currency Bench Grid, Bench Log ──
+    let right = GtkBox::new(Orientation::Vertical, 4);
+    right.add_css_class("craft-col-right");
+    right.set_hexpand(true);
+
+    right.append(&craft_section_header(
+        "ACTIVE OMENS",
+        RichTooltip::new(
+            "Virtual Bench Active Omens",
+            "control",
+            "Toggle Omens before clicking Exalt, Chaos, Annul, or Abyssal Bone below.",
+        )
+        .keywords(&["virtual_craft_bench", "whittling", "crystallisation", "abyssal_echoes"]),
+        tips,
+    ));
+
+    let omen_flow = FlowBox::new();
+    omen_flow.add_css_class("stage-flow");
+    omen_flow.set_selection_mode(SelectionMode::None);
+    omen_flow.set_row_spacing(4);
+    omen_flow.set_column_spacing(4);
+    omen_flow.set_min_children_per_line(1);
+    omen_flow.set_max_children_per_line(6);
+
+    type BenchOmenSpec = (&'static str, bool, &'static str, fn(&mut VirtualBenchOmens));
+    let omen_specs: [BenchOmenSpec; 6] = [
+        (
+            "Whittling",
+            omens.whittling,
+            "Forces Chaos Orb to remove the lowest required mod iLvl.",
+            |o| o.whittling = !o.whittling,
+        ),
+        (
+            "Sinistral",
+            omens.sinistral,
+            "Restricts Exalt, Whittling Erasure, Annul, or Bone Necromancy to Prefixes.",
+            |o| {
+                o.sinistral = !o.sinistral;
+                if o.sinistral {
+                    o.dextral = false;
+                }
+            },
+        ),
+        (
+            "Dextral",
+            omens.dextral,
+            "Restricts Exalt, Whittling Erasure, Annul, or Bone Necromancy to Suffixes.",
+            |o| {
+                o.dextral = !o.dextral;
+                if o.dextral {
+                    o.sinistral = false;
+                }
+            },
+        ),
+        (
+            "Greater Ex",
+            omens.greater_ex,
+            "Upgrades plain Exalt clicks to Greater Exalt (mod level floor 35).",
+            |o| o.greater_ex = !o.greater_ex,
+        ),
+        (
+            "Crystallisation",
+            omens.crystallisation,
+            "Protects the opposite side when applying Perfect Essences from Pool & Essences.",
+            |o| o.crystallisation = !o.crystallisation,
+        ),
+        (
+            "Abyssal Echoes",
+            omens.abyssal_echoes,
+            "Enables 1-time Well of Souls reroll on Abyssal Bone unveils.",
+            |o| o.abyssal_echoes = !o.abyssal_echoes,
+        ),
+    ];
+
+    for (name, active, detail, toggle_fn) in omen_specs {
+        let btn = Button::with_label(name);
+        btn.add_css_class("craft-omen-toggle");
+        if active {
+            btn.add_css_class("active");
+        }
+        tips.attach(&btn, explain_virtual_bench_omen(name, active, detail));
+        let st_c = Rc::clone(&craft_state);
+        let ui_c = ui.clone();
+        btn.connect_clicked(move |_| {
+            toggle_fn(&mut st_c.borrow_mut().bench_omens);
+            ui_c.rerender_craft_panel();
+        });
+        omen_flow.insert(&btn, -1);
+        if let Some(fc) = btn.parent() {
+            fc.set_focusable(false);
+        }
+    }
+    right.append(&omen_flow);
+
+    right.append(&craft_section_header(
+        "CURRENCY BENCH",
+        RichTooltip::new(
+            "Simulated Currency Orbs",
+            "control",
+            "Click any orb to simulate it immediately against the real PoE 2 1.0 mod pool with live Exalt pricing.",
+        )
+        .keywords(&["virtual_craft_bench"]),
+        tips,
+    ));
+
+    let grid = Grid::new();
+    grid.set_column_homogeneous(true);
+    grid.set_column_spacing(4);
+    grid.set_row_spacing(4);
+
+    let orb_list = [
+        BenchOrbButton::Exalt,
+        BenchOrbButton::GreaterExalt,
+        BenchOrbButton::PerfectExalt,
+        BenchOrbButton::Chaos,
+        BenchOrbButton::GreaterChaos,
+        BenchOrbButton::Annul,
+        BenchOrbButton::Fracture,
+        BenchOrbButton::Alchemy,
+        BenchOrbButton::Regal,
+        BenchOrbButton::Transmute,
+        BenchOrbButton::Augment,
+        BenchOrbButton::AbyssalBone,
+    ];
+
+    for (i, orb) in orb_list.into_iter().enumerate() {
+        let (action, short_lbl, detail) = resolve_bench_orb_action(orb, omens, &bench_item);
+        let cost_ex = crate::craft::action_cost_ex(
+            &action,
+            &bench_item.item_type,
+            pool_opt.as_deref(),
+            None,
+            econ_opt.as_deref(),
+            5.0,
+            false,
+        );
+        let btn = Button::with_label(&format!("{short_lbl}\n{}", format_price_ex(cost_ex, div_rate)));
+        btn.add_css_class("craft-bench-orb");
+        btn.set_sensitive(pool_opt.is_some());
+        tips.attach(
+            &btn,
+            explain_virtual_bench_orb(short_lbl, cost_ex, detail, div_rate),
+        );
+        {
+            let st_c = Rc::clone(&craft_state);
+            let ui_c = ui.clone();
+            btn.connect_clicked(move |_| {
+                {
+                    let mut st = st_c.borrow_mut();
+                    let pool_c = st.pool.clone();
+                    let wt_c = st.weights.clone();
+                    let econ_c = st.economy.clone();
+                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                        let fallback_wt;
+                        let wt_ref = match wt_c.as_deref() {
+                            Some(w) => w,
+                            None => {
+                                fallback_wt = WeightTable::builtin_clean_room();
+                                &fallback_wt
+                            }
+                        };
+                        match b.apply_action(&action, p, wt_ref, econ_c.as_deref()) {
+                            Ok(res) => {
+                                st.bench_status = Some((res.summary, false));
+                                st.bench_pob_delta = None;
+                            }
+                            Err(err) => {
+                                st.bench_status = Some((err, true));
+                            }
+                        }
+                    }
+                }
+                ui_c.rerender_craft_panel();
+            });
+        }
+        grid.attach(&btn, (i % 3) as i32, (i / 3) as i32, 1, 1);
+    }
+    right.append(&grid);
+
+    if let Some((ref msg, is_err)) = bench_status {
+        let sl = Label::new(Some(msg));
+        sl.set_xalign(0.0);
+        sl.set_wrap(true);
+        sl.add_css_class(if is_err { "diff-warn" } else { "diff-pos" });
+        right.append(&sl);
+    }
+
+    // Bench Log (newest first!)
+    right.append(&craft_section_header(
+        &format!("BENCH LOG ({step_log_len} STEPS)"),
+        RichTooltip::new(
+            "Virtual Craft Step Log",
+            "mechanic",
+            "Newest-first ledger of every simulated orb, Omen, and mod change in this Virtual Bench session.",
+        )
+        .keywords(&["virtual_craft_bench"]),
+        tips,
+    ));
+
+    let log_box = GtkBox::new(Orientation::Vertical, 2);
+    if recent_log.is_empty() {
+        let empty = Label::new(Some("Click any currency orb above to start simulating."));
+        empty.set_xalign(0.0);
+        empty.add_css_class("subtitle");
+        log_box.append(&empty);
+    } else {
+        for entry in &recent_log {
+            let lr = GtkBox::new(Orientation::Vertical, 0);
+            lr.add_css_class("craft-log-row");
+            let top = GtkBox::new(Orientation::Horizontal, 5);
+            let al = Label::new(Some(&format!("#{} {}", entry.step_num, entry.action_label)));
+            al.set_xalign(0.0);
+            al.set_hexpand(true);
+            al.set_ellipsize(EllipsizeMode::End);
+            al.add_css_class("tbl-new");
+            top.append(&al);
+
+            let cl = Label::new(Some(&format_price_ex(entry.cost_ex, div_rate)));
+            cl.add_css_class("subtitle");
+            top.append(&cl);
+            lr.append(&top);
+
+            let sum = Label::new(Some(&entry.summary));
+            sum.set_xalign(0.0);
+            sum.set_wrap(true);
+            sum.set_max_width_chars(50);
+            sum.add_css_class("subtitle");
+            lr.append(&sum);
+            log_box.append(&lr);
+        }
+    }
+    right.append(&log_box);
+
+    cols.append(&left);
+    cols.append(&right);
+    wrap_craft_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Expanded Sub-Tab 3: Pool & Essences (100% width, KeyboardMode::OnDemand)
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[allow(clippy::too_many_arguments)]
+fn build_pool_and_essences_subtab(
+    body: &GtkBox,
+    candidate_raw: &str,
+    report: Rc<DeterministicCraftReport>,
+    counts: PoolFilterCounts,
+    initial_filter: CraftPoolFilter,
+    initial_query: &str,
+    ui: OverlayUi,
+    craft_state: Rc<RefCell<CraftUiState>>,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let controls = GtkBox::new(Orientation::Horizontal, 4);
+    controls.set_margin_top(2);
+    controls.set_margin_bottom(2);
+
+    let filter_specs = [
+        (CraftPoolFilter::All, format!("All ({})", counts.all)),
+        (CraftPoolFilter::Prefix, format!("Prefix ({})", counts.prefix)),
+        (CraftPoolFilter::Suffix, format!("Suffix ({})", counts.suffix)),
+        (CraftPoolFilter::Bloodmarked, format!("Blood ({})", counts.bloodmarked)),
+        (CraftPoolFilter::Desecrated, format!("Desec ({})", counts.desecrated)),
+        (CraftPoolFilter::Essences, format!("Essences ({})", counts.essences)),
+    ];
+
+    let mut filter_btns: Vec<(CraftPoolFilter, Button)> = Vec::with_capacity(filter_specs.len());
+    for (fid, flbl) in filter_specs {
+        let btn = Button::with_label(&flbl);
+        btn.add_css_class("craft-filter-pill");
+        if initial_filter == fid {
+            btn.add_css_class("active");
+        }
+        let tip_summary = match fid {
+            CraftPoolFilter::All => "Show all legal Prefix, Suffix, Desecrated, and Bloodmarked modifier groups for this base and iLvl.",
+            CraftPoolFilter::Prefix => "Filter to rollable Prefix modifier groups.",
+            CraftPoolFilter::Suffix => "Filter to rollable Suffix modifier groups.",
+            CraftPoolFilter::Bloodmarked => "Filter to PoE 2 1.0 [[bloodmarked|Bloodmarked]] suffix modifiers.",
+            CraftPoolFilter::Desecrated => "Filter to [[desecrated_mods|Desecrated / Abyssal]] Well of Souls unveil modifiers.",
+            CraftPoolFilter::Essences => "View guaranteed Essences for this base split into Usable Now vs Other Rarity.",
+        };
+        tips.attach(
+            &btn,
+            RichTooltip::new(flbl, "control", tip_summary)
+                .keywords(&["ilvl_breakpoints", "bloodmarked", "desecrated_mods", "crystallisation"]),
+        );
+        controls.append(&btn);
+        filter_btns.push((fid, btn));
+    }
+
+    let search_entry = Entry::new();
+    search_entry.add_css_class("filter-min-entry");
+    search_entry.set_hexpand(true);
+    search_entry.set_width_chars(16);
+    gtk4::prelude::EntryExt::set_alignment(&search_entry, 0.0);
+    search_entry.set_placeholder_text(Some("Filter mod, essence, or tag…"));
+    if !initial_query.is_empty() {
+        search_entry.set_text(initial_query);
+    }
+    tips.attach(
+        &search_entry,
+        RichTooltip::new(
+            "Filter Legal Mod Pool & Essences",
+            "control",
+            "Type space-separated keywords (e.g. **life**, **fire res**, **speed**, **chaos**, **prefix**) to filter legal mod groups and Essences live.",
+        )
+        .keywords(&["ilvl_breakpoints", "mod_tier"]),
+    );
+    {
+        let focus_ctrl = EventControllerFocus::new();
+        let ui_f = ui.clone();
+        focus_ctrl.connect_enter(move |_| {
+            ui_f.ensure_keyboard_on_demand();
+        });
+        search_entry.add_controller(focus_ctrl);
+    }
+    controls.append(&search_entry);
+    body.append(&controls);
+
+    let count_lbl = Label::new(None);
+    count_lbl.set_xalign(0.0);
+    count_lbl.add_css_class("subtitle");
+    body.append(&count_lbl);
+
+    let list_box = GtkBox::new(Orientation::Vertical, 2);
+    let raw_owned = candidate_raw.to_string();
+    populate_pool_or_essences_rows(
+        &list_box,
+        &count_lbl,
+        &raw_owned,
+        &report,
+        initial_filter,
+        initial_query,
+        &craft_state,
+        &ui,
+        tips,
+    );
+
+    // Filter pills update ONLY `list_box` + `count_lbl` in place (keeps Entry focus!)
+    let weak_btns: Vec<(CraftPoolFilter, glib::WeakRef<Button>)> = filter_btns
+        .iter()
+        .map(|(fid, b)| (*fid, b.downgrade()))
+        .collect();
+    for (fid, btn) in filter_btns {
+        let st_c = Rc::clone(&craft_state);
+        let rep_c = Rc::clone(&report);
+        let tips_c = tips.clone();
+        let ui_c = ui.clone();
+        let raw_c = raw_owned.clone();
+        let list_w = list_box.downgrade();
+        let cnt_w = count_lbl.downgrade();
+        let btns_w = weak_btns.clone();
+        btn.connect_clicked(move |_| {
+            let query = {
+                let mut st = st_c.borrow_mut();
+                st.pool_filter = fid;
+                st.search_query.clone()
+            };
+            for (other_id, bw) in &btns_w {
+                if let Some(b) = bw.upgrade() {
+                    if *other_id == fid {
+                        b.add_css_class("active");
+                    } else {
+                        b.remove_css_class("active");
+                    }
+                }
+            }
+            if let (Some(lb), Some(cl)) = (list_w.upgrade(), cnt_w.upgrade()) {
+                populate_pool_or_essences_rows(
+                    &lb, &cl, &raw_c, &rep_c, fid, &query, &st_c, &ui_c, &tips_c,
+                );
+            }
+        });
+    }
+
+    // Debounced live search updating ONLY `list_box` + `count_lbl` in place.
+    let debounce_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let st_c = Rc::clone(&craft_state);
+        let rep_c = Rc::clone(&report);
+        let tips_c = tips.clone();
+        let ui_c = ui;
+        let raw_c = raw_owned;
+        let list_w = list_box.downgrade();
+        let cnt_w = count_lbl.downgrade();
+        let deb_c = Rc::clone(&debounce_id);
+        search_entry.connect_changed(move |entry| {
+            let q = entry.text().to_string();
+            let active_filter = {
+                let mut st = st_c.borrow_mut();
+                st.search_query = q.clone();
+                st.pool_filter
+            };
+            if let Some(prev) = deb_c.borrow_mut().take() {
+                prev.remove();
+            }
+            let rep_t = Rc::clone(&rep_c);
+            let st_t = Rc::clone(&st_c);
+            let tips_t = tips_c.clone();
+            let ui_t = ui_c.clone();
+            let raw_t = raw_c.clone();
+            let list_t = list_w.clone();
+            let cnt_t = cnt_w.clone();
+            let deb_clear = Rc::clone(&deb_c);
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(45),
+                move || {
+                    *deb_clear.borrow_mut() = None;
+                    if let (Some(lb), Some(cl)) = (list_t.upgrade(), cnt_t.upgrade()) {
+                        populate_pool_or_essences_rows(
+                            &lb,
+                            &cl,
+                            &raw_t,
+                            &rep_t,
+                            active_filter,
+                            &q,
+                            &st_t,
+                            &ui_t,
+                            &tips_t,
+                        );
+                    }
+                },
+            );
+            *deb_c.borrow_mut() = Some(id);
+        });
+    }
+
+    wrap_craft_scroll_scaled(body, &list_box, (scroll_max_h - 86).max(200));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_pool_or_essences_rows(
+    list_box: &GtkBox,
+    count_lbl: &Label,
+    candidate_raw: &str,
+    report: &Rc<DeterministicCraftReport>,
+    filter: CraftPoolFilter,
+    query: &str,
+    craft_state: &Rc<RefCell<CraftUiState>>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) {
+    clear_box(list_box);
+
+    if filter == CraftPoolFilter::Essences {
+        populate_essences_rows(
+            list_box,
+            count_lbl,
+            candidate_raw,
+            report,
+            query,
+            craft_state,
+            ui,
+            tips,
+        );
+        return;
+    }
+
+    let matches = filter_grouped_pool(report, filter, query);
+    let total = matches.len();
+    let shown = total.min(MAX_POOL_ROWS);
+
+    if total == 0 {
+        count_lbl.set_text("0 matching mod groups");
+        let empty = Label::new(Some(
+            "No legal modifiers match the active filter and search query at this item's iLvl.",
+        ));
+        empty.set_xalign(0.0);
+        empty.set_wrap(true);
+        empty.add_css_class("subtitle");
+        list_box.append(&empty);
+        return;
+    }
+
+    if total > MAX_POOL_ROWS {
+        count_lbl.set_text(&format!(
+            "Showing {shown} of {total} legal mod groups at iLv {} (dimmed = already on item)",
+            report.item.ilvl
+        ));
+    } else {
+        count_lbl.set_text(&format!(
+            "Showing {total} legal mod groups at iLv {} (dimmed = already on item)",
+            report.item.ilvl
+        ));
+    }
+
+    let existing_plan_keys: HashSet<(String, AffixSlot)> = craft_state
+        .borrow()
+        .selected_targets
+        .iter()
+        .map(|t| (t.group.to_ascii_lowercase(), t.affix_type))
+        .collect();
+
+    for entry in matches.into_iter().take(MAX_POOL_ROWS) {
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.add_css_class("craft-pool-row");
+        if entry.already_on_item_group {
+            row.add_css_class("blocked");
+        }
+
+        let (slot_code, side_cls) = slot_short_code(entry.slot);
+        let slot_l = Label::new(Some(slot_code));
+        slot_l.add_css_class("affix-kind");
+        if let Some(c) = side_cls {
+            slot_l.add_css_class(c);
+        }
+        slot_l.set_valign(Align::Center);
+        row.append(&slot_l);
+
+        let tier_txt = if entry.best_tier_rank > 0 && entry.total_tiers > 0 {
+            if entry.worst_tier_rank > entry.best_tier_rank {
+                format!("T{}-T{}/{}", entry.best_tier_rank, entry.worst_tier_rank, entry.total_tiers)
+            } else {
+                format!("T{}/{}", entry.best_tier_rank, entry.total_tiers)
+            }
+        } else {
+            format!("{}t", entry.rollable_tiers)
+        };
+        let tier_l = Label::new(Some(&tier_txt));
+        tier_l.add_css_class("craft-pool-tier");
+        tier_l.set_xalign(0.0);
+        tier_l.set_valign(Align::Center);
+        row.append(&tier_l);
+
+        let ilv_txt = if entry.min_ilvl < entry.best_ilvl {
+            format!("iLv {}-{}", entry.min_ilvl, entry.best_ilvl)
+        } else {
+            format!("iLv {}", entry.best_ilvl)
+        };
+        let ilv_l = Label::new(Some(&ilv_txt));
+        ilv_l.add_css_class("craft-pool-ilvl");
+        ilv_l.set_xalign(0.0);
+        ilv_l.set_valign(Align::Center);
+        row.append(&ilv_l);
+
+        let clean_stat = clean_pool_stat_display(&entry.stat_line);
+        let stat_l = Label::new(Some(&clean_stat));
+        stat_l.set_xalign(0.0);
+        stat_l.set_hexpand(true);
+        stat_l.set_wrap(true);
+        stat_l.set_max_width_chars(52);
+        stat_l.add_css_class("advice-text");
+        row.append(&stat_l);
+
+        if entry.pool == ModPoolKind::Bloodmarked {
+            let b = Label::new(Some("BLOOD"));
+            b.add_css_class("craft-risk-tag");
+            b.add_css_class("protect");
+            b.set_valign(Align::Center);
+            row.append(&b);
+        } else if entry.pool == ModPoolKind::Veiled {
+            let b = Label::new(Some("DESEC"));
+            b.add_css_class("craft-risk-tag");
+            b.add_css_class("locked");
+            b.set_valign(Align::Center);
+            row.append(&b);
+        }
+
+        // 1-click [+Plan] button
+        let in_plan = existing_plan_keys.contains(&(entry.group.to_ascii_lowercase(), entry.slot));
+        let plan_btn = Button::with_label(if in_plan { "✓ Plan" } else { "+Plan" });
+        plan_btn.add_css_class("craft-mini-btn");
+        if in_plan {
+            plan_btn.add_css_class("active");
+        }
+        plan_btn.set_valign(Align::Center);
+        {
+            let spec = pool_entry_to_target_spec(&entry, report, 2);
+            let st_c = Rc::clone(craft_state);
+            let ui_c = ui.clone();
+            let pb_w = plan_btn.downgrade();
+            plan_btn.connect_clicked(move |_| match st_c.borrow_mut().add_plan_target(spec.clone()) {
+                Ok(true) => {
+                    if let Some(b) = pb_w.upgrade() {
+                        b.set_label("✓ Plan");
+                        b.add_css_class("active");
+                    }
+                    ui_c.show_status_toast(&format!("✓ Added {} to Craft Plan", spec.label), false);
+                }
+                Ok(false) => {
+                    ui_c.show_status_toast(&format!("{} is already in Craft Plan", spec.label), false);
+                }
+                Err(e) => ui_c.show_status_toast(&e, true),
+            });
+        }
+        row.append(&plan_btn);
+
+        // 1-click [+Sim] button (adds concrete mod to Virtual Bench)
+        let sim_btn = Button::with_label("+Sim");
+        sim_btn.add_css_class("craft-mini-btn");
+        sim_btn.set_valign(Align::Center);
+        {
+            let mid = entry.best_mod_id.clone();
+            let lbl = short_target_label(&entry.stat_line, &entry.group);
+            let st_c = Rc::clone(craft_state);
+            let rep_c = Rc::clone(report);
+            let raw_c = candidate_raw.to_string();
+            let ui_c = ui.clone();
+            sim_btn.connect_clicked(move |_| {
+                let res_msg = {
+                    let mut st = st_c.borrow_mut();
+                    st.ensure_bench_initialized(&raw_c, &rep_c);
+                    let pool_c = st.pool.clone();
+                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                        match b.add_what_if_mod(&mid, 0.75, p) {
+                            Ok(()) => {
+                                st.bench_status = Some((format!("Added {lbl} (75% roll)"), false));
+                                st.bench_pob_delta = None;
+                                st.sub_tab = CraftSubTab::VirtualBench;
+                                Ok(format!("✓ Added {lbl} to Virtual Bench"))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Err("Craft pool still loading.".to_string())
+                    }
+                };
+                match res_msg {
+                    Ok(m) => {
+                        ui_c.show_status_toast(&m, false);
+                        ui_c.rerender_craft_panel();
+                    }
+                    Err(e) => ui_c.show_status_toast(&e, true),
+                }
+            });
+        }
+        row.append(&sim_btn);
+
+        let stat_owned = clean_stat;
+        let group_owned = entry.group.clone();
+        let best_ilvl = entry.best_ilvl;
+        let best_rank = entry.best_tier_rank;
+        let total_tiers = entry.total_tiers;
+        let pk_label = pool_kind_label(entry.pool);
+        let tags_owned = entry.mod_tags.clone();
+        let blocked = entry.already_on_item_group;
+        tips.attach_dynamic(&row, move || {
+            Some(explain_pool_entry(
+                &stat_owned,
+                &group_owned,
+                best_ilvl,
+                best_rank,
+                total_tiers,
+                pk_label,
+                &tags_owned,
+                blocked,
+            ))
+        });
+        list_box.append(&row);
+    }
+}
+
+/// Resolves the Crystallisation removal side (`Some(Prefix)` = Sinistral, `Some(Suffix)` = Dextral)
+/// from the Virtual Bench's active Omen toggles for a Perfect Essence click.
+fn resolve_essence_crystallisation_side(
+    omens: VirtualBenchOmens,
+    essence_slot: AffixSlot,
+) -> Option<AffixSlot> {
+    if !omens.crystallisation {
+        return None;
+    }
+    if omens.sinistral {
+        Some(AffixSlot::Prefix)
+    } else if omens.dextral {
+        Some(AffixSlot::Suffix)
+    } else {
+        match essence_slot {
+            AffixSlot::Prefix => Some(AffixSlot::Prefix),
+            AffixSlot::Suffix => Some(AffixSlot::Suffix),
+            AffixSlot::Unknown | AffixSlot::Corrupted => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_essences_rows(
+    list_box: &GtkBox,
+    count_lbl: &Label,
+    candidate_raw: &str,
+    report: &Rc<DeterministicCraftReport>,
+    query: &str,
+    craft_state: &Rc<RefCell<CraftUiState>>,
+    ui: &OverlayUi,
+    tips: &TooltipManager,
+) {
+    // Quiet 1-line `.subtitle` explainer (NO heavy gold box!)
+    count_lbl.set_text(
+        "Magic→Rare (Lesser/Normal/Greater): +1 guaranteed mod, 0 random. Rare Only (Perfect/Corrupted): swaps 1 mod (pair w/ Crystallisation).",
+    );
+
+    let filtered: Vec<&EssenceGuaranteeView> = report
+        .available_essences
+        .iter()
+        .filter(|e| matches_essence_query(e, query))
+        .collect();
+    if filtered.is_empty() {
+        let empty = Label::new(Some("No Essences match this base and filter."));
+        empty.set_xalign(0.0);
+        empty.add_css_class("subtitle");
+        list_box.append(&empty);
+        return;
+    }
+
+    let mut usable: Vec<&EssenceGuaranteeView> = filtered
+        .iter()
+        .copied()
+        .filter(|e| e.applies_to_current_rarity)
+        .collect();
+    let mut other: Vec<&EssenceGuaranteeView> = filtered
+        .into_iter()
+        .filter(|e| !e.applies_to_current_rarity)
+        .collect();
+    usable.sort_by(|a, b| a.essence_name.cmp(&b.essence_name));
+    other.sort_by(|a, b| a.essence_name.cmp(&b.essence_name));
+
+    for (heading, items) in [
+        ("USABLE NOW (CURRENT RARITY)", usable),
+        ("OTHER RARITY", other),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        list_box.append(&craft_section_header(
+            &format!("{heading} ({})", items.len()),
+            RichTooltip::new(
+                heading,
+                "mechanic",
+                "Guaranteed Essence outcomes resolved directly from PoB 2's PoE 2 1.0 Essence tables for this base.",
+            )
+            .keywords(&["crystallisation", "magic_item", "rare_item"]),
+            tips,
+        ));
+        for ess in items {
+            let row = GtkBox::new(Orientation::Horizontal, 6);
+            row.add_css_class("craft-ess-row");
+            if !ess.applies_to_current_rarity {
+                row.add_css_class("dim");
+            }
+
+            let (slot_code, side_cls) = slot_short_code(ess.mod_slot);
+            let slot_l = Label::new(Some(slot_code));
+            slot_l.add_css_class("affix-kind");
+            if let Some(c) = side_cls {
+                slot_l.add_css_class(c);
+            }
+            slot_l.set_valign(Align::Center);
+            row.append(&slot_l);
+
+            let name_l = Label::new(Some(&ess.essence_name));
+            name_l.set_xalign(0.0);
+            name_l.set_width_chars(24);
+            name_l.set_ellipsize(EllipsizeMode::End);
+            name_l.add_css_class("tbl-new");
+            row.append(&name_l);
+
+            let clean_ess_stat = clean_pool_stat_display(&ess.guaranteed_stat);
+            let stat_l = Label::new(Some(&clean_ess_stat));
+            stat_l.set_xalign(0.0);
+            stat_l.set_hexpand(true);
+            stat_l.set_ellipsize(EllipsizeMode::End);
+            stat_l.set_max_width_chars(38);
+            stat_l.add_css_class("advice-text");
+            row.append(&stat_l);
+
+            let tier_lbl = essence_tier_label(ess.tier);
+            let tag_l = Label::new(Some(tier_lbl));
+            tag_l.add_css_class("subtitle");
+            tag_l.set_valign(Align::Center);
+            row.append(&tag_l);
+
+            if let Some(first_mid) = ess.mod_ids.first() {
+                let sim_btn = Button::with_label("+Sim");
+                sim_btn.add_css_class("craft-mini-btn");
+                sim_btn.set_valign(Align::Center);
+                let mid = first_mid.clone();
+                let ename = ess.essence_name.clone();
+                let etier = ess.tier;
+                let eslot = ess.mod_slot;
+                let st_c = Rc::clone(craft_state);
+                let rep_c = Rc::clone(report);
+                let raw_c = candidate_raw.to_string();
+                let ui_c = ui.clone();
+                sim_btn.connect_clicked(move |_| {
+                    let res_msg = {
+                        let mut st = st_c.borrow_mut();
+                        st.ensure_bench_initialized(&raw_c, &rep_c);
+                        let omens = st.bench_omens;
+                        let pool_c = st.pool.clone();
+                        let wt_c = st.weights.clone();
+                        let econ_c = st.economy.clone();
+                        if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                            let matched_action = if etier == EssenceTier::Perfect
+                                && b.item.rarity == ItemRarity::Rare
+                            {
+                                let crystallisation =
+                                    resolve_essence_crystallisation_side(omens, eslot);
+                                Some(CraftPlanAction::PerfectEssence {
+                                    essence_id: ename.clone(),
+                                    target_idx: 0,
+                                    crystallisation,
+                                })
+                            } else if etier.is_magic_only() && b.item.rarity == ItemRarity::Magic {
+                                Some(CraftPlanAction::EssenceMagic {
+                                    essence_id: ename.clone(),
+                                    target_idx: 0,
+                                })
+                            } else {
+                                None
+                            };
+
+                            if let Some(action) = matched_action {
+                                let fallback_wt;
+                                let wt_ref = match wt_c.as_deref() {
+                                    Some(w) => w,
+                                    None => {
+                                        fallback_wt = WeightTable::builtin_clean_room();
+                                        &fallback_wt
+                                    }
+                                };
+                                match b.apply_action(&action, p, wt_ref, econ_c.as_deref()) {
+                                    Ok(res) => {
+                                        let msg = format!("✓ {}", res.summary);
+                                        st.bench_status = Some((res.summary, false));
+                                        st.bench_pob_delta = None;
+                                        st.sub_tab = CraftSubTab::VirtualBench;
+                                        Ok(msg)
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            } else {
+                                match b.add_what_if_mod(&mid, 0.75, p) {
+                                    Ok(()) => {
+                                        st.bench_status =
+                                            Some((format!("Simulated {ename}"), false));
+                                        st.bench_pob_delta = None;
+                                        st.sub_tab = CraftSubTab::VirtualBench;
+                                        Ok(format!("✓ Added {ename} mod to Virtual Bench"))
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        } else {
+                            Err("Craft pool still loading.".to_string())
+                        }
+                    };
+                    match res_msg {
+                        Ok(m) => {
+                            ui_c.show_status_toast(&m, false);
+                            ui_c.rerender_craft_panel();
+                        }
+                        Err(e) => ui_c.show_status_toast(&e, true),
+                    }
+                });
+                row.append(&sim_btn);
+            }
+
+            let e_name = ess.essence_name.clone();
+            let e_stat = clean_ess_stat;
+            let e_note = ess.note.clone();
+            let applies = ess.applies_to_current_rarity;
+            tips.attach_dynamic(&row, move || {
+                Some(explain_essence_guarantee(
+                    &e_name, tier_lbl, &e_stat, applies, &e_note,
+                ))
+            });
+            list_box.append(&row);
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Expanded Sub-Tab 4: Wallet (38% Left / 62% Right, KeyboardMode::None)
+// ═══════════════════════════════════════════════════════════════════════════
 
 fn wallet_mode_tip_key(mode: BudgetMode) -> &'static str {
     match mode {
@@ -2292,12 +4965,15 @@ pub(crate) fn sort_wallet_stacks(wallet: &WalletState) -> Vec<(String, String, u
     rows
 }
 
-/// Sub-tab 4: 2-Tier Crafting Wallet (`Trade Liquid` / `SSF Owned Only`, Valuation, Presets, Stash Stacks).
-/// Zero text inputs — strictly `KeyboardMode::None` on Wayland!
+/// Sub-tab 4: 38/62 Split Crafting Wallet (de-boxed Policy & Budget Left, Stash Stacks + Plan
+/// `Need ~N` badges Right). Zero text inputs — strictly `KeyboardMode::None` on Wayland!
+#[allow(clippy::too_many_arguments)]
 fn build_wallet_subtab(
     body: &GtkBox,
+    candidate_raw: &str,
     wallet: &WalletState,
     divine_ex_rate: f64,
+    craft_state: Rc<RefCell<CraftUiState>>,
     ui: OverlayUi,
     tips: &TooltipManager,
     scroll_max_h: i32,
@@ -2307,57 +4983,60 @@ fn build_wallet_subtab(
     } else {
         100.0
     };
-    let inner = GtkBox::new(Orientation::Vertical, 6);
     let owned_count = wallet.owned.len();
 
-    // 1. Wallet Policy Card (Mode + Valuation + Budget Presets)
-    let policy = GtkBox::new(Orientation::Vertical, 5);
-    policy.add_css_class("craft-strip");
-    policy.add_css_class("gold");
+    // Extract expected material needs from active solved plan's 10k MC summary (if any)
+    let mut plan_needs: HashMap<String, f64> = HashMap::new();
+    if let Some(plan) = craft_state.borrow().plan_report_for(candidate_raw)
+        && let Some(ref mc) = plan.mc_summary
+    {
+        for (mat, avg) in &mc.avg_currency_used {
+            if avg.is_finite() && *avg >= 0.05 {
+                plan_needs.insert(canonicalize_currency_name(mat), *avg);
+            }
+        }
+    }
 
-    let mode_lbl = match wallet.mode {
-        BudgetMode::TradeLiquid => "Trade Liquid",
-        BudgetMode::SsfOwnedOnly => "SSF Owned Only",
-    };
-    let val_lbl = match wallet.valuation {
-        WalletValuationMode::OpportunityCost => "Opportunity Cost",
-        WalletValuationMode::OwnedFree => "Owned = Free",
-    };
+    let cols = GtkBox::new(Orientation::Horizontal, 10);
+    cols.add_css_class("craft-cols");
+    cols.set_homogeneous(false);
+
+    // ── Left Column (~38%): De-boxed Policy & Budget Controls ──
+    let left = GtkBox::new(Orientation::Vertical, 5);
+    left.set_size_request(285, -1);
+
     let budget_lbl = match wallet.budget_ex {
         Some(b) if b.is_finite() && b > 0.0 => format_price_ex(b, div_rate),
         _ => "Uncapped".to_string(),
     };
-    let summary_l = Label::new(Some(&format!(
-        "Wallet ({}) · {mode_lbl} · {val_lbl} · Cap: {budget_lbl} · {owned_count} stacks",
-        if wallet.league.is_empty() {
-            "Standard"
-        } else {
-            wallet.league.as_str()
-        }
-    )));
-    summary_l.set_xalign(0.0);
-    summary_l.set_wrap(true);
-    summary_l.add_css_class("tbl-new");
-    tips.attach(
-        &summary_l,
+    let league_lbl = if wallet.league.is_empty() {
+        "Standard"
+    } else {
+        wallet.league.as_str()
+    };
+    left.append(&craft_section_header(
+        &format!("WALLET POLICY · {}", league_lbl.to_uppercase()),
         explain_wallet_mode(
             wallet_mode_tip_key(wallet.mode),
             wallet_valuation_tip_key(wallet.valuation),
             wallet.budget_ex,
             owned_count,
         ),
-    );
-    policy.append(&summary_l);
+        tips,
+    ));
 
-    // Mode pills row
-    let mode_row = GtkBox::new(Orientation::Horizontal, 5);
+    let cap_sub = Label::new(Some(&format!("Cap: {budget_lbl} · {owned_count} tracked stacks")));
+    cap_sub.set_xalign(0.0);
+    cap_sub.add_css_class("subtitle");
+    left.append(&cap_sub);
+
+    // Mode pills
     let ml = Label::new(Some("MODE"));
-    ml.add_css_class("tbl-hdr");
-    ml.set_valign(Align::Center);
-    ml.set_width_chars(10);
     ml.set_xalign(0.0);
-    mode_row.append(&ml);
+    ml.add_css_class("tbl-hdr");
+    left.append(&ml);
 
+    let mode_row = GtkBox::new(Orientation::Horizontal, 4);
     for (target_mode, label) in [
         (BudgetMode::TradeLiquid, "Trade Liquid"),
         (BudgetMode::SsfOwnedOnly, "SSF Owned Only"),
@@ -2380,17 +5059,16 @@ fn build_wallet_subtab(
         btn.connect_clicked(move |_| ui_c.request_set_wallet_mode(target_mode));
         mode_row.append(&btn);
     }
-    policy.append(&mode_row);
+    left.append(&mode_row);
 
-    // Valuation pills row
-    let val_row = GtkBox::new(Orientation::Horizontal, 5);
+    // Valuation pills
     let vl = Label::new(Some("VALUATION"));
-    vl.add_css_class("tbl-hdr");
-    vl.set_valign(Align::Center);
-    vl.set_width_chars(10);
     vl.set_xalign(0.0);
-    val_row.append(&vl);
+    vl.add_css_class("tbl-hdr");
+    vl.set_margin_top(2);
+    left.append(&vl);
 
+    let val_row = GtkBox::new(Orientation::Horizontal, 4);
     for (target_val, label) in [
         (WalletValuationMode::OpportunityCost, "Opportunity Cost"),
         (WalletValuationMode::OwnedFree, "Owned = Free"),
@@ -2413,17 +5091,15 @@ fn build_wallet_subtab(
         btn.connect_clicked(move |_| ui_c.request_set_wallet_valuation(target_val));
         val_row.append(&btn);
     }
-    policy.append(&val_row);
+    left.append(&val_row);
 
-    // Budget presets row (when TradeLiquid)
+    // Budget presets (Trade Liquid)
     if wallet.mode == BudgetMode::TradeLiquid {
-        let bud_row = GtkBox::new(Orientation::Horizontal, 5);
         let bl = Label::new(Some("BUDGET CAP"));
-        bl.add_css_class("tbl-hdr");
-        bl.set_valign(Align::Center);
-        bl.set_width_chars(10);
         bl.set_xalign(0.0);
-        bud_row.append(&bl);
+        bl.add_css_class("tbl-hdr");
+        bl.set_margin_top(2);
+        left.append(&bl);
 
         let presets = WalletState::budget_presets(div_rate);
         let flow = FlowBox::new();
@@ -2433,8 +5109,7 @@ fn build_wallet_subtab(
         flow.set_row_spacing(4);
         flow.set_column_spacing(4);
         flow.set_min_children_per_line(1);
-        flow.set_max_children_per_line(6);
-        flow.set_hexpand(true);
+        flow.set_max_children_per_line(4);
 
         for (label, preset_ex) in presets {
             let btn = Button::with_label(label);
@@ -2458,14 +5133,26 @@ fn build_wallet_subtab(
                 fc.set_focusable(false);
             }
         }
-        bud_row.append(&flow);
-        policy.append(&bud_row);
+        left.append(&flow);
     }
-    inner.append(&policy);
 
-    // 2. Captured Stash Stacks section
-    inner.append(&craft_section_header(
-        &format!("CAPTURED STASH STACKS ({owned_count})"),
+    let sync_hint = Label::new(Some(
+        "Hover any orb, Omen, Essence, or Bone stack in stash and press Ctrl+C to sync counts automatically.",
+    ));
+    sync_hint.set_xalign(0.0);
+    sync_hint.set_wrap(true);
+    sync_hint.set_max_width_chars(34);
+    sync_hint.add_css_class("subtitle");
+    sync_hint.set_margin_top(4);
+    left.append(&sync_hint);
+
+    // ── Right Column (~62%): Compact Stash Stacks + `Need ~N` Plan Badges ──
+    let right = GtkBox::new(Orientation::Vertical, 3);
+    right.add_css_class("craft-col-right");
+    right.set_hexpand(true);
+
+    right.append(&craft_section_header(
+        &format!("STASH STACKS ({owned_count})"),
         explain_wallet_mode(
             wallet_mode_tip_key(wallet.mode),
             wallet_valuation_tip_key(wallet.valuation),
@@ -2475,109 +5162,118 @@ fn build_wallet_subtab(
         tips,
     ));
 
-    let tip_l = Label::new(Some(
-        "Hover any orb, omen, essence, or bone stack in stash and press Ctrl+C to sync counts automatically.",
-    ));
-    tip_l.set_xalign(0.0);
-    tip_l.set_wrap(true);
-    tip_l.set_max_width_chars(90);
-    tip_l.add_css_class("subtitle");
-    inner.append(&tip_l);
-
     let stacks = sort_wallet_stacks(wallet);
-    if stacks.is_empty() {
-        let empty = GtkBox::new(Orientation::Vertical, 2);
-        empty.add_css_class("craft-strip");
-        let el = Label::new(Some(
-            "No stash currency stacks recorded yet for this league. Press Ctrl+C on your Exalted Orbs, Omens, Essences, or Abyssal Bones in stash to populate.",
+    if stacks.is_empty() && plan_needs.is_empty() {
+        let empty = Label::new(Some(
+            "No stash currency stacks recorded yet. Press Ctrl+C on Exalted Orbs, Omens, Essences, or Abyssal Bones in stash to populate.",
         ));
-        el.set_xalign(0.0);
-        el.set_wrap(true);
-        el.set_max_width_chars(88);
-        el.add_css_class("advice-text");
-        empty.append(&el);
-        inner.append(&empty);
+        empty.set_xalign(0.0);
+        empty.set_wrap(true);
+        empty.add_css_class("subtitle");
+        right.append(&empty);
     } else {
         let list = GtkBox::new(Orientation::Vertical, 2);
-        for (_canon, display, qty) in stacks {
-            let row = GtkBox::new(Orientation::Horizontal, 6);
-            row.add_css_class("craft-pool-row");
+        let mut shown_canons: HashSet<String> = HashSet::new();
 
-            let name_l = Label::new(Some(&display));
-            name_l.set_xalign(0.0);
-            name_l.set_hexpand(true);
-            name_l.set_ellipsize(EllipsizeMode::End);
-            name_l.set_max_width_chars(44);
-            name_l.add_css_class("advice-text");
-
-            let qty_l = Label::new(Some(&format!("×{qty}")));
-            qty_l.add_css_class("wallet-owned-tag");
-            qty_l.set_valign(Align::Center);
-
-            let stack_tip = RichTooltip::new(
-                format!("{display} (×{qty})"),
-                "mechanic",
-                format!(
-                    "Tracked in your [[craft_wallet|Crafting Wallet]] for this league. Press Ctrl+C on your **{display}** stack in stash to refresh automatically, or use −1 / +1 mid-craft."
-                ),
-            )
-            .keywords(&["craft_wallet"]);
-            tips.attach(&name_l, stack_tip.clone());
-            tips.attach(&qty_l, stack_tip);
-
-            row.append(&name_l);
-            row.append(&qty_l);
-
-            let minus_btn = Button::with_label("−1");
-            minus_btn.add_css_class("wallet-pill");
-            minus_btn.set_valign(Align::Center);
-            tips.attach(
-                &minus_btn,
-                RichTooltip::new(
-                    format!("Deduct 1× {display}"),
-                    "control",
-                    "Decrements your tracked stack by 1 after clicking an orb, Omen, Essence, or Bone mid-craft.",
-                )
-                .keywords(&["craft_wallet"]),
-            );
-            {
-                let ui_c = ui.clone();
-                let nm = display.clone();
-                minus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), -1));
-            }
-            row.append(&minus_btn);
-
-            let plus_btn = Button::with_label("+1");
-            plus_btn.add_css_class("wallet-pill");
-            plus_btn.set_valign(Align::Center);
-            tips.attach(
-                &plus_btn,
-                RichTooltip::new(
-                    format!("Add 1× {display}"),
-                    "control",
-                    "Increments your tracked stack by 1.",
-                )
-                .keywords(&["craft_wallet"]),
-            );
-            {
-                let ui_c = ui.clone();
-                let nm = display.clone();
-                plus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), 1));
-            }
-            row.append(&plus_btn);
-
-            list.append(&row);
+        for (canon, display, qty) in stacks {
+            shown_canons.insert(canon.clone());
+            let need = plan_needs.get(&canon).copied();
+            build_wallet_stack_row(&list, &display, qty, need, ui.clone(), tips);
         }
-        inner.append(&list);
+        // Also surface any plan-needed material with 0 owned so player sees missing mats immediately!
+        let mut missing_needs: Vec<(String, f64)> = plan_needs
+            .into_iter()
+            .filter(|(c, _)| !shown_canons.contains(c))
+            .collect();
+        missing_needs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (canon, need) in missing_needs {
+            let display = format_wallet_currency_name(&canon);
+            build_wallet_stack_row(&list, &display, 0, Some(need), ui.clone(), tips);
+        }
+        right.append(&list);
     }
 
-    wrap_craft_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
+    cols.append(&left);
+    cols.append(&right);
+    wrap_craft_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
+}
+
+fn build_wallet_stack_row(
+    list: &GtkBox,
+    display: &str,
+    qty: u32,
+    need: Option<f64>,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+) {
+    let row = GtkBox::new(Orientation::Horizontal, 5);
+    row.add_css_class("craft-pool-row");
+
+    let name_l = Label::new(Some(display));
+    name_l.set_xalign(0.0);
+    name_l.set_hexpand(true);
+    name_l.set_ellipsize(EllipsizeMode::End);
+    name_l.set_max_width_chars(34);
+    name_l.add_css_class("advice-text");
+    row.append(&name_l);
+
+    if let Some(n) = need {
+        let need_txt = if n >= 10.0 {
+            format!("Need ~{:.0}", n.round())
+        } else {
+            format!("Need ~{n:.1}")
+        };
+        let need_l = Label::new(Some(&need_txt));
+        need_l.add_css_class("craft-risk-tag");
+        need_l.add_css_class(if (qty as f64) >= n { "safe" } else { "warn" });
+        need_l.set_valign(Align::Center);
+        row.append(&need_l);
+    }
+
+    let qty_l = Label::new(Some(&format!("×{qty}")));
+    qty_l.add_css_class("wallet-owned-tag");
+    qty_l.set_valign(Align::Center);
+    row.append(&qty_l);
+
+    let stack_tip = RichTooltip::new(
+        format!("{display} (×{qty})"),
+        "mechanic",
+        format!(
+            "Tracked in your [[craft_wallet|Crafting Wallet]] for this league. Press Ctrl+C on your **{display}** stack in stash to refresh automatically, or use −1 / +1 mid-craft."
+        ),
+    )
+    .keywords(&["craft_wallet"]);
+    tips.attach(&name_l, stack_tip.clone());
+    tips.attach(&qty_l, stack_tip);
+
+    let minus_btn = Button::with_label("−1");
+    minus_btn.add_css_class("craft-mini-btn");
+    minus_btn.set_valign(Align::Center);
+    minus_btn.set_sensitive(qty > 0);
+    {
+        let ui_c = ui.clone();
+        let nm = display.to_string();
+        minus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), -1));
+    }
+    row.append(&minus_btn);
+
+    let plus_btn = Button::with_label("+1");
+    plus_btn.add_css_class("craft-mini-btn");
+    plus_btn.set_valign(Align::Center);
+    {
+        let ui_c = ui;
+        let nm = display.to_string();
+        plus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), 1));
+    }
+    row.append(&plus_btn);
+
+    list.append(&row);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::craft::{CraftItemState, FractureOutcome, ItemRarity};
+    use crate::craft::FractureOutcome;
     use crate::types::BaseCraftHint;
 
     fn mk_mod(
@@ -2698,13 +5394,13 @@ mod tests {
             total_tiers: total,
             mod_tags: tags.iter().map(|s| (*s).to_string()).collect(),
             added_tags: Vec::new(),
-            trade_hashes: Vec::new(),
+            trade_hashes: vec![3299347043],
             already_on_item_group: already_on,
         }
     }
 
     #[test]
-    fn mod_risk_ladder_sorts_cheapest_to_costliest_and_tags_roles() {
+    fn mod_risk_ladder_sorts_safest_to_costliest_and_avoids_warning_glyph_and_uncap_duplication() {
         let mods = vec![
             mk_mod(0, AffixSlot::Prefix, "+120 to maximum Life", Some(75), true),
             mk_mod(1, AffixSlot::Suffix, "+42% to Fire Resistance", Some(72), false),
@@ -2758,17 +5454,20 @@ mod tests {
         let report = mk_report(mods, risks);
         let ranked = rank_mod_risks(&report);
 
-        // Order: Light Radius (0%, Whittle) -> ES (-3.2%, Caution) -> Move Speed (-24.5%, ★ Protect)
-        //        -> Fire Res (Uncaps Fire) -> Fractured Life (Locked at end)
         let order: Vec<usize> = ranked.iter().map(|r| r.mod_index).collect();
         assert_eq!(order, vec![3, 4, 2, 1, 0]);
         assert_eq!(ranked[0].role_label, "Whittle");
-        assert!(ranked[0].is_whittle_target);
+        assert_eq!(ranked[0].row_risk_css, "risk-whittle");
         assert_eq!(ranked[1].role_label, "Caution");
-        assert_eq!(ranked[2].role_label, "★ Protect");
-        assert_eq!(ranked[3].role_label, "Uncaps Res");
+        assert_eq!(ranked[1].row_risk_css, "risk-caution");
+        assert_eq!(ranked[2].role_label, "★ Keep");
+        assert_eq!(ranked[2].row_risk_css, "risk-protect");
+        // Fire Res delta already prints "Uncaps Fire", so flag must be "★ Keep" (NOT "Uncaps Res"!)
+        assert_eq!(ranked[3].role_label, "★ Keep");
+        assert!(!ranked[3].role_label.contains("Uncaps"));
         assert_eq!(ranked[4].role_label, "Locked");
-        assert!(ranked[4].is_fractured);
+        assert_eq!(ranked[4].row_risk_css, "risk-locked");
+        assert!(ranked.iter().all(|r| !r.role_label.contains('⚠')));
     }
 
     #[test]
@@ -2850,25 +5549,19 @@ mod tests {
         )];
 
         let counts = compute_pool_counts(&rep);
-        assert_eq!(counts.prefix, 3); // Life1+Life2 merged into 1 group!
+        assert_eq!(counts.prefix, 3);
         assert_eq!(counts.suffix, 1);
         assert_eq!(counts.bloodmarked, 1);
         assert_eq!(counts.desecrated, 1);
         assert_eq!(counts.all, 5);
 
-        // Non-blocked appear before blocked (`already_on_item_group`)
         let pre = filter_grouped_pool(&rep, CraftPoolFilter::Prefix, "");
         assert_eq!(pre.len(), 3);
         assert_eq!(pre[0].group, "MovementVelocity");
         assert_eq!(pre[1].group, "AbyssLife");
         assert_eq!(pre[2].group, "IncreasedLife");
         assert!(pre[2].already_on_item_group);
-        assert_eq!(pre[2].best_tier_rank, 1);
-        assert_eq!(pre[2].worst_tier_rank, 2);
-        assert_eq!(pre[2].min_ilvl, 64);
-        assert_eq!(pre[2].best_ilvl, 75);
 
-        // Multi-term case-insensitive search across tags & stats
         let fire_res = filter_grouped_pool(&rep, CraftPoolFilter::All, "FIRE resistance");
         assert_eq!(fire_res.len(), 1);
         assert_eq!(fire_res[0].group, "FireResistance");
@@ -2880,11 +5573,17 @@ mod tests {
         let desec = filter_grouped_pool(&rep, CraftPoolFilter::Desecrated, "chaos");
         assert_eq!(desec.len(), 1);
         assert_eq!(desec[0].group, "AbyssLife");
+
+        // Auto-seeded targets select Move Speed, Max Life, and Fire Res
+        let seeded = seed_default_targets(&rep);
+        assert_eq!(seeded.len(), 3);
+        assert!(seeded.iter().any(|t| t.group == "MovementVelocity"));
+        assert!(seeded.iter().any(|t| t.group == "IncreasedLife"));
+        assert!(seeded.iter().any(|t| t.group == "FireResistance"));
     }
 
     #[test]
     fn expanded_width_clamps_safely_across_monitor_sizes() {
-        // 1920x1080 at 1.0x with 510px compact -> ~842px
         let w_1080 = compute_expanded_card_width(
             510,
             1.0,
@@ -2892,7 +5591,6 @@ mod tests {
         );
         assert_eq!(w_1080, 842);
 
-        // Very narrow compact width (400px) at 1.0x -> floored at 760px when monitor allows
         let w_floor = compute_expanded_card_width(
             400,
             1.0,
@@ -2900,7 +5598,6 @@ mod tests {
         );
         assert_eq!(w_floor, 760);
 
-        // Large 4K at 1.0x with 650px compact (1073px desired) -> capped at 960px
         let w_cap = compute_expanded_card_width(
             650,
             1.0,
@@ -2908,7 +5605,6 @@ mod tests {
         );
         assert_eq!(w_cap, 960);
 
-        // 2560x1440 at 1.28x zoom -> clamp bounds scale proportionally so width grows cleanly
         let w_1440 = compute_expanded_card_width(
             653,
             1.28,
@@ -2916,7 +5612,6 @@ mod tests {
         );
         assert_eq!(w_1440, 1077);
 
-        // Small monitor (800px wide) at 1.0x -> clamped safely to mon.width - 24 = 776px
         let w_small = compute_expanded_card_width(
             510,
             1.0,
@@ -2924,7 +5619,6 @@ mod tests {
         );
         assert_eq!(w_small, 776);
 
-        // Expanded scroll height reserves scaled chrome headroom (330*scale) so total fits viewport
         let h_1080 = compute_expanded_scroll_max_height(
             380,
             1.0,
@@ -2933,7 +5627,6 @@ mod tests {
         assert_eq!(h_1080, 670);
         assert!(h_1080 + expanded_chrome_headroom(1.0) <= 1080);
 
-        // High zoom (1.5x) on 1080p caps scroll height so scaled chrome never clips bottom edge
         let h_1080_zoom = compute_expanded_scroll_max_height(
             518,
             1.5,
@@ -2941,7 +5634,6 @@ mod tests {
         );
         assert!(h_1080_zoom + expanded_chrome_headroom(1.5) <= 1080);
 
-        // Steam Deck (1280x800 at 0.78x) fits with headroom
         let h_deck = compute_expanded_scroll_max_height(
             296,
             0.78,
@@ -2952,20 +5644,38 @@ mod tests {
     }
 
     #[test]
-    fn has_editable_entries_gating_keeps_compact_mode_keyboard_none() {
-        // Compact mode ALWAYS false (KeyboardMode::None) regardless of sub-tab or report
-        assert!(!craft_has_editable_entries(false, CraftSubTab::Pool, true));
-        assert!(!craft_has_editable_entries(false, CraftSubTab::Essences, true));
-        assert!(!craft_has_editable_entries(false, CraftSubTab::Audit, true));
-        assert!(!craft_has_editable_entries(false, CraftSubTab::Pool, false));
-
-        // Expanded mode ONLY true on Pool with a loaded report!
-        assert!(craft_has_editable_entries(true, CraftSubTab::Pool, true));
-        assert!(!craft_has_editable_entries(true, CraftSubTab::Pool, false));
-        assert!(!craft_has_editable_entries(true, CraftSubTab::Essences, true));
-        assert!(!craft_has_editable_entries(true, CraftSubTab::Audit, true));
-        assert!(!craft_has_editable_entries(true, CraftSubTab::Wallet, true));
+    fn has_editable_entries_gating_keeps_compact_plan_bench_and_wallet_keyboard_none() {
+        assert!(!craft_has_editable_entries(false, CraftSubTab::PlanAndRisk, true));
+        assert!(!craft_has_editable_entries(false, CraftSubTab::VirtualBench, true));
+        assert!(!craft_has_editable_entries(false, CraftSubTab::PoolAndEssences, true));
         assert!(!craft_has_editable_entries(false, CraftSubTab::Wallet, true));
+
+        assert!(craft_has_editable_entries(true, CraftSubTab::PoolAndEssences, true));
+        assert!(!craft_has_editable_entries(true, CraftSubTab::PoolAndEssences, false));
+        assert!(!craft_has_editable_entries(true, CraftSubTab::PlanAndRisk, true));
+        assert!(!craft_has_editable_entries(true, CraftSubTab::VirtualBench, true));
+        assert!(!craft_has_editable_entries(true, CraftSubTab::Wallet, true));
+    }
+
+    #[test]
+    fn compact_status_drops_duplicate_3p3s_but_highlights_asymmetric_dusk_base() {
+        let mut rep = mk_report(Vec::new(), Vec::new());
+        assert_eq!(format_compact_craft_status(&rep), ("Craftable".to_string(), "ok"));
+
+        rep.item.base_name = "Dusk Ring".to_string();
+        rep.item.rare_max_prefixes = 4;
+        rep.item.rare_max_suffixes = 2;
+        assert_eq!(
+            format_compact_craft_status(&rep),
+            ("Craftable · 4P/2S Dusk".to_string(), "ok")
+        );
+
+        rep.craftable = false;
+        rep.status_label = "Corrupted".to_string();
+        assert_eq!(
+            format_compact_craft_status(&rep),
+            ("Corrupted".to_string(), "locked")
+        );
     }
 
     #[test]
@@ -2979,7 +5689,6 @@ mod tests {
 
         let sorted = sort_wallet_stacks(&w);
         assert_eq!(sorted.len(), 5);
-        // Tier 0 high-impact first (Divine 6 > Whittling 2), then Tier 1 (Greater Exalt 14 > Annul 9), then Tier 2 (Exalt 120)
         assert_eq!(sorted[0].1, "Divine Orb");
         assert_eq!(sorted[1].1, "Omen of Whittling");
         assert_eq!(sorted[2].1, "Greater Exalted Orb");
@@ -3026,7 +5735,6 @@ mod tests {
         assert!(st.report_for("item_a", "Ring 1").is_none());
         assert!(!st.is_loading_for("item_b", "Ring 2"));
 
-        // Clear loading respects generation matching & wildcard 0
         let gen1 = st.start_background_refresh("item_c", "Boots");
         assert!(st.is_loading_for("item_c", "Boots"));
         assert!(!st.clear_loading(gen1 + 77));
@@ -3038,7 +5746,6 @@ mod tests {
         assert!(st.clear_loading(0));
         assert!(!st.is_loading_for("item_d", "Helmet"));
 
-        // Reset pool search clears query and restores All filter
         st.search_query = "chaos res".to_string();
         st.pool_filter = CraftPoolFilter::Suffix;
         st.reset_pool_search();
@@ -3073,19 +5780,18 @@ mod tests {
         let rep = mk_report(mods, risks);
         let ranked = rank_mod_risks(&rep);
         assert_eq!(ranked.len(), 2);
-        // NaN/Inf sanitized to 0 -> Safe and sorted first
         assert_eq!(ranked[0].mod_index, 1);
         assert_eq!(ranked[0].role_label, "Safe");
         assert!(ranked[0].loss_score.is_finite());
-        // Cold Res is BOTH the lowest-iLv Whittling target AND uncaps Cold -> danger tag!
         assert_eq!(ranked[1].mod_index, 0);
         assert!(ranked[1].is_whittle_target);
-        assert_eq!(ranked[1].role_label, "⚠ Whittle · Uncaps");
-        assert_eq!(ranked[1].role_css, "protect");
+        assert_eq!(ranked[1].role_label, "! Whittle");
+        assert_eq!(ranked[1].row_risk_css, "risk-protect");
+        assert!(!ranked[1].role_label.contains('⚠'));
     }
 
     #[test]
-    fn prelock_pills_distinguish_sockets_and_runes_socketed() {
+    fn prelock_pills_distinguish_sockets_and_runes_socketed_without_warning_glyph() {
         let sock_item = PreLockCheckItem {
             label: "Max Artificer Sockets (2/2)".into(),
             applicable: true,
@@ -3099,6 +5805,211 @@ mod tests {
             detail: "1 empty socket".into(),
         };
         assert_eq!(short_prelock_pill_text(&sock_item), "✓ Sockets");
-        assert_eq!(short_prelock_pill_text(&rune_item), "⚠ Runes");
+        assert_eq!(short_prelock_pill_text(&rune_item), "! Runes");
+    }
+
+    #[test]
+    fn shared_move_targets_deduplicates_common_gain_notes() {
+        let mk_mv = |action: &str, gain: &str| NextMoveRecommendation {
+            action_label: action.into(),
+            hit_prob_mid: 0.32,
+            hit_prob_low: 0.27,
+            hit_prob_high: 0.37,
+            hit_label: "27-37%".into(),
+            provenance: WeightProvenance::CalibratedEst,
+            cost_ex: 5.0,
+            cost_label: "5 Ex".into(),
+            owned_all: true,
+            missing_mats: Vec::new(),
+            gain_note: gain.into(),
+            risk_note: "Safe — adds 2 mods".into(),
+            ev_score: 10.0,
+        };
+        let a = mk_mv("Exalt + Greater Omen", "Targets: Armour->Ele, Light Res");
+        let b = mk_mv("Greater Exalt", "Targets: Armour->Ele, Light Res");
+        let c = mk_mv("Fracturing Orb", "Locks 1 of 4 mods");
+        assert_eq!(
+            extract_shared_move_targets(&[&a, &b, &c]).as_deref(),
+            Some("Targets: Armour->Ele, Light Res")
+        );
+        assert_eq!(extract_shared_move_targets(&[&a, &c]), None);
+        assert_eq!(compact_hit_column(&a), "27–37%");
+    }
+
+    fn mk_dummy_plan(budget_ex: f64) -> CraftPlanReport {
+        CraftPlanReport {
+            mode: SolveMode::MinExpectedCost,
+            targets: Vec::new(),
+            steps: Vec::new(),
+            compact_tracker_line: "Exalt -> done".to_string(),
+            expected_cost_ex: 42.0,
+            budget_ex,
+            dp_budget_success_prob: 0.75,
+            mc_summary: None,
+            craft_vs_buy_verdict: CraftVsBuyVerdict::UnpricedCheckTrade2 {
+                expected_craft_ex: 42.0,
+                reason: "test".to_string(),
+            },
+            solve_ms: 3.0,
+            reachable_states: 12,
+            provenance: WeightProvenance::Deterministic,
+            feasible: true,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn plan_report_keyed_by_candidate_raw_never_bleeds_across_items() {
+        let mut st = CraftUiState::default();
+        let gen_a = st.begin_plan_solve();
+        assert!(st.apply_plan_ready("item_a".to_string(), gen_a, mk_dummy_plan(200.0)));
+        assert!(st.plan_report_for("item_a").is_some());
+        assert!(st.plan_report_for("item_b").is_none());
+        assert!(st.plan_report_for("").is_none());
+
+        // Switching items via reset_pool_search clears plan AND bumps generation so late
+        // in-flight solves for item_a cannot land on item_b.
+        let gen_inflight = st.begin_plan_solve();
+        st.reset_pool_search();
+        assert!(st.plan_report_for("item_a").is_none());
+        assert!(!st.apply_plan_ready(
+            "item_a".to_string(),
+            gen_inflight,
+            mk_dummy_plan(200.0)
+        ));
+    }
+
+    #[test]
+    fn update_pinned_plan_diff_ignores_unique_and_unrelated_corrupted_drops() {
+        let mut pinned_rep = mk_report(
+            vec![
+                mk_mod(0, AffixSlot::Prefix, "+95 to maximum Life", Some(73), false),
+                mk_mod(1, AffixSlot::Suffix, "+42% to Fire Resistance", Some(72), false),
+            ],
+            Vec::new(),
+        );
+        pinned_rep.item.explicit_mods[0].group = "IncreasedLife".to_string();
+        pinned_rep.item.explicit_mods[1].group = "FireResistance".to_string();
+
+        let mut st = CraftUiState {
+            last_pinned_plan: Some(PinnedCraftPlan {
+                base_name: pinned_rep.item.base_name.clone(),
+                item_type: pinned_rep.item.item_type.clone(),
+                item_raw: "orig_craft".to_string(),
+                item_state: pinned_rep.item.clone(),
+                targets: Vec::new(),
+                plan: Rc::new(mk_dummy_plan(0.0)),
+                last_diff: None,
+            }),
+            ..Default::default()
+        };
+
+        // 1. Unique item on the exact same base must be ignored completely.
+        let mut unique_rep = mk_report(
+            vec![mk_mod(0, AffixSlot::Prefix, "+50 to Spirit", Some(50), false)],
+            Vec::new(),
+        );
+        unique_rep.item.rarity = ItemRarity::Unique;
+        unique_rep.item.corrupted = true;
+        st.update_pinned_plan_diff("unique_drop", &unique_rep);
+        assert!(st.last_pinned_plan.as_ref().unwrap().last_diff.is_none());
+        assert_eq!(st.last_pinned_plan.as_ref().unwrap().item_raw, "orig_craft");
+
+        // 2. Unrelated corrupted Rare on the same base sharing zero explicit mods/groups
+        // must be ignored rather than marking the active craft Bricked.
+        let mut unrelated_corrupted = mk_report(
+            vec![mk_mod(0, AffixSlot::Suffix, "+18% to Light Radius", Some(12), false)],
+            Vec::new(),
+        );
+        unrelated_corrupted.item.explicit_mods[0].group = "LightRadius".to_string();
+        unrelated_corrupted.item.corrupted = true;
+        st.update_pinned_plan_diff("unrelated_corrupted_drop", &unrelated_corrupted);
+        assert!(st.last_pinned_plan.as_ref().unwrap().last_diff.is_none());
+        assert_eq!(st.last_pinned_plan.as_ref().unwrap().item_raw, "orig_craft");
+
+        // 3. Actually Vaal-corrupting the pinned item (shares at least one mod/group) DOES update
+        // the diff to Bricked.
+        let mut vaaled_self = pinned_rep.clone();
+        vaaled_self.item.corrupted = true;
+        st.update_pinned_plan_diff("vaaled_self_raw", &vaaled_self);
+        let pinned_after = st.last_pinned_plan.as_ref().unwrap();
+        assert_eq!(pinned_after.item_raw, "vaaled_self_raw");
+        assert_eq!(
+            pinned_after.last_diff.as_ref().unwrap().outcome,
+            CraftProgressOutcome::Bricked
+        );
+    }
+
+    #[test]
+    fn clean_pool_stat_display_sanitizes_lua_placeholders_and_preserves_ranges() {
+        assert_eq!(
+            clean_pool_stat_display("You take {0:+}% of damage from Blocked Hits while Blocking"),
+            "You take +#% of damage from Blocked Hits while Blocking"
+        );
+        assert_eq!(
+            clean_pool_stat_display("Adds {0} to {1} Physical Damage"),
+            "Adds # to # Physical Damage"
+        );
+        assert_eq!(
+            clean_pool_stat_display("{0:+.1f}% to Critical Hit Chance"),
+            "+#% to Critical Hit Chance"
+        );
+        assert_eq!(
+            clean_pool_stat_display("+(80-100) to maximum Life"),
+            "+(80-100) to maximum Life"
+        );
+    }
+
+    #[test]
+    fn mc_caption_hides_budget_probability_when_uncapped_and_crystallisation_resolves_side() {
+        let mc = McVerificationReport {
+            trials: 10_000,
+            p10_ex: 10.0,
+            p25_ex: 20.0,
+            p50_ex: 35.0,
+            p75_ex: 55.0,
+            p90_ex: 80.0,
+            mean_ex: 40.0,
+            success_rate: 1.0,
+            prob_within_budget: 0.82,
+            abstract_ev_ex: 39.0,
+            abstract_vs_concrete_gap_pct: 2.5,
+            gap_warning: None,
+            avg_currency_used: Vec::new(),
+            elapsed_ms: 2.1,
+        };
+        let uncapped = format_mc_distribution_caption(&mc, 0.0, 100.0);
+        assert!(uncapped.contains("Uncapped budget"));
+        assert!(!uncapped.contains("P(≤Budget)"));
+
+        let capped = format_mc_distribution_caption(&mc, 100.0, 100.0);
+        assert!(capped.contains("P(≤Budget) 82%"));
+        assert!(!capped.contains("Uncapped budget"));
+
+        let mut omens = VirtualBenchOmens::default();
+        assert_eq!(
+            resolve_essence_crystallisation_side(omens, AffixSlot::Prefix),
+            None
+        );
+        omens.crystallisation = true;
+        assert_eq!(
+            resolve_essence_crystallisation_side(omens, AffixSlot::Prefix),
+            Some(AffixSlot::Prefix)
+        );
+        assert_eq!(
+            resolve_essence_crystallisation_side(omens, AffixSlot::Suffix),
+            Some(AffixSlot::Suffix)
+        );
+        omens.dextral = true;
+        assert_eq!(
+            resolve_essence_crystallisation_side(omens, AffixSlot::Prefix),
+            Some(AffixSlot::Suffix)
+        );
+        omens.dextral = false;
+        omens.sinistral = true;
+        assert_eq!(
+            resolve_essence_crystallisation_side(omens, AffixSlot::Suffix),
+            Some(AffixSlot::Prefix)
+        );
     }
 }

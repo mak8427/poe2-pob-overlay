@@ -334,7 +334,7 @@ const RULES: &[RegexRule] = &[
         label: "Less ES / Recharge",
         mode: RegexMode::Waystones,
         category: RegexCategory::Brick,
-        pattern: "less.*ener|ld rech",
+        pattern: "less max.*ener|ld rech",
         exclude: true,
         priority: 91,
         plain_tip: "Blocks 'less Maximum Energy Shield' and reduced ES Recharge Rate — deadly for CI and ES builds.",
@@ -394,7 +394,7 @@ const RULES: &[RegexRule] = &[
         label: "Burning Ground",
         mode: RegexMode::Waystones,
         category: RegexCategory::Caution,
-        pattern: "ning gr|gnited",
+        pattern: "ning gr|gnited gr",
         exclude: true,
         priority: 76,
         plain_tip: "Blocks Burning/Ignited Ground patches. Constant fire DoT pauses Energy Shield recharge and hurts while looting.",
@@ -424,10 +424,10 @@ const RULES: &[RegexRule] = &[
         label: "Armour Break",
         mode: RegexMode::Waystones,
         category: RegexCategory::Caution,
-        pattern: "break arm",
+        pattern: "break arm|armour br",
         exclude: true,
         priority: 73,
-        plain_tip: "Blocks 'Monsters Break Armour'. Strips your Armour mid-fight on hits.",
+        plain_tip: "Blocks 'Monsters Break Armour' and 'Armour Break' mods. Strips your Armour mid-fight on hits.",
     },
     RegexRule {
         id: "ws_enfeeble",
@@ -464,10 +464,10 @@ const RULES: &[RegexRule] = &[
         label: "Monster Speed",
         mode: RegexMode::Waystones,
         category: RegexCategory::Caution,
-        pattern: "attack.*sp",
+        pattern: "attack.*sp|cast sp|mov.*sp",
         exclude: true,
         priority: 68,
-        plain_tip: "Blocks 'Monsters have increased Attack and Cast Speed'. Spikes incoming DPS from fast rare packs.",
+        plain_tip: "Blocks increased Monster Attack, Cast, and Movement Speed. Spikes incoming DPS from fast rare packs.",
     },
     RegexRule {
         id: "ws_unidentified",
@@ -700,7 +700,7 @@ const RULES: &[RegexRule] = &[
         label: "No Burning Ground",
         mode: RegexMode::PrecursorTablets,
         category: RegexCategory::Caution,
-        pattern: "ning gr|gnited",
+        pattern: "ning gr|gnited gr",
         exclude: true,
         priority: 70,
         plain_tip: "Excludes Tablets that add Burning or Ignited Ground to your Atlas maps.",
@@ -2302,7 +2302,8 @@ Armour: 42";
 
     #[test]
     fn tricky_poe2_mod_distinctions_avoid_false_positives() {
-        // 1. ws_less_es blocks less ES & less ES recharge, NOT monster extra ES
+        // 1. ws_less_es blocks less Maximum ES & less ES recharge, NOT monster extra ES
+        //    and NOT "less Recovery Rate of Life and Energy Shield" (belongs to ws_less_recovery!)
         let es_q = compile_regex(&RegexCompileRequest {
             mode: RegexMode::Waystones,
             selected_ids: vec!["ws_less_es".into()],
@@ -2320,6 +2321,13 @@ Armour: 42";
             &es_q.regex,
             "Monsters gain 30% of Maximum Life as Extra Maximum Energy Shield"
         ));
+        assert!(
+            matches_poe2_search_query(
+                &es_q.regex,
+                "Players have 40% less Recovery Rate of Life and Energy Shield"
+            ),
+            "ws_less_es must not false-match less Recovery Rate of Life and Energy Shield"
+        );
 
         // 2. ws_juice_rarity matches Item Rarity / Rarity of Items, NOT "Rarity: Rare"
         let rar_q = compile_regex(&RegexCompileRequest {
@@ -2346,7 +2354,8 @@ Armour: 42";
         assert!(matches_poe2_search_query(&rev_q.regex, "Revives Available: 2"));
         assert!(!matches_poe2_search_query(&rev_q.regex, "Revives Available: 0"));
 
-        // 4. ws_burning_ground blocks Burning/Ignited Ground without blocking Chilled/Shocked
+        // 4. ws_burning_ground & tab_no_burning block Burning/Ignited Ground without false-matching
+        //    unrelated "Ignited" rare names/mods or Chilled/Shocked Ground
         let burn_q = compile_regex(&RegexCompileRequest {
             mode: RegexMode::Waystones,
             selected_ids: vec!["ws_burning_ground".into()],
@@ -2356,6 +2365,70 @@ Armour: 42";
         assert!(!matches_poe2_search_query(&burn_q.regex, "Area has patches of Ignited Ground"));
         assert!(matches_poe2_search_query(&burn_q.regex, "Area has patches of Chilled Ground"));
         assert!(matches_poe2_search_query(&burn_q.regex, "Area has patches of Shocked Ground"));
+        assert!(
+            matches_poe2_search_query(&burn_q.regex, "Ignited Path\nWaystone (Tier 15)"),
+            "ws_burning_ground must not false-match 'Ignited' without 'Ground'"
+        );
+        let tab_burn_q = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::PrecursorTablets,
+            selected_ids: vec!["tab_no_burning".into()],
+            ..Default::default()
+        });
+        assert!(!matches_poe2_search_query(
+            &tab_burn_q.regex,
+            "Maps in Range have patches of Ignited Ground"
+        ));
+        assert!(matches_poe2_search_query(
+            &tab_burn_q.regex,
+            "Ignited Enemies in your Maps take 10% increased Damage"
+        ));
+
+        // 4b. ws_armour_break covers both "Break Armour" and "Armour Break" phrasings
+        let ab_q = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::Waystones,
+            selected_ids: vec!["ws_armour_break".into()],
+            ..Default::default()
+        });
+        assert!(!matches_poe2_search_query(
+            &ab_q.regex,
+            "Monsters Break Armour equal to 50% of Physical Damage dealt"
+        ));
+        assert!(!matches_poe2_search_query(
+            &ab_q.regex,
+            "Hits against Players apply Armour Break"
+        ));
+        assert!(matches_poe2_search_query(
+            &ab_q.regex,
+            "Monsters have 40% increased Armour"
+        ));
+
+        // 4c. ws_monster_speed covers Attack, Cast, and Movement Speed cleanly within <= 250 bytes
+        let spd_q = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::Waystones,
+            selected_ids: vec!["ws_monster_speed".into()],
+            ..Default::default()
+        });
+        assert!(spd_q.byte_len <= MAX_POE2_REGEX_LEN);
+        assert!(!matches_poe2_search_query(
+            &spd_q.regex,
+            "Monsters have 25% increased Attack and Cast Speed"
+        ));
+        assert!(!matches_poe2_search_query(
+            &spd_q.regex,
+            "25% increased Monster Attack Speed"
+        ));
+        assert!(!matches_poe2_search_query(
+            &spd_q.regex,
+            "25% increased Monster Cast Speed"
+        ));
+        assert!(!matches_poe2_search_query(
+            &spd_q.regex,
+            "25% increased Monster Movement Speed"
+        ));
+        assert!(matches_poe2_search_query(
+            &spd_q.regex,
+            "Dark Spire\nWaystone (Tier 15)\nMonster Pack Size: +24%"
+        ));
 
         // 5. Explicit max_len > 250 is still clamped to MAX_POE2_REGEX_LEN (250)
         let ws_all = rules_for_mode(RegexMode::Waystones);
