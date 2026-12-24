@@ -33,8 +33,8 @@ use crate::ui::scaling::{
     scaled_scroll_max_height,
 };
 use crate::ui::craft_tab::{
-    CraftUiState, build_craft_body, compute_expanded_card_width,
-    compute_expanded_scroll_max_height,
+    CraftSubTab, CraftUiState, build_craft_body, compute_expanded_card_width,
+    compute_expanded_scroll_max_height, expanded_chrome_headroom,
 };
 use crate::ui::tabs::{
     DumpQueueSort, GuideUiState, PriceDraft, PriceQueueUiState, build_base_hint_strip,
@@ -46,9 +46,8 @@ use crate::ui::tabs::{
 use crate::ui::theme::{build_css_scaled, is_poe2_theme};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_control, explain_craft_tab_button, explain_footer, explain_item_plate,
-    explain_price_pill, explain_prop_chip, explain_slot_badge, explain_subtitle, explain_verdict,
-    explain_verdict_hint,
+    RichTooltip, explain_control, explain_footer, explain_item_plate, explain_price_pill,
+    explain_prop_chip, explain_slot_badge, explain_subtitle, explain_verdict, explain_verdict_hint,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -259,9 +258,42 @@ fn effective_card_width(
 ) -> i32 {
     let compact_w = scaled_card_width(cfg, eff_scale, mon);
     if drawer_expanded {
-        compute_expanded_card_width(compact_w, mon)
+        compute_expanded_card_width(compact_w, eff_scale, mon)
     } else {
         compact_w
+    }
+}
+
+/// Estimates the overlay window height for viewport clamping & drag-origin preservation.
+///
+/// - When `drawer_expanded == true`, reserves the exact `expanded_chrome_headroom(eff_scale)`
+///   plus `compute_expanded_scroll_max_height` so the expanded drawer never clips below the screen.
+/// - When `drawer_expanded == false`, NEVER trusts stale expanded `live_win_h`; prefers the
+///   freshly measured collapsed card height (capped conservatively) so user-dragged lower-half
+///   HUDs stay at their dragged `pos_y` instead of jumping to the top of the screen on collapse.
+fn estimate_layout_height(
+    live_win_h: i32,
+    measured_card_h: i32,
+    eff_scale: f64,
+    mon: MonitorMetrics,
+    drawer_expanded: bool,
+) -> i32 {
+    let chrome_h = expanded_chrome_headroom(eff_scale);
+    let compact_scroll = scaling::scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, mon);
+    if drawer_expanded {
+        let base_h = if live_win_h > 0 { live_win_h } else { 320 };
+        let exp_scroll = compute_expanded_scroll_max_height(compact_scroll, eff_scale, mon);
+        base_h.max(exp_scroll + chrome_h)
+    } else {
+        let fallback_h = scaling::scale_px(320, eff_scale, 220);
+        let conservative_cap = (compact_scroll + chrome_h).max(fallback_h);
+        if measured_card_h > 0 {
+            measured_card_h.min(conservative_cap)
+        } else if live_win_h > 0 {
+            live_win_h.min(fallback_h)
+        } else {
+            fallback_h
+        }
     }
 }
 
@@ -341,19 +373,14 @@ fn apply_window_layout(
     win.set_default_size(-1, -1);
     win.queue_resize();
 
-    let est_h = {
-        let h = win.height();
-        let base_h = if h > 0 { h } else { 320 };
-        if craft_expanded {
-            let exp_scroll = compute_expanded_scroll_max_height(
-                scaling::scaled_scroll_max_height(380, eff_scale, mon),
-                mon,
-            );
-            base_h.max(exp_scroll + scaling::scale_px(210, eff_scale, 160))
-        } else {
-            base_h
-        }
+    let measured_card_h = if !craft_expanded {
+        let (min_w, _, _, _) = card.measure(Orientation::Horizontal, -1);
+        let (min_h, nat_h, _, _) = card.measure(Orientation::Vertical, target_w.max(min_w));
+        nat_h.max(min_h)
+    } else {
+        0
     };
+    let est_h = estimate_layout_height(win.height(), measured_card_h, eff_scale, mon, craft_expanded);
     let (resolved_x, resolved_y) = resolved_window_top_left(cfg, target_w, est_h, mon);
     hud_origin.set((resolved_x, resolved_y));
 
@@ -513,6 +540,7 @@ struct UiState {
     build_doctor_state: Rc<RefCell<BuildDoctorUiState>>,
     price_queue_state: Rc<RefCell<PriceQueueUiState>>,
     wallet_state: Rc<RefCell<WalletState>>,
+    pending_wallet_ops: Cell<usize>,
     last_divine_ex_rate: f64,
     price_generations: HashMap<String, u64>,
     action_tx: mpsc::Sender<UiAction>,
@@ -871,7 +899,7 @@ impl OverlayUi {
         tips.attach(&nav_tab_btns[2], explain_control("tab_full_pob", None));
         tips.attach(&nav_tab_btns[3], explain_control("tab_guide", None));
         tips.attach(&nav_tab_btns[4], explain_control("tab_price", None));
-        tips.attach(&nav_tab_btns[5], explain_craft_tab_button());
+        tips.attach(&nav_tab_btns[5], explain_control("tab_craft", None));
 
         let nav_spacer = GtkBox::new(Orientation::Horizontal, 0);
         nav_spacer.set_hexpand(true);
@@ -933,7 +961,6 @@ impl OverlayUi {
             ];
             let imgs = specs.map(|(name, ha, va, mt, mb, ms, me)| {
                 let img = icon_widget(name, cpx);
-                img.add_css_class("hud-corner");
                 img.set_halign(ha);
                 img.set_valign(va);
                 img.set_margin_top(mt);
@@ -1044,6 +1071,7 @@ impl OverlayUi {
                 build_doctor_state: Rc::new(RefCell::new(BuildDoctorUiState::default())),
                 price_queue_state: Rc::new(RefCell::new(PriceQueueUiState::default())),
                 wallet_state: Rc::new(RefCell::new(WalletState::default())),
+                pending_wallet_ops: Cell::new(0),
                 last_divine_ex_rate: 100.0,
                 price_generations: HashMap::new(),
                 action_tx,
@@ -1884,14 +1912,16 @@ impl OverlayUi {
                         (true, collapsed, tab_id == ActiveTab::Craft)
                     }
                 };
-                if collapsed_width {
-                    ui_c.refresh_window_width_only();
-                }
                 if entered_craft {
                     ui_c.ensure_craft_report_requested();
                 }
                 if changed {
                     ui_c.render_body_only();
+                }
+                if collapsed_width {
+                    ui_c.refresh_window_width_only();
+                }
+                if changed {
                     ui_c.reset_hide_timer();
                 }
             });
@@ -1963,8 +1993,8 @@ impl OverlayUi {
         }
         win.add_controller(motion);
 
-        // Escape collapses ANY in-place expanded drawer (Craft Bench, Build Doctor, Dump Queue)
-        // cleanly back to compact 510px mode.
+        // When the overlay holds keyboard focus (e.g. while typing in the Pool search box),
+        // Escape collapses the expanded drawer cleanly back to compact HUD width.
         {
             let key_ctrl = EventControllerKey::new();
             key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -2134,11 +2164,16 @@ impl OverlayUi {
             Self::invalidate_tab_panel(&mut st, 5);
             (next, st.current_result.is_some())
         };
-        self.refresh_window_width_only();
-        if has_current {
-            self.render_body_only();
-        }
-        if !now_expanded {
+        if now_expanded {
+            self.refresh_window_width_only();
+            if has_current {
+                self.render_body_only();
+            }
+        } else {
+            if has_current {
+                self.render_body_only();
+            }
+            self.refresh_window_width_only();
             self.reset_hide_timer();
         }
     }
@@ -2188,11 +2223,16 @@ impl OverlayUi {
         if let Some((tx, generation)) = request_gen {
             let _ = tx.send(UiAction::RequestBuildDoctor { generation });
         }
-        self.refresh_window_width_only();
-        if has_current {
-            self.render_body_only();
-        }
-        if !now_expanded {
+        if now_expanded {
+            self.refresh_window_width_only();
+            if has_current {
+                self.render_body_only();
+            }
+        } else {
+            if has_current {
+                self.render_body_only();
+            }
+            self.refresh_window_width_only();
             self.reset_hide_timer();
         }
     }
@@ -2210,6 +2250,26 @@ impl OverlayUi {
             if accepted {
                 Self::invalidate_tab_panel(&mut st, 3);
                 st.active_tab == ActiveTab::Guide && st.build_doctor_state.borrow().expanded
+            } else {
+                false
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
+        }
+    }
+
+    /// Clears `build_doctor_state.loading` when `generation` matches (or is `0`) and re-renders
+    /// if the Build Doctor drawer is open (worker panic / error recovery).
+    pub fn clear_doctor_loading(&self, generation: u64) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let cleared = st.build_doctor_state.borrow_mut().clear_loading(generation);
+            if cleared {
+                Self::invalidate_tab_panel(&mut st, 3);
+                st.active_tab == ActiveTab::Guide
+                    && st.build_doctor_state.borrow().expanded
+                    && st.current_result.is_some()
             } else {
                 false
             }
@@ -2255,11 +2315,16 @@ impl OverlayUi {
             Self::invalidate_tab_panel(&mut st, 4);
             (next, st.current_result.is_some())
         };
-        self.refresh_window_width_only();
-        if has_current {
-            self.render_body_only();
-        }
-        if !now_expanded {
+        if now_expanded {
+            self.refresh_window_width_only();
+            if has_current {
+                self.render_body_only();
+            }
+        } else {
+            if has_current {
+                self.render_body_only();
+            }
+            self.refresh_window_width_only();
             self.reset_hide_timer();
         }
     }
@@ -2313,6 +2378,33 @@ impl OverlayUi {
         st.footer_lbl.set_text(msg);
     }
 
+    pub(crate) fn request_set_wallet_mode(&self, mode: BudgetMode) {
+        let (valuation, budget_ex) = {
+            let st = self.state.borrow();
+            let w = st.wallet_state.borrow();
+            (w.valuation, w.budget_ex)
+        };
+        self.request_update_wallet(mode, valuation, budget_ex);
+    }
+
+    pub(crate) fn request_set_wallet_valuation(&self, valuation: WalletValuationMode) {
+        let (mode, budget_ex) = {
+            let st = self.state.borrow();
+            let w = st.wallet_state.borrow();
+            (w.mode, w.budget_ex)
+        };
+        self.request_update_wallet(mode, valuation, budget_ex);
+    }
+
+    pub(crate) fn request_set_wallet_budget(&self, budget_ex: Option<f64>) {
+        let (mode, valuation) = {
+            let st = self.state.borrow();
+            let w = st.wallet_state.borrow();
+            (w.mode, w.valuation)
+        };
+        self.request_update_wallet(mode, valuation, budget_ex);
+    }
+
     pub(crate) fn request_update_wallet(
         &self,
         mode: BudgetMode,
@@ -2327,6 +2419,7 @@ impl OverlayUi {
                 w.valuation = valuation;
                 w.budget_ex = budget_ex;
             }
+            st.pending_wallet_ops.set(st.pending_wallet_ops.get() + 1);
             Self::invalidate_tab_panel(&mut st, 5);
             (
                 st.action_tx.clone(),
@@ -2348,6 +2441,7 @@ impl OverlayUi {
         let (tx, should_rerender) = {
             let mut st = self.state.borrow_mut();
             st.wallet_state.borrow_mut().add_to_stack(&name, delta);
+            st.pending_wallet_ops.set(st.pending_wallet_ops.get() + 1);
             Self::invalidate_tab_panel(&mut st, 5);
             (
                 st.action_tx.clone(),
@@ -2364,35 +2458,44 @@ impl OverlayUi {
     pub fn update_wallet(&self, wallet: WalletState, refresh_craft: bool) {
         let (should_rerender, bg_craft_req) = {
             let mut st = self.state.borrow_mut();
-            *st.wallet_state.borrow_mut() = wallet;
-            let on_craft = st.active_tab == ActiveTab::Craft;
-            let req = if refresh_craft {
-                if on_craft
-                    && let Some(res) = st.current_result.as_ref()
-                    && !res.price_only
-                    && res.waystone.is_none()
-                    && !res.candidate_raw.is_empty()
-                {
-                    let slot = st.active_slot_name();
-                    let generation = st
-                        .craft_state
-                        .borrow_mut()
-                        .start_background_refresh(&res.candidate_raw, &slot);
-                    Some((
-                        st.action_tx.clone(),
-                        res.candidate_raw.clone(),
-                        slot,
-                        generation,
-                    ))
-                } else {
-                    st.craft_state.borrow_mut().invalidate_report();
-                    None
-                }
-            } else {
-                None
+            let (applied_final, ui_changed) = {
+                let mut local = st.wallet_state.borrow_mut();
+                reconcile_wallet_update(&mut local, wallet, &st.pending_wallet_ops)
             };
-            Self::invalidate_tab_panel(&mut st, 5);
-            (on_craft && st.current_result.is_some(), req)
+            if !applied_final {
+                (false, None)
+            } else {
+                let on_craft = st.active_tab == ActiveTab::Craft;
+                let req = if refresh_craft {
+                    if on_craft
+                        && let Some(res) = st.current_result.as_ref()
+                        && !res.price_only
+                        && res.waystone.is_none()
+                        && !res.candidate_raw.is_empty()
+                    {
+                        let slot = st.active_slot_name();
+                        let generation = st
+                            .craft_state
+                            .borrow_mut()
+                            .start_background_refresh(&res.candidate_raw, &slot);
+                        Some((
+                            st.action_tx.clone(),
+                            res.candidate_raw.clone(),
+                            slot,
+                            generation,
+                        ))
+                    } else {
+                        st.craft_state.borrow_mut().invalidate_report();
+                        None
+                    }
+                } else {
+                    None
+                };
+                if ui_changed {
+                    Self::invalidate_tab_panel(&mut st, 5);
+                }
+                (ui_changed && on_craft && st.current_result.is_some(), req)
+            }
         };
         if let Some((tx, candidate_raw, slot, generation)) = bg_craft_req {
             let _ = tx.send(UiAction::RequestCraftReport {
@@ -2413,10 +2516,10 @@ impl OverlayUi {
             (c, st.current_result.is_some())
         };
         if collapsed {
-            self.refresh_window_width_only();
             if has_current {
                 self.render_body_only();
             }
+            self.refresh_window_width_only();
             self.reset_hide_timer();
         }
         collapsed
@@ -2504,10 +2607,38 @@ impl OverlayUi {
                 } else {
                     cs.report = Some((candidate_raw, Rc::new(report)));
                     cs.report_slot = Some(slot);
+                    let viewing_wallet = st.active_tab == ActiveTab::Craft
+                        && cs.expanded
+                        && cs.sub_tab == CraftSubTab::Wallet;
                     drop(cs);
-                    Self::invalidate_tab_panel(&mut st, 5);
-                    st.active_tab == ActiveTab::Craft
+                    if viewing_wallet {
+                        // Keep the active Wallet sub-tab panel intact so background craft
+                        // refreshes never snap the Wallet scroll position back to the top;
+                        // switching sub-tabs or collapsing invalidates panel 5 automatically.
+                        false
+                    } else {
+                        Self::invalidate_tab_panel(&mut st, 5);
+                        st.active_tab == ActiveTab::Craft
+                    }
                 }
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
+        }
+    }
+
+    /// Clears in-flight Craft loading state when `generation` matches (or is `0`) and re-renders
+    /// if the Craft tab is currently active (worker panic / error recovery).
+    pub fn clear_craft_loading(&self, generation: u64) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let cleared = st.craft_state.borrow_mut().clear_loading(generation);
+            if cleared {
+                Self::invalidate_tab_panel(&mut st, 5);
+                st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+            } else {
+                false
             }
         };
         if should_rerender {
@@ -2944,6 +3075,7 @@ impl OverlayUi {
             let mut st = self.state.borrow_mut();
             st.ui_cfg.pos_x = None;
             st.ui_cfg.pos_y = None;
+            st.hovered = false;
             st.status_override = Some((format!("Snapped to {} dock", st.ui_cfg.anchor), false));
             (
                 st.win.clone(),
@@ -3019,10 +3151,10 @@ impl OverlayUi {
                 false
             }
         };
+        self.render_selected();
         if collapsed {
             self.refresh_window_width_only();
         }
-        self.render_selected();
         self.reset_hide_timer();
     }
 
@@ -3131,14 +3263,16 @@ impl OverlayUi {
                 (true, collapsed, next_tab == ActiveTab::Craft)
             }
         };
-        if collapsed_width {
-            self.refresh_window_width_only();
-        }
         if entered_craft {
             self.ensure_craft_report_requested();
         }
         if should_rerender {
             self.render_body_only();
+        }
+        if collapsed_width {
+            self.refresh_window_width_only();
+        }
+        if should_rerender {
             self.reset_hide_timer();
         }
     }
@@ -3209,14 +3343,16 @@ impl OverlayUi {
                 }
             }
         };
-        if collapsed_width {
-            self.refresh_window_width_only();
-        }
         if changed {
             if on_craft {
                 self.ensure_craft_report_requested();
             }
             self.render_selected();
+        }
+        if collapsed_width {
+            self.refresh_window_width_only();
+        }
+        if changed {
             self.reset_hide_timer();
         }
     }
@@ -3400,11 +3536,11 @@ impl OverlayUi {
             st.active_tab = ActiveTab::Price;
             (st.current_result.is_some(), collapsed)
         };
-        if collapsed {
-            self.refresh_window_width_only();
-        }
         if should_rerender {
             self.render_body_only();
+        }
+        if collapsed {
+            self.refresh_window_width_only();
         }
     }
 
@@ -3420,7 +3556,13 @@ impl OverlayUi {
             let st = &mut *st;
             record_price_generation(&mut st.price_generations, &candidate_raw, generation);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            clear_other_history_loading(&mut st.history, Some(&candidate_raw));
+            let finalized_other = clear_other_history_loading(&mut st.history, Some(&candidate_raw));
+            if !finalized_other.is_empty() {
+                let mut qs = st.price_queue_state.borrow_mut();
+                for (raw, est) in finalized_other {
+                    qs.update_price(&raw, &est);
+                }
+            }
             let h_idx = st.history_index;
             let mut updated = false;
 
@@ -3522,10 +3664,21 @@ impl OverlayUi {
             if estimate.divine_ex_rate.is_finite() && estimate.divine_ex_rate > 1.0 {
                 st.last_divine_ex_rate = estimate.divine_ex_rate;
             }
-            let queue_updated = st
-                .price_queue_state
-                .borrow_mut()
-                .update_price(candidate_raw, &estimate);
+            let is_waystone = st
+                .history
+                .iter()
+                .any(|h| h.candidate_raw == candidate_raw && h.waystone.is_some())
+                || st
+                    .current_result
+                    .as_ref()
+                    .is_some_and(|c| c.candidate_raw == candidate_raw && c.waystone.is_some());
+            let queue_updated = if is_waystone {
+                false
+            } else {
+                st.price_queue_state
+                    .borrow_mut()
+                    .update_price(candidate_raw, &estimate)
+            };
             let is_fresh_final = !estimate.loading;
 
             if !candidate_raw.is_empty() {
@@ -3644,8 +3797,37 @@ impl OverlayUi {
                 &mut st.current_result,
                 candidate_raw,
             );
+            let cancelled_est: Option<PriceEstimate> = st
+                .current_result
+                .as_ref()
+                .filter(|r| r.candidate_raw == candidate_raw && r.waystone.is_none())
+                .and_then(|r| r.price.as_ref())
+                .or_else(|| {
+                    st.history
+                        .iter()
+                        .rev()
+                        .find(|r| r.candidate_raw == candidate_raw && r.waystone.is_none())
+                        .and_then(|r| r.price.as_ref())
+                })
+                .filter(|p| p.ok && !p.loading && p.fair_ex > 0.0)
+                .cloned();
+            let queue_updated = if let Some(ref est) = cancelled_est {
+                st.price_queue_state
+                    .borrow_mut()
+                    .update_price(candidate_raw, est)
+            } else {
+                false
+            };
             if !changed_current {
-                PriceRerender::None
+                if queue_updated
+                    && st.active_tab == ActiveTab::Price
+                    && st.price_queue_state.borrow().expanded
+                {
+                    Self::invalidate_tab_panel(st, 4);
+                    PriceRerender::BodyOnly
+                } else {
+                    PriceRerender::None
+                }
             } else if let Some(res) = st.current_result.as_ref().cloned() {
                 let active_decision =
                     if !res.price_only && res.waystone.is_none() && !res.slots.is_empty() {
@@ -4158,6 +4340,13 @@ impl OverlayUi {
                 st.last_divine_ex_rate = p.divine_ex_rate;
             }
             st.price_queue_state.borrow_mut().upsert_from_result(&rc);
+            let item_changed = st
+                .current_result
+                .as_ref()
+                .is_some_and(|prev| prev.candidate_raw != rc.candidate_raw);
+            if item_changed {
+                st.craft_state.borrow_mut().reset_pool_search();
+            }
             let build_changed = rc.reloaded_build
                 || st.current_result.as_ref().is_some_and(|prev| {
                     !rc.price_only
@@ -4211,7 +4400,13 @@ impl OverlayUi {
                 .as_ref()
                 .is_some_and(|p| p.loading)
                 .then_some(rc.candidate_raw.as_str());
-            clear_other_history_loading(&mut st.history, keep_loading_raw);
+            let finalized_other = clear_other_history_loading(&mut st.history, keep_loading_raw);
+            if !finalized_other.is_empty() {
+                let mut qs = st.price_queue_state.borrow_mut();
+                for (raw, est) in finalized_other {
+                    qs.update_price(&raw, &est);
+                }
+            }
             let same_as_latest = st
                 .history
                 .back()
@@ -4288,9 +4483,6 @@ impl OverlayUi {
             (st.win.clone(), collapsed, on_craft, doctor_req)
         };
         let (win, collapsed, on_craft, doctor_req) = win;
-        if collapsed {
-            self.refresh_window_width_only();
-        }
         if let Some((tx, generation)) = doctor_req {
             let _ = tx.send(UiAction::RequestBuildDoctor { generation });
         }
@@ -4300,6 +4492,9 @@ impl OverlayUi {
         }
         // `render_selected()` calls `tips.hide_all()` once before rebuilding chrome/body.
         self.render_selected();
+        if collapsed {
+            self.refresh_window_width_only();
+        }
         if win.is_layer_window() {
             win.present();
         } else {
@@ -4552,6 +4747,7 @@ impl OverlayUi {
         clear_box(&st.body_box);
         st.tab_panels = [None, None, None, None, None, None];
         st.tab_has_entries = [false; 6];
+        st.has_editable_entries = false;
     }
 
     fn invalidate_tab_panel(st: &mut UiState, idx: usize) {
@@ -4637,7 +4833,8 @@ impl OverlayUi {
         let mut st = self.state.borrow_mut();
         let eff_scale = st.eff_scale;
         let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
-        let expanded_scroll_h = compute_expanded_scroll_max_height(scroll_max_h, st.mon_metrics);
+        let expanded_scroll_h =
+            compute_expanded_scroll_max_height(scroll_max_h, eff_scale, st.mon_metrics);
         let craft_scroll_h = if craft_state.borrow().expanded {
             expanded_scroll_h
         } else {
@@ -5069,7 +5266,8 @@ impl OverlayUi {
 
         let eff_scale = st.eff_scale;
         let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
-        let expanded_scroll_h = compute_expanded_scroll_max_height(scroll_max_h, st.mon_metrics);
+        let expanded_scroll_h =
+            compute_expanded_scroll_max_height(scroll_max_h, eff_scale, st.mon_metrics);
         let craft_scroll_h = if craft_state.borrow().expanded {
             expanded_scroll_h
         } else {
@@ -5998,24 +6196,75 @@ fn apply_archetype_update_to_history(
     (false, false)
 }
 
+/// Compares the UI-visible fields of two `WalletState` values (ignoring `updated_epoch`).
+fn wallet_states_equal(a: &WalletState, b: &WalletState) -> bool {
+    let budget_eq = match (a.budget_ex, b.budget_ex) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            (x.is_nan() && y.is_nan())
+                || (x.is_finite() && y.is_finite() && (x - y).abs() < 1e-6)
+        }
+        _ => false,
+    };
+    a.league == b.league
+        && a.mode == b.mode
+        && a.valuation == b.valuation
+        && budget_eq
+        && a.owned == b.owned
+}
+
+/// Reconciles an incoming worker `WalletState` reply against optimistic local UI edits.
+/// Returns `(applied_final, ui_changed)`:
+/// - `applied_final` is `true` only once all pending optimistic edits have settled (`pending_ops == 0`),
+///   preventing rapid multi-clicks from flickering back to stale intermediate counts.
+/// - `ui_changed` is `true` only when the visible wallet fields actually changed compared to what
+///   was already rendered optimistically, avoiding redundant panel rebuilds & scroll jumps.
+fn reconcile_wallet_update(
+    local: &mut WalletState,
+    incoming: WalletState,
+    pending_ops: &Cell<usize>,
+) -> (bool, bool) {
+    let remaining = pending_ops.get().saturating_sub(1);
+    pending_ops.set(remaining);
+    if remaining > 0 {
+        return (false, false);
+    }
+    let changed = !wallet_states_equal(local, &incoming);
+    *local = incoming;
+    (true, changed)
+}
+
 /// Clears `price.loading` on any history entry whose `candidate_raw` does not match
 /// `keep_candidate_raw` (or ALL history entries when `keep_candidate_raw` is `None`).
+/// Populates offline `ange_safety` on finalized gear items and returns non-waystone finalized
+/// estimates so the Dump Queue stays up to date during rapid triage.
 fn clear_other_history_loading(
     history: &mut VecDeque<Rc<ComparisonResult>>,
     keep_candidate_raw: Option<&str>,
-) {
+) -> Vec<(String, PriceEstimate)> {
+    let mut finalized = Vec::new();
     for hist_rc in history.iter_mut() {
         let keep = keep_candidate_raw.is_some_and(|raw| hist_rc.candidate_raw == raw);
-        if !keep
-            && hist_rc.price.as_ref().is_some_and(|p| p.loading)
-            && let Some(p) = Rc::make_mut(hist_rc).price.as_mut()
-        {
-            p.loading = false;
+        if !keep && hist_rc.price.as_ref().is_some_and(|p| p.loading) {
+            let is_waystone = hist_rc.waystone.is_some();
+            let raw = hist_rc.candidate_raw.clone();
+            if let Some(p) = Rc::make_mut(hist_rc).price.as_mut() {
+                p.loading = false;
+                if p.ok && p.fair_ex > 0.0 && p.ange_safety.is_none() {
+                    p.ange_safety = crate::price::compute_ange_safety(&raw, p);
+                }
+                if !is_waystone && p.ok && p.fair_ex > 0.0 {
+                    finalized.push((raw, p.clone()));
+                }
+            }
         }
     }
+    finalized
 }
 
-/// Clears `price.loading` on matching `candidate_raw` entries in `history` and `current_result`.
+/// Clears `price.loading` on matching `candidate_raw` entries in `history` and `current_result`,
+/// populating `ange_safety` for offline-valued gear so cancelled rapid-triage lookups never lose
+/// Safe Ange floor or Meta Sleeper badges.
 /// Returns `true` when `current_result` was actively loading and changed.
 fn cancel_loading_for_candidate(
     history: &mut VecDeque<Rc<ComparisonResult>>,
@@ -6029,6 +6278,9 @@ fn cancel_loading_for_candidate(
             && let Some(p) = Rc::make_mut(hist_rc).price.as_mut()
         {
             p.loading = false;
+            if p.ok && p.fair_ex > 0.0 && p.ange_safety.is_none() {
+                p.ange_safety = crate::price::compute_ange_safety(candidate_raw, p);
+            }
         }
     }
     if let Some(cur_rc) = current_result.as_mut()
@@ -6041,6 +6293,9 @@ fn cancel_loading_for_candidate(
             *cur_rc = Rc::clone(h_rc);
         } else if let Some(p) = Rc::make_mut(cur_rc).price.as_mut() {
             p.loading = false;
+            if p.ok && p.fair_ex > 0.0 && p.ange_safety.is_none() {
+                p.ange_safety = crate::price::compute_ange_safety(candidate_raw, p);
+            }
         }
         return true;
     }
@@ -6405,5 +6660,148 @@ mod tests {
 
         assert!(any_drawer_expanded_for(ActiveTab::Price, false, false, true));
         assert!(!any_drawer_expanded_for(ActiveTab::Price, true, true, false));
+    }
+
+    #[test]
+    fn estimate_layout_height_reserves_expanded_chrome_and_preserves_dragged_y_on_collapse() {
+        let mon = MonitorMetrics {
+            width: 1920,
+            height: 1080,
+        };
+        // Expanded reserves exact expanded_chrome_headroom + expanded scroll height
+        let exp_h = estimate_layout_height(420, 0, 1.0, mon, true);
+        let expected_exp = compute_expanded_scroll_max_height(
+            scaling::scaled_scroll_max_height(DEEP_TAB_MAX_H, 1.0, mon),
+            1.0,
+            mon,
+        ) + expanded_chrome_headroom(1.0);
+        assert_eq!(exp_h, expected_exp);
+        assert!(exp_h <= mon.height);
+
+        // Collapsing from a stale 1000px expanded window MUST ignore stale live_win_h=1000
+        // and use the freshly measured compact card height (e.g. 380px) so a lower-half
+        // user-dragged HUD stays at pos_y=640 instead of jumping to the top of the screen!
+        let collapsed_h = estimate_layout_height(1000, 380, 1.0, mon, false);
+        assert_eq!(collapsed_h, 380);
+        let cfg = UiConfig {
+            pos_x: Some(1350),
+            pos_y: Some(640),
+            ..Default::default()
+        };
+        let (_, resolved_y) = resolved_window_top_left(&cfg, 510, collapsed_h, mon);
+        assert_eq!(resolved_y, 640);
+
+        // Even when measured_card_h is unavailable (0), fallback stays conservative (320px), not 1000px
+        let fallback_collapsed = estimate_layout_height(1000, 0, 1.0, mon, false);
+        assert_eq!(fallback_collapsed, 320);
+        let (_, resolved_y_fb) = resolved_window_top_left(&cfg, 510, fallback_collapsed, mon);
+        assert_eq!(resolved_y_fb, 640);
+    }
+
+    #[test]
+    fn reconcile_wallet_update_prevents_flicker_and_skips_unchanged_rebuilds() {
+        let pending = Cell::new(0);
+        let mut local = WalletState::new("Standard");
+        local.add_to_stack("Exalted Orb", 10);
+
+        // 1. User clicks +1 twice rapidly (optimistic local = 12, pending = 2)
+        local.add_to_stack("Exalted Orb", 1);
+        pending.set(pending.get() + 1);
+        local.add_to_stack("Exalted Orb", 1);
+        pending.set(pending.get() + 1);
+        assert_eq!(local.owned.get("exalted orb"), Some(&12));
+
+        // Intermediate worker reply (count = 11) must NOT overwrite local or trigger rebuild
+        let mut reply1 = WalletState::new("Standard");
+        reply1.add_to_stack("Exalted Orb", 11);
+        reply1.updated_epoch = 1;
+        assert_eq!(reconcile_wallet_update(&mut local, reply1, &pending), (false, false));
+        assert_eq!(pending.get(), 1);
+        assert_eq!(local.owned.get("exalted orb"), Some(&12));
+
+        // Final worker reply (count = 12, newer updated_epoch) settles pending=0 without UI rebuild
+        let mut reply2 = WalletState::new("Standard");
+        reply2.add_to_stack("Exalted Orb", 12);
+        reply2.updated_epoch = 2;
+        assert_eq!(reconcile_wallet_update(&mut local, reply2, &pending), (true, false));
+        assert_eq!(pending.get(), 0);
+        assert_eq!(local.updated_epoch, 2);
+
+        // Passive stash Ctrl+C capture (pending = 0, new stack) applies AND triggers UI rebuild
+        let mut passive = local.clone();
+        passive.add_to_stack("Divine Orb", 3);
+        passive.updated_epoch = 3;
+        assert_eq!(reconcile_wallet_update(&mut local, passive, &pending), (true, true));
+        assert_eq!(local.owned.get("divine orb"), Some(&3));
+    }
+
+    #[test]
+    fn cancel_loading_and_superseded_history_populate_ange_safety_and_sleepers() {
+        let sleeper_boots = "\
+Item Class: Boots
+Rarity: Rare
+Gale Stride
+Satin Slippers
+--------
+Item Level: 82
+--------
+35% increased Movement Speed
++92 to maximum Life
++40% to Cold Resistance
+";
+        let mut history = VecDeque::new();
+        history.push_back(Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: sleeper_boots.to_string(),
+            price: Some(PriceEstimate {
+                ok: true,
+                loading: true,
+                fair_ex: 120.0,
+                quick_sell_ex: 100.0,
+                divine_ex_rate: 100.0,
+                ange_safety: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let mut current = Some(Rc::clone(&history[0]));
+
+        // Cancelling the in-flight lookup must populate ange_safety (Safe Ange floor & Meta Sleeper)
+        assert!(cancel_loading_for_candidate(
+            &mut history,
+            0,
+            &mut current,
+            sleeper_boots
+        ));
+        let p = current.as_ref().unwrap().price.as_ref().unwrap();
+        assert!(!p.loading);
+        let ange = p
+            .ange_safety
+            .as_ref()
+            .expect("cancelled offline-valued gear must retain Safe Ange safety");
+        assert!(ange.safe_floor_ex >= 120.0);
+        assert!(ange.is_meta_sleeper);
+
+        // Superseded item cleared via clear_other_history_loading also populates ange_safety
+        // and returns the finalized estimate for Dump Queue sync
+        let mut hist2 = VecDeque::new();
+        hist2.push_back(Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: sleeper_boots.to_string(),
+            price: Some(PriceEstimate {
+                ok: true,
+                loading: true,
+                fair_ex: 150.0,
+                quick_sell_ex: 125.0,
+                divine_ex_rate: 100.0,
+                ange_safety: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let finalized = clear_other_history_loading(&mut hist2, Some("other_item"));
+        assert_eq!(finalized.len(), 1);
+        assert!(finalized[0].1.ange_safety.is_some());
+        assert!(finalized[0].1.ange_safety.as_ref().unwrap().is_meta_sleeper);
     }
 }

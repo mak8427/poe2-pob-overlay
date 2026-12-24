@@ -434,11 +434,14 @@ impl EconomySnapshot {
     /// `<0.1 ms` pure-math Reforging Bench 3-to-1 upgrade EV calculator using only
     /// already-cached prices (zero HTTP I/O).
     ///
-    /// Supported PoE 2 1.0 ladders:
-    /// - Liquid Emotions / legacy Distilled Emotions (10-step Ire → Isolation ladder, plus Ancient Liquid Emotions)
-    /// - Essences (`Lesser Essence of <X>` → `Essence of <X>` → `Greater Essence of <X>`; excludes Greater → Perfect)
+    /// Supported deterministic PoE 2 1.0 ladders:
+    /// - Standard Liquid Emotions / legacy Distilled Emotions (10-step Ire → Isolation ladder;
+    ///   excludes Ancient Liquid Emotions which are not deterministic 3:1 upgrades)
     /// - Runes (`Lesser <X> Rune` → `<X> Rune` → `Greater <X> Rune`; excludes Greater → Perfect)
-    /// - Waystones (`Waystone (Tier N)` → `Waystone (Tier N+1)` for `N = 1..=15`)
+    /// - Uncorrupted Waystones (`Waystone (Tier N)` → `Waystone (Tier N+1)` for `N = 1..=15`)
+    ///
+    /// Note: PoE 2's Reforging Bench does NOT deterministically upgrade same-type Essences, so
+    /// Essences are intentionally excluded.
     pub fn compute_reforge_3to1_ev(&self, item_name: &str) -> Option<crate::types::ReforgeEvInfo> {
         let trimmed = item_name.trim();
         if trimmed.is_empty() || self.exchange_items.is_empty() {
@@ -518,51 +521,9 @@ impl EconomySnapshot {
             return Some((inp, out));
         }
 
-        // 1b. Ancient Liquid Emotions (Time-Lost 10-step ladder in PoE 2 1.0)
-        const ANCIENT_LIQUID_LADDER: &[&str] = &[
-            "ancient diluted liquid ire",
-            "ancient diluted liquid guilt",
-            "ancient diluted liquid greed",
-            "ancient liquid paranoia",
-            "ancient liquid envy",
-            "ancient liquid disgust",
-            "ancient liquid despair",
-            "ancient concentrated liquid fear",
-            "ancient concentrated liquid suffering",
-            "ancient concentrated liquid isolation",
-        ];
-        if let Some(idx) = ANCIENT_LIQUID_LADDER.iter().position(|&k| low == k) {
-            let next_key = *ANCIENT_LIQUID_LADDER.get(idx + 1)?;
-            let inp = self.exchange_items.get(low)?;
-            let out = self.exchange_items.get(next_key)?;
-            return Some((inp, out));
-        }
-
-        // 2. Essences ladder: Lesser Essence of <X> -> Essence of <X> -> Greater Essence of <X>
-        // (Greater -> Perfect is intentionally excluded in PoE 2 1.0)
-        if let Some(rest) = low.strip_prefix("lesser essence of ") {
-            if !rest.is_empty() {
-                let next_key = format!("essence of {rest}");
-                return Some((
-                    self.exchange_items.get(low)?,
-                    self.exchange_items.get(&next_key)?,
-                ));
-            }
-            return None;
-        }
-        if let Some(rest) = low.strip_prefix("essence of ") {
-            if !rest.is_empty() {
-                let next_key = format!("greater essence of {rest}");
-                return Some((
-                    self.exchange_items.get(low)?,
-                    self.exchange_items.get(&next_key)?,
-                ));
-            }
-            return None;
-        }
-
-        // 3. Runes ladder: Lesser <X> Rune -> <X> Rune -> Greater <X> Rune
-        // (Greater -> Perfect is intentionally excluded in PoE 2 1.0)
+        // 2. Runes ladder: Lesser <X> Rune -> <X> Rune -> Greater <X> Rune
+        // (Greater -> Perfect is intentionally excluded in PoE 2 1.0;
+        // Essences and Ancient Liquid Emotions are NOT deterministic same-type 3:1 upgrades.)
         if low.ends_with(" rune") {
             if let Some(rest) = low.strip_prefix("lesser ") {
                 if !rest.is_empty() && rest != "rune" {
@@ -723,11 +684,15 @@ fn parse_gem_level(raw_text: &str) -> Option<u32> {
 }
 
 pub fn sanitize_league_filename(league: &str) -> String {
-    let mut out = String::with_capacity(league.len());
+    const MAX_LEN: usize = 64;
+    let mut out = String::with_capacity(league.len().min(MAX_LEN));
     for ch in league.trim().chars() {
+        if out.len() >= MAX_LEN {
+            break;
+        }
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
-        } else if (ch == ' ' || ch == '-' || ch == '_') && !out.ends_with('_') {
+        } else if (ch == ' ' || ch == '-' || ch == '_') && !out.is_empty() && !out.ends_with('_') {
             out.push('_');
         }
     }
@@ -2442,34 +2407,28 @@ mod tests {
         assert!(snap.compute_reforge_3to1_ev("Concentrated Liquid Isolation").is_none());
         assert!(snap.compute_reforge_3to1_ev("Distilled Isolation").is_none());
 
-        // Ancient Liquid Emotion ladder works too
-        let anc = snap
-            .compute_reforge_3to1_ev("Ancient Diluted Liquid Ire")
-            .expect("Ancient Ire -> Ancient Guilt");
-        assert_eq!(anc.output_name, "Ancient Diluted Liquid Guilt");
-        assert!(anc.profitable);
-
-        // 2. Essences: Lesser -> Normal profitable, Normal -> Greater unprofitable, Greater -> None
-        let less_ess = snap
-            .compute_reforge_3to1_ev("Lesser Essence of Haste")
-            .expect("Lesser -> Normal Essence");
-        assert_eq!(less_ess.output_name, "Essence of Haste");
-        assert!((less_ess.profit_ex - 1.5).abs() < 1e-6);
-        assert!(less_ess.profitable);
-
-        let norm_ess = snap
-            .compute_reforge_3to1_ev("Essence of Haste")
-            .expect("Normal -> Greater Essence");
-        assert_eq!(norm_ess.output_name, "Greater Essence of Haste");
-        assert!(norm_ess.profit_ex < 0.0);
-        assert!(!norm_ess.profitable);
-
+        // Ancient Liquid Emotions & Essences are NOT deterministic same-type 3:1 upgrades
         assert!(
-            snap.compute_reforge_3to1_ev("Greater Essence of Haste").is_none(),
+            snap.compute_reforge_3to1_ev("Ancient Diluted Liquid Ire")
+                .is_none(),
+            "Ancient Liquid Emotions must NOT produce deterministic 3:1 EV"
+        );
+        assert!(
+            snap.compute_reforge_3to1_ev("Lesser Essence of Haste")
+                .is_none(),
+            "Lesser Essence must NOT produce deterministic same-type 3:1 EV"
+        );
+        assert!(
+            snap.compute_reforge_3to1_ev("Essence of Haste").is_none(),
+            "Normal Essence must NOT produce deterministic same-type 3:1 EV"
+        );
+        assert!(
+            snap.compute_reforge_3to1_ev("Greater Essence of Haste")
+                .is_none(),
             "Greater Essence must NOT reforge to Perfect Essence"
         );
 
-        // 3. Runes: Lesser -> Normal profitable, Normal -> Greater unprofitable, Greater -> None
+        // 2. Runes: Lesser -> Normal profitable, Normal -> Greater unprofitable, Greater -> None
         let less_rune = snap
             .compute_reforge_3to1_ev("Lesser Iron Rune")
             .expect("Lesser Iron Rune -> Iron Rune");
@@ -2520,5 +2479,25 @@ mod tests {
         // 7. PoE 2 1.0 categories include Verisium and Forgemarks
         assert!(POE_NINJA_CATEGORIES.contains(&"Verisium"));
         assert!(POE_NINJA_CATEGORIES.contains(&"Forgemarks"));
+    }
+
+    #[test]
+    fn sanitize_league_filename_caps_length_at_64_and_trims_separators() {
+        let huge = format!("____{}____", "A".repeat(120));
+        let sanitized = sanitize_league_filename(&huge);
+        assert_eq!(sanitized.len(), 64);
+        assert!(sanitized.bytes().all(|b| b == b'a'));
+
+        // Trailing separator right at char 64 must be trimmed cleanly
+        let edge = format!("{} beta", "x".repeat(63));
+        let edge_out = sanitize_league_filename(&edge);
+        assert_eq!(edge_out.len(), 63);
+        assert!(!edge_out.ends_with('_'));
+
+        assert_eq!(sanitize_league_filename("   ---   "), "standard");
+        assert_eq!(
+            sanitize_league_filename("Conquerors of Wraeclast"),
+            "conquerors_of_wraeclast"
+        );
     }
 }

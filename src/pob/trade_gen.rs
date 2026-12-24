@@ -15,6 +15,36 @@ use std::collections::HashMap;
 const TRADE2_SEARCH_BASE: &str = "https://www.pathofexile.com/trade2/search/poe2";
 const MAX_WEIGHT_FILTERS: usize = 11;
 
+/// Maps a PoB 2 equipment slot or item type (plus optional PoB `base.subType`) into its
+/// official GGG Trade2 category slug. Routes `Staff + Warstaff -> weapon.warstaff` and
+/// `Shield + Evasion/Buckler -> armour.buckler` without breaking Targes (`Armour/Evasion`).
+pub fn slot_to_trade2_category_with_subtype(slot: &str, sub_type: Option<&str>) -> &'static str {
+    if let Some(st) = sub_type.map(str::trim).filter(|s| !s.is_empty()) {
+        let s_low = slot.trim().to_ascii_lowercase();
+        let st_low = st.to_ascii_lowercase();
+        if (s_low == "staff" || s_low == "staves" || s_low == "weapon.staff")
+            && (st_low.contains("warstaff") || st_low.contains("quarterstaff"))
+        {
+            return "weapon.warstaff";
+        }
+        if (s_low == "shield" || s_low == "shields" || s_low == "armour.shield")
+            && (st_low == "evasion" || st_low.contains("buckler"))
+        {
+            return "armour.buckler";
+        }
+    }
+    slot_to_trade2_category(slot)
+}
+
+/// Optional build context used to disambiguate slot sub-types (Quarterstaff/Buckler) and
+/// Melee vs Projectile Amulets / Gloves.
+#[derive(Debug, Clone, Default)]
+pub struct TradeUrlContext<'a> {
+    pub sub_type: Option<&'a str>,
+    pub weapon_types: &'a [String],
+    pub main_skill_types: &'a [String],
+}
+
 /// Maps a PoB 2 equipment slot or item type into its official GGG Trade2 category slug.
 pub fn slot_to_trade2_category(slot: &str) -> &'static str {
     let s = slot.trim();
@@ -153,6 +183,8 @@ fn is_ci_stats(base_stats: &HashMap<String, f64>) -> bool {
 
 /// Resolves a PoE 2 `explicit.stat_<hash>` ID from `craft_pool`'s `tradeHashes` metadata first,
 /// falling back to verified PoE 2 explicit stat hashes from `src/price/trade_api.rs`.
+/// Strictly requires pure single-stat mods (`stats.len() == 1 && trade_hashes.len() == 1`) so
+/// hybrid mods with sorted multi-hashes never resolve to the wrong secondary stat hash.
 fn resolve_stat_id(
     craft_pool: Option<&CraftPool>,
     group_hints: &[&str],
@@ -164,13 +196,14 @@ fn resolve_stat_id(
         let mut fallback_match: Option<&CraftMod> = None;
         for &group in group_hints {
             for m in pool.mods_in_group(group) {
-                if m.pool != crate::craft::ModPoolKind::Item || m.trade_hashes.is_empty() {
+                if m.pool != crate::craft::ModPoolKind::Item
+                    || m.stats.len() != 1
+                    || m.trade_hashes.len() != 1
+                {
                     continue;
                 }
                 let stat_ok = stat_needle_lower.is_empty()
-                    || m.stats
-                        .iter()
-                        .any(|s| s.to_ascii_lowercase().contains(stat_needle_lower));
+                    || m.stats[0].to_ascii_lowercase().contains(stat_needle_lower);
                 if !stat_ok {
                     continue;
                 }
@@ -250,7 +283,32 @@ pub fn build_weighted_sum_trade_url(
     div_rate: f64,
     craft_pool: Option<&CraftPool>,
 ) -> SlotTradeLink {
-    let category = slot_to_trade2_category(slot);
+    build_weighted_sum_trade_url_with_context(
+        slot,
+        league,
+        sensitivities,
+        base_stats,
+        budget_ex,
+        div_rate,
+        craft_pool,
+        &TradeUrlContext::default(),
+    )
+}
+
+/// Like [`build_weighted_sum_trade_url`], with PoB `sub_type`, equipped weapon types, and
+/// main skill tags to accurately route Quarterstaves/Bucklers and Melee vs Projectile Amulets.
+#[allow(clippy::too_many_arguments)]
+pub fn build_weighted_sum_trade_url_with_context(
+    slot: &str,
+    league: &str,
+    sensitivities: &[StatSensitivity],
+    base_stats: &HashMap<String, f64>,
+    budget_ex: f64,
+    div_rate: f64,
+    craft_pool: Option<&CraftPool>,
+    ctx: &TradeUrlContext<'_>,
+) -> SlotTradeLink {
+    let category = slot_to_trade2_category_with_subtype(slot, ctx.sub_type);
     let is_boots = category == "armour.boots";
     let is_chest = category == "armour.chest";
     let is_helm = category == "armour.helmet";
@@ -321,14 +379,30 @@ pub fn build_weighted_sum_trade_url(
         };
         let total_sw = sw + deficit_boost;
         if total_sw > 0.2 {
-            let sp_id = resolve_stat_id(
-                craft_pool,
-                &["BaseSpirit", "IncreasedSpirit"],
-                "to spirit",
-                None,
-                "explicit.stat_3981240776",
-            );
-            push_or_boost(&mut entries, sp_id, "Spirit", total_sw, sprio.max(deficit_boost * 4.0));
+            let (sp_id, sp_lbl) = if is_sceptre {
+                (
+                    resolve_stat_id(
+                        craft_pool,
+                        &["LocalIncreasedSpiritPercent"],
+                        "increased spirit",
+                        Some("sceptre"),
+                        "explicit.stat_3984865854",
+                    ),
+                    "% Spirit",
+                )
+            } else {
+                (
+                    resolve_stat_id(
+                        craft_pool,
+                        &["BaseSpirit"],
+                        "to spirit",
+                        None,
+                        "explicit.stat_3981240776",
+                    ),
+                    "Spirit",
+                )
+            };
+            push_or_boost(&mut entries, sp_id, sp_lbl, total_sw, sprio.max(deficit_boost * 4.0));
         }
     }
 
@@ -357,7 +431,7 @@ pub fn build_weighted_sum_trade_url(
             } else {
                 resolve_stat_id(
                     craft_pool,
-                    &["IncreasedEnergyShield"],
+                    &["EnergyShield"],
                     "maximum energy shield",
                     None,
                     "explicit.stat_3489782002",
@@ -415,29 +489,79 @@ pub fn build_weighted_sum_trade_url(
     }
 
     // 3. Offensive sensitivities mapped per compatible slot
+    let has_skill_type = |needle: &str| {
+        ctx.main_skill_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(needle))
+    };
+    let has_melee_weapon = ctx.weapon_types.iter().any(|w| {
+        let l = w.to_ascii_lowercase();
+        l.contains("mace")
+            || l.contains("axe")
+            || l.contains("sword")
+            || l.contains("quarterstaff")
+            || l.contains("warstaff")
+            || l.contains("flail")
+            || l.contains("dagger")
+            || l.contains("claw")
+            || l.contains("talisman")
+            || l.contains("spear")
+    });
+    let has_proj_weapon = ctx.weapon_types.iter().any(|w| {
+        let l = w.to_ascii_lowercase();
+        l.contains("bow") || l.contains("crossbow") || l.contains("quiver")
+    });
+    let is_melee_build = has_skill_type("Melee")
+        || (has_melee_weapon && !has_skill_type("Projectile") && !has_proj_weapon);
+    let is_proj_build = has_skill_type("Projectile") || has_proj_weapon;
+
     let can_roll_atk = is_martial_weapon || is_gloves || is_ring || is_quiver || is_amulet;
-    let can_roll_spell = is_caster_weapon || is_focus || is_amulet || is_ring;
+    let can_roll_spell = (is_caster_weapon && !is_sceptre) || is_focus || is_amulet || is_ring;
     let can_roll_levels = is_weapon || is_amulet || is_gloves || is_helm || is_focus || is_quiver;
 
     if can_roll_levels {
         let (lv_w, lv_prio) = per_unit_weight("all_lvls", 0.65);
         if lv_w > 0.5 {
             let is_minion = combined_pct("minion_dmg") >= 1.5;
-            let is_spell = combined_pct("spell_dmg") >= 1.5 || combined_pct("cast_spd") >= 1.5;
-            let (lvl_id, lvl_lbl) = if is_minion && (is_sceptre || is_helm || is_amulet) {
-                ("explicit.stat_2162097452", "+Minion Lvls")
-            } else if is_spell && (is_caster_weapon || is_focus || is_amulet) {
-                ("explicit.stat_124131830", "+Spell Lvls")
-            } else if matches!(category, "weapon.bow" | "weapon.crossbow" | "armour.quiver")
-                || (is_amulet && !is_spell)
-            {
-                ("explicit.stat_1202301673", "+Proj Lvls")
-            } else if is_gloves || is_martial_weapon {
-                ("explicit.stat_9187492", "+Melee Lvls")
+            let is_spell = combined_pct("spell_dmg") >= 1.5
+                || combined_pct("cast_spd") >= 1.5
+                || has_skill_type("Spell");
+            let lvl_opt: Option<(&'static str, &'static str)> = if is_helm {
+                // PoE 2 Helmets can only roll +Minion Skills, never +Spell/+Melee/+Proj
+                is_minion.then_some(("explicit.stat_2162097452", "+Minion Lvls"))
+            } else if is_sceptre {
+                is_minion.then_some(("explicit.stat_2162097452", "+Minion Lvls"))
+            } else if is_focus {
+                is_spell.then_some(("explicit.stat_124131830", "+Spell Lvls"))
+            } else if is_caster_weapon {
+                Some(("explicit.stat_124131830", "+Spell Lvls"))
+            } else if matches!(category, "weapon.bow" | "weapon.crossbow" | "armour.quiver") {
+                Some(("explicit.stat_1202301673", "+Proj Lvls"))
+            } else if is_gloves {
+                (!is_spell && (!is_proj_build || is_melee_build))
+                    .then_some(("explicit.stat_9187492", "+Melee Lvls"))
+            } else if is_martial_weapon {
+                Some(("explicit.stat_9187492", "+Melee Lvls"))
+            } else if is_amulet {
+                if is_minion {
+                    Some(("explicit.stat_2162097452", "+Minion Lvls"))
+                } else if is_spell && !is_melee_build {
+                    Some(("explicit.stat_124131830", "+Spell Lvls"))
+                } else if has_skill_type("Melee") {
+                    Some(("explicit.stat_9187492", "+Melee Lvls"))
+                } else if is_proj_build {
+                    Some(("explicit.stat_1202301673", "+Proj Lvls"))
+                } else if is_melee_build {
+                    Some(("explicit.stat_9187492", "+Melee Lvls"))
+                } else {
+                    Some(("explicit.stat_1202301673", "+Proj Lvls"))
+                }
             } else {
-                ("explicit.stat_124131830", "+Skill Lvls")
+                None
             };
-            push_or_boost(&mut entries, lvl_id.to_string(), lvl_lbl, lv_w, lv_prio);
+            if let Some((lvl_id, lvl_lbl)) = lvl_opt {
+                push_or_boost(&mut entries, lvl_id.to_string(), lvl_lbl, lv_w, lv_prio);
+            }
         }
     }
 
@@ -452,14 +576,24 @@ pub fn build_weighted_sum_trade_url(
             push_or_boost(&mut entries, as_id, "Atk Spd", as_w, as_prio);
         }
         let (pw, pprio) = per_unit_weight("phys_dmg", 1.0);
-        if pw > 0.05 && (is_martial_weapon || is_quiver || is_ring) {
-            push_or_boost(
-                &mut entries,
-                "explicit.stat_1509134228".to_string(),
-                "Phys Dmg",
-                pw,
-                pprio,
-            );
+        if pw > 0.05 {
+            if is_martial_weapon {
+                push_or_boost(
+                    &mut entries,
+                    "explicit.stat_1509134228".to_string(),
+                    "Phys Dmg",
+                    pw,
+                    pprio,
+                );
+            } else if is_quiver || is_ring || is_gloves {
+                push_or_boost(
+                    &mut entries,
+                    "explicit.stat_3032590688".to_string(),
+                    "Flat Phys",
+                    pw,
+                    pprio,
+                );
+            }
         }
         let (ew, eprio) = per_unit_weight("ele_dmg", 1.0);
         if ew > 0.05 && (is_martial_weapon || is_quiver || is_ring || is_belt) {
@@ -496,52 +630,38 @@ pub fn build_weighted_sum_trade_url(
         }
     }
 
-    if is_weapon || is_focus || is_quiver || is_amulet || is_gloves || is_helm {
+    if (is_weapon && !is_sceptre) || is_focus || is_quiver || is_amulet || is_gloves || is_helm {
         let (cw, cprio) = per_unit_weight("crit", 1.0);
         if cw > 0.05 {
-            push_or_boost(
-                &mut entries,
-                "explicit.stat_587431675".to_string(),
-                "Crit Chance",
-                cw,
-                cprio,
-            );
+            let (crit_id, crit_lbl) = if is_martial_weapon {
+                ("explicit.stat_518292764", "Crit Chance")
+            } else if is_caster_weapon || is_focus {
+                ("explicit.stat_737908626", "Spell Crit")
+            } else {
+                ("explicit.stat_587431675", "Crit Chance")
+            };
+            push_or_boost(&mut entries, crit_id.to_string(), crit_lbl, cw, cprio);
         }
         let (cdw, cdprio) = per_unit_weight("crit_dmg", 1.0);
         if cdw > 0.05 {
-            push_or_boost(
-                &mut entries,
-                "explicit.stat_3556824919".to_string(),
-                "Crit Dmg",
-                cdw,
-                cdprio,
-            );
+            let cd_id = if is_martial_weapon {
+                "explicit.stat_2694482655"
+            } else {
+                "explicit.stat_3556824919"
+            };
+            push_or_boost(&mut entries, cd_id.to_string(), "Crit Dmg", cdw, cdprio);
         }
     }
 
     if is_sceptre || is_helm || is_amulet || is_focus {
         let (mw, mprio) = per_unit_weight("minion_dmg", 1.0);
         if mw > 0.05 {
-            push_or_boost(
-                &mut entries,
-                "explicit.stat_1589917703".to_string(),
-                "Minion Dmg",
-                mw,
-                mprio,
-            );
-        }
-    }
-
-    if is_weapon || is_amulet || is_ring || is_gloves || is_focus {
-        let (dw, dprio) = per_unit_weight("dot_dmg", 1.0);
-        if dw > 0.05 {
-            push_or_boost(
-                &mut entries,
-                "explicit.stat_967627487".to_string(),
-                "DoT Dmg",
-                dw,
-                dprio,
-            );
+            let (m_id, m_lbl) = if is_sceptre {
+                ("explicit.stat_1798257884", "Ally Dmg")
+            } else {
+                ("explicit.stat_1589917703", "Minion Dmg")
+            };
+            push_or_boost(&mut entries, m_id.to_string(), m_lbl, mw, mprio);
         }
     }
 
@@ -679,14 +799,22 @@ pub fn build_weighted_sum_trade_url(
 
     // Ensure weapon/quiver queries always have at least 2 meaningful weighted entries even if sensitivities are empty
     if entries.is_empty() {
-        if is_caster_weapon {
+        if is_sceptre {
+            push_or_boost(&mut entries, "explicit.stat_3984865854".into(), "% Spirit", 2.0, 12.0);
+            push_or_boost(&mut entries, "explicit.stat_1798257884".into(), "Ally Dmg", 1.5, 10.0);
+            push_or_boost(&mut entries, "explicit.stat_2162097452".into(), "+Minion Lvls", 15.0, 11.0);
+        } else if is_caster_weapon {
             push_or_boost(&mut entries, "explicit.stat_2974417149".into(), "Spell Dmg", 1.5, 10.0);
             push_or_boost(&mut entries, "explicit.stat_2891184298".into(), "Cast Spd", 2.0, 9.0);
             push_or_boost(&mut entries, "explicit.stat_124131830".into(), "+Spell Lvls", 15.0, 12.0);
+        } else if is_quiver {
+            push_or_boost(&mut entries, "explicit.stat_3032590688".into(), "Flat Phys", 1.5, 10.0);
+            push_or_boost(&mut entries, "explicit.stat_681332047".into(), "Atk Spd", 2.5, 9.0);
+            push_or_boost(&mut entries, "explicit.stat_1202301673".into(), "+Proj Lvls", 15.0, 12.0);
         } else {
             push_or_boost(&mut entries, "explicit.stat_1509134228".into(), "Phys Dmg", 1.5, 10.0);
             push_or_boost(&mut entries, "explicit.stat_210067635".into(), "Atk Spd", 2.5, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_587431675".into(), "Crit Chance", 1.2, 8.0);
+            push_or_boost(&mut entries, "explicit.stat_518292764".into(), "Crit Chance", 1.5, 8.0);
         }
     }
 
@@ -996,5 +1124,145 @@ mod tests {
         assert!(ci_filters.iter().any(|f| f["id"] == "explicit.stat_4052037485"), "CI chest must weight local ES");
         assert!(!ci_filters.iter().any(|f| f["id"] == "explicit.stat_3299347043"), "CI chest must NOT weight Life");
         assert!(!ci_filters.iter().any(|f| f["id"] == "explicit.stat_2923486259"), "CI chest must NOT weight Chaos Res");
+    }
+
+    #[test]
+    fn routes_quarterstaff_buckler_and_slot_accurate_poe2_1_0_hashes() {
+        // 1. SubType routing: Staff + Warstaff -> weapon.warstaff; Shield + Evasion -> armour.buckler; Targe stays armour.shield
+        assert_eq!(slot_to_trade2_category_with_subtype("Staff", Some("Warstaff")), "weapon.warstaff");
+        assert_eq!(slot_to_trade2_category_with_subtype("Staff", None), "weapon.staff");
+        assert_eq!(slot_to_trade2_category_with_subtype("Shield", Some("Evasion")), "armour.buckler");
+        assert_eq!(slot_to_trade2_category_with_subtype("Shield", Some("Buckler")), "armour.buckler");
+        assert_eq!(slot_to_trade2_category_with_subtype("Shield", Some("Armour/Evasion")), "armour.shield");
+
+        let sens = vec![
+            StatSensitivity { key: "all_lvls".into(), dps_pct: 12.0, ..Default::default() },
+            StatSensitivity { key: "phys_dmg".into(), dps_pct: 8.0, ..Default::default() },
+            StatSensitivity { key: "crit".into(), dps_pct: 7.0, ..Default::default() },
+            StatSensitivity { key: "crit_dmg".into(), dps_pct: 7.0, ..Default::default() },
+            StatSensitivity { key: "dot_dmg".into(), dps_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "minion_dmg".into(), dps_pct: 0.0, ..Default::default() },
+        ];
+
+        // 2. Quarterstaff (Staff + subType Warstaff) -> weapon.warstaff with melee/weapon crit hashes, NO Spell Lvls, NO 967627487
+        let qstaff = build_weighted_sum_trade_url_with_context(
+            "Staff",
+            "Standard",
+            &sens,
+            &HashMap::new(),
+            100.0,
+            100.0,
+            None,
+            &TradeUrlContext { sub_type: Some("Warstaff"), ..Default::default() },
+        );
+        let qq = decode_query_from_url(&qstaff.trade_url);
+        assert_eq!(qq["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.warstaff");
+        let qf = qq["query"]["stats"][0]["filters"].as_array().unwrap();
+        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_9187492"), "Quarterstaff must weight +Melee Lvls");
+        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_518292764"), "Weapon must weight local Crit Chance");
+        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_2694482655"), "Weapon must weight local Crit Dmg Bonus");
+        assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_124131830"), "Quarterstaff must NOT weight +Spell Lvls");
+        assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_967627487"), "Non-rollable DoT hash must never be emitted");
+
+        // 3. Melee vs Projectile Amulet disambiguation
+        let melee_am = build_weighted_sum_trade_url_with_context(
+            "Amulet",
+            "Standard",
+            &sens,
+            &HashMap::new(),
+            80.0,
+            100.0,
+            None,
+            &TradeUrlContext {
+                weapon_types: &["Two Hand Mace".into()],
+                main_skill_types: &["Attack".into(), "Melee".into(), "Slam".into()],
+                ..Default::default()
+            },
+        );
+        let melee_am_f = decode_query_from_url(&melee_am.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(melee_am_f.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_9187492"));
+        assert!(!melee_am_f.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1202301673"));
+
+        let proj_am = build_weighted_sum_trade_url_with_context(
+            "Amulet",
+            "Standard",
+            &sens,
+            &HashMap::new(),
+            80.0,
+            100.0,
+            None,
+            &TradeUrlContext {
+                weapon_types: &["Bow".into()],
+                main_skill_types: &["Attack".into(), "Projectile".into()],
+                ..Default::default()
+            },
+        );
+        let proj_am_f = decode_query_from_url(&proj_am.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(proj_am_f.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1202301673"));
+
+        // 4. Ring / Quiver Phys maps to flat 3032590688; Non-minion Helmet excludes +Skill Lvls
+        let ring = build_weighted_sum_trade_url("Ring 1", "Standard", &sens, &HashMap::new(), 50.0, 100.0, None);
+        let rf = decode_query_from_url(&ring.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(rf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_3032590688"));
+        assert!(!rf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1509134228"));
+
+        let helm = build_weighted_sum_trade_url("Helmet", "Standard", &sens, &HashMap::new(), 50.0, 100.0, None);
+        let hf = decode_query_from_url(&helm.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(!hf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_124131830" || f["id"] == "explicit.stat_2162097452"));
+
+        // 5. Sceptre uses %Spirit (3984865854) and Ally Dmg (1798257884); Focus uses Spell Crit (737908626)
+        let minion_sens = vec![
+            StatSensitivity { key: "minion_dmg".into(), dps_pct: 10.0, ..Default::default() },
+            StatSensitivity { key: "spirit".into(), dps_pct: 8.0, ..Default::default() },
+            StatSensitivity { key: "all_lvls".into(), dps_pct: 12.0, ..Default::default() },
+        ];
+        let sceptre = build_weighted_sum_trade_url("Sceptre", "Standard", &minion_sens, &HashMap::new(), 80.0, 100.0, None);
+        let sf = decode_query_from_url(&sceptre.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(sf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_3984865854"));
+        assert!(sf.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_1798257884"));
+
+        let spell_sens = vec![
+            StatSensitivity { key: "spell_dmg".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity { key: "crit".into(), dps_pct: 7.0, ..Default::default() },
+        ];
+        let focus = build_weighted_sum_trade_url("Focus", "Standard", &spell_sens, &HashMap::new(), 80.0, 100.0, None);
+        let ff = decode_query_from_url(&focus.trade_url)["query"]["stats"][0]["filters"].clone();
+        assert!(ff.as_array().unwrap().iter().any(|f| f["id"] == "explicit.stat_737908626"));
+
+        // 6. resolve_stat_id ignores hybrid multi-stat/multi-hash mods and matches EnergyShield / LocalIncreasedSpiritPercent
+        let mut export = crate::craft::CraftPoolExport::default();
+        export.mods.push(CraftMod {
+            id: "HybridESStun".into(),
+            pool: crate::craft::ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Hybrid".into(),
+            group: "EnergyShield".into(),
+            level: 10,
+            stats: vec!["+(10-15) to maximum Energy Shield".into(), "+20 to Stun Threshold".into()],
+            weight_keys: vec!["amulet".into()],
+            weight_vals: vec![1],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![111111, 3489782002],
+        });
+        export.mods.push(CraftMod {
+            id: "PureES".into(),
+            pool: crate::craft::ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Shining".into(),
+            group: "EnergyShield".into(),
+            level: 10,
+            stats: vec!["+(10-15) to maximum Energy Shield".into()],
+            weight_keys: vec!["amulet".into()],
+            weight_vals: vec![1],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![3489782002],
+        });
+        let pool = CraftPool::from_export(export);
+        assert_eq!(
+            resolve_stat_id(Some(&pool), &["EnergyShield"], "maximum energy shield", None, "fallback"),
+            "explicit.stat_3489782002"
+        );
     }
 }

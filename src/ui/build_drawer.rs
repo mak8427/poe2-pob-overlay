@@ -69,6 +69,17 @@ impl BuildDoctorUiState {
         self.report = Some(Rc::new(report));
         true
     }
+
+    /// Clears `loading` when `generation` matches `requested_generation` (or is `0`).
+    /// Returns `true` when `loading` transitioned from `true` to `false`.
+    pub(crate) fn clear_loading(&mut self, generation: u64) -> bool {
+        if (generation == 0 || self.requested_generation == generation) && self.loading {
+            self.loading = false;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Tooltip for the `⤢ Build Doctor` / `⤡ Compact Guide` toggle button.
@@ -77,7 +88,7 @@ pub(crate) fn explain_build_doctor_toggle(expanded: bool) -> RichTooltip {
         RichTooltip::new(
             "Collapse Build Doctor",
             "control",
-            "Shrinks the HUD back to the compact 510px Guide view and frees expanded widgets.",
+            "Shrinks the HUD back to compact HUD width and frees expanded widgets.",
         )
         .keywords(&["build_guide", "max_hit"])
     } else {
@@ -87,7 +98,7 @@ pub(crate) fn explain_build_doctor_toggle(expanded: bool) -> RichTooltip {
             "Opens the 2-column T15 survivability audit, ranked Upgrade ROI per Divine, live Liquid Emotion Amulet Anoints, and 1-click PoB Weighted-Sum Trade2 slot searches right inside the HUD.",
         )
         .badge("In-Game · Zero Alt-Tab")
-        .note("Auto-pins the overlay while expanded; click ⤡ Compact Guide or switch tabs to collapse back to 510px.")
+        .note("Auto-pins the overlay while expanded; click ⤡ Compact Guide or switch tabs to collapse back to compact HUD width.")
         .keywords(&[
             "ci_stun_freeze",
             "weighted_sum_trade",
@@ -402,6 +413,24 @@ pub(crate) fn build_doctor_drawer(
         lbl.set_max_width_chars(86);
         lbl.add_css_class("advice-text");
         strip.append(&lbl);
+        tips.attach(
+            &strip,
+            RichTooltip::new(
+                if loading {
+                    "Running Build Doctor Audit"
+                } else {
+                    "Build Doctor Standby"
+                },
+                "build",
+                "Audits your active Path of Building 2 character for T15 survivability gaps, cheapest Upgrade ROI levers, Liquid Emotion Amulet Anoints, and weighted Trade2 slot links.",
+            )
+            .keywords(&[
+                "max_hit",
+                "ci_stun_freeze",
+                "weighted_sum_trade",
+                "amulet_anoint",
+            ]),
+        );
         body.append(&strip);
         return;
     };
@@ -443,6 +472,26 @@ pub(crate) fn build_doctor_drawer(
     sub_l.set_xalign(0.0);
     sub_l.add_css_class("subtitle");
     char_strip.append(&sub_l);
+    tips.attach(
+        &char_strip,
+        RichTooltip::new(
+            "Active Character Audit Snapshot",
+            "build",
+            format!(
+                "Snapshot for **{}** priced at live **{}** Alva exchange rates (1 Div ≈ {:.0} Ex) across {} T15 survivability checks.",
+                rep.character_summary,
+                if rep.league.is_empty() {
+                    "Standard"
+                } else {
+                    rep.league.as_str()
+                },
+                div_rate.round(),
+                rep.findings.len(),
+            ),
+        )
+        .note("Click Sync in the header after changing gear or passives in PoE 2 to refresh this audit.")
+        .keywords(&["build_guide", "divine_exalt_rate", "max_hit"]),
+    );
     left.append(&char_strip);
 
     left.append(&doctor_section_header(
@@ -507,7 +556,7 @@ pub(crate) fn build_doctor_drawer(
         RichTooltip::new(
             "Liquid Emotion Amulet Anoints",
             "build",
-            "Top unallocated passive Notables ranked by live PoB 2 build synergy per Exalt using current Liquid Emotion market rates.",
+            "Top unallocated passive Notables ranked by live PoB 2 stat value per Exalt using current Liquid Emotion market rates.",
         )
         .wiki("https://www.poe2wiki.net/wiki/Liquid_Emotion")
         .keywords(&["amulet_anoint", "notable", "sanctification"]),
@@ -661,5 +710,37 @@ mod tests {
         assert_eq!(format_cost_tag(f64::INFINITY, 100.0), "Free");
         assert_eq!(format_cost_tag(25.0, 100.0), "~25 Ex");
         assert_eq!(format_cost_tag(150.0, 100.0), "~1.5 Div");
+    }
+
+    #[test]
+    fn build_doctor_clear_loading_respects_generation_and_wildcard() {
+        let mut st = BuildDoctorUiState::default();
+        let g1 = st.begin_request_if_needed().expect("first generation");
+        assert!(st.loading);
+
+        // Stale generation does NOT clear loading
+        assert!(!st.clear_loading(g1 + 99));
+        assert!(st.loading);
+
+        // Matching generation clears loading cleanly
+        assert!(st.clear_loading(g1));
+        assert!(!st.loading);
+        // Clearing again is a no-op
+        assert!(!st.clear_loading(g1));
+
+        // Generation 0 acts as unconditional worker-recovery wildcard
+        let _g2 = st.begin_request_if_needed().expect("second generation");
+        assert!(st.loading);
+        assert!(st.clear_loading(0));
+        assert!(!st.loading);
+    }
+
+    #[test]
+    fn build_doctor_toggle_tooltip_avoids_hardcoded_510px() {
+        let exp = explain_build_doctor_toggle(true);
+        let col = explain_build_doctor_toggle(false);
+        assert!(!exp.summary.contains("510px"));
+        assert!(!col.summary.contains("510px"));
+        assert!(!col.note.as_deref().unwrap_or("").contains("510px"));
     }
 }

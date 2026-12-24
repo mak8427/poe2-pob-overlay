@@ -17,8 +17,8 @@ use crate::craft::{
 };
 use crate::types::{ComparisonResult, ModRemovalDelta};
 use crate::ui::OverlayUi;
-use crate::ui::format::{clear_box, fmt_num, fmt_pct, format_price_ex, rule, wrap_scroll_scaled};
-use crate::ui::scaling::MonitorMetrics;
+use crate::ui::format::{clear_box, fmt_num, fmt_pct, format_price_ex, rule};
+use crate::ui::scaling::{MonitorMetrics, scale_px};
 use crate::ui::tabs::{build_base_hint_strip, should_show_base_craft_hint};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
@@ -31,7 +31,7 @@ use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, Entry, EventControllerFocus, FlowBox, Label, Orientation,
-    SelectionMode,
+    PolicyType, ScrolledWindow, SelectionMode,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -120,14 +120,56 @@ impl CraftUiState {
         self.loading_slot = Some(slot.to_string());
         generation
     }
+
+    /// Clears in-flight loading state when `generation` matches `requested_generation` (or is `0`).
+    /// Returns `true` when loading state was actually cleared.
+    pub(crate) fn clear_loading(&mut self, generation: u64) -> bool {
+        if generation == 0 || self.requested_generation == generation {
+            let had = self.loading_raw.is_some() || self.loading_slot.is_some();
+            self.loading_raw = None;
+            self.loading_slot = None;
+            had
+        } else {
+            false
+        }
+    }
+
+    /// Resets Mod Pool filter & search text when inspecting a different item.
+    pub(crate) fn reset_pool_search(&mut self) {
+        self.search_query.clear();
+        self.pool_filter = CraftPoolFilter::All;
+    }
 }
 
-/// Computes the expanded Craft Bench logical width (`1.65×` compact width clamped to `760..=960`,
-/// and never wider than `mon.width - 24` so it stays cleanly inside any monitor).
-pub(crate) fn compute_expanded_card_width(compact_w: i32, mon: MonitorMetrics) -> i32 {
+/// Wraps Craft tab content in a vertical `ScrolledWindow` that never propagates horizontal
+/// natural width, preventing compact Craft views from stretching the compact overlay card wider.
+fn wrap_craft_scroll_scaled(body: &GtkBox, inner: &GtkBox, max_h: i32) {
+    let sw = ScrolledWindow::new();
+    sw.set_policy(PolicyType::External, PolicyType::Automatic);
+    sw.set_max_content_height(max_h.max(160));
+    sw.set_propagate_natural_height(true);
+    sw.set_propagate_natural_width(false);
+    sw.set_child(Some(inner));
+    body.append(&sw);
+}
+
+/// Scaled vertical chrome headroom reserved above/below expanded drawer scroll areas.
+pub(crate) fn expanded_chrome_headroom(eff_scale: f64) -> i32 {
+    scale_px(330, eff_scale, 250)
+}
+
+/// Computes the expanded Craft Bench logical width (`1.65×` compact width clamped to scaled
+/// `760..=960` bounds, and never wider than `mon.width - 24` so it fits cleanly inside any monitor).
+pub(crate) fn compute_expanded_card_width(
+    compact_w: i32,
+    eff_scale: f64,
+    mon: MonitorMetrics,
+) -> i32 {
     let base = compact_w.max(320);
     let desired = ((base as f64) * 1.65).round() as i32;
-    let clamped = desired.clamp(760, 960);
+    let min_w = scale_px(760, eff_scale, 640);
+    let max_w = scale_px(960, eff_scale, 760).max(min_w);
+    let clamped = desired.clamp(min_w, max_w);
     if mon.width > 0 {
         let max_fit = (mon.width - 24).max(320);
         clamped.min(max_fit).max(base.min(max_fit))
@@ -136,14 +178,19 @@ pub(crate) fn compute_expanded_card_width(compact_w: i32, mon: MonitorMetrics) -
     }
 }
 
-/// Computes the expanded Craft Bench scroll height (`~68%` of monitor height, safely capped so
-/// chrome + expanded body remain inside the viewport).
-pub(crate) fn compute_expanded_scroll_max_height(compact_scroll_h: i32, mon: MonitorMetrics) -> i32 {
-    let floor_h = compact_scroll_h.max(260);
+/// Computes the expanded drawer scroll height (`~62%` of monitor height, reserving scaled chrome
+/// headroom so header + KPIs + expanded body never clip vertically at any zoom or monitor size).
+pub(crate) fn compute_expanded_scroll_max_height(
+    compact_scroll_h: i32,
+    eff_scale: f64,
+    mon: MonitorMetrics,
+) -> i32 {
+    let floor_h = compact_scroll_h.max(200);
     if mon.height > 0 {
-        let desired = ((mon.height as f64) * 0.68).round() as i32;
-        let max_fit = (mon.height - 180).max(260);
-        desired.min(max_fit).max(floor_h.min(max_fit))
+        let chrome_h = expanded_chrome_headroom(eff_scale);
+        let max_fit = (mon.height - chrome_h - 16).max(200);
+        let desired = (((mon.height as f64) * 0.62).round() as i32).min(max_fit);
+        desired.max(floor_h.min(max_fit))
     } else {
         floor_h.max(520)
     }
@@ -349,7 +396,10 @@ fn pool_kind_label(pool: ModPoolKind) -> &'static str {
         ModPoolKind::Veiled => "desecrated",
         ModPoolKind::Jewel => "jewel",
         ModPoolKind::Corrupted => "corrupted",
-        ModPoolKind::Item => "standard",
+        ModPoolKind::Flask => "flask",
+        ModPoolKind::Charm => "charm",
+        ModPoolKind::AssassinCoin => "coin",
+        ModPoolKind::Item | ModPoolKind::Unknown => "standard",
     }
 }
 
@@ -367,9 +417,13 @@ fn group_pool_entries<'a>(
         let pool_ord = match e.pool {
             ModPoolKind::Item => 0,
             ModPoolKind::Jewel => 1,
-            ModPoolKind::Veiled => 2,
-            ModPoolKind::Bloodmarked => 3,
-            ModPoolKind::Corrupted => 4,
+            ModPoolKind::Flask => 2,
+            ModPoolKind::Charm => 3,
+            ModPoolKind::AssassinCoin => 4,
+            ModPoolKind::Veiled => 5,
+            ModPoolKind::Bloodmarked => 6,
+            ModPoolKind::Corrupted => 7,
+            ModPoolKind::Unknown => 8,
         };
         let key_group = if e.group.is_empty() {
             e.mod_id.as_str()
@@ -624,36 +678,73 @@ pub(crate) fn build_craft_body(
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) -> bool {
-    let (expanded, sub_tab, pool_filter, search_query, report_opt) = {
+    let (expanded, sub_tab, pool_filter, search_query, is_loading, report_opt) = {
         let st = craft_state.borrow();
         (
             st.expanded,
             st.sub_tab,
             st.pool_filter,
             st.search_query.clone(),
+            st.is_loading_for(&res.candidate_raw, slot_name),
             st.report_for(&res.candidate_raw, slot_name),
         )
     };
     let wallet_snap = wallet_state.borrow().clone();
 
-    // ── Loading State ──
+    // ── Loading / Standby State ──
     let Some(report) = report_opt else {
+        if expanded {
+            let top_bar = GtkBox::new(Orientation::Horizontal, 6);
+            top_bar.set_margin_bottom(2);
+
+            let hdr_lbl = Label::new(Some(if is_loading {
+                "CRAFT BENCH · LOADING"
+            } else {
+                "CRAFT BENCH"
+            }));
+            hdr_lbl.add_css_class("section-header");
+            hdr_lbl.set_xalign(0.0);
+            hdr_lbl.set_hexpand(true);
+            hdr_lbl.set_valign(Align::Center);
+            tips.attach(&hdr_lbl, explain_craft_expand_button(true));
+            top_bar.append(&hdr_lbl);
+
+            let collapse_btn = Button::with_label("⤡ Compact Craft");
+            collapse_btn.add_css_class("craft-expand-btn");
+            collapse_btn.set_valign(Align::Center);
+            tips.attach(&collapse_btn, explain_craft_expand_button(true));
+            {
+                let ui_c = ui;
+                collapse_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
+            }
+            top_bar.append(&collapse_btn);
+            body.append(&top_bar);
+            body.append(&rule());
+        }
+
         let strip = GtkBox::new(Orientation::Horizontal, 6);
         strip.add_css_class("craft-strip");
         strip.add_css_class("gold");
-        let lbl = Label::new(Some(
-            "⏳ Inspecting PoE 2 1.0 mod pool & exact PoB mod risk…",
-        ));
+        let msg = if is_loading {
+            "⏳ Inspecting PoE 2 1.0 mod pool & exact PoB mod risk…"
+        } else {
+            "Craft inspection did not finish — switch tabs or Ctrl+C this item again to retry."
+        };
+        let lbl = Label::new(Some(msg));
         lbl.set_xalign(0.0);
         lbl.set_hexpand(true);
         lbl.set_wrap(true);
-        lbl.set_max_width_chars(56);
+        lbl.set_max_width_chars(if expanded { 76 } else { 38 });
         lbl.add_css_class("advice-text");
         strip.append(&lbl);
         tips.attach(
             &strip,
             RichTooltip::new(
-                "Loading Craft Inspector",
+                if is_loading {
+                    "Loading Craft Inspector"
+                } else {
+                    "Craft Inspector Standby"
+                },
                 "mechanic",
                 "Loading PoB 2's PoE 2 1.0 modifier/Essence tables and simulating leave-one-mod-out PoB 2 removal impact for this item.",
             )
@@ -714,7 +805,7 @@ fn build_safety_warnings(
         let title_l = Label::new(Some(&format!("{icon} {}", w.title)));
         title_l.set_xalign(0.0);
         title_l.set_wrap(true);
-        title_l.set_max_width_chars(58);
+        title_l.set_max_width_chars(46);
         title_l.add_css_class("blocker");
         if w.severity == SafetySeverity::Critical {
             title_l.add_css_class("hard");
@@ -725,7 +816,7 @@ fn build_safety_warnings(
             let det = Label::new(Some(w.detail.trim()));
             det.set_xalign(0.0);
             det.set_wrap(true);
-            det.set_max_width_chars(58);
+            det.set_max_width_chars(48);
             det.add_css_class("advice-text");
             strip.append(&det);
         }
@@ -796,7 +887,7 @@ fn build_whittling_strip(
     let body_l = Label::new(Some(&main_txt));
     body_l.set_xalign(0.0);
     body_l.set_wrap(true);
-    body_l.set_max_width_chars(56);
+    body_l.set_max_width_chars(46);
     body_l.add_css_class("advice-text");
     strip.append(&body_l);
 
@@ -804,7 +895,7 @@ fn build_whittling_strip(
         let nl = Label::new(Some(&note));
         nl.set_xalign(0.0);
         nl.set_wrap(true);
-        nl.set_max_width_chars(56);
+        nl.set_max_width_chars(46);
         nl.add_css_class("subtitle");
         strip.append(&nl);
     }
@@ -857,7 +948,7 @@ fn build_fracture_strip(container: &GtkBox, report: &DeterministicCraftReport, t
     val_l.set_xalign(0.0);
     val_l.set_hexpand(true);
     val_l.set_wrap(true);
-    val_l.set_max_width_chars(46);
+    val_l.set_max_width_chars(34);
     val_l.add_css_class(if f.eligible && f.uses_unrevealed_desecrated_trick {
         "diff-pos"
     } else if f.eligible {
@@ -922,7 +1013,7 @@ fn build_mod_risk_ladder(
         let row = GtkBox::new(Orientation::Vertical, 1);
         row.add_css_class("craft-pool-row");
         if r.is_fractured {
-            row.add_css_class("blocked");
+            row.add_css_class("fractured");
         }
 
         let top = GtkBox::new(Orientation::Horizontal, 5);
@@ -944,8 +1035,13 @@ fn build_mod_risk_ladder(
         let line_l = Label::new(Some(&format!("{}{meta_suffix}", r.line)));
         line_l.set_xalign(0.0);
         line_l.set_hexpand(true);
-        line_l.set_wrap(true);
-        line_l.set_max_width_chars(if detailed { 42 } else { 32 });
+        if detailed {
+            line_l.set_wrap(true);
+            line_l.set_max_width_chars(42);
+        } else {
+            line_l.set_ellipsize(EllipsizeMode::End);
+            line_l.set_max_width_chars(24);
+        }
         line_l.add_css_class("advice-text");
         top.append(&line_l);
 
@@ -1101,14 +1197,14 @@ fn build_essence_row(ess: &EssenceGuaranteeView, tips: &TooltipManager) -> GtkBo
     let name_l = Label::new(Some(&ess.essence_name));
     name_l.set_xalign(0.0);
     name_l.set_ellipsize(EllipsizeMode::End);
-    name_l.set_max_width_chars(38);
+    name_l.set_max_width_chars(28);
     name_l.add_css_class("tbl-new");
     text_col.append(&name_l);
 
     let stat_l = Label::new(Some(&ess.guaranteed_stat));
     stat_l.set_xalign(0.0);
     stat_l.set_wrap(true);
-    stat_l.set_max_width_chars(56);
+    stat_l.set_max_width_chars(40);
     stat_l.add_css_class("advice-text");
     text_col.append(&stat_l);
     row.append(&text_col);
@@ -1160,8 +1256,25 @@ fn build_compact_craft_view(
     status_l.set_xalign(0.0);
     status_l.set_hexpand(true);
     status_l.set_ellipsize(EllipsizeMode::End);
-    status_l.set_max_width_chars(34);
+    status_l.set_max_width_chars(22);
     status_l.add_css_class("tbl-new");
+    tips.attach(
+        &status_l,
+        RichTooltip::new(
+            format!("Craft Status: {}", report.status_label),
+            "mechanic",
+            format!(
+                "{} (iLv {}) · Affix cap {}P / {}S ({}P / {}S open).",
+                report.item.base_name,
+                report.item.ilvl,
+                report.item.max_prefixes,
+                report.item.max_suffixes,
+                report.item.open_prefixes,
+                report.item.open_suffixes,
+            ),
+        )
+        .keywords(&["craft_base_caps", "ilvl_breakpoints"]),
+    );
     status_strip.append(&status_l);
 
     if report.item.ilvl > 0 {
@@ -1222,7 +1335,14 @@ fn build_compact_craft_view(
 
     // 4b. Ranked Top 3 Next Crafting Moves + Weight Provenance Badge
     if !report.next_moves.is_empty() {
-        build_next_moves_section(&inner, &report.next_moves, report.weight_provenance, 3, tips);
+        build_next_moves_section(
+            &inner,
+            &report.next_moves,
+            report.weight_provenance,
+            3,
+            false,
+            tips,
+        );
     }
 
     // 5. Pre-Sanctify / Pre-Vaal 4-Point Guard
@@ -1267,10 +1387,10 @@ fn build_compact_craft_view(
         inner.append(&cta);
     }
 
-    wrap_scroll_scaled(body, &inner, scroll_max_h);
+    wrap_craft_scroll_scaled(body, &inner, scroll_max_h);
 }
 
-/// **Mode 2 — In-Place Expanded Craft Bench** (`~840px × ~68%h`, auto-pinned).
+/// **Mode 2 — In-Place Expanded Craft Bench** (auto-pinned).
 #[allow(clippy::too_many_arguments)]
 fn build_expanded_craft_bench(
     body: &GtkBox,
@@ -1287,7 +1407,7 @@ fn build_expanded_craft_bench(
 ) {
     let counts = compute_pool_counts(&report);
 
-    // Top bar: Sub-tab pills + `⤡ Compact (510px)` collapse button
+    // Top bar: Sub-tab pills + `⤡ Compact Craft` collapse button
     let top_bar = GtkBox::new(Orientation::Horizontal, 5);
     top_bar.set_margin_bottom(2);
 
@@ -1354,9 +1474,26 @@ fn build_expanded_craft_bench(
     )));
     status_lbl.add_css_class("subtitle");
     status_lbl.set_valign(Align::Center);
+    tips.attach(
+        &status_lbl,
+        RichTooltip::new(
+            format!("Craft Status: {}", report.status_label),
+            "mechanic",
+            format!(
+                "{} (iLv {}) · Affix cap {}P / {}S ({}P / {}S open).",
+                report.item.base_name,
+                report.item.ilvl,
+                report.item.max_prefixes,
+                report.item.max_suffixes,
+                report.item.open_prefixes,
+                report.item.open_suffixes,
+            ),
+        )
+        .keywords(&["craft_base_caps", "ilvl_breakpoints"]),
+    );
     top_bar.append(&status_lbl);
 
-    let collapse_btn = Button::with_label("⤡ Compact (510px)");
+    let collapse_btn = Button::with_label("⤡ Compact Craft");
     collapse_btn.add_css_class("craft-expand-btn");
     collapse_btn.set_valign(Align::Center);
     tips.attach(&collapse_btn, explain_craft_expand_button(true));
@@ -1454,7 +1591,7 @@ fn build_pool_explorer_subtab(
         RichTooltip::new(
             "Filter Legal Mod Pool",
             "control",
-            "Type space-separated keywords (e.g. **life**, **fire res**, **speed**, **chaos**, **prefix**) to filter legal mod groups live. Press **Esc** to collapse back to compact HUD.",
+            "Type space-separated keywords (e.g. **life**, **fire res**, **speed**, **chaos**, **prefix**) to filter legal mod groups live. Press **Esc** while typing in this box to collapse back to compact HUD.",
         )
         .keywords(&["ilvl_breakpoints", "mod_tier"]),
     );
@@ -1554,7 +1691,7 @@ fn build_pool_explorer_subtab(
         });
     }
 
-    wrap_scroll_scaled(body, &list_box, (scroll_max_h - 86).max(200));
+    wrap_craft_scroll_scaled(body, &list_box, (scroll_max_h - 86).max(200));
 }
 
 fn populate_pool_rows(
@@ -1723,6 +1860,15 @@ fn build_essences_subtab(
     nl.set_max_width_chars(92);
     nl.add_css_class("advice-text");
     note_strip.append(&nl);
+    tips.attach(
+        &note_strip,
+        RichTooltip::new(
+            "PoE 2 Essence Crafting Rules",
+            "mechanic",
+            "Lesser, Normal, and Greater Essences upgrade a [[magic_item|Magic]] base to Rare with 1 guaranteed mod and zero extra random mods. Perfect and Corrupted Essences target [[rare_item|Rare]] items, swapping 1 random non-fractured mod (pair with Sinistral or Dextral [[crystallisation]] to lock one side).",
+        )
+        .keywords(&["crystallisation", "magic_item", "rare_item"]),
+    );
     inner.append(&note_strip);
 
     if report.available_essences.is_empty() {
@@ -1730,7 +1876,7 @@ fn build_essences_subtab(
         empty.set_xalign(0.0);
         empty.add_css_class("subtitle");
         inner.append(&empty);
-        wrap_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
+        wrap_craft_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
         return;
     }
 
@@ -1784,7 +1930,7 @@ fn build_essences_subtab(
         inner.append(&box_w);
     }
 
-    wrap_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
+    wrap_craft_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
 }
 
 /// Sub-tab 3: Full 2-Column Risk & Lock Audit (`.craft-cols`).
@@ -1819,7 +1965,14 @@ fn build_audit_subtab(
     // ── Right Column: Top 5 Next Moves + Whittling + Sinistral/Dextral + Fracture + Base iLvl Breakpoints ──
     let right = GtkBox::new(Orientation::Vertical, 4);
     if !report.next_moves.is_empty() {
-        build_next_moves_section(&right, &report.next_moves, report.weight_provenance, 5, tips);
+        build_next_moves_section(
+            &right,
+            &report.next_moves,
+            report.weight_provenance,
+            5,
+            true,
+            tips,
+        );
     }
     right.append(&craft_section_header(
         "WHITTLING & ERASURE TARGETS",
@@ -1912,7 +2065,7 @@ fn build_audit_subtab(
 
     cols.append(&left);
     cols.append(&right);
-    wrap_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
+    wrap_craft_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
 }
 
 fn provenance_ui_meta(prov: WeightProvenance) -> (&'static str, &'static str, &'static str) {
@@ -1928,6 +2081,7 @@ fn build_next_moves_section(
     moves: &[NextMoveRecommendation],
     overall_prov: WeightProvenance,
     limit: usize,
+    detailed: bool,
     tips: &TooltipManager,
 ) {
     let shown: Vec<&NextMoveRecommendation> = moves.iter().take(limit).collect();
@@ -1983,12 +2137,14 @@ fn build_next_moves_section(
         act_l.set_xalign(0.0);
         act_l.set_hexpand(true);
         act_l.set_ellipsize(EllipsizeMode::End);
-        act_l.set_max_width_chars(28);
+        act_l.set_max_width_chars(if detailed { 28 } else { 20 });
         act_l.add_css_class("tbl-new");
         top.append(&act_l);
 
         let hit_l = Label::new(Some(&mv.hit_label));
         hit_l.add_css_class("diff-pos");
+        hit_l.set_ellipsize(EllipsizeMode::End);
+        hit_l.set_max_width_chars(if detailed { 26 } else { 16 });
         hit_l.set_valign(Align::Center);
         top.append(&hit_l);
 
@@ -2023,8 +2179,13 @@ fn build_next_moves_section(
         if !note_txt.is_empty() {
             let nl = Label::new(Some(&note_txt));
             nl.set_xalign(0.0);
-            nl.set_wrap(true);
-            nl.set_max_width_chars(56);
+            if detailed {
+                nl.set_wrap(true);
+                nl.set_max_width_chars(56);
+            } else {
+                nl.set_ellipsize(EllipsizeMode::End);
+                nl.set_max_width_chars(36);
+            }
             nl.add_css_class("subtitle");
             row.append(&nl);
         }
@@ -2216,9 +2377,7 @@ fn build_wallet_subtab(
             ),
         );
         let ui_c = ui.clone();
-        let val = wallet.valuation;
-        let b_ex = wallet.budget_ex;
-        btn.connect_clicked(move |_| ui_c.request_update_wallet(target_mode, val, b_ex));
+        btn.connect_clicked(move |_| ui_c.request_set_wallet_mode(target_mode));
         mode_row.append(&btn);
     }
     policy.append(&mode_row);
@@ -2251,9 +2410,7 @@ fn build_wallet_subtab(
             ),
         );
         let ui_c = ui.clone();
-        let mode = wallet.mode;
-        let b_ex = wallet.budget_ex;
-        btn.connect_clicked(move |_| ui_c.request_update_wallet(mode, target_val, b_ex));
+        btn.connect_clicked(move |_| ui_c.request_set_wallet_valuation(target_val));
         val_row.append(&btn);
     }
     policy.append(&val_row);
@@ -2295,9 +2452,7 @@ fn build_wallet_subtab(
                 ),
             );
             let ui_c = ui.clone();
-            let mode = wallet.mode;
-            let val = wallet.valuation;
-            btn.connect_clicked(move |_| ui_c.request_update_wallet(mode, val, preset_ex));
+            btn.connect_clicked(move |_| ui_c.request_set_wallet_budget(preset_ex));
             flow.insert(&btn, -1);
             if let Some(fc) = btn.parent() {
                 fc.set_focusable(false);
@@ -2354,11 +2509,23 @@ fn build_wallet_subtab(
             name_l.set_ellipsize(EllipsizeMode::End);
             name_l.set_max_width_chars(44);
             name_l.add_css_class("advice-text");
-            row.append(&name_l);
 
             let qty_l = Label::new(Some(&format!("×{qty}")));
             qty_l.add_css_class("wallet-owned-tag");
             qty_l.set_valign(Align::Center);
+
+            let stack_tip = RichTooltip::new(
+                format!("{display} (×{qty})"),
+                "mechanic",
+                format!(
+                    "Tracked in your [[craft_wallet|Crafting Wallet]] for this league. Press Ctrl+C on your **{display}** stack in stash to refresh automatically, or use −1 / +1 mid-craft."
+                ),
+            )
+            .keywords(&["craft_wallet"]);
+            tips.attach(&name_l, stack_tip.clone());
+            tips.attach(&qty_l, stack_tip);
+
+            row.append(&name_l);
             row.append(&qty_l);
 
             let minus_btn = Button::with_label("−1");
@@ -2404,7 +2571,7 @@ fn build_wallet_subtab(
         inner.append(&list);
     }
 
-    wrap_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
+    wrap_craft_scroll_scaled(body, &inner, (scroll_max_h - 50).max(200));
 }
 
 #[cfg(test)]
@@ -2451,6 +2618,8 @@ mod tests {
             unidentified: false,
             max_prefixes: 3,
             max_suffixes: 3,
+            rare_max_prefixes: 3,
+            rare_max_suffixes: 3,
             open_prefixes: 1,
             open_suffixes: 1,
             quality: 20,
@@ -2715,27 +2884,71 @@ mod tests {
 
     #[test]
     fn expanded_width_clamps_safely_across_monitor_sizes() {
-        // 1920x1080 with 510px compact -> ~842px
-        let w_1080 = compute_expanded_card_width(510, MonitorMetrics { width: 1920, height: 1080 });
+        // 1920x1080 at 1.0x with 510px compact -> ~842px
+        let w_1080 = compute_expanded_card_width(
+            510,
+            1.0,
+            MonitorMetrics { width: 1920, height: 1080 },
+        );
         assert_eq!(w_1080, 842);
 
-        // Very narrow compact width (400px) -> floored at 760px when monitor allows
-        let w_floor = compute_expanded_card_width(400, MonitorMetrics { width: 1920, height: 1080 });
+        // Very narrow compact width (400px) at 1.0x -> floored at 760px when monitor allows
+        let w_floor = compute_expanded_card_width(
+            400,
+            1.0,
+            MonitorMetrics { width: 1920, height: 1080 },
+        );
         assert_eq!(w_floor, 760);
 
-        // Large 4K scaled compact width (650px -> 1073px) -> capped at 960px
-        let w_cap = compute_expanded_card_width(650, MonitorMetrics { width: 3840, height: 2160 });
+        // Large 4K at 1.0x with 650px compact (1073px desired) -> capped at 960px
+        let w_cap = compute_expanded_card_width(
+            650,
+            1.0,
+            MonitorMetrics { width: 3840, height: 2160 },
+        );
         assert_eq!(w_cap, 960);
 
-        // Small monitor (800px wide) -> clamped safely to mon.width - 24 = 776px
-        let w_small = compute_expanded_card_width(510, MonitorMetrics { width: 800, height: 600 });
+        // 2560x1440 at 1.28x zoom -> clamp bounds scale proportionally so width grows cleanly
+        let w_1440 = compute_expanded_card_width(
+            653,
+            1.28,
+            MonitorMetrics { width: 2560, height: 1440 },
+        );
+        assert_eq!(w_1440, 1077);
+
+        // Small monitor (800px wide) at 1.0x -> clamped safely to mon.width - 24 = 776px
+        let w_small = compute_expanded_card_width(
+            510,
+            1.0,
+            MonitorMetrics { width: 800, height: 600 },
+        );
         assert_eq!(w_small, 776);
 
-        // Expanded scroll height is ~68% on 1080p and clamped safely on short screens
-        let h_1080 = compute_expanded_scroll_max_height(380, MonitorMetrics { width: 1920, height: 1080 });
-        assert_eq!(h_1080, 734);
-        let h_deck = compute_expanded_scroll_max_height(300, MonitorMetrics { width: 1280, height: 800 });
-        assert_eq!(h_deck, 544);
+        // Expanded scroll height reserves scaled chrome headroom (330*scale) so total fits viewport
+        let h_1080 = compute_expanded_scroll_max_height(
+            380,
+            1.0,
+            MonitorMetrics { width: 1920, height: 1080 },
+        );
+        assert_eq!(h_1080, 670);
+        assert!(h_1080 + expanded_chrome_headroom(1.0) <= 1080);
+
+        // High zoom (1.5x) on 1080p caps scroll height so scaled chrome never clips bottom edge
+        let h_1080_zoom = compute_expanded_scroll_max_height(
+            518,
+            1.5,
+            MonitorMetrics { width: 1920, height: 1080 },
+        );
+        assert!(h_1080_zoom + expanded_chrome_headroom(1.5) <= 1080);
+
+        // Steam Deck (1280x800 at 0.78x) fits with headroom
+        let h_deck = compute_expanded_scroll_max_height(
+            296,
+            0.78,
+            MonitorMetrics { width: 1280, height: 800 },
+        );
+        assert_eq!(h_deck, 496);
+        assert!(h_deck + expanded_chrome_headroom(0.78) <= 800);
     }
 
     #[test]
@@ -2812,6 +3025,25 @@ mod tests {
         st.invalidate_report();
         assert!(st.report_for("item_a", "Ring 1").is_none());
         assert!(!st.is_loading_for("item_b", "Ring 2"));
+
+        // Clear loading respects generation matching & wildcard 0
+        let gen1 = st.start_background_refresh("item_c", "Boots");
+        assert!(st.is_loading_for("item_c", "Boots"));
+        assert!(!st.clear_loading(gen1 + 77));
+        assert!(st.is_loading_for("item_c", "Boots"));
+        assert!(st.clear_loading(gen1));
+        assert!(!st.is_loading_for("item_c", "Boots"));
+
+        let _gen2 = st.start_background_refresh("item_d", "Helmet");
+        assert!(st.clear_loading(0));
+        assert!(!st.is_loading_for("item_d", "Helmet"));
+
+        // Reset pool search clears query and restores All filter
+        st.search_query = "chaos res".to_string();
+        st.pool_filter = CraftPoolFilter::Suffix;
+        st.reset_pool_search();
+        assert!(st.search_query.is_empty());
+        assert_eq!(st.pool_filter, CraftPoolFilter::All);
     }
 
     #[test]

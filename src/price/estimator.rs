@@ -1,4 +1,4 @@
-use crate::affix::{is_downside_mod, is_property_line};
+use crate::affix::{is_downside_mod, is_property_line, max_affix_caps_from_raw};
 use crate::types::{ComparableListing, ItemHeader, PriceBucket};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -674,7 +674,7 @@ impl ItemFeatures {
             mod_spirit
         };
 
-        let affix_cap = affix_cap_for(hdr_rarity, &feat.category);
+        let affix_cap = affix_cap_for(hdr_rarity, &feat.category, &feat.base_type, raw);
         if affix_cap > 0 && !unidentified {
             let used = if adv_block_count > 0 {
                 adv_block_count
@@ -885,6 +885,7 @@ impl ItemFeatures {
         }
 
         let mut explicit_count = 0usize;
+        let mut cap_mod_lines: Vec<String> = Vec::new();
         for (key, is_explicit_key) in [
             ("implicitMods", false),
             ("enchantMods", false),
@@ -908,6 +909,15 @@ impl ItemFeatures {
                             &mut bracket_buf,
                             &mut clean_buf,
                         );
+                        if contains_ascii_ci(cleaned, "modifier") {
+                            let tagged = match key {
+                                "runeMods" => format!("{cleaned} (rune)"),
+                                "enchantMods" => format!("{cleaned} (enchant)"),
+                                "implicitMods" => format!("{cleaned} (implicit)"),
+                                _ => cleaned.to_string(),
+                            };
+                            cap_mod_lines.push(tagged);
+                        }
                         if is_ignored_clean_mod(cleaned) {
                             continue;
                         }
@@ -943,7 +953,27 @@ impl ItemFeatures {
             .get("identified")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let affix_cap = affix_cap_for(rarity_label, &feat.category);
+        let cap_raw = if rarity_label.eq_ignore_ascii_case("rare")
+            || rarity_label.eq_ignore_ascii_case("magic")
+        {
+            let mut buf = String::with_capacity(64 + cap_mod_lines.len() * 36);
+            if feat.category.starts_with("jewel") {
+                buf.push_str("Item Class: Jewels\n");
+            }
+            let _ = writeln!(buf, "Rarity: {rarity_label}");
+            buf.push_str("--------\n");
+            for cl in &cap_mod_lines {
+                buf.push_str(cl);
+                buf.push('\n');
+            }
+            if feat.corrupted {
+                buf.push_str("Corrupted\n");
+            }
+            buf
+        } else {
+            String::new()
+        };
+        let affix_cap = affix_cap_for(rarity_label, &feat.category, &feat.base_type, &cap_raw);
         if affix_cap > 0 && identified && explicit_count > 0 {
             let ext_prefixes = ext_obj
                 .and_then(|e| e.get("prefixes"))
@@ -3164,14 +3194,19 @@ fn weighted_quantile(sorted: &[(f64, f64)], q: f64) -> f64 {
     sorted.last().map_or(0.0, |(x, _)| *x)
 }
 
-fn affix_cap_for(rarity: &str, category: &str) -> usize {
-    if rarity.eq_ignore_ascii_case("rare") {
-        if category.starts_with("jewel") { 4 } else { 6 }
-    } else if rarity.eq_ignore_ascii_case("magic") {
-        2
-    } else {
-        0
+fn affix_cap_for(rarity: &str, category: &str, base_type: &str, raw_text: &str) -> usize {
+    if !rarity.eq_ignore_ascii_case("rare") && !rarity.eq_ignore_ascii_case("magic") {
+        return 0;
     }
+    let base_hint = if !base_type.is_empty() {
+        base_type
+    } else if category.starts_with("jewel") {
+        "Jewel"
+    } else {
+        ""
+    };
+    let (max_p, max_s) = max_affix_caps_from_raw(raw_text, base_hint);
+    usize::from(max_p) + usize::from(max_s)
 }
 
 fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String {
@@ -4999,5 +5034,74 @@ Item Level: 12
 
         let empty = ItemFeatures::default();
         assert!(estimate_offline_price(&empty, &r100).is_none());
+    }
+
+    #[test]
+    fn estimator_affix_cap_delegates_to_non_3_3_caps_and_rune_deltas() {
+        // Absent Amulet (2P/2S = 4 cap) with 2 explicits -> 2 open affixes (NOT 4!)
+        let absent_clip = "\
+Item Class: Amulets
+Rarity: Rare
+Void Chain
+Absent Amulet
+--------
+Item Level: 82
+--------
+-1 Prefix Modifier allowed (implicit)
+-1 Suffix Modifier allowed (implicit)
+--------
++80 to maximum Life
++42% to Fire Resistance
+";
+        let f_absent = ItemFeatures::from_clipboard(absent_clip);
+        assert_eq!(f_absent.open_affixes, 2.0);
+
+        // Serle's Triumph (+1 Suffix Modifier allowed (rune)) on Rare Body Armour -> 7 cap!
+        let serle_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Iron Shell
+Adorned Coat
+--------
+Item Level: 82
+--------
++1 Suffix Modifier allowed (rune)
+--------
++230 to maximum Life
++42% to Fire Resistance
+";
+        let f_serle = ItemFeatures::from_clipboard(serle_clip);
+        assert_eq!(f_serle.open_affixes, 5.0);
+
+        // Unrevealed Desecrated Prefix counts as an explicit mod (6 - 3 = 3 open)
+        let desec_clip = "\
+Item Class: Rings
+Rarity: Rare
+Doom Band
+Ruby Ring
+--------
+Item Level: 82
+--------
++90 to maximum Life
++42% to Fire Resistance
+Desecrated Prefix
+";
+        let f_desec = ItemFeatures::from_clipboard(desec_clip);
+        assert_eq!(f_desec.open_affixes, 3.0);
+
+        // Trade2 JSON Absent Amulet with 2 mods -> 4 - 2 = 2 open
+        let absent_json = json!({
+            "baseType": "Absent Amulet",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "extended": { "category": "accessory", "subcategories": ["amulet"] },
+            "implicitMods": ["-1 Prefix Modifier allowed", "-1 Suffix Modifier allowed"],
+            "explicitMods": ["+80 to maximum Life", "+42% to Fire Resistance"]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&absent_json, "accessory.amulet").open_affixes,
+            2.0
+        );
     }
 }

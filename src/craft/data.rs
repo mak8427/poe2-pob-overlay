@@ -25,6 +25,12 @@ pub enum ModPoolKind {
     Bloodmarked,
     Jewel,
     Corrupted,
+    Flask,
+    Charm,
+    #[serde(alias = "assassin_coin", alias = "assassinCoin")]
+    AssassinCoin,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Modifier slot on an item.
@@ -42,7 +48,9 @@ impl AffixSlot {
             Self::Prefix
         } else if s.eq_ignore_ascii_case("suffix") {
             Self::Suffix
-        } else if s.eq_ignore_ascii_case("corrupted") {
+        } else if s.eq_ignore_ascii_case("corrupted")
+            || s.eq_ignore_ascii_case("specialcorrupted")
+        {
             Self::Corrupted
         } else {
             Self::Unknown
@@ -195,9 +203,22 @@ impl CraftMod {
 
     /// True if this mod grants or triggers a skill (used for Bloodmark + Runeforging guard).
     pub fn grants_skill(&self) -> bool {
+        if self.id.contains("GrantsTrigger") || self.id.contains("GrantsSpend") {
+            return true;
+        }
         self.stats.iter().any(|s| {
             let low = s.to_ascii_lowercase();
-            low.starts_with("grants skill:") || low.contains("grants skill:")
+            if low.starts_with("grants skill:") || low.contains("grants skill:") {
+                return true;
+            }
+            if self.pool == ModPoolKind::Bloodmarked
+                && (low.starts_with("trigger ")
+                    || low.contains(" to trigger ")
+                    || low.contains("trigger "))
+            {
+                return true;
+            }
+            false
         })
     }
 }
@@ -301,9 +322,15 @@ impl CraftPool {
                 .or_default()
                 .push(idx);
         }
-        // Sort per-name bucket so non-hidden bases come first.
+        // Sort per-name bucket so non-hidden bases come first, preferring endgame (higher req_level)
+        // bases over Act/Normal duplicates.
         for list in base_by_name_lower.values_mut() {
-            list.sort_by_key(|&i| (export.bases[i].hidden, export.bases[i].req_level));
+            list.sort_by_key(|&i| {
+                (
+                    export.bases[i].hidden,
+                    std::cmp::Reverse(export.bases[i].req_level),
+                )
+            });
         }
 
         let mut renamed_lower = HashMap::with_capacity(export.renamed_bases.len());
@@ -451,8 +478,9 @@ impl CraftPool {
     }
 
     /// Computes true `(max_prefixes, max_suffixes)` for an item, honoring non-3/3 bases
-    /// (Dusk Ring `4P/2S`, Gloam Ring `2P/4S`, Penumbra `5P/1S`, Tenebrous `1P/5S`,
-    /// Absent Amulet `2P/2S`, Jewels `2P/2S`, Magic `1P/1S`).
+    /// (Dusk Ring `4P/2S` Rare / `2P/0S` Magic, Gloam Ring `2P/4S` Rare / `0P/2S` Magic,
+    /// Penumbra `5P/1S`, Tenebrous `1P/5S`, Absent Amulet `2P/2S` Rare / `0P/0S` Magic,
+    /// Jewels `2P/2S` Rare / `1P/1S` Magic).
     pub fn max_affix_caps(
         &self,
         base_name: &str,
@@ -460,15 +488,56 @@ impl CraftPool {
         rarity: &str,
         implicit_lines: &[String],
     ) -> (u8, u8) {
-        let (base_p, base_s) = if let Some(base) = self.find_base(base_name) {
-            (base.max_prefixes, base.max_suffixes)
+        self.max_affix_caps_detailed(base_name, item_type, rarity, implicit_lines, &[], false)
+    }
+
+    /// Computes true `(max_prefixes, max_suffixes)` with full awareness of:
+    /// - Magic base `±N` deltas applied to `(1, 1)` clamped to `(0..=2)`
+    /// - Corrupted items whose implicits lack `Modifier allowed` (never falls back to base-name non-3/3)
+    /// - Rune / Enchant / explicit cap modifiers (e.g., `Serle's Triumph` `+1 Suffix Modifier allowed`,
+    ///   `Potent Liquid Contempt` `+1 Prefix Modifier allowed`) layered on top of base caps.
+    pub fn max_affix_caps_detailed(
+        &self,
+        base_name: &str,
+        item_type: &str,
+        rarity: &str,
+        implicit_lines: &[String],
+        extra_cap_lines: &[String],
+        corrupted: bool,
+    ) -> (u8, u8) {
+        let (default_p, default_s) = default_rare_caps_for_type(base_name, item_type);
+        let (imp_dp, imp_ds, saw_implicit_cap) = parse_cap_deltas_from_lines(implicit_lines);
+
+        let (base_dp, base_ds) = if saw_implicit_cap {
+            (imp_dp, imp_ds)
+        } else if corrupted {
+            // Corrupted item whose implicit no longer has `Modifier allowed` -> do NOT fall back!
+            (0, 0)
+        } else if let Some(base) = self.find_base(base_name) {
+            (
+                i16::from(base.max_prefixes) - default_p,
+                i16::from(base.max_suffixes) - default_s,
+            )
         } else {
-            parse_base_affix_caps_from_implicits(base_name, item_type, implicit_lines)
+            known_base_affix_cap_deltas(base_name).unwrap_or((0, 0))
         };
+
+        let (extra_dp, extra_ds, _) = parse_cap_deltas_from_lines(extra_cap_lines);
+
         if rarity.eq_ignore_ascii_case("magic") {
-            (base_p.min(1), base_s.min(1))
+            let magic_p = (1 + base_dp).clamp(0, 2);
+            let magic_s = (1 + base_ds).clamp(0, 2);
+            (
+                (magic_p + extra_dp).clamp(0, 6) as u8,
+                (magic_s + extra_ds).clamp(0, 6) as u8,
+            )
         } else {
-            (base_p, base_s)
+            let rare_p = (default_p + base_dp).clamp(0, 6);
+            let rare_s = (default_s + base_ds).clamp(0, 6);
+            (
+                (rare_p + extra_dp).clamp(0, 6) as u8,
+                (rare_s + extra_ds).clamp(0, 6) as u8,
+            )
         }
     }
 
@@ -484,7 +553,8 @@ impl CraftPool {
     ) -> Vec<EligibleMod<'_>> {
         // First collect all structurally eligible mods on these tags (ignoring ilvl) so we can
         // assign true `tier_rank` (T1 = highest ilvl tier on this base for that group).
-        let mut group_levels: HashMap<(&str, AffixSlot), Vec<u8>> = HashMap::new();
+        // Partition strictly by `m.pool` so ModVeiled iLv 65 entries NEVER corrupt ModItem tier ranks!
+        let mut group_levels: HashMap<(ModPoolKind, &str, AffixSlot), Vec<u8>> = HashMap::new();
         let mut eligible_raw: Vec<&CraftMod> = Vec::new();
 
         for m in &self.mods {
@@ -505,7 +575,7 @@ impl CraftPool {
                 continue;
             }
             group_levels
-                .entry((m.group.as_str(), slot))
+                .entry((m.pool, m.group.as_str(), slot))
                 .or_default()
                 .push(m.level);
             if m.level <= ilvl {
@@ -522,7 +592,7 @@ impl CraftPool {
         eligible_raw
             .into_iter()
             .map(|m| {
-                let key = (m.group.as_str(), m.slot());
+                let key = (m.pool, m.group.as_str(), m.slot());
                 let (rank, total) = group_levels
                     .get(&key)
                     .map(|lvls| {
@@ -580,13 +650,13 @@ pub fn is_mod_eligible_ordered_owned(
 
 /// Filters out non-equipment entries mixed inside PoB 2's `Data/ModVeiled.lua`:
 /// - `HistoricAbyssJewel*` (Timeless / Historic Abyss Jewels)
-/// - `UniqueHeart*` (Heart of the Well unique jewel)
+/// - `Unique*` (`UniqueHeart*`, `UniqueKulemak*`, `UniqueWatcherVeiled*`, etc.)
 /// - `GenesisTree*` (Breach / Genesis Tree special mods)
 /// - `AbyssModRadiusJewel*` / `AbyssModJewel*` (Jewel unveiled mods when querying equipment)
 pub fn is_non_equipment_veiled_mod(mod_entry: &CraftMod) -> bool {
     let id = mod_entry.id.as_str();
     if id.starts_with("HistoricAbyssJewel")
-        || id.starts_with("UniqueHeart")
+        || id.starts_with("Unique")
         || id.starts_with("GenesisTree")
         || id.starts_with("AbyssModRadiusJewel")
         || id.starts_with("AbyssModJewel")
@@ -596,7 +666,7 @@ pub fn is_non_equipment_veiled_mod(mod_entry: &CraftMod) -> bool {
     if !matches!(mod_entry.slot(), AffixSlot::Prefix | AffixSlot::Suffix) {
         return true;
     }
-    // Also reject mods whose only positive weight keys are jewel/breach-specific.
+    // Also reject mods whose only positive weight keys are jewel/breach/unique-specific.
     let mut has_non_special_positive = false;
     let n = mod_entry.weight_keys.len().min(mod_entry.weight_vals.len());
     for i in 0..n {
@@ -604,6 +674,8 @@ pub fn is_non_equipment_veiled_mod(mod_entry: &CraftMod) -> bool {
             let k = mod_entry.weight_keys[i].as_str();
             if !k.starts_with("historic_abyss_jewel")
                 && !k.starts_with("heart_unique_jewel")
+                && !k.starts_with("kulemak_")
+                && !k.starts_with("watcher_abyss_")
                 && !k.ends_with("jewel")
                 && k != "breach_desecration"
             {
@@ -615,16 +687,10 @@ pub fn is_non_equipment_veiled_mod(mod_entry: &CraftMod) -> bool {
     !has_non_special_positive
 }
 
-/// Parses true `(max_prefixes, max_suffixes)` without needing a loaded `CraftPool`,
-/// from base name / item type / implicit modifier text.
-pub fn parse_base_affix_caps_from_implicits(
-    base_name: &str,
-    item_type: &str,
-    implicit_lines: &[String],
-) -> (u8, u8) {
+fn default_rare_caps_for_type(base_name: &str, item_type: &str) -> (i16, i16) {
     let low_type = item_type.to_ascii_lowercase();
     let low_base = base_name.to_ascii_lowercase();
-    let (mut max_p, mut max_s): (i16, i16) = if low_type.contains("jewel")
+    if low_type.contains("jewel")
         || matches!(
             low_base.as_str(),
             "ruby"
@@ -635,47 +701,102 @@ pub fn parse_base_affix_caps_from_implicits(
                 | "time-lost emerald"
                 | "time-lost sapphire"
                 | "time-lost diamond"
-        ) {
+        )
+    {
         (2, 2)
     } else if low_type.contains("flask") || low_type.contains("charm") {
         (1, 1)
     } else {
         (3, 3)
-    };
+    }
+}
 
-    let mut saw_implicit_cap = false;
-    for line in implicit_lines {
+fn known_base_affix_cap_deltas(base_name: &str) -> Option<(i16, i16)> {
+    match base_name.trim().to_ascii_lowercase().as_str() {
+        "dusk ring" | "dusk amulet" => Some((1, -1)),
+        "gloam ring" | "gloam amulet" => Some((-1, 1)),
+        "penumbra ring" | "penumbra amulet" => Some((2, -2)),
+        "tenebrous ring" | "tenebrous amulet" => Some((-2, 2)),
+        "absent amulet" => Some((-1, -1)),
+        "lament amulet" | "twisted amulet" => Some((-1, 0)),
+        "portent amulet" | "distorted amulet" => Some((0, -1)),
+        _ => None,
+    }
+}
+
+fn parse_cap_deltas_from_lines(lines: &[String]) -> (i16, i16, bool) {
+    let mut dp = 0i16;
+    let mut ds = 0i16;
+    let mut found = false;
+    for line in lines {
         let low = line.to_ascii_lowercase();
         if let Some(delta) = parse_signed_affix_cap_delta(&low, "prefix modifier") {
-            max_p += delta;
-            saw_implicit_cap = true;
+            dp += delta;
+            found = true;
         }
         if let Some(delta) = parse_signed_affix_cap_delta(&low, "suffix modifier") {
-            max_s += delta;
-            saw_implicit_cap = true;
+            ds += delta;
+            found = true;
         }
     }
+    (dp, ds, found)
+}
 
-    // Fallback by known PoE 2 1.0 base names when clipboard lacks implicit lines (e.g. corrupted implicit).
-    if !saw_implicit_cap {
-        match low_base.as_str() {
-            "dusk ring" | "dusk amulet" => return (4, 2),
-            "gloam ring" | "gloam amulet" => return (2, 4),
-            "penumbra ring" | "penumbra amulet" => return (5, 1),
-            "tenebrous ring" | "tenebrous amulet" => return (1, 5),
-            "absent amulet" => return (2, 2),
-            "lament amulet" | "twisted amulet" => return (2, 3),
-            "portent amulet" | "distorted amulet" => return (3, 2),
-            _ => {}
-        }
+/// Parses true `(max_prefixes, max_suffixes)` without needing a loaded `CraftPool`,
+/// from base name / item type / implicit modifier text.
+pub fn parse_base_affix_caps_from_implicits(
+    base_name: &str,
+    item_type: &str,
+    implicit_lines: &[String],
+) -> (u8, u8) {
+    parse_base_affix_caps_detailed(base_name, item_type, "Rare", implicit_lines, &[], false)
+}
+
+/// Full fallback cap parser supporting Magic `±N` deltas, Corrupted implicit guard,
+/// and Rune/Enchant cap modifiers without needing a loaded `CraftPool`.
+pub fn parse_base_affix_caps_detailed(
+    base_name: &str,
+    item_type: &str,
+    rarity: &str,
+    implicit_lines: &[String],
+    extra_cap_lines: &[String],
+    corrupted: bool,
+) -> (u8, u8) {
+    let (default_p, default_s) = default_rare_caps_for_type(base_name, item_type);
+    let (imp_dp, imp_ds, saw_implicit_cap) = parse_cap_deltas_from_lines(implicit_lines);
+    let (base_dp, base_ds) = if saw_implicit_cap {
+        (imp_dp, imp_ds)
+    } else if corrupted {
+        (0, 0)
+    } else {
+        known_base_affix_cap_deltas(base_name).unwrap_or((0, 0))
+    };
+    let (extra_dp, extra_ds, _) = parse_cap_deltas_from_lines(extra_cap_lines);
+
+    if rarity.eq_ignore_ascii_case("magic") {
+        let magic_p = (1 + base_dp).clamp(0, 2);
+        let magic_s = (1 + base_ds).clamp(0, 2);
+        (
+            (magic_p + extra_dp).clamp(0, 6) as u8,
+            (magic_s + extra_ds).clamp(0, 6) as u8,
+        )
+    } else {
+        let rare_p = (default_p + base_dp).clamp(0, 6);
+        let rare_s = (default_s + base_ds).clamp(0, 6);
+        (
+            (rare_p + extra_dp).clamp(0, 6) as u8,
+            (rare_s + extra_ds).clamp(0, 6) as u8,
+        )
     }
-
-    (max_p.clamp(0, 6) as u8, max_s.clamp(0, 6) as u8)
 }
 
 fn parse_signed_affix_cap_delta(lower_line: &str, needle: &str) -> Option<i16> {
     let idx = lower_line.find(needle)?;
-    let prefix = lower_line[..idx].trim_end();
+    let mut prefix = lower_line[..idx].trim_end();
+    // Handle `±N to maximum prefix modifier(s)` as well as `±N prefix modifier(s) allowed`.
+    if let Some(stripped) = prefix.strip_suffix("to maximum") {
+        prefix = stripped.trim_end();
+    }
     let token = prefix.split_whitespace().last()?;
     if token.starts_with('+') || token.starts_with('-') {
         token.parse::<i16>().ok()
@@ -836,7 +957,29 @@ impl EssenceResolver {
 
     /// Resolves a `Data/Essence.lua` mod ID (including `EssenceDisplayDefences1..3` and
     /// `EssenceDisplayAttributes1..5` placeholders) to real `ModItem.lua` mod IDs.
+    ///
+    /// Filters `AttributeChoice([Str, Dex, Int])` against `base.tags` so single-attribute
+    /// bases (e.g., `Vile Robe` with `int_armour`) collapse to `GuaranteedMod("Intelligence*")`.
     pub fn resolve_placeholder(raw_mod_id: &str, base: &CraftBase) -> ResolvedEssenceOutcome {
+        Self::resolve_placeholder_inner(raw_mod_id, base, None)
+    }
+
+    /// Pool-backed placeholder resolver filtering `AttributeChoice([Str, Dex, Int])` directly
+    /// through `is_mod_eligible_ordered(cm, &base_tags)` and collapsing to `GuaranteedMod`
+    /// when only 1 attribute is eligible on `base`.
+    pub fn resolve_placeholder_with_pool(
+        raw_mod_id: &str,
+        base: &CraftBase,
+        pool: &CraftPool,
+    ) -> ResolvedEssenceOutcome {
+        Self::resolve_placeholder_inner(raw_mod_id, base, Some(pool))
+    }
+
+    fn resolve_placeholder_inner(
+        raw_mod_id: &str,
+        base: &CraftBase,
+        pool: Option<&CraftPool>,
+    ) -> ResolvedEssenceOutcome {
         // 1. Defence display placeholders -> exact tier 2 / 4 / 5 defence % mod for base type.
         if let Some(def_tier) = match raw_mod_id {
             "EssenceDisplayDefences1" => Some(2u8),
@@ -848,44 +991,22 @@ impl EssenceResolver {
             return ResolvedEssenceOutcome::GuaranteedMod(resolved.to_string());
         }
 
-        // 2. Attribute display placeholders -> Str / Dex / Int tiers matching PoB 2 Data/ModItem.lua.
-        match raw_mod_id {
-            "EssenceDisplayAttributes1" => {
-                return ResolvedEssenceOutcome::AttributeChoice(vec![
-                    "Strength2".to_string(),
-                    "Dexterity2".to_string(),
-                    "Intelligence2".to_string(),
-                ]);
-            }
-            "EssenceDisplayAttributes2" => {
-                return ResolvedEssenceOutcome::AttributeChoice(vec![
-                    "Strength4".to_string(),
-                    "Dexterity4".to_string(),
-                    "Intelligence4".to_string(),
-                ]);
-            }
-            "EssenceDisplayAttributes3" => {
-                return ResolvedEssenceOutcome::AttributeChoice(vec![
-                    "Strength6".to_string(),
-                    "Dexterity6".to_string(),
-                    "Intelligence6".to_string(),
-                ]);
-            }
-            "EssenceDisplayAttributes4" => {
-                return ResolvedEssenceOutcome::AttributeChoice(vec![
-                    "Strength7".to_string(),
-                    "Dexterity7".to_string(),
-                    "Intelligence7".to_string(),
-                ]);
-            }
-            "EssenceDisplayAttributes5" => {
-                return ResolvedEssenceOutcome::AttributeChoice(vec![
-                    "EssencePercentStrength1".to_string(),
-                    "EssencePercentDexterity1".to_string(),
-                    "EssencePercentIntelligence1".to_string(),
-                ]);
-            }
-            _ => {}
+        // 2. Attribute display placeholders -> Str / Dex / Int tiers matching PoB 2 Data/ModItem.lua,
+        //    filtered by base tag eligibility (collapsing to GuaranteedMod when only 1 fits!).
+        let attr_triplet: Option<[&str; 3]> = match raw_mod_id {
+            "EssenceDisplayAttributes1" => Some(["Strength2", "Dexterity2", "Intelligence2"]),
+            "EssenceDisplayAttributes2" => Some(["Strength4", "Dexterity4", "Intelligence4"]),
+            "EssenceDisplayAttributes3" => Some(["Strength6", "Dexterity6", "Intelligence6"]),
+            "EssenceDisplayAttributes4" => Some(["Strength7", "Dexterity7", "Intelligence7"]),
+            "EssenceDisplayAttributes5" => Some([
+                "EssencePercentStrength1",
+                "EssencePercentDexterity1",
+                "EssencePercentIntelligence1",
+            ]),
+            _ => None,
+        };
+        if let Some(triplet) = attr_triplet {
+            return filter_attribute_choice_for_base(triplet, base, pool);
         }
 
         ResolvedEssenceOutcome::GuaranteedMod(raw_mod_id.to_string())
@@ -895,6 +1016,24 @@ impl EssenceResolver {
     pub fn resolve(
         essence: &CraftEssence,
         base: &CraftBase,
+    ) -> Option<ResolvedEssenceOutcome> {
+        Self::resolve_inner(essence, base, None)
+    }
+
+    /// Pool-backed `resolve` using `is_mod_eligible_ordered` on `CraftPool` mods to narrow
+    /// `EssenceDisplayAttributes` choices (collapsing to `GuaranteedMod` when 1 attribute fits).
+    pub fn resolve_with_pool(
+        essence: &CraftEssence,
+        base: &CraftBase,
+        pool: &CraftPool,
+    ) -> Option<ResolvedEssenceOutcome> {
+        Self::resolve_inner(essence, base, Some(pool))
+    }
+
+    fn resolve_inner(
+        essence: &CraftEssence,
+        base: &CraftBase,
+        pool: Option<&CraftPool>,
     ) -> Option<ResolvedEssenceOutcome> {
         // Special trap 1: `Essence of the Abyss` has empty `mods = {}` in Data/Essence.lua
         // because it applies Mark of the Abyssal Lord instead of a direct stat mod.
@@ -914,7 +1053,7 @@ impl EssenceResolver {
         }
 
         if let Some(raw_mod_id) = essence.mods.get(slot_key) {
-            return Some(Self::resolve_placeholder(raw_mod_id, base));
+            return Some(Self::resolve_placeholder_inner(raw_mod_id, base, pool));
         }
 
         // Special trap 2: PoB 2's Data/Essence.lua omits `"Ring"` on `Greater Essence of the Body`
@@ -933,23 +1072,154 @@ impl EssenceResolver {
     }
 }
 
+fn filter_attribute_choice_for_base(
+    triplet: [&str; 3],
+    base: &CraftBase,
+    pool: Option<&CraftPool>,
+) -> ResolvedEssenceOutcome {
+    let base_tags: HashSet<&str> = base.tags.iter().map(String::as_str).collect();
+
+    // 1. Pool-backed exact eligibility via `is_mod_eligible_ordered` when pool mods carry
+    //    real positive weight keys (Essence-exclusive `EssencePercent*` mods have all-zero
+    //    spawn weights so they fall through to all 3 on Amulets).
+    if let Some(p) = pool {
+        let mut eligible = Vec::with_capacity(3);
+        let mut saw_positive_weight_mod = false;
+        for &mid in &triplet {
+            if let Some(cm) = p.find_mod(mid) {
+                if cm.weight_vals.iter().any(|&v| v > 0) {
+                    saw_positive_weight_mod = true;
+                    if is_mod_eligible_ordered(cm, &base_tags) {
+                        eligible.push(mid.to_string());
+                    }
+                } else {
+                    eligible.push(mid.to_string());
+                }
+            }
+        }
+        if saw_positive_weight_mod && !eligible.is_empty() {
+            return if eligible.len() == 1 {
+                ResolvedEssenceOutcome::GuaranteedMod(eligible.into_iter().next().unwrap())
+            } else {
+                ResolvedEssenceOutcome::AttributeChoice(eligible)
+            };
+        }
+    }
+
+    // 2. Fallback tag-based eligibility for `Strength*` / `Dexterity*` / `Intelligence*`
+    //    when called without a `CraftPool` (matches PoB 2 Data/ModItem.lua weightKeys).
+    if !base_tags.is_empty() && !triplet[0].starts_with("EssencePercent") {
+        const STR_TAGS: &[&str] = &[
+            "ring",
+            "amulet",
+            "belt",
+            "str_armour",
+            "str_dex_armour",
+            "str_int_armour",
+            "str_dex_int_armour",
+            "str_shield",
+            "str_dex_shield",
+            "str_int_shield",
+            "mace",
+            "axe",
+            "sword",
+            "spear",
+            "flail",
+            "crossbow",
+            "sceptre",
+            "talisman",
+        ];
+        const DEX_TAGS: &[&str] = &[
+            "ring",
+            "amulet",
+            "gloves",
+            "quiver",
+            "dex_armour",
+            "dex_int_armour",
+            "str_dex_armour",
+            "str_dex_int_armour",
+            "dex_shield",
+            "str_dex_shield",
+            "dex_int_shield",
+            "sword",
+            "spear",
+            "claw",
+            "warstaff",
+            "dagger",
+            "bow",
+            "crossbow",
+            "trap",
+        ];
+        const INT_TAGS: &[&str] = &[
+            "ring",
+            "amulet",
+            "helmet",
+            "int_armour",
+            "str_int_armour",
+            "dex_int_armour",
+            "str_dex_int_armour",
+            "str_int_shield",
+            "dex_int_shield",
+            "focus",
+            "dagger",
+            "warstaff",
+            "flail",
+            "wand",
+            "staff",
+            "sceptre",
+            "trap",
+            "talisman",
+        ];
+        let mut eligible = Vec::with_capacity(3);
+        if STR_TAGS.iter().any(|t| base_tags.contains(t)) {
+            eligible.push(triplet[0].to_string());
+        }
+        if DEX_TAGS.iter().any(|t| base_tags.contains(t)) {
+            eligible.push(triplet[1].to_string());
+        }
+        if INT_TAGS.iter().any(|t| base_tags.contains(t)) {
+            eligible.push(triplet[2].to_string());
+        }
+        if eligible.len() == 1 {
+            return ResolvedEssenceOutcome::GuaranteedMod(eligible.into_iter().next().unwrap());
+        } else if !eligible.is_empty() {
+            return ResolvedEssenceOutcome::AttributeChoice(eligible);
+        }
+    }
+
+    ResolvedEssenceOutcome::AttributeChoice(triplet.into_iter().map(str::to_string).collect())
+}
+
 fn resolve_defence_essence_mod_id(base: &CraftBase, mod_tier_num: u8) -> &'static str {
-    let has_str = base.has_tag("str_armour")
+    // Trust explicit armour/shield/focus tags BEFORE falling back to numeric defence fields
+    // (avoids Runeforged bases with cross-stat secondary values resolving to the wrong defence mod).
+    let tag_str = base.has_tag("str_armour")
         || base.has_tag("str_dex_armour")
         || base.has_tag("str_int_armour")
         || base.has_tag("str_dex_int_armour")
-        || base.armour > 0.0;
-    let has_dex = base.has_tag("dex_armour")
+        || base.has_tag("str_shield")
+        || base.has_tag("str_dex_shield")
+        || base.has_tag("str_int_shield");
+    let tag_dex = base.has_tag("dex_armour")
         || base.has_tag("str_dex_armour")
         || base.has_tag("dex_int_armour")
         || base.has_tag("str_dex_int_armour")
-        || base.evasion > 0.0;
-    let has_int = base.has_tag("int_armour")
+        || base.has_tag("dex_shield")
+        || base.has_tag("str_dex_shield")
+        || base.has_tag("dex_int_shield");
+    let tag_int = base.has_tag("int_armour")
         || base.has_tag("str_int_armour")
         || base.has_tag("dex_int_armour")
         || base.has_tag("str_dex_int_armour")
-        || base.has_tag("focus")
-        || base.energy_shield > 0.0;
+        || base.has_tag("str_int_shield")
+        || base.has_tag("dex_int_shield")
+        || base.has_tag("focus");
+
+    let (has_str, has_dex, has_int) = if tag_str || tag_dex || tag_int {
+        (tag_str, tag_dex, tag_int)
+    } else {
+        (base.armour > 0.0, base.evasion > 0.0, base.energy_shield > 0.0)
+    };
 
     match (has_str, has_dex, has_int, mod_tier_num) {
         (true, true, true, 2) => "LocalIncreasedArmourAndEvasionAndEnergyShield2",
@@ -1231,7 +1501,45 @@ mod tests {
         assert_eq!(pool.find_base("Armoured Vest").unwrap().name, "Adorned Coat");
         assert_eq!(pool.max_affix_caps("Dusk Ring", "Ring", "Rare", &[]), (4, 2));
         assert_eq!(pool.max_affix_caps("Gloam Ring", "Ring", "Rare", &[]), (2, 4));
-        assert_eq!(pool.max_affix_caps("Dusk Ring", "Ring", "Magic", &[]), (1, 1));
+        // Non-3/3 Magic caps apply ±N base deltas to (1, 1) clamped to 0..=2!
+        assert_eq!(pool.max_affix_caps("Dusk Ring", "Ring", "Magic", &[]), (2, 0));
+        assert_eq!(pool.max_affix_caps("Gloam Ring", "Ring", "Magic", &[]), (0, 2));
+        assert_eq!(pool.max_affix_caps("Absent Amulet", "Amulet", "Magic", &[]), (0, 0));
+        // Corrupted Dusk Ring with replaced implicit (no Modifier allowed) stays (3, 3) / (1, 1).
+        assert_eq!(
+            pool.max_affix_caps_detailed(
+                "Dusk Ring",
+                "Ring",
+                "Rare",
+                &["+5% to Fire Resistance".into()],
+                &[],
+                true
+            ),
+            (3, 3)
+        );
+        // Rune / enchant cap modifiers layer on top of base caps (Serle's Triumph / Potent Liquid Contempt).
+        assert_eq!(
+            pool.max_affix_caps_detailed(
+                "Adorned Coat",
+                "Body Armour",
+                "Rare",
+                &[],
+                &["+1 Suffix Modifier allowed".into()],
+                false
+            ),
+            (3, 4)
+        );
+        assert_eq!(
+            pool.max_affix_caps_detailed(
+                "Ruby",
+                "Jewel",
+                "Rare",
+                &[],
+                &["+1 Prefix Modifier allowed".into()],
+                false
+            ),
+            (3, 2)
+        );
         assert_eq!(
             parse_base_affix_caps_from_implicits(
                 "Absent Amulet",
@@ -1243,5 +1551,165 @@ mod tests {
             ),
             (2, 2)
         );
+    }
+
+    #[test]
+    fn bloodmark_grants_skill_detects_all_trigger_and_spend_variants() {
+        let mut trigger_id = sample_mod(
+            "ConquerorsBeltGrantsTriggerBloodNovaOnUsingLifeFlask1",
+            &["belt", "default"],
+            &[1, 0],
+            ModPoolKind::Bloodmarked,
+        );
+        trigger_id.stats = vec!["Trigger Blood Nova when you use a Life Flask".into()];
+        assert!(trigger_id.grants_skill());
+
+        let mut spend_id = sample_mod(
+            "ConquerorsGrantsSpendEnduranceChargeToTriggerCraterOnSlamLanding1",
+            &["mace", "default"],
+            &[1, 0],
+            ModPoolKind::Bloodmarked,
+        );
+        spend_id.stats = vec!["Spend an Endurance Charge if able when you Slam to Trigger Crater".into()];
+        assert!(spend_id.grants_skill());
+
+        let mut sand_disks = sample_mod(
+            "ConquerorsSwordVampiricSandDisks1",
+            &["sword", "default"],
+            &[1, 0],
+            ModPoolKind::Bloodmarked,
+        );
+        sand_disks.stats = vec![
+            "Your Sand Disks are Vampiric".into(),
+            "Trigger Blood Pool when your Sand Disks expire".into(),
+        ];
+        assert!(sand_disks.grants_skill());
+
+        let mut passive_bm = sample_mod(
+            "ConquerorsMarakethRingReservationEfficiency1",
+            &["ring", "default"],
+            &[1, 0],
+            ModPoolKind::Bloodmarked,
+        );
+        passive_bm.stats = vec!["(5-10)% increased Reservation Efficiency of Skills".into()];
+        assert!(!passive_bm.grants_skill());
+    }
+
+    #[test]
+    fn mod_pool_kind_new_variants_and_special_corrupted_slot() {
+        assert_eq!(AffixSlot::from_lua_str("SpecialCorrupted"), AffixSlot::Corrupted);
+        assert_eq!(serde_json::from_str::<ModPoolKind>("\"flask\"").unwrap(), ModPoolKind::Flask);
+        assert_eq!(serde_json::from_str::<ModPoolKind>("\"charm\"").unwrap(), ModPoolKind::Charm);
+        assert_eq!(serde_json::from_str::<ModPoolKind>("\"assassincoin\"").unwrap(), ModPoolKind::AssassinCoin);
+        assert_eq!(serde_json::from_str::<ModPoolKind>("\"assassin_coin\"").unwrap(), ModPoolKind::AssassinCoin);
+        assert_eq!(serde_json::from_str::<ModPoolKind>("\"future_pool_xyz\"").unwrap(), ModPoolKind::Unknown);
+    }
+
+    #[test]
+    fn essence_attributes_collapses_on_single_attribute_base_and_defence_trusts_tags() {
+        let mut export = CraftPoolExport::default();
+        let vile_robe = CraftBase {
+            name: "Vile Robe".into(),
+            item_type: "Body Armour".into(),
+            tags: vec!["armour".into(), "body_armour".into(), "int_armour".into(), "default".into()],
+            energy_shield: 180.0,
+            ..Default::default()
+        };
+        let runeforged_dex = CraftBase {
+            name: "Runeforged Exquisite Vest".into(),
+            item_type: "Body Armour".into(),
+            tags: vec!["armour".into(), "body_armour".into(), "dex_armour".into(), "default".into()],
+            evasion: 187.0,
+            energy_shield: 58.0,
+            ..Default::default()
+        };
+        export.bases.push(vile_robe.clone());
+        export.bases.push(runeforged_dex.clone());
+        export.mods.push(sample_mod("Strength6", &["str_armour", "ring", "default"], &[1, 1, 0], ModPoolKind::Item));
+        export.mods.push(sample_mod("Dexterity6", &["dex_armour", "ring", "default"], &[1, 1, 0], ModPoolKind::Item));
+        export.mods.push(sample_mod("Intelligence6", &["int_armour", "ring", "default"], &[1, 1, 0], ModPoolKind::Item));
+        let pool = CraftPool::from_export(export);
+
+        let greater_inf = CraftEssence {
+            id: "CurrencyGreaterEssenceAttribute".into(),
+            name: "Greater Essence of the Infinite".into(),
+            tier: "Greater".into(),
+            mods: HashMap::from([("Body Armour".into(), "EssenceDisplayAttributes3".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            EssenceResolver::resolve_with_pool(&greater_inf, &vile_robe, &pool),
+            Some(ResolvedEssenceOutcome::GuaranteedMod("Intelligence6".into()))
+        );
+        assert_eq!(
+            EssenceResolver::resolve(&greater_inf, &vile_robe),
+            Some(ResolvedEssenceOutcome::GuaranteedMod("Intelligence6".into()))
+        );
+
+        let greater_enh = CraftEssence {
+            id: "CurrencyGreaterEssenceDefences".into(),
+            name: "Greater Essence of Enhancement".into(),
+            tier: "Greater".into(),
+            mods: HashMap::from([("Body Armour".into(), "EssenceDisplayDefences3".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            EssenceResolver::resolve(&greater_enh, &runeforged_dex),
+            Some(ResolvedEssenceOutcome::GuaranteedMod(
+                "LocalIncreasedEvasionRatingPercent5".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn eligible_mods_partitions_tier_rank_by_pool_and_rejects_unique_veiled_and_sorts_dup_bases() {
+        let mut export = CraftPoolExport::default();
+        // Duplicate non-hidden bases: higher req_level (endgame) must win!
+        export.bases.push(CraftBase {
+            name: "Ascetic Garb".into(),
+            item_type: "Body Armour".into(),
+            req_level: 16,
+            hidden: false,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Ascetic Garb".into(),
+            item_type: "Body Armour".into(),
+            req_level: 68,
+            hidden: false,
+            ..Default::default()
+        });
+        // Same group name in ModItem (iLv 40, 80) and ModVeiled (iLv 65): ModItem must keep T1=80, T2=40!
+        let mut m_item_lo = sample_mod("ItemLife1", &["body_armour", "default"], &[1, 0], ModPoolKind::Item);
+        m_item_lo.group = "SharedLife".into();
+        m_item_lo.level = 40;
+        let mut m_item_hi = sample_mod("ItemLife2", &["body_armour", "default"], &[1, 0], ModPoolKind::Item);
+        m_item_hi.group = "SharedLife".into();
+        m_item_hi.level = 80;
+        let mut m_veiled = sample_mod("VeiledLife", &["body_armour", "default"], &[1, 0], ModPoolKind::Veiled);
+        m_veiled.group = "SharedLife".into();
+        m_veiled.level = 65;
+        let kulemak = sample_mod("UniqueKulemakChaos1", &["kulemak_abyss_special_prefix", "default"], &[1, 0], ModPoolKind::Veiled);
+        let watcher = sample_mod("UniqueWatcherVeiledAoe", &["watcher_abyss_suffix", "default"], &[1, 0], ModPoolKind::Veiled);
+        export.mods.extend([m_item_lo, m_item_hi, m_veiled, kulemak, watcher]);
+
+        let pool = CraftPool::from_export(export);
+        assert_eq!(pool.find_base("Ascetic Garb").unwrap().req_level, 68);
+
+        let tags: HashSet<&str> = ["body_armour", "default"].into_iter().collect();
+        let elig = pool.eligible_mods_for_item(
+            &tags,
+            82,
+            &[ModPoolKind::Item, ModPoolKind::Veiled],
+            None,
+            true,
+        );
+        let item_lo = elig.iter().find(|e| e.mod_entry.id == "ItemLife1").unwrap();
+        let item_hi = elig.iter().find(|e| e.mod_entry.id == "ItemLife2").unwrap();
+        let veiled = elig.iter().find(|e| e.mod_entry.id == "VeiledLife").unwrap();
+        assert_eq!((item_hi.tier_rank, item_hi.total_tiers_for_base), (1, 2));
+        assert_eq!((item_lo.tier_rank, item_lo.total_tiers_for_base), (2, 2));
+        assert_eq!((veiled.tier_rank, veiled.total_tiers_for_base), (1, 1));
+        assert!(!elig.iter().any(|e| e.mod_entry.id.starts_with("Unique")));
     }
 }

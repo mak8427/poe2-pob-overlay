@@ -42,7 +42,8 @@ pub fn evaluate_base_craft_hint(
         None
     };
 
-    // Never call out Unique / Currency / Corrupted / Mirrored / Sanctified items as craft bases.
+    // Never call out Unique / Currency / Corrupted / Mirrored / Sanctified items as craft bases,
+    // and return `drop_tier_note: None` when corrupted / mirrored / sanctified.
     if state.corrupted
         || state.mirrored
         || state.sanctified
@@ -58,13 +59,19 @@ pub fn evaluate_base_craft_hint(
             worth_crafting: false,
             unlocked_highlights: Vec::new(),
             missed_breakpoints: Vec::new(),
-            drop_tier_note,
+            drop_tier_note: if state.corrupted || state.mirrored || state.sanctified {
+                None
+            } else {
+                drop_tier_note
+            },
         };
     }
 
-    let special_base_note = special_high_demand_base_note(&state.base_name);
+    let is_warstaff = is_warstaff_state(state);
+    let is_ilvl_80_class = is_ilvl_80_endgame_class(state, is_warstaff);
+    let special_base_note = special_high_demand_base_note(state);
     let (mut unlocked, mut missed) =
-        evaluate_ilvl_breakpoints(state, pool);
+        evaluate_ilvl_breakpoints(state, pool, is_warstaff, is_ilvl_80_class);
 
     // Check Magic Canvas (1–2 mod high-tier Magic starter ready for Greater Essence / Regal)
     let is_magic_canvas = state.rarity == ItemRarity::Magic
@@ -80,7 +87,7 @@ pub fn evaluate_base_craft_hint(
         && state.ilvl >= 78;
 
     let is_endgame_base = state.ilvl >= 81
-        || (state.ilvl >= 80 && matches!(state.item_type.as_str(), "Body Armour" | "Wand"))
+        || (state.ilvl >= 80 && is_ilvl_80_class)
         || special_base_note.is_some();
 
     // Suppress noisy badges on low-iLvl vendor junk!
@@ -127,7 +134,7 @@ pub fn evaluate_base_craft_hint(
             ),
             true,
         )
-    } else if !unlocked.is_empty() && (state.ilvl >= 81 || special_base_note.is_some()) {
+    } else if !unlocked.is_empty() && is_endgame_base {
         let top = unlocked.first().cloned().unwrap_or_default();
         (
             "CRAFT BASE!".to_string(),
@@ -171,19 +178,34 @@ pub fn evaluate_base_craft_hint_raw(
     evaluate_base_craft_hint(&state, pool)
 }
 
+fn is_warstaff_state(state: &CraftItemState) -> bool {
+    let base_low = state.base_name.to_ascii_lowercase();
+    state.item_type == "Quarterstaff"
+        || state.effective_tags.contains("warstaff")
+        || base_low.contains("quarterstaff")
+}
+
+fn is_ilvl_80_endgame_class(state: &CraftItemState, is_warstaff: bool) -> bool {
+    matches!(state.item_type.as_str(), "Body Armour" | "Wand")
+        || (state.item_type == "Staff" && !is_warstaff)
+}
+
 fn evaluate_ilvl_breakpoints(
     state: &CraftItemState,
     pool: Option<&CraftPool>,
+    is_warstaff: bool,
+    is_ilvl_80_class: bool,
 ) -> (Vec<String>, Vec<String>) {
     let mut unlocked = Vec::new();
     let mut missed = Vec::new();
 
     // 1. Always evaluate curated high-signal PoE 2 1.0 breakpoints for this item type.
-    let curated = curated_breakpoints_for_type(&state.item_type);
+    let curated = curated_breakpoints_for_state(state, is_warstaff);
+    let min_miss_ilvl: u8 = if is_ilvl_80_class { 76 } else { 78 };
     for bp in curated {
         if state.ilvl >= bp.ilvl {
             unlocked.push(format!("iLv {} ({})", bp.ilvl, bp.label));
-        } else if state.ilvl + 2 >= bp.ilvl && state.ilvl >= 78 {
+        } else if state.ilvl + 2 >= bp.ilvl && state.ilvl >= min_miss_ilvl {
             let diff = bp.ilvl - state.ilvl;
             missed.push(format!(
                 "iLv {} — {diff} short of {} (iLv {})",
@@ -192,8 +214,9 @@ fn evaluate_ilvl_breakpoints(
         }
     }
 
-    // 2. When CraftPool is loaded, enrich with exact top-tier iLvl 81/82 unlocks on this exact base!
+    // 2. When CraftPool is loaded, enrich with exact top-tier iLvl 80/81/82 unlocks on this exact base!
     if let Some(p) = pool {
+        let min_top_lvl: u8 = if is_ilvl_80_class { 80 } else { 81 };
         let tag_refs = state.effective_tag_refs();
         let all_top = p.eligible_mods_for_item(
             &tag_refs,
@@ -202,9 +225,9 @@ fn evaluate_ilvl_breakpoints(
             None,
             true,
         );
-        let mut exact_81_82: Vec<(u8, String)> = all_top
+        let mut exact_top: Vec<(u8, String)> = all_top
             .into_iter()
-            .filter(|em| em.tier_rank == 1 && em.mod_entry.level >= 81)
+            .filter(|em| em.tier_rank == 1 && em.mod_entry.level >= min_top_lvl)
             .map(|em| {
                 (
                     em.mod_entry.level,
@@ -212,15 +235,15 @@ fn evaluate_ilvl_breakpoints(
                 )
             })
             .collect();
-        exact_81_82.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        exact_81_82.dedup();
+        exact_top.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        exact_top.dedup();
 
-        for (req_lvl, label) in exact_81_82.into_iter().take(4) {
+        for (req_lvl, label) in exact_top.into_iter().take(4) {
             if state.ilvl >= req_lvl {
                 if unlocked.len() < 4 {
                     unlocked.push(format!("iLv {req_lvl} ({label})"));
                 }
-            } else if state.ilvl + 2 >= req_lvl && state.ilvl >= 78 && missed.len() < 3 {
+            } else if state.ilvl + 2 >= req_lvl && state.ilvl >= min_miss_ilvl && missed.len() < 3 {
                 let diff = req_lvl - state.ilvl;
                 missed.push(format!(
                     "iLv {} — {diff} short of {label} (iLv {req_lvl})",
@@ -233,16 +256,51 @@ fn evaluate_ilvl_breakpoints(
     (unlocked, missed)
 }
 
-fn curated_breakpoints_for_type(item_type: &str) -> &'static [BreakpointDef] {
-    match item_type {
-        "Wand" | "Staff" | "Sceptre" => &[
+fn curated_breakpoints_for_state(
+    state: &CraftItemState,
+    is_warstaff: bool,
+) -> &'static [BreakpointDef] {
+    if is_warstaff {
+        return &[
+            BreakpointDef {
+                ilvl: 82,
+                label: "T1 170–179% Phys",
+            },
             BreakpointDef {
                 ilvl: 81,
-                label: "+5 Skills",
+                label: "+5 Melee Skills & T1 Flat Ele",
             },
+        ];
+    }
+    match state.item_type.as_str() {
+        "Wand" => &[
+            BreakpointDef {
+                ilvl: 80,
+                label: "T1 Spell / Extra Damage & Cast Speed",
+            },
+            BreakpointDef {
+                ilvl: 75,
+                label: "+4 Ele Spell Skills",
+            },
+        ],
+        "Staff" => &[
+            BreakpointDef {
+                ilvl: 80,
+                label: "T1 Spell / Extra Damage & Cast Speed",
+            },
+            BreakpointDef {
+                ilvl: 78,
+                label: "+5 Ele Spell Skills",
+            },
+        ],
+        "Sceptre" => &[
             BreakpointDef {
                 ilvl: 82,
                 label: "T1 Spirit / Presence Damage",
+            },
+            BreakpointDef {
+                ilvl: 78,
+                label: "+4 Minion Skills",
             },
         ],
         "Boots" => &[
@@ -384,28 +442,45 @@ fn curated_breakpoints_for_type(item_type: &str) -> &'static [BreakpointDef] {
     }
 }
 
-fn special_high_demand_base_note(base_name: &str) -> Option<&'static str> {
-    match base_name.to_ascii_lowercase().as_str() {
+fn special_high_demand_base_note(state: &CraftItemState) -> Option<&'static str> {
+    let base_low = state.base_name.to_ascii_lowercase();
+
+    // Chance-base notes apply strictly to Normal (white) bases!
+    if state.rarity == ItemRarity::Normal {
+        match base_low.as_str() {
+            "stellar amulet" => return Some("High-demand Chance / All-Attributes base"),
+            "heavy belt" => return Some("High-demand Chance / Strength Belt base"),
+            "sapphire ring" => return Some("High-demand Chance / Cold Res Ring base"),
+            _ => {}
+        }
+    }
+
+    // Crafting-base notes require endgame item level (>= 78).
+    if state.ilvl < 78 {
+        return None;
+    }
+
+    match base_low.as_str() {
         "dusk ring" | "dusk amulet" => Some("4P/2S asymmetric crafting base"),
         "gloam ring" | "gloam amulet" => Some("2P/4S asymmetric crafting base"),
         "penumbra ring" | "penumbra amulet" => Some("5P/1S asymmetric crafting base"),
         "tenebrous ring" | "tenebrous amulet" => Some("1P/5S asymmetric crafting base"),
         "breach ring" => Some("40% Max Quality Catalyst base"),
         "refined breach ring" => Some("45% Max Quality Catalyst base"),
-        "stellar amulet" => Some("High-demand Chance / All-Attributes base"),
-        "heavy belt" => Some("High-demand Chance / Strength Belt base"),
-        "sapphire ring" => Some("High-demand Chance / Cold Res Ring base"),
         "amethyst ring" => Some("Chaos Resistance implicit base"),
         "solar amulet" => Some("Spirit implicit Amulet base"),
         "biostatic ring" => Some("+1% All Max Resistance implicit base"),
-        "primordial wand" | "dueling wand" | "withered wand" | "attuned wand" => {
-            Some("Top caster Wand base")
-        }
+        "primordial wand" | "dueling wand" | "withered wand" | "attuned wand"
+        | "siphoning wand" => Some("Top caster Wand base"),
+        "dualstring bow" | "gemini bow" => Some("Additional-Arrow crafting Bow base"),
         _ => None,
     }
 }
 
 fn has_high_tier_jackpot_mod(state: &CraftItemState) -> bool {
+    let is_caster_staff = state.item_type == "Staff" && !is_warstaff_state(state);
+    let spell_dmg_threshold = if is_caster_staff { 105.0 } else { 47.0 };
+
     for m in &state.explicit_mods {
         if m.tier_rank == Some(1) {
             return true;
@@ -420,11 +495,16 @@ fn has_high_tier_jackpot_mod(state: &CraftItemState) -> bool {
             || low.contains("+5 to level of all")
             || low.contains("+4 to level of all")
             || low.contains("+3 to level of all spell")
+            || low.contains("+3 to level of all melee")
+            || low.contains("+3 to level of all minion")
+            || low.contains("+3 to level of all projectile")
             || low.contains("+3 to maximum ")
             || low.contains("loads 2 additional bolts")
             || low.contains("additional arrow")
+            || low.contains("surpassing chance to fire an additional projectile")
             || (low.contains("% increased physical damage") && first_number(&low).unwrap_or(0.0) >= 155.0)
-            || (low.contains("% more spell damage") && first_number(&low).unwrap_or(0.0) >= 47.0)
+            || ((low.contains("% more spell damage") || low.contains("% increased spell damage"))
+                && first_number(&low).unwrap_or(0.0) >= spell_dmg_threshold)
             || (low.contains("to maximum life") && first_number(&low).unwrap_or(0.0) >= 160.0)
             || (low.contains("to fire resistance") && first_number(&low).unwrap_or(0.0) >= 41.0)
             || (low.contains("to cold resistance") && first_number(&low).unwrap_or(0.0) >= 41.0)
@@ -467,4 +547,126 @@ fn compact_mod_highlight(stat: &str) -> String {
 fn dedup_preserve_order(v: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     v.retain(|x| seen.insert(x.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wand_staff_warstaff_sceptre_split_and_ilvl80_craft_base() {
+        // Wand iLv 80 -> CRAFT BASE! unlocking iLv 80 T1 Spell/Extra/Cast & iLv 75 +4 Ele Spell
+        let wand80 = evaluate_base_craft_hint_raw(
+            "Item Class: Wands\nRarity: Normal\nBone Wand\n--------\nItem Level: 80\n",
+            None,
+        );
+        assert!(wand80.worth_crafting);
+        assert_eq!(wand80.badge, "CRAFT BASE!");
+        assert!(wand80.unlocked_highlights.iter().any(|h| h.contains("T1 Spell")));
+        assert!(wand80.unlocked_highlights.iter().any(|h| h.contains("+4 Ele Spell")));
+        assert!(!wand80.unlocked_highlights.iter().any(|h| h.contains("+5 Skills")));
+
+        // Caster Staff iLv 80 -> +5 Ele Spell (iLv 78) + T1 Spell (iLv 80)
+        let staff80 = evaluate_base_craft_hint_raw(
+            "Item Class: Staves\nRarity: Normal\nGelid Staff\n--------\nItem Level: 80\n",
+            None,
+        );
+        assert!(staff80.worth_crafting);
+        assert_eq!(staff80.badge, "CRAFT BASE!");
+        assert!(staff80.unlocked_highlights.iter().any(|h| h.contains("+5 Ele Spell")));
+
+        // Warstaff / Quarterstaff (even with Item Class: Staves when base is Quarterstaff)
+        let qstaff82 = evaluate_base_craft_hint_raw(
+            "Item Class: Staves\nRarity: Normal\nSlicing Quarterstaff\n--------\nItem Level: 82\n",
+            None,
+        );
+        assert!(qstaff82.worth_crafting);
+        assert!(qstaff82.unlocked_highlights.iter().any(|h| h.contains("170–179% Phys")));
+        assert!(qstaff82.unlocked_highlights.iter().any(|h| h.contains("+5 Melee Skills")));
+
+        // Sceptre iLv 82 -> T1 Spirit/Presence & +4 Minion Skills
+        let sceptre82 = evaluate_base_craft_hint_raw(
+            "Item Class: Sceptres\nRarity: Normal\nOmen Sceptre\n--------\nItem Level: 82\n",
+            None,
+        );
+        assert!(sceptre82.worth_crafting);
+        assert!(sceptre82.unlocked_highlights.iter().any(|h| h.contains("T1 Spirit")));
+        assert!(sceptre82.unlocked_highlights.iter().any(|h| h.contains("+4 Minion")));
+
+        // Body Armour iLv 80 -> CRAFT BASE! (aligned with is_endgame_base!)
+        let body80 = evaluate_base_craft_hint_raw(
+            "Item Class: Body Armours\nRarity: Normal\nVile Robe\n--------\nItem Level: 80\n",
+            None,
+        );
+        assert!(body80.worth_crafting);
+        assert_eq!(body80.badge, "CRAFT BASE!");
+        assert!(body80.unlocked_highlights.iter().any(|h| h.contains("225–250 Life")));
+    }
+
+    #[test]
+    fn chance_bases_normal_only_and_craft_bases_ilvl_78_gate_and_corrupted_drop_tier_none() {
+        // Chance base on Normal -> flagged; on Rare -> NOT flagged as Chance base!
+        let normal_stellar = evaluate_base_craft_hint_raw(
+            "Item Class: Amulets\nRarity: Normal\nStellar Amulet\n--------\nItem Level: 40\n",
+            None,
+        );
+        assert!(normal_stellar.worth_crafting);
+        assert!(normal_stellar.unlocked_highlights.iter().any(|h| h.contains("Chance")));
+
+        let rare_stellar = evaluate_base_craft_hint_raw(
+            "Item Class: Amulets\nRarity: Rare\nDoom Torc\nStellar Amulet\n--------\nItem Level: 60\n--------\n+20 to maximum Life\n",
+            None,
+        );
+        assert!(!rare_stellar.worth_crafting);
+        assert!(rare_stellar.unlocked_highlights.is_empty());
+
+        // Low-iLvl crafting base (< 78) stays silent!
+        let low_wand = evaluate_base_craft_hint_raw(
+            "Item Class: Wands\nRarity: Normal\nAttuned Wand\n--------\nItem Level: 55\n",
+            None,
+        );
+        assert!(!low_wand.worth_crafting);
+        assert!(low_wand.badge.is_empty());
+
+        // Corrupted unidentified drop-tier item -> drop_tier_note MUST be None!
+        let corr_unid = evaluate_base_craft_hint_raw(
+            "Item Class: Wands\nRarity: Rare\nWithered Wand (Tier 5)\n--------\nItem Level: 81\n--------\nUnidentified\n--------\nCorrupted\n",
+            None,
+        );
+        assert!(corr_unid.drop_tier_note.is_none());
+    }
+
+    #[test]
+    fn jackpot_mods_surpassing_proj_amulet_skills_and_staff_vs_wand_spell_dmg() {
+        let bow = evaluate_base_craft_hint_raw(
+            "Item Class: Bows\nRarity: Magic\nGemini Bow\n--------\nItem Level: 82\n--------\nBow Attacks have +180% Surpassing chance to fire an additional Projectile\n",
+            None,
+        );
+        assert_eq!(bow.badge, "MAGIC CANVAS");
+
+        let amu = evaluate_base_craft_hint_raw(
+            "Item Class: Amulets\nRarity: Magic\nSolar Amulet\n--------\nItem Level: 80\n--------\n+3 to Level of all Projectile Skills\n",
+            None,
+        );
+        assert_eq!(amu.badge, "MAGIC CANVAS");
+
+        // 75% spell damage on Staff is NOT jackpot (< 105%), whereas 120% IS jackpot; 50% on Wand IS jackpot (>= 47%).
+        let weak_staff = CraftItemState::parse(
+            "Item Class: Staves\nRarity: Magic\nGelid Staff\n--------\nItem Level: 80\n--------\n75% more Spell Damage\n",
+            None,
+        );
+        assert!(!has_high_tier_jackpot_mod(&weak_staff));
+
+        let strong_staff = CraftItemState::parse(
+            "Item Class: Staves\nRarity: Magic\nGelid Staff\n--------\nItem Level: 80\n--------\n110% increased Spell Damage\n",
+            None,
+        );
+        assert!(has_high_tier_jackpot_mod(&strong_staff));
+
+        let strong_wand = CraftItemState::parse(
+            "Item Class: Wands\nRarity: Magic\nAttuned Wand\n--------\nItem Level: 80\n--------\n50% more Spell Damage\n",
+            None,
+        );
+        assert!(has_high_tier_jackpot_mod(&strong_wand));
+    }
 }

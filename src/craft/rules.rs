@@ -5,10 +5,32 @@
 //! NOTE: `Orb of Scouring` does NOT exist in PoE 2 and is intentionally absent here.
 //! Starting over always uses `CraftAction::RestartFreshBase`.
 
-use crate::craft::data::{AffixSlot, CraftMod, EssenceTier};
+use crate::craft::data::{
+    AffixSlot, CraftEssence, CraftMod, CraftPool, EssenceResolver, EssenceTier, ModPoolKind,
+    ResolvedEssenceOutcome,
+};
 use crate::craft::item_state::{CraftItemState, ItemRarity};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+#[inline]
+fn clamp_prob(p: f64) -> f64 {
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn is_flask_or_charm(state: &CraftItemState) -> bool {
+    state.item_type.eq_ignore_ascii_case("Flask") || state.item_type.eq_ignore_ascii_case("Charm")
+}
+
+#[inline]
+fn is_jewel(state: &CraftItemState) -> bool {
+    state.item_type.eq_ignore_ascii_case("Jewel")
+}
 
 /// Global crafting rule flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +333,157 @@ pub fn alchemy_affix_splits(max_p: u8, max_s: u8) -> Vec<(u8, u8)> {
     splits
 }
 
+/// Collects existing explicit `mod_tags` on `state` relevant for legacy Homogenising omens
+/// (excluding meta-tags like `unveiled_mod`, `default`, and Abyssal lord faction tags).
+pub fn collect_item_homogenising_tags(state: &CraftItemState) -> HashSet<&str> {
+    state
+        .explicit_mods
+        .iter()
+        .flat_map(|m| m.mod_tags.iter().map(String::as_str))
+        .filter(|t| {
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("unveiled_mod")
+                && !t.eq_ignore_ascii_case("amanamu_mod")
+                && !t.eq_ignore_ascii_case("ulaman_mod")
+                && !t.eq_ignore_ascii_case("kurgal_mod")
+                && !t.eq_ignore_ascii_case("default")
+        })
+        .collect()
+}
+
+/// Filters `candidates` for legacy `Omen of Homogenising Exaltation` / `Homogenising Coronation`,
+/// keeping mods that share at least one tag in `existing_mod_tags`, and falling back to the
+/// full `candidates` slice when the intersection is empty.
+pub fn filter_homogenising_pool<'a>(
+    candidates: &[&'a CraftMod],
+    existing_mod_tags: &HashSet<&str>,
+) -> Vec<&'a CraftMod> {
+    if existing_mod_tags.is_empty() {
+        return candidates.to_vec();
+    }
+    let matched: Vec<&'a CraftMod> = candidates
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.mod_tags.iter().any(|t| {
+                let ts = t.as_str();
+                existing_mod_tags.contains(ts)
+                    || existing_mod_tags.iter().any(|et| et.eq_ignore_ascii_case(ts))
+            })
+        })
+        .collect();
+    if matched.is_empty() {
+        candidates.to_vec()
+    } else {
+        matched
+    }
+}
+
+/// Returns `true` if veiled/desecrated modifier `m` belongs to `lord`'s Abyssal faction
+/// (`Amanamu` / `Ulaman` / `Kurgal`), checking `mod_tags` and falling back to `m.id`
+/// (`"Amanamu"` / `"Ulaman"` / `"Kurgal"`). Never uses `is_mod_eligible_ordered` because
+/// PoB 2's `weightKey` order places `default = 0` before the lord faction tag!
+pub fn mod_matches_abyssal_lord(m: &CraftMod, lord: AbyssalLordOmen) -> bool {
+    if m.pool != ModPoolKind::Veiled {
+        return false;
+    }
+    let req_tag = lord.required_tag();
+    if m.mod_tags.iter().any(|t| t.eq_ignore_ascii_case(req_tag)) {
+        return true;
+    }
+    // If mod_tags explicitly names a DIFFERENT lord, trust mod_tags over id fallback.
+    let has_other_lord_tag = m.mod_tags.iter().any(|t| {
+        t.eq_ignore_ascii_case("amanamu_mod")
+            || t.eq_ignore_ascii_case("ulaman_mod")
+            || t.eq_ignore_ascii_case("kurgal_mod")
+    });
+    if has_other_lord_tag {
+        return false;
+    }
+    let id_needle = match lord {
+        AbyssalLordOmen::Liege => "amanamu",
+        AbyssalLordOmen::Sovereign => "ulaman",
+        AbyssalLordOmen::Blackblooded => "kurgal",
+    };
+    m.id.to_ascii_lowercase().contains(id_needle)
+}
+
+/// Returns `true` if every candidate modifier produced by `outcome` collides with an
+/// existing explicit mod group on `state`.
+pub fn essence_has_group_collision(
+    state: &CraftItemState,
+    outcome: &ResolvedEssenceOutcome,
+    pool: &CraftPool,
+) -> bool {
+    let existing: HashSet<&str> = state
+        .explicit_mods
+        .iter()
+        .filter(|m| !m.group.is_empty())
+        .map(|m| m.group.as_str())
+        .collect();
+    if existing.is_empty() {
+        return false;
+    }
+    match outcome {
+        ResolvedEssenceOutcome::GuaranteedMod(mid) => pool
+            .find_mod(mid)
+            .is_some_and(|cm| !cm.group.is_empty() && existing.contains(cm.group.as_str())),
+        ResolvedEssenceOutcome::AttributeChoice(mids) => {
+            !mids.is_empty()
+                && mids.iter().all(|mid| {
+                    pool.find_mod(mid).is_some_and(|cm| {
+                        !cm.group.is_empty() && existing.contains(cm.group.as_str())
+                    })
+                })
+        }
+        ResolvedEssenceOutcome::MarkOfTheAbyssalLord => false,
+    }
+}
+
+/// Pool-aware Essence legality check combining `validate_action` with `EssenceResolver`
+/// mod-group collision detection.
+pub fn validate_essence_with_pool(
+    state: &CraftItemState,
+    essence: &CraftEssence,
+    omens: EssenceOmens,
+    pool: &CraftPool,
+    config: RulesConfig,
+) -> ActionLegality {
+    let Some(base) = pool.find_base(&state.base_name) else {
+        return ActionLegality::illegal("Unknown item base for Essence resolution");
+    };
+    let Some(outcome) = EssenceResolver::resolve_with_pool(essence, base, pool) else {
+        return ActionLegality::illegal("This Essence does not apply to this item base");
+    };
+    if essence_has_group_collision(state, &outcome, pool) {
+        return ActionLegality::illegal(
+            "Item already has a modifier from this Essence's mod group",
+        );
+    }
+    let target_slot = match &outcome {
+        ResolvedEssenceOutcome::GuaranteedMod(mid) => pool
+            .find_mod(mid)
+            .map(CraftMod::slot)
+            .unwrap_or(AffixSlot::Unknown),
+        ResolvedEssenceOutcome::AttributeChoice(mids) => mids
+            .first()
+            .and_then(|mid| pool.find_mod(mid))
+            .map(CraftMod::slot)
+            .unwrap_or(AffixSlot::Suffix),
+        ResolvedEssenceOutcome::MarkOfTheAbyssalLord => AffixSlot::Unknown,
+    };
+    validate_action(
+        state,
+        &CraftAction::Essence {
+            tier: essence.tier_enum(),
+            essence_name: essence.name.clone(),
+            target_slot,
+            omens,
+        },
+        config,
+    )
+}
+
 /// Validates whether `action` is legal on `state` under exact PoE 2 1.0 rules.
 pub fn validate_action(
     state: &CraftItemState,
@@ -366,6 +539,9 @@ pub fn validate_action(
         }
 
         CraftAction::Alchemy => {
+            if is_flask_or_charm(state) {
+                return ActionLegality::illegal("Orb of Alchemy cannot be used on Flasks or Charms");
+            }
             if state.rarity != ItemRarity::Normal {
                 return ActionLegality::illegal("Orb of Alchemy only works on Normal items");
             }
@@ -376,6 +552,9 @@ pub fn validate_action(
         }
 
         CraftAction::Regal { orb, omens } => {
+            if is_flask_or_charm(state) {
+                return ActionLegality::illegal("Regal Orb cannot be used on Flasks or Charms");
+            }
             if !matches!(
                 orb,
                 CurrencyOrb::Regal | CurrencyOrb::GreaterRegal | CurrencyOrb::PerfectRegal
@@ -384,6 +563,11 @@ pub fn validate_action(
             }
             if state.rarity != ItemRarity::Magic {
                 return ActionLegality::illegal("Regal Orb only works on Magic items");
+            }
+            if state.rare_open_prefixes() == 0 && state.rare_open_suffixes() == 0 {
+                return ActionLegality::illegal(
+                    "No open Rare affix slots available after upgrading from Magic",
+                );
             }
             if omens.legacy_homogenising_coronation && !config.allow_legacy_standard_omens {
                 return ActionLegality::illegal(
@@ -461,9 +645,20 @@ pub fn validate_action(
                 return ActionLegality::illegal("No removable non-fractured modifier on the targeted side");
             }
             if omens.whittling && state.has_unrevealed_desecrated() {
-                return ActionLegality::ok_with_note(
-                    "Warning: Unrevealed Desecrated mod causes Whittling UI desync — reveal it first!",
+                return ActionLegality::illegal(
+                    "Unrevealed Desecrated mod causes Whittling UI desync — reveal it at the Well of Souls before Whittling",
                 );
+            }
+            if omens.whittling {
+                let assess = match omens.erasure {
+                    Some(side) => state.whittling_with_erasure_target(side.target_slot()),
+                    None => state.whittling_target(),
+                };
+                if assess.is_ambiguous {
+                    return ActionLegality::ok_with_note(
+                        "Ambiguous Whittling target — press Alt+Ctrl+C to verify exact mod levels",
+                    );
+                }
             }
             ActionLegality::ok()
         }
@@ -512,6 +707,9 @@ pub fn validate_action(
             omens,
             ..
         } => {
+            if is_flask_or_charm(state) {
+                return ActionLegality::illegal("Essences cannot be used on Flasks or Charms");
+            }
             if tier.is_magic_only() {
                 if state.rarity != ItemRarity::Magic {
                     return ActionLegality::illegal(
@@ -521,6 +719,16 @@ pub fn validate_action(
                 if omens.crystallisation.is_some() {
                     return ActionLegality::illegal(
                         "Sinistral/Dextral Crystallisation only works with Perfect or Corrupted Essences on Rare items",
+                    );
+                }
+                let has_rare_room = match target_slot {
+                    AffixSlot::Prefix => state.rare_open_prefixes() > 0,
+                    AffixSlot::Suffix => state.rare_open_suffixes() > 0,
+                    _ => state.rare_open_prefixes() > 0 || state.rare_open_suffixes() > 0,
+                };
+                if !has_rare_room {
+                    return ActionLegality::illegal(
+                        "No open Rare affix slot on the target side for this Essence",
                     );
                 }
                 return ActionLegality::ok();
@@ -561,6 +769,11 @@ pub fn validate_action(
         }
 
         CraftAction::DesecrateApply { bone, omens } => {
+            if is_flask_or_charm(state) || is_jewel(state) {
+                return ActionLegality::illegal(
+                    "Abyssal Bones cannot be used on Flasks, Charms, or Jewels",
+                );
+            }
             if state.rarity != ItemRarity::Rare {
                 return ActionLegality::illegal("Abyssal Bones require a Rare item");
             }
@@ -665,10 +878,13 @@ pub fn chaos_removal_distribution(
             Some(side) => state.whittling_with_erasure_target(side),
             None => state.whittling_target(),
         };
-        if assess.target_indices.is_empty() {
+        if assess.blocked_by_unrevealed_desecrated
+            || assess.is_ambiguous
+            || assess.target_indices.is_empty()
+        {
             return Vec::new();
         }
-        let p = 1.0 / (assess.target_indices.len() as f64);
+        let p = clamp_prob(1.0 / (assess.target_indices.len() as f64));
         return assess
             .target_indices
             .into_iter()
@@ -805,6 +1021,21 @@ pub fn evaluate_fracturing_orb(state: &CraftItemState) -> FractureOutcome {
             summary: "Already Fractured".to_string(),
         };
     }
+    if state.hybrid_ambiguous && total <= 5 {
+        return FractureOutcome {
+            eligible: false,
+            ineligible_reason: Some(
+                "Merged hybrid mod detected on plain Ctrl+C — press Alt+Ctrl+C to confirm exact mod count and Fracture odds"
+                    .to_string(),
+            ),
+            total_explicit_mods: total,
+            fracturable_mod_indices: Vec::new(),
+            per_mod_probability: 0.0,
+            uses_unrevealed_desecrated_trick: false,
+            summary: "Ambiguous mod count (merged hybrid) — press Alt+Ctrl+C to confirm Fracture odds"
+                .to_string(),
+        };
+    }
     if total < 4 {
         return FractureOutcome {
             eligible: false,
@@ -872,21 +1103,29 @@ pub fn unveil_3_without_replacement_prob(
     }
     let mut is_target = vec![false; n];
     for &idx in target_indices {
-        if idx < n && group_weights[idx] > 0.0 {
+        if idx < n && group_weights[idx].is_finite() && group_weights[idx] > 0.0 {
             is_target[idx] = true;
         }
     }
-    let total_w: f64 = group_weights.iter().copied().filter(|&w| w > 0.0).sum();
-    if total_w <= 0.0 {
+    let total_w: f64 = group_weights
+        .iter()
+        .copied()
+        .filter(|&w| w.is_finite() && w > 0.0)
+        .sum();
+    if !total_w.is_finite() || total_w <= 0.0 {
         return 0.0;
     }
     let non_targets: Vec<f64> = group_weights
         .iter()
         .enumerate()
-        .filter(|&(i, &w)| !is_target[i] && w > 0.0)
+        .filter(|&(i, &w)| !is_target[i] && w.is_finite() && w > 0.0)
         .map(|(_, &w)| w)
         .collect();
-    let draws = 3usize.min(group_weights.iter().filter(|&&w| w > 0.0).count());
+    let positive_count = group_weights
+        .iter()
+        .filter(|&&w| w.is_finite() && w > 0.0)
+        .count();
+    let draws = 3usize.min(positive_count);
     if non_targets.len() < draws {
         // Pigeonhole principle: impossible to draw `draws` distinct non-targets -> hit prob = 1!
         return 1.0;
@@ -940,7 +1179,7 @@ pub fn unveil_3_without_replacement_prob(
         }
     };
 
-    (1.0 - miss_prob).clamp(0.0, 1.0)
+    clamp_prob(1.0 - miss_prob)
 }
 
 /// Exact single-target unveil probability with **`Omen of Abyssal Echoes`**.
@@ -953,8 +1192,8 @@ pub fn unveil_3_without_replacement_prob(
 ///
 /// (Explicitly NOT 6-without-replacement!)
 pub fn abyssal_echoes_single_target_prob(p3: f64) -> f64 {
-    let p = p3.clamp(0.0, 1.0);
-    1.0 - (1.0 - p) * (1.0 - p)
+    let p = clamp_prob(p3);
+    clamp_prob(1.0 - (1.0 - p) * (1.0 - p))
 }
 
 /// Optimal stopping analysis for multi-tier unveil utilities with `Omen of Abyssal Echoes`.
@@ -978,7 +1217,11 @@ pub fn abyssal_echoes_optimal_stopping(
 ) -> EchoesOptimalStopping {
     let n = group_weights.len().min(group_utilities.len());
     let valid: Vec<(f64, f64)> = (0..n)
-        .filter(|&i| group_weights[i] > 0.0)
+        .filter(|&i| {
+            group_weights[i].is_finite()
+                && group_weights[i] > 0.0
+                && group_utilities[i].is_finite()
+        })
         .map(|i| (group_weights[i], group_utilities[i]))
         .collect();
     let m = valid.len();
@@ -992,6 +1235,14 @@ pub fn abyssal_echoes_optimal_stopping(
     }
 
     let total_w: f64 = valid.iter().map(|(w, _)| *w).sum();
+    if !total_w.is_finite() || total_w <= 0.0 {
+        return EchoesOptimalStopping {
+            ev_without_echoes: 0.0,
+            ev_with_echoes: 0.0,
+            keep_threshold: 0.0,
+            reroll_prob: 0.0,
+        };
+    }
     let draws = 3usize.min(m);
 
     // Collect exact distribution of M = max(U_1..draws) via exact CDF:
@@ -1030,10 +1281,10 @@ pub fn abyssal_echoes_optimal_stopping(
     }
 
     EchoesOptimalStopping {
-        ev_without_echoes: ev_without,
-        ev_with_echoes: ev_with,
-        keep_threshold,
-        reroll_prob,
+        ev_without_echoes: if ev_without.is_finite() { ev_without } else { 0.0 },
+        ev_with_echoes: if ev_with.is_finite() { ev_with } else { 0.0 },
+        keep_threshold: if keep_threshold.is_finite() { keep_threshold } else { 0.0 },
+        reroll_prob: clamp_prob(reroll_prob),
     }
 }
 
@@ -1043,12 +1294,12 @@ fn prob_all_in_subset(subset_weights: &[f64], total_w: f64, draws: usize) -> f64
     if draws == 0 {
         return 1.0;
     }
-    if k < draws || total_w <= 0.0 {
+    if k < draws || !total_w.is_finite() || total_w <= 0.0 {
         return 0.0;
     }
     let sub_sum: f64 = subset_weights.iter().sum();
     match draws {
-        1 => (sub_sum / total_w).clamp(0.0, 1.0),
+        1 => clamp_prob(sub_sum / total_w),
         2 => {
             let mut acc = 0.0;
             for &wi in subset_weights {
@@ -1057,7 +1308,7 @@ fn prob_all_in_subset(subset_weights: &[f64], total_w: f64, draws: usize) -> f64
                     acc += (wi / total_w) * ((sub_sum - wi) / rem1);
                 }
             }
-            acc.clamp(0.0, 1.0)
+            clamp_prob(acc)
         }
         _ => {
             // O(k^2) exact formula instead of O(k^3) by pre-summing the 3rd draw `(sub_sum - wi - wj)`!
@@ -1079,7 +1330,223 @@ fn prob_all_in_subset(subset_weights: &[f64], total_w: f64, draws: usize) -> f64
                     acc += p1 * (wj / rem1) * ((sub_sum - wi - wj) / rem2);
                 }
             }
-            acc.clamp(0.0, 1.0)
+            clamp_prob(acc)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::craft::data::{CraftBase, CraftPoolExport};
+
+    fn mk_veiled_mod(id: &str, mod_tags: &[&str], wkeys: &[&str], wvals: &[u32]) -> CraftMod {
+        CraftMod {
+            id: id.into(),
+            pool: ModPoolKind::Veiled,
+            affix: "Prefix".into(),
+            name: "Abyss".into(),
+            group: id.into(),
+            level: 65,
+            stats: vec![format!("Stat {id}")],
+            weight_keys: wkeys.iter().map(|s| s.to_string()).collect(),
+            weight_vals: wvals.to_vec(),
+            mod_tags: mod_tags.iter().map(|s| s.to_string()).collect(),
+            added_tags: vec![],
+            trade_hashes: vec![],
+        }
+    }
+
+    #[test]
+    fn fracture_guard_requires_alt_ctrl_c_on_hybrid_ambiguous_item() {
+        let plain = "\
+Item Class: Two Hand Maces
+Rarity: Rare
+Skull Crusher
+Cultist Greathammer
+--------
+Item Level: 82
+--------
+208% increased Physical Damage
++55 to Accuracy Rating
++26 to Strength
++44% to Fire Resistance
+";
+        let st = CraftItemState::parse(plain, None);
+        assert!(st.hybrid_ambiguous);
+        let frac = evaluate_fracturing_orb(&st);
+        assert!(!frac.eligible);
+        assert!(frac.ineligible_reason.as_deref().unwrap().contains("Alt+Ctrl+C"));
+        assert!(!validate_action(&st, &CraftAction::Fracture, RulesConfig::default()).legal);
+    }
+
+    #[test]
+    fn whittling_unrevealed_illegal_and_ambiguous_returns_empty_distribution() {
+        let unrev = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nBand\nRuby Ring\n--------\nItem Level: 82\n--------\n+90 to maximum Life\nDesecrated Suffix\n",
+            None,
+        );
+        let act = CraftAction::Chaos {
+            orb: CurrencyOrb::Chaos,
+            omens: ChaosOmens { whittling: true, erasure: None },
+        };
+        assert!(!validate_action(&unrev, &act, RulesConfig::default()).legal);
+        assert!(chaos_removal_distribution(&unrev, ChaosOmens { whittling: true, erasure: None }).is_empty());
+
+        // Partial-iLvl item (one mod known iLv 40, one mod unknown iLv None) MUST NOT claim p=1.0!
+        let mut partial = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nBand\nRuby Ring\n--------\nItem Level: 82\n--------\n+90 to maximum Life\n+42% to Fire Resistance\n",
+            None,
+        );
+        partial.explicit_mods[0].tier_ilvl = Some(40);
+        partial.explicit_mods[1].tier_ilvl = None;
+        let assess = partial.whittling_target();
+        assert!(assess.is_ambiguous);
+        assert!(assess.summary.contains("Ambiguous"));
+        assert!(chaos_removal_distribution(&partial, ChaosOmens { whittling: true, erasure: None }).is_empty());
+    }
+
+    #[test]
+    fn flask_charm_jewel_guards_and_rare_caps_for_regal_and_essence() {
+        let flask = CraftItemState::parse(
+            "Item Class: Life Flasks\nRarity: Normal\nUltimate Life Flask\n--------\nItem Level: 80\n",
+            None,
+        );
+        let magic_charm = CraftItemState::parse(
+            "Item Class: Charms\nRarity: Magic\nThawing Charm\n--------\nItem Level: 80\n--------\n20% increased Duration\n",
+            None,
+        );
+        let rare_jewel = CraftItemState::parse(
+            "Item Class: Jewels\nRarity: Rare\nEye\nRuby\n--------\nItem Level: 80\n--------\n+10% increased Armour\n",
+            None,
+        );
+        let cfg = RulesConfig::default();
+        assert!(!validate_action(&flask, &CraftAction::Alchemy, cfg).legal);
+        assert!(!validate_action(&magic_charm, &CraftAction::Regal { orb: CurrencyOrb::Regal, omens: RegalOmens::default() }, cfg).legal);
+        assert!(!validate_action(&magic_charm, &CraftAction::Essence {
+            tier: EssenceTier::Greater,
+            essence_name: "Greater Essence of the Body".into(),
+            target_slot: AffixSlot::Prefix,
+            omens: EssenceOmens::default(),
+        }, cfg).legal);
+        assert!(!validate_action(&rare_jewel, &CraftAction::DesecrateApply {
+            bone: AbyssalBoneTier::Preserved,
+            omens: DesecrateApplyOmens::default(),
+        }, cfg).legal);
+
+        // Magic Tenebrous Ring (rare_max = 1P/5S) with 1 Prefix -> Prefix Essence MUST be illegal, Suffix Essence legal!
+        let magic_tenebrous = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Magic\nTenebrous Ring\n--------\nItem Level: 82\n--------\n-2 Prefix Modifiers allowed (implicit)\n+2 Suffix Modifiers allowed (implicit)\n--------\n+90 to maximum Life\n",
+            None,
+        );
+        assert_eq!((magic_tenebrous.rare_max_prefixes, magic_tenebrous.rare_max_suffixes), (1, 5));
+        assert!(!validate_action(&magic_tenebrous, &CraftAction::Essence {
+            tier: EssenceTier::Greater,
+            essence_name: "Greater Essence of the Body".into(),
+            target_slot: AffixSlot::Prefix,
+            omens: EssenceOmens::default(),
+        }, cfg).legal);
+        assert!(validate_action(&magic_tenebrous, &CraftAction::Essence {
+            tier: EssenceTier::Greater,
+            essence_name: "Greater Essence of the Infinite".into(),
+            target_slot: AffixSlot::Suffix,
+            omens: EssenceOmens::default(),
+        }, cfg).legal);
+
+        // Group collision check via validate_essence_with_pool
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Ruby Ring".into(),
+            item_type: "Ring".into(),
+            tags: vec!["ring".into(), "default".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.mods.push(CraftMod {
+            id: "IncreasedLife7".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Rotund".into(),
+            group: "IncreasedLife".into(),
+            level: 46,
+            stats: vec!["+(100-119) to maximum Life".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec!["life".into()],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        let pool = CraftPool::from_export(export);
+        let magic_with_life = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Magic\nRotund Ruby Ring\n--------\nItem Level: 82\n--------\n+110 to maximum Life\n",
+            Some(&pool),
+        );
+        let ess = CraftEssence {
+            id: "Metadata/Items/Currency/CurrencyGreaterEssenceLife".into(),
+            name: "Greater Essence of the Body".into(),
+            tier: "Greater".into(),
+            mods: HashMap::new(),
+            ..Default::default()
+        };
+        assert!(!validate_essence_with_pool(&magic_with_life, &ess, EssenceOmens::default(), &pool, cfg).legal);
+    }
+
+    #[test]
+    fn homogenising_and_abyssal_lord_helpers_and_nan_inf_safety() {
+        let m_life = CraftMod {
+            id: "Life1".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Hale".into(),
+            group: "IncreasedLife".into(),
+            level: 1,
+            stats: vec!["+10 to maximum Life".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec!["life".into()],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        };
+        let m_fire = CraftMod {
+            id: "Fire1".into(),
+            pool: ModPoolKind::Item,
+            affix: "Suffix".into(),
+            name: "of Whelpling".into(),
+            group: "FireResistance".into(),
+            level: 1,
+            stats: vec!["+10% to Fire Resistance".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec!["elemental".into(), "fire".into()],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        };
+        let cands = vec![&m_life, &m_fire];
+        let life_tags: HashSet<&str> = ["life"].into_iter().collect();
+        let filtered = filter_homogenising_pool(&cands, &life_tags);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "Life1");
+
+        // Zero-match fallback returns full pool!
+        let chaos_tags: HashSet<&str> = ["chaos"].into_iter().collect();
+        assert_eq!(filter_homogenising_pool(&cands, &chaos_tags).len(), 2);
+
+        // AbyssalLordOmen checks mod_tags & id fallback (ignoring weightKey default=0 order!)
+        let v_tag = mk_veiled_mod("AbyssModX", &["unveiled_mod", "ulaman_mod"], &["default"], &[0]);
+        let v_id = mk_veiled_mod("AbyssMod1HSwordAmanamuPrefix", &["damage"], &["sword", "default", "amanamu_mod"], &[1, 0, 1]);
+        let v_override = mk_veiled_mod("AbyssModTalismanUlamanSuffix", &["unveiled_mod", "kurgal_mod"], &["talisman", "default", "amanamu_mod"], &[1, 0, 1]);
+        assert!(mod_matches_abyssal_lord(&v_tag, AbyssalLordOmen::Sovereign));
+        assert!(!mod_matches_abyssal_lord(&v_tag, AbyssalLordOmen::Liege));
+        assert!(mod_matches_abyssal_lord(&v_id, AbyssalLordOmen::Liege));
+        assert!(mod_matches_abyssal_lord(&v_override, AbyssalLordOmen::Blackblooded));
+        assert!(!mod_matches_abyssal_lord(&v_override, AbyssalLordOmen::Sovereign));
+
+        // NaN / Inf safety
+        assert_eq!(unveil_3_without_replacement_prob(&[f64::NAN, f64::INFINITY, 1.0], &[2]), 1.0);
+        assert_eq!(unveil_3_without_replacement_prob(&[f64::NAN, f64::INFINITY], &[0]), 0.0);
+        assert_eq!(abyssal_echoes_single_target_prob(f64::NAN), 0.0);
+        let opt = abyssal_echoes_optimal_stopping(&[f64::NAN, 1.0, f64::INFINITY], &[10.0, 5.0, f64::NAN]);
+        assert!((opt.ev_without_echoes - 5.0).abs() < 1e-9);
     }
 }

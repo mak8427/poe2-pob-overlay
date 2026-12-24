@@ -3857,6 +3857,7 @@ function A.getOrBuildTemplateEnv(calcs, ws)
 	end
 	captureSharedEnvAccelMeta(e)
 	local safe = (e.weaponSetEnvs == nil)
+		and (not isBaseDBMutable(cp, ce))
 		and (not e._bridgeHasSocketOrGroupMods)
 		and (not e._bridgeHollowPalm)
 		and (not (e._bridgeExtraJewelFuncs and #e._bridgeExtraJewelFuncs > 0))
@@ -4132,7 +4133,7 @@ function Craft.extractAnointNotable(eqItem)
 		for _, ml in ipairs(list) do
 			local line = type(ml) == "table" and ml.line or (type(ml) == "string" and ml or nil)
 			if type(line) == "string" then
-				local cleaned = line:gsub("%b{}", ""):gsub("%s*%(%a+%)%s*$", "")
+				local cleaned = line:gsub("%b{}", ""):gsub("%s*%(%a+%)%s*$", ""):gsub("^%s+", ""):gsub("%s+$", "")
 				local notable = cleaned:match("^[Aa][Ll][Ll][Oo][Cc][Aa][Tt][Ee][Ss]%s+(.+)$")
 				if notable then
 					notable = notable:gsub("^%s+", ""):gsub("%s+$", "")
@@ -4157,7 +4158,7 @@ function Craft.extractAnointNotable(eqItem)
 				or low:find("{implicit}", 1, true) ~= nil
 				or low:find("(implicit)", 1, true) ~= nil
 			if isEnchantOrImplicit then
-				local cleaned = line:gsub("%b{}", ""):gsub("%s*%(%a+%)%s*$", "")
+				local cleaned = line:gsub("%b{}", ""):gsub("%s*%(%a+%)%s*$", ""):gsub("^%s+", ""):gsub("%s+$", "")
 				local notable = cleaned:match("^[Aa][Ll][Ll][Oo][Cc][Aa][Tt][Ee][Ss]%s+(.+)$")
 				if notable then
 					notable = notable:gsub("^%s+", ""):gsub("%s+$", "")
@@ -4431,15 +4432,19 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		-- CalcPerform.lua writes Str/Dex/IntRequirementsOn<Slot> BEFORE checking
 		-- IgnoreAttributeRequirements and StrengthSatisfiesMeleeWeaponsAndSkills (Jarngreipr).
 		-- Mirror those flags here so builds never receive false CAN'T EQUIP / BLOCKED verdicts.
+		local ignoreAttrReqs = false
+		local strSatisfiesReqs = false
 		local reqModDB = (slotEnv and slotEnv.player and slotEnv.player.modDB)
 			or (slotEnv and slotEnv.modDB)
 			or (build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.modDB)
 		if reqModDB then
 			if reqModDB:Flag(nil, "IgnoreAttributeRequirements") then
 				slotReqStr, slotReqDex, slotReqInt = 0, 0, 0
+				ignoreAttrReqs = true
 			elseif reqModDB:Flag(nil, "StrengthSatisfiesMeleeWeaponsAndSkills") then
 				local wti = item.base and item.base.weapon and data and data.weaponTypeInfo and data.weaponTypeInfo[item.base.type]
 				if wti and wti.melee then
+					strSatisfiesReqs = true
 					local playerStr = (newOut and isFiniteNumber(newOut.Str)) and newOut.Str or 0
 					if slotReqDex > 0 and playerStr >= slotReqDex then
 						slotReqStr = math.max(slotReqStr, slotReqDex)
@@ -4451,6 +4456,9 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 					end
 				end
 			end
+		end
+		if ignoreAttrReqs then
+			newStats.IgnoreAttributeRequirements = 1
 		end
 		if #comparisons == 0 then
 			topReqStr, topReqDex, topReqInt = slotReqStr, slotReqDex, slotReqInt
@@ -4588,6 +4596,12 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		}
 		if simNode then
 			compEntry.simulatedSocket = true
+		end
+		if ignoreAttrReqs then
+			compEntry.ignoreAttrReqs = true
+		end
+		if strSatisfiesReqs then
+			compEntry.strSatisfiesReqs = true
 		end
 		if copiedAnoint then
 			compEntry.copiedAnoint = copiedAnoint
@@ -5887,7 +5901,14 @@ B.computeStatSensitivities = function()
 		{ "es", "+200 Energy Shield", "+200 Energy Shield", { modLib.createMod("EnergyShield", "BASE", 200, "Probe") }, false, true },
 		{ "armour", "+500 Armour", "+500 Armour", { modLib.createMod("Armour", "BASE", 500, "Probe") }, false, true },
 		{ "evasion", "+500 Evasion", "+500 Evasion", { modLib.createMod("Evasion", "BASE", 500, "Probe") }, false, true },
-		{ "armour_ele", "+20% Armour to Ele", "+20% Armour applies to Ele", { modLib.createMod("ArmourAppliesToElementalDamageTaken", "BASE", 20, "Probe") }, false, hasArmour },
+		-- Emit PoB 2's per-element ArmourAppliesTo*DamageTaken mods matching ModParser.lua
+		-- (do not sum ArmourAppliesToElementalDamageTaken alongside them, as CalcDefence.lua
+		-- adds both and would double-count +20% into +40%).
+		{ "armour_ele", "+20% Armour to Ele", "+20% Armour applies to Ele", {
+			modLib.createMod("ArmourAppliesToFireDamageTaken", "BASE", 20, "Probe"),
+			modLib.createMod("ArmourAppliesToColdDamageTaken", "BASE", 20, "Probe"),
+			modLib.createMod("ArmourAppliesToLightningDamageTaken", "BASE", 20, "Probe"),
+		}, false, hasArmour },
 		{ "spirit", "+30 Spirit", "+30 Spirit", { modLib.createMod("Spirit", "BASE", 30, "Probe") }, true, hasSpiritScaling },
 		{ "ele_res", "+25% Ele Res", "+25% Ele Res", { modLib.createMod("ElementalResist", "BASE", 25, "Probe") }, false, not allEleCapped },
 		{ "chaos_res", "+20% Chaos Res", "+20% Chaos Res", { modLib.createMod("ChaosResist", "BASE", 20, "Probe") }, false, not chaosCappedOrCI },
@@ -6076,9 +6097,21 @@ methods.get_build_snapshot = function(params)
 			end
 		end
 	end
+	local grantedNotables = json.array({ })
+	local seenGrantedNotables = { }
+	local function addGrantedNotable(name)
+		if type(name) == "string" and name ~= "" then
+			local low = name:lower()
+			if not seenGrantedNotables[low] then
+				seenGrantedNotables[low] = true
+				grantedNotables[#grantedNotables + 1] = name
+			end
+		end
+	end
 	local tree = build.spec and build.spec.tree
-	if build.spec and build.spec.allocNodes then
-		for nid, _ in pairs(build.spec.allocNodes) do
+	local specAlloc = build.spec and build.spec.allocNodes
+	if specAlloc then
+		for nid, _ in pairs(specAlloc) do
 			if type(nid) == "number" then
 				allocIds[#allocIds + 1] = nid
 				local n = tree and tree.nodes and tree.nodes[nid]
@@ -6092,9 +6125,35 @@ methods.get_build_snapshot = function(params)
 			end
 		end
 	end
-	-- Include item/jewel-granted Keystones & Ascendancy Notables from mainEnv
+	-- True passive points spent net of ClassStart/AscendClassStart/Ascendancy/shared weapon-set points
+	local passivePointsUsed = nil
+	if build.spec and type(build.spec.CountAllocNodes) == "function" then
+		local okCnt, ptsUsed, _, _, _, ws1, ws2, ws3 = pcall(build.spec.CountAllocNodes, build.spec)
+		if okCnt and type(ptsUsed) == "number" then
+			local w1, w2, w3 = tonumber(ws1) or 0, tonumber(ws2) or 0, tonumber(ws3) or 0
+			local shared = (w1 + w2 + w3) - math.max(w1, w2, w3)
+			passivePointsUsed = math.max(0, ptsUsed - shared)
+		end
+	end
+	-- Include item/jewel-granted Keystones, Ascendancy Notables & non-tree Granted Notables from mainEnv
 	local mainEnv = build.calcsTab and build.calcsTab.mainEnv
 	if type(mainEnv) == "table" then
+		if type(mainEnv.grantedPassives) == "table" then
+			for nid, val in pairs(mainEnv.grantedPassives) do
+				if val then
+					local n = (type(val) == "table" and val)
+						or (type(mainEnv.allocNodes) == "table" and mainEnv.allocNodes[nid])
+						or (tree and tree.nodes and tree.nodes[nid])
+					if type(n) == "table" and type(n.dn) == "string" and n.dn ~= "" then
+						if n.type == "Notable" or n.type == nil then
+							addGrantedNotable(n.dn)
+						end
+					elseif type(nid) == "string" and nid ~= "" then
+						addGrantedNotable(nid)
+					end
+				end
+			end
+		end
 		if type(mainEnv.allocNodes) == "table" then
 			for nid, node in pairs(mainEnv.allocNodes) do
 				local n = (type(node) == "table" and node) or (tree and tree.nodes and tree.nodes[nid])
@@ -6103,6 +6162,9 @@ methods.get_build_snapshot = function(params)
 						or (n.type == "Notable" and type(n.ascendancyName) == "string" and n.ascendancyName ~= "")
 					then
 						addKeystoneToken(n.dn)
+					end
+					if n.type == "Notable" and not (specAlloc and specAlloc[nid] ~= nil) then
+						addGrantedNotable(n.dn)
 					end
 				end
 			end
@@ -6164,6 +6226,7 @@ methods.get_build_snapshot = function(params)
 
 	local items = { }
 	local weaponSetItems = { }
+	local equippedAmuletAnoint = json.null
 	if build.itemsTab and build.itemsTab.orderedSlots and build.itemsTab.items then
 		local activeWeaponSet = getActiveWeaponSet()
 		for _, slot in ipairs(build.itemsTab.orderedSlots) do
@@ -6171,6 +6234,7 @@ methods.get_build_snapshot = function(params)
 			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
 			if type(sname) == "string" and not sname:match("Socket") and slot.selItemId and slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] then
 				local it = build.itemsTab.items[slot.selItemId]
+				local subType = (it.base and type(it.base.subType) == "string") and it.base.subType or ""
 				if shown then
 					items[sname] = {
 						name = it.name or "",
@@ -6178,7 +6242,15 @@ methods.get_build_snapshot = function(params)
 						base = it.baseName or "",
 						rarity = it.rarity or "",
 						type = it.type or "",
+						subType = subType,
 					}
+					if sname == "Amulet" then
+						local anoint = Craft.extractAnointNotable(it)
+						if type(anoint) == "string" and anoint ~= "" then
+							equippedAmuletAnoint = anoint
+							addGrantedNotable(anoint)
+						end
+					end
 				end
 				if not slot.inactive and sname:match("^Weapon [12]") then
 					local ws = slot.weaponSet
@@ -6197,25 +6269,42 @@ methods.get_build_snapshot = function(params)
 						base = it.baseName or "",
 						rarity = it.rarity or "",
 						type = it.type or "",
+						subType = subType,
 						weaponSet = ws,
 					}
 				end
 			end
 		end
 	end
+	table.sort(grantedNotables)
 
 	local snapFields = (params and type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
 	local baseStats = extractStatsForFields(
 		build.calcsTab and build.calcsTab.mainOutput,
 		snapFields
 	)
+	local snapModDB = mainEnv and mainEnv.player and mainEnv.player.modDB
+	if snapModDB and type(snapModDB.Flag) == "function" then
+		if snapModDB:Flag(nil, "IgnoreAttributeRequirements") then
+			baseStats.IgnoreAttributeRequirements = 1
+		end
+		if snapModDB:Flag(nil, "EnergyShieldProtectsMana") then
+			baseStats.EnergyShieldProtectsMana = 1
+		end
+		if snapModDB:Flag(nil, "BloodMagic") then
+			baseStats.BloodMagic = 1
+		end
+	end
 	local liveSkills = B.extractLiveSkills()
 
 	return {
 		ok = true,
 		character = ch,
 		allocatedNodeIds = allocIds,
+		passivePointsUsed = passivePointsUsed,
 		allocatedKeystones = allocatedKeystones,
+		equippedAmuletAnoint = equippedAmuletAnoint,
+		grantedNotables = grantedNotables,
 		skills = skills,
 		liveSkills = liveSkills,
 		items = items,
@@ -6571,21 +6660,82 @@ function Craft.computeVersionFingerprint()
 		end
 	end
 	ver = ver or "unknown"
-	local f = io.open("Data/ModItem.lua", "rb")
-	if not f then
-		return ver
-	end
-	local content = f:read("*a") or ""
-	f:close()
-	local size = #content
 	local bit = require("bit")
 	local h = 0x811c9dc5
-	-- Fast sampled + length fingerprint (stride 17 bytes keeps < 1 ms on 1.1 MB)
-	for i = 1, size, 17 do
-		h = bit.bxor(h, string.byte(content, i))
-		h = bit.tobit(h * 0x01000193)
+	local totalSize = 0
+	local function feedStr(s)
+		for i = 1, #s do
+			h = bit.bxor(h, string.byte(s, i))
+			h = bit.tobit(h * 0x01000193)
+		end
 	end
-	return string.format("%s-%d-%08x", ver, size, bit.tobit(h) < 0 and (bit.tobit(h) + 4294967296) or bit.tobit(h))
+	local files = {
+		"Data/ModItem.lua",
+		"Data/ModVeiled.lua",
+		"Data/ModBloodmarked.lua",
+		"Data/ModJewel.lua",
+		"Data/ModCorrupted.lua",
+		"Data/ModFlask.lua",
+		"Data/ModCharm.lua",
+		"Data/ModAssassinCoin.lua",
+		"Data/ModRunes.lua",
+		"Data/Essence.lua",
+		"Data/LiquidEmotions.lua",
+		"Data/RenamedBases_1_0.lua",
+		"Data/Bases/amulet.lua",
+		"Data/Bases/axe.lua",
+		"Data/Bases/belt.lua",
+		"Data/Bases/body.lua",
+		"Data/Bases/boots.lua",
+		"Data/Bases/bow.lua",
+		"Data/Bases/claw.lua",
+		"Data/Bases/coin.lua",
+		"Data/Bases/crossbow.lua",
+		"Data/Bases/dagger.lua",
+		"Data/Bases/fishing.lua",
+		"Data/Bases/flail.lua",
+		"Data/Bases/flask.lua",
+		"Data/Bases/focus.lua",
+		"Data/Bases/gloves.lua",
+		"Data/Bases/helmet.lua",
+		"Data/Bases/incursionlimb.lua",
+		"Data/Bases/jewel.lua",
+		"Data/Bases/mace.lua",
+		"Data/Bases/quiver.lua",
+		"Data/Bases/ring.lua",
+		"Data/Bases/sceptre.lua",
+		"Data/Bases/shield.lua",
+		"Data/Bases/spear.lua",
+		"Data/Bases/staff.lua",
+		"Data/Bases/sword.lua",
+		"Data/Bases/talisman.lua",
+		"Data/Bases/traptool.lua",
+		"Data/Bases/wand.lua",
+	}
+	local anyFound = false
+	for _, rel in ipairs(files) do
+		feedStr(rel)
+		local f = io.open(rel, "rb")
+		if f then
+			anyFound = true
+			local content = f:read("*a") or ""
+			f:close()
+			local size = #content
+			totalSize = totalSize + size
+			feedStr(":" .. tostring(size) .. ":")
+			-- Fast sampled + length fingerprint (stride 17 bytes keeps < 2 ms across all data files)
+			for i = 1, size, 17 do
+				h = bit.bxor(h, string.byte(content, i))
+				h = bit.tobit(h * 0x01000193)
+			end
+		else
+			feedStr(":missing")
+		end
+	end
+	if not anyFound then
+		return ver
+	end
+	return string.format("%s-%d-%08x", ver, totalSize, bit.tobit(h) < 0 and (bit.tobit(h) + 4294967296) or bit.tobit(h))
 end
 
 function Craft.parseBaseAffixCaps(baseType, implicitText)
@@ -6808,6 +6958,12 @@ methods.export_craft_pool = function()
 	if okJewel then Craft.exportModTable("jewel", modJewel, mods) end
 	local okCorr, modCorr = pcall(rawLoadModule, "Data/ModCorrupted.lua")
 	if okCorr then Craft.exportModTable("corrupted", modCorr, mods) end
+	local okFlask, modFlask = pcall(rawLoadModule, "Data/ModFlask.lua")
+	if okFlask then Craft.exportModTable("flask", modFlask, mods) end
+	local okCharm, modCharm = pcall(rawLoadModule, "Data/ModCharm.lua")
+	if okCharm then Craft.exportModTable("charm", modCharm, mods) end
+	local okCoin, modCoin = pcall(rawLoadModule, "Data/ModAssassinCoin.lua")
+	if okCoin then Craft.exportModTable("assassincoin", modCoin, mods) end
 
 	-- 4. Essences (Data/Essence.lua)
 	local essences = json.array({ })
@@ -6993,7 +7149,7 @@ methods.export_craft_pool = function()
 	end
 
 	-- Reclaim transient raw-loaded Lua tables so steady-state bridge RSS stays lean.
-	modItem, modVeiled, modBlood, modJewel, modCorr, essTbl, emoTbl, runeTbl, treeNodes = nil, nil, nil, nil, nil, nil, nil, nil, nil
+	modItem, modVeiled, modBlood, modJewel, modCorr, modFlask, modCharm, modCoin, essTbl, emoTbl, runeTbl, treeNodes = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
 	collectgarbage("collect")
 
 	return {
@@ -7012,7 +7168,15 @@ function Craft.stripAdvancedRanges(line)
 	if type(line) ~= "string" then
 		return ""
 	end
-	local s = line:gsub("%s*%(%a+%)%s*$", "")
+	local s = line:gsub("^%s+", "")
+	while s:sub(1, 1) == "{" do
+		local nextS, n = s:gsub("^%b{}%s*", "", 1)
+		if n == 0 then
+			break
+		end
+		s = nextS
+	end
+	s = s:gsub("%s*%(%a+%)%s*$", "")
 	s = s:gsub("(%-?%d+%.?%d*)%((%-?%d+%.?%d*%-%-?%d+%.?%d*)%)", "%1")
 	s = s:gsub("(%-?%d+%.?%d*)%((%-?%d+%.?%d*)%)", "%1")
 	s = s:gsub("^%s+", ""):gsub("%s+$", "")
@@ -7048,39 +7212,107 @@ function Craft.removeModLineFromItemText(itemText, targetLine)
 	local kept = { }
 	local removedAny = false
 	local removedIndices = { }
-	local targetWantsFractured = targetLine:lower():find("(fractured)", 1, true) ~= nil
+	local targetLow = targetLine:lower()
+	local targetWantsFractured = targetLow:find("(fractured)", 1, true) ~= nil
+		or targetLow:find("{fractured}", 1, true) ~= nil
 	local inNonExplicitBlock = false
-	local seenItemLevel = not normalized:find("Item Level:", 1, true)
-	local afterItemLevelSep = seenItemLevel
+	local inFracturedBlock = false
+	local hasImplicitsHeader = (normalized:find("\nImplicits:%s*%d+") ~= nil)
+		or (normalized:find("^Implicits:%s*%d+") ~= nil)
+	local hasItemLevel = normalized:find("Item Level:", 1, true) ~= nil
+	local seenItemLevel = not hasItemLevel
+	local afterItemLevelSep = (not hasImplicitsHeader) and seenItemLevel
+	local implicitsRemaining = 0
 	for i = 1, #lines do
 		local raw = lines[i]
 		local trimmed = raw:gsub("^%s+", ""):gsub("%s+$", "")
 		local lowTrim = trimmed:lower()
+		local isStandaloneBrace = trimmed:sub(1, 1) == "{" and trimmed:sub(-1) == "}"
+		local isImplicitsHeaderLine = false
+		local isCountedImplicit = false
+
 		if trimmed:match("^%-%-%-%-%-%-%-%-") then
 			inNonExplicitBlock = false
-			if seenItemLevel then
+			inFracturedBlock = false
+			if seenItemLevel and not hasImplicitsHeader then
 				afterItemLevelSep = true
 			end
 		elseif trimmed:match("^Item Level:") then
 			seenItemLevel = true
-		elseif trimmed:sub(1, 1) == "{" and trimmed:sub(-1) == "}" then
-			if lowTrim:find("implicit", 1, true) ~= nil
-				or lowTrim:find("enchant", 1, true) ~= nil
-				or lowTrim:find("rune", 1, true) ~= nil
-				or lowTrim:find("soul core", 1, true) ~= nil
-			then
+		elseif trimmed:match("^Implicits:%s*%d+$") then
+			implicitsRemaining = tonumber(trimmed:match("^Implicits:%s*(%d+)$")) or 0
+			afterItemLevelSep = true
+			inNonExplicitBlock = false
+			inFracturedBlock = false
+			isImplicitsHeaderLine = true
+		elseif implicitsRemaining > 0 and trimmed ~= "" then
+			implicitsRemaining = implicitsRemaining - 1
+			isCountedImplicit = true
+		elseif isStandaloneBrace then
+			-- Match Alt+Ctrl+C `{ ... }` headers strictly by leading modifier class so
+			-- affix names like "Enchanter's", "of the Enchanter", "Trenchant", or "Runic"
+			-- never falsely trigger non-explicit block detection.
+			local hdr = lowTrim:match("^%{%s*(.-)%s*%}$") or ""
+			local rest = hdr
+			local hdrFractured = false
+			while true do
+				local qual, after = rest:match("^(%a+)%s+(.+)$")
+				if qual == "fractured" then
+					hdrFractured = true
+					rest = after
+				elseif qual == "desecrated" or qual == "corrupted" or qual == "bloodmarked" then
+					rest = after
+				else
+					break
+				end
+			end
+			if rest == "fractured" then
+				hdrFractured = true
+			end
+			local isNonExplicitHdr = rest:match("^implicit%f[%W]") ~= nil
+				or rest:match("^enchant%f[%W]") ~= nil
+				or rest:match("^enchantment%f[%W]") ~= nil
+				or rest:match("^rune%f[%W]") ~= nil
+				or rest:match("^soul%s+core%f[%W]") ~= nil
+			local isExplicitHdr = rest:match("^prefix%s+modifier%f[%W]") ~= nil
+				or rest:match("^suffix%s+modifier%f[%W]") ~= nil
+				or rest:match("^prefix%f[%W]") ~= nil
+				or rest:match("^suffix%f[%W]") ~= nil
+				or (hdrFractured and (rest:match("^modifier%f[%W]") ~= nil or rest == "fractured"))
+			if isNonExplicitHdr then
 				inNonExplicitBlock = true
-			elseif lowTrim:find("prefix", 1, true) ~= nil
-				or lowTrim:find("suffix", 1, true) ~= nil
-				or lowTrim:find("desecrated", 1, true) ~= nil
-				or lowTrim:find("fractured", 1, true) ~= nil
-			then
+				inFracturedBlock = false
+			elseif isExplicitHdr then
 				inNonExplicitBlock = false
+				inFracturedBlock = hdrFractured
 			end
 		end
 
-		local isFracturedLine = lowTrim:sub(-11) == "(fractured)"
+		local inlineNonExplicit = false
+		local inlineFractured = false
+		if not isStandaloneBrace and trimmed:sub(1, 1) == "{" then
+			local scan = lowTrim
+			while true do
+				local tag, afterTag = scan:match("^(%b{})(.+)$")
+				if not tag then
+					break
+				end
+				if tag == "{implicit}" or tag == "{enchant}" or tag == "{rune}" then
+					inlineNonExplicit = true
+				elseif tag == "{fractured}" then
+					inlineFractured = true
+				end
+				scan = afterTag:gsub("^%s+", "")
+			end
+		end
+
+		local isFracturedLine = inFracturedBlock
+			or inlineFractured
+			or lowTrim:sub(-11) == "(fractured)"
 		local isNonExplicitLine = inNonExplicitBlock
+			or inlineNonExplicit
+			or isImplicitsHeaderLine
+			or isCountedImplicit
 			or not afterItemLevelSep
 			or lowTrim:sub(-10) == "(implicit)"
 			or lowTrim:sub(-9) == "(enchant)"
@@ -7088,7 +7320,7 @@ function Craft.removeModLineFromItemText(itemText, targetLine)
 			or lowTrim:find("^bonded:", 1) ~= nil
 			or (not targetWantsFractured and isFracturedLine)
 			or (targetWantsFractured and not isFracturedLine)
-			or (trimmed:sub(1, 1) == "{" and trimmed:sub(-1) == "}")
+			or isStandaloneBrace
 
 		local matched = false
 		if not isNonExplicitLine then
@@ -7244,6 +7476,7 @@ function Craft.buildIsolatedTemplate(calcs, ws)
 	end
 	captureSharedEnvAccelMeta(e)
 	local safe = (e.weaponSetEnvs == nil)
+		and (not isBaseDBMutable(cp, ce))
 		and (not e._bridgeHasSocketOrGroupMods)
 		and (not e._bridgeHollowPalm)
 		and (not (e._bridgeExtraJewelFuncs and #e._bridgeExtraJewelFuncs > 0))

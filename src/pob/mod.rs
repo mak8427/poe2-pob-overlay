@@ -42,6 +42,9 @@ const COMPARE_CACHE_CAP: usize = 512;
 const MOD_REMOVAL_CACHE_CAP: usize = 32;
 const BATCH_CHUNK_SIZE: usize = 16;
 
+type ModRemovalCacheKey = (String, String, Vec<(usize, String)>);
+type ModRemovalCache = HashMap<ModRemovalCacheKey, (u64, Vec<ModRemovalDelta>)>;
+
 pub struct PobEngine {
     pub config: AppConfig,
     config_mtime: Option<SystemTime>,
@@ -66,6 +69,10 @@ pub struct PobEngine {
     character: CharacterInfo,
     snapshot: BuildSnapshotLite,
     equipped_items: HashMap<String, (String, String)>, // slot -> (name, type)
+    equipped_item_subtypes: HashMap<String, String>,   // slot -> subType (e.g. Warstaff, Evasion)
+    equipped_amulet_anoint: Option<String>,
+    granted_notables: HashSet<String>,
+    passive_points_used: Option<usize>,
     last_base_stats: HashMap<String, f64>,
     encounter_bench: EncounterBench,
     slot_leverage: HashMap<String, SlotLeverage>,
@@ -92,9 +99,9 @@ pub struct PobEngine {
     pub(crate) cache_stamp: Option<(PathBuf, SystemTime, Option<usize>)>,
     pub(crate) compare_cache: HashMap<String, (u64, Arc<ComparisonResult>)>,
     cache_tick: u64,
-    // Bounded Leave-One-Mod-Out removal LRU cache ((slot, item_text) -> (tick, Vec<ModRemovalDelta>))
+    // Bounded Leave-One-Mod-Out removal LRU cache ((slot, item_text, mods_key) -> (tick, Vec<ModRemovalDelta>))
     mod_removal_stamp: Option<(PathBuf, SystemTime)>,
-    mod_removal_cache: HashMap<(String, String), (u64, Vec<ModRemovalDelta>)>,
+    mod_removal_cache: ModRemovalCache,
     mod_removal_tick: u64,
     // Sync state
     resolved_char_name: Option<String>,
@@ -143,6 +150,10 @@ impl PobEngine {
             character: CharacterInfo::default(),
             snapshot: BuildSnapshotLite::default(),
             equipped_items: HashMap::new(),
+            equipped_item_subtypes: HashMap::new(),
+            equipped_amulet_anoint: None,
+            granted_notables: HashSet::new(),
+            passive_points_used: None,
             last_base_stats: HashMap::new(),
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
@@ -358,11 +369,12 @@ impl PobEngine {
         mtime: SystemTime,
         slot: &str,
         item_text: &str,
+        mods_key: &[(usize, String)],
     ) -> Option<Vec<ModRemovalDelta>> {
         if !self.mod_removal_stamp_matches(xml_path, mtime) {
             return None;
         }
-        let key = (slot.to_string(), item_text.to_string());
+        let key = (slot.to_string(), item_text.to_string(), mods_key.to_vec());
         self.mod_removal_tick = self.mod_removal_tick.wrapping_add(1);
         let tick = self.mod_removal_tick;
         if let Some(entry) = self.mod_removal_cache.get_mut(&key) {
@@ -378,13 +390,14 @@ impl PobEngine {
         mtime: SystemTime,
         slot: String,
         item_text: String,
+        mods_key: Vec<(usize, String)>,
         deltas: Vec<ModRemovalDelta>,
     ) {
         if !self.mod_removal_stamp_matches(xml_path, mtime) {
             self.mod_removal_cache.clear();
             self.mod_removal_stamp = Some((xml_path.to_path_buf(), mtime));
         }
-        let key = (slot, item_text);
+        let key = (slot, item_text, mods_key);
         if self.mod_removal_cache.len() >= MOD_REMOVAL_CACHE_CAP
             && !self.mod_removal_cache.contains_key(&key)
             && let Some(oldest_key) = self
@@ -432,7 +445,7 @@ impl PobEngine {
 
     /// Evaluates exact Leave-One-Mod-Out PoB impact for removing up to 6 explicit modifiers
     /// from `item_text` in `slot`, caching results in a bounded LRU (`cap = 32`, invalidated
-    /// automatically on build reload/equip/sync) keyed by `(slot, item_text)`.
+    /// automatically on build reload/equip/sync) keyed by `(slot, item_text, canonical_mods)`.
     #[allow(dead_code)]
     pub fn eval_item_mod_removals(
         &mut self,
@@ -444,13 +457,17 @@ impl PobEngine {
             return Ok(Vec::new());
         }
         self.ensure_build_fresh_in_place()?;
+        let capped = &mods[..mods.len().min(6)];
+        let mods_key: Vec<(usize, String)> = capped
+            .iter()
+            .map(|(idx, line)| (*idx, line.trim().to_string()))
+            .collect();
         if let (Some(lp), Some(mt)) = (self.loaded_path.clone(), self.loaded_mtime)
-            && let Some(cached) = self.mod_removal_cache_get(&lp, mt, slot, item_text)
+            && let Some(cached) = self.mod_removal_cache_get(&lp, mt, slot, item_text, &mods_key)
         {
             return Ok(cached);
         }
 
-        let capped = &mods[..mods.len().min(6)];
         let mods_json: Vec<Value> = capped
             .iter()
             .map(|(idx, line)| {
@@ -479,6 +496,7 @@ impl PobEngine {
                 mt,
                 slot.to_string(),
                 item_text.to_string(),
+                mods_key,
                 deltas.clone(),
             );
         }
@@ -554,6 +572,7 @@ impl PobEngine {
         }
         self.main_gem_info = main_gem_info.or(fallback_active_gem);
         self.equipped_items.clear();
+        self.equipped_item_subtypes.clear();
         if let Some(items_obj) = snap.get("items").and_then(|v| v.as_object()) {
             for (sname, info) in items_obj {
                 let name = info
@@ -567,8 +586,38 @@ impl PobEngine {
                     .unwrap_or("")
                     .to_string();
                 self.equipped_items.insert(sname.clone(), (name, itype));
+                if let Some(st) = info
+                    .get("subType")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.equipped_item_subtypes
+                        .insert(sname.clone(), st.to_string());
+                }
             }
         }
+        self.equipped_amulet_anoint = snap
+            .get("equippedAmuletAnoint")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.granted_notables.clear();
+        if let Some(arr) = snap.get("grantedNotables").and_then(|v| v.as_array()) {
+            for gn in arr {
+                if let Some(s) = gn.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    self.granted_notables.insert(s.to_ascii_lowercase());
+                }
+            }
+        }
+        if let Some(ref an) = self.equipped_amulet_anoint {
+            self.granted_notables.insert(an.to_ascii_lowercase());
+        }
+        self.passive_points_used = snap
+            .get("passivePointsUsed")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
         let mut got_base_stats = false;
         if let Some(bs) = snap.get("baseStats") {
             let parsed = f64_map(bs);
@@ -602,6 +651,17 @@ impl PobEngine {
         self.allocated_notable_names.clear();
         for ks in &self.archetype_input.allocated_keystones {
             let low = ks.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                self.allocated_notable_names.insert(low);
+            }
+        }
+        for gn in &self.granted_notables {
+            if !gn.is_empty() {
+                self.allocated_notable_names.insert(gn.clone());
+            }
+        }
+        if let Some(ref an) = self.equipped_amulet_anoint {
+            let low = an.trim().to_ascii_lowercase();
             if !low.is_empty() {
                 self.allocated_notable_names.insert(low);
             }
@@ -685,6 +745,17 @@ impl PobEngine {
                 alloc_notables.insert(low);
             }
         }
+        for gn in &self.granted_notables {
+            if !gn.is_empty() {
+                alloc_notables.insert(gn.clone());
+            }
+        }
+        if let Some(ref an) = self.equipped_amulet_anoint {
+            let low = an.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                alloc_notables.insert(low);
+            }
+        }
         for (&nid, meta) in &self.guide_node_meta {
             if self.snapshot.allocated_node_ids.contains(&nid) {
                 let low = meta.name.trim().to_ascii_lowercase();
@@ -705,8 +776,11 @@ impl PobEngine {
             sensitivities: &self.stat_sensitivities,
             slot_leverage: &self.slot_leverage,
             equipped_items: &self.equipped_items,
+            equipped_item_subtypes: Some(&self.equipped_item_subtypes),
             allocated_node_count: self.snapshot.allocated_node_ids.len(),
+            passive_points_used: self.passive_points_used,
             allocated_notable_names: &alloc_notables,
+            equipped_amulet_anoint: self.equipped_amulet_anoint.as_deref(),
             archetype_input: &self.archetype_input,
             main_gem_name,
             main_gem_level,
@@ -828,8 +902,21 @@ impl PobEngine {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            if itype.eq_ignore_ascii_case("shield") && contains_ascii_ci(base, "buckler") {
+            let sub = info
+                .get("subType")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if itype.eq_ignore_ascii_case("shield")
+                && (contains_ascii_ci(base, "buckler")
+                    || sub.eq_ignore_ascii_case("evasion")
+                    || contains_ascii_ci(sub, "buckler"))
+            {
                 dst.push("Buckler".to_string());
+            } else if itype.eq_ignore_ascii_case("staff")
+                && (contains_ascii_ci(sub, "warstaff") || contains_ascii_ci(sub, "quarterstaff"))
+            {
+                dst.push("Quarterstaff".to_string());
             }
         };
         if let Some(ws_obj) = snap.get("weaponSetItems").and_then(|v| v.as_object()) {
@@ -1477,17 +1564,38 @@ impl PobEngine {
             &self.last_base_stats
         };
 
+        let clip = parse_clipboard_item_extras(&result.candidate_raw);
         for eval in &mut result.slots {
             let eff_base_stats = if !eval.slot_base_stats.is_empty() {
                 &eval.slot_base_stats
             } else {
                 base_stats
             };
+            let ignores_attr = eff_base_stats
+                .get("IgnoreAttributeRequirements")
+                .copied()
+                .is_some_and(|v| v > 0.5)
+                || eval
+                    .new_stats
+                    .get("IgnoreAttributeRequirements")
+                    .copied()
+                    .is_some_and(|v| v > 0.5);
+            let mut eff_meta = result.item_meta.clone();
+            eff_meta.req_level = eff_meta.req_level.max(clip.req_level);
+            if ignores_attr {
+                eff_meta.req_str = 0;
+                eff_meta.req_dex = 0;
+                eff_meta.req_int = 0;
+            } else {
+                eff_meta.req_str = eff_meta.req_str.max(clip.req_str);
+                eff_meta.req_dex = eff_meta.req_dex.max(clip.req_dex);
+                eff_meta.req_int = eff_meta.req_int.max(clip.req_int);
+            }
             let guide_match =
-                self.evaluate_slot_guide_or_auto_match(&eval.slot, &result.item_meta, stage_idx);
+                self.evaluate_slot_guide_or_auto_match(&eval.slot, &eff_meta, stage_idx);
             let ranked_affixes = rank_item_affixes(
                 &eval.slot,
-                &result.item_meta,
+                &eff_meta,
                 eff_base_stats,
                 &profile.pinned_stats,
                 guide_match.as_ref(),
@@ -1505,7 +1613,7 @@ impl PobEngine {
 
             let mut updated = evaluate_slot_with_rotation(
                 &self.character,
-                &result.item_meta,
+                &eff_meta,
                 &weights,
                 guide_match,
                 ranked_affixes,
@@ -1530,7 +1638,7 @@ impl PobEngine {
             updated.potential = prev_potential;
             let mut tr = tiering::evaluate_upgrade_tier_with_stats(
                 &self.character,
-                &result.item_meta,
+                &eff_meta,
                 &updated.slot,
                 &updated.deltas,
                 &updated.skills,
@@ -1545,8 +1653,9 @@ impl PobEngine {
             tr.potential_tier_label = prev_pot_label;
             updated.tier_report = Some(tr);
             updated.upgrade_focus = prev_focus;
-            updated.breakage = breakage::analyze_slot_breakage(
+            updated.breakage = breakage::analyze_slot_breakage_with_meta(
                 &updated,
+                &eff_meta,
                 eff_base_stats,
                 self.cached_breakage_economy_ref(),
             );
@@ -2311,6 +2420,7 @@ impl PobEngine {
             }),
         )?;
 
+        let breakage_econ = self.breakage_economy_snapshot();
         let owned_base_stats = raw
             .get("baseStats")
             .filter(|v| v.is_object())
@@ -2323,6 +2433,7 @@ impl PobEngine {
         let ip = raw.get("itemProps").unwrap_or(&Value::Null);
         let armour_new = ip.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let phys_dps_new = ip.get("pDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let clip = parse_clipboard_item_extras(norm_text);
 
         let item_meta = ItemMeta {
             item_name: raw
@@ -2345,7 +2456,11 @@ impl PobEngine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            req_level: raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_level: raw
+                .get("reqLevel")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(clip.req_level),
             req_str: raw.get("reqStr").and_then(|v| v.as_i64()).unwrap_or(0),
             req_dex: raw.get("reqDex").and_then(|v| v.as_i64()).unwrap_or(0),
             req_int: raw.get("reqInt").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -2398,18 +2513,45 @@ impl PobEngine {
             let slot_base_stats: &HashMap<String, f64> =
                 comp_base_stats_owned.as_ref().unwrap_or(base_stats);
 
-            let slot_req_str = comp
+            let comp_ignores_attr = slot_base_stats
+                .get("IgnoreAttributeRequirements")
+                .copied()
+                .is_some_and(|v| v > 0.5)
+                || comp
+                    .get("ignoreAttrReqs")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || new_stats
+                    .get("IgnoreAttributeRequirements")
+                    .copied()
+                    .is_some_and(|v| v > 0.5);
+            let comp_str_satisfies = comp
+                .get("strSatisfiesReqs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let lua_slot_str = comp
                 .get("reqStr")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(item_meta.req_str);
-            let slot_req_dex = comp
+            let lua_slot_dex = comp
                 .get("reqDex")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(item_meta.req_dex);
-            let slot_req_int = comp
+            let lua_slot_int = comp
                 .get("reqInt")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(item_meta.req_int);
+            let (slot_req_str, slot_req_dex, slot_req_int) = if comp_ignores_attr {
+                (0, 0, 0)
+            } else if comp_str_satisfies {
+                (lua_slot_str.max(clip.req_str), lua_slot_dex, lua_slot_int)
+            } else {
+                (
+                    lua_slot_str.max(clip.req_str),
+                    lua_slot_dex.max(clip.req_dex),
+                    lua_slot_int.max(clip.req_int),
+                )
+            };
             let slot_meta_owned;
             let slot_meta = if slot_req_str != item_meta.req_str
                 || slot_req_dex != item_meta.req_dex
@@ -2471,6 +2613,12 @@ impl PobEngine {
                 Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
+            eval.breakage = breakage::analyze_slot_breakage_with_meta(
+                &eval,
+                slot_meta,
+                slot_base_stats,
+                breakage_econ.as_deref(),
+            );
             if let Some(sb) = comp_base_stats_owned {
                 eval.slot_base_stats = sb;
             }
@@ -2548,21 +2696,20 @@ impl PobEngine {
             }
         }
 
-        let (clip_corrupted, clip_ilvl, clip_sockets, clip_runes) =
-            parse_clipboard_item_extras(item_text);
+        let clip = parse_clipboard_item_extras(item_text);
         let lua_sockets = ip.get("sockets").and_then(|v| v.as_i64()).unwrap_or(0);
-        let total_sockets = lua_sockets.max(clip_sockets);
+        let total_sockets = lua_sockets.max(clip.sockets);
         let lua_corrupted = ip.get("corrupted").and_then(|v| v.as_bool()).unwrap_or(false)
             || ip.get("mirrored").and_then(|v| v.as_bool()).unwrap_or(false)
             || ip.get("sanctified").and_then(|v| v.as_bool()).unwrap_or(false);
-        let corrupted = lua_corrupted || clip_corrupted;
+        let corrupted = lua_corrupted || clip.corrupted;
         let item_level = ip
             .get("itemLevel")
             .and_then(|v| v.as_i64())
             .filter(|&v| v > 0)
-            .unwrap_or(clip_ilvl);
+            .unwrap_or(clip.item_level);
         let lua_rune_count = ip.get("runeCount").and_then(|v| v.as_i64());
-        let raw_runes = lua_rune_count.unwrap_or_else(|| rune_mod_count.max(clip_runes));
+        let raw_runes = lua_rune_count.unwrap_or_else(|| rune_mod_count.max(clip.est_runes));
         let rune_count = if total_sockets > 0 {
             raw_runes.min(total_sockets)
         } else {
@@ -2607,6 +2754,10 @@ impl PobEngine {
             empty_sockets,
         };
 
+        let base_ignores_attr = base_stats
+            .get("IgnoreAttributeRequirements")
+            .copied()
+            .is_some_and(|v| v > 0.5);
         let mut item_meta = ItemMeta {
             item_name: raw
                 .get("itemName")
@@ -2628,12 +2779,21 @@ impl PobEngine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            req_level: raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_level: raw
+                .get("reqLevel")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(clip.req_level),
             req_str: raw.get("reqStr").and_then(|v| v.as_i64()).unwrap_or(0),
             req_dex: raw.get("reqDex").and_then(|v| v.as_i64()).unwrap_or(0),
             req_int: raw.get("reqInt").and_then(|v| v.as_i64()).unwrap_or(0),
             props: item_props,
         };
+        if !base_ignores_attr {
+            item_meta.req_str = item_meta.req_str.max(clip.req_str);
+            item_meta.req_dex = item_meta.req_dex.max(clip.req_dex);
+            item_meta.req_int = item_meta.req_int.max(clip.req_int);
+        }
 
         let comps = raw
             .get("comparisons")
@@ -2759,18 +2919,46 @@ impl PobEngine {
                 item_meta.props.open_suffixes = os;
             }
 
-            let slot_req_str = comp
+            let comp_ignores_attr = base_ignores_attr
+                || slot_base_stats
+                    .get("IgnoreAttributeRequirements")
+                    .copied()
+                    .is_some_and(|v| v > 0.5)
+                || comp
+                    .get("ignoreAttrReqs")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || new_stats
+                    .get("IgnoreAttributeRequirements")
+                    .copied()
+                    .is_some_and(|v| v > 0.5);
+            let comp_str_satisfies = comp
+                .get("strSatisfiesReqs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let lua_slot_str = comp
                 .get("reqStr")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(item_meta.req_str);
-            let slot_req_dex = comp
+            let lua_slot_dex = comp
                 .get("reqDex")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(item_meta.req_dex);
-            let slot_req_int = comp
+            let lua_slot_int = comp
                 .get("reqInt")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(item_meta.req_int);
+            let (slot_req_str, slot_req_dex, slot_req_int) = if comp_ignores_attr {
+                (0, 0, 0)
+            } else if comp_str_satisfies {
+                (lua_slot_str.max(clip.req_str), lua_slot_dex, lua_slot_int)
+            } else {
+                (
+                    lua_slot_str.max(clip.req_str),
+                    lua_slot_dex.max(clip.req_dex),
+                    lua_slot_int.max(clip.req_int),
+                )
+            };
             let slot_meta_owned;
             let slot_meta = if slot_req_str != item_meta.req_str
                 || slot_req_dex != item_meta.req_dex
@@ -2832,8 +3020,9 @@ impl PobEngine {
                 Some(slot_base_stats),
                 Some(&eval.new_stats),
             ));
-            eval.breakage = breakage::analyze_slot_breakage(
+            eval.breakage = breakage::analyze_slot_breakage_with_meta(
                 &eval,
+                slot_meta,
                 slot_base_stats,
                 breakage_econ.as_deref(),
             );
@@ -3128,6 +3317,9 @@ fn pob_craft_pool_hash(pob_dir: &Path) -> String {
         "Data/ModBloodmarked.lua",
         "Data/ModJewel.lua",
         "Data/ModCorrupted.lua",
+        "Data/ModFlask.lua",
+        "Data/ModCharm.lua",
+        "Data/ModAssassinCoin.lua",
         "Data/ModRunes.lua",
         "Data/Essence.lua",
         "Data/LiquidEmotions.lua",
@@ -3145,7 +3337,7 @@ fn pob_craft_pool_hash(pob_dir: &Path) -> String {
             hash = hash.wrapping_mul(0x100000001b3);
         }
     };
-    feed(b"craft_pool_v2\0");
+    feed(b"craft_pool_v3\0");
     for &rel_path in CRAFT_DATA_FILES {
         feed(rel_path.as_bytes());
         feed(b":");
@@ -3334,6 +3526,10 @@ mod tests {
             },
             snapshot: BuildSnapshotLite::default(),
             equipped_items: HashMap::new(),
+            equipped_item_subtypes: HashMap::new(),
+            equipped_amulet_anoint: None,
+            granted_notables: HashSet::new(),
+            passive_points_used: None,
             last_base_stats: HashMap::new(),
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
@@ -4473,35 +4669,46 @@ Item Level: 78
         assert_eq!(parsed[1].mod_index, 2);
         assert_eq!(parsed[1].res_uncapped, vec!["Fire".to_string()]);
 
-        // 3. Bounded LRU cache (cap = 32) evicts oldest and invalidates cleanly on mtime change
+        // 3. Bounded LRU cache (cap = 32) keyed by (slot, item_text, mods_key) evicts oldest,
+        //    distinguishes distinct mods lists, and invalidates cleanly on mtime change
         let mut eng = make_stub_engine(
             Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
             PathBuf::from("/nonexistent/builds"),
         );
         let xml = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
         let t0 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mods_a = vec![(0usize, "+85 to maximum Life".to_string())];
+        let mods_b = vec![(2usize, "+42% to Fire Resistance".to_string())];
         for i in 0..=MOD_REMOVAL_CACHE_CAP {
             eng.mod_removal_cache_insert(
                 &xml,
                 t0,
                 "Ring 1".to_string(),
                 format!("item-{i}"),
+                mods_a.clone(),
                 parsed.clone(),
             );
         }
         assert_eq!(eng.mod_removal_cache.len(), MOD_REMOVAL_CACHE_CAP);
         assert!(
-            eng.mod_removal_cache_get(&xml, t0, "Ring 1", "item-0").is_none(),
+            eng.mod_removal_cache_get(&xml, t0, "Ring 1", "item-0", &mods_a)
+                .is_none(),
             "oldest entry must be evicted once cap=32 is exceeded"
         );
+        let last_item = format!("item-{MOD_REMOVAL_CACHE_CAP}");
         assert!(
-            eng.mod_removal_cache_get(&xml, t0, "Ring 1", &format!("item-{MOD_REMOVAL_CACHE_CAP}"))
+            eng.mod_removal_cache_get(&xml, t0, "Ring 1", &last_item, &mods_a)
                 .is_some()
+        );
+        assert!(
+            eng.mod_removal_cache_get(&xml, t0, "Ring 1", &last_item, &mods_b)
+                .is_none(),
+            "distinct mods list on same (slot, item_text) must not collide in mod_removal_cache"
         );
         // Changing build mtime invalidates cached results immediately
         let t1 = t0 + std::time::Duration::from_secs(5);
         assert!(
-            eng.mod_removal_cache_get(&xml, t1, "Ring 1", &format!("item-{MOD_REMOVAL_CACHE_CAP}"))
+            eng.mod_removal_cache_get(&xml, t1, "Ring 1", &last_item, &mods_a)
                 .is_none()
         );
     }
@@ -4598,5 +4805,75 @@ Item Level: 78
         assert!(brk.has_hard_break);
         assert!(brk.issues.iter().any(|i| i.kind == "attr" && i.label == "-20 Int"));
         assert!(brk.issues.iter().any(|i| i.kind == "resist" && i.label == "-17% Cold Res"));
+    }
+
+    #[test]
+    fn build_comparison_merges_clipboard_reqs_and_flags_direct_item_meta_breakage() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/Witch.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.character.level = 85;
+        let chest_text = r#"Item Class: Body Armours
+Rarity: Rare
+Titan Plate
+Steel Plate
+--------
+Armour: 600
+--------
+Requirements:
+Level: 72
+Str: 150 (unmet)
+--------
+Item Level: 78
+--------
++100 to maximum Life"#;
+        // Simulate Lua returning reqStr=0 (e.g. parser missed Str req) while clipboard has Str: 150 (unmet)
+        let raw = json!({
+            "ok": true,
+            "itemName": "Titan Plate",
+            "baseName": "Steel Plate",
+            "itemType": "Body Armour",
+            "rarity": "RARE",
+            "reqLevel": 72,
+            "reqStr": 0,
+            "reqDex": 0,
+            "reqInt": 0,
+            "baseStats": { "CombinedDPS": 10000.0, "TotalEHP": 20000.0, "Str": 20.0, "ReqStr": 0.0 },
+            "itemProps": { "itemLevel": 78, "mods": [{ "line": "+100 to maximum Life", "kind": "explicit" }] },
+            "comparisons": [{
+                "slot": "Body Armour",
+                "equippedItemName": "Old Robe",
+                "reqStr": 0,
+                "reqDex": 0,
+                "reqInt": 0,
+                "newStats": { "CombinedDPS": 10000.0, "TotalEHP": 22000.0, "Str": 20.0, "ReqStr": 0.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let res = eng
+            .build_comparison_from_raw(
+                chest_text,
+                &raw,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/Witch.xml",
+                "Witch",
+                false,
+                1.0,
+            )
+            .expect("comparison succeeds");
+        assert_eq!(res.item_meta.req_str, 150);
+        let brk = res.slots[0]
+            .breakage
+            .as_ref()
+            .expect("merged clipboard Str req must trigger hard breakage");
+        assert!(brk.has_hard_break);
+        assert!(brk.issues.iter().any(|i| i.kind == "attr" && i.label == "-130 Str"));
     }
 }

@@ -114,8 +114,6 @@ fn write_poe2_trade_css(css: &mut String) {
 .affix-tag.tier-rare {{ color: #ccb26a; }}
 .affix-tag.tier-magic {{ color: #7a8ee0; }}
 .affix-tag.tier-normal {{ color: #676b76; }}
-.affix-kind.affix-pre, .affix-tier.affix-pre {{ color: #c44d4d; }}
-.affix-kind.affix-suf, .affix-tier.affix-suf {{ color: #5d87c4; }}
 
 /* Smoky dark-slate price plate (Fair Value hero, SELL banner, header pill) */
 .price-plate, .price-kpi-fair, .price-sell-box {{
@@ -867,6 +865,8 @@ window {{
     min-width: 18px;
     color: {muted};
 }}
+.affix-kind.affix-pre, .affix-tier.affix-pre {{ color: #c44d4d; }}
+.affix-kind.affix-suf, .affix-tier.affix-suf {{ color: #5d87c4; }}
 .affix-tier.tier-unique {{ color: #d68a45; }}
 .affix-tier.tier-rare {{ color: #e6cc80; }}
 .affix-tier.tier-magic {{ color: #9c9cff; }}
@@ -1742,8 +1742,13 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: {accent_bg};
 }}
 .craft-pool-row.blocked {{
-    border-left-color: rgba(155, 160, 175, 0.20);
-    opacity: 0.50;
+    border-left-color: rgba(155, 160, 175, 0.28);
+    opacity: 0.68;
+}}
+.craft-pool-row.fractured {{
+    border-left-color: #d6b25e;
+    background-color: rgba(200, 168, 107, 0.09);
+    opacity: 1.0;
 }}
 .craft-pool-tier {{
     font-size: 9px;
@@ -2296,6 +2301,9 @@ mod tests {
             ".craft-risk-tag.locked {",
             ".craft-pool-row {",
             ".craft-pool-row.blocked {",
+            ".craft-pool-row.fractured {",
+            ".affix-kind.affix-pre, .affix-tier.affix-pre {",
+            ".affix-kind.affix-suf, .affix-tier.affix-suf {",
             ".craft-pool-tier {",
             ".craft-pool-ilvl {",
             ".craft-pool-tags {",
@@ -2358,6 +2366,19 @@ mod tests {
         let poe2 = build_css(&cfg("poe2"));
         assert!(poe2.contains(".craft-expand-btn, .craft-subtab {"));
         assert!(poe2.contains(".craft-subtab.active, .craft-filter-pill.active {"));
+
+        // Verify blocked row contrast and fractured full-opacity highlight across all 3 themes
+        for theme in ["poe2", "noctalia", "obsidian"] {
+            let css = build_css(&cfg(theme));
+            assert!(
+                css.contains(".craft-pool-row.blocked {\n    border-left-color: rgba(155, 160, 175, 0.28);\n    opacity: 0.68;\n}"),
+                "{theme}: expected .craft-pool-row.blocked at 0.68 opacity"
+            );
+            assert!(
+                css.contains(".craft-pool-row.fractured {\n    border-left-color: #d6b25e;\n    background-color: rgba(200, 168, 107, 0.09);\n    opacity: 1.0;\n}"),
+                "{theme}: expected .craft-pool-row.fractured gold highlight at full opacity"
+            );
+        }
     }
 
     #[test]

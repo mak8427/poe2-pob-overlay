@@ -12,11 +12,12 @@
 
 use crate::price::economy::EconomySnapshot;
 use crate::types::{
-    AutoFixOption, BreakageIssue, BuildBreakageReport, SlotEvaluation, StatDeltas,
+    AutoFixOption, BreakageIssue, BuildBreakageReport, ItemMeta, SlotEvaluation, StatDeltas,
 };
 use std::collections::HashMap;
 
 const INF_SENTINEL: f64 = 1e14;
+const MAX_ARMOUR_SOCKETS: i64 = 6;
 
 #[inline]
 fn round1(v: f64) -> f64 {
@@ -148,8 +149,7 @@ pub(crate) fn price_resist_socketable(
         ("Greater Storm Rune", "greater storm rune", 18, 1.5, true),
     ];
     const CHAOS_CORES: &[(&str, &str, i64, f64, bool)] = &[
-        ("Soul Core of Tacati", "soul core of tacati", 13, 12.0, false),
-        ("Chaos Rune", "chaos rune", 7, 4.0, true),
+        ("Soul Core of Tacati", "soul core of tacati", 13, 85.0, false),
     ];
 
     let cands = match elem {
@@ -159,6 +159,17 @@ pub(crate) fn price_resist_socketable(
         _ => CHAOS_CORES,
     };
     let (q, cnt, total) = pick_cheapest_socketable(needed, cands, economy);
+    (q.name, cnt, cnt * q.grant, total)
+}
+
+fn price_all_ele_socketable(
+    needed: i64,
+    economy: Option<&EconomySnapshot>,
+) -> (&'static str, i64, i64, f64) {
+    const ALL_ELE_CORES: &[(&str, &str, i64, f64, bool)] = &[
+        ("Soul Core of Citaqualotl", "soul core of citaqualotl", 6, 45.0, false),
+    ];
+    let (q, cnt, total) = pick_cheapest_socketable(needed, ALL_ELE_CORES, economy);
     (q.name, cnt, cnt * q.grant, total)
 }
 
@@ -199,12 +210,42 @@ fn fmt_ex(v: f64) -> String {
     }
 }
 
+#[inline]
+fn ignores_attr_reqs(
+    base_stats: &HashMap<String, f64>,
+    new_stats: &HashMap<String, f64>,
+) -> bool {
+    finite_stat(base_stats, "IgnoreAttributeRequirements").is_some_and(|v| v > 0.5)
+        || finite_stat(new_stats, "IgnoreAttributeRequirements").is_some_and(|v| v > 0.5)
+}
+
 /// Analyzes pre-buy / pre-equip build breakages caused by equipping `eval`, and computes
 /// 1–3 cheapest live-priced Rune / Soul Core / passive recovery options.
 ///
 /// Returns `None` when equipping causes zero breakages.
+#[cfg(test)]
 pub fn analyze_slot_breakage(
     eval: &SlotEvaluation,
+    base_stats: &HashMap<String, f64>,
+    economy: Option<&EconomySnapshot>,
+) -> Option<BuildBreakageReport> {
+    analyze_slot_breakage_inner(eval, None, base_stats, economy)
+}
+
+/// Like [`analyze_slot_breakage`], also checking direct candidate item attribute requirements
+/// (`item_meta.req_str / req_dex / req_int > new_have`) unless `IgnoreAttributeRequirements` is active.
+pub fn analyze_slot_breakage_with_meta(
+    eval: &SlotEvaluation,
+    item_meta: &ItemMeta,
+    base_stats: &HashMap<String, f64>,
+    economy: Option<&EconomySnapshot>,
+) -> Option<BuildBreakageReport> {
+    analyze_slot_breakage_inner(eval, Some(item_meta), base_stats, economy)
+}
+
+fn analyze_slot_breakage_inner(
+    eval: &SlotEvaluation,
+    item_meta: Option<&ItemMeta>,
     base_stats: &HashMap<String, f64>,
     economy: Option<&EconomySnapshot>,
 ) -> Option<BuildBreakageReport> {
@@ -213,46 +254,82 @@ pub fn analyze_slot_breakage(
 
     // 1. Attribute Shortages (kind: "attr", severity: "hard")
     let mut attr_shortfalls: Vec<(&'static str, i64)> = Vec::new();
-    for (attr, req_key, val_key, d_req, d_old, d_new) in [
-        ("Str", "ReqStr", "Str", d.build_req_str, d.old_str, d.new_str),
-        ("Dex", "ReqDex", "Dex", d.build_req_dex, d.old_dex, d.new_dex),
-        ("Int", "ReqInt", "Int", d.build_req_int, d.old_int, d.new_int),
-    ] {
-        let new_req = pos_stat(&eval.new_stats, req_key)
-            .or_else(|| (d_req > 0.0).then_some(d_req))
-            .unwrap_or(0.0);
-        let new_have = finite_stat(&eval.new_stats, val_key).unwrap_or(d_new);
-        let old_req = pos_stat(base_stats, req_key).unwrap_or(0.0);
-        let old_have = finite_stat(base_stats, val_key).unwrap_or(d_old);
+    let ignore_attr = ignores_attr_reqs(base_stats, &eval.new_stats);
+    if !ignore_attr {
+        for (attr, req_key, val_key, item_req_i64, d_req, d_old, d_new) in [
+            (
+                "Str",
+                "ReqStr",
+                "Str",
+                item_meta.map_or(0, |m| m.req_str),
+                d.build_req_str,
+                d.old_str,
+                d.new_str,
+            ),
+            (
+                "Dex",
+                "ReqDex",
+                "Dex",
+                item_meta.map_or(0, |m| m.req_dex),
+                d.build_req_dex,
+                d.old_dex,
+                d.new_dex,
+            ),
+            (
+                "Int",
+                "ReqInt",
+                "Int",
+                item_meta.map_or(0, |m| m.req_int),
+                d.build_req_int,
+                d.old_int,
+                d.new_int,
+            ),
+        ] {
+            let item_req = if item_req_i64 > 0 { item_req_i64 as f64 } else { 0.0 };
+            let build_new_req = pos_stat(&eval.new_stats, req_key)
+                .or_else(|| (d_req > 0.0).then_some(d_req))
+                .unwrap_or(0.0);
+            let new_req = build_new_req.max(item_req);
+            let new_have = finite_stat(&eval.new_stats, val_key).unwrap_or(d_new);
+            let old_req_opt = finite_stat(base_stats, req_key);
+            let old_have = finite_stat(base_stats, val_key).unwrap_or(d_old);
 
-        if new_req > 0.0 && new_have + 0.5 < new_req {
-            let shortfall = (new_req - new_have).ceil() as i64;
-            let old_shortfall = if old_req > 0.0 && old_have + 0.5 < old_req {
-                (old_req - old_have).ceil() as i64
-            } else {
-                0
-            };
-            // Only flag when equipping actually causes or worsens an attribute shortfall:
-            // - If baseline req is known: shortfall must strictly exceed baseline shortfall.
-            // - If baseline req was absent: flag only if equipping removed the attribute OR
-            //   the baseline already satisfied `new_req` before equipping.
-            let caused_or_worsened = if old_req > 0.0 {
-                shortfall > old_shortfall
-            } else {
-                new_have + 0.5 < old_have || old_have + 0.5 >= new_req
-            };
-            if shortfall > 0 && caused_or_worsened {
-                attr_shortfalls.push((attr, shortfall));
-                issues.push(BreakageIssue {
-                    kind: "attr".to_string(),
-                    severity: "hard".to_string(),
-                    label: format!("-{shortfall} {attr}"),
-                    detail: format!(
-                        "Drops {attr} to {:.0}/{:.0} — gems or gear turn red",
-                        new_have.max(0.0),
-                        new_req
-                    ),
-                });
+            let direct_item_block = item_req > 0.0 && new_have + 0.5 < item_req;
+            if new_req > 0.0 && new_have + 0.5 < new_req {
+                let shortfall = (new_req - new_have).ceil() as i64;
+                // Distinguish explicit `base_stats[req_key] == 0.0` (`old_shortfall = 0`, so ANY
+                // new shortfall > 0 is caused!) from an absent baseline key.
+                let caused_or_worsened = match old_req_opt {
+                    Some(old_req) => {
+                        let old_shortfall = if old_req > 0.0 && old_have + 0.5 < old_req {
+                            (old_req - old_have).ceil() as i64
+                        } else {
+                            0
+                        };
+                        shortfall > old_shortfall
+                    }
+                    None => new_have + 0.5 < old_have || old_have + 0.5 >= new_req,
+                };
+                if shortfall > 0 && (direct_item_block || caused_or_worsened) {
+                    attr_shortfalls.push((attr, shortfall));
+                    let detail = if direct_item_block && item_req >= build_new_req {
+                        format!(
+                            "Item requires {item_req:.0} {attr} (you have {:.0}) — cannot equip",
+                            new_have.max(0.0)
+                        )
+                    } else {
+                        format!(
+                            "Drops {attr} to {:.0}/{new_req:.0} — gems or gear turn red",
+                            new_have.max(0.0)
+                        )
+                    };
+                    issues.push(BreakageIssue {
+                        kind: "attr".to_string(),
+                        severity: "hard".to_string(),
+                        label: format!("-{shortfall} {attr}"),
+                        detail,
+                    });
+                }
             }
         }
     }
@@ -349,16 +426,29 @@ pub fn analyze_slot_breakage(
             .filter(|&c| c > 1.0)
             .unwrap_or(if d_cap_new > 1.0 { d_cap_new } else { 75.0 });
 
-        if old_res >= old_cap - 0.5 && new_res < new_cap - 0.5 && new_res < old_res - 0.5 {
-            let missing = (new_cap - new_res).ceil() as i64;
-            let short_elem = if elem == "Lightning" { "Light" } else { elem };
-            resist_deficits.push((elem, missing));
-            issues.push(BreakageIssue {
-                kind: "resist".to_string(),
-                severity: "soft".to_string(),
-                label: format!("-{missing}% {short_elem} Res"),
-                detail: format!("Drops {elem} Res from {old_res:.0}% to {new_res:.0}% (cap {new_cap:.0}%)"),
-            });
+        let drop = old_res - new_res;
+        let uncapped_from_cap =
+            old_res >= old_cap - 0.5 && new_res < new_cap - 0.5 && new_res < old_res - 0.5;
+        let large_uncapped_drop =
+            old_res >= 50.0 && drop >= 20.0 && new_res < new_cap - 0.5;
+        if uncapped_from_cap || large_uncapped_drop {
+            let missing = if uncapped_from_cap {
+                (new_cap - new_res).ceil() as i64
+            } else {
+                drop.min((new_cap - new_res).max(0.0)).ceil() as i64
+            };
+            if missing > 0 {
+                let short_elem = if elem == "Lightning" { "Light" } else { elem };
+                resist_deficits.push((elem, missing));
+                issues.push(BreakageIssue {
+                    kind: "resist".to_string(),
+                    severity: "soft".to_string(),
+                    label: format!("-{missing}% {short_elem} Res"),
+                    detail: format!(
+                        "Drops {elem} Res from {old_res:.0}% to {new_res:.0}% (cap {new_cap:.0}%)"
+                    ),
+                });
+            }
         }
     }
 
@@ -374,14 +464,16 @@ pub fn analyze_slot_breakage(
             });
         let drop = old_chaos - new_chaos;
         if old_chaos >= 35.0 && drop >= 15.0 && new_chaos < chaos_cap - 0.5 {
-            let missing = drop.ceil() as i64;
-            resist_deficits.push(("Chaos", missing));
-            issues.push(BreakageIssue {
-                kind: "resist".to_string(),
-                severity: "soft".to_string(),
-                label: format!("-{missing}% Chaos Res"),
-                detail: format!("Drops Chaos Res from {old_chaos:.0}% to {new_chaos:.0}%"),
-            });
+            let missing = drop.min((chaos_cap - new_chaos).max(0.0)).ceil() as i64;
+            if missing > 0 {
+                resist_deficits.push(("Chaos", missing));
+                issues.push(BreakageIssue {
+                    kind: "resist".to_string(),
+                    severity: "soft".to_string(),
+                    label: format!("-{missing}% Chaos Res"),
+                    detail: format!("Drops Chaos Res from {old_chaos:.0}% to {new_chaos:.0}%"),
+                });
+            }
         }
     }
 
@@ -407,6 +499,14 @@ pub fn analyze_slot_breakage(
     })
 }
 
+fn socket_cap_note(sockets: i64) -> &'static str {
+    if sockets > MAX_ARMOUR_SOCKETS {
+        " — exceeds 6 max armour sockets (needs gear/tree changes too)"
+    } else {
+        ""
+    }
+}
+
 fn solve_cheapest_fixes(
     attr_shortfalls: &[(&'static str, i64)],
     resist_deficits: &[(&'static str, i64)],
@@ -420,17 +520,65 @@ fn solve_cheapest_fixes(
     let has_attr = !attr_shortfalls.is_empty();
     let has_res = !resist_deficits.is_empty();
 
-    // Precompute resist rune package (shared by combined fixes)
-    let mut res_parts: Vec<String> = Vec::new();
-    let mut res_cost_ex = 0.0;
-    let mut res_sockets = 0i64;
+    // Precompute resist rune package, comparing individual elemental runes against
+    // Soul Core of Citaqualotl (+6% All Ele Res) on multi-element shortfalls.
+    let mut ele_parts: Vec<String> = Vec::new();
+    let mut ele_cost_ex = 0.0;
+    let mut ele_sockets = 0i64;
+    let mut ele_count = 0usize;
+    let mut ele_max_need = 0i64;
+
+    let mut chaos_parts: Vec<String> = Vec::new();
+    let mut chaos_cost_ex = 0.0;
+    let mut chaos_sockets = 0i64;
+
     for &(elem, need) in resist_deficits {
         let (rune_name, cnt, total_grant, cost) = price_resist_socketable(elem, need, economy);
         let short_elem = if elem == "Lightning" { "Light" } else { elem };
-        res_parts.push(format!("{cnt}× {rune_name} (+{total_grant}% {short_elem} Res)"));
-        res_cost_ex += cost;
-        res_sockets += cnt;
+        let part = format!("{cnt}× {rune_name} (+{total_grant}% {short_elem} Res)");
+        if elem == "Chaos" {
+            chaos_parts.push(part);
+            chaos_cost_ex += cost;
+            chaos_sockets += cnt;
+        } else {
+            ele_parts.push(part);
+            ele_cost_ex += cost;
+            ele_sockets += cnt;
+            ele_count += 1;
+            ele_max_need = ele_max_need.max(need);
+        }
     }
+
+    let cita_alt = if ele_count >= 2 {
+        let (cname, cnt, grant, cost) = price_all_ele_socketable(ele_max_need, economy);
+        Some((
+            format!("{cnt}× {cname} (+{grant}% All Ele Res)"),
+            cnt,
+            cost,
+        ))
+    } else {
+        None
+    };
+
+    let use_cita_primary = cita_alt.as_ref().is_some_and(|(_, cita_cnt, cita_cost)| {
+        ((ele_sockets + chaos_sockets) > MAX_ARMOUR_SOCKETS
+            && (*cita_cnt + chaos_sockets) <= MAX_ARMOUR_SOCKETS)
+            || *cita_cost < ele_cost_ex - 0.01
+    });
+
+    let mut res_parts: Vec<String> = Vec::new();
+    let mut res_cost_ex = chaos_cost_ex;
+    let mut res_sockets = chaos_sockets;
+    if use_cita_primary && let Some((ref clbl, cita_cnt, cita_cost)) = cita_alt {
+        res_parts.push(clbl.clone());
+        res_cost_ex += cita_cost;
+        res_sockets += cita_cnt;
+    } else {
+        res_parts.extend(ele_parts);
+        res_cost_ex += ele_cost_ex;
+        res_sockets += ele_sockets;
+    }
+    res_parts.extend(chaos_parts.clone());
 
     // Precompute attribute travel-node respec package (0 Ex, Gold only)
     let mut node_parts: Vec<String> = Vec::new();
@@ -452,22 +600,43 @@ fn solve_cheapest_fixes(
         attr_rune_sockets += cnt;
     }
 
-    // Case A: Resist-only or Resist + Attr fixes
+    // Build candidate Attr/Res recovery packages `(label, cost_ex, used_sockets, detail)`
+    let mut attr_res_pkgs: Vec<(String, f64, i64, String)> = Vec::new();
     if has_res && !has_attr {
-        let solves_all = !has_skill_break && !has_spirit_break;
-        fixes.push(AutoFixOption {
-            label: res_parts.join(" + "),
-            estimated_ex: round1(res_cost_ex),
-            solves_all,
-            detail: format!(
-                "Socket {res_sockets} resist rune{} across open armour sockets ({})",
+        attr_res_pkgs.push((
+            res_parts.join(" + "),
+            res_cost_ex,
+            res_sockets,
+            format!(
+                "Socket {res_sockets} resist rune{} across open armour sockets ({}){}",
                 if res_sockets == 1 { "" } else { "s" },
-                fmt_ex(res_cost_ex)
+                fmt_ex(res_cost_ex),
+                socket_cap_note(res_sockets)
             ),
-        });
+        ));
+        // Offer Citaqualotl as a socket-saving secondary option for multi-element shortfalls
+        if !use_cita_primary
+            && let Some((clbl, cita_cnt, cita_cost)) = cita_alt
+            && cita_cnt < ele_sockets
+        {
+            let mut alt_parts = vec![clbl];
+            alt_parts.extend(chaos_parts);
+            let alt_sockets = cita_cnt + chaos_sockets;
+            let alt_cost = cita_cost + chaos_cost_ex;
+            attr_res_pkgs.push((
+                alt_parts.join(" + "),
+                alt_cost,
+                alt_sockets,
+                format!(
+                    "Saves {} armour socket{} using All-Ele Soul Cores ({}){}",
+                    ele_sockets - cita_cnt,
+                    if ele_sockets - cita_cnt == 1 { "" } else { "s" },
+                    fmt_ex(alt_cost),
+                    socket_cap_note(alt_sockets)
+                ),
+            ));
+        }
     } else if has_attr {
-        let solves_all = !has_skill_break && !has_spirit_break;
-
         // Option 1 (cheapest Exalt cost): Respec +5 attribute travel nodes (Gold only) + any resist runes
         let mut opt1_label = format!(
             "Swap travel nodes → {} (gold only)",
@@ -476,20 +645,21 @@ fn solve_cheapest_fixes(
         if has_res {
             opt1_label = format!("{} + {opt1_label}", res_parts.join(" + "));
         }
-        fixes.push(AutoFixOption {
-            label: opt1_label,
-            estimated_ex: round1(res_cost_ex),
-            solves_all,
-            detail: format!(
-                "Respec {total_nodes} travel passive{} at Hooded One (0 Ex, gold only){}",
+        attr_res_pkgs.push((
+            opt1_label,
+            res_cost_ex,
+            res_sockets,
+            format!(
+                "Respec {total_nodes} travel passive{} at Hooded One (0 Ex, gold only){}{}",
                 if total_nodes == 1 { "" } else { "s" },
                 if has_res {
                     format!(" + {res_sockets} resist socket(s)")
                 } else {
                     String::new()
-                }
+                },
+                socket_cap_note(res_sockets)
             ),
-        });
+        ));
 
         // Option 2 (socketable-only, keeps passive tree intact): Attribute Runes + any resist runes
         let mut opt2_parts = attr_rune_parts.clone();
@@ -497,21 +667,18 @@ fn solve_cheapest_fixes(
             opt2_parts.extend(res_parts.clone());
         }
         let opt2_cost = attr_rune_cost_ex + res_cost_ex;
-        fixes.push(AutoFixOption {
-            label: opt2_parts.join(" + "),
-            estimated_ex: round1(opt2_cost),
-            solves_all,
-            detail: format!(
-                "Uses {} rune socket{} with zero passive respec ({})",
-                attr_rune_sockets + res_sockets,
-                if attr_rune_sockets + res_sockets == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                fmt_ex(opt2_cost)
+        let opt2_sockets = attr_rune_sockets + res_sockets;
+        attr_res_pkgs.push((
+            opt2_parts.join(" + "),
+            opt2_cost,
+            opt2_sockets,
+            format!(
+                "Uses {opt2_sockets} rune socket{} with zero passive respec ({}){}",
+                if opt2_sockets == 1 { "" } else { "s" },
+                fmt_ex(opt2_cost),
+                socket_cap_note(opt2_sockets)
             ),
-        });
+        ));
 
         // Option 3 (hybrid): when a single attribute shortfall is > 10, split 2 travel nodes (+10) + rune(s)
         if attr_shortfalls.len() == 1 && attr_shortfalls[0].1 > 10 {
@@ -519,40 +686,83 @@ fn solve_cheapest_fixes(
             let rem = (need - 10).max(1);
             let (rune_name, cnt, total_grant, r_cost) = price_attr_socketable(attr, rem, economy);
             let hybrid_cost = r_cost + res_cost_ex;
+            let hybrid_sockets = cnt + res_sockets;
             let mut h_label = format!(
                 "Swap 2× travel nodes → {attr} (+10 {attr}, gold) + {cnt}× {rune_name} (+{total_grant} {attr})"
             );
             if has_res {
                 h_label = format!("{h_label} + {}", res_parts.join(" + "));
             }
-            fixes.push(AutoFixOption {
-                label: h_label,
-                estimated_ex: round1(hybrid_cost),
-                solves_all,
-                detail: format!(
-                    "Saves rune sockets by covering 10 {attr} via passive travel nodes ({})",
-                    fmt_ex(hybrid_cost)
+            attr_res_pkgs.push((
+                h_label,
+                hybrid_cost,
+                hybrid_sockets,
+                format!(
+                    "Saves rune sockets by covering 10 {attr} via passive travel nodes ({}){}",
+                    fmt_ex(hybrid_cost),
+                    socket_cap_note(hybrid_sockets)
                 ),
-            });
+            ));
         }
     }
 
-    // Spirit deficit recovery option
-    if has_spirit_break {
-        let solves_all = !has_skill_break && !has_attr && !has_res;
-        fixes.push(AutoFixOption {
-            label: format!("Disable lowest-priority reservation (frees ≥{spirit_missing} Spirit)"),
-            estimated_ex: 0.0,
-            solves_all,
-            detail: "Toggle off a secondary Spirit buff or support gem, or roll +Spirit on Amulet / Body Armour".to_string(),
-        });
-        if fixes.len() < 3 {
+    // Emit Attr/Res packages, combining with Spirit fixes when BOTH Spirit and Attr/Res break
+    // so Attr/Res fixes are never buried behind a 0 Ex partial Spirit-only option.
+    if has_spirit_break && !attr_res_pkgs.is_empty() {
+        for (pkg_label, pkg_cost, pkg_sockets, pkg_detail) in attr_res_pkgs.iter().take(2) {
+            let fits_sockets = *pkg_sockets <= MAX_ARMOUR_SOCKETS;
             fixes.push(AutoFixOption {
-                label: format!("Roll +{spirit_missing}+ Spirit on Amulet or Body Armour"),
-                estimated_ex: 15.0,
-                solves_all,
-                detail: "Solar Amulet implicit (+10–15 Spirit) or explicit +Spirit prefix on Chest/Amulet".to_string(),
+                label: format!(
+                    "{pkg_label} + Disable 1 reservation (≥{spirit_missing} Spirit)"
+                ),
+                estimated_ex: round1(*pkg_cost),
+                solves_all: !has_skill_break && fits_sockets,
+                detail: format!(
+                    "{pkg_detail}; also toggle off a secondary Spirit reservation (frees ≥{spirit_missing} Spirit)"
+                ),
             });
+        }
+        if let Some((best_label, best_cost, best_sockets, best_detail)) = attr_res_pkgs.first() {
+            let fits_sockets = *best_sockets <= MAX_ARMOUR_SOCKETS;
+            fixes.push(AutoFixOption {
+                label: format!(
+                    "{best_label} + Roll +{spirit_missing}+ Spirit on Amulet/Chest"
+                ),
+                estimated_ex: round1(*best_cost + 15.0),
+                solves_all: !has_skill_break && fits_sockets,
+                detail: format!(
+                    "{best_detail}; roll +Spirit on Solar Amulet/Chest to keep all reservations active"
+                ),
+            });
+        }
+    } else {
+        for (pkg_label, pkg_cost, pkg_sockets, pkg_detail) in attr_res_pkgs {
+            let fits_sockets = pkg_sockets <= MAX_ARMOUR_SOCKETS;
+            fixes.push(AutoFixOption {
+                label: pkg_label,
+                estimated_ex: round1(pkg_cost),
+                solves_all: !has_skill_break && !has_spirit_break && fits_sockets,
+                detail: pkg_detail,
+            });
+        }
+
+        // Spirit-only deficit recovery options (when no Attr/Res issues coexist)
+        if has_spirit_break {
+            let solves_all = !has_skill_break;
+            fixes.push(AutoFixOption {
+                label: format!("Disable lowest-priority reservation (frees ≥{spirit_missing} Spirit)"),
+                estimated_ex: 0.0,
+                solves_all,
+                detail: "Toggle off a secondary Spirit buff or support gem, or roll +Spirit on Amulet / Body Armour".to_string(),
+            });
+            if fixes.len() < 3 {
+                fixes.push(AutoFixOption {
+                    label: format!("Roll +{spirit_missing}+ Spirit on Amulet or Body Armour"),
+                    estimated_ex: 15.0,
+                    solves_all,
+                    detail: "Solar Amulet implicit (+10–15 Spirit) or explicit +Spirit prefix on Chest/Amulet".to_string(),
+                });
+            }
         }
     }
 
@@ -572,11 +782,11 @@ fn solve_cheapest_fixes(
         });
     }
 
-    // Sort cheapest first, preferring full-solve options on near-tied cost
+    // Prefer full-solve options over partial options, then sort cheapest first
     fixes.sort_by(|a, b| {
-        a.estimated_ex
-            .total_cmp(&b.estimated_ex)
-            .then_with(|| b.solves_all.cmp(&a.solves_all))
+        b.solves_all
+            .cmp(&a.solves_all)
+            .then_with(|| a.estimated_ex.total_cmp(&b.estimated_ex))
     });
     fixes.truncate(3);
     fixes
@@ -782,5 +992,85 @@ mod tests {
             analyze_slot_breakage(&eval3, &base3, None).is_none(),
             "reducing shortfall from 30 -> 10 must not emit false breakage"
         );
+    }
+
+    #[test]
+    fn zero_baseline_req_and_direct_item_meta_req_flag_hard_breakage_unless_ignored() {
+        // 1. Witch with Str = 12, ReqStr = 0.0 explicitly in base_stats hovering a Str item
+        //    that even gives +10 Str (new_str = 22) while raising ReqStr to 120!
+        let (mut eval, mut base) = mk_clean_eval();
+        base.insert("Str".into(), 12.0);
+        base.insert("ReqStr".into(), 0.0);
+        eval.new_stats.insert("Str".into(), 22.0);
+        eval.new_stats.insert("ReqStr".into(), 120.0);
+
+        let rep = analyze_slot_breakage(&eval, &base, None)
+            .expect("zero-baseline ReqStr=0.0 must flag caused shortfall");
+        assert!(rep.has_hard_break);
+        assert!(rep.issues.iter().any(|i| i.kind == "attr" && i.label == "-98 Str"));
+
+        // 2. analyze_slot_breakage_with_meta flags direct item_meta.req_str > new_have
+        //    even if Lua's build ReqStr wasn't bumped
+        let (mut eval2, base2) = mk_clean_eval();
+        eval2.new_stats.insert("Str".into(), 120.0);
+        let meta = ItemMeta {
+            req_str: 165,
+            ..Default::default()
+        };
+        let rep2 = analyze_slot_breakage_with_meta(&eval2, &meta, &base2, None)
+            .expect("direct item_meta req_str must flag hard breakage");
+        assert!(rep2.has_hard_break);
+        assert!(rep2.issues.iter().any(|i| i.kind == "attr" && i.label == "-45 Str"));
+
+        // 3. IgnoreAttributeRequirements cleanly suppresses attr breakage
+        eval2.new_stats.insert("IgnoreAttributeRequirements".into(), 1.0);
+        assert!(
+            analyze_slot_breakage_with_meta(&eval2, &meta, &base2, None).is_none(),
+            "IgnoreAttributeRequirements must suppress attribute breakage"
+        );
+    }
+
+    #[test]
+    fn combined_spirit_attr_res_six_socket_cap_chaos_clamp_and_large_uncapped_ele_drop() {
+        // 1. Combined Spirit + Attr + Res emits combined solves_all fixes rather than disjoint 0 Ex Spirit-only
+        let (mut eval, base) = mk_clean_eval();
+        eval.new_stats.insert("SpiritUnreserved".into(), -20.0);
+        eval.new_stats.insert("Int".into(), 85.0);
+        eval.new_stats.insert("FireResist".into(), 60.0);
+        let rep = analyze_slot_breakage(&eval, &base, None).expect("combined breakage");
+        assert!(rep.fixes[0].solves_all, "combined fix must solve all issues: {:?}", rep.fixes);
+        assert!(rep.fixes[0].label.contains("Fire Res") && rep.fixes[0].label.contains("Spirit") && rep.fixes[0].label.contains("Int"));
+
+        // 2. Socket-only option exceeding 6 total armour sockets must set solves_all = false
+        let (mut eval_big, base_big) = mk_clean_eval();
+        eval_big.new_stats.insert("Str".into(), 20.0); // -80 Str -> 9× Robust Rune (>6 sockets!)
+        let rep_big = analyze_slot_breakage(&eval_big, &base_big, None).expect("huge str shortfall");
+        let rune_only = rep_big
+            .fixes
+            .iter()
+            .find(|f| f.label.contains("Robust Rune") && !f.label.contains("travel nodes"))
+            .expect("rune-only option present");
+        assert!(
+            !rune_only.solves_all,
+            "9-socket rune-only fix exceeds 6 armour sockets and must not claim solves_all"
+        );
+
+        // 3. Chaos Res missing clamped to (chaos_cap - new_chaos) and uses Tacati (85 Ex offline, never Chaos Rune)
+        let (mut eval_c, mut base_c) = mk_clean_eval();
+        base_c.insert("ChaosResist".into(), 85.0); // overcapped above 75%
+        eval_c.new_stats.insert("ChaosResist".into(), 65.0); // drop=20%, but only 10% below 75% cap!
+        let rep_c = analyze_slot_breakage(&eval_c, &base_c, None).expect("chaos drop below cap");
+        assert!(rep_c.issues.iter().any(|i| i.label == "-10% Chaos Res"));
+        assert!(rep_c.fixes[0].label.contains("1× Soul Core of Tacati"));
+        assert_eq!(rep_c.fixes[0].estimated_ex, 85.0);
+        assert!(!rep_c.fixes.iter().any(|f| f.label.contains("Chaos Rune")));
+
+        // 4. Large uncapped Ele Res drop (>= 20% starting from >= 50%) is flagged
+        let (mut eval_u, mut base_u) = mk_clean_eval();
+        base_u.insert("FireResist".into(), 68.0); // already uncapped but >= 50%
+        eval_u.new_stats.insert("FireResist".into(), 42.0); // -26% drop!
+        let rep_u = analyze_slot_breakage(&eval_u, &base_u, None)
+            .expect("large uncapped ele res drop must be flagged");
+        assert!(rep_u.issues.iter().any(|i| i.kind == "resist" && i.label == "-26% Fire Res"));
     }
 }

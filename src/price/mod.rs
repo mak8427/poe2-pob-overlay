@@ -283,6 +283,13 @@ impl PriceService {
         self.resolve_league(requested, false)
     }
 
+    /// Returns the in-memory cached `Arc<EconomySnapshot>` for `league` without blocking on
+    /// network I/O (falling back to loading from disk once into the in-memory cache if absent).
+    pub fn cached_snapshot(&self, league: &str) -> Option<Arc<EconomySnapshot>> {
+        let effective = self.resolve_league_cow(league, false);
+        self.get_cached_snapshot(&effective)
+    }
+
     /// Returns live `(divine_ex, chaos_ex)` rates from in-memory or disk economy cache
     /// (`<1 ms`, no blocking network I/O), or `None` when no valid cached/fetched live rate
     /// is available yet (never returning fabricated `100.0 / 3.0` fallback defaults).
@@ -418,12 +425,21 @@ impl PriceService {
         let effective_league = self.resolve_league_cow(league, false);
         let snap = self.get_cached_snapshot(&effective_league)?;
         let hit = snap.lookup_item_with_text(name, base, rarity, item_class, raw_text)?;
-        self.build_economy_estimate_parts(name, base, rarity, &effective_league, &snap, &hit)
+        self.build_economy_estimate_parts(
+            name,
+            base,
+            rarity,
+            raw_text,
+            &effective_league,
+            &snap,
+            &hit,
+        )
     }
 
     fn build_economy_estimate(
         &self,
         hdr: &ItemHeader,
+        raw_text: &str,
         effective_league: &str,
         snap: &EconomySnapshot,
         hit: &EconomyHit,
@@ -432,17 +448,20 @@ impl PriceService {
             &hdr.name,
             &hdr.base,
             &hdr.rarity,
+            raw_text,
             effective_league,
             snap,
             hit,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_economy_estimate_parts(
         &self,
         item_name: &str,
         item_base: &str,
         rarity: &str,
+        raw_text: &str,
         effective_league: &str,
         snap: &EconomySnapshot,
         hit: &EconomyHit,
@@ -485,8 +504,10 @@ impl PriceService {
             item_name.to_string()
         };
 
-        // `<0.1 ms` pure-math 3:1 Reforging Bench EV for stackables/Waystones (zero cost on gear/uniques).
-        let reforge_ev = if !hit.is_unique {
+        // `<0.1 ms` pure-math 3:1 Reforging Bench EV for uncorrupted stackables/Waystones
+        // (suppressed for Uniques and Corrupted/Mirrored/Sanctified items which cannot be reforged).
+        let locked_from_reforge = is_locked_from_reforge(raw_text);
+        let reforge_ev = if !hit.is_unique && !locked_from_reforge {
             snap.compute_reforge_3to1_ev(item_name).or_else(|| {
                 if !item_base.is_empty() && !item_base.eq_ignore_ascii_case(item_name) {
                     snap.compute_reforge_3to1_ev(item_base)
@@ -498,7 +519,7 @@ impl PriceService {
             None
         };
 
-        Some(PriceEstimate {
+        let mut estimate = PriceEstimate {
             ok: true,
             loading: false,
             source: hit.source.to_string(),
@@ -530,7 +551,11 @@ impl PriceService {
             options: self.default_query_options(),
             reforge_ev,
             ange_safety: None,
-        })
+        };
+        if hit.is_unique {
+            estimate.ange_safety = compute_ange_safety(raw_text, &estimate);
+        }
+        Some(estimate)
     }
 
     /// `<1 ms` in-memory lookup for a fresh live Trade2 valuation cached within the last 10 minutes
@@ -643,9 +668,9 @@ impl PriceService {
             reforge_ev: None,
             ange_safety: None,
         };
-        if !loading {
-            estimate.ange_safety = compute_ange_safety(raw_text, &estimate);
-        }
+        // Compute Ange Safety even when `loading == true` whenever `est.ok && est.fair_ex > 0.0`
+        // so rapid Dump Queue triage (`PriceCancelled`) never loses Safe Floor or Meta Sleeper alerts!
+        estimate.ange_safety = compute_ange_safety(raw_text, &estimate);
         estimate
     }
 
@@ -838,7 +863,8 @@ impl PriceService {
             &hdr.item_class,
             raw_text,
         ) && !hit.is_unique
-            && let Some(est) = self.build_economy_estimate(&hdr, &effective_league, &snap, &hit)
+            && let Some(est) =
+                self.build_economy_estimate(&hdr, raw_text, &effective_league, &snap, &hit)
         {
             return est;
         }
@@ -1645,6 +1671,37 @@ fn strip_bracket_markup_simple(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn is_locked_from_reforge(raw_text: &str) -> bool {
+    for raw_line in raw_text.lines() {
+        let l = raw_line.trim();
+        if l.len() >= 5 && l.as_bytes()[..5].eq_ignore_ascii_case(b"note:") {
+            break;
+        }
+        if l.eq_ignore_ascii_case("corrupted")
+            || l.eq_ignore_ascii_case("twice corrupted")
+            || l.eq_ignore_ascii_case("mirrored")
+            || l.eq_ignore_ascii_case("sanctified")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_two_hand_weapon_category(cat: &str) -> bool {
+    matches!(
+        cat,
+        "weapon.twomace"
+            | "weapon.twoaxe"
+            | "weapon.twosword"
+            | "weapon.bow"
+            | "weapon.crossbow"
+            | "weapon.staff"
+            | "weapon.warstaff"
+            | "weapon.talisman"
+    )
+}
+
 fn is_sleeper_downside(low: &str) -> bool {
     low.contains("reduced ")
         || low.starts_with('-')
@@ -1672,8 +1729,10 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
 
     let mut prop_spirit = 0.0f64;
     let mut mod_spirit = 0.0f64;
+    let mut mod_int = 0.0f64;
     let mut crit_dmg_bonus = 0.0f64;
-    let mut has_crit_chance = false;
+    let mut inc_crit_chance = 0.0f64;
+    let mut base_crit_chance = 0.0f64;
     let mut in_note = false;
 
     let has_dividers = raw_text.contains("--------");
@@ -1739,25 +1798,52 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
                 continue;
             }
 
-            // 1. +4 or +5 to Level of Spell / Melee / Minion / Projectile / All Skill Gems
+            // 1. Slot-aware +Skills thresholds:
+            //    >= 2 on Gloves/Helmet, >= 3 on Amulet & all-Spell Wand,
+            //    >= 4 on Ele-Spell Wand/Sceptre/Bow/Quiver/Focus, >= 5 on 2H Staff/Melee.
             if let Some(pos) = low.find("to level of ")
                 && (low.contains("skill") || low.contains("gem"))
                 && let Some(val) = parse_first_number_in_str(clean_trim)
-                && val >= 4.0
             {
                 let raw_tail = clean_trim[pos + "to level of ".len()..].trim();
                 let tail_low = raw_tail.to_ascii_lowercase();
-                let desc = if let Some(after_all) = raw_tail.get(4..)
-                    && tail_low.starts_with("all ")
-                    && !after_all.trim().eq_ignore_ascii_case("skill gems")
-                    && !after_all.trim().eq_ignore_ascii_case("skills")
-                {
-                    after_all.trim()
-                } else {
-                    raw_tail
+                let min_plus_skills = match feat.category.as_str() {
+                    "armour.gloves" | "armour.helmet" => 2.0,
+                    "accessory.amulet" => 3.0,
+                    "weapon.wand" => {
+                        let tail_norm = tail_low.strip_prefix("all ").unwrap_or(&tail_low).trim();
+                        if matches!(
+                            tail_norm,
+                            "spell skills" | "spell skill gems" | "skills" | "skill gems"
+                        ) {
+                            3.0
+                        } else {
+                            4.0
+                        }
+                    }
+                    "weapon.sceptre" | "weapon.bow" | "armour.quiver" | "armour.focus" => 4.0,
+                    "weapon.staff"
+                        | "weapon.warstaff"
+                        | "weapon.twomace"
+                        | "weapon.twoaxe"
+                        | "weapon.twosword"
+                        | "weapon.crossbow"
+                        | "weapon.talisman" => 5.0,
+                    _ => 4.0,
                 };
-                if !desc.is_empty() {
-                    push_unique(format!("+{} {desc}", val.round() as i64));
+                if val >= min_plus_skills {
+                    let desc = if let Some(after_all) = raw_tail.get(4..)
+                        && tail_low.starts_with("all ")
+                        && !after_all.trim().eq_ignore_ascii_case("skill gems")
+                        && !after_all.trim().eq_ignore_ascii_case("skills")
+                    {
+                        after_all.trim()
+                    } else {
+                        raw_tail
+                    };
+                    if !desc.is_empty() {
+                        push_unique(format!("+{} {desc}", val.round() as i64));
+                    }
                 }
                 continue;
             }
@@ -1773,7 +1859,20 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
                 mod_spirit += val;
             }
 
-            // Track Crit Damage Bonus + Crit Chance combo
+            // Track flat +Intelligence (for ES + Int meta sleeper check)
+            if !is_non_player_mod(&low)
+                && !low.contains("requirement")
+                && !low.contains("per ")
+                && (low.contains("to intelligence")
+                    || low.contains("and intelligence")
+                    || low.contains("to all attributes"))
+                && let Some(val) = parse_first_number_in_str(clean_trim)
+                && val > 0.0
+            {
+                mod_int += val;
+            }
+
+            // Track Crit Damage Bonus + meaningful Crit Chance combo
             if low.contains("critical ") && !is_non_player_mod(&low) {
                 if (low.contains("critical damage bonus")
                     || low.contains("critical spell damage bonus")
@@ -1788,25 +1887,34 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
                     && let Some(val) = parse_first_number_in_str(clean_trim)
                     && val > 0.0
                 {
-                    has_crit_chance = true;
+                    if low.contains("increased") {
+                        inc_crit_chance += val;
+                    } else {
+                        base_crit_chance += val;
+                    }
                 }
             }
         }
     }
 
-    // 2. 30% or 35% increased Movement Speed on Boots
-    if feat.category == "armour.boots" && feat.move_speed >= 30.0 {
-        push_unique(format!("{:.0}% Movement Speed Boots", feat.move_speed));
+    // 2. Boots Movement Speed: 35% MS solo OR (30% MS + Life/ES/Res/Rarity support)
+    if feat.category == "armour.boots" {
+        let has_ms_support = feat.life >= 60.0
+            || feat.es >= 120.0
+            || feat.total_ele_res >= 40.0
+            || feat.chaos_res >= 18.0
+            || feat.rarity_pct >= 18.0;
+        if feat.move_speed >= 35.0 || (feat.move_speed >= 30.0 && has_ms_support) {
+            push_unique(format!("{:.0}% Movement Speed Boots", feat.move_speed));
+        }
     }
 
-    // 3. >= 50 to Spirit on Body Armour / Amulet / Sceptre
-    // Note: normal Sceptres carry base `Spirit: 100`, so a Sceptre sleeper requires either
-    // >= +50 explicit Spirit or >= 150 total augmented Spirit (base 100 + >= 50 bonus).
+    // 3. Spirit sleepers: >= 50 Chest, >= 47 Amulet, >= 50 explicit (or >= 150 total) Sceptre
     match feat.category.as_str() {
         "armour.chest" if feat.spirit >= 50.0 => {
             push_unique(format!("+{:.0} Spirit on Body Armour", feat.spirit));
         }
-        "accessory.amulet" if feat.spirit >= 50.0 => {
+        "accessory.amulet" if feat.spirit >= 47.0 => {
             push_unique(format!("+{:.0} Spirit on Amulet", feat.spirit));
         }
         "weapon.sceptre" => {
@@ -1819,7 +1927,8 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
         _ => {}
     }
 
-    // 4. High local defenses (ES >= 450 Chest / >= 250 Helm or Focus, Armour >= 1000 Chest / >= 450 Shield)
+    // 4. High local defenses (ES >= 450 Chest / >= 250 Helm or Focus / >= 200 Shield,
+    //    Armour >= 1000 Chest / >= 750 Shield, Evasion >= 1200 Chest) + ES + Int combo
     match feat.category.as_str() {
         "armour.chest" => {
             if feat.es >= 450.0 {
@@ -1828,6 +1937,9 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
             if feat.armour >= 1000.0 {
                 push_unique(format!("{:.0} Armour Body Armour", feat.armour));
             }
+            if feat.evasion >= 1200.0 {
+                push_unique(format!("{:.0} Evasion Body Armour", feat.evasion));
+            }
         }
         "armour.helmet" if feat.es >= 250.0 => {
             push_unique(format!("{:.0} Energy Shield Helmet", feat.es));
@@ -1835,22 +1947,41 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
         "armour.focus" if feat.es >= 250.0 => {
             push_unique(format!("{:.0} Energy Shield Focus", feat.es));
         }
-        "armour.shield" | "armour.buckler" if feat.armour >= 450.0 => {
-            push_unique(format!("{:.0} Armour Shield", feat.armour));
+        "armour.shield" | "armour.buckler" => {
+            if feat.armour >= 750.0 {
+                push_unique(format!("{:.0} Armour Shield", feat.armour));
+            }
+            if feat.es >= 200.0 {
+                push_unique(format!("{:.0} ES Shield", feat.es));
+            }
         }
         _ => {}
     }
+    if feat.es >= 200.0 && mod_int >= 30.0 {
+        push_unique(format!("{:.0} ES + {:.0} Int", feat.es, mod_int));
+    }
 
-    // 5. High weapon DPS (pDPS >= 450 or eDPS >= 450) or >= +40% Critical Damage Bonus + Crit Chance
+    // 5. Split 1H (>= 400) vs 2H (>= 650) weapon DPS + slot-scaled Crit Damage Bonus + meaningful Crit Chance
     if feat.category.starts_with("weapon.") {
-        if feat.pdps >= 450.0 {
+        let dps_min = if is_two_hand_weapon_category(&feat.category) {
+            650.0
+        } else {
+            400.0
+        };
+        if feat.pdps >= dps_min {
             push_unique(format!("{:.0} pDPS Weapon", feat.pdps));
         }
-        if feat.edps >= 450.0 {
+        if feat.edps >= dps_min {
             push_unique(format!("{:.0} eDPS Weapon", feat.edps));
         }
     }
-    if crit_dmg_bonus >= 40.0 && has_crit_chance {
+    let has_meaningful_crit_chance = inc_crit_chance >= 25.0 || base_crit_chance >= 2.5;
+    let crit_dmg_min = match feat.category.as_str() {
+        "accessory.amulet" | "armour.quiver" | "armour.focus" => 25.0,
+        cat if is_two_hand_weapon_category(cat) => 40.0,
+        _ => 30.0,
+    };
+    if crit_dmg_bonus >= crit_dmg_min && has_meaningful_crit_chance {
         push_unique(format!(
             "+{:.0}% Crit Damage Bonus + Crit Chance",
             crit_dmg_bonus
@@ -1858,16 +1989,21 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
     }
 
     // 6. Strong Triple Resistance (>= 95% combined Ele Res) + >= 90 maximum Life
-    //    (or genuine chase Chaos + Ele Res rolls — avoids false positives on 1-2 Ex Amethyst Rings)
+    //    (or genuine chase Chaos + Ele Res rolls — Rings also require Life/ES or >= 65% Ele Res
+    //    so bare Amethyst Rings never false-positive).
+    let chaos_res_sleeper = (feat.chaos_res >= 25.0 && feat.total_ele_res >= 55.0)
+        || (feat.chaos_res >= 35.0 && feat.total_ele_res >= 35.0)
+        || feat.chaos_res >= 50.0;
+    let ring_chaos_supported = feat.category != "accessory.ring"
+        || feat.life >= 60.0
+        || feat.es >= 30.0
+        || feat.total_ele_res >= 65.0;
     if feat.total_ele_res >= 95.0 && feat.life >= 90.0 {
         push_unique(format!(
             "{:.0}% Ele Res + {:.0} Life",
             feat.total_ele_res, feat.life
         ));
-    } else if (feat.chaos_res >= 25.0 && feat.total_ele_res >= 55.0)
-        || (feat.chaos_res >= 35.0 && feat.total_ele_res >= 35.0)
-        || feat.chaos_res >= 50.0
-    {
+    } else if chaos_res_sleeper && ring_chaos_supported {
         if feat.total_ele_res > 0.0 {
             push_unique(format!(
                 "{:.0}% Chaos + {:.0}% Ele Res",
@@ -1882,13 +2018,14 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
 }
 
 /// Computes Anti-Snipe Safe Ange / Merchant Tab listing floors, cross-build Meta Sleeper alerts,
-/// and explicit price-fixer callouts for non-loading gear estimates (`est.ok && est.fair_ex > 0.0`).
+/// and explicit price-fixer callouts for priced gear & Unique estimates (`est.ok && est.fair_ex > 0.0`),
+/// including immediate offline-model loading estimates so rapid Dump Queue triage (`PriceCancelled`)
+/// never loses safety alerts.
 ///
-/// Returns `None` immediately for loading placeholders, invalid/zero estimates, currencies,
-/// stackables, waystones, tablets, flasks, and gems (zero overhead on exchange items).
+/// Returns `None` immediately for unpriced placeholders, invalid/zero estimates, currencies,
+/// stackables, empty/non-equipment categories (unless Unique), waystones, tablets, flasks, and gems.
 pub fn compute_ange_safety(raw_text: &str, est: &PriceEstimate) -> Option<AngeSafetyInfo> {
     if !est.ok
-        || est.loading
         || !est.fair_ex.is_finite()
         || est.fair_ex <= 0.0
         || est.stack_size.is_some()
@@ -1904,8 +2041,12 @@ pub fn compute_ange_safety(raw_text: &str, est: &PriceEstimate) -> Option<AngeSa
     {
         return None;
     }
+    let is_unique = rarity.eq_ignore_ascii_case("unique")
+        || rarity.eq_ignore_ascii_case("relic")
+        || est.rarity.eq_ignore_ascii_case("unique")
+        || est.rarity.eq_ignore_ascii_case("relic");
     let cat = estimator::map_item_class_to_category(item_class);
-    if !cat.is_empty() && !estimator::is_offline_model_category(cat) {
+    if !is_unique && !estimator::is_offline_model_category(cat) {
         return None;
     }
 
@@ -1930,37 +2071,66 @@ pub fn compute_ange_safety(raw_text: &str, est: &PriceEstimate) -> Option<AngeSa
     };
     let patient_list_ex = patient_raw.max(safe_floor_ex * 1.15);
 
-    let fixer_callout = if est.filtered_outliers > 0 || est.fixer_warning.is_some() {
+    // Derive stripped lowball/price-fixer count strictly from comps rejected as price-fixer or
+    // lowball (explicitly excluding `"extreme high listing"` upper-tail trolls).
+    let lowball_stripped = est
+        .comps
+        .iter()
+        .filter(|c| {
+            c.rejected_reason.as_deref().is_some_and(|r| {
+                let rl = r.to_ascii_lowercase();
+                !rl.contains("extreme high")
+                    && (rl.contains("price-fixer") || rl.contains("lowball"))
+            })
+        })
+        .count();
+
+    // Only treat `fixer_warning` as below-market fixer bait when it actually describes price-fixer
+    // or lowball filtering — NOT neutral multi-listing account deduplication.
+    let has_below_market_fixer_warning = est.fixer_warning.as_deref().is_some_and(|w| {
+        let wl = w.to_ascii_lowercase();
+        !wl.contains("multi-listing duplicate")
+            && (wl.contains("price-fixer")
+                || wl.contains("lowball")
+                || wl.contains("suspiciously low"))
+    });
+
+    let fixer_callout = if lowball_stripped > 0 || has_below_market_fixer_warning {
         let div_rate = if est.divine_ex_rate.is_finite() && est.divine_ex_rate > 1.0 {
             est.divine_ex_rate
         } else {
             100.0
         };
-        let real_instant_floor_ex = est
-            .comps
-            .iter()
-            .filter(|c| {
-                c.rejected_reason.is_none()
-                    && c.is_instant
-                    && c.price_ex.is_finite()
-                    && c.price_ex > 0.0
-            })
-            .map(|c| c.price_ex)
-            .reduce(f64::min)
-            .unwrap_or(safe_floor_ex);
-        let floor_lbl = estimator::format_price_ex(real_instant_floor_ex, div_rate);
-        if est.filtered_outliers == 1 {
+        let qualified_instant_floor = if est.instant_count > 0 {
+            est.comps
+                .iter()
+                .filter(|c| {
+                    c.rejected_reason.is_none()
+                        && c.is_instant
+                        && c.price_ex.is_finite()
+                        && c.price_ex >= safe_floor_ex * 0.75
+                })
+                .map(|c| c.price_ex)
+                .reduce(f64::min)
+        } else {
+            None
+        };
+        let (floor_ex, floor_kind) = match qualified_instant_floor {
+            Some(inst_ex) => (inst_ex, "real Instant floor"),
+            None => (safe_floor_ex, "est. safe floor"),
+        };
+        let floor_lbl = estimator::format_price_ex(floor_ex, div_rate);
+        if lowball_stripped == 1 {
             Some(format!(
-                "1 fake/lowball listing stripped — real Instant floor: {floor_lbl}"
+                "1 fake/lowball listing stripped — {floor_kind}: {floor_lbl}"
             ))
-        } else if est.filtered_outliers > 1 {
+        } else if lowball_stripped > 1 {
             Some(format!(
-                "{} fake/lowball listings stripped — real Instant floor: {floor_lbl}",
-                est.filtered_outliers
+                "{lowball_stripped} fake/lowball listings stripped — {floor_kind}: {floor_lbl}"
             ))
         } else {
             Some(format!(
-                "Price-fixer bait detected below market — real Instant floor: {floor_lbl}"
+                "Price-fixer bait detected below market — {floor_kind}: {floor_lbl}"
             ))
         }
     } else {
@@ -2801,7 +2971,7 @@ Item Level: 80
         assert_eq!(ev.output_name, "Liquid Paranoia");
         assert!(ev.profitable);
 
-        // Rare Waystone resolves via base name and populates Tier 14 -> Tier 15 reforge_ev
+        // Uncorrupted Rare Waystone resolves via base name and populates Tier 14 -> Tier 15 reforge_ev
         let ws_clip = "Item Class: Waystones\nRarity: Rare\nBlighted Path\nWaystone (Tier 14)\n";
         let ws_est = svc
             .try_instant_economy_price(ws_clip, league)
@@ -2809,17 +2979,50 @@ Item Level: 80
         let ws_ev = ws_est.reforge_ev.as_ref().expect("waystone reforge_ev");
         assert_eq!(ws_ev.output_name, "Waystone (Tier 15)");
         assert!(ws_ev.profitable);
+        assert!(ws_est.ange_safety.is_none());
 
-        // Unique gear keeps reforge_ev == None
+        // Corrupted / Twice Corrupted / Mirrored / Sanctified Waystones MUST suppress reforge_ev
+        for flag in ["Corrupted", "Twice Corrupted", "Mirrored", "Sanctified"] {
+            let locked_ws = format!(
+                "Item Class: Waystones\nRarity: Rare\nBlighted Path\nWaystone (Tier 14)\n--------\n{flag}\n"
+            );
+            let locked_est = svc
+                .try_instant_economy_price(&locked_ws, league)
+                .expect("locked waystone hit");
+            assert!(
+                locked_est.reforge_ev.is_none(),
+                "{flag} waystone must suppress reforge_ev"
+            );
+        }
+        // Non-ASCII flavor / Note: lines containing "Corrupted" must NOT panic or false-positive
+        let noted_ws = "Item Class: Waystones\nRarity: Rare\nBlighted Path\nWaystone (Tier 14)\n--------\n“ÄÖÜ”\nNote: ~price 2 exalted\nCorrupted\n";
+        assert!(
+            svc.try_instant_economy_price(noted_ws, league)
+                .expect("noted waystone hit")
+                .reforge_ev
+                .is_some()
+        );
+
+        // Unique gear keeps reforge_ev == None AND computes initial Ange Safety!
         let uniq_clip = "Item Class: Belts\nRarity: Unique\nHeadhunter\nHeavy Belt\n";
         let uniq_est = svc
             .try_instant_economy_price(uniq_clip, league)
             .expect("unique hit");
         assert!(uniq_est.reforge_ev.is_none());
+        let uniq_ange = uniq_est
+            .ange_safety
+            .as_ref()
+            .expect("initial Unique economy price must populate ange_safety");
+        assert!(uniq_ange.safe_floor_ex > 0.0);
+
+        // cached_snapshot returns the exact in-memory Arc<EconomySnapshot>
+        let snap_a = svc.cached_snapshot(league).expect("cached snapshot a");
+        let snap_b = svc.cached_snapshot(league).expect("cached snapshot b");
+        assert!(Arc::ptr_eq(&snap_a, &snap_b));
     }
 
     #[test]
-    fn compute_ange_safety_protects_safe_floor_and_skips_currency_and_loading() {
+    fn compute_ange_safety_protects_safe_floor_and_skips_currency_and_unpriced_placeholders() {
         let boots = "\
 Item Class: Boots
 Rarity: Rare
@@ -2878,10 +3081,19 @@ Item Level: 78
         assert!((info_low.safe_floor_ex - 100.0).abs() < 1e-6);
         assert!((info_low.patient_list_ex - 115.0).abs() < 1e-6);
 
-        // Loading placeholder & currency/stackables return None (zero overhead)
-        let mut est_loading = est_hi.clone();
-        est_loading.loading = true;
-        assert!(compute_ange_safety(boots, &est_loading).is_none());
+        // Loading offline estimate with valid price (`ok && fair_ex > 0`) DOES compute ange_safety,
+        // while unpriced loading placeholder (`!ok` / `fair_ex == 0`) and currency/stackables return None.
+        let mut est_loading_priced = est_hi.clone();
+        est_loading_priced.loading = true;
+        assert!(compute_ange_safety(boots, &est_loading_priced).is_some());
+
+        let est_loading_unpriced = PriceEstimate {
+            ok: false,
+            loading: true,
+            fair_ex: 0.0,
+            ..Default::default()
+        };
+        assert!(compute_ange_safety(boots, &est_loading_unpriced).is_none());
 
         let divine_clip = "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 4/20\n";
         let est_curr = PriceEstimate {
@@ -2893,6 +3105,22 @@ Item Level: 78
             ..Default::default()
         };
         assert!(compute_ange_safety(divine_clip, &est_curr).is_none());
+
+        // Empty / unknown / non-offline-model categories return None unless Unique
+        let unknown_non_unique = "Item Class: Trial Coins\nRarity: Normal\nDjinn Barya\n";
+        assert!(compute_ange_safety(unknown_non_unique, &est_hi).is_none());
+        let missing_class = "Rarity: Rare\nMystery Item\nMystery Base\n";
+        assert!(compute_ange_safety(missing_class, &est_hi).is_none());
+
+        let unique_flask = "Item Class: Life Flasks\nRarity: Unique\nOlroth's Resolve\nUltimate Life Flask\n";
+        let est_uniq = PriceEstimate {
+            ok: true,
+            loading: false,
+            rarity: "Unique".to_string(),
+            fair_ex: 300.0,
+            ..Default::default()
+        };
+        assert!(compute_ange_safety(unique_flask, &est_uniq).is_some());
     }
 
     #[test]
@@ -2985,7 +3213,7 @@ Item Level: 80
             chest_info.sleeper_reasons
         );
 
-        // 4. High local defenses, High weapon DPS + Dual Crit, and Triple Res + Life
+        // 4. High local defenses, High 2H weapon DPS (>= 650) + Dual Crit, and Triple Res + Life
         let es_chest = "\
 Item Class: Body Armours
 Rarity: Rare
@@ -3012,7 +3240,7 @@ Rarity: Rare
 Doom Fletcher
 Expert Dualstring Bow
 --------
-Physical Damage: 220-410 (augmented)
+Physical Damage: 300-600 (augmented)
 Attacks per Second: 1.50 (augmented)
 --------
 Item Level: 82
@@ -3068,7 +3296,76 @@ Item Level: 72
     }
 
     #[test]
-    fn compute_ange_safety_formats_fixer_callout_and_offline_estimate_wires_non_loading_only() {
+    fn meta_sleeper_slot_aware_thresholds_prevent_false_positives_and_catch_chase_rolls() {
+        let base_est = PriceEstimate {
+            ok: true,
+            loading: false,
+            rarity: "Rare".to_string(),
+            divine_ex_rate: 100.0,
+            quick_sell_ex: 70.0,
+            fair_ex: 100.0,
+            patient_ex: 130.0,
+            confidence: "HIGH".to_string(),
+            ..Default::default()
+        };
+        let is_sleeper = |clip: &str| {
+            compute_ange_safety(clip, &base_est)
+                .expect("valid gear")
+                .is_meta_sleeper
+        };
+
+        // 1. Slot-aware +Skills
+        assert!(is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+3 to Level of all Projectile Skills\n"));
+        assert!(!is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+2 to Level of all Projectile Skills\n"));
+        assert!(is_sleeper("Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+3 to Level of all Spell Skills\n"));
+        assert!(!is_sleeper("Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+3 to Level of all Lightning Spell Skills\n"));
+        assert!(is_sleeper("Item Class: Wands\nRarity: Rare\nW\nSiphoning Wand\n--------\n+4 to Level of all Lightning Spell Skills\n"));
+        assert!(is_sleeper("Item Class: Gloves\nRarity: Rare\nG\nExpert Moulded Mitts\n--------\n+2 to Level of all Melee Skills\n"));
+        assert!(!is_sleeper("Item Class: Gloves\nRarity: Rare\nG\nExpert Moulded Mitts\n--------\n+1 to Level of all Melee Skills\n"));
+        assert!(is_sleeper("Item Class: Helmets\nRarity: Rare\nH\nExpert Feathered Tiara\n--------\n+2 to Level of all Minion Skills\n"));
+        assert!(!is_sleeper("Item Class: Staves\nRarity: Rare\nS\nChiming Staff\n--------\n+4 to Level of all Fire Spell Skills\n"));
+        assert!(is_sleeper("Item Class: Staves\nRarity: Rare\nS\nChiming Staff\n--------\n+5 to Level of all Fire Spell Skills\n"));
+        assert!(!is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Cultist Greathammer\n--------\n+4 to Level of all Melee Skills\n"));
+        assert!(is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Cultist Greathammer\n--------\n+5 to Level of all Melee Skills\n"));
+
+        // 2. Amulet Spirit >= 47, ES + Int, Evasion Chest >= 1200, Shield ES >= 200 & Armour >= 750
+        assert!(is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+47 to Spirit\n"));
+        assert!(!is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+46 to Spirit\n"));
+        assert!(is_sleeper("Item Class: Helmets\nRarity: Rare\nH\nExpert Tiara\n--------\nEnergy Shield: 210\n--------\n+32 to Intelligence\n"));
+        assert!(!is_sleeper("Item Class: Helmets\nRarity: Rare\nH\nExpert Tiara\n--------\nEnergy Shield: 210\n--------\n+20 to Intelligence\n"));
+        assert!(is_sleeper("Item Class: Body Armours\nRarity: Rare\nC\nExpert Studded Vest\n--------\nEvasion Rating: 1250\n"));
+        assert!(!is_sleeper("Item Class: Body Armours\nRarity: Rare\nC\nExpert Studded Vest\n--------\nEvasion Rating: 1050\n"));
+        assert!(is_sleeper("Item Class: Shields\nRarity: Rare\nS\nExpert Crest Shield\n--------\nEnergy Shield: 210\n"));
+        assert!(!is_sleeper("Item Class: Shields\nRarity: Rare\nS\nExpert Tower Shield\n--------\nArmour: 600\n"));
+        assert!(is_sleeper("Item Class: Shields\nRarity: Rare\nS\nExpert Tower Shield\n--------\nArmour: 780\n"));
+
+        // 3. Boots: 35% solo OR 30% + support (bare 30% MS must NOT trigger)
+        assert!(is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n35% increased Movement Speed\n"));
+        assert!(!is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n+12 to Light Radius\n"));
+        assert!(is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n+75 to maximum Life\n"));
+        assert!(is_sleeper("Item Class: Boots\nRarity: Rare\nB\nGreaves\n--------\n30% increased Movement Speed\n22% increased Rarity of Items found\n"));
+
+        // 4. Rings Chaos Res requires Life/ES or total_ele_res >= 65
+        assert!(!is_sleeper("Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n"));
+        assert!(is_sleeper("Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n+70 to maximum Life\n"));
+        assert!(is_sleeper("Item Class: Rings\nRarity: Rare\nR\nAmethyst Ring\n--------\n+13% to Chaos Resistance (implicit)\n--------\n+25% to Chaos Resistance\n+38% to Fire Resistance\n+30% to Cold Resistance\n"));
+
+        // 5. Split 1H (>= 400) vs 2H (>= 650) weapon DPS
+        assert!(is_sleeper("Item Class: One Hand Maces\nRarity: Rare\nM\nExpert Brigand Mace\n--------\nPhysical Damage: 200-360\nAttacks per Second: 1.50\n"));
+        assert!(!is_sleeper("Item Class: One Hand Maces\nRarity: Rare\nM\nExpert Brigand Mace\n--------\nPhysical Damage: 180-300\nAttacks per Second: 1.50\n"));
+        assert!(!is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Greathammer\n--------\nPhysical Damage: 250-450\nAttacks per Second: 1.40\n"));
+        assert!(is_sleeper("Item Class: Two Hand Maces\nRarity: Rare\nM\nExpert Greathammer\n--------\nPhysical Damage: 360-600\nAttacks per Second: 1.40\n"));
+
+        // 6. Meaningful Crit Chance (>= 25% inc or >= +2.5% base) + slot-scaled Crit Damage Bonus
+        assert!(is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+26% to Critical Damage Bonus\n28% increased Critical Hit Chance\n"));
+        assert!(!is_sleeper("Item Class: Amulets\nRarity: Rare\nA\nSolar Amulet\n--------\n+26% to Critical Damage Bonus\n15% increased Critical Hit Chance\n"));
+        assert!(!is_sleeper("Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+32% to Critical Damage Bonus\n+3.50% to Critical Hit Chance\n"));
+        assert!(!is_sleeper("Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+45% to Critical Damage Bonus\n+1.80% to Critical Hit Chance\n"));
+        assert!(is_sleeper("Item Class: Bows\nRarity: Rare\nB\nDualstring Bow\n--------\n+42% to Critical Damage Bonus\n+2.60% to Critical Hit Chance\n"));
+    }
+
+    #[test]
+    fn compute_ange_safety_formats_fixer_callout_and_offline_loading_preserves_safety() {
         let ring = "\
 Item Class: Rings
 Rarity: Rare
@@ -3081,6 +3378,7 @@ Item Level: 80
 --------
 +25% to Chaos Resistance
 +38% to Fire Resistance
++75 to maximum Life
 ";
         let est = PriceEstimate {
             ok: true,
@@ -3091,13 +3389,33 @@ Item Level: 80
             fair_ex: 150.0,
             patient_ex: 190.0,
             confidence: "HIGH".to_string(),
-            filtered_outliers: 5,
-            fixer_warning: Some("Lowball cluster stripped".to_string()),
+            instant_count: 2,
+            filtered_outliers: 3,
+            fixer_warning: Some("Filtered 2 likely price-fixer(s)".to_string()),
             comps: vec![
                 ComparableListing {
                     price_ex: 25.0,
                     is_instant: false,
-                    rejected_reason: Some("Price-fixer outlier".to_string()),
+                    rejected_reason: Some("Likely price-fixer (stale/AFK lowball)".to_string()),
+                    ..Default::default()
+                },
+                ComparableListing {
+                    price_ex: 30.0,
+                    is_instant: false,
+                    rejected_reason: Some("Outlier (lowball tail)".to_string()),
+                    ..Default::default()
+                },
+                ComparableListing {
+                    price_ex: 9999.0,
+                    is_instant: false,
+                    rejected_reason: Some("Outlier (extreme high listing)".to_string()),
+                    ..Default::default()
+                },
+                // Inferior outlier surviving instant comp (< 150 * 0.75 = 112.5) must be skipped
+                ComparableListing {
+                    price_ex: 40.0,
+                    is_instant: true,
+                    rejected_reason: None,
                     ..Default::default()
                 },
                 ComparableListing {
@@ -3116,19 +3434,83 @@ Item Level: 80
             ..Default::default()
         };
         let info = compute_ange_safety(ring, &est).expect("ange safety");
-        assert!(info.is_meta_sleeper, "Chaos + Ele Res sleeper expected");
+        assert!(info.is_meta_sleeper, "Chaos + Ele Res + Life sleeper expected");
         assert_eq!(
             info.fixer_callout.as_deref(),
-            Some("5 fake/lowball listings stripped — real Instant floor: 1.4 Div")
+            Some("2 fake/lowball listings stripped — real Instant floor: 1.4 Div")
         );
 
-        // `build_loading_placeholder` (`loading == true`) must keep `ange_safety == None`,
-        // while non-loading `build_offline_estimate` populates `ange_safety`.
+        // When instant_count == 0, callout uses "est. safe floor" instead of "real Instant floor"
+        let mut est_no_instant = est.clone();
+        est_no_instant.instant_count = 0;
+        let info_no_inst = compute_ange_safety(ring, &est_no_instant).expect("no-instant safety");
+        assert_eq!(
+            info_no_inst.fixer_callout.as_deref(),
+            Some("2 fake/lowball listings stripped — est. safe floor: 1.5 Div")
+        );
+
+        // Extreme high listing ONLY (no lowball/price-fixer) MUST produce fixer_callout == None
+        let est_high_only = PriceEstimate {
+            ok: true,
+            loading: false,
+            rarity: "Rare".to_string(),
+            divine_ex_rate: 100.0,
+            quick_sell_ex: 130.0,
+            fair_ex: 150.0,
+            patient_ex: 190.0,
+            confidence: "HIGH".to_string(),
+            filtered_outliers: 2,
+            fixer_warning: None,
+            comps: vec![ComparableListing {
+                price_ex: 9999.0,
+                is_instant: false,
+                rejected_reason: Some("Outlier (extreme high listing)".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            compute_ange_safety(ring, &est_high_only)
+                .unwrap()
+                .fixer_callout
+                .is_none()
+        );
+
+        // Neutral multi-listing dedup warning MUST NOT trigger below-market fixer bait callout
+        let est_dedup = PriceEstimate {
+            ok: true,
+            loading: false,
+            rarity: "Rare".to_string(),
+            divine_ex_rate: 100.0,
+            quick_sell_ex: 130.0,
+            fair_ex: 150.0,
+            patient_ex: 190.0,
+            confidence: "HIGH".to_string(),
+            fixer_warning: Some(
+                "Collapsed 5 multi-listing duplicate(s) from same seller account".to_string(),
+            ),
+            ..Default::default()
+        };
+        assert!(
+            compute_ange_safety(ring, &est_dedup)
+                .unwrap()
+                .fixer_callout
+                .is_none()
+        );
+
+        // `build_loading_placeholder` (`loading == true`, `ok == true`, `fair_ex > 0`) MUST
+        // populate `ange_safety` so rapid Dump Queue triage (`PriceCancelled`) never loses alerts!
         let svc = PriceService::new(&PriceConfig::default());
         let loading_est =
             svc.build_loading_placeholder(ring, "Standard", &PriceQueryOptions::default());
         assert!(loading_est.loading);
-        assert!(loading_est.ange_safety.is_none());
+        assert!(loading_est.ok);
+        let load_ange = loading_est
+            .ange_safety
+            .as_ref()
+            .expect("loading offline estimate must populate ange_safety");
+        assert!(load_ange.is_meta_sleeper);
+        assert!(load_ange.safe_floor_ex > 0.0);
 
         let hdr = parse_item_header(ring);
         let rates = CurrencyRates {

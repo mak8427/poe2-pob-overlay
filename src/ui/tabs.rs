@@ -3423,7 +3423,7 @@ impl PriceQueueUiState {
         let has_usable_price = res
             .price
             .as_ref()
-            .is_some_and(|p| p.ok && (p.fair_ex > 0.0 || p.ange_safety.is_some()));
+            .is_some_and(|p| p.loading || (p.ok && (p.fair_ex > 0.0 || p.ange_safety.is_some())));
         let has_gear_eval = res.ok && !res.slots.is_empty();
         if !has_gear_eval && !has_usable_price {
             return;
@@ -3548,28 +3548,58 @@ impl PriceQueueUiState {
         }
     }
 
-    /// Updates a queued entry's valuation in-place when async `PriceUpdate` finishes.
+    /// Updates a queued entry's valuation in-place when async `PriceUpdate` finishes,
+    /// or upserts a minimal market entry when a non-loading valid valuation arrives for an item
+    /// that was not yet queued.
     pub(crate) fn update_price(&mut self, candidate_raw: &str, est: &PriceEstimate) -> bool {
-        if candidate_raw.is_empty() || !est.ok {
-            return false;
-        }
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.candidate_raw == candidate_raw)
-        else {
-            return false;
-        };
-        if est.loading && entry.effective_safe_ex() > 0.0 {
+        if candidate_raw.trim().is_empty() || !est.ok {
             return false;
         }
         let (safe_floor_ex, fair_ex, divine_ex_rate, is_sleeper, sleeper_tag) =
             extract_price_fields(Some(est));
-        entry.safe_floor_ex = safe_floor_ex;
-        entry.fair_ex = fair_ex;
-        entry.divine_ex_rate = divine_ex_rate;
-        entry.is_sleeper = is_sleeper;
-        entry.sleeper_tag = sleeper_tag;
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.candidate_raw == candidate_raw)
+        {
+            if est.loading && entry.effective_safe_ex() > 0.0 {
+                return false;
+            }
+            entry.safe_floor_ex = safe_floor_ex;
+            entry.fair_ex = fair_ex;
+            entry.divine_ex_rate = divine_ex_rate;
+            entry.is_sleeper = is_sleeper;
+            entry.sleeper_tag = sleeper_tag;
+            return true;
+        }
+        if est.loading || (safe_floor_ex <= 0.0 && fair_ex <= 0.0) {
+            return false;
+        }
+        let item_name = if !est.item_name.trim().is_empty() {
+            est.item_name.trim().to_string()
+        } else if !est.base_name.trim().is_empty() {
+            est.base_name.trim().to_string()
+        } else {
+            "Item".to_string()
+        };
+        let base_name = est.base_name.trim().to_string();
+        self.entries.push(DumpQueueEntry {
+            candidate_raw: candidate_raw.to_string(),
+            item_name,
+            base_name,
+            slot: String::new(),
+            verdict_badge: "MARKET".to_string(),
+            safe_floor_ex,
+            fair_ex,
+            divine_ex_rate,
+            is_sleeper,
+            sleeper_tag,
+            craft_base_badge: None,
+            upgrade_score: f64::NEG_INFINITY,
+        });
+        while self.entries.len() > DUMP_QUEUE_CAP {
+            self.entries.remove(0);
+        }
         true
     }
 
@@ -3652,7 +3682,9 @@ fn extract_price_fields(price: Option<&PriceEstimate>) -> (f64, f64, f64, bool, 
 }
 
 /// Formats an Exalt price into `(clean_numeric_for_ange_paste, human_toast_label)`.
-/// Examples: `(140.0, 100.0)` -> `("1.4", "1.4 Div")`, `(45.0, 100.0)` -> `("45", "45 Ex")`.
+/// Always rounds UP (`ceil`) so 1-click Ange paste never undercuts `safe_floor_ex`.
+/// Examples: `(140.0, 100.0)` -> `("1.4", "1.4 Div")`, `(141.0, 100.0)` -> `("1.5", "1.5 Div")`,
+/// `(45.2, 100.0)` -> `("46", "46 Ex")`.
 pub(crate) fn format_ange_copy_price(ex: f64, divine_ex_rate: f64) -> (String, String) {
     if !ex.is_finite() || ex <= 0.0 {
         return ("0".to_string(), "0 Ex".to_string());
@@ -3664,21 +3696,36 @@ pub(crate) fn format_ange_copy_price(ex: f64, divine_ex_rate: f64) -> (String, S
     };
     if ex >= div {
         let divs = ex / div;
-        let num = if divs >= 100.0 || (divs - divs.round()).abs() < 0.05 {
-            format!("{:.0}", divs.round())
+        let num = if divs >= 100.0 {
+            format!("{:.0}", (divs - 1e-9).ceil())
         } else {
-            format!("{divs:.1}")
+            let tenths = (divs * 10.0 - 1e-9).ceil() / 10.0;
+            if (tenths - tenths.round()).abs() < 1e-6 {
+                format!("{:.0}", tenths.round())
+            } else {
+                format!("{tenths:.1}")
+            }
         };
         let disp = format!("{num} Div");
         (num, disp)
     } else {
         let num = if ex < 1.0 {
-            let s = format!("{ex:.2}");
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        } else if ex < 10.0 && (ex - ex.round()).abs() >= 0.05 {
-            format!("{ex:.1}")
+            let hundredths = (ex * 100.0 - 1e-9).ceil() / 100.0;
+            if hundredths >= 1.0 {
+                "1".to_string()
+            } else {
+                let s = format!("{hundredths:.2}");
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+        } else if ex < 10.0 {
+            let tenths = (ex * 10.0 - 1e-9).ceil() / 10.0;
+            if (tenths - tenths.round()).abs() < 1e-6 {
+                format!("{:.0}", tenths.round())
+            } else {
+                format!("{tenths:.1}")
+            }
         } else {
-            format!("{:.0}", ex.round())
+            format!("{:.0}", (ex - 1e-9).ceil())
         };
         let disp = format!("{num} Ex");
         (num, disp)
@@ -3872,6 +3919,27 @@ fn build_price_queue_view(
             btn.add_css_class("active");
         }
         btn.set_valign(Align::Center);
+        let sort_tip = match mode {
+            DumpQueueSort::SafePrice => RichTooltip::new(
+                "Sort by Safe Ange Price",
+                "control",
+                "Orders queued items from highest [[ange_safe_floor|Safe Ange Floor]] to lowest so multi-Divine rares and [[meta_sleeper|Meta Sleepers]] stay at the top.",
+            )
+            .keywords(&["ange_safe_floor", "meta_sleeper"]),
+            DumpQueueSort::Upgrade => RichTooltip::new(
+                "Sort by PoB 2 Upgrade Score",
+                "control",
+                "Orders queued items by their Path of Building 2 upgrade score so equippable gear improvements rise to the top.",
+            )
+            .keywords(&["verdict_tiers"]),
+            DumpQueueSort::CraftBase => RichTooltip::new(
+                "Sort by Craftable Base Value",
+                "control",
+                "Puts high-[[ilvl_breakpoints|iLvl]] crafting bases and [[meta_sleeper|Meta Sleepers]] first so you do not vendor valuable bases.",
+            )
+            .keywords(&["ilvl_breakpoints", "meta_sleeper"]),
+        };
+        tips.attach(&btn, sort_tip);
         let ui_c = ui.clone();
         btn.connect_clicked(move |_| ui_c.set_price_queue_sort(mode));
         top_bar.append(&btn);
@@ -3885,6 +3953,14 @@ fn build_price_queue_view(
     clear_btn.add_css_class("hdr-btn");
     clear_btn.set_sensitive(count > 0);
     clear_btn.set_valign(Align::Center);
+    tips.attach(
+        &clear_btn,
+        RichTooltip::new(
+            "Clear Session Dump Queue",
+            "control",
+            "Empties the current session triage list without affecting your item comparison history or PoB 2 build.",
+        ),
+    );
     {
         let ui_c = ui.clone();
         clear_btn.connect_clicked(move |_| ui_c.clear_price_queue());
@@ -3894,6 +3970,15 @@ fn build_price_queue_view(
     let collapse_btn = Button::with_label("⤡ Compact Price");
     collapse_btn.add_css_class("craft-expand-btn");
     collapse_btn.set_valign(Align::Center);
+    tips.attach(
+        &collapse_btn,
+        RichTooltip::new(
+            "Collapse Dump Queue",
+            "control",
+            "Returns the Price tab to compact HUD width with live Trade comps, histogram, and modifier filters.",
+        )
+        .keywords(&["fair_value", "ange_safe_floor"]),
+    );
     {
         let ui_c = ui.clone();
         collapse_btn.connect_clicked(move |_| ui_c.toggle_price_queue_expand());
@@ -3975,6 +4060,17 @@ fn build_price_queue_view(
             sub_l.add_css_class("subtitle");
             id_col.append(&sub_l);
         }
+        let item_tip_body = match (sub_txt.is_empty(), entry.verdict_badge.is_empty()) {
+            (true, true) => "Logged from your clipboard this session for Merchant Tab triage.".to_string(),
+            (true, false) => format!("Logged from your clipboard this session · Verdict: {}.", entry.verdict_badge),
+            (false, true) => format!("{sub_txt} — logged from your clipboard this session."),
+            (false, false) => format!("{sub_txt} · Verdict: {}.", entry.verdict_badge),
+        };
+        tips.attach(
+            &id_col,
+            RichTooltip::new(entry.item_name.clone(), "pricing", item_tip_body)
+                .keywords(&["ange_safe_floor", "meta_sleeper"]),
+        );
         row.append(&id_col);
 
         // 2. Verdict / Sleeper / Craft-Base badges
@@ -3988,29 +4084,33 @@ fn build_price_queue_view(
             sig_box.append(&vb);
         }
         if entry.is_sleeper {
-            let sb = Label::new(Some(
-                entry
-                    .sleeper_tag
-                    .as_deref()
-                    .map(|_| "★ SLEEPER")
-                    .unwrap_or("★ SLEEPER"),
-            ));
+            let sb = Label::new(Some("★ SLEEPER"));
             sb.add_css_class("ange-badge");
             sb.add_css_class("sleeper");
-            if let Some(ref tag) = entry.sleeper_tag {
-                tips.attach(
-                    &sb,
-                    RichTooltip::new("Meta Sleeper Signal", "pricing", tag)
-                        .badge("★ Sleeper")
-                        .keywords(&["meta_sleeper", "ange_safe_floor"]),
-                );
-            }
+            let sleeper_detail = entry.sleeper_tag.as_deref().unwrap_or(
+                "Cross-build high-value mod combination flagged as a [[meta_sleeper|Meta Sleeper]] — double-check pricing before listing.",
+            );
+            tips.attach(
+                &sb,
+                RichTooltip::new("Meta Sleeper Signal", "pricing", sleeper_detail)
+                    .badge("★ Sleeper")
+                    .keywords(&["meta_sleeper", "ange_safe_floor"]),
+            );
             sig_box.append(&sb);
         }
         if let Some(ref cb) = entry.craft_base_badge {
             let cl = Label::new(Some(cb));
             cl.add_css_class("base-hint-badge");
             cl.add_css_class("good");
+            tips.attach(
+                &cl,
+                RichTooltip::new(
+                    format!("Craft Base: {cb}"),
+                    "mechanic",
+                    "Base meets key PoE 2 [[ilvl_breakpoints|iLvl breakpoints]] for top-tier crafting mods.",
+                )
+                .keywords(&["ilvl_breakpoints", "craft_base_caps"]),
+            );
             sig_box.append(&cl);
         }
         row.append(&sig_box);
@@ -4030,6 +4130,29 @@ fn build_price_queue_view(
         } else {
             "tbl-new"
         });
+        let price_tip = if safe_ex > 0.0 {
+            let fair_str = if entry.fair_ex.is_finite() && entry.fair_ex > 0.0 {
+                format_price_ex(entry.fair_ex, entry.divine_ex_rate)
+            } else {
+                price_txt.clone()
+            };
+            RichTooltip::new(
+                format!("Safe Ange Floor: {price_txt}"),
+                "pricing",
+                format!(
+                    "Do-not-undercut [[ange_safe_floor|Safe Ange]] floor for instant Merchant Tab listing ([[fair_value|Fair Value]]: **{fair_str}**)."
+                ),
+            )
+            .keywords(&["ange_safe_floor", "fair_value"])
+        } else {
+            RichTooltip::new(
+                "Waiting on Market Price",
+                "pricing",
+                "No confirmed Exalt/Divine valuation yet for this queued item. Re-check on the compact Price tab once Trade finishes.",
+            )
+            .keywords(&["fair_value"])
+        };
+        tips.attach(&price_l, price_tip);
         row.append(&price_l);
 
         // 4. 1-click Copy button
@@ -4055,6 +4178,15 @@ fn build_price_queue_view(
             });
         } else {
             copy_btn.set_sensitive(false);
+            tips.attach(
+                &copy_btn,
+                RichTooltip::new(
+                    "Copy Unavailable",
+                    "control",
+                    "Waiting for a valid Safe Ange price before this listing value can be copied to your clipboard.",
+                )
+                .keywords(&["ange_safe_floor"]),
+            );
         }
         row.append(&copy_btn);
 
@@ -5789,31 +5921,131 @@ Armour: 40
     }
 
     #[test]
-    fn ange_copy_price_formats_clean_numeric_strings() {
+    fn ange_copy_price_formats_clean_numeric_strings_and_never_undercuts() {
         assert_eq!(
             format_ange_copy_price(140.0, 100.0),
             ("1.4".to_string(), "1.4 Div".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(141.0, 100.0),
+            ("1.5".to_string(), "1.5 Div".to_string())
         );
         assert_eq!(
             format_ange_copy_price(200.0, 100.0),
             ("2".to_string(), "2 Div".to_string())
         );
         assert_eq!(
+            format_ange_copy_price(204.0, 100.0),
+            ("2.1".to_string(), "2.1 Div".to_string())
+        );
+        assert_eq!(
             format_ange_copy_price(45.0, 100.0),
             ("45".to_string(), "45 Ex".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(45.2, 100.0),
+            ("46".to_string(), "46 Ex".to_string())
         );
         assert_eq!(
             format_ange_copy_price(3.5, 100.0),
             ("3.5".to_string(), "3.5 Ex".to_string())
         );
         assert_eq!(
+            format_ange_copy_price(3.51, 100.0),
+            ("3.6".to_string(), "3.6 Ex".to_string())
+        );
+        assert_eq!(
             format_ange_copy_price(0.5, 100.0),
             ("0.5".to_string(), "0.5 Ex".to_string())
+        );
+        assert_eq!(
+            format_ange_copy_price(0.511, 100.0),
+            ("0.52".to_string(), "0.52 Ex".to_string())
         );
         assert_eq!(
             format_ange_copy_price(f64::NAN, 100.0),
             ("0".to_string(), "0 Ex".to_string())
         );
+    }
+
+    #[test]
+    fn dump_queue_keeps_loading_price_only_items_and_upserts_late_updates() {
+        let mut q = PriceQueueUiState::default();
+
+        // Loading price_only item (ok=false, loading=true) MUST NOT be dropped
+        let loading_only = ComparisonResult {
+            ok: false,
+            price_only: true,
+            candidate_raw: "raw_price_only_loading".to_string(),
+            price: Some(PriceEstimate {
+                ok: false,
+                loading: true,
+                item_name: "Astramentis".to_string(),
+                base_name: "Stellar Amulet".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        q.upsert_from_result(&loading_only);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.entries[0].item_name, "Astramentis");
+        assert_eq!(q.entries[0].effective_safe_ex(), 0.0);
+
+        // Async PriceUpdate fills in Safe Ange floor
+        assert!(q.update_price(
+            "raw_price_only_loading",
+            &PriceEstimate {
+                ok: true,
+                loading: false,
+                fair_ex: 500.0,
+                divine_ex_rate: 100.0,
+                ange_safety: Some(AngeSafetyInfo {
+                    safe_floor_ex: 460.0,
+                    patient_list_ex: 550.0,
+                    is_meta_sleeper: false,
+                    sleeper_reasons: Vec::new(),
+                    fixer_callout: None,
+                }),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(q.entries[0].effective_safe_ex(), 460.0);
+
+        // update_price ignores unknown loading placeholder, but upserts a final ok valuation
+        assert!(!q.update_price(
+            "raw_unknown_loading",
+            &PriceEstimate {
+                ok: true,
+                loading: true,
+                fair_ex: 50.0,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(q.len(), 1);
+
+        assert!(q.update_price(
+            "raw_late_arrival",
+            &PriceEstimate {
+                ok: true,
+                loading: false,
+                item_name: "Headhunter".to_string(),
+                base_name: "Heavy Belt".to_string(),
+                fair_ex: 1200.0,
+                divine_ex_rate: 100.0,
+                ange_safety: Some(AngeSafetyInfo {
+                    safe_floor_ex: 1150.0,
+                    patient_list_ex: 1300.0,
+                    is_meta_sleeper: true,
+                    sleeper_reasons: vec!["Chase Unique".to_string()],
+                    fixer_callout: None,
+                }),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.entries[1].item_name, "Headhunter");
+        assert_eq!(q.entries[1].effective_safe_ex(), 1150.0);
+        assert!(q.entries[1].is_sleeper);
     }
 
     #[test]

@@ -38,6 +38,12 @@ fn is_non_equippable_class(item_class: &str) -> bool {
         "liquid emotion",
         "abyssal bone",
         "forgemark",
+        "delirium",
+        "bloodmark",
+        "bloodvial",
+        "verisium",
+        "alloy",
+        "augment",
     ];
     NON_GEAR.iter().any(|k| contains_ascii_ci(item_class, k))
 }
@@ -47,11 +53,16 @@ pub fn is_poe_item(text: &str) -> bool {
     if !(t.starts_with("Item Class:") || t.starts_with("Rarity:")) {
         return false;
     }
-    if let Some(first_line) = t.lines().next()
-        && let Some((_, cls)) = first_line.split_once("Item Class:")
-        && is_non_equippable_class(cls.trim())
-    {
-        return false;
+    if let Some(first_line) = t.lines().next() {
+        if let Some((_, cls)) = first_line.split_once("Item Class:") {
+            if is_non_equippable_class(cls.trim()) {
+                return false;
+            }
+        } else if let Some((_, rarity)) = first_line.split_once("Rarity:")
+            && rarity.trim().eq_ignore_ascii_case("currency")
+        {
+            return false;
+        }
     }
     true
 }
@@ -112,37 +123,95 @@ fn strip_ascii_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> (bool, i64, i64, i64) {
-    let mut corrupted = false;
-    let mut item_level = 0i64;
-    let mut sockets = 0i64;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClipboardItemExtras {
+    pub corrupted: bool,
+    pub item_level: i64,
+    pub sockets: i64,
+    pub est_runes: i64,
+    pub req_level: i64,
+    pub req_str: i64,
+    pub req_dex: i64,
+    pub req_int: i64,
+}
+
+fn parse_req_int(rest: &str) -> Option<i64> {
+    parse_leading_f64(rest).map(|v| v.round() as i64).filter(|&v| v > 0)
+}
+
+fn parse_req_fragment(frag: &str, out: &mut ClipboardItemExtras) {
+    let f = frag.trim();
+    if let Some(rest) = strip_ascii_prefix_ci(f, "Level:") {
+        if let Some(v) = parse_req_int(rest) {
+            out.req_level = out.req_level.max(v);
+        }
+    } else if let Some(rest) = strip_ascii_prefix_ci(f, "Str:")
+        .or_else(|| strip_ascii_prefix_ci(f, "Strength:"))
+    {
+        if let Some(v) = parse_req_int(rest) {
+            out.req_str = out.req_str.max(v);
+        }
+    } else if let Some(rest) = strip_ascii_prefix_ci(f, "Dex:")
+        .or_else(|| strip_ascii_prefix_ci(f, "Dexterity:"))
+    {
+        if let Some(v) = parse_req_int(rest) {
+            out.req_dex = out.req_dex.max(v);
+        }
+    } else if let Some(rest) = strip_ascii_prefix_ci(f, "Int:")
+        .or_else(|| strip_ascii_prefix_ci(f, "Intelligence:"))
+        && let Some(v) = parse_req_int(rest)
+    {
+        out.req_int = out.req_int.max(v);
+    }
+}
+
+pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> ClipboardItemExtras {
+    let mut out = ClipboardItemExtras::default();
     let mut rune_lines = 0i64;
+    let mut in_requirements = false;
 
     for raw in item_text.lines() {
         let l = raw.trim();
+        if l.starts_with("--------") {
+            in_requirements = false;
+            continue;
+        }
         if l.eq_ignore_ascii_case("corrupted")
             || l.eq_ignore_ascii_case("twice corrupted")
             || l.eq_ignore_ascii_case("mirrored")
             || l.eq_ignore_ascii_case("sanctified")
         {
-            corrupted = true;
+            out.corrupted = true;
+        } else if let Some(rest) = strip_ascii_prefix_ci(l, "Requirements:") {
+            in_requirements = true;
+            if !rest.trim().is_empty() {
+                for frag in rest.split(',') {
+                    parse_req_fragment(frag, &mut out);
+                }
+            }
+        } else if in_requirements {
+            parse_req_fragment(l, &mut out);
+        } else if let Some(rest) = strip_ascii_prefix_ci(l, "LevelReq:")
+            && let Some(v) = parse_req_int(rest)
+        {
+            out.req_level = out.req_level.max(v);
         } else if let Some(rest) = strip_ascii_prefix_ci(l, "Item Level:")
             && let Ok(ilvl) = rest.trim().parse::<i64>()
         {
-            item_level = ilvl;
+            out.item_level = ilvl;
         } else if let Some(rest) = strip_ascii_prefix_ci(l, "Sockets:") {
             // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens; never count 'J' jewel sockets!
-            sockets = sockets.max(count_rune_sockets(rest));
+            out.sockets = out.sockets.max(count_rune_sockets(rest));
         } else if l.ends_with("(rune)") && !l.starts_with("Bonded:") {
             rune_lines += 1;
         }
     }
-    let est_runes = if sockets > 0 && rune_lines > 0 {
-        estimate_used_rune_sockets_with_header(item_text, sockets, None)
+    out.est_runes = if out.sockets > 0 && rune_lines > 0 {
+        estimate_used_rune_sockets_with_header(item_text, out.sockets, None)
     } else {
         rune_lines
     };
-    (corrupted, item_level, sockets, est_runes)
+    out
 }
 
 pub(crate) fn parse_lightweight_item_meta(raw_item: &str) -> ItemMeta {
@@ -935,14 +1004,14 @@ Item Level: 75
     fn jewel_sockets_not_counted_as_runes_sanctified_excluded_and_iron_rune_scales_by_level() {
         // Darkness Enthroned-style 'J' jewel sockets must NOT count as rune sockets!
         let jewel_belt = "Item Class: Belts\nRarity: Unique\nDarkness Enthroned\nFine Belt\n--------\nSockets: J J\n--------\nItem Level: 75";
-        let (_, _, socks, runes) = parse_clipboard_item_extras(jewel_belt);
-        assert_eq!(socks, 0);
-        assert_eq!(runes, 0);
+        let ex_belt = parse_clipboard_item_extras(jewel_belt);
+        assert_eq!(ex_belt.sockets, 0);
+        assert_eq!(ex_belt.est_runes, 0);
 
         // 'S' and 'A' tokens ARE counted as rune/augment sockets
         let mix_socks = "Sockets: S A J";
-        let (_, _, mix_count, _) = parse_clipboard_item_extras(mix_socks);
-        assert_eq!(mix_count, 2);
+        let ex_mix = parse_clipboard_item_extras(mix_socks);
+        assert_eq!(ex_mix.sockets, 2);
 
         // Sanctified and Mirrored items are excluded from potential normalization
         let base_weapon = r#"Rarity: Rare
@@ -960,9 +1029,9 @@ Item Level: 60
         // Also tests fallback PotentialClass inference when `Item Class:` is absent!
         assert!(normalize_item_potential(&format!("{base_weapon}\n--------\nSanctified")).is_none());
         assert!(normalize_item_potential(&format!("{base_weapon}\n--------\nMirrored")).is_none());
-        let (corr_flag, _, _, _) =
+        let ex_sanc =
             parse_clipboard_item_extras(&format!("{base_weapon}\n--------\nSanctified"));
-        assert!(corr_flag);
+        assert!(ex_sanc.corrupted);
 
         // Iron Rune scaling across character level brackets
         let (lv10, _) = normalize_item_potential_for_level(base_weapon, Some(10)).unwrap();
@@ -1168,5 +1237,58 @@ Item Level: 70
         let (_, ev_label) = normalize_item_potential_for_level(evasion_short, Some(70))
             .expect("Evasion: armour without Item Class should normalize");
         assert_eq!(ev_label, "Q20");
+    }
+
+    #[test]
+    fn is_poe_item_rejects_poe2_1_0_non_gear_and_headerless_currency() {
+        for cls in [
+            "Delirium Orbs",
+            "Bloodmarks",
+            "Bloodvials",
+            "Verisium Ingots",
+            "Alloys",
+            "Augments",
+        ] {
+            let txt = format!("Item Class: {cls}\nRarity: Currency\nSample Item\n");
+            assert!(!is_poe_item(&txt), "{cls} must be rejected as non-gear");
+        }
+        assert!(
+            !is_poe_item("Rarity: Currency\nDivine Orb\n--------\nStack Size: 1/20\n"),
+            "headerless Rarity: Currency must be rejected"
+        );
+        assert!(
+            is_poe_item("Rarity: Rare\nDoom Band\nIron Ring\n--------\n+50 to maximum Life"),
+            "headerless Rare gear must remain accepted"
+        );
+    }
+
+    #[test]
+    fn parse_clipboard_item_extras_parses_requirements_with_unmet_and_augmented() {
+        let raw = r#"Item Class: Body Armours
+Rarity: Rare
+Titan Shell
+Expert Steel Plate
+--------
+Armour: 680 (augmented)
+--------
+Requirements:
+Level: 78 (unmet)
+Str: 162 (augmented) (unmet)
+Dex: 84 (unmet)
+Int: 42 (augmented)
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
++110 to maximum Life"#;
+        let ex = parse_clipboard_item_extras(raw);
+        assert_eq!(ex.req_level, 78);
+        assert_eq!(ex.req_str, 162);
+        assert_eq!(ex.req_dex, 84);
+        assert_eq!(ex.req_int, 42);
+        assert_eq!(ex.item_level, 82);
+        assert_eq!(ex.sockets, 2);
+        assert!(!ex.corrupted);
     }
 }

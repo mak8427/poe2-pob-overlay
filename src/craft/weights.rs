@@ -582,12 +582,75 @@ pub fn hit_prob_with_range(
     // UnweightedRange: pure alpha sweep over [0.15, 0.35, 0.55] on the whole eligible pool
     // so both low and high bounds are consistent and guaranteed low <= mid <= high.
     let (s_lo, s_mid, s_hi) = sweep_alpha_probabilities(eligible, &target_flags, weights, base_bucket);
-    let low = s_lo.min(s_mid).min(s_hi);
-    let high = s_lo.max(s_mid).max(s_hi);
+    let mut low = s_lo.min(s_mid).min(s_hi);
+    let mut high = s_lo.max(s_mid).max(s_hi);
+
+    // Single-tier uncalibrated pools (Jewels, Veiled, Bloodmarked) have `total_tiers == 1`
+    // where tier-decay `alpha` is invariant; apply a `[0.5x, 2.0x]` relative target-group
+    // weight sensitivity envelope whenever all mods are single-tier or `high - low < 0.02`.
+    let all_single_tier = eligible.iter().all(|em| em.total_tiers_for_base <= 1);
+    if all_single_tier || (high - low) < 0.02 {
+        let (env_lo, env_hi) = unweighted_sensitivity_envelope(s_mid);
+        low = low.min(env_lo);
+        high = high.max(env_hi);
+    }
+
     ProbabilityEstimate {
         mid: s_mid,
-        low,
-        high,
+        low: low.min(s_mid),
+        high: high.max(s_mid),
+        provenance: WeightProvenance::UnweightedRange,
+    }
+}
+
+/// `[0.5x, 2.0x]` relative target-group weight sensitivity envelope for `UnweightedRange`
+/// single-tier / narrow-sweep pools:
+/// - `0.5x` target weight -> `p / (2 - p)`
+/// - `2.0x` target weight -> `(2 * p) / (1 + p)`
+#[inline]
+pub fn unweighted_sensitivity_envelope(p_mid: f64) -> (f64, f64) {
+    let p = clamp_prob(p_mid);
+    if p <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if p >= 1.0 {
+        return (1.0, 1.0);
+    }
+    let lo = clamp_prob(p / (2.0 - p));
+    let hi = clamp_prob((2.0 * p) / (1.0 + p));
+    (lo.min(p), hi.max(p))
+}
+
+/// Enforces the `[0.5x, 2.0x]` sensitivity envelope on an `UnweightedRange` estimate whenever
+/// all mods are single-tier or the alpha-sweep spread collapses below `0.02`.
+#[inline]
+pub fn ensure_unweighted_envelope(
+    est: ProbabilityEstimate,
+    all_single_tier: bool,
+) -> ProbabilityEstimate {
+    if est.provenance != WeightProvenance::UnweightedRange {
+        return est;
+    }
+    let mid = clamp_prob(est.mid);
+    if mid <= 0.0 || mid >= 1.0 {
+        return ProbabilityEstimate {
+            mid,
+            low: mid,
+            high: mid,
+            provenance: est.provenance,
+        };
+    }
+    let mut low = clamp_prob(est.low).min(mid);
+    let mut high = clamp_prob(est.high).max(mid);
+    if all_single_tier || (high - low) < 0.02 {
+        let (env_lo, env_hi) = unweighted_sensitivity_envelope(mid);
+        low = low.min(env_lo);
+        high = high.max(env_hi);
+    }
+    ProbabilityEstimate {
+        mid,
+        low: low.min(mid),
+        high: high.max(mid),
         provenance: WeightProvenance::UnweightedRange,
     }
 }
@@ -653,13 +716,17 @@ pub fn classify_group_family(group: &str) -> Option<&'static str> {
 
 fn classify_group_family_lower(low: &str) -> Option<&'static str> {
     // Ultra-rare / Chase families
-    if low.contains("skillgemlevel") || low.contains("spelllevelhybrid") || low.contains("meleelevel")
+    if low.contains("skillgemlevel")
+        || low.contains("spelllevelhybrid")
+        || low.contains("meleelevel")
+        || low.contains("skilllevel")
     {
         return Some("skill_levels");
     }
     if low.contains("additionalarrow")
         || low.contains("additionalprojectile")
         || low.contains("additionalbolt")
+        || low.contains("additionalammo")
     {
         return Some("additional_proj");
     }
@@ -976,5 +1043,33 @@ mod tests {
     fn never_claims_exact_weights_for_random_odds() {
         assert!(!WeightProvenance::CalibratedEst.badge_label().contains("Exact"));
         assert!(!WeightProvenance::UnweightedRange.badge_label().contains("Exact"));
+    }
+
+    #[test]
+    fn single_tier_jewel_veiled_bloodmarked_apply_half_to_double_envelope() {
+        let wt = WeightTable::builtin_clean_room();
+        let j1 = mk_mod("JewelCrit1", ModPoolKind::Jewel, "JewelCrit", 1);
+        let j2 = mk_mod("JewelRes1", ModPoolKind::Jewel, "JewelRes", 1);
+        let j3 = mk_mod("JewelArmour1", ModPoolKind::Jewel, "JewelArmour", 1);
+        let j4 = mk_mod("JewelMana1", ModPoolKind::Jewel, "JewelMana", 1);
+        let jewel_pool = vec![
+            EligibleMod { mod_entry: &j1, tier_rank: 1, total_tiers_for_base: 1 },
+            EligibleMod { mod_entry: &j2, tier_rank: 1, total_tiers_for_base: 1 },
+            EligibleMod { mod_entry: &j3, tier_rank: 1, total_tiers_for_base: 1 },
+            EligibleMod { mod_entry: &j4, tier_rank: 1, total_tiers_for_base: 1 },
+        ];
+        let est = hit_prob_with_range(&jewel_pool, |em| em.mod_entry.id == "JewelCrit1", &wt, "jewel");
+        assert_eq!(est.provenance, WeightProvenance::UnweightedRange);
+        assert!((est.mid - 0.25).abs() < 1e-9);
+        assert!((est.low - (1.0 / 7.0)).abs() < 1e-9, "0.5x target weight on 1/4 = 1/7");
+        assert!((est.high - 0.40).abs() < 1e-9, "2.0x target weight on 1/4 = 2/5");
+        assert!(est.format_label().contains('–'), "must render honest range, got {}", est.format_label());
+    }
+
+    #[test]
+    fn additional_ammo_and_essence_skill_level_classify_to_chase_buckets() {
+        assert_eq!(classify_group_family("AdditionalAmmo"), Some("additional_proj"));
+        assert_eq!(classify_group_family("EssenceAttackSkillLevel"), Some("skill_levels"));
+        assert_eq!(classify_group_family("EssenceSpellSkillLevel"), Some("skill_levels"));
     }
 }

@@ -125,8 +125,6 @@ pub fn is_property_line(line: &str) -> bool {
         || l.eq_ignore_ascii_case("mirrored")
         || l.eq_ignore_ascii_case("unidentified")
         || l.eq_ignore_ascii_case("sanctified")
-        || l.eq_ignore_ascii_case("desecrated prefix")
-        || l.eq_ignore_ascii_case("desecrated suffix")
         || l.eq_ignore_ascii_case("split")
         || l.eq_ignore_ascii_case("synthesised")
         || l.eq_ignore_ascii_case("relic")
@@ -225,9 +223,43 @@ pub(crate) fn is_downside_mod(m: &str) -> bool {
     false
 }
 
-/// Classifies an explicit PoE 2 modifier line into Prefix ("PRE") vs Suffix ("SUF")
-/// following PoE 2 mod pools. Implicits, Runes, Enchants, Fractured, Crafted keep their tag.
-fn classify_affix_type(kind: &str, m: &str) -> &'static str {
+fn is_caster_or_minion_skill_prefix_class(item_class: &str) -> bool {
+    let c = item_class.trim();
+    if c.is_empty() {
+        return false;
+    }
+    if contains_ascii_ci(c, "quarterstaff") || contains_ascii_ci(c, "warstaff") {
+        return false;
+    }
+    contains_ascii_ci(c, "wand")
+        || contains_ascii_ci(c, "staff")
+        || contains_ascii_ci(c, "staves")
+        || contains_ascii_ci(c, "focus")
+        || contains_ascii_ci(c, "foci")
+        || contains_ascii_ci(c, "sceptre")
+}
+
+/// Classifies an explicit PoE 2 modifier line into Prefix (`"PRE"`), Suffix (`"SUF"`), or `"MOD"`.
+#[cfg(test)]
+pub fn classify_affix_type(line: &str) -> &'static str {
+    let mut low = String::with_capacity(line.len());
+    lowercase_into(line.trim(), &mut low);
+    classify_affix_type_with_kind("explicit", &low, "")
+}
+
+/// Classifies an explicit PoE 2 modifier line into Prefix (`"PRE"`), Suffix (`"SUF"`), or `"MOD"`,
+/// accounting for item class rules (e.g., caster/minion `+Level of all ... Skills` on
+/// Wand / Staff / Focus / Sceptre are Prefixes `"PRE"`).
+#[cfg(test)]
+pub fn classify_affix_type_for_class(line: &str, item_class: &str) -> &'static str {
+    let mut low = String::with_capacity(line.len());
+    lowercase_into(line.trim(), &mut low);
+    classify_affix_type_with_kind("explicit", &low, item_class)
+}
+
+/// Classifies a PoE 2 modifier line (already lowercased) with its mod kind and item class.
+/// Implicits, Runes, Enchants, Fractured, Crafted keep their tag.
+fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'static str {
     match kind {
         "implicit" => return "IMP",
         "rune" => return "RUNE",
@@ -237,9 +269,33 @@ fn classify_affix_type(kind: &str, m: &str) -> &'static str {
         _ => {}
     }
 
+    // Unrevealed Desecrated Prefix / Suffix lines occupy a real Prefix / Suffix slot.
+    if m == "desecrated prefix" || m.starts_with("desecrated prefix ") {
+        return "PRE";
+    }
+    if m == "desecrated suffix" || m.starts_with("desecrated suffix ") {
+        return "SUF";
+    }
+
     // Stun and Block Recovery is always a utility Suffix, never a Shield Block Prefix
     if m.contains("stun and block recovery") || m.contains("block recovery") {
         return "SUF";
+    }
+
+    // On Wand, Caster Staff, Focus, and Sceptre, caster/minion +Level of all ... Skills are Prefixes.
+    let is_skill_level = m.contains("level of all")
+        || (m.contains("to level of") && (m.contains("skill") || m.contains("gem")));
+    if is_skill_level
+        && is_caster_or_minion_skill_prefix_class(item_class)
+        && (m.contains("spell")
+            || m.contains("minion")
+            || m.contains("all skills")
+            || m.contains("all skill gems"))
+        && !m.contains("melee")
+        && !m.contains("projectile")
+        && !m.contains("attack")
+    {
+        return "PRE";
     }
 
     // Check PoE 2 Prefixes that could otherwise collide with suffix substrings
@@ -261,8 +317,7 @@ fn classify_affix_type(kind: &str, m: &str) -> &'static str {
         || m.contains("cast speed")
         || m.contains("critical")
         || m.contains("accuracy")
-        || m.contains("level of all")
-        || (m.contains("to level of") && (m.contains("skill") || m.contains("gem")))
+        || is_skill_level
         || m.contains("regenerate")
         || m.contains("life regeneration")
         || m.contains("mana regeneration")
@@ -474,9 +529,13 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, AdvancedModIn
             continue;
         }
         if l.starts_with('{') && l.ends_with('}') {
-            cur_prefix = if contains_ascii_ci(l, "prefix modifier") {
+            cur_prefix = if contains_ascii_ci(l, "prefix modifier")
+                || contains_ascii_ci(l, "desecrated prefix")
+            {
                 Some(true)
-            } else if contains_ascii_ci(l, "suffix modifier") {
+            } else if contains_ascii_ci(l, "suffix modifier")
+                || contains_ascii_ci(l, "desecrated suffix")
+            {
                 Some(false)
             } else {
                 None
@@ -532,10 +591,14 @@ fn count_advanced_modifier_blocks(candidate_raw: &str) -> Option<(u8, u8)> {
     for raw_line in candidate_raw.lines() {
         let l = raw_line.trim();
         if l.starts_with('{') && l.ends_with('}') {
-            if contains_ascii_ci(l, "prefix modifier") {
+            if contains_ascii_ci(l, "prefix modifier")
+                || contains_ascii_ci(l, "desecrated prefix")
+            {
                 pre = pre.saturating_add(1);
                 found_any = true;
-            } else if contains_ascii_ci(l, "suffix modifier") {
+            } else if contains_ascii_ci(l, "suffix modifier")
+                || contains_ascii_ci(l, "desecrated suffix")
+            {
                 suf = suf.saturating_add(1);
                 found_any = true;
             }
@@ -619,17 +682,55 @@ fn special_base_affix_delta(text: &str) -> Option<(i32, i32)> {
     None
 }
 
+fn is_jewel_base_name(name: &str) -> bool {
+    let t = name.trim();
+    contains_ascii_ci(t, "jewel")
+        || t.eq_ignore_ascii_case("ruby")
+        || t.eq_ignore_ascii_case("emerald")
+        || t.eq_ignore_ascii_case("sapphire")
+        || t.eq_ignore_ascii_case("diamond")
+        || t.eq_ignore_ascii_case("time-lost ruby")
+        || t.eq_ignore_ascii_case("time-lost emerald")
+        || t.eq_ignore_ascii_case("time-lost sapphire")
+        || t.eq_ignore_ascii_case("time-lost diamond")
+}
+
 /// Returns `(max_prefixes, max_suffixes)` for a PoE 2 item base, handling:
-/// - Magic items (`1P/1S`, including Magic Jewels)
-/// - Rare Jewels (`2P/2S`, plus any explicit/implicit cap modifiers such as Potent Liquid Contempt)
-/// - Standard Rare gear (`3P/3S`)
-/// - Non-3/3 bases parsed from implicit/modifier cap lines (`±N Prefix/Suffix Modifier(s) allowed`
-///   and `±N to Maximum Prefix/Suffix Modifier(s)`)
+/// - Magic items (`(1, 1)` + base `±N` deltas clamped to `(0..=2)`, e.g. Magic Dusk `2P/0S`,
+///   Magic Gloam `0P/2S`, Magic Absent `0P/0S`, plus rune/enchant cap deltas on top)
+/// - Rare Jewels (`2P/2S`, plus explicit/implicit cap modifiers such as Potent Liquid Contempt)
+/// - Standard Rare gear (`3P/3S`, plus rune/enchant cap modifiers such as Serle's Triumph)
+/// - Corrupted items whose implicit lines lack `Modifier allowed` (never falls back to non-3/3
+///   base-name caps)
 /// - Special PoE 2 1.0 Ring/Amulet base names (`Dusk`, `Gloam`, `Penumbra`, `Tenebrous`, `Absent`,
 ///   `Lament`, `Portent`, `Twisted`, `Distorted`) when `raw_text` lacks explicit implicit lines.
+#[cfg(test)]
 pub fn base_affix_caps(item_type: &str, raw_text: &str) -> (usize, usize) {
-    let mut is_magic = contains_ascii_ci(item_type, "magic");
-    let mut is_jewel = contains_ascii_ci(item_type, "jewel");
+    base_affix_caps_inner(None, item_type, raw_text, false)
+}
+
+/// Computes `(max_prefixes, max_suffixes)` directly from raw PoE 2 clipboard text (or synthesized
+/// Trade2 header/mod lines) and base name. Returns `(0, 0)` for Unique / Normal / Currency / Gem
+/// rarities when explicitly specified in `raw_text`.
+pub fn max_affix_caps_from_raw(raw_text: &str, base_name: &str) -> (u8, u8) {
+    let (p, s) = base_affix_caps_inner(None, base_name, raw_text, true);
+    (p.min(u8::MAX as usize) as u8, s.min(u8::MAX as usize) as u8)
+}
+
+fn base_affix_caps_inner(
+    rarity_override: Option<&str>,
+    item_type_or_base: &str,
+    raw_text: &str,
+    zero_non_magic_rare: bool,
+) -> (usize, usize) {
+    let mut is_magic = rarity_override.is_some_and(|r| r.eq_ignore_ascii_case("magic"))
+        || contains_ascii_ci(item_type_or_base, "magic");
+    let mut is_non_craft_rarity = rarity_override.is_some_and(|r| {
+        !r.eq_ignore_ascii_case("magic") && !r.eq_ignore_ascii_case("rare") && !r.is_empty()
+    });
+    let mut is_jewel = is_jewel_base_name(item_type_or_base);
+    let mut is_flask_or_charm =
+        contains_ascii_ci(item_type_or_base, "flask") || contains_ascii_ci(item_type_or_base, "charm");
 
     for raw_line in raw_text.lines() {
         let l = raw_line.trim();
@@ -638,46 +739,76 @@ pub fn base_affix_caps(item_type: &str, raw_text: &str) -> (usize, usize) {
         }
         if let Some(rest) = l
             .strip_prefix("Rarity:")
-            .or_else(|| {
-                starts_with_ascii_ci(l, "rarity:").then(|| &l["rarity:".len()..])
-            })
+            .or_else(|| starts_with_ascii_ci(l, "rarity:").then(|| &l["rarity:".len()..]))
         {
-            if rest.trim().eq_ignore_ascii_case("magic") {
+            let r = rest.trim();
+            if r.eq_ignore_ascii_case("magic") {
                 is_magic = true;
+                is_non_craft_rarity = false;
+            } else if r.eq_ignore_ascii_case("rare") {
+                is_magic = false;
+                is_non_craft_rarity = false;
+            } else if !r.is_empty() {
+                is_non_craft_rarity = true;
             }
         } else if let Some(rest) = l
             .strip_prefix("Item Class:")
-            .or_else(|| {
-                starts_with_ascii_ci(l, "item class:").then(|| &l["item class:".len()..])
-            })
-            && contains_ascii_ci(rest, "jewel")
+            .or_else(|| starts_with_ascii_ci(l, "item class:").then(|| &l["item class:".len()..]))
         {
-            is_jewel = true;
+            if contains_ascii_ci(rest, "jewel") {
+                is_jewel = true;
+            }
+            if contains_ascii_ci(rest, "flask") || contains_ascii_ci(rest, "charm") {
+                is_flask_or_charm = true;
+            }
         }
     }
 
-    if is_magic {
-        return (1, 1);
+    if zero_non_magic_rare && is_non_craft_rarity {
+        return (0, 0);
     }
 
-    let (base_p, base_s): (i32, i32) = if is_jewel { (2, 2) } else { (3, 3) };
+    let (default_p, default_s): (i32, i32) = if is_jewel {
+        (2, 2)
+    } else if is_flask_or_charm {
+        (1, 1)
+    } else {
+        (3, 3)
+    };
 
-    let mut delta_p: i32 = 0;
-    let mut delta_s: i32 = 0;
-    let mut found_cap_mod = false;
+    let mut is_corrupted = false;
+    let mut imp_dp: i32 = 0;
+    let mut imp_ds: i32 = 0;
+    let mut found_implicit_cap = false;
+    let mut extra_dp: i32 = 0;
+    let mut extra_ds: i32 = 0;
 
     for raw_line in raw_text.lines() {
-        if let Some((dp, ds)) = parse_affix_cap_mod_line(raw_line) {
-            delta_p = delta_p.saturating_add(dp);
-            delta_s = delta_s.saturating_add(ds);
-            found_cap_mod = true;
+        let l = raw_line.trim();
+        if l.eq_ignore_ascii_case("corrupted") || l.eq_ignore_ascii_case("twice corrupted") {
+            is_corrupted = true;
+            continue;
+        }
+        if let Some((dp, ds)) = parse_affix_cap_mod_line(l) {
+            if ends_with_ascii_ci(l, "(rune)") || ends_with_ascii_ci(l, "(enchant)") {
+                extra_dp = extra_dp.saturating_add(dp);
+                extra_ds = extra_ds.saturating_add(ds);
+            } else {
+                imp_dp = imp_dp.saturating_add(dp);
+                imp_ds = imp_ds.saturating_add(ds);
+                found_implicit_cap = true;
+            }
         }
     }
 
     // Fallback to known PoE 2 1.0 base names ONLY when implicit cap lines aren't in `raw_text`
-    // (prevents double-counting when full clipboard text contains both base name and implicits).
-    if !found_cap_mod {
-        let mut base_delta = special_base_affix_delta(item_type);
+    // AND the item is NOT corrupted (corrupted implicits can overwrite the base's Modifier allowed implicit!).
+    let (base_dp, base_ds) = if found_implicit_cap {
+        (imp_dp, imp_ds)
+    } else if is_corrupted {
+        (0, 0)
+    } else {
+        let mut base_delta = special_base_affix_delta(item_type_or_base);
         if base_delta.is_none() {
             for raw_line in raw_text.lines() {
                 let l = raw_line.trim();
@@ -690,21 +821,29 @@ pub fn base_affix_caps(item_type: &str, raw_text: &str) -> (usize, usize) {
                 }
             }
         }
-        if let Some((dp, ds)) = base_delta {
-            delta_p = dp;
-            delta_s = ds;
-        }
-    }
+        base_delta.unwrap_or((0, 0))
+    };
 
-    (
-        (base_p + delta_p).max(0) as usize,
-        (base_s + delta_s).max(0) as usize,
-    )
+    if is_magic {
+        let magic_p = (1 + base_dp).clamp(0, 2);
+        let magic_s = (1 + base_ds).clamp(0, 2);
+        (
+            (magic_p + extra_dp).clamp(0, 6) as usize,
+            (magic_s + extra_ds).clamp(0, 6) as usize,
+        )
+    } else {
+        let rare_p = (default_p + base_dp).clamp(0, 6);
+        let rare_s = (default_s + base_ds).clamp(0, 6);
+        (
+            (rare_p + extra_dp).clamp(0, 6) as usize,
+            (rare_s + extra_ds).clamp(0, 6) as usize,
+        )
+    }
 }
 
-/// Counts remaining open prefix/suffix slots for Magic (1/1) or Rare items (using [`base_affix_caps`]
-/// to support non-3/3 PoE 2 bases such as Dusk Ring 4P/2S, Gloam Ring 2P/4S, Absent Amulet 2P/2S,
-/// and Rare Jewels 2P/2S).
+/// Counts remaining open prefix/suffix slots for Magic or Rare items (using [`base_affix_caps`]
+/// to support non-3/3 PoE 2 bases such as Dusk Ring 4P/2S Rare / 2P/0S Magic, Gloam Ring
+/// 2P/4S Rare / 0P/2S Magic, Absent Amulet 2P/2S Rare / 0P/0S Magic, and Rare Jewels 2P/2S).
 /// Prefers `Alt+Ctrl+C` modifier header blocks when present so multi-line hybrid modifiers count as 1 slot.
 /// Returns `(None, None)` if non-advanced explicit modifiers contain unclassified `"MOD"` lines.
 pub fn count_open_affixes(
@@ -713,14 +852,13 @@ pub fn count_open_affixes(
     ranked: &[RankedAffix],
     candidate_raw: &str,
 ) -> (Option<u8>, Option<u8>) {
-    let (max_p, max_s): (u8, u8) = if rarity.eq_ignore_ascii_case("rare") {
-        let (p, s) = base_affix_caps(item_type, candidate_raw);
-        (p.min(u8::MAX as usize) as u8, s.min(u8::MAX as usize) as u8)
-    } else if rarity.eq_ignore_ascii_case("magic") {
-        (1, 1)
-    } else {
-        return (None, None);
-    };
+    let (max_p, max_s): (u8, u8) =
+        if rarity.eq_ignore_ascii_case("rare") || rarity.eq_ignore_ascii_case("magic") {
+            let (p, s) = base_affix_caps_inner(Some(rarity), item_type, candidate_raw, false);
+            (p.min(u8::MAX as usize) as u8, s.min(u8::MAX as usize) as u8)
+        } else {
+            return (None, None);
+        };
 
     if let Some((pre, suf)) = count_advanced_modifier_blocks(candidate_raw) {
         return (
@@ -739,7 +877,7 @@ pub fn count_open_affixes(
             "FRAC" | "CRAFT" => {
                 // Fractured/crafted affixes still occupy a prefix or suffix slot!
                 lowercase_into(&af.text, &mut low_buf);
-                match classify_affix_type("explicit", &low_buf) {
+                match classify_affix_type_with_kind("explicit", &low_buf, item_type) {
                     "PRE" => pre = pre.saturating_add(1),
                     "SUF" => suf = suf.saturating_add(1),
                     _ => return (None, None),
@@ -867,10 +1005,10 @@ pub fn rank_item_affixes(
             match adv.and_then(|a| a.is_prefix) {
                 Some(true) => "PRE",
                 Some(false) => "SUF",
-                None => classify_affix_type(raw_kind, m),
+                None => classify_affix_type_with_kind(raw_kind, m, itype),
             }
         } else {
-            classify_affix_type(raw_kind, m)
+            classify_affix_type_with_kind(raw_kind, m, itype)
         };
         let mod_tier = adv.and_then(|a| a.mod_tier);
         let roll_pct = adv.and_then(|a| a.roll_pct);
@@ -911,7 +1049,14 @@ pub fn rank_item_affixes(
         let mut tag: &'static str = "";
         let mut score: i32;
 
-        if downside {
+        if m == "desecrated prefix"
+            || m == "desecrated suffix"
+            || m.starts_with("desecrated prefix ")
+            || m.starts_with("desecrated suffix ")
+        {
+            score = 55;
+            tag = "Unrevealed";
+        } else if downside {
             score = 15;
             tag = "Downside";
         } else if is_skill_level_mod {
@@ -1593,16 +1738,49 @@ Cultist Greathammer
     #[test]
     fn poe2_prefix_suffix_classification() {
         assert_eq!(
-            classify_affix_type("explicit", "50% increased physical damage and +80 to accuracy rating"),
+            classify_affix_type("50% increased Physical Damage and +80 to Accuracy Rating"),
             "PRE"
         );
         assert_eq!(
-            classify_affix_type("explicit", "24% increased block chance"),
+            classify_affix_type("24% increased Block Chance"),
             "PRE"
         );
-        assert_eq!(classify_affix_type("crafted", "+20% to fire resistance"), "CRAFT");
         assert_eq!(
-            classify_affix_type("explicit", "22% increased stun and block recovery"),
+            classify_affix_type_with_kind("crafted", "+20% to fire resistance", ""),
+            "CRAFT"
+        );
+        assert_eq!(
+            classify_affix_type("22% increased Stun and Block Recovery"),
+            "SUF"
+        );
+        // Caster / minion +Level of all ... Skills on Wand/Staff/Focus/Sceptre -> PRE;
+        // Quarterstaff/Amulet/Bow -> SUF!
+        assert_eq!(
+            classify_affix_type_for_class("+4 to Level of all Fire Spell Skills", "Wand"),
+            "PRE"
+        );
+        assert_eq!(
+            classify_affix_type_for_class("+5 to Level of all Cold Spell Skills", "Staves"),
+            "PRE"
+        );
+        assert_eq!(
+            classify_affix_type_for_class("+2 to Level of all Spell Skills", "Foci"),
+            "PRE"
+        );
+        assert_eq!(
+            classify_affix_type_for_class("+4 to Level of all Minion Skills", "Sceptre"),
+            "PRE"
+        );
+        assert_eq!(
+            classify_affix_type_for_class("+5 to Level of all Melee Skills", "Quarterstaves"),
+            "SUF"
+        );
+        assert_eq!(
+            classify_affix_type_for_class("+3 to Level of all Spell Skills", "Amulets"),
+            "SUF"
+        );
+        assert_eq!(
+            classify_affix_type_for_class("+4 to Level of all Projectile Skills", "Bows"),
             "SUF"
         );
     }
@@ -2008,7 +2186,8 @@ Penumbra Ring
             (5, 2)
         );
 
-        // Magic items (1P/1S) including Magic Dusk Ring and Magic Jewel
+        // Magic items apply ±N base deltas to (1, 1) clamped to (0..=2):
+        // Magic Iron Ring (1P/1S), Magic Dusk (2P/0S), Magic Gloam (0P/2S), Magic Absent (0P/0S), Magic Jewel (1P/1S)
         assert_eq!(
             base_affix_caps("Ring", "Item Class: Rings\nRarity: Magic\nHealthy Iron Ring\n"),
             (1, 1)
@@ -2018,11 +2197,58 @@ Penumbra Ring
                 "Ring",
                 "Item Class: Rings\nRarity: Magic\nHealthy Dusk Ring\n--------\n+1 Prefix Modifier allowed (implicit)\n-1 Suffix Modifier allowed (implicit)\n"
             ),
-            (1, 1)
+            (2, 0)
+        );
+        assert_eq!(
+            base_affix_caps("Ring", "Item Class: Rings\nRarity: Magic\nGloam Ring of the Volcano\n"),
+            (0, 2)
+        );
+        assert_eq!(
+            base_affix_caps("Amulet", "Item Class: Amulets\nRarity: Magic\nAbsent Amulet\n"),
+            (0, 0)
         );
         assert_eq!(
             base_affix_caps("Jewel", "Item Class: Jewels\nRarity: Magic\nRuby\n"),
             (1, 1)
+        );
+
+        // Corrupted Dusk Ring whose implicit was overwritten (lacks `Modifier allowed`) stays (3, 3) Rare / (1, 1) Magic!
+        assert_eq!(
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Rare\nVaal Band\nDusk Ring\n--------\n+5% to Fire Resistance (implicit)\n--------\nCorrupted\n"
+            ),
+            (3, 3)
+        );
+        assert_eq!(
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Magic\nHealthy Dusk Ring\n--------\n+5% to Fire Resistance (implicit)\n--------\nCorrupted\n"
+            ),
+            (1, 1)
+        );
+
+        // Rune cap modifier (`Serle's Triumph`: `+1 Suffix Modifier allowed (rune)`) layers on top!
+        assert_eq!(
+            base_affix_caps(
+                "Body Armour",
+                "Item Class: Body Armours\nRarity: Rare\nCoat\nAdorned Coat\n--------\n+1 Suffix Modifier allowed (rune)\n"
+            ),
+            (3, 4)
+        );
+        assert_eq!(
+            max_affix_caps_from_raw(
+                "Item Class: Body Armours\nRarity: Magic\nVigorous Adorned Coat\n--------\n+1 Suffix Modifier allowed (rune)\n",
+                "Adorned Coat"
+            ),
+            (1, 2)
+        );
+        assert_eq!(
+            max_affix_caps_from_raw(
+                "Item Class: Rings\nRarity: Unique\nDream Fragments\nSapphire Ring\n",
+                "Sapphire Ring"
+            ),
+            (0, 0)
         );
 
         // Rare Jewel (2P/2S) & Potent Liquid Contempt crafted jewel (+1 Prefix -> 3P/2S)
@@ -2036,6 +2262,46 @@ Penumbra Ring
                 "Item Class: Jewels\nRarity: Rare\nBlight Eye\nRuby\n--------\n+1 Prefix Modifier allowed\n"
             ),
             (3, 2)
+        );
+    }
+
+    #[test]
+    fn unrevealed_desecrated_lines_not_stripped_and_counted_in_open_affixes() {
+        assert!(!is_property_line("Desecrated Prefix"));
+        assert!(!is_property_line("Desecrated Suffix"));
+
+        let meta = ItemMeta {
+            rarity: "Rare".into(),
+            item_type: "Ring".into(),
+            props: ItemProps {
+                raw_mods: vec![
+                    RawMod {
+                        line: "+90 to maximum Life".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "+120 to maximum Mana".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "Desecrated Prefix".into(),
+                        kind: "explicit".into(),
+                    },
+                    RawMod {
+                        line: "+42% to Fire Resistance".into(),
+                        kind: "explicit".into(),
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ranked = rank_item_affixes("Ring 1", &meta, &HashMap::new(), &[], None, "");
+        assert!(ranked.iter().any(|r| r.text == "Desecrated Prefix" && r.affix_type == "PRE"));
+        assert_eq!(
+            count_open_affixes("Rare", "Ring", &ranked, ""),
+            (Some(0), Some(2)),
+            "unrevealed Desecrated Prefix must occupy 1 Prefix slot (0 open Prefixes)"
         );
     }
 
@@ -2115,7 +2381,7 @@ Absent Amulet
             (Some(0), Some(1))
         );
 
-        // 4. Magic Ring (1P/1S) with 1 Prefix + 0 Suffixes -> 0 Open Prefix, 1 Open Suffix
+        // 4. Magic Dusk Ring (2P/0S) with 1 Prefix + 0 Suffixes -> 1 Open Prefix, 0 Open Suffixes
         let magic_ranked = vec![mk_affix("+55 to maximum Life", "PRE")];
         assert_eq!(
             count_open_affixes(
@@ -2123,6 +2389,16 @@ Absent Amulet
                 "Ring",
                 &magic_ranked,
                 "Item Class: Rings\nRarity: Magic\nVigorous Dusk Ring\n"
+            ),
+            (Some(1), Some(0))
+        );
+        // Standard Magic Iron Ring (1P/1S) with 1 Prefix -> 0 Open Prefix, 1 Open Suffix
+        assert_eq!(
+            count_open_affixes(
+                "Magic",
+                "Ring",
+                &magic_ranked,
+                "Item Class: Rings\nRarity: Magic\nVigorous Iron Ring\n"
             ),
             (Some(0), Some(1))
         );

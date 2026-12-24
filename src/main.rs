@@ -182,6 +182,10 @@ pub(crate) enum UiEvent {
         generation: u64,
         report: Box<crate::craft::DeterministicCraftReport>,
     },
+    CraftReportError {
+        generation: u64,
+        message: String,
+    },
     WalletUpdated {
         wallet: Box<crate::craft::WalletState>,
         refresh_craft: bool,
@@ -189,6 +193,10 @@ pub(crate) enum UiEvent {
     BuildDoctorReady {
         generation: u64,
         report: Box<crate::types::BuildDoctorReport>,
+    },
+    BuildDoctorError {
+        generation: u64,
+        message: String,
     },
     StatusToast {
         message: String,
@@ -308,12 +316,26 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 generation,
                 report,
             } => ui.show_craft_report(candidate_raw, slot, generation, *report),
+            UiEvent::CraftReportError {
+                generation,
+                message,
+            } => {
+                ui.clear_craft_loading(generation);
+                ui.show_status_toast(&message, true);
+            }
             UiEvent::WalletUpdated {
                 wallet,
                 refresh_craft,
             } => ui.update_wallet(*wallet, refresh_craft),
             UiEvent::BuildDoctorReady { generation, report } => {
                 ui.show_build_doctor_report(generation, *report)
+            }
+            UiEvent::BuildDoctorError {
+                generation,
+                message,
+            } => {
+                ui.clear_doctor_loading(generation);
+                ui.show_status_toast(&message, true);
             }
             UiEvent::StatusToast { message, is_err } => ui.show_status_toast(&message, is_err),
             UiEvent::ReloadUiConfig(cfg) => ui.reload_ui_config(&cfg),
@@ -750,12 +772,71 @@ pub(crate) fn default_price_options(cfg: &PriceConfig) -> PriceQueryOptions {
     }
 }
 
+const MAX_TRADE_PATH_URL_LEN: usize = 2048;
+const MAX_WIKI_URL_LEN: usize = 1024;
+const MAX_WEIGHTED_TRADE_URL_LEN: usize = 16384;
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly validates an RFC 3986 ASCII unreserved + `%XX` component and returns its decoded bytes.
+/// Rejects non-ASCII, shell metacharacters, malformed `%XX`, and encoded control characters
+/// (`0x00..=0x1F`, `0x7F`). When `forbid_path_escapes` is true (path segments), also rejects
+/// `.`, `..`, literal `..`, and percent-encoded `.` (`%2e`), `/` (`%2f`), `\` (`%5c`), `%` (`%25`).
+fn validate_and_decode_rfc3986_component(s: &str, forbid_path_escapes: bool) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    if forbid_path_escapes && (s == "." || s == ".." || s.contains("..")) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            let val = (hi << 4) | lo;
+            if val <= 0x1F || val == 0x7F {
+                return None;
+            }
+            if forbid_path_escapes && matches!(val, b'.' | b'/' | b'\\' | b'%') {
+                return None;
+            }
+            decoded.push(val);
+            i += 3;
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            decoded.push(b);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(decoded)
+}
+
 fn is_safe_trade_url(url: &str) -> bool {
-    url.starts_with("https://www.pathofexile.com/trade2/")
-        && !url.contains("..")
-        && !url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '@'))
+    const PREFIX: &str = "https://www.pathofexile.com/trade2/";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if rest.is_empty() || url.len() > MAX_TRADE_PATH_URL_LEN {
+        return false;
+    }
+    rest.split('/')
+        .all(|seg| validate_and_decode_rfc3986_component(seg, true).is_some())
 }
 
 /// Validates PoB Weighted-Sum Trade2 search URLs (`.../trade2/search/poe2/<league>?q=%7B...%7D`).
@@ -764,42 +845,42 @@ fn is_safe_weighted_trade_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(PREFIX) else {
         return false;
     };
-    if url.contains("..")
-        || url.len() > 16384
-        || url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '#' | '\\' | '@'))
-    {
+    if url.len() > MAX_WEIGHTED_TRADE_URL_LEN {
         return false;
     }
     let Some((league_seg, query_val)) = rest.split_once("?q=") else {
         return false;
     };
-    let league_low = league_seg.to_ascii_lowercase();
-    if league_seg.is_empty()
-        || !league_seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'%' | b'-'))
-        || league_low.contains("%2e")
-        || league_low.contains("%2f")
-        || league_low.contains("%5c")
-        || !query_val.starts_with("%7B")
-        || !query_val.ends_with("%7D")
+    if validate_and_decode_rfc3986_component(league_seg, true).is_none() {
+        return false;
+    }
+    let q_bytes = query_val.as_bytes();
+    if !query_val.is_ascii()
+        || q_bytes.len() < 6
+        || !q_bytes[..3].eq_ignore_ascii_case(b"%7b")
+        || !q_bytes[q_bytes.len() - 3..].eq_ignore_ascii_case(b"%7d")
     {
         return false;
     }
-    query_val
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'%' | b'-'))
+    let Some(decoded_bytes) = validate_and_decode_rfc3986_component(query_val, false) else {
+        return false;
+    };
+    let Ok(decoded_str) = std::str::from_utf8(&decoded_bytes) else {
+        return false;
+    };
+    matches!(serde_json::from_str::<Value>(decoded_str), Ok(Value::Object(_)))
 }
 
 fn is_safe_wiki_url(url: &str) -> bool {
-    url.starts_with("https://www.poe2wiki.net/wiki/")
-        && url.len() > "https://www.poe2wiki.net/wiki/".len()
-        && !url.contains("..")
-        && !url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '@'))
+    const PREFIX: &str = "https://www.poe2wiki.net/wiki/";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if rest.is_empty() || url.len() > MAX_WIKI_URL_LEN {
+        return false;
+    }
+    rest.split('/')
+        .all(|seg| validate_and_decode_rfc3986_component(seg, true).is_some())
 }
 
 fn is_safe_open_url(url: &str) -> bool {
@@ -2014,7 +2095,7 @@ fn ensure_wallet_loaded(
     }
 
     let path = crate::craft::WalletState::path_for_league(&eff_league);
-    if let Some(loaded) = crate::craft::WalletState::load_from_path(&path) {
+    if let Some(loaded) = crate::craft::WalletState::load_from_path_for_league(&path, &eff_league) {
         wallet.state = loaded;
     } else {
         let mut fresh = crate::craft::WalletState::new(&eff_league);
@@ -2030,16 +2111,49 @@ fn ensure_wallet_loaded(
     true
 }
 
-/// Lazily loads PoB 2's PoE 2 1.0 `CraftPool` once; releases `PobEngine` lock BEFORE JSON parse.
+static CRAFT_POOL_LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SYNC_NOW_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct AtomicFlagGuard(&'static AtomicBool);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected worker panic".to_string()
+    }
+}
+
+/// Lazily loads PoB 2's PoE 2 1.0 `CraftPool` once (single-flight across craft & doctor workers);
+/// releases `PobEngine` lock BEFORE JSON parse and never holds `engine` and `craft_svc` together.
 fn ensure_craft_pool_loaded(
     engine: &Arc<Mutex<PobEngine>>,
     craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
 ) {
-    let needs_pool = !craft_svc
+    if craft_svc
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .is_pool_loaded();
-    if !needs_pool {
+        .is_pool_loaded()
+    {
+        return;
+    }
+    let _single_flight = CRAFT_POOL_LOAD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if craft_svc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_pool_loaded()
+    {
         return;
     }
     let exported = {
@@ -2073,21 +2187,46 @@ fn ensure_craft_pool_loaded(
     }
 }
 
+const MAX_CLIPBOARD_COPY_BYTES: usize = 64 * 1024;
+
 fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
-    let mut child = Command::new("wl-copy")
+    if text.len() > MAX_CLIPBOARD_COPY_BYTES {
+        return Err(format!(
+            "clipboard payload too large ({} bytes, max {MAX_CLIPBOARD_COPY_BYTES})",
+            text.len()
+        ));
+    }
+    let payload = text.as_bytes().to_vec();
+    let child = Command::new("wl-copy")
+        .args(["--type", "text/plain"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("wl-copy failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("wl-copy write failed: {e}"))?;
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let child_bg = Arc::clone(&child_slot);
+    let spawned = thread::Builder::new()
+        .name("wl-copy-reaper".to_string())
+        .spawn(move || {
+            let taken = child_bg.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut c) = taken {
+                if let Some(mut stdin) = c.stdin.take() {
+                    if let Err(e) = stdin.write_all(&payload) {
+                        eprintln!("Warning: wl-copy write failed: {e}");
+                    }
+                    drop(stdin);
+                }
+                let _ = c.wait();
+            }
+        });
+    if let Err(e) = spawned {
+        if let Some(mut c) = child_slot.lock().ok().and_then(|mut g| g.take()) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        return Err(format!("wl-copy helper thread failed: {e}"));
     }
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
     Ok(())
 }
 
@@ -2104,7 +2243,7 @@ fn spawn_craft_worker(
     wallet: Arc<Mutex<DaemonWallet>>,
 ) -> mpsc::Sender<CraftJob> {
     let (tx, rx) = mpsc::channel::<CraftJob>();
-    let _ = thread::Builder::new()
+    if let Err(e) = thread::Builder::new()
         .name("craft-worker".to_string())
         .spawn(move || {
             while let Ok(mut job) = rx.recv() {
@@ -2113,132 +2252,155 @@ fn spawn_craft_worker(
                         job = newer;
                     }
                 }
-                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
+                let job_gen = job.generation;
+                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
                     continue;
                 }
 
-                // 1. Lazily load PoB 2 craft pool once; release PobEngine lock BEFORE JSON parse!
-                ensure_craft_pool_loaded(&engine, &craft_svc);
-                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
-                    continue;
-                }
-
-                // 2. Gather live PoB stat sensitivities, active guide slot targets, league & build path.
-                let (league, build_path, sensitivities, guide_targets) = {
-                    let mut eng = lock_engine(&engine);
-                    let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
-                    let build_path = eng.active_build_path();
-                    let sensitivities = eng
-                        .current_archetype_report()
-                        .map(|r| r.stat_sensitivities)
-                        .unwrap_or_default();
-                    let mut targets: Vec<String> = Vec::new();
-                    if let Some(gp) = eng.current_guide_progress()
-                        && !job.slot.is_empty()
-                        && let Some(list) = gp.slot_target_affixes.get(&job.slot).or_else(|| {
-                            gp.slot_target_affixes
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&job.slot))
-                                .map(|(_, v)| v)
-                        })
-                    {
-                        targets.extend(list.iter().cloned());
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // 1. Lazily load PoB 2 craft pool once; release PobEngine lock BEFORE JSON parse!
+                    ensure_craft_pool_loaded(&engine, &craft_svc);
+                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        return;
                     }
-                    if targets.is_empty()
-                        && !job.slot.is_empty()
-                        && let Some(gm) = eng.evaluate_slot_guide_match(&job.slot, &job.candidate_raw)
-                    {
-                        if !gm.slot_priorities.is_empty() {
-                            targets.extend(gm.slot_priorities);
-                        } else {
-                            targets.extend(gm.matched_affixes);
-                            targets.extend(gm.missing_affixes);
+
+                    // 2. Gather live PoB stat sensitivities, active guide slot targets, league & build path.
+                    let (league, build_path, sensitivities, guide_targets) = {
+                        let mut eng = lock_engine(&engine);
+                        let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
+                        let build_path = eng.active_build_path();
+                        let sensitivities = eng
+                            .current_archetype_report()
+                            .map(|r| r.stat_sensitivities)
+                            .unwrap_or_default();
+                        let mut targets: Vec<String> = Vec::new();
+                        if let Some(gp) = eng.current_guide_progress()
+                            && !job.slot.is_empty()
+                            && let Some(list) = gp.slot_target_affixes.get(&job.slot).or_else(|| {
+                                gp.slot_target_affixes
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&job.slot))
+                                    .map(|(_, v)| v)
+                            })
+                        {
+                            targets.extend(list.iter().cloned());
                         }
-                    }
-                    (league, build_path, sensitivities, targets)
-                };
-
-                let eff_league = price_svc.effective_league(&league);
-                let economy_opt =
-                    crate::price::economy::load_cached_economy(&eff_league).map(|(s, _)| s);
-                let (wallet_snap, newly_loaded) = {
-                    let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-                    let loaded =
-                        ensure_wallet_loaded(&mut w, &eff_league, &price_svc, build_path.as_deref());
-                    (w.state.clone(), loaded)
-                };
-                if newly_loaded {
-                    dispatch_ui(UiEvent::WalletUpdated {
-                        wallet: Box::new(wallet_snap.clone()),
-                        refresh_craft: false,
-                    });
-                }
-
-                // 3. Build deterministic + build-aware M2 crafting report (pool, essences,
-                //    Whittling, Fracture, safety, and ranked Next Moves).
-                let mut report = {
-                    let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
-                    svc.ensure_weights_loaded();
-                    svc.analyze_item_with_context(
-                        &job.candidate_raw,
-                        Some(&wallet_snap),
-                        economy_opt.as_ref(),
-                        &sensitivities,
-                        &guide_targets,
-                    )
-                };
-                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
-                    continue;
-                }
-
-                // 4. Exact PoB 2 Leave-One-Mod-Out removal deltas (<= 6 explicit mods).
-                if !job.slot.is_empty()
-                    && !report.item.explicit_mods.is_empty()
-                    && !report.item.unidentified
-                {
-                    let mods: Vec<(usize, String)> = report
-                        .item
-                        .explicit_mods
-                        .iter()
-                        .filter(|m| !m.is_unrevealed_desecrated && !m.line.trim().is_empty())
-                        .take(6)
-                        .map(|m| {
-                            let target_line = if m.is_fractured
-                                && !m.line.to_ascii_lowercase().ends_with("(fractured)")
-                            {
-                                format!("{} (fractured)", m.line)
+                        if targets.is_empty()
+                            && !job.slot.is_empty()
+                            && let Some(gm) =
+                                eng.evaluate_slot_guide_match(&job.slot, &job.candidate_raw)
+                        {
+                            if !gm.slot_priorities.is_empty() {
+                                targets.extend(gm.slot_priorities);
                             } else {
-                                m.line.clone()
+                                targets.extend(gm.matched_affixes);
+                                targets.extend(gm.missing_affixes);
+                            }
+                        }
+                        (league, build_path, sensitivities, targets)
+                    };
+
+                    let eff_league = price_svc.effective_league(&league);
+                    let economy_opt = price_svc.cached_snapshot(&eff_league);
+                    let (wallet_snap, newly_loaded) = {
+                        let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                        let loaded = ensure_wallet_loaded(
+                            &mut w,
+                            &eff_league,
+                            &price_svc,
+                            build_path.as_deref(),
+                        );
+                        (w.state.clone(), loaded)
+                    };
+                    if newly_loaded {
+                        dispatch_ui(UiEvent::WalletUpdated {
+                            wallet: Box::new(wallet_snap.clone()),
+                            refresh_craft: false,
+                        });
+                    }
+
+                    // Re-check generation right before running the crafting solver.
+                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        return;
+                    }
+
+                    // 3. Build deterministic + build-aware M2 crafting report (pool, essences,
+                    //    Whittling, Fracture, safety, and ranked Next Moves).
+                    let mut report = {
+                        let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
+                        svc.ensure_weights_loaded();
+                        svc.analyze_item_with_context(
+                            &job.candidate_raw,
+                            Some(&wallet_snap),
+                            economy_opt.as_deref(),
+                            &sensitivities,
+                            &guide_targets,
+                        )
+                    };
+                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        return;
+                    }
+
+                    // 4. Exact PoB 2 Leave-One-Mod-Out removal deltas (<= 6 explicit mods).
+                    if !job.slot.is_empty()
+                        && !report.item.explicit_mods.is_empty()
+                        && !report.item.unidentified
+                    {
+                        let mods: Vec<(usize, String)> = report
+                            .item
+                            .explicit_mods
+                            .iter()
+                            .filter(|m| !m.is_unrevealed_desecrated && !m.line.trim().is_empty())
+                            .take(6)
+                            .map(|m| {
+                                let target_line = if m.is_fractured
+                                    && !m.line.to_ascii_lowercase().ends_with("(fractured)")
+                                {
+                                    format!("{} (fractured)", m.line)
+                                } else {
+                                    m.line.clone()
+                                };
+                                (m.index, target_line)
+                            })
+                            .collect();
+                        if !mods.is_empty() {
+                            let risks = {
+                                let mut eng = lock_engine(&engine);
+                                eng.eval_item_mod_removals(&job.candidate_raw, &job.slot, &mods)
                             };
-                            (m.index, target_line)
-                        })
-                        .collect();
-                    if !mods.is_empty() {
-                        let risks = {
-                            let mut eng = lock_engine(&engine);
-                            eng.eval_item_mod_removals(&job.candidate_raw, &job.slot, &mods)
-                        };
-                        match risks {
-                            Ok(deltas) => report.mod_removal_risks = deltas,
-                            Err(e) => {
-                                eprintln!("Warning: eval_item_mod_removals failed: {e}");
+                            match risks {
+                                Ok(deltas) => report.mod_removal_risks = deltas,
+                                Err(e) => {
+                                    eprintln!("Warning: eval_item_mod_removals failed: {e}");
+                                }
                             }
                         }
                     }
-                }
 
-                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
-                    continue;
-                }
+                    if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
+                        return;
+                    }
 
-                dispatch_ui(UiEvent::CraftReportReady {
-                    candidate_raw: job.candidate_raw,
-                    slot: job.slot,
-                    generation: job.generation,
-                    report: Box::new(report),
-                });
+                    dispatch_ui(UiEvent::CraftReportReady {
+                        candidate_raw: job.candidate_raw,
+                        slot: job.slot,
+                        generation: job_gen,
+                        report: Box::new(report),
+                    });
+                }));
+                if let Err(payload) = run {
+                    let msg = panic_payload_message(payload.as_ref());
+                    eprintln!("Error: craft-worker panicked on generation {job_gen}: {msg}");
+                    dispatch_ui(UiEvent::CraftReportError {
+                        generation: job_gen,
+                        message: format!("Craft analysis failed: {msg}"),
+                    });
+                }
             }
-        });
+        })
+    {
+        eprintln!("Warning: failed to spawn craft-worker thread: {e}");
+    }
     tx
 }
 
@@ -2248,7 +2410,7 @@ fn spawn_doctor_worker(
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
 ) -> mpsc::Sender<u64> {
     let (tx, rx) = mpsc::channel::<u64>();
-    let _ = thread::Builder::new()
+    if let Err(e) = thread::Builder::new()
         .name("doctor-worker".to_string())
         .spawn(move || {
             while let Ok(mut generation) = rx.recv() {
@@ -2261,36 +2423,56 @@ fn spawn_doctor_worker(
                     continue;
                 }
 
-                // Lazily load CraftPool once so all 958 Liquid Emotion anoint recipes are available!
-                ensure_craft_pool_loaded(&engine, &craft_svc);
-                if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
-                    continue;
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Lazily load CraftPool once so all 958 Liquid Emotion anoint recipes are available!
+                    ensure_craft_pool_loaded(&engine, &craft_svc);
+                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+
+                    let league = {
+                        let mut eng = lock_engine(&engine);
+                        resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                    };
+                    let eff_league = price_svc.effective_league(&league);
+                    let economy_opt = price_svc.cached_snapshot(&eff_league);
+
+                    // Lock `craft_svc` briefly ONLY to clone `Option<Arc<CraftPool>>`, drop it,
+                    // then lock `engine` — NEVER hold `engine` and `craft_svc` simultaneously!
+                    let pool_opt: Option<Arc<crate::craft::CraftPool>> = {
+                        let csvc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
+                        csvc.pool_arc()
+                    };
+                    let report = {
+                        let eng = lock_engine(&engine);
+                        eng.build_doctor_report(
+                            economy_opt.as_deref(),
+                            pool_opt.as_deref(),
+                            &eff_league,
+                        )
+                    };
+
+                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    dispatch_ui(UiEvent::BuildDoctorReady {
+                        generation,
+                        report: Box::new(report),
+                    });
+                }));
+                if let Err(payload) = run {
+                    let msg = panic_payload_message(payload.as_ref());
+                    eprintln!("Error: doctor-worker panicked on generation {generation}: {msg}");
+                    dispatch_ui(UiEvent::BuildDoctorError {
+                        generation,
+                        message: format!("Build Doctor failed: {msg}"),
+                    });
                 }
-
-                let league = {
-                    let mut eng = lock_engine(&engine);
-                    resolve_active_league(&mut eng, Some(price_svc.as_ref()))
-                };
-                let eff_league = price_svc.effective_league(&league);
-                let economy_opt =
-                    crate::price::economy::load_cached_economy(&eff_league).map(|(s, _)| s);
-
-                // Fixed deadlock-free lock order: engine first, craft_svc second.
-                let report = {
-                    let eng = lock_engine(&engine);
-                    let csvc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
-                    eng.build_doctor_report(economy_opt.as_ref(), csvc.pool(), &eff_league)
-                };
-
-                if DOCTOR_REQ_GEN.load(Ordering::Acquire) != generation {
-                    continue;
-                }
-                dispatch_ui(UiEvent::BuildDoctorReady {
-                    generation,
-                    report: Box::new(report),
-                });
             }
-        });
+        })
+    {
+        eprintln!("Warning: failed to spawn doctor-worker thread: {e}");
+    }
     tx
 }
 
@@ -2419,23 +2601,39 @@ fn process_clipboard_text(
             spawn_background_guide_fetch(engine.clone(), src, false);
         }
 
-        // Passive zero-toggle Ctrl+C wallet capture (< 0.05 ms, currency/omen/essence/bone/emotion only!)
-        {
+        let instant_est = if price_cfg.enabled {
+            price_svc.try_instant_economy_price(raw, &league)
+        } else {
+            None
+        };
+
+        // Passive zero-toggle Ctrl+C wallet capture (< 0.05 ms, crafting currencies only).
+        // Dispatch WalletUpdated whenever the wallet loaded for the first time OR changed;
+        // pass `refresh_craft: false` when about to replace the HUD with a `price_only` Show.
+        let wallet_update = {
             let mut w = wallet.lock().unwrap_or_else(|e| e.into_inner());
-            ensure_wallet_loaded(&mut w, &league, price_svc, build_path.as_deref());
-            if w.state.capture_from_clipboard(raw).is_some() {
-                if let Err(e) = w.state.save() {
-                    eprintln!("Warning: failed saving crafting wallet: {e}");
-                }
-                dispatch_ui(UiEvent::WalletUpdated {
-                    wallet: Box::new(w.state.clone()),
-                    refresh_craft: true,
-                });
+            let newly_loaded =
+                ensure_wallet_loaded(&mut w, &league, price_svc, build_path.as_deref());
+            let captured = w.state.capture_from_clipboard(raw).is_some();
+            if captured
+                && let Err(e) = w.state.save()
+            {
+                eprintln!("Warning: failed saving crafting wallet: {e}");
             }
+            if captured || newly_loaded {
+                Some(w.state.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(wallet_snap) = wallet_update {
+            dispatch_ui(UiEvent::WalletUpdated {
+                wallet: Box::new(wallet_snap),
+                refresh_craft: instant_est.is_none(),
+            });
         }
-        if price_cfg.enabled
-            && let Some(est) = price_svc.try_instant_economy_price(raw, &league)
-        {
+
+        if let Some(est) = instant_est {
             price_dispatcher.cancel_pending();
             let header = parse_item_header(raw);
             let item_meta = ItemMeta {
@@ -2659,27 +2857,64 @@ fn spawn_ui_action_worker(
                     });
                 }
                 UiAction::SyncNow => {
-                    let (ok, msg, gp, arch_rep) =
-                        match run_sync_unlocked(&engine, Some(price_svc.as_ref()), "manual") {
-                            Ok(v) => {
-                                let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
-                                let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
-                                let eng_g = lock_engine(&engine);
-                                let gp = eng_g.current_guide_progress();
-                                let ar = eng_g.current_archetype_report();
-                                (true, format!("✓ Synced {ch} (Lv {lv}) from PoE 2"), gp, ar)
-                            }
-                            Err(e) => {
-                                let gp = lock_engine(&engine).current_guide_progress();
-                                (false, format!("Sync error: {e}"), gp, None)
-                            }
-                        };
-                    dispatch_ui(UiEvent::SyncDone {
-                        ok,
-                        message: msg,
-                        guide_progress: gp,
-                        archetype_report: arch_rep.map(Box::new),
-                    });
+                    if SYNC_NOW_IN_FLIGHT
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        dispatch_ui(UiEvent::StatusToast {
+                            message: "Sync already in progress…".to_string(),
+                            is_err: false,
+                        });
+                    } else {
+                        let eng_sync = engine.clone();
+                        let psvc_sync = price_svc.clone();
+                        let spawned = thread::Builder::new()
+                            .name("sync-now".to_string())
+                            .spawn(move || {
+                                let _flag_guard = AtomicFlagGuard(&SYNC_NOW_IN_FLIGHT);
+                                let (ok, msg, gp, arch_rep) = match run_sync_unlocked(
+                                    &eng_sync,
+                                    Some(psvc_sync.as_ref()),
+                                    "manual",
+                                ) {
+                                    Ok(v) => {
+                                        let ch =
+                                            v.get("character").and_then(|x| x.as_str()).unwrap_or("");
+                                        let lv =
+                                            v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
+                                        let eng_g = lock_engine(&eng_sync);
+                                        let gp = eng_g.current_guide_progress();
+                                        let ar = eng_g.current_archetype_report();
+                                        (
+                                            true,
+                                            format!("✓ Synced {ch} (Lv {lv}) from PoE 2"),
+                                            gp,
+                                            ar,
+                                        )
+                                    }
+                                    Err(e) => {
+                                        let gp = lock_engine(&eng_sync).current_guide_progress();
+                                        (false, format!("Sync error: {e}"), gp, None)
+                                    }
+                                };
+                                dispatch_ui(UiEvent::SyncDone {
+                                    ok,
+                                    message: msg,
+                                    guide_progress: gp,
+                                    archetype_report: arch_rep.map(Box::new),
+                                });
+                            });
+                        if let Err(e) = spawned {
+                            SYNC_NOW_IN_FLIGHT.store(false, Ordering::Release);
+                            let gp = lock_engine(&engine).current_guide_progress();
+                            dispatch_ui(UiEvent::SyncDone {
+                                ok: false,
+                                message: format!("Sync error: failed to spawn sync thread: {e}"),
+                                guide_progress: gp,
+                                archetype_report: None,
+                            });
+                        }
+                    }
                 }
                 UiAction::SetAnchor(new_anchor) => {
                     if is_valid_anchor(&new_anchor) {
@@ -3109,11 +3344,18 @@ fn spawn_ui_action_worker(
                     slot,
                     generation,
                 } => {
-                    if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation {
-                        let _ = craft_tx.send(CraftJob {
+                    if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation
+                        && let Err(e) = craft_tx.send(CraftJob {
                             generation,
                             candidate_raw,
                             slot,
+                        })
+                    {
+                        eprintln!("Error: craft-worker channel closed: {e}");
+                        dispatch_ui(UiEvent::CraftReportError {
+                            generation,
+                            message: "Craft worker unavailable — please restart overlay"
+                                .to_string(),
                         });
                     }
                 }
@@ -3172,8 +3414,15 @@ fn spawn_ui_action_worker(
                     });
                 }
                 UiAction::RequestBuildDoctor { generation } => {
-                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation {
-                        let _ = doctor_tx.send(generation);
+                    if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation
+                        && let Err(e) = doctor_tx.send(generation)
+                    {
+                        eprintln!("Error: doctor-worker channel closed: {e}");
+                        dispatch_ui(UiEvent::BuildDoctorError {
+                            generation,
+                            message: "Build Doctor worker unavailable — please restart overlay"
+                                .to_string(),
+                        });
                     }
                 }
                 UiAction::CopyPriceText(text) => {
@@ -3187,16 +3436,39 @@ fn spawn_ui_action_worker(
                 }
                 UiAction::OpenUrl(url) => {
                     if is_safe_open_url(&url) {
-                        if let Ok(mut child) = Command::new("xdg-open")
+                        match Command::new("xdg-open")
                             .arg(&url)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
                             .spawn()
                         {
-                            thread::spawn(move || {
-                                let _ = child.wait();
-                            });
+                            Ok(child) => {
+                                let child_slot = Arc::new(Mutex::new(Some(child)));
+                                let child_bg = Arc::clone(&child_slot);
+                                let spawned = thread::Builder::new()
+                                    .name("xdg-open-reaper".to_string())
+                                    .spawn(move || {
+                                        if let Some(mut c) =
+                                            child_bg.lock().ok().and_then(|mut g| g.take())
+                                        {
+                                            let _ = c.wait();
+                                        }
+                                    });
+                                if spawned.is_err()
+                                    && let Some(mut c) =
+                                        child_slot.lock().ok().and_then(|mut g| g.take())
+                                {
+                                    let _ = c.wait();
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("Warning: failed to run xdg-open: {e}");
+                                dispatch_ui(UiEvent::StatusToast {
+                                    message: format!("Failed to open browser: {e}"),
+                                    is_err: true,
+                                });
+                            }
                         }
                     } else {
                         eprintln!("Refusing to open non-allowlisted URL: {url}");
@@ -4430,6 +4702,126 @@ mod tests {
         assert_eq!(
             normalize_pasted_guide_source("file://localhost/home/user/stages\nfile:///ignored"),
             "/home/user/stages"
+        );
+    }
+
+    #[test]
+    fn hardened_url_allowlists_enforce_rfc3986_percent_escapes_and_json_object_queries() {
+        // Valid trade2, wiki, and weighted trade URLs (including lowercase %7b/%7d)
+        assert!(is_safe_trade_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/abc123"
+        ));
+        assert!(is_safe_weighted_trade_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast?q=%7b%22query%22%3a%7b%7d%7d"
+        ));
+        assert!(is_safe_weighted_trade_url(
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22online%22%7D%7D%7D"
+        ));
+
+        // Encoded traversal / path escapes (%2e, %2f, %5c, %25), dot segments, control chars,
+        // malformed %XX, shell metacharacters, and excessive lengths must be rejected across ALL allowlists.
+        let bad_trade = [
+            "https://www.pathofexile.com/trade2/",
+            "https://www.pathofexile.com/trade2/search/poe2/.",
+            "https://www.pathofexile.com/trade2/search/poe2/%2e%2e/account",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%2f..",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%5cevil",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%252e",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%00",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%0a",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%7f",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%ZZ",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard%2",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard;id",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard$(whoami)",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard`id`",
+        ];
+        for u in bad_trade {
+            assert!(!is_safe_trade_url(u), "trade URL must be rejected: {u:?}");
+            assert!(!is_safe_open_url(u), "open URL must be rejected: {u:?}");
+        }
+
+        let bad_wiki = [
+            "https://www.poe2wiki.net/wiki/.",
+            "https://www.poe2wiki.net/wiki/%2e%2e/api.php",
+            "https://www.poe2wiki.net/wiki/Armour%2f..",
+            "https://www.poe2wiki.net/wiki/Armour%5cfoo",
+            "https://www.poe2wiki.net/wiki/Armour%252e",
+            "https://www.poe2wiki.net/wiki/Armour%0d%0a",
+            "https://www.poe2wiki.net/wiki/Armour%1f",
+            "https://www.poe2wiki.net/wiki/Armour%7f",
+            "https://www.poe2wiki.net/wiki/Armour%G0",
+            "https://www.poe2wiki.net/wiki/Armour;rm",
+            "https://www.poe2wiki.net/wiki/Armour|cat",
+        ];
+        for u in bad_wiki {
+            assert!(!is_safe_wiki_url(u), "wiki URL must be rejected: {u:?}");
+            assert!(!is_safe_open_url(u), "open URL must be rejected: {u:?}");
+        }
+
+        let bad_weighted = [
+            // league_seg == "." or path escapes
+            "https://www.pathofexile.com/trade2/search/poe2/.?q=%7B%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/.. ?q=%7B%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Std%252e?q=%7B%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Std%2f?q=%7B%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Std%5c?q=%7B%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Std%2e?q=%7B%7D",
+            // Invalid JSON object in query_val
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7Bnot-valid-json%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%7D%7B%7D",
+            // Encoded control char inside JSON query_val
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22a%22%3A%22%00%22%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22a%22%3A%22%0A%22%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22a%22%3A%22%7F%22%7D",
+            // Malformed percent encoding, non-ASCII UTF-8 & shell metacharacters
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%ZZ%7D",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%7D;id",
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=éééééé",
+            "https://www.pathofexile.com/trade2/search/poe2/Élite?q=%7B%7D",
+        ];
+        for u in bad_weighted {
+            assert!(
+                !is_safe_weighted_trade_url(u),
+                "weighted trade URL must be rejected: {u:?}"
+            );
+            assert!(!is_safe_open_url(u), "open URL must be rejected: {u:?}");
+        }
+
+        // Max length guards
+        let huge_trade = format!(
+            "https://www.pathofexile.com/trade2/search/poe2/{}",
+            "a".repeat(MAX_TRADE_PATH_URL_LEN)
+        );
+        assert!(!is_safe_trade_url(&huge_trade));
+        let huge_wiki = format!(
+            "https://www.poe2wiki.net/wiki/{}",
+            "a".repeat(MAX_WIKI_URL_LEN)
+        );
+        assert!(!is_safe_wiki_url(&huge_wiki));
+    }
+
+    #[test]
+    fn clipboard_copy_rejects_oversized_payload_and_worker_helpers_handle_panics() {
+        let oversized = "x".repeat(MAX_CLIPBOARD_COPY_BYTES + 1);
+        let err = copy_text_to_wayland_clipboard(&oversized).unwrap_err();
+        assert!(err.contains("too large"));
+
+        assert_eq!(panic_payload_message(&"boom str"), "boom str");
+        assert_eq!(panic_payload_message(&"boom owned".to_string()), "boom owned");
+        assert_eq!(panic_payload_message(&42usize), "unexpected worker panic");
+
+        // AtomicFlagGuard always clears flag even when unwinding from a panic
+        static TEST_FLAG: AtomicBool = AtomicBool::new(false);
+        TEST_FLAG.store(true, Ordering::Release);
+        let caught = std::panic::catch_unwind(|| {
+            let _g = AtomicFlagGuard(&TEST_FLAG);
+            panic!("simulated sync failure");
+        });
+        assert!(caught.is_err());
+        assert!(
+            !TEST_FLAG.load(Ordering::Acquire),
+            "AtomicFlagGuard must clear in-flight flag on unwind"
         );
     }
 }

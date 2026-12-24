@@ -322,9 +322,23 @@ pub(crate) fn evaluate_slot_with_rotation(
     let old_int = stat(old, "Int");
     let new_int = stat(&new, "Int");
 
-    let build_req_str = stat(&new, "ReqStr").max(stat(&new, "ReqStrString"));
-    let build_req_dex = stat(&new, "ReqDex").max(stat(&new, "ReqDexString"));
-    let build_req_int = stat(&new, "ReqInt").max(stat(&new, "ReqIntString"));
+    let ignore_attr_reqs = stat(old, "IgnoreAttributeRequirements") > 0.5
+        || stat(&new, "IgnoreAttributeRequirements") > 0.5;
+    let build_req_str = if ignore_attr_reqs {
+        0.0
+    } else {
+        stat(&new, "ReqStr").max(stat(&new, "ReqStrString"))
+    };
+    let build_req_dex = if ignore_attr_reqs {
+        0.0
+    } else {
+        stat(&new, "ReqDex").max(stat(&new, "ReqDexString"))
+    };
+    let build_req_int = if ignore_attr_reqs {
+        0.0
+    } else {
+        stat(&new, "ReqInt").max(stat(&new, "ReqIntString"))
+    };
 
     let d = StatDeltas {
         dps_key: dps_key.to_string(),
@@ -565,6 +579,7 @@ pub(crate) fn evaluate_slot_with_rotation(
         (fire_cap_old, cold_cap_old, light_cap_old),
         &skills,
         verdict,
+        ignore_attr_reqs,
     );
 
     let (decision, badge, blockers) = classify_decision(
@@ -576,6 +591,7 @@ pub(crate) fn evaluate_slot_with_rotation(
         &skills,
         verdict,
         badge,
+        ignore_attr_reqs,
     );
 
     SlotEvaluation {
@@ -620,6 +636,7 @@ fn classify_decision(
     skills: &[SkillDelta],
     verdict: &str,
     raw_badge: &str,
+    ignore_attr_reqs: bool,
 ) -> (&'static str, String, Vec<String>) {
     let mut hard: Vec<String> = Vec::new();
     let mut soft: Vec<String> = Vec::new();
@@ -641,13 +658,15 @@ fn classify_decision(
         ));
     }
     let mut cant_attr = Vec::new();
-    for (lbl, req, have) in [
-        ("Str", item_meta.req_str, d.new_str as i64),
-        ("Dex", item_meta.req_dex, d.new_dex as i64),
-        ("Int", item_meta.req_int, d.new_int as i64),
-    ] {
-        if req > 0 && have < req {
-            cant_attr.push(format!("{req} {lbl} (have {have})"));
+    if !ignore_attr_reqs {
+        for (lbl, req, have) in [
+            ("Str", item_meta.req_str, d.new_str as i64),
+            ("Dex", item_meta.req_dex, d.new_dex as i64),
+            ("Int", item_meta.req_int, d.new_int as i64),
+        ] {
+            if req > 0 && have < req {
+                cant_attr.push(format!("{req} {lbl} (have {have})"));
+            }
         }
     }
     if !cant_attr.is_empty() {
@@ -656,13 +675,15 @@ fn classify_decision(
 
     // Soft cautions: never allow a clean "UPGRADE" with one of these
     let mut short = Vec::new();
-    for (lbl, req, have) in [
-        ("Str", d.build_req_str, d.new_str),
-        ("Dex", d.build_req_dex, d.new_dex),
-        ("Int", d.build_req_int, d.new_int),
-    ] {
-        if req > 0.0 && have < req {
-            short.push(format!("{:.0} {lbl}", req - have));
+    if !ignore_attr_reqs {
+        for (lbl, req, have) in [
+            ("Str", d.build_req_str, d.new_str),
+            ("Dex", d.build_req_dex, d.new_dex),
+            ("Int", d.build_req_int, d.new_int),
+        ] {
+            if req > 0.0 && have < req {
+                short.push(format!("{:.0} {lbl}", req - have));
+            }
         }
     }
     if !short.is_empty() && cant_attr.is_empty() {
@@ -745,6 +766,7 @@ fn build_advice(
     old_caps: (f64, f64, f64),
     skills: &[SkillDelta],
     verdict: &str,
+    ignore_attr_reqs: bool,
 ) -> Vec<String> {
     let mut tips = Vec::new();
     let main_skill = skills
@@ -782,29 +804,31 @@ fn build_advice(
 
     // Check BOTH candidate item requirements AND build-wide gem/gear requirements!
     let mut missing = Vec::new();
-    for (lbl, item_req, build_req, have) in [
-        (
-            "Str",
-            item_meta.req_str,
-            d.build_req_str as i64,
-            d.new_str as i64,
-        ),
-        (
-            "Dex",
-            item_meta.req_dex,
-            d.build_req_dex as i64,
-            d.new_dex as i64,
-        ),
-        (
-            "Int",
-            item_meta.req_int,
-            d.build_req_int as i64,
-            d.new_int as i64,
-        ),
-    ] {
-        let req = item_req.max(build_req);
-        if req > 0 && have < req {
-            missing.push(format!("{} {lbl}", req - have));
+    if !ignore_attr_reqs {
+        for (lbl, item_req, build_req, have) in [
+            (
+                "Str",
+                item_meta.req_str,
+                d.build_req_str as i64,
+                d.new_str as i64,
+            ),
+            (
+                "Dex",
+                item_meta.req_dex,
+                d.build_req_dex as i64,
+                d.new_dex as i64,
+            ),
+            (
+                "Int",
+                item_meta.req_int,
+                d.build_req_int as i64,
+                d.new_int as i64,
+            ),
+        ] {
+            let req = item_req.max(build_req);
+            if req > 0 && have < req {
+                missing.push(format!("{} {lbl}", req - have));
+            }
         }
     }
     if !missing.is_empty() {

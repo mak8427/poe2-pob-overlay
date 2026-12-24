@@ -3,8 +3,8 @@
 //! hazard guard, and 4-point Pre-Sanctify / Pre-Vaal lock checklist.
 
 use crate::craft::data::{
-    AffixSlot, CraftMod, CraftPool, ModPoolKind, is_mod_eligible_ordered,
-    normalize_stat_skeleton, parse_base_affix_caps_from_implicits,
+    AffixSlot, CraftBase, CraftMod, CraftPool, ModPoolKind, is_mod_eligible_ordered,
+    normalize_stat_skeleton, parse_base_affix_caps_detailed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -118,6 +118,11 @@ pub struct CraftItemState {
     pub unidentified: bool,
     pub max_prefixes: u8,
     pub max_suffixes: u8,
+    /// Underlying Rare affix caps before Magic `(1, 1) ± delta` clamping (used by Regal / Magic Essence).
+    #[serde(default)]
+    pub rare_max_prefixes: u8,
+    #[serde(default)]
+    pub rare_max_suffixes: u8,
     pub open_prefixes: u8,
     pub open_suffixes: u8,
     pub quality: u8,
@@ -174,6 +179,7 @@ impl CraftItemState {
         let mut catalyst_kind: Option<String> = None;
         let mut sockets: u8 = 0;
         let mut runes: Vec<String> = Vec::new();
+        let mut advanced_rune_blocks: u8 = 0;
         let mut anoint: Option<String> = None;
         let mut corrupted = false;
         let mut mirrored = false;
@@ -247,43 +253,40 @@ impl CraftItemState {
         let mut saw_item_level = false;
 
         for sec in sections.iter().skip(1) {
-            if sec.len() == 1 {
-                let only = sec[0];
-                if only.eq_ignore_ascii_case("Corrupted")
-                    || only.eq_ignore_ascii_case("Twice Corrupted")
+            // Strip single-line status / metadata lines from EVERY post-header section
+            // (regardless of `sec.len()`) so multi-line status blocks like `Corrupted\nMirrored`
+            // or `Split\nNote: ...` never leak into `raw_explicit_sections`.
+            let mut remaining: Vec<&str> = Vec::with_capacity(sec.len());
+            for &line in sec {
+                if line.eq_ignore_ascii_case("Corrupted")
+                    || line.eq_ignore_ascii_case("Twice Corrupted")
                 {
                     corrupted = true;
-                    continue;
-                }
-                if only.eq_ignore_ascii_case("Mirrored") {
+                } else if line.eq_ignore_ascii_case("Mirrored") {
                     mirrored = true;
-                    continue;
-                }
-                if only.eq_ignore_ascii_case("Sanctified") {
+                } else if line.eq_ignore_ascii_case("Sanctified") {
                     sanctified = true;
-                    continue;
-                }
-                if only.eq_ignore_ascii_case("Unidentified") {
+                } else if line.eq_ignore_ascii_case("Unidentified") {
                     unidentified = true;
-                    continue;
-                }
-                if let Some(rest) = only.strip_prefix("Item Level:") {
-                    ilvl = parse_first_u8(rest).unwrap_or(0);
+                } else if line.eq_ignore_ascii_case("Split") {
+                    // Metadata flag — strip so it never enters explicit_mods.
+                } else if let Some(rest) = line.strip_prefix("Item Level:") {
+                    ilvl = parse_first_u8(rest).unwrap_or(ilvl);
                     saw_item_level = true;
-                    continue;
+                } else if line.starts_with("Note:") || line.starts_with("Place into ") {
+                    // Stash note / socket instruction — strip.
+                } else {
+                    remaining.push(line);
                 }
-                if only.starts_with("Note:") || only.starts_with("Place into ") {
-                    continue;
-                }
+            }
+            if remaining.is_empty() {
+                continue;
             }
 
             // Requirements / Properties / Sockets sections
-            if is_metadata_or_property_section(sec) {
-                for &line in sec {
-                    if let Some(rest) = line.strip_prefix("Item Level:") {
-                        ilvl = parse_first_u8(rest).unwrap_or(ilvl);
-                        saw_item_level = true;
-                    } else if line.starts_with("Quality") {
+            if is_metadata_or_property_section(&remaining) {
+                for &line in &remaining {
+                    if line.starts_with("Quality") {
                         if let Some(q) = parse_quality_line(line) {
                             quality = q.0;
                             if q.1.is_some() {
@@ -295,16 +298,6 @@ impl CraftItemState {
                             .split(|c: char| c.is_whitespace() || c == '-')
                             .filter(|tok| !tok.is_empty() && !tok.eq_ignore_ascii_case("J"))
                             .count() as u8;
-                    } else if line.eq_ignore_ascii_case("Corrupted")
-                        || line.eq_ignore_ascii_case("Twice Corrupted")
-                    {
-                        corrupted = true;
-                    } else if line.eq_ignore_ascii_case("Mirrored") {
-                        mirrored = true;
-                    } else if line.eq_ignore_ascii_case("Sanctified") {
-                        sanctified = true;
-                    } else if line.eq_ignore_ascii_case("Unidentified") {
-                        unidentified = true;
                     } else if let Some(dt) = parse_drop_tier_line(line) {
                         drop_tier = Some(dt);
                     }
@@ -313,26 +306,34 @@ impl CraftItemState {
             }
 
             // Rune / Enchant / Implicit / Granted Skill sections
-            let all_runes = sec.iter().all(|l| {
+            let all_runes = remaining.iter().all(|l| {
                 l.ends_with("(rune)")
                     || l.starts_with("Bonded:")
                     || l.starts_with("{ Rune")
                     || l.starts_with("{ Soul Core")
+                    || l.starts_with("{ Idol")
+                    || l.starts_with("{ Augment")
             });
             if all_runes {
-                for &l in sec {
-                    if l.ends_with("(rune)") {
+                for &l in &remaining {
+                    if l.starts_with("{ Rune")
+                        || l.starts_with("{ Soul Core")
+                        || l.starts_with("{ Idol")
+                        || l.starts_with("{ Augment")
+                    {
+                        advanced_rune_blocks = advanced_rune_blocks.saturating_add(1);
+                    } else if l.ends_with("(rune)") {
                         runes.push(l.trim_end_matches("(rune)").trim().to_string());
                     }
                 }
                 continue;
             }
 
-            let all_enchants = sec
+            let all_enchants = remaining
                 .iter()
                 .all(|l| l.ends_with("(enchant)") || l.starts_with("{ Enchant"));
             if all_enchants {
-                for &l in sec {
+                for &l in &remaining {
                     if !l.starts_with('{') {
                         let clean = l.trim_end_matches("(enchant)").trim().to_string();
                         if let Some(notable) = extract_allocates_notable(&clean) {
@@ -344,11 +345,11 @@ impl CraftItemState {
                 continue;
             }
 
-            let all_implicits = sec
+            let all_implicits = remaining
                 .iter()
                 .all(|l| l.ends_with("(implicit)") || l.starts_with("{ Implicit"));
             if all_implicits {
-                for &l in sec {
+                for &l in &remaining {
                     if !l.starts_with('{') {
                         let clean = l.trim_end_matches("(implicit)").trim().to_string();
                         if let Some(notable) = extract_allocates_notable(&clean) {
@@ -363,21 +364,21 @@ impl CraftItemState {
             // Base Granted Skill implicit section on Wands/Staves/Sceptres/Shields/Amulets
             // (in PoE 2 clipboard text this section appears AFTER `Item Level:` and uses
             // `Grants Skill: Level N <Name>`, whereas Bloodmarked explicit skills omit `Level N`).
-            let has_level_granted_skill = sec
+            let has_level_granted_skill = remaining
                 .iter()
                 .any(|l| l.starts_with("Grants Skill: Level "));
             if (has_level_granted_skill
-                && sec.iter().all(|l| {
+                && remaining.iter().all(|l| {
                     l.starts_with("Grants Skill: Level ")
                         || l.starts_with('(')
                         || l.starts_with('{')
                 }))
                 || (!saw_item_level
-                    && sec
+                    && remaining
                         .iter()
                         .all(|l| l.starts_with("Grants Skill:") || l.starts_with('(')))
             {
-                for &l in sec {
+                for &l in &remaining {
                     if l.starts_with("Grants Skill:") {
                         implicit_lines.push(l.to_string());
                     }
@@ -386,13 +387,13 @@ impl CraftItemState {
             }
 
             // Flavour / reminder / currency instruction sections
-            if is_flavour_or_reminder_section(sec, rarity) {
+            if is_flavour_or_reminder_section(&remaining, rarity) {
                 continue;
             }
 
             // After Item Level (or any mod-bearing section containing explicit/fractured/desecrated lines)
-            if saw_item_level || is_advanced_copy || has_mod_like_lines(sec) {
-                raw_explicit_sections.push(sec.clone());
+            if saw_item_level || is_advanced_copy || has_mod_like_lines(&remaining) {
+                raw_explicit_sections.push(remaining);
             }
         }
 
@@ -453,17 +454,56 @@ impl CraftItemState {
             (false, None)
         };
 
-        // 5. True (max_prefixes, max_suffixes) and open slots.
-        let (max_prefixes, max_suffixes) = if let Some(p) = pool {
-            p.max_affix_caps(&base_name, &item_type, rarity.as_str(), &implicit_lines)
-        } else {
-            let (bp, bs) =
-                parse_base_affix_caps_from_implicits(&base_name, &item_type, &implicit_lines);
-            if rarity == ItemRarity::Magic {
-                (bp.min(1), bs.min(1))
-            } else {
-                (bp, bs)
+        // 5. True (max_prefixes, max_suffixes) and underlying Rare caps (before Magic clamping),
+        //    layering rune/enchant/explicit cap modifiers (e.g., Serle's Triumph, Potent Liquid Contempt)
+        //    and refusing base-name fallback on corrupted items whose implicit was overwritten.
+        let mut extra_cap_lines: Vec<String> =
+            Vec::with_capacity(runes.len() + enchant_lines.len() + explicit_mods.len());
+        extra_cap_lines.extend(runes.iter().cloned());
+        extra_cap_lines.extend(enchant_lines.iter().cloned());
+        for m in &explicit_mods {
+            if m.line.to_ascii_lowercase().contains("modifier") {
+                extra_cap_lines.push(m.line.clone());
             }
+        }
+
+        let (rare_max_prefixes, rare_max_suffixes) = if let Some(p) = pool {
+            p.max_affix_caps_detailed(
+                &base_name,
+                &item_type,
+                "Rare",
+                &implicit_lines,
+                &extra_cap_lines,
+                corrupted,
+            )
+        } else {
+            parse_base_affix_caps_detailed(
+                &base_name,
+                &item_type,
+                "Rare",
+                &implicit_lines,
+                &extra_cap_lines,
+                corrupted,
+            )
+        };
+        let (max_prefixes, max_suffixes) = if let Some(p) = pool {
+            p.max_affix_caps_detailed(
+                &base_name,
+                &item_type,
+                rarity.as_str(),
+                &implicit_lines,
+                &extra_cap_lines,
+                corrupted,
+            )
+        } else {
+            parse_base_affix_caps_detailed(
+                &base_name,
+                &item_type,
+                rarity.as_str(),
+                &implicit_lines,
+                &extra_cap_lines,
+                corrupted,
+            )
         };
 
         let used_prefixes = explicit_mods
@@ -477,10 +517,11 @@ impl CraftItemState {
         let open_prefixes = max_prefixes.saturating_sub(used_prefixes);
         let open_suffixes = max_suffixes.saturating_sub(used_suffixes);
 
-        // 6. Max Quality & Max Artificer Sockets in PoE 2 1.0.
+        // 6. Max Quality & Max Artificer Sockets in PoE 2 1.0 (honoring multi-line Runes & 3-socket bases).
         let max_quality = compute_max_quality(&base_name, &implicit_lines);
-        let max_sockets = compute_max_artificer_sockets(&item_type, &base_name, &implicit_lines);
-        let filled_rune_sockets = runes.len().min(u8::MAX as usize) as u8;
+        let max_sockets =
+            compute_max_artificer_sockets(&item_type, &base_name, &implicit_lines, base_meta);
+        let filled_rune_sockets = count_distinct_socketed_runes(&runes, advanced_rune_blocks, pool);
         let empty_sockets = sockets.saturating_sub(filled_rune_sockets);
         let runeforged = base_name.starts_with("Runeforged ")
             || base_name.starts_with("Runemastered ")
@@ -497,6 +538,8 @@ impl CraftItemState {
             unidentified,
             max_prefixes,
             max_suffixes,
+            rare_max_prefixes,
+            rare_max_suffixes,
             open_prefixes,
             open_suffixes,
             quality,
@@ -524,6 +567,36 @@ impl CraftItemState {
 
     pub fn effective_tag_refs(&self) -> HashSet<&str> {
         self.effective_tags.iter().map(String::as_str).collect()
+    }
+
+    /// Open Prefix slots once upgraded to Rare (uses `rare_max_prefixes`, falling back to `max_prefixes`).
+    pub fn rare_open_prefixes(&self) -> u8 {
+        let used_p = self
+            .explicit_mods
+            .iter()
+            .filter(|m| m.slot == AffixSlot::Prefix)
+            .count() as u8;
+        let cap = if self.rare_max_prefixes > 0 || self.rare_max_suffixes > 0 {
+            self.rare_max_prefixes
+        } else {
+            self.max_prefixes
+        };
+        cap.saturating_sub(used_p)
+    }
+
+    /// Open Suffix slots once upgraded to Rare (uses `rare_max_suffixes`, falling back to `max_suffixes`).
+    pub fn rare_open_suffixes(&self) -> u8 {
+        let used_s = self
+            .explicit_mods
+            .iter()
+            .filter(|m| m.slot == AffixSlot::Suffix)
+            .count() as u8;
+        let cap = if self.rare_max_prefixes > 0 || self.rare_max_suffixes > 0 {
+            self.rare_max_suffixes
+        } else {
+            self.max_suffixes
+        };
+        cap.saturating_sub(used_s)
     }
 
     pub fn is_craftable(&self) -> bool {
@@ -681,7 +754,11 @@ impl CraftItemState {
             None
         };
 
-        let summary = if is_tie {
+        let summary = if is_ambiguous {
+            format!(
+                "{label}: Ambiguous (tentative iLv {min_lvl} — press Alt+Ctrl+C to verify exact mod levels)"
+            )
+        } else if is_tie {
             format!(
                 "{label} removes 1 of {} tied iLv {min_lvl} mods: {}",
                 target_indices.len(),
@@ -997,6 +1074,8 @@ fn has_mod_like_lines(sec: &[&str]) -> bool {
             || l.contains('%')
             || l.starts_with("Adds ")
             || l.starts_with("Grants Skill:")
+            || l.starts_with("Trigger ")
+            || l.contains(" to Trigger ")
             || l.contains("Desecrated")
             || l.ends_with("(fractured)")
             || l.ends_with("(desecrated)")
@@ -1209,43 +1288,199 @@ fn compute_max_artificer_sockets(
     item_type: &str,
     base_name: &str,
     implicit_lines: &[String],
+    base_meta: Option<&CraftBase>,
 ) -> u8 {
     let lb = base_name.to_ascii_lowercase();
-    if lb == "grasping ring" || lb == "corona amulet" {
-        return 1;
-    }
-    if implicit_lines
-        .iter()
-        .any(|l| l.to_ascii_lowercase().contains("socketed items"))
+    let mut cap: u8 = if lb == "grasping ring"
+        || lb == "corona amulet"
+        || lb == "stalking belt"
+        || implicit_lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("socketed items"))
     {
-        return 1;
+        1
+    } else {
+        match item_type {
+            "Body Armour"
+            | "Bow"
+            | "Crossbow"
+            | "Staff"
+            | "Quarterstaff"
+            | "Two Hand Mace"
+            | "Two Hand Sword"
+            | "Two Hand Axe"
+            | "Talisman" => 2,
+            "Helmet"
+            | "Gloves"
+            | "Boots"
+            | "Shield"
+            | "Focus"
+            | "Wand"
+            | "Sceptre"
+            | "One Hand Mace"
+            | "One Hand Sword"
+            | "One Hand Axe"
+            | "Spear"
+            | "Dagger"
+            | "Claw"
+            | "Flail" => 1,
+            _ => 0,
+        }
+    };
+
+    // Inspect `"Has N Sockets"` and `"+N to maximum Sockets"` implicits (e.g. Kalguuran Forgehammer,
+    // Runemastered Spiritbone Crown, Runic Shortsword).
+    let mut implicit_bonus: u8 = 0;
+    let mut implicit_has_n: u8 = 0;
+    for line in implicit_lines {
+        let low = line.to_ascii_lowercase();
+        if let Some(n) = parse_has_n_sockets(&low) {
+            implicit_has_n = implicit_has_n.max(n);
+        }
+        if let Some(bonus) = parse_plus_max_sockets(&low) {
+            implicit_bonus = implicit_bonus.saturating_add(bonus);
+        }
     }
-    match item_type {
-        "Body Armour"
-        | "Bow"
-        | "Crossbow"
-        | "Staff"
-        | "Quarterstaff"
-        | "Two Hand Mace"
-        | "Two Hand Sword"
-        | "Two Hand Axe"
-        | "Talisman" => 2,
-        "Helmet"
-        | "Gloves"
-        | "Boots"
-        | "Shield"
-        | "Focus"
-        | "Wand"
-        | "Sceptre"
-        | "One Hand Mace"
-        | "One Hand Sword"
-        | "One Hand Axe"
-        | "Spear"
-        | "Dagger"
-        | "Claw"
-        | "Flail" => 1,
-        _ => 0,
+    if implicit_bonus > 0 {
+        cap = cap.saturating_add(implicit_bonus);
     }
+    if implicit_has_n > 0 {
+        cap = cap.max(implicit_has_n);
+    }
+
+    if let Some(b) = base_meta
+        && b.socket_limit > 0
+    {
+        if cap == 0 {
+            cap = b.socket_limit.min(2);
+        } else {
+            cap = cap.min(b.socket_limit);
+        }
+    }
+
+    cap
+}
+
+fn parse_has_n_sockets(low: &str) -> Option<u8> {
+    let idx = low.find("has ")?;
+    let rest = &low[idx + 4..];
+    let mut parts = rest.split_whitespace();
+    let num: u8 = parts.next()?.parse().ok()?;
+    let word = parts.next()?;
+    if word.starts_with("socket") {
+        Some(num)
+    } else {
+        None
+    }
+}
+
+fn parse_plus_max_sockets(low: &str) -> Option<u8> {
+    let idx = low.find("to maximum socket")?;
+    let prefix = low[..idx].trim_end();
+    let tok = prefix.split_whitespace().last()?;
+    let digits = tok.trim_start_matches('+');
+    digits.parse::<u8>().ok()
+}
+
+/// Counts distinct socketed Runes / Soul Cores / Idols without over-counting multi-line `(rune)` stats.
+///
+/// - On `Alt+Ctrl+C`, each `{ Rune ... }` / `{ Soul Core ... }` block is counted directly.
+/// - On plain `Ctrl+C`, multi-line `(rune)` stat lines are grouped against `pool.runes` slot templates.
+fn count_distinct_socketed_runes(
+    runes: &[String],
+    advanced_rune_blocks: u8,
+    pool: Option<&CraftPool>,
+) -> u8 {
+    if advanced_rune_blocks > 0 {
+        return advanced_rune_blocks;
+    }
+    if runes.is_empty() {
+        return 0;
+    }
+    let Some(p) = pool else {
+        return runes.len().min(u8::MAX as usize) as u8;
+    };
+    if p.runes.is_empty() || runes.len() == 1 {
+        return runes.len().min(u8::MAX as usize) as u8;
+    }
+
+    let line_skels: Vec<String> = runes.iter().map(|r| normalize_stat_skeleton(r)).collect();
+
+    // Collect distinct multi-line rune stat skeleton tuples sorted longest-first.
+    let mut multi_patterns: Vec<Vec<String>> = Vec::new();
+    for r in &p.runes {
+        for slot in r.slots.values() {
+            if slot.stats.len() >= 2 {
+                let pat: Vec<String> = slot
+                    .stats
+                    .iter()
+                    .map(|s| normalize_stat_skeleton(s))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if pat.len() >= 2 && !multi_patterns.contains(&pat) {
+                    multi_patterns.push(pat);
+                }
+            }
+        }
+    }
+    multi_patterns.sort_by_key(|a| std::cmp::Reverse(a.len()));
+
+    let mut used = vec![false; line_skels.len()];
+    let mut count: usize = 0;
+
+    for i in 0..line_skels.len() {
+        if used[i] {
+            continue;
+        }
+        let mut matched_multi = false;
+        // Prefer contiguous multi-line rune match starting at i.
+        for pat in &multi_patterns {
+            let k = pat.len();
+            if i + k <= line_skels.len()
+                && (0..k).all(|off| !used[i + off] && line_skels[i + off] == pat[off])
+            {
+                used[i..i + k].fill(true);
+                count += 1;
+                matched_multi = true;
+                break;
+            }
+        }
+        if !matched_multi {
+            // Also allow non-contiguous match if all pattern lines remain unmatched.
+            for pat in &multi_patterns {
+                if pat[0] != line_skels[i] {
+                    continue;
+                }
+                let mut indices = Vec::with_capacity(pat.len());
+                indices.push(i);
+                let mut ok = true;
+                for want in pat.iter().skip(1) {
+                    if let Some(pos) = (0..line_skels.len())
+                        .find(|&j| !used[j] && !indices.contains(&j) && line_skels[j] == *want)
+                    {
+                        indices.push(pos);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    for idx in indices {
+                        used[idx] = true;
+                    }
+                    count += 1;
+                    matched_multi = true;
+                    break;
+                }
+            }
+        }
+        if !matched_multi {
+            used[i] = true;
+            count += 1;
+        }
+    }
+
+    count.min(u8::MAX as usize) as u8
 }
 
 struct ParsedAdvancedHeader {
@@ -1342,12 +1577,16 @@ fn parse_advanced_explicit_mods(
                 let matched = pool.and_then(|p| {
                     match_mod_for_advanced(p, &h, lines, &tag_refs, ilvl)
                 });
+                let clean_low = clean_display.to_ascii_lowercase();
+                let looks_trigger = line_looks_like_bloodmarked_trigger(&clean_low);
                 let is_bloodmarked = h.is_bloodmarked
                     || matched
                         .map(|m| m.pool == ModPoolKind::Bloodmarked)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    || looks_trigger;
                 let grants_skill = matched.map(CraftMod::grants_skill).unwrap_or_else(|| {
-                    clean_display.to_ascii_lowercase().contains("grants skill:")
+                    clean_low.contains("grants skill:")
+                        || (is_bloodmarked && (looks_trigger || clean_low.contains("trigger ")))
                 });
                 let (mod_id, group, tier_ilvl, mod_tags, added_tags) = if let Some(m) = matched {
                     (
@@ -1436,6 +1675,50 @@ fn parse_advanced_explicit_mods(
     out
 }
 
+fn line_looks_like_bloodmarked_trigger(clean_lower: &str) -> bool {
+    clean_lower.lines().any(|ln| {
+        let t = ln.trim();
+        t.starts_with("trigger ") || t.contains(" to trigger ")
+    })
+}
+
+fn filter_candidates_for_header_pool<'a>(
+    cands: &[&'a CraftMod],
+    hdr: &ParsedAdvancedHeader,
+) -> Vec<&'a CraftMod> {
+    if hdr.is_bloodmarked {
+        let blood: Vec<&'a CraftMod> = cands
+            .iter()
+            .copied()
+            .filter(|m| m.pool == ModPoolKind::Bloodmarked)
+            .collect();
+        if !blood.is_empty() {
+            return blood;
+        }
+    } else if hdr.is_desecrated {
+        let veiled: Vec<&'a CraftMod> = cands
+            .iter()
+            .copied()
+            .filter(|m| m.pool == ModPoolKind::Veiled)
+            .collect();
+        if !veiled.is_empty() {
+            return veiled;
+        }
+    }
+    cands.to_vec()
+}
+
+fn candidate_matches_ranges(
+    m: &CraftMod,
+    rolled_nums: &[f64],
+    adv_bounds: &[(f64, f64)],
+) -> bool {
+    if !adv_bounds.is_empty() && mod_stat_ranges_exact_match(m, adv_bounds) {
+        return true;
+    }
+    !rolled_nums.is_empty() && mod_stat_ranges_contain(m, rolled_nums)
+}
+
 fn match_mod_for_advanced<'a>(
     pool: &'a CraftPool,
     hdr: &ParsedAdvancedHeader,
@@ -1448,37 +1731,128 @@ fn match_mod_for_advanced<'a>(
         .iter()
         .flat_map(|l| extract_rolled_numbers(l))
         .collect();
+    let adv_bounds: Vec<(f64, f64)> = lines
+        .iter()
+        .flat_map(|l| extract_advanced_bounds(l))
+        .collect();
+    let prefer_pool = if hdr.is_bloodmarked {
+        Some(ModPoolKind::Bloodmarked)
+    } else if hdr.is_desecrated {
+        Some(ModPoolKind::Veiled)
+    } else {
+        None
+    };
+
+    let mut best_from_name: Option<(&'a CraftMod, i32)> = None;
 
     if let Some(ref name) = hdr.affix_name {
-        let mut cands = pool.find_mods_by_affix_name(name);
-        cands.retain(|m| m.slot() == hdr.slot);
-        if hdr.is_bloodmarked {
-            let blood: Vec<&CraftMod> = cands
-                .iter()
-                .copied()
-                .filter(|m| m.pool == ModPoolKind::Bloodmarked)
-                .collect();
-            if !blood.is_empty() {
-                cands = blood;
+        let mut raw_cands = pool.find_mods_by_affix_name(name);
+        raw_cands.retain(|m| m.slot() == hdr.slot);
+        let pool_cands = filter_candidates_for_header_pool(&raw_cands, hdr);
+        best_from_name = pick_best_mod_candidate_scored(
+            Some(pool),
+            &pool_cands,
+            &line_skels,
+            &rolled_nums,
+            &adv_bounds,
+            tag_refs,
+            ilvl,
+            hdr.tier_rank,
+            prefer_pool,
+        );
+        // If desecrated mod unveiled a regular ModItem entry and Veiled subset missed range/match,
+        // also check full `raw_cands`.
+        if hdr.is_desecrated
+            && pool_cands.len() < raw_cands.len()
+            && best_from_name
+                .map(|(m, _)| {
+                    !rolled_nums.is_empty() && !candidate_matches_ranges(m, &rolled_nums, &adv_bounds)
+                })
+                .unwrap_or(true)
+            && let Some(full_best) = pick_best_mod_candidate_scored(
+                Some(pool),
+                &raw_cands,
+                &line_skels,
+                &rolled_nums,
+                &adv_bounds,
+                tag_refs,
+                ilvl,
+                hdr.tier_rank,
+                prefer_pool,
+            )
+            && best_from_name.map(|(_, s)| full_best.1 > s).unwrap_or(true)
+        {
+            best_from_name = Some(full_best);
+        }
+
+        // Fast return ONLY when affix-name match also passes range containment / exact bounds
+        // (or has no numeric values to validate). Otherwise also check `find_mods_by_stat_line`!
+        if let Some((m, _)) = best_from_name
+            && (rolled_nums.is_empty() || candidate_matches_ranges(m, &rolled_nums, &adv_bounds))
+        {
+            return Some(m);
+        }
+    }
+
+    // Stat-line lookup (also runs as fallback when affix-name candidate failed range validation!).
+    let mut best_from_stat: Option<(&'a CraftMod, i32)> = None;
+    if let Some(first_line) = lines.first() {
+        let mut raw_cands = pool.find_mods_by_stat_line(first_line);
+        raw_cands.retain(|m| m.slot() == hdr.slot);
+        let pool_cands = filter_candidates_for_header_pool(&raw_cands, hdr);
+        best_from_stat = pick_best_mod_candidate_scored(
+            Some(pool),
+            &pool_cands,
+            &line_skels,
+            &rolled_nums,
+            &adv_bounds,
+            tag_refs,
+            ilvl,
+            hdr.tier_rank,
+            prefer_pool,
+        );
+        if hdr.is_desecrated
+            && pool_cands.len() < raw_cands.len()
+            && best_from_stat
+                .map(|(m, _)| {
+                    !rolled_nums.is_empty() && !candidate_matches_ranges(m, &rolled_nums, &adv_bounds)
+                })
+                .unwrap_or(true)
+            && let Some(full_best) = pick_best_mod_candidate_scored(
+                Some(pool),
+                &raw_cands,
+                &line_skels,
+                &rolled_nums,
+                &adv_bounds,
+                tag_refs,
+                ilvl,
+                hdr.tier_rank,
+                prefer_pool,
+            )
+            && best_from_stat.map(|(_, s)| full_best.1 > s).unwrap_or(true)
+        {
+            best_from_stat = Some(full_best);
+        }
+    }
+
+    match (best_from_name, best_from_stat) {
+        (Some((mn, sn)), Some((ms, ss))) => {
+            let n_ok = candidate_matches_ranges(mn, &rolled_nums, &adv_bounds);
+            let s_ok = candidate_matches_ranges(ms, &rolled_nums, &adv_bounds);
+            if s_ok && !n_ok {
+                Some(ms)
+            } else if n_ok && !s_ok {
+                Some(mn)
+            } else if ss > sn {
+                Some(ms)
+            } else {
+                Some(mn)
             }
         }
-        if let Some(best) = pick_best_mod_candidate(&cands, &line_skels, &rolled_nums, tag_refs, ilvl)
-        {
-            return Some(best);
-        }
+        (Some((mn, _)), None) => Some(mn),
+        (None, Some((ms, _))) => Some(ms),
+        (None, None) => None,
     }
-
-    // Fallback: search by stat skeleton
-    if let Some(first_line) = lines.first() {
-        let mut cands = pool.find_mods_by_stat_line(first_line);
-        cands.retain(|m| m.slot() == hdr.slot);
-        if let Some(best) = pick_best_mod_candidate(&cands, &line_skels, &rolled_nums, tag_refs, ilvl)
-        {
-            return Some(best);
-        }
-    }
-
-    None
 }
 
 fn parse_plain_explicit_mods(
@@ -1491,10 +1865,15 @@ fn parse_plain_explicit_mods(
     let mut out = Vec::new();
 
     for sec in sections {
-        for &raw in sec {
-            if raw.starts_with('(') && raw.ends_with(')') {
-                continue;
-            }
+        let lines: Vec<&str> = sec
+            .iter()
+            .copied()
+            .filter(|raw| !(raw.starts_with('(') && raw.ends_with(')')))
+            .collect();
+        let mut i = 0usize;
+
+        while i < lines.len() {
+            let raw = lines[i];
             if is_unrevealed_desecrated_line(raw) {
                 let low = raw.to_ascii_lowercase();
                 let slot = if low.contains("prefix") {
@@ -1521,32 +1900,124 @@ fn parse_plain_explicit_mods(
                     added_tags: Vec::new(),
                     line: raw.to_string(),
                 });
+                i += 1;
                 continue;
             }
 
             let is_fractured = raw.ends_with("(fractured)");
             let is_desecrated = raw.ends_with("(desecrated)");
-            let clean = raw
-                .trim_end_matches("(fractured)")
-                .trim_end_matches("(desecrated)")
-                .trim();
+            let prefer_pool = if is_desecrated {
+                Some(ModPoolKind::Veiled)
+            } else {
+                None
+            };
 
-            let matched = pool.and_then(|p| {
-                let cands = p.find_mods_by_stat_line(clean);
-                let skels = vec![normalize_stat_skeleton(clean)];
-                let nums = extract_rolled_numbers(clean);
-                pick_best_mod_candidate(&cands, &skels, &nums, &tag_refs, ilvl)
-            });
+            // Greedily try merging adjacent raw lines (k = 3, then k = 2) that jointly match
+            // a multi-line `CraftMod.stats` tuple in `CraftPool` (e.g., hybrid Phys+Accuracy or
+            // 2-line Bloodmarked mods) before falling back to single-line matching.
+            let mut merged_match: Option<(usize, &CraftMod, String)> = None;
+            if let Some(p) = pool {
+                let max_k = 3usize.min(lines.len() - i);
+                for k in (2..=max_k).rev() {
+                    let slice = &lines[i..i + k];
+                    if slice.iter().any(|l| {
+                        is_unrevealed_desecrated_line(l)
+                            || l.ends_with("(fractured)") != is_fractured
+                            || l.ends_with("(desecrated)") != is_desecrated
+                    }) {
+                        continue;
+                    }
+                    let cleans: Vec<&str> = slice
+                        .iter()
+                        .map(|l| {
+                            l.trim_end_matches("(fractured)")
+                                .trim_end_matches("(desecrated)")
+                                .trim()
+                        })
+                        .collect();
+                    let skels: Vec<String> = cleans
+                        .iter()
+                        .map(|c| normalize_stat_skeleton(c))
+                        .collect();
+                    let nums: Vec<f64> = cleans
+                        .iter()
+                        .flat_map(|c| extract_rolled_numbers(c))
+                        .collect();
 
+                    let multi_cands: Vec<&CraftMod> = p
+                        .find_mods_by_stat_line(cleans[0])
+                        .into_iter()
+                        .filter(|m| {
+                            if m.stats.len() != k {
+                                return false;
+                            }
+                            let m_skels: Vec<String> =
+                                m.stats.iter().map(|s| normalize_stat_skeleton(s)).collect();
+                            if m_skels != skels {
+                                return false;
+                            }
+                            // Only merge numeric hybrids when the rolled values actually fit a single
+                            // multi-line tier (so merged standalone+hybrid like 208% Phys + 55 Acc
+                            // stays unmerged and triggers hybrid ambiguity!).
+                            nums.is_empty() || mod_stat_ranges_contain(m, &nums)
+                        })
+                        .collect();
+
+                    if let Some((best, _)) = pick_best_mod_candidate_scored(
+                        Some(p),
+                        &multi_cands,
+                        &skels,
+                        &nums,
+                        &[],
+                        &tag_refs,
+                        ilvl,
+                        None,
+                        prefer_pool,
+                    ) {
+                        merged_match = Some((k, best, cleans.join("\n")));
+                        break;
+                    }
+                }
+            }
+
+            let (consumed, clean_owned, matched) = if let Some((k, m, joined)) = merged_match {
+                (k, joined, Some(m))
+            } else {
+                let clean = raw
+                    .trim_end_matches("(fractured)")
+                    .trim_end_matches("(desecrated)")
+                    .trim();
+                let single = pool.and_then(|p| {
+                    let cands = p.find_mods_by_stat_line(clean);
+                    let skels = vec![normalize_stat_skeleton(clean)];
+                    let nums = extract_rolled_numbers(clean);
+                    pick_best_mod_candidate_scored(
+                        Some(p),
+                        &cands,
+                        &skels,
+                        &nums,
+                        &[],
+                        &tag_refs,
+                        ilvl,
+                        None,
+                        prefer_pool,
+                    )
+                    .map(|(m, _)| m)
+                });
+                (1usize, clean.to_string(), single)
+            };
+
+            let clean_low = clean_owned.to_ascii_lowercase();
+            let looks_trigger = line_looks_like_bloodmarked_trigger(&clean_low);
             let is_bloodmarked = matched
                 .map(|m| m.pool == ModPoolKind::Bloodmarked)
                 .unwrap_or(false)
-                || clean.to_ascii_lowercase().contains("bloodmarked")
-                || (clean.starts_with("Grants Skill:")
-                    && !clean.contains("Level "));
-            let grants_skill = matched
-                .map(CraftMod::grants_skill)
-                .unwrap_or_else(|| clean.to_ascii_lowercase().contains("grants skill:"));
+                || clean_low.contains("bloodmarked")
+                || (clean_owned.starts_with("Grants Skill:") && !clean_owned.contains("Level "))
+                || looks_trigger;
+            let grants_skill = matched.map(CraftMod::grants_skill).unwrap_or_else(|| {
+                clean_low.contains("grants skill:") || looks_trigger
+            });
 
             let (mod_id, group, slot, affix_name, tier_ilvl, mod_tags, added_tags) =
                 if let Some(m) = matched {
@@ -1567,7 +2038,7 @@ fn parse_plain_explicit_mods(
                     (
                         None,
                         String::new(),
-                        heuristic_slot_from_line(clean),
+                        heuristic_slot_from_line(&clean_owned),
                         None,
                         None,
                         Vec::new(),
@@ -1590,21 +2061,56 @@ fn parse_plain_explicit_mods(
                 grants_skill,
                 mod_tags,
                 added_tags,
-                line: clean.to_string(),
+                line: clean_owned,
             });
+            i += consumed;
         }
     }
 
     out
 }
 
-fn pick_best_mod_candidate<'a>(
+fn candidate_tier_rank_in_pool(
+    pool: &CraftPool,
+    m: &CraftMod,
+    tag_refs: &HashSet<&str>,
+) -> Option<u8> {
+    if m.group.is_empty() {
+        return None;
+    }
+    let mut levels: Vec<u8> = pool
+        .mods_in_group(&m.group)
+        .into_iter()
+        .filter(|other| {
+            other.pool == m.pool
+                && other.slot() == m.slot()
+                && is_mod_eligible_ordered(other, tag_refs)
+        })
+        .map(|other| other.level)
+        .collect();
+    if levels.is_empty() {
+        return None;
+    }
+    levels.sort_unstable_by(|a, b| b.cmp(a));
+    levels.dedup();
+    levels
+        .iter()
+        .position(|&lvl| lvl == m.level)
+        .map(|p| (p + 1) as u8)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_best_mod_candidate_scored<'a>(
+    pool: Option<&'a CraftPool>,
     cands: &[&'a CraftMod],
     line_skels: &[String],
     rolled_nums: &[f64],
+    adv_bounds: &[(f64, f64)],
     tag_refs: &HashSet<&str>,
     ilvl: u8,
-) -> Option<&'a CraftMod> {
+    want_tier_rank: Option<u8>,
+    prefer_pool: Option<ModPoolKind>,
+) -> Option<(&'a CraftMod, i32)> {
     if cands.is_empty() {
         return None;
     }
@@ -1638,22 +2144,127 @@ fn pick_best_mod_candidate<'a>(
         if ilvl == 0 || m.level <= ilvl {
             score += 10;
         }
+        if !adv_bounds.is_empty() && mod_stat_ranges_exact_match(m, adv_bounds) {
+            score += 80;
+        }
         if !rolled_nums.is_empty() && mod_stat_ranges_contain(m, rolled_nums) {
             score += 50;
         }
-        // Prefer Item/Veiled/Bloodmarked over Corrupted for explicit matching.
+        if let (Some(want_rank), Some(p)) = (want_tier_rank, pool)
+            && let Some(cand_rank) = candidate_tier_rank_in_pool(p, m, tag_refs)
+        {
+            if cand_rank == want_rank {
+                score += 12;
+            } else {
+                let diff = cand_rank.abs_diff(want_rank).min(4) as i32;
+                score -= diff * 2;
+            }
+        }
+        if let Some(pp) = prefer_pool
+            && m.pool == pp
+        {
+            score += 15;
+        }
+        // Prefer Item/Veiled/Bloodmarked over Corrupted/auxiliary pools for explicit matching.
         match m.pool {
             ModPoolKind::Item => score += 8,
             ModPoolKind::Veiled | ModPoolKind::Bloodmarked => score += 6,
             ModPoolKind::Jewel => score += 4,
             ModPoolKind::Corrupted => score -= 10,
+            ModPoolKind::Flask
+            | ModPoolKind::Charm
+            | ModPoolKind::AssassinCoin
+            | ModPoolKind::Unknown => score -= 5,
         }
 
         if best.map(|(_, bs)| score > bs).unwrap_or(true) {
             best = Some((m, score));
         }
     }
-    best.map(|(m, _)| m)
+    best
+}
+
+fn mod_stat_ranges_exact_match(m: &CraftMod, adv_bounds: &[(f64, f64)]) -> bool {
+    let ranges: Vec<(f64, f64)> = m
+        .stats
+        .iter()
+        .flat_map(|s| extract_template_ranges(s))
+        .collect();
+    if ranges.is_empty() || ranges.len() != adv_bounds.len() {
+        return false;
+    }
+    ranges.iter().zip(adv_bounds.iter()).all(|(&(l1, h1), &(l2, h2))| {
+        let (a1, b1) = if l1 <= h1 { (l1, h1) } else { (h1, l1) };
+        let (a2, b2) = if l2 <= h2 { (l2, h2) } else { (h2, l2) };
+        (a1 - a2).abs() <= 0.01 && (b1 - b2).abs() <= 0.01
+    })
+}
+
+fn extract_advanced_bounds(line: &str) -> Vec<(f64, f64)> {
+    let trimmed = line
+        .trim()
+        .trim_end_matches("(fractured)")
+        .trim_end_matches("(desecrated)")
+        .trim();
+    let mut out = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(close_rel) = trimmed[i + 1..].find(')')
+        {
+            let inner = &trimmed[i + 1..i + 1 + close_rel];
+            if let Some((a, b)) = split_range_pair(inner) {
+                out.push((a, b));
+                i += close_rel + 2;
+                continue;
+            } else if let Ok(v) = inner.trim().parse::<f64>() {
+                out.push((v, v));
+                i += close_rel + 2;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_digit() {
+            let start = if is_leading_negative_sign(bytes, i) {
+                i - 1
+            } else {
+                i
+            };
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let num_val = trimmed[start..i].parse::<f64>().ok();
+            // If immediately followed by `(<lo>-<hi>)` or `(<val>)`, emit the bound range!
+            if i < bytes.len()
+                && bytes[i] == b'('
+                && let Some(close_rel) = trimmed[i + 1..].find(')')
+            {
+                let inner = &trimmed[i + 1..i + 1 + close_rel];
+                if let Some((a, b)) = split_range_pair(inner) {
+                    out.push((a, b));
+                    i += close_rel + 2;
+                    continue;
+                } else if let Ok(v) = inner.trim().parse::<f64>() {
+                    out.push((v, v));
+                    i += close_rel + 2;
+                    continue;
+                }
+            }
+            if let Some(v) = num_val {
+                out.push((v, v));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[inline]
+fn is_leading_negative_sign(bytes: &[u8], digit_idx: usize) -> bool {
+    digit_idx > 0
+        && bytes[digit_idx - 1] == b'-'
+        && (digit_idx == 1 || !bytes[digit_idx - 2].is_ascii_alphanumeric())
 }
 
 fn mod_stat_ranges_contain(m: &CraftMod, rolled_nums: &[f64]) -> bool {
@@ -1690,7 +2301,11 @@ fn extract_template_ranges(stat: &str) -> Vec<(f64, f64)> {
             }
         }
         if bytes[i].is_ascii_digit() {
-            let start = i;
+            let start = if is_leading_negative_sign(bytes, i) {
+                i - 1
+            } else {
+                i
+            };
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
@@ -1720,7 +2335,11 @@ fn extract_rolled_numbers(line: &str) -> Vec<f64> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
-            let start = i;
+            let start = if is_leading_negative_sign(bytes, i) {
+                i - 1
+            } else {
+                i
+            };
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
@@ -1883,5 +2502,259 @@ fn heuristic_slot_from_line(line: &str) -> AffixSlot {
         AffixSlot::Prefix
     } else {
         AffixSlot::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::craft::data::{CraftPoolExport, CraftRune, CraftRuneSlot};
+    use std::collections::HashMap;
+
+    #[test]
+    fn multiline_status_sections_parse_flags_and_do_not_leak_explicits() {
+        let raw = "\
+Item Class: Rings
+Rarity: Rare
+Mirror Band
+Ruby Ring
+--------
+Item Level: 82
+--------
++80 to maximum Life
+--------
+Split
+Mirrored
+Corrupted
+Note: ~price 50 divine
+";
+        let st = CraftItemState::parse(raw, None);
+        assert!(st.corrupted);
+        assert!(st.mirrored);
+        assert!(!st.is_craftable());
+        assert_eq!(st.explicit_mods.len(), 1);
+        assert_eq!(st.explicit_mods[0].line, "+80 to maximum Life");
+    }
+
+    #[test]
+    fn plain_ctrl_c_merges_multiline_hybrid_and_stores_rare_caps() {
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Cultist Greathammer".into(),
+            item_type: "Two Hand Mace".into(),
+            tags: vec!["mace".into(), "weapon".into(), "two_hand_weapon".into(), "default".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Dusk Ring".into(),
+            item_type: "Ring".into(),
+            tags: vec!["ring".into(), "default".into()],
+            max_prefixes: 4,
+            max_suffixes: 2,
+            ..Default::default()
+        });
+        export.mods.push(CraftMod {
+            id: "PhysHybrid3".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Squire's".into(),
+            group: "LocalPhysicalDamagePercentAndAccuracyRating".into(),
+            level: 23,
+            stats: vec![
+                "(30-39)% increased Physical Damage".into(),
+                "+(41-60) to Accuracy Rating".into(),
+            ],
+            weight_keys: vec!["weapon".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        let pool = CraftPool::from_export(export);
+
+        let raw_hybrid = "\
+Item Class: Two Hand Maces
+Rarity: Rare
+Test Maul
+Cultist Greathammer
+--------
+Item Level: 82
+--------
+35% increased Physical Damage
++52 to Accuracy Rating
+";
+        let st = CraftItemState::parse(raw_hybrid, Some(&pool));
+        assert_eq!(st.explicit_mods.len(), 1, "2-line Squire's must merge into 1 explicit mod");
+        assert_eq!(st.explicit_mods[0].mod_id.as_deref(), Some("PhysHybrid3"));
+        assert_eq!((st.open_prefixes, st.open_suffixes), (2, 3));
+
+        // Magic Dusk Ring: max=(2, 0) while rare_max=(4, 2)!
+        let magic_dusk = "\
+Item Class: Rings
+Rarity: Magic
+Rotund Dusk Ring
+--------
+Item Level: 82
+--------
++1 Prefix Modifier allowed (implicit)
+-1 Suffix Modifier allowed (implicit)
+--------
++110 to maximum Life
+";
+        let st_dusk = CraftItemState::parse(magic_dusk, Some(&pool));
+        assert_eq!((st_dusk.max_prefixes, st_dusk.max_suffixes), (2, 0));
+        assert_eq!((st_dusk.rare_max_prefixes, st_dusk.rare_max_suffixes), (4, 2));
+        assert_eq!((st_dusk.rare_open_prefixes(), st_dusk.rare_open_suffixes()), (3, 2));
+    }
+
+    #[test]
+    fn advanced_match_uses_bounds_pool_filter_stat_fallback_and_tier_rank() {
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Ruby Ring".into(),
+            item_type: "Ring".into(),
+            tags: vec!["ring".into(), "default".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        // Low-level wrong-name collision at iLv 2 vs actual iLv 75 mod found via stat-line fallback!
+        export.mods.push(CraftMod {
+            id: "LifeLowWrongName".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "SharedName".into(),
+            group: "IncreasedLife".into(),
+            level: 2,
+            stats: vec!["+(10-15) to maximum Life".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        export.mods.push(CraftMod {
+            id: "LifeHighReal".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "OtherName".into(),
+            group: "IncreasedLife".into(),
+            level: 75,
+            stats: vec!["+(140-159) to maximum Life".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        // Veiled mod sharing stat/name with Item mod must pick ModPoolKind::Veiled on Desecrated header!
+        export.mods.push(CraftMod {
+            id: "VeiledLifeDesec".into(),
+            pool: ModPoolKind::Veiled,
+            affix: "Prefix".into(),
+            name: "Ulaman's".into(),
+            group: "AbyssLife".into(),
+            level: 65,
+            stats: vec!["+(70-90) to maximum Life".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec!["ulaman_mod".into()],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        let pool = CraftPool::from_export(export);
+
+        let raw = "\
+Item Class: Rings
+Rarity: Rare
+Test Band
+Ruby Ring
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"SharedName\" (Tier: 1) }
++150(140-159) to maximum Life
+{ Desecrated Prefix Modifier \"Ulaman's\" (Tier: 1) }
++80(70-90) to maximum Life (desecrated)
+";
+        let st = CraftItemState::parse(raw, Some(&pool));
+        assert_eq!(st.explicit_mods[0].mod_id.as_deref(), Some("LifeHighReal"));
+        assert_eq!(st.explicit_mods[0].tier_ilvl, Some(75), "must NOT pick iLv 2 collision!");
+        assert_eq!(st.explicit_mods[1].mod_id.as_deref(), Some("VeiledLifeDesec"));
+        assert_eq!(st.explicit_mods[1].tier_ilvl, Some(65));
+    }
+
+    #[test]
+    fn triggered_bloodmark_plain_copy_and_negative_rolls_and_multiline_runes_and_3_socket_bases() {
+        // 1. Triggered Bloodmark plain-copy fallback (even without CraftPool!)
+        let bm_raw = "\
+Item Class: Belts
+Rarity: Rare
+Blood Sash
+Heavy Belt
+--------
+Item Level: 82
+--------
+Trigger Blood Nova when you use a Life Flask
+";
+        let st_bm = CraftItemState::parse(bm_raw, None);
+        assert!(st_bm.has_bloodmarked_skill());
+        assert!(st_bm.safety_warnings().iter().any(|w| w.code == "BLOODMARK_RUNEFORGE_HAZARD"));
+
+        // 2. Negative stat rolls preserve leading '-'
+        assert_eq!(extract_rolled_numbers("-20% to Fire Resistance"), vec![-20.0]);
+        assert_eq!(extract_rolled_numbers("Adds -10 to -5 Damage"), vec![-10.0, -5.0]);
+        assert_eq!(extract_rolled_numbers("10-20% increased Damage"), vec![10.0, 20.0]);
+
+        // 3. Multi-line Rune counting & 3-socket Kalguuran base
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Kalguuran Forgehammer".into(),
+            item_type: "One Hand Mace".into(),
+            implicit: "Has 3 Sockets".into(),
+            socket_limit: 3,
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.runes.push(CraftRune {
+            name: "Amanamu's Gaze".into(),
+            slots: HashMap::from([(
+                "boots".into(),
+                CraftRuneSlot {
+                    stats: vec![
+                        "1% increased Movement Speed per 15 Spirit, up to a maximum of 40%".into(),
+                        "Other Modifiers to Movement Speed except for Sprinting do not apply".into(),
+                    ],
+                    ..Default::default()
+                },
+            )]),
+        });
+        let pool = CraftPool::from_export(export);
+
+        let raw_3sock = "\
+Item Class: One Hand Maces
+Rarity: Rare
+Forge Crusher
+Kalguuran Forgehammer
+--------
+Quality: +20%
+Sockets: S S
+--------
+Item Level: 82
+--------
+Has 3 Sockets (implicit)
+--------
+1% increased Movement Speed per 15 Spirit, up to a maximum of 40% (rune)
+Other Modifiers to Movement Speed except for Sprinting do not apply (rune)
+--------
++80 to maximum Life
+";
+        let st_3 = CraftItemState::parse(raw_3sock, Some(&pool));
+        assert_eq!(st_3.max_sockets, 3);
+        assert_eq!(st_3.filled_rune_sockets, 1, "2-line rune must count as 1 filled socket!");
+        assert_eq!(st_3.empty_sockets, 1);
     }
 }

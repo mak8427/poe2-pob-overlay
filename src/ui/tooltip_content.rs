@@ -1571,9 +1571,9 @@ const GLOSSARY: &[GlossaryEntry] = &[
         key: "craft_wallet",
         label: "2-Tier Crafting Wallet",
         category: "mechanic",
-        summary: "Plans crafting moves using either your liquid Alva [[divine_exalt_rate|Ex/Div]] budget or exact currency stacks captured automatically whenever you press Ctrl+C on orbs, Omens, Essences, or Bones in stash.",
-        in_practice: "**Liquid Budget** prices every orb against your Ex/Div limit using [[fair_value|live league rates]]. **Owned Stash** passively updates your stack counts from normal in-game Ctrl+C copies (zero API hacks or logins) and tags moves you already have materials for.",
-        note: Some("Toggle Market vs Sunk Cost valuation on the wallet bar to decide whether owned orbs count at their Alva resale price."),
+        summary: "Plans crafting moves using either your **Trade Liquid** [[divine_exalt_rate|Ex/Div]] budget or **SSF Owned Only** stacks captured automatically whenever you press Ctrl+C on orbs, Omens, Essences, or Bones in stash.",
+        in_practice: "**Trade Liquid** prices every orb against your Ex/Div budget cap using [[fair_value|live league rates]]. **SSF Owned Only** restricts recommendations to currency stacks captured from normal in-game Ctrl+C copies (zero API logins) and tags moves you already have materials for.",
+        note: Some("Toggle Opportunity Cost vs Owned = Free on the Wallet sub-tab to decide whether owned orbs count at their Alva resale price."),
         wiki: None,
     },
 ];
@@ -4163,7 +4163,7 @@ pub(crate) fn explain_control(control_id: &str, detail: Option<&str>) -> RichToo
             "control",
             "Hides the HUD immediately while keeping the background daemon running — Ctrl+C any item in PoE 2 to bring it right back.",
         ),
-        "hist_prev" | "hist_next" | "hist_lbl" => RichTooltip::new(
+        "hist_prev" | "hist_next" => RichTooltip::new(
             "Comparison History",
             "control",
             "Step backward or forward through the last 8 items you Ctrl+C compared using their cached PoB & Trade results.",
@@ -4326,7 +4326,7 @@ pub(crate) fn explain_craft_tab_button() -> RichTooltip {
     .badge("PoE 2 1.0")
     .section(
         "What It Checks",
-        "Every line comes directly from PoE 2 1.0 item rules and PoB 2 simulation — no guessed spawn weights. Also flags [[ilvl_breakpoints]], non-3/3 [[craft_base_caps]], [[desecrated_mods]], and [[bloodmarked]] hazards.",
+        "Every line comes directly from PoE 2 1.0 item rules and PoB 2 simulation — deterministic rules are marked Det, while random-roll Next Moves carry explicit [[craft_weights_provenance]] badges (Cal Est. / Range Est.). Also flags [[ilvl_breakpoints]], non-3/3 [[craft_base_caps]], [[desecrated_mods]], and [[bloodmarked]] hazards.",
     )
     .note("For items with hybrid mods (like Phys% + Accuracy), press Alt+Ctrl+C in game so Whittling reads individual mod levels.")
     .keywords(&[
@@ -4335,6 +4335,7 @@ pub(crate) fn explain_craft_tab_button() -> RichTooltip {
         "ilvl_breakpoints",
         "sanctification",
         "desecrated_mods",
+        "craft_weights_provenance",
     ])
 }
 
@@ -4346,17 +4347,17 @@ pub(crate) fn explain_craft_expand_button(expanded: bool) -> RichTooltip {
             "Returns the Craft tab to the standard compact HUD width so it stays out of the way while mapping.",
         )
         .badge("Expanded")
-        .note("Only toggles the Craft tab width — your saved HUD position and zoom scale stay untouched. Press Esc anytime to collapse.")
+        .note("Only toggles the Craft tab width — your saved HUD position and zoom scale stay untouched. Click ⤡ Compact Craft or switch tabs to collapse back to compact HUD width.")
         .keywords(&["hud_scale", "whittling"])
     } else {
         RichTooltip::new(
             "Expand Craft Bench",
             "control",
-            "Widens the Craft tab in place into a 3-section workbench (searchable Mod Pool, Essences & Guarantees, and a 2-column Whittling & Risk Audit) without leaving the game.",
+            "Widens the Craft tab in place into a 4-section workbench (searchable Mod Pool, Essences & Guarantees, 2-column Whittling & Risk Audit, and Crafting Wallet) without leaving the game.",
         )
         .badge("Compact")
-        .note("Click again or press Esc anytime to return to compact HUD width.")
-        .keywords(&["hud_scale", "whittling", "fracturing_orb"])
+        .note("Click ⤡ Compact Craft or switch tabs to collapse back to compact HUD width.")
+        .keywords(&["hud_scale", "whittling", "fracturing_orb", "craft_wallet"])
     }
 }
 
@@ -5072,6 +5073,14 @@ pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichToolti
             ),
             "Zero-RNG profit: reforge in multiples of 3 before listing on Alva, watching thin buy orders on huge stacks.",
         )
+    } else if profit > 0.0 {
+        (
+            format!("Reforge 3→1 Marginal: {input} → {output}"),
+            format!(
+                "Combining 3× **{input}** into 1× **{output}** at the [[reforge_3to1|Reforging Bench]] clears only **+{profit:.1} Ex ({roi:+.0}%)** — too thin below the 5% ROI fee buffer, so sell the 3 inputs directly."
+            ),
+            "Thin positive gain below the 5% ROI fee buffer: skip the bench and sell the 3 inputs directly on Alva.",
+        )
     } else {
         (
             format!("Reforge 3→1 Loss: {input} → {output}"),
@@ -5421,7 +5430,7 @@ pub(crate) fn explain_next_craft_move(
     }
 
     let note = if owned {
-        "You already have the materials recorded in your [[craft_wallet|Owned Stash]] — still check Market Value vs buying a finished upgrade."
+        "You already have the materials recorded in your [[craft_wallet|Crafting Wallet]] — still check Opportunity Cost vs buying a finished upgrade."
     } else {
         "Compare expected crafting cost (cost ÷ hit chance) against buying a finished rare on Trade before slamming."
     };
@@ -5437,27 +5446,23 @@ pub(crate) fn explain_wallet_mode(
     let mode_low = mode.trim().to_ascii_lowercase();
     let val_low = valuation.trim().to_ascii_lowercase();
 
-    let (mode_title, mode_desc) = if mode_low.contains("own") || mode_low.contains("stash") {
-        (
-            "Owned Stash Mode",
-            "**Owned Stash** filters and highlights moves using currency stacks captured automatically whenever you press Ctrl+C in stash.",
-        )
-    } else if mode_low.contains("both") || mode_low.contains("hybrid") || mode_low.contains("all") {
-        (
-            "Liquid + Owned Mode",
-            "**Combined Wallet** uses your tracked Owned Stash stacks first and prices missing orbs against your liquid Alva Ex/Div budget.",
-        )
-    } else {
-        (
-            "Liquid Budget Mode",
-            "**Liquid Budget** prices every orb, Omen, Essence, and Abyssal Bone at live Alva league rates against your Ex/Div cap.",
-        )
-    };
+    let (mode_title, mode_desc) =
+        if mode_low.contains("own") || mode_low.contains("stash") || mode_low.contains("ssf") {
+            (
+                "SSF Owned Only",
+                "**SSF Owned Only** limits crafting moves to currency stacks captured automatically whenever you press Ctrl+C in stash.",
+            )
+        } else {
+            (
+                "Trade Liquid",
+                "**Trade Liquid** prices every orb, Omen, Essence, and Abyssal Bone at live Alva league rates against your Ex/Div budget cap.",
+            )
+        };
 
     let val_desc = if val_low.contains("sunk") || val_low.contains("free") {
-        "**Sunk Cost (0 Ex outlay)** — treats orbs already sitting in your stash as free to click so you can see every craft step available without trading."
+        "**Owned = Free** — treats orbs already sitting in your stash as 0 Ex outlay so you can see every craft step available without trading."
     } else {
-        "**Market Value (Opportunity Cost)** — values owned stash orbs at what they sell for on Alva right now, stopping you from burning a 2-Divine Omen on a 40-Exalt base."
+        "**Opportunity Cost** — values owned stash orbs at what they sell for on Alva right now, stopping you from burning a 2-Divine Omen on a 40-Exalt base."
     };
 
     let clean_budget = budget_ex.filter(|b| b.is_finite() && *b >= 0.0);
@@ -5469,8 +5474,8 @@ pub(crate) fn explain_wallet_mode(
     };
 
     let budget_line = match clean_budget {
-        Some(b) if b > 0.0 => format!("Liquid cap: **{}**", fmt_ex_plain(b)),
-        _ => "Liquid cap: **Unbounded / not set**".to_string(),
+        Some(b) if b > 0.0 => format!("Budget cap: **{}**", fmt_ex_plain(b)),
+        _ => "Budget cap: **Uncapped**".to_string(),
     };
     let stash_line = if owned_count == 1 {
         "Tracked stash currency stacks: **1 stack**".to_string()
@@ -5481,14 +5486,14 @@ pub(crate) fn explain_wallet_mode(
     RichTooltip::new(
         format!("Crafting Wallet — {mode_title}"),
         "control",
-        "Controls how the [[craft_wallet|2-Tier Crafting Wallet]] budgets orb, Omen, Essence, and Abyssal Bone steps without external API logins or account hacks.",
+        "Controls how the [[craft_wallet|2-Tier Crafting Wallet]] budgets orb, Omen, Essence, and Abyssal Bone steps without external API logins.",
     )
     .badge(badge)
     .section(
         "Active Settings",
         format!("{mode_desc}\nValuation: {val_desc}\n{budget_line}  ·  {stash_line}"),
     )
-    .note("Press Ctrl+C on any currency stack in stash to refresh your Owned Stash counts automatically.")
+    .note("Press Ctrl+C on any currency stack in stash to refresh your tracked stack counts automatically.")
     .keywords(&["craft_wallet", "fair_value", "divine_exalt_rate"])
 }
 
@@ -5809,14 +5814,14 @@ pub(crate) fn explain_dump_queue_button(count: usize) -> RichTooltip {
     };
 
     let body = if count == 0 {
-        "No priced items queued yet this session. Ctrl+C rares from your dump tab to log their [[ange_safe_floor|Safe Floor]] and Patient List prices here."
+        "No priced items queued yet this session. Ctrl+C rares from your dump tab to log their [[ange_safe_floor|Safe Ange floor]] prices here."
             .to_string()
     } else if count == 1 {
-        "Tracking **1** session item with its [[ange_safe_floor|Safe Floor]] and Patient List price. Click the row's copy button to put the exact listing price on your clipboard."
+        "Tracking **1** session item with its [[ange_safe_floor|Safe Ange floor]] price. Click the row's copy button to put the exact listing price on your clipboard."
             .to_string()
     } else {
         format!(
-            "Tracking **{count}** session items with their [[ange_safe_floor|Safe Floor]] and Patient List prices. Click any row's copy button to paste exact Merchant Tab prices without re-checking Trade."
+            "Tracking **{count}** session items with their [[ange_safe_floor|Safe Ange floor]] prices. Click any row's copy button to paste exact Merchant Tab prices without re-checking Trade."
         )
     };
 
@@ -6113,12 +6118,12 @@ mod tests {
             assert!(!t.summary.is_empty(), "{col}");
         }
         for ctl in [
-            "drag", "scale", "vs", "dock", "pin", "sync", "compact", "close", "hist_lbl", "equip",
-            "tab_summary", "tab_breakdown", "tab_full_pob", "tab_guide", "tab_price",
-            "opt_same_base", "opt_instant", "opt_corrupted", "opt_roll",
-            "act_reprice", "act_open_trade", "act_sell_strict",
-            "guide_toggle_source", "guide_source_entry", "guide_paste_load", "guide_load",
-            "guide_refresh", "guide_clear", "guide_stage_auto", "guide_preset", "guide_notes_toggle",
+            "drag", "scale", "vs", "dock", "pin", "sync", "compact", "close", "hist_prev",
+            "hist_next", "equip", "tab_summary", "tab_breakdown", "tab_full_pob", "tab_guide",
+            "tab_price", "tab_craft", "opt_same_base", "opt_instant", "opt_corrupted", "opt_roll",
+            "act_reprice", "act_open_trade", "act_sell_strict", "guide_toggle_source",
+            "guide_source_entry", "guide_paste_load", "guide_load", "guide_refresh", "guide_clear",
+            "guide_stage_auto", "guide_preset", "guide_notes_toggle",
         ] {
             let t = explain_control(ctl, Some("1920×1080 · Auto 1.00×"));
             assert!(!t.summary.is_empty(), "{ctl}");
@@ -6602,6 +6607,18 @@ mod tests {
                 }),
             ),
             (
+                "reforge_ev_marginal",
+                explain_reforge_ev(&crate::types::ReforgeEvInfo {
+                    input_name: "Liquid Despair".to_string(),
+                    output_name: "Liquid Disgust".to_string(),
+                    input_ex: 10.0,
+                    output_ex: 30.8,
+                    profit_ex: 0.8,
+                    roi_pct: 2.7,
+                    profitable: false,
+                }),
+            ),
+            (
                 "reforge_ev_loss_nan",
                 explain_reforge_ev(&crate::types::ReforgeEvInfo {
                     input_name: "Lesser Essence".to_string(),
@@ -6618,6 +6635,65 @@ mod tests {
         for (label, tip) in cases.drain(..) {
             assert_clean_tooltip(label, &tip);
         }
+
+        // Verify 3-way Reforge EV wording (Profit / Marginal / Loss)
+        let reforge_prof = explain_reforge_ev(&crate::types::ReforgeEvInfo {
+            input_name: "Liquid Paranoia".to_string(),
+            output_name: "Liquid Envy".to_string(),
+            input_ex: 12.0,
+            output_ex: 45.0,
+            profit_ex: 9.0,
+            roi_pct: 25.0,
+            profitable: true,
+        });
+        assert!(reforge_prof.title.contains("Profit"));
+
+        let reforge_marg = explain_reforge_ev(&crate::types::ReforgeEvInfo {
+            input_name: "Liquid Despair".to_string(),
+            output_name: "Liquid Disgust".to_string(),
+            input_ex: 10.0,
+            output_ex: 30.8,
+            profit_ex: 0.8,
+            roi_pct: 2.7,
+            profitable: false,
+        });
+        assert!(reforge_marg.title.contains("Marginal"));
+        assert!(!reforge_marg.summary.contains("loses"));
+        assert!(reforge_marg.summary.contains("5% ROI"));
+
+        let reforge_loss = explain_reforge_ev(&crate::types::ReforgeEvInfo {
+            input_name: "Lesser Essence".to_string(),
+            output_name: "Greater Essence".to_string(),
+            input_ex: 2.0,
+            output_ex: 4.0,
+            profit_ex: -2.0,
+            roi_pct: -33.0,
+            profitable: false,
+        });
+        assert!(reforge_loss.title.contains("Loss"));
+        assert!(reforge_loss.summary.contains("loses"));
+
+        // Verify Craft tab & expand tooltips reflect 4-section workbench, provenance badges, and Wayland collapse copy
+        let craft_tab = explain_craft_tab_button();
+        assert!(!craft_tab.sections[0].body.contains("no guessed spawn weights"));
+        assert!(craft_tab.sections[0].body.contains("craft_weights_provenance"));
+        let exp_col = explain_craft_expand_button(false);
+        let exp_wide = explain_craft_expand_button(true);
+        assert!(exp_col.summary.contains("4-section workbench"));
+        assert!(!exp_col.summary.contains("3-section"));
+        assert!(!exp_col.note.as_deref().unwrap_or("").contains("Press Esc"));
+        assert!(!exp_wide.note.as_deref().unwrap_or("").contains("Press Esc"));
+
+        // Verify Wallet tooltip matches exact UI button names and Dump Queue mentions Safe Ange floor
+        let w_owned = explain_wallet_mode("owned", "market", Some(300.0), 5);
+        assert!(w_owned.title.contains("SSF Owned Only"));
+        assert!(w_owned.sections[0].body.contains("Opportunity Cost"));
+        let w_liq = explain_wallet_mode("liquid", "sunk", None, 0);
+        assert!(w_liq.title.contains("Trade Liquid"));
+        assert!(w_liq.sections[0].body.contains("Owned = Free"));
+        let dq = explain_dump_queue_button(3);
+        assert!(dq.sections[0].body.contains("Safe Ange floor"));
+        assert!(!dq.sections[0].body.contains("Patient List"));
     }
 
     #[test]

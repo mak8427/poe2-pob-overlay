@@ -3070,14 +3070,14 @@ fn enhance_trade_ranker_js_v9(src: &str) -> String {
 
     // 1. Inject compact amber (soft) and red (hard) breakage badge CSS rules
     const CSS_ANCHOR: &str = ".p2r-pulse{";
-    const CSS_PATCH: &str = ".p2r-brk{display:inline-flex;align-items:center;padding:1px 5px;border-radius:2px;font:700 10.5px/1.3 inherit;cursor:help;max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.p2r-brk.soft{background:#451a03;color:#fde68a;border:1px solid #d97706}\n.p2r-brk.hard{background:#450a0a;color:#fecaca;border:1px solid #ef4444}\n.p2r-pulse{";
+    const CSS_PATCH: &str = ".p2r-brk{display:inline-block;vertical-align:middle;padding:1px 5px;border-radius:2px;font:700 10.5px/1.3 inherit;cursor:help;max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.p2r-brk.soft{background:#451a03;color:#fde68a;border:1px solid #d97706}\n.p2r-brk.hard{background:#450a0a;color:#fecaca;border:1px solid #ef4444}\n.p2r-pulse{";
     if !js.contains(".p2r-brk{") && js.contains(CSS_ANCHOR) {
         js = js.replacen(CSS_ANCHOR, CSS_PATCH, 1);
     }
 
     // 2. Propagate slot-specific `breakage` across multi-slot client-side re-ranking
     const OPT_ANCHOR: &str = "blockers: opt.blockers || raw.blockers || [],";
-    const OPT_PATCH: &str = "blockers: opt.blockers || raw.blockers || [],\n    breakage: opt.breakage ?? raw.breakage ?? null,";
+    const OPT_PATCH: &str = "blockers: opt.blockers || raw.blockers || [],\n    breakage: (opt === raw ? raw.breakage : opt.breakage) ?? null,";
     if !js.contains("opt.breakage") && js.contains(OPT_ANCHOR) {
         js = js.replacen(OPT_ANCHOR, OPT_PATCH, 1);
     }
@@ -3100,8 +3100,8 @@ function stampInlineBadges(items) {"#;
 
     // 5. Render breakage badge inside the floating Tier List drawer cards as well
     const DRAWER_BLK_ANCHOR: &str = "const blkHtml = it.blockers?.length ? '<div class=\"p2r-blk\">⚠ ' + it.blockers.map(esc).join(' · ') + '</div>' : '';";
-    const DRAWER_BLK_PATCH: &str = "const brkHtml=it.breakage?'<div class=\"p2r-hi\">'+breakageBadgeHtml(it.breakage)+'</div>':'';\n    const blkHtml = it.blockers?.length ? '<div class=\"p2r-blk\">⚠ ' + it.blockers.map(esc).join(' · ') + '</div>' : '';";
-    if !js.contains("const brkHtml=") && js.contains(DRAWER_BLK_ANCHOR) {
+    const DRAWER_BLK_PATCH: &str = "const brkBadge=breakageBadgeHtml(it.breakage),brkHtml=brkBadge?'<div class=\"p2r-hi\">'+brkBadge+'</div>':'';\n    const blkHtml = it.blockers?.length ? '<div class=\"p2r-blk\">⚠ ' + it.blockers.map(esc).join(' · ') + '</div>' : '';";
+    if !js.contains("brkBadge=breakageBadgeHtml") && js.contains(DRAWER_BLK_ANCHOR) {
         js = js.replacen(DRAWER_BLK_ANCHOR, DRAWER_BLK_PATCH, 1);
     }
     const DRAWER_CARD_ANCHOR: &str = "${it.res_summary ? '<div class=\"p2r-hi p2r-res\">' + esc(it.res_summary) + '</div>' : ''}${hiHtml}${blkHtml}";
@@ -3919,12 +3919,33 @@ mod tests {
             !js.contains("jewel|abyss"),
             "countDomRuneSockets must include Abyssal sockets to match Vue JSON and Rust"
         );
-        // Wave 2 v9 breakage badge parity checks
+        // Wave 2 v9 breakage badge parity & hardening checks
+        assert!(js.contains(".p2r-brk{display:inline-block;vertical-align:middle;"), "v9 CSS must use inline-block so text-overflow:ellipsis works");
         assert!(js.contains(".p2r-brk.soft"), "v9 JS must include soft amber breakage badge CSS");
         assert!(js.contains(".p2r-brk.hard"), "v9 JS must include hard red breakage badge CSS");
         assert!(js.contains("breakageBadgeHtml"), "v9 JS must render breakage badges on Trade2 cards");
         assert!(js.contains("breakageTooltip"), "v9 JS must render breakage fix tooltip");
         assert!(js.contains("has_hard_break"), "v9 JS must distinguish hard vs soft breakages");
+        assert!(
+            js.contains("(opt===raw?raw.breakage:opt.breakage)??null"),
+            "v9 JS must not leak raw.breakage onto clean alternate slot options"
+        );
+        assert!(
+            !js.contains("opt.breakage??raw.breakage"),
+            "legacy multi-slot breakage leak must be removed"
+        );
+        assert!(
+            js.contains("brkBadge=breakageBadgeHtml(it.breakage),brkHtml=brkBadge?"),
+            "drawer card must only emit .p2r-hi wrapper when breakageBadgeHtml is non-empty"
+        );
+        assert!(
+            js.contains("Object.assign(Object.create(null)"),
+            "EXACT_CLASS_MAP and EXT_CAT_MAP must use null-prototype maps"
+        );
+        assert!(
+            js.contains("Object.hasOwn(FRAME_TYPE_MAP,item.frameType)"),
+            "frameType lookup must be guarded with Object.hasOwn"
+        );
     }
 
     #[test]

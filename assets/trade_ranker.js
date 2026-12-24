@@ -129,7 +129,7 @@ const CLASS_MAP = (
   'cuirass|brigandine|doublet|jacket|garb|vestment|vest|robe|mantle|raiment|coat|tunic|jerkin|regalia|hauberk|lamellar|scalemail|chainmail|ringmail|plate|mail:Body Armours'
 ).split(';').map(s => { const i = s.lastIndexOf(':'); return [new RegExp('\\b(?:' + s.slice(0, i) + ')\\b'), s.slice(i + 1)]; });
 
-const EXACT_CLASS_MAP = { warstaves: 'Quarterstaves' };
+const EXACT_CLASS_MAP = Object.assign(Object.create(null), { warstaves: 'Quarterstaves' });
 for (const [k, c] of (
   'one hand mace:One Hand Maces;two hand mace:Two Hand Maces;one hand sword:One Hand Swords;two hand sword:Two Hand Swords;' +
   'one hand axe:One Hand Axes;two hand axe:Two Hand Axes;dagger:Daggers;claw:Claws;talisman:Talismans;' +
@@ -138,7 +138,7 @@ for (const [k, c] of (
   'helmet:Helmets;glove:Gloves;boot:Boots;amulet:Amulets;ring:Rings;belt:Belts;charm:Charms;jewel:Jewels;waystone:Waystones'
 ).split(';').map(s => s.split(':'))) { EXACT_CLASS_MAP[k] = c; EXACT_CLASS_MAP[c.toLowerCase()] = c; }
 
-const EXT_CAT_MAP = {
+const EXT_CAT_MAP = Object.assign(Object.create(null), {
   onemace: 'One Hand Maces', twomace: 'Two Hand Maces', onesword: 'One Hand Swords', twosword: 'Two Hand Swords',
   oneaxe: 'One Hand Axes', twoaxe: 'Two Hand Axes', dagger: 'Daggers', claw: 'Claws', talisman: 'Talismans',
   bow: 'Bows', crossbow: 'Crossbows', wand: 'Wands', staff: 'Staves', warstaff: 'Quarterstaves', quarterstaff: 'Quarterstaves',
@@ -146,7 +146,9 @@ const EXT_CAT_MAP = {
   gloves: 'Gloves', boots: 'Boots', shield: 'Shields', buckler: 'Bucklers', focus: 'Foci', quiver: 'Quivers',
   amulet: 'Amulets', ring: 'Rings', belt: 'Belts', charm: 'Charms', jewel: 'Jewels', jewels: 'Jewels',
   waystone: 'Waystones', life: 'Life Flasks', mana: 'Mana Flasks'
-};
+});
+
+const FRAME_TYPE_MAP = Object.assign(Object.create(null), { 0: 'Normal', 1: 'Magic', 2: 'Rare', 3: 'Unique', 9: 'Unique' });
 
 function mapClass(txt) {
   const t = (txt || '').toLowerCase();
@@ -300,7 +302,7 @@ const MOD_KEYS = [
 
 function rawTextFromVueItem(item) {
   if (!item || (!item.typeLine && !item.baseType)) return '';
-  const rarity = ({ 0: 'Normal', 1: 'Magic', 2: 'Rare', 3: 'Unique', 9: 'Unique' })[item.frameType] || 'Rare';
+  const rarity = Object.hasOwn(FRAME_TYPE_MAP, item.frameType) ? FRAME_TYPE_MAP[item.frameType] : 'Rare';
   const name = (item.name || '').trim();
   const base = (item.baseType || item.typeLine || '').trim();
   let cls = mapExtendedCategory(item.extended);

@@ -17,7 +17,7 @@ pub mod weights;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub use advisor::{
     AdvisorOutput, BuildModScorer, NextMoveRecommendation, price_material_ex, recommend_next_moves,
@@ -27,7 +27,8 @@ pub use data::{
     AffixSlot, CraftBase, CraftEssence, CraftLiquidEmotion, CraftMod, CraftPool, CraftPoolExport,
     CraftRune, CraftRuneSlot, EligibleMod, EssenceResolver, EssenceTier, ModPoolKind,
     ResolvedEssenceOutcome, is_mod_eligible_ordered, is_mod_eligible_ordered_owned,
-    is_non_equipment_veiled_mod, parse_base_affix_caps_from_implicits,
+    is_non_equipment_veiled_mod, parse_base_affix_caps_detailed,
+    parse_base_affix_caps_from_implicits,
 };
 pub use item_state::{
     CraftItemState, ItemRarity, PreLockCheckItem, ResolvedCraftMod, SafetySeverity, SafetyWarning,
@@ -39,15 +40,18 @@ pub use rules::{
     ExaltOmens, FractureOutcome, RegalOmens, RulesConfig, SideOmen,
     abyssal_echoes_optimal_stopping, abyssal_echoes_single_target_prob, alchemy_affix_splits,
     annul_removal_distribution, chaos_add_possible_slots, chaos_removal_distribution,
-    evaluate_fracturing_orb, filter_mods_with_floor_and_retention, orb_level_floor,
-    unveil_3_without_replacement_prob, validate_action,
+    collect_item_homogenising_tags, essence_has_group_collision, evaluate_fracturing_orb,
+    filter_homogenising_pool, filter_mods_with_floor_and_retention, mod_matches_abyssal_lord,
+    orb_level_floor, unveil_3_without_replacement_prob, validate_action,
+    validate_essence_with_pool,
 };
 pub use wallet::{
     BudgetMode, WalletState, WalletSyncProvider, WalletValuationMode, canonicalize_currency_name,
 };
 pub use weights::{
     ALPHA_HI, ALPHA_LO, ALPHA_MID, GroupWeightCurve, ProbabilityEstimate, WeightOverrideFile,
-    WeightProvenance, WeightTable, hit_prob_with_range, normalize_base_bucket, tier_decay_prior,
+    WeightProvenance, WeightTable, ensure_unweighted_envelope, hit_prob_with_range,
+    normalize_base_bucket, tier_decay_prior, unweighted_sensitivity_envelope,
 };
 
 use crate::pob::archetypes::StatSensitivity;
@@ -116,7 +120,7 @@ pub struct DeterministicCraftReport {
 /// Lazy facade owning the PoB 2 1.0 `CraftPool`, `WeightTable`, and `RulesConfig`.
 #[derive(Debug, Clone, Default)]
 pub struct CraftService {
-    pool: Option<CraftPool>,
+    pool: Option<Arc<CraftPool>>,
     weights: Option<WeightTable>,
     pub rules_config: RulesConfig,
 }
@@ -131,12 +135,12 @@ impl CraftService {
     }
 
     pub fn load_pool_from_json(&mut self, json: &str) -> Result<()> {
-        self.pool = Some(CraftPool::from_json(json)?);
+        self.pool = Some(Arc::new(CraftPool::from_json(json)?));
         Ok(())
     }
 
     pub fn load_pool_from_export(&mut self, export: CraftPoolExport) {
-        self.pool = Some(CraftPool::from_export(export));
+        self.pool = Some(Arc::new(CraftPool::from_export(export)));
     }
 
     pub fn is_pool_loaded(&self) -> bool {
@@ -144,7 +148,13 @@ impl CraftService {
     }
 
     pub fn pool(&self) -> Option<&CraftPool> {
-        self.pool.as_ref()
+        self.pool.as_deref()
+    }
+
+    /// Returns a cheap cloned `Arc<CraftPool>` handle so background workers can drop the
+    /// `CraftService` mutex before acquiring other locks.
+    pub fn pool_arc(&self) -> Option<Arc<CraftPool>> {
+        self.pool.clone()
     }
 
     /// Lazily loads built-in clean-room weights + optional user override JSON from disk.
@@ -162,7 +172,7 @@ impl CraftService {
 
     /// Instant (`< 0.5 ms`) base & iLvl breakpoint hint for Summary / Craft badges.
     pub fn evaluate_base(&self, raw_text: &str) -> BaseCraftHint {
-        evaluate_base_craft_hint_raw(raw_text, self.pool.as_ref())
+        evaluate_base_craft_hint_raw(raw_text, self.pool.as_deref())
     }
 
     /// Produces the full deterministic Craft report for an item (100% backward-compatible).
@@ -181,7 +191,7 @@ impl CraftService {
         sensitivities: &[StatSensitivity],
         guide_targets: &[String],
     ) -> DeterministicCraftReport {
-        let pool_ref = self.pool.as_ref();
+        let pool_ref = self.pool.as_deref();
         let item = CraftItemState::parse(raw_text, pool_ref);
         let craftable = item.is_craftable();
         let status_label = if craftable {
@@ -286,7 +296,7 @@ fn build_pool_views(
         .map(|m| m.group.as_str())
         .collect();
 
-    let ilvl = if item.ilvl > 0 { item.ilvl } else { 100 };
+    let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
     let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
     let query_pools: Vec<ModPoolKind> = if is_jewel && pools.contains(&ModPoolKind::Item) {
         vec![ModPoolKind::Jewel, ModPoolKind::Veiled]
@@ -327,14 +337,19 @@ fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGu
     let Some(base) = pool.find_base(&item.base_name) else {
         return Vec::new();
     };
+    let existing_groups: std::collections::HashSet<&str> = item
+        .explicit_mods
+        .iter()
+        .filter(|m| !m.group.is_empty())
+        .map(|m| m.group.as_str())
+        .collect();
+
     let mut out = Vec::new();
     for ess in &pool.essences {
-        let Some(outcome) = EssenceResolver::resolve(ess, base) else {
+        let Some(outcome) = EssenceResolver::resolve_with_pool(ess, base, pool) else {
             continue;
         };
         let tier = ess.tier_enum();
-        let applies = (tier.is_magic_only() && item.rarity == ItemRarity::Magic)
-            || (tier.is_rare_only() && item.rarity == ItemRarity::Rare);
         let note = if tier.is_magic_only() {
             "Magic only -> upgrades to Rare (+1 guaranteed mod, 0 extra random mods)".to_string()
         } else {
@@ -344,6 +359,12 @@ fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGu
 
         match outcome {
             ResolvedEssenceOutcome::GuaranteedMod(mid) => {
+                if let Some(cm) = pool.find_mod(&mid)
+                    && !cm.group.is_empty()
+                    && existing_groups.contains(cm.group.as_str())
+                {
+                    continue;
+                }
                 let (slot, stat) = if mid == "EssenceGrantedPassive" {
                     (
                         AffixSlot::Suffix,
@@ -354,6 +375,13 @@ fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGu
                         .map(|m| (m.slot(), m.joined_stats()))
                         .unwrap_or((AffixSlot::Unknown, mid.clone()))
                 };
+                let rare_room = match slot {
+                    AffixSlot::Prefix => item.rare_open_prefixes() > 0,
+                    AffixSlot::Suffix => item.rare_open_suffixes() > 0,
+                    _ => true,
+                };
+                let applies = (tier.is_magic_only() && item.rarity == ItemRarity::Magic && rare_room)
+                    || (tier.is_rare_only() && item.rarity == ItemRarity::Rare);
                 out.push(EssenceGuaranteeView {
                     essence_name: ess.name.clone(),
                     tier,
@@ -365,26 +393,54 @@ fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGu
                 });
             }
             ResolvedEssenceOutcome::AttributeChoice(mids) => {
-                let stat = pool
-                    .find_mod(&mids[0])
-                    .map(|m| {
-                        format!(
-                            "{} (Str / Dex / Int)",
-                            m.primary_stat().replace("Strength", "Str/Dex/Int")
-                        )
+                let remaining_mids: Vec<String> = mids
+                    .into_iter()
+                    .filter(|mid| {
+                        pool.find_mod(mid).is_none_or(|cm| {
+                            cm.group.is_empty() || !existing_groups.contains(cm.group.as_str())
+                        })
                     })
-                    .unwrap_or_else(|| "Strength, Dexterity, or Intelligence".to_string());
+                    .collect();
+                if remaining_mids.is_empty() {
+                    continue;
+                }
+                let slot = pool
+                    .find_mod(&remaining_mids[0])
+                    .map(CraftMod::slot)
+                    .unwrap_or(AffixSlot::Suffix);
+                let rare_room = match slot {
+                    AffixSlot::Prefix => item.rare_open_prefixes() > 0,
+                    AffixSlot::Suffix => item.rare_open_suffixes() > 0,
+                    _ => true,
+                };
+                let applies = (tier.is_magic_only() && item.rarity == ItemRarity::Magic && rare_room)
+                    || (tier.is_rare_only() && item.rarity == ItemRarity::Rare);
+                let stat = if remaining_mids.len() == 1 {
+                    pool.find_mod(&remaining_mids[0])
+                        .map(CraftMod::joined_stats)
+                        .unwrap_or_else(|| remaining_mids[0].clone())
+                } else {
+                    pool.find_mod(&remaining_mids[0])
+                        .map(|m| {
+                            format!(
+                                "{} (Str / Dex / Int)",
+                                m.primary_stat().replace("Strength", "Str/Dex/Int")
+                            )
+                        })
+                        .unwrap_or_else(|| "Strength, Dexterity, or Intelligence".to_string())
+                };
                 out.push(EssenceGuaranteeView {
                     essence_name: ess.name.clone(),
                     tier,
                     applies_to_current_rarity: applies,
-                    mod_slot: AffixSlot::Suffix,
+                    mod_slot: slot,
                     guaranteed_stat: stat,
-                    mod_ids: mids,
+                    mod_ids: remaining_mids,
                     note,
                 });
             }
             ResolvedEssenceOutcome::MarkOfTheAbyssalLord => {
+                let applies = tier.is_rare_only() && item.rarity == ItemRarity::Rare;
                 out.push(EssenceGuaranteeView {
                     essence_name: ess.name.clone(),
                     tier,
@@ -1406,7 +1462,8 @@ mod tests {
     fn g44_essence_display_defences_and_attributes_and_abyss_in_service_report() {
         let pool = build_test_pool();
         let mut svc = CraftService::new();
-        svc.pool = Some(pool);
+        svc.pool = Some(Arc::new(pool));
+        assert!(svc.pool_arc().is_some());
         let magic_robe = "Item Class: Body Armours\nRarity: Magic\nPrime Vile Robe\n--------\nItem Level: 82\n--------\n+230 to maximum Life\n";
         let report = svc.analyze_item(magic_robe);
         let enh = report
@@ -1416,24 +1473,33 @@ mod tests {
             .expect("should resolve Defence essence for Vile Robe");
         assert!(enh.applies_to_current_rarity);
         assert_eq!(enh.mod_ids, vec!["LocalIncreasedEnergyShieldPercent5".to_string()]);
+        // Existing `IncreasedLife` group on `magic_robe` must exclude `Greater Essence of the Body`!
+        assert!(
+            !report
+                .available_essences
+                .iter()
+                .any(|e| e.essence_name == "Greater Essence of the Body"),
+            "existing IncreasedLife group must exclude Greater Essence of the Body"
+        );
     }
 
     #[test]
-    fn g45_base_eval_ilvl_81_wand_and_missed_ilvl_80_wand() {
+    fn g45_base_eval_ilvl_80_wand_and_missed_ilvl_79_wand() {
         let pool = build_test_pool();
-        let w81 = evaluate_base_craft_hint_raw(
-            "Item Class: Wands\nRarity: Normal\nAttuned Wand\n--------\nItem Level: 81\n",
-            Some(&pool),
-        );
-        assert!(w81.worth_crafting);
-        assert_eq!(w81.badge, "CRAFT BASE!");
-        assert!(w81.unlocked_highlights.iter().any(|h| h.contains("+5 Skills")));
-
         let w80 = evaluate_base_craft_hint_raw(
-            "Item Class: Wands\nRarity: Normal\nBone Wand\n--------\nItem Level: 80\n",
+            "Item Class: Wands\nRarity: Normal\nAttuned Wand\n--------\nItem Level: 80\n",
             Some(&pool),
         );
-        assert!(w80.missed_breakpoints.iter().any(|m| m.contains("iLv 80 — 1 short of +5 Skills (iLv 81)")));
+        assert!(w80.worth_crafting);
+        assert_eq!(w80.badge, "CRAFT BASE!");
+        assert!(w80.unlocked_highlights.iter().any(|h| h.contains("T1 Spell")));
+        assert!(w80.unlocked_highlights.iter().any(|h| h.contains("+4 Ele Spell")));
+
+        let w79 = evaluate_base_craft_hint_raw(
+            "Item Class: Wands\nRarity: Normal\nBone Wand\n--------\nItem Level: 79\n",
+            Some(&pool),
+        );
+        assert!(w79.missed_breakpoints.iter().any(|m| m.contains("iLv 79 — 1 short of T1 Spell")));
     }
 
     #[test]
@@ -1483,7 +1549,7 @@ mod tests {
     #[test]
     fn g49_veiled_pool_on_equipment_excludes_historic_heart_genesis() {
         let mut svc = CraftService::new();
-        svc.pool = Some(build_test_pool());
+        svc.pool = Some(Arc::new(build_test_pool()));
         let rep = svc.analyze_item(
             "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+110 to maximum Life\n",
         );
@@ -1496,7 +1562,7 @@ mod tests {
     #[test]
     fn g50_service_bloodmarked_pool_populated_and_renamed_base_normalized() {
         let mut svc = CraftService::new();
-        svc.pool = Some(build_test_pool());
+        svc.pool = Some(Arc::new(build_test_pool()));
         let rep = svc.analyze_item(
             "Item Class: Body Armours\nRarity: Rare\nOld Name\nArmoured Vest\n--------\nItem Level: 82\n--------\n+110 to maximum Life\n",
         );
@@ -1581,7 +1647,7 @@ mod tests {
 
     fn test_service() -> CraftService {
         let mut svc = CraftService::new();
-        svc.pool = Some(build_test_pool());
+        svc.pool = Some(Arc::new(build_test_pool()));
         svc
     }
 

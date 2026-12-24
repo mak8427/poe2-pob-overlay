@@ -241,13 +241,25 @@ impl WalletState {
         ))
     }
 
-    /// Atomically persists the wallet to disk (tmp + `0600` perms + rename).
+    /// Atomically persists the wallet to disk (tmp + `0600` fd perms + rename; `0700` dir on Unix).
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create wallet dir {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .with_context(|| format!("failed to create wallet dir {}", parent.display()))?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create wallet dir {}", parent.display()))?;
+            }
         }
         let body = serde_json::to_string_pretty(self).context("failed to serialize wallet JSON")?;
         let seq = WALLET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -273,11 +285,15 @@ impl WalletState {
             .open(&tmp_path)
             .with_context(|| format!("failed to create tmp wallet {}", tmp_path.display()))?;
 
-        // Enforce 0600 explicitly regardless of process umask on Unix.
+        // Enforce 0600 explicitly on the open fd regardless of process umask (avoids path TOCTOU).
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err).context("failed setting 0600 permissions on wallet tmp file");
+            }
         }
 
         if let Err(err) = file
@@ -305,9 +321,40 @@ impl WalletState {
     }
 
     /// Loads a wallet from `path`, returning `None` if missing or invalid JSON.
+    /// Distinguishes `NotFound` from JSON parse errors: corrupt JSON files are logged and
+    /// moved to `<path>.corrupt.<epoch>.bak` so subsequent saves never silently destroy them.
     pub fn load_from_path(path: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(path).ok()?;
-        let mut parsed: Self = serde_json::from_str(&raw).ok()?;
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("Warning: failed reading wallet {}: {e}", path.display());
+                return None;
+            }
+        };
+        let mut parsed: Self = match serde_json::from_str(&raw) {
+            Ok(w) => w,
+            Err(e) => {
+                let epoch = now_epoch_secs();
+                let mut bak_os = path.as_os_str().to_os_string();
+                bak_os.push(format!(".corrupt.{epoch}.bak"));
+                let bak_path = PathBuf::from(bak_os);
+                eprintln!(
+                    "Warning: corrupt wallet JSON at {} ({e}); backing up to {}",
+                    path.display(),
+                    bak_path.display()
+                );
+                if let Err(rename_err) = fs::rename(path, &bak_path) {
+                    eprintln!(
+                        "Warning: failed backing up corrupt wallet {} -> {}: {rename_err}",
+                        path.display(),
+                        bak_path.display()
+                    );
+                }
+                return None;
+            }
+        };
+        parsed.budget_ex = parsed.budget_ex.filter(|b| b.is_finite() && *b > 0.0);
         // Normalize keys on load in case a user hand-edited the JSON.
         let mut normalized = HashMap::with_capacity(parsed.owned.len());
         for (k, v) in parsed.owned.drain() {
@@ -322,10 +369,18 @@ impl WalletState {
         Some(parsed)
     }
 
-    /// Loads the persisted wallet for `league`, or initializes a fresh default wallet.
+    /// Loads a wallet from `path`, forcing `loaded.league` to match `league`.
+    pub(crate) fn load_from_path_for_league(path: &Path, league: &str) -> Option<Self> {
+        let mut loaded = Self::load_from_path(path)?;
+        loaded.league = league.to_string();
+        Some(loaded)
+    }
+
+    /// Loads the persisted wallet for `league`, or initializes a fresh default wallet,
+    /// forcing `league` to match the requested league so future saves target the right file.
     pub fn load_or_default(league: &str) -> Self {
         let path = Self::path_for_league(league);
-        Self::load_from_path(&path).unwrap_or_else(|| Self::new(league))
+        Self::load_from_path_for_league(&path, league).unwrap_or_else(|| Self::new(league))
     }
 }
 
@@ -355,9 +410,10 @@ pub fn canonicalize_currency_name(name: &str) -> String {
 }
 
 /// Parses a PoE 2 clipboard block if and only if it represents a crafting currency,
-/// Omen, Essence, Abyssal Bone, or Liquid/Distilled Emotion.
+/// Omen, Essence, Abyssal Bone, Socketable Rune/Soul Core/Augment, Liquid/Distilled Emotion,
+/// Catalyst, Bloodmark/Bloodvial, Verisium Alloy, or Forgemark.
 fn parse_wallet_clipboard_item(raw_text: &str) -> Option<(String, u32)> {
-    let normalized = raw_text.replace("\r\n", "\n");
+    let normalized = raw_text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let header = normalized.split("--------").next()?.trim();
     if header.is_empty() {
         return None;
@@ -386,19 +442,50 @@ fn parse_wallet_clipboard_item(raw_text: &str) -> Option<(String, u32)> {
         return None;
     }
 
+    // Strictly require `Rarity: Currency` — rejects Relic, Gem, Quest, Divination Card,
+    // Normal, Magic, Rare, Unique, and missing-rarity clipboard blocks unconditionally.
+    let is_currency_rarity = rarity.eq_ignore_ascii_case("currency");
+    if !is_currency_rarity {
+        return None;
+    }
+
     let class_low = item_class.to_ascii_lowercase();
     let name_low = display_name.to_ascii_lowercase();
-    let is_currency_rarity = rarity.eq_ignore_ascii_case("currency");
+
+    // Explicitly reject non-crafting Stackable Currency & map/trial/vendor currencies.
+    let is_non_crafting = name_low.contains("splinter")
+        || name_low.contains("artifact")
+        || name_low.contains("shard")
+        || name_low.contains("scroll of wisdom")
+        || name_low.contains("exotic coinage")
+        || name_low == "gold"
+        || name_low.split_whitespace().any(|w| w == "gold")
+        || name_low.contains("waystone")
+        || name_low.contains("tablet")
+        || name_low.contains("coin")
+        || class_low.contains("waystone")
+        || class_low.contains("tablet")
+        || class_low.contains("coin");
+    if is_non_crafting {
+        return None;
+    }
 
     let class_matches = class_low.contains("stackable currency")
         || class_low.contains("omen")
         || class_low.contains("essence")
         || class_low.contains("abyssal bone")
-        || class_low.contains("abyss")
         || class_low.contains("liquid emotion")
         || class_low.contains("distilled")
         || class_low.contains("delirium")
         || class_low.contains("catalyst")
+        || class_low.contains("socketable")
+        || class_low.contains("rune")
+        || class_low.contains("soul core")
+        || class_low.contains("augment")
+        || class_low.contains("bloodmark")
+        || class_low.contains("bloodvial")
+        || class_low.contains("verisium")
+        || class_low.contains("alloy")
         || class_low.contains("forgemark");
 
     let name_matches = name_low.starts_with("omen of ")
@@ -406,20 +493,16 @@ fn parse_wallet_clipboard_item(raw_text: &str) -> Option<(String, u32)> {
         || name_low.ends_with(" jawbone")
         || name_low.ends_with(" collarbone")
         || name_low.ends_with(" rib")
+        || name_low.contains("cranium")
+        || name_low.contains("vertebrae")
         || name_low.contains("liquid ")
         || name_low.starts_with("distilled ")
         || name_low.contains(" orb")
-        || name_low.starts_with("orb of ");
+        || name_low.starts_with("orb of ")
+        || name_low.split_whitespace().any(|w| w == "rune")
+        || name_low.contains("soul core");
 
-    if !class_matches && !(is_currency_rarity && name_matches) {
-        return None;
-    }
-
-    // Unconditionally reject Normal / Magic / Rare / Unique gear & jewels (e.g. Abyss Jewels!)
-    if matches!(
-        rarity.to_ascii_lowercase().as_str(),
-        "normal" | "magic" | "rare" | "unique"
-    ) {
+    if !class_matches && !name_matches {
         return None;
     }
 
@@ -591,5 +674,179 @@ Item Level: 82
 ";
         assert!(wallet.capture_from_clipboard(jewel).is_none());
         assert!(wallet.owned.is_empty());
+    }
+
+    #[test]
+    fn passive_capture_handles_bom_poe2_1_0_materials_and_rejects_non_crafting_and_non_currency() {
+        let mut wallet = WalletState::new("Conquerors of Wraeclast");
+
+        // Leading UTF-8 BOM must be stripped cleanly
+        let bom_clip = "\u{feff}Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 18/20\n";
+        assert_eq!(
+            wallet.capture_from_clipboard(bom_clip),
+            Some(("Chaos Orb".to_string(), 18))
+        );
+
+        // PoE 2 1.0 crafting classes & names: Socketable Runes, Soul Cores, Cranium/Vertebrae,
+        // Augments, Delirium, Bloodmark/Bloodvial, Verisium Alloy, Forgemark
+        for (clip, expected_name, expected_qty) in [
+            (
+                "Item Class: Socketable\nRarity: Currency\nGreater Iron Rune\n--------\nStack Size: 5/10\n",
+                "Greater Iron Rune",
+                5,
+            ),
+            (
+                "Item Class: Socketable\nRarity: Currency\nSoul Core of Tacati\n--------\nStack Size: 2/10\n",
+                "Soul Core of Tacati",
+                2,
+            ),
+            (
+                "Item Class: Abyssal Bone\nRarity: Currency\nPreserved Cranium\n",
+                "Preserved Cranium",
+                1,
+            ),
+            (
+                "Item Class: Abyssal Bone\nRarity: Currency\nAncient Vertebrae\n",
+                "Ancient Vertebrae",
+                1,
+            ),
+            (
+                "Item Class: Augment\nRarity: Currency\nFarrul's Rune of the Chase\n",
+                "Farrul's Rune of the Chase",
+                1,
+            ),
+            (
+                "Item Class: Verisium\nRarity: Currency\nVerisium Alloy\n--------\nStack Size: 4/20\n",
+                "Verisium Alloy",
+                4,
+            ),
+            (
+                "Item Class: Bloodmark\nRarity: Currency\nCrimson Bloodmark\n",
+                "Crimson Bloodmark",
+                1,
+            ),
+            (
+                "Item Class: Bloodvial\nRarity: Currency\nSanguine Bloodvial\n",
+                "Sanguine Bloodvial",
+                1,
+            ),
+            (
+                "Item Class: Forgemarks\nRarity: Currency\nForgemark of Precision\n",
+                "Forgemark of Precision",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                wallet.capture_from_clipboard(clip),
+                Some((expected_name.to_string(), expected_qty)),
+                "expected crafting capture for {expected_name}"
+            );
+        }
+
+        // Non-currency rarities MUST be rejected even with currency-like classes
+        for bad_rarity in [
+            "Item Class: Relics\nRarity: Relic\nOmen Relic\n",
+            "Item Class: Skill Gems\nRarity: Gem\nSpark\n",
+            "Item Class: Quest Items\nRarity: Quest\nVerisium Ore\n",
+            "Item Class: Divination Cards\nRarity: Divination Card\nThe Exalted Orb\n",
+            "Item Class: Abyssal Socketables\nRarity: Normal\nAbyss Eye\n",
+            "Item Class: Abyssal Socketables\nRarity: Magic\nAbyss Eye\n",
+            "Item Class: Belts\nRarity: Unique\nHeadhunter\nHeavy Belt\n",
+        ] {
+            assert_eq!(
+                wallet.capture_from_clipboard(bad_rarity),
+                None,
+                "non-currency rarity must be rejected: {bad_rarity}"
+            );
+        }
+
+        // Non-crafting Stackable Currency MUST be rejected
+        for non_craft in [
+            "Item Class: Stackable Currency\nRarity: Currency\nBreach Splinter\n--------\nStack Size: 45/300\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nSun Artifact\n--------\nStack Size: 120/1000\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nRegal Shard\n--------\nStack Size: 8/10\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nScroll of Wisdom\n--------\nStack Size: 40/40\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nExotic Coinage\n--------\nStack Size: 3/100\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nGold\n--------\nStack Size: 50000/1000000\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nWaystone (Tier 15)\n",
+            "Item Class: Stackable Currency\nRarity: Currency\nBreach Precursor Tablet\n",
+            "Item Class: Trial Coins\nRarity: Currency\nDjinn Barya\n",
+        ] {
+            assert_eq!(
+                wallet.capture_from_clipboard(non_craft),
+                None,
+                "non-crafting stackable currency must be rejected: {non_craft}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_wallet_is_backed_up_budget_is_sanitized_and_dir_is_0700() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_wallet_hardening_{}_{nanos}",
+            std::process::id()
+        ));
+        let path = dir.join("wallet_test.json");
+
+        // 1. Missing file returns None without creating any .bak file
+        assert!(WalletState::load_from_path(&path).is_none());
+        assert!(!dir.exists());
+
+        // 2. Saving creates parent dir with 0700 and file with 0600 on Unix
+        let mut w = WalletState::new("Wrong League");
+        w.budget_ex = Some(250.0);
+        w.save_to_path(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let fmode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o700, "wallet parent dir must have 0700 permissions");
+            assert_eq!(fmode, 0o600, "wallet file must have 0600 permissions");
+        }
+
+        // 3. Invalid budget_ex (0.0 or negative) is sanitized to None on load,
+        //    and load_from_path_for_league forces `league` to the requested league.
+        fs::write(
+            &path,
+            r#"{"league":"Old","mode":"TradeLiquid","valuation":"OpportunityCost","budget_ex":-50.0,"owned":{"Exalted Orb":5},"updated_epoch":1}"#,
+        )
+        .unwrap();
+        let loaded = WalletState::load_from_path_for_league(&path, "Conquerors of Wraeclast")
+            .expect("valid JSON with bad budget loads");
+        assert_eq!(loaded.league, "Conquerors of Wraeclast");
+        assert_eq!(loaded.budget_ex, None);
+        assert_eq!(loaded.owned_qty("exalted orb"), 5);
+
+        fs::write(
+            &path,
+            r#"{"league":"Old","mode":"TradeLiquid","valuation":"OpportunityCost","budget_ex":0.0,"owned":{},"updated_epoch":1}"#,
+        )
+        .unwrap();
+        let loaded_zero = WalletState::load_from_path(&path).expect("zero budget loads");
+        assert_eq!(loaded_zero.budget_ex, None);
+
+        // 4. Corrupt JSON is renamed to `<path>.corrupt.<epoch>.bak` and returns None
+        fs::write(&path, "{not valid json!!!").unwrap();
+        assert!(WalletState::load_from_path(&path).is_none());
+        assert!(
+            !path.exists(),
+            "corrupt wallet file must be moved aside to .corrupt.<epoch>.bak"
+        );
+        let bak_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("wallet_test.json.corrupt.") && n.ends_with(".bak"))
+            })
+            .count();
+        assert_eq!(bak_count, 1, "expected exactly one .corrupt.<epoch>.bak backup");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
