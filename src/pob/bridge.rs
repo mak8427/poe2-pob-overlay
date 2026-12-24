@@ -200,7 +200,7 @@ const LOAD_BUILD_TIMEOUT_SECS: u64 = 45;
 fn is_no_build_method(method: &str) -> bool {
     matches!(
         method,
-        "load_build_xml" | "load_build_code" | "decode_pob_code" | "ping"
+        "load_build_xml" | "load_build_code" | "decode_pob_code" | "export_craft_pool" | "ping"
     )
 }
 
@@ -251,6 +251,7 @@ impl PobEngine {
         self.loaded_mtime = None;
         self.cache_stamp = None;
         self.compare_cache.clear();
+        self.clear_mod_removal_cache();
     }
 
     pub(crate) fn start_bridge(&mut self) -> Result<()> {

@@ -544,7 +544,167 @@ fn count_advanced_modifier_blocks(candidate_raw: &str) -> Option<(u8, u8)> {
     if found_any { Some((pre, suf)) } else { None }
 }
 
-/// Counts remaining open prefix/suffix slots for Magic (1/1) or Rare (3/3, or 2/2 for Jewels) items.
+/// Parses a PoE 2 modifier line that changes maximum allowed Prefix or Suffix modifiers,
+/// returning `(delta_prefixes, delta_suffixes)`.
+///
+/// Supports both live PoE 2 1.0 wording (`"+1 Prefix Modifier allowed"`, `"-2 Suffix Modifiers allowed"`)
+/// and explicit maximum wording (`"+1 to Maximum Prefix Modifiers"`, `"-1 to Maximum Suffix Modifiers"`),
+/// case-insensitively with arbitrary signed integers (`±N`) and optional `Alt+Ctrl+C` range/tag suffixes.
+fn parse_affix_cap_mod_line(line: &str) -> Option<(i32, i32)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let sign = match *bytes.first()? {
+        b'+' => 1i32,
+        b'-' => -1i32,
+        _ => return None,
+    };
+    let mut i = 1usize;
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digit_start {
+        return None;
+    }
+    let mag: i32 = trimmed[digit_start..i].parse().ok()?;
+    let delta = sign.checked_mul(mag)?;
+
+    let (rest_norm, _) = strip_ranges_and_compute_roll(&trimmed[i..]);
+    let rest = rest_norm.trim();
+    if rest == "prefix modifier allowed"
+        || rest == "prefix modifiers allowed"
+        || rest == "to maximum prefix modifier"
+        || rest == "to maximum prefix modifiers"
+    {
+        Some((delta, 0))
+    } else if rest == "suffix modifier allowed"
+        || rest == "suffix modifiers allowed"
+        || rest == "to maximum suffix modifier"
+        || rest == "to maximum suffix modifiers"
+    {
+        Some((0, delta))
+    } else {
+        None
+    }
+}
+
+/// Known PoE 2 1.0 special Ring/Amulet base types whose implicit alters prefix/suffix caps
+/// (verified from PoB 2 `Data/Bases/ring.lua` and `Data/Bases/amulet.lua`).
+fn special_base_affix_delta(text: &str) -> Option<(i32, i32)> {
+    const SPECIAL_BASES: &[(&str, (i32, i32))] = &[
+        // Ring bases (Data/Bases/ring.lua)
+        ("dusk ring", (1, -1)),       // 4P / 2S
+        ("gloam ring", (-1, 1)),      // 2P / 4S
+        ("penumbra ring", (2, -2)),   // 5P / 1S
+        ("tenebrous ring", (-2, 2)),  // 1P / 5S
+        // Amulet bases (Data/Bases/amulet.lua)
+        ("dusk amulet", (1, -1)),      // 4P / 2S
+        ("gloam amulet", (-1, 1)),     // 2P / 4S
+        ("penumbra amulet", (2, -2)),  // 5P / 1S
+        ("tenebrous amulet", (-2, 2)), // 1P / 5S
+        ("absent amulet", (-1, -1)),   // 2P / 2S
+        ("lament amulet", (-1, 0)),    // 2P / 3S
+        ("twisted amulet", (-1, 0)),   // 2P / 3S
+        ("portent amulet", (0, -1)),   // 3P / 2S
+        ("distorted amulet", (0, -1)), // 3P / 2S
+    ];
+    for &(base_lower, delta) in SPECIAL_BASES {
+        if contains_ascii_ci(text, base_lower) {
+            return Some(delta);
+        }
+    }
+    None
+}
+
+/// Returns `(max_prefixes, max_suffixes)` for a PoE 2 item base, handling:
+/// - Magic items (`1P/1S`, including Magic Jewels)
+/// - Rare Jewels (`2P/2S`, plus any explicit/implicit cap modifiers such as Potent Liquid Contempt)
+/// - Standard Rare gear (`3P/3S`)
+/// - Non-3/3 bases parsed from implicit/modifier cap lines (`±N Prefix/Suffix Modifier(s) allowed`
+///   and `±N to Maximum Prefix/Suffix Modifier(s)`)
+/// - Special PoE 2 1.0 Ring/Amulet base names (`Dusk`, `Gloam`, `Penumbra`, `Tenebrous`, `Absent`,
+///   `Lament`, `Portent`, `Twisted`, `Distorted`) when `raw_text` lacks explicit implicit lines.
+pub fn base_affix_caps(item_type: &str, raw_text: &str) -> (usize, usize) {
+    let mut is_magic = contains_ascii_ci(item_type, "magic");
+    let mut is_jewel = contains_ascii_ci(item_type, "jewel");
+
+    for raw_line in raw_text.lines() {
+        let l = raw_line.trim();
+        if l.starts_with("--------") {
+            break;
+        }
+        if let Some(rest) = l
+            .strip_prefix("Rarity:")
+            .or_else(|| {
+                starts_with_ascii_ci(l, "rarity:").then(|| &l["rarity:".len()..])
+            })
+        {
+            if rest.trim().eq_ignore_ascii_case("magic") {
+                is_magic = true;
+            }
+        } else if let Some(rest) = l
+            .strip_prefix("Item Class:")
+            .or_else(|| {
+                starts_with_ascii_ci(l, "item class:").then(|| &l["item class:".len()..])
+            })
+            && contains_ascii_ci(rest, "jewel")
+        {
+            is_jewel = true;
+        }
+    }
+
+    if is_magic {
+        return (1, 1);
+    }
+
+    let (base_p, base_s): (i32, i32) = if is_jewel { (2, 2) } else { (3, 3) };
+
+    let mut delta_p: i32 = 0;
+    let mut delta_s: i32 = 0;
+    let mut found_cap_mod = false;
+
+    for raw_line in raw_text.lines() {
+        if let Some((dp, ds)) = parse_affix_cap_mod_line(raw_line) {
+            delta_p = delta_p.saturating_add(dp);
+            delta_s = delta_s.saturating_add(ds);
+            found_cap_mod = true;
+        }
+    }
+
+    // Fallback to known PoE 2 1.0 base names ONLY when implicit cap lines aren't in `raw_text`
+    // (prevents double-counting when full clipboard text contains both base name and implicits).
+    if !found_cap_mod {
+        let mut base_delta = special_base_affix_delta(item_type);
+        if base_delta.is_none() {
+            for raw_line in raw_text.lines() {
+                let l = raw_line.trim();
+                if l.starts_with("--------") {
+                    break;
+                }
+                if let Some(d) = special_base_affix_delta(l) {
+                    base_delta = Some(d);
+                    break;
+                }
+            }
+        }
+        if let Some((dp, ds)) = base_delta {
+            delta_p = dp;
+            delta_s = ds;
+        }
+    }
+
+    (
+        (base_p + delta_p).max(0) as usize,
+        (base_s + delta_s).max(0) as usize,
+    )
+}
+
+/// Counts remaining open prefix/suffix slots for Magic (1/1) or Rare items (using [`base_affix_caps`]
+/// to support non-3/3 PoE 2 bases such as Dusk Ring 4P/2S, Gloam Ring 2P/4S, Absent Amulet 2P/2S,
+/// and Rare Jewels 2P/2S).
 /// Prefers `Alt+Ctrl+C` modifier header blocks when present so multi-line hybrid modifiers count as 1 slot.
 /// Returns `(None, None)` if non-advanced explicit modifiers contain unclassified `"MOD"` lines.
 pub fn count_open_affixes(
@@ -553,20 +713,20 @@ pub fn count_open_affixes(
     ranked: &[RankedAffix],
     candidate_raw: &str,
 ) -> (Option<u8>, Option<u8>) {
-    let cap: u8 = if rarity.eq_ignore_ascii_case("rare") {
-        if contains_ascii_ci(item_type, "jewel") {
-            2
-        } else {
-            3
-        }
+    let (max_p, max_s): (u8, u8) = if rarity.eq_ignore_ascii_case("rare") {
+        let (p, s) = base_affix_caps(item_type, candidate_raw);
+        (p.min(u8::MAX as usize) as u8, s.min(u8::MAX as usize) as u8)
     } else if rarity.eq_ignore_ascii_case("magic") {
-        1
+        (1, 1)
     } else {
         return (None, None);
     };
 
     if let Some((pre, suf)) = count_advanced_modifier_blocks(candidate_raw) {
-        return (Some(cap.saturating_sub(pre)), Some(cap.saturating_sub(suf)));
+        return (
+            Some(max_p.saturating_sub(pre)),
+            Some(max_s.saturating_sub(suf)),
+        );
     }
 
     let mut pre: u8 = 0;
@@ -592,7 +752,10 @@ pub fn count_open_affixes(
             _ => {}
         }
     }
-    (Some(cap.saturating_sub(pre)), Some(cap.saturating_sub(suf)))
+    (
+        Some(max_p.saturating_sub(pre)),
+        Some(max_s.saturating_sub(suf)),
+    )
 }
 
 fn stat_val(m: &HashMap<String, f64>, k: &str) -> f64 {
@@ -1749,5 +1912,230 @@ Cultist Greathammer
         let g0 = rank_item_affixes("Amulet", &all_gems_meta, &HashMap::new(), &[], None, "");
         let g1 = rank_item_affixes("Amulet", &all_gems_meta, &HashMap::new(), &[], Some(&spell_guide), "");
         assert_eq!(g1[0].priority, (g0[0].priority + 10).min(99));
+    }
+
+    #[test]
+    fn base_affix_caps_handles_standard_and_poe2_special_bases() {
+        // Standard Rare gear -> 3P/3S (including Breach Ring which only boosts quality cap)
+        assert_eq!(base_affix_caps("Ring", ""), (3, 3));
+        assert_eq!(
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Rare\nStorm Coil\nBreach Ring\n--------\n+20% to Maximum Quality (implicit)\n"
+            ),
+            (3, 3)
+        );
+        // Random rare name containing "Dusk" on a standard Iron Ring MUST stay 3P/3S
+        assert_eq!(
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Rare\nDusk Loop\nIron Ring\n--------\nAdds 1 to 4 Physical Damage to Attacks (implicit)\n"
+            ),
+            (3, 3)
+        );
+
+        // Dusk Ring (4P/2S): live PoE 2 1.0 implicit wording + base name (NO double-counting!)
+        let dusk_full = "\
+Item Class: Rings
+Rarity: Rare
+Storm Loop
+Dusk Ring
+--------
+Item Level: 80
+--------
++1 Prefix Modifier allowed (implicit)
+-1 Suffix Modifier allowed (implicit)
+--------
++70 to maximum Life";
+        assert_eq!(base_affix_caps("Ring", dusk_full), (4, 2));
+
+        // Dusk Ring short/header-only fallback without implicit lines
+        assert_eq!(
+            base_affix_caps("Ring", "Item Class: Rings\nRarity: Rare\nStorm Loop\nDusk Ring\n"),
+            (4, 2)
+        );
+        assert_eq!(base_affix_caps("Dusk Amulet", ""), (4, 2));
+
+        // Gloam Ring / Amulet (2P/4S): both explicit implicit lines and base name fallback
+        let gloam_max_wording = "\
+Item Class: Rings
+Rarity: Rare
+Shadow Coil
+Gloam Ring
+--------
+-1 to Maximum Prefix Modifiers (implicit)
++1 to Maximum Suffix Modifiers (implicit)";
+        assert_eq!(base_affix_caps("Ring", gloam_max_wording), (2, 4));
+        assert_eq!(
+            base_affix_caps("Ring", "Item Class: Rings\nRarity: Rare\nShadow Coil\nGloam Ring\n"),
+            (2, 4)
+        );
+        assert_eq!(base_affix_caps("Gloam Amulet", ""), (2, 4));
+
+        // Penumbra (5P/1S) & Tenebrous (1P/5S) Ring/Amulet
+        let penumbra_full = "\
+Item Class: Rings
+Rarity: Rare
+Eclipse Band
+Penumbra Ring
+--------
++2 Prefix Modifiers allowed (implicit)
+-2 Suffix Modifiers allowed (implicit)";
+        assert_eq!(base_affix_caps("Ring", penumbra_full), (5, 1));
+        assert_eq!(base_affix_caps("Tenebrous Ring", ""), (1, 5));
+
+        // 2P/2S bases: Absent Amulet (by base name and by explicit -1/-1 implicit lines)
+        assert_eq!(base_affix_caps("Amulet", "Rarity: Rare\nVoid Pendant\nAbsent Amulet\n"), (2, 2));
+        assert_eq!(
+            base_affix_caps(
+                "Amulet",
+                "Rarity: Rare\nCustom Base\n--------\n-1 to Maximum Prefix Modifiers (implicit)\n-1 to Maximum Suffix Modifiers (implicit)\n"
+            ),
+            (2, 2)
+        );
+        // Lament / Twisted Amulet (2P/3S) and Portent / Distorted Amulet (3P/2S)
+        assert_eq!(base_affix_caps("Lament Amulet", ""), (2, 3));
+        assert_eq!(base_affix_caps("Twisted Amulet", ""), (2, 3));
+        assert_eq!(base_affix_caps("Portent Amulet", ""), (3, 2));
+        assert_eq!(base_affix_caps("Distorted Amulet", ""), (3, 2));
+
+        // Arbitrary ±N integers & case-insensitivity
+        assert_eq!(
+            base_affix_caps(
+                "Ring",
+                "+2 TO MAXIMUM PREFIX MODIFIERS\n-1 to maximum suffix modifiers\n"
+            ),
+            (5, 2)
+        );
+
+        // Magic items (1P/1S) including Magic Dusk Ring and Magic Jewel
+        assert_eq!(
+            base_affix_caps("Ring", "Item Class: Rings\nRarity: Magic\nHealthy Iron Ring\n"),
+            (1, 1)
+        );
+        assert_eq!(
+            base_affix_caps(
+                "Ring",
+                "Item Class: Rings\nRarity: Magic\nHealthy Dusk Ring\n--------\n+1 Prefix Modifier allowed (implicit)\n-1 Suffix Modifier allowed (implicit)\n"
+            ),
+            (1, 1)
+        );
+        assert_eq!(
+            base_affix_caps("Jewel", "Item Class: Jewels\nRarity: Magic\nRuby\n"),
+            (1, 1)
+        );
+
+        // Rare Jewel (2P/2S) & Potent Liquid Contempt crafted jewel (+1 Prefix -> 3P/2S)
+        assert_eq!(
+            base_affix_caps("Jewel", "Item Class: Jewels\nRarity: Rare\nBlight Eye\nRuby\n"),
+            (2, 2)
+        );
+        assert_eq!(
+            base_affix_caps(
+                "Jewel",
+                "Item Class: Jewels\nRarity: Rare\nBlight Eye\nRuby\n--------\n+1 Prefix Modifier allowed\n"
+            ),
+            (3, 2)
+        );
+    }
+
+    #[test]
+    fn count_open_affixes_respects_non_3_3_caps_magic_and_jewels() {
+        let mk_affix = |text: &str, kind: &str| RankedAffix {
+            text: text.into(),
+            affix_type: kind.into(),
+            tier: "rare".into(),
+            priority: 80,
+            tag: String::new(),
+            mod_tier: None,
+            roll_pct: None,
+        };
+
+        // 1. Dusk Ring (4P/2S) with 3 Prefixes + 2 Suffixes -> 1 Open Prefix, 0 Open Suffixes
+        let dusk_raw = "\
+Item Class: Rings
+Rarity: Rare
+Storm Loop
+Dusk Ring
+--------
++1 Prefix Modifier allowed (implicit)
+-1 Suffix Modifier allowed (implicit)
+--------
+{ Prefix Modifier \"Vigorous\" (Tier: 1) }
++75(70-80) to maximum Life
+{ Prefix Modifier \"Mazarine\" (Tier: 2) }
++65(60-69) to maximum Mana
+{ Prefix Modifier \"Flaring\" (Tier: 1) }
+Adds 10 to 20 Physical Damage to Attacks
+{ Suffix Modifier \"of the Volcano\" (Tier: 1) }
++44(41-45)% to Fire Resistance
+{ Suffix Modifier \"of the Kiln\" (Tier: 2) }
++36(35-40)% to Cold Resistance";
+        let dusk_ranked = vec![
+            mk_affix("+75 to maximum Life", "PRE"),
+            mk_affix("+65 to maximum Mana", "PRE"),
+            mk_affix("Adds 10 to 20 Physical Damage to Attacks", "PRE"),
+            mk_affix("+44% to Fire Resistance", "SUF"),
+            mk_affix("+36% to Cold Resistance", "SUF"),
+        ];
+        assert_eq!(
+            count_open_affixes("Rare", "Ring", &dusk_ranked, dusk_raw),
+            (Some(1), Some(0))
+        );
+
+        // 2. Gloam Ring (2P/4S) with 1 Prefix + 3 Suffixes -> 1 Open Prefix, 1 Open Suffix
+        let gloam_raw = "Item Class: Rings\nRarity: Rare\nShadow Coil\nGloam Ring\n";
+        let gloam_ranked = vec![
+            mk_affix("+70 to maximum Life", "PRE"),
+            mk_affix("+40% to Fire Resistance", "SUF"),
+            mk_affix("+38% to Cold Resistance", "SUF"),
+            mk_affix("+35% to Lightning Resistance", "SUF"),
+        ];
+        assert_eq!(
+            count_open_affixes("Rare", "Ring", &gloam_ranked, gloam_raw),
+            (Some(1), Some(1))
+        );
+
+        // 3. Absent Amulet (2P/2S) with 2 Prefixes + 1 Suffix -> 0 Open Prefixes, 1 Open Suffix
+        let absent_raw = "\
+Item Class: Amulets
+Rarity: Rare
+Hollow Pendant
+Absent Amulet
+--------
+-1 Prefix Modifier allowed (implicit)
+-1 Suffix Modifier allowed (implicit)";
+        let absent_ranked = vec![
+            mk_affix("+80 to maximum Life", "PRE"),
+            mk_affix("+40 to Spirit", "PRE"),
+            mk_affix("+35% to Fire Resistance", "SUF"),
+        ];
+        assert_eq!(
+            count_open_affixes("Rare", "Amulet", &absent_ranked, absent_raw),
+            (Some(0), Some(1))
+        );
+
+        // 4. Magic Ring (1P/1S) with 1 Prefix + 0 Suffixes -> 0 Open Prefix, 1 Open Suffix
+        let magic_ranked = vec![mk_affix("+55 to maximum Life", "PRE")];
+        assert_eq!(
+            count_open_affixes(
+                "Magic",
+                "Ring",
+                &magic_ranked,
+                "Item Class: Rings\nRarity: Magic\nVigorous Dusk Ring\n"
+            ),
+            (Some(0), Some(1))
+        );
+
+        // 5. Rare Jewel (2P/2S) with 1 Prefix + 2 Suffixes -> 1 Open Prefix, 0 Open Suffixes
+        let jewel_ranked = vec![
+            mk_affix("12% increased maximum Energy Shield", "PRE"),
+            mk_affix("+12% to Fire Resistance", "SUF"),
+            mk_affix("6% increased Attack Speed", "SUF"),
+        ];
+        assert_eq!(
+            count_open_affixes("Rare", "Jewel", &jewel_ranked, ""),
+            (Some(1), Some(0))
+        );
     }
 }

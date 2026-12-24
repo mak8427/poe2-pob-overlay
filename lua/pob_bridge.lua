@@ -4114,6 +4114,114 @@ function A.runDirectMinionCalc(calcs, slotEnv, snap)
 	return nil
 end
 
+-- ===========================================================================
+-- Craft M0 helpers (single namespace table to stay well below LuaJIT's
+-- 200-local chunk limit).
+-- ===========================================================================
+
+local Craft = { }
+
+function Craft.extractAnointNotable(eqItem)
+	if not eqItem then
+		return nil
+	end
+	local function scanModLines(list)
+		if type(list) ~= "table" then
+			return nil
+		end
+		for _, ml in ipairs(list) do
+			local line = type(ml) == "table" and ml.line or (type(ml) == "string" and ml or nil)
+			if type(line) == "string" then
+				local cleaned = line:gsub("%b{}", ""):gsub("%s*%(%a+%)%s*$", "")
+				local notable = cleaned:match("^[Aa][Ll][Ll][Oo][Cc][Aa][Tt][Ee][Ss]%s+(.+)$")
+				if notable then
+					notable = notable:gsub("^%s+", ""):gsub("%s+$", "")
+					if notable ~= "" then
+						return notable
+					end
+				end
+			end
+		end
+		return nil
+	end
+	local found = scanModLines(eqItem.enchantModLines)
+		or scanModLines(eqItem.implicitModLines)
+	if found then
+		return found
+	end
+	if type(eqItem.raw) == "string" then
+		for line in eqItem.raw:gmatch("[^\r\n]+") do
+			local low = line:lower()
+			local isEnchantOrImplicit = low:find("{enchant}", 1, true) ~= nil
+				or low:find("(enchant)", 1, true) ~= nil
+				or low:find("{implicit}", 1, true) ~= nil
+				or low:find("(implicit)", 1, true) ~= nil
+			if isEnchantOrImplicit then
+				local cleaned = line:gsub("%b{}", ""):gsub("%s*%(%a+%)%s*$", "")
+				local notable = cleaned:match("^[Aa][Ll][Ll][Oo][Cc][Aa][Tt][Ee][Ss]%s+(.+)$")
+				if notable then
+					notable = notable:gsub("^%s+", ""):gsub("%s+$", "")
+					if notable ~= "" then
+						return notable
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function Craft.injectAnointIntoRawText(itemText, notable)
+	if type(itemText) ~= "string" or type(notable) ~= "string" or notable == "" then
+		return itemText
+	end
+	local normalized = itemText:gsub("\r\n", "\n")
+	if normalized:find("--------", 1, true) then
+		local lines = { }
+		for line in (normalized .. "\n"):gmatch("([^\n]*)\n") do
+			lines[#lines + 1] = line
+		end
+		if #lines > 0 and lines[#lines] == "" then
+			lines[#lines] = nil
+		end
+		-- Insert right after the separator following "Item Level:" (or after the first separator).
+		local insertIdx = nil
+		local seenItemLevel = false
+		local firstSep = nil
+		for i = 1, #lines do
+			local l = lines[i]
+			if l:match("^Item Level:") then
+				seenItemLevel = true
+			elseif l:match("^%-%-%-%-%-%-%-%-") then
+				if not firstSep then
+					firstSep = i
+				end
+				if seenItemLevel then
+					insertIdx = i
+					break
+				end
+			end
+		end
+		insertIdx = insertIdx or firstSep
+		if insertIdx then
+			table.insert(lines, insertIdx + 1, "Allocates " .. notable .. " (enchant)")
+			table.insert(lines, insertIdx + 2, "--------")
+			return table.concat(lines, "\n")
+		end
+		return normalized .. "\n--------\nAllocates " .. notable .. " (enchant)\n"
+	end
+	-- PoB internal XML raw format (uses "Implicits: N" and "{enchant}")
+	local replaced = 0
+	local out = normalized:gsub("Implicits:%s*(%d+)", function(n)
+		replaced = replaced + 1
+		return "Implicits: " .. tostring((tonumber(n) or 0) + 1) .. "\n{enchant}Allocates " .. notable
+	end, 1)
+	if replaced > 0 then
+		return out
+	end
+	return normalized .. "\n{enchant}Allocates " .. notable .. "\n"
+end
+
 local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode)
 	local item = new("Item"):Item(itemText)
 	if not item.base then
@@ -4195,19 +4303,52 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		local wsSkills = wsBaseline.skills
 		local mainBase = wsBaseline.mainBase
 
+		-- Auto-copy equipped Amulet anoint when evaluating an un-anointed, craftable Amulet
+		-- drop so raw drops are never falsely penalized for missing `Allocates <Notable>`.
+		-- Never inject an anoint onto Corrupted, Twice Corrupted, Mirrored, Sanctified, or
+		-- Unidentified Amulets that cannot be instilled in PoE 2.
+		local slotItem = item
+		local copiedAnoint = nil
+		local isLockedOrUnid = (item.corrupted == true)
+			or (item.mirrored == true)
+			or (item.sanctified == true)
+			or itemText:find("\nCorrupted", 1, true) ~= nil
+			or itemText:find("\nTwice Corrupted", 1, true) ~= nil
+			or itemText:find("\nMirrored", 1, true) ~= nil
+			or itemText:find("\nSanctified", 1, true) ~= nil
+			or itemText:find("\nUnidentified", 1, true) ~= nil
+			or itemText:match("^Unidentified") ~= nil
+		if sname == "Amulet"
+			and eqItem ~= nil
+			and not isLockedOrUnid
+			and not itemText:lower():find("allocates ", 1, true)
+		then
+			local eqAnoint = Craft.extractAnointNotable(eqItem)
+			if eqAnoint then
+				local anointedText = Craft.injectAnointIntoRawText(itemText, eqAnoint)
+				local okCopy, tmpItem = pcall(function()
+					return new("Item"):Item(anointedText)
+				end)
+				if okCopy and tmpItem and tmpItem.base then
+					slotItem = tmpItem
+					copiedAnoint = eqAnoint
+				end
+			end
+		end
+
 		local simNode = simulatedJewelNodeBySlot and simulatedJewelNodeBySlot[sname] or nil
 		local slotOverride = {
 			repSlotName = sname,
-			repItem = item,
+			repItem = slotItem,
 			weaponSet = slotWeaponSet or activeWeaponSet,
 		}
 		if simNode then
 			slotOverride.addNodes = { [simNode] = true }
 		end
-		if item.type == "Flask" and slotObj and not slotObj.active then
-			slotOverride.toggleFlask = item
-		elseif item.type == "Charm" and slotObj and not slotObj.active then
-			slotOverride.toggleCharm = item
+		if slotItem.type == "Flask" and slotObj and not slotObj.active then
+			slotOverride.toggleFlask = slotItem
+		elseif slotItem.type == "Charm" and slotObj and not slotObj.active then
+			slotOverride.toggleCharm = slotItem
 		end
 
 		-- Single calcs.initEnv + perform per candidate slot; reuse cached base ModDBs
@@ -4220,16 +4361,16 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		local condCheckCache = { }
 		local precomputedGroupOut = { }
 		if calcs then
-			slotEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = A.initEnvForSlotSwap(calcs, sname, item, eqItem, slotOverride)
+			slotEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB = A.initEnvForSlotSwap(calcs, sname, slotItem, eqItem, slotOverride)
 			if slotEnv then
 				slotEnv.triggerSourceCache = { }
 				local okPerf = runPerformCapturingPreOffence(calcs, slotEnv, false)
 				if okPerf and slotEnv.player and slotEnv.player.output then
 					newOut = slotEnv.player.output
-					directSafe = checkEnvSafeForDirectOffence(slotEnv, calcs, item)
+					directSafe = checkEnvSafeForDirectOffence(slotEnv, calcs, slotItem)
 					if usedFullDPS then
 						local fastCombined, fastDot = tryComputeFullDPSFast(
-							calcs, slotEnv, newOut, item, directSafe, condCheckCache, precomputedGroupOut
+							calcs, slotEnv, newOut, slotItem, directSafe, condCheckCache, precomputedGroupOut
 						)
 						if fastCombined ~= nil then
 							newOut.FullDPS = fastCombined
@@ -4359,7 +4500,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 						or (build.skillsTab and build.skillsTab.GetSocketGroupWeaponSet and grp and build.skillsTab:GetSocketGroupWeaponSet(grp))
 						or (slotEnv and slotEnv.weaponSet)
 					if directSafe and as and mainSkillObj and groupSet == slotEnv.weaponSet
-						and canUseDirectOffenceForSkill(slotEnv, calcs, mainSkillObj, as, item, condCheckCache)
+						and canUseDirectOffenceForSkill(slotEnv, calcs, mainSkillObj, as, slotItem, condCheckCache)
 					then
 						local skOut = runDirectOffence(calcs, slotEnv, as, true)
 						if skOut then
@@ -4384,7 +4525,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			local skOut = nil
 			local mSnap = wsMinionSnaps and wsMinionSnaps[sk.index] or nil
 			if directSafe and mSnap and sk.dpsUseMinion and sk.baseManaCost == 0
-				and A.canUseDirectMinionCalc(slotEnv, mSnap, sname, item, eqItem)
+				and A.canUseDirectMinionCalc(slotEnv, mSnap, sname, slotItem, eqItem)
 			then
 				skOut = A.runDirectMinionCalc(calcs, slotEnv, mSnap)
 			end
@@ -4447,6 +4588,9 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		}
 		if simNode then
 			compEntry.simulatedSocket = true
+		end
+		if copiedAnoint then
+			compEntry.copiedAnoint = copiedAnoint
 		end
 		if not wsBaseline.isDefault then
 			compEntry.baseStats = wsBaseline.stats
@@ -6410,6 +6554,862 @@ methods.sanity_check = function()
 		warn("Low-life/CI-style build detected without full Chaos Inoculation coverage; verify chaos damage handling")
 	end
 	return { warnings = warnings }
+end
+
+-- ===========================================================================
+-- Craft M0 RPCs: export_craft_pool & eval_mod_removal
+-- ===========================================================================
+
+function Craft.computeVersionFingerprint()
+	local ver = (launch and launch.versionNumber) or nil
+	if not ver then
+		local mf = io.open("manifest.xml", "rb")
+		if mf then
+			local head = mf:read(1024) or ""
+			mf:close()
+			ver = head:match('<Version[^>]*number="([^"]+)"')
+		end
+	end
+	ver = ver or "unknown"
+	local f = io.open("Data/ModItem.lua", "rb")
+	if not f then
+		return ver
+	end
+	local content = f:read("*a") or ""
+	f:close()
+	local size = #content
+	local bit = require("bit")
+	local h = 0x811c9dc5
+	-- Fast sampled + length fingerprint (stride 17 bytes keeps < 1 ms on 1.1 MB)
+	for i = 1, size, 17 do
+		h = bit.bxor(h, string.byte(content, i))
+		h = bit.tobit(h * 0x01000193)
+	end
+	return string.format("%s-%d-%08x", ver, size, bit.tobit(h) < 0 and (bit.tobit(h) + 4294967296) or bit.tobit(h))
+end
+
+function Craft.parseBaseAffixCaps(baseType, implicitText)
+	local maxP, maxS = 3, 3
+	if baseType == "Jewel" then
+		maxP, maxS = 2, 2
+	elseif baseType == "Flask" or baseType == "Charm" then
+		maxP, maxS = 1, 1
+	end
+	if type(implicitText) == "string" and implicitText ~= "" then
+		for line in implicitText:gmatch("[^\r\n]+") do
+			local low = line:lower()
+			local dp = low:match("([+-]%d+)%s+prefix%s+modifiers?%s+allowed")
+			if dp then
+				maxP = maxP + (tonumber(dp) or 0)
+			end
+			local ds = low:match("([+-]%d+)%s+suffix%s+modifiers?%s+allowed")
+			if ds then
+				maxS = maxS + (tonumber(ds) or 0)
+			end
+		end
+	end
+	if maxP < 0 then maxP = 0 end
+	if maxS < 0 then maxS = 0 end
+	return maxP, maxS
+end
+
+function Craft.inferEssenceTier(id, name)
+	local s = (tostring(name or "") .. " " .. tostring(id or "")):lower()
+	if s:find("corruptedessence", 1, true)
+		or s:find("of hysteria", 1, true)
+		or s:find("of delirium", 1, true)
+		or s:find("of horror", 1, true)
+		or s:find("of insanity", 1, true)
+		or s:find("of the abyss", 1, true)
+		or s:find("of the breach", 1, true)
+	then
+		return "Corrupted"
+	elseif s:find("perfect ", 1, true) or s:find("perfectessence", 1, true) then
+		return "Perfect"
+	elseif s:find("greater ", 1, true) or s:find("greateressence", 1, true) then
+		return "Greater"
+	elseif s:find("lesser ", 1, true) or s:find("lesseressence", 1, true) then
+		return "Lesser"
+	end
+	return "Normal"
+end
+
+function Craft.exportModTable(poolName, tbl, outMods)
+	if type(tbl) ~= "table" then
+		return
+	end
+	local ids = { }
+	for id, entry in pairs(tbl) do
+		if type(id) == "string" and type(entry) == "table" then
+			ids[#ids + 1] = id
+		end
+	end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local e = tbl[id]
+		local stats = json.array({ })
+		for i = 1, #e do
+			if type(e[i]) == "string" then
+				stats[#stats + 1] = e[i]
+			end
+		end
+		-- Preserve EXACT weightKey / weightVal order for first-match tag evaluation!
+		local wKeys = json.array({ })
+		local wVals = json.array({ })
+		if type(e.weightKey) == "table" then
+			local wv = type(e.weightVal) == "table" and e.weightVal or { }
+			for i = 1, #e.weightKey do
+				wKeys[#wKeys + 1] = tostring(e.weightKey[i])
+				wVals[#wVals + 1] = tonumber(wv[i]) or 0
+			end
+		end
+		local modTags = json.array({ })
+		if type(e.modTags) == "table" then
+			for i = 1, #e.modTags do
+				modTags[#modTags + 1] = tostring(e.modTags[i])
+			end
+		end
+		local addedTags = json.array({ })
+		if type(e.tags) == "table" then
+			for i = 1, #e.tags do
+				addedTags[#addedTags + 1] = tostring(e.tags[i])
+			end
+		end
+		local hashes = json.array({ })
+		if type(e.tradeHashes) == "table" then
+			for h, _ in pairs(e.tradeHashes) do
+				local hn = tonumber(h)
+				if hn then
+					hashes[#hashes + 1] = hn
+				end
+			end
+			table.sort(hashes)
+		end
+		outMods[#outMods + 1] = {
+			id = id,
+			pool = poolName,
+			affix = type(e.type) == "string" and e.type or "",
+			name = type(e.affix) == "string" and e.affix or "",
+			group = type(e.group) == "string" and e.group or "",
+			level = tonumber(e.level) or 1,
+			stats = stats,
+			weightKeys = wKeys,
+			weightVals = wVals,
+			modTags = modTags,
+			addedTags = addedTags,
+			tradeHashes = hashes,
+		}
+	end
+end
+
+function Craft.findActiveTreeNodes()
+	if build and build.spec and build.spec.tree and type(build.spec.tree.nodes) == "table" then
+		return build.spec.tree.nodes
+	end
+	if main and type(main.tree) == "table" then
+		local bestVer = nil
+		for ver, t in pairs(main.tree) do
+			if type(t) == "table" and type(t.nodes) == "table" then
+				if not bestVer or tostring(ver) > tostring(bestVer) then
+					bestVer = ver
+				end
+			end
+		end
+		if bestVer then
+			return main.tree[bestVer].nodes
+		end
+	end
+	-- Fallback: load latest 1_0 raw tree data read-only without mutating main.tree
+	local okTree, rawTree = pcall(rawLoadModule, "TreeData/1_0/tree.lua")
+	if okTree and type(rawTree) == "table" and type(rawTree.nodes) == "table" then
+		return rawTree.nodes
+	end
+	return nil
+end
+
+methods.export_craft_pool = function()
+	local pobVersion = Craft.computeVersionFingerprint()
+
+	-- 1. Bases (read-only over data.itemBases)
+	local bases = json.array({ })
+	if data and type(data.itemBases) == "table" then
+		local baseIds = { }
+		for id, b in pairs(data.itemBases) do
+			if type(id) == "string" and type(b) == "table" and type(b.name) == "string" and b.name ~= "" then
+				baseIds[#baseIds + 1] = id
+			end
+		end
+		table.sort(baseIds)
+		for _, id in ipairs(baseIds) do
+			local b = data.itemBases[id]
+			local tags = json.array({ })
+			if type(b.tags) == "table" then
+				for tagName, enabled in pairs(b.tags) do
+					if enabled then
+						tags[#tags + 1] = tostring(tagName)
+					end
+				end
+				table.sort(tags)
+			end
+			local maxP, maxS = Craft.parseBaseAffixCaps(b.type, b.implicit)
+			local arm = type(b.armour) == "table" and b.armour or nil
+			local wep = type(b.weapon) == "table" and b.weapon or nil
+			local req = type(b.req) == "table" and b.req or nil
+			bases[#bases + 1] = {
+				id = id,
+				name = b.name,
+				type = type(b.type) == "string" and b.type or "",
+				subType = type(b.subType) == "string" and b.subType or "",
+				tags = tags,
+				implicit = type(b.implicit) == "string" and b.implicit or "",
+				maxPrefixes = maxP,
+				maxSuffixes = maxS,
+				armour = arm and (tonumber(arm.Armour) or 0) or 0,
+				evasion = arm and (tonumber(arm.Evasion) or 0) or 0,
+				energyShield = arm and (tonumber(arm.EnergyShield) or 0) or 0,
+				block = arm and (tonumber(arm.BlockChance) or 0) or 0,
+				physMin = wep and (tonumber(wep.PhysicalMin) or 0) or 0,
+				physMax = wep and (tonumber(wep.PhysicalMax) or 0) or 0,
+				aps = wep and (tonumber(wep.AttackRateBase) or 0) or 0,
+				crit = wep and (tonumber(wep.CritChanceBase) or 0) or 0,
+				reqLevel = req and (tonumber(req.level) or 0) or 0,
+				socketLimit = tonumber(b.socketLimit) or 0,
+				hidden = b.hidden == true,
+			}
+		end
+	end
+
+	-- 2. RenamedBases_1_0.lua
+	local renamedBases = { }
+	local okRen, renTbl = pcall(rawLoadModule, "Data/RenamedBases_1_0.lua")
+	if okRen and type(renTbl) == "table" then
+		for oldName, newName in pairs(renTbl) do
+			if type(oldName) == "string" and type(newName) == "string" then
+				renamedBases[oldName] = newName
+			end
+		end
+	elseif data and type(data.renamedBases) == "table" then
+		for oldName, newName in pairs(data.renamedBases) do
+			if type(oldName) == "string" and type(newName) == "string" then
+				renamedBases[oldName] = newName
+			end
+		end
+	end
+
+	-- 3. Mods (loaded via rawLoadModule to preserve tradeHashes & tags without mutating data.itemMods)
+	local mods = json.array({ })
+	local okItem, modItem = pcall(rawLoadModule, "Data/ModItem.lua")
+	if okItem then Craft.exportModTable("item", modItem, mods) end
+	local okVeiled, modVeiled = pcall(rawLoadModule, "Data/ModVeiled.lua")
+	if okVeiled then Craft.exportModTable("veiled", modVeiled, mods) end
+	local okBlood, modBlood = pcall(rawLoadModule, "Data/ModBloodmarked.lua")
+	if okBlood then Craft.exportModTable("bloodmarked", modBlood, mods) end
+	local okJewel, modJewel = pcall(rawLoadModule, "Data/ModJewel.lua")
+	if okJewel then Craft.exportModTable("jewel", modJewel, mods) end
+	local okCorr, modCorr = pcall(rawLoadModule, "Data/ModCorrupted.lua")
+	if okCorr then Craft.exportModTable("corrupted", modCorr, mods) end
+
+	-- 4. Essences (Data/Essence.lua)
+	local essences = json.array({ })
+	local okEss, essTbl = pcall(rawLoadModule, "Data/Essence.lua")
+	if okEss and type(essTbl) == "table" then
+		local eIds = { }
+		for id, e in pairs(essTbl) do
+			if type(id) == "string" and type(e) == "table" then
+				eIds[#eIds + 1] = id
+			end
+		end
+		table.sort(eIds)
+		for _, id in ipairs(eIds) do
+			local e = essTbl[id]
+			local modMap = { }
+			if type(e.mods) == "table" then
+				for slotKey, modId in pairs(e.mods) do
+					if type(slotKey) == "string" and type(modId) == "string" then
+						modMap[slotKey] = modId
+					end
+				end
+			end
+			essences[#essences + 1] = {
+				id = id,
+				name = type(e.name) == "string" and e.name or id,
+				tier = Craft.inferEssenceTier(id, e.name),
+				tierLevel = tonumber(e.tierLevel) or 1,
+				essenceType = type(e.type) == "string" and e.type or "",
+				mods = modMap,
+			}
+		end
+	end
+
+	-- 5. Liquid Emotions (Data/LiquidEmotions.lua + Passive Tree Amulet Anoint recipes)
+	local liquidEmotions = json.array({ })
+	local shortToFullEmotion = { }
+	local okEmo, emoTbl = pcall(rawLoadModule, "Data/LiquidEmotions.lua")
+	if okEmo and type(emoTbl) == "table" then
+		local emoIds = { }
+		for id, e in pairs(emoTbl) do
+			if type(id) == "string" and type(e) == "table" then
+				emoIds[#emoIds + 1] = id
+			end
+		end
+		table.sort(emoIds)
+		for _, id in ipairs(emoIds) do
+			local e = emoTbl[id]
+			local emoName = type(e.name) == "string" and e.name or id
+			if not e.radiusJewel then
+				local lastWord = emoName:match("(%a+)$")
+				if lastWord and not shortToFullEmotion[lastWord] then
+					shortToFullEmotion[lastWord] = emoName
+				end
+			end
+			local stats = json.array({ })
+			local modsOut = { }
+			if type(e.mods) == "table" then
+				for jewelBase, affixMap in pairs(e.mods) do
+					if type(affixMap) == "table" then
+						local slotOut = { }
+						for slotKind, mid in pairs(affixMap) do
+							if type(mid) == "string" then
+								slotOut[slotKind] = mid
+								local resolved = (okJewel and modJewel and modJewel[mid])
+									or (okItem and modItem and modItem[mid])
+								local statText = resolved and resolved[1] or mid
+								stats[#stats + 1] = string.format("%s %s: %s", jewelBase, slotKind, statText)
+							end
+						end
+						modsOut[jewelBase] = slotOut
+					end
+				end
+			end
+			table.sort(stats)
+			liquidEmotions[#liquidEmotions + 1] = {
+				name = emoName,
+				notable = "",
+				recipe = json.array({ emoName }),
+				stats = stats,
+				kind = "jewel",
+				tierLevel = tonumber(e.tierLevel) or 1,
+				radiusJewel = e.radiusJewel == true,
+				mods = modsOut,
+			}
+		end
+	end
+
+	local treeNodes = Craft.findActiveTreeNodes()
+	if type(treeNodes) == "table" then
+		local seenNotables = { }
+		local notableList = { }
+		for _, node in pairs(treeNodes) do
+			if type(node) == "table" and type(node.recipe) == "table" and #node.recipe > 0 then
+				local nName = node.dn or node.name
+				if type(nName) == "string" and nName ~= "" and not seenNotables[nName] then
+					seenNotables[nName] = true
+					local rec = json.array({ })
+					for i = 1, #node.recipe do
+						local r = tostring(node.recipe[i]):gsub("Oil$", "")
+						rec[#rec + 1] = shortToFullEmotion[r] or r
+					end
+					local st = json.array({ })
+					local srcStats = node.sd or node.stats
+					if type(srcStats) == "table" then
+						for i = 1, #srcStats do
+							if type(srcStats[i]) == "string" then
+								st[#st + 1] = srcStats[i]
+							end
+						end
+					end
+					notableList[#notableList + 1] = {
+						name = nName,
+						notable = nName,
+						recipe = rec,
+						stats = st,
+						kind = "anoint",
+					}
+				end
+			end
+		end
+		table.sort(notableList, function(a, b) return a.notable < b.notable end)
+		for i = 1, #notableList do
+			liquidEmotions[#liquidEmotions + 1] = notableList[i]
+		end
+	end
+
+	-- 6. Runes / Soul Cores / Idols (Data/ModRunes.lua)
+	local runes = json.array({ })
+	local okRunes, runeTbl = pcall(rawLoadModule, "Data/ModRunes.lua")
+	if okRunes and type(runeTbl) == "table" then
+		local rNames = { }
+		for rName, rSlots in pairs(runeTbl) do
+			if type(rName) == "string" and type(rSlots) == "table" then
+				rNames[#rNames + 1] = rName
+			end
+		end
+		table.sort(rNames)
+		for _, rName in ipairs(rNames) do
+			local rSlots = runeTbl[rName]
+			local slotsOut = { }
+			for slotKey, sData in pairs(rSlots) do
+				if type(slotKey) == "string" and type(sData) == "table" then
+					local st = json.array({ })
+					for i = 1, #sData do
+						if type(sData[i]) == "string" then
+							st[#st + 1] = sData[i]
+						end
+					end
+					local bonded = json.array({ })
+					if type(sData.bonded) == "table" then
+						for i = 1, #sData.bonded do
+							if type(sData.bonded[i]) == "string" then
+								bonded[#bonded + 1] = sData.bonded[i]
+							end
+						end
+					end
+					local hashes = json.array({ })
+					if type(sData.tradeHashes) == "table" then
+						for h, _ in pairs(sData.tradeHashes) do
+							local hn = tonumber(h)
+							if hn then
+								hashes[#hashes + 1] = hn
+							end
+						end
+						table.sort(hashes)
+					end
+					slotsOut[slotKey] = {
+						type = type(sData.type) == "string" and sData.type or "Rune",
+						stats = st,
+						bonded = bonded,
+						levelReq = tonumber(sData.levelReq) or 0,
+						limit = tonumber(sData.limit) or 0,
+						localMod = sData.localMod == true,
+						tradeHashes = hashes,
+					}
+				end
+			end
+			runes[#runes + 1] = {
+				name = rName,
+				slots = slotsOut,
+			}
+		end
+	end
+
+	-- Reclaim transient raw-loaded Lua tables so steady-state bridge RSS stays lean.
+	modItem, modVeiled, modBlood, modJewel, modCorr, essTbl, emoTbl, runeTbl, treeNodes = nil, nil, nil, nil, nil, nil, nil, nil, nil
+	collectgarbage("collect")
+
+	return {
+		ok = true,
+		pobVersion = pobVersion,
+		bases = bases,
+		renamedBases = renamedBases,
+		mods = mods,
+		essences = essences,
+		liquidEmotions = liquidEmotions,
+		runes = runes,
+	}
+end
+
+function Craft.stripAdvancedRanges(line)
+	if type(line) ~= "string" then
+		return ""
+	end
+	local s = line:gsub("%s*%(%a+%)%s*$", "")
+	s = s:gsub("(%-?%d+%.?%d*)%((%-?%d+%.?%d*%-%-?%d+%.?%d*)%)", "%1")
+	s = s:gsub("(%-?%d+%.?%d*)%((%-?%d+%.?%d*)%)", "%1")
+	s = s:gsub("^%s+", ""):gsub("%s+$", "")
+	return s
+end
+
+function Craft.removeModLineFromItemText(itemText, targetLine)
+	if type(itemText) ~= "string" or type(targetLine) ~= "string" or targetLine == "" then
+		return itemText, false
+	end
+	local targets = { }
+	for sub in targetLine:gmatch("[^\r\n]+") do
+		local trimmed = sub:gsub("^%s+", ""):gsub("%s+$", "")
+		if trimmed ~= "" then
+			targets[#targets + 1] = {
+				exact = trimmed,
+				norm = Craft.stripAdvancedRanges(trimmed):lower(),
+				removed = false,
+			}
+		end
+	end
+	if #targets == 0 then
+		return itemText, false
+	end
+	local normalized = itemText:gsub("\r\n", "\n")
+	local lines = { }
+	for line in (normalized .. "\n"):gmatch("([^\n]*)\n") do
+		lines[#lines + 1] = line
+	end
+	if #lines > 0 and lines[#lines] == "" then
+		lines[#lines] = nil
+	end
+	local kept = { }
+	local removedAny = false
+	local removedIndices = { }
+	local targetWantsFractured = targetLine:lower():find("(fractured)", 1, true) ~= nil
+	local inNonExplicitBlock = false
+	local seenItemLevel = not normalized:find("Item Level:", 1, true)
+	local afterItemLevelSep = seenItemLevel
+	for i = 1, #lines do
+		local raw = lines[i]
+		local trimmed = raw:gsub("^%s+", ""):gsub("%s+$", "")
+		local lowTrim = trimmed:lower()
+		if trimmed:match("^%-%-%-%-%-%-%-%-") then
+			inNonExplicitBlock = false
+			if seenItemLevel then
+				afterItemLevelSep = true
+			end
+		elseif trimmed:match("^Item Level:") then
+			seenItemLevel = true
+		elseif trimmed:sub(1, 1) == "{" and trimmed:sub(-1) == "}" then
+			if lowTrim:find("implicit", 1, true) ~= nil
+				or lowTrim:find("enchant", 1, true) ~= nil
+				or lowTrim:find("rune", 1, true) ~= nil
+				or lowTrim:find("soul core", 1, true) ~= nil
+			then
+				inNonExplicitBlock = true
+			elseif lowTrim:find("prefix", 1, true) ~= nil
+				or lowTrim:find("suffix", 1, true) ~= nil
+				or lowTrim:find("desecrated", 1, true) ~= nil
+				or lowTrim:find("fractured", 1, true) ~= nil
+			then
+				inNonExplicitBlock = false
+			end
+		end
+
+		local isFracturedLine = lowTrim:sub(-11) == "(fractured)"
+		local isNonExplicitLine = inNonExplicitBlock
+			or not afterItemLevelSep
+			or lowTrim:sub(-10) == "(implicit)"
+			or lowTrim:sub(-9) == "(enchant)"
+			or lowTrim:sub(-6) == "(rune)"
+			or lowTrim:find("^bonded:", 1) ~= nil
+			or (not targetWantsFractured and isFracturedLine)
+			or (targetWantsFractured and not isFracturedLine)
+			or (trimmed:sub(1, 1) == "{" and trimmed:sub(-1) == "}")
+
+		local matched = false
+		if not isNonExplicitLine then
+			local norm = Craft.stripAdvancedRanges(trimmed):lower()
+			for _, t in ipairs(targets) do
+				if not t.removed and (trimmed == t.exact or norm == t.norm) then
+					t.removed = true
+					matched = true
+					removedAny = true
+					removedIndices[i] = true
+					break
+				end
+			end
+		end
+		if not matched then
+			kept[#kept + 1] = { idx = i, text = raw }
+		end
+	end
+	-- If we removed all body lines under an Alt+Ctrl+C `{ Prefix/Suffix Modifier ... }`
+	-- header, drop that orphaned header line too so PoB doesn't misapply it to the next mod.
+	local finalLines = { }
+	for k = 1, #kept do
+		local cur = kept[k]
+		local t = cur.text:gsub("^%s+", ""):gsub("%s+$", "")
+		local isModHeader = t:sub(1, 1) == "{" and t:sub(-1) == "}" and t:lower():find("modifier", 1, true) ~= nil
+		local dropHeader = false
+		if isModHeader then
+			local nextKept = kept[k + 1]
+			local nextIsBody = false
+			if nextKept then
+				local nt = nextKept.text:gsub("^%s+", ""):gsub("%s+$", "")
+				if nt ~= "" and not nt:match("^%-%-%-%-%-%-%-%-") and not (nt:sub(1, 1) == "{" and nt:sub(-1) == "}") then
+					nextIsBody = true
+				end
+			end
+			if not nextIsBody and removedIndices[cur.idx + 1] then
+				dropHeader = true
+			end
+		end
+		if not dropHeader then
+			finalLines[#finalLines + 1] = cur.text
+		end
+	end
+	return table.concat(finalLines, "\n"), removedAny
+end
+
+function Craft.evalIsolatedSnapshot(calcs, slotName, itemObj, ws, usedFullDPS, lockedKey, lockedPreferMinion, isoTpl)
+	-- CRITICAL: Always use a private isolated env allocated inside eval_mod_removal
+	-- (NEVER touch cachedTemplateEnvByWS!) while safely reusing read-only base ModDBs.
+	local slotOverride = {
+		repSlotName = slotName,
+		repItem = itemObj,
+		weaponSet = ws,
+	}
+	local env, cp, ce, cm
+	if isoTpl and isoTpl.safe and isoTpl.env and isoTpl.mainSkill
+		and A.itemSwapSlots[slotName]
+		and (not itemObj or (itemObj.type ~= "Jewel" and itemObj.type ~= "Flask" and itemObj.type ~= "Charm"))
+		and not A.itemAffectsSkillOrTreeSetup(itemObj)
+	then
+		local te = isoTpl.env
+		te.player.mainSkill = isoTpl.mainSkill
+		te.minion = nil
+		if type(te.requirementsTableGems) == "table" then
+			for gi = #te.requirementsTableGems, isoTpl.baseGemsLen + 1, -1 do
+				te.requirementsTableGems[gi] = nil
+			end
+		end
+		local okInit, e = pcall(calcs.initEnv, build, "CALCULATOR", slotOverride, {
+			cachedPlayerDB = isoTpl.cp,
+			cachedEnemyDB = isoTpl.ce,
+			cachedMinionDB = isoTpl.cm,
+			env = te,
+			accelerate = A.itemSwapAccel,
+		})
+		if okInit and e then
+			A.restoreTemplateSkillsAfterAccelInit(isoTpl, e)
+			e.player.mainSkill = isoTpl.mainSkill
+			e.override = slotOverride
+			env = e
+		else
+			isoTpl.safe = false
+		end
+	end
+	if not env then
+		local specEnv = getBaseDBSpecEnv()
+		local okInit, e, c1, c2, c3 = pcall(calcs.initEnv, build, "CALCULATOR", slotOverride, specEnv)
+		if not okInit or not e then
+			return nil
+		end
+		if not specEnv then
+			storeBaseDBCache(c1, c2, c3)
+		end
+		env, cp, ce, cm = e, c1, c2, c3
+	end
+	env.buildBreakdown = false
+	env.triggerSourceCache = { }
+	local okPerf = pcall(calcs.perform, env, false)
+	if not okPerf or not env.player or not env.player.output then
+		return nil
+	end
+	local out = env.player.output
+	if usedFullDPS then
+		local fastCombined, fastDot = tryComputeFullDPSFast(calcs, env, out, itemObj, false, { }, { })
+		if fastCombined ~= nil then
+			out.FullDPS = fastCombined
+			out.FullDotDPS = fastDot
+		else
+			local fullSpec = getBaseDBSpecEnv() or { }
+			fullSpec.env = nil
+			fullSpec.triggerSourceCache = env.triggerSourceCache
+			local okFull, fullRes = pcall(calcs.calcFullDPS, build, "CALCULATOR", slotOverride, fullSpec)
+			if okFull and fullRes then
+				out.FullDPS = fullRes.combinedDPS
+				out.FullDotDPS = fullRes.TotalDotDPS
+			end
+		end
+	end
+	local dps, chosenKey, chosenPrefer = pickLeverageDps(out, lockedKey, lockedPreferMinion)
+	local ehp = finitePosOrZero(out.TotalEHP)
+	local maxHit = computeWorstMaxHitForLeverage(out)
+	local capped = { }
+	for _, elem in ipairs({ "Fire", "Cold", "Lightning", "Chaos" }) do
+		if elem == "Chaos" and out.ChaosInoculation then
+			capped[elem] = true
+		else
+			local resVal = tonumber(out[elem .. "Resist"]) or 0
+			local maxVal = synthResistMax(out, elem)
+			if maxVal == nil then
+				maxVal = 75
+			end
+			capped[elem] = (resVal >= maxVal)
+		end
+	end
+	return {
+		dps = dps,
+		dpsKey = chosenKey,
+		preferMinion = chosenPrefer,
+		ehp = ehp,
+		maxHit = maxHit,
+		capped = capped,
+	}
+end
+
+function Craft.buildIsolatedTemplate(calcs, ws)
+	local specEnv = getBaseDBSpecEnv()
+	local okInit, e, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = ws }, specEnv)
+	if not okInit or not e then
+		return nil
+	end
+	if not specEnv then
+		storeBaseDBCache(cp, ce, cm)
+	end
+	captureSharedEnvAccelMeta(e)
+	local safe = (e.weaponSetEnvs == nil)
+		and (not e._bridgeHasSocketOrGroupMods)
+		and (not e._bridgeHollowPalm)
+		and (not (e._bridgeExtraJewelFuncs and #e._bridgeExtraJewelFuncs > 0))
+		and (not e._bridgeOverrideConditions)
+		and (not e.radiusJewelList or #e.radiusJewelList == 0)
+		and (not e.extraRadiusNodeList or next(e.extraRadiusNodeList) == nil)
+		and (not e.grantedPassives or next(e.grantedPassives) == nil)
+		and (not e.modDB:Flag(nil, "UseFacebreakerItemDamage"))
+		and (not e.modDB:Flag(nil, "UseHollowPalmDamage"))
+		and (not e.modDB:Flag(nil, "CanAttackAsOneHandMaceUnarmed"))
+		and (not e.modDB:Flag(nil, "SocketRunesOnCharacter"))
+		and (not (e.allocNodes and e.allocNodes[39935] and e.allocNodes[39935].dn == "Necromantic Talisman"))
+	if not safe then
+		return nil
+	end
+	local skillSnaps = nil
+	local baseGemsLen = 0
+	if e.player and type(e.player.activeSkillList) == "table" then
+		skillSnaps = { }
+		for i, as in ipairs(e.player.activeSkillList) do
+			local sdCopy = { }
+			if type(as.skillData) == "table" then
+				for k, v in pairs(as.skillData) do
+					sdCopy[k] = v
+				end
+			end
+			local sfCopy = { }
+			local ss = as.activeEffect and as.activeEffect.statSet
+			if ss and type(ss.skillFlags) == "table" then
+				for k, v in pairs(ss.skillFlags) do
+					sfCopy[k] = v
+				end
+			end
+			skillSnaps[i] = { skillData = sdCopy, skillFlags = sfCopy }
+		end
+		if type(e.requirementsTableGems) == "table" then
+			local n = #e.requirementsTableGems
+			if n > 0 and e.requirementsTableGems[n] and e.requirementsTableGems[n].source == "Support Gems" then
+				e.requirementsTableGems[n] = nil
+				n = n - 1
+			end
+			baseGemsLen = n
+		end
+	end
+	return {
+		env = e,
+		cp = cp,
+		ce = ce,
+		cm = cm,
+		mainSkill = e.player and e.player.mainSkill or nil,
+		skillSnaps = skillSnaps,
+		baseGemsLen = baseGemsLen,
+		safe = true,
+	}
+end
+
+methods.eval_mod_removal = function(params)
+	ensureBuildLoaded()
+	if type(params) ~= "table" then
+		error("params object is required", 0)
+	end
+	local itemText = optStr(params.itemText) or optStr(params.text)
+	if not itemText then
+		error("params.itemText is required", 0)
+	end
+	local slotName = optStr(params.slot)
+	local fullItem = new("Item"):Item(itemText)
+	if not fullItem or not fullItem.base then
+		error("could not parse itemText", 0)
+	end
+	local activeWS = getActiveWeaponSet()
+	if not slotName then
+		for _, sl in ipairs(build.itemsTab.orderedSlots) do
+			if isSlotActiveForWeaponSet(sl, activeWS) and build.itemsTab:IsItemValidForSlot(fullItem, sl.slotName) then
+				slotName = sl.slotName
+				break
+			end
+		end
+	end
+	if not slotName or not build.itemsTab.slots[slotName] then
+		error("valid params.slot is required", 0)
+	end
+	local modsIn = (type(params.mods) == "table" and params.mods ~= json.null) and params.mods or { }
+	local calcs = build.calcsTab and build.calcsTab.calcs
+	if not calcs then
+		error("PoB calcs engine unavailable", 0)
+	end
+	local slotObj = build.itemsTab.slots[slotName]
+	local ws = (slotObj and slotObj.weaponSet) or activeWS
+	local mainOut = build.calcsTab and build.calcsTab.mainOutput
+	local usedFullDPS = (mainOut and mainOut.FullDPS ~= nil)
+
+	-- Allocate a private isolated template env for this call only (NEVER mutates cachedTemplateEnvByWS!)
+	local eqItem = nil
+	if slotObj and slotObj.selItemId and slotObj.selItemId ~= 0 then
+		eqItem = build.itemsTab.items[slotObj.selItemId]
+	end
+	local isoTpl = nil
+	if A.itemSwapSlots[slotName]
+		and fullItem.type ~= "Jewel" and fullItem.type ~= "Flask" and fullItem.type ~= "Charm"
+		and not A.itemAffectsSkillOrTreeSetup(fullItem)
+		and not A.itemAffectsSkillOrTreeSetup(eqItem)
+	then
+		isoTpl = Craft.buildIsolatedTemplate(calcs, ws)
+	end
+
+	local fullSnap = Craft.evalIsolatedSnapshot(calcs, slotName, fullItem, ws, usedFullDPS, nil, nil, isoTpl)
+	if not fullSnap then
+		error("isolated PoB evaluation failed for full item", 0)
+	end
+
+	local deltas = json.array({ })
+	local maxMods = math.min(#modsIn, 6)
+	for i = 1, maxMods do
+		local m = modsIn[i]
+		local modIdx = (type(m) == "table" and tonumber(m.index)) or (i - 1)
+		local modLine = (type(m) == "table" and optStr(m.line)) or (type(m) == "string" and m) or ""
+		local strippedText, removed = Craft.removeModLineFromItemText(itemText, modLine)
+		local dpsDeltaPct = 0.0
+		local ehpDeltaPct = 0.0
+		local maxHitDelta = 0.0
+		local resUncapped = json.array({ })
+		if removed then
+			local okParse, strippedItem = pcall(function()
+				return new("Item"):Item(strippedText)
+			end)
+			if okParse and strippedItem and strippedItem.base then
+				local subSnap = Craft.evalIsolatedSnapshot(
+					calcs, slotName, strippedItem, ws, usedFullDPS, fullSnap.dpsKey, fullSnap.preferMinion, isoTpl
+				)
+				if subSnap then
+					if fullSnap.dps > 0 then
+						dpsDeltaPct = ((subSnap.dps - fullSnap.dps) / fullSnap.dps) * 100.0
+					end
+					if fullSnap.ehp > 0 then
+						ehpDeltaPct = ((subSnap.ehp - fullSnap.ehp) / fullSnap.ehp) * 100.0
+					end
+					maxHitDelta = subSnap.maxHit - fullSnap.maxHit
+					for _, elem in ipairs({ "Fire", "Cold", "Lightning", "Chaos" }) do
+						if fullSnap.capped[elem] and not subSnap.capped[elem] then
+							resUncapped[#resUncapped + 1] = elem
+						end
+					end
+				end
+			end
+		end
+		deltas[#deltas + 1] = {
+			mod_index = modIdx,
+			mod_line = modLine,
+			dps_delta_pct = cleanStatValue(dpsDeltaPct) or 0.0,
+			ehp_delta_pct = cleanStatValue(ehpDeltaPct) or 0.0,
+			max_hit_delta = cleanStatValue(maxHitDelta) or 0.0,
+			res_uncapped = resUncapped,
+		}
+	end
+
+	isoTpl = nil
+	wipeCalcGlobalCache()
+	return {
+		ok = true,
+		slot = slotName,
+		fullDps = cleanStatValue(fullSnap.dps) or 0.0,
+		fullEhp = cleanStatValue(fullSnap.ehp) or 0.0,
+		fullMaxHit = cleanStatValue(fullSnap.maxHit) or 0.0,
+		deltas = deltas,
+	}
 end
 
 -- ===========================================================================

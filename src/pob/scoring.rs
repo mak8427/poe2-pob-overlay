@@ -598,6 +598,7 @@ pub(crate) fn evaluate_slot_with_rotation(
         tier_report: None,
         upgrade_focus: None,
         simulated_socket: false,
+        copied_anoint: None,
     }
 }
 

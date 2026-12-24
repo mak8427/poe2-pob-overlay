@@ -3,8 +3,8 @@ use crate::pob::archetypes::{
 };
 use crate::pob::tiering;
 use crate::types::{
-    ComparableListing, ComparisonResult, PriceEstimate, PriceFilterSpec, PriceQueryOptions,
-    RankedAffix, SlotEvaluation, StatDeltas, WaystoneReport,
+    BaseCraftHint, ComparableListing, ComparisonResult, PriceEstimate, PriceFilterSpec,
+    PriceQueryOptions, RankedAffix, SlotEvaluation, StatDeltas, WaystoneReport,
 };
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
@@ -20,10 +20,11 @@ use crate::ui::format::{
 use crate::ui::scaling::scale_px;
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_affix, explain_archetype_banner, explain_axis_chip, explain_combo_card,
-    explain_comp_listing, explain_control, explain_guide_match, explain_guide_node,
-    explain_guide_skill_group, explain_hero_kpi, explain_histogram_bucket, explain_meta_demand,
-    explain_opt_tip, explain_price_error, explain_price_filter_row, explain_price_kpi,
+    RichTooltip, explain_affix, explain_archetype_banner, explain_axis_chip,
+    explain_base_craft_hint, explain_combo_card, explain_comp_listing, explain_control,
+    explain_copied_anoint, explain_guide_match, explain_guide_node, explain_guide_skill_group,
+    explain_hero_kpi, explain_histogram_bucket, explain_meta_demand, explain_opt_tip,
+    explain_price_error, explain_price_filter_row, explain_price_kpi, explain_reforge_ev,
     explain_skill_row, explain_stat_metric, explain_waystone_kpi, explain_waystone_mod,
     explain_weapon_set_audit, glossary_tooltip,
 };
@@ -478,11 +479,66 @@ pub(crate) fn build_meta_demand_strip(
     body.append(&box_w);
 }
 
+pub(crate) fn should_show_base_craft_hint(hint: &BaseCraftHint) -> bool {
+    (hint.worth_crafting || !hint.missed_breakpoints.is_empty() || hint.drop_tier_note.is_some())
+        && (!hint.headline.trim().is_empty()
+            || hint
+                .drop_tier_note
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+}
+
+pub(crate) fn build_base_hint_strip(
+    body: &GtkBox,
+    hint: &BaseCraftHint,
+    tips: &TooltipManager,
+) {
+    let headline = if !hint.headline.trim().is_empty() {
+        hint.headline.trim()
+    } else if let Some(dt) = hint.drop_tier_note.as_deref() {
+        dt.trim()
+    } else {
+        return;
+    };
+
+    let strip = GtkBox::new(Orientation::Horizontal, 6);
+    strip.add_css_class("base-hint-strip");
+
+    let badge_txt = if !hint.badge.trim().is_empty() {
+        hint.badge.trim().to_string()
+    } else if hint.ilvl > 0 {
+        format!("iLv {}", hint.ilvl)
+    } else {
+        "BASE".to_string()
+    };
+    let badge = Label::new(Some(&badge_txt));
+    badge.add_css_class("base-hint-badge");
+    if hint.worth_crafting {
+        badge.add_css_class("good");
+    } else if !hint.missed_breakpoints.is_empty() {
+        badge.add_css_class("warn");
+    }
+    badge.set_valign(Align::Center);
+    strip.append(&badge);
+
+    let hl = Label::new(Some(headline));
+    hl.set_xalign(0.0);
+    hl.set_hexpand(true);
+    hl.set_wrap(true);
+    hl.set_max_width_chars(50);
+    hl.add_css_class("advice-text");
+    strip.append(&hl);
+
+    tips.attach(&strip, explain_base_craft_hint(hint));
+    body.append(&strip);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_summary_body(
     body: &GtkBox,
     eval: &SlotEvaluation,
     item_demand: Option<&ItemDemandReport>,
+    base_craft_hint: Option<&BaseCraftHint>,
     sell_decision: Option<&str>,
     price: Option<&PriceEstimate>,
     sell_threshold_ex: f64,
@@ -744,6 +800,29 @@ pub(crate) fn build_summary_body(
         sbox.append(&inspect_btn);
 
         body.append(&sbox);
+    }
+
+    // 2c. Carried-over Amulet Anoint fairness note
+    if let Some(notable) = eval
+        .copied_anoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let al = Label::new(Some(&format!(
+            "✦ Anoint carried over for fair compare: {notable}"
+        )));
+        al.set_xalign(0.0);
+        al.set_wrap(true);
+        al.set_max_width_chars(62);
+        al.add_css_class("anoint-carry-note");
+        tips.attach(&al, explain_copied_anoint(notable));
+        body.append(&al);
+    }
+
+    // 2d. Instant Base & iLv Breakpoint Craft Hint Strip
+    if let Some(hint) = base_craft_hint.filter(|h| should_show_base_craft_hint(h)) {
+        build_base_hint_strip(body, hint, tips);
     }
 
     if compact {
@@ -3374,6 +3453,57 @@ pub(crate) fn build_price_body(
 
             inner.append(&sub_row);
         }
+    }
+
+    // 1b. Reforging Bench 3-to-1 Upgrade EV Strip (Liquid Emotions / Essences / Runes / Waystones)
+    if let Some(ev) = p.reforge_ev.as_ref() {
+        let output = if ev.output_name.trim().is_empty() {
+            "Next Tier"
+        } else {
+            ev.output_name.trim()
+        };
+        let profit = if ev.profit_ex.is_finite() {
+            ev.profit_ex
+        } else {
+            0.0
+        };
+        let roi = if ev.roi_pct.is_finite() {
+            ev.roi_pct
+        } else {
+            0.0
+        };
+
+        let rbox = GtkBox::new(Orientation::Horizontal, 6);
+        if ev.profitable {
+            rbox.add_css_class("reforge-ev-strip");
+            let badge = Label::new(Some("⚒ REFORGE 3:1"));
+            badge.add_css_class("reforge-ev-badge");
+            badge.set_valign(Align::Center);
+            rbox.append(&badge);
+
+            let txt = Label::new(Some(&format!(
+                "→ {output}: +{profit:.1} Ex (+{roi:.0}%)"
+            )));
+            txt.set_xalign(0.0);
+            txt.set_hexpand(true);
+            txt.set_wrap(true);
+            txt.set_max_width_chars(46);
+            txt.add_css_class("diff-pos");
+            rbox.append(&txt);
+        } else {
+            rbox.add_css_class("craft-strip");
+            let txt = Label::new(Some(&format!(
+                "Reforge 3:1 → {output}: {profit:+.1} Ex (sell as-is)"
+            )));
+            txt.set_xalign(0.0);
+            txt.set_hexpand(true);
+            txt.set_wrap(true);
+            txt.set_max_width_chars(56);
+            txt.add_css_class("subtitle");
+            rbox.append(&txt);
+        }
+        tips.attach(&rbox, explain_reforge_ev(ev));
+        inner.append(&rbox);
     }
 
     // 2. Loading state banner + active filter preview while live Trade2 comps fetch in background

@@ -33,6 +33,8 @@ const POE_NINJA_CATEGORIES: &[&str] = &[
     "UncutGems",
     "LineageSupportGems",
     "Abyss",
+    "Verisium",
+    "Forgemarks",
 ];
 
 const POE2SCOUT_UNIQUE_CATEGORIES: &[&str] = &["accessory", "armour", "weapon", "flask", "jewel"];
@@ -217,6 +219,11 @@ fn is_non_gear_item_class(item_class: &str) -> bool {
         || contains_ascii_ci(item_class, "relic")
         || contains_ascii_ci(item_class, "misc map")
         || contains_ascii_ci(item_class, "liquid emotion")
+        || contains_ascii_ci(item_class, "waystone")
+        || contains_ascii_ci(item_class, "forgemark")
+        || contains_ascii_ci(item_class, "bloodmark")
+        || contains_ascii_ci(item_class, "verisium")
+        || contains_ascii_ci(item_class, "alloy")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +429,175 @@ impl EconomySnapshot {
             hit.stack_size = Some(qty);
         }
         Some(hit)
+    }
+
+    /// `<0.1 ms` pure-math Reforging Bench 3-to-1 upgrade EV calculator using only
+    /// already-cached prices (zero HTTP I/O).
+    ///
+    /// Supported PoE 2 1.0 ladders:
+    /// - Liquid Emotions / legacy Distilled Emotions (10-step Ire → Isolation ladder, plus Ancient Liquid Emotions)
+    /// - Essences (`Lesser Essence of <X>` → `Essence of <X>` → `Greater Essence of <X>`; excludes Greater → Perfect)
+    /// - Runes (`Lesser <X> Rune` → `<X> Rune` → `Greater <X> Rune`; excludes Greater → Perfect)
+    /// - Waystones (`Waystone (Tier N)` → `Waystone (Tier N+1)` for `N = 1..=15`)
+    pub fn compute_reforge_3to1_ev(&self, item_name: &str) -> Option<crate::types::ReforgeEvInfo> {
+        let trimmed = item_name.trim();
+        if trimmed.is_empty() || self.exchange_items.is_empty() {
+            return None;
+        }
+        let low = trimmed.to_ascii_lowercase();
+
+        // Resolve (input_entry, output_entry) from already-cached `exchange_items`
+        let (input_entry, output_entry) = self.resolve_reforge_pair(&low)?;
+        let input_ex = input_entry.price_ex;
+        let output_ex = output_entry.price_ex;
+        if !input_ex.is_finite() || input_ex <= 0.0 || !output_ex.is_finite() || output_ex <= 0.0 {
+            return None;
+        }
+
+        let cost_ex = 3.0 * input_ex;
+        let profit_ex = output_ex - cost_ex;
+        let roi_pct = (profit_ex / cost_ex) * 100.0;
+        if !profit_ex.is_finite() || !roi_pct.is_finite() {
+            return None;
+        }
+        let profitable = profit_ex > 0.2 && roi_pct >= 5.0;
+
+        Some(crate::types::ReforgeEvInfo {
+            input_name: input_entry.name.clone(),
+            output_name: output_entry.name.clone(),
+            input_ex,
+            output_ex,
+            profit_ex,
+            roi_pct,
+            profitable,
+        })
+    }
+
+    fn resolve_reforge_pair(
+        &self,
+        low: &str,
+    ) -> Option<(&ExchangeItemEntry, &ExchangeItemEntry)> {
+        // 1. Liquid Emotions (PoE 2 1.0 live keys + legacy Distilled Emotion aliases)
+        const LIQUID_LADDER: &[(&str, &str)] = &[
+            ("diluted liquid ire", "distilled ire"),
+            ("diluted liquid guilt", "distilled guilt"),
+            ("diluted liquid greed", "distilled greed"),
+            ("liquid paranoia", "distilled paranoia"),
+            ("liquid envy", "distilled envy"),
+            ("liquid disgust", "distilled disgust"),
+            ("liquid despair", "distilled despair"),
+            ("concentrated liquid fear", "distilled fear"),
+            ("concentrated liquid suffering", "distilled suffering"),
+            ("concentrated liquid isolation", "distilled isolation"),
+        ];
+        if let Some(idx) = LIQUID_LADDER
+            .iter()
+            .position(|&(modern, legacy)| low == modern || low == legacy)
+        {
+            let (cur_mod, cur_leg) = LIQUID_LADDER[idx];
+            let &(next_mod, next_leg) = LIQUID_LADDER.get(idx + 1)?;
+            let prefer_legacy = low == cur_leg;
+            let inp = if prefer_legacy {
+                self.exchange_items
+                    .get(cur_leg)
+                    .or_else(|| self.exchange_items.get(cur_mod))
+            } else {
+                self.exchange_items
+                    .get(cur_mod)
+                    .or_else(|| self.exchange_items.get(cur_leg))
+            }?;
+            let out = if prefer_legacy {
+                self.exchange_items
+                    .get(next_leg)
+                    .or_else(|| self.exchange_items.get(next_mod))
+            } else {
+                self.exchange_items
+                    .get(next_mod)
+                    .or_else(|| self.exchange_items.get(next_leg))
+            }?;
+            return Some((inp, out));
+        }
+
+        // 1b. Ancient Liquid Emotions (Time-Lost 10-step ladder in PoE 2 1.0)
+        const ANCIENT_LIQUID_LADDER: &[&str] = &[
+            "ancient diluted liquid ire",
+            "ancient diluted liquid guilt",
+            "ancient diluted liquid greed",
+            "ancient liquid paranoia",
+            "ancient liquid envy",
+            "ancient liquid disgust",
+            "ancient liquid despair",
+            "ancient concentrated liquid fear",
+            "ancient concentrated liquid suffering",
+            "ancient concentrated liquid isolation",
+        ];
+        if let Some(idx) = ANCIENT_LIQUID_LADDER.iter().position(|&k| low == k) {
+            let next_key = *ANCIENT_LIQUID_LADDER.get(idx + 1)?;
+            let inp = self.exchange_items.get(low)?;
+            let out = self.exchange_items.get(next_key)?;
+            return Some((inp, out));
+        }
+
+        // 2. Essences ladder: Lesser Essence of <X> -> Essence of <X> -> Greater Essence of <X>
+        // (Greater -> Perfect is intentionally excluded in PoE 2 1.0)
+        if let Some(rest) = low.strip_prefix("lesser essence of ") {
+            if !rest.is_empty() {
+                let next_key = format!("essence of {rest}");
+                return Some((
+                    self.exchange_items.get(low)?,
+                    self.exchange_items.get(&next_key)?,
+                ));
+            }
+            return None;
+        }
+        if let Some(rest) = low.strip_prefix("essence of ") {
+            if !rest.is_empty() {
+                let next_key = format!("greater essence of {rest}");
+                return Some((
+                    self.exchange_items.get(low)?,
+                    self.exchange_items.get(&next_key)?,
+                ));
+            }
+            return None;
+        }
+
+        // 3. Runes ladder: Lesser <X> Rune -> <X> Rune -> Greater <X> Rune
+        // (Greater -> Perfect is intentionally excluded in PoE 2 1.0)
+        if low.ends_with(" rune") {
+            if let Some(rest) = low.strip_prefix("lesser ") {
+                if !rest.is_empty() && rest != "rune" {
+                    return Some((
+                        self.exchange_items.get(low)?,
+                        self.exchange_items.get(rest)?,
+                    ));
+                }
+                return None;
+            }
+            if low.starts_with("greater ") || low.starts_with("perfect ") {
+                return None;
+            }
+            let next_key = format!("greater {low}");
+            return Some((
+                self.exchange_items.get(low)?,
+                self.exchange_items.get(&next_key)?,
+            ));
+        }
+
+        // 4. Waystones ladder: Waystone (Tier N) -> Waystone (Tier N+1) for N = 1..=15
+        if let Some(inner) = low
+            .strip_prefix("waystone (tier ")
+            .and_then(|s| s.strip_suffix(')'))
+            && let Ok(tier) = inner.trim().parse::<u8>()
+            && (1..=15).contains(&tier)
+        {
+            let next_key = format!("waystone (tier {})", tier + 1);
+            return Some((
+                self.exchange_items.get(low)?,
+                self.exchange_items.get(&next_key)?,
+            ));
+        }
+
+        None
     }
 }
 
@@ -2194,5 +2370,155 @@ mod tests {
             snap_dto.uniques["headhunter"][0].trend_7d_pct
         );
         assert_eq!(snap_dto.uniques["headhunter"].capacity(), 1);
+    }
+
+    #[test]
+    fn compute_reforge_3to1_ev_covers_liquid_emotions_essences_runes_waystones_and_filters_noise() {
+        let mut snap = EconomySnapshot::default();
+        let mut add = |name: &str, price_ex: f64, category: &str| {
+            snap.exchange_items.insert(
+                name.to_lowercase(),
+                ExchangeItemEntry {
+                    name: name.to_string(),
+                    price_ex,
+                    trend_7d_pct: None,
+                    volume: 100.0,
+                    category: category.to_string(),
+                    image_url: None,
+                },
+            );
+        };
+
+        // Liquid Emotions (real PoE 2 1.0 names)
+        add("Diluted Liquid Greed", 2.0, "Delirium");
+        add("Liquid Paranoia", 8.2, "Delirium"); // 3*2.0=6.0 -> +2.2 Ex (+36.7% ROI) => profitable!
+        add("Liquid Envy", 7.4, "Delirium");
+        add("Liquid Disgust", 25.4, "Delirium"); // 3*7.4=22.2 -> +3.2 Ex (+14.4% ROI) => profitable!
+        add("Concentrated Liquid Suffering", 715.0, "Delirium");
+        add("Concentrated Liquid Isolation", 2405.0, "Delirium"); // +260 Ex (+12.1% ROI) => profitable!
+        add("Ancient Diluted Liquid Ire", 1.0, "Delirium");
+        add("Ancient Diluted Liquid Guilt", 4.0, "Delirium"); // +1.0 Ex (+33.3% ROI) => profitable!
+
+        // Essences (Lesser -> Normal -> Greater; Greater -> Perfect must NOT trigger)
+        add("Lesser Essence of Haste", 2.5, "Essences");
+        add("Essence of Haste", 9.0, "Essences"); // 3*2.5=7.5 -> +1.5 Ex (+20% ROI) => profitable!
+        add("Greater Essence of Haste", 10.0, "Essences"); // 3*9.0=27.0 -> -17.0 Ex => NOT profitable
+        add("Perfect Essence of Haste", 40.0, "Essences"); // must NOT be targeted from Greater!
+
+        // Runes (Lesser -> Normal -> Greater; Greater -> Perfect must NOT trigger)
+        add("Lesser Iron Rune", 5.0, "Runes");
+        add("Iron Rune", 18.0, "Runes"); // 3*5.0=15.0 -> +3.0 Ex (+20% ROI) => profitable!
+        add("Greater Iron Rune", 2.5, "Runes"); // 3*18.0=54.0 -> -51.5 Ex => NOT profitable
+        add("Perfect Iron Rune", 450.0, "Runes"); // must NOT be targeted from Greater!
+
+        // Tiny sub-0.2 Ex noise & <5% ROI noise
+        add("Lesser Mind Rune", 0.30, "Runes");
+        add("Mind Rune", 1.05, "Runes"); // cost=0.90, profit=0.15 Ex (<= 0.2) => NOT profitable!
+        add("Lesser Stone Rune", 10.0, "Runes");
+        add("Stone Rune", 31.0, "Runes"); // cost=30.0, profit=1.0 Ex, ROI=3.33% (< 5%) => NOT profitable!
+
+        // Waystones (Tier 14 -> Tier 15 profitable; Tier 16 has no upgrade)
+        add("Waystone (Tier 14)", 1.0, "Waystones");
+        add("Waystone (Tier 15)", 4.5, "Waystones"); // 3*1.0=3.0 -> +1.5 Ex (+50% ROI) => profitable!
+        add("Waystone (Tier 16)", 20.0, "Waystones");
+
+        // 1. Profitable Liquid Emotion (1.0 key + legacy "Distilled Greed" alias!)
+        let greed = snap
+            .compute_reforge_3to1_ev("Diluted Liquid Greed")
+            .expect("Diluted Liquid Greed -> Liquid Paranoia");
+        assert_eq!(greed.input_name, "Diluted Liquid Greed");
+        assert_eq!(greed.output_name, "Liquid Paranoia");
+        assert!((greed.profit_ex - 2.2).abs() < 1e-6);
+        assert!((greed.roi_pct - (2.2 / 6.0 * 100.0)).abs() < 1e-6);
+        assert!(greed.profitable);
+
+        let greed_legacy = snap
+            .compute_reforge_3to1_ev("Distilled Greed")
+            .expect("legacy Distilled Greed alias resolves against 1.0 keys");
+        assert_eq!(greed_legacy.output_name, "Liquid Paranoia");
+        assert!(greed_legacy.profitable);
+
+        // Top-tier Isolation has no next rung
+        assert!(snap.compute_reforge_3to1_ev("Concentrated Liquid Isolation").is_none());
+        assert!(snap.compute_reforge_3to1_ev("Distilled Isolation").is_none());
+
+        // Ancient Liquid Emotion ladder works too
+        let anc = snap
+            .compute_reforge_3to1_ev("Ancient Diluted Liquid Ire")
+            .expect("Ancient Ire -> Ancient Guilt");
+        assert_eq!(anc.output_name, "Ancient Diluted Liquid Guilt");
+        assert!(anc.profitable);
+
+        // 2. Essences: Lesser -> Normal profitable, Normal -> Greater unprofitable, Greater -> None
+        let less_ess = snap
+            .compute_reforge_3to1_ev("Lesser Essence of Haste")
+            .expect("Lesser -> Normal Essence");
+        assert_eq!(less_ess.output_name, "Essence of Haste");
+        assert!((less_ess.profit_ex - 1.5).abs() < 1e-6);
+        assert!(less_ess.profitable);
+
+        let norm_ess = snap
+            .compute_reforge_3to1_ev("Essence of Haste")
+            .expect("Normal -> Greater Essence");
+        assert_eq!(norm_ess.output_name, "Greater Essence of Haste");
+        assert!(norm_ess.profit_ex < 0.0);
+        assert!(!norm_ess.profitable);
+
+        assert!(
+            snap.compute_reforge_3to1_ev("Greater Essence of Haste").is_none(),
+            "Greater Essence must NOT reforge to Perfect Essence"
+        );
+
+        // 3. Runes: Lesser -> Normal profitable, Normal -> Greater unprofitable, Greater -> None
+        let less_rune = snap
+            .compute_reforge_3to1_ev("Lesser Iron Rune")
+            .expect("Lesser Iron Rune -> Iron Rune");
+        assert_eq!(less_rune.output_name, "Iron Rune");
+        assert!((less_rune.profit_ex - 3.0).abs() < 1e-6);
+        assert!(less_rune.profitable);
+
+        let norm_rune = snap
+            .compute_reforge_3to1_ev("Iron Rune")
+            .expect("Iron Rune -> Greater Iron Rune");
+        assert_eq!(norm_rune.output_name, "Greater Iron Rune");
+        assert!(!norm_rune.profitable);
+
+        assert!(
+            snap.compute_reforge_3to1_ev("Greater Iron Rune").is_none(),
+            "Greater Rune must NOT reforge to Perfect Rune"
+        );
+
+        // 4. Noise thresholds: profit <= 0.2 Ex or ROI < 5% must be profitable=false
+        let tiny_profit = snap
+            .compute_reforge_3to1_ev("Lesser Mind Rune")
+            .expect("Lesser Mind Rune -> Mind Rune");
+        assert!((tiny_profit.profit_ex - 0.15).abs() < 1e-6);
+        assert!(tiny_profit.roi_pct > 15.0);
+        assert!(!tiny_profit.profitable, "sub-0.2 Ex profit must be filtered");
+
+        let tiny_roi = snap
+            .compute_reforge_3to1_ev("Lesser Stone Rune")
+            .expect("Lesser Stone Rune -> Stone Rune");
+        assert!((tiny_roi.profit_ex - 1.0).abs() < 1e-6);
+        assert!(tiny_roi.roi_pct < 5.0);
+        assert!(!tiny_roi.profitable, "sub-5% ROI must be filtered");
+
+        // 5. Waystones: Tier 14 -> Tier 15 profitable; Tier 16 -> None
+        let ws14 = snap
+            .compute_reforge_3to1_ev("Waystone (Tier 14)")
+            .expect("Tier 14 -> Tier 15");
+        assert_eq!(ws14.output_name, "Waystone (Tier 15)");
+        assert!((ws14.profit_ex - 1.5).abs() < 1e-6);
+        assert!(ws14.profitable);
+        assert!(snap.compute_reforge_3to1_ev("Waystone (Tier 16)").is_none());
+
+        // 6. Unknown items / gear return None
+        assert!(snap.compute_reforge_3to1_ev("Divine Orb").is_none());
+        assert!(snap.compute_reforge_3to1_ev("Storm Coil").is_none());
+        assert!(snap.compute_reforge_3to1_ev("").is_none());
+
+        // 7. PoE 2 1.0 categories include Verisium and Forgemarks
+        assert!(POE_NINJA_CATEGORIES.contains(&"Verisium"));
+        assert!(POE_NINJA_CATEGORIES.contains(&"Forgemarks"));
     }
 }

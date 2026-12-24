@@ -482,6 +482,19 @@ impl PriceService {
             item_name.to_string()
         };
 
+        // `<0.1 ms` pure-math 3:1 Reforging Bench EV for stackables/Waystones (zero cost on gear/uniques).
+        let reforge_ev = if !hit.is_unique {
+            snap.compute_reforge_3to1_ev(item_name).or_else(|| {
+                if !item_base.is_empty() && !item_base.eq_ignore_ascii_case(item_name) {
+                    snap.compute_reforge_3to1_ev(item_base)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
         Some(PriceEstimate {
             ok: true,
             loading: false,
@@ -512,6 +525,7 @@ impl PriceService {
             comps: Vec::new(),
             active_filters: Vec::new(),
             options: self.default_query_options(),
+            reforge_ev,
         })
     }
 
@@ -621,6 +635,7 @@ impl PriceService {
             comps: Vec::new(),
             active_filters,
             options,
+            reforge_ev: None,
         }
     }
 
@@ -707,6 +722,7 @@ impl PriceService {
             comps: Vec::new(),
             active_filters,
             options: clean_opts,
+            reforge_ev: None,
         }
     }
 
@@ -752,6 +768,7 @@ impl PriceService {
             comps: Vec::new(),
             active_filters,
             options,
+            reforge_ev: None,
         }
     }
 
@@ -885,6 +902,7 @@ impl PriceService {
                         comps: est.comps,
                         active_filters: live.active_filters,
                         options: opts,
+                        reforge_ev: None,
                     };
                     self.put_live_cache(cache_key, estimate.clone());
                     estimate
@@ -942,6 +960,7 @@ impl PriceService {
                         comps: est.comps,
                         active_filters: live.active_filters,
                         options: opts,
+                        reforge_ev: None,
                     }
                 }
             }
@@ -2288,5 +2307,82 @@ Item Level: 80
             assert!(est.comps.is_empty());
             assert!(est.active_filters.is_empty());
         }
+    }
+
+    #[test]
+    fn try_instant_economy_price_populates_reforge_ev_for_stackables_and_waystones_only() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let league = "__test_reforge_ev_league__";
+        let now_ep = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let mut snap = EconomySnapshot {
+            league: league.to_string(),
+            fetched_epoch: now_ep,
+            divine_ex_rate: 300.0,
+            chaos_ex_rate: 12.0,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        for (name, price, cat) in [
+            ("Diluted Liquid Greed", 2.0, "Delirium"),
+            ("Liquid Paranoia", 8.2, "Delirium"),
+            ("Waystone (Tier 14)", 1.0, "Waystones"),
+            ("Waystone (Tier 15)", 4.5, "Waystones"),
+        ] {
+            snap.exchange_items.insert(
+                name.to_lowercase(),
+                economy::ExchangeItemEntry {
+                    name: name.to_string(),
+                    price_ex: price,
+                    trend_7d_pct: None,
+                    volume: 50.0,
+                    category: cat.to_string(),
+                    image_url: None,
+                },
+            );
+        }
+        snap.uniques.insert(
+            "headhunter".to_string(),
+            vec![economy::UniqueItemEntry {
+                name: "Headhunter".to_string(),
+                base_type: "Heavy Belt".to_string(),
+                price_ex: 12_000.0,
+                trend_7d_pct: None,
+                quantity: 20,
+                image_url: None,
+            }],
+        );
+        {
+            let mut store = svc.economy.lock().unwrap();
+            store.snapshots.insert(league.to_lowercase(), Arc::new(snap));
+        }
+
+        // Stackable Liquid Emotion populates reforge_ev
+        let emo_clip = "Item Class: Stackable Currency\nRarity: Currency\nDiluted Liquid Greed\n--------\nStack Size: 6/10\n";
+        let emo_est = svc
+            .try_instant_economy_price(emo_clip, league)
+            .expect("emotion hit");
+        let ev = emo_est.reforge_ev.as_ref().expect("reforge_ev populated");
+        assert_eq!(ev.output_name, "Liquid Paranoia");
+        assert!(ev.profitable);
+
+        // Rare Waystone resolves via base name and populates Tier 14 -> Tier 15 reforge_ev
+        let ws_clip = "Item Class: Waystones\nRarity: Rare\nBlighted Path\nWaystone (Tier 14)\n";
+        let ws_est = svc
+            .try_instant_economy_price(ws_clip, league)
+            .expect("waystone hit");
+        let ws_ev = ws_est.reforge_ev.as_ref().expect("waystone reforge_ev");
+        assert_eq!(ws_ev.output_name, "Waystone (Tier 15)");
+        assert!(ws_ev.profitable);
+
+        // Unique gear keeps reforge_ev == None
+        let uniq_clip = "Item Class: Belts\nRarity: Unique\nHeadhunter\nHeavy Belt\n";
+        let uniq_est = svc
+            .try_instant_economy_price(uniq_clip, league)
+            .expect("unique hit");
+        assert!(uniq_est.reforge_ev.is_none());
     }
 }

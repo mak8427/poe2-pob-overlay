@@ -1,5 +1,6 @@
 mod affix;
 mod config;
+mod craft;
 mod focus_watch;
 mod game_watch;
 mod guide;
@@ -41,6 +42,7 @@ const MAX_SOCKET_CONNS: usize = 16;
 
 static ACTIVE_SOCKET_CONNS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PRICE_GEN: AtomicU64 = AtomicU64::new(1);
+static CRAFT_REQ_GEN: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SOCKET_IDENTITY: OnceLock<Mutex<Option<(u64, u64)>>> = OnceLock::new();
 static DAEMON_ENGINE: OnceLock<Arc<Mutex<PobEngine>>> = OnceLock::new();
@@ -101,6 +103,10 @@ fn resolve_effective_gsk_renderer(
 
 pub(crate) fn next_price_generation() -> u64 {
     NEXT_PRICE_GEN.fetch_add(1, Ordering::AcqRel).max(1)
+}
+
+pub(crate) fn next_craft_generation() -> u64 {
+    CRAFT_REQ_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 struct SocketConnGuard;
@@ -164,6 +170,12 @@ pub(crate) enum UiEvent {
         threshold_ex: f64,
         hint: String,
         strictness: String,
+    },
+    CraftReportReady {
+        candidate_raw: String,
+        slot: String,
+        generation: u64,
+        report: Box<crate::craft::DeterministicCraftReport>,
     },
     ReloadUiConfig(UiConfig),
     FocusChanged(focus_watch::FocusSnapshot),
@@ -273,6 +285,12 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 hint,
                 strictness,
             } => ui.update_sell_policy(threshold_ex, hint, strictness),
+            UiEvent::CraftReportReady {
+                candidate_raw,
+                slot,
+                generation,
+                report,
+            } => ui.show_craft_report(candidate_raw, slot, generation, *report),
             UiEvent::ReloadUiConfig(cfg) => ui.reload_ui_config(&cfg),
             UiEvent::FocusChanged(snap) => ui.handle_focus_change(snap),
             UiEvent::TogglePin => ui.toggle_pin(),
@@ -1882,12 +1900,163 @@ fn spawn_price_worker(price_svc: Arc<PriceService>) -> PriceDispatcher {
     PriceDispatcher { tx, state }
 }
 
+fn attach_base_craft_hint(
+    res: &mut ComparisonResult,
+    raw: &str,
+    craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
+) {
+    if res.waystone.is_some() || res.price_only {
+        return;
+    }
+    // NEVER block regular Ctrl+C on a locked CraftService: use try_lock() and fall back to
+    // pool=None (which still evaluates curated PoE 2 1.0 iLvl 81/82 & Drop-Tier hints in <0.1 ms).
+    let hint = match craft_svc.try_lock() {
+        Ok(svc) => svc.evaluate_base(raw),
+        Err(_) => crate::craft::evaluate_base_craft_hint_raw(raw, None),
+    };
+    if hint.worth_crafting
+        || !hint.missed_breakpoints.is_empty()
+        || hint.drop_tier_note.is_some()
+    {
+        res.base_craft_hint = Some(hint);
+    }
+}
+
+struct CraftJob {
+    generation: u64,
+    candidate_raw: String,
+    slot: String,
+}
+
+fn spawn_craft_worker(
+    engine: Arc<Mutex<PobEngine>>,
+    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+) -> mpsc::Sender<CraftJob> {
+    let (tx, rx) = mpsc::channel::<CraftJob>();
+    let _ = thread::Builder::new()
+        .name("craft-worker".to_string())
+        .spawn(move || {
+            while let Ok(mut job) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    if newer.generation >= job.generation {
+                        job = newer;
+                    }
+                }
+                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+
+                // 1. Lazily load PoB 2 craft pool once; release PobEngine lock BEFORE JSON parse!
+                let needs_pool = !craft_svc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_pool_loaded();
+                if needs_pool {
+                    let exported = {
+                        let mut eng = lock_engine(&engine);
+                        eng.export_craft_pool_json()
+                    };
+                    match exported {
+                        Ok(val)
+                            if val.get("ok").and_then(|v| v.as_bool()) != Some(false) =>
+                        {
+                            match serde_json::from_value::<crate::craft::CraftPoolExport>(val) {
+                                Ok(export) => {
+                                    craft_svc
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .load_pool_from_export(export);
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "Warning: failed to deserialize export_craft_pool JSON: {e}"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(val) => {
+                            let err = val
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown export_craft_pool error");
+                            eprintln!("Warning: export_craft_pool returned ok=false: {err}");
+                        }
+                        Err(e) => {
+                            eprintln!("Warning: export_craft_pool failed: {e}");
+                        }
+                    }
+                }
+                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+
+                // 2. Build deterministic 1.0 report (pool, essences, Whittling, Fracture, safety).
+                let mut report = craft_svc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .analyze_item(&job.candidate_raw);
+                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+
+                // 3. Exact PoB 2 Leave-One-Mod-Out removal deltas (<= 6 explicit mods).
+                if !job.slot.is_empty()
+                    && !report.item.explicit_mods.is_empty()
+                    && !report.item.unidentified
+                {
+                    let mods: Vec<(usize, String)> = report
+                        .item
+                        .explicit_mods
+                        .iter()
+                        .filter(|m| !m.is_unrevealed_desecrated && !m.line.trim().is_empty())
+                        .take(6)
+                        .map(|m| {
+                            let target_line = if m.is_fractured
+                                && !m.line.to_ascii_lowercase().ends_with("(fractured)")
+                            {
+                                format!("{} (fractured)", m.line)
+                            } else {
+                                m.line.clone()
+                            };
+                            (m.index, target_line)
+                        })
+                        .collect();
+                    if !mods.is_empty() {
+                        let risks = {
+                            let mut eng = lock_engine(&engine);
+                            eng.eval_item_mod_removals(&job.candidate_raw, &job.slot, &mods)
+                        };
+                        match risks {
+                            Ok(deltas) => report.mod_removal_risks = deltas,
+                            Err(e) => {
+                                eprintln!("Warning: eval_item_mod_removals failed: {e}");
+                            }
+                        }
+                    }
+                }
+
+                if CRAFT_REQ_GEN.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+
+                dispatch_ui(UiEvent::CraftReportReady {
+                    candidate_raw: job.candidate_raw,
+                    slot: job.slot,
+                    generation: job.generation,
+                    report: Box::new(report),
+                });
+            }
+        });
+    tx
+}
+
 fn process_clipboard_text(
     raw: &str,
     last_text: &mut String,
     last_time: &mut Option<Instant>,
     engine: &Arc<Mutex<PobEngine>>,
     price_svc: &Arc<PriceService>,
+    craft_svc: &Arc<Mutex<crate::craft::CraftService>>,
     price_dispatcher: &PriceDispatcher,
 ) {
     let is_gear = is_poe_item(raw);
@@ -1921,6 +2090,7 @@ fn process_clipboard_text(
         if let Some(src) = pending_guide {
             spawn_background_guide_fetch(engine.clone(), src, false);
         }
+        attach_base_craft_hint(&mut res, raw, craft_svc);
 
         let mut pending_price_job: Option<(u64, String, String, PriceQueryOptions, u64)> = None;
         if price_cfg.enabled {
@@ -2049,6 +2219,7 @@ fn process_clipboard_text(
 fn spawn_clipboard_watcher(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
     price_dispatcher: PriceDispatcher,
 ) {
     thread::spawn(move || {
@@ -2135,6 +2306,7 @@ fn spawn_clipboard_watcher(
                                             &mut last_time,
                                             &engine,
                                             &price_svc,
+                                            &craft_svc,
                                             &price_dispatcher,
                                         );
                                     } else {
@@ -2182,6 +2354,8 @@ fn spawn_clipboard_watcher(
 fn spawn_ui_action_worker(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+    craft_tx: mpsc::Sender<CraftJob>,
     action_rx: mpsc::Receiver<UiAction>,
     price_dispatcher: PriceDispatcher,
 ) {
@@ -2492,6 +2666,7 @@ fn spawn_ui_action_worker(
                                 };
                                 attach_sell_policy(&mut res, &price_svc, &price_cfg, &league);
                             }
+                            attach_base_craft_hint(&mut res, &candidate_raw, &craft_svc);
                             Some(Box::new(res))
                         } else {
                             None
@@ -2657,6 +2832,19 @@ fn spawn_ui_action_worker(
                         strictness: next_preset,
                     });
                 }
+                UiAction::RequestCraftReport {
+                    candidate_raw,
+                    slot,
+                    generation,
+                } => {
+                    if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation {
+                        let _ = craft_tx.send(CraftJob {
+                            generation,
+                            candidate_raw,
+                            slot,
+                        });
+                    }
+                }
                 UiAction::OpenUrl(url) => {
                     if is_safe_open_url(&url) {
                         if let Ok(mut child) = Command::new("xdg-open")
@@ -2683,6 +2871,7 @@ fn handle_control_connection(
     mut stream: UnixStream,
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
+    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -3041,6 +3230,7 @@ fn handle_control_connection(
                 if let Some(src) = pending_guide {
                     spawn_background_guide_fetch(engine.clone(), src, false);
                 }
+                attach_base_craft_hint(&mut res, item_text, &craft_svc);
                 if price_cfg.enabled {
                     attach_sell_policy(&mut res, &price_svc, &price_cfg, &league);
                     if let Some(est) = price_svc.try_instant_economy_price(item_text, &league) {
@@ -3077,7 +3267,11 @@ fn handle_control_connection(
     let _ = stream.write_all(&out_bytes);
 }
 
-fn spawn_control_socket(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceService>) {
+fn spawn_control_socket(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+    craft_svc: Arc<Mutex<crate::craft::CraftService>>,
+) {
     let sock_path = runtime_sock_path();
     thread::spawn(move || {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
@@ -3121,9 +3315,10 @@ fn spawn_control_socket(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceServi
             }
             let eng = engine.clone();
             let psvc = price_svc.clone();
+            let csvc = craft_svc.clone();
             thread::spawn(move || {
                 let _guard = SocketConnGuard;
-                handle_control_connection(stream, eng, psvc);
+                handle_control_connection(stream, eng, psvc, csvc);
             });
         }
     });
@@ -3444,15 +3639,21 @@ fn main() {
                 }
             }
 
+            let craft_svc = Arc::new(Mutex::new(crate::craft::CraftService::new()));
+            let craft_tx = spawn_craft_worker(engine.clone(), craft_svc.clone());
+
             spawn_config_watcher(engine.clone(), price_svc.clone());
             spawn_clipboard_watcher(
                 engine.clone(),
                 price_svc.clone(),
+                craft_svc.clone(),
                 price_dispatcher.clone(),
             );
             spawn_ui_action_worker(
                 engine.clone(),
                 price_svc.clone(),
+                craft_svc.clone(),
+                craft_tx,
                 action_rx,
                 price_dispatcher.clone(),
             );
@@ -3462,7 +3663,7 @@ fn main() {
                 price_dispatcher,
                 trade_port,
             );
-            spawn_control_socket(engine, price_svc);
+            spawn_control_socket(engine, price_svc, craft_svc);
             // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
             trim_process_heap();
         });

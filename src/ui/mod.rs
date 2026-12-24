@@ -1,4 +1,5 @@
 mod assets;
+mod craft_tab;
 pub(crate) mod format;
 mod scaling;
 mod tabs;
@@ -28,23 +29,28 @@ use crate::ui::scaling::{
     resolved_window_top_left, scale_from_resize_drag, scale_px, scaled_card_width,
     scaled_scroll_max_height,
 };
+use crate::ui::craft_tab::{
+    CraftUiState, build_craft_body, compute_expanded_card_width,
+    compute_expanded_scroll_max_height,
+};
 use crate::ui::tabs::{
-    GuideUiState, PriceDraft, build_breakdown_body, build_full_pob_body, build_guide_body,
-    build_hero_kpis, build_meta_demand_strip, build_price_body, build_price_kpis,
-    build_summary_body, build_waystone_body, build_waystone_kpis, format_preset_display_name,
-    should_show_meta_demand,
+    GuideUiState, PriceDraft, build_base_hint_strip, build_breakdown_body, build_full_pob_body,
+    build_guide_body, build_hero_kpis, build_meta_demand_strip, build_price_body,
+    build_price_kpis, build_summary_body, build_waystone_body, build_waystone_kpis,
+    format_preset_display_name, should_show_base_craft_hint, should_show_meta_demand,
 };
 use crate::ui::theme::{build_css_scaled, is_poe2_theme};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    RichTooltip, explain_control, explain_footer, explain_item_plate, explain_price_pill,
-    explain_prop_chip, explain_slot_badge, explain_subtitle, explain_verdict, explain_verdict_hint,
+    RichTooltip, explain_control, explain_craft_tab_button, explain_footer, explain_item_plate,
+    explain_price_pill, explain_prop_chip, explain_slot_badge, explain_subtitle, explain_verdict,
+    explain_verdict_hint,
 };
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, EventControllerKey,
     EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, FlowBox,
     GestureClick, GestureDrag, Image, Label, Orientation, Overlay, Picture, PolicyType,
     ScrolledWindow, SelectionMode, Widget,
@@ -99,6 +105,11 @@ pub enum UiAction {
         generation: u64,
     },
     CycleSellStrictness,
+    RequestCraftReport {
+        candidate_raw: String,
+        slot: String,
+        generation: u64,
+    },
     OpenUrl(String),
 }
 
@@ -150,12 +161,13 @@ fn ornate_divider(scale: f64) -> (Widget, Option<Picture>) {
     }
 }
 const DECISIONS: [&str; 5] = ["d-massive", "d-good", "d-analyze", "d-bad", "d-unusable"];
-const ALL_TABS: [ActiveTab; 5] = [
+const ALL_TABS: [ActiveTab; 6] = [
     ActiveTab::Summary,
     ActiveTab::Breakdown,
     ActiveTab::FullPob,
     ActiveTab::Guide,
     ActiveTab::Price,
+    ActiveTab::Craft,
 ];
 
 fn corner_asset_names(poe2: bool) -> [&'static str; 4] {
@@ -183,6 +195,7 @@ fn tab_index(tab: ActiveTab) -> usize {
         ActiveTab::FullPob => 2,
         ActiveTab::Guide => 3,
         ActiveTab::Price => 4,
+        ActiveTab::Craft => 5,
     }
 }
 
@@ -198,6 +211,29 @@ pub(crate) enum ActiveTab {
     Guide,
     /// Market price estimate, distribution histogram, mod filters & comps
     Price,
+    /// Deterministic PoE 2 1.0 Craft Inspector & Expandable Craft Bench
+    Craft,
+}
+
+fn error_has_craft_tab(res: &ComparisonResult) -> bool {
+    !res.price_only
+        && res.waystone.is_none()
+        && !res.candidate_raw.is_empty()
+        && !res.item_header.item_class.trim().is_empty()
+}
+
+fn effective_card_width(
+    cfg: &UiConfig,
+    eff_scale: f64,
+    mon: MonitorMetrics,
+    craft_expanded: bool,
+) -> i32 {
+    let compact_w = scaled_card_width(cfg, eff_scale, mon);
+    if craft_expanded {
+        compute_expanded_card_width(compact_w, mon)
+    } else {
+        compact_w
+    }
 }
 
 /// Resolves the active `gdk::Monitor` and its logical pixel dimensions (`MonitorMetrics`)
@@ -260,6 +296,7 @@ fn resolve_active_monitor(
     (chosen, metrics)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_window_layout(
     win: &ApplicationWindow,
     card: &GtkBox,
@@ -268,13 +305,25 @@ fn apply_window_layout(
     mon: MonitorMetrics,
     explicit_monitor: Option<&gdk::Monitor>,
     hud_origin: &Cell<(i32, i32)>,
+    craft_expanded: bool,
 ) {
-    let target_w = scaled_card_width(cfg, eff_scale, mon);
+    let target_w = effective_card_width(cfg, eff_scale, mon, craft_expanded);
     card.set_size_request(target_w, -1);
+    win.set_default_size(-1, -1);
+    win.queue_resize();
 
     let est_h = {
         let h = win.height();
-        if h > 0 { h } else { 320 }
+        let base_h = if h > 0 { h } else { 320 };
+        if craft_expanded {
+            let exp_scroll = compute_expanded_scroll_max_height(
+                scaling::scaled_scroll_max_height(380, eff_scale, mon),
+                mon,
+            );
+            base_h.max(exp_scroll + scaling::scale_px(210, eff_scale, 160))
+        } else {
+            base_h
+        }
     };
     let (resolved_x, resolved_y) = resolved_window_top_left(cfg, target_w, est_h, mon);
     hud_origin.set((resolved_x, resolved_y));
@@ -294,30 +343,40 @@ fn apply_window_layout(
         win.set_margin(Edge::Left, resolved_x);
         win.set_margin(Edge::Top, resolved_y);
     } else {
+        let eff_margin_x = if craft_expanded && mon.width > 0 {
+            cfg.margin_x.min((mon.width - target_w).max(0))
+        } else {
+            cfg.margin_x
+        };
+        let eff_margin_y = if craft_expanded && mon.height > 0 {
+            cfg.margin_y.min((mon.height - est_h).max(0))
+        } else {
+            cfg.margin_y
+        };
         match cfg.anchor.as_str() {
             "top-left" => {
                 win.set_anchor(Edge::Top, true);
                 win.set_anchor(Edge::Left, true);
-                win.set_margin(Edge::Top, cfg.margin_y);
-                win.set_margin(Edge::Left, cfg.margin_x);
+                win.set_margin(Edge::Top, eff_margin_y);
+                win.set_margin(Edge::Left, eff_margin_x);
             }
             "bottom-left" => {
                 win.set_anchor(Edge::Bottom, true);
                 win.set_anchor(Edge::Left, true);
-                win.set_margin(Edge::Bottom, cfg.margin_y);
-                win.set_margin(Edge::Left, cfg.margin_x);
+                win.set_margin(Edge::Bottom, eff_margin_y);
+                win.set_margin(Edge::Left, eff_margin_x);
             }
             "bottom-right" => {
                 win.set_anchor(Edge::Bottom, true);
                 win.set_anchor(Edge::Right, true);
-                win.set_margin(Edge::Bottom, cfg.margin_y);
-                win.set_margin(Edge::Right, cfg.margin_x);
+                win.set_margin(Edge::Bottom, eff_margin_y);
+                win.set_margin(Edge::Right, eff_margin_x);
             }
             _ => {
                 win.set_anchor(Edge::Top, true);
                 win.set_anchor(Edge::Right, true);
-                win.set_margin(Edge::Top, cfg.margin_y);
-                win.set_margin(Edge::Right, cfg.margin_x);
+                win.set_margin(Edge::Top, eff_margin_y);
+                win.set_margin(Edge::Right, eff_margin_x);
             }
         }
     }
@@ -382,13 +441,13 @@ struct UiState {
     corner_is_poe2: bool,
     kpi_box: GtkBox,
     nav_row: GtkBox,
-    nav_tab_btns: [Button; 5],
+    nav_tab_btns: [Button; 6],
     nav_price_icon: Image,
     nav_spacer: GtkBox,
     nav_equip_btn: Button,
     body_box: GtkBox,
-    tab_panels: [Option<GtkBox>; 5],
-    tab_has_entries: [bool; 5],
+    tab_panels: [Option<GtkBox>; 6],
+    tab_has_entries: [bool; 6],
     chrome_rendered: bool,
     footer_lbl: Label,
     scale_badge: Button,
@@ -421,8 +480,24 @@ struct UiState {
     hidden_by_focus_loss: bool,
     price_draft: Rc<RefCell<Option<(String, PriceDraft)>>>,
     guide_state: Rc<RefCell<GuideUiState>>,
+    craft_state: Rc<RefCell<CraftUiState>>,
     price_generations: HashMap<String, u64>,
     action_tx: mpsc::Sender<UiAction>,
+}
+
+impl UiState {
+    fn is_craft_expanded(&self) -> bool {
+        self.active_tab == ActiveTab::Craft && self.craft_state.borrow().expanded
+    }
+
+    fn active_slot_name(&self) -> String {
+        self.current_result
+            .as_ref()
+            .filter(|r| r.ok && !r.slots.is_empty() && !r.price_only && r.waystone.is_none())
+            .and_then(|r| r.slots.get(self.selected_slot.min(r.slots.len() - 1)))
+            .map(|s| s.slot.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone)]
@@ -488,6 +563,7 @@ impl OverlayUi {
             mon_metrics,
             explicit_mon.as_ref(),
             &hud_origin,
+            false,
         );
 
         // 1. Verdict band: [⋮⋮] [VERDICT  hint] ... [‹ 1/3 ›] [Slot] [⚔ VS] [◧] [pin] [⟳ Sync] [⊟] [×]
@@ -728,12 +804,14 @@ impl OverlayUi {
             .and_downcast::<Image>()
             .expect("icon_label image");
         nav_price_btn.set_child(Some(&price_tab_row));
+        let nav_craft_btn = Button::with_label("⚒ Craft");
         let nav_tab_btns = [
             nav_summary_btn,
             nav_breakdown_btn,
             nav_full_pob_btn,
             nav_guide_btn,
             nav_price_btn,
+            nav_craft_btn,
         ];
         for b in &nav_tab_btns {
             b.add_css_class("tab-btn");
@@ -743,6 +821,7 @@ impl OverlayUi {
         tips.attach(&nav_tab_btns[2], explain_control("tab_full_pob", None));
         tips.attach(&nav_tab_btns[3], explain_control("tab_guide", None));
         tips.attach(&nav_tab_btns[4], explain_control("tab_price", None));
+        tips.attach(&nav_tab_btns[5], explain_craft_tab_button());
 
         let nav_spacer = GtkBox::new(Orientation::Horizontal, 0);
         nav_spacer.set_hexpand(true);
@@ -877,8 +956,8 @@ impl OverlayUi {
                 nav_spacer,
                 nav_equip_btn: nav_equip_btn.clone(),
                 body_box,
-                tab_panels: [None, None, None, None, None],
-                tab_has_entries: [false; 5],
+                tab_panels: [None, None, None, None, None, None],
+                tab_has_entries: [false; 6],
                 chrome_rendered: false,
                 footer_lbl: footer_lbl.clone(),
                 scale_badge: scale_badge.clone(),
@@ -911,6 +990,7 @@ impl OverlayUi {
                 hidden_by_focus_loss: false,
                 price_draft: Rc::new(RefCell::new(None)),
                 guide_state: Rc::new(RefCell::new(GuideUiState::default())),
+                craft_state: Rc::new(RefCell::new(CraftUiState::default())),
                 price_generations: HashMap::new(),
                 action_tx,
             })),
@@ -1217,7 +1297,12 @@ impl OverlayUi {
                             if ww > 0 {
                                 ww
                             } else {
-                                scaled_card_width(&st.ui_cfg, st.eff_scale, st.mon_metrics)
+                                effective_card_width(
+                                    &st.ui_cfg,
+                                    st.eff_scale,
+                                    st.mon_metrics,
+                                    st.is_craft_expanded(),
+                                )
                             }
                         };
                         let h = {
@@ -1371,18 +1456,16 @@ impl OverlayUi {
                         st.resizing = true;
                         ss.set(st.ui_cfg.scale);
                         la.set(st.ui_cfg.scale);
-                        sw.set(st.card.width().max(scaled_card_width(
+                        let cur_eff_w = effective_card_width(
                             &st.ui_cfg,
                             st.eff_scale,
                             st.mon_metrics,
-                        )));
+                            st.is_craft_expanded(),
+                        );
+                        sw.set(st.card.width().max(cur_eff_w));
                         let cur_w = {
                             let w = st.win.width();
-                            if w > 0 {
-                                w
-                            } else {
-                                scaled_card_width(&st.ui_cfg, st.eff_scale, st.mon_metrics)
-                            }
+                            if w > 0 { w } else { cur_eff_w }
                         };
                         let cur_h = {
                             let h = st.win.height();
@@ -1432,7 +1515,12 @@ impl OverlayUi {
                             if w > 0 {
                                 w
                             } else {
-                                scaled_card_width(&st.ui_cfg, st.eff_scale, st.mon_metrics)
+                                effective_card_width(
+                                    &st.ui_cfg,
+                                    st.eff_scale,
+                                    st.mon_metrics,
+                                    st.is_craft_expanded(),
+                                )
                             }
                         };
                         let live_h = {
@@ -1732,15 +1820,26 @@ impl OverlayUi {
         for (tab_id, btn) in ALL_TABS.into_iter().zip(nav_tab_btns.iter()) {
             let ui_c = ui.clone();
             btn.connect_clicked(move |_| {
-                let changed = {
+                let (changed, collapsed_width, entered_craft) = {
                     let mut s = ui_c.state.borrow_mut();
                     if s.active_tab == tab_id {
-                        false
+                        (false, false, false)
                     } else {
+                        let collapsed = if tab_id != ActiveTab::Craft {
+                            Self::collapse_craft_expand_in_state(&mut s)
+                        } else {
+                            false
+                        };
                         s.active_tab = tab_id;
-                        true
+                        (true, collapsed, tab_id == ActiveTab::Craft)
                     }
                 };
+                if collapsed_width {
+                    ui_c.refresh_window_width_only();
+                }
+                if entered_craft {
+                    ui_c.ensure_craft_report_requested();
+                }
                 if changed {
                     ui_c.render_body_only();
                     ui_c.reset_hide_timer();
@@ -1814,6 +1913,20 @@ impl OverlayUi {
         }
         win.add_controller(motion);
 
+        // Escape collapses the in-place expanded Craft Bench back to compact 510px mode.
+        {
+            let key_ctrl = EventControllerKey::new();
+            key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let ui_k = ui.clone();
+            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape && ui_k.collapse_craft_if_expanded() {
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            win.add_controller(key_ctrl);
+        }
+
         ui
     }
 
@@ -1839,7 +1952,13 @@ impl OverlayUi {
             let Ok(st) = self.state.try_borrow() else {
                 return;
             };
-            if gtk4_layer_shell::is_supported() && st.win.is_layer_window() && st.win.is_visible()
+            if gtk4_layer_shell::is_supported()
+                && st.win.is_layer_window()
+                && should_use_on_demand_keyboard(
+                    st.win.is_visible(),
+                    st.hovered,
+                    st.has_editable_entries,
+                )
             {
                 Some(st.win.clone())
             } else {
@@ -1851,8 +1970,192 @@ impl OverlayUi {
         }
     }
 
+    fn collapse_craft_expand_in_state(st: &mut UiState) -> bool {
+        let was_expanded = {
+            let mut cs = st.craft_state.borrow_mut();
+            if cs.expanded {
+                cs.expanded = false;
+                true
+            } else {
+                false
+            }
+        };
+        if was_expanded {
+            Self::invalidate_tab_panel(st, 5);
+        }
+        was_expanded
+    }
+
+    fn refresh_window_width_only(&self) {
+        let (win, card, cfg, eff_scale, mon, explicit_mon, hud_origin, craft_expanded) = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            let (explicit_mon, _) = resolve_active_monitor(&st.win, &st.ui_cfg);
+            (
+                st.win.clone(),
+                st.card.clone(),
+                st.ui_cfg.clone(),
+                st.eff_scale,
+                st.mon_metrics,
+                explicit_mon,
+                Rc::clone(&st.hud_origin),
+                st.is_craft_expanded(),
+            )
+        };
+        apply_window_layout(
+            &win,
+            &card,
+            &cfg,
+            eff_scale,
+            mon,
+            explicit_mon.as_ref(),
+            &hud_origin,
+            craft_expanded,
+        );
+    }
+
+    pub(crate) fn toggle_craft_expand(&self) {
+        let (now_expanded, has_current) = {
+            let mut st = self.state.borrow_mut();
+            if !st.win.is_visible() || st.active_tab != ActiveTab::Craft {
+                return;
+            }
+            let next = {
+                let mut cs = st.craft_state.borrow_mut();
+                cs.expanded = !cs.expanded;
+                cs.expanded
+            };
+            if next {
+                st.pinned = true;
+                st.pin_btn.add_css_class("active");
+                if let Some(id) = st.hide_timer.take() {
+                    id.remove();
+                }
+            }
+            Self::invalidate_tab_panel(&mut st, 5);
+            (next, st.current_result.is_some())
+        };
+        self.refresh_window_width_only();
+        if has_current {
+            self.render_body_only();
+        }
+        if !now_expanded {
+            self.reset_hide_timer();
+        }
+    }
+
+    pub(crate) fn collapse_craft_if_expanded(&self) -> bool {
+        let (collapsed, has_current) = {
+            let mut st = self.state.borrow_mut();
+            let c = Self::collapse_craft_expand_in_state(&mut st);
+            (c, st.current_result.is_some())
+        };
+        if collapsed {
+            self.refresh_window_width_only();
+            if has_current {
+                self.render_body_only();
+            }
+            self.reset_hide_timer();
+        }
+        collapsed
+    }
+
+    pub(crate) fn rerender_craft_panel(&self) {
+        let has_current = {
+            let mut st = self.state.borrow_mut();
+            Self::invalidate_tab_panel(&mut st, 5);
+            st.current_result.is_some()
+        };
+        if has_current {
+            self.render_body_only();
+            self.reset_hide_timer();
+        }
+    }
+
+    fn ensure_craft_report_requested(&self) {
+        let req = {
+            let st = self.state.borrow();
+            if st.active_tab != ActiveTab::Craft {
+                return;
+            }
+            let Some(res) = st.current_result.as_ref() else {
+                return;
+            };
+            if res.price_only || res.waystone.is_some() || res.candidate_raw.is_empty() {
+                return;
+            }
+            let slot = st.active_slot_name();
+            let mut cs = st.craft_state.borrow_mut();
+            if cs.report_for(&res.candidate_raw, &slot).is_some()
+                || cs.is_loading_for(&res.candidate_raw, &slot)
+            {
+                None
+            } else {
+                let generation = crate::next_craft_generation();
+                cs.requested_generation = generation;
+                cs.loading_raw = Some(res.candidate_raw.clone());
+                cs.loading_slot = Some(slot.clone());
+                Some((
+                    st.action_tx.clone(),
+                    res.candidate_raw.clone(),
+                    slot,
+                    generation,
+                ))
+            }
+        };
+        if let Some((tx, candidate_raw, slot, generation)) = req {
+            let _ = tx.send(UiAction::RequestCraftReport {
+                candidate_raw,
+                slot,
+                generation,
+            });
+        }
+    }
+
+    pub fn show_craft_report(
+        &self,
+        candidate_raw: String,
+        slot: String,
+        generation: u64,
+        report: crate::craft::DeterministicCraftReport,
+    ) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let matches_current = st
+                .current_result
+                .as_ref()
+                .is_some_and(|r| !candidate_raw.is_empty() && r.candidate_raw == candidate_raw);
+            let active_slot = st.active_slot_name();
+            let mut cs = st.craft_state.borrow_mut();
+            if generation != cs.requested_generation {
+                // Stale pre-switch / pre-Sync / pre-Equip reply — silently drop!
+                false
+            } else {
+                if cs.loading_raw.as_deref() == Some(candidate_raw.as_str())
+                    && cs.loading_slot.as_deref().unwrap_or("") == slot
+                {
+                    cs.loading_raw = None;
+                    cs.loading_slot = None;
+                }
+                if !matches_current || active_slot != slot {
+                    false
+                } else {
+                    cs.report = Some((candidate_raw, Rc::new(report)));
+                    cs.report_slot = Some(slot);
+                    drop(cs);
+                    Self::invalidate_tab_panel(&mut st, 5);
+                    st.active_tab == ActiveTab::Craft
+                }
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
+        }
+    }
+
     pub fn hide(&self) {
-        let (win, tips, drag_grip, resize_grip) = {
+        let (win, tips, drag_grip, resize_grip, collapsed) = {
             let mut st = self.state.borrow_mut();
             if let Some(id) = st.hide_timer.take() {
                 id.remove();
@@ -1864,6 +2167,7 @@ impl OverlayUi {
             st.dragging = false;
             st.resizing = false;
             st.hidden_by_focus_loss = false;
+            let collapsed = Self::collapse_craft_expand_in_state(&mut st);
             Self::clear_tab_panels(&mut st);
             st.chrome_rendered = false;
             (
@@ -1871,8 +2175,12 @@ impl OverlayUi {
                 st.tips.clone(),
                 st.drag_grip.clone(),
                 st.resize_grip.clone(),
+                collapsed,
             )
         };
+        if collapsed {
+            self.refresh_window_width_only();
+        }
         drag_grip.remove_css_class("dragging");
         resize_grip.remove_css_class("resizing");
         tips.set_suppressed(false);
@@ -1916,6 +2224,7 @@ impl OverlayUi {
             has_res: bool,
             layout_scale_changed: bool,
             resizing: bool,
+            craft_expanded: bool,
         }
         let snap = {
             let mut st = self.state.borrow_mut();
@@ -1958,6 +2267,7 @@ impl OverlayUi {
                 has_res: st.current_result.is_some(),
                 layout_scale_changed,
                 resizing: st.resizing,
+                craft_expanded: st.is_craft_expanded(),
             }
         };
         let eff_scale = snap.eff_scale;
@@ -2015,6 +2325,7 @@ impl OverlayUi {
             snap.mon,
             snap.explicit_mon.as_ref(),
             &snap.hud_origin,
+            snap.craft_expanded,
         );
         snap.tips.update_context(&snap.cfg, eff_scale, snap.mon);
         if (rerender || (snap.layout_scale_changed && !snap.resizing)) && snap.has_res {
@@ -2116,6 +2427,7 @@ impl OverlayUi {
                             }
                             st.hovered = false;
                             st.hidden_by_focus_loss = st.pinned;
+                            let _ = Self::collapse_craft_expand_in_state(&mut st);
                             Action::Hide {
                                 win: st.win.clone(),
                                 tips: st.tips.clone(),
@@ -2128,6 +2440,7 @@ impl OverlayUi {
                         st.hovered = false;
                         // Restore automatically when returning to PoE 2 ONLY if the user pinned the HUD.
                         st.hidden_by_focus_loss = st.pinned;
+                        let _ = Self::collapse_craft_expand_in_state(&mut st);
                         Action::Hide {
                             win: st.win.clone(),
                             tips: st.tips.clone(),
@@ -2186,6 +2499,7 @@ impl OverlayUi {
                                     }
                                     st.hovered = false;
                                     st.hidden_by_focus_loss = st.pinned;
+                                    let _ = Self::collapse_craft_expand_in_state(&mut st);
                                     Some((st.win.clone(), st.tips.clone()))
                                 } else {
                                     None
@@ -2193,6 +2507,7 @@ impl OverlayUi {
                             }
                         };
                         if let Some((win, tips)) = to_hide {
+                            ui_c.refresh_window_width_only();
                             tips.hide_all();
                             if gtk4_layer_shell::is_supported() && win.is_layer_window() {
                                 win.set_keyboard_mode(KeyboardMode::None);
@@ -2209,6 +2524,7 @@ impl OverlayUi {
                 }
             }
             Action::Hide { win, tips } => {
+                self.refresh_window_width_only();
                 tips.hide_all();
                 if gtk4_layer_shell::is_supported() && win.is_layer_window() {
                     win.set_keyboard_mode(KeyboardMode::None);
@@ -2217,6 +2533,12 @@ impl OverlayUi {
                 crate::trim_process_heap();
             }
             Action::Restore { win } => {
+                let need_rebuild = self.state.try_borrow().is_ok_and(|st| {
+                    st.active_tab == ActiveTab::Craft && st.tab_panels[5].is_none()
+                });
+                if need_rebuild {
+                    self.render_body_only();
+                }
                 if win.is_layer_window() {
                     win.present();
                 } else {
@@ -2377,12 +2699,12 @@ impl OverlayUi {
     }
 
     pub fn step_tab(&self, delta: i32) {
-        let should_rerender = {
+        let (should_rerender, collapsed_width, entered_craft) = {
             let mut st = self.state.borrow_mut();
             if !st.win.is_visible() {
                 return;
             }
-            let Some((is_price_only, is_waystone, is_error, has_price)) = st
+            let Some((is_price_only, is_waystone, is_error, has_price, has_err_craft)) = st
                 .current_result
                 .as_ref()
                 .map(|r| {
@@ -2391,30 +2713,62 @@ impl OverlayUi {
                         r.waystone.is_some(),
                         !r.ok || r.slots.is_empty(),
                         r.price.is_some(),
+                        error_has_craft_tab(r),
                     )
                 })
             else {
                 return;
             };
-            if is_price_only || ((is_waystone || is_error) && !has_price) {
-                false
-            } else if is_waystone || is_error {
-                st.active_tab = if st.active_tab == ActiveTab::Price {
+            let prev_tab = st.active_tab;
+            let next_tab = if is_price_only {
+                prev_tab
+            } else if is_waystone {
+                if !has_price {
+                    prev_tab
+                } else if prev_tab == ActiveTab::Price {
                     ActiveTab::Summary
                 } else {
                     ActiveTab::Price
-                };
-                true
+                }
+            } else if is_error {
+                let mut err_tabs = vec![ActiveTab::Summary];
+                if has_price {
+                    err_tabs.push(ActiveTab::Price);
+                }
+                if has_err_craft {
+                    err_tabs.push(ActiveTab::Craft);
+                }
+                if err_tabs.len() <= 1 {
+                    prev_tab
+                } else {
+                    let cur = err_tabs.iter().position(|&t| t == prev_tab).unwrap_or(0) as i32;
+                    err_tabs[(cur + delta).rem_euclid(err_tabs.len() as i32) as usize]
+                }
             } else {
                 let cur = ALL_TABS
                     .iter()
-                    .position(|&t| t == st.active_tab)
+                    .position(|&t| t == prev_tab)
                     .unwrap_or(0) as i32;
-                let next = (cur + delta).rem_euclid(ALL_TABS.len() as i32) as usize;
-                st.active_tab = ALL_TABS[next];
-                true
+                ALL_TABS[(cur + delta).rem_euclid(ALL_TABS.len() as i32) as usize]
+            };
+            if next_tab == prev_tab {
+                (false, false, false)
+            } else {
+                let collapsed = if next_tab != ActiveTab::Craft {
+                    Self::collapse_craft_expand_in_state(&mut st)
+                } else {
+                    false
+                };
+                st.active_tab = next_tab;
+                (true, collapsed, next_tab == ActiveTab::Craft)
             }
         };
+        if collapsed_width {
+            self.refresh_window_width_only();
+        }
+        if entered_craft {
+            self.ensure_craft_report_requested();
+        }
         if should_rerender {
             self.render_body_only();
             self.reset_hide_timer();
@@ -2422,10 +2776,10 @@ impl OverlayUi {
     }
 
     pub fn step_history(&self, delta: isize) {
-        let changed = {
+        let (changed, collapsed_width, on_craft) = {
             let mut st = self.state.borrow_mut();
             if !st.win.is_visible() || st.history.len() <= 1 {
-                false
+                (false, false, false)
             } else {
                 let target = (st.history_index as isize + delta)
                     .clamp(0, (st.history.len() - 1) as isize) as usize;
@@ -2441,19 +2795,41 @@ impl OverlayUi {
                             ActiveTab::Summary
                         };
                     }
+                    if st.active_tab == ActiveTab::Craft
+                        && (rc.price_only
+                            || rc.waystone.is_some()
+                            || ((!rc.ok || rc.slots.is_empty()) && !error_has_craft_tab(&rc)))
+                    {
+                        st.active_tab = if rc.price_only {
+                            ActiveTab::Price
+                        } else {
+                            ActiveTab::Summary
+                        };
+                    }
+                    let collapsed = if st.active_tab != ActiveTab::Craft {
+                        Self::collapse_craft_expand_in_state(&mut st)
+                    } else {
+                        false
+                    };
                     *st.price_draft.borrow_mut() = None;
                     st.history_index = target;
                     st.selected_slot = rc.best_slot_index;
                     st.current_result = Some(rc);
                     st.equipped_slot = None;
                     st.status_override = None;
-                    true
+                    (true, collapsed, st.active_tab == ActiveTab::Craft)
                 } else {
-                    false
+                    (false, false, false)
                 }
             }
         };
+        if collapsed_width {
+            self.refresh_window_width_only();
+        }
         if changed {
+            if on_craft {
+                self.ensure_craft_report_requested();
+            }
             self.render_selected();
             self.reset_hide_timer();
         }
@@ -2627,16 +3003,20 @@ impl OverlayUi {
     }
 
     pub(crate) fn open_price_tab_pinned(&self) {
-        let should_rerender = {
+        let (should_rerender, collapsed) = {
             let mut st = self.state.borrow_mut();
             st.pinned = true;
             st.pin_btn.add_css_class("active");
             if let Some(id) = st.hide_timer.take() {
                 id.remove();
             }
+            let collapsed = Self::collapse_craft_expand_in_state(&mut st);
             st.active_tab = ActiveTab::Price;
-            st.current_result.is_some()
+            (st.current_result.is_some(), collapsed)
         };
+        if collapsed {
+            self.refresh_window_width_only();
+        }
         if should_rerender {
             self.render_body_only();
         }
@@ -2911,13 +3291,15 @@ impl OverlayUi {
         guide_progress: Option<GuideProgress>,
         archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
     ) {
-        let should_rerender = {
+        let (should_rerender, request_craft) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
             st.syncing = false;
             st.sync_lbl.set_text("Sync");
             st.sync_btn.set_sensitive(true);
             let cleared_baseline = if ok {
+                st.craft_state.borrow_mut().invalidate_report();
+                Self::invalidate_tab_panel(st, 5);
                 Self::clear_baseline_a(st)
             } else {
                 false
@@ -2947,16 +3329,21 @@ impl OverlayUi {
             };
             let arch_triggers_rerender =
                 arch_primary_toggled || (arch_changed && st.active_tab == ActiveTab::Guide);
+            let on_craft = ok && st.active_tab == ActiveTab::Craft;
             let will_rerender = st.current_result.is_some()
                 && (st.active_tab == ActiveTab::Guide
+                    || on_craft
                     || guide_changed
                     || arch_triggers_rerender
                     || cleared_baseline);
             if arch_changed && !will_rerender {
                 Self::invalidate_tab_panel(st, 3);
             }
-            will_rerender
+            (will_rerender, on_craft && st.current_result.is_some())
         };
+        if request_craft {
+            self.ensure_craft_report_requested();
+        }
         if should_rerender {
             self.render_selected();
         }
@@ -2970,12 +3357,14 @@ impl OverlayUi {
         slot: &str,
         archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
     ) {
-        {
+        let request_craft = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
             st.in_flight_equips = st.in_flight_equips.saturating_sub(1);
             st.status_override = Some((msg.to_string(), !ok));
             if ok {
+                st.craft_state.borrow_mut().invalidate_report();
+                Self::invalidate_tab_panel(st, 5);
                 Self::clear_baseline_a(st);
                 let _ = apply_archetype_update_to_history(
                     &mut st.history,
@@ -2991,6 +3380,10 @@ impl OverlayUi {
             if ok && matches_current {
                 st.equipped_slot = Some(slot.to_string());
             }
+            ok && st.active_tab == ActiveTab::Craft && st.current_result.is_some()
+        };
+        if request_craft {
+            self.ensure_craft_report_requested();
         }
         self.render_selected();
     }
@@ -3059,6 +3452,9 @@ impl OverlayUi {
                     }
                     if new_res.sell_strictness.is_none() {
                         new_res.sell_strictness = cur.sell_strictness.clone();
+                    }
+                    if new_res.base_craft_hint.is_none() {
+                        new_res.base_craft_hint = cur.base_craft_hint.clone();
                     }
                 }
                 let rc = Rc::new(new_res);
@@ -3160,6 +3556,9 @@ impl OverlayUi {
                     if new_res.sell_strictness.is_none() {
                         new_res.sell_strictness = cur.sell_strictness.clone();
                     }
+                    if new_res.base_craft_hint.is_none() {
+                        new_res.base_craft_hint = cur.base_craft_hint.clone();
+                    }
                 }
                 let rc = Rc::new(new_res);
                 if let Some(slot_h) = st.history.get_mut(h_idx)
@@ -3216,6 +3615,9 @@ impl OverlayUi {
                     if refreshed.sell_strictness.is_none() {
                         refreshed.sell_strictness = cur.sell_strictness.clone();
                     }
+                    if refreshed.base_craft_hint.is_none() {
+                        refreshed.base_craft_hint = cur.base_craft_hint.clone();
+                    }
                 }
                 let rc = Rc::new(refreshed);
                 let h_idx = st.history_index;
@@ -3271,14 +3673,18 @@ impl OverlayUi {
                         && !st2.tips.is_any_hovered()
                     {
                         st2.hovered = false;
+                        let collapsed = Self::collapse_craft_expand_in_state(&mut st2);
                         Self::clear_tab_panels(&mut st2);
                         st2.chrome_rendered = false;
-                        Some((st2.win.clone(), st2.tips.clone()))
+                        Some((st2.win.clone(), st2.tips.clone(), collapsed))
                     } else {
                         None
                     }
                 };
-                if let Some((win, tips)) = to_hide {
+                if let Some((win, tips, collapsed)) = to_hide {
+                    if collapsed {
+                        ui_c.refresh_window_width_only();
+                    }
                     tips.hide_all();
                     if gtk4_layer_shell::is_supported() && win.is_layer_window() {
                         win.set_keyboard_mode(KeyboardMode::None);
@@ -3311,6 +3717,17 @@ impl OverlayUi {
             }
             st.hidden_by_focus_loss = false;
             let rc = Rc::new(res);
+            let build_changed = rc.reloaded_build
+                || st.current_result.as_ref().is_some_and(|prev| {
+                    !rc.price_only
+                        && !rc.build_file.is_empty()
+                        && !prev.build_file.is_empty()
+                        && rc.build_file != prev.build_file
+                });
+            if build_changed {
+                st.craft_state.borrow_mut().invalidate_report();
+                Self::invalidate_tab_panel(st, 5);
+            }
             // Clear stale Baseline A whenever the build reloaded or switched to another build file.
             let clear_vs = st.baseline_a.as_ref().is_some_and(|(a_res, _)| {
                 rc.reloaded_build
@@ -3384,19 +3801,38 @@ impl OverlayUi {
                     g.draft_text = gp.source_url.clone();
                 }
             }
-            // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price
+            // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price/Craft
             // can Ctrl+C multiple items without getting bounced back to Summary.
-            if !st.pinned {
+            if !st.pinned
+                || (st.active_tab == ActiveTab::Craft
+                    && (rc.price_only
+                        || rc.waystone.is_some()
+                        || ((!rc.ok || rc.slots.is_empty()) && !error_has_craft_tab(&rc))))
+            {
                 st.active_tab = if rc.price_only {
                     ActiveTab::Price
                 } else {
                     ActiveTab::Summary
                 };
             }
+            let collapsed = if st.active_tab != ActiveTab::Craft {
+                Self::collapse_craft_expand_in_state(st)
+            } else {
+                false
+            };
+            let on_craft = st.active_tab == ActiveTab::Craft;
             st.current_result = Some(rc);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            st.win.clone()
+            (st.win.clone(), collapsed, on_craft)
         };
+        let (win, collapsed, on_craft) = win;
+        if collapsed {
+            self.refresh_window_width_only();
+        }
+        // NEVER request craft report on regular Ctrl+C unless ActiveTab::Craft is already open!
+        if on_craft {
+            self.ensure_craft_report_requested();
+        }
         // `render_selected()` calls `tips.hide_all()` once before rebuilding chrome/body.
         self.render_selected();
         if win.is_layer_window() {
@@ -3525,12 +3961,7 @@ impl OverlayUi {
         }
     }
 
-    fn set_nav_active_classes(st: &UiState, active_tab: ActiveTab, two_tab_mode: bool) {
-        let active_idx = if two_tab_mode {
-            if active_tab == ActiveTab::Price { 4 } else { 0 }
-        } else {
-            tab_index(active_tab)
-        };
+    fn set_nav_active_idx(st: &UiState, active_idx: usize) {
         for (i, b) in st.nav_tab_btns.iter().enumerate() {
             if i == active_idx {
                 b.add_css_class("active");
@@ -3538,6 +3969,15 @@ impl OverlayUi {
                 b.remove_css_class("active");
             }
         }
+    }
+
+    fn set_nav_active_classes(st: &UiState, active_tab: ActiveTab, two_tab_mode: bool) {
+        let active_idx = if two_tab_mode {
+            if active_tab == ActiveTab::Price { 4 } else { 0 }
+        } else {
+            tab_index(active_tab)
+        };
+        Self::set_nav_active_idx(st, active_idx);
     }
 
     fn set_btn_label_if_changed(btn: &Button, text: &str) {
@@ -3555,9 +3995,41 @@ impl OverlayUi {
         st.nav_tab_btns[3].set_visible(false);
         st.nav_tab_btns[4].set_visible(true);
         st.nav_tab_btns[4].remove_css_class("tab-price-sell");
+        st.nav_tab_btns[5].set_visible(false);
         st.nav_spacer.set_visible(false);
         st.nav_equip_btn.set_visible(false);
         Self::set_nav_active_classes(st, active_tab, true);
+    }
+
+    fn configure_nav_error(
+        st: &UiState,
+        has_price: bool,
+        has_craft: bool,
+        active_tab: ActiveTab,
+    ) {
+        if !has_price && !has_craft {
+            st.nav_row.set_visible(false);
+            return;
+        }
+        st.nav_row.set_visible(true);
+        Self::set_btn_label_if_changed(&st.nav_tab_btns[0], "Error");
+        st.nav_tab_btns[0].set_visible(true);
+        st.nav_tab_btns[1].set_visible(false);
+        st.nav_tab_btns[2].set_visible(false);
+        st.nav_tab_btns[3].set_visible(false);
+        st.nav_tab_btns[4].set_visible(has_price);
+        st.nav_tab_btns[4].remove_css_class("tab-price-sell");
+        st.nav_tab_btns[5].set_visible(has_craft);
+        st.nav_spacer.set_visible(false);
+        st.nav_equip_btn.set_visible(false);
+        let idx = if has_price && active_tab == ActiveTab::Price {
+            4
+        } else if has_craft && active_tab == ActiveTab::Craft {
+            5
+        } else {
+            0
+        };
+        Self::set_nav_active_idx(st, idx);
     }
 
     fn configure_nav_price_only(st: &UiState, show_nav: bool) {
@@ -3571,6 +4043,7 @@ impl OverlayUi {
         st.nav_tab_btns[3].set_visible(false);
         st.nav_tab_btns[4].set_visible(true);
         st.nav_tab_btns[4].remove_css_class("tab-price-sell");
+        st.nav_tab_btns[5].set_visible(false);
         st.nav_spacer.set_visible(false);
         st.nav_equip_btn.set_visible(false);
         Self::set_nav_active_classes(st, ActiveTab::Price, false);
@@ -3612,8 +4085,8 @@ impl OverlayUi {
 
     fn clear_tab_panels(st: &mut UiState) {
         clear_box(&st.body_box);
-        st.tab_panels = [None, None, None, None, None];
-        st.tab_has_entries = [false; 5];
+        st.tab_panels = [None, None, None, None, None, None];
+        st.tab_has_entries = [false; 6];
     }
 
     fn invalidate_tab_panel(st: &mut UiState, idx: usize) {
@@ -3661,7 +4134,7 @@ impl OverlayUi {
         }
         tips_pre_hide.hide_all();
 
-        let (res, idx, active_tab, compact, baseline_a, price_draft, guide_state) = {
+        let (res, idx, active_tab, compact, baseline_a, price_draft, guide_state, craft_state) = {
             let st = self.state.borrow();
             let Some(r) = st.current_result.clone() else {
                 return;
@@ -3674,17 +4147,23 @@ impl OverlayUi {
                 st.baseline_a.clone(),
                 Rc::clone(&st.price_draft),
                 Rc::clone(&st.guide_state),
+                Rc::clone(&st.craft_state),
             )
         };
 
         let mut st = self.state.borrow_mut();
         let eff_scale = st.eff_scale;
         let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
+        let craft_scroll_h = if craft_state.borrow().expanded {
+            compute_expanded_scroll_max_height(scroll_max_h, st.mon_metrics)
+        } else {
+            scroll_max_h
+        };
         let tips = st.tips.clone();
 
         let panel_idx = if res.price_only {
             4
-        } else if res.waystone.is_some() || !res.ok || res.slots.is_empty() {
+        } else if res.waystone.is_some() {
             if res.price.is_some() {
                 Self::set_nav_active_classes(&st, active_tab, true);
             }
@@ -3693,6 +4172,19 @@ impl OverlayUi {
             } else {
                 0
             }
+        } else if !res.ok || res.slots.is_empty() {
+            let has_craft = error_has_craft_tab(&res);
+            let p_idx = if res.price.is_some() && active_tab == ActiveTab::Price {
+                4
+            } else if has_craft && active_tab == ActiveTab::Craft {
+                5
+            } else {
+                0
+            };
+            if res.price.is_some() || has_craft {
+                Self::set_nav_active_idx(&st, p_idx);
+            }
+            p_idx
         } else {
             Self::set_nav_active_classes(&st, active_tab, false);
             tab_index(active_tab)
@@ -3749,7 +4241,24 @@ impl OverlayUi {
                         eff_scale,
                         scroll_max_h,
                     )
+                } else if panel_idx == 5 {
+                    build_craft_body(
+                        &panel,
+                        &res,
+                        "",
+                        self.clone(),
+                        Rc::clone(&craft_state),
+                        &tips,
+                        craft_scroll_h,
+                    )
                 } else {
+                    if let Some(hint) = res
+                        .base_craft_hint
+                        .as_ref()
+                        .filter(|h| should_show_base_craft_hint(h))
+                    {
+                        build_base_hint_strip(&panel, hint, &tips);
+                    }
                     if let Some(demand) = res
                         .item_demand
                         .as_ref()
@@ -3795,6 +4304,7 @@ impl OverlayUi {
                             &panel,
                             eval,
                             res.item_demand.as_ref(),
+                            res.base_craft_hint.as_ref(),
                             raw_sell_decision,
                             res.price.as_ref(),
                             res.sell_threshold_ex.unwrap_or(30.0),
@@ -3833,6 +4343,15 @@ impl OverlayUi {
                         &tips,
                         eff_scale,
                         scroll_max_h,
+                    ),
+                    ActiveTab::Craft => build_craft_body(
+                        &panel,
+                        &res,
+                        &raw_eval.slot,
+                        self.clone(),
+                        Rc::clone(&craft_state),
+                        &tips,
+                        craft_scroll_h,
                     ),
                 }
             };
@@ -3980,6 +4499,7 @@ impl OverlayUi {
             baseline_a,
             price_draft,
             guide_state,
+            craft_state,
         ) = {
             let st = self.state.borrow();
             let Some(r) = st.current_result.clone() else {
@@ -3999,6 +4519,7 @@ impl OverlayUi {
                 st.baseline_a.clone(),
                 Rc::clone(&st.price_draft),
                 Rc::clone(&st.guide_state),
+                Rc::clone(&st.craft_state),
             )
         };
 
@@ -4036,6 +4557,11 @@ impl OverlayUi {
 
         let eff_scale = st.eff_scale;
         let scroll_max_h = scaled_scroll_max_height(DEEP_TAB_MAX_H, eff_scale, st.mon_metrics);
+        let craft_scroll_h = if craft_state.borrow().expanded {
+            compute_expanded_scroll_max_height(scroll_max_h, st.mon_metrics)
+        } else {
+            scroll_max_h
+        };
         let tips = st.tips.clone();
 
         // ── Instant Waystone Risk Card ──
@@ -4302,11 +4828,8 @@ impl OverlayUi {
             st.sub_lbl
                 .set_text(res.error.as_deref().unwrap_or("Unknown error"));
             clear_box(&st.kpi_box);
-            if res.price.is_some() {
-                Self::configure_nav_two_tab(&st, "Error", active_tab);
-            } else {
-                st.nav_row.set_visible(false);
-            }
+            let has_craft = error_has_craft_tab(&res);
+            Self::configure_nav_error(&st, res.price.is_some(), has_craft, active_tab);
             clear_box(&st.blockers_box);
             st.blockers_box.set_visible(false);
             clear_flow_box(&st.slot_tabs_box);
@@ -4328,7 +4851,27 @@ impl OverlayUi {
                         scroll_max_h,
                     ),
                 )
+            } else if has_craft && active_tab == ActiveTab::Craft {
+                (
+                    5,
+                    build_craft_body(
+                        &panel,
+                        &res,
+                        "",
+                        self.clone(),
+                        Rc::clone(&craft_state),
+                        &tips,
+                        craft_scroll_h,
+                    ),
+                )
             } else {
+                if let Some(hint) = res
+                    .base_craft_hint
+                    .as_ref()
+                    .filter(|h| should_show_base_craft_hint(h))
+                {
+                    build_base_hint_strip(&panel, hint, &tips);
+                }
                 if let Some(demand) = res
                     .item_demand
                     .as_ref()
@@ -4575,7 +5118,14 @@ impl OverlayUi {
                 );
                 let ui_c = self.clone();
                 btn.connect_clicked(move |_| {
-                    ui_c.state.borrow_mut().selected_slot = i;
+                    let on_craft = {
+                        let mut st = ui_c.state.borrow_mut();
+                        st.selected_slot = i;
+                        st.active_tab == ActiveTab::Craft
+                    };
+                    if on_craft {
+                        ui_c.ensure_craft_report_requested();
+                    }
                     ui_c.render_selected();
                     ui_c.reset_hide_timer();
                 });
@@ -4688,6 +5238,7 @@ impl OverlayUi {
                     &panel,
                     eval,
                     res.item_demand.as_ref(),
+                    res.base_craft_hint.as_ref(),
                     raw_sell_decision,
                     res.price.as_ref(),
                     res.sell_threshold_ex.unwrap_or(30.0),
@@ -4726,6 +5277,15 @@ impl OverlayUi {
                 &tips,
                 eff_scale,
                 scroll_max_h,
+            ),
+            ActiveTab::Craft => build_craft_body(
+                &panel,
+                &res,
+                &raw_eval.slot,
+                self.clone(),
+                Rc::clone(&craft_state),
+                &tips,
+                craft_scroll_h,
             ),
         };
         Self::mount_tab_panel(&mut st, tab_index(active_tab), panel, has_entries);

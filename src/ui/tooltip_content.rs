@@ -1401,6 +1401,116 @@ const GLOSSARY: &[GlossaryEntry] = &[
         note: None,
         wiki: None,
     },
+
+    // ── PoE 2 1.0 Endgame Crafting Mechanics ──
+    GlossaryEntry {
+        key: "whittling",
+        label: "Omen of Whittling",
+        category: "mechanic",
+        summary: "Makes your next Chaos Orb remove the non-fractured modifier with the lowest **required mod iLvl** instead of picking at random.",
+        in_practice: "Whittling checks the hidden **required modifier level**, NOT the visual [[mod_tier|T1–T13 tier number]] — a T1 light radius or stun mod with iLvl 33 gets removed before a T4 Life roll with iLvl 44. It skips [[fracturing_orb|Fractured]] mods, tie-breaks randomly when two mods share the lowest required iLvl, and an unrevealed [[desecrated_mods|Desecrated mod]] desyncs PoE 2's in-game orange highlight. Pair it with Sinistral Erasure ([[prefix|Prefixes]] only) or Dextral Erasure ([[suffix|Suffixes]] only) to narrow the target pool.",
+        note: Some("On hybrid lines like Phys% + Accuracy, press Alt+Ctrl+C in game so this inspector reads individual mod levels instead of merged totals."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Whittling"),
+    },
+    GlossaryEntry {
+        key: "fracturing_orb",
+        label: "Fracturing Orb",
+        category: "mechanic",
+        summary: "Permanently locks one random explicit modifier on a [[rare_item|Rare item]] that has at least 4 explicit modifiers and no existing Fractured modifier.",
+        in_practice: "Once locked, Chaos Orbs, Annulments, Essences, and [[whittling|Omen of Whittling]] cannot remove or reroll that stat. An unrevealed [[desecrated_mods|Desecrated mod]] counts toward the 4-mod minimum yet **cannot be fractured**, raising your odds of locking the target stat from 1-in-4 (**25%**) to 1-in-3 (**33.3%**).",
+        note: Some("Stop at 4 explicit mods (or 3 real mods + 1 unrevealed Desecrated mod) before fracturing — a 5th or 6th mod cuts your odds to 20% or 16.7%."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Fracturing_Orb"),
+    },
+    GlossaryEntry {
+        key: "desecrated_mods",
+        label: "Desecrated / Abyssal Bone Mods",
+        category: "mechanic",
+        summary: "Abyssal Bones add a hidden Desecrated modifier that you unveil at the Well of Souls into one of 3 distinct modifier choices (max 1 per item).",
+        in_practice: "Bone tiers set the mod-level window: **Gnawed** caps at iLv 64 or below, **Preserved** has no mod-level floor, and **Ancient** sets a minimum modifier level of 40. Unveiling draws 3 distinct modifier groups from normal + Abyssal pools unless Omen of the Abyssal Lord forces Abyssal-only mods. Once revealed, only Omen of Light + Orb of Annulment can remove a Desecrated mod.",
+        note: Some("Leave a Desecrated mod unrevealed to boost [[fracturing_orb]] odds to 33.3%, but reveal it BEFORE using [[whittling]] so the in-game highlight stays accurate."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Desecrated_modifier"),
+    },
+    GlossaryEntry {
+        key: "abyssal_echoes",
+        label: "Omen of Abyssal Echoes",
+        category: "mechanic",
+        summary: "Grants a one-time **commit-or-discard** reroll of the 3 Well of Souls unveil options when revealing a [[desecrated_mods|Desecrated mod]].",
+        in_practice: "Clicking reroll permanently discards batch 1 — you cannot go back to pick an earlier choice, and batch 2 rolls fresh so mods you already saw in batch 1 can repeat.",
+        note: Some("Only burn the reroll when all 3 starting choices are misses you would strip anyway; take a solid hit on batch 1."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Abyssal_Echoes"),
+    },
+    GlossaryEntry {
+        key: "bloodmarked",
+        label: "Bloodmarked / Bloodforged Suffixes",
+        category: "mechanic",
+        summary: "PoE 2 1.0 adds 68 Bloodmarked [[suffix|Suffixes]] applied via Bloodvials at Varric's Reforging Bench, with a hard limit of 1 per item.",
+        in_practice: "Bloodmarked suffixes occupy a standard suffix slot and can roll exclusive utility stats or grant active skills unavailable in normal modifier pools.",
+        note: Some("WARNING: Runeforging an item that grants a skill from a Bloodmark **silently deletes the granted skill**. Never Runeforge an item if you rely on its Bloodmark skill."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Reforging_Bench"),
+    },
+    GlossaryEntry {
+        key: "crystallisation",
+        label: "Omen of Crystallisation",
+        category: "mechanic",
+        summary: "Forces a Perfect or Corrupted Essence used on a [[rare_item|Rare item]] to remove ONLY a [[prefix]] (Sinistral) or ONLY a [[suffix]] (Dextral) before adding the guaranteed Essence mod.",
+        in_practice: "Without Crystallisation, Perfect and Corrupted Essences delete a random non-fractured mod from anywhere on the item. **Sinistral Crystallisation** protects your Suffixes by restricting removal to Prefixes; **Dextral Crystallisation** protects your Prefixes by restricting removal to Suffixes.",
+        note: Some("Verify whether the Essence adds a Prefix or Suffix before clicking so you protect the finished half of the item."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Essence"),
+    },
+    GlossaryEntry {
+        key: "sanctification",
+        label: "Omen of Sanctification & Vaal",
+        category: "mechanic",
+        summary: "Final locking step — Omen of Sanctification + Divine Orb (randomizes mods to 80–120% of normal ranges) or a Vaal Orb ([[corrupted]]) permanently blocks all further crafting.",
+        in_practice: "Once [[sanctified]] or [[corrupted]], you can never add Whetstones/Scraps ([[quality]]), Artificer Sockets, an [[amulet_anoint|Amulet Anoint]], or more crafting orbs. Always finish **20% Quality**, **Max Artificer Sockets**, **Amulet Anoint**, and **Runes / Soul Cores** first.",
+        note: Some("Sanctified rolls can exceed normal tier caps (up to 1.2× max) or drop below tier floors (down to 0.8× min) — only click once every reversible step is finished."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Sanctification"),
+    },
+    GlossaryEntry {
+        key: "ilvl_breakpoints",
+        label: "Item Level (iLv) Cutoffs",
+        category: "mechanic",
+        summary: "Exact [[item_level]] gates that determine which top-tier [[mod_tier|T1 modifiers]] can ever roll on a base item.",
+        in_practice: "No currency orb can roll a modifier whose required level is higher than the base's item level. Key endgame cutoffs include **iLv 81** (+5 to Spell/Elemental/Chaos Skill Levels on Wands and Staves) and **iLv 82** (T1 local Physical %, Armour/Evasion/ES %, top Resistances, and 35% Movement Speed on Boots).",
+        note: Some("Check missed iLv cutoffs before spending Divines on an iLv 79–80 base that can never hit T1."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Item_level"),
+    },
+    GlossaryEntry {
+        key: "drop_tier_vs_mod_tier",
+        label: "Drop Tier vs Modifier Tier",
+        category: "mechanic",
+        summary: "Unidentified **Drop Tier (Tier 1–5)** and identified **Modifier Tier (T1–T13)** run in opposite directions and affect different stages of the item.",
+        in_practice: "On an unidentified drop, **Tier 5 is best** — it filters weak low-level mods out of the initial identification roll only. Once identified, [[mod_tier|Modifier Tier T1 is best]], and every orb you use afterward ignores Drop Tier and checks [[item_level]] and [[ilvl_breakpoints]] instead.",
+        note: Some("Do not overpay for an already-identified Tier 5 brick expecting better Chaos or Exalt rolls — Drop Tier only counts on the initial ID."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
+    GlossaryEntry {
+        key: "reforge_3to1",
+        label: "Reforging Bench 3-to-1",
+        category: "pricing",
+        summary: "Combining 3 identical Liquid Emotions, Essences, Runes, or Waystones at the Reforging Bench yields 1 item of the next tier up.",
+        in_practice: "When 1 next-tier item sells on Alva for more than 3× the input item's [[fair_value]], reforging in multiples of 3 before listing is zero-RNG profit.",
+        note: Some("Check liquidity on the higher tier before converting huge stacks so wide bid-ask spreads do not erase small margins."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Reforging_Bench"),
+    },
+    GlossaryEntry {
+        key: "amulet_anoint",
+        label: "Amulet Instill / Anoint",
+        category: "mechanic",
+        summary: "Combines 3 Liquid Emotions to allocate a passive tree [[notable|Notable]] directly on your Amulet without spending tree points.",
+        in_practice: "Because an anoint is a major DPS or survival multiplier, comparing an un-anointed ground Amulet straight against your equipped anointed Amulet would make good drops look artificially worse. This overlay copies your equipped Amulet's anoint onto raw Amulet drops during PoB 2 comparison so stats compare fairly.",
+        note: Some("Instill your target [[notable]] BEFORE using a Vaal Orb or [[sanctification|Omen of Sanctification]] — locked Amulets cannot be anointed."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Liquid_Emotion"),
+    },
+    GlossaryEntry {
+        key: "craft_base_caps",
+        label: "Base Prefix / Suffix Caps",
+        category: "mechanic",
+        summary: "Standard [[rare_item|Rares]] hold 3 [[prefix|Prefixes]] + 3 [[suffix|Suffixes]], but Rare Jewels (2P/2S), [[magic_item|Magic]] items (1P/1S), and special bases shift those caps.",
+        in_practice: "Special endgame bases override the normal 3P/3S split via their implicit: **Dusk Ring (4P/2S)**, **Gloam Ring (2P/4S)**, **Penumbra Ring (5P/1S)**, **Tenebrous Ring (1P/5S)**, and **Absent Amulet (2P/2S)**.",
+        note: Some("Always verify open slots against the base's real cap before slamming Exalts or planning a [[fracturing_orb|Fracture]]."),
+        wiki: Some("https://www.poe2wiki.net/wiki/Modifier"),
+    },
 ];
 
 /// Resolves a glossary key (including common aliases) to its canonical static key.
@@ -1445,6 +1555,20 @@ pub(crate) fn canonical_glossary_key(raw: &str) -> Option<&'static str> {
         "str" => "strength",
         "dex" => "dexterity",
         "int" => "intelligence",
+        "whittle" | "omen_of_whittling" => "whittling",
+        "fracture" | "fractured" => "fracturing_orb",
+        "desecrated" | "abyssal_bone" | "abyssal_bones" => "desecrated_mods",
+        "echoes" | "omen_of_abyssal_echoes" => "abyssal_echoes",
+        "bloodforged" | "bloodvial" | "bloodvials" => "bloodmarked",
+        "crystallization" | "sinistral_crystallisation" | "dextral_crystallisation" => {
+            "crystallisation"
+        }
+        "sanctify" | "omen_of_sanctification" => "sanctification",
+        "ilvl_cutoff" | "ilvl_cutoffs" => "ilvl_breakpoints",
+        "drop_tier" => "drop_tier_vs_mod_tier",
+        "reforging_bench" | "3_to_1" | "3to1" => "reforge_3to1",
+        "anoint" | "instill" | "instilling" => "amulet_anoint",
+        "base_caps" | "affix_caps" => "craft_base_caps",
         "other" => return None,
         s => s,
     };
@@ -4112,8 +4236,792 @@ pub(crate) fn explain_control(control_id: &str, detail: Option<&str>) -> RichToo
             "Shows or hides the full author notes parsed from your [[build_guide|Linked Build Guide]].",
         )
         .keywords(&["build_guide"]),
+        "tab_craft" => explain_craft_tab_button(),
         _ => RichTooltip::new(control_id, "control", detail.unwrap_or("HUD control.")),
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5. POE 2 1.0 DETERMINISTIC CRAFTING & REFORGE TOOLTIPS
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub(crate) fn explain_craft_tab_button() -> RichTooltip {
+    RichTooltip::new(
+        "Craft Tab — Deterministic Craft Inspector",
+        "mechanic",
+        "Shows exact [[whittling|Omen of Whittling]] targets, [[fracturing_orb]] odds, leave-one-mod-out PoB 2 removal risk, pre-lock checks, guaranteed Essences, and legal modifier pools.",
+    )
+    .badge("PoE 2 1.0")
+    .section(
+        "What It Checks",
+        "Every line comes directly from PoE 2 1.0 item rules and PoB 2 simulation — no guessed spawn weights. Also flags [[ilvl_breakpoints]], non-3/3 [[craft_base_caps]], [[desecrated_mods]], and [[bloodmarked]] hazards.",
+    )
+    .note("For items with hybrid mods (like Phys% + Accuracy), press Alt+Ctrl+C in game so Whittling reads individual mod levels.")
+    .keywords(&[
+        "whittling",
+        "fracturing_orb",
+        "ilvl_breakpoints",
+        "sanctification",
+        "desecrated_mods",
+    ])
+}
+
+pub(crate) fn explain_craft_expand_button(expanded: bool) -> RichTooltip {
+    if expanded {
+        RichTooltip::new(
+            "Collapse Craft Bench",
+            "control",
+            "Returns the Craft tab to the standard compact HUD width so it stays out of the way while mapping.",
+        )
+        .badge("Expanded")
+        .note("Only toggles the Craft tab width — your saved HUD position and zoom scale stay untouched. Press Esc anytime to collapse.")
+        .keywords(&["hud_scale", "whittling"])
+    } else {
+        RichTooltip::new(
+            "Expand Craft Bench",
+            "control",
+            "Widens the Craft tab in place into a 3-section workbench (searchable Mod Pool, Essences & Guarantees, and a 2-column Whittling & Risk Audit) without leaving the game.",
+        )
+        .badge("Compact")
+        .note("Click again or press Esc anytime to return to compact HUD width.")
+        .keywords(&["hud_scale", "whittling", "fracturing_orb"])
+    }
+}
+
+pub(crate) fn explain_whittling_target(
+    title: &str,
+    detail: &str,
+    is_ambiguous: bool,
+    has_unrevealed_desec: bool,
+) -> RichTooltip {
+    let clean_title = if title.trim().is_empty() {
+        "Omen of Whittling Target"
+    } else {
+        title.trim()
+    };
+    let badge = if has_unrevealed_desec {
+        "⚠ Highlight Desync"
+    } else if is_ambiguous {
+        "⚠ Press Alt+Ctrl+C"
+    } else {
+        "Lowest Mod iLv"
+    };
+    let mut tip = RichTooltip::new(
+        clean_title,
+        "mechanic",
+        "[[whittling|Omen of Whittling]] forces your next Chaos Orb to remove the non-fractured modifier with the lowest **required mod iLvl** — NOT the lowest visual [[mod_tier|T-number]].",
+    )
+    .badge(badge)
+    .wiki("https://www.poe2wiki.net/wiki/Omen_of_Whittling")
+    .keywords(&["whittling", "mod_tier", "fracturing_orb", "desecrated_mods"]);
+
+    if !detail.trim().is_empty() {
+        tip = tip.section("On This Item", detail.trim());
+    }
+
+    let watch_out = match (has_unrevealed_desec, is_ambiguous) {
+        (true, true) => {
+            "Unrevealed [[desecrated_mods|Desecrated mod]] desyncs PoE 2's orange in-game Whittling highlight, AND merged hybrid lines make regular Ctrl+C ambiguous. Reveal the Desecrated mod first and press **Alt+Ctrl+C** in game before spending a Chaos Orb."
+        }
+        (true, false) => {
+            "An unrevealed [[desecrated_mods|Desecrated mod]] causes PoE 2's in-game orange Whittling highlight to point at the wrong line. Reveal it at the Well of Souls before whittling."
+        }
+        (false, true) => {
+            "Regular Ctrl+C merges hybrid mods (like local Phys% + Accuracy) into one combined stat line. Press **Alt+Ctrl+C** in game so this inspector reads exact individual mod levels before you click a Chaos Orb."
+        }
+        (false, false) => {
+            "[[fracturing_orb|Fractured]] mods are ignored. When two eligible mods tie for the lowest required iLvl, PoE 2 picks randomly between them. Combine with Sinistral Erasure ([[prefix|Prefixes]] only) or Dextral Erasure ([[suffix|Suffixes]] only) to restrict the removal side."
+        }
+    };
+    tip.section("Watch Out", watch_out)
+}
+
+pub(crate) fn explain_fracture_odds(
+    eligible: bool,
+    denom: usize,
+    unrevealed_trick: bool,
+    detail: &str,
+) -> RichTooltip {
+    let pct = if denom > 0 { 100.0 / denom as f64 } else { 0.0 };
+    let (title, badge, summary, note) = if !eligible {
+        (
+            "Fracturing Orb — Not Eligible".to_string(),
+            "Blocked".to_string(),
+            "A [[fracturing_orb]] requires a craftable [[rare_item|Rare item]] with at least 4 explicit modifiers and no existing Fractured modifier.".to_string(),
+            "Exalt or Desecrate up to 4 explicit mods (or 3 real mods + 1 unrevealed [[desecrated_mods|Desecrated mod]]) before fracturing.".to_string(),
+        )
+    } else if unrevealed_trick {
+        let frac_title = if denom > 0 {
+            format!("Fracturing Orb — 1-in-{denom} ({pct:.1}%)")
+        } else {
+            "Fracturing Orb — 1-in-3 (33.3%)".to_string()
+        };
+        (
+            frac_title,
+            "★ 33.3% Trick".to_string(),
+            "Unrevealed [[desecrated_mods|Desecrated mod]] counts toward the 4-mod minimum yet **cannot be fractured**, raising your odds on any target mod from 25% (1-in-4) to **33.3% (1-in-3)**.".to_string(),
+            "Do NOT reveal the Desecrated mod before fracturing — unveiling it puts it in the fracture pool and drops your odds back to 25%.".to_string(),
+        )
+    } else if denom > 0 {
+        let note_txt = if denom > 4 {
+            format!(
+                "Every extra modifier past 4 lowers your target odds ({denom} eligible mods = {pct:.1}% vs 25% at 4 mods). Check if [[whittling]] can strip junk safely first."
+            )
+        } else {
+            "Once fractured, that modifier stays locked through Chaos, Annulment, Essences, and [[whittling]].".to_string()
+        };
+        (
+            format!("Fracturing Orb — 1-in-{denom} ({pct:.1}%)"),
+            format!("{pct:.1}% per mod"),
+            format!(
+                "Locks 1 of the **{denom}** eligible explicit modifiers at random — **{pct:.1}%** chance to hit one specific target mod ([[fracturing_orb]])."
+            ),
+            note_txt,
+        )
+    } else {
+        (
+            "Fracturing Orb Odds".to_string(),
+            "Eligible".to_string(),
+            "Permanently locks 1 random explicit modifier on a [[rare_item|Rare item]] with 4+ explicit mods so later crafting cannot remove it.".to_string(),
+            "An unrevealed [[desecrated_mods|Desecrated mod]] counts toward 4 mods without being fracturable, boosting odds from 25% to 33.3%.".to_string(),
+        )
+    };
+
+    let mut tip = RichTooltip::new(title, "mechanic", summary)
+        .badge(badge)
+        .note(note)
+        .wiki("https://www.poe2wiki.net/wiki/Fracturing_Orb")
+        .keywords(&["fracturing_orb", "desecrated_mods", "whittling", "rare_item"]);
+    if !detail.trim().is_empty() {
+        tip = tip.section("On This Item", detail.trim());
+    }
+    tip
+}
+
+pub(crate) fn explain_mod_risk_row(
+    mod_line: &str,
+    dps_pct: f64,
+    ehp_pct: f64,
+    max_hit: f64,
+    res_uncapped: &[String],
+    is_whittle_target: bool,
+    is_fractured: bool,
+) -> RichTooltip {
+    let dps = if dps_pct.is_finite() { dps_pct } else { 0.0 };
+    let ehp = if ehp_pct.is_finite() { ehp_pct } else { 0.0 };
+    let mh = if max_hit.is_finite() { max_hit } else { 0.0 };
+    let high_loss = !res_uncapped.is_empty() || dps <= -8.0 || ehp <= -8.0 || mh <= -500.0;
+    let med_loss = dps <= -2.0 || ehp <= -2.0 || mh <= -150.0;
+
+    let (title, badge, summary) = if is_fractured {
+        (
+            "Fractured Mod — Permanently Protected",
+            "LOCKED",
+            "This modifier is [[fracturing_orb|Fractured]]: Chaos Orbs, Annulments, Essences, and [[whittling]] cannot delete or reroll it.",
+        )
+    } else if is_whittle_target {
+        (
+            "Whittling Target — Removal Impact",
+            if high_loss {
+                "⚠ PROTECT · WHITTLE TARGET"
+            } else if med_loss {
+                "CAUTION · WHITTLE TARGET"
+            } else {
+                "SAFE · WHITTLE TARGET"
+            },
+            "PoB 2 leave-one-mod-out simulation showing what your build loses if [[whittling|Omen of Whittling]] (or Annul/Essence) deletes ONLY this modifier.",
+        )
+    } else {
+        (
+            "Modifier Removal Risk (PoB 2)",
+            if high_loss {
+                "PROTECT"
+            } else if med_loss {
+                "CAUTION"
+            } else {
+                "SAFE TO LOSE"
+            },
+            "Exact Path of Building 2 simulation of removing ONLY this single modifier from the item before you risk an Annul, Chaos, or Essence.",
+        )
+    };
+
+    let mh_str = if mh >= 0.0 {
+        format!("+{}", fmt_num(mh))
+    } else {
+        format!("-{}", fmt_num(mh.abs()))
+    };
+    let mut impact = format!(
+        "DPS: {}  ·  [[ehp|EHP]]: {}  ·  [[max_hit|Worst Max Hit]]: {mh_str}",
+        fmt_pct(dps),
+        fmt_pct(ehp)
+    );
+    if !res_uncapped.is_empty() {
+        impact.push_str(&format!(
+            "\nBreaks 75% [[resistance_cap]]: **{}**",
+            res_uncapped.join(", ")
+        ));
+    }
+
+    let note = if is_fractured {
+        "Safe to craft around — only a Vaal Orb or [[sanctification|Omen of Sanctification]] can lock or alter its roll."
+            .to_string()
+    } else if is_whittle_target && high_loss {
+        "WARNING: [[whittling|Omen of Whittling]] hits THIS line next, and losing it hurts your build badly. Add Sinistral/Dextral Erasure or skip whittling."
+            .to_string()
+    } else if is_whittle_target {
+        "[[whittling|Omen of Whittling]] targets this line next and your build barely misses it — clean slot to whittle for an upgrade."
+            .to_string()
+    } else if !res_uncapped.is_empty() {
+        format!(
+            "Deleting this line drops {} below your 75% [[resistance_cap]] — have a Rune or swap ready before risking it.",
+            res_uncapped.join(", ")
+        )
+    } else if high_loss {
+        "Core stat on this item — use [[crystallisation|Sinistral/Dextral Crystallisation]] or Erasure Omens to protect this half when crafting."
+            .to_string()
+    } else {
+        "Low build impact if removed — acceptable casualty for an Annul, Chaos, or Perfect Essence."
+            .to_string()
+    };
+
+    let mut tip = RichTooltip::new(title, "mechanic", summary)
+        .badge(badge)
+        .section("If Removed (PoB 2 Delta)", impact)
+        .note(note)
+        .keywords(&[
+            "whittling",
+            "fracturing_orb",
+            "crystallisation",
+            "resistance_cap",
+            "max_hit",
+        ]);
+    if !mod_line.trim().is_empty() {
+        tip = tip.section("Modifier Line", mod_line.trim());
+    }
+    tip
+}
+
+pub(crate) fn explain_safety_warning(title: &str, detail: &str) -> RichTooltip {
+    let clean_title = if title.trim().is_empty() {
+        "Crafting Safety Warning"
+    } else {
+        title.trim()
+    };
+    let clean_detail = if detail.trim().is_empty() {
+        "Irreversible crafting hazard detected on this item — double-check before clicking an orb or Omen."
+    } else {
+        detail.trim()
+    };
+    let combined = format!(
+        "{} {}",
+        clean_title.to_ascii_lowercase(),
+        clean_detail.to_ascii_lowercase()
+    );
+
+    let (why, note, wiki, kws): (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static [&'static str],
+    ) = if combined.contains("bloodmark") || combined.contains("runeforg") {
+        (
+            "In PoE 2 1.0, Runeforging an item that grants an active skill from a [[bloodmarked|Bloodmarked suffix]] silently deletes the granted skill with no warning popup.",
+            "Do NOT Runeforge this item if you want to keep its Bloodmark skill.",
+            Some("https://www.poe2wiki.net/wiki/Reforging_Bench"),
+            &["bloodmarked", "sockets_runes", "sanctification"],
+        )
+    } else if combined.contains("desecrat") || combined.contains("unrevealed") {
+        (
+            "An unrevealed [[desecrated_mods|Desecrated mod]] desyncs PoE 2's orange [[whittling]] highlight so the preview can point at the wrong stat — though leaving it unrevealed does boost [[fracturing_orb]] odds to 33.3%.",
+            "Reveal it at the Well of Souls before whittling; leave it unrevealed only if your next step is a Fracturing Orb.",
+            Some("https://www.poe2wiki.net/wiki/Desecrated_modifier"),
+            &["desecrated_mods", "whittling", "fracturing_orb", "abyssal_echoes"],
+        )
+    } else if combined.contains("hybrid") || combined.contains("alt+ctrl+c") {
+        (
+            "Normal Ctrl+C merges hybrid modifiers (such as Phys% + Accuracy or Armour% + Stun Recovery) into summed stat lines, hiding each mod's real required level from [[whittling]].",
+            "Hover the item in PoE 2 and press **Alt+Ctrl+C** so the Craft tab reads exact modifier tiers and levels.",
+            Some("https://www.poe2wiki.net/wiki/Omen_of_Whittling"),
+            &["whittling", "mod_tier", "item_level"],
+        )
+    } else if combined.contains("sanctif")
+        || combined.contains("corrupt")
+        || combined.contains("mirror")
+    {
+        (
+            "[[corrupted|Corrupted]], [[sanctified|Sanctified]], and Mirrored items permanently reject crafting orbs, Quality, Artificer Sockets, and [[amulet_anoint|Amulet Anoints]].",
+            "Judge this item strictly on the stats already on it — no further orb crafting is possible.",
+            Some("https://www.poe2wiki.net/wiki/Omen_of_Sanctification"),
+            &["sanctification", "corrupted", "sanctified"],
+        )
+    } else if combined.contains("drop tier") {
+        (
+            "Unidentified Drop Tier (Tier 1–5) only trims weak mods on the initial identification roll — every orb used afterward checks [[item_level]] and [[ilvl_breakpoints]] instead ([[drop_tier_vs_mod_tier]]).",
+            "Do not spend extra currency assuming Drop Tier improves Chaos or Exalt rolls.",
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            &["drop_tier_vs_mod_tier", "ilvl_breakpoints", "item_level"],
+        )
+    } else if combined.contains("cap")
+        || combined.contains("dusk")
+        || combined.contains("gloam")
+        || combined.contains("penumbra")
+        || combined.contains("tenebrous")
+        || combined.contains("absent")
+    {
+        (
+            "This base does not use the standard 3 Prefix / 3 Suffix layout ([[craft_base_caps]]). Planning Exalts or Essences with 3P/3S assumptions can fill the wrong side.",
+            "Check open Prefix/Suffix counts against this base's true cap before slamming orbs.",
+            Some("https://www.poe2wiki.net/wiki/Modifier"),
+            &["craft_base_caps", "open_affix", "prefix", "suffix"],
+        )
+    } else {
+        (
+            "PoE 2 crafting steps are permanent — verify the exact item state and active Omens in your inventory before clicking.",
+            "Check the pre-lock checklist and leave-one-mod-out risk rows before spending expensive currency.",
+            None,
+            &["whittling", "fracturing_orb", "sanctification"],
+        )
+    };
+
+    let mut tip = RichTooltip::new(clean_title, "mechanic", clean_detail)
+        .badge("⚠ Craft Guard")
+        .section("Why This Matters", why)
+        .note(note)
+        .keywords(kws);
+    if let Some(url) = wiki {
+        tip = tip.wiki(url);
+    }
+    tip
+}
+
+pub(crate) fn explain_pre_lock_item(label: &str, done: bool, detail: &str) -> RichTooltip {
+    let clean_lbl = label.trim();
+    let low = clean_lbl.to_ascii_lowercase();
+    let title = if clean_lbl.is_empty() {
+        "Pre-Lock Checklist Step".to_string()
+    } else {
+        format!("Pre-Lock Check: {clean_lbl}")
+    };
+
+    let (summary, wiki, kws): (&'static str, &'static str, &'static [&'static str]) =
+        if low.contains("quality") || low.contains("catalyst") {
+            (
+                "Finish **20%** [[quality]] (Whetstones, Armourer's Scraps, or Jewelry Catalysts) BEFORE locking — [[sanctification]] and Vaal [[corrupted|Corruption]] permanently block Quality upgrades.",
+                "https://www.poe2wiki.net/wiki/Quality",
+                &["quality", "sanctification", "corrupted"],
+            )
+        } else if low.contains("socket") || low.contains("artificer") {
+            (
+                "Add max Artificer Sockets (1 on 1H/helm/gloves/boots, 2 on 2H/body) BEFORE locking — Artificer's Orbs cannot be used on [[corrupted]] or [[sanctified]] items.",
+                "https://www.poe2wiki.net/wiki/Rune",
+                &["sockets_runes", "sanctification", "corrupted"],
+            )
+        } else if low.contains("anoint") || low.contains("instill") {
+            (
+                "Apply your 3-Emotion [[amulet_anoint]] BEFORE locking — [[corrupted]] and [[sanctified]] Amulets can never be instilled with a [[notable]].",
+                "https://www.poe2wiki.net/wiki/Liquid_Emotion",
+                &["amulet_anoint", "notable", "sanctification"],
+            )
+        } else if low.contains("rune") || low.contains("soul core") {
+            (
+                "Slot your final [[sockets_runes|Runes or Soul Cores]] before locking the item so no socket goes to waste (and watch [[bloodmarked]] skills before Runeforging).",
+                "https://www.poe2wiki.net/wiki/Rune",
+                &["sockets_runes", "sanctification", "bloodmarked"],
+            )
+        } else {
+            (
+                "Complete this reversible step BEFORE using a Vaal Orb or [[sanctification|Omen of Sanctification]], which permanently locks the item.",
+                "https://www.poe2wiki.net/wiki/Omen_of_Sanctification",
+                &["sanctification", "corrupted", "quality", "sockets_runes"],
+            )
+        };
+
+    let status_body = if !detail.trim().is_empty() {
+        detail.trim().to_string()
+    } else if done {
+        "Completed on this item — safe on this check.".to_string()
+    } else {
+        "Still missing — finish this before clicking a Vaal Orb or Omen of Sanctification."
+            .to_string()
+    };
+
+    RichTooltip::new(title, "mechanic", summary)
+        .badge(if done {
+            "✓ Ready"
+        } else {
+            "⚠ Do Before Locking"
+        })
+        .section("On This Item", status_body)
+        .note(if done {
+            "This check is done — confirm every other pre-lock pill is green before corrupting or sanctifying."
+        } else {
+            "Do NOT Vaal or Sanctify yet — once locked, you can never come back to finish this step."
+        })
+        .wiki(wiki)
+        .keywords(kws)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn explain_pool_entry(
+    stat_line: &str,
+    group: &str,
+    req_ilvl: u8,
+    tier_rank: u8,
+    total_tiers: u8,
+    pool_kind: &str,
+    tags: &[String],
+    blocked_by_existing: bool,
+) -> RichTooltip {
+    let title = if stat_line.trim().is_empty() {
+        "Legal Modifier Pool Entry"
+    } else {
+        stat_line.trim()
+    };
+    let badge = if tier_rank > 0 && total_tiers > 0 {
+        format!("T{tier_rank}/{total_tiers} · iLv {req_ilvl}")
+    } else {
+        format!("iLv {req_ilvl}")
+    };
+
+    let pk = pool_kind.to_ascii_lowercase();
+    let (pool_desc, wiki, mut kws): (&'static str, &'static str, Vec<&'static str>) =
+        if pk.contains("blood") {
+            (
+                "Rolls from the PoE 2 1.0 [[bloodmarked|Bloodmarked suffix]] pool via Bloodvials at Varric's Reforging Bench (max 1 per item).",
+                "https://www.poe2wiki.net/wiki/Reforging_Bench",
+                vec!["bloodmarked", "mod_tier", "ilvl_breakpoints", "whittling"],
+            )
+        } else if pk.contains("desec") || pk.contains("abyss") {
+            (
+                "Rolls from the [[desecrated_mods|Desecrated / Abyssal]] Well of Souls unveil pool (max 1 Desecrated mod per item; rerollable once with [[abyssal_echoes]]).",
+                "https://www.poe2wiki.net/wiki/Desecrated_modifier",
+                vec![
+                    "desecrated_mods",
+                    "abyssal_echoes",
+                    "mod_tier",
+                    "ilvl_breakpoints",
+                ],
+            )
+        } else if pk.contains("essence") {
+            (
+                "Guaranteed by a matching Essence (pair Perfect/Corrupted Essences on Rares with [[crystallisation]] to control which half is removed).",
+                "https://www.poe2wiki.net/wiki/Essence",
+                vec!["crystallisation", "mod_tier", "ilvl_breakpoints"],
+            )
+        } else {
+            (
+                "Part of this base's legal standard modifier pool at its current [[item_level]] ([[ilvl_breakpoints]]).",
+                "https://www.poe2wiki.net/wiki/Modifier",
+                vec!["mod_tier", "ilvl_breakpoints", "whittling", "item_level"],
+            )
+        };
+
+    let tier_lead = if tier_rank == 1 && total_tiers > 0 {
+        format!("Top bracket (**T1** of {total_tiers}) requiring **iLv {req_ilvl}+**. {pool_desc}")
+    } else if tier_rank > 0 && total_tiers > 0 {
+        format!(
+            "Modifier tier **T{tier_rank}** of {total_tiers} ([[mod_tier|T1 is best]]), requiring **iLv {req_ilvl}+**. {pool_desc}"
+        )
+    } else {
+        format!("Requires base **iLv {req_ilvl}+**. {pool_desc}")
+    };
+
+    let mut details = Vec::new();
+    if !group.trim().is_empty() {
+        details.push(format!(
+            "Exclusive group: {} (an item can hold at most one modifier from the same group).",
+            group.trim()
+        ));
+    }
+    let clean_tags: Vec<&str> = tags
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean_tags.is_empty() {
+        details.push(format!("Mod tags: {}", clean_tags.join(", ")));
+    }
+
+    let note = if blocked_by_existing {
+        let g = if group.trim().is_empty() {
+            "this exclusive group"
+        } else {
+            group.trim()
+        };
+        format!(
+            "BLOCKED RIGHT NOW: This item already has a modifier in {g}, so this line cannot roll until the existing one is removed."
+        )
+    } else {
+        format!(
+            "Can roll right now. Its required level (**iLv {req_ilvl}**) is also what [[whittling|Omen of Whittling]] checks if this mod lands on the item."
+        )
+    };
+
+    if blocked_by_existing && !kws.contains(&"open_affix") {
+        kws.push("open_affix");
+    }
+
+    let mut tip = RichTooltip::new(title, "modifier", tier_lead)
+        .badge(badge)
+        .note(note)
+        .wiki(wiki)
+        .keywords(&kws);
+    if !details.is_empty() {
+        tip = tip.section("Pool Rules", details.join("\n"));
+    }
+    tip
+}
+
+pub(crate) fn explain_essence_guarantee(
+    name: &str,
+    tier: &str,
+    stat: &str,
+    applies: bool,
+    note: &str,
+) -> RichTooltip {
+    let clean_name = if name.trim().is_empty() {
+        "Essence Guarantee"
+    } else {
+        name.trim()
+    };
+    let clean_tier = tier.trim();
+    let tier_low = clean_tier.to_ascii_lowercase();
+    let is_rare_essence = tier_low.contains("perfect") || tier_low.contains("corrupted");
+
+    let badge = if clean_tier.is_empty() {
+        if applies {
+            "Usable Now".to_string()
+        } else {
+            "Wrong Rarity".to_string()
+        }
+    } else if applies {
+        format!("{clean_tier} · Usable Now")
+    } else {
+        format!("{clean_tier} · Needs Different Rarity")
+    };
+
+    let tier_mech = if is_rare_essence {
+        "Removes 1 random non-fractured modifier from a [[rare_item|Rare item]] and adds its guaranteed stat. Pair with [[crystallisation|Sinistral or Dextral Crystallisation]] to restrict removal to Prefixes only or Suffixes only."
+    } else {
+        "Upgrades a [[magic_item|Magic]] item into a [[rare_item|Rare]] while keeping its existing mod(s) and guaranteeing this stat."
+    };
+
+    let summary = if stat.trim().is_empty() {
+        tier_mech.to_string()
+    } else {
+        format!("Guarantees **{}**. {tier_mech}", stat.trim())
+    };
+
+    let on_item = if !note.trim().is_empty() {
+        note.trim().to_string()
+    } else if applies {
+        "Matches this base type and current rarity — ready to apply.".to_string()
+    } else {
+        "Matches this base type, but your item's current rarity does not match this Essence tier."
+            .to_string()
+    };
+
+    let footer_note = if !applies {
+        "Lesser, Normal, and Greater Essences upgrade Magic items to Rare; Perfect and Corrupted Essences modify existing Rares."
+    } else if is_rare_essence {
+        "Before clicking on a multi-mod Rare, check if [[crystallisation|Sinistral or Dextral Crystallisation]] protects your good Prefixes or Suffixes."
+    } else {
+        "Cannot duplicate a modifier group already present on the Magic base — check existing mods first."
+    };
+
+    RichTooltip::new(clean_name, "mechanic", summary)
+        .badge(badge)
+        .section("On This Item", on_item)
+        .note(footer_note)
+        .wiki("https://www.poe2wiki.net/wiki/Essence")
+        .keywords(&["crystallisation", "rare_item", "magic_item", "prefix", "suffix"])
+}
+
+pub(crate) fn explain_base_craft_hint(hint: &crate::types::BaseCraftHint) -> RichTooltip {
+    let clean_badge = hint.badge.trim();
+    let title = if !clean_badge.is_empty() && hint.ilvl > 0 {
+        format!("{clean_badge} — iLv {}", hint.ilvl)
+    } else if !clean_badge.is_empty() {
+        clean_badge.to_string()
+    } else if hint.ilvl > 0 {
+        format!("Base iLv Cutoff Check — iLv {}", hint.ilvl)
+    } else {
+        "Base iLv Cutoff Check".to_string()
+    };
+
+    let badge = if hint.worth_crafting {
+        "Worth Crafting"
+    } else if !hint.missed_breakpoints.is_empty() {
+        "Below Top iLv"
+    } else {
+        "Base Info"
+    };
+
+    let summary = if !hint.headline.trim().is_empty() {
+        format!(
+            "{} Evaluated against PoE 2 1.0 [[ilvl_breakpoints]] and [[craft_base_caps]].",
+            hint.headline.trim()
+        )
+    } else if hint.worth_crafting {
+        format!(
+            "At **iLv {}**, this base clears key PoE 2 1.0 [[ilvl_breakpoints]] for endgame crafting.",
+            hint.ilvl
+        )
+    } else {
+        format!(
+            "Checked base **iLv {}** against PoE 2 1.0 [[ilvl_breakpoints]].",
+            hint.ilvl
+        )
+    };
+
+    let mut tip = RichTooltip::new(title, "mechanic", summary)
+        .badge(badge)
+        .wiki("https://www.poe2wiki.net/wiki/Item_level")
+        .keywords(&[
+            "ilvl_breakpoints",
+            "item_level",
+            "drop_tier_vs_mod_tier",
+            "craft_base_caps",
+            "fracturing_orb",
+        ]);
+
+    if !hint.unlocked_highlights.is_empty() {
+        let lines: Vec<String> = hint
+            .unlocked_highlights
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("• {s}"))
+            .collect();
+        if !lines.is_empty() {
+            tip = tip.section("Unlocked At This iLv", lines.join("\n"));
+        }
+    }
+    if !hint.missed_breakpoints.is_empty() {
+        let lines: Vec<String> = hint
+            .missed_breakpoints
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("• {s}"))
+            .collect();
+        if !lines.is_empty() {
+            tip = tip.section("Missed iLv Cutoffs", lines.join("\n"));
+        }
+    }
+    if let Some(dt) = hint
+        .drop_tier_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tip = tip.section(
+            "Drop Tier vs iLv",
+            format!("{dt} ([[drop_tier_vs_mod_tier]])"),
+        );
+    }
+
+    let note = if hint.worth_crafting && hint.missed_breakpoints.is_empty() {
+        "Open the Craft tab to check exact legal T1 mods, guaranteed Essences, and [[fracturing_orb]] odds."
+    } else if !hint.missed_breakpoints.is_empty() {
+        "Fine for cheap Essences or leveling upgrades, but save Divines and Omens for an iLv 81–82+ base that unlocks every T1 roll."
+    } else {
+        "Check [[ilvl_breakpoints]] and [[craft_base_caps]] before sinking expensive orbs into this base."
+    };
+    tip.note(note)
+}
+
+pub(crate) fn explain_copied_anoint(notable: &str) -> RichTooltip {
+    let clean = notable.trim();
+    let (title, summary) = if clean.is_empty() {
+        (
+            "Carried-Over Equipped Anoint".to_string(),
+            "This raw Amulet has no [[amulet_anoint|Anoint / Instill]] yet, so PoB 2 copied your equipped Amulet's [[notable]] onto it for a fair comparison.".to_string(),
+        )
+    } else {
+        (
+            format!("Carried-Over Anoint: {clean}"),
+            format!(
+                "This raw Amulet has no [[amulet_anoint|Anoint / Instill]] yet, so PoB 2 temporarily copied **Allocates {clean}** from your equipped Amulet for a fair comparison."
+            ),
+        )
+    };
+
+    RichTooltip::new(title, "build", summary)
+        .badge("Fair Amulet Diff")
+        .section(
+            "Why This Happens",
+            "Anointed [[notable|Notables]] are large DPS or defense multipliers. Without carrying yours over, almost every un-anointed ground Amulet would look like a fake downgrade.",
+        )
+        .note("Instill this Amulet with 3 Liquid Emotions before equipping it — and always anoint BEFORE using a Vaal Orb or [[sanctification|Omen of Sanctification]].")
+        .wiki("https://www.poe2wiki.net/wiki/Liquid_Emotion")
+        .keywords(&["amulet_anoint", "notable", "sanctification", "corrupted"])
+}
+
+pub(crate) fn explain_reforge_ev(ev: &crate::types::ReforgeEvInfo) -> RichTooltip {
+    let input = if ev.input_name.trim().is_empty() {
+        "Input"
+    } else {
+        ev.input_name.trim()
+    };
+    let output = if ev.output_name.trim().is_empty() {
+        "Next Tier"
+    } else {
+        ev.output_name.trim()
+    };
+    let in_ex = if ev.input_ex.is_finite() {
+        ev.input_ex.max(0.0)
+    } else {
+        0.0
+    };
+    let out_ex = if ev.output_ex.is_finite() {
+        ev.output_ex.max(0.0)
+    } else {
+        0.0
+    };
+    let profit = if ev.profit_ex.is_finite() {
+        ev.profit_ex
+    } else {
+        out_ex - in_ex * 3.0
+    };
+    let roi = if ev.roi_pct.is_finite() {
+        ev.roi_pct
+    } else {
+        0.0
+    };
+    let cost_3 = in_ex * 3.0;
+
+    let (title, summary, note) = if ev.profitable {
+        (
+            format!("Reforge 3→1 Profit: {input} → {output}"),
+            format!(
+                "Combining 3× **{input}** at the [[reforge_3to1|Reforging Bench]] yields 1× **{output}**, netting about **+{profit:.1} Ex ({roi:+.0}%)** over selling the 3 inputs directly."
+            ),
+            "Zero-RNG profit: reforge in multiples of 3 before listing on Alva, watching thin buy orders on huge stacks.",
+        )
+    } else {
+        (
+            format!("Reforge 3→1 Loss: {input} → {output}"),
+            format!(
+                "Combining 3× **{input}** into 1× **{output}** at the [[reforge_3to1|Reforging Bench]] loses about **{:.1} Ex ({roi:.0}%)** — sell the inputs as-is instead.",
+                profit.abs()
+            ),
+            "Skip reforging at current league prices: selling 3 inputs on Alva pays more than 1 upgraded tier.",
+        )
+    };
+
+    RichTooltip::new(title, "pricing", summary)
+        .badge(format!("{profit:+.1} Ex ({roi:+.0}%)"))
+        .section(
+            "3-to-1 Math (Alva Rates)",
+            format!(
+                "3× {input} = {cost_3:.2} Ex  vs  1× {output} = {out_ex:.2} Ex\nNet per reforge: {profit:+.2} Ex ({roi:+.1}% ROI)"
+            ),
+        )
+        .note(note)
+        .wiki("https://www.poe2wiki.net/wiki/Reforging_Bench")
+        .keywords(&["reforge_3to1", "fair_value", "divine_exalt_rate"])
 }
 
 #[cfg(test)]
@@ -4517,5 +5425,386 @@ mod tests {
             "{}",
             offline_kpi_tip.title
         );
+    }
+
+    const BANNED_AI_SLOP: &[&str] = &[
+        "streamline",
+        "leverage",
+        "unlock potential",
+        "holistic",
+        "optimize your journey",
+        "comprehensive",
+        "empower",
+        "seamlessly",
+        "delve into",
+        "actionable insights",
+        "synergize",
+        "game-changer",
+        "elevate",
+        "next level",
+    ];
+
+    fn assert_clean_tooltip(label: &str, tip: &RichTooltip) {
+        assert!(!tip.title.trim().is_empty(), "{label}: empty title");
+        assert!(!tip.summary.trim().is_empty(), "{label}: empty summary");
+
+        let mut texts: Vec<&str> = vec![tip.title.as_str(), tip.summary.as_str()];
+        for sec in &tip.sections {
+            assert!(!sec.heading.trim().is_empty(), "{label}: empty section heading");
+            assert!(!sec.body.trim().is_empty(), "{label}: empty section body");
+            texts.push(sec.heading.as_str());
+            texts.push(sec.body.as_str());
+        }
+        if let Some(n) = tip.note.as_deref() {
+            texts.push(n);
+        }
+        if let Some(url) = tip.wiki_url {
+            assert!(
+                url.starts_with("https://www.poe2wiki.net/wiki/")
+                    && !url.contains("..")
+                    && !url.chars().any(char::is_whitespace),
+                "{label}: invalid wiki URL {url}"
+            );
+        }
+        for &kw in &tip.keywords {
+            assert!(
+                canonical_glossary_key(kw).is_some(),
+                "{label}: unknown explicit keyword '{kw}'"
+            );
+        }
+        for txt in texts {
+            assert!(!txt.contains('`'), "{label}: raw backtick in {txt:?}");
+            assert!(!txt.contains("NaN"), "{label}: NaN leaked in {txt:?}");
+            assert!(!txt.contains("inf"), "{label}: inf leaked in {txt:?}");
+            let low = txt.to_ascii_lowercase();
+            for &slop in BANNED_AI_SLOP {
+                assert!(
+                    !low.contains(slop),
+                    "{label}: AI-slop phrase '{slop}' found in {txt:?}"
+                );
+            }
+            let parsed = parse_rich_text(txt, "#e6cc80", "#8c682b");
+            assert!(
+                !parsed.plain_text.contains("**"),
+                "{label}: unclosed bold marker in {txt:?}"
+            );
+            for raw_key in extract_inline_keys(txt) {
+                assert!(
+                    canonical_glossary_key(raw_key).is_some(),
+                    "{label}: broken inline link [[{raw_key}]] in {txt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn craft_glossary_entries_resolve_with_valid_nested_links_and_zero_slop() {
+        let craft_keys = [
+            "whittling",
+            "fracturing_orb",
+            "desecrated_mods",
+            "abyssal_echoes",
+            "bloodmarked",
+            "crystallisation",
+            "sanctification",
+            "ilvl_breakpoints",
+            "drop_tier_vs_mod_tier",
+            "reforge_3to1",
+            "amulet_anoint",
+            "craft_base_caps",
+        ];
+        for key in craft_keys {
+            let tip = glossary_tooltip(key)
+                .unwrap_or_else(|| panic!("missing craft glossary key '{key}'"));
+            assert_clean_tooltip(key, &tip);
+            assert!(
+                tip.wiki_url.is_some(),
+                "craft glossary key '{key}' should include a PoE 2 Wiki URL"
+            );
+            assert!(
+                !tip.all_keyword_keys().is_empty(),
+                "craft glossary key '{key}' should include nested [[keyword]] cross-links"
+            );
+        }
+
+        // Verify crafting aliases resolve to their canonical keys
+        for (alias, expected) in [
+            ("whittle", "whittling"),
+            ("fracture", "fracturing_orb"),
+            ("desecrated", "desecrated_mods"),
+            ("echoes", "abyssal_echoes"),
+            ("bloodforged", "bloodmarked"),
+            ("crystallization", "crystallisation"),
+            ("sanctify", "sanctification"),
+            ("ilvl_cutoffs", "ilvl_breakpoints"),
+            ("drop_tier", "drop_tier_vs_mod_tier"),
+            ("3to1", "reforge_3to1"),
+            ("anoint", "amulet_anoint"),
+            ("base_caps", "craft_base_caps"),
+        ] {
+            assert_eq!(
+                canonical_glossary_key(alias),
+                Some(expected),
+                "alias '{alias}' must map to '{expected}'"
+            );
+        }
+    }
+
+    #[test]
+    fn craft_tooltip_builders_produce_clean_zero_slop_rich_tooltips() {
+        let mut cases: Vec<(&str, RichTooltip)> = vec![
+            ("craft_tab_btn", explain_craft_tab_button()),
+            ("tab_craft_control", explain_control("tab_craft", None)),
+            ("expand_collapsed", explain_craft_expand_button(false)),
+            ("expand_wide", explain_craft_expand_button(true)),
+            (
+                "whittle_clean",
+                explain_whittling_target(
+                    "Whittling Target: +14% Light Radius (iLv 18)",
+                    "Lowest required mod level among 5 non-fractured mods.",
+                    false,
+                    false,
+                ),
+            ),
+            (
+                "whittle_ambig",
+                explain_whittling_target(
+                    "Whittling Target (Ambiguous)",
+                    "Hybrid Phys% + Accuracy detected.",
+                    true,
+                    false,
+                ),
+            ),
+            (
+                "whittle_desec",
+                explain_whittling_target(
+                    "Whittling Highlight Desynced",
+                    "Contains unrevealed Desecrated mod.",
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "whittle_both",
+                explain_whittling_target("", "", true, true),
+            ),
+            (
+                "fracture_blocked",
+                explain_fracture_odds(false, 3, false, "Only 3 explicit mods — needs 4+."),
+            ),
+            (
+                "fracture_4mod",
+                explain_fracture_odds(true, 4, false, "4 non-fractured mods eligible."),
+            ),
+            (
+                "fracture_6mod",
+                explain_fracture_odds(true, 6, false, "Full 6-mod Rare."),
+            ),
+            (
+                "fracture_trick",
+                explain_fracture_odds(
+                    true,
+                    3,
+                    true,
+                    "3 normal mods + 1 unrevealed Desecrated mod.",
+                ),
+            ),
+            (
+                "mod_risk_fractured",
+                explain_mod_risk_row("+140 to maximum Life", -12.4, -18.0, -900.0, &[], false, true),
+            ),
+            (
+                "mod_risk_whittle_danger",
+                explain_mod_risk_row(
+                    "+42% to Fire Resistance",
+                    0.0,
+                    -22.0,
+                    -1400.0,
+                    &["Fire".to_string()],
+                    true,
+                    false,
+                ),
+            ),
+            (
+                "mod_risk_whittle_safe",
+                explain_mod_risk_row("+12% Light Radius", 0.0, 0.0, 0.0, &[], true, false),
+            ),
+            (
+                "mod_risk_nan_guard",
+                explain_mod_risk_row(
+                    "+20 Strength",
+                    f64::NAN,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    &[],
+                    false,
+                    false,
+                ),
+            ),
+            (
+                "safety_bloodmark",
+                explain_safety_warning(
+                    "Bloodmark Skill + Runeforging Hazard",
+                    "Do NOT Runeforge this item — Runeforging silently deletes Bloodmark-granted skills!",
+                ),
+            ),
+            (
+                "safety_desecrated",
+                explain_safety_warning(
+                    "Unrevealed Desecrated Mod",
+                    "In-game Whittling highlight is desynced until unveiled.",
+                ),
+            ),
+            (
+                "safety_hybrid",
+                explain_safety_warning(
+                    "Merged Hybrid Line",
+                    "Press Alt+Ctrl+C so Whittling checks exact mod level.",
+                ),
+            ),
+            (
+                "safety_sanctified",
+                explain_safety_warning("Sanctified Item", "Item is permanently locked."),
+            ),
+            (
+                "safety_caps",
+                explain_safety_warning("Dusk Ring 4P/2S Cap", "Non-standard affix cap."),
+            ),
+            (
+                "safety_generic",
+                explain_safety_warning("Craft Caution", "Verify inventory Omens first."),
+            ),
+            (
+                "prelock_quality_todo",
+                explain_pre_lock_item("Quality 20%", false, "Currently Q8 — add 12 Whetstones."),
+            ),
+            (
+                "prelock_sockets_done",
+                explain_pre_lock_item("Max Sockets", true, "2 / 2 Artificer Sockets."),
+            ),
+            (
+                "prelock_anoint_todo",
+                explain_pre_lock_item("Amulet Anoint", false, "No Notable instilled yet."),
+            ),
+            (
+                "prelock_runes_done",
+                explain_pre_lock_item("Runes / Soul Cores", true, "2 / 2 sockets filled."),
+            ),
+            (
+                "pool_standard",
+                explain_pool_entry(
+                    "+(31-35)% increased Movement Speed",
+                    "MovementVelocity",
+                    82,
+                    1,
+                    7,
+                    "standard",
+                    &["speed".to_string()],
+                    false,
+                ),
+            ),
+            (
+                "pool_blocked_desec",
+                explain_pool_entry(
+                    "+(25-32)% to Chaos Resistance",
+                    "ChaosResistance",
+                    75,
+                    2,
+                    5,
+                    "desecrated",
+                    &["chaos".to_string(), "resistance".to_string()],
+                    true,
+                ),
+            ),
+            (
+                "pool_bloodmarked",
+                explain_pool_entry(
+                    "Grants Level 18 Blood Offering",
+                    "BloodmarkSkill",
+                    78,
+                    1,
+                    1,
+                    "bloodmarked",
+                    &["blood".to_string()],
+                    false,
+                ),
+            ),
+            (
+                "essence_greater",
+                explain_essence_guarantee(
+                    "Greater Essence of Haste",
+                    "Greater",
+                    "+(20-24)% increased Attack Speed",
+                    true,
+                    "Upgrades Magic weapon directly to Rare.",
+                ),
+            ),
+            (
+                "essence_perfect_mismatch",
+                explain_essence_guarantee(
+                    "Perfect Essence of Battle",
+                    "Perfect",
+                    "+3 to Level of all Melee Skills",
+                    false,
+                    "Requires Rare item.",
+                ),
+            ),
+            (
+                "base_hint_good",
+                explain_base_craft_hint(&crate::types::BaseCraftHint {
+                    badge: "CRAFT BASE!".to_string(),
+                    headline: "iLv 82 Siphoning Wand — unlocks +5 Spell Skills".to_string(),
+                    ilvl: 82,
+                    worth_crafting: true,
+                    unlocked_highlights: vec!["+5 Spell Skills (iLv 81+)".to_string()],
+                    missed_breakpoints: vec![],
+                    drop_tier_note: Some(
+                        "Drop Tier (Tier 5) only affects initial ID roll.".to_string(),
+                    ),
+                }),
+            ),
+            (
+                "base_hint_missed",
+                explain_base_craft_hint(&crate::types::BaseCraftHint {
+                    badge: String::new(),
+                    headline: "iLv 80 Boots — 2 iLv short of 35% Move Speed".to_string(),
+                    ilvl: 80,
+                    worth_crafting: false,
+                    unlocked_highlights: vec![],
+                    missed_breakpoints: vec!["35% Move Speed requires iLv 82".to_string()],
+                    drop_tier_note: None,
+                }),
+            ),
+            ("copied_anoint_named", explain_copied_anoint("Pure Power")),
+            ("copied_anoint_empty", explain_copied_anoint("")),
+            (
+                "reforge_ev_profit",
+                explain_reforge_ev(&crate::types::ReforgeEvInfo {
+                    input_name: "Liquid Paranoia".to_string(),
+                    output_name: "Liquid Envy".to_string(),
+                    input_ex: 12.0,
+                    output_ex: 45.0,
+                    profit_ex: 9.0,
+                    roi_pct: 25.0,
+                    profitable: true,
+                }),
+            ),
+            (
+                "reforge_ev_loss_nan",
+                explain_reforge_ev(&crate::types::ReforgeEvInfo {
+                    input_name: "Lesser Essence".to_string(),
+                    output_name: "Greater Essence".to_string(),
+                    input_ex: f64::NAN,
+                    output_ex: 4.0,
+                    profit_ex: -2.0,
+                    roi_pct: -33.0,
+                    profitable: false,
+                }),
+            ),
+        ];
+
+        for (label, tip) in cases.drain(..) {
+            assert_clean_tooltip(label, &tip);
+        }
     }
 }

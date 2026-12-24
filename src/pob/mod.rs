@@ -36,6 +36,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use waystone::{build_waystone_comparison, evaluate_waystone};
 
 const COMPARE_CACHE_CAP: usize = 512;
+const MOD_REMOVAL_CACHE_CAP: usize = 32;
 const BATCH_CHUNK_SIZE: usize = 16;
 
 pub struct PobEngine {
@@ -84,6 +85,10 @@ pub struct PobEngine {
     pub(crate) cache_stamp: Option<(PathBuf, SystemTime, Option<usize>)>,
     pub(crate) compare_cache: HashMap<String, (u64, Arc<ComparisonResult>)>,
     cache_tick: u64,
+    // Bounded Leave-One-Mod-Out removal LRU cache ((slot, item_text) -> (tick, Vec<ModRemovalDelta>))
+    mod_removal_stamp: Option<(PathBuf, SystemTime)>,
+    mod_removal_cache: HashMap<(String, String), (u64, Vec<ModRemovalDelta>)>,
+    mod_removal_tick: u64,
     // Sync state
     resolved_char_name: Option<String>,
     last_sync_epoch: u64,
@@ -149,6 +154,9 @@ impl PobEngine {
             cache_stamp: None,
             compare_cache: HashMap::with_capacity(COMPARE_CACHE_CAP),
             cache_tick: 0,
+            mod_removal_stamp: None,
+            mod_removal_cache: HashMap::with_capacity(MOD_REMOVAL_CACHE_CAP),
+            mod_removal_tick: 0,
             resolved_char_name: None,
             last_sync_epoch: 0,
             last_sync_status: "Not synced yet".to_string(),
@@ -208,6 +216,7 @@ impl PobEngine {
             self.kill_bridge();
         }
         self.compare_cache.clear();
+        self.clear_mod_removal_cache();
         self.sync_local_or_cached_guide();
         self.rebuild_guide_progress_cache();
     }
@@ -322,6 +331,148 @@ impl PobEngine {
         }
         self.cache_tick = self.cache_tick.wrapping_add(1);
         self.compare_cache.insert(item_text, (self.cache_tick, res));
+    }
+
+    fn clear_mod_removal_cache(&mut self) {
+        self.mod_removal_stamp = None;
+        self.mod_removal_cache.clear();
+    }
+
+    fn mod_removal_stamp_matches(&self, xml_path: &Path, mtime: SystemTime) -> bool {
+        matches!(&self.mod_removal_stamp, Some((p, mt)) if p == xml_path && *mt == mtime)
+    }
+
+    fn mod_removal_cache_get(
+        &mut self,
+        xml_path: &Path,
+        mtime: SystemTime,
+        slot: &str,
+        item_text: &str,
+    ) -> Option<Vec<ModRemovalDelta>> {
+        if !self.mod_removal_stamp_matches(xml_path, mtime) {
+            return None;
+        }
+        let key = (slot.to_string(), item_text.to_string());
+        self.mod_removal_tick = self.mod_removal_tick.wrapping_add(1);
+        let tick = self.mod_removal_tick;
+        if let Some(entry) = self.mod_removal_cache.get_mut(&key) {
+            entry.0 = tick;
+            return Some(entry.1.clone());
+        }
+        None
+    }
+
+    fn mod_removal_cache_insert(
+        &mut self,
+        xml_path: &Path,
+        mtime: SystemTime,
+        slot: String,
+        item_text: String,
+        deltas: Vec<ModRemovalDelta>,
+    ) {
+        if !self.mod_removal_stamp_matches(xml_path, mtime) {
+            self.mod_removal_cache.clear();
+            self.mod_removal_stamp = Some((xml_path.to_path_buf(), mtime));
+        }
+        let key = (slot, item_text);
+        if self.mod_removal_cache.len() >= MOD_REMOVAL_CACHE_CAP
+            && !self.mod_removal_cache.contains_key(&key)
+            && let Some(oldest_key) = self
+                .mod_removal_cache
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(k, _)| k.clone())
+        {
+            self.mod_removal_cache.remove(&oldest_key);
+        }
+        self.mod_removal_tick = self.mod_removal_tick.wrapping_add(1);
+        self.mod_removal_cache
+            .insert(key, (self.mod_removal_tick, deltas));
+    }
+
+    /// Exports PoB 2's craft mod/essence/bloodmarked/liquid-emotion pool JSON via the LuaJIT
+    /// bridge, backed by an atomic disk cache at `~/.cache/poe2-pob-overlay/craft_pool_<hash>.json`
+    /// keyed on the mtimes and sizes of `ModItem.lua`, `Essence.lua`, `ModBloodmarked.lua`, and
+    /// `LiquidEmotions.lua` inside `self.pob_dir/Data/` for `< 10 ms` warm startup.
+    #[allow(dead_code)]
+    pub fn export_craft_pool_json(&mut self) -> Result<Value> {
+        let cache_root = crate::config::cache_dir();
+        self.export_craft_pool_json_in(&cache_root)
+    }
+
+    fn export_craft_pool_json_in(&mut self, cache_root: &Path) -> Result<Value> {
+        let pob_hash = pob_craft_pool_hash(&self.pob_dir);
+        let cache_path = cache_root.join(format!("craft_pool_{pob_hash}.json"));
+        if let Ok(bytes) = fs::read(&cache_path)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+            && val.is_object()
+        {
+            return Ok(val);
+        }
+
+        let val = self.rpc("export_craft_pool", json!({}))?;
+        if val.is_object()
+            && val.get("ok").and_then(|v| v.as_bool()) != Some(false)
+            && let Ok(body) = serde_json::to_string(&val)
+        {
+            let _ = atomic_write_craft_cache(&cache_path, &body);
+        }
+        Ok(val)
+    }
+
+    /// Evaluates exact Leave-One-Mod-Out PoB impact for removing up to 6 explicit modifiers
+    /// from `item_text` in `slot`, caching results in a bounded LRU (`cap = 32`, invalidated
+    /// automatically on build reload/equip/sync) keyed by `(slot, item_text)`.
+    #[allow(dead_code)]
+    pub fn eval_item_mod_removals(
+        &mut self,
+        item_text: &str,
+        slot: &str,
+        mods: &[(usize, String)],
+    ) -> Result<Vec<ModRemovalDelta>> {
+        if mods.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_build_fresh_in_place()?;
+        if let (Some(lp), Some(mt)) = (self.loaded_path.clone(), self.loaded_mtime)
+            && let Some(cached) = self.mod_removal_cache_get(&lp, mt, slot, item_text)
+        {
+            return Ok(cached);
+        }
+
+        let capped = &mods[..mods.len().min(6)];
+        let mods_json: Vec<Value> = capped
+            .iter()
+            .map(|(idx, line)| {
+                json!({
+                    "index": *idx,
+                    "modIndex": *idx,
+                    "line": line,
+                    "modLine": line,
+                })
+            })
+            .collect();
+
+        let resp = self.rpc(
+            "eval_mod_removal",
+            json!({
+                "itemText": item_text,
+                "slot": slot,
+                "mods": mods_json,
+            }),
+        )?;
+        let deltas = parse_mod_removal_deltas(&resp);
+
+        if let (Some(lp), Some(mt)) = (self.loaded_path.clone(), self.loaded_mtime) {
+            self.mod_removal_cache_insert(
+                &lp,
+                mt,
+                slot.to_string(),
+                item_text.to_string(),
+                deltas.clone(),
+            );
+        }
+        Ok(deltas)
     }
 
     fn persist_comparison(&self, result: Arc<ComparisonResult>) {
@@ -706,6 +857,7 @@ impl PobEngine {
             self.loaded_mtime = Some(mtime);
             self.cache_stamp = None;
             self.compare_cache.clear();
+            self.clear_mod_removal_cache();
             self.refresh_snapshot()?;
             self.sync_local_or_cached_guide();
         }
@@ -1191,6 +1343,7 @@ impl PobEngine {
             let prev_sim = eval.simulated_socket;
             let prev_focus = eval.upgrade_focus.clone();
             let prev_slot_base = eval.slot_base_stats.clone();
+            let prev_copied_anoint = eval.copied_anoint.clone();
             let prev_pot_label = eval
                 .tier_report
                 .as_ref()
@@ -1212,6 +1365,7 @@ impl PobEngine {
             );
             updated.slot_base_stats = prev_slot_base;
             updated.simulated_socket = prev_sim;
+            updated.copied_anoint = prev_copied_anoint;
             if prev_sim {
                 updated.blockers.insert(
                     0,
@@ -1325,11 +1479,13 @@ impl PobEngine {
             Err(e) => {
                 self.loaded_mtime = None;
                 self.compare_cache.clear();
+                self.clear_mod_removal_cache();
                 return Err(e);
             }
         };
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
         self.compare_cache.clear();
+        self.clear_mod_removal_cache();
         if let Err(e) = self.refresh_snapshot() {
             self.loaded_mtime = None;
             return Err(e);
@@ -1384,12 +1540,14 @@ impl PobEngine {
             Err(e) => {
                 self.loaded_mtime = None;
                 self.compare_cache.clear();
+                self.clear_mod_removal_cache();
                 return Err(e);
             }
         };
         self.resolved_char_name = Some(fetched.char_name.clone());
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
         self.compare_cache.clear();
+        self.clear_mod_removal_cache();
         if let Err(e) = self.refresh_snapshot() {
             self.loaded_mtime = None;
             return Err(e);
@@ -2109,6 +2267,13 @@ impl PobEngine {
                 &item_meta
             };
 
+            let copied_anoint = comp
+                .get("copiedAnoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
             let rot_ctx = self.build_rotation_context();
             let mut eval = evaluate_slot_with_rotation(
                 &self.character,
@@ -2125,6 +2290,7 @@ impl PobEngine {
                 Some(&rot_ctx),
             );
             eval.simulated_socket = simulated_socket;
+            eval.copied_anoint = copied_anoint;
             if simulated_socket {
                 eval.blockers.insert(
                     0,
@@ -2461,6 +2627,13 @@ impl PobEngine {
                 &item_meta
             };
 
+            let copied_anoint = comp
+                .get("copiedAnoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
             let rot_ctx = self.build_rotation_context();
             let mut eval = evaluate_slot_with_rotation(
                 &self.character,
@@ -2477,6 +2650,7 @@ impl PobEngine {
                 Some(&rot_ctx),
             );
             eval.simulated_socket = simulated_socket;
+            eval.copied_anoint = copied_anoint;
             if simulated_socket {
                 eval.blockers.insert(
                     0,
@@ -2587,6 +2761,7 @@ impl PobEngine {
             sell_strictness: None,
             archetype_report: self.cached_archetype_report.clone(),
             item_demand: Some(item_demand),
+            base_craft_hint: None,
         })
     }
 }
@@ -2779,6 +2954,147 @@ fn guide_cache_key(source: &str) -> String {
     format!("{hash:016x}.json")
 }
 
+/// Hashes mtimes and sizes of PoB 2's core craft data files (`ModItem.lua`, `Essence.lua`,
+/// `ModBloodmarked.lua`, `LiquidEmotions.lua`) under `pob_dir/Data/` into a 16-hex digest.
+fn pob_craft_pool_hash(pob_dir: &Path) -> String {
+    const CRAFT_DATA_FILES: &[&str] = &[
+        "Data/ModItem.lua",
+        "Data/ModVeiled.lua",
+        "Data/ModBloodmarked.lua",
+        "Data/ModJewel.lua",
+        "Data/ModCorrupted.lua",
+        "Data/ModRunes.lua",
+        "Data/Essence.lua",
+        "Data/LiquidEmotions.lua",
+        "Data/RenamedBases_1_0.lua",
+        "Data/Bases/ring.lua",
+        "Data/Bases/amulet.lua",
+        "Data/Bases/wand.lua",
+        "TreeData/1_0/tree.lua",
+        "manifest.xml",
+    ];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(b"craft_pool_v2\0");
+    for &rel_path in CRAFT_DATA_FILES {
+        feed(rel_path.as_bytes());
+        feed(b":");
+        let path = pob_dir.join(rel_path);
+        if let Ok(meta) = fs::metadata(&path) {
+            feed(&meta.len().to_le_bytes());
+            if let Ok(mt) = meta.modified()
+                && let Ok(dur) = mt.duration_since(UNIX_EPOCH)
+            {
+                feed(&dur.as_secs().to_le_bytes());
+                feed(&dur.subsec_nanos().to_le_bytes());
+            } else {
+                feed(&[0u8; 12]);
+            }
+        } else {
+            feed(b"missing");
+        }
+        feed(b"\n");
+    }
+    format!("{hash:016x}")
+}
+
+fn atomic_write_craft_cache(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_name = format!(
+        ".{}.tmp.{}.{stamp}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("craft_pool.json"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content)?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Parses `eval_mod_removal` RPC response JSON (`{ "deltas": [...] }`) into `Vec<ModRemovalDelta>`,
+/// accepting both snake_case (`mod_index`, `dps_delta_pct`, ...) and Lua camelCase (`modIndex`,
+/// `dpsDeltaPct`, ...).
+pub(crate) fn parse_mod_removal_deltas(resp: &Value) -> Vec<ModRemovalDelta> {
+    let arr = resp
+        .get("deltas")
+        .and_then(|v| v.as_array())
+        .or_else(|| resp.as_array());
+    let Some(entries) = arr else {
+        return Vec::new();
+    };
+    let finite_f64 = |v: Option<&Value>| {
+        v.and_then(|x| x.as_f64())
+            .filter(|x| x.is_finite())
+            .unwrap_or(0.0)
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (fallback_idx, entry) in entries.iter().enumerate() {
+        let mod_index = entry
+            .get("mod_index")
+            .or_else(|| entry.get("modIndex"))
+            .or_else(|| entry.get("index"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(fallback_idx);
+        let mod_line = entry
+            .get("mod_line")
+            .or_else(|| entry.get("modLine"))
+            .or_else(|| entry.get("line"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let dps_delta_pct = finite_f64(
+            entry
+                .get("dps_delta_pct")
+                .or_else(|| entry.get("dpsDeltaPct")),
+        );
+        let ehp_delta_pct = finite_f64(
+            entry
+                .get("ehp_delta_pct")
+                .or_else(|| entry.get("ehpDeltaPct")),
+        );
+        let max_hit_delta = finite_f64(
+            entry
+                .get("max_hit_delta")
+                .or_else(|| entry.get("maxHitDelta")),
+        );
+        let res_uncapped = entry
+            .get("res_uncapped")
+            .or_else(|| entry.get("resUncapped"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(ModRemovalDelta {
+            mod_index,
+            mod_line,
+            dps_delta_pct,
+            ehp_delta_pct,
+            max_hit_delta,
+            res_uncapped,
+        });
+    }
+    out
+}
+
 fn read_cached_guide_fallback_in(cache_base: &Path, src: &str) -> Option<ParsedGuide> {
     let cfile = cache_base.join("guides").join(guide_cache_key(src));
     let raw = fs::read_to_string(&cfile).ok()?;
@@ -2871,6 +3187,9 @@ mod tests {
             cache_stamp: None,
             compare_cache: HashMap::new(),
             cache_tick: 0,
+            mod_removal_stamp: None,
+            mod_removal_cache: HashMap::new(),
+            mod_removal_tick: 0,
             resolved_char_name: None,
             last_sync_epoch: 0,
             last_sync_status: "Not synced yet".to_string(),
@@ -3843,5 +4162,219 @@ Armour: 240
         eng.set_rotation_override("Sunder", Some(false));
         eng.reevaluate_comparison_for_stage(&mut res);
         assert!((res.slots[0].deltas.rotation_old_dps - 1400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn copied_anoint_is_parsed_from_comp_and_preserved_across_stage_reevaluation() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        let amulet_text = "\
+Item Class: Amulets
+Rarity: Rare
+Fate Collar
+Solar Amulet
+--------
+Item Level: 78
+--------
++14 to Spirit (implicit)
+--------
++75 to maximum Life
++40% to Fire Resistance";
+
+        let raw = json!({
+            "ok": true,
+            "itemName": "Fate Collar",
+            "baseName": "Solar Amulet",
+            "itemType": "Amulet",
+            "rarity": "RARE",
+            "reqLevel": 60,
+            "reqStr": 0,
+            "reqDex": 0,
+            "reqInt": 0,
+            "baseStats": { "CombinedDPS": 10000.0, "TotalEHP": 20000.0, "Life": 2000.0 },
+            "itemProps": {
+                "itemLevel": 78,
+                "mods": [
+                    { "line": "+14 to Spirit", "kind": "implicit" },
+                    { "line": "+75 to maximum Life", "kind": "explicit" },
+                    { "line": "+40% to Fire Resistance", "kind": "explicit" }
+                ]
+            },
+            "comparisons": [{
+                "slot": "Amulet",
+                "equippedItemName": "Old Amulet",
+                "copiedAnoint": "Allocates Crushing Verdict",
+                "newStats": { "CombinedDPS": 11500.0, "TotalEHP": 22000.0, "Life": 2075.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let mut res = eng
+            .build_comparison_from_raw(
+                amulet_text,
+                &raw,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("amulet comparison should succeed");
+        assert_eq!(
+            res.slots[0].copied_anoint.as_deref(),
+            Some("Allocates Crushing Verdict")
+        );
+
+        // Must survive stage / rotation re-evaluation untouched!
+        eng.reevaluate_comparison_for_stage(&mut res);
+        assert_eq!(
+            res.slots[0].copied_anoint.as_deref(),
+            Some("Allocates Crushing Verdict")
+        );
+
+        // Empty or absent copiedAnoint maps cleanly to None
+        let mut raw_empty = raw;
+        raw_empty["comparisons"][0]["copiedAnoint"] = json!("   ");
+        let res_empty = eng
+            .build_comparison_from_raw(
+                amulet_text,
+                &raw_empty,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/The Wall.xml",
+                "The Wall",
+                false,
+                1.0,
+            )
+            .expect("comparison with blank copiedAnoint succeeds");
+        assert!(res_empty.slots[0].copied_anoint.is_none());
+    }
+
+    #[test]
+    fn mod_removal_delta_deserializes_snake_and_camel_case_and_caches_with_lru_cap() {
+        // 1. Direct serde deserialization (snake_case contract)
+        let snake_json = json!({
+            "mod_index": 2,
+            "mod_line": "+42% to Fire Resistance",
+            "dps_delta_pct": -0.5,
+            "ehp_delta_pct": -14.2,
+            "max_hit_delta": -1850.0,
+            "res_uncapped": ["Fire"]
+        });
+        let direct: ModRemovalDelta =
+            serde_json::from_value(snake_json.clone()).expect("snake_case serde");
+        assert_eq!(direct.mod_index, 2);
+        assert_eq!(direct.mod_line, "+42% to Fire Resistance");
+        assert!((direct.dps_delta_pct - -0.5).abs() < 1e-6);
+        assert!((direct.ehp_delta_pct - -14.2).abs() < 1e-6);
+        assert!((direct.max_hit_delta - -1850.0).abs() < 1e-6);
+        assert_eq!(direct.res_uncapped, vec!["Fire".to_string()]);
+
+        // 2. RPC parser handles both camelCase (Lua bridge) and snake_case inside `{ "deltas": [...] }`
+        let rpc_resp = json!({
+            "ok": true,
+            "deltas": [
+                {
+                    "modIndex": 0,
+                    "modLine": "+85 to maximum Life",
+                    "dpsDeltaPct": 0.0,
+                    "ehpDeltaPct": -6.4,
+                    "maxHitDelta": -420.0,
+                    "resUncapped": []
+                },
+                snake_json
+            ]
+        });
+        let parsed = parse_mod_removal_deltas(&rpc_resp);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].mod_index, 0);
+        assert_eq!(parsed[0].mod_line, "+85 to maximum Life");
+        assert!((parsed[0].ehp_delta_pct - -6.4).abs() < 1e-6);
+        assert!((parsed[0].max_hit_delta - -420.0).abs() < 1e-6);
+        assert!(parsed[0].res_uncapped.is_empty());
+        assert_eq!(parsed[1].mod_index, 2);
+        assert_eq!(parsed[1].res_uncapped, vec!["Fire".to_string()]);
+
+        // 3. Bounded LRU cache (cap = 32) evicts oldest and invalidates cleanly on mtime change
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        let xml = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
+        let t0 = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for i in 0..=MOD_REMOVAL_CACHE_CAP {
+            eng.mod_removal_cache_insert(
+                &xml,
+                t0,
+                "Ring 1".to_string(),
+                format!("item-{i}"),
+                parsed.clone(),
+            );
+        }
+        assert_eq!(eng.mod_removal_cache.len(), MOD_REMOVAL_CACHE_CAP);
+        assert!(
+            eng.mod_removal_cache_get(&xml, t0, "Ring 1", "item-0").is_none(),
+            "oldest entry must be evicted once cap=32 is exceeded"
+        );
+        assert!(
+            eng.mod_removal_cache_get(&xml, t0, "Ring 1", &format!("item-{MOD_REMOVAL_CACHE_CAP}"))
+                .is_some()
+        );
+        // Changing build mtime invalidates cached results immediately
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        assert!(
+            eng.mod_removal_cache_get(&xml, t1, "Ring 1", &format!("item-{MOD_REMOVAL_CACHE_CAP}"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn craft_pool_hash_invalidates_on_data_change_and_warm_cache_skips_rpc() {
+        let pob_root = unique_test_dir("pob-craft-data");
+        let data_dir = pob_root.join("Data");
+        fs::create_dir_all(&data_dir).unwrap();
+        for fname in [
+            "ModItem.lua",
+            "Essence.lua",
+            "ModBloodmarked.lua",
+            "LiquidEmotions.lua",
+        ] {
+            fs::write(data_dir.join(fname), format!("-- {fname} v1\n")).unwrap();
+        }
+        let h1 = pob_craft_pool_hash(&pob_root);
+        let h1_again = pob_craft_pool_hash(&pob_root);
+        assert_eq!(h1, h1_again);
+        assert_eq!(h1.len(), 16);
+
+        // Warm cache hit returns cached JSON directly without spawning LuaJIT!
+        let cache_root = unique_test_dir("pob-craft-cache");
+        let cache_file = cache_root.join(format!("craft_pool_{h1}.json"));
+        let payload = json!({ "ok": true, "mods": [{ "id": "IncreasedLife8" }] });
+        atomic_write_craft_cache(&cache_file, &payload.to_string()).unwrap();
+
+        let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
+        eng.pob_dir = pob_root.clone();
+        let loaded = eng
+            .export_craft_pool_json_in(&cache_root)
+            .expect("warm craft pool cache hit must succeed without LuaJIT");
+        assert_eq!(loaded["mods"][0]["id"], "IncreasedLife8");
+
+        // Changing any tracked PoB Data Lua file alters the hash
+        fs::write(data_dir.join("Essence.lua"), "-- Essence.lua v2 updated!\n").unwrap();
+        let h2 = pob_craft_pool_hash(&pob_root);
+        assert_ne!(h1, h2, "craft pool hash must change when Essence.lua changes");
+
+        let _ = fs::remove_dir_all(&pob_root);
+        let _ = fs::remove_dir_all(&cache_root);
     }
 }

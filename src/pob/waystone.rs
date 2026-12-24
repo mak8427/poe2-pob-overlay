@@ -849,6 +849,7 @@ pub(crate) fn build_waystone_comparison(
         sell_strictness: None,
         archetype_report: None,
         item_demand: None,
+        base_craft_hint: None,
     }
 }
 

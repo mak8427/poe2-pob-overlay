@@ -485,6 +485,50 @@ pub struct SlotEvaluation {
     pub upgrade_focus: Option<crate::pob::archetypes::UpgradeAxisFocus>,
     #[serde(default)]
     pub simulated_socket: bool,
+    /// When comparing an un-anointed Amulet drop against an equipped Amulet that has
+    /// `Allocates <Notable>`, PoB carries over that notable so raw Amulet drops aren't
+    /// falsely penalized.
+    #[serde(default)]
+    pub copied_anoint: Option<String>,
+}
+
+/// Exact Leave-One-Mod-Out PoB impact of removing a single explicit modifier from an item.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModRemovalDelta {
+    pub mod_index: usize,
+    pub mod_line: String,
+    pub dps_delta_pct: f64,
+    pub ehp_delta_pct: f64,
+    pub max_hit_delta: f64,
+    #[serde(default)]
+    pub res_uncapped: Vec<String>,
+}
+
+/// Reforging Bench 3-to-1 currency/emotion/essence/rune upgrade EV calculated from cached economy rates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReforgeEvInfo {
+    pub input_name: String,
+    pub output_name: String,
+    pub input_ex: f64,
+    pub output_ex: f64,
+    pub profit_ex: f64,
+    pub roi_pct: f64,
+    pub profitable: bool,
+}
+
+/// Instant White/Magic/Rare base & iLvl breakpoint crafting assessment shown on Summary/Craft.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BaseCraftHint {
+    pub badge: String,
+    pub headline: String,
+    pub ilvl: i64,
+    pub worth_crafting: bool,
+    #[serde(default)]
+    pub unlocked_highlights: Vec<String>,
+    #[serde(default)]
+    pub missed_breakpoints: Vec<String>,
+    #[serde(default)]
+    pub drop_tier_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -596,6 +640,8 @@ pub struct PriceEstimate {
     pub active_filters: Vec<PriceFilterSpec>,
     #[serde(default)]
     pub options: PriceQueryOptions,
+    #[serde(default)]
+    pub reforge_ev: Option<ReforgeEvInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -638,4 +684,6 @@ pub struct ComparisonResult {
     pub archetype_report: Option<crate::pob::archetypes::BuildArchetypeReport>,
     #[serde(default)]
     pub item_demand: Option<crate::pob::archetypes::ItemDemandReport>,
+    #[serde(default)]
+    pub base_craft_hint: Option<BaseCraftHint>,
 }
