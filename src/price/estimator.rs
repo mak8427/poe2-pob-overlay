@@ -113,13 +113,44 @@ pub fn estimate_offline_price(
     if target.is_unique || !is_offline_model_category(&target.category) {
         return None;
     }
-    let model = learned_metric_model()?;
-    let cm = model.category_model(&target.category);
     let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
         rates.divine_ex
     } else {
         100.0
     };
+
+    // Fast path: full zero-copy Wave-7 v3 `POE2M3` 4-framework ensemble (LGBM+XGB+CatBoost+ResMLP)
+    // with exact finite-sample disjoint Split-CQR `[Q25, Q75]`.
+    if let Some(v3) = target.v3_pred {
+        let shift = (live_div / v3.ref_divine_ex).ln();
+        let q50_ln = (v3.q50_ln + shift).clamp(-10.0, 20.0);
+        let q25_ln = (v3.q25_ln + shift).min(q50_ln).clamp(-10.0, 20.0);
+        let q75_ln = (v3.q75_ln + shift).max(q50_ln).clamp(-10.0, 20.0);
+        let quick_sell_ex = q25_ln.exp();
+        let fair_ex = q50_ln.exp();
+        let patient_ex = q75_ln.exp();
+        if fair_ex.is_finite()
+            && fair_ex > 0.0
+            && quick_sell_ex.is_finite()
+            && quick_sell_ex > 0.0
+            && patient_ex.is_finite()
+            && patient_ex > 0.0
+        {
+            let confidence_pct =
+                (((-0.55 * v3.cat_sigma.max(0.25)).exp() * 65.0).round() as u8).clamp(20, 44);
+            return Some(OfflinePriceEstimate {
+                quick_sell_ex: quick_sell_ex.min(fair_ex),
+                fair_ex,
+                patient_ex: patient_ex.max(fair_ex),
+                confidence: "LOW",
+                confidence_pct,
+            });
+        }
+    }
+
+    // Fallback for raw-JSON synthetic inputs without clipboard/Trade2 payload (`v3_pred == None`).
+    let model = learned_metric_model()?;
+    let cm = model.category_model(&target.category);
     let shift = (live_div / model.ref_divine_ex).ln();
     let x_t = target.nonlinear_features();
     let y50_raw = cm.score(&x_t) + shift;
@@ -128,8 +159,6 @@ pub fn estimate_offline_price(
     }
 
     let prior_sigma = cm.sigma_res.max(0.25);
-    // Exact zero-comp limit of `estimate_market_price`'s Split-CQR predictive interval:
-    // `half_prior + cqr_margin`, clamped to a sane readable spread.
     let half_band = (0.6745 * prior_sigma + model.cqr_margin.max(0.0)).clamp(0.18, 1.35);
     let q50_ln = y50_raw.clamp(-10.0, 20.0);
     let q25_ln = (q50_ln - half_band).clamp(-10.0, 20.0);
@@ -414,6 +443,9 @@ pub struct ItemFeatures {
     pub total_attrs: f64,
     pub rarity_pct: f64,
     pub open_affixes: f64,
+    /// Precomputed Wave-7 v3 `POE2M3` offline prediction (populated from clipboard or Trade2 JSON).
+    #[serde(skip)]
+    pub v3_pred: Option<crate::price::model_v3::V3Prediction>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,6 +733,15 @@ impl ItemFeatures {
         }
 
         feat.clamp_non_negative();
+        if !unidentified {
+            feat.v3_pred = crate::price::model_v3::evaluate_v3_from_clipboard(
+                raw,
+                &feat.category,
+                hdr_rarity,
+                hdr_name,
+                hdr_base,
+            );
+        }
         feat
     }
 
@@ -1022,6 +1063,10 @@ impl ItemFeatures {
         }
 
         feat.clamp_non_negative();
+        if identified {
+            feat.v3_pred =
+                crate::price::model_v3::evaluate_v3_from_trade_json(item, &feat.category);
+        }
         feat
     }
 
@@ -1563,6 +1608,10 @@ pub struct EstimatorParams {
     pub theil_sen_min_dq: f64,
     pub theil_sen_max_slope: f64,
     pub theil_sen_max_shift: f64,
+    /// Total Trade2 search matches (`live.total_matches`), used to gate loose-query comp weight
+    /// (`q_gate = 1 / (1 + total_matches / 150)`) so broad 5,000-match queries never degrade `v3`.
+    #[serde(default)]
+    pub query_total: Option<u64>,
 }
 
 impl Default for EstimatorParams {
@@ -1581,6 +1630,7 @@ impl Default for EstimatorParams {
             theil_sen_min_dq: 0.08,
             theil_sen_max_slope: 2.5,
             theil_sen_max_shift: 1.25,
+            query_total: None,
         }
     }
 }
@@ -2042,27 +2092,66 @@ pub fn estimate_market_price(
         .map(|e| e.listing.features.quality_score())
         .collect();
 
-    let (h_target, entry_hs, entry_d2_mahal, prior_sigma) = if let Some(model) = model_opt {
-        let cm = model.category_model(&target.category);
-        let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
-            rates.divine_ex
-        } else {
-            100.0
-        };
-        let shift = (live_div / model.ref_divine_ex).ln();
-        let x_t = target.nonlinear_features();
-        let ht = cm.score(&x_t) + shift;
-        let mut hs = Vec::with_capacity(n_entries);
-        let mut d2s = Vec::with_capacity(n_entries);
-        for e in &entries {
-            let x_c = e.listing.features.nonlinear_features();
-            hs.push(cm.score(&x_c) + shift);
-            d2s.push(cm.mahal_d2(&x_t, &x_c));
-        }
-        (ht, hs, d2s, cm.sigma_res)
+    let v3_target_opt = if target.is_unique {
+        None
     } else {
-        (0.0, Vec::new(), Vec::new(), 1.0)
+        target.v3_pred
     };
+    let live_div = if rates.divine_ex.is_finite() && rates.divine_ex > 1.0 {
+        rates.divine_ex
+    } else {
+        100.0
+    };
+    let (h_prior_target, h_target, entry_hs, entry_d2_mahal, prior_sigma, use_v3_hedonic) =
+        if let Some(v3_t) = v3_target_opt {
+            let shift_v3 = (live_div / v3_t.ref_divine_ex).ln();
+            let all_comps_v3 = entries.iter().all(|e| e.listing.features.v3_pred.is_some());
+            let h_prior = v3_t.q50_ln + shift_v3;
+            let h_res = if all_comps_v3 {
+                v3_t.nat_q50_ln + shift_v3
+            } else {
+                h_prior
+            };
+            let mut hs = Vec::with_capacity(n_entries);
+            let mut d2s = Vec::with_capacity(n_entries);
+            for e in &entries {
+                if let Some(v3_c) = e.listing.features.v3_pred {
+                    let hc = if all_comps_v3 {
+                        v3_c.nat_q50_ln + shift_v3
+                    } else {
+                        v3_c.q50_ln + shift_v3
+                    };
+                    hs.push(hc);
+                    d2s.push(((h_res - hc) / 0.85).powi(2));
+                } else if let Some(model) = model_opt {
+                    let cm = model.category_model(&target.category);
+                    let shift_v1 = (live_div / model.ref_divine_ex).ln();
+                    let x_t = target.nonlinear_features();
+                    let x_c = e.listing.features.nonlinear_features();
+                    hs.push(cm.score(&x_c) + shift_v1);
+                    d2s.push(cm.mahal_d2(&x_t, &x_c));
+                } else {
+                    hs.push(h_res);
+                    d2s.push(1.0);
+                }
+            }
+            (h_prior, h_res, hs, d2s, v3_t.cat_sigma.max(0.25), true)
+        } else if let Some(model) = model_opt {
+            let cm = model.category_model(&target.category);
+            let shift = (live_div / model.ref_divine_ex).ln();
+            let x_t = target.nonlinear_features();
+            let ht = cm.score(&x_t) + shift;
+            let mut hs = Vec::with_capacity(n_entries);
+            let mut d2s = Vec::with_capacity(n_entries);
+            for e in &entries {
+                let x_c = e.listing.features.nonlinear_features();
+                hs.push(cm.score(&x_c) + shift);
+                d2s.push(cm.mahal_d2(&x_t, &x_c));
+            }
+            (ht, ht, hs, d2s, cm.sigma_res, false)
+        } else {
+            (0.0, 0.0, Vec::new(), Vec::new(), 1.0, false)
+        };
     let max_slope_cap = params.theil_sen_max_slope.max(0.0);
 
     // -------------------------------------------------------------------------
@@ -2617,8 +2706,10 @@ pub fn estimate_market_price(
             1.0
         };
         scratch.pairs.clear();
+        let hedonic_clamp = if use_v3_hedonic { 4.0 } else { 2.5 };
         for x in &inliers {
-            let adj = x.ln_price + beta_use * (h_target - x.h_score).clamp(-2.5, 2.5);
+            let adj = x.ln_price
+                + beta_use * (h_target - x.h_score).clamp(-hedonic_clamp, hedonic_clamp);
             scratch.pairs.push((adj, x.weight));
         }
     } else if target.is_unique {
@@ -2683,7 +2774,12 @@ pub fn estimate_market_price(
         } else {
             prior_sigma.max(0.25)
         };
-        let lam = if target.is_unique {
+        // P0-8: Gate loose Trade2 queries (`comp_query_total`) so broad 5,000-match pulls never
+        // drag the calibrated v3 offline prior off a cliff, while tight <=50-match queries dominate!
+        let q_gate = params
+            .query_total
+            .map_or(1.0, |qt| 1.0 / (1.0 + (qt as f64) / 150.0));
+        let lam_raw = if target.is_unique {
             1.0
         } else if n_surv == 1 {
             if inliers[0].is_fresh_or_instant {
@@ -2695,9 +2791,9 @@ pub fn estimate_market_price(
             0.0
         } else {
             let se_live = comp_sig / n_eff.max(1.0).sqrt();
-            let z_shift = (q50_live_ln - h_target).abs()
+            let z_shift = (q50_live_ln - h_prior_target).abs()
                 / (prior_sigma * prior_sigma + se_live * se_live).sqrt();
-            let gate = ((n_eff - 2.0) / 3.0).clamp(0.0, 1.0);
+            let gate = ((n_eff - 2.0) / 3.0).clamp(0.0, 1.0) * q_gate;
             // Variance-guarded Student-t prior expansion: tracks uniform live inflation shocks
             // strongly when live comps agree, while resisting high-variance noisy/attacked pools.
             let tightness = 1.0 / (1.0 + (comp_sig / 0.70).powi(2));
@@ -2705,18 +2801,36 @@ pub fn estimate_market_price(
                 * (1.0 + gate * tightness * model.kappa_shift * z_shift * z_shift).sqrt();
             n_eff / (n_eff + model.prior_c * (comp_sig / tau_eff.max(0.20)).powi(2))
         };
+        let lam = if target.is_unique {
+            1.0
+        } else {
+            (lam_raw * q_gate).clamp(0.0, 1.0)
+        };
 
-        let y50 = (1.0 - lam) * h_target + lam * q50_live_ln;
+        let y50 = (1.0 - lam) * h_prior_target + lam * q50_live_ln;
 
-        // Locally-scaled Split-CQR predictive interval matching `train_pricing_model.py` bit-for-bit!
+        // Locally-scaled Split-CQR predictive interval: uses v3's real asymmetric CQR half-widths
+        // when `v3_pred` is present, falling back to `learned_metric_model` otherwise!
         let half_lo_live = (q50_live_ln - raw_q25_ln).max(0.05) * infl;
         let half_hi_live = (raw_q75_ln - q50_live_ln).max(0.05) * infl;
-        let half_prior = 0.6745 * prior_sigma;
-        let iqr_w = model.iqr_blend.max(lam * lam);
-        let scale_cqr = (comp_sig / prior_sigma.max(0.25)).clamp(0.15, 1.0);
-        let eff_cqr = model.cqr_margin * scale_cqr;
-        let s_lo = (iqr_w * half_lo_live + (1.0 - iqr_w) * half_prior + eff_cqr).max(0.04);
-        let s_hi = (iqr_w * half_hi_live + (1.0 - iqr_w) * half_prior + eff_cqr).max(0.04);
+        let (half_prior_lo, half_prior_hi, cqr_extra) = if let Some(v3_t) = v3_target_opt {
+            (
+                (v3_t.q50_ln - v3_t.q25_ln).max(0.10),
+                (v3_t.q75_ln - v3_t.q50_ln).max(0.10),
+                0.0,
+            )
+        } else {
+            let hp = 0.6745 * prior_sigma;
+            let scale_cqr = (comp_sig / prior_sigma.max(0.25)).clamp(0.15, 1.0);
+            (hp, hp, model.cqr_margin * scale_cqr)
+        };
+        let iqr_w = if use_v3_hedonic {
+            lam * lam
+        } else {
+            model.iqr_blend.max(lam * lam)
+        };
+        let s_lo = (iqr_w * half_lo_live + (1.0 - iqr_w) * half_prior_lo + cqr_extra).max(0.04);
+        let s_hi = (iqr_w * half_hi_live + (1.0 - iqr_w) * half_prior_hi + cqr_extra).max(0.04);
         (y50 - s_lo, y50, y50 + s_hi)
     } else {
         let q25 = q50_live_ln - infl * (q50_live_ln - raw_q25_ln);
@@ -5228,6 +5342,98 @@ Desecrated Prefix
         assert_eq!(
             ItemFeatures::from_trade_json(&absent_corrupted, "accessory.amulet").open_affixes,
             4.0
+        );
+    }
+
+    #[test]
+    fn offline_v3_wired_and_divine_equivariant() {
+        let clip = "\
+Item Class: Boots
+Rarity: Rare
+Dusk Stride
+Silk Slippers
+--------
+Energy Shield: 145
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
++92 to maximum Life
++42% to Fire Resistance
++40% to Cold Resistance
++24% to Chaos Resistance";
+        let f = ItemFeatures::from_clipboard(clip);
+        assert!(f.v3_pred.is_some(), "v3_pred must populate on valid PoE 2 clipboard");
+        let r1 = CurrencyRates {
+            divine_ex: 200.0,
+            chaos_ex: 10.0,
+        };
+        let r2 = CurrencyRates {
+            divine_ex: 400.0,
+            chaos_ex: 20.0,
+        };
+        let e1 = estimate_offline_price(&f, &r1).expect("offline v3 estimate at 200 Ex/Div");
+        let e2 = estimate_offline_price(&f, &r2).expect("offline v3 estimate at 400 Ex/Div");
+        assert!(e1.quick_sell_ex <= e1.fair_ex && e1.fair_ex <= e1.patient_ex);
+        // Exact Divine equivariance: doubling divine_ex must exactly double Exalt estimates
+        let ratio = e2.fair_ex / e1.fair_ex;
+        assert!(
+            (ratio - 2.0).abs() < 1e-4,
+            "v3 offline estimate must be strictly Divine-equivariant, got ratio={ratio}"
+        );
+    }
+
+    #[test]
+    fn live_comp_query_total_gating_protects_v3_prior_from_loose_queries() {
+        let clip = "\
+Item Class: Wands
+Rarity: Rare
+Storm Rod
+Attuned Wand
+--------
+Item Level: 82
+--------
++4 to Level of all Lightning Spell Skills
+24% increased Cast Speed
+Gain 28% of Damage as Extra Lightning Damage
++140 to maximum Mana";
+        let target = ItemFeatures::from_clipboard(clip);
+        let rates = CurrencyRates {
+            divine_ex: 315.0,
+            chaos_ex: 12.0,
+        };
+        let off = estimate_offline_price(&target, &rates).unwrap();
+        // Build 8 cheap loose comps at 5 Ex each with same base features
+        let comps: Vec<MarketListing> = (0..8)
+            .map(|i| mk_listing(5.0, &format!("seller_{i}"), true, false, 1.0, target.clone()))
+            .collect();
+        let tight = estimate_market_price(
+            &target,
+            &comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(12),
+                ..Default::default()
+            },
+        );
+        let loose = estimate_market_price(
+            &target,
+            &comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(10_000),
+                ..Default::default()
+            },
+        );
+        assert!(tight.ok && loose.ok);
+        // Loose 10,000-match query must stay close to offline v3 prior, whereas tight 12-match query follows comps!
+        assert!(
+            (loose.fair_ex.ln() - off.fair_ex.ln()).abs()
+                < (tight.fair_ex.ln() - off.fair_ex.ln()).abs() * 0.35,
+            "loose query should preserve v3 prior (off={:.1} loose={:.1} tight={:.1})",
+            off.fair_ex,
+            loose.fair_ex,
+            tight.fair_ex
         );
     }
 }

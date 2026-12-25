@@ -1,5 +1,6 @@
 pub mod economy;
 pub mod estimator;
+pub mod model_v3;
 pub mod trade_api;
 pub mod wealth;
 
@@ -904,11 +905,15 @@ impl PriceService {
         };
         match fetch_live_comps(raw_text, &hdr, &target_features, &opts, &search_ctx) {
             Ok(live) => {
+                let est_params = EstimatorParams {
+                    query_total: Some(live.total_matches),
+                    ..EstimatorParams::default()
+                };
                 let est = estimate_market_price(
                     &target_features,
                     &live.listings,
                     &rates,
-                    &EstimatorParams::default(),
+                    &est_params,
                 );
                 if est.ok {
                     let mut estimate = PriceEstimate {

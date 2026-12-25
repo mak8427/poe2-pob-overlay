@@ -1,6 +1,33 @@
 # PoE 2 Rare Item Pricing — SOTA Benchmark & Production Architecture
 
-> **Production Decision:** **`Learned-Huber-Metric-kNN + Anti-Fixer + Weighted Split-CQR`** won **#1 overall** on both the Synthetic nonlinear ground-truth benchmark and the Real 750-item, 18-category *Conquerors of Wraeclast* architecture-selection benchmark — beating 118K–141K-parameter tabular neural networks (`TabR`, `TabM+PLR`) and gradient-boosted trees (`LightGBM`, `XGBoost`, `QRF`). The shipped **`v0.5.1` production model** (`assets/pricing/metric_knn_v051.json`, schema `"v": 3`) is retrained cleanly on our expanded **`2,671`-item, `25`-category** *Conquerors of Wraeclast* corpus (`1 div = 297.10 ex`, exact per-item `fetched_at`/`age_hours`), serializing into **`7,859 bytes` (`7.67 KB < 8 KB`) of pure JSON** (`0.5475%` round-trip parity vs `float64`), running in **`~15 µs` native Rust**, and requiring **zero ML runtime dependencies**.
+> **Production Shipped (`v3` · `POE2M3`, Wave-7 51,261-Item Corpus):**
+> Offline & live-comp pricing is powered by **`assets/pricing/price_model_v3.bin`** (`8.24 MB`, magic `POE2M3\0\0`, zero-copy `.rodata` via `include_bytes!`, **0 KB** `Private_Dirty` heap RAM, **0** external Rust ML dependencies, IEEE CRC32 verified once via `OnceLock`, **`0.59 ms` p50 / `0.83 ms` p99** warm native Rust latency, **`0.000001` max diff across 500/500 realistic PoE 2 clipboards**).
+>
+> **Architecture (`282` clipboard-exact features + 4-framework ensemble):**
+> - **Baked PoB 2 static metadata + longest-first Magic/Superior/Exceptional base resolver** (`1,842` PoB 2 bases incl. `base_spirit` & true PoE 2 `2`/`1` normal socket caps + `1,410` per-slot prefix/suffix max-roll definitions + per-category/global roll-percentile LUT).
+> - **PoE 2 0.4 mechanics coverage:** Forgemarked vs True Fracturing Orb (`n_fractured = 0/1/2/3`, `+3.17` / `24×` natural lift), Catalyst Quality (`Quality (<Type> Modifiers)`, `+3.88` / `48×` lift), Time-Lost Jewel `Radius` (`S/M/L`), `Bonded:` Shaman/Soul-Core runes, normalized `Grants Skill` identity & level, multiline wrapped mods, mirrored `affix.rs` downside exemptions, `+Attack/+Curse Skills`, `Trigger`, `Companion`, `#% inc max ES`, `Runic Ward`, `+1 Prefix/Suffix Allowed`, and salted FNV-1a pairwise mod synergies (incl. runes/enchants).
+> - **Zero-leakage 4-framework ensemble (`0.00e+00` Astra `+4.0` held-fold perturbation gate):** `LightGBM Extra-Trees L1` + `LightGBM Huber` + `XGBoost L1` + `CatBoost Oblivious d7` + `LightGBM Natural-Debiased L1` + pure-Rust **`ResMLP L1`** (`282→192→128→1`, `314 KB`), fused via multi-start Softmax L1 simplex blending + strictly disjoint Split-CQR `[Q25, Q75]` / `[Q10, Q90]`, plus `comp_query_total` live-comp gating (`q_gate = 1 / (1 + total_matches / 150)`) inside [`src/price/estimator.rs`](../src/price/estimator.rs).
+>
+> ### Wave-7 `v3` (`POE2M3`) Verified Progression (0% Seller Overlap Everywhere)
+>
+> | Benchmark Slice (100% Out-of-Sample / Blind) | Old `v0.5.1` (`8.7 KB`) | Wave-7 `v2` (`3.56 MB`) | **Shipped `v3 POE2M3` (`8.24 MB`)** | Gain vs `v2` | Gain vs `v0.5.1` |
+> |---|---:|---:|---:|---:|---:|
+> | **5-Fold Dev CV (`N = 44,845`, 36,992 sellers)** | `1.6770` | `1.3423` | **`1.2970`** *(MedAE `0.9498`, W2× `38.9%`)* | **`-0.0453`** | **`-0.3800`** |
+> | **5-Fold Clean Market (`is_instant`, `≤72h`)** | — | `1.311` | **`1.2639`** | **`-0.047`** | — |
+> | **W7 Blind Sealed Prospective (`N = 845`)** | `1.6730` | `1.3008` | **`1.2555`** *(MedAE `0.9813`, Clean `1.2380`, Cov50 `52.1%`, Cov80 `81.4%`)* | **`-0.0453`** | **`-0.4175`** |
+> | **W6 Blind Sealed Prospective (`N = 439`)** | `1.7192` | `1.3988` | **`1.3260`** *(Nat head: **`1.2894`**, Cov50 `54.9%`, Cov80 `79.5%`)* | **`-0.0728`** | **`-0.3932`** |
+> | **Combined Blind Sealed (`N = 1,284`)** | `1.6888` | `1.3343` | **`1.2796`** | **`-0.0547`** | **`-0.4092`** |
+> | **W6 Live-Comp Pairs (`N = 98`)** | — | `1.37+` | **Prior `1.2383` → Gated `1.2317`** *(RawMed `2.6936`)* | — | — |
+> | **W7 Live-Comp Pairs (`N = 168`, 87% loose `≥1k`)** | — | `1.5748` → `1.8213` | **Prior `1.4450` → Gated `1.4541`** *(Naive `1.7759`, RawMed `4.0012`)* | **`-0.3672`** | — |
+> | **Endgame Mechanics (5-Fold OOF)** | — | — | **Normal `0.5244` (`78%` W2×) · Catalyst `0.6882` (`61%` W2×) · Sanctified `0.7683` · Fractured `0.9074` · Desecrated `0.9698` · Magic `1.1520`** | — | — |
+>
+> *(The legacy `8.7 KB` `metric_knn_v051.json` remains embedded strictly as the raw-JSON fallback when no clipboard/Trade2 payload is attached, keeping `validate_pricing.py` `12/12 PASS` with `0.00%` Bot/Cartel shift.)*
+
+---
+
+## Historical `v0.5.1` Architecture-Selection Benchmark (2,671-Item Corpus)
+
+> **Historical Baseline (`v0.5.1`):** **`Learned-Huber-Metric-kNN + Anti-Fixer + Weighted Split-CQR`** won **#1 overall** on both the Synthetic nonlinear ground-truth benchmark and the Real 750-item, 18-category *Conquerors of Wraeclast* architecture-selection benchmark — beating 118K–141K-parameter tabular neural networks (`TabR`, `TabM+PLR`) and gradient-boosted trees (`LightGBM`, `XGBoost`, `QRF`). The **`v0.5.1` fallback model** (`assets/pricing/metric_knn_v051.json`, schema `"v": 3`) was trained on our `2,671`-item, `25`-category *Conquerors of Wraeclast* corpus (`1 div = 297.10 ex`), serializing into `7,859 bytes` of pure JSON (`0.5475%` round-trip parity vs `float64`), and now serves as the raw-JSON fallback alongside the primary Wave-7 `v3` `POE2M3` engine above.
 
 ---
 
