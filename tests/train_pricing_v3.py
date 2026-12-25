@@ -57,12 +57,12 @@ LAB_DIR = Path("/home/mak8427/.cache/poe2-wave7-lab")
 DATA_DIR = LAB_DIR / "datasets"
 sys.path.insert(0, str(TESTS_DIR))
 
-import train_pricing_v2 as tv2  # noqa: E402
+import pricing_common as pc  # noqa: E402
 
-CANONICAL_CATS: Tuple[str, ...] = tv2.CANONICAL_CATS
-CAT_TO_ID: Dict[str, int] = tv2.CAT_TO_ID
-N_CATS: int = tv2.N_CATS
-fnv1a_32_salted = tv2.fnv1a_32_salted
+CANONICAL_CATS: Tuple[str, ...] = pc.CANONICAL_CATS
+CAT_TO_ID: Dict[str, int] = pc.CAT_TO_ID
+N_CATS: int = pc.N_CATS
+fnv1a_32_salted = pc.fnv1a_32_salted
 
 # Slot groups for per-slot PoB 2 affix tier & Prefix/Suffix resolution (fixes P0-4!)
 SLOT_GROUPS: Tuple[str, ...] = ("jewel", "armour", "weapon", "accessory")
@@ -319,11 +319,11 @@ def load_pob2_mod_affix_meta_per_slot() -> Dict[Tuple[str, str], Tuple[int, int,
                 elif len(ranges) >= 1:
                     max_v = max(abs(float(ranges[0][0])), abs(float(ranges[0][1])))
                 else:
-                    v0 = tv2.first_signed_num(mod_txt)
+                    v0 = pc.first_signed_num(mod_txt)
                     max_v = abs(v0) if v0 is not None else 0.0
 
                 skel_src = _RE_LUA_RANGE.sub("1", mod_txt)
-                skel = tv2.normalize_mod_skeleton(tv2.clean_mod_text(skel_src))
+                skel = pc.normalize_mod_skeleton(pc.clean_mod_text(skel_src))
                 if not skel:
                     continue
                 for sg in sgroups:
@@ -358,7 +358,7 @@ def normalize_base_name(raw_base: str, base_db: Dict[str, Dict[str, float]], sor
 
 def normalize_granted_skill_name(raw: str) -> str:
     """Wave-leak-free canonical granted skill name (strips `Grants Skill:` and `Level N` -> fixes P0-7!)."""
-    s = tv2.strip_poe2_brackets(str(raw or "")).strip().lower()
+    s = pc.strip_poe2_brackets(str(raw or "")).strip().lower()
     if s.startswith("grants skill:"):
         s = s[13:].strip()
     s = re.sub(r"^level\s+\d+\s+", "", s).strip()
@@ -369,7 +369,7 @@ def normalize_granted_skill_name(raw: str) -> str:
 def clean_mod_multiline(raw: str) -> str:
     """Collapse internal newlines to spaces BEFORE stripping brackets/tags (fixes P0-7 multiline bug!)."""
     s = re.sub(r"\s+", " ", str(raw or "")).strip()
-    return tv2.clean_mod_text(s)
+    return pc.clean_mod_text(s)
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +462,7 @@ def extract_item_v3_full(
         k: (int(v["req_level"]), int(v["req_str"]), int(v["req_dex"]), int(v["req_int"]))
         for k, v in base_db.items()
     }
-    cat = tv2._norm_cat(str(it.get("category") or ""))
+    cat = pc._norm_cat(str(it.get("category") or ""))
     cat_id = CAT_TO_ID.get(cat, -1)
     slot_g = cat_to_slot_group(cat)
 
@@ -474,7 +474,7 @@ def extract_item_v3_full(
     if base_low and base_low != base_raw.lower():
         it_norm = dict(it)
         it_norm["base_type"] = base_low
-    d119, _, _ = tv2.extract_item_v2(it_norm, base_reqs_simple)
+    d119, _, _ = pc.extract_item_v2(it_norm, base_reqs_simple)
 
     rarity_code = int(round(float(d119[1])))
     ilvl = int(round(float(d119[6])))
@@ -493,13 +493,13 @@ def extract_item_v3_full(
     for prop in (it.get("properties") or []):
         if not isinstance(prop, dict):
             continue
-        cn = tv2.strip_poe2_brackets(str(prop.get("name") or "")).strip()
+        cn = pc.strip_poe2_brackets(str(prop.get("name") or "")).strip()
         cnl = cn.lower()
         vals = prop.get("values") or []
         fv = str(vals[0][0]) if (isinstance(vals, list) and vals and isinstance(vals[0], list) and vals[0]) else (str(vals[0]) if vals else "")
         mc = _RE_CATALYST_QUAL.match(cn)
         if mc:
-            v = tv2.first_signed_num(fv)
+            v = pc.first_signed_num(fv)
             if v is not None:
                 catalyst_qual = max(catalyst_qual, abs(v))
                 quality = max(quality, abs(v))
@@ -510,10 +510,10 @@ def extract_item_v3_full(
             elif "medium" in fvl: jewel_radius = 2.0
             elif "small" in fvl: jewel_radius = 1.0
         elif "ward" in cnl:
-            v = tv2.first_signed_num(fv)
+            v = pc.first_signed_num(fv)
             if v is not None: runic_ward = max(runic_ward, abs(v))
         elif cnl == "reload time":
-            v = tv2.first_signed_num(fv)
+            v = pc.first_signed_num(fv)
             if v is not None: reload_time = max(reload_time, abs(v))
 
     # Update quality in d119 if catalyst quality was higher!
@@ -563,7 +563,7 @@ def extract_item_v3_full(
     granted_lvl = 0.0
     granted_skill_names: List[str] = []
     for g in (it.get("granted_skills") or it.get("grantedSkills") or []):
-        gs = tv2.strip_poe2_brackets(str(g))
+        gs = pc.strip_poe2_brackets(str(g))
         m_lv = re.search(r"level\s+(\d+)", gs, re.I)
         if m_lv:
             granted_lvl = max(granted_lvl, float(m_lv.group(1)))
@@ -572,13 +572,13 @@ def extract_item_v3_full(
             granted_skill_names.append(gn)
 
     # Deduplicated mod groups (matching v2 exact rules, with multiline join!)
-    exp_mods = tv2._extract_mod_strings(it.get("explicit_mods") or it.get("explicitMods"))
-    imp_mods = tv2._extract_mod_strings(it.get("implicit_mods") or it.get("implicitMods"))
-    frac_mods = tv2._extract_mod_strings(it.get("fractured_mods") or it.get("fracturedMods"))
-    desec_mods = tv2._extract_mod_strings(it.get("desecrated_mods") or it.get("desecratedMods"))
-    ench_mods = tv2._extract_mod_strings(it.get("enchant_mods") or it.get("enchantMods"))
-    rune_mods = tv2._extract_mod_strings(it.get("rune_mods") or it.get("runeMods"))
-    craft_mods = tv2._extract_mod_strings(it.get("crafted_mods") or it.get("craftedMods"))
+    exp_mods = pc._extract_mod_strings(it.get("explicit_mods") or it.get("explicitMods"))
+    imp_mods = pc._extract_mod_strings(it.get("implicit_mods") or it.get("implicitMods"))
+    frac_mods = pc._extract_mod_strings(it.get("fractured_mods") or it.get("fracturedMods"))
+    desec_mods = pc._extract_mod_strings(it.get("desecrated_mods") or it.get("desecratedMods"))
+    ench_mods = pc._extract_mod_strings(it.get("enchant_mods") or it.get("enchantMods"))
+    rune_mods = pc._extract_mod_strings(it.get("rune_mods") or it.get("runeMods"))
+    craft_mods = pc._extract_mod_strings(it.get("crafted_mods") or it.get("craftedMods"))
 
     frac_set = {clean_mod_multiline(m).lower() for m in frac_mods}
     desec_set = {clean_mod_multiline(m).lower() for m in desec_mods}
@@ -651,7 +651,7 @@ def extract_item_v3_full(
         gid = GROUP_TO_ID[gtag]
         for raw_m in mlist:
             cleaned = clean_mod_multiline(raw_m)
-            if not cleaned or tv2.is_ignored_mod(cleaned):
+            if not cleaned or pc.is_ignored_mod(cleaned):
                 continue
             low = cleaned.lower()
             if low in ("desecrated prefix", "desecrated suffix", "unrevealed desecrated prefix", "unrevealed desecrated suffix"):
@@ -665,14 +665,14 @@ def extract_item_v3_full(
                     granted_skill_names.append(gn)
                 continue
 
-            val = tv2.first_signed_num(cleaned)
+            val = pc.first_signed_num(cleaned)
             if low.startswith("adds ") and " to " in low:
-                num_v = tv2.parse_range_avg(cleaned)
+                num_v = pc.parse_range_avg(cleaned)
             else:
                 num_v = abs(val) if val is not None else 0.0
             # FIX P0-7: mirror `affix.rs::is_downside_mod` beneficial exemptions + ignore rune Soul Core paired downside
             downside = 0 if gid == 5 else (1 if is_true_downside_mod(low, val) else 0)
-            skel = tv2.normalize_mod_skeleton(cleaned)
+            skel = pc.normalize_mod_skeleton(cleaned)
             if not skel:
                 continue
 
@@ -745,7 +745,7 @@ def extract_item_v3_full(
 
     # Recompute affix cap accounting for `+1 Prefix/Suffix Allowed` (fixes P1!)
     exp_cnt = sum(1 for m in parsed_mods if m[1] in (0, 1, 2))
-    max_aff = tv2._max_affix_cap(rarity_code, cat, base_low) + extra_affix_cap_mod
+    max_aff = pc._max_affix_cap(rarity_code, cat, base_low) + extra_affix_cap_mod
     open_aff = float(max(0, max_aff - exp_cnt)) if max_aff > 0 else 0.0
     d119[30] = float(exp_cnt)
     d119[36] = open_aff
@@ -853,7 +853,7 @@ def extract_item_v3_full(
 
     return {
         "cat": cat, "cat_id": cat_id, "slot_g": slot_g, "base_low": base_low,
-        "rarity_code": rarity_code, "ilvl": ilvl, "ilvl_bin": tv2._ilvl_bin(ilvl),
+        "rarity_code": rarity_code, "ilvl": ilvl, "ilvl_bin": pc._ilvl_bin(ilvl),
         "state_code": (
             (1 if d119[23] > 0.5 else 0) | (2 if d119[24] > 0.5 else 0)
             | (4 if d119[25] > 0.5 else 0) | (8 if d119[27] > 0.5 else 0)
@@ -2314,7 +2314,7 @@ def render_realistic_clipboard_v3(it: Dict[str, Any], base_db: Dict[str, Dict[st
     elif rar == "normal" and base and (int(it.get("quality") or 0) > 0) and not base.lower().startswith("superior "):
         it_mod["base_type"] = f"Superior {base}"
 
-    s = tv2.render_synthetic_clipboard(
+    s = pc.render_synthetic_clipboard(
         it_mod,
         {k: (int(v["req_level"]), int(v["req_str"]), int(v["req_dex"]), int(v["req_int"])) for k, v in base_db.items()},
     )
@@ -2498,7 +2498,7 @@ def main():
             ("double_corrupted", lambda it: bool(it.get("double_corrupted"))),
             ("fractured", lambda it: bool(it.get("fractured")) or bool(it.get("fractured_mods"))),
             ("desecrated", lambda it: bool(it.get("desecrated")) or bool(it.get("desecrated_mods"))),
-            ("catalyst_accessories", lambda it: any(_RE_CATALYST_QUAL.match(tv2.strip_poe2_brackets(str(p.get("name") or "")).strip()) for p in (it.get("properties") or []) if isinstance(p, dict))),
+            ("catalyst_accessories", lambda it: any(_RE_CATALYST_QUAL.match(pc.strip_poe2_brackets(str(p.get("name") or "")).strip()) for p in (it.get("properties") or []) if isinstance(p, dict))),
             ("ilvl_ge84", lambda it: int(it.get("ilvl") or 0) >= 84),
             ("ilvl_lt75", lambda it: int(it.get("ilvl") or 0) < 75),
         ]:
@@ -2583,7 +2583,7 @@ def main():
                          ("W7_Sealed_845", "poe2_dataset_wave7_B_prospective_sealed.json")]:
         sd = json.loads((DATA_DIR / fname).read_text())
         s_div = float(sd.get("ref_divine_ex") or sd.get("divine_ex_rate") or sd.get("divine_ex") or ref_div)
-        s_items = [it for it in sd["items"] if float(it.get("price_ex") or 0) > 0 and tv2._norm_cat(it.get("category") or "") in CAT_TO_ID]
+        s_items = [it for it in sd["items"] if float(it.get("price_ex") or 0) > 0 and pc._norm_cat(it.get("category") or "") in CAT_TO_ID]
         ys = np.array([math.log(float(it["price_ex"])) for it in s_items], dtype=np.float32)
         ps = [predict_item_prod(it, s_div) for it in s_items]
         q50 = np.array([p["q50"] for p in ps]); q25 = np.array([p["q25"] for p in ps]); q75 = np.array([p["q75"] for p in ps])
@@ -2606,7 +2606,7 @@ def main():
             tgt = rec.get("target") or {}
             comps = rec.get("live_comps") or rec.get("comps") or []
             tpx = float(tgt.get("price_ex") or 0)
-            if tpx <= 0 or tv2._norm_cat(tgt.get("category") or "") not in CAT_TO_ID or not comps:
+            if tpx <= 0 or pc._norm_cat(tgt.get("category") or "") not in CAT_TO_ID or not comps:
                 continue
             ty = math.log(tpx)
             pt_d = predict_item_prod(tgt, p_div)
@@ -2618,7 +2618,7 @@ def main():
                 csel = str(c.get("acct") or c.get("seller_hash") or "").lower()[:12]
                 if csel and csel == t_sel: continue
                 cpx = float(c.get("price_ex") or 0)
-                if cpx <= 0 or tv2._norm_cat(c.get("category") or "") not in CAT_TO_ID: continue
+                if cpx <= 0 or pc._norm_cat(c.get("category") or "") not in CAT_TO_ID: continue
                 pc_d = predict_item_prod(c, p_div)
                 yc = math.log(cpx)
                 c_logs.append(yc)
@@ -2662,8 +2662,8 @@ def main():
         lambda it: (it.get("rarity") or "").lower() == "normal",
         lambda it: bool(it.get("sanctified")),
         lambda it: bool(it.get("double_corrupted")),
-        lambda it: any(_RE_CATALYST_QUAL.match(tv2.strip_poe2_brackets(str(p.get("name") or "")).strip()) for p in (it.get("properties") or []) if isinstance(p, dict)),
-        lambda it: any("radius" == tv2.strip_poe2_brackets(str(p.get("name") or "")).strip().lower() for p in (it.get("properties") or []) if isinstance(p, dict)),
+        lambda it: any(_RE_CATALYST_QUAL.match(pc.strip_poe2_brackets(str(p.get("name") or "")).strip()) for p in (it.get("properties") or []) if isinstance(p, dict)),
+        lambda it: any("radius" == pc.strip_poe2_brackets(str(p.get("name") or "")).strip().lower() for p in (it.get("properties") or []) if isinstance(p, dict)),
     ):
         matches = [i for i in range(n_canon) if pred_f(canon_items[i])]
         if matches:

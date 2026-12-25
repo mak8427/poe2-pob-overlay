@@ -15,6 +15,10 @@
 //!   `CatBoost Oblivious d7`, `LightGBM Natural-Debiased L1`, `ResMLP L1`) + disjoint Split-CQR
 //!   `[Q25, Q75]` / `[Q10, Q90]` bounds in `< 2 ms` on CPU.
 
+use crate::item_text::{
+    clean_mod_multiline, collapse_ws, first_signed_num, normalize_mod_skeleton, parse_range_avg,
+    strip_bracket_markup as strip_poe2_brackets,
+};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -64,19 +68,6 @@ const CANONICAL_CATS: [&str; N_CATS] = [
     "weapon.twosword",
     "weapon.wand",
     "weapon.warstaff",
-];
-
-const MOD_TAG_SUFFIXES: [&str; 10] = [
-    "(implicit)",
-    "(fractured)",
-    "(forgemarked)",
-    "(desecrated)",
-    "(enchant)",
-    "(rune)",
-    "(crafted)",
-    "(augmented)",
-    "(unmet)",
-    "(scourged)",
 ];
 
 const V2_DOWNSIDE_PHRASES: [&str; 7] = [
@@ -1327,122 +1318,6 @@ fn max_affix_cap(rarity_code: u8, cat: &str, base_low: &str) -> usize {
     6
 }
 
-fn strip_poe2_brackets(s: &str) -> String {
-    if !s.contains('[') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find(']') {
-            let inner = &after[..close];
-            if let Some(bar) = inner.rfind('|') {
-                out.push_str(&inner[bar + 1..]);
-            } else {
-                out.push_str(inner);
-            }
-            rest = &after[close + 1..];
-        } else {
-            out.push('[');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn collapse_ws(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_ws = true;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            out.push(ch);
-            prev_ws = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-fn clean_mod_multiline(raw: &str) -> String {
-    let collapsed = collapse_ws(raw);
-    let mut s = strip_poe2_brackets(&collapsed).trim().to_string();
-    loop {
-        let low = s.to_ascii_lowercase();
-        let mut stripped = false;
-        for suf in MOD_TAG_SUFFIXES {
-            if low.ends_with(suf) {
-                let new_len = s.len().saturating_sub(suf.len());
-                if s.is_char_boundary(new_len) {
-                    s.truncate(new_len);
-                    s = s.trim().to_string();
-                    stripped = true;
-                    break;
-                }
-            }
-        }
-        if !stripped {
-            break;
-        }
-    }
-    s
-}
-
-fn normalize_mod_skeleton(cleaned: &str) -> String {
-    let low = cleaned.to_lowercase();
-    let bytes = low.as_bytes();
-    let mut out = String::with_capacity(low.len());
-    let mut i = 0usize;
-    let mut prev_ws = true;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let is_num_start = b.is_ascii_digit()
-            || ((b == b'+' || b == b'-')
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit());
-        if is_num_start {
-            if b == b'+' || b == b'-' {
-                i += 1;
-            }
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            out.push('#');
-            prev_ws = false;
-        } else if b.is_ascii_whitespace() {
-            if !prev_ws {
-                out.push(' ');
-                prev_ws = true;
-            }
-            i += 1;
-        } else {
-            let ch = low[i..].chars().next().unwrap();
-            out.push(ch);
-            prev_ws = false;
-            i += ch.len_utf8();
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
 fn normalize_granted_skill_name(raw: &str) -> String {
     let mut s = strip_poe2_brackets(raw).trim().to_lowercase();
     while let Some(rest) = s.strip_prefix("grants skill:") {
@@ -1481,96 +1356,6 @@ fn parse_catalyst_key(prop_name: &str) -> Option<String> {
         return None;
     }
     Some(collapse_ws(inner).replace(' ', "_"))
-}
-
-fn first_signed_num(s: &str) -> Option<f64> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let num_start = b.is_ascii_digit()
-            || ((b == b'+' || b == b'-')
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_digit());
-        if num_start {
-            let start = i;
-            if b == b'+' || b == b'-' {
-                i += 1;
-            }
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            if let Ok(v) = s[start..i].parse::<f64>()
-                && v.is_finite()
-            {
-                return Some(v);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-fn parse_range_avg(s: &str) -> f64 {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut total = 0.0f64;
-    let mut found = false;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let a_start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
-            }
-            let a_str = &s[a_start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let sep_len = if j < bytes.len() && bytes[j] == b'-' {
-                1
-            } else if j + 2 <= bytes.len() && bytes[j..j + 2].eq_ignore_ascii_case(b"to") {
-                2
-            } else {
-                0
-            };
-            if sep_len > 0 {
-                j += sep_len;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j].is_ascii_digit() {
-                    let b_start = j;
-                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
-                        j += 1;
-                    }
-                    if let (Ok(fa), Ok(fb)) = (a_str.parse::<f64>(), s[b_start..j].parse::<f64>())
-                        && fa.is_finite()
-                        && fb.is_finite()
-                    {
-                        total += 0.5 * (fa + fb);
-                        found = true;
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    if found {
-        total
-    } else {
-        first_signed_num(s).map_or(0.0, f64::abs)
-    }
 }
 
 fn is_ignored_mod(cleaned: &str) -> bool {

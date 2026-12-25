@@ -1,0 +1,1129 @@
+use super::{
+    append_affix_rows, attach_skill_row_tooltip, attach_stat_row_tooltip, format_weapon_set_role,
+};
+use crate::pob::archetypes::{BuildArchetypeReport, ComboState, OptimizationTip};
+use crate::types::{ComparisonResult, SlotEvaluation, StatDeltas};
+use crate::ui::OverlayUi;
+use crate::ui::format::{
+    add_table_row, diff_cls, drops_res_cap, fmt_diff, fmt_inf, fmt_num, fmt_signed, new_table_grid,
+    res_cap, section_header_with_tip, wrap_scroll_scaled,
+};
+use crate::ui::tooltip::TooltipManager;
+use crate::ui::tooltip_content::{
+    RichTooltip, explain_archetype_banner, explain_combo_card, explain_opt_tip,
+    explain_weapon_set_audit,
+};
+use gtk4::prelude::*;
+use gtk4::{Align, Box as GtkBox, Label, Orientation};
+use std::borrow::Cow;
+
+pub(crate) fn build_breakdown_body(
+    body: &GtkBox,
+    res: &ComparisonResult,
+    eval: &SlotEvaluation,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let inner = GtkBox::new(Orientation::Vertical, 3);
+    build_breakdown_tables(&inner, res, eval, ui, tips);
+    if !eval.ranked_affixes.is_empty() {
+        inner.append(&section_header_with_tip("ALL AFFIXES", tips));
+        let abox = GtkBox::new(Orientation::Vertical, 1);
+        append_affix_rows(&abox, &eval.ranked_affixes, None, Some(&eval.slot), tips);
+        inner.append(&abox);
+    }
+    if !eval.advice.is_empty() {
+        inner.append(&section_header_with_tip("NOTES", tips));
+        let abox = GtkBox::new(Orientation::Vertical, 2);
+        abox.add_css_class("advice-box");
+        for tip in &eval.advice {
+            let l = Label::new(Some(&format!("•  {tip}")));
+            l.set_xalign(0.0);
+            l.set_wrap(true);
+            l.set_max_width_chars(64);
+            l.add_css_class("advice-text");
+            tips.attach(
+                &l,
+                RichTooltip::new(
+                    "PoB 2 Evaluation Note",
+                    "build",
+                    "Takeaway generated from simulating this item swap against your active Path of Building 2 character.",
+                )
+                .section("Note", tip)
+                .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
+            );
+            abox.append(&l);
+        }
+        inner.append(&abox);
+    }
+    wrap_scroll_scaled(body, &inner, scroll_max_h);
+}
+
+fn build_breakdown_tables(
+    body: &GtkBox,
+    res: &ComparisonResult,
+    eval: &SlotEvaluation,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+) {
+    let d = &eval.deltas;
+
+    // Skills & Combo Table
+    if !eval.skills.is_empty() {
+        body.append(&section_header_with_tip("SKILLS & COMBO DPS", tips));
+
+        let box_w = GtkBox::new(Orientation::Vertical, 0);
+        box_w.add_css_class("table-box");
+        let g = new_table_grid(tips);
+        let mut row = 1;
+
+        for sk in eval.skills.iter().take(6) {
+            let check = if sk.in_rotation { "✓" } else { "·" };
+            let label = if sk.is_main {
+                format!("[{check}] ★ {}", sk.name)
+            } else {
+                format!("[{check}] {}", sk.name)
+            };
+            let cls = if sk.is_main {
+                "main-skill"
+            } else if !sk.in_rotation {
+                "tbl-muted"
+            } else {
+                ""
+            };
+            let d_txt = if sk.base_dps > 0.0 && sk.new_dps == 0.0 {
+                "DISABLED".to_string()
+            } else {
+                fmt_diff(sk.dps_delta, "", Some(sk.dps_pct))
+            };
+            let d_cls = if sk.base_dps > 0.0 && sk.new_dps == 0.0 {
+                "diff-neg"
+            } else {
+                diff_cls(sk.dps_delta, 0.05)
+            };
+            let cells = add_table_row(
+                &g,
+                row,
+                &label,
+                cls,
+                &fmt_num(sk.base_dps),
+                &fmt_num(sk.new_dps),
+                &d_txt,
+                d_cls,
+            );
+            cells[0].add_css_class("eu5-hoverable");
+            cells[0].set_cursor_from_name(Some("pointer"));
+            {
+                let click = gtk4::GestureClick::new();
+                let ui_c = ui.clone();
+                let skill_name = sk.name.clone();
+                let next_inc = !sk.in_rotation;
+                let cand = res.candidate_raw.clone();
+                click.connect_released(move |_, _, _, _| {
+                    ui_c.request_toggle_rotation_skill(skill_name.clone(), next_inc, cand.clone());
+                });
+                cells[0].add_controller(click);
+            }
+            attach_skill_row_tooltip(cells, tips, sk);
+            row += 1;
+
+            // Show significant DoT (Ignite / Bleed / Poison) sub-row
+            if sk.base_dot_dps.max(sk.new_dot_dps) >= 5.0
+                && (sk.new_dot_dps - sk.base_dot_dps).abs() >= 1.0
+            {
+                let dot_d = sk.new_dot_dps - sk.base_dot_dps;
+                let b_s = fmt_num(sk.base_dot_dps);
+                let n_s = fmt_num(sk.new_dot_dps);
+                let cells = add_table_row(
+                    &g,
+                    row,
+                    "  ↳ DoT / Ailment",
+                    "",
+                    &b_s,
+                    &n_s,
+                    &fmt_diff(dot_d, "", None),
+                    diff_cls(dot_d, 0.5),
+                );
+                attach_stat_row_tooltip(cells, tips, Cow::Borrowed("DoT / Ailment"), b_s, n_s);
+                row += 1;
+            }
+        }
+
+        if eval.skills.len() > 1 && (d.rotation_old_dps > 0.0 || d.rotation_new_dps > 0.0) {
+            let b_s = fmt_num(d.rotation_old_dps);
+            let n_s = fmt_num(d.rotation_new_dps);
+            let cells = add_table_row(
+                &g,
+                row,
+                "Σ Combo Total",
+                "combo-row",
+                &b_s,
+                &n_s,
+                &fmt_diff(d.rotation_dps_delta, "", Some(d.rotation_dps_pct)),
+                diff_cls(d.rotation_dps_delta, 0.05),
+            );
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Combo Total DPS"), b_s, n_s);
+            row += 1;
+        }
+
+        // Key offensive secondary changes
+        let hit_d = d.new_hit_chance - d.old_hit_chance;
+        if hit_d.abs() >= 0.5 || (d.old_hit_chance > 0.0 && d.old_hit_chance < 85.0) {
+            let b_s = format!("{:.0}%", d.old_hit_chance);
+            let n_s = format!("{:.0}%", d.new_hit_chance);
+            let cells = add_table_row(
+                &g,
+                row,
+                "Hit Chance",
+                "",
+                &b_s,
+                &n_s,
+                &fmt_diff(hit_d, "%", None),
+                if hit_d < -0.5 {
+                    "diff-neg"
+                } else if d.new_hit_chance < 80.0 && hit_d <= 0.0 {
+                    "diff-warn"
+                } else {
+                    diff_cls(hit_d, 0.5)
+                },
+            );
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Hit Chance"), b_s, n_s);
+            row += 1;
+        }
+        let spd_d = d.new_speed - d.old_speed;
+        if spd_d.abs() >= 0.02 {
+            let b_s = format!("{:.2}/s", d.old_speed);
+            let n_s = format!("{:.2}/s", d.new_speed);
+            let cells = add_table_row(
+                &g,
+                row,
+                "Attack / Cast Rate",
+                "",
+                &b_s,
+                &n_s,
+                &fmt_signed(spd_d, 2, 0.005, "/s"),
+                diff_cls(spd_d, 0.01),
+            );
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Attack / Cast Rate"), b_s, n_s);
+            row += 1;
+        }
+        let crit_d = d.new_crit - d.old_crit;
+        if crit_d.abs() >= 0.2 {
+            let b_s = format!("{:.1}%", d.old_crit);
+            let n_s = format!("{:.1}%", d.new_crit);
+            let cells = add_table_row(
+                &g,
+                row,
+                "Crit Chance",
+                "",
+                &b_s,
+                &n_s,
+                &fmt_signed(crit_d, 1, 0.05, "%"),
+                diff_cls(crit_d, 0.1),
+            );
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Crit Chance"), b_s, n_s);
+            row += 1;
+        }
+        let cm_d = d.new_crit_multi - d.old_crit_multi;
+        if cm_d.abs() >= 1.0 {
+            let b_s = format!("{:.0}%", d.old_crit_multi);
+            let n_s = format!("{:.0}%", d.new_crit_multi);
+            let cells = add_table_row(
+                &g,
+                row,
+                "Crit Damage",
+                "",
+                &b_s,
+                &n_s,
+                &fmt_signed(cm_d, 0, 0.5, "%"),
+                diff_cls(cm_d, 0.5),
+            );
+            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Crit Damage"), b_s, n_s);
+        }
+
+        box_w.append(&g);
+        body.append(&box_w);
+    }
+
+    // Defenses, Resists & Pinned Build Stats Table
+    body.append(&section_header_with_tip("DEFENSES, RESISTS & KEY STATS", tips));
+
+    let dbox = GtkBox::new(Orientation::Vertical, 0);
+    dbox.add_css_class("table-box");
+    let dg = new_table_grid(tips);
+    let mut r = 1;
+
+    let pinned = &res.pinned_stats;
+    let is_pinned = |k: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(k));
+
+    let mut add_def_row = |lbl: &'static str, name_cls: &str, now_s: String, new_s: String, diff_s: String, diff_c: &str| {
+        let cells = add_table_row(&dg, r, lbl, name_cls, &now_s, &new_s, &diff_s, diff_c);
+        attach_stat_row_tooltip(cells, tips, Cow::Borrowed(lbl), now_s, new_s);
+        r += 1;
+    };
+
+    // Life (Core Rare Gold)
+    add_def_row(
+        "Max Life",
+        if d.life.abs() >= 30.0 { "poe-unique" } else { "poe-rare" },
+        fmt_num(d.old_life),
+        fmt_num(d.new_life),
+        fmt_diff(d.life, "", None),
+        diff_cls(d.life, 0.5),
+    );
+
+    if d.es.abs() >= 1.0 || d.new_es > 0.0 || is_pinned("es") {
+        add_def_row(
+            "Energy Shield",
+            if is_pinned("es") { "poe-unique" } else { "poe-rare" },
+            fmt_num(d.old_es),
+            fmt_num(d.new_es),
+            fmt_diff(d.es, "", None),
+            diff_cls(d.es, 0.5),
+        );
+    }
+
+    if d.spirit.abs() >= 1.0 || (is_pinned("spirit") && d.new_spirit > 0.0) {
+        add_def_row(
+            "Spirit (Unres)",
+            if is_pinned("spirit") || d.spirit.abs() >= 20.0 {
+                "poe-unique"
+            } else {
+                "poe-rare"
+            },
+            format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
+            format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
+            fmt_diff(d.spirit, "", None),
+            if d.new_spirit_unreserved < 0.0 {
+                "diff-neg"
+            } else {
+                diff_cls(d.spirit, 0.5)
+            },
+        );
+    }
+
+    // Phys & Ele Max Hits
+    let pm_d = d.new_phys_max - d.old_phys_max;
+    if pm_d.abs() >= 1.0 {
+        add_def_row(
+            "Phys Max Hit",
+            "poe-rare",
+            fmt_num(d.old_phys_max),
+            fmt_num(d.new_phys_max),
+            fmt_diff(pm_d, "", None),
+            diff_cls(pm_d, 0.5),
+        );
+    }
+    let em_d = d.new_ele_max - d.old_ele_max;
+    if em_d.abs() >= 1.0 {
+        add_def_row(
+            "Ele Max Hit (min)",
+            "poe-rare",
+            fmt_num(d.old_ele_max),
+            fmt_num(d.new_ele_max),
+            fmt_diff(em_d, "", None),
+            diff_cls(em_d, 0.5),
+        );
+    }
+
+    // Armour & Armour-vs-Ele
+    if d.armour.abs() >= 1.0 || is_pinned("armour") {
+        add_def_row(
+            "Armour (PDR)",
+            if is_pinned("armour") { "poe-unique" } else { "poe-rare" },
+            format!("{} ({:.0}%)", fmt_num(d.old_armour), d.old_pdr),
+            format!("{} ({:.0}%)", fmt_num(d.new_armour), d.new_pdr),
+            fmt_diff(d.armour, "", None),
+            diff_cls(d.armour, 0.5),
+        );
+    }
+    let ea_d = d.new_ele_armour - d.old_ele_armour;
+    if ea_d.abs() >= 1.0 || (is_pinned("ele_armour") && d.new_ele_armour > 0.0) {
+        add_def_row(
+            "Armour vs Ele",
+            "poe-unique",
+            fmt_num(d.old_ele_armour),
+            fmt_num(d.new_ele_armour),
+            fmt_diff(ea_d, "", None),
+            diff_cls(ea_d, 0.5),
+        );
+    }
+    if d.evasion.abs() >= 1.0 {
+        add_def_row(
+            "Evasion",
+            "poe-magic",
+            fmt_num(d.old_evasion),
+            fmt_num(d.new_evasion),
+            fmt_diff(d.evasion, "", None),
+            diff_cls(d.evasion, 0.5),
+        );
+    }
+    if d.block.abs() >= 0.5 || (is_pinned("block") && d.new_block > 0.0) {
+        add_def_row(
+            "Block Chance",
+            if is_pinned("block") { "poe-unique" } else { "poe-rare" },
+            format!("{:.0}%", d.old_block),
+            format!("{:.0}%", d.new_block),
+            fmt_diff(d.block, "%", None),
+            diff_cls(d.block, 0.5),
+        );
+    }
+    let def_d = d.new_deflect_chance - d.old_deflect_chance;
+    if def_d.abs() >= 0.5 {
+        add_def_row(
+            "Deflect Chance",
+            "poe-magic",
+            format!("{:.0}%", d.old_deflect_chance),
+            format!("{:.0}%", d.new_deflect_chance),
+            fmt_diff(def_d, "%", None),
+            diff_cls(def_d, 0.5),
+        );
+    }
+
+    // Resistances that changed (with overcap & accurate old_cap vs new_cap check)
+    for (lbl, ov, nv, dv, oc, old_max, new_max) in [
+        ("Fire Resist", d.old_fire_res, d.new_fire_res, d.fire_res, d.new_fire_overcap, d.fire_res_max_old, d.fire_res_max_new),
+        ("Cold Resist", d.old_cold_res, d.new_cold_res, d.cold_res, d.new_cold_overcap, d.cold_res_max_old, d.cold_res_max_new),
+        ("Light Resist", d.old_light_res, d.new_light_res, d.light_res, d.new_light_overcap, d.light_res_max_old, d.light_res_max_new),
+        ("Chaos Resist", d.old_chaos_res, d.new_chaos_res, d.chaos_res, d.new_chaos_overcap, d.chaos_res_max_old, d.chaos_res_max_new),
+    ] {
+        if dv.abs() >= 0.5 {
+            let drops = lbl != "Chaos Resist" && drops_res_cap(ov, old_max, nv, new_max);
+            let old_cap = res_cap(old_max);
+            let new_s = if oc > 0.5 {
+                format!("{nv:.0}% (+{oc:.0})")
+            } else {
+                format!("{nv:.0}%")
+            };
+            let diff_s = if drops {
+                format!("{} ⚠", fmt_diff(dv, "%", None))
+            } else {
+                fmt_diff(dv, "%", None)
+            };
+            add_def_row(
+                lbl,
+                if drops || (ov < old_cap && dv >= 20.0) {
+                    "poe-unique"
+                } else {
+                    "poe-rare"
+                },
+                format!("{ov:.0}%"),
+                new_s,
+                diff_s,
+                if drops { "diff-warn" } else { diff_cls(dv, 0.5) },
+            );
+        }
+    }
+
+    // Move Speed / Light Radius / Rarity
+    if d.move_speed_pct.abs() >= 0.5 {
+        add_def_row(
+            "Move Speed",
+            "poe-unique",
+            fmt_signed(d.old_ms_pct, 0, 0.5, "%"),
+            fmt_signed(d.new_ms_pct, 0, 0.5, "%"),
+            fmt_diff(d.move_speed_pct, "%", None),
+            diff_cls(d.move_speed_pct, 0.5),
+        );
+    }
+    if d.light_radius_pct.abs() >= 0.5 || is_pinned("light_radius") {
+        add_def_row(
+            "Light Radius",
+            if is_pinned("light_radius") {
+                "poe-unique"
+            } else {
+                "poe-magic"
+            },
+            format!("{:.0}%", d.old_light_radius_pct),
+            format!("{:.0}%", d.new_light_radius_pct),
+            fmt_diff(d.light_radius_pct, "%", None),
+            diff_cls(d.light_radius_pct, 0.5),
+        );
+    }
+    let rar_d = d.new_rarity_pct - d.old_rarity_pct;
+    if rar_d.abs() >= 1.0 {
+        add_def_row(
+            "Item Rarity",
+            "poe-rare",
+            format!("{:.0}%", d.old_rarity_pct),
+            format!("{:.0}%", d.new_rarity_pct),
+            fmt_diff(rar_d, "%", None),
+            diff_cls(rar_d, 0.5),
+        );
+    }
+
+    // Sustain changes
+    let lr_d = d.new_life_regen - d.old_life_regen;
+    if lr_d.abs() >= 1.0 {
+        add_def_row(
+            "Life Regen",
+            "poe-magic",
+            format!("{:.1}/s", d.old_life_regen),
+            format!("{:.1}/s", d.new_life_regen),
+            fmt_signed(lr_d, 1, 0.05, "/s"),
+            diff_cls(lr_d, 0.5),
+        );
+    }
+    let ll_d = d.new_life_leech - d.old_life_leech;
+    if ll_d.abs() >= 1.0 {
+        add_def_row(
+            "Life Leech",
+            "poe-magic",
+            format!("{:.1}/s", d.old_life_leech),
+            format!("{:.1}/s", d.new_life_leech),
+            fmt_signed(ll_d, 1, 0.05, "/s"),
+            diff_cls(ll_d, 0.5),
+        );
+    }
+
+    // Attribute changes (highlight if breaking reqs!)
+    for (lbl, ov, nv, dv, breq) in [
+        ("Strength", d.old_str, d.new_str, d.str_delta, d.build_req_str),
+        ("Dexterity", d.old_dex, d.new_dex, d.dex_delta, d.build_req_dex),
+        ("Intelligence", d.old_int, d.new_int, d.int_delta, d.build_req_int),
+    ] {
+        if dv.abs() >= 1.0 || (breq > 0.0 && nv < breq) {
+            let breaks = breq > 0.0 && nv < breq;
+            let diff_s = if breaks {
+                format!("{} ⚠(<{:.0})", fmt_diff(dv, "", None), breq)
+            } else {
+                fmt_diff(dv, "", None)
+            };
+            add_def_row(
+                lbl,
+                if breaks { "poe-unique" } else { "poe-magic" },
+                format!("{ov:.0}"),
+                format!("{nv:.0}"),
+                diff_s,
+                if breaks { "diff-neg" } else { diff_cls(dv, 0.5) },
+            );
+        }
+    }
+
+    dbox.append(&dg);
+    body.append(&dbox);
+}
+
+fn add_pob_section<I>(container: &GtkBox, title: &str, rows: I, tips: &TooltipManager)
+where
+    I: IntoIterator<Item = (Cow<'static, str>, String, String, String, &'static str)>,
+{
+    container.append(&section_header_with_tip(title, tips));
+
+    let box_w = GtkBox::new(Orientation::Vertical, 0);
+    box_w.add_css_class("table-box");
+    let g = new_table_grid(tips);
+    for (i, (name, now_s, new_s, diff_s, cls)) in rows.into_iter().enumerate() {
+        let cells = add_table_row(&g, (i + 1) as i32, &name, "", &now_s, &new_s, &diff_s, cls);
+        attach_stat_row_tooltip(cells, tips, name, now_s, new_s);
+    }
+    box_w.append(&g);
+    container.append(&box_w);
+}
+
+pub(crate) fn build_full_pob_body(
+    body: &GtkBox,
+    eval: &SlotEvaluation,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let d: &StatDeltas = &eval.deltas;
+    let inner = GtkBox::new(Orientation::Vertical, 6);
+
+    // 1. Offense
+    let off_rows = [
+        (
+            Cow::Owned(format!("Primary DPS ({})", d.dps_key)),
+            fmt_num(d.old_dps),
+            fmt_num(d.new_dps),
+            fmt_diff(d.dps_delta, "", Some(d.dps_pct)),
+            diff_cls(d.dps_delta, 0.05),
+        ),
+        (
+            Cow::Borrowed("Combo Total DPS"),
+            fmt_num(d.rotation_old_dps),
+            fmt_num(d.rotation_new_dps),
+            fmt_diff(d.rotation_dps_delta, "", Some(d.rotation_dps_pct)),
+            diff_cls(d.rotation_dps_delta, 0.05),
+        ),
+        (
+            Cow::Borrowed("Average Hit"),
+            fmt_num(d.old_avg_hit),
+            fmt_num(d.new_avg_hit),
+            fmt_diff(d.new_avg_hit - d.old_avg_hit, "", None),
+            diff_cls(d.new_avg_hit - d.old_avg_hit, 0.1),
+        ),
+        (
+            Cow::Borrowed("Total DoT DPS"),
+            fmt_num(d.old_dot_dps),
+            fmt_num(d.new_dot_dps),
+            fmt_diff(d.new_dot_dps - d.old_dot_dps, "", None),
+            diff_cls(d.new_dot_dps - d.old_dot_dps, 0.1),
+        ),
+        (
+            Cow::Borrowed("Attack / Cast Rate"),
+            format!("{:.2}/s", d.old_speed),
+            format!("{:.2}/s", d.new_speed),
+            fmt_signed(d.new_speed - d.old_speed, 2, 0.005, "/s"),
+            diff_cls(d.new_speed - d.old_speed, 0.01),
+        ),
+        (
+            Cow::Borrowed("Hit Chance"),
+            format!("{:.1}%", d.old_hit_chance),
+            format!("{:.1}%", d.new_hit_chance),
+            fmt_signed(d.new_hit_chance - d.old_hit_chance, 1, 0.05, "%"),
+            diff_cls(d.new_hit_chance - d.old_hit_chance, 0.1),
+        ),
+        (
+            Cow::Borrowed("Crit Chance / Multi"),
+            format!("{:.1}% / {:.0}%", d.old_crit, d.old_crit_multi),
+            format!("{:.1}% / {:.0}%", d.new_crit, d.new_crit_multi),
+            format!(
+                "{} / {}",
+                fmt_signed(d.new_crit - d.old_crit, 1, 0.05, "%"),
+                fmt_signed(d.new_crit_multi - d.old_crit_multi, 0, 0.5, "%")
+            ),
+            diff_cls(
+                (d.new_crit - d.old_crit) + (d.new_crit_multi - d.old_crit_multi) * 0.1,
+                0.1,
+            ),
+        ),
+        (
+            Cow::Borrowed("Area of Effect"),
+            format!("{:.0}%", d.old_aoe_mod),
+            format!("{:.0}%", d.new_aoe_mod),
+            fmt_signed(d.new_aoe_mod - d.old_aoe_mod, 0, 0.5, "%"),
+            diff_cls(d.new_aoe_mod - d.old_aoe_mod, 0.5),
+        ),
+        (
+            Cow::Borrowed("Mana Cost"),
+            format!("{:.0}", d.old_mana_cost),
+            format!("{:.0}", d.new_mana_cost),
+            fmt_signed(d.new_mana_cost - d.old_mana_cost, 0, 0.5, ""),
+            diff_cls(d.old_mana_cost - d.new_mana_cost, 0.5),
+        ),
+    ];
+    add_pob_section(&inner, "OFFENSE & SKILL MECHANICS", off_rows, tips);
+
+    // 2. Pools & Resources
+    let pool_rows = [
+        (
+            Cow::Borrowed("Life"),
+            fmt_num(d.old_life),
+            fmt_num(d.new_life),
+            fmt_diff(d.life, "", None),
+            diff_cls(d.life, 0.5),
+        ),
+        (
+            Cow::Borrowed("Energy Shield"),
+            fmt_num(d.old_es),
+            fmt_num(d.new_es),
+            fmt_diff(d.es, "", None),
+            diff_cls(d.es, 0.5),
+        ),
+        (
+            Cow::Borrowed("Mana"),
+            fmt_num(d.old_mana),
+            fmt_num(d.new_mana),
+            fmt_diff(d.mana, "", None),
+            diff_cls(d.mana, 0.5),
+        ),
+        (
+            Cow::Borrowed("Spirit (Unreserved)"),
+            format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
+            format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
+            fmt_diff(d.spirit, "", None),
+            if d.new_spirit_unreserved < 0.0 {
+                "diff-neg"
+            } else {
+                diff_cls(d.spirit, 0.5)
+            },
+        ),
+    ];
+    add_pob_section(&inner, "POOLS & RESOURCES", pool_rows, tips);
+
+    // 3. Mitigation & All 5 Max Hits (handles ∞ EHP and CI ∞ Chaos Max Hit)
+    let (ehp_diff_s, ehp_cls) = if d.new_ehp_inf && !d.old_ehp_inf {
+        ("+∞".to_string(), "diff-pos")
+    } else if d.old_ehp_inf && !d.new_ehp_inf {
+        ("-∞".to_string(), "diff-neg")
+    } else if d.old_ehp_inf && d.new_ehp_inf {
+        ("0".to_string(), "diff-zero")
+    } else {
+        (fmt_diff(d.ehp, "", Some(d.ehp_pct)), diff_cls(d.ehp, 1.0))
+    };
+    let (chaos_diff_s, chaos_cls) = if d.new_chaos_max_hit_inf && !d.old_chaos_max_hit_inf {
+        ("+∞".to_string(), "diff-pos")
+    } else if d.old_chaos_max_hit_inf && !d.new_chaos_max_hit_inf {
+        ("-∞".to_string(), "diff-neg")
+    } else if d.old_chaos_max_hit_inf && d.new_chaos_max_hit_inf {
+        ("0".to_string(), "diff-zero")
+    } else {
+        let cd = d.new_chaos_max - d.old_chaos_max;
+        (fmt_diff(cd, "", None), diff_cls(cd, 0.5))
+    };
+    let def_rows = [
+        (
+            Cow::Borrowed("Total EHP"),
+            fmt_inf(d.old_ehp, d.old_ehp_inf),
+            fmt_inf(d.new_ehp, d.new_ehp_inf),
+            ehp_diff_s,
+            ehp_cls,
+        ),
+        (
+            Cow::Borrowed("Phys Max Hit"),
+            fmt_num(d.old_phys_max),
+            fmt_num(d.new_phys_max),
+            fmt_diff(d.new_phys_max - d.old_phys_max, "", None),
+            diff_cls(d.new_phys_max - d.old_phys_max, 0.5),
+        ),
+        (
+            Cow::Borrowed("Fire Max Hit"),
+            fmt_num(d.old_fire_max),
+            fmt_num(d.new_fire_max),
+            fmt_diff(d.new_fire_max - d.old_fire_max, "", None),
+            diff_cls(d.new_fire_max - d.old_fire_max, 0.5),
+        ),
+        (
+            Cow::Borrowed("Cold Max Hit"),
+            fmt_num(d.old_cold_max),
+            fmt_num(d.new_cold_max),
+            fmt_diff(d.new_cold_max - d.old_cold_max, "", None),
+            diff_cls(d.new_cold_max - d.old_cold_max, 0.5),
+        ),
+        (
+            Cow::Borrowed("Light Max Hit"),
+            fmt_num(d.old_light_max),
+            fmt_num(d.new_light_max),
+            fmt_diff(d.new_light_max - d.old_light_max, "", None),
+            diff_cls(d.new_light_max - d.old_light_max, 0.5),
+        ),
+        (
+            Cow::Borrowed("Chaos Max Hit"),
+            fmt_inf(d.old_chaos_max, d.old_chaos_max_hit_inf),
+            fmt_inf(d.new_chaos_max, d.new_chaos_max_hit_inf),
+            chaos_diff_s,
+            chaos_cls,
+        ),
+        (
+            Cow::Borrowed("Armour (PDR)"),
+            format!("{} ({:.0}%)", fmt_num(d.old_armour), d.old_pdr),
+            format!("{} ({:.0}%)", fmt_num(d.new_armour), d.new_pdr),
+            fmt_diff(d.armour, "", None),
+            diff_cls(d.armour, 0.5),
+        ),
+        (
+            Cow::Borrowed("Armour vs Ele"),
+            fmt_num(d.old_ele_armour),
+            fmt_num(d.new_ele_armour),
+            fmt_diff(d.new_ele_armour - d.old_ele_armour, "", None),
+            diff_cls(d.new_ele_armour - d.old_ele_armour, 0.5),
+        ),
+        (
+            Cow::Borrowed("Evasion (Evade%)"),
+            format!("{} ({:.0}%)", fmt_num(d.old_evasion), d.old_evade_chance),
+            format!("{} ({:.0}%)", fmt_num(d.new_evasion), d.new_evade_chance),
+            fmt_diff(d.evasion, "", None),
+            diff_cls(d.evasion, 0.5),
+        ),
+        (
+            Cow::Borrowed("Block / Deflect"),
+            format!("{:.0}% / {:.0}%", d.old_block, d.old_deflect_chance),
+            format!("{:.0}% / {:.0}%", d.new_block, d.new_deflect_chance),
+            format!(
+                "{} / {}",
+                fmt_signed(d.block, 0, 0.5, "%"),
+                fmt_signed(d.new_deflect_chance - d.old_deflect_chance, 0, 0.5, "%")
+            ),
+            diff_cls(d.block + (d.new_deflect_chance - d.old_deflect_chance), 0.5),
+        ),
+        (
+            Cow::Borrowed("Stun / Ailment Thr"),
+            format!(
+                "{} / {}",
+                fmt_num(d.old_stun_thresh),
+                fmt_num(d.old_ailment_thresh)
+            ),
+            format!(
+                "{} / {}",
+                fmt_num(d.new_stun_thresh),
+                fmt_num(d.new_ailment_thresh)
+            ),
+            fmt_diff(d.new_stun_thresh - d.old_stun_thresh, "", None),
+            diff_cls(d.new_stun_thresh - d.old_stun_thresh, 0.5),
+        ),
+    ];
+    add_pob_section(&inner, "MITIGATION, MAX HITS & THRESHOLDS", def_rows, tips);
+
+    // 4. Resists & Sustain
+    let res_rows = [
+        (
+            Cow::Borrowed("Fire Resist"),
+            format!("{:.0}%", d.old_fire_res),
+            format!("{:.0}% (+{:.0})", d.new_fire_res, d.new_fire_overcap),
+            fmt_diff(d.fire_res, "%", None),
+            diff_cls(d.fire_res, 0.5),
+        ),
+        (
+            Cow::Borrowed("Cold Resist"),
+            format!("{:.0}%", d.old_cold_res),
+            format!("{:.0}% (+{:.0})", d.new_cold_res, d.new_cold_overcap),
+            fmt_diff(d.cold_res, "%", None),
+            diff_cls(d.cold_res, 0.5),
+        ),
+        (
+            Cow::Borrowed("Lightning Resist"),
+            format!("{:.0}%", d.old_light_res),
+            format!("{:.0}% (+{:.0})", d.new_light_res, d.new_light_overcap),
+            fmt_diff(d.light_res, "%", None),
+            diff_cls(d.light_res, 0.5),
+        ),
+        (
+            Cow::Borrowed("Chaos Resist"),
+            format!("{:.0}%", d.old_chaos_res),
+            format!("{:.0}% (+{:.0})", d.new_chaos_res, d.new_chaos_overcap),
+            fmt_diff(d.chaos_res, "%", None),
+            diff_cls(d.chaos_res, 0.5),
+        ),
+        (
+            Cow::Borrowed("Life Regen / Leech"),
+            format!("{:.1} / {:.1}", d.old_life_regen, d.old_life_leech),
+            format!("{:.1} / {:.1}", d.new_life_regen, d.new_life_leech),
+            fmt_signed(
+                (d.new_life_regen - d.old_life_regen) + (d.new_life_leech - d.old_life_leech),
+                1,
+                0.05,
+                "/s",
+            ),
+            diff_cls(
+                (d.new_life_regen - d.old_life_regen) + (d.new_life_leech - d.old_life_leech),
+                0.2,
+            ),
+        ),
+        (
+            Cow::Borrowed("Life On Hit / Recoup"),
+            format!("{:.1} / {:.0}%", d.old_life_on_hit, d.old_life_recoup),
+            format!("{:.1} / {:.0}%", d.new_life_on_hit, d.new_life_recoup),
+            fmt_signed(d.new_life_on_hit - d.old_life_on_hit, 1, 0.05, ""),
+            diff_cls(d.new_life_on_hit - d.old_life_on_hit, 0.2),
+        ),
+        (
+            Cow::Borrowed("Mana Regen / Leech"),
+            format!("{:.1} / {:.1}", d.old_mana_regen, d.old_mana_leech),
+            format!("{:.1} / {:.1}", d.new_mana_regen, d.new_mana_leech),
+            fmt_signed(
+                (d.new_mana_regen - d.old_mana_regen) + (d.new_mana_leech - d.old_mana_leech),
+                1,
+                0.05,
+                "/s",
+            ),
+            diff_cls(
+                (d.new_mana_regen - d.old_mana_regen) + (d.new_mana_leech - d.old_mana_leech),
+                0.2,
+            ),
+        ),
+    ];
+    add_pob_section(&inner, "RESISTANCES (OVERCAP) & RECOVERY", res_rows, tips);
+
+    // 5. Attributes & Utility
+    let util_rows = [
+        (
+            Cow::Borrowed("Strength (Req)"),
+            format!("{:.0}", d.old_str),
+            format!("{:.0} ({:.0})", d.new_str, d.build_req_str),
+            fmt_diff(d.str_delta, "", None),
+            if d.build_req_str > 0.0 && d.new_str < d.build_req_str {
+                "diff-neg"
+            } else {
+                diff_cls(d.str_delta, 0.5)
+            },
+        ),
+        (
+            Cow::Borrowed("Dexterity (Req)"),
+            format!("{:.0}", d.old_dex),
+            format!("{:.0} ({:.0})", d.new_dex, d.build_req_dex),
+            fmt_diff(d.dex_delta, "", None),
+            if d.build_req_dex > 0.0 && d.new_dex < d.build_req_dex {
+                "diff-neg"
+            } else {
+                diff_cls(d.dex_delta, 0.5)
+            },
+        ),
+        (
+            Cow::Borrowed("Intelligence (Req)"),
+            format!("{:.0}", d.old_int),
+            format!("{:.0} ({:.0})", d.new_int, d.build_req_int),
+            fmt_diff(d.int_delta, "", None),
+            if d.build_req_int > 0.0 && d.new_int < d.build_req_int {
+                "diff-neg"
+            } else {
+                diff_cls(d.int_delta, 0.5)
+            },
+        ),
+        (
+            Cow::Borrowed("Move Speed"),
+            fmt_signed(d.old_ms_pct, 0, 0.5, "%"),
+            fmt_signed(d.new_ms_pct, 0, 0.5, "%"),
+            fmt_diff(d.move_speed_pct, "%", None),
+            diff_cls(d.move_speed_pct, 0.5),
+        ),
+        (
+            Cow::Borrowed("Light Radius"),
+            format!("{:.0}%", d.old_light_radius_pct),
+            format!("{:.0}%", d.new_light_radius_pct),
+            fmt_diff(d.light_radius_pct, "%", None),
+            diff_cls(d.light_radius_pct, 0.5),
+        ),
+        (
+            Cow::Borrowed("Item Rarity"),
+            format!("{:.0}%", d.old_rarity_pct),
+            format!("{:.0}%", d.new_rarity_pct),
+            fmt_diff(d.new_rarity_pct - d.old_rarity_pct, "%", None),
+            diff_cls(d.new_rarity_pct - d.old_rarity_pct, 0.5),
+        ),
+        (
+            Cow::Borrowed("Presence Radius"),
+            format!("{:.1}m", d.old_presence_m),
+            format!("{:.1}m", d.new_presence_m),
+            fmt_signed(d.new_presence_m - d.old_presence_m, 1, 0.05, "m"),
+            diff_cls(d.new_presence_m - d.old_presence_m, 0.1),
+        ),
+    ];
+    add_pob_section(&inner, "ATTRIBUTES & UTILITY", util_rows, tips);
+    wrap_scroll_scaled(body, &inner, scroll_max_h);
+}
+
+fn append_optimization_tip_group(
+    inner: &GtkBox,
+    title: &str,
+    tips_list: &[OptimizationTip],
+    tips: &TooltipManager,
+) {
+    if tips_list.is_empty() {
+        return;
+    }
+    inner.append(&section_header_with_tip(title, tips));
+    let mut ordered: Vec<&OptimizationTip> = tips_list.iter().collect();
+    ordered.sort_by_key(|t| match t.severity.as_str() {
+        "high" => 0,
+        "medium" => 1,
+        _ => 2,
+    });
+    let tbox = GtkBox::new(Orientation::Vertical, 3);
+    tbox.add_css_class("table-box");
+    for tip in ordered.into_iter().take(4) {
+        let row = GtkBox::new(Orientation::Vertical, 1);
+        row.add_css_class("opt-tip-row");
+        let (glyph, cls) = match tip.severity.as_str() {
+            "high" => ("⚠", "opt-tip-high"),
+            "medium" => ("◆", "opt-tip-med"),
+            _ => ("•", "opt-tip-note"),
+        };
+        row.add_css_class(cls);
+
+        let tl = Label::new(Some(&format!("{glyph} {}", tip.title)));
+        tl.add_css_class("opt-tip-title");
+        tl.add_css_class(cls);
+        tl.set_xalign(0.0);
+        tl.set_wrap(true);
+        tl.set_max_width_chars(50);
+        row.append(&tl);
+
+        if !tip.detail.trim().is_empty() {
+            let dl = Label::new(Some(&tip.detail));
+            dl.add_css_class("node-stat");
+            dl.set_xalign(0.0);
+            dl.set_wrap(true);
+            dl.set_max_width_chars(54);
+            row.append(&dl);
+        }
+        let tip_owned = tip.clone();
+        tips.attach_dynamic(&row, move || Some(explain_opt_tip(&tip_owned)));
+        tbox.append(&row);
+    }
+    inner.append(&tbox);
+}
+
+pub(super) fn build_archetype_section(
+    inner: &GtkBox,
+    rep: &BuildArchetypeReport,
+    tips: &TooltipManager,
+) -> bool {
+    let Some(primary) = &rep.primary else {
+        return false;
+    };
+
+    inner.append(&section_header_with_tip("DETECTED ARCHETYPE & COMBOS", tips));
+
+    // 1. Detected Archetype Banner
+    let banner = GtkBox::new(Orientation::Vertical, 2);
+    banner.add_css_class("arch-banner");
+
+    let top_row = GtkBox::new(Orientation::Horizontal, 6);
+    let title_lbl = Label::new(Some(&primary.name));
+    title_lbl.add_css_class("arch-title");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_wrap(true);
+    title_lbl.set_max_width_chars(26);
+    top_row.append(&title_lbl);
+
+    let conf_lbl = Label::new(Some(&format!(
+        "{:.0}% · {:.1}% meta",
+        primary.confidence, primary.meta_share_pct
+    )));
+    conf_lbl.add_css_class("arch-conf");
+    conf_lbl.set_valign(Align::Start);
+    top_row.append(&conf_lbl);
+    banner.append(&top_row);
+
+    let mut sub_parts = vec![primary.ascendancy.clone()];
+    if !rep.detected_defense_layers.is_empty() {
+        let defs: Vec<String> = rep
+            .detected_defense_layers
+            .iter()
+            .map(|d| d.to_ascii_uppercase())
+            .collect();
+        sub_parts.push(format!("Defenses: {}", defs.join(", ")));
+    }
+    let sub_lbl = Label::new(Some(&sub_parts.join(" · ")));
+    sub_lbl.add_css_class("subtitle");
+    sub_lbl.set_xalign(0.0);
+    sub_lbl.set_wrap(true);
+    sub_lbl.set_max_width_chars(60);
+    banner.append(&sub_lbl);
+
+    tips.attach(&banner, explain_archetype_banner(rep));
+    inner.append(&banner);
+
+    // 2. Skill Combo Matrix
+    if !rep.combos.is_empty() {
+        inner.append(&section_header_with_tip("SKILL COMBO MATRIX", tips));
+        let cbox = GtkBox::new(Orientation::Vertical, 3);
+        for combo in &rep.combos {
+            let (st_txt, st_cls, card_cls) = match combo.state {
+                ComboState::Active => ("✓ Active", "combo-st-active", "combo-active"),
+                ComboState::Partial => ("⚠ Partial", "combo-st-partial", "combo-partial"),
+                ComboState::Missing => ("✕ Missing", "combo-st-missing", "combo-missing"),
+            };
+            let card = GtkBox::new(Orientation::Vertical, 1);
+            card.add_css_class("combo-card");
+            card.add_css_class(card_cls);
+
+            let crow = GtkBox::new(Orientation::Horizontal, 5);
+            let role_txt = match combo.role.as_str() {
+                "clear" => "CLEAR",
+                "boss" => "BOSS",
+                "defense" => "DEF",
+                _ => "UTIL",
+            };
+            let rpill = Label::new(Some(role_txt));
+            rpill.add_css_class("combo-role");
+            rpill.set_valign(Align::Center);
+            crow.append(&rpill);
+
+            let cname = Label::new(Some(&combo.name));
+            cname.add_css_class("combo-name");
+            cname.set_xalign(0.0);
+            cname.set_hexpand(true);
+            cname.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            cname.set_max_width_chars(24);
+            crow.append(&cname);
+
+            let st_lbl = Label::new(Some(st_txt));
+            st_lbl.add_css_class("combo-st");
+            st_lbl.add_css_class(st_cls);
+            st_lbl.set_valign(Align::Center);
+            crow.append(&st_lbl);
+            card.append(&crow);
+
+            if combo.state != ComboState::Active {
+                let mut missing: Vec<&str> = Vec::new();
+                if combo.matched_setup.is_empty() {
+                    missing.extend(combo.missing_setup.iter().map(String::as_str));
+                }
+                if combo.matched_payoff.is_empty() {
+                    missing.extend(combo.missing_payoff.iter().map(String::as_str));
+                }
+                if !missing.is_empty() {
+                    let ml = Label::new(Some(&format!("Missing: {}", missing.join(" + "))));
+                    ml.add_css_class("combo-missing-lbl");
+                    ml.set_xalign(0.0);
+                    ml.set_wrap(true);
+                    ml.set_max_width_chars(58);
+                    card.append(&ml);
+                }
+            }
+
+            if !combo.mechanics.trim().is_empty() {
+                let mech = Label::new(Some(&combo.mechanics));
+                mech.add_css_class("combo-mech");
+                mech.set_xalign(0.0);
+                mech.set_wrap(true);
+                mech.set_max_width_chars(60);
+                card.append(&mech);
+            }
+            let combo_owned = combo.clone();
+            tips.attach_dynamic(&card, move || Some(explain_combo_card(&combo_owned)));
+            cbox.append(&card);
+        }
+        inner.append(&cbox);
+    }
+
+    // 3. Weapon Set 1 vs Set 2 Audit
+    if let Some(wsa) = &rep.weapon_set_audit {
+        inner.append(&section_header_with_tip("WEAPON SET 1 ↔ SET 2", tips));
+        let wbox = GtkBox::new(Orientation::Vertical, 2);
+        wbox.add_css_class("wset-card");
+        if !wsa.swap_configured {
+            wbox.add_css_class("wset-warn");
+        }
+
+        let wrow = GtkBox::new(Orientation::Horizontal, 6);
+        let roles_lbl = Label::new(Some(&format!(
+            "Set 1 ({}) ↔ Set 2 ({})",
+            format_weapon_set_role(&wsa.set1_role),
+            format_weapon_set_role(&wsa.set2_role)
+        )));
+        roles_lbl.add_css_class("tbl-name");
+        roles_lbl.set_xalign(0.0);
+        roles_lbl.set_hexpand(true);
+        roles_lbl.set_wrap(true);
+        roles_lbl.set_max_width_chars(28);
+        wrow.append(&roles_lbl);
+
+        let wbadge = Label::new(Some(if wsa.swap_configured {
+            "✓ Swap Active"
+        } else {
+            "⚠ Unused Set 2"
+        }));
+        wbadge.add_css_class(if wsa.swap_configured {
+            "diff-pos"
+        } else {
+            "diff-warn"
+        });
+        wbadge.set_valign(Align::Center);
+        wrow.append(&wbadge);
+        wbox.append(&wrow);
+
+        let detail_txt = wsa.tip.as_deref().unwrap_or(wsa.swap_mechanic.as_str());
+        if !detail_txt.trim().is_empty() {
+            let dl = Label::new(Some(detail_txt));
+            dl.add_css_class("combo-mech");
+            dl.set_xalign(0.0);
+            dl.set_wrap(true);
+            dl.set_max_width_chars(60);
+            wbox.append(&dl);
+        }
+        tips.attach(&wbox, explain_weapon_set_audit(wsa));
+        inner.append(&wbox);
+    }
+
+    // 4. Stacked Optimization Tips (AoE Clear · Single-Target Boss · Defense / Sustain)
+    append_optimization_tip_group(inner, "AOE CLEAR OPTIMIZATION", &rep.aoe_clear_tips, tips);
+    append_optimization_tip_group(inner, "SINGLE-TARGET BOSSING", &rep.single_target_tips, tips);
+    append_optimization_tip_group(inner, "DEFENSE & SUSTAIN", &rep.defense_sustain_tips, tips);
+
+    true
+}

@@ -1,9 +1,13 @@
 use crate::affix::{is_downside_mod, is_property_line};
 use crate::config::cache_dir;
+pub(crate) use crate::item_text::strip_bracket_markup;
+use crate::item_text::{
+    clean_mod_line, first_signed_num as first_signed_number, strip_ascii_suffix_ci,
+    strip_bracket_markup_into,
+};
 use crate::price::economy::{atomic_write_file, percent_encode_component};
 use crate::price::estimator::{
-    ItemFeatures, MarketListing, clean_mod_line, first_signed_number, format_age_hours,
-    format_price_ex, strip_ascii_suffix_ci,
+    ItemFeatures, MarketListing, format_age_hours, format_price_ex,
 };
 use crate::types::{ItemHeader, PriceFilterSpec, PriceQueryOptions};
 use serde::Deserialize;
@@ -1425,42 +1429,7 @@ impl TradeStatsIndex {
     }
 }
 
-/// Strips PoE 2 trade stat bracket markup into `out`: `[Fire|Fire]` -> `Fire`, `[Attack]` -> `Attack`.
-fn strip_bracket_markup_into(s: &str, out: &mut String) {
-    out.clear();
-    if !s.contains('[') {
-        out.push_str(s);
-        return;
-    }
-    out.reserve(s.len());
-    let mut rest = s;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find(']') {
-            let inside = &after_open[..close];
-            let display = inside.rsplit('|').next().unwrap_or(inside);
-            out.push_str(display);
-            rest = &after_open[close + 1..];
-        } else {
-            out.push('[');
-            rest = after_open;
-        }
-    }
-    out.push_str(rest);
-}
-
-/// Strips PoE 2 trade stat bracket markup: `[Fire|Fire]` -> `Fire`, `[Attack]` -> `Attack`.
-pub(crate) fn strip_bracket_markup(s: &str) -> String {
-    if !s.contains('[') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    strip_bracket_markup_into(s, &mut out);
-    out
-}
-
-/// Buffer-reusing mirror of `estimator::clean_mod_line` that avoids heap allocation when the
+/// Buffer-reusing mirror of `item_text::clean_mod_line` that avoids heap allocation when the
 /// line contains neither `[` nor `(` (the common case for >95% of trade stats & clipboard mods).
 fn clean_mod_line_cow<'a>(line: &'a str, buf: &'a mut String) -> &'a str {
     let trimmed = line.trim();

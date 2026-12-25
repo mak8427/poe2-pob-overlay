@@ -1699,31 +1699,6 @@ fn parse_first_number_in_str(s: &str) -> Option<f64> {
     None
 }
 
-fn strip_bracket_markup_simple(s: &str) -> Cow<'_, str> {
-    if !s.contains('[') {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            out.push_str(&rest[open..]);
-            return Cow::Owned(out);
-        };
-        let inside = &after[..close];
-        let display = match inside.rsplit_once('|') {
-            Some((_, rhs)) => rhs,
-            None => inside,
-        };
-        out.push_str(display);
-        rest = &after[close + 1..];
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
-}
-
 fn is_locked_from_reforge(raw_text: &str) -> bool {
     for raw_line in raw_text.lines() {
         let l = raw_line.trim();
@@ -1866,7 +1841,7 @@ fn scan_meta_sleepers_with_features(raw_text: &str, feat: &ItemFeatures) -> Vec<
             }
 
             let no_tags = strip_mod_suffix_tags(raw_line);
-            let clean = strip_bracket_markup_simple(no_tags);
+            let clean = crate::item_text::strip_bracket_markup_cow(no_tags);
             let clean_trim = clean.trim();
             if clean_trim.is_empty() {
                 continue;

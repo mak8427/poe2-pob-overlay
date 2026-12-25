@@ -1,0 +1,629 @@
+use super::ActiveTab;
+use super::render::{
+    any_drawer_expanded_for, apply_archetype_update_to_history, apply_guide_update_to_history,
+    cancel_loading_for_candidate, clear_other_history_loading, reconcile_wallet_update,
+    record_price_generation, result_supports_drawer, should_accept_price_event,
+    should_use_on_demand_keyboard, summary_price_signature,
+};
+use super::window::{css_cache_key, dock_flip_glyph, estimate_layout_height, flip_anchor_horizontal};
+use crate::config::UiConfig;
+use crate::craft::WalletState;
+use crate::types::{
+    ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate, SlotEvaluation,
+};
+use crate::ui::craft_tab::{compute_expanded_scroll_max_height, expanded_chrome_headroom};
+use crate::ui::format::DEEP_TAB_MAX_H;
+use crate::ui::scaling::{self, MonitorMetrics, resolved_window_top_left};
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+fn make_hist_item(raw: &str, ok: bool, loading: bool, fair_ex: f64) -> Rc<ComparisonResult> {
+    Rc::new(ComparisonResult {
+        ok: true,
+        candidate_raw: raw.to_string(),
+        price: Some(PriceEstimate {
+            ok,
+            loading,
+            fair_ex,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn clear_other_history_loading_clears_superseded_spinners_only() {
+    let mut history = VecDeque::new();
+    history.push_back(make_hist_item("item_a", false, true, 0.0));
+    history.push_back(make_hist_item("item_b", true, true, 42.0));
+    history.push_back(make_hist_item("item_c", false, true, 0.0));
+
+    clear_other_history_loading(&mut history, Some("item_c"));
+
+    assert!(!history[0].price.as_ref().unwrap().loading);
+    assert!(!history[0].price.as_ref().unwrap().ok);
+    // Existing priced item keeps its prior ok=true & fair_ex when loading is cleared
+    assert!(!history[1].price.as_ref().unwrap().loading);
+    assert!(history[1].price.as_ref().unwrap().ok);
+    assert_eq!(history[1].price.as_ref().unwrap().fair_ex, 42.0);
+    // Active item_c stays loading
+    assert!(history[2].price.as_ref().unwrap().loading);
+
+    // Passing None (e.g., show_result with loading=false for a duplicate item_c) clears ALL
+    // stale spinners including older duplicates of item_c.
+    clear_other_history_loading(&mut history, None);
+    assert!(!history[2].price.as_ref().unwrap().loading);
+}
+
+#[test]
+fn dock_flip_toggles_horizontal_edges_and_glyphs() {
+    assert_eq!(flip_anchor_horizontal("top-right"), "top-left");
+    assert_eq!(flip_anchor_horizontal("top-left"), "top-right");
+    assert_eq!(flip_anchor_horizontal("bottom-right"), "bottom-left");
+    assert_eq!(flip_anchor_horizontal("bottom-left"), "bottom-right");
+    assert_eq!(dock_flip_glyph("top-right"), "◧");
+    assert_eq!(dock_flip_glyph("bottom-right"), "◧");
+    assert_eq!(dock_flip_glyph("top-left"), "◨");
+    assert_eq!(dock_flip_glyph("bottom-left"), "◨");
+}
+
+#[test]
+fn generation_guard_rejects_stale_cancel_after_fresh_retry() {
+    let mut gens = HashMap::new();
+    record_price_generation(&mut gens, "item_a", 1);
+    assert!(should_accept_price_event(&gens, "item_a", 1));
+
+    // User clicks Retry -> UI bumps generation to 2 for item_a.
+    record_price_generation(&mut gens, "item_a", 2);
+    // Delayed PriceCancelled or PriceUpdate from Job 1 MUST be rejected!
+    assert!(!should_accept_price_event(&gens, "item_a", 1));
+    // Job 2 events are accepted.
+    assert!(should_accept_price_event(&gens, "item_a", 2));
+    // Unrelated item_b is unaffected.
+    assert!(should_accept_price_event(&gens, "item_b", 1));
+}
+
+#[test]
+fn apply_guide_update_clears_and_syncs_across_history_and_removes_stale_matches() {
+    let make_gp = |src: &str, stage_idx: usize, stage_name: &str| GuideProgress {
+        guide_title: format!("Guide {src}"),
+        source_url: src.to_string(),
+        active_stage_index: stage_idx,
+        active_stage_name: stage_name.to_string(),
+        ..Default::default()
+    };
+    let make_item = |raw: &str, gp: Option<GuideProgress>, match_pct: i64| {
+        Rc::new(ComparisonResult {
+            ok: true,
+            candidate_raw: raw.to_string(),
+            guide_progress: gp,
+            slots: vec![SlotEvaluation {
+                slot: "Helmet".to_string(),
+                guide_match: Some(GuideItemMatch {
+                    match_pct,
+                    summary: format!("{match_pct}%"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+
+    let gp1 = make_gp("https://pobb.in/guide1", 0, "Act 1");
+    let mut history = VecDeque::new();
+    history.push_back(make_item("item_a", Some(gp1.clone()), 80));
+    history.push_back(make_item("item_b", Some(gp1.clone()), 60));
+    let mut current = Some(Rc::clone(&history[1]));
+
+    // Switching stage on item_b updates item_b's guide_match AND clears stale match on item_a.
+    let gp1_s2 = make_gp("https://pobb.in/guide1", 1, "Endgame");
+    let new_match = GuideItemMatch {
+        match_pct: 95,
+        summary: "95%".to_string(),
+        ..Default::default()
+    };
+    assert!(apply_guide_update_to_history(
+        &mut history,
+        1,
+        &mut current,
+        Some(gp1_s2.clone()),
+        &[("Helmet".to_string(), Some(new_match))],
+        "item_b",
+    ));
+    assert_eq!(history[1].slots[0].guide_match.as_ref().unwrap().match_pct, 95);
+    assert_eq!(
+        current.as_ref().unwrap().slots[0]
+            .guide_match
+            .as_ref()
+            .unwrap()
+            .match_pct,
+        95
+    );
+    assert_eq!(
+        history[0].guide_progress.as_ref().unwrap().active_stage_index,
+        1
+    );
+    assert!(
+        history[0].slots[0].guide_match.is_none(),
+        "stale guide_match on non-target history entry must be cleared on stage switch"
+    );
+
+    // Clearing the guide (None) wipes guide_progress AND slot.guide_match across ALL entries.
+    assert!(apply_guide_update_to_history(
+        &mut history,
+        1,
+        &mut current,
+        None,
+        &[],
+        "",
+    ));
+    assert!(history[0].guide_progress.is_none());
+    assert!(history[1].guide_progress.is_none());
+    assert!(current.as_ref().unwrap().guide_progress.is_none());
+    assert!(history[1].slots[0].guide_match.is_none());
+    assert!(current.as_ref().unwrap().slots[0].guide_match.is_none());
+}
+
+#[test]
+fn cancel_loading_for_candidate_updates_matching_history_and_current() {
+    let mut history = VecDeque::new();
+    history.push_back(make_hist_item("item_a", false, true, 0.0));
+    history.push_back(make_hist_item("item_b", false, true, 0.0));
+    let mut current = Some(Rc::clone(&history[0]));
+
+    assert!(cancel_loading_for_candidate(&mut history, 0, &mut current, "item_a"));
+    assert!(!history[0].price.as_ref().unwrap().loading);
+    assert!(!current.as_ref().unwrap().price.as_ref().unwrap().loading);
+    // Unrelated item_b remains untouched
+    assert!(history[1].price.as_ref().unwrap().loading);
+
+    // Cancelling a non-current item clears history without marking current changed
+    assert!(!cancel_loading_for_candidate(&mut history, 0, &mut current, "item_b"));
+    assert!(!history[1].price.as_ref().unwrap().loading);
+}
+
+#[test]
+fn on_demand_keyboard_requires_visible_hovered_and_editable_entries() {
+    assert!(should_use_on_demand_keyboard(true, true, true));
+    assert!(!should_use_on_demand_keyboard(false, true, true));
+    assert!(!should_use_on_demand_keyboard(true, false, true));
+    assert!(!should_use_on_demand_keyboard(true, true, false));
+    assert!(!should_use_on_demand_keyboard(false, false, false));
+}
+
+#[test]
+fn apply_guide_update_detects_gem_equipped_flips_and_passive_node_swaps() {
+    use crate::types::{GuidePassiveNode, GuideSkillCheck, GuideSkillGroupCheck};
+
+    let base_gp = GuideProgress {
+        guide_title: "Titan Guide".to_string(),
+        source_url: "https://pobb.in/titan".to_string(),
+        active_stage_index: 0,
+        active_stage_name: "Endgame".to_string(),
+        allocated_in_stage: 50,
+        total_in_stage: 60,
+        next_nodes: vec![GuidePassiveNode {
+            id: 1001,
+            name: "Titanic Might".to_string(),
+            node_type: "Notable".to_string(),
+            stats: vec!["+10% Armour".to_string()],
+        }],
+        skill_groups: vec![GuideSkillGroupCheck {
+            active_name: "Shield Wall".to_string(),
+            active_equipped: true,
+            supports: vec![GuideSkillCheck {
+                name: "Brutality".to_string(),
+                is_support: true,
+                equipped: false,
+            }],
+        }],
+        ..Default::default()
+    };
+
+    let mut history = VecDeque::new();
+    history.push_back(Rc::new(ComparisonResult {
+        ok: true,
+        candidate_raw: "item_a".to_string(),
+        guide_progress: Some(base_gp.clone()),
+        slots: vec![SlotEvaluation {
+            slot: "Helmet".to_string(),
+            guide_match: Some(GuideItemMatch {
+                match_pct: 75,
+                summary: "75%".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }));
+    let mut current = Some(Rc::clone(&history[0]));
+
+    // Identical GuideProgress is a clean no-op.
+    assert!(!apply_guide_update_to_history(
+        &mut history,
+        0,
+        &mut current,
+        Some(base_gp.clone()),
+        &[],
+        "",
+    ));
+
+    // 1. Equipping a support gem (same lengths, same counts, only `equipped` flips false->true)
+    //    MUST trigger an immediate Guide tab refresh while preserving slot.guide_match!
+    let mut gp_gem_equipped = base_gp.clone();
+    gp_gem_equipped.skill_groups[0].supports[0].equipped = true;
+    assert!(apply_guide_update_to_history(
+        &mut history,
+        0,
+        &mut current,
+        Some(gp_gem_equipped.clone()),
+        &[],
+        "",
+    ));
+    assert!(
+        current.as_ref().unwrap().guide_progress.as_ref().unwrap().skill_groups[0].supports[0]
+            .equipped
+    );
+    assert_eq!(
+        current.as_ref().unwrap().slots[0].guide_match.as_ref().unwrap().match_pct,
+        75,
+        "same-stage gem update must preserve existing slot guide_match"
+    );
+
+    // 2. Swapping a passive node (same allocated_in_stage, same next_nodes.len(), different node)
+    //    MUST also trigger an immediate Guide tab refresh!
+    let mut gp_node_swapped = gp_gem_equipped;
+    gp_node_swapped.next_nodes[0].id = 2002;
+    gp_node_swapped.next_nodes[0].name = "Juggernaut".to_string();
+    assert!(apply_guide_update_to_history(
+        &mut history,
+        0,
+        &mut current,
+        Some(gp_node_swapped),
+        &[],
+        "",
+    ));
+    assert_eq!(
+        current.as_ref().unwrap().guide_progress.as_ref().unwrap().next_nodes[0].id,
+        2002
+    );
+}
+
+#[test]
+fn apply_archetype_update_shares_rc_skips_unchanged_and_tracks_primary_toggle() {
+    use crate::pob::archetypes::{ArchetypeMatch, BuildArchetypeReport, ComboState, ComboStatus};
+
+    let mut history = VecDeque::new();
+    history.push_back(Rc::new(ComparisonResult {
+        ok: true,
+        candidate_raw: "raw-item-1".to_string(),
+        ..Default::default()
+    }));
+    let mut current = Some(Rc::clone(&history[0]));
+
+    // 1. None update (e.g. failed sync) is a clean no-op
+    assert_eq!(
+        apply_archetype_update_to_history(&mut history, 0, &mut current, None),
+        (false, false)
+    );
+    assert!(Rc::ptr_eq(&history[0], current.as_ref().unwrap()));
+
+    // 2. None -> Some(primary) reports (changed=true, primary_toggled=true) and re-shares Rc
+    let rep1 = BuildArchetypeReport {
+        primary: Some(ArchetypeMatch {
+            id: "eviscerate_master_at_arms".to_string(),
+            name: "Eviscerate Master at Arms".to_string(),
+            ascendancy: "Master at Arms".to_string(),
+            meta_share_pct: 15.6,
+            confidence: 88.0,
+            ..Default::default()
+        }),
+        combos: vec![ComboStatus {
+            name: "Engage -> Eviscerate".to_string(),
+            role: "boss".to_string(),
+            state: ComboState::Partial,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        apply_archetype_update_to_history(&mut history, 0, &mut current, Some(rep1.clone())),
+        (true, true)
+    );
+    assert!(
+        Rc::ptr_eq(&history[0], current.as_ref().unwrap()),
+        "current_result must re-share Rc with active history entry"
+    );
+
+    // 3. Identical report on subsequent background sync is a clean no-op (no HUD teardown!)
+    assert_eq!(
+        apply_archetype_update_to_history(&mut history, 0, &mut current, Some(rep1.clone())),
+        (false, false)
+    );
+    assert!(Rc::ptr_eq(&history[0], current.as_ref().unwrap()));
+
+    // 4. Combo state change with same primary presence reports (changed=true, primary_toggled=false)
+    let mut rep2 = rep1;
+    rep2.combos[0].state = ComboState::Active;
+    assert_eq!(
+        apply_archetype_update_to_history(&mut history, 0, &mut current, Some(rep2.clone())),
+        (true, false)
+    );
+    assert!(Rc::ptr_eq(&history[0], current.as_ref().unwrap()));
+    assert_eq!(
+        current.as_ref().unwrap().archetype_report.as_ref(),
+        Some(&rep2)
+    );
+}
+
+#[test]
+fn unified_drawer_expansion_requires_matching_active_tab() {
+    assert!(!any_drawer_expanded_for(ActiveTab::Summary, true, true, true, false));
+    assert!(!any_drawer_expanded_for(ActiveTab::Breakdown, true, true, true, false));
+    assert!(!any_drawer_expanded_for(ActiveTab::FullPob, true, true, true, false));
+
+    assert!(any_drawer_expanded_for(ActiveTab::Craft, true, false, false, false));
+    assert!(!any_drawer_expanded_for(ActiveTab::Craft, false, true, true, false));
+
+    assert!(any_drawer_expanded_for(ActiveTab::Guide, false, true, false, false));
+    assert!(!any_drawer_expanded_for(ActiveTab::Guide, true, false, true, false));
+
+    assert!(any_drawer_expanded_for(ActiveTab::Price, false, false, true, false));
+    assert!(!any_drawer_expanded_for(ActiveTab::Price, true, true, false, false));
+
+    // Maps header drawer expands regardless of which item tab was last active
+    assert!(any_drawer_expanded_for(ActiveTab::Summary, false, false, false, true));
+    assert!(any_drawer_expanded_for(ActiveTab::Breakdown, false, false, false, true));
+}
+
+#[test]
+fn estimate_layout_height_reserves_expanded_chrome_and_preserves_dragged_y_on_collapse() {
+    let mon = MonitorMetrics {
+        width: 1920,
+        height: 1080,
+    };
+    // Expanded reserves exact expanded_chrome_headroom + expanded scroll height
+    let exp_h = estimate_layout_height(420, 0, 1.0, mon, true);
+    let expected_exp = compute_expanded_scroll_max_height(
+        scaling::scaled_scroll_max_height(DEEP_TAB_MAX_H, 1.0, mon),
+        1.0,
+        mon,
+    ) + expanded_chrome_headroom(1.0);
+    assert_eq!(exp_h, expected_exp);
+    assert!(exp_h <= mon.height);
+
+    // Collapsing from a stale 1000px expanded window MUST ignore stale live_win_h=1000
+    // and use the freshly measured compact card height (e.g. 380px) so a lower-half
+    // user-dragged HUD stays at pos_y=640 instead of jumping to the top of the screen!
+    let collapsed_h = estimate_layout_height(1000, 380, 1.0, mon, false);
+    assert_eq!(collapsed_h, 380);
+    let cfg = UiConfig {
+        pos_x: Some(1350),
+        pos_y: Some(640),
+        ..Default::default()
+    };
+    let (_, resolved_y) = resolved_window_top_left(&cfg, 510, collapsed_h, mon);
+    assert_eq!(resolved_y, 640);
+
+    // Even when measured_card_h is unavailable (0), fallback stays conservative (320px), not 1000px
+    let fallback_collapsed = estimate_layout_height(1000, 0, 1.0, mon, false);
+    assert_eq!(fallback_collapsed, 320);
+    let (_, resolved_y_fb) = resolved_window_top_left(&cfg, 510, fallback_collapsed, mon);
+    assert_eq!(resolved_y_fb, 640);
+}
+
+#[test]
+fn reconcile_wallet_update_prevents_flicker_and_skips_unchanged_rebuilds() {
+    let pending = Cell::new(0);
+    let mut local = WalletState::new("Standard");
+    local.add_to_stack("Exalted Orb", 10);
+
+    // 1. User clicks +1 twice rapidly (optimistic local = 12, pending = 2)
+    local.add_to_stack("Exalted Orb", 1);
+    pending.set(pending.get() + 1);
+    local.add_to_stack("Exalted Orb", 1);
+    pending.set(pending.get() + 1);
+    assert_eq!(local.owned.get("exalted orb"), Some(&12));
+
+    // Intermediate worker reply (count = 11) must NOT overwrite local or trigger rebuild
+    let mut reply1 = WalletState::new("Standard");
+    reply1.add_to_stack("Exalted Orb", 11);
+    reply1.updated_epoch = 1;
+    assert_eq!(reconcile_wallet_update(&mut local, reply1, &pending), (false, false));
+    assert_eq!(pending.get(), 1);
+    assert_eq!(local.owned.get("exalted orb"), Some(&12));
+
+    // Final worker reply (count = 12, newer updated_epoch) settles pending=0 without UI rebuild
+    let mut reply2 = WalletState::new("Standard");
+    reply2.add_to_stack("Exalted Orb", 12);
+    reply2.updated_epoch = 2;
+    assert_eq!(reconcile_wallet_update(&mut local, reply2, &pending), (true, false));
+    assert_eq!(pending.get(), 0);
+    assert_eq!(local.updated_epoch, 2);
+
+    // Passive stash Ctrl+C capture (pending = 0, new stack) applies AND triggers UI rebuild
+    let mut passive = local.clone();
+    passive.add_to_stack("Divine Orb", 3);
+    passive.updated_epoch = 3;
+    assert_eq!(reconcile_wallet_update(&mut local, passive, &pending), (true, true));
+    assert_eq!(local.owned.get("divine orb"), Some(&3));
+}
+
+#[test]
+fn cancel_loading_and_superseded_history_populate_ange_safety_and_sleepers() {
+    let sleeper_boots = "\
+Item Class: Boots
+Rarity: Rare
+Gale Stride
+Satin Slippers
+--------
+Item Level: 82
+--------
+35% increased Movement Speed
++92 to maximum Life
++40% to Cold Resistance
+";
+    let mut history = VecDeque::new();
+    history.push_back(Rc::new(ComparisonResult {
+        ok: true,
+        candidate_raw: sleeper_boots.to_string(),
+        price: Some(PriceEstimate {
+            ok: true,
+            loading: true,
+            fair_ex: 120.0,
+            quick_sell_ex: 100.0,
+            divine_ex_rate: 100.0,
+            ange_safety: None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    let mut current = Some(Rc::clone(&history[0]));
+
+    // Cancelling the in-flight lookup must populate ange_safety (Safe Ange floor & Meta Sleeper)
+    assert!(cancel_loading_for_candidate(
+        &mut history,
+        0,
+        &mut current,
+        sleeper_boots
+    ));
+    let p = current.as_ref().unwrap().price.as_ref().unwrap();
+    assert!(!p.loading);
+    let ange = p
+        .ange_safety
+        .as_ref()
+        .expect("cancelled offline-valued gear must retain Safe Ange safety");
+    assert!(ange.safe_floor_ex >= 120.0);
+    assert!(ange.is_meta_sleeper);
+
+    // Superseded item cleared via clear_other_history_loading also populates ange_safety
+    // and returns the finalized estimate for Dump Queue sync
+    let mut hist2 = VecDeque::new();
+    hist2.push_back(Rc::new(ComparisonResult {
+        ok: true,
+        candidate_raw: sleeper_boots.to_string(),
+        price: Some(PriceEstimate {
+            ok: true,
+            loading: true,
+            fair_ex: 150.0,
+            quick_sell_ex: 125.0,
+            divine_ex_rate: 100.0,
+            ange_safety: None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    let finalized = clear_other_history_loading(&mut hist2, Some("other_item"));
+    assert_eq!(finalized.len(), 1);
+    assert!(finalized[0].1.ange_safety.is_some());
+    assert!(finalized[0].1.ange_safety.as_ref().unwrap().is_meta_sleeper);
+}
+
+#[test]
+fn result_supports_drawer_gates_waystone_price_only_and_tablet_items() {
+    let gear = ComparisonResult {
+        ok: true,
+        slots: vec![crate::types::SlotEvaluation::default()],
+        ..Default::default()
+    };
+    assert!(result_supports_drawer(&gear, false, "craft"));
+    assert!(result_supports_drawer(&gear, false, "doctor"));
+    assert!(result_supports_drawer(&gear, false, "queue"));
+
+    let price_only = ComparisonResult {
+        ok: true,
+        price_only: true,
+        price: Some(PriceEstimate::default()),
+        ..Default::default()
+    };
+    assert!(!result_supports_drawer(&price_only, false, "craft"));
+    assert!(!result_supports_drawer(&price_only, false, "doctor"));
+    assert!(result_supports_drawer(&price_only, false, "queue"));
+
+    let waystone = ComparisonResult {
+        ok: true,
+        waystone: Some(crate::types::WaystoneReport::default()),
+        ..Default::default()
+    };
+    assert!(!result_supports_drawer(&waystone, false, "craft"));
+    assert!(!result_supports_drawer(&waystone, false, "doctor"));
+    assert!(!result_supports_drawer(&waystone, false, "queue"));
+
+    let tablet_unpriced = ComparisonResult {
+        ok: true,
+        ..Default::default()
+    };
+    assert!(!result_supports_drawer(&tablet_unpriced, true, "craft"));
+    assert!(!result_supports_drawer(&tablet_unpriced, true, "doctor"));
+    assert!(!result_supports_drawer(&tablet_unpriced, true, "queue"));
+}
+
+#[test]
+fn css_cache_key_ignores_layout_only_fields_and_tracks_theme_opacity_scale() {
+    let mut cfg_a = UiConfig {
+        theme: "PoE2".to_string(),
+        opacity: 0.94,
+        anchor: "top-right".to_string(),
+        margin_x: 16,
+        ..UiConfig::default()
+    };
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.anchor = "top-left".to_string();
+    cfg_b.margin_x = 40;
+    cfg_b.pos_x = Some(100);
+    cfg_b.auto_hide_ms = 20000;
+    assert_eq!(css_cache_key(&cfg_a, 1.0), css_cache_key(&cfg_b, 1.0));
+
+    cfg_a.theme = "obsidian".to_string();
+    assert_ne!(css_cache_key(&cfg_a, 1.0), css_cache_key(&cfg_b, 1.0));
+
+    let mut cfg_c = cfg_b.clone();
+    cfg_c.opacity = 0.80;
+    assert_ne!(css_cache_key(&cfg_b, 1.0), css_cache_key(&cfg_c, 1.0));
+    assert_ne!(css_cache_key(&cfg_b, 1.0), css_cache_key(&cfg_b, 1.25));
+}
+
+#[test]
+fn summary_price_signature_stable_for_non_sell_updates_and_changes_on_sell_flip() {
+    let mut res = ComparisonResult {
+        ok: true,
+        sell_threshold_ex: Some(30.0),
+        slots: vec![crate::types::SlotEvaluation {
+            decision: "bad".to_string(),
+            ..Default::default()
+        }],
+        price: Some(PriceEstimate {
+            ok: false,
+            loading: true,
+            fair_ex: 0.0,
+            divine_ex_rate: 100.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sig_loading = summary_price_signature(&res, 0);
+
+    // Ordinary low-value price update (no SELL! banner, no breakage) keeps Summary identical!
+    res.price = Some(PriceEstimate {
+        ok: true,
+        loading: false,
+        fair_ex: 5.0,
+        quick_sell_ex: 4.0,
+        divine_ex_rate: 100.0,
+        ..Default::default()
+    });
+    assert_eq!(sig_loading, summary_price_signature(&res, 0));
+
+    // High-value SELL! update flips signature so Summary rebuilds with the SELL! callout.
+    res.price = Some(PriceEstimate {
+        ok: true,
+        loading: false,
+        fair_ex: 120.0,
+        quick_sell_ex: 100.0,
+        divine_ex_rate: 100.0,
+        ..Default::default()
+    });
+    assert_ne!(sig_loading, summary_price_signature(&res, 0));
+}
