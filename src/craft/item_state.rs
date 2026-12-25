@@ -1083,6 +1083,7 @@ fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
 fn is_metadata_or_property_section(sec: &[&str]) -> bool {
     sec.iter().any(|&l| {
         starts_with_ascii_ci(l, "Requirements:")
+            || starts_with_ascii_ci(l, "Requires:")
             || starts_with_ascii_ci(l, "Level:")
             || starts_with_ascii_ci(l, "Str:")
             || starts_with_ascii_ci(l, "Dex:")
@@ -3170,5 +3171,34 @@ Item Level: 82
         assert!(st_dual.explicit_mods[0].is_fractured);
         assert!(st_dual.explicit_mods[0].is_desecrated);
         assert_eq!(st_dual.explicit_mods[0].line, "+150 to maximum Life");
+
+        // 5. PoE 2 single-line `Requires: Level 16, 17 Str, 17 Dex` must never leak into explicits.
+        let req_raw = "\
+Item Class: Body Armours
+Rarity: Magic
+Bully's Vagabond Armour of the Lizard
+--------
+Armour: 90 (augmented)
+Evasion Rating: 77 (augmented)
+--------
+Requires: Level 16, 17 Str, 17 Dex
+--------
+Sockets: S S
+--------
+Item Level: 28
+--------
+9% increased Armour and Evasion
++7 to maximum Life
+2.9 Life Regeneration per second
+";
+        let st_req = CraftItemState::parse(req_raw, Some(&pool));
+        assert!(
+            !st_req
+                .explicit_mods
+                .iter()
+                .any(|m| m.line.starts_with("Requires:")),
+            "PoE 2 `Requires:` line must not leak into explicit_mods: {:?}",
+            st_req.explicit_mods
+        );
     }
 }

@@ -1407,9 +1407,9 @@ const GLOSSARY: &[GlossaryEntry] = &[
         key: "whittling",
         label: "Omen of Whittling",
         category: "mechanic",
-        summary: "Makes your next Chaos Orb remove the non-fractured modifier with the lowest **required mod iLvl** instead of picking at random.",
-        in_practice: "Whittling checks the hidden **required modifier level**, NOT the visual [[mod_tier|T1–T13 tier number]] — a T1 light radius or stun mod with iLvl 33 gets removed before a T4 Life roll with iLvl 44. It skips [[fracturing_orb|Fractured]] mods, tie-breaks randomly when two mods share the lowest required iLvl, and an unrevealed [[desecrated_mods|Desecrated mod]] desyncs PoE 2's in-game orange highlight. Pair it with Sinistral Erasure ([[prefix|Prefixes]] only) or Dextral Erasure ([[suffix|Suffixes]] only) to narrow the target pool.",
-        note: Some("On hybrid lines like Phys% + Accuracy, press Alt+Ctrl+C in game so this inspector reads individual mod levels instead of merged totals."),
+        summary: "An active inventory Omen that makes your next Chaos Orb replace the lowest-level stat on a Rare item instead of a random one.",
+        in_practice: "Normally, a Chaos Orb deletes a random stat and adds a new one — which can ruin your best rolls. With Omen of Whittling active in your inventory, the Chaos Orb is guaranteed to delete whichever unlocked stat has the **smallest required level** (shown as i5, i12, i44 in the Mod Risk Ladder), keeping your high-level rolls safe.\n\n**Watch out:** it checks that hidden **i## level**, NOT the [[mod_tier|T1–T13 tier number]]. For example, a T1 Light Radius roll (i33) gets deleted before a T4 Life roll (i44). [[fracturing_orb|Fractured]] stats are never touched, ties pick 50/50, and Sinistral / Dextral Erasure restrict it to [[prefix|Prefixes]] or [[suffix|Suffixes]] only.",
+        note: Some("Only works on Rare items (Chaos Orbs cannot be used on Magic/blue items). Press Alt+Ctrl+C in game on hybrid mods so this panel reads each mod's exact i## level."),
         wiki: Some("https://www.poe2wiki.net/wiki/Omen_of_Whittling"),
     },
     GlossaryEntry {
@@ -4477,31 +4477,31 @@ pub(crate) fn explain_whittling_target(
     let mut tip = RichTooltip::new(
         clean_title,
         "mechanic",
-        "[[whittling|Omen of Whittling]] forces your next Chaos Orb to remove the non-fractured modifier with the lowest **required mod iLvl** — NOT the lowest visual [[mod_tier|T-number]].",
+        "Keep an [[whittling|Omen of Whittling]] active in your inventory before clicking a **Chaos Orb** on a Rare item. Instead of deleting a random stat, the Chaos Orb removes the unlocked stat with the **lowest mod level (i##)** so you can reroll weak stats without risking your best ones.",
     )
     .badge(badge)
     .wiki("https://www.poe2wiki.net/wiki/Omen_of_Whittling")
     .keywords(&["whittling", "mod_tier", "fracturing_orb", "desecrated_mods"]);
 
     if !detail.trim().is_empty() {
-        tip = tip.section("On This Item", detail.trim());
+        tip = tip.section("What Gets Removed", detail.trim());
     }
 
     let watch_out = match (has_unrevealed_desec, is_ambiguous) {
         (true, true) => {
-            "Unrevealed [[desecrated_mods|Desecrated mod]] desyncs PoE 2's orange in-game Whittling highlight, AND merged hybrid lines make regular Ctrl+C ambiguous. Reveal the Desecrated mod first and press **Alt+Ctrl+C** in game before spending a Chaos Orb."
+            "This item has an unrevealed [[desecrated_mods|Desecrated mod]] (which breaks PoE 2's orange Whittling highlight in game), AND at least one stat's exact i## level could not be read from plain Ctrl+C. Unveil the Desecrated mod at the Well of Souls first, then press **Alt+Ctrl+C** before spending a Chaos Orb."
         }
         (true, false) => {
-            "An unrevealed [[desecrated_mods|Desecrated mod]] causes PoE 2's in-game orange Whittling highlight to point at the wrong line. Reveal it at the Well of Souls before whittling."
+            "An unrevealed [[desecrated_mods|Desecrated mod]] causes PoE 2's in-game orange Whittling highlight to point at the wrong stat. Unveil it at the Well of Souls before using a Chaos Orb."
         }
         (false, true) => {
-            "Regular Ctrl+C merges hybrid mods (like local Phys% + Accuracy) into one combined stat line. Press **Alt+Ctrl+C** in game so this inspector reads exact individual mod levels before you click a Chaos Orb."
+            "One or more lines here could not be matched to an exact i## level from normal Ctrl+C (often merged hybrid stats like Phys% + Accuracy). Press **Alt+Ctrl+C** in game so this panel reads every mod's exact level before you spend a Chaos Orb."
         }
         (false, false) => {
-            "[[fracturing_orb|Fractured]] mods are ignored. When two eligible mods tie for the lowest required iLvl, PoE 2 picks randomly between them. Combine with Sinistral Erasure ([[prefix|Prefixes]] only) or Dextral Erasure ([[suffix|Suffixes]] only) to restrict the removal side."
+            "Checks each stat's hidden **i## level** (shown in the Mod Risk Ladder), NOT the visual [[mod_tier|T-number]]. [[fracturing_orb|Fractured]] stats are never removed, and tied i## levels are a 50/50 coin flip. Combine with **Sinistral Erasure** ([[prefix|Prefixes]] only) or **Dextral Erasure** ([[suffix|Suffixes]] only) to protect the other side."
         }
     };
-    tip.section("Watch Out", watch_out)
+    tip.section("How It Works", watch_out)
 }
 
 pub(crate) fn explain_fracture_odds(
