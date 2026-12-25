@@ -202,8 +202,12 @@ impl PriceQueueUiState {
         {
             let prev = self.entries.remove(pos);
             let mut merged = entry;
-            // Preserve previously known live valuation if the new show arrived with a loading placeholder.
-            if merged.effective_safe_ex() <= 0.0 && prev.effective_safe_ex() > 0.0 {
+            let incoming_loading = res.price.as_ref().is_some_and(|p| p.loading);
+            // Preserve previously confirmed live Safe Ange valuation if the new show arrived
+            // with a loading placeholder (including Stage 0 offline estimate) or unpriced miss.
+            if prev.effective_safe_ex() > 0.0
+                && (incoming_loading || merged.effective_safe_ex() <= 0.0)
+            {
                 merged.safe_floor_ex = prev.safe_floor_ex;
                 merged.fair_ex = prev.fair_ex;
                 merged.divine_ex_rate = prev.divine_ex_rate;
@@ -446,7 +450,9 @@ pub(super) fn format_breakage_header_text(brk: &BuildBreakageReport) -> String {
 
 pub(super) fn format_breakage_fix_text(fix: &AutoFixOption, div_rate: f64) -> String {
     let lbl = fix.label.trim();
-    if !fix.estimated_ex.is_finite() || fix.estimated_ex <= 0.05 {
+    if !fix.estimated_ex.is_finite() || fix.estimated_ex < 0.0 {
+        format!("↳ Fix: {lbl}")
+    } else if fix.estimated_ex <= 0.05 {
         let low = lbl.to_ascii_lowercase();
         if low.contains("gold only") || low.contains("0 ex") || low.contains("(free)") {
             format!("↳ Fix: {lbl}")
@@ -455,6 +461,41 @@ pub(super) fn format_breakage_fix_text(fix: &AutoFixOption, div_rate: f64) -> St
         }
     } else {
         format!("↳ Fix: {lbl} (~{})", format_price_ex(fix.estimated_ex, div_rate))
+    }
+}
+
+pub(super) fn dump_queue_verdict_class(badge: &str, has_signal_badge: bool) -> Option<&'static str> {
+    let up = badge.to_ascii_uppercase();
+    let is_locked = badge.starts_with('🔒');
+    let is_neg = !is_locked
+        && (up.contains("DOWN")
+            || up.contains("UNUSABLE")
+            || up.contains("BRICK")
+            || up.contains("VENDOR"));
+    if has_signal_badge {
+        if is_neg {
+            Some("diff-neg")
+        } else if is_locked {
+            Some("diff-warn")
+        } else if up.contains("UPGRADE") || up.contains("MASSIVE") || up.contains("MAJOR") {
+            Some("diff-pos")
+        } else if up.contains("SIDE") || up.contains("LOOK") || up.contains("MARKET") {
+            Some("diff-warn")
+        } else {
+            Some("subtitle")
+        }
+    } else if is_locked {
+        Some("locked")
+    } else if is_neg {
+        Some("protect")
+    } else if up.contains("MASSIVE") {
+        Some("locked")
+    } else if up.contains("UPGRADE") || up.contains("MAJOR") {
+        Some("safe")
+    } else if up.contains("SIDE") || up.contains("LOOK") || up.contains("MARKET") {
+        Some("warn")
+    } else {
+        None
     }
 }
 
@@ -471,6 +512,7 @@ pub(super) fn build_breakage_strip(
     let head = Label::new(Some(&format_breakage_header_text(brk)));
     head.set_xalign(0.0);
     head.set_wrap(true);
+    head.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     head.set_max_width_chars(54);
     head.add_css_class("blocker");
     if brk.has_hard_break {
@@ -498,6 +540,11 @@ pub(super) fn build_ange_safety_strip(
     div_rate: f64,
     tips: &TooltipManager,
 ) {
+    let div_rate = if div_rate.is_finite() && div_rate > 1.0 {
+        div_rate
+    } else {
+        100.0
+    };
     let strip = GtkBox::new(Orientation::Vertical, 2);
     strip.add_css_class("ange-strip");
     if ange.is_meta_sleeper {
@@ -516,11 +563,20 @@ pub(super) fn build_ange_safety_strip(
     };
 
     let top = GtkBox::new(Orientation::Horizontal, 6);
-    let main_txt = format!(
-        "Safe Ange: {} · Patient: {}",
-        format_price_ex(floor_ex, div_rate),
-        format_price_ex(patient_ex, div_rate),
-    );
+    let main_txt = if floor_ex > 0.0 {
+        format!(
+            "Safe Ange: {} · Patient: {}",
+            format_price_ex(floor_ex, div_rate),
+            format_price_ex(patient_ex, div_rate),
+        )
+    } else if patient_ex > 0.0 {
+        format!(
+            "Safe Ange: Verify on Trade · Patient: {}",
+            format_price_ex(patient_ex, div_rate),
+        )
+    } else {
+        "Safe Ange: Verify on Trade".to_string()
+    };
     let main_l = Label::new(Some(&main_txt));
     main_l.set_xalign(0.0);
     main_l.set_hexpand(true);
@@ -805,26 +861,15 @@ pub(super) fn build_price_queue_view(
         let has_signal_badge = entry.is_sleeper || entry.craft_base_badge.is_some();
         if !entry.verdict_badge.is_empty() {
             let vb = Label::new(Some(&entry.verdict_badge));
-            let up = entry.verdict_badge.to_ascii_uppercase();
-            if has_signal_badge {
-                vb.add_css_class("queue-verdict-txt");
-                if up.contains("UPGRADE") || up.contains("MASSIVE") || up.contains("MAJOR") {
-                    vb.add_css_class("diff-pos");
-                } else if up.contains("SIDE") || up.contains("LOOK") || up.contains("MARKET") {
-                    vb.add_css_class("diff-warn");
-                } else {
-                    vb.add_css_class("subtitle");
-                }
+            vb.add_css_class(if has_signal_badge {
+                "queue-verdict-txt"
             } else {
-                vb.add_css_class("craft-risk-tag");
-                if entry.verdict_badge.starts_with('🔒') || up.contains("MASSIVE") {
-                    vb.add_css_class("locked");
-                } else if up.contains("UPGRADE") || up.contains("MAJOR") {
-                    vb.add_css_class("safe");
-                } else if up.contains("SIDE") || up.contains("LOOK") || up.contains("MARKET") {
-                    vb.add_css_class("warn");
-                }
+                "craft-risk-tag"
+            });
+            if let Some(cls) = dump_queue_verdict_class(&entry.verdict_badge, has_signal_badge) {
+                vb.add_css_class(cls);
             }
+            vb.set_ellipsize(EllipsizeMode::End);
             vb.set_max_width_chars(18);
             sig_box.append(&vb);
         }

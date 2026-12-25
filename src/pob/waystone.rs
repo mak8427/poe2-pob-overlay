@@ -66,6 +66,10 @@ fn is_waystone_metadata_line(l: &str, header: &ItemHeader) -> bool {
         || starts_with_ascii_ci(l, "item quantity:")
         || starts_with_ascii_ci(l, "monster pack size:")
         || starts_with_ascii_ci(l, "waystone drop chance:")
+        || starts_with_ascii_ci(l, "magic monsters:")
+        || starts_with_ascii_ci(l, "rare monsters:")
+        || starts_with_ascii_ci(l, "gold found:")
+        || starts_with_ascii_ci(l, "experience gain:")
         || starts_with_ascii_ci(l, "revives available:")
         || starts_with_ascii_ci(l, "quality:")
         || starts_with_ascii_ci(l, "note:")
@@ -134,6 +138,7 @@ struct WaystoneBuildStats {
     has_stats: bool,
     min_ele_overcap: f64,
     chaos_res: f64,
+    ci: bool,
     armour: f64,
     pdr: f64,
     evasion: f64,
@@ -142,6 +147,9 @@ struct WaystoneBuildStats {
     life_regen: f64,
     life_leech: f64,
     es_regen: f64,
+    es_recharge: f64,
+    mana_regen: f64,
+    mana_leech: f64,
     crit_dr: f64,
     block: f64,
 }
@@ -153,6 +161,7 @@ impl WaystoneBuildStats {
                 has_stats: false,
                 min_ele_overcap: 0.0,
                 chaos_res: 0.0,
+                ci: false,
                 armour: 0.0,
                 pdr: 0.0,
                 evasion: 0.0,
@@ -161,6 +170,9 @@ impl WaystoneBuildStats {
                 life_regen: 0.0,
                 life_leech: 0.0,
                 es_regen: 0.0,
+                es_recharge: 0.0,
+                mana_regen: 0.0,
+                mana_leech: 0.0,
                 crit_dr: 0.0,
                 block: 0.0,
             };
@@ -170,10 +182,16 @@ impl WaystoneBuildStats {
         let light_oc = stat(base_stats, "LightningResistOverCap");
         let life = stat(base_stats, "Life");
         let es = stat(base_stats, "EnergyShield");
+        let chaos_res = stat(base_stats, "ChaosResist");
+        let ci = chaos_res >= 99.5
+            || stat(base_stats, "ChaosInoculation") > 0.5
+            || stat(base_stats, "ChaosMaximumHitTaken") >= 1e14
+            || (life > 0.0 && life <= 5.0 && es > 100.0);
         Self {
             has_stats: true,
             min_ele_overcap: fire_oc.min(cold_oc).min(light_oc),
-            chaos_res: stat(base_stats, "ChaosResist"),
+            chaos_res,
+            ci,
             armour: stat(base_stats, "Armour"),
             pdr: stat(base_stats, "PhysicalDamageReduction"),
             evasion: stat(base_stats, "Evasion"),
@@ -182,6 +200,9 @@ impl WaystoneBuildStats {
             life_regen: stat(base_stats, "LifeRegenRecovery"),
             life_leech: stat(base_stats, "LifeLeechRateTotal"),
             es_regen: stat(base_stats, "EnergyShieldRegenRecovery"),
+            es_recharge: stat(base_stats, "EnergyShieldRecharge"),
+            mana_regen: stat(base_stats, "ManaRegenRecovery"),
+            mana_leech: stat(base_stats, "ManaLeechRateTotal"),
             crit_dr: stat(base_stats, "CritExtraDamageReduction"),
             block: stat(base_stats, "EffectiveBlockChance").max(stat(base_stats, "BlockChance")),
         }
@@ -213,6 +234,7 @@ fn classify_waystone_mod(
     let has_stats = bs.has_stats;
     let min_ele_overcap = bs.min_ele_overcap;
     let chaos_res = bs.chaos_res;
+    let is_ci = bs.ci;
     let armour = bs.armour;
     let pdr = bs.pdr;
     let evasion = bs.evasion;
@@ -221,16 +243,35 @@ fn classify_waystone_mod(
     let life_regen = bs.life_regen;
     let life_leech = bs.life_leech;
     let es_regen = bs.es_regen;
+    let es_recharge = bs.es_recharge;
+    let mana_regen = bs.mana_regen;
+    let mana_leech = bs.mana_leech;
     let crit_dr = bs.crit_dr;
     let block = bs.block;
     let clean = clean.to_string();
 
     // 2. Brick checks
+    if m.contains("no damage for 3") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "brick".to_string(),
+            reason: "Periodic 3s zero-damage window disrupts DPS & leech sustain".to_string(),
+        };
+    }
+
+    if m.contains("marked for death") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "brick".to_string(),
+            reason: "Marked for Death severely amplifies damage taken after killing Rares".to_string(),
+        };
+    }
+
+    let is_neg_max_res = m.contains('-') || m.contains("reduced") || m.contains("less");
     if !m.contains("monster")
+        && is_neg_max_res
         && (m.contains("maximum player resistance")
-            || (m.contains("maximum")
-                && m.contains("resistance")
-                && (m.contains('-') || m.contains("reduced") || m.contains("less"))))
+            || (m.contains("maximum") && m.contains("resistance")))
     {
         let val = parse_first_number(m).abs();
         if val >= 8.0 {
@@ -250,7 +291,7 @@ fn classify_waystone_mod(
     }
 
     if m.contains("cannot be leeched") || m.contains("cannot leech") {
-        let is_leech_build = !has_stats || life_leech >= 50.0;
+        let is_leech_build = !has_stats || life_leech >= 50.0 || mana_leech >= 20.0;
         return WaystoneModRisk {
             text: clean,
             severity: if is_leech_build { "brick" } else { "warn" }.to_string(),
@@ -263,8 +304,14 @@ fn classify_waystone_mod(
     }
 
     if m.contains("cannot regenerate") || m.contains("less recovery rate") {
-        let is_regen_build =
-            m.contains("cannot regenerate") || !has_stats || life_regen >= 50.0 || es_regen >= 50.0;
+        let is_regen_build = m.contains("cannot regenerate")
+            || !has_stats
+            || life_regen >= 50.0
+            || es_regen >= 50.0
+            || es_recharge >= 100.0
+            || life_leech >= 50.0
+            || mana_regen >= 40.0
+            || mana_leech >= 20.0;
         return WaystoneModRisk {
             text: clean,
             severity: if is_regen_build { "brick" } else { "warn" }.to_string(),
@@ -289,7 +336,14 @@ fn classify_waystone_mod(
         };
     }
 
-    if m.contains("less defences") && !m.contains("monster") {
+    let is_all_defences_mod = !m.contains("monster")
+        && (m.contains("less defences")
+            || m.contains("reduced defences")
+            || (m.contains("armour")
+                && m.contains("evasion")
+                && m.contains("energy shield")
+                && (m.contains("less ") || m.contains("reduced "))));
+    if is_all_defences_mod {
         let armour_heavy = has_stats
             && armour > 0.0
             && (armour >= 1500.0 || pdr >= 15.0 || armour / pool >= 0.45);
@@ -378,25 +432,29 @@ fn classify_waystone_mod(
     }
 
     if !m.contains("monster")
-        && ((m.contains("less") && m.contains("energy shield"))
-            || (m.contains("energy shield") && m.contains("less recharge")))
+        && m.contains("energy shield")
+        && (m.contains("less ")
+            || m.contains("reduced ")
+            || m.contains("slower")
+            || m.contains("less recharge"))
     {
-        let es_heavy = has_stats && es > 0.0 && (es >= 1500.0 || es / pool >= 0.25);
+        let es_heavy = has_stats
+            && ((es > 0.0 && (es >= 1500.0 || es / pool >= 0.25)) || es_recharge >= 400.0);
         if es_heavy {
             return WaystoneModRisk {
                 text: clean,
                 severity: "brick".to_string(),
-                reason: format!("Weakens Energy Shield defense (build has {es:.0} ES)"),
+                reason: format!("Weakens Energy Shield defense/recharge (build has {es:.0} ES)"),
             };
         }
-        if !has_stats || (es >= 200.0 && es / pool >= 0.10) {
+        if !has_stats || (es >= 200.0 && es / pool >= 0.10) || es_recharge >= 100.0 {
             return WaystoneModRisk {
                 text: clean,
                 severity: "warn".to_string(),
                 reason: if has_stats {
-                    format!("Reduces Energy Shield defense (build has {es:.0} ES)")
+                    format!("Reduces Energy Shield defense/recharge (build has {es:.0} ES)")
                 } else {
-                    "Reduces Energy Shield defense".to_string()
+                    "Reduces Energy Shield defense/recharge".to_string()
                 },
             };
         }
@@ -408,6 +466,20 @@ fn classify_waystone_mod(
     }
 
     if m.contains("penetrate") && m.contains("resistance") {
+        if m.contains("chaos") && !m.contains("elemental") {
+            if has_stats && (is_ci || chaos_res >= 99.5) {
+                return WaystoneModRisk {
+                    text: clean,
+                    severity: "safe".to_string(),
+                    reason: "Immune to Chaos Penetration (CI)".to_string(),
+                };
+            }
+            return WaystoneModRisk {
+                text: clean,
+                severity: "brick".to_string(),
+                reason: "Monsters penetrate Chaos Resistance".to_string(),
+            };
+        }
         return WaystoneModRisk {
             text: clean,
             severity: "brick".to_string(),
@@ -526,6 +598,36 @@ fn classify_waystone_mod(
         };
     }
 
+    if m.contains("desecrated ground") {
+        if has_stats && (is_ci || chaos_res >= 99.5) {
+            return WaystoneModRisk {
+                text: clean,
+                severity: "safe".to_string(),
+                reason: "Immune to Desecrated Ground (CI)".to_string(),
+            };
+        }
+        if has_stats && chaos_res < 0.0 {
+            return WaystoneModRisk {
+                text: clean,
+                severity: "brick".to_string(),
+                reason: format!("Desecrated Ground Chaos DoT vs negative Chaos Res ({chaos_res:.0}%)"),
+            };
+        }
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Hazardous Desecrated Ground (Chaos DoT)".to_string(),
+        };
+    }
+
+    if m.contains("mana siphoning ground") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Mana Siphoning Ground drains Mana & deals Lightning DoT".to_string(),
+        };
+    }
+
     if m.contains("burning ground")
         || m.contains("chilled ground")
         || m.contains("shocked ground")
@@ -535,6 +637,68 @@ fn classify_waystone_mod(
             text: clean,
             severity: "warn".to_string(),
             reason: "Hazardous ground patches".to_string(),
+        };
+    }
+
+    if m.contains("less cooldown recovery") || m.contains("reduced cooldown recovery") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Slows skill & guard cooldown recovery".to_string(),
+        };
+    }
+
+    if m.contains("reduced flask charges") || m.contains("less flask charges") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Reduces Flask charge generation".to_string(),
+        };
+    }
+
+    if m.contains("grasping vine") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Grasping Vines slow movement on hit".to_string(),
+        };
+    }
+
+    if m.contains("poison on hit") {
+        if has_stats && (is_ci || chaos_res >= 99.5) {
+            return WaystoneModRisk {
+                text: clean,
+                severity: "safe".to_string(),
+                reason: "Immune to Poison (CI)".to_string(),
+            };
+        }
+        if has_stats && chaos_res < 0.0 {
+            return WaystoneModRisk {
+                text: clean,
+                severity: "brick".to_string(),
+                reason: format!("Monster Poison on hit vs negative Chaos Res ({chaos_res:.0}%)"),
+            };
+        }
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Monsters inflict Poison on hit".to_string(),
+        };
+    }
+
+    if m.contains("bleeding on hit") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Monsters inflict Bleeding on hit".to_string(),
+        };
+    }
+
+    if m.contains("eat the souls") {
+        return WaystoneModRisk {
+            text: clean,
+            severity: "warn".to_string(),
+            reason: "Soul Eater Rares scale speed & damage rapidly".to_string(),
         };
     }
 
@@ -579,7 +743,12 @@ fn classify_waystone_mod(
         };
     }
 
-    if m.contains("additional projectile") || m.contains("chain") {
+    let is_proj_chain = (m.contains("chain") && m.contains("additional"))
+        || m.contains("skills chain")
+        || m.contains("projectiles chain")
+        || m.contains("hits chain")
+        || (m.contains("monster") && m.contains("chaining"));
+    if m.contains("additional projectile") || is_proj_chain {
         return WaystoneModRisk {
             text: clean,
             severity: "warn".to_string(),
@@ -621,7 +790,8 @@ pub fn evaluate_waystone(
         })
         .collect();
     let mut m_buf = String::with_capacity(96);
-    let mut mods = Vec::with_capacity(8);
+    let mut joined_lines: Vec<String> = Vec::with_capacity(8);
+    let mut can_continue = false;
 
     for raw in raw_text.lines() {
         let l = raw.trim();
@@ -629,36 +799,54 @@ pub fn evaluate_waystone(
             if let Some(v) = parse_leading_f64(rest) {
                 tier = v.round() as i64;
             }
+            can_continue = false;
             continue;
         }
         if let Some(rest) = l.strip_prefix("Area Level:") {
             if let Some(v) = parse_leading_f64(rest) {
                 area_level = v.round() as i64;
             }
+            can_continue = false;
             continue;
         }
         if let Some(rest) = l.strip_prefix("Item Rarity:") {
             if let Some(v) = parse_leading_f64(rest) {
                 item_rarity_pct = v.round() as i64;
             }
+            can_continue = false;
             continue;
         }
         if let Some(rest) = l.strip_prefix("Monster Pack Size:") {
             if let Some(v) = parse_leading_f64(rest) {
                 pack_size_pct = v.round() as i64;
             }
+            can_continue = false;
             continue;
         }
         if let Some(rest) = l.strip_prefix("Waystone Drop Chance:") {
             if let Some(v) = parse_leading_f64(rest) {
                 waystone_drop_pct = v.round() as i64;
             }
+            can_continue = false;
             continue;
         }
         if is_waystone_metadata_line(l, header) {
+            can_continue = false;
             continue;
         }
-        mods.push(classify_waystone_mod(l, &bs, &danger_prepared, &mut m_buf));
+        let starts_lower = l.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+        if can_continue && starts_lower && let Some(prev) = joined_lines.last_mut() {
+            prev.push(' ');
+            prev.push_str(l);
+        } else {
+            joined_lines.push(l.to_string());
+            can_continue = true;
+        }
+    }
+
+    let mut mods = Vec::with_capacity(joined_lines.len());
+    for line in &joined_lines {
+        mods.push(classify_waystone_mod(line, &bs, &danger_prepared, &mut m_buf));
     }
 
     if tier == 0 {
@@ -1092,5 +1280,58 @@ Waystone Tier: 99999999999999999999";
         let hdr = parse_item_header(raw);
         let rep = evaluate_waystone(raw, &hdr, &HashMap::new(), &[]);
         assert_eq!(rep.area_level, i64::MAX);
+    }
+
+    #[test]
+    fn r08_combined_all_defences_wrapped_lines_poe2_1_0_mods_ci_chaos_pen_and_metadata() {
+        // R08-01 (P1): "Players have 40% less Armour, Evasion and Energy Shield" must brick pure ES
+        // and pure Evasion builds instead of hitting single-stat `less armour` -> safe!
+        let mut ci_stats = HashMap::new();
+        ci_stats.insert("Life".into(), 1.0);
+        ci_stats.insert("EnergyShield".into(), 7500.0);
+        ci_stats.insert("EnergyShieldRecharge".into(), 1200.0);
+        ci_stats.insert("Armour".into(), 0.0);
+        ci_stats.insert("ChaosResist".into(), 100.0);
+
+        let all_def_ws = "\
+Item Class: Waystones
+Rarity: Rare
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Magic Monsters: +24% (augmented)
+Rare Monsters: +30% (augmented)
+Gold Found: +35% (augmented)
+Experience Gain: +15% (augmented)
+--------
+Players have 40% less Armour, Evasion and Energy Shield
+Monsters Penetrate 25% Chaos Resistance
+Area has patches of Desecrated Ground
+Monsters Poison on Hit
+Players are Marked for Death for 10 seconds
+after killing a Rare or Unique Monster
+Players deal no Damage for 3 out of every 10 seconds
+Players have 40% slower start of Energy Shield Recharge
++5% maximum Player Resistances
+Area has chained altars";
+
+        let rep = evaluate_waystone(all_def_ws, &parse_item_header(all_def_ws), &ci_stats, &[]);
+        assert_eq!(rep.decision, "unusable");
+        // R08-14: header metadata lines skipped (only 9 real mods, with 2 wrapped lines joined!)
+        assert_eq!(rep.mods.len(), 9, "got mods: {:?}", rep.mods);
+        // R08-01: less Armour, Evasion and Energy Shield bricks pure ES build
+        assert!(rep.mods.iter().any(|m| m.text.contains("less Armour, Evasion and Energy Shield") && m.severity == "brick"));
+        // R08-05: wrapped "Marked for Death ... after killing ..." joined & bricked
+        assert!(rep.mods.iter().any(|m| m.text.contains("Marked for Death") && m.text.contains("after killing") && m.severity == "brick"));
+        // R08-05: no damage for 3 bricks, slower ES recharge bricks ES build
+        assert!(rep.mods.iter().any(|m| m.text.contains("no Damage for 3") && m.severity == "brick"));
+        assert!(rep.mods.iter().any(|m| m.text.contains("slower start of Energy Shield Recharge") && m.severity == "brick"));
+        // R08-05: CI (chaos_res >= 99.5) safely ignores Chaos Pen, Desecrated Ground, Poison on Hit
+        assert!(rep.mods.iter().any(|m| m.text.contains("Penetrate 25% Chaos") && m.severity == "safe"));
+        assert!(rep.mods.iter().any(|m| m.text.contains("Desecrated Ground") && m.severity == "safe"));
+        assert!(rep.mods.iter().any(|m| m.text.contains("Poison on Hit") && m.severity == "safe"));
+        // R08-05: positive +5% max res and unrelated "chained" are safe
+        assert!(rep.mods.iter().any(|m| m.text.contains("+5% maximum") && m.severity == "safe"));
+        assert!(rep.mods.iter().any(|m| m.text.contains("chained altars") && m.severity == "safe"));
     }
 }

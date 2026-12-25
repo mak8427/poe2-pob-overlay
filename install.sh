@@ -56,8 +56,8 @@ Install or upgrade poe2-pob-overlay (Wayland PoB 2 HUD + Price Checker + Trade R
 
 Options:
   --install-deps    Install missing system dependencies via pacman/dnf/apt/zypper
-                    (and offer rustup interactively when rustc < 1.92)
-  --install-rustup  Automatically install or update Rust >= 1.92 via rustup
+                    (and offer rustup interactively when rustc < 1.93)
+  --install-rustup  Automatically install or update Rust >= 1.93 via rustup
   --install-pob2[=MODE]
                     Fast-install Path of Building 2 via scripts/setup-pob2.sh
                     (auto|aur|flatpak|nix|headless)
@@ -93,7 +93,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 MIN_RUSTC_MAJOR=1
-MIN_RUSTC_MINOR=92
+MIN_RUSTC_MINOR=93
 
 prompt_yes_no() {
   local question="$1"
@@ -291,9 +291,9 @@ distro_install_cmd() {
   case "$mgr" in
     pacman)
       if [[ "$need_distro_rust" -eq 1 ]]; then
-        echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk rust"
+        echo "sudo pacman -S --needed luajit lua51-luautf8 gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk rust"
       else
-        echo "sudo pacman -S --needed luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk"
+        echo "sudo pacman -S --needed luajit lua51-luautf8 gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk"
       fi
       ;;
     dnf)
@@ -307,7 +307,7 @@ distro_install_cmd() {
       echo "rpm-ostree install luajit gtk4-devel gtk4-layer-shell-devel webp-pixbuf-loader wl-clipboard curl zlib-ng-compat-devel pkgconf-pkg-config gcc  # then reboot, or build inside distrobox/nix"
       ;;
     apt)
-      echo "sudo apt-get update && sudo apt-get install -y luajit libgtk-4-dev libgtk4-layer-shell-dev wl-clipboard curl zlib1g-dev pkg-config build-essential  # Ubuntu 25.04+/Debian 13; plus Rust >= 1.92 via rustup"
+      echo "sudo apt-get update && sudo apt-get install -y luajit libgtk-4-dev libgtk4-layer-shell-dev wl-clipboard curl zlib1g-dev pkg-config build-essential  # Ubuntu 25.04+/Debian 13; plus Rust >= 1.93 via rustup"
       ;;
     zypper)
       if [[ "$need_distro_rust" -eq 1 ]]; then
@@ -320,7 +320,7 @@ distro_install_cmd() {
       echo "nix run .   # or: nix profile install .  /  nix develop (uses flake.nix)"
       ;;
     *)
-      echo "Install: luajit, gtk4 (+ dev headers), gtk4-layer-shell (+ dev headers), wl-clipboard, curl, zlib (+ dev headers), pkg-config, C compiler, cargo/rustc >= 1.92"
+      echo "Install: luajit, gtk4 (+ dev headers), gtk4-layer-shell (+ dev headers), wl-clipboard, curl, zlib (+ dev headers), pkg-config, C compiler, cargo/rustc >= 1.93"
       ;;
   esac
 }
@@ -330,7 +330,7 @@ install_system_deps() {
   case "$mgr" in
     pacman)
       info "Installing dependencies via pacman..."
-      local pkgs=(luajit gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk)
+      local pkgs=(luajit lua51-luautf8 gtk4 gtk4-layer-shell webp-pixbuf-loader wl-clipboard curl zlib pkgconf gcc gawk)
       if should_install_distro_rust; then
         pkgs+=(rust)
       fi
@@ -343,10 +343,10 @@ install_system_deps() {
     dnf)
       info "Installing dependencies via dnf..."
       local pkgs=(luajit gtk4-devel gtk4-layer-shell-devel wl-clipboard curl pkgconf-pkg-config gcc)
-      if dnf list --available webp-pixbuf-loader >/dev/null 2>&1; then
+      if [[ -n "$(dnf -q repoquery webp-pixbuf-loader 2>/dev/null || true)" ]]; then
         pkgs+=(webp-pixbuf-loader)
       fi
-      if dnf list --available zlib-ng-compat-devel >/dev/null 2>&1; then
+      if [[ -n "$(dnf -q repoquery zlib-ng-compat-devel 2>/dev/null || true)" ]]; then
         pkgs+=(zlib-ng-compat-devel)
       else
         pkgs+=(zlib-devel)
@@ -383,8 +383,8 @@ install_system_deps() {
           printf '\n  How to obtain gtk4-layer-shell:\n' >&2
           printf '    1. Upgrade to Ubuntu 25.04+ or Debian 13 (Trixie), where libgtk4-layer-shell-dev is packaged.\n' >&2
           printf '    2. Build gtk4-layer-shell from source (meson + ninja):\n' >&2
-          printf '       %ssudo apt-get install -y meson ninja-build libwayland-dev wayland-protocols gobject-introspection libgirepository1.0-dev%s\n' "$C_BOLD" "$C_RESET" >&2
-          printf '       %sgit clone https://github.com/wmww/gtk4-layer-shell.git && cd gtk4-layer-shell && meson setup build -Dprefix=/usr/local && ninja -C build && sudo ninja -C build install && sudo ldconfig%s\n' "$C_BOLD" "$C_RESET" >&2
+          printf '       %ssudo apt-get install -y meson ninja-build libwayland-dev wayland-protocols%s\n' "$C_BOLD" "$C_RESET" >&2
+          printf '       %sgit clone --branch v1.3.0 --depth 1 https://github.com/wmww/gtk4-layer-shell.git && cd gtk4-layer-shell && meson setup build -Dprefix=/usr/local -Dexamples=false -Ddocs=false -Dtests=false -Dsmoke-tests=false -Dintrospection=false -Dvapi=false && ninja -C build && sudo ninja -C build install && sudo ldconfig%s\n' "$C_BOLD" "$C_RESET" >&2
           printf '    3. Or run via Nix (%snix run .%s) using the bundled flake.nix.\n\n' "$C_BOLD" "$C_RESET" >&2
           exit 1
         fi
@@ -433,6 +433,27 @@ check_dependencies() {
       pkg-config --exists gtk4-layer-shell-0 2>/dev/null \
         || pkg-config --exists gtk4-layer-shell 2>/dev/null \
         || missing+=("gtk4-layer-shell (dev headers)")
+    fi
+  else
+    local ldcfg=""
+    if command -v ldconfig >/dev/null 2>&1; then
+      ldcfg="ldconfig"
+    elif [[ -x /sbin/ldconfig ]]; then
+      ldcfg="/sbin/ldconfig"
+    elif [[ -x /usr/sbin/ldconfig ]]; then
+      ldcfg="/usr/sbin/ldconfig"
+    fi
+    if [[ -n "$ldcfg" ]]; then
+      local ldcache=""
+      ldcache="$("$ldcfg" -p 2>/dev/null || true)"
+      if [[ -n "$ldcache" ]]; then
+        grep -Eq '^[[:space:]]*libgtk-4\.so\.1[[:space:]]' <<<"$ldcache" \
+          || missing+=("libgtk-4.so.1 (gtk4 runtime library)")
+        grep -Eq '^[[:space:]]*libgtk4-layer-shell\.so\.0[[:space:]]' <<<"$ldcache" \
+          || missing+=("libgtk4-layer-shell.so.0 (gtk4-layer-shell runtime library)")
+        grep -Eq '^[[:space:]]*libz\.so\.1[[:space:]]' <<<"$ldcache" \
+          || missing+=("libz.so.1 (zlib runtime library)")
+      fi
     fi
   fi
 
@@ -923,25 +944,71 @@ resolve_cargo_target_dir() {
   printf '%s' "$target_dir"
 }
 
+config_disables_exit_on_close() {
+  local cfg="$1"
+  [[ -f "$cfg" ]] || return 1
+  awk '
+    /^[[:space:]]*\[sync\][[:space:]]*(#.*)?$/ { in_sync=1; next }
+    /^[[:space:]]*\[/                          { in_sync=0; next }
+    in_sync && /^[[:space:]]*exit_when_game_closes[[:space:]]*=[[:space:]]*false([[:space:]]*(#.*)?)$/ { found=1; exit 0 }
+    END { exit (found ? 0 : 1) }
+  ' "$cfg"
+}
+
+systemd_unit_has_always_on() {
+  local unit_file="$1"
+  [[ -f "$unit_file" ]] \
+    && grep -Eq '^[[:space:]]*ExecStart=.*--always-on([[:space:]]|$)' "$unit_file"
+}
+
+systemd_has_always_on_opt_in() {
+  if systemd_unit_has_always_on "$SYSTEMD_USER_DIR/$SERVICE_NAME"; then
+    return 0
+  fi
+  if [[ -d "$SYSTEMD_USER_DIR/${SERVICE_NAME}.d" ]]; then
+    local had_nullglob=0
+    shopt -q nullglob && had_nullglob=1
+    shopt -s nullglob
+    local f
+    for f in "$SYSTEMD_USER_DIR/${SERVICE_NAME}.d/"*.conf; do
+      if systemd_unit_has_always_on "$f"; then
+        [[ "$had_nullglob" -eq 0 ]] && shopt -u nullglob
+        return 0
+      fi
+    done
+    [[ "$had_nullglob" -eq 0 ]] && shopt -u nullglob
+  fi
+  return 1
+}
+
+verify_asset_dir() {
+  local dir="$1"
+  if [[ ! -f "$dir/lua/pob_bridge.lua" || ! -f "$dir/lua/json.lua" ]]; then
+    err "Missing vendored Lua bridge in $dir/lua/ (expected pob_bridge.lua and json.lua)."
+    exit 1
+  fi
+  if [[ ! -f "$dir/packaging/$SERVICE_NAME" ]]; then
+    err "Missing systemd service file at $dir/packaging/$SERVICE_NAME."
+    exit 1
+  fi
+  if [[ ! -f "$dir/packaging/$PATH_NAME" ]]; then
+    err "Missing systemd path file at $dir/packaging/$PATH_NAME."
+    exit 1
+  fi
+  if [[ ! -f "$dir/packaging/$LAUNCHER_NAME" ]]; then
+    err "Missing launch wrapper at $dir/packaging/$LAUNCHER_NAME."
+    exit 1
+  fi
+}
+
 main() {
   printf '\n%s⚡ poe2-pob-overlay installer%s\n\n' "$C_BOLD$C_CYAN" "$C_RESET"
 
-  # 1. Verify required repository files exist
-  if [[ ! -f "$SCRIPT_DIR/lua/pob_bridge.lua" || ! -f "$SCRIPT_DIR/lua/json.lua" ]]; then
-    err "Missing vendored Lua bridge in $SCRIPT_DIR/lua/ (expected pob_bridge.lua and json.lua)."
-    exit 1
-  fi
-  if [[ ! -f "$SCRIPT_DIR/packaging/$SERVICE_NAME" ]]; then
-    err "Missing systemd service file at $SCRIPT_DIR/packaging/$SERVICE_NAME."
-    exit 1
-  fi
-  if [[ ! -f "$SCRIPT_DIR/packaging/$PATH_NAME" ]]; then
-    err "Missing systemd path file at $SCRIPT_DIR/packaging/$PATH_NAME."
-    exit 1
-  fi
-  if [[ ! -f "$SCRIPT_DIR/packaging/$LAUNCHER_NAME" ]]; then
-    err "Missing launch wrapper at $SCRIPT_DIR/packaging/$LAUNCHER_NAME."
-    exit 1
+  local ASSET_DIR="$SCRIPT_DIR"
+
+  # 1. Verify required repository files exist (when not pulling a prebuilt release tarball)
+  if [[ "$USE_PREBUILT" -eq 0 ]]; then
+    verify_asset_dir "$ASSET_DIR"
   fi
 
   # Pick up existing rustup installation even if current shell hasn't sourced ~/.cargo/env
@@ -951,7 +1018,7 @@ main() {
   info "Checking graphical session / Wayland compositor..."
   check_compositor
 
-  # 3. Check & optionally install system dependencies + Rust >= 1.92
+  # 3. Check & optionally install system dependencies + Rust >= 1.93
   local mgr
   mgr="$(detect_pkg_mgr)"
   info "Checking system dependencies (detected package manager: $mgr)..."
@@ -1058,12 +1125,14 @@ main() {
     }
     (cd "$PRE_TMP" && printf '%s\n' "$expected_sum" | sha256sum -c -)
     tar -xzf "$PRE_TMP/$archive" -C "$PRE_TMP"
-    prebuilt_bin="$PRE_TMP/poe2-pob-overlay-${tag}-linux-x86_64/bin/poe2-pob-overlay"
+    ASSET_DIR="$PRE_TMP/poe2-pob-overlay-${tag}-linux-x86_64"
+    prebuilt_bin="$ASSET_DIR/bin/poe2-pob-overlay"
     if [[ ! -x "$prebuilt_bin" ]]; then
       err "Prebuilt archive did not contain bin/poe2-pob-overlay"
       exit 1
     fi
-    ok "Verified prebuilt binary (${tag})."
+    verify_asset_dir "$ASSET_DIR"
+    ok "Verified prebuilt binary & matching assets (${tag})."
   elif [[ "$SKIP_BUILD" -eq 0 ]]; then
     info "Building release binary (cargo build --release)..."
     (cd "$SCRIPT_DIR" && cargo build --release)
@@ -1093,27 +1162,45 @@ main() {
 
   # 6. Install binary, launch wrapper, standalone Lua bridge, systemd user units, and desktop launcher
   info "Installing files..."
-  install -Dm755 "$bin_src" "$BIN_DIR/poe2-pob-overlay"
-  ok "Binary installed:      $BIN_DIR/poe2-pob-overlay"
+  local bin_exec="$BIN_DIR/poe2-pob-overlay"
+  install -Dm755 "$bin_src" "$bin_exec"
+  ok "Binary installed:      $bin_exec"
+  if ! "$bin_exec" --help >/dev/null; then
+    err "Installed binary failed sanity check ('$bin_exec --help'). Check shared libraries (ldd '$bin_exec') or glibc compatibility."
+    exit 1
+  fi
 
-  install -Dm755 "$SCRIPT_DIR/packaging/$LAUNCHER_NAME" "$BIN_DIR/$LAUNCHER_NAME"
+  # Detect 24/7 opt-ins before refreshing the user service unit
+  local unit_had_always_on=0
+  local always_on_opt_in=0
+  if systemd_unit_has_always_on "$SYSTEMD_USER_DIR/$SERVICE_NAME"; then
+    unit_had_always_on=1
+    always_on_opt_in=1
+  elif systemd_has_always_on_opt_in || config_disables_exit_on_close "$CONFIG_FILE"; then
+    always_on_opt_in=1
+  fi
+
+  install -Dm755 "$ASSET_DIR/packaging/$LAUNCHER_NAME" "$BIN_DIR/$LAUNCHER_NAME"
   ok "Launch wrapper:        $BIN_DIR/$LAUNCHER_NAME"
 
-  install -Dm644 "$SCRIPT_DIR/lua/pob_bridge.lua" "$DATA_DIR/lua/pob_bridge.lua"
-  install -Dm644 "$SCRIPT_DIR/lua/json.lua"       "$DATA_DIR/lua/json.lua"
+  install -Dm644 "$ASSET_DIR/lua/pob_bridge.lua" "$DATA_DIR/lua/pob_bridge.lua"
+  install -Dm644 "$ASSET_DIR/lua/json.lua"       "$DATA_DIR/lua/json.lua"
   ok "Lua bridge installed:  $DATA_DIR/lua/"
 
-  local bin_exec="$BIN_DIR/poe2-pob-overlay"
-  local exec_line="ExecStart=$bin_exec --follow-game"
+  local daemon_flag="--follow-game"
+  if [[ "$unit_had_always_on" -eq 1 ]]; then
+    daemon_flag="--always-on"
+  fi
+  local exec_line="ExecStart=$bin_exec $daemon_flag"
   if [[ "$bin_exec" == *[[:space:]]* ]]; then
-    exec_line="ExecStart=\"$bin_exec\" --follow-game"
+    exec_line="ExecStart=\"$bin_exec\" $daemon_flag"
   fi
   local tmp_unit
   tmp_unit="$(mktemp)"
   EXEC_LINE="$exec_line" awk '
     /^ExecStart=/ { print ENVIRON["EXEC_LINE"]; next }
     { print }
-  ' "$SCRIPT_DIR/packaging/$SERVICE_NAME" > "$tmp_unit"
+  ' "$ASSET_DIR/packaging/$SERVICE_NAME" > "$tmp_unit"
   install -Dm644 "$tmp_unit" "$SYSTEMD_USER_DIR/$SERVICE_NAME"
   rm -f "$tmp_unit"
   ok "Systemd service:       $SYSTEMD_USER_DIR/$SERVICE_NAME"
@@ -1123,17 +1210,20 @@ main() {
   if [[ -n "$DETECTED_CLIENT_TXT" && "$DETECTED_CLIENT_TXT" == /* ]]; then
     local path_escaped="${DETECTED_CLIENT_TXT//%/%%}"
     PATH_LINE="PathModified=${path_escaped}" awk '
-      /^PathModified=/ { print ENVIRON["PATH_LINE"]; next }
+      /^PathModified=/ {
+        if (!printed) { print ENVIRON["PATH_LINE"]; printed = 1 }
+        next
+      }
       { print }
-    ' "$SCRIPT_DIR/packaging/$PATH_NAME" > "$tmp_path_unit"
+    ' "$ASSET_DIR/packaging/$PATH_NAME" > "$tmp_path_unit"
   else
-    cp "$SCRIPT_DIR/packaging/$PATH_NAME" "$tmp_path_unit"
+    cp "$ASSET_DIR/packaging/$PATH_NAME" "$tmp_path_unit"
   fi
   install -Dm644 "$tmp_path_unit" "$SYSTEMD_USER_DIR/$PATH_NAME"
   rm -f "$tmp_path_unit"
   ok "Systemd path watcher:  $SYSTEMD_USER_DIR/$PATH_NAME"
 
-  if [[ -f "$SCRIPT_DIR/packaging/$DESKTOP_NAME" ]]; then
+  if [[ -f "$ASSET_DIR/packaging/$DESKTOP_NAME" ]]; then
     local desktop_exec="Exec=$bin_exec trade-setup"
     if [[ "$bin_exec" == *[[:space:]]* ]]; then
       desktop_exec="Exec=\"$bin_exec\" trade-setup"
@@ -1143,7 +1233,7 @@ main() {
     DESKTOP_EXEC="$desktop_exec" awk '
       /^Exec=/ { print ENVIRON["DESKTOP_EXEC"]; next }
       { print }
-    ' "$SCRIPT_DIR/packaging/$DESKTOP_NAME" > "$tmp_desktop"
+    ' "$ASSET_DIR/packaging/$DESKTOP_NAME" > "$tmp_desktop"
     install -Dm644 "$tmp_desktop" "$APPS_DIR/$DESKTOP_NAME"
     rm -f "$tmp_desktop"
     if command -v update-desktop-database >/dev/null 2>&1; then
@@ -1152,16 +1242,12 @@ main() {
     ok "App launcher entry:    $APPS_DIR/$DESKTOP_NAME"
   fi
 
-  # 7. Arm smart on-demand systemd .path watcher (0 MB RAM when PoE 2 is closed)
+  # 7. Arm smart on-demand systemd .path watcher (or preserve 24/7 --always-on opt-in)
   if [[ "$NO_START" -eq 0 ]]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-      info "Configuring smart game-lifecycle systemd units ($PATH_NAME -> $SERVICE_NAME)..."
-      systemctl --user daemon-reload
-      systemctl --user disable "$SERVICE_NAME" >/dev/null 2>&1 || true
-      systemctl --user enable "$PATH_NAME" >/dev/null 2>&1 || true
-      systemctl --user restart "$PATH_NAME"
-      if "$bin_exec" is-game-running; then
-        info "Path of Exile 2 is running — starting $SERVICE_NAME now..."
+      if [[ "$always_on_opt_in" -eq 1 ]]; then
+        info "Preserving 24/7 always-on opt-in ($SERVICE_NAME)..."
+        systemctl --user daemon-reload
         systemctl --user restart "$SERVICE_NAME"
         local ready=0
         for _ in $(seq 1 16); do
@@ -1172,14 +1258,38 @@ main() {
           sleep 0.5
         done
         if [[ "$ready" -eq 1 ]]; then
-          ok "Service is active and ready ($SERVICE_NAME)."
+          ok "Service is active and ready ($SERVICE_NAME; preserved --always-on / exit_when_game_closes = false)."
         else
-          warn "Service started ($SERVICE_NAME), but daemon did not answer 'status' within 8s."
+          warn "Service restarted ($SERVICE_NAME), but daemon did not answer 'status' within 8s."
           printf '    Check logs with: journalctl --user -u %s -n 40 --no-pager\n' "$SERVICE_NAME"
         fi
       else
-        systemctl --user stop "$SERVICE_NAME" >/dev/null 2>&1 || true
-        ok "Armed via $PATH_NAME (0 MB RAM when idle; auto-starts with PoE 2 and shuts down when PoE 2 closes)."
+        info "Configuring smart game-lifecycle systemd units ($PATH_NAME -> $SERVICE_NAME)..."
+        systemctl --user daemon-reload
+        systemctl --user disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+        systemctl --user enable "$PATH_NAME" >/dev/null 2>&1 || true
+        systemctl --user restart "$PATH_NAME"
+        if "$bin_exec" is-game-running; then
+          info "Path of Exile 2 is running — starting $SERVICE_NAME now..."
+          systemctl --user restart "$SERVICE_NAME"
+          local ready=0
+          for _ in $(seq 1 16); do
+            if "$bin_exec" status >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$ready" -eq 1 ]]; then
+            ok "Service is active and ready ($SERVICE_NAME)."
+          else
+            warn "Service started ($SERVICE_NAME), but daemon did not answer 'status' within 8s."
+            printf '    Check logs with: journalctl --user -u %s -n 40 --no-pager\n' "$SERVICE_NAME"
+          fi
+        else
+          systemctl --user stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+          ok "Armed via $PATH_NAME (0 MB RAM when idle; auto-starts with PoE 2 and shuts down when PoE 2 closes)."
+        fi
       fi
     else
       warn "systemd --user session is not reachable; skipping automatic unit activation."

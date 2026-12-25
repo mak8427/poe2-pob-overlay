@@ -148,6 +148,20 @@ fn price_anoint_recipe(recipe: &[String], economy: Option<&EconomySnapshot>) -> 
     round1(sum.max(0.1))
 }
 
+fn has_negative_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'-'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn first_positive_number(s: &str) -> f64 {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -227,16 +241,22 @@ pub fn build_doctor_report(input: &BuildDoctorInput<'_>) -> BuildDoctorReport {
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(name_low))
     };
-    const ES_THRESHOLD_NOTABLES: &[&str] = &[
+    const ES_STUN_NOTABLES: &[&str] = &[
+        "abasement",
+        "asceticism",
+        "eldritch will",
+        "hallowed",
+        "self mortification",
+        "self-mortification",
+    ];
+    const ES_AILMENT_NOTABLES: &[&str] = &[
         "icebreaker",
         "hallowed",
         "eldritch will",
         "shimmering mirage",
-        "asceticism",
-        "self mortification",
-        "self-mortification",
     ];
-    let has_es_threshold_notable = ES_THRESHOLD_NOTABLES.iter().any(|&n| has_notable(n));
+    let has_es_stun_notable = ES_STUN_NOTABLES.iter().any(|&n| has_notable(n));
+    let has_es_ailment_notable = ES_AILMENT_NOTABLES.iter().any(|&n| has_notable(n));
     let has_stun_immune = has_notable("unwavering stance")
         || stat(bs, "StunAvoidChance") >= 99.5
         || stat(bs, "StunImmune") > 0.5
@@ -252,29 +272,37 @@ pub fn build_doctor_report(input: &BuildDoctorInput<'_>) -> BuildDoctorReport {
             .iter()
             .any(|u| u.eq_ignore_ascii_case("dream fragments"));
 
-    let es_stun_trap = (ci || (es > 2.5 * life.max(1.0) && es >= 500.0))
-        && !has_es_threshold_notable
+    let es_dominated = ci || (es > 2.5 * life.max(1.0) && es >= 500.0);
+    let low_stun_trap = es_dominated
+        && !has_es_stun_notable
+        && !has_stun_immune
+        && bs.contains_key("StunThreshold")
         && {
-            let low_st = !has_stun_immune
-                && bs.contains_key("StunThreshold")
-                && {
-                    let st = stat(bs, "StunThreshold");
-                    st < 0.35 * es && st < 1500.0
-                };
-            let low_at = !has_ailment_immune
-                && bs.contains_key("AilmentThreshold")
-                && {
-                    let at = stat(bs, "AilmentThreshold");
-                    at < 0.35 * es && at < 1500.0
-                };
-            low_st || low_at
+            let st = stat(bs, "StunThreshold");
+            st < 0.35 * es && st < 1500.0
+        };
+    let low_ailment_trap = es_dominated
+        && !has_es_ailment_notable
+        && !has_ailment_immune
+        && bs.contains_key("AilmentThreshold")
+        && {
+            let at = stat(bs, "AilmentThreshold");
+            at < 0.35 * es && at < 1500.0
         };
 
     // 1. Live-priced Liquid Emotion Amulet Instill Optimizer (compute first so findings can reference Icebreaker/etc.!)
-    let anoint_options = rank_anoint_options(input, ci, es_stun_trap);
+    let anoint_options = rank_anoint_options(input, ci, low_stun_trap, low_ailment_trap);
 
     // 2. 8 Real T15 Survivability & Campaign Diagnostic Checks
-    let findings = run_diagnostic_checks(input, ci, es_stun_trap, &anoint_options);
+    let findings = run_diagnostic_checks(
+        input,
+        ci,
+        low_stun_trap,
+        low_ailment_trap,
+        has_es_stun_notable,
+        has_es_ailment_notable,
+        &anoint_options,
+    );
 
     // 3. Per-Slot Weighted-Sum Trade2 Shopping Links
     let weighted_trade_links = build_slot_trade_links(input, &league, div_rate);
@@ -302,7 +330,10 @@ pub fn build_doctor_report(input: &BuildDoctorInput<'_>) -> BuildDoctorReport {
 fn run_diagnostic_checks(
     input: &BuildDoctorInput<'_>,
     ci: bool,
-    es_stun_trap: bool,
+    low_stun_trap: bool,
+    low_ailment_trap: bool,
+    has_es_stun_notable: bool,
+    has_es_ailment_notable: bool,
     anoint_options: &[AnointOption],
 ) -> Vec<DoctorFinding> {
     let bs = input.base_stats;
@@ -338,21 +369,34 @@ fn run_diagnostic_checks(
                 .collect();
             let mut fix_parts = Vec::new();
             let mut fix_cost = 0.0;
+            let mut fix_sockets = 0i64;
             for &(elem, _, _, need) in &uncapped_elems {
                 let (rname, cnt, grant, cost) =
                     price_resist_socketable(elem, need, input.economy);
                 let short_e = if elem == "Lightning" { "Light" } else { elem };
                 fix_parts.push(format!("{cnt}× {rname} (+{grant}% {short_e})"));
                 fix_cost += cost;
+                fix_sockets += cnt;
             }
+            let cap_note = if fix_sockets > 6 {
+                " — exceeds 6 max armour sockets (cover with gear suffixes too)"
+            } else {
+                ""
+            };
             let worst = uncapped_elems
                 .iter()
                 .max_by_key(|x| x.3)
                 .copied()
                 .unwrap();
             let extra_dmg_pct = ((100.0 - worst.1) / (100.0 - worst.2).max(1.0) - 1.0) * 100.0;
+            // Soften early-campaign leveling builds (Lv 1..44) from critical to warn
+            let severity = if level > 0 && level < 45 {
+                "warn"
+            } else {
+                "critical"
+            };
             findings.push(DoctorFinding {
-                severity: "critical".to_string(),
+                severity: severity.to_string(),
                 category: "resists".to_string(),
                 title: format!("Uncapped Elemental Resistances ({})", summary_parts.join(", ")),
                 detail: format!(
@@ -362,7 +406,7 @@ fn run_diagnostic_checks(
                     extra_dmg_pct.max(0.0),
                     worst.0
                 ),
-                cheapest_fix: Some(fix_parts.join(" + ")),
+                cheapest_fix: Some(format!("{}{cap_note}", fix_parts.join(" + "))),
                 fix_cost_ex: Some(round1(fix_cost)),
             });
         } else {
@@ -463,47 +507,60 @@ fn run_diagnostic_checks(
     let es = stat(bs, "EnergyShield");
     let stun_th = stat(bs, "StunThreshold");
     let ail_th = stat(bs, "AilmentThreshold");
-    if es_stun_trap {
-        let icebreaker = anoint_options.iter().find(|a| {
+    if low_stun_trap || low_ailment_trap {
+        let suggested = anoint_options.iter().find(|a| {
             let low = a.stats_summary.to_ascii_lowercase();
-            a.notable.eq_ignore_ascii_case("icebreaker")
-                || low.contains("energy shield to your")
-                || low.contains("energy shield instead of life")
+            let covers_stun = low.contains("stun threshold") && low.contains("energy shield");
+            let covers_ail = (low.contains("freeze threshold") || low.contains("ailment threshold"))
+                && low.contains("energy shield");
+            (low_stun_trap && covers_stun)
+                || (low_ailment_trap && (covers_ail || a.notable.eq_ignore_ascii_case("icebreaker")))
         });
-        let (fix_txt, fix_cost) = if let Some(an) = icebreaker {
+        let (title, fallback_fix) = match (low_stun_trap, low_ailment_trap) {
+            (true, true) => (
+                "CI / Energy Shield Stun & Freeze Threshold Trap",
+                "Anoint Icebreaker / Abasement / Hallowed or equip Stone + Thawing Charms",
+            ),
+            (true, false) => (
+                "CI / Energy Shield Stun Threshold Trap",
+                "Anoint Abasement / Asceticism / Hallowed or equip a Stone Charm",
+            ),
+            (false, true) => (
+                "CI / Energy Shield Freeze & Ailment Threshold Trap",
+                "Anoint Icebreaker / Shimmering Mirage / Hallowed or equip a Thawing Charm",
+            ),
+            (false, false) => unreachable!(),
+        };
+        let (fix_txt, fix_cost) = if let Some(an) = suggested {
             (
                 format!(
-                    "Anoint {} ({}) or run Stone + Thawing Charms",
+                    "Anoint {} ({}) or run Stone / Thawing Charms",
                     an.notable,
                     an.recipe.join(" + ")
                 ),
                 Some(an.cost_ex),
             )
         } else {
-            (
-                "Anoint Icebreaker / ES-to-Threshold notable or equip Stone + Thawing Charms".to_string(),
-                Some(12.0),
-            )
+            (fallback_fix.to_string(), Some(12.0))
         };
-        // Compute min only over present threshold keys so an absent AilmentThreshold (0.0)
-        // never falsely escalates a non-CI warn into critical.
-        let min_present_th = [
-            bs.contains_key("StunThreshold").then_some(stun_th),
-            bs.contains_key("AilmentThreshold").then_some(ail_th),
+        // Compute min only over trapped present threshold keys so an absent or covered key
+        // never falsely escalates a partial-coverage or non-CI warn into critical.
+        let min_trapped_th = [
+            (low_stun_trap && bs.contains_key("StunThreshold")).then_some(stun_th),
+            (low_ailment_trap && bs.contains_key("AilmentThreshold")).then_some(ail_th),
         ]
         .into_iter()
         .flatten()
         .reduce(f64::min);
+        let neither_notable = !has_es_stun_notable && !has_es_ailment_notable;
+        let is_critical = (low_stun_trap && low_ailment_trap && ci)
+            || (neither_notable && (ci || min_trapped_th.is_some_and(|m| m < 400.0)));
         findings.push(DoctorFinding {
-            severity: if ci || min_present_th.is_some_and(|m| m < 400.0) {
-                "critical".to_string()
-            } else {
-                "warn".to_string()
-            },
+            severity: if is_critical { "critical" } else { "warn" }.to_string(),
             category: "stun_freeze".to_string(),
-            title: "CI / Energy Shield Stun & Freeze Threshold Trap".to_string(),
+            title: title.to_string(),
             detail: format!(
-                "Stun and Freeze thresholds default to Max Life — CI / heavy-ES builds get micro-stunned and frozen by white mobs unless you convert ES to Threshold, anoint Icebreaker, or run Stun + Thawing Charms. (Stun {stun_th:.0}, Ailment {ail_th:.0} vs {es:.0} ES)"
+                "Stun and Freeze thresholds default to Max Life — CI / heavy-ES builds get micro-stunned and frozen by white mobs unless you convert ES to Threshold (e.g. Abasement for Stun, Icebreaker for Freeze, Hallowed/Eldritch Will for both) or run Stone + Thawing Charms. (Stun {stun_th:.0}, Ailment {ail_th:.0} vs {es:.0} ES)"
             ),
             cheapest_fix: Some(fix_txt),
             fix_cost_ex: fix_cost,
@@ -677,11 +734,11 @@ fn run_diagnostic_checks(
                     "Check if Missed: Campaign Spirit ({spirit_total:.0}/{expected_spirit:.0} base)"
                 ),
                 detail: if level >= 65 {
-                    "Check if missed — PoE 2 grants 100 permanent base Spirit from Act 1 King in the Mists (+30), Act 3 Ignagduk in Azak Bog (+30), and Cruel Act 3 Ignagduk (+40). (Gear or uniques can alter total Spirit.)".to_string()
+                    "Check if missed — PoE 2's 6-act campaign grants 100 permanent base Spirit across campaign boss encounters (including Act 1 King in the Mists +30, Act 3 Ignagduk in Azak Bog +30, and Acts 4–6 Spirit bosses for +40). (Gear or uniques can alter total Spirit.)".to_string()
                 } else {
-                    "Check if missed — PoE 2 grants 60 permanent base Spirit through Act 3 Normal (Act 1 King in the Mists +30, Act 3 Ignagduk +30; +40 more in Cruel Act 3 for 100 total).".to_string()
+                    "Check if missed — PoE 2's 6-act campaign grants 60 permanent base Spirit through Act 3 (Act 1 King in the Mists +30, Act 3 Ignagduk +30; +40 more across Acts 4–6 for 100 total).".to_string()
                 },
-                cheapest_fix: Some("Check World Map skull icons for King in the Mists & Ignagduk (0 Ex)".to_string()),
+                cheapest_fix: Some("Check World Map skull icons across Acts 1–6 for campaign Spirit bosses (0 Ex)".to_string()),
                 fix_cost_ex: Some(0.0),
             });
         }
@@ -702,7 +759,7 @@ fn run_diagnostic_checks(
                     title: format!(
                         "Check if Missed: Passive Points ({points_used} allocated vs ~{expected_passives} expected)"
                     ),
-                    detail: "Check if missed — PoE 2 has no /passives command. Check Act 1–3 Normal & Cruel map icons for uncompleted Book of Specialisation bosses (Crowbell, Kabala, Mighty Silverfist, etc.).".to_string(),
+                    detail: "Check if missed — PoE 2 has no /passives command. Check Acts 1–6 World Map skull icons for uncompleted Book of Specialisation bosses.".to_string(),
                     cheapest_fix: Some("Complete remaining skull boss quests for +2 Passive books (0 Ex)".to_string()),
                     fix_cost_ex: Some(0.0),
                 });
@@ -717,13 +774,6 @@ fn run_diagnostic_checks(
         .iter()
         .find(|s| s.is_main)
         .or_else(|| input.archetype_input.live_skills.first());
-    let main_is_attack = match main_live {
-        Some(sk) if !sk.skill_types.is_empty() => sk
-            .skill_types
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("Attack")),
-        _ => true,
-    };
     let main_is_spell = match main_live {
         Some(sk) if !sk.skill_types.is_empty() => sk
             .skill_types
@@ -740,6 +790,13 @@ fn run_diagnostic_checks(
                 .any(|s| s.key == "atk_spd" && s.dps_pct > 0.5);
             has_spell_sens && !has_atk_sens
         }
+    };
+    let main_is_attack = match main_live {
+        Some(sk) if !sk.skill_types.is_empty() => sk
+            .skill_types
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("Attack")),
+        _ => !main_is_spell,
     };
 
     let hit_chance = stat(bs, "HitChance");
@@ -785,14 +842,13 @@ fn run_diagnostic_checks(
             })
     }) || stat(bs, "Cooldown") > 0.5;
 
-    if !has_blood_magic && !has_es_protects_mana {
+    if !has_blood_magic && !has_es_protects_mana && !is_cooldown_or_triggered {
         let mana_cost_ps = match bs
             .get("ManaPerSecondCost")
             .copied()
             .filter(|v| v.is_finite() && *v >= 0.0)
         {
             Some(mps) => mps,
-            None if is_cooldown_or_triggered => 0.0,
             None => stat(bs, "ManaCost") * stat(bs, "Speed"),
         };
         let mana_recovery = stat(bs, "ManaRegenRecovery")
@@ -854,7 +910,8 @@ struct AnointScoringContext {
     ele_uncapped: bool,
     chaos_low: bool,
     ci: bool,
-    es_stun_trap: bool,
+    low_stun_trap: bool,
+    low_ailment_trap: bool,
 }
 
 impl AnointScoringContext {
@@ -862,7 +919,8 @@ impl AnointScoringContext {
         sens_map: &HashMap<&str, &StatSensitivity>,
         base_stats: &HashMap<String, f64>,
         ci: bool,
-        es_stun_trap: bool,
+        low_stun_trap: bool,
+        low_ailment_trap: bool,
     ) -> Self {
         let val = |k: &str| -> f64 {
             sens_map
@@ -903,7 +961,8 @@ impl AnointScoringContext {
             ele_uncapped,
             chaos_low,
             ci,
-            es_stun_trap,
+            low_stun_trap,
+            low_ailment_trap,
         }
     }
 }
@@ -928,6 +987,53 @@ fn score_anoint_notable_fast(
         let low = low_buf.as_str();
         let mag = first_positive_number(low);
 
+        // Skip non-player actor lines (Companions, Shades, Totems, Banners, and enemy-subject lines)
+        if low.contains("companion")
+            || low.contains("shades")
+            || low.contains("shade ")
+            || low.contains("shade's")
+            || low.ends_with("shade")
+            || low.contains("totem")
+            || low.contains("banner")
+            || (low.contains("enemies")
+                && (low.contains(" have ")
+                    || low.contains(" gain ")
+                    || low.contains(" deal ")
+                    || low.contains(" explode")
+                    || low.contains(" maximum life")))
+        {
+            continue;
+        }
+
+        // Handle "Hits against you ..." explicitly:
+        // - reduced/less critical damage/chance on hits against you is BENEFICIAL defensive Crit DR
+        // - increased/more critical on hits against you is a downside
+        // - never let "Hits against you" score as player offense!
+        if low.contains("hits against you") {
+            if low.contains("critical") {
+                if low.contains("reduced ") || low.contains("less ") {
+                    total += mag.min(50.0) * 0.14;
+                    push_tag("Crit DR");
+                } else if low.contains("increased ") || low.contains("more ") {
+                    total -= mag.min(50.0) * 0.15;
+                }
+            }
+            continue;
+        }
+
+        // Handle "Movement Speed Penalty" explicitly (inverted polarity vs Movement Speed!):
+        // - reduced/less movement speed penalty is positive mobility QoL
+        // - increased/more movement speed penalty is a downside
+        if low.contains("movement speed penalty") {
+            if low.contains("reduced ") || low.contains("less ") {
+                total += mag.min(25.0) * 0.25;
+                push_tag("Move Speed");
+            } else if low.contains("increased ") || low.contains("more ") {
+                total -= mag.min(25.0) * 0.35;
+            }
+            continue;
+        }
+
         // Penalize downside lines slightly, but exempt beneficial defensive/cost/debuff reductions.
         let is_beneficial_reduction = low.contains("on you")
             || low.contains("mana cost")
@@ -946,32 +1052,42 @@ fn score_anoint_notable_fast(
         };
 
         // CI / High-ES Stun & Freeze threshold conversion (massive priority when trapped!)
-        if (low.contains("energy shield to your stun threshold")
-            || low.contains("energy shield to your ailment threshold")
-            || low.contains("energy shield to your freeze threshold")
+        let is_es_stun = (low.contains("energy shield to your stun threshold")
             || low.contains("energy shield instead of life")
-            || (low.contains("freeze threshold") && low.contains("energy shield"))
-            || (low.contains("stun threshold") && low.contains("energy shield"))
-            || (low.contains("ailment threshold") && low.contains("energy shield")))
-            && (ctx.es_stun_trap || ctx.es_s > 2.0)
-        {
-            let mult = if ctx.es_stun_trap { 0.95 } else { 0.25 };
+            || (low.contains("stun threshold") && low.contains("energy shield")))
+            && (ctx.low_stun_trap || ctx.es_s > 2.0);
+        let is_es_ailment = (low.contains("energy shield to your ailment threshold")
+            || low.contains("energy shield to your freeze threshold")
+            || ((low.contains("freeze threshold") || low.contains("ailment threshold"))
+                && low.contains("energy shield")))
+            && (ctx.low_ailment_trap || ctx.es_s > 2.0);
+        if is_es_stun || is_es_ailment {
+            let trapped_match =
+                (is_es_stun && ctx.low_stun_trap) || (is_es_ailment && ctx.low_ailment_trap);
+            let mult = if trapped_match { 0.95 } else { 0.25 };
             total += sign * (mag.min(100.0) * mult);
-            push_tag("ES Threshold");
+            if sign > 0.0 {
+                push_tag("ES Threshold");
+            }
             continue;
         }
-        if (low.contains("stun threshold") || low.contains("freeze threshold") || low.contains("ailment threshold"))
-            && ctx.es_stun_trap
+        if (low.contains("stun threshold") && ctx.low_stun_trap)
+            || ((low.contains("freeze threshold") || low.contains("ailment threshold"))
+                && ctx.low_ailment_trap)
         {
             total += sign * (mag.min(100.0) * 0.25);
-            push_tag("Stun/Freeze");
+            if sign > 0.0 {
+                push_tag("Stun/Freeze");
+            }
         }
 
         // Minion lines only count for minion builds
         if low.contains("minion") {
             if ctx.minion_s > 0.5 {
                 total += sign * (mag.min(80.0) / 20.0) * ctx.minion_s;
-                push_tag("Minions");
+                if sign > 0.0 {
+                    push_tag("Minions");
+                }
             }
             continue;
         }
@@ -980,12 +1096,22 @@ fn score_anoint_notable_fast(
         // (e.g. "increased Armour and Energy Shield", "increased Evasion and Energy Shield")
         // credit every matching layer.
         let mut matched_def = false;
-        if low.contains("maximum life") {
+        let is_max_life_stat = (low.contains("increased maximum life")
+            || low.contains("to maximum life")
+            || low.contains("reduced maximum life")
+            || low.contains("less maximum life"))
+            && !low.contains("recover")
+            && !low.contains("regenerate")
+            && !low.contains("lose")
+            && !low.contains("explode");
+        if is_max_life_stat {
             matched_def = true;
             if !ctx.ci && ctx.life_s > 0.5 {
                 let scale = if low.contains('%') { 4.0 } else { 40.0 };
                 total += sign * (mag.min(120.0) / scale) * ctx.life_s * 0.6;
-                push_tag("Life");
+                if sign > 0.0 {
+                    push_tag("Life");
+                }
             }
         }
         if low.contains("maximum energy shield")
@@ -1000,7 +1126,9 @@ fn score_anoint_notable_fast(
             if ctx.es_s > 0.5 {
                 let scale = if low.contains('%') { 18.0 } else { 60.0 };
                 total += sign * (mag.min(100.0) / scale) * ctx.es_s * 0.85;
-                push_tag("ES");
+                if sign > 0.0 {
+                    push_tag("ES");
+                }
             }
         }
         if low.contains("increased armour")
@@ -1010,7 +1138,9 @@ fn score_anoint_notable_fast(
             matched_def = true;
             if ctx.arm_s > 0.5 {
                 total += sign * (mag.min(80.0) / 25.0) * ctx.arm_s * 0.8;
-                push_tag("Armour");
+                if sign > 0.0 {
+                    push_tag("Armour");
+                }
             }
         }
         if low.contains("increased evasion")
@@ -1019,65 +1149,101 @@ fn score_anoint_notable_fast(
             matched_def = true;
             if ctx.eva_s > 0.5 {
                 total += sign * (mag.min(80.0) / 25.0) * ctx.eva_s * 0.8;
-                push_tag("Evasion");
+                if sign > 0.0 {
+                    push_tag("Evasion");
+                }
             }
         }
         if low.contains("block chance") {
             matched_def = true;
             if ctx.blk_s > 0.5 || ctx.block_chance > 10.0 {
                 total += sign * (mag.min(30.0) / 8.0) * ctx.blk_s.max(3.0);
-                push_tag("Block");
+                if sign > 0.0 {
+                    push_tag("Block");
+                }
             }
         }
         if matched_def {
             continue;
         }
 
+        let res_rejected = low.contains("penetrat")
+            || low.contains("enemies")
+            || low.contains("enemy")
+            || low.contains("exposure");
+        let neg_res = has_negative_number(low) || sign < 0.0;
+
         if low.contains("all elemental resistances") {
-            let w = if ctx.ele_uncapped { 1.1 } else { 0.35 };
-            total += sign * mag.min(25.0) * w;
-            push_tag("All Res");
+            if !res_rejected {
+                if neg_res {
+                    total -= mag.min(25.0) * 0.45;
+                } else {
+                    let w = if ctx.ele_uncapped { 1.1 } else { 0.35 };
+                    total += mag.min(25.0) * w;
+                    push_tag("All Res");
+                }
+            }
         } else if low.contains("chaos resistance") {
-            if !ctx.ci {
-                let w = if ctx.chaos_low { 0.85 } else { 0.25 };
-                total += sign * mag.min(35.0) * w;
-                push_tag("Chaos Res");
+            if !res_rejected && !ctx.ci {
+                if neg_res {
+                    total -= mag.min(35.0) * 0.30;
+                } else {
+                    let w = if ctx.chaos_low { 0.85 } else { 0.25 };
+                    total += mag.min(35.0) * w;
+                    push_tag("Chaos Res");
+                }
             }
         } else if low.contains("fire resistance")
             || low.contains("cold resistance")
             || low.contains("lightning resistance")
         {
-            if ctx.ele_uncapped {
-                total += sign * mag.min(35.0) * 0.45;
-                push_tag("Ele Res");
+            if !res_rejected {
+                if neg_res {
+                    total -= mag.min(35.0) * 0.30;
+                } else if ctx.ele_uncapped {
+                    total += mag.min(35.0) * 0.45;
+                    push_tag("Ele Res");
+                }
             }
         } else if low.contains("movement speed") {
             total += sign * mag.min(15.0) * 1.1;
-            push_tag("Move Speed");
+            if sign > 0.0 {
+                push_tag("Move Speed");
+            }
         } else if low.contains("critical damage bonus") || low.contains("critical strike multiplier") {
             if ctx.cdmg_s > 0.5 {
                 total += sign * (mag.min(60.0) / 20.0) * ctx.cdmg_s;
-                push_tag("Crit Dmg");
+                if sign > 0.0 {
+                    push_tag("Crit Dmg");
+                }
             }
         } else if low.contains("critical hit chance") || low.contains("critical strike chance") {
             if ctx.crit_s > 0.5 {
                 total += sign * (mag.min(60.0) / 25.0) * ctx.crit_s;
-                push_tag("Crit");
+                if sign > 0.0 {
+                    push_tag("Crit");
+                }
             }
         } else if low.contains("attack speed") {
             if ctx.aspd_s > 0.5 {
                 total += sign * (mag.min(25.0) / 8.0) * ctx.aspd_s;
-                push_tag("Atk Spd");
+                if sign > 0.0 {
+                    push_tag("Atk Spd");
+                }
             }
         } else if low.contains("cast speed") {
             if ctx.cspd_s > 0.5 {
                 total += sign * (mag.min(25.0) / 8.0) * ctx.cspd_s;
-                push_tag("Cast Spd");
+                if sign > 0.0 {
+                    push_tag("Cast Spd");
+                }
             }
         } else if low.contains("spell damage") {
             if ctx.spell_s > 0.5 {
                 total += sign * (mag.min(60.0) / 22.0) * ctx.spell_s;
-                push_tag("Spell Dmg");
+                if sign > 0.0 {
+                    push_tag("Spell Dmg");
+                }
             }
         } else if (low.contains("damage over time")
             || low.contains("ignite")
@@ -1091,12 +1257,16 @@ fn score_anoint_notable_fast(
         {
             if ctx.dot_s > 0.5 {
                 total += sign * (mag.min(60.0) / 22.0) * ctx.dot_s;
-                push_tag("DoT");
+                if sign > 0.0 {
+                    push_tag("DoT");
+                }
             }
         } else if low.contains("physical damage") {
             if ctx.phys_s > 0.5 {
                 total += sign * (mag.min(60.0) / 22.0) * ctx.phys_s;
-                push_tag("Phys Dmg");
+                if sign > 0.0 {
+                    push_tag("Phys Dmg");
+                }
             }
         } else if low.contains("elemental damage")
             || low.contains("fire damage")
@@ -1105,11 +1275,15 @@ fn score_anoint_notable_fast(
         {
             if ctx.ele_s > 0.5 {
                 total += sign * (mag.min(60.0) / 22.0) * ctx.ele_s;
-                push_tag("Ele Dmg");
+                if sign > 0.0 {
+                    push_tag("Ele Dmg");
+                }
             }
         } else if low.contains("attack damage") && (ctx.phys_s > 0.5 || ctx.ele_s > 0.5 || ctx.aspd_s > 0.5) {
             total += sign * (mag.min(60.0) / 24.0) * ctx.phys_s.max(ctx.ele_s).max(ctx.aspd_s);
-            push_tag("Attack Dmg");
+            if sign > 0.0 {
+                push_tag("Attack Dmg");
+            }
         }
     }
 
@@ -1124,7 +1298,7 @@ fn score_anoint_notable(
     ci: bool,
     es_stun_trap: bool,
 ) -> (f64, Vec<&'static str>) {
-    let ctx = AnointScoringContext::new(sens_map, base_stats, ci, es_stun_trap);
+    let ctx = AnointScoringContext::new(sens_map, base_stats, ci, es_stun_trap, es_stun_trap);
     let mut buf = String::new();
     let (score, tags, tag_len) = score_anoint_notable_fast(emo, &ctx, &mut buf);
     (score, tags[..tag_len].to_vec())
@@ -1133,7 +1307,8 @@ fn score_anoint_notable(
 fn rank_anoint_options(
     input: &BuildDoctorInput<'_>,
     ci: bool,
-    es_stun_trap: bool,
+    low_stun_trap: bool,
+    low_ailment_trap: bool,
 ) -> Vec<AnointOption> {
     let Some(pool) = input.craft_pool else {
         return Vec::new();
@@ -1143,7 +1318,13 @@ fn rank_anoint_options(
         .iter()
         .map(|s| (s.key.as_str(), s))
         .collect();
-    let ctx = AnointScoringContext::new(&sens_map, input.base_stats, ci, es_stun_trap);
+    let ctx = AnointScoringContext::new(
+        &sens_map,
+        input.base_stats,
+        ci,
+        low_stun_trap,
+        low_ailment_trap,
+    );
 
     let equipped_anoint_low = input
         .equipped_amulet_anoint
@@ -1321,11 +1502,11 @@ fn build_slot_trade_links(
     let wep1_type = lookup_equipped_slot(input.equipped_items, "Weapon 1")
         .map(|(_, t)| t.as_str())
         .unwrap_or("");
+    let wep1_low = wep1_type.to_ascii_lowercase();
+    let wep1_is_bow = wep1_low.contains("bow") && !wep1_low.contains("crossbow");
     let wep2_empty = lookup_equipped_slot(input.equipped_items, "Weapon 2")
         .is_none_or(|(n, _)| n.trim().is_empty());
-    let skip_wep2 = wep2_empty
-        && is_two_hand_weapon_type(wep1_type)
-        && !wep1_type.to_ascii_lowercase().contains("bow");
+    let skip_wep2 = wep2_empty && is_two_hand_weapon_type(wep1_type) && !wep1_is_bow;
 
     const SLOTS: &[&str] = &[
         "Weapon 1",
@@ -1372,7 +1553,11 @@ fn build_slot_trade_links(
             "Amulet" | "Weapon 2" => (base_budget * 0.8).max(15.0),
             _ => (base_budget * 0.5).max(10.0),
         };
-        let target = resolve_slot_trade_target(slot, input.equipped_items);
+        let target = if slot == "Weapon 2" && wep2_empty && wep1_is_bow {
+            "Quiver"
+        } else {
+            resolve_slot_trade_target(slot, input.equipped_items)
+        };
         let sub_type = input
             .equipped_item_subtypes
             .and_then(|m| lookup_equipped_slot(m, slot))
@@ -1489,14 +1674,32 @@ fn build_upgrade_roi(
             .main_gem_name
             .or(live_main_name)
             .unwrap_or("Main Skill");
-        let gem_lvl = input.main_gem_level.unwrap_or(20);
+        let target_gem_lvl: i64 = match input.character.level {
+            l if l >= 90 => 20,
+            l if l >= 84 => 19,
+            l if l >= 78 => 18,
+            l if l >= 72 => 17,
+            l if l >= 66 => 16,
+            _ => 15,
+        };
+        let gem_lvl = input.main_gem_level.unwrap_or(target_gem_lvl);
         let gem_qual = input.main_gem_quality.unwrap_or(20);
-        if gem_lvl < 20 || gem_qual < 20 {
+        if gem_lvl < target_gem_lvl || gem_qual < 20 {
             let gcp_ex = live_price(input.economy, "gemcutter's prism").unwrap_or(3.0);
             let missing_q = (20 - gem_qual).max(0);
-            let q_cost = (missing_q as f64) * gcp_ex;
-            let lvl_cost = if gem_lvl < 20 {
-                live_price(input.economy, "uncut skill gem (level 20)").unwrap_or(eff_div * 0.4)
+            // PoE 2 Gemcutter's Prisms grant +5% quality per prism.
+            let gcps_needed = (missing_q + 4) / 5;
+            let q_cost = (gcps_needed as f64) * gcp_ex;
+            let lvl_cost = if gem_lvl < target_gem_lvl {
+                let uncut_key = format!("uncut skill gem (level {target_gem_lvl})");
+                let fallback = if target_gem_lvl >= 20 {
+                    eff_div * 0.4
+                } else if target_gem_lvl == 19 {
+                    eff_div * 0.1
+                } else {
+                    3.0
+                };
+                live_price(input.economy, &uncut_key).unwrap_or(fallback)
             } else {
                 0.0
             };
@@ -1505,14 +1708,18 @@ fn build_upgrade_roi(
             items.push(UpgradeRoiItem {
                 rank: 0,
                 category: "gem".to_string(),
-                title: format!("Upgrade {gem_name} Gem (Lv {gem_lvl} / {gem_qual}% Q → Lv 20 / 20% Q)"),
+                title: format!(
+                    "Upgrade {gem_name} Gem (Lv {gem_lvl} / {gem_qual}% Q → Lv {target_gem_lvl} / 20% Q)"
+                ),
                 impact_label: "Guaranteed skill scaling".to_string(),
                 est_cost_ex: round1(est_cost),
                 roi_score: roi,
                 detail: format!(
-                    "Missing {} gem level(s) and {}% quality (~{:.0} Ex in Gemcutter's / Uncut Gem).",
-                    (20 - gem_lvl).max(0),
+                    "Missing {} gem level(s) and {}% quality ({} GCP{}, ~{:.0} Ex total).",
+                    (target_gem_lvl - gem_lvl).max(0),
                     missing_q,
+                    gcps_needed,
+                    if gcps_needed == 1 { "" } else { "s" },
                     est_cost
                 ),
                 trade_url: None,
@@ -2297,5 +2504,131 @@ mod tests {
             wep_roi.impact_label, "~62% DPS · ~5% EHP",
             "strong slot must format real percentage shares (not 0.6%)"
         );
+    }
+
+    #[test]
+    fn r08_anoint_filtering_independent_es_traps_crossbow_bow_gcp_and_cooldown_mana() {
+        // R08-04 (P1): Anoint optimizer rejects non-player actors, non-max-life mods, negative/pen res,
+        // and inverts movement speed penalty & hits-against-you reduced critical!
+        let mut bs = HashMap::new();
+        bs.insert("Life".into(), 2600.0);
+        bs.insert("FireResist".into(), 50.0); // uncapped so res would score if not rejected!
+        bs.insert("ColdResist".into(), 50.0);
+        bs.insert("LightningResist".into(), 50.0);
+        bs.insert("ChaosResist".into(), 0.0);
+        let sens = [
+            StatSensitivity { key: "life".into(), ehp_pct: 8.0, ..Default::default() },
+            StatSensitivity { key: "crit_dmg".into(), dps_pct: 10.0, ..Default::default() },
+            StatSensitivity { key: "ele_dmg".into(), dps_pct: 8.0, ..Default::default() },
+        ];
+        let sens_map: HashMap<&str, &StatSensitivity> =
+            sens.iter().map(|s| (s.key.as_str(), s)).collect();
+
+        let mk = |stats: &[&str]| CraftLiquidEmotion {
+            name: "Test".into(),
+            notable: "Test".into(),
+            stats: stats.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+
+        // Non-player actors -> 0 score
+        assert_eq!(score_anoint_notable(&mk(&["Companions have 20% increased Movement Speed"]), &sens_map, &bs, false, false).0, 0.0);
+        assert_eq!(score_anoint_notable(&mk(&["Shades have 25% increased maximum Life"]), &sens_map, &bs, false, false).0, 0.0);
+        assert_eq!(score_anoint_notable(&mk(&["Totems Regenerate 2% of maximum Life per second"]), &sens_map, &bs, false, false).0, 0.0);
+        assert_eq!(score_anoint_notable(&mk(&["Banners also grant +25% to all Elemental Resistances for affected targets"]), &sens_map, &bs, false, false).0, 0.0);
+        assert_eq!(score_anoint_notable(&mk(&["Enemies Frozen by you have -8% to Cold Resistance"]), &sens_map, &bs, false, false).0, 0.0);
+        // Non-max-life mods (recover/explode) -> 0 score
+        assert_eq!(score_anoint_notable(&mk(&["Recover 3% of maximum Life on Kill"]), &sens_map, &bs, false, false).0, 0.0);
+        // Penetrate / negative res -> 0 score
+        assert_eq!(score_anoint_notable(&mk(&["Damage Penetrates 15% Fire Resistance"]), &sens_map, &bs, false, false).0, 0.0);
+        assert_eq!(score_anoint_notable(&mk(&["-10% to all Elemental Resistances"]), &sens_map, &bs, false, false).0, 0.0);
+        // Inverted movement speed penalty: increased penalty is bad (0), reduced penalty is positive!
+        assert_eq!(score_anoint_notable(&mk(&["5% increased Movement Speed Penalty from using Skills while moving"]), &sens_map, &bs, false, false).0, 0.0);
+        let (ms_red_score, _) = score_anoint_notable(&mk(&["10% reduced Movement Speed Penalty from using Skills while moving"]), &sens_map, &bs, false, false);
+        assert!(ms_red_score > 0.0);
+        // Hits against you reduced critical -> positive Crit DR (NOT offensive Crit Dmg!)
+        let (crit_dr_score, crit_dr_tags) = score_anoint_notable(&mk(&["Hits against you have 25% reduced Critical Damage Bonus"]), &sens_map, &bs, false, false);
+        assert!(crit_dr_score > 0.0);
+        assert!(crit_dr_tags.contains(&"Crit DR"));
+        assert!(!crit_dr_tags.contains(&"Crit Dmg"));
+
+        // R08-09 + R08-10 + R08-11 + R08-12:
+        // Crossbow skips Weapon 2; Bow empty offhand routes to Quiver; GCP is 5%/prism;
+        // Lv 80 caps gem target at Lv 18; Cooldown > 0.5 suppresses Mana Sustain even w/ ManaPerSecondCost!
+        let mut bs2 = HashMap::new();
+        bs2.insert("Life".into(), 1.0);
+        bs2.insert("EnergyShield".into(), 6500.0);
+        bs2.insert("StunThreshold".into(), 1.0);
+        bs2.insert("AilmentThreshold".into(), 1.0);
+        bs2.insert("Mana".into(), 500.0);
+        bs2.insert("ManaPerSecondCost".into(), 250.0);
+        bs2.insert("Cooldown".into(), 4.0);
+        bs2.insert("HitChance".into(), 75.0);
+        let mut eq_xbow = HashMap::new();
+        eq_xbow.insert("Weapon 1".into(), ("Siege Crossbow".into(), "Crossbow".into()));
+        let ch80 = CharacterInfo { level: 80, class_name: "Witch".into(), ..Default::default() };
+        let alloc_abase = HashSet::from(["abasement".to_string()]);
+        let spell_sens = [StatSensitivity { key: "spell_dmg".into(), dps_pct: 9.0, ..Default::default() }];
+        let arch = BuildDetectionInput { allocated_keystones: vec!["Chaos Inoculation".into()], ..Default::default() };
+        let rep = build_doctor_report(&BuildDoctorInput {
+            build_name: "Test",
+            character: &ch80,
+            base_stats: &bs2,
+            sensitivities: &spell_sens,
+            slot_leverage: &HashMap::new(),
+            equipped_items: &eq_xbow,
+            equipped_item_subtypes: None,
+            allocated_node_count: 100,
+            passive_points_used: Some(100),
+            allocated_notable_names: &alloc_abase,
+            equipped_amulet_anoint: None,
+            archetype_input: &arch,
+            main_gem_name: Some("Comet"),
+            main_gem_level: Some(18),
+            main_gem_quality: Some(0),
+            economy: None,
+            craft_pool: None,
+            league: "Standard",
+        });
+        // Abasement covered Stun, leaving only Freeze/Ailment trap as warn
+        let sf = rep.findings.iter().find(|f| f.category == "stun_freeze").expect("ailment trap remains");
+        assert_eq!(sf.severity, "warn");
+        assert!(sf.title.contains("Freeze"));
+        // Crossbow omits Weapon 2
+        assert!(!rep.weighted_trade_links.iter().any(|l| l.slot == "Weapon 2"));
+        // Spell sensitivity fallback suppresses HitChance; Cooldown > 0.5 suppresses Mana Sustain
+        assert!(!rep.findings.iter().any(|f| f.title.contains("Hit Chance")));
+        assert!(!rep.findings.iter().any(|f| f.title.contains("Mana Sustain")));
+        // Lv 80 target_gem_lvl = 18; 0% -> 20% Q costs 4 GCPs (4 * 3 = 12 Ex), NOT 20 GCPs (60 Ex)!
+        let gem_roi = rep.upgrade_roi.iter().find(|u| u.category == "gem").expect("gem quality roi");
+        assert!(gem_roi.title.contains("Lv 18 / 20% Q"), "got {}", gem_roi.title);
+        assert_eq!(gem_roi.est_cost_ex, 12.0);
+
+        // Bow with empty offhand routes Weapon 2 to Quiver!
+        let mut eq_bow = HashMap::new();
+        eq_bow.insert("Weapon 1".into(), ("Dualstring Bow".into(), "Bow".into()));
+        let rep_bow = build_doctor_report(&BuildDoctorInput {
+            build_name: "Bow",
+            character: &ch80,
+            base_stats: &HashMap::new(),
+            sensitivities: &[],
+            slot_leverage: &HashMap::new(),
+            equipped_items: &eq_bow,
+            equipped_item_subtypes: None,
+            allocated_node_count: 100,
+            passive_points_used: Some(100),
+            allocated_notable_names: &HashSet::new(),
+            equipped_amulet_anoint: None,
+            archetype_input: &BuildDetectionInput::default(),
+            main_gem_name: None,
+            main_gem_level: None,
+            main_gem_quality: None,
+            economy: None,
+            craft_pool: None,
+            league: "Standard",
+        });
+        let w2 = rep_bow.weighted_trade_links.iter().find(|l| l.slot == "Weapon 2").expect("Bow must include Weapon 2 Quiver link");
+        assert!(w2.label.contains("Quiver"), "got {}", w2.label);
+        assert!(w2.trade_url.contains("armour.quiver"));
     }
 }

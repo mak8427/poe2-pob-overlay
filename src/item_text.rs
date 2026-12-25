@@ -8,8 +8,8 @@
 
 use std::borrow::Cow;
 
-/// Trailing PoE 2 modifier source tags stripped by `clean_mod_multiline`.
-pub(crate) const MOD_TAG_SUFFIXES: [&str; 10] = [
+/// Trailing PoE 2 modifier source tags stripped by `clean_mod_line_fast` and `clean_mod_multiline`.
+pub(crate) const MOD_TAG_SUFFIXES: [&str; 12] = [
     "(implicit)",
     "(fractured)",
     "(forgemarked)",
@@ -20,7 +20,25 @@ pub(crate) const MOD_TAG_SUFFIXES: [&str; 10] = [
     "(augmented)",
     "(unmet)",
     "(scourged)",
+    "(mutated)",
+    "(unscalable)",
 ];
+
+/// Returns `true` iff `inside` (the trimmed content inside `(...)`) is a PoE 2 `Alt+Ctrl+C`
+/// numeric roll range `(lo-hi)` / `(-10--5)` or fixed single-number annotation `(3)` / `(35)`.
+/// Strictly rejects prose parentheticals such as `(if you've Killed Recently)` or `(Tier 1)`.
+#[inline]
+fn is_numeric_paren_annotation(inside: &str) -> bool {
+    if inside.is_empty() || !inside.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let is_range = inside.contains('-')
+        && inside
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b' '));
+    let is_fixed_num = inside.parse::<f64>().is_ok_and(f64::is_finite);
+    is_range || is_fixed_num
+}
 
 /// Case-insensitively strips an ASCII suffix without unchecked UTF-8 byte slicing.
 pub(crate) fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
@@ -153,16 +171,7 @@ pub(crate) fn clean_mod_line_fast<'a>(
     if s.ends_with(')') {
         loop {
             let mut stripped_any = false;
-            for tag in [
-                "(implicit)",
-                "(rune)",
-                "(enchant)",
-                "(fractured)",
-                "(crafted)",
-                "(desecrated)",
-                "(augmented)",
-                "(unscalable)",
-            ] {
+            for tag in MOD_TAG_SUFFIXES {
                 if let Some(prefix) = strip_ascii_suffix_ci(s, tag) {
                     s = prefix.trim_end();
                     stripped_any = true;
@@ -185,16 +194,8 @@ pub(crate) fn clean_mod_line_fast<'a>(
                 && let Some(rel_close) = s[i + 1..].find(')')
             {
                 let inside = s[i + 1..i + 1 + rel_close].trim();
-                let is_range = !inside.is_empty()
-                    && inside.contains('-')
-                    && inside
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b' '));
-                let is_fixed_num = !inside.is_empty()
-                    && inside.bytes().any(|b| b.is_ascii_digit())
-                    && inside.parse::<f64>().is_ok_and(f64::is_finite);
                 let is_unscalable = inside.eq_ignore_ascii_case("unscalable");
-                if is_range || is_fixed_num || is_unscalable {
+                if is_numeric_paren_annotation(inside) || is_unscalable {
                     let next_i = i + rel_close + 2;
                     if is_unscalable
                         && out_len > 0
@@ -224,16 +225,8 @@ pub(crate) fn clean_mod_line_fast<'a>(
             && let Some(rel_close) = s[i + 1..].find(')')
         {
             let inside = s[i + 1..i + 1 + rel_close].trim();
-            let is_range = !inside.is_empty()
-                && inside.contains('-')
-                && inside
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b' '));
-            let is_fixed_num = !inside.is_empty()
-                && inside.bytes().any(|b| b.is_ascii_digit())
-                && inside.parse::<f64>().is_ok_and(f64::is_finite);
             let is_unscalable = inside.eq_ignore_ascii_case("unscalable");
-            if is_range || is_fixed_num || is_unscalable {
+            if is_numeric_paren_annotation(inside) || is_unscalable {
                 let next_i = i + rel_close + 2;
                 if is_unscalable && clean_buf.ends_with(' ') && s[next_i..].starts_with(' ') {
                     clean_buf.pop();
@@ -268,30 +261,53 @@ pub(crate) fn clean_mod_line(line: &str) -> String {
 }
 
 /// Cleans a potentially multi-line PoE 2 mod string for the `v3` feature extractor:
-/// collapses whitespace, strips bracket markup, and removes trailing `MOD_TAG_SUFFIXES`.
-/// (Intentionally preserves inline parenthetical clauses to match `train_pricing_v3.py`.)
+/// collapses whitespace, strips bracket markup, removes trailing `MOD_TAG_SUFFIXES`,
+/// and strips `Alt+Ctrl+C` inline numeric roll ranges `(lo-hi)` / fixed single-number
+/// annotations `(N)` immediately following a digit.
+/// (Intentionally preserves prose parentheticals and non-digit-adjacent parens to remain
+/// 100% bit-identical to `train_pricing_v3.py` on plain `Ctrl+C` and Trade2 JSON lines.)
 pub(crate) fn clean_mod_multiline(raw: &str) -> String {
     let collapsed = collapse_ws(raw);
-    let mut s = strip_bracket_markup(&collapsed).trim().to_string();
-    loop {
-        let low = s.to_ascii_lowercase();
-        let mut stripped = false;
-        for suf in MOD_TAG_SUFFIXES {
-            if low.ends_with(suf) {
-                let new_len = s.len().saturating_sub(suf.len());
-                if s.is_char_boundary(new_len) {
-                    s.truncate(new_len);
-                    s = s.trim().to_string();
+    let owned = strip_bracket_markup(&collapsed);
+    let mut s: &str = owned.trim();
+    if s.ends_with(')') {
+        loop {
+            let mut stripped = false;
+            for suf in MOD_TAG_SUFFIXES {
+                if let Some(prefix) = strip_ascii_suffix_ci(s, suf) {
+                    s = prefix.trim_end();
                     stripped = true;
                     break;
                 }
             }
-        }
-        if !stripped {
-            break;
+            if !stripped || !s.ends_with(')') {
+                break;
+            }
         }
     }
-    s
+    if !s.contains('(') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && let Some(rel_close) = s[i + 1..].find(')')
+        {
+            let inside = s[i + 1..i + 1 + rel_close].trim();
+            if is_numeric_paren_annotation(inside) {
+                i += rel_close + 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.trim().to_string()
 }
 
 /// Normalizes a cleaned modifier string into its lowercase `#`-placeholder skeleton
@@ -466,6 +482,39 @@ mod tests {
             normalize_mod_skeleton(&cleaned),
             "#% to fire resistance"
         );
+    }
+
+    #[test]
+    fn clean_mod_line_and_multiline_unify_tags_and_strip_alt_ctrl_c_only() {
+        for tag in [
+            "(forgemarked)",
+            "(mutated)",
+            "(scourged)",
+            "(unmet)",
+            "(unscalable)",
+        ] {
+            let line = format!("+75 to maximum Life {tag}");
+            assert_eq!(clean_mod_line(&line), "+75 to maximum Life");
+            assert_eq!(clean_mod_multiline(&line), "+75 to maximum Life");
+        }
+        // Alt+Ctrl+C roll ranges and fixed annotations immediately following digits are stripped.
+        assert_eq!(
+            clean_mod_multiline("+75(70-80) to maximum Life (forgemarked)"),
+            "+75 to maximum Life"
+        );
+        assert_eq!(
+            clean_mod_multiline("+3(3) to Level of all Spell Skills (unscalable)"),
+            "+3 to Level of all Spell Skills"
+        );
+        assert_eq!(
+            clean_mod_multiline("-12(-15--10)% to Fire Resistance (mutated)"),
+            "-12% to Fire Resistance"
+        );
+        // Prose parentheticals and non-digit-adjacent parens remain 100% untouched for v3 parity!
+        let prose = "15% increased Attack Speed (if you've Killed Recently)";
+        assert_eq!(clean_mod_multiline(prose), prose);
+        let spaced_num = "Grants 10 Spirit (2 second cooldown)";
+        assert_eq!(clean_mod_multiline(spaced_num), spaced_num);
     }
 
     #[test]

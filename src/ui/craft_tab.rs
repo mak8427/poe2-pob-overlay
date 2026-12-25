@@ -27,7 +27,7 @@ use crate::craft::{
     ResolvedCraftMod, SafetySeverity, SafetyWarning, SolveMode, VirtualBenchLogEntry,
     VirtualBenchState, WalletState, WalletValuationMode, WeightProvenance, WeightTable,
     WhittlingAssessment, assess_build_craft_worth, canonicalize_currency_name,
-    diff_craft_progress, evaluate_fracturing_orb,
+    diff_craft_progress, evaluate_fracturing_orb, solver_price_material_ex,
 };
 use crate::craft::profit::{format_ex_compact, format_signed_ex};
 use crate::price::economy::EconomySnapshot;
@@ -44,10 +44,10 @@ use crate::ui::tooltip_content::{
     explain_craft_mc_bar, explain_craft_move_goal, explain_craft_recipe_step,
     explain_craft_solve_mode, explain_craft_target_chip, explain_craft_vs_buy,
     explain_craft_worth_banner, explain_essence_guarantee, explain_fracture_odds,
-    explain_mod_risk_row, explain_next_craft_move, explain_pool_entry, explain_pre_lock_item,
-    explain_profit_craft_move, explain_safety_warning, explain_virtual_bench_omen,
-    explain_virtual_bench_orb, explain_wallet_mode, explain_whittling_requires_rare,
-    explain_whittling_target,
+    explain_mod_risk_row_with_status, explain_next_craft_move, explain_pool_entry,
+    explain_pre_lock_item, explain_profit_craft_move, explain_safety_warning,
+    explain_virtual_bench_omen, explain_virtual_bench_orb, explain_wallet_mode,
+    explain_whittling_requires_rare, explain_whittling_target,
 };
 use gtk4::cairo;
 use gtk4::glib;
@@ -57,7 +57,7 @@ use gtk4::{
     Align, Box as GtkBox, Button, DrawingArea, Entry, EventControllerFocus, FlowBox, Grid, Label,
     Orientation, PolicyType, ScrolledWindow, SelectionMode,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -116,6 +116,34 @@ pub(crate) struct PinnedCraftPlan {
     pub targets: Vec<CraftTargetSpec>,
     pub plan: Rc<CraftPlanReport>,
     pub last_diff: Option<CraftProgressDiff>,
+}
+
+impl PinnedCraftPlan {
+    /// Returns `true` when `curr` is a compatible craft candidate for this pinned plan
+    /// (same base & item type, non-Unique, and if locked/uncraftable, shares at least one
+    /// explicit mod line or group with the pinned item so unrelated corrupted drops never match).
+    pub(crate) fn matches_item(&self, curr: &CraftItemState) -> bool {
+        if curr.rarity == ItemRarity::Unique {
+            return false;
+        }
+        if !self.base_name.eq_ignore_ascii_case(&curr.base_name)
+            || !self.item_type.eq_ignore_ascii_case(&curr.item_type)
+        {
+            return false;
+        }
+        if !curr.is_craftable() && !self.item_state.explicit_mods.is_empty() {
+            let shares_any_mod = curr.explicit_mods.iter().any(|cm| {
+                self.item_state.explicit_mods.iter().any(|pm| {
+                    (!cm.line.trim().is_empty() && cm.line.eq_ignore_ascii_case(&pm.line))
+                        || (!cm.group.is_empty() && cm.group.eq_ignore_ascii_case(&pm.group))
+                })
+            });
+            if !shares_any_mod {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -182,6 +210,8 @@ pub(crate) struct CraftUiState {
     pub loading_slot: Option<String>,
     /// Latest generation issued or invalidated by the UI thread; rejects stale queued replies.
     pub requested_generation: u64,
+    /// True when wallet edits occurred while viewing the Wallet sub-tab and a Craft report refresh is deferred.
+    pub wallet_dirty: bool,
     pub report: Option<(String, Rc<DeterministicCraftReport>)>,
     /// Slot name the cached `report` had its PoB 2 mod-removal deltas computed against.
     pub report_slot: Option<String>,
@@ -211,6 +241,7 @@ pub(crate) struct CraftUiState {
     pub bench_status: Option<(String, bool)>,
     pub bench_pob_loading: bool,
     pub bench_pob_gen: u64,
+    pub bench_pob_slot: Option<String>,
     pub bench_pob_delta: Option<BenchPobDelta>,
 }
 
@@ -255,7 +286,7 @@ impl CraftUiState {
     pub(crate) fn invalidate_report(&mut self) {
         self.requested_generation = crate::next_craft_generation();
         self.plan_generation = crate::next_craft_plan_generation();
-        self.bench_pob_gen = crate::next_bench_pob_generation();
+        self.wallet_dirty = false;
         self.report = None;
         self.report_slot = None;
         self.cached_pool_index = None;
@@ -264,8 +295,27 @@ impl CraftUiState {
         self.plan_loading = false;
         self.plan_report = None;
         self.plan_error = None;
+        self.cancel_bench_pob_eval();
+    }
+
+    /// Cancels any in-flight Virtual Bench PoB evaluation and clears stale delta/slot state.
+    pub(crate) fn cancel_bench_pob_eval(&mut self) {
+        self.bench_pob_gen = crate::next_bench_pob_generation();
         self.bench_pob_loading = false;
         self.bench_pob_delta = None;
+        self.bench_pob_slot = None;
+    }
+
+    /// Invalidates cached or in-flight Virtual Bench PoB diff whenever the active slot changes.
+    pub(crate) fn sync_bench_slot(&mut self, slot_name: &str) {
+        if !slot_name.is_empty()
+            && self
+                .bench_pob_slot
+                .as_deref()
+                .is_some_and(|s| s != slot_name)
+        {
+            self.cancel_bench_pob_eval();
+        }
     }
 
     /// Bumps generation to trigger a silent background craft re-analysis (e.g. after a wallet edit)
@@ -273,6 +323,7 @@ impl CraftUiState {
     pub(crate) fn start_background_refresh(&mut self, candidate_raw: &str, slot: &str) -> u64 {
         let generation = crate::next_craft_generation();
         self.requested_generation = generation;
+        self.wallet_dirty = false;
         self.loading_raw = Some(candidate_raw.to_string());
         self.loading_slot = Some(slot.to_string());
         generation
@@ -304,11 +355,10 @@ impl CraftUiState {
         self.targets_seeded_for_raw = None;
         self.bench = None;
         self.bench_for_raw = None;
+        self.bench_omens = VirtualBenchOmens::default();
         self.bench_picker_open = false;
         self.bench_status = None;
-        self.bench_pob_gen = crate::next_bench_pob_generation();
-        self.bench_pob_loading = false;
-        self.bench_pob_delta = None;
+        self.cancel_bench_pob_eval();
     }
 
     pub(crate) fn pool_index_for(
@@ -341,24 +391,8 @@ impl CraftUiState {
             return;
         }
         let curr = &report.item;
-        if curr.rarity == ItemRarity::Unique {
+        if !pinned.matches_item(curr) {
             return;
-        }
-        if !pinned.base_name.eq_ignore_ascii_case(&curr.base_name)
-            || !pinned.item_type.eq_ignore_ascii_case(&curr.item_type)
-        {
-            return;
-        }
-        if !curr.is_craftable() && !pinned.item_state.explicit_mods.is_empty() {
-            let shares_any_mod = curr.explicit_mods.iter().any(|cm| {
-                pinned.item_state.explicit_mods.iter().any(|pm| {
-                    (!cm.line.trim().is_empty() && cm.line.eq_ignore_ascii_case(&pm.line))
-                        || (!cm.group.is_empty() && cm.group.eq_ignore_ascii_case(&pm.group))
-                })
-            });
-            if !shares_any_mod {
-                return;
-            }
         }
         let diff = diff_craft_progress(
             &pinned.item_state,
@@ -380,9 +414,9 @@ impl CraftUiState {
         if self.targets_seeded_for_raw.as_deref() == Some(candidate_raw) {
             return;
         }
-        // If we have a pinned plan for this exact base, inherit its targets!
+        // If we have a pinned plan matching this exact item, inherit its targets!
         if let Some(ref pinned) = self.last_pinned_plan
-            && pinned.base_name.eq_ignore_ascii_case(&report.item.base_name)
+            && pinned.matches_item(&report.item)
             && !pinned.targets.is_empty()
         {
             self.selected_targets = pinned.targets.clone();
@@ -403,11 +437,14 @@ impl CraftUiState {
             return;
         }
         let seed = stable_seed_from_str(candidate_raw) ^ 0x51A7_BEEF_1337;
-        self.bench = Some(VirtualBenchState::from_item(report.item.clone(), seed));
+        self.bench = Some(VirtualBenchState::from_item_with_db(
+            report.item.clone(),
+            seed,
+            self.pool.as_deref(),
+        ));
         self.bench_for_raw = Some(candidate_raw.to_string());
         self.bench_status = None;
-        self.bench_pob_loading = false;
-        self.bench_pob_delta = None;
+        self.cancel_bench_pob_eval();
     }
 
     /// Adds a target mod to `selected_targets` (up to `MAX_TARGETS = 4`, deduped by group+slot).
@@ -425,6 +462,8 @@ impl CraftUiState {
             ));
         }
         self.selected_targets.push(spec);
+        self.plan_generation = crate::next_craft_plan_generation();
+        self.plan_loading = false;
         self.plan_report = None;
         self.plan_error = None;
         Ok(true)
@@ -433,6 +472,8 @@ impl CraftUiState {
     pub(crate) fn remove_plan_target(&mut self, idx: usize) {
         if idx < self.selected_targets.len() {
             self.selected_targets.remove(idx);
+            self.plan_generation = crate::next_craft_plan_generation();
+            self.plan_loading = false;
             self.plan_report = None;
             self.plan_error = None;
         }
@@ -452,6 +493,8 @@ impl CraftUiState {
             _ => 1,
         };
         spec.min_ilvl = resolve_target_min_ilvl(report, &spec.group, spec.affix_type, spec.min_tier);
+        self.plan_generation = crate::next_craft_plan_generation();
+        self.plan_loading = false;
         self.plan_report = None;
         self.plan_error = None;
     }
@@ -462,6 +505,22 @@ impl CraftUiState {
         self.plan_loading = true;
         self.plan_error = None;
         generation
+    }
+
+    /// Switches `solve_mode`. When a solve is already in flight, bumps `plan_generation` and
+    /// clears `plan_loading` so stale replies are discarded and `Solve Plan` can be re-enabled.
+    /// Returns `(changed, cancelled_loading)`.
+    pub(crate) fn set_solve_mode(&mut self, mode: SolveMode) -> (bool, bool) {
+        if self.solve_mode == mode {
+            return (false, false);
+        }
+        self.solve_mode = mode;
+        let was_loading = self.plan_loading;
+        if was_loading {
+            self.plan_generation = crate::next_craft_plan_generation();
+            self.plan_loading = false;
+        }
+        (true, was_loading)
     }
 
     pub(crate) fn apply_plan_ready(
@@ -635,7 +694,8 @@ pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedMod
         .iter()
         .map(|m| {
             let delta = find_mod_removal_delta(&report.mod_removal_risks, m);
-            let is_whittle_target = report.item.rarity == ItemRarity::Rare
+            let is_whittle_target = report.craftable
+                && report.item.rarity == ItemRarity::Rare
                 && !report.whittling.blocked_by_unrevealed_desecrated
                 && report.whittling.target_indices.contains(&m.index);
             let (has_pob_delta, dps_pct, ehp_pct, max_hit, res_uncapped) = match delta {
@@ -889,6 +949,11 @@ pub(crate) struct CachedPoolIndex {
     pub report_ptr: usize,
     pub counts: PoolFilterCounts,
     pub all: Vec<IndexedPoolEntry>,
+    /// Indices into `all` for base-rollable (`Item`/`Jewel`/`Flask`/`Charm`) pool entries,
+    /// pre-sorted by `target_priority_score` descending.
+    /// descending so `suggest_extra_targets_from_index` and the Virtual Bench picker avoid
+    /// rebuilding `group_pool_entries` on every click.
+    pub item_priority_indices: Vec<usize>,
 }
 
 impl CachedPoolIndex {
@@ -905,6 +970,7 @@ impl CachedPoolIndex {
             ..PoolFilterCounts::default()
         };
         let mut all = Vec::with_capacity(grouped.len());
+        let mut item_priority_indices = Vec::new();
         for entry in grouped {
             counts.all += 1;
             if entry.pool == ModPoolKind::Bloodmarked {
@@ -919,6 +985,10 @@ impl CachedPoolIndex {
                     counts.desecrated += 1;
                 }
             }
+            let is_item_pool = matches!(
+                entry.pool,
+                ModPoolKind::Item | ModPoolKind::Jewel | ModPoolKind::Flask | ModPoolKind::Charm
+            );
             let clean_stat = clean_pool_stat_display(&entry.stat_line);
             let mut hay = String::with_capacity(
                 entry.stat_line.len() + entry.group.len() + entry.affix_name.len() + 32,
@@ -936,16 +1006,22 @@ impl CachedPoolIndex {
                 hay.push('\x1f');
                 hay.push_str(&tag.to_ascii_lowercase());
             }
+            let idx = all.len();
             all.push(IndexedPoolEntry {
                 entry,
                 clean_stat,
                 search_haystack: hay,
             });
+            if is_item_pool {
+                item_priority_indices.push(idx);
+            }
         }
+        item_priority_indices.sort_by_key(|&i| std::cmp::Reverse(target_priority_score(&all[i].entry)));
         Self {
             report_ptr: Rc::as_ptr(report) as usize,
             counts,
             all,
+            item_priority_indices,
         }
     }
 
@@ -1159,13 +1235,17 @@ fn resolve_target_min_ilvl(
     slot: AffixSlot,
     min_tier: u8,
 ) -> u8 {
-    let pool_iter = match slot {
-        AffixSlot::Prefix => report.prefix_pool.iter(),
-        AffixSlot::Suffix => report.suffix_pool.iter(),
-        _ => report.prefix_pool.iter(),
+    let primary: &[PoolEntryView] = match slot {
+        AffixSlot::Prefix => &report.prefix_pool,
+        AffixSlot::Suffix => &report.suffix_pool,
+        _ => &report.prefix_pool,
+    };
+    let extra: &[PoolEntryView] = match slot {
+        AffixSlot::Prefix => &[],
+        _ => &report.bloodmarked_pool,
     };
     let mut min_lvl = 0u8;
-    for e in pool_iter {
+    for e in primary.iter().chain(extra.iter()) {
         if e.group.eq_ignore_ascii_case(group)
             && (min_tier == 0 || e.tier_rank == 0 || e.tier_rank <= min_tier)
             && (min_lvl == 0 || e.required_ilvl < min_lvl)
@@ -1325,7 +1405,10 @@ fn short_target_label(stat_line: &str, group: &str) -> String {
 fn target_priority_score(entry: &GroupedPoolEntry) -> i32 {
     let low = entry.stat_line.to_ascii_lowercase();
     let mut score = 0;
-    if entry.pool == ModPoolKind::Item {
+    if matches!(
+        entry.pool,
+        ModPoolKind::Item | ModPoolKind::Jewel | ModPoolKind::Flask | ModPoolKind::Charm
+    ) {
         score += 30;
     } else if entry.pool == ModPoolKind::Veiled {
         score += 5;
@@ -1369,18 +1452,18 @@ fn target_priority_score(entry: &GroupedPoolEntry) -> i32 {
 /// Auto-seeds 2–3 high-value craft target specs from the item's rollable pool so the player can
 /// click `Solve Plan` immediately.
 pub(crate) fn seed_default_targets(report: &DeterministicCraftReport) -> Vec<CraftTargetSpec> {
-    let mut pre = group_pool_entries(
-        report
-            .prefix_pool
-            .iter()
-            .filter(|e| e.pool == ModPoolKind::Item),
-    );
-    let mut suf = group_pool_entries(
-        report
-            .suffix_pool
-            .iter()
-            .filter(|e| e.pool == ModPoolKind::Item),
-    );
+    let mut pre = group_pool_entries(report.prefix_pool.iter().filter(|e| {
+        matches!(
+            e.pool,
+            ModPoolKind::Item | ModPoolKind::Jewel | ModPoolKind::Flask | ModPoolKind::Charm
+        )
+    }));
+    let mut suf = group_pool_entries(report.suffix_pool.iter().filter(|e| {
+        matches!(
+            e.pool,
+            ModPoolKind::Item | ModPoolKind::Jewel | ModPoolKind::Flask | ModPoolKind::Charm
+        )
+    }));
     pre.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
     suf.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
 
@@ -1395,30 +1478,24 @@ pub(crate) fn seed_default_targets(report: &DeterministicCraftReport) -> Vec<Cra
     out
 }
 
-fn suggest_extra_targets(
-    report: &DeterministicCraftReport,
+fn suggest_extra_targets_from_index<'a>(
+    pool_index: &'a CachedPoolIndex,
     selected: &[CraftTargetSpec],
     limit: usize,
-) -> Vec<GroupedPoolEntry> {
-    let mut all = group_pool_entries(
-        report
-            .prefix_pool
-            .iter()
-            .chain(report.suffix_pool.iter())
-            .filter(|e| e.pool == ModPoolKind::Item),
-    );
+) -> Vec<&'a GroupedPoolEntry> {
     let mut seen_labels: HashSet<String> = selected
         .iter()
         .map(|t| t.label.trim().to_ascii_lowercase())
         .collect();
-    all.retain(|e| {
-        !selected
+    let mut picked = Vec::with_capacity(limit);
+    for &idx in &pool_index.item_priority_indices {
+        let e = &pool_index.all[idx].entry;
+        if selected
             .iter()
             .any(|t| t.group.eq_ignore_ascii_case(&e.group) && t.affix_type == e.slot)
-    });
-    all.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
-    let mut picked = Vec::with_capacity(limit);
-    for e in all {
+        {
+            continue;
+        }
         let lbl_key = short_target_label(&e.stat_line, &e.group).to_ascii_lowercase();
         if seen_labels.insert(lbl_key) {
             picked.push(e);
@@ -1704,8 +1781,12 @@ pub(crate) fn build_craft_body(
         is_loading,
         report_opt,
         pinned_opt,
+        flush_dirty_wallet,
     ) = {
-        let st = craft_state.borrow();
+        let mut st = craft_state.borrow_mut();
+        st.sync_bench_slot(slot_name);
+        let flush_dirty_wallet =
+            st.wallet_dirty && !(st.expanded && st.sub_tab == CraftSubTab::Wallet);
         (
             st.expanded,
             st.sub_tab,
@@ -1715,8 +1796,13 @@ pub(crate) fn build_craft_body(
             st.is_loading_for(&res.candidate_raw, slot_name),
             st.report_for(&res.candidate_raw, slot_name),
             st.last_pinned_plan.clone(),
+            flush_dirty_wallet,
         )
     };
+    if flush_dirty_wallet {
+        let ui_flush = ui.clone();
+        glib::idle_add_local_once(move || ui_flush.ensure_craft_report_requested());
+    }
     let eval_ctx = CraftEvalContext::from_result(res, slot_name);
     let wallet_snap = wallet_state.borrow().clone();
 
@@ -1890,27 +1976,52 @@ fn build_compact_diag_strip(
     left.add_css_class("first");
     left.set_hexpand(true);
 
-    if report.item.rarity != ItemRarity::Rare {
+    if !report.craftable || report.item.rarity != ItemRarity::Rare {
         let w_hdr = Label::new(Some("WHITTLING"));
         w_hdr.set_xalign(0.0);
         w_hdr.add_css_class("craft-diag-hdr");
         left.append(&w_hdr);
 
-        let w_val = Label::new(Some("Requires Rare item"));
-        w_val.set_xalign(0.0);
-        w_val.set_ellipsize(EllipsizeMode::End);
-        w_val.set_max_width_chars(28);
-        w_val.add_css_class("craft-diag-val");
-        w_val.add_css_class("muted");
-        left.append(&w_val);
+        if !report.craftable && report.item.rarity == ItemRarity::Rare {
+            let txt = format!("Locked ({})", report.status_label);
+            let w_val = Label::new(Some(&txt));
+            w_val.set_xalign(0.0);
+            w_val.set_ellipsize(EllipsizeMode::End);
+            w_val.set_max_width_chars(28);
+            w_val.add_css_class("craft-diag-val");
+            w_val.add_css_class("muted");
+            left.append(&w_val);
 
-        let rar_lbl = match report.item.rarity {
-            ItemRarity::Magic => "Magic (blue)",
-            ItemRarity::Normal => "Normal (white)",
-            ItemRarity::Unique => "Unique",
-            _ => "non-Rare",
-        };
-        tips.attach(&left, explain_whittling_requires_rare(rar_lbl));
+            tips.attach(
+                &left,
+                RichTooltip::new(
+                    "Omen of Whittling — Item Locked",
+                    "mechanic",
+                    format!(
+                        "This item is **{}** and cannot be modified with Chaos Orbs or [[whittling|Omen of Whittling]].",
+                        report.status_label
+                    ),
+                )
+                .badge("Locked")
+                .keywords(&["whittling", "corrupted", "sanctification"]),
+            );
+        } else {
+            let w_val = Label::new(Some("Requires Rare item"));
+            w_val.set_xalign(0.0);
+            w_val.set_ellipsize(EllipsizeMode::End);
+            w_val.set_max_width_chars(28);
+            w_val.add_css_class("craft-diag-val");
+            w_val.add_css_class("muted");
+            left.append(&w_val);
+
+            let rar_lbl = match report.item.rarity {
+                ItemRarity::Magic => "Magic (blue)",
+                ItemRarity::Normal => "Normal (white)",
+                ItemRarity::Unique => "Unique",
+                _ => "non-Rare",
+            };
+            tips.attach(&left, explain_whittling_requires_rare(rar_lbl));
+        }
     } else {
         let w = &report.whittling;
         let w_hdr_txt = if w.blocked_by_unrevealed_desecrated {
@@ -2303,9 +2414,10 @@ fn build_mod_risk_ladder(
         let uncap = r.res_uncapped.clone();
         let is_whittle = r.is_whittle_target;
         let is_frac = r.is_fractured;
+        let has_pob = r.has_pob_delta;
         tips.attach_dynamic(&row, move || {
-            Some(explain_mod_risk_row(
-                &mod_line, dps, ehp, mh, &uncap, is_whittle, is_frac,
+            Some(explain_mod_risk_row_with_status(
+                &mod_line, dps, ehp, mh, &uncap, is_whittle, is_frac, has_pob,
             ))
         });
         list.append(&row);
@@ -2827,6 +2939,16 @@ fn build_compact_plan_tracker(
     container.append(&btn);
 }
 
+fn item_can_be_locked(item: &CraftItemState) -> bool {
+    !item.corrupted && !item.sanctified && !item.mirrored && !item.unidentified
+}
+
+fn compact_pre_vaal_should_show(item: &CraftItemState) -> bool {
+    item_can_be_locked(item)
+        && matches!(item.rarity, ItemRarity::Rare | ItemRarity::Unique)
+        && (item.open_prefixes + item.open_suffixes == 0 || item.explicit_mods.len() >= 5)
+}
+
 /// **Mode 1 — De-Boxed Compact `⚒ Craft` View** (`510px`, fits in `<= 365px`, `KeyboardMode::None`).
 #[allow(clippy::too_many_arguments)]
 fn build_compact_craft_view(
@@ -2889,10 +3011,8 @@ fn build_compact_craft_view(
         build_safety_warnings(&inner, &report.safety_warnings, tips);
     }
 
-    // 3. Conditional 1-Line Compact Plan Tracker (0px when no plan pinned for this base)
-    if let Some(pin) = pinned
-        .filter(|p| p.base_name.eq_ignore_ascii_case(&report.item.base_name))
-    {
+    // 3. Conditional 1-Line Compact Plan Tracker (0px when no plan pinned matching this item)
+    if let Some(pin) = pinned.filter(|p| p.matches_item(&report.item)) {
         build_compact_plan_tracker(&inner, pin, divine_ex_rate, ui.clone(), tips);
     }
 
@@ -2916,11 +3036,9 @@ fn build_compact_craft_view(
     // 6. Clean Fixed-Column MOD RISK LADDER · SAFEST → COSTLIEST TO LOSE
     build_mod_risk_ladder(&inner, report, false, tips);
 
-    // 7. Conditional 1-line Pre-Vaal warning ONLY when item is full/nearly full (>=5 mods or 0 open)
+    // 7. Conditional 1-line Pre-Vaal warning ONLY when lockable Rare/Unique is full/nearly full
     //    AND has >= 1 failing applicable check
-    let is_near_full = report.item.open_prefixes + report.item.open_suffixes == 0
-        || report.item.explicit_mods.len() >= 5;
-    if is_near_full {
+    if compact_pre_vaal_should_show(&report.item) {
         let failing: Vec<String> = report
             .pre_lock_checklist
             .iter()
@@ -2994,6 +3112,7 @@ fn build_expanded_craft_bench(
     tips.attach(&title_l, explain_craft_expand_button(true));
     top_bar.append(&title_l);
 
+    let owned_count = wallet.owned.values().filter(|&&q| q > 0).count();
     let subtab_specs = [
         (
             CraftSubTab::PlanAndRisk,
@@ -3012,7 +3131,7 @@ fn build_expanded_craft_bench(
         ),
         (
             CraftSubTab::Wallet,
-            format!("Wallet ({})", wallet.owned.len()),
+            format!("Wallet ({owned_count})"),
             "Configure Trade Liquid budget vs SSF Owned-Only mode, Opportunity Cost vs Owned=Free valuation, and manage stash currency stacks.",
         ),
     ];
@@ -3039,15 +3158,19 @@ fn build_expanded_craft_bench(
         let st_c = Rc::clone(&craft_state);
         let ui_c = ui.clone();
         btn.connect_clicked(move |_| {
-            let changed = {
+            let (changed, flush_wallet) = {
                 let mut st = st_c.borrow_mut();
                 if st.sub_tab == tab_id {
-                    false
+                    (false, false)
                 } else {
                     st.sub_tab = tab_id;
-                    true
+                    let flush = st.wallet_dirty && tab_id != CraftSubTab::Wallet;
+                    (true, flush)
                 }
             };
+            if flush_wallet {
+                ui_c.ensure_craft_report_requested();
+            }
             if changed {
                 ui_c.rerender_craft_panel();
             }
@@ -3483,9 +3606,10 @@ fn populate_plan_left_column(
         left.append(&tgt_grid);
     }
 
-    // Separate natural-width `Quick add:` row (zero stretched slabs!)
+    // Separate natural-width `Quick add:` row (zero stretched slabs, reuses CachedPoolIndex!)
     if selected_targets.len() < crate::craft::MAX_TARGETS {
-        let extras = suggest_extra_targets(&report, &selected_targets, 3);
+        let pool_index = craft_state.borrow_mut().pool_index_for(&report);
+        let extras = suggest_extra_targets_from_index(&pool_index, &selected_targets, 3);
         if !extras.is_empty() {
             let qa_row = GtkBox::new(Orientation::Horizontal, 4);
             qa_row.set_halign(Align::Start);
@@ -3502,7 +3626,7 @@ fn populate_plan_left_column(
                 let add_btn = Button::with_label(&format!("+ {short}"));
                 add_btn.add_css_class("craft-mini-btn");
                 add_btn.set_valign(Align::Center);
-                let spec = pool_entry_to_target_spec(&extra, &report, 2);
+                let spec = pool_entry_to_target_spec(extra, &report, 2);
                 let lbl_o = spec.label.clone();
                 let mt = spec.min_tier;
                 let mi = spec.min_ilvl;
@@ -3548,23 +3672,20 @@ fn populate_plan_left_column(
     for (mode_id, btn) in mode_btns {
         let st_c = Rc::clone(&craft_state);
         let btns_w = weak_mode_btns.clone();
+        let refresh = make_refresh_left();
         btn.connect_clicked(move |_| {
-            let changed = {
-                let mut st = st_c.borrow_mut();
-                if st.solve_mode == mode_id {
-                    false
-                } else {
-                    st.solve_mode = mode_id;
-                    true
-                }
-            };
+            let (changed, cancelled_loading) = st_c.borrow_mut().set_solve_mode(mode_id);
             if changed {
-                for (other_m, bw) in &btns_w {
-                    if let Some(b) = bw.upgrade() {
-                        if *other_m == mode_id {
-                            b.add_css_class("active");
-                        } else {
-                            b.remove_css_class("active");
+                if cancelled_loading {
+                    refresh();
+                } else {
+                    for (other_m, bw) in &btns_w {
+                        if let Some(b) = bw.upgrade() {
+                            if *other_m == mode_id {
+                                b.add_css_class("active");
+                            } else {
+                                b.remove_css_class("active");
+                            }
                         }
                     }
                 }
@@ -3861,28 +3982,54 @@ fn build_plan_and_risk_subtab(
         .keywords(&["whittling", "fracturing_orb", "desecrated_mods"]),
         tips,
     ));
-    if report.item.rarity != ItemRarity::Rare {
+    if !report.craftable || report.item.rarity != ItemRarity::Rare {
         let strip = GtkBox::new(Orientation::Vertical, 1);
         strip.add_css_class("craft-strip");
         let hdr = Label::new(Some("WHITTLING (ALL)"));
         hdr.set_xalign(0.0);
         hdr.add_css_class("tbl-hdr");
         strip.append(&hdr);
-        let body_l = Label::new(Some(
-            "Requires a Rare item — Chaos Orbs cannot be used on Magic or Normal items.",
-        ));
-        body_l.set_xalign(0.0);
-        body_l.set_wrap(true);
-        body_l.set_max_width_chars(44);
-        body_l.add_css_class("subtitle");
-        strip.append(&body_l);
-        let rar_lbl = match report.item.rarity {
-            ItemRarity::Magic => "Magic (blue)",
-            ItemRarity::Normal => "Normal (white)",
-            ItemRarity::Unique => "Unique",
-            _ => "non-Rare",
-        };
-        tips.attach(&strip, explain_whittling_requires_rare(rar_lbl));
+        if !report.craftable && report.item.rarity == ItemRarity::Rare {
+            let msg = format!(
+                "Item is locked ({}) — Omen of Whittling cannot be applied.",
+                report.status_label
+            );
+            let body_l = Label::new(Some(&msg));
+            body_l.set_xalign(0.0);
+            body_l.set_wrap(true);
+            body_l.set_max_width_chars(44);
+            body_l.add_css_class("subtitle");
+            strip.append(&body_l);
+            tips.attach(
+                &strip,
+                RichTooltip::new(
+                    "Omen of Whittling — Item Locked",
+                    "mechanic",
+                    format!(
+                        "This item is **{}** and cannot be modified with Chaos Orbs or [[whittling|Omen of Whittling]].",
+                        report.status_label
+                    ),
+                )
+                .badge("Locked")
+                .keywords(&["whittling", "corrupted", "sanctification"]),
+            );
+        } else {
+            let body_l = Label::new(Some(
+                "Requires a Rare item — Chaos Orbs cannot be used on Magic or Normal items.",
+            ));
+            body_l.set_xalign(0.0);
+            body_l.set_wrap(true);
+            body_l.set_max_width_chars(44);
+            body_l.add_css_class("subtitle");
+            strip.append(&body_l);
+            let rar_lbl = match report.item.rarity {
+                ItemRarity::Magic => "Magic (blue)",
+                ItemRarity::Normal => "Normal (white)",
+                ItemRarity::Unique => "Unique",
+                _ => "non-Rare",
+            };
+            tips.attach(&strip, explain_whittling_requires_rare(rar_lbl));
+        }
         right.append(&strip);
     } else {
         build_whittling_strip(&right, "WHITTLING (ALL)", &report.whittling, tips);
@@ -3895,7 +4042,9 @@ fn build_plan_and_risk_subtab(
     }
     build_fracture_strip(&right, &report, tips);
 
-    build_pre_lock_guard(&right, &report.pre_lock_checklist, true, tips);
+    if item_can_be_locked(&report.item) {
+        build_pre_lock_guard(&right, &report.pre_lock_checklist, true, tips);
+    }
 
     // Base & iLvl Breakpoints
     right.append(&craft_section_header(
@@ -4058,8 +4207,10 @@ fn build_craft_vs_buy_strip(
     }
     strip.append(&buy_btn);
 
+    // R14-09: Attach Craft-vs-Buy tooltip to the text `lbl` sibling instead of wrapping `strip`
+    // so leaving the adjacent `Buy Similar ↗` button onto the verdict text re-opens cleanly.
     let v_owned = verdict.clone();
-    tips.attach_dynamic(&strip, move || Some(explain_craft_vs_buy(&v_owned, div_rate)));
+    tips.attach_dynamic(&lbl, move || Some(explain_craft_vs_buy(&v_owned, div_rate)));
     container.append(&strip);
 }
 
@@ -4234,16 +4385,17 @@ fn resolve_bench_orb_action(
     };
     match orb {
         BenchOrbButton::Exalt => {
-            let act = match (omens.greater_ex, side) {
-                (true, Some(AffixSlot::Prefix)) => CraftPlanAction::ExaltGreaterSinistral,
-                (true, Some(AffixSlot::Suffix)) => CraftPlanAction::ExaltGreaterDextral,
-                (true, None) => CraftPlanAction::GreaterExalt,
-                (false, Some(AffixSlot::Prefix)) => CraftPlanAction::ExaltSinistral,
-                (false, Some(AffixSlot::Suffix)) => CraftPlanAction::ExaltDextral,
-                (false, None) => CraftPlanAction::Exalt,
+            let act = match side {
+                Some(AffixSlot::Prefix) => CraftPlanAction::ExaltSinistral,
+                Some(AffixSlot::Suffix) => CraftPlanAction::ExaltDextral,
                 _ => CraftPlanAction::Exalt,
             };
-            (act, "Exalt", "Adds 1 random modifier to a Rare item (combines with Sinistral/Dextral/Greater Ex omens).")
+            let det = if omens.greater_ex {
+                "Adds 2 random modifiers to a Rare via Omen of Greater Exaltation (combines with Sinistral/Dextral)."
+            } else {
+                "Adds 1 random modifier to a Rare item (combines with Sinistral/Dextral/2× Exalt omens)."
+            };
+            (act, "Exalt", det)
         }
         BenchOrbButton::GreaterExalt => {
             let act = match side {
@@ -4251,7 +4403,12 @@ fn resolve_bench_orb_action(
                 Some(AffixSlot::Suffix) => CraftPlanAction::ExaltGreaterDextral,
                 _ => CraftPlanAction::GreaterExalt,
             };
-            (act, "Greater Ex", "Adds 1 modifier with minimum mod iLv 35 floor (combines with Sinistral/Dextral).")
+            let det = if omens.greater_ex {
+                "Adds 2 modifiers with minimum mod iLv 35 floor via Omen of Greater Exaltation (combines with Sinistral/Dextral)."
+            } else {
+                "Adds 1 modifier with minimum mod iLv 35 floor (combines with Sinistral/Dextral/2× Exalt)."
+            };
+            (act, "Greater Ex", det)
         }
         BenchOrbButton::PerfectExalt => {
             let act = match side {
@@ -4259,7 +4416,12 @@ fn resolve_bench_orb_action(
                 Some(AffixSlot::Suffix) => CraftPlanAction::ExaltPerfectDextral,
                 _ => CraftPlanAction::PerfectExalt,
             };
-            (act, "Perfect Ex", "Adds 1 modifier with minimum mod iLv 50 floor (combines with Sinistral/Dextral).")
+            let det = if omens.greater_ex {
+                "Adds 2 modifiers with minimum mod iLv 50 floor via Omen of Greater Exaltation (combines with Sinistral/Dextral)."
+            } else {
+                "Adds 1 modifier with minimum mod iLv 50 floor (combines with Sinistral/Dextral/2× Exalt)."
+            };
+            (act, "Perfect Ex", det)
         }
         BenchOrbButton::Chaos => {
             let act = if omens.whittling {
@@ -4284,7 +4446,7 @@ fn resolve_bench_orb_action(
                 Some(AffixSlot::Suffix) => CraftPlanAction::AnnulDextral,
                 _ => CraftPlanAction::Annul,
             };
-            (act, "Annul", "Removes 1 non-fractured modifier (toggle Sinistral or Dextral to target Prefix or Suffix only).")
+            (act, "Annul", "Removes 1 non-fractured modifier on Magic or Rare (toggle Sinistral or Dextral to target Prefix or Suffix only).")
         }
         BenchOrbButton::Fracture => (
             CraftPlanAction::FractureOrb,
@@ -4336,6 +4498,103 @@ fn resolve_bench_orb_action(
     }
 }
 
+fn is_exalt_orb_button(orb: BenchOrbButton) -> bool {
+    matches!(
+        orb,
+        BenchOrbButton::Exalt | BenchOrbButton::GreaterExalt | BenchOrbButton::PerfectExalt
+    )
+}
+
+fn bench_orb_display_cost_ex(
+    orb: BenchOrbButton,
+    omens: VirtualBenchOmens,
+    item: &CraftItemState,
+    pool_opt: Option<&CraftPool>,
+    econ_opt: Option<&EconomySnapshot>,
+) -> f64 {
+    let (action, _, _) = resolve_bench_orb_action(orb, omens, item);
+    let base = crate::craft::action_cost_ex(
+        &action,
+        &item.item_type,
+        pool_opt,
+        None,
+        econ_opt,
+        5.0,
+        false,
+    );
+    if omens.greater_ex && is_exalt_orb_button(orb) {
+        let (omen_ex, _) = solver_price_material_ex("Omen of Greater Exaltation", econ_opt);
+        base + omen_ex
+    } else {
+        base
+    }
+}
+
+/// Executes a Virtual Bench orb click, simulating true 2-mod **Omen of Greater Exaltation**
+/// (single undo snapshot, single log entry, 1 orb + 1 Omen cost) when `omens.greater_ex` is active.
+fn apply_bench_orb_with_omens(
+    bench: &mut VirtualBenchState,
+    orb: BenchOrbButton,
+    omens: VirtualBenchOmens,
+    pool: &CraftPool,
+    weights: &WeightTable,
+    econ: Option<&EconomySnapshot>,
+) -> Result<String, String> {
+    let (action, _, _) = resolve_bench_orb_action(orb, omens, &bench.item);
+    if !omens.greater_ex || !is_exalt_orb_button(orb) {
+        return bench
+            .apply_action(&action, pool, weights, econ)
+            .map(|r| r.summary);
+    }
+
+    let pre_spent = bench.total_spent_ex;
+    let res1 = bench.apply_action(&action, pool, weights, econ)?;
+    let (omen_ex, _) = solver_price_material_ex("Omen of Greater Exaltation", econ);
+    let step_cost = res1.cost_ex + omen_ex;
+    let combined_label = format!("{} + Greater Exaltation", res1.action_label);
+
+    let has_second_slot = if omens.sinistral {
+        bench.item.open_prefixes > 0
+    } else if omens.dextral {
+        bench.item.open_suffixes > 0
+    } else {
+        bench.item.open_prefixes > 0 || bench.item.open_suffixes > 0
+    };
+
+    if has_second_slot && let Ok(res2) = bench.apply_action(&action, pool, weights, econ) {
+        // Merge the 2nd undo snapshot & log entry so Undo reverts both mods cleanly in 1 click.
+        let _ = bench.undo_stack.pop();
+        let _ = bench.step_log.pop();
+        bench.next_step_num = bench.next_step_num.saturating_sub(1);
+        bench.total_spent_ex = pre_spent + step_cost;
+
+        let mut all_added = res1.added_mods;
+        all_added.extend(res2.added_mods);
+        let summary = format!("Added 2 mods (Greater Exaltation): {}", all_added.join(" & "));
+        if let Some(entry) = bench.step_log.last_mut() {
+            entry.action_label = combined_label;
+            entry.cost_ex = step_cost;
+            entry.added_mods = all_added;
+            entry.summary = summary.clone();
+        }
+        return Ok(summary);
+    }
+
+    bench.total_spent_ex = pre_spent + step_cost;
+    let suffix = if has_second_slot {
+        " (no 2nd eligible mod)"
+    } else {
+        " (only 1 open slot — 2nd mod skipped)"
+    };
+    let summary = format!("{}{suffix}", res1.summary);
+    if let Some(entry) = bench.step_log.last_mut() {
+        entry.action_label = combined_label;
+        entry.cost_ex = step_cost;
+        entry.summary = summary.clone();
+    }
+    Ok(summary)
+}
+
 fn bench_orb_family_class(orb: BenchOrbButton) -> Option<&'static str> {
     match orb {
         BenchOrbButton::Annul | BenchOrbButton::Chaos | BenchOrbButton::GreaterChaos => {
@@ -4348,23 +4607,85 @@ fn bench_orb_family_class(orb: BenchOrbButton) -> Option<&'static str> {
 }
 
 fn bench_orb_is_ineligible(orb: BenchOrbButton, item: &CraftItemState) -> bool {
+    if !item.is_craftable() {
+        return true;
+    }
+    let magic_only_base = item.item_type.eq_ignore_ascii_case("Flask")
+        || item.item_type.eq_ignore_ascii_case("Charm");
     match orb {
-        BenchOrbButton::Transmute | BenchOrbButton::Alchemy => item.rarity != ItemRarity::Normal,
+        BenchOrbButton::Transmute => item.rarity != ItemRarity::Normal,
+        BenchOrbButton::Alchemy => magic_only_base || item.rarity != ItemRarity::Normal,
         BenchOrbButton::Augment => {
-            item.rarity != ItemRarity::Magic || item.explicit_mods.len() >= 2
+            item.rarity != ItemRarity::Magic || (item.open_prefixes == 0 && item.open_suffixes == 0)
         }
-        BenchOrbButton::Regal => item.rarity != ItemRarity::Magic,
+        BenchOrbButton::Regal => magic_only_base || item.rarity != ItemRarity::Magic,
         BenchOrbButton::Exalt | BenchOrbButton::GreaterExalt | BenchOrbButton::PerfectExalt => {
             item.rarity != ItemRarity::Rare || (item.open_prefixes == 0 && item.open_suffixes == 0)
         }
-        BenchOrbButton::Chaos | BenchOrbButton::GreaterChaos | BenchOrbButton::Annul => {
-            item.rarity != ItemRarity::Rare || item.explicit_mods.is_empty()
+        BenchOrbButton::Chaos | BenchOrbButton::GreaterChaos => {
+            item.rarity != ItemRarity::Rare || !item.explicit_mods.iter().any(|m| !m.is_fractured)
+        }
+        BenchOrbButton::Annul => {
+            !matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare)
+                || !item.explicit_mods.iter().any(|m| !m.is_fractured)
         }
         BenchOrbButton::Fracture => !evaluate_fracturing_orb(item).eligible,
         BenchOrbButton::AbyssalBone => {
-            item.rarity != ItemRarity::Rare && !item.has_unrevealed_desecrated()
+            if item.has_unrevealed_desecrated() {
+                false
+            } else {
+                item.rarity != ItemRarity::Rare
+                    || item.has_desecrated()
+                    || CraftPlanAction::bone_noun_for_type(&item.item_type).is_none()
+            }
         }
     }
+}
+
+fn format_bench_live_footer(item: &CraftItemState, sim_whittle: &WhittlingAssessment) -> String {
+    let wh_short = if !item.is_craftable() {
+        item.lock_reason().unwrap_or("Locked").to_string()
+    } else if item.rarity != ItemRarity::Rare {
+        "Needs Rare".to_string()
+    } else if sim_whittle.blocked_by_unrevealed_desecrated {
+        "Desynced".to_string()
+    } else {
+        sim_whittle
+            .target_ilvl
+            .map(|l| format!("iLv {l}"))
+            .unwrap_or_else(|| "—".to_string())
+    };
+    let sim_frac = evaluate_fracturing_orb(item);
+    let fr_short = if sim_frac.eligible && !sim_frac.fracturable_mod_indices.is_empty() {
+        format!(
+            "1/{} ({:.0}%)",
+            sim_frac.fracturable_mod_indices.len(),
+            sim_frac.per_mod_probability * 100.0
+        )
+    } else {
+        let reason = sim_frac
+            .ineligible_reason
+            .as_deref()
+            .unwrap_or(&sim_frac.summary);
+        let low = reason.to_ascii_lowercase();
+        if low.contains("already has a fractured") {
+            "Already fractured".to_string()
+        } else if low.contains("requires a rare") {
+            "Needs Rare".to_string()
+        } else if low.contains("at least 4") {
+            format!("Need 4+ mods ({}/4)", sim_frac.total_explicit_mods)
+        } else if low.contains("hybrid") {
+            "Alt+Ctrl+C needed".to_string()
+        } else {
+            reason
+                .split('(')
+                .next()
+                .unwrap_or("Not eligible")
+                .trim()
+                .to_string()
+        }
+    };
+    format!("Live Whittle: {wh_short}  ·  Fracture: {fr_short}")
 }
 
 #[derive(Clone)]
@@ -4380,6 +4701,7 @@ struct VirtualBenchHandles {
     sim_hdr: glib::WeakRef<Label>,
     undo_btn: glib::WeakRef<Button>,
     reset_btn: glib::WeakRef<Button>,
+    pob_btn: glib::WeakRef<Button>,
     kpi_container: glib::WeakRef<GtkBox>,
     mods_hdr: glib::WeakRef<Label>,
     sim_mods_box: glib::WeakRef<GtkBox>,
@@ -4390,6 +4712,7 @@ struct VirtualBenchHandles {
     log_hdr: glib::WeakRef<Label>,
     log_box: glib::WeakRef<GtkBox>,
     orb_handles: Vec<BenchOrbHandle>,
+    tips: TooltipManager,
 }
 
 fn refresh_bench_orb_buttons(
@@ -4401,16 +4724,8 @@ fn refresh_bench_orb_buttons(
     div_rate: f64,
 ) {
     for h in orb_handles {
-        let (action, short_lbl, _) = resolve_bench_orb_action(h.orb, omens, item);
-        let cost_ex = crate::craft::action_cost_ex(
-            &action,
-            &item.item_type,
-            pool_opt,
-            None,
-            econ_opt,
-            5.0,
-            false,
-        );
+        let (_, short_lbl, _) = resolve_bench_orb_action(h.orb, omens, item);
+        let cost_ex = bench_orb_display_cost_ex(h.orb, omens, item, pool_opt, econ_opt);
         let price_txt = format_price_ex(cost_ex, div_rate);
         if let Some(nl) = h.name_l.upgrade()
             && nl.text().as_str() != short_lbl
@@ -4595,6 +4910,17 @@ fn refresh_virtual_bench_in_place(
     if let Some(rb) = handles.reset_btn.upgrade() {
         rb.set_sensitive(undo_count > 0 || step_log_len > 0);
     }
+    if let Some(pb) = handles.pob_btn.upgrade() {
+        let lbl = if pob_loading {
+            "Evaluating…"
+        } else {
+            "⚡ PoB Diff"
+        };
+        if pb.label().as_deref() != Some(lbl) {
+            pb.set_label(lbl);
+        }
+        pb.set_sensitive(!pob_loading);
+    }
     if let Some(kc) = handles.kpi_container.upgrade() {
         populate_bench_kpi_container(&kc, pob_loading, pob_delta.as_ref());
     }
@@ -4606,7 +4932,9 @@ fn refresh_virtual_bench_in_place(
     }
 
     let sim_whittle = bench_item.whittling_target();
+    let can_whittle = bench_item.is_craftable() && bench_item.rarity == ItemRarity::Rare;
     if let Some(sim_mods_box) = handles.sim_mods_box.upgrade() {
+        handles.tips.hide_all();
         clear_box(&sim_mods_box);
         if bench_item.explicit_mods.is_empty() {
             let empty = Label::new(Some("Normal base — click Transmute, Alchemy, or + Add Mod."));
@@ -4617,7 +4945,8 @@ fn refresh_virtual_bench_in_place(
             for (idx, m) in bench_item.explicit_mods.iter().enumerate() {
                 let row = GtkBox::new(Orientation::Horizontal, 4);
                 row.add_css_class("craft-risk-row");
-                let is_wh = !sim_whittle.blocked_by_unrevealed_desecrated
+                let is_wh = can_whittle
+                    && !sim_whittle.blocked_by_unrevealed_desecrated
                     && sim_whittle.target_indices.contains(&m.index);
                 if m.is_fractured {
                     row.add_css_class("risk-locked");
@@ -4670,7 +4999,7 @@ fn refresh_virtual_bench_in_place(
                                         Ok(()) => {
                                             st.bench_status =
                                                 Some((format!("Set mod roll to {lbl}"), false));
-                                            st.bench_pob_delta = None;
+                                            st.cancel_bench_pob_eval();
                                         }
                                         Err(e) => st.bench_status = Some((e, true)),
                                     }
@@ -4691,10 +5020,11 @@ fn refresh_virtual_bench_in_place(
                     rm.connect_clicked(move |_| {
                         {
                             let mut st = st_c.borrow_mut();
+                            let pool_c = st.pool.clone();
                             if let Some(ref mut b) = st.bench {
-                                let _ = b.remove_what_if_mod(idx);
+                                let _ = b.remove_what_if_mod_with_db(idx, pool_c.as_deref());
                             }
-                            st.bench_pob_delta = None;
+                            st.cancel_bench_pob_eval();
                         }
                         refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
                     });
@@ -4716,15 +5046,7 @@ fn refresh_virtual_bench_in_place(
                 .iter()
                 .map(|m| m.group.to_ascii_lowercase())
                 .collect();
-            let mut quick = group_pool_entries(
-                report
-                    .prefix_pool
-                    .iter()
-                    .chain(report.suffix_pool.iter())
-                    .filter(|e| e.pool == ModPoolKind::Item),
-            );
-            quick.retain(|e| !existing_groups.contains(&e.group.to_ascii_lowercase()));
-            quick.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
+            let pool_index = craft_state.borrow_mut().pool_index_for(report);
 
             let flow = FlowBox::new();
             flow.add_css_class("stage-flow");
@@ -4734,7 +5056,12 @@ fn refresh_virtual_bench_in_place(
             flow.set_min_children_per_line(1);
             flow.set_max_children_per_line(3);
 
-            for cand in quick.into_iter().take(9) {
+            let mut added_cands = 0usize;
+            for &idx in &pool_index.item_priority_indices {
+                let cand = &pool_index.all[idx].entry;
+                if existing_groups.contains(&cand.group.to_ascii_lowercase()) {
+                    continue;
+                }
                 let short = short_target_label(&cand.stat_line, &cand.group);
                 let (sc, _) = slot_short_code(cand.slot);
                 let btn = Button::with_label(&format!("+ {sc} {short}"));
@@ -4752,7 +5079,7 @@ fn refresh_virtual_bench_in_place(
                                 Ok(()) => {
                                     st.bench_status =
                                         Some((format!("Added {short} (75% roll)"), false));
-                                    st.bench_pob_delta = None;
+                                    st.cancel_bench_pob_eval();
                                 }
                                 Err(e) => st.bench_status = Some((e, true)),
                             }
@@ -4764,6 +5091,10 @@ fn refresh_virtual_bench_in_place(
                 if let Some(fc) = btn.parent() {
                     fc.set_focusable(false);
                 }
+                added_cands += 1;
+                if added_cands >= 9 {
+                    break;
+                }
             }
             pick_box.append(&flow);
             picker_box.append(&pick_box);
@@ -4773,22 +5104,8 @@ fn refresh_virtual_bench_in_place(
         }
     }
 
-    let sim_frac = evaluate_fracturing_orb(&bench_item);
-    let wh_short = sim_whittle
-        .target_ilvl
-        .map(|l| format!("iLv {l}"))
-        .unwrap_or_else(|| "—".to_string());
-    let fr_short = if sim_frac.eligible && !sim_frac.fracturable_mod_indices.is_empty() {
-        format!(
-            "1/{} ({:.0}%)",
-            sim_frac.fracturable_mod_indices.len(),
-            sim_frac.per_mod_probability * 100.0
-        )
-    } else {
-        "Need 4 mods".to_string()
-    };
     if let Some(lf) = handles.live_foot.upgrade() {
-        lf.set_text(&format!("Live Whittle: {wh_short}  ·  Fracture: {fr_short}"));
+        lf.set_text(&format_bench_live_footer(&bench_item, &sim_whittle));
     }
 
     if let Some(sb) = handles.status_box.upgrade() {
@@ -4933,11 +5250,14 @@ fn build_virtual_bench_subtab(
         let ui_c = ui.clone();
         let slot_c = slot_name.to_string();
         pob_btn.connect_clicked(move |_| {
-            let virt_raw = st_c
-                .borrow()
-                .bench
-                .as_ref()
-                .map(|b| b.to_pob_clipboard_text());
+            let virt_raw = {
+                let mut st = st_c.borrow_mut();
+                let raw = st.bench.as_ref().map(|b| b.to_pob_clipboard_text());
+                if raw.is_some() {
+                    st.bench_pob_slot = Some(slot_c.clone());
+                }
+                raw
+            };
             if let Some(raw) = virt_raw {
                 ui_c.request_eval_virtual_bench_pob(raw, slot_c.clone());
             }
@@ -5049,10 +5369,10 @@ fn build_virtual_bench_subtab(
             },
         ),
         (
-            "Greater Ex",
-            "Greater Ex",
+            "2× Exalt",
+            "Omen of Greater Exaltation",
             |o| o.greater_ex,
-            "Upgrades plain Exalt clicks to Greater Exalt (mod level floor 35).",
+            "Makes your next Exalt, Greater Exalt, or Perfect Exalt add TWO modifiers instead of one (combines with Sinistral/Dextral).",
             |o| o.greater_ex = !o.greater_ex,
         ),
         (
@@ -5129,15 +5449,13 @@ fn build_virtual_bench_subtab(
     let mut orb_buttons_built: Vec<(BenchOrbButton, Button)> = Vec::with_capacity(orb_list.len());
 
     for (i, orb) in orb_list.into_iter().enumerate() {
-        let (action, short_lbl, _) = resolve_bench_orb_action(orb, omens, &bench_item);
-        let cost_ex = crate::craft::action_cost_ex(
-            &action,
-            &bench_item.item_type,
+        let (_, short_lbl, _) = resolve_bench_orb_action(orb, omens, &bench_item);
+        let cost_ex = bench_orb_display_cost_ex(
+            orb,
+            omens,
+            &bench_item,
             pool_opt.as_deref(),
-            None,
             econ_opt.as_deref(),
-            5.0,
-            false,
         );
         let btn = Button::new();
         let inner_box = GtkBox::new(Orientation::Vertical, 0);
@@ -5168,15 +5486,13 @@ fn build_virtual_bench_subtab(
             tips.attach_dynamic(&btn, move || {
                 let st = st_c.try_borrow().ok()?;
                 let item = &st.bench.as_ref()?.item;
-                let (act, lbl, det) = resolve_bench_orb_action(orb, st.bench_omens, item);
-                let c_ex = crate::craft::action_cost_ex(
-                    &act,
-                    &item.item_type,
+                let (_, lbl, det) = resolve_bench_orb_action(orb, st.bench_omens, item);
+                let c_ex = bench_orb_display_cost_ex(
+                    orb,
+                    st.bench_omens,
+                    item,
                     st.pool.as_deref(),
-                    None,
                     st.economy.as_deref(),
-                    5.0,
-                    false,
                 );
                 Some(explain_virtual_bench_orb(lbl, c_ex, det, div_rate))
             });
@@ -5216,6 +5532,7 @@ fn build_virtual_bench_subtab(
         sim_hdr: sim_hdr.downgrade(),
         undo_btn: undo_btn.downgrade(),
         reset_btn: reset_btn.downgrade(),
+        pob_btn: pob_btn.downgrade(),
         kpi_container: kpi_container.downgrade(),
         mods_hdr: mods_hdr.downgrade(),
         sim_mods_box: sim_mods_box.downgrade(),
@@ -5226,6 +5543,7 @@ fn build_virtual_bench_subtab(
         log_hdr: log_hdr.downgrade(),
         log_box: log_box.downgrade(),
         orb_handles: orb_handles.clone(),
+        tips: tips.clone(),
     };
 
     // Wire Omen toggles in-place (< 0.1 ms: flips .active + updates 12 orb labels/costs!)
@@ -5282,7 +5600,7 @@ fn build_virtual_bench_subtab(
                     b.undo();
                 }
                 st.bench_status = None;
-                st.bench_pob_delta = None;
+                st.cancel_bench_pob_eval();
             }
             refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
         });
@@ -5298,7 +5616,7 @@ fn build_virtual_bench_subtab(
                     b.reset();
                 }
                 st.bench_status = None;
-                st.bench_pob_delta = None;
+                st.cancel_bench_pob_eval();
             }
             refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
         });
@@ -5327,7 +5645,6 @@ fn build_virtual_bench_subtab(
                 let wt_c = st.weights.clone();
                 let econ_c = st.economy.clone();
                 if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                    let (action, _, _) = resolve_bench_orb_action(orb, omens_now, &b.item);
                     let fallback_wt;
                     let wt_ref = match wt_c.as_deref() {
                         Some(w) => w,
@@ -5336,10 +5653,10 @@ fn build_virtual_bench_subtab(
                             &fallback_wt
                         }
                     };
-                    match b.apply_action(&action, p, wt_ref, econ_c.as_deref()) {
-                        Ok(res) => {
-                            st.bench_status = Some((res.summary, false));
-                            st.bench_pob_delta = None;
+                    match apply_bench_orb_with_omens(b, orb, omens_now, p, wt_ref, econ_c.as_deref()) {
+                        Ok(summary) => {
+                            st.bench_status = Some((summary, false));
+                            st.cancel_bench_pob_eval();
                         }
                         Err(err) => {
                             st.bench_status = Some((err, true));
@@ -5372,7 +5689,8 @@ struct PoolRowSlot {
     blood_tag: glib::WeakRef<Label>,
     desec_tag: glib::WeakRef<Label>,
     plan_btn: glib::WeakRef<Button>,
-    data: Rc<RefCell<Option<IndexedPoolEntry>>>,
+    pool_index: Rc<CachedPoolIndex>,
+    bound_index: Rc<Cell<Option<usize>>>,
 }
 
 impl PoolRowSlot {
@@ -5381,11 +5699,12 @@ impl PoolRowSlot {
         parent: &GtkBox,
         candidate_raw: &str,
         report: &Rc<DeterministicCraftReport>,
+        pool_index: &Rc<CachedPoolIndex>,
         craft_state: &Rc<RefCell<CraftUiState>>,
         ui: &OverlayUi,
         tips: &TooltipManager,
     ) -> Self {
-        let data: Rc<RefCell<Option<IndexedPoolEntry>>> = Rc::new(RefCell::new(None));
+        let bound_index: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
 
         let row = GtkBox::new(Orientation::Horizontal, 6);
         row.add_css_class("craft-pool-row");
@@ -5431,18 +5750,22 @@ impl PoolRowSlot {
         desec_tag.set_visible(false);
         row.append(&desec_tag);
 
-        // 1-click [+Plan] button (lazily builds CraftTargetSpec ONLY on click; drops RefMut before GTK calls!)
+        // 1-click [+Plan] button (lazily builds CraftTargetSpec ONLY on click; zero deep-clone!)
         let plan_btn = Button::with_label("+Plan");
         plan_btn.add_css_class("craft-mini-btn");
         plan_btn.set_valign(Align::Center);
         {
-            let data_c = Rc::clone(&data);
+            let idx_c = Rc::clone(pool_index);
+            let bound_c = Rc::clone(&bound_index);
             let rep_c = Rc::clone(report);
             let st_c = Rc::clone(craft_state);
             let ui_c = ui.clone();
             let pb_w = plan_btn.downgrade();
             plan_btn.connect_clicked(move |_| {
-                let Some(indexed) = data_c.borrow().clone() else {
+                let Some(entry_idx) = bound_c.get() else {
+                    return;
+                };
+                let Some(indexed) = idx_c.all.get(entry_idx) else {
                     return;
                 };
                 let spec = pool_entry_to_target_spec(&indexed.entry, &rep_c, 2);
@@ -5470,13 +5793,17 @@ impl PoolRowSlot {
         sim_btn.add_css_class("craft-mini-btn");
         sim_btn.set_valign(Align::Center);
         {
-            let data_c = Rc::clone(&data);
+            let idx_c = Rc::clone(pool_index);
+            let bound_c = Rc::clone(&bound_index);
             let st_c = Rc::clone(craft_state);
             let rep_c = Rc::clone(report);
             let raw_c = candidate_raw.to_string();
             let ui_c = ui.clone();
             sim_btn.connect_clicked(move |_| {
-                let Some(indexed) = data_c.borrow().clone() else {
+                let Some(entry_idx) = bound_c.get() else {
+                    return;
+                };
+                let Some(indexed) = idx_c.all.get(entry_idx) else {
                     return;
                 };
                 let mid = indexed.entry.best_mod_id.clone();
@@ -5489,7 +5816,7 @@ impl PoolRowSlot {
                         match b.add_what_if_mod(&mid, 0.75, p) {
                             Ok(()) => {
                                 st.bench_status = Some((format!("Added {lbl} (75% roll)"), false));
-                                st.bench_pob_delta = None;
+                                st.cancel_bench_pob_eval();
                                 st.sub_tab = CraftSubTab::VirtualBench;
                                 Ok(format!("✓ Added {lbl} to Virtual Bench"))
                             }
@@ -5511,10 +5838,11 @@ impl PoolRowSlot {
         row.append(&sim_btn);
 
         {
-            let data_c = Rc::clone(&data);
+            let idx_c = Rc::clone(pool_index);
+            let bound_c = Rc::clone(&bound_index);
             tips.attach_dynamic(&row, move || {
-                let guard = data_c.try_borrow().ok()?;
-                let item = guard.as_ref()?;
+                let entry_idx = bound_c.get()?;
+                let item = idx_c.all.get(entry_idx)?;
                 let e = &item.entry;
                 Some(explain_pool_entry(
                     &item.clean_stat,
@@ -5539,13 +5867,15 @@ impl PoolRowSlot {
             blood_tag: blood_tag.downgrade(),
             desec_tag: desec_tag.downgrade(),
             plan_btn: plan_btn.downgrade(),
-            data,
+            pool_index: Rc::clone(pool_index),
+            bound_index,
         }
     }
 
-    fn bind(&self, item: &IndexedPoolEntry, in_plan: bool) {
+    fn bind(&self, entry_idx: usize, in_plan: bool) {
+        self.bound_index.set(Some(entry_idx));
+        let item = &self.pool_index.all[entry_idx];
         let entry = &item.entry;
-        *self.data.borrow_mut() = Some(item.clone());
         if let Some(row) = self.row.upgrade() {
             if entry.already_on_item_group {
                 row.add_css_class("blocked");
@@ -5617,6 +5947,7 @@ impl PoolRowSlot {
     }
 
     fn hide(&self) {
+        self.bound_index.set(None);
         if let Some(row) = self.row.upgrade() {
             row.set_visible(false);
         }
@@ -5907,10 +6238,12 @@ fn update_pool_or_essences_view(
     ui: &OverlayUi,
     tips: &TooltipManager,
 ) {
+    // R14-15: Dismiss any open tooltip before rebinding/hiding pool rows or rebuilding Essences.
+    tips.hide_all();
+
     if filter == CraftPoolFilter::Essences {
         pool_rows_box.set_visible(false);
         empty_lbl.set_visible(false);
-        tips.hide_all();
         clear_box(essences_box);
         populate_essences_rows(
             essences_box,
@@ -5935,6 +6268,9 @@ fn update_pool_or_essences_view(
         count_lbl.set_text("0 matching mod groups");
         pool_rows_box.set_visible(false);
         empty_lbl.set_visible(true);
+        for slot in pool_slots.borrow().iter() {
+            slot.hide();
+        }
         return;
     }
 
@@ -5966,6 +6302,7 @@ fn update_pool_or_essences_view(
             pool_rows_box,
             candidate_raw,
             report,
+            pool_index,
             craft_state,
             ui,
             tips,
@@ -5976,7 +6313,7 @@ fn update_pool_or_essences_view(
         let item = &pool_index.all[entry_idx];
         let in_plan =
             existing_plan_keys.contains(&(item.entry.group.to_ascii_lowercase(), item.entry.slot));
-        slots[i].bind(item, in_plan);
+        slots[i].bind(entry_idx, in_plan);
     }
     for slot in slots.iter().skip(shown) {
         slot.hide();
@@ -6122,7 +6459,7 @@ fn populate_essences_rows(
                         let wt_c = st.weights.clone();
                         let econ_c = st.economy.clone();
                         if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                            let matched_action = if etier == EssenceTier::Perfect
+                            let matched_action = if etier.is_rare_only()
                                 && b.item.rarity == ItemRarity::Rare
                             {
                                 let crystallisation =
@@ -6154,7 +6491,7 @@ fn populate_essences_rows(
                                     Ok(res) => {
                                         let msg = format!("✓ {}", res.summary);
                                         st.bench_status = Some((res.summary, false));
-                                        st.bench_pob_delta = None;
+                                        st.cancel_bench_pob_eval();
                                         st.sub_tab = CraftSubTab::VirtualBench;
                                         Ok(msg)
                                     }
@@ -6165,7 +6502,7 @@ fn populate_essences_rows(
                                     Ok(()) => {
                                         st.bench_status =
                                             Some((format!("Simulated {ename}"), false));
-                                        st.bench_pob_delta = None;
+                                        st.cancel_bench_pob_eval();
                                         st.sub_tab = CraftSubTab::VirtualBench;
                                         Ok(format!("✓ Added {ename} mod to Virtual Bench"))
                                     }
@@ -6220,9 +6557,10 @@ fn wallet_valuation_tip_key(val: WalletValuationMode) -> &'static str {
 }
 
 pub(crate) fn budget_preset_matches(active: Option<f64>, preset: Option<f64>) -> bool {
-    match (active, preset) {
+    let norm = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0);
+    match (norm(active), norm(preset)) {
         (None, None) => true,
-        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => (a - b).abs() <= 1.5,
+        (Some(a), Some(b)) => (a - b).abs() <= 1.5,
         _ => false,
     }
 }
@@ -6293,7 +6631,7 @@ pub(crate) fn sort_wallet_stacks(wallet: &WalletState) -> Vec<(String, String, u
 
 #[derive(Clone)]
 struct WalletHeaderHandles {
-    budget_lbl: String,
+    policy_prefix: String,
     cap_sub: glib::WeakRef<Label>,
     stacks_hdr: glib::WeakRef<Label>,
     wallet_tab_btn: Option<glib::WeakRef<Button>>,
@@ -6302,7 +6640,7 @@ struct WalletHeaderHandles {
 impl WalletHeaderHandles {
     fn sync_tracked_count(&self, count: usize) {
         if let Some(cs) = self.cap_sub.upgrade() {
-            cs.set_text(&format!("Cap: {} · {count} tracked stacks", self.budget_lbl));
+            cs.set_text(&format!("{} · {count} tracked stacks", self.policy_prefix));
         }
         if let Some(sh) = self.stacks_hdr.upgrade() {
             sh.set_text(&format!("STASH STACKS ({count})"));
@@ -6310,6 +6648,18 @@ impl WalletHeaderHandles {
         if let Some(tb) = self.wallet_tab_btn.as_ref().and_then(|w| w.upgrade()) {
             tb.set_label(&format!("Wallet ({count})"));
         }
+    }
+}
+
+fn format_wallet_policy_prefix(wallet: &WalletState, div_rate: f64) -> String {
+    if wallet.mode == BudgetMode::SsfOwnedOnly {
+        "Mode: SSF Owned Only".to_string()
+    } else {
+        let budget_lbl = match wallet.budget_ex {
+            Some(b) if b.is_finite() && b > 0.0 => format_price_ex(b, div_rate),
+            _ => "Uncapped".to_string(),
+        };
+        format!("Cap: {budget_lbl}")
     }
 }
 
@@ -6343,7 +6693,7 @@ fn build_wallet_subtab(
     } else {
         100.0
     };
-    let owned_count = wallet.owned.len();
+    let owned_count = wallet.owned.values().filter(|&&q| q > 0).count();
 
     // Extract expected material needs from active solved plan's 10k MC summary (if any)
     let mut plan_needs: HashMap<String, f64> = HashMap::new();
@@ -6365,10 +6715,7 @@ fn build_wallet_subtab(
     let left = GtkBox::new(Orientation::Vertical, 5);
     left.set_size_request(285, -1);
 
-    let budget_lbl = match wallet.budget_ex {
-        Some(b) if b.is_finite() && b > 0.0 => format_price_ex(b, div_rate),
-        _ => "Uncapped".to_string(),
-    };
+    let policy_prefix = format_wallet_policy_prefix(wallet, div_rate);
     let league_lbl = if wallet.league.is_empty() {
         "Standard"
     } else {
@@ -6385,7 +6732,7 @@ fn build_wallet_subtab(
         tips,
     ));
 
-    let cap_sub = Label::new(Some(&format!("Cap: {budget_lbl} · {owned_count} tracked stacks")));
+    let cap_sub = Label::new(Some(&format!("{policy_prefix} · {owned_count} tracked stacks")));
     cap_sub.set_xalign(0.0);
     cap_sub.add_css_class("subtitle");
     left.append(&cap_sub);
@@ -6517,7 +6864,7 @@ fn build_wallet_subtab(
     right.append(&stacks_hdr);
 
     let hdr_handles = WalletHeaderHandles {
-        budget_lbl,
+        policy_prefix,
         cap_sub: cap_sub.downgrade(),
         stacks_hdr: stacks_hdr.downgrade(),
         wallet_tab_btn: wallet_tab_btn_weak,
@@ -7557,5 +7904,280 @@ mod tests {
         assert_eq!(idx.filter_indices(CraftPoolFilter::All, "life").len(), 1);
         assert_eq!(idx.filter_indices(CraftPoolFilter::Desecrated, "chaos").len(), 1);
         assert_eq!(idx.filter_indices(CraftPoolFilter::Prefix, "chaos").len(), 0);
+        // P03-06: CachedPoolIndex pre-sorts Item pool entries for suggest_extra_targets_from_index
+        assert_eq!(idx.item_priority_indices.len(), 1);
+        let extras = suggest_extra_targets_from_index(&idx, &[], 3);
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].group, "IncreasedLife");
+    }
+
+    #[test]
+    fn r14_state_cancellation_pinned_matching_eligibility_bloodmarked_and_wallet_fixes() {
+        // R14-02 & R14-14: cancel_bench_pob_eval bumps generation, clears loading/delta/slot,
+        // and sync_bench_slot clears stale diff on slot switch.
+        let mut st = CraftUiState::default();
+        st.bench_omens.whittling = true;
+        st.bench_pob_slot = Some("Ring 1".to_string());
+        let g1 = st.begin_bench_pob_eval();
+        assert!(st.bench_pob_loading);
+        st.cancel_bench_pob_eval();
+        assert!(!st.bench_pob_loading);
+        assert!(st.bench_pob_slot.is_none());
+        assert!(!st.apply_bench_pob_delta(g1, 10.0, 5.0, 100.0, "stale".into()));
+
+        st.bench_pob_slot = Some("Ring 1".to_string());
+        let g2 = st.begin_bench_pob_eval();
+        assert!(st.apply_bench_pob_delta(g2, 8.0, 2.0, 50.0, "ok".into()));
+        assert!(st.bench_pob_delta.is_some());
+        st.sync_bench_slot("Ring 1");
+        assert!(st.bench_pob_delta.is_some());
+        st.sync_bench_slot("Ring 2");
+        assert!(st.bench_pob_delta.is_none());
+        assert!(st.bench_pob_slot.is_none());
+
+        // R14-14: reset_pool_search resets bench_omens
+        st.bench_omens.whittling = true;
+        st.bench_omens.greater_ex = true;
+        st.reset_pool_search();
+        assert_eq!(st.bench_omens, VirtualBenchOmens::default());
+
+        // R14-03: plan target mutations bump plan_generation and clear plan_loading
+        let mut rep = mk_report(
+            vec![mk_mod(0, AffixSlot::Prefix, "+90 to maximum Life", Some(44), false)],
+            Vec::new(),
+        );
+        rep.bloodmarked_pool.push(mk_pool_entry(
+            "BloodSkill1",
+            ModPoolKind::Bloodmarked,
+            AffixSlot::Suffix,
+            "BloodOffering",
+            "Grants Skill: Level 18 Blood Offering",
+            78,
+            1,
+            1,
+            &["blood"],
+            false,
+        ));
+        // R14-19: resolve_target_min_ilvl chains report.bloodmarked_pool
+        assert_eq!(
+            resolve_target_min_ilvl(&rep, "BloodOffering", AffixSlot::Suffix, 1),
+            78
+        );
+
+        let pg1 = st.begin_plan_solve();
+        assert!(st.plan_loading);
+        let spec = CraftTargetSpec {
+            group: "IncreasedLife".into(),
+            label: "Max Life".into(),
+            affix_type: AffixSlot::Prefix,
+            min_tier: 2,
+            min_ilvl: 50,
+            essence_mod_id: None,
+            trade_hashes: Vec::new(),
+            min_roll_floor: None,
+        };
+        assert_eq!(st.add_plan_target(spec), Ok(true));
+        assert!(!st.plan_loading);
+        assert_ne!(st.plan_generation, pg1);
+        assert!(!st.apply_plan_ready("item_a".into(), pg1, mk_dummy_plan(100.0)));
+
+        let pg2 = st.begin_plan_solve();
+        st.cycle_plan_target_tier(0, &rep);
+        assert!(!st.plan_loading);
+        assert_ne!(st.plan_generation, pg2);
+
+        let pg3 = st.begin_plan_solve();
+        st.remove_plan_target(0);
+        assert!(!st.plan_loading);
+        assert_ne!(st.plan_generation, pg3);
+
+        // R14-10: Corrupted Rare is NOT tagged as Whittling target & hides Pre-Vaal guard
+        let mut corr_rep = rep.clone();
+        corr_rep.craftable = false;
+        corr_rep.item.corrupted = true;
+        let corr_ranked = rank_mod_risks(&corr_rep);
+        assert!(!corr_ranked[0].is_whittle_target);
+        assert!(!item_can_be_locked(&corr_rep.item));
+        assert!(!compact_pre_vaal_should_show(&corr_rep.item));
+
+        // Magic 2-mod item with 0 open slots must NOT trigger Compact Pre-Vaal guard
+        let mut magic_item = rep.item.clone();
+        magic_item.rarity = ItemRarity::Magic;
+        magic_item.open_prefixes = 0;
+        magic_item.open_suffixes = 0;
+        assert!(!compact_pre_vaal_should_show(&magic_item));
+
+        // R14-11: bench_orb_is_ineligible & format_bench_live_footer
+        assert!(bench_orb_is_ineligible(BenchOrbButton::Exalt, &corr_rep.item));
+        assert!(bench_orb_is_ineligible(BenchOrbButton::Annul, &corr_rep.item));
+        assert!(!bench_orb_is_ineligible(BenchOrbButton::Annul, &magic_item));
+        assert!(bench_orb_is_ineligible(BenchOrbButton::Chaos, &magic_item));
+
+        let mut jewel = rep.item.clone();
+        jewel.item_type = "Jewel".to_string();
+        assert!(bench_orb_is_ineligible(BenchOrbButton::AbyssalBone, &jewel));
+        let mut desec_boots = rep.item.clone();
+        desec_boots.explicit_mods[0].is_desecrated = true;
+        assert!(bench_orb_is_ineligible(BenchOrbButton::AbyssalBone, &desec_boots));
+        assert!(!bench_orb_is_ineligible(BenchOrbButton::AbyssalBone, &rep.item));
+
+        let mut frac_boots = rep.item.clone();
+        frac_boots.explicit_mods[0].is_fractured = true;
+        let frac_foot = format_bench_live_footer(&frac_boots, &frac_boots.whittling_target());
+        assert!(frac_foot.contains("Already fractured"), "{frac_foot}");
+        let magic_foot = format_bench_live_footer(&magic_item, &magic_item.whittling_target());
+        assert!(magic_foot.contains("Live Whittle: Needs Rare"), "{magic_foot}");
+        assert!(magic_foot.contains("Fracture: Needs Rare"), "{magic_foot}");
+
+        // R14-12: 2× Exalt omen toggle never hijacks plain Exalt into GreaterExalt
+        let mut omens = VirtualBenchOmens {
+            greater_ex: true,
+            ..Default::default()
+        };
+        let (act, lbl, det) = resolve_bench_orb_action(BenchOrbButton::Exalt, omens, &rep.item);
+        assert_eq!(act, CraftPlanAction::Exalt);
+        assert_eq!(lbl, "Exalt");
+        assert!(det.contains("Omen of Greater Exaltation"));
+        omens.sinistral = true;
+        let (act_s, _, _) = resolve_bench_orb_action(BenchOrbButton::Exalt, omens, &rep.item);
+        assert_eq!(act_s, CraftPlanAction::ExaltSinistral);
+
+        // R14-13: PinnedCraftPlan::matches_item shared across target seeding & compact tracker
+        let pinned = PinnedCraftPlan {
+            base_name: rep.item.base_name.clone(),
+            item_type: rep.item.item_type.clone(),
+            item_raw: "rare_orig".into(),
+            item_state: rep.item.clone(),
+            targets: vec![CraftTargetSpec {
+                group: "MovementVelocity".into(),
+                label: "Move Speed".into(),
+                affix_type: AffixSlot::Prefix,
+                min_tier: 1,
+                min_ilvl: 82,
+                essence_mod_id: None,
+                trade_hashes: Vec::new(),
+                min_roll_floor: None,
+            }],
+            plan: Rc::new(mk_dummy_plan(50.0)),
+            last_diff: None,
+        };
+        let mut uniq_same_base = rep.clone();
+        uniq_same_base.item.rarity = ItemRarity::Unique;
+        assert!(!pinned.matches_item(&uniq_same_base.item));
+        assert!(pinned.matches_item(&rep.item));
+        st.last_pinned_plan = Some(pinned);
+        st.targets_seeded_for_raw = None;
+        st.ensure_targets_seeded("uniq_raw", &uniq_same_base);
+        assert!(st.selected_targets.is_empty());
+
+        // R14-21: SSF cap_sub wording, budget_preset_matches <= 0/non-finite, and qty > 0 count
+        let mut w = WalletState::new("Standard");
+        w.mode = BudgetMode::SsfOwnedOnly;
+        w.budget_ex = Some(200.0);
+        assert_eq!(format_wallet_policy_prefix(&w, 100.0), "Mode: SSF Owned Only");
+        w.mode = BudgetMode::TradeLiquid;
+        assert!(format_wallet_policy_prefix(&w, 100.0).starts_with("Cap: "));
+        assert!(budget_preset_matches(Some(0.0), None));
+        assert!(budget_preset_matches(Some(-5.0), None));
+        assert!(budget_preset_matches(Some(f64::NAN), None));
+        assert!(budget_preset_matches(None, Some(0.0)));
+    }
+
+    #[test]
+    fn eval07_wallet_dirty_solve_mode_cancel_and_jewel_flask_charm_pools() {
+        // #1: wallet_dirty clears on start_background_refresh and invalidate_report
+        let mut st = CraftUiState {
+            wallet_dirty: true,
+            ..Default::default()
+        };
+        let _ = st.start_background_refresh("item_raw", "Ring 1");
+        assert!(!st.wallet_dirty);
+        st.wallet_dirty = true;
+        st.invalidate_report();
+        assert!(!st.wallet_dirty);
+
+        // #5: set_solve_mode while plan_loading cancels in-flight solve and bumps generation
+        st.solve_mode = SolveMode::MinExpectedCost;
+        let g1 = st.begin_plan_solve();
+        assert!(st.plan_loading);
+        assert_eq!(st.set_solve_mode(SolveMode::MinExpectedCost), (false, false));
+        assert!(st.plan_loading);
+        assert_eq!(st.set_solve_mode(SolveMode::SsfOwnedOnly), (true, true));
+        assert!(!st.plan_loading);
+        assert_ne!(st.plan_generation, g1);
+        assert!(!st.apply_plan_ready("item_a".into(), g1, mk_dummy_plan(50.0)));
+        assert_eq!(st.set_solve_mode(SolveMode::MaxBudgetSurvival), (true, false));
+
+        // #6: Jewel / Flask / Charm pools populate CachedPoolIndex & seed_default_targets
+        for (kind, item_type, stat_pre, stat_suf) in [
+            (
+                ModPoolKind::Jewel,
+                "Jewel",
+                "10% increased Maximum Energy Shield",
+                "+12% to Critical Damage Bonus",
+            ),
+            (
+                ModPoolKind::Flask,
+                "Flask",
+                "30% increased Amount Recovered",
+                "Removes Bleeding on use",
+            ),
+            (
+                ModPoolKind::Charm,
+                "Charm",
+                "20% increased Duration",
+                "15% reduced Charges per use",
+            ),
+        ] {
+            let mut rep = mk_report(Vec::new(), Vec::new());
+            rep.item.item_type = item_type.to_string();
+            rep.prefix_pool.push(mk_pool_entry(
+                "P1",
+                kind,
+                AffixSlot::Prefix,
+                "PreGrp",
+                stat_pre,
+                50,
+                1,
+                2,
+                &["tag"],
+                false,
+            ));
+            rep.suffix_pool.push(mk_pool_entry(
+                "S1",
+                kind,
+                AffixSlot::Suffix,
+                "SufGrp",
+                stat_suf,
+                50,
+                1,
+                2,
+                &["tag"],
+                false,
+            ));
+            let rep_rc = Rc::new(rep);
+            let idx = CachedPoolIndex::build(&rep_rc);
+            assert_eq!(idx.item_priority_indices.len(), 2, "{item_type}");
+            let extras = suggest_extra_targets_from_index(&idx, &[], 3);
+            assert_eq!(extras.len(), 2, "{item_type}");
+            let seeded = seed_default_targets(&rep_rc);
+            assert_eq!(seeded.len(), 2, "{item_type}");
+        }
+
+        // #6: Flask and Charm dim Alchemy (Normal) and Regal (Magic) while keeping Transmute/Augment
+        let base_rep = mk_report(Vec::new(), Vec::new());
+        for kind in ["Flask", "Charm"] {
+            let mut norm = base_rep.item.clone();
+            norm.item_type = kind.to_string();
+            norm.rarity = ItemRarity::Normal;
+            assert!(!bench_orb_is_ineligible(BenchOrbButton::Transmute, &norm));
+            assert!(bench_orb_is_ineligible(BenchOrbButton::Alchemy, &norm));
+
+            let mut magic = norm.clone();
+            magic.rarity = ItemRarity::Magic;
+            magic.open_prefixes = 1;
+            assert!(!bench_orb_is_ineligible(BenchOrbButton::Augment, &magic));
+            assert!(bench_orb_is_ineligible(BenchOrbButton::Regal, &magic));
+        }
     }
 }

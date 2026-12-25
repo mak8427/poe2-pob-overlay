@@ -51,8 +51,8 @@ pub enum RelicShape {
     Vase,     // 1x4
     Seal,     // 2x1
     Coffer,   // 2x2
-    Tapestry, // 2x3
-    Incense,  // 3x1
+    Tapestry, // 3x1
+    Incense,  // 4x1
     Unknown,
 }
 
@@ -64,8 +64,8 @@ impl RelicShape {
             RelicShape::Vase => "1×4",
             RelicShape::Seal => "2×1",
             RelicShape::Coffer => "2×2",
-            RelicShape::Tapestry => "2×3",
-            RelicShape::Incense => "3×1",
+            RelicShape::Tapestry => "3×1",
+            RelicShape::Incense => "4×1",
             RelicShape::Unknown => "?",
         }
     }
@@ -102,7 +102,7 @@ pub struct TabletRelicReport {
     pub corrupted: bool,
     /// `"S"` | `"A"` | `"B"` | `"C"`
     pub tier: String,
-    /// `"KEEP / JUICE"` | `"SELLABLE"` | `"SOLID"` | `"REFORGE 3:1"`
+    /// `"KEEP / JUICE"` | `"SELLABLE"` | `"SOLID"` | `"CRAFT"` | `"REFORGE 3:1"`
     pub verdict: String,
     /// Normalized endgame quality score (`0..=100`).
     pub juice_score: u8,
@@ -237,9 +237,32 @@ pub fn evaluate_tablet_or_relic(
         }
 
         let mut sec_added_explicit = false;
+        let mut paren_depth: i32 = 0;
         for raw_line in raw_sec.lines() {
             let l = raw_line.trim();
             if l.is_empty() || l.starts_with("{ ") {
+                continue;
+            }
+            if paren_depth > 0 {
+                for b in l.bytes() {
+                    if b == b'(' {
+                        paren_depth += 1;
+                    } else if b == b')' {
+                        paren_depth = (paren_depth - 1).max(0);
+                    }
+                }
+                continue;
+            }
+            if l.starts_with('(') {
+                let mut depth = 0i32;
+                for b in l.bytes() {
+                    if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth = (depth - 1).max(0);
+                    }
+                }
+                paren_depth = depth;
                 continue;
             }
             if l == header.name || l == header.base {
@@ -280,8 +303,12 @@ pub fn evaluate_tablet_or_relic(
                 continue;
             }
 
+            let allow_untagged_reach = !seen_explicit_section
+                && !sec_added_explicit
+                && (clean.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    || starts_with_ascii_ci(clean, "affects "));
             if kind == TabletRelicKind::PrecursorTablet
-                && is_implicit
+                && (is_implicit || allow_untagged_reach)
                 && maps_in_range.is_none()
                 && let Some(n) = parse_maps_in_range_line(clean)
             {
@@ -344,6 +371,45 @@ pub fn evaluate_tablet_or_relic(
             synergies: Vec::new(),
             plain_summary: "Unidentified — identify this before running or 3:1 reforging."
                 .to_string(),
+            mods: Vec::new(),
+            economy_price_ex,
+        });
+    }
+
+    if header.rarity.eq_ignore_ascii_case("normal") && !corrupted && explicit_lines.is_empty() {
+        let plain_summary = match kind {
+            TabletRelicKind::PrecursorTablet => {
+                let reach = maps_in_range
+                    .map(|n| format!(" ({n} maps)"))
+                    .unwrap_or_default();
+                format!(
+                    "Uncrafted Normal {} Tablet{reach} — Orb of Transmutation + Augmentation before running or 3:1 reforging.",
+                    mechanic.label()
+                )
+            }
+            TabletRelicKind::SekhemaRelic => {
+                let fp = relic_shape.map(RelicShape::footprint).unwrap_or("?");
+                format!(
+                    "Uncrafted Normal {fp} Sekhema Relic — Orb of Transmutation + Augmentation to roll Honour Resistance or Merchant mods before 3:1 reforging."
+                )
+            }
+        };
+        return Some(TabletRelicReport {
+            kind,
+            name: display_name(&header.name, &header.base),
+            base: header.base,
+            rarity: header.rarity,
+            mechanic,
+            relic_shape,
+            maps_in_range,
+            item_level,
+            unidentified: false,
+            corrupted: false,
+            tier: "B".to_string(),
+            verdict: "CRAFT".to_string(),
+            juice_score: 50,
+            synergies: Vec::new(),
+            plain_summary,
             mods: Vec::new(),
             economy_price_ex,
         });
@@ -484,11 +550,37 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             tier: "C".to_string(),
             rolled_value: val,
             points: 0,
-            note: "Adds annoying ground hazards across Tower range.".to_string(),
+            note: "Adds annoying ground hazards across Tower range (-12 score penalty).".to_string(),
         };
     }
 
-    // S-tier: Item Quantity
+    // S-tier: Additional mechanic encounters / high-value mechanic reward rolls
+    // Checked BEFORE global `quantity of items` / `rarity of items` so Map Boss or Runic
+    // Monster drop rolls don't masquerade as global map-wide Item Quantity.
+    if (m.contains("map boss") && (m.contains("drop") || m.contains("quantity") || m.contains("rarity")))
+        || m.contains("runic monster")
+        || (m.contains("additional breach")
+            || (m.contains("breach") && (m.contains("splinter") || m.contains("monster density") || m.contains("hands"))))
+        || (m.contains("additional ritual")
+            || (m.contains("ritual") && (m.contains("defer") || m.contains("omen") || m.contains("reroll"))))
+        || (m.contains("additional delirium")
+            || (m.contains("delirium") && (m.contains("splinter") || m.contains("reward"))))
+        || (m.contains("expedition")
+            && (m.contains("logbook") || m.contains("runic") || m.contains("explosive")))
+    {
+        let roll = val.unwrap_or(10.0);
+        let pts = (32.0 + (roll * 0.4).min(10.0)).round() as u8;
+        return TabletRelicModScore {
+            text: line.to_string(),
+            tag: "Mechanic Juice".to_string(),
+            tier: "S".to_string(),
+            rolled_value: val,
+            points: pts,
+            note: "Premium mechanic reward modifier for dedicated Tower stacking.".to_string(),
+        };
+    }
+
+    // S-tier: Global Item Quantity
     if m.contains("quantity of items") {
         let roll = val.unwrap_or(5.0);
         let pts = (34.0 + (roll * 1.8).min(14.0)).round() as u8;
@@ -500,29 +592,6 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             points: pts,
             note: "Top Tower multiplier — directly scales raw currency and splinter drops."
                 .to_string(),
-        };
-    }
-
-    // S-tier: Additional mechanic encounters / high-value mechanic reward rolls
-    if (m.contains("additional breach")
-        || (m.contains("breach") && (m.contains("splinter") || m.contains("monster density") || m.contains("hands"))))
-        || (m.contains("additional ritual")
-            || (m.contains("ritual") && (m.contains("defer") || m.contains("omen") || m.contains("reroll"))))
-        || (m.contains("additional delirium")
-            || (m.contains("delirium") && (m.contains("splinter") || m.contains("reward"))))
-        || (m.contains("expedition")
-            && (m.contains("logbook") || m.contains("runic") || m.contains("explosive")))
-        || (m.contains("map boss") && (m.contains("drop") || m.contains("quantity") || m.contains("rarity")))
-    {
-        let roll = val.unwrap_or(10.0);
-        let pts = (32.0 + (roll * 0.4).min(10.0)).round() as u8;
-        return TabletRelicModScore {
-            text: line.to_string(),
-            tag: "Mechanic Juice".to_string(),
-            tier: "S".to_string(),
-            rolled_value: val,
-            points: pts,
-            note: "Premium mechanic reward modifier for dedicated Tower stacking.".to_string(),
         };
     }
 
@@ -674,6 +743,13 @@ fn finalize_tablet_score(
         }
     }
 
+    let hazard_count = mods.iter().filter(|m| m.tag == "Hazard Ground").count();
+    if hazard_count > 0 {
+        let penalty = 12.0 * (hazard_count as f64);
+        score -= penalty;
+        synergies.push(format!("Hazard Ground (-{})", penalty.round() as i32));
+    }
+
     let is_chase_unique = is_unique
         && (CHASE_UNIQUE_NAMES.iter().any(|&u| contains_ascii_ci(name, u))
             || economy_price_ex.is_some_and(|ex| ex >= 50.0));
@@ -727,14 +803,34 @@ fn detect_relic_shape(name: &str, base: &str) -> RelicShape {
     RelicShape::Unknown
 }
 
+fn is_downside_relic_mod(m: &str) -> bool {
+    let trimmed = m.trim_start();
+    trimmed.starts_with('-')
+        || trimmed.contains("reduced")
+        || trimmed.contains("less")
+        || trimmed.ends_with(" is 1")
+        || trimmed.contains(" is 1 ")
+}
+
 fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
     let stripped = strip_numeric_ranges(line);
     lowercase_into(&stripped, low_buf);
     let m = low_buf.as_str();
     let val = parse_first_positive_f64(&stripped);
+    let downside = is_downside_relic_mod(m);
 
     // S-tier: Honour Resistance (mandatory 75% cap)
     if m.contains("honour resistance") {
+        if downside {
+            return TabletRelicModScore {
+                text: line.to_string(),
+                tag: "Downside".to_string(),
+                tier: "C".to_string(),
+                rolled_value: val,
+                points: 0,
+                note: "Negative or challenge Honour Resistance modifier.".to_string(),
+            };
+        }
         let roll = val.unwrap_or(25.0);
         let pts = (32.0 + (roll * 0.35).min(14.0)).round() as u8;
         return TabletRelicModScore {
@@ -792,6 +888,16 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
 
     // A-tier: Maximum Honour
     if m.contains("maximum honour") {
+        if downside {
+            return TabletRelicModScore {
+                text: line.to_string(),
+                tag: "Downside".to_string(),
+                tier: "C".to_string(),
+                rolled_value: val,
+                points: 0,
+                note: "Negative or challenge Maximum Honour modifier.".to_string(),
+            };
+        }
         let roll = val.unwrap_or(20.0);
         let pts = (24.0 + (roll * 0.3).min(10.0)).round() as u8;
         return TabletRelicModScore {
@@ -806,6 +912,16 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
 
     // A-tier: Movement Speed
     if m.contains("movement speed") {
+        if downside {
+            return TabletRelicModScore {
+                text: line.to_string(),
+                tag: "Downside".to_string(),
+                tier: "C".to_string(),
+                rolled_value: val,
+                points: 0,
+                note: "Negative or challenge Movement Speed modifier.".to_string(),
+            };
+        }
         let roll = val.unwrap_or(7.0);
         let pts = (25.0 + (roll * 1.1).min(10.0)).round() as u8;
         return TabletRelicModScore {
@@ -851,7 +967,11 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             note: "Funds Merchant Boon purchases across the Trial.".to_string(),
         };
     }
-    if m.contains("increased defences") || m.contains("increased armour") || m.contains("energy shield") {
+    if !downside
+        && (m.contains("increased defences")
+            || m.contains("increased armour")
+            || m.contains("energy shield"))
+    {
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Defences".to_string(),
@@ -862,6 +982,16 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         };
     }
     if m.contains("honour restored") {
+        if downside {
+            return TabletRelicModScore {
+                text: line.to_string(),
+                tag: "Downside".to_string(),
+                tier: "C".to_string(),
+                rolled_value: val,
+                points: 0,
+                note: "Negative or reduced Honour Restored modifier.".to_string(),
+            };
+        }
         return TabletRelicModScore {
             text: line.to_string(),
             tag: "Honour Restored".to_string(),
@@ -997,6 +1127,10 @@ fn is_non_mod_metadata_line(l: &str) -> bool {
         || starts_with_ascii_ci(l, "item level:")
         || starts_with_ascii_ci(l, "quality:")
         || starts_with_ascii_ci(l, "note:")
+        || starts_with_ascii_ci(l, "limited to:")
+        || starts_with_ascii_ci(l, "cannot be traded")
+        || l.eq_ignore_ascii_case("split")
+        || l.eq_ignore_ascii_case("sanctified")
         || starts_with_ascii_ci(l, "can be used in")
         || starts_with_ascii_ci(l, "place this item")
         || starts_with_ascii_ci(l, "place in a")
@@ -1122,6 +1256,8 @@ fn parse_maps_in_range_line(line: &str) -> Option<u32> {
     }
     if contains_ascii_ci(line, "maps in range")
         || contains_ascii_ci(line, "map in range")
+        || contains_ascii_ci(line, "uses remaining")
+        || contains_ascii_ci(line, "use remaining")
         || (starts_with_ascii_ci(line, "affects ") && contains_ascii_ci(line, "map"))
     {
         let n = parse_first_positive_f64(line)?.round() as u32;
@@ -1461,5 +1597,136 @@ Breach Precursor Tablet
             r8.synergies,
             vec!["Combo: Quantity + Pack Size".to_string(), "High Tower reach".to_string()]
         );
+    }
+
+    #[test]
+    fn normal_uncrafted_uses_remaining_shapes_boss_runic_hazard_and_relic_downsides() {
+        // R11-05: Normal uncrafted Tablet & Relic receive CRAFT verdict instead of REFORGE 3:1
+        let white_tab = "\
+Item Class: Tablet
+Rarity: Normal
+Breach Precursor Tablet
+--------
+Item Level: 81
+--------
+10 uses remaining (implicit)";
+        let wt_rep = evaluate_tablet_or_relic(white_tab, None).unwrap();
+        assert_eq!(wt_rep.verdict, "CRAFT");
+        assert_eq!(wt_rep.tier, "B");
+        assert_eq!(wt_rep.maps_in_range, Some(10));
+
+        let white_relic = "Item Class: Relics\nRarity: Normal\nUrn Relic\n--------\nItem Level: 80";
+        let wr_rep = evaluate_tablet_or_relic(white_relic, None).unwrap();
+        assert_eq!(wr_rep.verdict, "CRAFT");
+        assert_eq!(wr_rep.tier, "B");
+
+        // Corrupted Normal 0-mod cannot be crafted -> falls through to REFORGE 3:1
+        let brick_white =
+            "Item Class: Tablet\nRarity: Normal\nPrecursor Tablet\n--------\nCorrupted";
+        let bw_rep = evaluate_tablet_or_relic(brick_white, None).unwrap();
+        assert_eq!(bw_rep.verdict, "REFORGE 3:1");
+
+        // R11-06: PoE 2 0.3.1+ singular "1 use remaining" and untagged "X Maps in Range..."
+        let untagged_tab = "\
+Item Class: Tablet
+Rarity: Magic
+Delirium Precursor Tablet
+--------
+Item Level: 80
+--------
+9 Maps in Range contain a Delirium Mirror
+--------
+7% increased Quantity of Items found in your Maps";
+        let ut_rep = evaluate_tablet_or_relic(untagged_tab, None).unwrap();
+        assert_eq!(ut_rep.maps_in_range, Some(9));
+        assert_eq!(ut_rep.mods.len(), 1);
+        assert_eq!(ut_rep.mods[0].tag, "Item Quantity");
+
+        let one_use_tab = "\
+Item Class: Tablet
+Rarity: Magic
+Breach Precursor Tablet
+--------
+1 use remaining (implicit)
+--------
+7% increased Quantity of Items found in your Maps";
+        assert_eq!(
+            evaluate_tablet_or_relic(one_use_tab, None)
+                .unwrap()
+                .maps_in_range,
+            Some(1)
+        );
+
+        // R11-07: Tapestry is 3×1 and Incense is 4×1
+        assert_eq!(RelicShape::Tapestry.footprint(), "3×1");
+        assert_eq!(RelicShape::Incense.footprint(), "4×1");
+
+        // R11-08: Map Boss Quant checked before global Quant; Runic Monster without "expedition"; Hazard Ground -12
+        let boss_runic_haz = "\
+Item Class: Tablet
+Rarity: Magic
+Overseer Precursor Tablet
+--------
+20% increased Quantity of Items dropped by Map Bosses
+25% increased number of Runic Monster Markers in your Maps";
+        let br_rep = evaluate_tablet_or_relic(boss_runic_haz, None).unwrap();
+        assert!(br_rep.mods.iter().all(|m| m.tag == "Mechanic Juice"));
+        assert!(!br_rep.mods.iter().any(|m| m.tag == "Item Quantity"));
+
+        let clean_q = "\
+Item Class: Tablet
+Rarity: Magic
+Precursor Tablet
+--------
+7% increased Quantity of Items found in your Maps";
+        let hazard_q = "\
+Item Class: Tablet
+Rarity: Magic
+Precursor Tablet
+--------
+7% increased Quantity of Items found in your Maps
+Maps in Range have patches of Burning Ground";
+        let cq = evaluate_tablet_or_relic(clean_q, None).unwrap();
+        let hq = evaluate_tablet_or_relic(hazard_q, None).unwrap();
+        assert_eq!(cq.juice_score - hq.juice_score, 12);
+        assert!(hq.synergies.iter().any(|s| s.contains("Hazard Ground")));
+
+        // R11-09: Downside relic mods, metadata lines, and multi-line reminder blocks
+        let last_flame_full = "\
+Item Class: Relics
+Rarity: Unique
+The Last Flame
+Incense Relic
+--------
+Limited to: 1
+Cannot be traded or modified
+Split
+Sanctified
+--------
+Maximum Honour is 1
+(Honour Resistance reduces Honour lost
+when taking Damage in the Trial)
+-20% to Honour Resistance
+10% reduced Movement Speed
+15% less Honour Restored
+The Boss drops Temporalis";
+        let lf = evaluate_tablet_or_relic(last_flame_full, None).unwrap();
+        assert_eq!(lf.tier, "S");
+        assert_eq!(lf.verdict, "KEEP / JUICE");
+        assert_eq!(lf.mods.len(), 5, "metadata & multi-line reminder must be filtered: {:?}", lf.mods);
+        for text_needle in [
+            "Maximum Honour is 1",
+            "-20% to Honour Resistance",
+            "10% reduced Movement Speed",
+            "15% less Honour Restored",
+        ] {
+            let m = lf
+                .mods
+                .iter()
+                .find(|m| m.text == text_needle)
+                .expect("expected downside mod present");
+            assert_eq!(m.tier, "C", "downside mod {text_needle} must be C-tier");
+            assert_eq!(m.points, 0, "downside mod {text_needle} must score 0 pts");
+        }
     }
 }

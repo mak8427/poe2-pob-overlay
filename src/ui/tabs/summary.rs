@@ -37,7 +37,7 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
     } else {
         ("DPS", d.dps_pct, d.old_dps, d.new_dps)
     };
-    let disabled = d.old_dps > 0.0 && d.new_dps == 0.0;
+    let disabled = old_v > 0.0 && new_v <= 0.0;
     let dps_tone = if disabled {
         "neg"
     } else if dps_pct > 0.5 {
@@ -129,7 +129,7 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
         (
             "SPIRIT ⚠",
             fmt_diff(d.spirit, "", None),
-            format!("free {:.0}", clean_zero(d.new_spirit_unreserved, 0.05)),
+            format!("free {:.0}", clean_zero(d.new_spirit_unreserved, 0.5)),
             "neg",
         )
     } else if drops_cap {
@@ -407,25 +407,41 @@ pub(crate) fn build_summary_body(
         sp.set_hexpand(true);
         arow.append(&sp);
 
-        let meta_txt = if !tr.weakest_vector.is_empty() {
-            format!("{} · {}", tr.archetype, tr.weakest_vector)
+        let wv = tr.weakest_vector.trim();
+        let arch = tr.archetype.trim();
+        let meta_txt = if !wv.is_empty() && !arch.is_empty() {
+            format!("{arch} · {wv}")
+        } else if !arch.is_empty() {
+            arch.to_string()
         } else {
-            tr.archetype.clone()
+            wv.to_string()
         };
         if !meta_txt.is_empty() {
             let ml = Label::new(Some(&meta_txt));
             ml.add_css_class("axis-meta");
             ml.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             ml.set_max_width_chars(30);
+            let tip_body = if wv.is_empty() {
+                format!(
+                    "Evaluating as a **{arch}** build (this slot carries {:.0}% weight).",
+                    tr.slot_leverage_pct
+                )
+            } else {
+                format!(
+                    "Evaluating as a **{arch}** build (this slot carries {:.0}% weight). Your current [[weakest_vector]] is **{wv}**.",
+                    tr.slot_leverage_pct
+                )
+            };
             tips.attach(
                 &ml,
                 RichTooltip::new(
-                    "Build Profile & Weakest Vector",
+                    if wv.is_empty() {
+                        "Build Profile"
+                    } else {
+                        "Build Profile & Weakest Vector"
+                    },
                     "defense",
-                    format!(
-                        "Evaluating as a **{}** build (this slot carries {:.0}% weight). Your current [[weakest_vector]] is **{}**.",
-                        tr.archetype, tr.slot_leverage_pct, tr.weakest_vector
-                    ),
+                    tip_body,
                 )
                 .keywords(&["weakest_vector", "max_hit", "verdict_tiers"]),
             );
@@ -689,7 +705,7 @@ pub(crate) fn build_summary_body(
 
     // 4b. Cross-Build Meta Demand Strip (highlights combo-enablers & multi-build buyers)
     if let Some(demand) = item_demand.filter(|d| should_show_meta_demand(d)) {
-        build_meta_demand_strip(body, demand, eval.decision.as_str(), tips);
+        build_meta_demand_strip(body, demand, sell_decision.unwrap_or(""), tips);
     }
 
     // 5. Guide fit (single line)

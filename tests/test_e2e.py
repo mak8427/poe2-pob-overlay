@@ -15,7 +15,62 @@ SOCK = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/poe2-pob-overlay-{os.getuid()}",
     "pob-overlay.sock",
 )
-TRADE_PORT = int(os.environ.get("POE2_OVERLAY_HTTP_PORT", "47621"))
+
+
+def resolve_trade_port() -> int:
+    env_port = (os.environ.get("POE2_OVERLAY_HTTP_PORT") or "").strip()
+    if env_port:
+        try:
+            port = int(env_port)
+            if 1 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+
+    cfg_env = (os.environ.get("POE2_OVERLAY_CONFIG") or "").strip()
+    if cfg_env:
+        cfg_path = os.path.expanduser(cfg_env)
+    else:
+        xdg_cfg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+        cfg_root = os.path.expanduser(xdg_cfg) if xdg_cfg else os.path.expanduser("~/.config")
+        cfg_path = os.path.join(cfg_root, "poe2-pob-overlay", "config.toml")
+
+    if os.path.isfile(cfg_path):
+        try:
+            import tomllib  # Python 3.11+
+
+            with open(cfg_path, "rb") as f:
+                data = tomllib.load(f)
+            trade = data.get("trade")
+            if isinstance(trade, dict) and trade.get("port") is not None:
+                port = int(trade["port"])
+                if 1 <= port <= 65535:
+                    return port
+        except ImportError:
+            in_trade = False
+            try:
+                with open(cfg_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw in f:
+                        line = raw.split("#", 1)[0].strip()
+                        if not line:
+                            continue
+                        if line.startswith("[") and line.endswith("]"):
+                            in_trade = line[1:-1].strip() == "trade"
+                            continue
+                        if in_trade and line.startswith("port"):
+                            k, sep, v = line.partition("=")
+                            if sep and k.strip() == "port":
+                                port = int(v.strip())
+                                if 1 <= port <= 65535:
+                                    return port
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return 47621
+
+
+TRADE_PORT = resolve_trade_port()
 TRADE_BASE = f"http://127.0.0.1:{TRADE_PORT}"
 
 
@@ -239,12 +294,19 @@ def expected_unusable_from_eval(res: dict, best: dict) -> tuple[bool, bool, bool
         fv = float(v or 0.0)
         return int(fv) if fv > 0.0 else 0
 
-    fails_reqs = (
-        (char_level > 0 and req_level > char_level)
-        or (req_str > 0 and _trunc_nonneg(d.get("new_str")) < req_str)
+    base_stats = res.get("base_stats") or {}
+    slot_base_stats = best.get("slot_base_stats") or {}
+    new_stats = best.get("new_stats") or {}
+    eff_stats = new_stats if new_stats else (slot_base_stats or base_stats)
+    ignore_attr_reqs = float(eff_stats.get("IgnoreAttributeRequirements", 0.0) or 0.0) > 0.5
+
+    fails_level = char_level > 0 and req_level > char_level
+    fails_attrs = (not ignore_attr_reqs) and (
+        (req_str > 0 and _trunc_nonneg(d.get("new_str")) < req_str)
         or (req_dex > 0 and _trunc_nonneg(d.get("new_dex")) < req_dex)
         or (req_int > 0 and _trunc_nonneg(d.get("new_int")) < req_int)
     )
+    fails_reqs = fails_level or fails_attrs
     return (disables_main or fails_reqs), disables_main, fails_reqs
 
 

@@ -286,27 +286,42 @@ pub fn filter_mods_with_floor_and_retention<'a>(
     ilvl: u8,
     floor: Option<u8>,
 ) -> Vec<&'a CraftMod> {
-    let mut by_group: HashMap<(&str, AffixSlot), Vec<&'a CraftMod>> = HashMap::new();
+    let mut out = Vec::with_capacity(eligible_for_tags.len());
+    let Some(min_lvl) = floor else {
+        for &m in eligible_for_tags {
+            if m.level <= ilvl {
+                out.push(m);
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        return out;
+    };
+
+    // Pass 1: record the highest rollable level per (pool, group, slot) with zero per-group Vecs.
+    let mut max_level_per_group: HashMap<(ModPoolKind, &str, AffixSlot), u8> =
+        HashMap::with_capacity(64);
     for &m in eligible_for_tags {
         if m.level <= ilvl {
-            by_group.entry((m.group.as_str(), m.slot())).or_default().push(m);
+            let key = (m.pool, m.group.as_str(), m.slot());
+            max_level_per_group
+                .entry(key)
+                .and_modify(|cur| {
+                    if m.level > *cur {
+                        *cur = m.level;
+                    }
+                })
+                .or_insert(m.level);
         }
     }
 
-    let mut out = Vec::new();
-    for mut tiers in by_group.into_values() {
-        tiers.sort_by_key(|m| (m.level, m.id.as_str()));
-        if let Some(min_lvl) = floor {
-            let above_floor: Vec<&'a CraftMod> =
-                tiers.iter().copied().filter(|m| m.level >= min_lvl).collect();
-            if !above_floor.is_empty() {
-                out.extend(above_floor);
-            } else if let Some(max_lvl) = tiers.iter().map(|m| m.level).max() {
-                // Max-Tier Retention: keep the highest rollable tier(s) of this group!
-                out.extend(tiers.into_iter().filter(|m| m.level == max_lvl));
+    // Pass 2: retain tiers meeting `min_lvl`, or the group's max rollable tier if all are `< min_lvl`.
+    for &m in eligible_for_tags {
+        if m.level <= ilvl {
+            let key = (m.pool, m.group.as_str(), m.slot());
+            let group_max = max_level_per_group.get(&key).copied().unwrap_or(0);
+            if m.level >= min_lvl || m.level == group_max {
+                out.push(m);
             }
-        } else {
-            out.extend(tiers);
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -444,20 +459,45 @@ pub fn essence_has_group_collision(
     outcome: &ResolvedEssenceOutcome,
     pool: &CraftPool,
 ) -> bool {
-    let existing: HashSet<&str> = state
-        .explicit_mods
-        .iter()
-        .filter(|m| !m.group.is_empty())
-        .map(|m| m.group.as_str())
-        .collect();
-    if existing.is_empty() {
-        return false;
-    }
     match outcome {
-        ResolvedEssenceOutcome::GuaranteedMod(mid) => pool
-            .find_mod(mid)
-            .is_some_and(|cm| !cm.group.is_empty() && existing.contains(cm.group.as_str())),
+        ResolvedEssenceOutcome::MarkOfTheAbyssalLord => state.explicit_mods.iter().any(|m| {
+            m.group.eq_ignore_ascii_case("AbyssTargetMod")
+                || m.line
+                    .to_ascii_lowercase()
+                    .contains("mark of the abyssal lord")
+        }),
+        ResolvedEssenceOutcome::GuaranteedMod(mid) => {
+            if mid == "EssenceGrantedPassive" {
+                return state.explicit_mods.iter().any(|m| {
+                    m.group.eq_ignore_ascii_case("EssenceGrantedPassive")
+                        || m.line
+                            .trim()
+                            .get(..10)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("allocates "))
+                });
+            }
+            let existing: HashSet<&str> = state
+                .explicit_mods
+                .iter()
+                .filter(|m| !m.group.is_empty())
+                .map(|m| m.group.as_str())
+                .collect();
+            if existing.is_empty() {
+                return false;
+            }
+            pool.find_mod(mid)
+                .is_some_and(|cm| !cm.group.is_empty() && existing.contains(cm.group.as_str()))
+        }
         ResolvedEssenceOutcome::AttributeChoice(mids) => {
+            let existing: HashSet<&str> = state
+                .explicit_mods
+                .iter()
+                .filter(|m| !m.group.is_empty())
+                .map(|m| m.group.as_str())
+                .collect();
+            if existing.is_empty() {
+                return false;
+            }
             !mids.is_empty()
                 && mids.iter().all(|mid| {
                     pool.find_mod(mid).is_some_and(|cm| {
@@ -465,7 +505,6 @@ pub fn essence_has_group_collision(
                     })
                 })
         }
-        ResolvedEssenceOutcome::MarkOfTheAbyssalLord => false,
     }
 }
 
@@ -490,10 +529,15 @@ pub fn validate_essence_with_pool(
         );
     }
     let target_slot = match &outcome {
-        ResolvedEssenceOutcome::GuaranteedMod(mid) => pool
-            .find_mod(mid)
-            .map(CraftMod::slot)
-            .unwrap_or(AffixSlot::Unknown),
+        ResolvedEssenceOutcome::GuaranteedMod(mid) => {
+            if mid == "EssenceGrantedPassive" {
+                AffixSlot::Suffix
+            } else {
+                pool.find_mod(mid)
+                    .map(CraftMod::slot)
+                    .unwrap_or(AffixSlot::Unknown)
+            }
+        }
         ResolvedEssenceOutcome::AttributeChoice(mids) => mids
             .first()
             .and_then(|mid| pool.find_mod(mid))
@@ -634,16 +678,22 @@ pub fn validate_action(
                 });
             }
             if omens.catalysing {
-                let is_jewellery = state.item_type.eq_ignore_ascii_case("Ring")
-                    || state.item_type.eq_ignore_ascii_case("Amulet");
-                if !is_jewellery {
+                let accepts_catalysts = state.item_type.eq_ignore_ascii_case("Ring")
+                    || state.item_type.eq_ignore_ascii_case("Amulet")
+                    || state.catalyst_kind.is_some()
+                    || state.base_name.to_ascii_lowercase().contains("grasping mail")
+                    || state
+                        .implicit_lines
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().contains("catalysts can be applied"));
+                if !accepts_catalysts {
                     return ActionLegality::illegal(
-                        "Omen of Catalysing Exaltation only applies to Rings and Amulets",
+                        "Omen of Catalysing Exaltation only applies to Rings, Amulets, and Grasping Mail",
                     );
                 }
                 if state.quality == 0 {
                     return ActionLegality::illegal(
-                        "Apply Catalysts to this Ring/Amulet before using Catalysing Exaltation",
+                        "Apply Catalysts to this item before using Catalysing Exaltation",
                     );
                 }
             }
@@ -741,8 +791,10 @@ pub fn validate_action(
             omens,
             ..
         } => {
-            if is_flask_or_charm(state) {
-                return ActionLegality::illegal("Essences cannot be used on Flasks or Charms");
+            if is_flask_or_charm(state) || is_jewel(state) {
+                return ActionLegality::illegal(
+                    "Essences cannot be used on Flasks, Charms, or Jewels",
+                );
             }
             if tier.is_magic_only() {
                 if state.rarity != ItemRarity::Magic {
@@ -776,11 +828,13 @@ pub fn validate_action(
             let has_open_target = match target_slot {
                 AffixSlot::Prefix => state.open_prefixes > 0,
                 AffixSlot::Suffix => state.open_suffixes > 0,
-                _ => true,
+                _ => state.open_prefixes > 0 || state.open_suffixes > 0,
             };
             let removable = match omens.crystallisation {
                 Some(side) => state.non_fractured_count(Some(side.target_slot())),
-                None if !has_open_target => state.non_fractured_count(Some(*target_slot)),
+                None if !has_open_target && *target_slot != AffixSlot::Unknown => {
+                    state.non_fractured_count(Some(*target_slot))
+                }
                 None => state.non_fractured_count(None),
             };
             if removable == 0 {
@@ -791,7 +845,9 @@ pub fn validate_action(
                 });
             }
             // Check whether removing from the crystallisation side leaves room for target_slot.
-            if let Some(side) = omens.crystallisation {
+            if let Some(side) = omens.crystallisation
+                && *target_slot != AffixSlot::Unknown
+            {
                 let frees_target = side.target_slot() == *target_slot;
                 if !frees_target && !has_open_target {
                     return ActionLegality::illegal(
@@ -1055,7 +1111,7 @@ pub fn evaluate_fracturing_orb(state: &CraftItemState) -> FractureOutcome {
             summary: "Already Fractured".to_string(),
         };
     }
-    if state.hybrid_ambiguous && total <= 5 {
+    if state.hybrid_ambiguous {
         return FractureOutcome {
             eligible: false,
             ineligible_reason: Some(
@@ -1609,5 +1665,148 @@ Item Level: 82
         st.explicit_mods[0].is_fractured = false;
         assert!(validate_action(&st, &action, RulesConfig::default()).legal);
         assert_eq!(annul_removal_distribution(&st, Some(AnnulOmen::Light)), vec![(0, 1.0)]);
+    }
+
+    #[test]
+    fn r02_09_and_p2_rules_fracture_6mod_abyss_delirium_grasping_jewel_and_pool_floor() {
+        let cfg = RulesConfig::default();
+
+        // 1. R02-09: hybrid_ambiguous blocks Fracturing Orb even on 6-mod items!
+        let mut six_mod = CraftItemState::parse(
+            "Item Class: Two Hand Maces\nRarity: Rare\nMaul\nCultist Greathammer\n--------\nItem Level: 82\n--------\n208% increased Physical Damage\n+55 to Accuracy Rating\nAdds 10 to 20 Fire Damage\n+42% to Fire Resistance\n+40% to Cold Resistance\n+30 to Strength\n",
+            None,
+        );
+        assert_eq!(six_mod.explicit_mods.len(), 6);
+        assert!(six_mod.hybrid_ambiguous);
+        assert!(!evaluate_fracturing_orb(&six_mod).eligible);
+        six_mod.hybrid_ambiguous = false;
+        assert!(evaluate_fracturing_orb(&six_mod).eligible);
+
+        // 2. Reject Jewels in CraftAction::Essence
+        let magic_jewel = CraftItemState::parse(
+            "Item Class: Jewels\nRarity: Magic\nRuby\n--------\nItem Level: 80\n--------\n10% increased Armour\n",
+            None,
+        );
+        assert!(!validate_action(&magic_jewel, &CraftAction::Essence {
+            tier: EssenceTier::Greater,
+            essence_name: "Greater Essence of the Body".into(),
+            target_slot: AffixSlot::Prefix,
+            omens: EssenceOmens::default(),
+        }, cfg).legal);
+
+        // 3. Grasping Mail accepts Catalysing Exaltation when Quality > 0
+        let grasping = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Rare\nBreach Coat\nGrasping Mail\n--------\nQuality (Life Modifiers): +20%\n--------\nItem Level: 82\n--------\nCan roll Ring Modifiers (implicit)\nCatalysts can be applied to this item (implicit)\n--------\n+90 to maximum Life\n",
+            None,
+        );
+        assert!(validate_action(&grasping, &CraftAction::Exalt {
+            orb: CurrencyOrb::Exalted,
+            omens: ExaltOmens { catalysing: true, ..Default::default() },
+        }, cfg).legal);
+
+        // 4. Essence of the Abyss (AbyssTargetMod collision) & Essence of Delirium (Suffix + Allocates collision)
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Adorned Coat".into(),
+            item_type: "Body Armour".into(),
+            tags: vec!["armour".into(), "body_armour".into(), "default".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.mods.push(CraftMod {
+            id: "EssenceAbyssPrefix".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Abyssal".into(),
+            group: "AbyssTargetMod".into(),
+            level: 1,
+            stats: vec!["Bears the Mark of the Abyssal Lord".into()],
+            weight_keys: vec!["default".into()],
+            weight_vals: vec![0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        let pool = CraftPool::from_export(export);
+
+        let abyss_ess = CraftEssence {
+            id: "Metadata/Items/Currency/CurrencyCorruptedEssenceAbyss".into(),
+            name: "Essence of the Abyss".into(),
+            tier: "Corrupted".into(),
+            mods: HashMap::new(),
+            ..Default::default()
+        };
+        let marked_coat = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Rare\nCoat\nAdorned Coat\n--------\nItem Level: 82\n--------\nBears the Mark of the Abyssal Lord\n+40% to Fire Resistance\n",
+            Some(&pool),
+        );
+        assert!(!validate_essence_with_pool(&marked_coat, &abyss_ess, EssenceOmens::default(), &pool, cfg).legal);
+
+        let del_ess = CraftEssence {
+            id: "Metadata/Items/Currency/CurrencyCorruptedEssenceDelirium".into(),
+            name: "Essence of Delirium".into(),
+            tier: "Corrupted".into(),
+            mods: HashMap::from([("Body Armour".into(), "EssenceGrantedPassive".into())]),
+            ..Default::default()
+        };
+        let full_suf_coat = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Rare\nCoat\nAdorned Coat\n--------\nItem Level: 82\n--------\n+90 to maximum Life\n+40% to Fire Resistance\n+40% to Cold Resistance\n+40% to Lightning Resistance\n",
+            Some(&pool),
+        );
+        // Sinistral Crystallisation removes Prefix while all 3 Suffixes are full -> Delirium (Suffix) MUST be illegal!
+        assert!(!validate_essence_with_pool(
+            &full_suf_coat,
+            &del_ess,
+            EssenceOmens { crystallisation: Some(SideOmen::Sinistral) },
+            &pool,
+            cfg
+        ).legal);
+        // Dextral Crystallisation frees a Suffix -> legal!
+        assert!(validate_essence_with_pool(
+            &full_suf_coat,
+            &del_ess,
+            EssenceOmens { crystallisation: Some(SideOmen::Dextral) },
+            &pool,
+            cfg
+        ).legal);
+        // Coat that already has explicit Allocates collides with Essence of Delirium!
+        let alloc_coat = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Rare\nCoat\nAdorned Coat\n--------\nItem Level: 82\n--------\nAllocates Inspiring Ally\n+90 to maximum Life\n",
+            Some(&pool),
+        );
+        assert!(!validate_essence_with_pool(&alloc_coat, &del_ess, EssenceOmens::default(), &pool, cfg).legal);
+
+        // 5. filter_mods_with_floor_and_retention partitions by (pool, group, slot)
+        let item_hi = CraftMod {
+            id: "ItemLifeHi".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Vigorous".into(),
+            group: "SharedLife".into(),
+            level: 70,
+            stats: vec!["+(100-119) to maximum Life".into()],
+            weight_keys: vec!["default".into()],
+            weight_vals: vec![1],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        };
+        let veiled_lo = CraftMod {
+            id: "VeiledLifeLo".into(),
+            pool: ModPoolKind::Veiled,
+            affix: "Prefix".into(),
+            name: "Abyss".into(),
+            group: "SharedLife".into(),
+            level: 25,
+            stats: vec!["+(60-79) to maximum Life".into()],
+            weight_keys: vec!["default".into()],
+            weight_vals: vec![1],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        };
+        let kept = filter_mods_with_floor_and_retention(&[&item_hi, &veiled_lo], 82, Some(50));
+        assert_eq!(kept.len(), 2, "Veiled group must retain its max tier independently of Item group");
     }
 }

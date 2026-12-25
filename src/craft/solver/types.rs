@@ -53,14 +53,31 @@ impl CraftTargetSpec {
         min_tier: u8,
     ) -> Self {
         let is_jewel = base_tags.iter().any(|t| t.eq_ignore_ascii_case("jewel"));
+        let is_flask = base_tags.iter().any(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "flask" || l.ends_with("_flask")
+        });
+        let is_charm = base_tags.iter().any(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "charm" || l.ends_with("_charm")
+        });
         let query_pools: &[ModPoolKind] = if is_jewel {
             &[ModPoolKind::Jewel, ModPoolKind::Veiled]
+        } else if is_flask {
+            &[ModPoolKind::Flask]
+        } else if is_charm {
+            &[ModPoolKind::Charm]
         } else {
             &[ModPoolKind::Item, ModPoolKind::Veiled, ModPoolKind::Bloodmarked]
         };
         let slot_filter = (affix_type != AffixSlot::Unknown).then_some(affix_type);
-        let eligible =
-            pool.eligible_mods_for_item(base_tags, ilvl, query_pools, slot_filter, !is_jewel);
+        let eligible = pool.eligible_mods_for_item(
+            base_tags,
+            ilvl,
+            query_pools,
+            slot_filter,
+            !is_jewel && !is_flask && !is_charm,
+        );
         let mut min_lvl = 0u8;
         let mut hashes: Vec<String> = Vec::new();
         for em in &eligible {
@@ -162,7 +179,9 @@ impl Default for CraftSolverConfig {
 /// - `target_mask`: bits `0..K` (`1` = target `i` hit at `>= min_tier` / `min_ilvl`)
 /// - `frac_slot`: `0 = None`, `1..=K = Target(i)`, `K+1 = JunkP`, `K+2 = JunkS` (at most 1 fractured!)
 /// - `desec_state`: `0 = None`, `1 = UnrevP`, `2 = UnrevS`, `3..=K+2 = RevTarget(i)`,
-///   `K+3 = RevJunkP_Lo`, `K+4 = RevJunkP_Hi`, `K+5 = RevJunkS_Lo`, `K+6 = RevJunkS_Hi`
+///   `K+3 = RevJunkP_Lo`, `K+4 = RevJunkP_Hi`, `K+5 = RevJunkS_Lo`, `K+6 = RevJunkS_Hi`,
+///   `K+7 = FracRevJunk` (fractured revealed desecrated junk — keeps `has_desecrated() == true`
+///   without double-counting affix slots or allowing `AnnulLight`)
 /// - `junk_p_low` / `junk_p_high` / `junk_s_low` / `junk_s_high`: non-fractured, non-desecrated
 ///   junk modifiers split by side-specific Whittling safety threshold.
 /// - `elem_lock`: `0 = None`, `1 = TargetElem`, `2 = WrongElem` (Wand/Staff negative-tag blockers).
@@ -266,6 +285,19 @@ impl CraftAbstractState {
     #[inline]
     pub fn desec_rev_junk_s_high(k: usize) -> u8 {
         (k as u8) + 6
+    }
+
+    /// Sentinel code (`k + 7 <= 11`, fits in 4 bits) for a fractured revealed desecrated junk mod.
+    /// Keeps `has_desecrated() == true` (blocking a 2nd Abyssal Bone) without double-counting
+    /// affix slots (already counted via `frac_slot`) or allowing `AnnulLight`.
+    #[inline]
+    pub fn desec_frac_junk(k: usize) -> u8 {
+        (k as u8) + 7
+    }
+
+    #[inline]
+    pub fn is_desec_fractured_junk(self, k: usize) -> bool {
+        self.desec_state == Self::desec_frac_junk(k)
     }
 
     #[inline]
@@ -571,6 +603,9 @@ pub(crate) fn project_concrete_internal(
             } else {
                 CraftAbstractState::frac_junk_p(k)
             };
+            if m.is_desecrated && desec_state == 0 {
+                desec_state = CraftAbstractState::desec_frac_junk(k);
+            }
             continue;
         }
 

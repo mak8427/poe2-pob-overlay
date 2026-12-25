@@ -298,29 +298,35 @@ pub(crate) fn recommend_next_moves_with_precomputed(
     let base_bucket = normalize_base_bucket(&item.item_type);
     let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
     let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+    let is_flask = item.item_type.eq_ignore_ascii_case("Flask");
+    let is_charm = item.item_type.eq_ignore_ascii_case("Charm");
+    let is_non_equip = is_jewel || is_flask || is_charm;
     let item_pools: &[ModPoolKind] = if is_jewel {
         &[ModPoolKind::Jewel]
+    } else if is_flask {
+        &[ModPoolKind::Flask]
+    } else if is_charm {
+        &[ModPoolKind::Charm]
     } else {
         &[ModPoolKind::Item]
     };
 
     // Precompute eligible base pools ONCE for `< 5 ms` speed!
     let include_veiled = item.rarity == ItemRarity::Rare
-        && !is_jewel
+        && !is_non_equip
         && (!item.has_desecrated() || item.has_unrevealed_desecrated());
     let owned_eligible;
     let all_eligible: &[EligibleMod<'_>] = if let Some(pre) = precomputed_eligible {
         pre
     } else {
         let tag_refs = item.effective_tag_refs();
-        let query_pools: &[ModPoolKind] = if is_jewel {
-            &[ModPoolKind::Jewel]
-        } else if include_veiled {
+        let query_pools: &[ModPoolKind] = if include_veiled {
             &[ModPoolKind::Item, ModPoolKind::Veiled]
         } else {
-            &[ModPoolKind::Item]
+            item_pools
         };
-        owned_eligible = pool.eligible_mods_for_item(&tag_refs, ilvl, query_pools, None, !is_jewel);
+        owned_eligible =
+            pool.eligible_mods_for_item(&tag_refs, ilvl, query_pools, None, !is_non_equip);
         &owned_eligible
     };
     let existing_groups: HashSet<&str> = item
@@ -328,6 +334,16 @@ pub(crate) fn recommend_next_moves_with_precomputed(
         .iter()
         .filter(|m| !m.group.is_empty())
         .map(|m| m.group.as_str())
+        .collect();
+    let tier_ranks: HashMap<&str, (u8, u8)> = all_eligible
+        .iter()
+        .filter(|em| em.mod_entry.pool != ModPoolKind::Veiled)
+        .map(|em| {
+            (
+                em.mod_entry.id.as_str(),
+                (em.tier_rank, em.total_tiers_for_base),
+            )
+        })
         .collect();
 
     // Single-pass scoring + threshold derivation + weighting (ZERO duplicate score_mod calls!).
@@ -484,6 +500,8 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 pool,
                 item,
                 &existing_groups,
+                &tier_ranks,
+                ilvl,
                 &scorer,
                 wallet,
                 economy,
@@ -514,7 +532,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 &prepared_item_refs,
                 &existing_values,
                 ilvl,
-                is_jewel,
+                is_non_equip,
                 item_pools,
                 &scorer,
                 target_threshold,
@@ -532,6 +550,8 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 pool,
                 item,
                 &existing_groups,
+                &tier_ranks,
+                ilvl,
                 &existing_values,
                 &scorer,
                 wallet,
@@ -604,41 +624,73 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                     &mut recs,
                 );
             }
-            for (orb, orb_name, label) in [
-                (
-                    CurrencyOrb::GreaterTransmutation,
-                    "Greater Orb of Transmutation",
-                    "Greater Transmute",
-                ),
-                (
-                    CurrencyOrb::PerfectTransmutation,
-                    "Perfect Orb of Transmutation",
-                    "Perfect Transmute",
-                ),
-            ] {
-                let action = CraftAction::Transmute(orb);
-                if !validate_action(item, &action, *rules_cfg).legal {
-                    continue;
-                }
-                let slots = open_affix_slots(item);
-                let filtered = filter_prepared_refs_for_roll(
-                    &prepared_item_refs,
-                    &existing_groups,
-                    &slots,
-                    orb_level_floor(orb),
-                    false,
-                );
-                if let Some(rec) = score_single_roll_mixed_slots_str(
-                    label,
-                    &[(orb_name, 1)],
-                    &filtered,
-                    &slots,
-                    wallet,
-                    economy,
-                    div_rate,
-                    "Safe — starts Magic canvas with high tier floor".to_string(),
-                ) {
-                    recs.push(rec);
+            // Normal Transmute upgrades to Magic — compute true Magic affix caps (skipping
+            // `(0, 0)` Absent Amulets and restricting asymmetric Dusk/Gloam bases to legal sides).
+            let mut extra_cap_lines: Vec<String> = Vec::with_capacity(
+                item.runes.len() + item.enchant_lines.len() + item.explicit_mods.len(),
+            );
+            extra_cap_lines.extend(item.runes.iter().cloned());
+            extra_cap_lines.extend(item.enchant_lines.iter().cloned());
+            extra_cap_lines.extend(item.explicit_mods.iter().map(|m| m.line.clone()));
+            let (magic_p, magic_s) = pool.max_affix_caps_detailed(
+                &item.base_name,
+                &item.item_type,
+                "Magic",
+                &item.implicit_lines,
+                &extra_cap_lines,
+                item.corrupted,
+            );
+            let mut magic_slots = Vec::with_capacity(2);
+            if magic_p > 0 {
+                magic_slots.push(AffixSlot::Prefix);
+            }
+            if magic_s > 0 {
+                magic_slots.push(AffixSlot::Suffix);
+            }
+            if !magic_slots.is_empty() {
+                for (orb, orb_name, label, note) in [
+                    (
+                        CurrencyOrb::Transmutation,
+                        "Orb of Transmutation",
+                        "Transmute",
+                        "Safe — upgrades Normal base to Magic (+1 affix)",
+                    ),
+                    (
+                        CurrencyOrb::GreaterTransmutation,
+                        "Greater Orb of Transmutation",
+                        "Greater Transmute",
+                        "Safe — starts Magic canvas with high tier floor",
+                    ),
+                    (
+                        CurrencyOrb::PerfectTransmutation,
+                        "Perfect Orb of Transmutation",
+                        "Perfect Transmute",
+                        "Safe — starts Magic canvas with high tier floor",
+                    ),
+                ] {
+                    let action = CraftAction::Transmute(orb);
+                    if !validate_action(item, &action, *rules_cfg).legal {
+                        continue;
+                    }
+                    let filtered = filter_prepared_refs_for_roll(
+                        &prepared_item_refs,
+                        &existing_groups,
+                        &magic_slots,
+                        orb_level_floor(orb),
+                        false,
+                    );
+                    if let Some(rec) = score_single_roll_mixed_slots_str(
+                        label,
+                        &[(orb_name, 1)],
+                        &filtered,
+                        &magic_slots,
+                        wallet,
+                        economy,
+                        div_rate,
+                        note.to_string(),
+                    ) {
+                        recs.push(rec);
+                    }
                 }
             }
         }
@@ -814,10 +866,13 @@ fn greater_exaltation_hit_prob_at_alpha_inner(
         return p1_hit;
     }
 
-    // Aggregate per `(group, slot)` total & target weights, and per miss bucket `(group, slot, sample_idx)`
-    // its exact Roll-1 draw probability `p_bucket`.
+    // Aggregate per `(group, slot)` total & target weights, and per miss bucket
+    // `(group, slot, canonical_tag_set_id)` its exact Roll-1 draw probability `p_bucket`.
+    // Grouping identical `added_tags` sets collapses ~80 Wand/Staff mods into ~5 unique tag sets!
     let mut group_slot_totals: HashMap<(&str, AffixSlot), (f64, f64)> = HashMap::with_capacity(48);
     let mut miss_buckets: HashMap<(&str, AffixSlot, Option<usize>), f64> = HashMap::with_capacity(48);
+    let mut tag_set_to_sample: HashMap<Vec<&str>, usize> = HashMap::new();
+    let mut tag_buf: Vec<&str> = Vec::new();
 
     for i in 0..n {
         let w = mod_weights[i];
@@ -842,8 +897,97 @@ fn greater_exaltation_hit_prob_at_alpha_inner(
                     Some(p) => p.mod_has_added_tags(m),
                     None => !m.added_tags.is_empty(),
                 };
-            let tag_key = if has_added { Some(i) } else { None };
+            let tag_key = if has_added {
+                tag_buf.clear();
+                match pool {
+                    Some(p) => tag_buf.extend(p.mod_added_tags_iter(m)),
+                    None => tag_buf.extend(m.added_tags.iter().map(String::as_str)),
+                }
+                tag_buf.sort_unstable();
+                let canon_sample = if let Some(&s_idx) = tag_set_to_sample.get(tag_buf.as_slice()) {
+                    s_idx
+                } else {
+                    tag_set_to_sample.insert(tag_buf.clone(), i);
+                    i
+                };
+                Some(canon_sample)
+            } else {
+                None
+            };
             *miss_buckets.entry((g, slot, tag_key)).or_insert(0.0) += side_prob * (w / side_tot);
+        }
+    }
+
+    // Precompute Roll-2 pool totals & per-(group, slot) totals ONCE per unique `added_tags` set
+    // (<= 5 scans on Wands/Staves instead of ~80 per-mod scans!).
+    #[allow(clippy::type_complexity)]
+    let mut tag_set_cache: HashMap<
+        usize,
+        (f64, f64, f64, f64, HashMap<(&str, AffixSlot), (f64, f64)>),
+    > = HashMap::with_capacity(tag_set_to_sample.len());
+    if !tag_set_to_sample.is_empty() {
+        let mut updated_tags: HashSet<&str> = HashSet::with_capacity(base_effective_tags.len() + 8);
+        for &s_idx in tag_set_to_sample.values() {
+            updated_tags.clear();
+            updated_tags.extend(base_effective_tags.iter().copied());
+            let sm = pool_mods[s_idx].mod_entry;
+            match pool {
+                Some(p) => {
+                    for t in p.mod_added_tags_iter(sm) {
+                        updated_tags.insert(t);
+                    }
+                }
+                None => {
+                    for t in &sm.added_tags {
+                        updated_tags.insert(t.as_str());
+                    }
+                }
+            }
+            let mut u_tot_p = 0.0f64;
+            let mut u_tgt_p = 0.0f64;
+            let mut u_tot_s = 0.0f64;
+            let mut u_tgt_s = 0.0f64;
+            let mut u_group_totals: HashMap<(&str, AffixSlot), (f64, f64)> =
+                HashMap::with_capacity(32);
+            for i in 0..n {
+                let w = mod_weights[i];
+                if !w.is_finite() || w <= 0.0 {
+                    continue;
+                }
+                let m = pool_mods[i].mod_entry;
+                let elig = match pool {
+                    Some(p) => p.is_mod_eligible(m, &updated_tags),
+                    None => is_mod_eligible_ordered(m, &updated_tags),
+                };
+                if !elig {
+                    continue;
+                }
+                let ms = m.slot();
+                match ms {
+                    AffixSlot::Prefix => {
+                        u_tot_p += w;
+                        if is_target[i] {
+                            u_tgt_p += w;
+                        }
+                    }
+                    AffixSlot::Suffix => {
+                        u_tot_s += w;
+                        if is_target[i] {
+                            u_tgt_s += w;
+                        }
+                    }
+                    _ => continue,
+                }
+                let mg = m.group.as_str();
+                if !mg.is_empty() {
+                    let ge = u_group_totals.entry((mg, ms)).or_insert((0.0, 0.0));
+                    ge.0 += w;
+                    if is_target[i] {
+                        ge.1 += w;
+                    }
+                }
+            }
+            tag_set_cache.insert(s_idx, (u_tot_p, u_tgt_p, u_tot_s, u_tgt_s, u_group_totals));
         }
     }
 
@@ -869,62 +1013,32 @@ fn greater_exaltation_hit_prob_at_alpha_inner(
             continue;
         }
 
-        let (rem_p_tot, rem_p_tgt, rem_s_tot, rem_s_tgt) = if let Some(s_idx) = tag_sample_idx {
-            let mut updated_tags: HashSet<&str> = base_effective_tags.clone();
-            let sm = pool_mods[s_idx].mod_entry;
-            match pool {
-                Some(p) => {
-                    for t in p.mod_added_tags_iter(sm) {
-                        updated_tags.insert(t);
-                    }
-                }
-                None => {
-                    for t in &sm.added_tags {
-                        updated_tags.insert(t.as_str());
-                    }
-                }
-            }
-            let mut rp_tot = 0.0f64;
-            let mut rp_tgt = 0.0f64;
-            let mut rs_tot = 0.0f64;
-            let mut rs_tgt = 0.0f64;
-            for i in 0..n {
-                let w = mod_weights[i];
-                if !w.is_finite() || w <= 0.0 {
-                    continue;
-                }
-                let m = pool_mods[i].mod_entry;
-                if !g.is_empty() && m.group == g {
-                    continue;
-                }
-                let ms = m.slot();
-                if (ms == AffixSlot::Prefix && !allow2_p) || (ms == AffixSlot::Suffix && !allow2_s) {
-                    continue;
-                }
-                let elig = match pool {
-                    Some(p) => p.is_mod_eligible(m, &updated_tags),
-                    None => is_mod_eligible_ordered(m, &updated_tags),
-                };
-                if !elig {
-                    continue;
-                }
-                match ms {
-                    AffixSlot::Prefix => {
-                        rp_tot += w;
-                        if is_target[i] {
-                            rp_tgt += w;
-                        }
-                    }
-                    AffixSlot::Suffix => {
-                        rs_tot += w;
-                        if is_target[i] {
-                            rs_tgt += w;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (rp_tot, rp_tgt, rs_tot, rs_tgt)
+        let (rem_p_tot, rem_p_tgt, rem_s_tot, rem_s_tgt) = if let Some(s_idx) = tag_sample_idx
+            && let Some((u_tot_p, u_tgt_p, u_tot_s, u_tgt_s, u_group_totals)) =
+                tag_set_cache.get(&s_idx)
+        {
+            let (gp_w, gp_tw) = if !g.is_empty() {
+                u_group_totals
+                    .get(&(g, AffixSlot::Prefix))
+                    .copied()
+                    .unwrap_or((0.0, 0.0))
+            } else {
+                (0.0, 0.0)
+            };
+            let (gs_w, gs_tw) = if !g.is_empty() {
+                u_group_totals
+                    .get(&(g, AffixSlot::Suffix))
+                    .copied()
+                    .unwrap_or((0.0, 0.0))
+            } else {
+                (0.0, 0.0)
+            };
+            (
+                if allow2_p { (u_tot_p - gp_w).max(0.0) } else { 0.0 },
+                if allow2_p { (u_tgt_p - gp_tw).max(0.0) } else { 0.0 },
+                if allow2_s { (u_tot_s - gs_w).max(0.0) } else { 0.0 },
+                if allow2_s { (u_tgt_s - gs_tw).max(0.0) } else { 0.0 },
+            )
         } else {
             let (gp_w, gp_tw) = if !g.is_empty() {
                 group_slot_totals
@@ -2191,8 +2305,7 @@ fn bone_unveil_prob_and_hit_val_prepared_scratch<'a>(
     }
 
     let mut ps = [0.0f64; 5];
-    let eval_count = if calibrated { 3 } else { 5 };
-    for k in 0..eval_count {
+    let eval_curve = |k: usize, scratch: &mut BoneScratch<'a>| -> f64 {
         scratch.gw.clear();
         scratch.gq.clear();
         for (w, tw) in scratch.by_group.values() {
@@ -2201,12 +2314,15 @@ fn bone_unveil_prob_and_hit_val_prepared_scratch<'a>(
                 scratch.gq.push(clamp_prob(tw[k] / w[k]));
             }
         }
-        ps[k] = unveil_3_hit_prob_scratch(
+        unveil_3_hit_prob_scratch(
             &scratch.gw,
             &scratch.gq,
             &mut scratch.active,
             &mut scratch.target_indices,
-        );
+        )
+    };
+    for (k, p_slot) in ps.iter_mut().enumerate().take(3) {
+        *p_slot = eval_curve(k, scratch);
     }
 
     let prob = if calibrated {
@@ -2221,6 +2337,8 @@ fn bone_unveil_prob_and_hit_val_prepared_scratch<'a>(
         let mut high = ps[1].max(ps[0]).max(ps[2]);
         let all_single_tier = filtered.iter().all(|pm| pm.em.total_tiers_for_base <= 1);
         if all_single_tier || (high - low) < 0.02 {
+            ps[3] = eval_curve(3, scratch);
+            ps[4] = eval_curve(4, scratch);
             low = low.min(ps[3]);
             high = high.max(ps[4]);
         }
@@ -2534,8 +2652,11 @@ fn evaluate_whittling_chaos(
         {
             continue;
         }
-        // Skip redundant Erasure when plain Whittling already targets the exact same mod(s)!
-        if erasure.is_some() && assess.target_indices == plain_whittle.target_indices {
+        // Skip redundant Erasure when plain Whittling is unambiguous and already targets the exact same mod(s)!
+        if erasure.is_some()
+            && !plain_whittle.is_ambiguous
+            && assess.target_indices == plain_whittle.target_indices
+        {
             continue;
         }
 
@@ -2712,6 +2833,8 @@ fn evaluate_magic_essences(
     pool: &CraftPool,
     item: &CraftItemState,
     existing_groups: &HashSet<&str>,
+    tier_ranks: &HashMap<&str, (u8, u8)>,
+    item_ilvl: u8,
     scorer: &BuildModScorer,
     wallet: &WalletState,
     economy: Option<&EconomySnapshot>,
@@ -2723,7 +2846,9 @@ fn evaluate_magic_essences(
         return;
     };
 
-    let mut ess_candidates: Vec<(f64, NextMoveRecommendation)> = Vec::new();
+    // Keep the highest-tier legal & affordable essence per essence family (`Greater` > `Normal` > `Lesser`),
+    // so a cheap low-tier Lesser Essence never displaces or outranks its Greater counterpart on endgame bases.
+    let mut best_per_family: HashMap<String, (u8, f64, NextMoveRecommendation)> = HashMap::new();
     for ess in &pool.essences {
         let tier = ess.tier_enum();
         if !tier.is_magic_only() {
@@ -2732,12 +2857,20 @@ fn evaluate_magic_essences(
         let Some(outcome) = EssenceResolver::resolve_with_pool(ess, base, pool) else {
             continue;
         };
-        let (target_slot, mod_val, stat_summary, det_prob) =
-            match evaluate_essence_outcome(pool, &outcome, existing_groups, scorer) {
+        let (target_slot, base_score, scaled_val, stat_summary, det_prob) =
+            match evaluate_essence_outcome(
+                pool,
+                &outcome,
+                tier,
+                existing_groups,
+                tier_ranks,
+                item_ilvl,
+                scorer,
+            ) {
                 Some(v) => v,
                 None => continue,
             };
-        if mod_val < 0.45 {
+        if base_score < 0.45 {
             continue;
         }
         let action = CraftAction::Essence {
@@ -2758,16 +2891,55 @@ fn evaluate_magic_essences(
             ess.name.clone(),
             prob,
             &mats,
-            mod_val * det_prob,
+            scaled_val * det_prob,
             gain_note,
             risk_note,
             wallet,
             economy,
             div_rate,
         ) {
-            ess_candidates.push((rec.ev_score, rec));
+            let tier_pri = match tier {
+                EssenceTier::Greater => 3u8,
+                EssenceTier::Normal => 2u8,
+                EssenceTier::Lesser => 1u8,
+                _ => 0u8,
+            };
+            let fam_key = if !ess.essence_type.is_empty() {
+                ess.essence_type.to_ascii_lowercase()
+            } else {
+                match &outcome {
+                    ResolvedEssenceOutcome::GuaranteedMod(mid) => pool
+                        .find_mod(mid)
+                        .filter(|cm| !cm.group.is_empty())
+                        .map(|cm| format!("{:?}:{}", target_slot, cm.group.to_ascii_lowercase()))
+                        .unwrap_or_else(|| ess.name.to_ascii_lowercase()),
+                    ResolvedEssenceOutcome::AttributeChoice(_) => {
+                        format!("{target_slot:?}:attribute_choice")
+                    }
+                    ResolvedEssenceOutcome::MarkOfTheAbyssalLord => {
+                        ess.name.to_ascii_lowercase()
+                    }
+                }
+            };
+            let replace = match best_per_family.get(&fam_key) {
+                None => true,
+                Some((cur_pri, cur_scaled, cur_rec)) => {
+                    tier_pri > *cur_pri
+                        || (tier_pri == *cur_pri
+                            && (scaled_val > *cur_scaled + 1e-6
+                                || ((scaled_val - *cur_scaled).abs() <= 1e-6
+                                    && rec.ev_score > cur_rec.ev_score)))
+                }
+            };
+            if replace {
+                best_per_family.insert(fam_key, (tier_pri, scaled_val, rec));
+            }
         }
     }
+    let mut ess_candidates: Vec<(f64, NextMoveRecommendation)> = best_per_family
+        .into_values()
+        .map(|(_, _, r)| (r.ev_score, r))
+        .collect();
     ess_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
     recs.extend(ess_candidates.into_iter().take(3).map(|(_, r)| r));
 }
@@ -2777,6 +2949,8 @@ fn evaluate_rare_perfect_essences(
     pool: &CraftPool,
     item: &CraftItemState,
     existing_groups: &HashSet<&str>,
+    tier_ranks: &HashMap<&str, (u8, u8)>,
+    item_ilvl: u8,
     existing_values: &[f64],
     scorer: &BuildModScorer,
     wallet: &WalletState,
@@ -2799,12 +2973,20 @@ fn evaluate_rare_perfect_essences(
         let Some(outcome) = EssenceResolver::resolve_with_pool(ess, base, pool) else {
             continue;
         };
-        let (target_slot, mod_val, stat_summary, det_mod_prob) =
-            match evaluate_essence_outcome(pool, &outcome, existing_groups, scorer) {
+        let (target_slot, base_score, mod_val, stat_summary, det_mod_prob) =
+            match evaluate_essence_outcome(
+                pool,
+                &outcome,
+                tier,
+                existing_groups,
+                tier_ranks,
+                item_ilvl,
+                scorer,
+            ) {
                 Some(v) => v,
                 None => continue,
             };
-        if mod_val < 0.55 {
+        if base_score < 0.55 {
             continue;
         }
 
@@ -3466,6 +3648,14 @@ fn evaluate_abyssal_bones(
         }
     }
 
+    let pres_bone_name = format!("Preserved {bone_noun}");
+    let anc_bone_name = format!("Ancient {bone_noun}");
+    if !mats_permitted_by_wallet(&[(pres_bone_name.as_str(), 1)], wallet, economy)
+        && !mats_permitted_by_wallet(&[(anc_bone_name.as_str(), 1)], wallet, economy)
+    {
+        return;
+    }
+
     // Hoist per-`rem_idx` post-removal prepared pool cache OUTSIDE the nested
     // `bone_tier × necro × lord` loops! On elemental Wands/Staves with `added_tags`,
     // this reduces up to 24 full `eligible_mods_for_item + prepare_mods` rebuilds to 1 per mod
@@ -3508,11 +3698,10 @@ fn evaluate_abyssal_bones(
     let mut post_groups_stack: [&str; 8] = [""; 8];
     let mut bone_candidates: Vec<(f64, NextMoveRecommendation)> = Vec::new();
 
-    for (bone_tier, tier_word) in [
-        (AbyssalBoneTier::Preserved, "Preserved"),
-        (AbyssalBoneTier::Ancient, "Ancient"),
+    for (bone_tier, bone_name) in [
+        (AbyssalBoneTier::Preserved, pres_bone_name.as_str()),
+        (AbyssalBoneTier::Ancient, anc_bone_name.as_str()),
     ] {
-        let bone_name = format!("{tier_word} {bone_noun}");
         let floor = orb_level_floor(CurrencyOrb::AbyssalBone(bone_tier));
 
         for &necro in &necro_sides {
@@ -3525,6 +3714,29 @@ fn evaluate_abyssal_bones(
                     },
                 };
                 if !validate_action(item, &action, *rules_cfg).legal {
+                    continue;
+                }
+
+                // Short-circuit unaffordable `(bone, necro, lord)` combinations BEFORE
+                // running the `rem_idx` Plackett-Luce unveil loop (adding Echoes can only
+                // increase cost / reduce ownership, so monotonicity guarantees safety).
+                let mut base_mats: [(&str, u32); 3] = [(bone_name, 1), ("", 0), ("", 0)];
+                let mut base_mats_len = 1usize;
+                if let Some(s) = necro {
+                    base_mats[base_mats_len] = (
+                        match s {
+                            SideOmen::Sinistral => "Omen of Sinistral Necromancy",
+                            SideOmen::Dextral => "Omen of Dextral Necromancy",
+                        },
+                        1,
+                    );
+                    base_mats_len += 1;
+                }
+                if let Some(l) = lord {
+                    base_mats[base_mats_len] = (abyssal_lord_omen_name(l), 1);
+                    base_mats_len += 1;
+                }
+                if !mats_permitted_by_wallet(&base_mats[..base_mats_len], wallet, economy) {
                     continue;
                 }
 
@@ -3828,9 +4040,9 @@ fn evaluate_abyssal_bones(
                         continue;
                     }
 
-                    let mut mats: [(&str, u32); 4] = [(bone_name.as_str(), 1), ("", 0), ("", 0), ("", 0)];
+                    let mut mats: [(&str, u32); 4] = [(bone_name, 1), ("", 0), ("", 0), ("", 0)];
                     let mut mats_len = 1usize;
-                    let mut label_parts: [&str; 4] = [bone_name.as_str(), "", "", ""];
+                    let mut label_parts: [&str; 4] = [bone_name, "", "", ""];
                     let mut lp_len = 1usize;
                     if let Some(s) = necro {
                         let n_name = match s {
@@ -4086,6 +4298,36 @@ fn with_canon_currency_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
     }
     let owned = crate::craft::wallet::canonicalize_currency_name(name);
     f(&owned)
+}
+
+fn mats_permitted_by_wallet(
+    mats: &[(&str, u32)],
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+) -> bool {
+    let mut owned_all = true;
+    let mut effective_cost = 0.0f64;
+    for &(name, qty) in mats {
+        if qty == 0 {
+            continue;
+        }
+        let (unit_ex, have) = with_canon_currency_name(name, |canon| {
+            let (px, _) = price_canon_material_ex(canon, economy);
+            let stock = wallet.owned.get(canon).copied().unwrap_or(0);
+            (px, stock)
+        });
+        if have < qty {
+            owned_all = false;
+        }
+        if unit_ex.is_finite() && unit_ex > 0.0 {
+            let paid_units = match wallet.valuation {
+                WalletValuationMode::OpportunityCost => qty,
+                WalletValuationMode::OwnedFree => qty.saturating_sub(have.min(qty)),
+            };
+            effective_cost += (paid_units as f64) * unit_ex;
+        }
+    }
+    effective_cost.is_finite() && wallet.permits_action(owned_all, effective_cost)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4372,20 +4614,66 @@ fn collect_alpha_sweep_weights(
         .collect()
 }
 
+fn essence_tier_quality_factor(
+    cm: &CraftMod,
+    essence_tier: EssenceTier,
+    tier_ranks: &HashMap<&str, (u8, u8)>,
+    item_ilvl: u8,
+) -> f64 {
+    if let Some(&(rank, total)) = tier_ranks.get(cm.id.as_str()) {
+        if total <= 1 {
+            return 1.0;
+        }
+        let r = rank.clamp(1, total);
+        let ratio = f64::from(total - r) / f64::from(total - 1);
+        return match essence_tier {
+            EssenceTier::Perfect | EssenceTier::Corrupted => 1.0,
+            // Smooth rank-ratio curve floored >= 0.72 so deep 10–13 tier Greater Essences
+            // (e.g. T6/13 Life, T4/10 Weapon flat ele) retain realistic top-tier quality.
+            EssenceTier::Greater => 0.72 + 0.28 * ratio,
+            EssenceTier::Normal => 0.38 + 0.32 * ratio,
+            // Cap Lesser Essences <= 0.25 on multi-tier bases (including 3-tier groups like
+            // `ItemFoundRarityIncrease`) so low-tier filler never beats Greater Essences.
+            EssenceTier::Lesser => 0.06 + 0.19 * ratio,
+        };
+    }
+    if cm.level > item_ilvl && matches!(essence_tier, EssenceTier::Greater | EssenceTier::Normal) {
+        return 1.0;
+    }
+    match essence_tier {
+        EssenceTier::Perfect | EssenceTier::Corrupted => 1.0,
+        EssenceTier::Greater => 0.82,
+        EssenceTier::Normal => 0.45,
+        EssenceTier::Lesser => 0.12,
+    }
+}
+
+/// Evaluates an Essence outcome and returns `(slot, base_score, scaled_val, stat_summary, det_prob)`.
 fn evaluate_essence_outcome(
     pool: &CraftPool,
     outcome: &ResolvedEssenceOutcome,
+    essence_tier: EssenceTier,
     existing_groups: &HashSet<&str>,
+    tier_ranks: &HashMap<&str, (u8, u8)>,
+    item_ilvl: u8,
     scorer: &BuildModScorer,
-) -> Option<(AffixSlot, f64, String, f64)> {
+) -> Option<(AffixSlot, f64, f64, String, f64)> {
     match outcome {
         ResolvedEssenceOutcome::GuaranteedMod(mid) => {
             let cm = pool.find_mod(mid)?;
             if !cm.group.is_empty() && existing_groups.contains(cm.group.as_str()) {
                 return None;
             }
-            let val = scorer.score_mod(cm);
-            Some((cm.slot(), val, short_stat_line(cm.primary_stat()), 1.0))
+            let base_score = scorer.score_mod(cm);
+            let tq = essence_tier_quality_factor(cm, essence_tier, tier_ranks, item_ilvl);
+            let scaled_val = base_score * tq;
+            Some((
+                cm.slot(),
+                base_score,
+                scaled_val,
+                short_stat_line(cm.primary_stat()),
+                1.0,
+            ))
         }
         ResolvedEssenceOutcome::AttributeChoice(mids) => {
             // Exclude attribute mod groups already present on the item!
@@ -4397,28 +4685,32 @@ fn evaluate_essence_outcome(
             if eligible_mods.is_empty() {
                 return None;
             }
-            let mut desired_val_sum = 0.0f64;
+            let mut desired_base_sum = 0.0f64;
+            let mut desired_scaled_sum = 0.0f64;
             let mut desired = 0usize;
             let mut slot = AffixSlot::Suffix;
             for cm in &eligible_mods {
                 slot = cm.slot();
-                let s = scorer.score_mod(cm);
-                if s >= 0.50 {
+                let base_s = scorer.score_mod(cm);
+                if base_s >= 0.50 {
+                    let tq = essence_tier_quality_factor(cm, essence_tier, tier_ranks, item_ilvl);
                     desired += 1;
-                    desired_val_sum += s;
+                    desired_base_sum += base_s;
+                    desired_scaled_sum += base_s * tq;
                 }
             }
             if desired == 0 {
                 return None;
             }
-            let avg_desired_val = desired_val_sum / (desired as f64);
+            let avg_base = desired_base_sum / (desired as f64);
+            let avg_scaled = desired_scaled_sum / (desired as f64);
             let prob = clamp_prob((desired as f64) / (eligible_mods.len() as f64));
             let label = if eligible_mods.len() == 1 {
                 short_stat_line(eligible_mods[0].primary_stat())
             } else {
                 "Attributes (Str/Dex/Int)".to_string()
             };
-            Some((slot, avg_desired_val, label, prob))
+            Some((slot, avg_base, avg_scaled, label, prob))
         }
         ResolvedEssenceOutcome::MarkOfTheAbyssalLord => None,
     }
@@ -4761,19 +5053,36 @@ fn mod_to_sensitivity_keys(group_low: &str, stat_low: &str) -> ([&'static str; 6
     if group_low.contains("criticalstrikemultiplier") || stat_low.contains("critical damage bonus") {
         push("crit_dmg");
     }
-    if (group_low.contains("physicaldamage") && !group_low.contains("reductionrating"))
-        || stat_low.contains("physical damage")
+    let is_phys_defensive_or_leech = group_low.contains("thorns")
+        || group_low.contains("reflect")
+        || group_low.contains("reduction")
+        || group_low.contains("taken")
+        || group_low.contains("leech")
+        || stat_low.contains("thorns")
+        || stat_low.contains("reflect")
+        || stat_low.contains("reduction")
+        || stat_low.contains("taken")
+        || stat_low.contains("leech");
+    if !is_phys_defensive_or_leech
+        && (group_low.contains("physicaldamage") || stat_low.contains("physical damage"))
     {
         push("phys_dmg");
     }
-    if group_low.contains("firedamage")
-        || group_low.contains("colddamage")
-        || group_low.contains("lightningdamage")
-        || group_low.contains("weaponelementaldamage")
-        || group_low.contains("damagegainedasfire")
-        || group_low.contains("damagegainedascold")
-        || group_low.contains("damagegainedaslightning")
-        || stat_low.contains("elemental damage")
+    let is_ele_defensive = group_low.contains("armourappliestoelemental")
+        || group_low.contains("resistance")
+        || group_low.contains("taken")
+        || stat_low.contains("armour also applies")
+        || stat_low.contains("taken")
+        || stat_low.contains("resistance");
+    if !is_ele_defensive
+        && (group_low.contains("firedamage")
+            || group_low.contains("colddamage")
+            || group_low.contains("lightningdamage")
+            || group_low.contains("weaponelementaldamage")
+            || group_low.contains("damagegainedasfire")
+            || group_low.contains("damagegainedascold")
+            || group_low.contains("damagegainedaslightning")
+            || stat_low.contains("elemental damage"))
     {
         push("ele_dmg");
     }
@@ -4791,11 +5100,19 @@ fn mod_to_sensitivity_keys(group_low: &str, stat_low: &str) -> ([&'static str; 6
     {
         push("minion_dmg");
     }
-    if group_low.contains("chaosdamage")
-        || group_low.contains("ailment")
-        || group_low.contains("ignite")
-        || group_low.contains("bleed")
-        || group_low.contains("poison")
+    let is_dot_defensive = group_low.contains("threshold")
+        || group_low.contains("resistance")
+        || group_low.contains("reduced")
+        || stat_low.contains("threshold")
+        || stat_low.contains("resistance")
+        || stat_low.contains("on you")
+        || stat_low.contains("reduced");
+    if !is_dot_defensive
+        && (group_low.contains("chaosdamage")
+            || group_low.contains("ailment")
+            || group_low.contains("ignite")
+            || group_low.contains("bleed")
+            || group_low.contains("poison"))
     {
         push("dot_dmg");
     }
@@ -4894,6 +5211,25 @@ pub(crate) fn universal_mod_score(group_low: &str, stat_low: &str, item_type: &s
     }
     if group_low.contains("itemfoundrarity") {
         return 0.52;
+    }
+    if item_type.eq_ignore_ascii_case("Flask") || item_type.eq_ignore_ascii_case("Charm") {
+        if stat_low.contains("instant")
+            || stat_low.contains("more recovery")
+            || stat_low.contains("increased amount recovered")
+            || stat_low.contains("increased recovery")
+            || group_low.contains("flaskrecovery")
+        {
+            return 0.82;
+        }
+        if stat_low.contains("charges")
+            || stat_low.contains("duration")
+            || stat_low.contains("guard")
+            || stat_low.contains("immunity")
+            || group_low.contains("flaskcharges")
+            || group_low.contains("charm")
+        {
+            return 0.72;
+        }
     }
     if group_low.contains("stunthreshold")
         || group_low.contains("lightradius")
@@ -6089,6 +6425,7 @@ mod tests {
         let attr_pool = CraftPool::from_export(attr_export);
         let scorer_int = BuildModScorer::new("Ring", &[], &["Intelligence".to_string()]);
         let existing_str_dex: HashSet<&str> = ["Strength", "Dexterity"].into_iter().collect();
+        let empty_ranks: HashMap<&str, (u8, u8)> = HashMap::new();
         let res = evaluate_essence_outcome(
             &attr_pool,
             &ResolvedEssenceOutcome::AttributeChoice(vec![
@@ -6096,11 +6433,14 @@ mod tests {
                 "Dexterity6".into(),
                 "Intelligence6".into(),
             ]),
+            EssenceTier::Greater,
             &existing_str_dex,
+            &empty_ranks,
+            82,
             &scorer_int,
         )
         .expect("Intelligence6 remains eligible");
-        assert!((res.3 - 1.0).abs() < 1e-9, "with Str & Dex already on item, Int is 100%, got {}", res.3);
+        assert!((res.4 - 1.0).abs() < 1e-9, "with Str & Dex already on item, Int is 100%, got {}", res.4);
     }
 
     #[test]
@@ -6159,6 +6499,414 @@ mod tests {
                 .find(|m| m.action_label == "Exalted Orb")
                 .is_some_and(|m| m.gain_note.starts_with("Targets: ")),
             "Exalt gain note must use 'Targets: ' prefix"
+        );
+    }
+
+    #[test]
+    fn r03_01_r03_07_r03_10_r03_12_r03_17_advisor_p1_regressions() {
+        // 1. R03-01: Lesser Essence (T5 Life, 1 Ex) must NOT outrank Greater Essence (T2 Life, 12 Ex) on iLv 82!
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Adorned Coat".into(),
+            item_type: "Body Armour".into(),
+            tags: vec!["armour".into(), "body_armour".into(), "str_armour".into(), "default".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Absent Amulet".into(),
+            item_type: "Amulet".into(),
+            tags: vec!["amulet".into(), "default".into()],
+            implicit: "-1 Prefix Modifier allowed\n-1 Suffix Modifier allowed".into(),
+            max_prefixes: 2,
+            max_suffixes: 2,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Ultimate Life Flask".into(),
+            item_type: "Flask".into(),
+            tags: vec!["flask".into(), "life_flask".into(), "default".into()],
+            max_prefixes: 1,
+            max_suffixes: 1,
+            ..Default::default()
+        });
+        export.mods.push(mk_mod("Life1", ModPoolKind::Item, "Prefix", "Hale", "IncreasedLife", 1, "+(10-19) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
+        export.mods.push(mk_mod("Life4", ModPoolKind::Item, "Prefix", "Stalwart", "IncreasedLife", 28, "+(50-65) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
+        export.mods.push(mk_mod("Life7", ModPoolKind::Item, "Prefix", "Rotund", "IncreasedLife", 46, "+(100-119) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
+        export.mods.push(mk_mod("Life10", ModPoolKind::Item, "Prefix", "Vigorous", "IncreasedLife", 68, "+(160-185) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
+        export.mods.push(mk_mod("Life13", ModPoolKind::Item, "Prefix", "Prime", "IncreasedLife", 80, "+(225-250) to maximum Life", &["body_armour", "amulet", "default"], &[1, 1, 0], &[]));
+        export.mods.push(mk_mod("FireRes8", ModPoolKind::Item, "Suffix", "of Tzteosh", "FireResistance", 82, "+(41-45)% to Fire Resistance", &["armour", "amulet", "default"], &[1, 1, 0], &[]));
+        export.mods.push(mk_mod("FlaskRec1", ModPoolKind::Flask, "Prefix", "Saturated", "FlaskRecovery", 10, "(40-50)% more Recovery", &["life_flask", "default"], &[1, 0], &[]));
+        export.essences.push(CraftEssence {
+            id: "LesserEssLife".into(),
+            name: "Lesser Essence of the Body".into(),
+            tier: "Lesser".into(),
+            tier_level: 10,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Body Armour".into(), "Life1".into())]),
+        });
+        export.essences.push(CraftEssence {
+            id: "GreaterEssLife".into(),
+            name: "Greater Essence of the Body".into(),
+            tier: "Greater".into(),
+            tier_level: 60,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Body Armour".into(), "Life10".into())]),
+        });
+        let pool = CraftPool::from_export(export);
+        let weights = WeightTable::builtin_clean_room();
+        let wallet = WalletState::default();
+        let eco = sample_economy();
+
+        let magic_chest = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Magic\nAdorned Coat of Tzteosh\n--------\nItem Level: 82\n--------\n+42% to Fire Resistance\n",
+            Some(&pool),
+        );
+        let out_magic = recommend_next_moves(
+            &pool,
+            &magic_chest,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &[],
+            &[],
+            &RulesConfig::default(),
+        );
+        assert!(
+            out_magic
+                .next_moves
+                .iter()
+                .any(|m| m.action_label == "Greater Essence of the Body"),
+            "Greater Essence of the Body must be recommended: {:?}",
+            out_magic.next_moves.iter().map(|m| &m.action_label).collect::<Vec<_>>()
+        );
+        assert!(
+            !out_magic
+                .next_moves
+                .iter()
+                .any(|m| m.action_label == "Lesser Essence of the Body"),
+            "Low-tier Lesser Essence must NOT outrank/displace Greater Essence on iLv 82!"
+        );
+
+        // 2. R03-07: Normal Absent Amulet (`0P/0S` Magic cap) must skip Transmute!
+        let absent = CraftItemState::parse(
+            "Item Class: Amulets\nRarity: Normal\nAbsent Amulet\n--------\nItem Level: 82\n--------\n-1 Prefix Modifier allowed (implicit)\n-1 Suffix Modifier allowed (implicit)\n",
+            Some(&pool),
+        );
+        let out_absent = recommend_next_moves(
+            &pool,
+            &absent,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &[],
+            &[],
+            &RulesConfig::default(),
+        );
+        assert!(
+            out_absent
+                .next_moves
+                .iter()
+                .all(|m| !m.action_label.contains("Transmute")),
+            "Absent Amulet (0P/0S Magic cap) must skip Transmute: {:?}",
+            out_absent.next_moves.iter().map(|m| &m.action_label).collect::<Vec<_>>()
+        );
+
+        // 3. R03-10: Flask queries ModPoolKind::Flask (so Transmute is found!)
+        let flask = CraftItemState::parse(
+            "Item Class: Life Flasks\nRarity: Normal\nUltimate Life Flask\n--------\nItem Level: 80\n",
+            Some(&pool),
+        );
+        let out_flask = recommend_next_moves(
+            &pool,
+            &flask,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &[],
+            &[],
+            &RulesConfig::default(),
+        );
+        assert!(
+            out_flask
+                .next_moves
+                .iter()
+                .any(|m| m.action_label.contains("Transmute")),
+            "Normal Flask must roll from ModPoolKind::Flask: {:?}",
+            out_flask.next_moves
+        );
+
+        // 4. R03-12: mod_to_sensitivity_keys false-positive guards!
+        let check_keys = |g: &str, s: &str| -> Vec<&'static str> {
+            let (ks, len) = mod_to_sensitivity_keys(g, s);
+            ks[..len].to_vec()
+        };
+        assert!(!check_keys("thorns", "20 to 30 physical thorns damage").contains(&"phys_dmg"));
+        assert!(!check_keys("additionalphysicaldamagereduction", "6% additional physical damage reduction").contains(&"phys_dmg"));
+        assert!(!check_keys("physicaldamagetakenasfire", "10% of physical damage taken as fire").contains(&"phys_dmg"));
+        assert!(!check_keys("lifeleech", "leech 5% of physical damage as life").contains(&"phys_dmg"));
+        assert!(!check_keys("armourappliestoelementaldamage", "45% of armour also applies to elemental damage").contains(&"ele_dmg"));
+        assert!(check_keys("armourappliestoelementaldamage", "45% of armour also applies to elemental damage").contains(&"armour_ele"));
+        assert!(!check_keys("ailmentthreshold", "+100 to ailment threshold").contains(&"dot_dmg"));
+        assert!(!check_keys("chaosdamageresistance", "+25% to chaos resistance").contains(&"dot_dmg"));
+        assert!(!check_keys("igniteduration", "30% reduced ignite duration on you").contains(&"dot_dmg"));
+
+        // 5. R03-17: Unambiguous Dextral Erasure must NOT be skipped when plain Whittling is ambiguous!
+        let rich = build_rich_test_pool();
+        let mut ambig_rare = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Rare\nIron Shell\nAdorned Coat\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Prime\" (Tier: 1) }\n+240(225-250) to maximum Life\n{ Suffix Modifier \"of Recovery\" (Tier: 5) }\n+15(10-20) to Stun Threshold\n{ Suffix Modifier \"of Tzteosh\" (Tier: 1) }\n+44(41-45)% to Fire Resistance\n",
+            Some(&rich),
+        );
+        // Simulate plain Ctrl+C Prefix hybrid ambiguity whose min_possible_ilvl could undercut the iLv 14 Suffix!
+        ambig_rare.hybrid_ambiguous = true;
+        ambig_rare.hybrid_ambiguous_slot = Some(AffixSlot::Prefix);
+        ambig_rare.hybrid_min_possible_ilvl = Some(1);
+        let plain_w = ambig_rare.whittling_target();
+        let dex_w = ambig_rare.whittling_with_erasure_target(AffixSlot::Suffix);
+        assert!(plain_w.is_ambiguous);
+        assert!(!dex_w.is_ambiguous);
+        assert_eq!(plain_w.target_indices, dex_w.target_indices);
+
+        let mut recs = Vec::new();
+        let scorer = BuildModScorer::new("Body Armour", &[], &[]);
+        let tag_refs = ambig_rare.effective_tag_refs();
+        let elig = rich.eligible_mods_for_item(&tag_refs, 82, &[ModPoolKind::Item], None, true);
+        let ex_groups: HashSet<&str> = ambig_rare.explicit_mods.iter().map(|m| m.group.as_str()).collect();
+        let (prep, thresh) = prepare_mods_with_threshold(&elig, &ex_groups, &scorer, &weights, "armour", false);
+        let prep_refs: Vec<&PreparedMod<'_>> = prep.iter().collect();
+        let ex_vals: Vec<f64> = ambig_rare.explicit_mods.iter().map(|m| scorer.existing_mod_value(m, &rich)).collect();
+        let uncapped_wallet = WalletState {
+            budget_ex: None,
+            ..WalletState::default()
+        };
+        evaluate_whittling_chaos(
+            &rich,
+            &ambig_rare,
+            &prep_refs,
+            &ex_vals,
+            82,
+            false,
+            &[ModPoolKind::Item],
+            &scorer,
+            thresh,
+            &weights,
+            "armour",
+            &uncapped_wallet,
+            Some(&eco),
+            300.0,
+            &RulesConfig::default(),
+            &mut recs,
+        );
+        assert!(
+            recs.iter().any(|r| r.action_label.contains("Dextral Erasure")),
+            "Unambiguous Dextral Erasure must NOT be skipped when plain Whittling is ambiguous: {:?}",
+            recs.iter().map(|r| &r.action_label).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn re_eval_03_magic_essence_deep_tier_floor_and_3tier_rarity_ordering() {
+        // 1. Deep 13-tier Life group (T6/13 Greater Essence of the Body on iLv 82 Body Armour)
+        //    must NOT be dropped by tier scaling and must strictly outrank Lesser/Normal tiers.
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Adorned Coat".into(),
+            item_type: "Body Armour".into(),
+            tags: vec!["armour".into(), "body_armour".into(), "str_armour".into(), "default".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Ruby Ring".into(),
+            item_type: "Ring".into(),
+            tags: vec!["ring".into(), "default".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        for i in 1u8..=13u8 {
+            let lvl = i * 6;
+            let lo = u32::from(i) * 15;
+            let hi = lo + 14;
+            export.mods.push(mk_mod(
+                &format!("IncreasedLife{i}"),
+                ModPoolKind::Item,
+                "Prefix",
+                "Hale",
+                "IncreasedLife",
+                lvl,
+                &format!("+({lo}-{hi}) to maximum Life"),
+                &["body_armour", "default"],
+                &[1, 0],
+                &[],
+            ));
+        }
+        // 3-tier Rarity group on Ring (`L=T3/3`, `N=T2/3`, `G=T1/3`)
+        export.mods.push(mk_mod("ItemFoundRarityIncrease1", ModPoolKind::Item, "Suffix", "of Plunder", "ItemFoundRarityIncrease", 3, "(6-10)% increased Rarity of Items found", &["ring", "default"], &[1, 0], &[]));
+        export.mods.push(mk_mod("ItemFoundRarityIncrease2", ModPoolKind::Item, "Suffix", "of Raiding", "ItemFoundRarityIncrease", 24, "(11-18)% increased Rarity of Items found", &["ring", "default"], &[1, 0], &[]));
+        export.mods.push(mk_mod("ItemFoundRarityIncrease3", ModPoolKind::Item, "Suffix", "of Archaeology", "ItemFoundRarityIncrease", 40, "(19-25)% increased Rarity of Items found", &["ring", "default"], &[1, 0], &[]));
+        export.mods.push(mk_mod("FireRes8", ModPoolKind::Item, "Suffix", "of Tzteosh", "FireResistance", 82, "+(41-45)% to Fire Resistance", &["armour", "ring", "default"], &[1, 1, 0], &[]));
+        export.mods.push(mk_mod("RingLife1", ModPoolKind::Item, "Prefix", "Hale", "IncreasedLife", 1, "+(10-19) to maximum Life", &["ring", "default"], &[1, 0], &[]));
+
+        export.essences.push(CraftEssence {
+            id: "LesserBody".into(),
+            name: "Lesser Essence of the Body".into(),
+            tier: "Lesser".into(),
+            tier_level: 10,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Body Armour".into(), "IncreasedLife3".into())]),
+        });
+        export.essences.push(CraftEssence {
+            id: "NormalBody".into(),
+            name: "Essence of the Body".into(),
+            tier: "Normal".into(),
+            tier_level: 35,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Body Armour".into(), "IncreasedLife7".into())]),
+        });
+        export.essences.push(CraftEssence {
+            id: "GreaterBody".into(),
+            name: "Greater Essence of the Body".into(),
+            tier: "Greater".into(),
+            tier_level: 60,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Body Armour".into(), "IncreasedLife8".into())]),
+        });
+        export.essences.push(CraftEssence {
+            id: "LesserOpulence".into(),
+            name: "Lesser Essence of Opulence".into(),
+            tier: "Lesser".into(),
+            tier_level: 10,
+            essence_type: "Rarity".into(),
+            mods: HashMap::from([("Ring".into(), "ItemFoundRarityIncrease1".into())]),
+        });
+        export.essences.push(CraftEssence {
+            id: "NormalOpulence".into(),
+            name: "Essence of Opulence".into(),
+            tier: "Normal".into(),
+            tier_level: 35,
+            essence_type: "Rarity".into(),
+            mods: HashMap::from([("Ring".into(), "ItemFoundRarityIncrease2".into())]),
+        });
+        export.essences.push(CraftEssence {
+            id: "GreaterOpulence".into(),
+            name: "Greater Essence of Opulence".into(),
+            tier: "Greater".into(),
+            tier_level: 60,
+            essence_type: "Rarity".into(),
+            mods: HashMap::from([("Ring".into(), "ItemFoundRarityIncrease3".into())]),
+        });
+        let pool = CraftPool::from_export(export);
+
+        // Verify tier quality factor bounds directly
+        let life8 = pool.find_mod("IncreasedLife8").unwrap();
+        let life3 = pool.find_mod("IncreasedLife3").unwrap();
+        let rarity1 = pool.find_mod("ItemFoundRarityIncrease1").unwrap();
+        let rarity3 = pool.find_mod("ItemFoundRarityIncrease3").unwrap();
+        let ranks_13: HashMap<&str, (u8, u8)> = HashMap::from([
+            ("IncreasedLife8", (6, 13)),
+            ("IncreasedLife3", (11, 13)),
+            ("ItemFoundRarityIncrease1", (3, 3)),
+            ("ItemFoundRarityIncrease3", (1, 3)),
+        ]);
+        let g_life_tq = essence_tier_quality_factor(life8, EssenceTier::Greater, &ranks_13, 82);
+        let l_life_tq = essence_tier_quality_factor(life3, EssenceTier::Lesser, &ranks_13, 82);
+        let g_rar_tq = essence_tier_quality_factor(rarity3, EssenceTier::Greater, &ranks_13, 82);
+        let l_rar_tq = essence_tier_quality_factor(rarity1, EssenceTier::Lesser, &ranks_13, 82);
+        assert!(g_life_tq >= 0.72, "Greater T6/13 must be >= 0.72, got {g_life_tq}");
+        assert!(l_life_tq <= 0.25, "Lesser T11/13 must be <= 0.25, got {l_life_tq}");
+        assert!((g_rar_tq - 1.0).abs() < 1e-9, "Greater T1/3 must be 1.0, got {g_rar_tq}");
+        assert!(l_rar_tq <= 0.25, "Lesser T3/3 must be <= 0.25, got {l_rar_tq}");
+
+        // Verify evaluate_essence_outcome returns (slot, base_score, scaled_val, summary, prob)
+        let scorer_body = BuildModScorer::new("Body Armour", &[], &[]);
+        let empty_existing: HashSet<&str> = HashSet::new();
+        let (slot, base_s, scaled_s, _, det_p) = evaluate_essence_outcome(
+            &pool,
+            &ResolvedEssenceOutcome::GuaranteedMod("IncreasedLife8".into()),
+            EssenceTier::Greater,
+            &empty_existing,
+            &ranks_13,
+            82,
+            &scorer_body,
+        )
+        .expect("Greater Essence of the Body T6/13 must evaluate");
+        assert_eq!(slot, AffixSlot::Prefix);
+        assert!(base_s >= 0.45, "base_score={base_s}");
+        assert!((scaled_s - base_s * g_life_tq).abs() < 1e-9);
+        assert!((det_p - 1.0).abs() < 1e-9);
+
+        // Verify evaluate_magic_essences keeps Greater Essence of the Body (T6/13) and drops Lesser/Normal
+        let weights = WeightTable::builtin_clean_room();
+        let wallet = WalletState::default();
+        let eco = sample_economy();
+        let magic_chest = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Magic\nAdorned Coat of Tzteosh\n--------\nItem Level: 82\n--------\n+42% to Fire Resistance\n",
+            Some(&pool),
+        );
+        let out_body = recommend_next_moves(
+            &pool,
+            &magic_chest,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &[],
+            &[],
+            &RulesConfig::default(),
+        );
+        assert!(
+            out_body
+                .next_moves
+                .iter()
+                .any(|m| m.action_label == "Greater Essence of the Body"),
+            "Greater Essence of the Body (T6/13) must NOT be dropped on iLv 82: {:?}",
+            out_body.next_moves.iter().map(|m| &m.action_label).collect::<Vec<_>>()
+        );
+        assert!(
+            !out_body
+                .next_moves
+                .iter()
+                .any(|m| m.action_label == "Lesser Essence of the Body"),
+            "Lesser Essence of the Body must not displace Greater Essence of the Body"
+        );
+
+        // Verify 3-tier Rarity group on Magic Ring (1P+1S full Magic? Wait: 1P only -> Suffix open):
+        // Greater Essence of Opulence must beat Lesser Essence of Opulence!
+        let magic_ring = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Magic\nHale Ruby Ring\n--------\nItem Level: 82\n--------\n+15 to maximum Life\n",
+            Some(&pool),
+        );
+        let mut ring_recs = Vec::new();
+        let ring_scorer = BuildModScorer::new("Ring", &[], &["Rarity".to_string()]);
+        let ring_ex: HashSet<&str> = ["IncreasedLife"].into_iter().collect();
+        evaluate_magic_essences(
+            &pool,
+            &magic_ring,
+            &ring_ex,
+            &ranks_13,
+            82,
+            &ring_scorer,
+            &wallet,
+            Some(&eco),
+            300.0,
+            &RulesConfig::default(),
+            &mut ring_recs,
+        );
+        assert!(
+            ring_recs
+                .iter()
+                .any(|m| m.action_label == "Greater Essence of Opulence"),
+            "Greater Essence of Opulence must be recommended: {:?}",
+            ring_recs.iter().map(|m| (&m.action_label, m.ev_score)).collect::<Vec<_>>()
+        );
+        assert!(
+            !ring_recs
+                .iter()
+                .any(|m| m.action_label == "Lesser Essence of Opulence"),
+            "Lesser Essence of Opulence must NOT beat Greater Essence of Opulence on 3-tier group: {:?}",
+            ring_recs.iter().map(|m| (&m.action_label, m.ev_score)).collect::<Vec<_>>()
         );
     }
 }

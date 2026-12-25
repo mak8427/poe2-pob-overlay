@@ -156,12 +156,37 @@ pub(crate) fn clamp_window_pos(
     (x.clamp(0, max_x), y.clamp(0, max_y))
 }
 
-/// Computes a new `ui.scale` from a horizontal/diagonal drag delta on the corner resize grip.
+/// Computes the active `(min_user_scale, max_user_scale)` bounds for a given monitor `auto_scale`
+/// so manual zoom never drifts into a dead zone beyond `EFFECTIVE_SCALE_MIN..=EFFECTIVE_SCALE_MAX`.
+pub(crate) fn user_scale_bounds_for_auto(auto_scale: f64) -> (f64, f64) {
+    let auto = if auto_scale.is_finite() && auto_scale > 0.0 {
+        auto_scale
+    } else {
+        1.0
+    };
+    let lo = (EFFECTIVE_SCALE_MIN / auto).max(0.65);
+    let hi = (EFFECTIVE_SCALE_MAX / auto).min(2.25);
+    (lo, hi.max(lo))
+}
+
+/// Active `(min_user_scale, max_user_scale)` bounds for `cfg` on monitor `mon`.
+pub(crate) fn user_scale_bounds(cfg: &UiConfig, mon: MonitorMetrics) -> (f64, f64) {
+    let auto = if cfg.auto_scale {
+        compute_monitor_auto_scale(mon)
+    } else {
+        1.0
+    };
+    user_scale_bounds_for_auto(auto)
+}
+
+/// Computes a new `ui.scale` from a horizontal/diagonal drag delta on the corner resize grip,
+/// clamped against both `UiConfig::clamp_scale` and the effective scale range for `auto_scale`.
 pub(crate) fn scale_from_resize_drag(
     start_scale: f64,
     start_card_width: i32,
     dx: f64,
     dy: f64,
+    auto_scale: f64,
 ) -> f64 {
     let base_w = (start_card_width.max(320)) as f64;
     // Blend horizontal (primary) and vertical drag smoothly so diagonal dragging feels natural.
@@ -171,10 +196,11 @@ pub(crate) fn scale_from_resize_drag(
         dy * 0.85 + dx * 0.25
     };
     let ratio = (base_w + delta_px) / base_w;
-    let raw = UiConfig::clamp_scale(start_scale) * ratio.clamp(0.4, 2.5);
+    let (lo, hi) = user_scale_bounds_for_auto(auto_scale);
+    let raw = UiConfig::clamp_scale(start_scale).clamp(lo, hi) * ratio.clamp(0.4, 2.5);
     // Snap to 1% increments for clean display & config persistence.
     let snapped = (raw * 100.0).round() / 100.0;
-    UiConfig::clamp_scale(snapped)
+    UiConfig::clamp_scale(snapped).clamp(lo, hi)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,11 +595,24 @@ mod tests {
 
     #[test]
     fn resize_drag_scales_smoothly_and_clamps() {
-        let up = scale_from_resize_drag(1.0, 500, 100.0, 0.0);
+        let up = scale_from_resize_drag(1.0, 500, 100.0, 0.0, 1.0);
         assert!((up - 1.20).abs() < 0.02, "expected ~1.20 got {up}");
-        let down = scale_from_resize_drag(1.0, 500, -100.0, 0.0);
+        let down = scale_from_resize_drag(1.0, 500, -100.0, 0.0, 1.0);
         assert!((down - 0.80).abs() < 0.02, "expected ~0.80 got {down}");
-        let maxed = scale_from_resize_drag(2.0, 500, 5000.0, 5000.0);
+        let maxed = scale_from_resize_drag(2.0, 500, 5000.0, 5000.0, 1.0);
         assert!((maxed - 2.25).abs() < 1e-6);
+
+        // On 4K (auto_scale = 1.85), user_scale clamps to EFFECTIVE_SCALE_MAX / 1.85 (~1.351)
+        let maxed_4k = scale_from_resize_drag(1.0, 500, 5000.0, 0.0, 1.85);
+        assert!(
+            (maxed_4k - EFFECTIVE_SCALE_MAX / 1.85).abs() < 1e-6,
+            "4K upper clamp got {maxed_4k}"
+        );
+        // On Steam Deck (auto_scale = 0.79), user_scale clamps to EFFECTIVE_SCALE_MIN / 0.79 (~0.823)
+        let min_deck = scale_from_resize_drag(1.0, 500, -5000.0, 0.0, 0.79);
+        assert!(
+            (min_deck - EFFECTIVE_SCALE_MIN / 0.79).abs() < 1e-6,
+            "Deck lower clamp got {min_deck}"
+        );
     }
 }

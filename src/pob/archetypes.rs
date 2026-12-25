@@ -2402,10 +2402,10 @@ impl ParsedDemandItem {
                 if m.contains("melee") {
                     melee_lvls += val;
                 } else if m.contains("spell")
-                    || m.contains("lightning spell")
-                    || m.contains("cold spell")
-                    || m.contains("fire spell")
-                    || m.contains("chaos spell")
+                    || m.contains("lightning skill")
+                    || m.contains("cold skill")
+                    || m.contains("fire skill")
+                    || m.contains("chaos skill")
                     || m.contains("physical spell")
                 {
                     spell_lvls += val;
@@ -2478,15 +2478,19 @@ impl ParsedDemandItem {
                 let avg = parse_damage_ranges_avg(l);
                 if m.contains("spell") {
                     spell_dmg += avg;
-                } else {
+                } else if !item.category.starts_with("weapon.") {
                     flat_atk += avg.max(val);
                 }
-            } else if m.contains("spell damage")
+            } else if (m.contains("spell damage")
                 || m.contains("lightning damage")
                 || m.contains("cold damage")
                 || m.contains("fire damage")
                 || m.contains("chaos damage")
-                || m.contains("elemental damage")
+                || m.contains("elemental damage"))
+                && !m.contains("taken")
+                && !m.contains("recoup")
+                && !m.contains("leech")
+                && !m.contains("reflect")
             {
                 if m.contains("with attack") {
                     flat_atk += val * 0.7;
@@ -4781,20 +4785,27 @@ fn normalize_set(items: &[String]) -> HashSet<String> {
 
 /// Normalizes gem/unique/keystone names for robust matching:
 /// - lowercases, strips trailing `" support"` and PoE 2 Roman tier suffixes (`" i"`, `" ii"`, `" iii"`, `" iv"`),
-/// - strips dynamic PoB placeholders like `": {0}"` (e.g., `"Spectre: {0}"` -> `"spectre"`, `"Companion: {0}"` -> `"companion"`).
+/// - strips dynamic PoB placeholders like `": {0}"` (e.g., `"Spectre: {0}"` / `"Summon Spectre"` -> `"spectre"`,
+///   `"Companion: {0}"` / `"Tamed Companion"` -> `"companion"`).
 fn normalize_gem_token(raw: &str) -> String {
     let mut s = raw.trim().to_ascii_lowercase();
     if let Some((prefix, _)) = s.split_once(": {0}") {
         s = prefix.trim().to_string();
-    } else if let Some((prefix, _)) = s.split_once(':')
-        && (prefix.trim() == "spectre" || prefix.trim() == "companion")
-    {
-        s = prefix.trim().to_string();
+    } else if let Some((prefix, _)) = s.split_once(':') {
+        let p = prefix.trim();
+        if matches!(p, "spectre" | "summon spectre" | "companion" | "tamed companion") {
+            s = p.to_string();
+        }
     }
     for suf in [" support", " iv", " iii", " ii", " i"] {
         if let Some(stripped) = s.strip_suffix(suf) {
             s = stripped.trim().to_string();
         }
+    }
+    if s == "summon spectre" {
+        s = "spectre".to_string();
+    } else if s == "tamed companion" {
+        s = "companion".to_string();
     }
     s
 }
@@ -6514,5 +6525,35 @@ Energy Shield: 200
             !rep.combos.iter().any(|c| c.state == ComboState::Partial && c.name.contains("Shock")),
             "1-button Lightning Arrow + Innervate inflicts Shock itself and must NOT flag Partial"
         );
+    }
+
+    #[test]
+    fn r07_normalizes_summon_spectre_tamed_companion_and_guards_demand_mods() {
+        assert_eq!(normalize_gem_token("Summon Spectre"), "spectre");
+        assert_eq!(normalize_gem_token("Summon Spectre: Vaal Guard"), "spectre");
+        assert_eq!(normalize_gem_token("Tamed Companion: Dire Wolf"), "companion");
+        assert_eq!(normalize_gem_token("Tamed Companion"), "companion");
+
+        // +Element Skills routes to spell_lvls (not all_lvls), and taken/recoup/leech/reflect
+        // do NOT pollute spell_dmg; local weapon Adds X to Y Damage does NOT inflate flat_atk.
+        let wand = "\
+Item Class: Wands
+Rarity: Rare
+Storm Branch
+Attuned Wand
+--------
+Item Level: 80
+--------
++4 to Level of all Lightning Skills
+10% of Fire Damage taken Recouped as Life
+Leeches 5% of Cold Damage as Life
+Reflects 25 Lightning Damage to Attackers
+Adds 12 to 24 Fire Damage";
+        let parsed = ParsedDemandItem::from_clipboard(wand);
+        assert!(parsed.affixes.contains_key("spell_lvls"), "expected +Lightning Skills -> spell_lvls");
+        assert!(!parsed.affixes.contains_key("all_lvls"), "+Lightning Skills must not route to universal all_lvls");
+        assert!(!parsed.affixes.contains_key("spell_dmg"), "taken/recoup/leech/reflect must not inflate spell_dmg");
+        assert!(!parsed.affixes.contains_key("flat_atk"), "local weapon Adds damage must not inflate flat_atk");
+        assert!(parsed.affixes.contains_key("leech"), "Cold Damage leech should route to leech");
     }
 }

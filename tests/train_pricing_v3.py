@@ -53,7 +53,10 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 TESTS_DIR = Path(__file__).resolve().parent
-LAB_DIR = Path("/home/mak8427/.cache/poe2-wave7-lab")
+LAB_DIR = Path(
+    (os.environ.get("POE2_WAVE7_LAB_DIR") or "").strip()
+    or (Path((os.environ.get("XDG_CACHE_HOME") or "").strip() or (Path.home() / ".cache")) / "poe2-wave7-lab")
+).expanduser()
 DATA_DIR = LAB_DIR / "datasets"
 sys.path.insert(0, str(TESTS_DIR))
 
@@ -185,9 +188,26 @@ _RE_LVL = re.compile(r'\blevel\s*=\s*(\d+)')
 _RE_CATALYST_QUAL = re.compile(r'^quality\s*\(([^)]+)\)$', re.I)
 
 
+def _resolve_pob2_data_dir() -> Path:
+    env_dir = (os.environ.get("POB_MCP_INSTALL_DIR") or "").strip()
+    if env_dir:
+        p = Path(env_dir).expanduser()
+        return p / "Data" if (p / "Data").is_dir() else p
+    xdg_data = Path((os.environ.get("XDG_DATA_HOME") or "").strip() or (Path.home() / ".local/share")).expanduser()
+    for cand in (
+        xdg_data / "RustyPathOfBuilding2",
+        xdg_data / "PathOfBuilding2",
+        xdg_data / "Path of Building (PoE2)",
+        Path.home() / ".var/app/community.pathofbuilding.PathOfBuilding/data/RustyPathOfBuilding2",
+    ):
+        if (cand / "Data").is_dir():
+            return cand / "Data"
+    return xdg_data / "RustyPathOfBuilding2/Data"
+
+
 def load_pob2_full_base_db() -> Dict[str, Dict[str, float]]:
     """Parse PoB 2 Data/Bases/*.lua with FIXED case-insensitive `spirit` & exact drop/defense/weapon stats."""
-    bases_dir = Path.home() / ".local/share/RustyPathOfBuilding2/Data/Bases"
+    bases_dir = _resolve_pob2_data_dir() / "Bases"
     raw_by_name: Dict[str, Dict[str, float]] = {}
     if not bases_dir.is_dir():
         return raw_by_name
@@ -285,7 +305,7 @@ def load_pob2_mod_affix_meta_per_slot() -> Dict[Tuple[str, str], Tuple[int, int,
     - Keys by `(slot_group, skel)` separating `ModItem.lua` from `ModJewel.lua` (excludes
       `ModItemExclusive.lua` from poisoning standard Prefix/Suffix & max_val!).
     """
-    data_dir = Path.home() / ".local/share/RustyPathOfBuilding2/Data"
+    data_dir = _resolve_pob2_data_dir()
     meta: Dict[Tuple[str, str], List[Any]] = {}
     for fn in ("ModItem.lua", "ModJewel.lua"):
         p = data_dir / fn
@@ -1404,29 +1424,9 @@ def build_aligned_oof_matrices(
 # 7. Multi-Family Rust-Deployable Model Suite (LGBM + XGB + CatBoost + ResMLP!)
 # ---------------------------------------------------------------------------
 
-def _fit_resmlp_l1(
-    X_fit: np.ndarray, y_fit: np.ndarray, sw_fit: np.ndarray,
-    X_cal: np.ndarray, y_cal: np.ndarray,
-    X_tr: np.ndarray, y_tr: np.ndarray, sw_tr: np.ndarray,
-    X_va: Optional[np.ndarray],
-    seed: int = 42, use_gpu: bool = True,
-) -> Tuple[Dict[str, Any], np.ndarray, Optional[np.ndarray]]:
-    """Compact Residual Tabular MLP (`282 -> 192 -> 128 -> 1`, ~330 KB in POE2M3, 0.04 ms in Rust!).
-    Architecture (trivial 45-line exact mirror in pure Rust):
-      x_std = clamp((x - mu) / inv_std, -8.0, 8.0)   [skip = X[:, LIN_HUBER_COL]]
-      h1 = SiLU(LayerNorm1(W1 @ x_std + b1))         [192]
-      h2 = SiLU(LayerNorm2(W2 @ h1 + b2))            [128]
-      out = skip + (W3 @ h2 + b3)                    [1]
-    """
-    import torch
+def _build_resmlp(d_in: int):
     import torch.nn as nn
     import torch.nn.functional as F
-
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    dev = torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
-    d_in = X_tr.shape[1]
-    skip_col = N_STATIC_V3 + N_ROLL_V3  # lin_huber
 
     class ResMlp(nn.Module):
         def __init__(self):
@@ -1443,6 +1443,54 @@ def _fit_resmlp_l1(
             h = self.dp1(F.silu(self.ln1(self.fc1(x))))
             h = self.dp2(F.silu(self.ln2(self.fc2(h))))
             return skip + self.fc3(h).squeeze(-1)
+
+    return ResMlp()
+
+
+def _eval_resmlp_torch(mlp_pack: Dict[str, Any], X: np.ndarray) -> np.ndarray:
+    """Evaluate the real PyTorch `ResMlp` forward pass on CPU from an in-memory `mlp_pack`."""
+    import torch
+
+    X2 = np.atleast_2d(X)
+    mu = mlp_pack["mu"]
+    inv_sd = mlp_pack["inv_sd"]
+    skip_col = int(mlp_pack["skip_col"])
+    d_in = int(mu.shape[0])
+    Xf = np.nan_to_num(X2[:, :d_in], nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    Xs = np.clip((Xf - mu) * inv_sd, -8.0, 8.0)
+    sk = np.nan_to_num(X2[:, skip_col], nan=3.0, posinf=3.0, neginf=3.0).astype(np.float32)
+
+    model = _build_resmlp(d_in)
+    model.load_state_dict(
+        {k: torch.from_numpy(np.asarray(v, dtype=np.float32)) for k, v in mlp_pack["sd"].items()}
+    )
+    model.eval()
+    with torch.no_grad():
+        return model(torch.from_numpy(Xs), torch.from_numpy(sk)).cpu().numpy().astype(np.float32)
+
+
+def _fit_resmlp_l1(
+    X_fit: np.ndarray, y_fit: np.ndarray, sw_fit: np.ndarray,
+    X_cal: np.ndarray, y_cal: np.ndarray,
+    X_tr: np.ndarray, y_tr: np.ndarray, sw_tr: np.ndarray,
+    X_va: Optional[np.ndarray],
+    seed: int = 42, use_gpu: bool = True,
+) -> Tuple[Dict[str, Any], np.ndarray, Optional[np.ndarray]]:
+    """Compact Residual Tabular MLP (`282 -> 192 -> 128 -> 1`, ~330 KB in POE2M3, 0.04 ms in Rust!).
+    Architecture (trivial 45-line exact mirror in pure Rust):
+      x_std = clamp((x - mu) / inv_std, -8.0, 8.0)   [skip = X[:, LIN_HUBER_COL]]
+      h1 = SiLU(LayerNorm1(W1 @ x_std + b1))         [192]
+      h2 = SiLU(LayerNorm2(W2 @ h1 + b2))            [128]
+      out = skip + (W3 @ h2 + b3)                    [1]
+    """
+    import torch
+    import torch.nn.functional as F
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    dev = torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
+    d_in = X_tr.shape[1]
+    skip_col = N_STATIC_V3 + N_ROLL_V3  # lin_huber
 
     def _standardize(X_ref: np.ndarray):
         Xf = np.nan_to_num(X_ref, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
@@ -1470,7 +1518,7 @@ def _fit_resmlp_l1(
             eX = torch.tensor(Xes, dtype=torch.float32, device=dev)
             eS = torch.tensor(sk_e, dtype=torch.float32, device=dev)
 
-        model = ResMlp().to(dev)
+        model = _build_resmlp(d_in).to(dev)
         opt = torch.optim.AdamW(model.parameters(), lr=2.2e-3, weight_decay=2.5e-3)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=8e-5)
         n = len(ya)
@@ -2545,24 +2593,38 @@ def main():
     print(f"  Boosters: {exp_info['boosters']}", flush=True)
     assert exp_info["total_bytes"] < 10 * 1024 * 1024, "Exceeded 10 MB budget!"
 
-    # Verify EXACT f32 binary round-trip vs in-memory LightGBM/XGBoost/CatBoost!
+    # Verify EXACT f32 binary round-trip vs in-memory LightGBM/XGBoost/CatBoost/PyTorch ResMlp!
     rt = Poe2M3Runtime(bin_path.read_bytes())
     chk_idx = np.linspace(0, n_canon - 1, 250, dtype=int)
+    mlp_mem_preds = {
+        bi: _eval_resmlp_torch(mdl, X_full[chk_idx])
+        for bi, (_, kd, mdl) in enumerate(ens_full["models"][:6])
+        if kd == "mlp"
+    }
     max_rt_diff = 0.0
-    for ci in chk_idx:
+    max_mlp_rt_diff = 0.0
+    for pos, ci in enumerate(chk_idx):
         xv = X_full[ci]
         p_bin = rt.predict_from_x(xv)
         preds_mem = []
         for bi in range(6):
             _, kd, mdl = ens_full["models"][bi]
             if kd == "mlp":
-                preds_mem.append(rt.eval_booster(bi, xv))
+                p_mlp_mem = float(mlp_mem_preds[bi][pos])
+                p_mlp_bin = rt.eval_booster(bi, xv)
+                max_mlp_rt_diff = max(max_mlp_rt_diff, abs(p_mlp_bin - p_mlp_mem))
+                preds_mem.append(p_mlp_mem)
             else:
                 preds_mem.append(float(mdl.predict(xv[None, :])[0]))
         p_mem = sum(float(ens_full["w_opt"][bi]) * preds_mem[bi] for bi in range(6)) + ens_full["b_opt"]
         max_rt_diff = max(max_rt_diff, abs(p_bin["q50"] - p_mem))
-    print(f"  Deserialized POE2M3 vs in-memory LGBM+XGB+CatBoost max_abs_diff = {max_rt_diff:.2e}!", flush=True)
+    print(
+        f"  Deserialized POE2M3 vs in-memory LGBM+XGB+CatBoost+ResMLP max_abs_diff = {max_rt_diff:.2e} "
+        f"(ResMLP={max_mlp_rt_diff:.2e})!",
+        flush=True,
+    )
     exp_info["bin_vs_mem_max_diff"] = max_rt_diff
+    exp_info["resmlp_bin_vs_mem_max_diff"] = max_mlp_rt_diff
     report["export"] = exp_info
 
     # Helper to predict any raw item through production POE2M3 binary!

@@ -18,8 +18,8 @@ pub use regex::{
 pub use session::{
     ActiveMapRun, ClientLogEvent, CompletedMapRun, DROP_DEDUP_WINDOW_SECS, MAX_COMPLETED_MAPS,
     MAX_NOTABLE_DROPS, MIN_COMPLETED_MAP_SECS, MapSessionSnapshot, PORTAL_RESUME_WINDOW_SECS,
-    SessionLootEntry, SessionTracker, ZoneKind, classify_zone, parse_client_log_line,
-    parse_poe_log_timestamp,
+    STALE_ACTIVE_MAP_SECS, STALE_LIVE_TIMER_SECS, SessionLootEntry, SessionTracker, ZoneKind,
+    classify_zone, parse_client_log_line, parse_poe_log_timestamp,
 };
 pub use tablet::{
     RelicShape, TabletMechanic, TabletRelicKind, TabletRelicModScore, TabletRelicReport,

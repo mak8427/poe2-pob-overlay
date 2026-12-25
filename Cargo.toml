@@ -2,7 +2,7 @@
 name = "poe2-pob-overlay"
 version = "0.5.1"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.93"
 description = "Fullscreen-safe Wayland OVERLAY HUD for Path of Exile 2 powered by Path of Building 2 with live sync & build guide support"
 license = "MIT"
 readme = "README.md"

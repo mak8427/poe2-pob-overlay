@@ -368,7 +368,7 @@ impl WalletState {
                 return None;
             }
         };
-        parsed.budget_ex = parsed.budget_ex.filter(|b| b.is_finite() && *b > 0.0);
+        parsed.budget_ex = parsed.budget_ex.filter(|b| b.is_finite() && *b >= 0.0);
         // Normalize keys on load in case a user hand-edited the JSON.
         let mut normalized = HashMap::with_capacity(parsed.owned.len());
         for (k, v) in parsed.owned.drain() {
@@ -841,7 +841,7 @@ Item Level: 82
             assert_eq!(fmode, 0o600, "wallet file must have 0600 permissions");
         }
 
-        // 3. Invalid budget_ex (0.0 or negative) is sanitized to None on load,
+        // 3. Negative budget_ex is sanitized to None on load, while explicit 0.0 Ex is preserved,
         //    and load_from_path_for_league forces `league` to the requested league.
         fs::write(
             &path,
@@ -860,7 +860,7 @@ Item Level: 82
         )
         .unwrap();
         let loaded_zero = WalletState::load_from_path(&path).expect("zero budget loads");
-        assert_eq!(loaded_zero.budget_ex, None);
+        assert_eq!(loaded_zero.budget_ex, Some(0.0));
 
         // 4. Corrupt JSON is renamed to `<path>.corrupt.<epoch>.bak` and returns None
         fs::write(&path, "{not valid json!!!").unwrap();

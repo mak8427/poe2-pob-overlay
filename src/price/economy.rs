@@ -479,7 +479,9 @@ impl EconomySnapshot {
 
     pub fn is_fresh(&self) -> bool {
         let now = now_epoch_secs();
-        self.fetched_epoch > 0
+        self.currency_rates_live
+            && !self.exchange_items.is_empty()
+            && self.fetched_epoch > 0
             && self.fetched_epoch <= now.saturating_add(60)
             && now.saturating_sub(self.fetched_epoch) < ECONOMY_TTL_SECS
     }
@@ -1001,13 +1003,22 @@ pub fn economy_cache_path(league: &str) -> PathBuf {
 }
 
 /// Loads a cached economy snapshot from disk (returning `(snapshot, is_fresh)`),
-/// bounding reads to `MAX_CACHE_BYTES` (16 MiB) and sanitizing invalid/non-positive currency rates.
+/// bounding reads to `MAX_CACHE_BYTES` (16 MiB), validating `snap.league` matches `league`,
+/// and sanitizing invalid/non-positive currency rates.
 pub fn load_cached_economy(league: &str) -> Option<(EconomySnapshot, bool)> {
     let path = economy_cache_path(league);
-    load_cached_economy_from_path(&path)
+    load_cached_economy_from_path_for_league(&path, Some(league))
 }
 
+#[cfg(test)]
 fn load_cached_economy_from_path(path: &Path) -> Option<(EconomySnapshot, bool)> {
+    load_cached_economy_from_path_for_league(path, None)
+}
+
+fn load_cached_economy_from_path_for_league(
+    path: &Path,
+    expected_league: Option<&str>,
+) -> Option<(EconomySnapshot, bool)> {
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok();
     if meta.as_ref().is_some_and(|m| m.len() > MAX_CACHE_BYTES) {
@@ -1034,6 +1045,11 @@ fn load_cached_economy_from_path(path: &Path) -> Option<(EconomySnapshot, bool)>
     // Single-pass SIMD UTF-8 validation -> `serde_json::from_str` fast `StrRead` path (zero copy!)
     let raw_str = String::from_utf8(raw).ok()?;
     let mut snap = serde_json::from_str::<EconomySnapshot>(&raw_str).ok()?;
+    if let Some(req_league) = expected_league
+        && !snap.league.trim().eq_ignore_ascii_case(req_league.trim())
+    {
+        return None;
+    }
     let rates_valid = snap.divine_ex_rate.is_finite()
         && snap.divine_ex_rate > 0.0
         && snap.chaos_ex_rate.is_finite()
@@ -1047,6 +1063,8 @@ fn load_cached_economy_from_path(path: &Path) -> Option<(EconomySnapshot, bool)>
             snap.chaos_ex_rate = 3.0;
         }
     }
+    // Prune non-finite or non-positive currency rates before restoring core currency anchors.
+    snap.rates_in_ex.retain(|_, v| v.is_finite() && *v > 0.0);
     snap.rates_in_ex.insert("exalted".to_string(), 1.0);
     snap.rates_in_ex
         .entry("divine".to_string())
@@ -1063,6 +1081,9 @@ fn load_cached_economy_from_path(path: &Path) -> Option<(EconomySnapshot, bool)>
 }
 
 fn save_cached_economy(snap: &EconomySnapshot) {
+    if !snap.currency_rates_live || snap.exchange_items.is_empty() {
+        return;
+    }
     let path = economy_cache_path(&snap.league);
     if let Ok(json) = serde_json::to_string(snap) {
         let _ = atomic_write_file(&path, &json);
@@ -1302,26 +1323,29 @@ pub(crate) fn parse_poe_ninja_overview(
         }
     }
 
-    // Ensure core currencies themselves are present in `exchange_items`
-    for (core_id, ex_val) in [
-        ("exalted", 1.0),
-        ("divine", snap.divine_ex_rate),
-        ("chaos", snap.chaos_ex_rate),
-    ] {
-        if let Some(&(Some(name), _)) = id_meta.get(core_id)
-            && ex_val.is_finite()
-            && ex_val > 0.0
-        {
-            snap.exchange_items
-                .entry(name.to_lowercase())
-                .or_insert_with(|| ExchangeItemEntry {
-                    name: name.to_string(),
-                    price_ex: ex_val,
-                    trend_7d_pct: None,
-                    volume: 1000.0,
-                    category: "Currency".to_string(),
-                    image_url: None,
-                });
+    // Ensure core currencies themselves are present in `exchange_items` strictly for Currency
+    // (never synthesize unverified Currency items while ingesting non-Currency categories).
+    if is_currency_cat {
+        for (core_id, ex_val) in [
+            ("exalted", 1.0),
+            ("divine", snap.divine_ex_rate),
+            ("chaos", snap.chaos_ex_rate),
+        ] {
+            if let Some(&(Some(name), _)) = id_meta.get(core_id)
+                && ex_val.is_finite()
+                && ex_val > 0.0
+            {
+                snap.exchange_items
+                    .entry(name.to_lowercase())
+                    .or_insert_with(|| ExchangeItemEntry {
+                        name: name.to_string(),
+                        price_ex: ex_val,
+                        trend_7d_pct: None,
+                        volume: 1000.0,
+                        category: "Currency".to_string(),
+                        image_url: None,
+                    });
+            }
         }
     }
 
@@ -1656,25 +1680,27 @@ fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySn
             snap.currency_icons.insert(id.to_string(), img.to_string());
         }
     }
-    for (core_id, ex_val) in [
-        ("exalted", 1.0),
-        ("divine", snap.divine_ex_rate),
-        ("chaos", snap.chaos_ex_rate),
-    ] {
-        if let Some(&(Some(name), _)) = id_meta.get(core_id)
-            && ex_val.is_finite()
-            && ex_val > 0.0
-        {
-            snap.exchange_items
-                .entry(name.to_lowercase())
-                .or_insert_with(|| ExchangeItemEntry {
-                    name: name.to_string(),
-                    price_ex: ex_val,
-                    trend_7d_pct: None,
-                    volume: 1000.0,
-                    category: "Currency".to_string(),
-                    image_url: None,
-                });
+    if is_currency_cat {
+        for (core_id, ex_val) in [
+            ("exalted", 1.0),
+            ("divine", snap.divine_ex_rate),
+            ("chaos", snap.chaos_ex_rate),
+        ] {
+            if let Some(&(Some(name), _)) = id_meta.get(core_id)
+                && ex_val.is_finite()
+                && ex_val > 0.0
+            {
+                snap.exchange_items
+                    .entry(name.to_lowercase())
+                    .or_insert_with(|| ExchangeItemEntry {
+                        name: name.to_string(),
+                        price_ex: ex_val,
+                        trend_7d_pct: None,
+                        volume: 1000.0,
+                        category: "Currency".to_string(),
+                        image_url: None,
+                    });
+            }
         }
     }
 
@@ -1901,6 +1927,10 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         }
     }
 
+    // Seed missing divine/chaos rates from a live stale_fallback BEFORE ingesting non-Currency
+    // categories so divine-/chaos-primary non-Currency categories never fall back to 100/3.
+    seed_missing_rates_from_stale(&mut snap, stale_fallback.as_ref());
+
     for (kind, res) in results {
         match (kind, res) {
             (FetchKind::Ninja("Currency"), _) => {}
@@ -1925,15 +1955,43 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         }
     }
 
-    // Fetch overflow pages (e.g. if armour uniques exceed 250)
-    for (cat, max_page) in extra_unique_pages {
-        for page in 2..=max_page {
-            let url = format!(
-                "https://api.poe2scout.com/poe2/Leagues/{enc_league}/Uniques/ByCategory?category={cat}&perPage=250&page={page}"
-            );
-            if let Ok(bytes) = curl_get_bytes(&url)
-                && let Ok(dto) = serde_json::from_slice::<ScoutUniquesDto>(&bytes)
-            {
+    // Fetch overflow pages (e.g. if armour uniques exceed 250) in parallel via `std::thread::scope`.
+    if !extra_unique_pages.is_empty() {
+        let mut overflow_urls: Vec<String> = Vec::new();
+        for (cat, max_page) in extra_unique_pages {
+            for page in 2..=max_page {
+                overflow_urls.push(format!(
+                    "https://api.poe2scout.com/poe2/Leagues/{enc_league}/Uniques/ByCategory?category={cat}&perPage=250&page={page}"
+                ));
+            }
+        }
+        let ov_chunk = overflow_urls.len().div_ceil(6).max(1);
+        let overflow_results: Vec<Result<ScoutUniquesDto>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in overflow_urls.chunks(ov_chunk) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|url| {
+                            let bytes = curl_get_bytes(url)?;
+                            serde_json::from_slice::<ScoutUniquesDto>(&bytes)
+                                .with_context(|| format!("invalid JSON from {url}"))
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut all = Vec::with_capacity(overflow_urls.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.extend(part);
+                } else {
+                    all.push(Err(anyhow!("overflow unique fetch thread panicked")));
+                }
+            }
+            all
+        });
+        for res in overflow_results {
+            if let Ok(dto) = res {
                 let (added, _) = ingest_scout_dto(&dto, &mut snap);
                 scout_loaded += added;
             } else {
@@ -1963,9 +2021,41 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         scout_failures,
     );
 
+    if !snap.currency_rates_live || snap.exchange_items.is_empty() {
+        snap.fetched_epoch = 0;
+    }
+
     snap.shrink_to_fit();
     save_cached_economy(&snap);
     Ok(snap)
+}
+
+fn seed_missing_rates_from_stale(
+    snap: &mut EconomySnapshot,
+    stale_fallback: Option<&EconomySnapshot>,
+) {
+    let Some(stale) = stale_fallback else {
+        return;
+    };
+    if !stale.currency_rates_live {
+        return;
+    }
+    if (!snap.divine_ex_rate.is_finite() || snap.divine_ex_rate <= 0.0)
+        && stale.divine_ex_rate.is_finite()
+        && stale.divine_ex_rate > 0.0
+    {
+        snap.divine_ex_rate = stale.divine_ex_rate;
+        snap.rates_in_ex
+            .insert("divine".to_string(), stale.divine_ex_rate);
+    }
+    if (!snap.chaos_ex_rate.is_finite() || snap.chaos_ex_rate <= 0.0)
+        && stale.chaos_ex_rate.is_finite()
+        && stale.chaos_ex_rate > 0.0
+    {
+        snap.chaos_ex_rate = stale.chaos_ex_rate;
+        snap.rates_in_ex
+            .insert("chaos".to_string(), stale.chaos_ex_rate);
+    }
 }
 
 fn finalize_snapshot_rates_and_merge(
@@ -2022,8 +2112,9 @@ fn merge_partial_stale_fallback(
     scout_loaded: usize,
     scout_failures: usize,
 ) {
-    // 1. Preserve currency rates if poe.ninja Currency endpoint failed (only if stale had live rates)
-    if !currency_loaded && stale.currency_rates_live {
+    // 1. Independently recover missing divine/chaos rates from a live stale fallback even when
+    //    Currency partially loaded, and restore missing `rates_in_ex` entries when `!currency_loaded`.
+    if stale.currency_rates_live {
         if (!snap.divine_ex_rate.is_finite() || snap.divine_ex_rate <= 0.0)
             && stale.divine_ex_rate.is_finite()
             && stale.divine_ex_rate > 0.0
@@ -2036,9 +2127,11 @@ fn merge_partial_stale_fallback(
         {
             snap.chaos_ex_rate = stale.chaos_ex_rate;
         }
-        for (k, &v) in &stale.rates_in_ex {
-            if v.is_finite() && v > 0.0 {
-                snap.rates_in_ex.entry(k.clone()).or_insert(v);
+        if !currency_loaded {
+            for (k, &v) in &stale.rates_in_ex {
+                if v.is_finite() && v > 0.0 {
+                    snap.rates_in_ex.entry(k.clone()).or_insert(v);
+                }
             }
         }
     }
@@ -2775,22 +2868,55 @@ mod tests {
     #[test]
     fn future_fetched_epoch_is_not_fresh_and_load_sanitizes_rates_and_compacts_uniques() {
         let now = now_epoch_secs();
-        let future_snap = EconomySnapshot {
+        let mut future_snap = EconomySnapshot {
             league: "Future".into(),
             fetched_epoch: now + 3600,
+            currency_rates_live: true,
             ..Default::default()
         };
+        future_snap.exchange_items.insert(
+            "divine orb".into(),
+            ExchangeItemEntry {
+                name: "Divine Orb".into(),
+                price_ex: 300.0,
+                trend_7d_pct: None,
+                volume: 100.0,
+                category: "Currency".into(),
+                image_url: None,
+            },
+        );
         assert!(
             !future_snap.is_fresh(),
             "future fetched_epoch (> now + 60s) must never be considered fresh"
         );
 
-        let slight_skew = EconomySnapshot {
+        let mut slight_skew = EconomySnapshot {
             league: "Skew".into(),
             fetched_epoch: now + 30,
+            currency_rates_live: true,
             ..Default::default()
         };
+        assert!(
+            !slight_skew.is_fresh(),
+            "empty exchange_items snapshot must NOT be considered fresh"
+        );
+        slight_skew.exchange_items.insert(
+            "divine orb".into(),
+            ExchangeItemEntry {
+                name: "Divine Orb".into(),
+                price_ex: 300.0,
+                trend_7d_pct: None,
+                volume: 100.0,
+                category: "Currency".into(),
+                image_url: None,
+            },
+        );
         assert!(slight_skew.is_fresh(), "small <=60s NTP skew stays fresh");
+        slight_skew.currency_rates_live = false;
+        assert!(
+            !slight_skew.is_fresh(),
+            "non-live currency rates snapshot must NOT be considered fresh"
+        );
 
         // Multi-variant unique spills cleanly from Single -> Multi and roundtrips JSON array format
         let mut map = UniqueMap::new();
@@ -2882,5 +3008,157 @@ mod tests {
         ));
         assert!(loaded.currency_icons.contains_key("divine"));
         assert!(!loaded.currency_icons.contains_key("alch"));
+    }
+
+    #[test]
+    fn r06_06_11_12_freshness_stale_seeding_core_cat_and_disk_validation() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+
+        // R06-06: save_cached_economy must NOT persist non-live or empty-exchange_items snapshots
+        let uniq_league = format!("r06_06_no_persist_{}_{}", std::process::id(), now);
+        let cache_p = economy_cache_path(&uniq_league);
+        let _ = fs::remove_file(&cache_p);
+        let mut non_live = EconomySnapshot {
+            league: uniq_league.clone(),
+            fetched_epoch: now,
+            divine_ex_rate: 300.0,
+            chaos_ex_rate: 10.0,
+            currency_rates_live: false,
+            ..Default::default()
+        };
+        non_live.exchange_items.insert(
+            "divine orb".into(),
+            ExchangeItemEntry {
+                name: "Divine Orb".into(),
+                price_ex: 300.0,
+                trend_7d_pct: None,
+                volume: 50.0,
+                category: "Currency".into(),
+                image_url: None,
+            },
+        );
+        save_cached_economy(&non_live);
+        assert!(!cache_p.exists(), "non-live snapshot must not be written to disk");
+
+        let empty_live = EconomySnapshot {
+            league: uniq_league,
+            fetched_epoch: now,
+            divine_ex_rate: 300.0,
+            chaos_ex_rate: 10.0,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        save_cached_economy(&empty_live);
+        assert!(
+            !cache_p.exists(),
+            "empty exchange_items snapshot must not be written to disk"
+        );
+        let _ = fs::remove_file(&cache_p);
+
+        // R06-11: seed_missing_rates_from_stale before divine-primary non-Currency ingestion;
+        // non-Currency category must NOT synthesize core.items Currency entries;
+        // merge_partial_stale_fallback recovers missing chaos_ex_rate independently.
+        let stale = EconomySnapshot {
+            league: "Test".into(),
+            fetched_epoch: now.saturating_sub(3600),
+            divine_ex_rate: 320.0,
+            chaos_ex_rate: 11.0,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        let mut snap = EconomySnapshot {
+            league: "Test".into(),
+            divine_ex_rate: 0.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: false,
+            ..Default::default()
+        };
+        seed_missing_rates_from_stale(&mut snap, Some(&stale));
+        assert!((snap.divine_ex_rate - 320.0).abs() < 1e-9);
+        assert!((snap.chaos_ex_rate - 11.0).abs() < 1e-9);
+
+        let delirium_payload = serde_json::json!({
+            "core": {
+                "primary": "divine",
+                "rates": { "exalted": 320.0 },
+                "items": [
+                    { "id": "divine", "name": "Divine Orb" },
+                    { "id": "exalted", "name": "Exalted Orb" }
+                ]
+            },
+            "items": [
+                { "id": "distilled-isolation", "name": "Distilled Isolation" }
+            ],
+            "lines": [
+                { "id": "distilled-isolation", "primaryValue": 2.0, "volumePrimaryValue": 10.0 }
+            ]
+        });
+        let n_del = parse_poe_ninja_overview(&delirium_payload, "Delirium", &mut snap);
+        assert_eq!(n_del, 1);
+        assert!(
+            (snap.exchange_items["distilled isolation"].price_ex - 640.0).abs() < 1e-6,
+            "seeded divine_ex_rate=320 must price 2.0 Div at 640 Ex"
+        );
+        assert!(
+            !snap.exchange_items.contains_key("divine orb"),
+            "non-Currency category must NOT synthesize core.items Currency entries"
+        );
+
+        let mut partial = EconomySnapshot {
+            league: "Test".into(),
+            divine_ex_rate: 315.0,
+            chaos_ex_rate: 0.0,
+            currency_rates_live: true,
+            ..Default::default()
+        };
+        let empty_cats = std::collections::HashSet::new();
+        merge_partial_stale_fallback(&mut partial, &stale, true, 1, &empty_cats, 0, 0);
+        assert!(
+            (partial.chaos_ex_rate - 11.0).abs() < 1e-9,
+            "missing chaos_ex_rate must recover independently even when currency_loaded==true"
+        );
+
+        // R06-12: Disk load validates requested league and prunes non-positive rates_in_ex
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+            "poe2_econ_r06_12_{}_{nanos}.json",
+            std::process::id()
+        ));
+        let json_txt = format!(
+            r#"{{
+                "league": "LeagueA",
+                "fetched_epoch": {now},
+                "divine_ex_rate": 250.0,
+                "chaos_ex_rate": 10.0,
+                "currency_rates_live": true,
+                "rates_in_ex": {{ "exalted": 1.0, "zero_bad": 0.0, "neg_bad": -4.0 }},
+                "exchange_items": {{
+                    "divine orb": {{
+                        "name": "Divine Orb",
+                        "price_ex": 250.0,
+                        "trend_7d_pct": null,
+                        "volume": 50.0,
+                        "category": "Currency"
+                    }}
+                }},
+                "uniques": {{}},
+                "currency_icons": {{}}
+            }}"#
+        );
+        fs::write(&p, json_txt).unwrap();
+        assert!(
+            load_cached_economy_from_path_for_league(&p, Some("LeagueB")).is_none(),
+            "mismatched league cache file must be rejected"
+        );
+        let (ok_snap, _) = load_cached_economy_from_path_for_league(&p, Some("leaguea"))
+            .expect("case-insensitive matching league must load");
+        let _ = fs::remove_file(&p);
+        assert!(ok_snap.rates_in_ex.contains_key("exalted"));
+        assert!(!ok_snap.rates_in_ex.contains_key("zero_bad"));
+        assert!(!ok_snap.rates_in_ex.contains_key("neg_bad"));
     }
 }

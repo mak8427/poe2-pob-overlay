@@ -341,6 +341,7 @@ struct SessionListsSig {
     maps_completed: usize,
     deaths: u32,
     drops_logged: usize,
+    div_rate_bits: u64,
     recent_len: usize,
     drops_len: usize,
     recent_head: Option<(String, u64, u32, u64)>,
@@ -357,6 +358,7 @@ impl SessionListsSig {
             maps_completed: s.maps_completed,
             deaths: s.deaths,
             drops_logged: s.drops_logged,
+            div_rate_bits: effective_div_rate(s.divine_exalt_rate).to_bits(),
             recent_len: s.recent_maps.len(),
             drops_len: s.notable_drops.len(),
             recent_head: s.recent_maps.first().map(|r| {
@@ -376,6 +378,7 @@ impl SessionListsSig {
 pub(crate) struct MapsDrawerHandles {
     mode: RegexMode,
     compiled_regex: Rc<RefCell<String>>,
+    copy_reset_timer: Rc<RefCell<Option<glib::SourceId>>>,
     zone_pill: glib::WeakRef<Label>,
     chip_btns: Vec<(&'static RegexRule, glib::WeakRef<Button>)>,
     incl_count_lbl: Option<glib::WeakRef<Label>>,
@@ -393,6 +396,14 @@ pub(crate) struct MapsDrawerHandles {
     session_lists_box: glib::WeakRef<GtkBox>,
     live_dur_lbl: Option<glib::WeakRef<Label>>,
     last_session_sig: SessionListsSig,
+}
+
+impl Drop for MapsDrawerHandles {
+    fn drop(&mut self) {
+        if let Some(id) = self.copy_reset_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
 }
 
 impl MapsDrawerHandles {
@@ -423,7 +434,24 @@ impl MapsDrawerHandles {
         };
 
         let compiled = st.compile_active();
-        *self.compiled_regex.borrow_mut() = compiled.regex.clone();
+        let regex_changed = {
+            let mut cur = self.compiled_regex.borrow_mut();
+            if *cur != compiled.regex {
+                *cur = compiled.regex.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if regex_changed {
+            if let Some(prev_id) = self.copy_reset_timer.borrow_mut().take() {
+                prev_id.remove();
+            }
+            copy_btn.remove_css_class("copied");
+            if copy_btn.label().as_deref() != Some("Copy Regex") {
+                copy_btn.set_label("Copy Regex");
+            }
+        }
 
         let empty_set = HashSet::new();
         let selected_set = st.selected_ids.get(&st.mode).unwrap_or(&empty_set);
@@ -459,7 +487,8 @@ impl MapsDrawerHandles {
             cnt_l.set_text(&format!("{active_incl} active"));
         }
 
-        let has_dropped = !compiled.dropped_ids.is_empty();
+        let total_dropped = compiled.dropped_ids.len() + compiled.dropped_custom_count;
+        let has_dropped = total_dropped > 0;
         let is_over = compiled.byte_len > MAX_POE2_REGEX_LEN || has_dropped;
         let is_warn = !is_over && compiled.byte_len >= 210;
 
@@ -575,12 +604,16 @@ impl MapsDrawerHandles {
 
         // 3. Fast path vs list update
         let sig = SessionListsSig::from_state(st);
+        let div_rate_changed = sig.div_rate_bits != self.last_session_sig.div_rate_bits;
         if sig == self.last_session_sig {
             if let Some(dl) = self.live_dur_lbl.as_ref().and_then(|w| w.upgrade()) {
                 dl.set_text(&fmt_mm_ss(sess.active_map_secs));
             }
         } else {
             self.live_dur_lbl = populate_session_lists(&lists_box, st, div_rate, tips);
+            if div_rate_changed {
+                let _ = self.update_scanner_in_place(st, tips);
+            }
             self.last_session_sig = sig;
         }
         true
@@ -641,11 +674,12 @@ fn format_chip_label(r: &RegexRule, is_on: bool) -> String {
 }
 
 fn regex_status_parts(compiled: &CompiledRegex) -> (String, &'static str) {
+    let total_dropped = compiled.dropped_ids.len() + compiled.dropped_custom_count;
     if compiled.regex.is_empty() {
         ("0 rules active".to_string(), "subtitle")
-    } else if !compiled.dropped_ids.is_empty() {
+    } else if total_dropped > 0 {
         (
-            format!("Dropped {} low-priority rules", compiled.dropped_ids.len()),
+            format!("Dropped {total_dropped} low-priority rules"),
             "diff-warn",
         )
     } else {
@@ -977,6 +1011,7 @@ pub(crate) fn build_maps_drawer(
     let snap_state = state.borrow().clone();
     let compiled = snap_state.compile_active();
     let compiled_regex_ref = Rc::new(RefCell::new(compiled.regex.clone()));
+    let copy_reset_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let active_mode = snap_state.mode;
     let empty_set = HashSet::new();
     let selected_set = snap_state.selected_ids.get(&active_mode).unwrap_or(&empty_set);
@@ -1227,7 +1262,8 @@ pub(crate) fn build_maps_drawer(
     rtitle.set_valign(Align::Center);
     rhdr.append(&rtitle);
 
-    let has_dropped = !compiled.dropped_ids.is_empty();
+    let total_dropped = compiled.dropped_ids.len() + compiled.dropped_custom_count;
+    let has_dropped = total_dropped > 0;
     let is_over = compiled.byte_len > MAX_POE2_REGEX_LEN || has_dropped;
     let is_warn = !is_over && compiled.byte_len >= 210;
 
@@ -1246,7 +1282,7 @@ pub(crate) fn build_maps_drawer(
             Some(explain_maps_regex_budget(
                 comp.byte_len,
                 comp.max_len,
-                comp.dropped_ids.len(),
+                comp.dropped_ids.len() + comp.dropped_custom_count,
             ))
         });
     }
@@ -1275,7 +1311,7 @@ pub(crate) fn build_maps_drawer(
             Some(explain_maps_regex_budget(
                 comp.byte_len,
                 comp.max_len,
-                comp.dropped_ids.len(),
+                comp.dropped_ids.len() + comp.dropped_custom_count,
             ))
         });
     }
@@ -1331,6 +1367,7 @@ pub(crate) fn build_maps_drawer(
     {
         let ui_c = ui.clone();
         let regex_ref = Rc::clone(&compiled_regex_ref);
+        let timer_ref = Rc::clone(&copy_reset_timer);
         copy_btn.connect_clicked(move |btn| {
             let regex_now = regex_ref.borrow().clone();
             if regex_now.is_empty() {
@@ -1339,13 +1376,19 @@ pub(crate) fn build_maps_drawer(
             ui_c.copy_regex_text(regex_now);
             btn.add_css_class("copied");
             btn.set_label("✓ Copied!");
+            if let Some(prev_id) = timer_ref.borrow_mut().take() {
+                prev_id.remove();
+            }
             let btn_w = btn.downgrade();
-            glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            let timer_cb = Rc::clone(&timer_ref);
+            let id = glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+                *timer_cb.borrow_mut() = None;
                 if let Some(b) = btn_w.upgrade() {
                     b.remove_css_class("copied");
                     b.set_label("Copy Regex");
                 }
             });
+            *timer_ref.borrow_mut() = Some(id);
         });
     }
     act_row.append(&copy_btn);
@@ -1492,6 +1535,7 @@ pub(crate) fn build_maps_drawer(
     MapsDrawerHandles {
         mode: active_mode,
         compiled_regex: compiled_regex_ref,
+        copy_reset_timer,
         zone_pill: zone_pill.downgrade(),
         chip_btns,
         incl_count_lbl,
@@ -1588,5 +1632,31 @@ mod tests {
         let disp = format_display_regex(raw);
         assert_eq!(disp, "!\"[do] crit|\u{200B}less armour|\u{200B}reflect\"");
         assert_eq!(disp.replace('\u{200B}', ""), raw);
+    }
+
+    #[test]
+    fn session_lists_sig_tracks_div_rate_and_status_counts_dropped_custom() {
+        let mut st = MapsDrawerUiState::default();
+        st.session.divine_exalt_rate = 100.0;
+        let sig1 = SessionListsSig::from_state(&st);
+        st.session.divine_exalt_rate = 125.0;
+        let sig2 = SessionListsSig::from_state(&st);
+        assert_ne!(sig1, sig2);
+        assert_ne!(sig1.div_rate_bits, sig2.div_rate_bits);
+
+        let compiled = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::Waystones,
+            selected_ids: Vec::new(),
+            extra_excludes: vec![
+                "very long custom exclusion number one".into(),
+                "very long custom exclusion number two".into(),
+            ],
+            max_len: 45,
+            ..Default::default()
+        });
+        assert_eq!(compiled.dropped_custom_count, 1);
+        let (txt, cls) = regex_status_parts(&compiled);
+        assert_eq!(cls, "diff-warn");
+        assert!(txt.contains("1"));
     }
 }

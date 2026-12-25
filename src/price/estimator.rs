@@ -46,6 +46,7 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
 #[inline]
 fn parse_item_header_slices(item_text: &str) -> (&str, &str, &str, &str) {
     let mut lines = item_text
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -448,6 +449,11 @@ pub struct ItemFeatures {
     pub total_attrs: f64,
     pub rarity_pct: f64,
     pub open_affixes: f64,
+    /// `true` when the item is explicitly `Unidentified` (`identified == false` in Trade2 JSON
+    /// or `Unidentified` line in clipboard), so mixed-batch hedonic scoring does not score it
+    /// as a 0-mod blank rare.
+    #[serde(default)]
+    pub unidentified: bool,
     /// Precomputed Wave-7 v3 `POE2M3` offline prediction (populated from clipboard or Trade2 JSON).
     #[serde(skip)]
     pub v3_pred: Option<crate::price::model_v3::V3Prediction>,
@@ -476,16 +482,25 @@ impl ItemFeatures {
         self.corrupted || self.mirrored || self.sanctified
     }
 
-    /// Extracts normalized features from raw PoE 2 clipboard item text.
+    /// Extracts normalized features from raw PoE 2 clipboard item text (including `model_v3`).
+    #[allow(dead_code)]
     pub fn from_clipboard(raw: &str) -> Self {
         let (item_class, rarity, name, base) = parse_item_header_slices(raw);
-        Self::from_clipboard_parts(raw, item_class, rarity, name, base)
+        Self::from_clipboard_parts(raw, item_class, rarity, name, base, true)
+    }
+
+    /// Extracts normalized features from raw PoE 2 clipboard item text WITHOUT evaluating the
+    /// 8-booster `model_v3` ensemble (for callers like Ange safety and build-wealth estimation
+    /// that never consume `v3_pred`).
+    pub fn from_clipboard_light(raw: &str) -> Self {
+        let (item_class, rarity, name, base) = parse_item_header_slices(raw);
+        Self::from_clipboard_parts(raw, item_class, rarity, name, base, false)
     }
 
     /// Extracts normalized features from raw PoE 2 clipboard item text reusing an already-parsed
     /// [`ItemHeader`] so `PriceService` avoids parsing the header twice on every `Ctrl+C`.
     pub(crate) fn from_clipboard_with_header(raw: &str, hdr: &ItemHeader) -> Self {
-        Self::from_clipboard_parts(raw, &hdr.item_class, &hdr.rarity, &hdr.name, &hdr.base)
+        Self::from_clipboard_parts(raw, &hdr.item_class, &hdr.rarity, &hdr.name, &hdr.base, true)
     }
 
     fn from_clipboard_parts(
@@ -494,6 +509,7 @@ impl ItemFeatures {
         hdr_rarity: &str,
         hdr_name: &str,
         hdr_base: &str,
+        eval_v3: bool,
     ) -> Self {
         let category = map_item_class_to_category(hdr_item_class).to_string();
         let base_type = if !hdr_base.is_empty() {
@@ -737,8 +753,9 @@ impl ItemFeatures {
             }
         }
 
+        feat.unidentified = unidentified;
         feat.clamp_non_negative();
-        if !unidentified {
+        if eval_v3 && !unidentified {
             feat.v3_pred = crate::price::model_v3::evaluate_v3_from_clipboard(
                 raw,
                 &feat.category,
@@ -751,6 +768,7 @@ impl ItemFeatures {
     }
 
     /// Extracts normalized features from a GGG Trade2 JSON `item` object using the same stat rules.
+    #[allow(dead_code)]
     pub fn from_trade_json(item: &Value, fallback_category: &str) -> Self {
         let base_type = item
             .get("baseType")
@@ -1067,10 +1085,286 @@ impl ItemFeatures {
             feat.open_affixes = 0.0;
         }
 
+        feat.unidentified = !identified;
         feat.clamp_non_negative();
         if identified {
-            feat.v3_pred =
-                crate::price::model_v3::evaluate_v3_from_trade_json(item, &feat.category);
+            feat.v3_pred = crate::price::model_v3::evaluate_v3_from_trade_json_mode(
+                item,
+                &feat.category,
+                crate::price::model_v3::V3EvalMode::NatOnly,
+            );
+        }
+        feat
+    }
+
+    /// Extracts normalized features directly from a typed [`TradeFetchItemDto`] without building
+    /// an untyped `serde_json::Value` DOM, evaluating `model_v3` in fast `NatOnly` mode.
+    pub(crate) fn from_trade_item_dto(
+        item: &crate::price::model_v3::TradeFetchItemDto,
+        fallback_category: &str,
+    ) -> Self {
+        let base_type = item
+            .base_type
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(item.type_line.as_deref())
+            .unwrap_or("")
+            .to_string();
+
+        let ilvl = item.ilvl.unwrap_or(0);
+        let corrupted = item.corrupted || item.double_corrupted || item.double_corrupted_snake;
+        let mirrored = item.duplicated || item.mirrored;
+        let sanctified = item.sanctified;
+        let sockets = item
+            .sockets
+            .iter()
+            .filter(|s| !is_jewel_socket_dto(s))
+            .count() as i64;
+
+        let category = extract_trade_dto_category(item, fallback_category);
+        let frame_type = item.frame_type;
+        let is_unique = matches!(frame_type, Some(3 | 9))
+            || item.rarity.as_deref().is_some_and(|r| {
+                r.eq_ignore_ascii_case("unique") || r.eq_ignore_ascii_case("relic")
+            });
+
+        let mut feat = Self {
+            category,
+            base_type,
+            is_unique,
+            ilvl,
+            corrupted,
+            mirrored,
+            sanctified,
+            sockets,
+            ..Default::default()
+        };
+
+        let mut prop_spirit = 0.0f64;
+        let mut mod_spirit = 0.0f64;
+        let mut prop_es = 0.0f64;
+        let mut mod_es = 0.0f64;
+        let mut phys_avg = 0.0f64;
+        let mut ele_avg = 0.0f64;
+        let mut aps = 0.0f64;
+
+        let mut b_stack = [0u8; 256];
+        let mut c_stack = [0u8; 256];
+        let mut bracket_buf = String::new();
+        let mut clean_buf = String::new();
+        let mut low_buf = String::new();
+
+        for prop in &item.properties {
+            let raw_name = prop.name.trim();
+            let clean_name = if raw_name.contains('[') {
+                strip_bracket_markup_fast(raw_name, &mut b_stack, &mut bracket_buf).trim()
+            } else {
+                raw_name
+            };
+            let first_val = prop.values.first().map(|v| v.0.as_str()).unwrap_or("");
+
+            if clean_name.eq_ignore_ascii_case("armour") {
+                if let Some(v) = parse_leading_number(first_val) {
+                    feat.armour = v;
+                }
+            } else if clean_name.eq_ignore_ascii_case("evasion rating")
+                || clean_name.eq_ignore_ascii_case("evasion")
+            {
+                if let Some(v) = parse_leading_number(first_val) {
+                    feat.evasion = v;
+                }
+            } else if clean_name.eq_ignore_ascii_case("energy shield") {
+                if let Some(v) = parse_leading_number(first_val) {
+                    prop_es = v;
+                }
+            } else if clean_name.eq_ignore_ascii_case("block chance")
+                || clean_name.eq_ignore_ascii_case("chance to block")
+            {
+                if let Some(v) = parse_leading_number(first_val) {
+                    feat.block = v;
+                }
+            } else if clean_name.eq_ignore_ascii_case("spirit") {
+                if let Some(v) = parse_leading_number(first_val) {
+                    prop_spirit = v;
+                }
+            } else if clean_name.eq_ignore_ascii_case("physical damage") {
+                for pv in &prop.values {
+                    if !pv.0.is_empty() {
+                        phys_avg += parse_damage_ranges_avg(&pv.0);
+                    }
+                }
+            } else if clean_name.eq_ignore_ascii_case("elemental damage")
+                || clean_name.eq_ignore_ascii_case("fire damage")
+                || clean_name.eq_ignore_ascii_case("cold damage")
+                || clean_name.eq_ignore_ascii_case("lightning damage")
+            {
+                for pv in &prop.values {
+                    if !pv.0.is_empty() {
+                        ele_avg += parse_damage_ranges_avg(&pv.0);
+                    }
+                }
+            } else if clean_name.eq_ignore_ascii_case("attacks per second")
+                && let Some(v) = parse_leading_number(first_val)
+            {
+                aps = v;
+            }
+        }
+
+        if let Some(ref ext) = item.extended {
+            if let Some(v) = ext.pdps
+                && v > 0.0
+            {
+                feat.pdps = v;
+            }
+            if let Some(v) = ext.edps
+                && v > 0.0
+            {
+                feat.edps = v;
+            }
+            if let Some(v) = ext.ar
+                && v > 0.0
+            {
+                feat.armour = v;
+            }
+            if let Some(v) = ext.ev
+                && v > 0.0
+            {
+                feat.evasion = v;
+            }
+            if let Some(v) = ext.es
+                && v > 0.0
+            {
+                prop_es = v;
+            }
+        }
+
+        let effective_aps = if aps > 0.0 { aps } else { 1.0 };
+        if feat.pdps <= 0.0 && phys_avg > 0.0 {
+            feat.pdps = phys_avg * effective_aps;
+        }
+        if feat.edps <= 0.0 && ele_avg > 0.0 {
+            feat.edps = ele_avg * effective_aps;
+        }
+
+        let mut explicit_count = 0usize;
+        let mut cap_mod_lines: Vec<String> = Vec::new();
+        for (tag_kind, is_explicit_key, mods) in [
+            ("implicit", false, item.implicit_mods.as_slice()),
+            ("enchant", false, item.enchant_mods.as_slice()),
+            ("rune", false, item.rune_mods.as_slice()),
+            ("fractured", true, item.fractured_mods.as_slice()),
+            ("explicit", true, item.explicit_mods.as_slice()),
+            ("crafted", true, item.crafted_mods.as_slice()),
+            ("desecrated", true, item.desecrated_mods.as_slice()),
+        ] {
+            for m in mods {
+                let line = m.text.as_str();
+                if line.is_empty() {
+                    continue;
+                }
+                let cleaned = clean_mod_line_fast(
+                    line,
+                    &mut b_stack,
+                    &mut c_stack,
+                    &mut bracket_buf,
+                    &mut clean_buf,
+                );
+                if contains_ascii_ci(cleaned, "modifier") {
+                    let tagged = match tag_kind {
+                        "rune" => format!("{cleaned} (rune)"),
+                        "enchant" => format!("{cleaned} (enchant)"),
+                        "implicit" => format!("{cleaned} (implicit)"),
+                        _ => cleaned.to_string(),
+                    };
+                    cap_mod_lines.push(tagged);
+                }
+                if is_ignored_clean_mod(cleaned) {
+                    continue;
+                }
+                if is_explicit_key {
+                    explicit_count += 1;
+                }
+                accumulate_mod_line_clean(
+                    &mut feat,
+                    cleaned,
+                    &mut mod_spirit,
+                    &mut mod_es,
+                    &mut low_buf,
+                );
+            }
+        }
+
+        feat.es = if prop_es > 0.0 { prop_es } else { mod_es };
+        feat.spirit = if prop_spirit > 0.0 {
+            prop_spirit
+        } else {
+            mod_spirit
+        };
+
+        let rarity_label = match frame_type {
+            Some(1) => "Magic",
+            Some(2) => "Rare",
+            Some(3 | 9) => "Unique",
+            _ => item.rarity.as_deref().unwrap_or(""),
+        };
+        let identified = item.identified.unwrap_or(true);
+        let affix_cap = if rarity_label.eq_ignore_ascii_case("rare")
+            || rarity_label.eq_ignore_ascii_case("magic")
+        {
+            if cap_mod_lines.is_empty() {
+                let is_jewel = feat.category.starts_with("jewel");
+                let is_magic = rarity_label.eq_ignore_ascii_case("magic");
+                let static_raw = match (is_jewel, is_magic, feat.corrupted) {
+                    (true, true, true) => "Item Class: Jewels\nRarity: Magic\n--------\nCorrupted\n",
+                    (true, true, false) => "Item Class: Jewels\nRarity: Magic\n",
+                    (true, false, true) => "Item Class: Jewels\nRarity: Rare\n--------\nCorrupted\n",
+                    (true, false, false) => "Item Class: Jewels\nRarity: Rare\n",
+                    (false, true, true) => "Rarity: Magic\n--------\nCorrupted\n",
+                    (false, true, false) => "Rarity: Magic\n",
+                    (false, false, true) => "Rarity: Rare\n--------\nCorrupted\n",
+                    (false, false, false) => "Rarity: Rare\n",
+                };
+                affix_cap_for(rarity_label, &feat.category, &feat.base_type, static_raw)
+            } else {
+                let mut buf = String::with_capacity(64 + cap_mod_lines.len() * 36);
+                if feat.category.starts_with("jewel") {
+                    buf.push_str("Item Class: Jewels\n");
+                }
+                let _ = writeln!(buf, "Rarity: {rarity_label}");
+                buf.push_str("--------\n");
+                for cl in &cap_mod_lines {
+                    buf.push_str(cl);
+                    buf.push('\n');
+                }
+                if feat.corrupted {
+                    buf.push_str("Corrupted\n");
+                }
+                affix_cap_for(rarity_label, &feat.category, &feat.base_type, &buf)
+            }
+        } else {
+            0
+        };
+        if affix_cap > 0 && identified && explicit_count > 0 {
+            let ext_prefixes = item.extended.as_ref().and_then(|e| e.prefixes);
+            let ext_suffixes = item.extended.as_ref().and_then(|e| e.suffixes);
+            if let (Some(p), Some(s)) = (ext_prefixes, ext_suffixes) {
+                let used = p.saturating_add(s) as usize;
+                feat.open_affixes = affix_cap.saturating_sub(used) as f64;
+            } else {
+                feat.open_affixes = affix_cap.saturating_sub(explicit_count) as f64;
+            }
+        } else {
+            feat.open_affixes = 0.0;
+        }
+
+        feat.unidentified = !identified;
+        feat.clamp_non_negative();
+        if identified {
+            feat.v3_pred = crate::price::model_v3::evaluate_v3_from_trade_item_dto(
+                item,
+                &feat.category,
+                crate::price::model_v3::V3EvalMode::NatOnly,
+            );
         }
         feat
     }
@@ -1649,6 +1943,10 @@ pub struct EstimatorOutput {
     pub patient_ex: f64,
     pub confidence: String,
     pub confidence_pct: u8,
+    /// Effective live comparable blend weight `lam` (`0.0..=1.0`); values `< 0.15` indicate
+    /// the estimate is dominated by the offline prior rather than live Trade2 comps.
+    #[serde(default)]
+    pub live_weight: f64,
     pub comp_count: usize,
     pub instant_count: usize,
     pub in_person_count: usize,
@@ -2111,30 +2409,26 @@ pub fn estimate_market_price(
     let (h_prior_target, h_target, entry_hs, entry_d2_mahal, prior_sigma, use_v3_hedonic) =
         if let Some(v3_t) = v3_target_opt {
             let shift_v3 = (live_div / v3_t.ref_divine_ex).ln();
-            let all_comps_v3 = entries.iter().all(|e| e.listing.features.v3_pred.is_some());
             let h_prior = v3_t.q50_ln + shift_v3;
-            let h_res = if all_comps_v3 {
-                v3_t.nat_q50_ln + shift_v3
-            } else {
-                h_prior
-            };
+            let h_res = v3_t.nat_q50_ln + shift_v3;
             let mut hs = Vec::with_capacity(n_entries);
             let mut d2s = Vec::with_capacity(n_entries);
+            let mut x_t_cache: Option<[f64; N_NONLINEAR_FEATS]> = None;
+            let mut v1_t_cache: Option<f64> = None;
             for e in &entries {
                 if let Some(v3_c) = e.listing.features.v3_pred {
-                    let hc = if all_comps_v3 {
-                        v3_c.nat_q50_ln + shift_v3
-                    } else {
-                        v3_c.q50_ln + shift_v3
-                    };
+                    let hc = v3_c.nat_q50_ln + shift_v3;
                     hs.push(hc);
                     d2s.push(((h_res - hc) / 0.85).powi(2));
+                } else if e.listing.features.unidentified {
+                    hs.push(h_res);
+                    d2s.push(1.0);
                 } else if let Some(model) = model_opt {
                     let cm = model.category_model(&target.category);
-                    let shift_v1 = (live_div / model.ref_divine_ex).ln();
-                    let x_t = target.nonlinear_features();
+                    let x_t = *x_t_cache.get_or_insert_with(|| target.nonlinear_features());
+                    let v1_t = *v1_t_cache.get_or_insert_with(|| cm.score(&x_t));
                     let x_c = e.listing.features.nonlinear_features();
-                    hs.push(cm.score(&x_c) + shift_v1);
+                    hs.push(h_res + (cm.score(&x_c) - v1_t));
                     d2s.push(cm.mahal_d2(&x_t, &x_c));
                 } else {
                     hs.push(h_res);
@@ -2284,25 +2578,51 @@ pub fn estimate_market_price(
             weighted_quantile(&scratch.pairs, 0.60)
         };
 
-        // Raw (unadjusted) market price anchor so a 1.0 Ex listing inside an all-1.0-Ex
-        // commodity pool can NEVER be misclassified as a "lowball price-fixer" just because
-        // its hedonic score is higher than the target's!
-        let raw_anchor_ln = if !scratch.idx_a.is_empty() && use_inst_bind {
+        // Raw (unadjusted) market price anchor computed on the EXACT same subset/quantile as
+        // `anchor_r` (`idx_a` if `use_inst_bind`, `idx_b` if `use_fresh_bind`, else Q60 of
+        // `all_logs`), so >50% stale/AFK cartels can NEVER capture `raw_anchor_ln` to bypass
+        // Stage 2, while tight/flat 1-Ex commodity pools stay immune to false fixer stripping.
+        let (raw_anchor_ln, is_flat_s2) = if use_inst_bind {
             scratch.sort_buf.clear();
             for &i in &scratch.idx_a {
                 scratch.sort_buf.push(all_logs[i]);
             }
-            median_f64_in_place(&mut scratch.sort_buf)
+            scratch.sort_buf.sort_by(f64::total_cmp);
+            let anchor = median_sorted(&scratch.sort_buf);
+            let iqr = (quantile_sorted(&scratch.sort_buf, 0.75)
+                - quantile_sorted(&scratch.sort_buf, 0.25))
+            .max(0.0);
+            (anchor, iqr <= 0.35)
+        } else if use_fresh_bind {
+            scratch.sort_buf.clear();
+            for &i in &scratch.idx_b {
+                scratch.sort_buf.push(all_logs[i]);
+            }
+            scratch.sort_buf.sort_by(f64::total_cmp);
+            let anchor = median_sorted(&scratch.sort_buf);
+            let iqr = (quantile_sorted(&scratch.sort_buf, 0.75)
+                - quantile_sorted(&scratch.sort_buf, 0.25))
+            .max(0.0);
+            (anchor, iqr <= 0.35)
         } else {
             scratch.sort_buf.clear();
             scratch.sort_buf.extend_from_slice(&all_logs);
-            median_f64_in_place(&mut scratch.sort_buf)
+            scratch.sort_buf.sort_by(f64::total_cmp);
+            let iqr = (quantile_sorted(&scratch.sort_buf, 0.75)
+                - quantile_sorted(&scratch.sort_buf, 0.25))
+            .max(0.0);
+            scratch.pairs.clear();
+            for &y in &scratch.sort_buf {
+                scratch.pairs.push((y, 1.0));
+            }
+            let anchor = weighted_quantile(&scratch.pairs, 0.60);
+            (anchor, iqr <= 0.35)
         };
 
         let stale_log_thresh = params.fixer_ratio.clamp(0.10, 0.90).ln();
         let res_all = &scratch.res;
         let is_fixer = |idx: usize, e: &DedupEntry<'_>| {
-            if all_logs[idx] >= raw_anchor_ln - 0.25 {
+            if is_flat_s2 && all_logs[idx] >= raw_anchor_ln - 0.25 {
                 return false;
             }
             let l = e.listing;
@@ -2491,21 +2811,33 @@ pub fn estimate_market_price(
         let upper_attack_skew = pass_no == 0 && sig_right > 1.65 * sig_left;
         let lower_attack_skew = pass_no == 0 && sig_left > 1.65 * sig_right;
 
-        // Raw price median across currently surviving comps so listings sitting at the exact
-        // market floor (e.g. 1.0 Ex when every comp is 0.95-1.0 Ex) are never stripped as "lowballs".
+        // Raw price median & IQR across currently surviving comps: in tight/flat commodity pools
+        // (e.g. all comps at 0.92-1.0 Ex), guard BOTH tails symmetrically so stronger-roll 1-Ex
+        // comps are never stripped as lowballs and weaker-roll 1-Ex comps are never stripped as
+        // extreme high listings; in wide pools, full hedonic residual screening stays active.
         scratch.sort_buf.clear();
         for &idx in &scratch.idx_a {
             scratch.sort_buf.push(all_logs[idx]);
         }
-        let raw_med_s3 = median_f64_in_place(&mut scratch.sort_buf);
+        scratch.sort_buf.sort_by(f64::total_cmp);
+        let raw_med_s3 = median_sorted(&scratch.sort_buf);
+        let raw_iqr_s3 = (quantile_sorted(&scratch.sort_buf, 0.75)
+            - quantile_sorted(&scratch.sort_buf, 0.25))
+        .max(0.0);
+        let is_flat_s3 = raw_iqr_s3 <= 0.35;
 
         let mut remaining = 0usize;
         for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
+            let low_raw_ok = !is_flat_s3 || all_logs[idx] < raw_med_s3 - 0.25;
+            let high_raw_ok = !is_flat_s3 || all_logs[idx] > raw_med_s3 + 0.25;
             let is_low = r < med_r
-                && all_logs[idx] < raw_med_s3 - 0.25
+                && low_raw_ok
                 && !upper_attack_skew
                 && (r - med_r) / sig_lo < -z_low;
-            let is_high = r >= med_r && !lower_attack_skew && (r - med_r) / sig_hi > z_high;
+            let is_high = r >= med_r
+                && high_raw_ok
+                && !lower_attack_skew
+                && (r - med_r) / sig_hi > z_high;
             if !is_low && !is_high {
                 remaining += 1;
             }
@@ -2515,7 +2847,8 @@ pub fn estimate_market_price(
         if remaining >= 1 {
             for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
                 if r < med_r {
-                    if all_logs[idx] < raw_med_s3 - 0.25
+                    let low_raw_ok = !is_flat_s3 || all_logs[idx] < raw_med_s3 - 0.25;
+                    if low_raw_ok
                         && !upper_attack_skew
                         && (r - med_r) / sig_lo < -z_low
                     {
@@ -2523,10 +2856,13 @@ pub fn estimate_market_price(
                         dropped += 1;
                         filtered_low_outliers += 1;
                     }
-                } else if !lower_attack_skew && (r - med_r) / sig_hi > z_high {
-                    entries[idx].rejected_reason = Some("Outlier (extreme high listing)");
-                    dropped += 1;
-                    filtered_high_outliers += 1;
+                } else {
+                    let high_raw_ok = !is_flat_s3 || all_logs[idx] > raw_med_s3 + 0.25;
+                    if high_raw_ok && !lower_attack_skew && (r - med_r) / sig_hi > z_high {
+                        entries[idx].rejected_reason = Some("Outlier (extreme high listing)");
+                        dropped += 1;
+                        filtered_high_outliers += 1;
+                    }
                 }
             }
         }
@@ -2716,14 +3052,16 @@ pub fn estimate_market_price(
         }
     }
 
-    // Compute raw (unadjusted) inlier price IQR so flat commodity floors (e.g. 15 comps all at
-    // 0.99-1.00 Ex) don't fabricate fake hedonic spread or get discarded by loose-query gating.
+    // Compute raw (unadjusted) inlier price median & IQR so flat commodity floors (e.g. 15 comps
+    // all at 0.99-1.00 Ex) don't fabricate fake hedonic spread or get discarded by loose-query
+    // gating, while high round-price non-floor pools keep full hedonic adjustment.
     scratch.pairs.clear();
     for x in &inliers {
         scratch.pairs.push((x.ln_price, x.weight));
     }
     scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let raw_price_q25_ln = weighted_quantile(&scratch.pairs, 0.25);
+    let raw_price_q50_ln = weighted_quantile(&scratch.pairs, 0.50);
     let raw_price_q75_ln = weighted_quantile(&scratch.pairs, 0.75);
     let raw_price_iqr = (raw_price_q75_ln - raw_price_q25_ln).max(0.0);
 
@@ -2755,10 +3093,25 @@ pub fn estimate_market_price(
         } else {
             1.0
         };
-        if n_surv >= 4 && raw_price_iqr < 0.35 {
-            // Flat market price band (e.g. 14 Instant Buyouts all at 1.0 Ex): empirical price
-            // elasticity is ~0, so damp hedonic extrapolation instead of inventing phantom spread.
-            beta_use *= (raw_price_iqr / 0.35).clamp(0.0, 1.0);
+        if n_surv >= 4
+            && raw_price_iqr < 0.35
+            && raw_price_q50_ln <= 2.5_f64.ln()
+            && raw_price_q50_ln <= h_prior_target + 0.25
+        {
+            // Only damp hedonic extrapolation on a genuine low-price flat floor
+            // (`raw_med <= 2.5 Ex` AND `raw_med <= h_prior + 0.25`) when comps have real hedonic
+            // spread (`h_iqr >= 0.40`) — NOT on round-price non-floor pools (e.g. 5 comps at 1 Div)!
+            scratch.pairs.clear();
+            for x in &inliers {
+                scratch.pairs.push((x.h_score, x.weight));
+            }
+            scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let h_iqr =
+                (weighted_quantile(&scratch.pairs, 0.75) - weighted_quantile(&scratch.pairs, 0.25))
+                    .max(0.0);
+            if h_iqr >= 0.40 {
+                beta_use *= (raw_price_iqr / 0.35).clamp(0.0, 1.0);
+            }
         }
         scratch.pairs.clear();
         let hedonic_clamp = if use_v3_hedonic { 4.0 } else { 2.5 };
@@ -2829,30 +3182,54 @@ pub fn estimate_market_price(
         } else {
             prior_sigma.max(0.25)
         };
-        // P0-8 (refined): Only gate broad Trade2 queries (`comp_query_total`) when the pulled
-        // comps are actually INFERIOR/dissimilar to the target (e.g., 1 Ex junk comps pulled for
-        // a 10 Div mirror-tier item). When >= 4 surviving comps (or >= 2 Instant Buyouts, or a
-        // tight commodity floor with >= 2 comparable comps) are equal-or-better than the target,
-        // `total_matches = 10,000` is OVERWHELMING PROOF of the market floor — NEVER discard them!
-        let n_comp_or_better = inliers
-            .iter()
-            .filter(|x| x.h_score >= h_target - 0.65 || x.sim_display >= 0.45)
-            .count();
-        let n_inst_comp = inliers
-            .iter()
-            .filter(|x| x.is_instant && (x.h_score >= h_target - 0.85 || x.sim_display >= 0.35))
-            .count();
+        // P0-8 (refined): Only unlock broad Trade2 queries (`q_gate = 1.0`) when a genuine
+        // commodity floor holds OR a weighted majority (`>= 50%` weight share) of the surviving
+        // pool is equal-or-better / closely comparable to the target — never letting 2 matching
+        // comps unlock 10 inferior junk comps.
+        let sum_w_safe = sum_w.max(1e-9);
+        let mut n_comp_or_better = 0usize;
+        let mut w_comp_or_better = 0.0f64;
+        let mut n_comp_at_floor = 0usize;
+        let mut n_inst_comp = 0usize;
+        let mut w_inst_comp = 0.0f64;
+        let mut n_inst_comp_at_floor = 0usize;
+        for x in &inliers {
+            let at_floor = x.ln_price <= raw_price_q50_ln + 0.35;
+            if x.h_score >= h_target - 0.65 || x.sim_display >= 0.45 {
+                n_comp_or_better += 1;
+                w_comp_or_better += x.weight;
+                if at_floor && x.h_score >= h_target - 0.65 {
+                    n_comp_at_floor += 1;
+                }
+            }
+            if x.is_instant && (x.h_score >= h_target - 0.85 || x.sim_display >= 0.35) {
+                n_inst_comp += 1;
+                w_inst_comp += x.weight;
+                if at_floor && x.h_score >= h_target - 0.85 {
+                    n_inst_comp_at_floor += 1;
+                }
+            }
+        }
+        let comp_weight_share = (w_comp_or_better / sum_w_safe).clamp(0.0, 1.0);
+        let inst_comp_weight_share = (w_inst_comp / sum_w_safe).clamp(0.0, 1.0);
         let is_commodity_floor = n_surv >= 5
             && raw_price_iqr <= 0.35
-            && (n_comp_or_better >= 2 || n_inst_comp >= 2);
-        let q_gate = if is_commodity_floor || n_comp_or_better >= 4 || n_inst_comp >= 2 {
+            && raw_price_q50_ln <= 2.5_f64.ln()
+            && raw_price_q50_ln <= h_prior_target + 0.25
+            && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2);
+        let q_gate = if is_commodity_floor
+            || (n_comp_or_better >= 4 && comp_weight_share >= 0.50)
+            || (n_inst_comp >= 2 && inst_comp_weight_share >= 0.50)
+        {
             1.0
         } else {
             let base_q = params
                 .query_total
                 .map_or(1.0, |qt| 1.0 / (1.0 + (qt as f64) / 150.0));
-            let match_boost = (n_comp_or_better as f64 / 4.0).clamp(0.0, 1.0);
-            base_q.max(match_boost)
+            let share_boost = comp_weight_share
+                .max(inst_comp_weight_share)
+                .min((n_comp_or_better.max(n_inst_comp) as f64 / 4.0).clamp(0.0, 1.0));
+            base_q.max(share_boost)
         };
         let lam_raw = if target.is_unique {
             1.0
@@ -2967,10 +3344,10 @@ pub fn estimate_market_price(
 
     let mut conf_raw = (0.55 * s_n + 0.35 * s_spread + 0.10 * s_inst) * 100.0;
     if effective_live_lam < 0.50 {
-        // When live comps were heavily downweighted in favor of the offline prior, report
-        // honest blended confidence instead of claiming MED/HIGH live certainty.
+        // When live comps were heavily downweighted in favor of the offline prior, cap (never
+        // inflate!) confidence instead of claiming MED/HIGH live certainty.
         let w = (effective_live_lam / 0.50).clamp(0.0, 1.0);
-        conf_raw = w * conf_raw + (1.0 - w) * 35.0;
+        conf_raw = conf_raw.min(w * conf_raw + (1.0 - w) * 35.0);
     }
     if inliers.len() == 1 {
         conf_raw = conf_raw.min(40.0);
@@ -3000,6 +3377,7 @@ pub fn estimate_market_price(
         patient_ex,
         confidence,
         confidence_pct,
+        live_weight: effective_live_lam,
         comp_count: inliers.len(),
         instant_count,
         in_person_count,
@@ -3354,6 +3732,22 @@ fn median_sorted(sorted: &[f64]) -> f64 {
 }
 
 #[inline]
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(n - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+#[inline]
 fn median_f64_in_place(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -3435,10 +3829,33 @@ fn affix_cap_for(rarity: &str, category: &str, base_type: &str, raw_text: &str) 
 }
 
 fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String {
-    if let Some(cat_str) = item.get("category").and_then(Value::as_str)
-        && !cat_str.is_empty()
-    {
-        return normalize_category_key(cat_str);
+    let mut item_cat_fallback: Option<String> = None;
+    if let Some(cat_val) = item.get("category") {
+        if let Some(cat_str) = cat_val.as_str()
+            && !cat_str.trim().is_empty()
+        {
+            let norm = normalize_category_key(cat_str);
+            if norm.contains('.') {
+                return norm;
+            }
+            item_cat_fallback = Some(norm);
+        } else if let Some(cat_obj) = cat_val.as_object()
+            && let Some((k, v)) = cat_obj.iter().next()
+            && !k.trim().is_empty()
+        {
+            let k_norm = crate::price::model_v3::normalize_trade_cat_root(k);
+            let sub = v
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .or_else(|| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(s) = sub {
+                return normalize_category_key(&format!("{k_norm}.{s}"));
+            }
+            item_cat_fallback = Some(normalize_category_key(k_norm));
+        }
     }
     if let Some(ext) = item.get("extended")
         && let Some(ext_cat) = ext.get("category").and_then(Value::as_str)
@@ -3479,7 +3896,14 @@ fn extract_trade_json_category(item: &Value, fallback_category: &str) -> String 
         }
         return normalize_category_key(ext_cat);
     }
-    normalize_category_key(fallback_category)
+    let fb = normalize_category_key(fallback_category);
+    if let Some(cat_only) = item_cat_fallback {
+        if fb.starts_with(&cat_only) && fb.as_bytes().get(cat_only.len()) == Some(&b'.') {
+            return fb;
+        }
+        return cat_only;
+    }
+    fb
 }
 
 pub(crate) fn parse_leading_number(s: &str) -> Option<f64> {
@@ -3529,6 +3953,7 @@ fn parse_damage_ranges_avg(s: &str) -> f64 {
     total
 }
 
+#[allow(dead_code)]
 fn is_jewel_socket_json(sock: &Value) -> bool {
     let is_jewel_type = sock
         .get("type")
@@ -3543,6 +3968,81 @@ fn is_jewel_socket_json(sock: &Value) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|c| c.trim().eq_ignore_ascii_case("J"));
     is_jewel_type || is_jewel_attr || is_jewel_colour
+}
+
+fn is_jewel_socket_dto(sock: &crate::price::model_v3::TradeFetchSocketDto) -> bool {
+    let is_jewel_type = sock
+        .sock_type
+        .as_deref()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("jewel") || t.trim().eq_ignore_ascii_case("j"));
+    let is_jewel_attr = sock
+        .attr
+        .as_deref()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("J"));
+    let is_jewel_colour = sock
+        .s_colour
+        .as_deref()
+        .is_some_and(|c| c.trim().eq_ignore_ascii_case("J"));
+    is_jewel_type || is_jewel_attr || is_jewel_colour
+}
+
+fn extract_trade_dto_category(
+    item: &crate::price::model_v3::TradeFetchItemDto,
+    fallback_category: &str,
+) -> String {
+    let mut item_cat_fallback: Option<String> = None;
+    if let Some(ref cat_str) = item.category
+        && !cat_str.trim().is_empty()
+    {
+        let norm = normalize_category_key(cat_str);
+        if norm.contains('.') {
+            return norm;
+        }
+        item_cat_fallback = Some(norm);
+    }
+    if let Some(ref ext) = item.extended
+        && let Some(ref ext_cat) = ext.category
+        && !ext_cat.is_empty()
+    {
+        if let Some(sub) = ext.subcategories.first()
+            && !sub.is_empty()
+        {
+            let ec = ext_cat.trim();
+            let sc = sub.trim();
+            if ec.eq_ignore_ascii_case("weapon") && sc.eq_ignore_ascii_case("quarterstaff") {
+                return "weapon.warstaff".to_string();
+            }
+            let mut out = String::with_capacity(ec.len() + 1 + sc.len());
+            if ec.is_ascii() && sc.is_ascii() {
+                out.push_str(ec);
+                out.push('.');
+                out.push_str(sc);
+                out.make_ascii_lowercase();
+                return out;
+            }
+            for ch in ec.chars() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            out.push('.');
+            for ch in sc.chars() {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+            return out;
+        }
+        return normalize_category_key(ext_cat);
+    }
+    let fb = normalize_category_key(fallback_category);
+    if let Some(cat_only) = item_cat_fallback {
+        if fb.starts_with(&cat_only) && fb.as_bytes().get(cat_only.len()) == Some(&b'.') {
+            return fb;
+        }
+        return cat_only;
+    }
+    fb
 }
 
 #[inline]
@@ -5397,6 +5897,379 @@ Item Level: 32
             "14 Instant Buyouts at 1 Ex must price near 1 Ex, got fair={:.2} patient={:.2}",
             out2.fair_ex,
             out2.patient_ex
+        );
+    }
+
+    #[test]
+    fn r05_02_round_price_non_floor_and_weighted_share_q_gate() {
+        let rates = CurrencyRates {
+            divine_ex: 300.0,
+            chaos_ex: 12.0,
+        };
+        // Part A: 5 strictly better boots all listed at flat 1 Div (300 Ex -> raw_price_iqr == 0)
+        // for a modest ~10 Ex target must NOT damp hedonic beta_use to 0 and overprice at 300 Ex!
+        let modest_boots = "\
+Item Class: Boots
+Rarity: Rare
+Plain Tread
+Wrapped Sandals
+--------
+Energy Shield: 35
+--------
+Item Level: 60
+--------
+15% increased Movement Speed
++40 to maximum Life
++18% to Fire Resistance";
+        let target = ItemFeatures::from_clipboard(modest_boots);
+        let better_comps: Vec<MarketListing> = (0..5)
+            .map(|i| {
+                let c_clip = format!(
+                    "Item Class: Boots\nRarity: Rare\nGodstep {i}\nSilk Slippers\n--------\nEnergy Shield: {}\n--------\nItem Level: 82\n--------\n35% increased Movement Speed\n+{} to maximum Life\n+42% to Fire Resistance\n+40% to Cold Resistance\n+25% to Chaos Resistance\n",
+                    140 + i * 25,
+                    85 + i * 10
+                );
+                mk_listing(
+                    300.0,
+                    &format!("div_seller_{i}"),
+                    true,
+                    false,
+                    2.0,
+                    ItemFeatures::from_clipboard(&c_clip),
+                )
+            })
+            .collect();
+        let out_round = estimate_market_price(
+            &target,
+            &better_comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(25),
+                ..Default::default()
+            },
+        );
+        assert!(out_round.ok);
+        assert!(
+            out_round.fair_ex < 150.0,
+            "5 flat 1-Div (300 Ex) better comps must still hedonic-adjust down a modest target, got fair={:.1}",
+            out_round.fair_ex
+        );
+
+        // Part B: 2 matching Instant comps + 10 junk comps at 5 Ex under query_total=10_000 must NOT
+        // unlock q_gate = 1.0 (weighted share < 50% and not a genuine commodity floor).
+        let wand_clip = "\
+Item Class: Wands
+Rarity: Rare
+Storm Rod
+Attuned Wand
+--------
+Item Level: 82
+--------
++4 to Level of all Lightning Spell Skills
+24% increased Cast Speed
+Gain 28% of Damage as Extra Lightning Damage
++140 to maximum Mana";
+        let wand_target = ItemFeatures::from_clipboard(wand_clip);
+        let wand_off = estimate_offline_price(&wand_target, &rates).unwrap();
+        let junk_clip = "\
+Item Class: Wands
+Rarity: Rare
+Twig
+Attuned Wand
+--------
+Item Level: 45
+--------
++24 to maximum Mana
+11% increased Spell Damage";
+        let junk_feat = ItemFeatures::from_clipboard(junk_clip);
+        let mut mixed_comps: Vec<MarketListing> = (0..10)
+            .map(|i| mk_listing(5.0, &format!("junk_{i}"), false, false, 4.0, junk_feat.clone()))
+            .collect();
+        for i in 0..2 {
+            mixed_comps.push(mk_listing(
+                wand_off.fair_ex * 0.9,
+                &format!("match_{i}"),
+                true,
+                false,
+                1.0,
+                wand_target.clone(),
+            ));
+        }
+        let out_mixed = estimate_market_price(
+            &wand_target,
+            &mixed_comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(10_000),
+                ..Default::default()
+            },
+        );
+        assert!(out_mixed.ok);
+        assert!(
+            out_mixed.live_weight < 0.70,
+            "2 matching comps + 10 junk comps under 10k matches must NOT unlock full q_gate=1.0 (live_weight={:.3})",
+            out_mixed.live_weight
+        );
+    }
+
+    #[test]
+    fn r05_03_majority_stale_afk_cartel_and_flat_weaker_comp_protection() {
+        let rates = CurrencyRates {
+            divine_ex: 300.0,
+            chaos_ex: 12.0,
+        };
+        let ring_clip = "\
+Item Class: Rings
+Rarity: Rare
+Storm Loop
+Amethyst Ring
+--------
+Item Level: 81
+--------
++80 to maximum Life
++40% to Fire Resistance
++38% to Cold Resistance
++22% to Chaos Resistance";
+        let ring = ItemFeatures::from_clipboard(ring_clip);
+
+        // >50% stale/AFK cartel: 7 AFK stale fixers at 15 Ex + 3 fresh online real sellers at 120 Ex
+        // (NO instant buyouts). Stage 2 must anchor on fresh subset `idx_b` (~120 Ex), NOT median of all (15 Ex)!
+        let mut cartel: Vec<MarketListing> = (0..7)
+            .map(|i| mk_listing(15.0, &format!("afk_fixer_{i}"), false, true, 48.0, ring.clone()))
+            .collect();
+        for i in 0..3 {
+            cartel.push(mk_listing(
+                115.0 + (i as f64) * 10.0,
+                &format!("real_seller_{i}"),
+                false,
+                false,
+                0.5,
+                ring.clone(),
+            ));
+        }
+        let out = estimate_market_price(&ring, &cartel, &rates, &EstimatorParams::default());
+        assert!(out.ok);
+        assert!(
+            out.filtered_outliers >= 7,
+            "all 7 stale AFK cartel listings must be stripped, got filtered_outliers={}",
+            out.filtered_outliers
+        );
+        assert!(
+            out.fair_ex >= 85.0,
+            "fresh online sellers (~125 Ex) must anchor price above AFK cartel, got fair={:.1}",
+            out.fair_ex
+        );
+
+        // Flat 1 Ex pool with a weaker-roll comp also at 1 Ex + one 999-Div troll:
+        // weaker 1 Ex comp must NOT be stripped as extreme high listing, while 999-Div troll IS stripped.
+        let weaker_clip = "\
+Item Class: Gloves
+Rarity: Rare
+Weak Mitt
+Rope Cuffs
+--------
+Item Level: 10
+--------
++10 to maximum Life";
+        let target_clip = "\
+Item Class: Gloves
+Rarity: Rare
+Mid Mitt
+Rope Cuffs
+--------
+Item Level: 30
+--------
++60 to maximum Life
++1 to Level of all Melee Skills";
+        let t_gloves = ItemFeatures::from_clipboard(target_clip);
+        let w_gloves = ItemFeatures::from_clipboard(weaker_clip);
+        let mut flat_pool: Vec<MarketListing> = (0..8)
+            .map(|i| mk_listing(1.0, &format!("flat_{i}"), true, false, 6.0, t_gloves.clone()))
+            .collect();
+        flat_pool.push(mk_listing(1.0, "weak_1ex", true, false, 6.0, w_gloves));
+        flat_pool.push(mk_listing(999.0 * 300.0, "troll_999div", false, false, 6.0, t_gloves.clone()));
+        let out_flat = estimate_market_price(&t_gloves, &flat_pool, &rates, &EstimatorParams::default());
+        assert!(out_flat.ok);
+        assert_eq!(
+            out_flat.filtered_outliers, 1,
+            "only the 999-Div troll should be stripped, NOT the weaker 1-Ex comp"
+        );
+    }
+
+    #[test]
+    fn r05_05_06_09_p04_01_live_weight_mixed_v3_bom_and_light() {
+        // R05-09: UTF-8 BOM stripped in parse_item_header_slices
+        let bom_clip = "\u{feff}Item Class: Rings\nRarity: Rare\nBom Band\nGold Ring\n--------\nItem Level: 80\n--------\n+70 to maximum Life";
+        let (cls, rar, name, base) = parse_item_header_slices(bom_clip);
+        assert_eq!(cls, "Rings");
+        assert_eq!(rar, "Rare");
+        assert_eq!(name, "Bom Band");
+        assert_eq!(base, "Gold Ring");
+
+        // P04-01: from_clipboard_light skips v3_pred while matching all scalar features
+        let full = ItemFeatures::from_clipboard(bom_clip);
+        let light = ItemFeatures::from_clipboard_light(bom_clip);
+        assert!(full.v3_pred.is_some());
+        assert!(light.v3_pred.is_none());
+        assert_eq!(full.category, light.category);
+        assert_eq!(full.ilvl, light.ilvl);
+        assert_eq!(full.life, light.life);
+
+        // R05-05 & R05-06: low-lam confidence cap never inflates, and mixed unidentified/no-v3 comps
+        // under a v3 target anchor cleanly without v1-vs-v3 scale subtraction.
+        let rates = CurrencyRates {
+            divine_ex: 300.0,
+            chaos_ex: 12.0,
+        };
+        let mut unid_comp = light;
+        unid_comp.unidentified = true;
+        let comps: Vec<MarketListing> = (0..4)
+            .map(|i| mk_listing(10.0, &format!("u_{i}"), false, false, 12.0, unid_comp.clone()))
+            .collect();
+        let out = estimate_market_price(
+            &full,
+            &comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(10_000),
+                ..Default::default()
+            },
+        );
+        assert!(out.ok);
+        assert!(out.fair_ex.is_finite() && out.fair_ex > 0.0);
+        assert!(out.live_weight >= 0.0 && out.live_weight <= 1.0);
+        if out.live_weight < 0.50 {
+            assert!(
+                out.confidence_pct <= 70,
+                "low live_weight confidence must remain bounded: {}",
+                out.confidence_pct
+            );
+        }
+    }
+
+    #[test]
+    fn p05_04_high_round_price_1div_retains_hedonic_while_1ex_floor_stays_damped() {
+        let rates = CurrencyRates {
+            divine_ex: 300.0,
+            chaos_ex: 12.0,
+        };
+
+        // Part A: High-value (~3+ Div) target with 5 weaker comps ALL listed at flat 1 Div (300 Ex ->
+        // raw_price_iqr == 0, raw_price_q50_ln == ln(300) <= h_prior_target + 0.25) and wide hedonic
+        // spread (h_iqr >= 0.40) must NOT damp `beta_use` to 0!
+        let god_wand_clip = "\
+Item Class: Wands
+Rarity: Rare
+Apocalypse Spire
+Siphoning Wand
+--------
+Item Level: 82
+--------
++5 to Level of all Lightning Spell Skills
+110% increased Spell Damage
+72% increased Lightning Damage
+32% increased Cast Speed
+Gain 30% of Damage as Extra Lightning Damage
++155 to maximum Mana";
+        let god_target = ItemFeatures::from_clipboard(god_wand_clip);
+        let god_off = estimate_offline_price(&god_target, &rates).expect("offline wand prior");
+        assert!(
+            god_off.fair_ex >= 600.0,
+            "test target should be multi-Divine, got offline fair={:.1}",
+            god_off.fair_ex
+        );
+
+        let weaker_clips = [
+            "Item Class: Wands\nRarity: Rare\nWeak 1\nAttuned Wand\n--------\nItem Level: 75\n--------\n+2 to Level of all Lightning Spell Skills\n40% increased Spell Damage\n+70 to maximum Mana",
+            "Item Class: Wands\nRarity: Rare\nWeak 2\nAttuned Wand\n--------\nItem Level: 77\n--------\n+2 to Level of all Lightning Spell Skills\n55% increased Spell Damage\n14% increased Cast Speed\n+85 to maximum Mana",
+            "Item Class: Wands\nRarity: Rare\nWeak 3\nAttuned Wand\n--------\nItem Level: 79\n--------\n+3 to Level of all Lightning Spell Skills\n65% increased Spell Damage\n18% increased Cast Speed\n+100 to maximum Mana",
+            "Item Class: Wands\nRarity: Rare\nWeak 4\nAttuned Wand\n--------\nItem Level: 80\n--------\n+3 to Level of all Lightning Spell Skills\n85% increased Spell Damage\n22% increased Cast Speed\nGain 18% of Damage as Extra Lightning Damage\n+115 to maximum Mana",
+            "Item Class: Wands\nRarity: Rare\nWeak 5\nAttuned Wand\n--------\nItem Level: 81\n--------\n+4 to Level of all Lightning Spell Skills\n90% increased Spell Damage\n24% increased Cast Speed\nGain 22% of Damage as Extra Lightning Damage\n+125 to maximum Mana",
+        ];
+        let div_comps: Vec<MarketListing> = weaker_clips
+            .iter()
+            .enumerate()
+            .map(|(i, clip)| {
+                mk_listing(
+                    300.0,
+                    &format!("flat_1div_{i}"),
+                    true,
+                    false,
+                    1.0,
+                    ItemFeatures::from_clipboard(clip),
+                )
+            })
+            .collect();
+
+        // Confirm comps truly have hedonic IQR >= 0.40 so the damping branch would have zeroed
+        // `beta_use` without the `raw_price_q50_ln <= 2.5_f64.ln()` guard!
+        let mut h_scores: Vec<f64> = div_comps
+            .iter()
+            .map(|c| c.features.v3_pred.as_ref().unwrap().nat_q50_ln)
+            .collect();
+        h_scores.sort_by(f64::total_cmp);
+        assert!(
+            h_scores[3] - h_scores[1] >= 0.40,
+            "fixture comps must span h_iqr >= 0.40, got {:.3}",
+            h_scores[3] - h_scores[1]
+        );
+
+        let out_high = estimate_market_price(
+            &god_target,
+            &div_comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(15),
+                ..Default::default()
+            },
+        );
+        assert!(out_high.ok);
+        assert!(
+            out_high.fair_ex > 450.0,
+            "3+ Div target with 5 weaker round-price 1-Div comps must retain upward hedonic adjustment, got fair={:.1}",
+            out_high.fair_ex
+        );
+
+        // Part B: Genuine 1 Ex flat commodity floor stays damped near 1 Ex!
+        let floor_target = ItemFeatures::from_clipboard(
+            "Item Class: Boots\nRarity: Rare\nFloor Step\nWrapped Sandals\n--------\nEnergy Shield: 35\n--------\nItem Level: 68\n--------\n20% increased Movement Speed\n+55 to maximum Life\n+25% to Fire Resistance",
+        );
+        let floor_clips = [
+            "Item Class: Boots\nRarity: Rare\nF0\nWrapped Sandals\n--------\nItem Level: 40\n--------\n+20 to maximum Life",
+            "Item Class: Boots\nRarity: Rare\nF1\nWrapped Sandals\n--------\nItem Level: 45\n--------\n10% increased Movement Speed\n+25 to maximum Life",
+            "Item Class: Boots\nRarity: Rare\nF2\nWrapped Sandals\n--------\nItem Level: 55\n--------\n15% increased Movement Speed\n+40 to maximum Life\n+15% to Fire Resistance",
+            "Item Class: Boots\nRarity: Rare\nF3\nWrapped Sandals\n--------\nItem Level: 65\n--------\n20% increased Movement Speed\n+55 to maximum Life\n+25% to Fire Resistance",
+            "Item Class: Boots\nRarity: Rare\nF4\nWrapped Sandals\n--------\nItem Level: 70\n--------\n25% increased Movement Speed\n+65 to maximum Life\n+30% to Fire Resistance",
+            "Item Class: Boots\nRarity: Rare\nF5\nWrapped Sandals\n--------\nItem Level: 72\n--------\n25% increased Movement Speed\n+70 to maximum Life\n+32% to Fire Resistance\n+25% to Cold Resistance",
+        ];
+        let floor_comps: Vec<MarketListing> = floor_clips
+            .iter()
+            .enumerate()
+            .map(|(i, clip)| {
+                mk_listing(
+                    1.0,
+                    &format!("floor_1ex_{i}"),
+                    true,
+                    false,
+                    1.0,
+                    ItemFeatures::from_clipboard(clip),
+                )
+            })
+            .collect();
+        let out_floor = estimate_market_price(
+            &floor_target,
+            &floor_comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(500),
+                ..Default::default()
+            },
+        );
+        assert!(out_floor.ok);
+        assert!(
+            out_floor.fair_ex <= 2.5,
+            "1 Ex flat commodity floor must stay damped near 1 Ex, got fair={:.2}",
+            out_floor.fair_ex
         );
     }
 }

@@ -10,7 +10,7 @@
 //! `display`, `position` or `--custom` properties); a unit test enforces an allowlist.
 
 use crate::config::UiConfig;
-use crate::ui::theme::{POE2_TITLE_FONT, Palette};
+use crate::ui::theme::{POE2_TITLE_FONT, Palette, is_software_cairo_renderer};
 use std::fmt::Write as _;
 
 /// Theme family for this layer (mirrors `theme.rs` matching rules).
@@ -183,14 +183,22 @@ fn tokens(fam: Family, pal: &Palette) -> Tokens {
 /// All pixel dimensions will be scaled automatically by our theme CSS scaler when scale != 1.0,
 /// so write crisp 1.0x baseline `px` values (1080p reference).
 pub(crate) fn eu5_tooltip_and_chrome_css(cfg: &UiConfig, pal: &Palette) -> String {
+    eu5_tooltip_and_chrome_css_for_renderer(cfg, pal, is_software_cairo_renderer())
+}
+
+fn eu5_tooltip_and_chrome_css_for_renderer(
+    cfg: &UiConfig,
+    pal: &Palette,
+    software_cairo: bool,
+) -> String {
     let fam = family(cfg);
     let t = tokens(fam, pal);
     let (kw_fg, kw_ul) = eu5_keyword_markup_colors(cfg);
     let mut css = String::with_capacity(14_336);
 
-    write_chrome_css(&mut css, pal, &t);
-    write_card_css(&mut css, fam, pal, &t);
-    write_content_css(&mut css, pal, &t, kw_fg, kw_ul);
+    write_chrome_css(&mut css, pal, &t, software_cairo);
+    write_card_css(&mut css, fam, pal, &t, software_cairo);
+    write_content_css(&mut css, pal, &t, kw_fg, kw_ul, software_cairo);
     for (cat, fg, rgb) in CATEGORIES {
         let _ = write!(
             css,
@@ -201,7 +209,7 @@ pub(crate) fn eu5_tooltip_and_chrome_css(cfg: &UiConfig, pal: &Palette) -> Strin
 }
 
 /// Drag grip, footer row, scale badge, resize grip, property chips, hover affordance.
-fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
+fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo: bool) {
     let Tokens {
         rim_rgb,
         lock,
@@ -218,6 +226,16 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
         pal.accent_bg,
         pal.hair_soft,
     );
+    let dragging_shadow = if software_cairo {
+        format!("inset 0 0 0 1px rgba({lock_rgb}, 0.45)")
+    } else {
+        format!("0 0 6px rgba({lock_rgb}, 0.45), inset 0 0 0 1px rgba({lock_rgb}, 0.22)")
+    };
+    let resizing_shadow = if software_cairo {
+        format!("inset 0 0 0 1px rgba({lock_rgb}, 0.45)")
+    } else {
+        format!("0 0 6px rgba({lock_rgb}, 0.45)")
+    };
     let _ = write!(
         css,
         r#"
@@ -244,7 +262,7 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
     opacity: 1.0;
     border-color: {lock};
     background-color: rgba({lock_rgb}, 0.16);
-    box-shadow: 0 0 6px rgba({lock_rgb}, 0.45), inset 0 0 0 1px rgba({lock_rgb}, 0.22);
+    box-shadow: {dragging_shadow};
 }}
 .hud-footer-row {{
     margin-top: 3px;
@@ -304,7 +322,7 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
 .resize-grip.resizing {{
     opacity: 1.0;
     background-color: rgba({lock_rgb}, 0.18);
-    box-shadow: 0 0 6px rgba({lock_rgb}, 0.45);
+    box-shadow: {resizing_shadow};
 }}
 
 /* ── Hoverable property chips (Q0 · 1P/2S open · iLv 39) ── */
@@ -324,15 +342,15 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
     border-bottom-color: {lock};
 }}
 
-/* ── Gentle affordance for inspectable rows / KPIs (never clobbering bespoke controls) ── */
-.eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip) {{
+/* ── Gentle affordance for inspectable rows / KPIs (controls excluded in tooltip.rs) ── */
+.eu5-hoverable {{
     transition: background-color 140ms ease-out, box-shadow 140ms ease-out;
 }}
-.eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip):hover {{
+.eu5-hoverable:hover {{
     background-color: rgba({lock_rgb}, 0.05);
     box-shadow: inset 0 0 0 1px rgba({rim_rgb}, 0.30);
 }}
-.eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip).eu5-kw-active {{
+.eu5-hoverable.eu5-kw-active {{
     background-color: rgba({lock_rgb}, 0.09);
     box-shadow: inset 0 0 0 1px rgba({lock_rgb}, 0.45);
 }}
@@ -348,7 +366,13 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens) {
 }
 
 /// Tooltip window/popover shell, card, depth cascade, locked state, lock progress bar.
-fn write_card_css(css: &mut String, fam: Family, pal: &Palette, t: &Tokens) {
+fn write_card_css(
+    css: &mut String,
+    fam: Family,
+    pal: &Palette,
+    t: &Tokens,
+    software_cairo: bool,
+) {
     let Tokens {
         rim_rgb,
         lock,
@@ -366,7 +390,7 @@ fn write_card_css(css: &mut String, fam: Family, pal: &Palette, t: &Tokens) {
     let hair = pal.hair;
     // poe2: double wrought-bronze rim (black core + inner bronze ring); slate themes: one
     // soft inner highlight so the translucent card still reads as a raised sheet.
-    let (rim, rim_alpha, outer_shadow) = match fam {
+    let (rim, rim_alpha, gpu_outer_shadow) = match fam {
         Family::Poe2 => (
             "inset 0 0 0 1px rgba(0, 0, 0, 0.92), inset 0 0 0 2px rgba(110, 91, 52, 0.38)",
             [0.38, 0.46, 0.54, 0.62],
@@ -377,6 +401,21 @@ fn write_card_css(css: &mut String, fam: Family, pal: &Palette, t: &Tokens) {
             [0.10, 0.16, 0.22, 0.28],
             "0 8px 22px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.60)",
         ),
+    };
+    let outer_shadow = if software_cairo {
+        "0 2px 0 rgba(0, 0, 0, 0.65)"
+    } else {
+        gpu_outer_shadow
+    };
+    let bar_progress_shadow = if software_cairo {
+        "none".to_string()
+    } else {
+        format!("0 0 4px rgba({lock_rgb}, 0.45)")
+    };
+    let bar_done_shadow = if software_cairo {
+        "none".to_string()
+    } else {
+        format!("0 0 6px rgba({lock_rgb}, 0.75)")
     };
     let _ = write!(
         css,
@@ -437,41 +476,65 @@ progressbar.eu5-lock-bar trough > progress {{
     background-image: linear-gradient(to right, {bar_from}, {bar_to});
     border: none;
     border-radius: {radius}px 0 0 0;
-    box-shadow: 0 0 4px rgba({lock_rgb}, 0.45);
+    box-shadow: {bar_progress_shadow};
 }}
 progressbar.eu5-lock-bar.eu5-locked trough > progress {{
     background-color: {bar_done};
     background-image: none;
     border-radius: {radius}px {radius}px 0 0;
-    box-shadow: 0 0 6px rgba({lock_rgb}, 0.75);
+    box-shadow: {bar_done_shadow};
 }}
 "#,
         d0 = depth_rims[0],
     );
     // Depth cascade: each nested level gets a brighter top rim and a slightly richer glow.
     for (depth, (rim_top, a)) in depth_rims.iter().zip(rim_alpha).enumerate() {
-        let glow = 0.06 * depth as f64;
-        let _ = write!(
-            css,
-            ".eu5-tip-card.eu5-depth-{depth} {{\n    border-top-color: {rim_top};\n    box-shadow: {rim_base}, inset 0 1px 0 rgba({lock_rgb}, {a:.2}), 0 0 {spread}px rgba({lock_rgb}, {glow:.2}), {outer_shadow};\n}}\n",
-            rim_base = rim,
-            spread = 2 + depth * 2,
-        );
+        if software_cairo {
+            let _ = write!(
+                css,
+                ".eu5-tip-card.eu5-depth-{depth} {{\n    border-top-color: {rim_top};\n    box-shadow: {rim_base}, inset 0 1px 0 rgba({lock_rgb}, {a:.2}), {outer_shadow};\n}}\n",
+                rim_base = rim,
+            );
+        } else {
+            let glow = 0.06 * depth as f64;
+            let _ = write!(
+                css,
+                ".eu5-tip-card.eu5-depth-{depth} {{\n    border-top-color: {rim_top};\n    box-shadow: {rim_base}, inset 0 1px 0 rgba({lock_rgb}, {a:.2}), 0 0 {spread}px rgba({lock_rgb}, {glow:.2}), {outer_shadow};\n}}\n",
+                rim_base = rim,
+                spread = 2 + depth * 2,
+            );
+        }
     }
     // Locked state comes after the depth rules so it wins the (equal-specificity) cascade.
+    let locked_shadow = if software_cairo {
+        format!(
+            "inset 0 0 0 1px rgba(0, 0, 0, 0.90), inset 0 0 0 2px rgba({lock_rgb}, 0.50), {outer_shadow}"
+        )
+    } else {
+        format!(
+            "inset 0 0 0 1px rgba(0, 0, 0, 0.90), inset 0 0 0 2px rgba({lock_rgb}, 0.42), inset 0 0 10px rgba({lock_rgb}, 0.10), 0 0 8px rgba({lock_rgb}, 0.28), {outer_shadow}"
+        )
+    };
     let _ = write!(
         css,
         r#".eu5-tip-card.eu5-locked {{
     border-color: {lock};
     border-top-color: {lock};
-    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.90), inset 0 0 0 2px rgba({lock_rgb}, 0.42), inset 0 0 10px rgba({lock_rgb}, 0.10), 0 0 8px rgba({lock_rgb}, 0.28), {outer_shadow};
+    box-shadow: {locked_shadow};
 }}
 "#
     );
 }
 
 /// Breadcrumb, header, title, badges, divider, body sections, note, keyword chips, footer.
-fn write_content_css(css: &mut String, pal: &Palette, t: &Tokens, kw_fg: &str, kw_ul: &str) {
+fn write_content_css(
+    css: &mut String,
+    pal: &Palette,
+    t: &Tokens,
+    kw_fg: &str,
+    kw_ul: &str,
+    software_cairo: bool,
+) {
     let Tokens {
         rim_rgb,
         lock,
@@ -497,6 +560,26 @@ fn write_content_css(css: &mut String, pal: &Palette, t: &Tokens, kw_fg: &str, k
         pal.accent_dim,
         pal.hair_soft,
     );
+    let lock_pill_shadow = if software_cairo {
+        "none".to_string()
+    } else {
+        format!("0 0 4px rgba({lock_rgb}, 0.40)")
+    };
+    let kw_hover_shadow = if software_cairo {
+        "none".to_string()
+    } else {
+        format!("0 0 5px rgba({lock_rgb}, 0.38)")
+    };
+    let kw_active_shadow = if software_cairo {
+        format!("inset 0 0 0 1px rgba({lock_rgb}, 0.45)")
+    } else {
+        format!("inset 0 0 0 1px rgba({lock_rgb}, 0.30), 0 0 6px rgba({lock_rgb}, 0.50)")
+    };
+    let wiki_hover_shadow = if software_cairo {
+        "none".to_string()
+    } else {
+        format!("0 0 5px rgba({lock_rgb}, 0.40)")
+    };
     let _ = write!(
         css,
         r#".eu5-breadcrumb {{
@@ -564,7 +647,7 @@ fn write_content_css(css: &mut String, pal: &Palette, t: &Tokens, kw_fg: &str, k
     color: {active_fg};
     background-color: {active_bg};
     border-color: {lock};
-    box-shadow: 0 0 4px rgba({lock_rgb}, 0.40);
+    box-shadow: {lock_pill_shadow};
     opacity: 1.0;
 }}
 .eu5-tip-divider {{
@@ -650,13 +733,13 @@ fn write_content_css(css: &mut String, pal: &Palette, t: &Tokens, kw_fg: &str, k
     color: {active_fg};
     background-color: rgba({lock_rgb}, 0.14);
     border-color: {accent};
-    box-shadow: 0 0 5px rgba({lock_rgb}, 0.38);
+    box-shadow: {kw_hover_shadow};
 }}
 .eu5-kw-chip.eu5-kw-active {{
     color: {active_fg};
     background-color: {active_bg};
     border-color: {lock};
-    box-shadow: inset 0 0 0 1px rgba({lock_rgb}, 0.30), 0 0 6px rgba({lock_rgb}, 0.50);
+    box-shadow: {kw_active_shadow};
 }}
 .eu5-kw-inline {{
     color: {kw_fg};
@@ -694,7 +777,7 @@ fn write_content_css(css: &mut String, pal: &Palette, t: &Tokens, kw_fg: &str, k
     color: {active_fg};
     background-color: rgba({lock_rgb}, 0.18);
     border-color: {lock};
-    box-shadow: 0 0 5px rgba({lock_rgb}, 0.40);
+    box-shadow: {wiki_hover_shadow};
 }}
 .eu5-wiki-btn:active {{
     background-color: {active_bg};
@@ -854,8 +937,9 @@ mod tests {
                 ".resize-grip.resizing {",
                 ".prop-chip {",
                 ".prop-chip:hover {",
-                ".eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip) {",
-                ".eu5-hoverable:not(button):not(entry):not(.header-plate):not(.drag-grip):not(.resize-grip):not(.prop-chip):hover {",
+                ".eu5-hoverable {",
+                ".eu5-hoverable:hover {",
+                ".eu5-hoverable.eu5-kw-active {",
                 "window.eu5-tip-win {",
                 "popover.eu5-tip-popover > contents {",
                 ".eu5-tip-card {",
@@ -892,8 +976,8 @@ mod tests {
                 assert!(css.contains(sel), "{theme} missing {sel}");
             }
             assert!(
-                !css.contains("\n.eu5-hoverable {"),
-                "{theme}: unscoped .eu5-hoverable must not exist"
+                !css.contains(":not("),
+                "{theme}: redundant chained :not(...) selectors should be simplified"
             );
             assert!(
                 css.contains("margin: 4px 4px 10px 4px;"),
@@ -981,5 +1065,95 @@ mod tests {
             eu5_keyword_markup_colors(&cfg("poe2")),
             ("#e6cc80", "#8c682b")
         );
+    }
+
+    #[test]
+    fn software_cairo_flattens_all_blurred_box_shadows_while_keeping_valid_css() {
+        fn has_blurred_shadow(val: &str) -> bool {
+            let trimmed = val.trim();
+            if trimmed == "none" {
+                return false;
+            }
+            // Split comma-separated shadow layers outside rgba(...) parens.
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            let mut layers = Vec::new();
+            for (i, ch) in trimmed.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        layers.push(trimmed[start..i].trim());
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            layers.push(trimmed[start..].trim());
+            for layer in layers {
+                let lengths: Vec<&str> = layer
+                    .split_whitespace()
+                    .filter(|tok| {
+                        *tok == "0"
+                            || (tok.ends_with("px")
+                                && tok[..tok.len() - 2]
+                                    .trim_start_matches('-')
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit() || c == '.'))
+                    })
+                    .collect();
+                // CSS box-shadow length order: offset-x, offset-y, [blur-radius], [spread-radius]
+                if let Some(blur_tok) = lengths.get(2) {
+                    let num: f64 = blur_tok.trim_end_matches("px").parse().unwrap_or(0.0);
+                    if num > 0.0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        for theme in THEMES {
+            let c = cfg(theme);
+            let pal = palette(&c);
+            let cairo_css = eu5_tooltip_and_chrome_css_for_renderer(&c, &pal, true);
+            let gpu_css = eu5_tooltip_and_chrome_css_for_renderer(&c, &pal, false);
+            assert_eq!(
+                cairo_css.matches('{').count(),
+                cairo_css.matches('}').count(),
+                "{theme} cairo: unbalanced braces"
+            );
+            let mut gpu_blurred = 0usize;
+            for (sel, body) in rules(&cairo_css) {
+                for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                    let (prop, val) = decl.split_once(':').expect("decl");
+                    let prop = prop.trim();
+                    assert!(
+                        GTK4_ALLOWED.contains(&prop),
+                        "{theme} cairo {sel}: unsupported property {prop:?}"
+                    );
+                    if prop == "box-shadow" {
+                        assert!(
+                            !has_blurred_shadow(val),
+                            "{theme} cairo {sel} still has blurred box-shadow: {val}"
+                        );
+                    }
+                }
+            }
+            for (_sel, body) in rules(&gpu_css) {
+                for decl in body.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                    if let Some((prop, val)) = decl.split_once(':')
+                        && prop.trim() == "box-shadow"
+                        && has_blurred_shadow(val)
+                    {
+                        gpu_blurred += 1;
+                    }
+                }
+            }
+            assert!(
+                gpu_blurred >= 8,
+                "{theme}: GPU mode should retain blurred shadows, got {gpu_blurred}"
+            );
+        }
     }
 }

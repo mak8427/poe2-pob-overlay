@@ -452,6 +452,9 @@ impl SimItem {
                 } else {
                     CraftAbstractState::frac_junk_p(k)
                 };
+                if m.is_desecrated && desec_state == 0 {
+                    desec_state = CraftAbstractState::desec_frac_junk(k);
+                }
                 continue;
             }
             if m.is_desecrated && desec_state == 0 {
@@ -968,9 +971,9 @@ impl ConcreteSimPool {
         if sl.total_w <= 0.0 || sl.mod_indices.is_empty() {
             return None;
         }
-        // O(1) Vose Alias fast rejection-sampling path (4 attempts, ~3.3 ns/draw!)
+        // O(1) Vose Alias fast rejection-sampling path (20 attempts, ~3.3 ns/draw!)
         if homog_mask == 0 {
-            for _ in 0..4 {
+            for _ in 0..20 {
                 let sidx = sl.sample(rng);
                 let sm = &self.mods[sidx as usize];
                 if !item.has_group(sm.group_id) && (neg_mask & sm.blocked_by_neg_mask) == 0 {
@@ -1131,7 +1134,7 @@ impl ConcreteSimPool {
                 // Fast O(1) Vose Alias rejection sampling!
                 let mut fast_pick: Option<&SimMod> = None;
                 if sl.total_w > 0.0 && !sl.mod_indices.is_empty() {
-                    for _ in 0..4 {
+                    for _ in 0..20 {
                         let sidx = sl.sample(rng);
                         let sm = &self.mods[sidx as usize];
                         if !item.has_group(sm.group_id)
@@ -2296,22 +2299,17 @@ impl VirtualBenchState {
             pool.base_tags_iter(b).map(str::to_string).collect()
         } else {
             let mut t = item.effective_tags.clone();
-            let preserve_withered_blockers = item.base_name.eq_ignore_ascii_case("Withered Wand");
+            let intrinsic_locks = intrinsic_element_lock_tags(&item.base_name);
             for m in &item.explicit_mods {
                 for tag in &m.added_tags {
-                    if preserve_withered_blockers
-                        && matches!(
-                            tag.as_str(),
-                            "no_fire_spell_mods"
-                                | "no_cold_spell_mods"
-                                | "no_lightning_spell_mods"
-                                | "no_physical_spell_mods"
-                        )
-                    {
+                    if intrinsic_locks.contains(&tag.as_str()) {
                         continue;
                     }
                     t.remove(tag);
                 }
+            }
+            for &lock_tag in intrinsic_locks {
+                t.insert(lock_tag.to_string());
             }
             t
         };
@@ -2331,15 +2329,11 @@ impl VirtualBenchState {
         }
     }
 
-    fn push_undo_snapshot(&mut self) {
-        if self.undo_stack.len() >= MAX_UNDO_STACK {
-            self.undo_stack.remove(0);
-        }
+    fn capture_undo_snapshot(&self) -> VirtualBenchSnapshot {
         let next_step_num = self
             .next_step_num
             .max(self.step_log.last().map_or(1, |e| e.step_num + 1));
-        self.next_step_num = next_step_num;
-        self.undo_stack.push(VirtualBenchSnapshot {
+        VirtualBenchSnapshot {
             item: self.item.clone(),
             total_spent_ex: self.total_spent_ex,
             catalyst_tag: self.catalyst_tag.clone(),
@@ -2347,7 +2341,34 @@ impl VirtualBenchState {
             rng_state: self.rng_state,
             log_len: self.step_log.len(),
             next_step_num,
-        });
+        }
+    }
+
+    fn commit_undo_snapshot(&mut self, snap: VirtualBenchSnapshot) {
+        if self.undo_stack.len() >= MAX_UNDO_STACK {
+            self.undo_stack.remove(0);
+        }
+        self.next_step_num = snap.next_step_num;
+        self.undo_stack.push(snap);
+    }
+
+    fn restore_snapshot(&mut self, snap: VirtualBenchSnapshot) {
+        self.item = snap.item;
+        self.total_spent_ex = snap.total_spent_ex;
+        self.catalyst_tag = snap.catalyst_tag;
+        self.catalyst_quality = snap.catalyst_quality;
+        self.rng_state = snap.rng_state;
+        self.next_step_num = snap.next_step_num;
+        if snap.next_step_num > 0 {
+            self.step_log.retain(|e| e.step_num < snap.next_step_num);
+        } else {
+            self.step_log.truncate(snap.log_len);
+        }
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        let snap = self.capture_undo_snapshot();
+        self.commit_undo_snapshot(snap);
     }
 
     fn recompute_item_bookkeeping(&mut self, db: Option<&CraftDatabase>) {
@@ -2438,6 +2459,32 @@ impl VirtualBenchState {
             }
         }
         self.item.effective_tags = tags;
+
+        // Re-evaluate / clear stale `hybrid_ambiguous` once explicit mods are cleanly DB-resolved
+        // or the ambiguous original lines are no longer present!
+        if self.item.hybrid_ambiguous {
+            let still_ambiguous = if self.item.rarity != ItemRarity::Rare
+                || self.item.explicit_mods.is_empty()
+            {
+                false
+            } else {
+                let has_unresolved = self.item.explicit_mods.iter().any(|m| {
+                    (m.mod_id.is_none() || m.slot == AffixSlot::Unknown)
+                        && !m.is_unrevealed_desecrated
+                });
+                has_unresolved
+                    || has_untouched_initial_hybrid_pair(
+                        &self.item.explicit_mods,
+                        &self.initial_item.explicit_mods,
+                    )
+            };
+            if !still_ambiguous {
+                self.item.hybrid_ambiguous = false;
+                self.item.hybrid_warning = None;
+                self.item.hybrid_min_possible_ilvl = None;
+                self.item.hybrid_ambiguous_slot = None;
+            }
+        }
     }
 
     /// Applies a real PoE 2 1.0 crafting action on the virtual bench, rolling concrete mods from
@@ -2460,13 +2507,15 @@ impl VirtualBenchState {
         let action_label = action.display_label(&self.item.item_type, Some(db));
         let cost_ex = action_cost_ex(action, &self.item.item_type, Some(db), None, econ, 5.0, false);
 
-        // Snapshot before mutating; if action validation fails, roll back cleanly!
-        self.push_undo_snapshot();
+        // Capture undo snapshot locally and only push onto `undo_stack` on `Ok`
+        // (prevents cap-50 history eviction on rejected clicks!).
+        let pre_snap = self.capture_undo_snapshot();
         let mut rng = SplitMix64::new(self.rng_state);
 
         let result = self.execute_virtual_action_inner(action, db, weights, &mut rng);
         match result {
             Ok((summary, added_mods, removed_mods)) => {
+                self.commit_undo_snapshot(pre_snap);
                 self.rng_state = rng.state();
                 self.recompute_item_bookkeeping(Some(db));
                 self.total_spent_ex += cost_ex;
@@ -2496,8 +2545,8 @@ impl VirtualBenchState {
                 })
             }
             Err(err) => {
-                // Roll back cleanly via `undo()` so any mid-action mutation is completely restored!
-                let _ = self.undo();
+                // Roll back cleanly without disturbing `undo_stack`!
+                self.restore_snapshot(pre_snap);
                 Err(err)
             }
         }
@@ -2512,9 +2561,16 @@ impl VirtualBenchState {
     ) -> Result<(String, Vec<String>, Vec<String>), String> {
         let ilvl = if self.item.ilvl > 0 { self.item.ilvl } else { 82 };
         let is_jewel = self.item.item_type.eq_ignore_ascii_case("Jewel");
+        let is_flask = self.item.item_type.eq_ignore_ascii_case("Flask");
+        let is_charm = self.item.item_type.eq_ignore_ascii_case("Charm");
+        let is_flask_or_charm = is_flask || is_charm;
         let base_bucket = normalize_base_bucket(&self.item.item_type);
         let item_pools: &[ModPoolKind] = if is_jewel {
             &[ModPoolKind::Jewel]
+        } else if is_flask {
+            &[ModPoolKind::Flask]
+        } else if is_charm {
+            &[ModPoolKind::Charm]
         } else {
             &[ModPoolKind::Item]
         };
@@ -2546,6 +2602,54 @@ impl VirtualBenchState {
                 self.item.runes.clear();
                 self.item.enchant_lines.clear();
                 self.item.anoint = None;
+                if let Some(base) = db.find_base(&self.item.base_name) {
+                    let preserved_grants_skill: Vec<String> = self
+                        .item
+                        .implicit_lines
+                        .iter()
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|l| {
+                            l.len() >= 13
+                                && l.as_bytes()[..13].eq_ignore_ascii_case(b"Grants Skill:")
+                                && !l.to_ascii_lowercase().contains("(corrupted)")
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    let mut new_implicits = Vec::new();
+                    let mut skipped_variant = false;
+                    for raw in base.implicit.lines() {
+                        let mut rest = raw.trim();
+                        let mut is_variant = false;
+                        while let Some(after_open) = rest.strip_prefix('{') {
+                            let Some(close) = after_open.find('}') else {
+                                break;
+                            };
+                            let tag = after_open[..close].trim();
+                            if tag.len() >= 8
+                                && tag.as_bytes()[..8].eq_ignore_ascii_case(b"variant:")
+                            {
+                                is_variant = true;
+                            }
+                            rest = after_open[close + 1..].trim_start();
+                        }
+                        if is_variant {
+                            skipped_variant = true;
+                            continue;
+                        }
+                        if !rest.is_empty() {
+                            new_implicits.push(interpolate_stat_line(rest, 0.5));
+                        }
+                    }
+                    if skipped_variant {
+                        for g in preserved_grants_skill {
+                            if !new_implicits.iter().any(|l| l.eq_ignore_ascii_case(&g)) {
+                                new_implicits.push(g);
+                            }
+                        }
+                    }
+                    self.item.implicit_lines = new_implicits;
+                }
                 self.recompute_item_bookkeeping(Some(db));
                 Ok((
                     format!("Swapped to a fresh Normal {} (iLv {ilvl})", self.item.base_name),
@@ -2631,6 +2735,9 @@ impl VirtualBenchState {
             }
 
             CraftPlanAction::Regal | CraftPlanAction::GreaterRegal | CraftPlanAction::PerfectRegal => {
+                if is_flask_or_charm {
+                    return Err("Regal Orb cannot be used on Flasks or Charms.".to_string());
+                }
                 if self.item.rarity != ItemRarity::Magic {
                     return Err("Regal Orb only works on Magic items.".to_string());
                 }
@@ -2658,6 +2765,9 @@ impl VirtualBenchState {
             }
 
             CraftPlanAction::Alchemy => {
+                if is_flask_or_charm {
+                    return Err("Orb of Alchemy cannot be used on Flasks or Charms.".to_string());
+                }
                 if self.item.rarity != ItemRarity::Normal {
                     return Err("Orb of Alchemy only works on Normal items.".to_string());
                 }
@@ -2681,9 +2791,11 @@ impl VirtualBenchState {
                         base_bucket,
                         rng,
                     ) {
+                        for t in &m.added_tags {
+                            self.item.effective_tags.insert(t.clone());
+                        }
                         added.push(m.line.clone());
                         self.item.explicit_mods.push(m);
-                        self.recompute_item_bookkeeping(Some(db));
                     }
                 }
                 for _ in 0..ns {
@@ -2699,11 +2811,17 @@ impl VirtualBenchState {
                         base_bucket,
                         rng,
                     ) {
+                        for t in &m.added_tags {
+                            self.item.effective_tags.insert(t.clone());
+                        }
                         added.push(m.line.clone());
                         self.item.explicit_mods.push(m);
-                        self.recompute_item_bookkeeping(Some(db));
                     }
                 }
+                if added.is_empty() {
+                    return Err("No eligible modifiers found in pool for Orb of Alchemy.".to_string());
+                }
+                self.recompute_item_bookkeeping(Some(db));
                 Ok((
                     format!("Alched to {}-mod Rare ({np}P/{ns}S)", added.len()),
                     added,
@@ -2900,7 +3018,7 @@ impl VirtualBenchState {
                     ));
                 }
                 let roll_pct = rng.next_f64();
-                let inst = craft_mod_to_resolved(cm, roll_pct, false, false, db, &self.item, ilvl);
+                let inst = craft_mod_to_resolved(cm, roll_pct, false, false, None, db, &self.item, ilvl);
                 added.push(inst.line.clone());
                 self.item.explicit_mods.push(inst);
                 Ok((format!("{} guaranteed '{}'", ess.name, added[0]), added, removed))
@@ -2974,7 +3092,7 @@ impl VirtualBenchState {
                 self.recompute_item_bookkeeping(Some(db));
 
                 let roll_pct = rng.next_f64();
-                let inst = craft_mod_to_resolved(cm, roll_pct, false, false, db, &self.item, ilvl);
+                let inst = craft_mod_to_resolved(cm, roll_pct, false, false, None, db, &self.item, ilvl);
                 added.push(inst.line.clone());
                 self.item.explicit_mods.push(inst);
                 Ok((
@@ -3189,6 +3307,20 @@ impl VirtualBenchState {
         let cm = db
             .find_mod(mod_id)
             .ok_or_else(|| format!("Modifier '{mod_id}' not found in database."))?;
+        let slot = db.mod_slot(cm);
+        if !matches!(slot, AffixSlot::Prefix | AffixSlot::Suffix) {
+            return Err(format!(
+                "Modifier '{mod_id}' is not a Prefix or Suffix explicit modifier."
+            ));
+        }
+        if cm.pool == ModPoolKind::Veiled && self.item.has_desecrated() {
+            return Err("Item already has a Desecrated modifier (max 1 allowed).".to_string());
+        }
+        if cm.pool == ModPoolKind::Bloodmarked
+            && self.item.explicit_mods.iter().any(|m| m.is_bloodmarked)
+        {
+            return Err("Item already has a Bloodmarked modifier (max 1 allowed).".to_string());
+        }
         if !cm.group.is_empty()
             && self
                 .item
@@ -3202,17 +3334,23 @@ impl VirtualBenchState {
             ));
         }
 
-        self.push_undo_snapshot();
+        let is_flask_or_charm = self.item.item_type.eq_ignore_ascii_case("Flask")
+            || self.item.item_type.eq_ignore_ascii_case("Charm");
+        let pre_snap = self.capture_undo_snapshot();
         if self.item.rarity == ItemRarity::Normal {
-            self.item.rarity = ItemRarity::Rare;
+            self.item.rarity = if is_flask_or_charm {
+                ItemRarity::Magic
+            } else {
+                ItemRarity::Rare
+            };
             self.recompute_item_bookkeeping(Some(db));
         }
-        let slot = db.mod_slot(cm);
         if (slot == AffixSlot::Prefix && self.item.open_prefixes == 0)
             || (slot == AffixSlot::Suffix && self.item.open_suffixes == 0)
         {
-            // If Magic item ran out of Magic cap, promote to Rare automatically for What-If convenience.
-            if self.item.rarity == ItemRarity::Magic {
+            // If Magic item ran out of Magic cap, promote to Rare automatically for What-If convenience
+            // (NEVER promote Flasks or Charms above Magic!).
+            if self.item.rarity == ItemRarity::Magic && !is_flask_or_charm {
                 self.item.rarity = ItemRarity::Rare;
                 self.recompute_item_bookkeeping(Some(db));
             }
@@ -3220,7 +3358,7 @@ impl VirtualBenchState {
         if (slot == AffixSlot::Prefix && self.item.open_prefixes == 0)
             || (slot == AffixSlot::Suffix && self.item.open_suffixes == 0)
         {
-            self.undo();
+            self.restore_snapshot(pre_snap);
             return Err(format!("No open {} slot remaining on item.", slot.short_label()));
         }
 
@@ -3235,10 +3373,12 @@ impl VirtualBenchState {
             safe_pct,
             false,
             cm.pool == ModPoolKind::Veiled,
+            None,
             db,
             &self.item,
             ilvl,
         );
+        self.commit_undo_snapshot(pre_snap);
         self.item.explicit_mods.push(inst);
         self.recompute_item_bookkeeping(Some(db));
         Ok(())
@@ -3290,6 +3430,7 @@ impl VirtualBenchState {
 
         self.push_undo_snapshot();
         self.item.explicit_mods[mod_index].line = render_mod_stats_at_roll(&cm.stats, pct);
+        self.recompute_item_bookkeeping(Some(db));
         Ok(())
     }
 
@@ -3312,17 +3453,7 @@ impl VirtualBenchState {
         let Some(snap) = self.undo_stack.pop() else {
             return false;
         };
-        self.item = snap.item;
-        self.total_spent_ex = snap.total_spent_ex;
-        self.catalyst_tag = snap.catalyst_tag;
-        self.catalyst_quality = snap.catalyst_quality;
-        self.rng_state = snap.rng_state;
-        self.next_step_num = snap.next_step_num;
-        if snap.next_step_num > 0 {
-            self.step_log.retain(|e| e.step_num < snap.next_step_num);
-        } else {
-            self.step_log.truncate(snap.log_len);
-        }
+        self.restore_snapshot(snap);
         true
     }
 
@@ -3446,7 +3577,7 @@ impl VirtualBenchState {
                     (false, true) => " (desecrated)",
                     (false, false) => "",
                 };
-                for subline in m.line.split(" / ") {
+                for subline in m.line.split(" / ").flat_map(str::lines) {
                     let mut clean = subline.trim();
                     loop {
                         if let Some(s) = clean.strip_suffix("(fractured)") {
@@ -3503,8 +3634,10 @@ fn roll_concrete_virtual_mod(
         .filter(|m| !m.group.is_empty())
         .map(|m| m.group.as_str())
         .collect();
-    let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
-    let elig = db.eligible_mods_for_item(&tag_refs, ilvl, pools, None, !is_jewel);
+    let is_non_equip = item.item_type.eq_ignore_ascii_case("Jewel")
+        || item.item_type.eq_ignore_ascii_case("Flask")
+        || item.item_type.eq_ignore_ascii_case("Charm");
+    let elig = db.eligible_mods_for_item(&tag_refs, ilvl, pools, None, !is_non_equip);
 
     let mut raw_refs: Vec<&CraftMod> = elig
         .iter()
@@ -3512,7 +3645,6 @@ fn roll_concrete_virtual_mod(
             allowed_slots.contains(&db.mod_slot(em.mod_entry))
                 && (em.mod_entry.group.is_empty()
                     || !existing_groups.contains(em.mod_entry.group.as_str()))
-                && db.is_mod_eligible(em.mod_entry, &tag_refs)
         })
         .map(|em| em.mod_entry)
         .collect();
@@ -3575,8 +3707,16 @@ fn roll_concrete_virtual_mod(
         }
     }
     let roll_pct = rng.next_f64();
-    let mut res = craft_mod_to_resolved(chosen.0, roll_pct, false, false, db, item, ilvl);
-    res.tier_rank = Some(chosen.1);
+    let res = craft_mod_to_resolved(
+        chosen.0,
+        roll_pct,
+        false,
+        false,
+        Some(chosen.1),
+        db,
+        item,
+        ilvl,
+    );
     Some(res)
 }
 
@@ -3692,8 +3832,7 @@ fn unveil_concrete_virtual_mod(
     });
     let (chosen, tr) = batch[0];
     let roll_pct = rng.next_f64();
-    let mut res = craft_mod_to_resolved(chosen, roll_pct, false, true, db, item, ilvl);
-    res.tier_rank = Some(tr);
+    let res = craft_mod_to_resolved(chosen, roll_pct, false, true, Some(tr), db, item, ilvl);
     Some(res)
 }
 
@@ -3732,28 +3871,156 @@ fn pick_essence_mod<'a>(
     }
 }
 
+fn intrinsic_element_lock_tags(base_name: &str) -> &'static [&'static str] {
+    match base_name.trim().to_ascii_lowercase().as_str() {
+        "withered wand" | "primordial wand" | "rending staff" => &[
+            "no_fire_spell_mods",
+            "no_cold_spell_mods",
+            "no_lightning_spell_mods",
+            "no_physical_spell_mods",
+        ],
+        "volatile wand" | "searing wand" | "ashen staff" | "pyrophyte staff" => &[
+            "no_chaos_spell_mods",
+            "no_cold_spell_mods",
+            "no_lightning_spell_mods",
+            "no_physical_spell_mods",
+        ],
+        "frigid wand" | "gelid staff" | "icicle staff" => &[
+            "no_chaos_spell_mods",
+            "no_fire_spell_mods",
+            "no_lightning_spell_mods",
+            "no_physical_spell_mods",
+        ],
+        "galvanic wand" | "paralysing staff" | "voltaic staff" => &[
+            "no_chaos_spell_mods",
+            "no_fire_spell_mods",
+            "no_cold_spell_mods",
+            "no_physical_spell_mods",
+        ],
+        "bone wand" | "offering wand" | "druidic staff" | "spriggan staff" | "reaping staff" => &[
+            "no_chaos_spell_mods",
+            "no_fire_spell_mods",
+            "no_cold_spell_mods",
+            "no_lightning_spell_mods",
+        ],
+        _ => &[],
+    }
+}
+
+fn has_classic_hybrid_pair<'a>(mods: impl IntoIterator<Item = &'a ResolvedCraftMod>) -> bool {
+    let mut entries: Vec<(usize, String)> = Vec::new();
+    for (mod_pos, m) in mods.into_iter().enumerate() {
+        if m.is_unrevealed_desecrated || m.is_desecrated || m.is_fractured {
+            continue;
+        }
+        for sub in m.line.split(" / ").flat_map(str::lines) {
+            let t = sub.trim();
+            if !t.is_empty() {
+                entries.push((mod_pos, t.to_ascii_lowercase()));
+            }
+        }
+    }
+    for (mi_a, low_a) in &entries {
+        let family = if low_a.contains("% increased physical damage") {
+            1u8
+        } else if low_a.contains("% increased armour")
+            || low_a.contains("% increased evasion")
+            || low_a.contains("% increased energy shield")
+        {
+            2u8
+        } else if low_a.contains("more spell damage") || low_a.contains("increased spell damage") {
+            3u8
+        } else if low_a.contains("% increased spirit") {
+            4u8
+        } else if low_a.contains("to accuracy rating") {
+            5u8
+        } else if low_a.contains("increased mana regeneration") {
+            6u8
+        } else {
+            0u8
+        };
+        if family == 0 {
+            continue;
+        }
+        for (mi_b, low_b) in &entries {
+            if mi_a == mi_b {
+                continue;
+            }
+            let matches_b = match family {
+                1 => low_b.contains("to accuracy rating"),
+                2 => {
+                    low_b.contains("to stun threshold")
+                        || low_b.contains("to maximum life")
+                        || low_b.contains("to maximum mana")
+                        || low_b.contains("to spirit")
+                        || low_b.contains("to armour")
+                        || low_b.contains("to evasion rating")
+                        || low_b.contains("to maximum energy shield")
+                }
+                3 | 4 => low_b.contains("to maximum mana"),
+                5 | 6 => low_b.contains("increased light radius"),
+                _ => false,
+            };
+            if matches_b {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_untouched_initial_hybrid_pair(
+    current: &[ResolvedCraftMod],
+    initial: &[ResolvedCraftMod],
+) -> bool {
+    let initial_lines: HashSet<&str> = initial
+        .iter()
+        .filter(|m| !m.is_unrevealed_desecrated && !m.is_fractured)
+        .map(|m| m.line.as_str())
+        .collect();
+    let untouched: Vec<&ResolvedCraftMod> = current
+        .iter()
+        .filter(|m| {
+            !m.is_unrevealed_desecrated
+                && !m.is_fractured
+                && initial_lines.contains(m.line.as_str())
+        })
+        .collect();
+    if has_classic_hybrid_pair(initial) {
+        has_classic_hybrid_pair(untouched)
+    } else {
+        // Initial item was ambiguous without a classic hybrid pair (e.g. `plain_slot_ambiguous`
+        // or single-line overflow): preserve ambiguity while any initial non-fractured mod remains.
+        !untouched.is_empty()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn craft_mod_to_resolved(
     cm: &CraftMod,
     roll_pct: f64,
     is_fractured: bool,
     is_desecrated: bool,
+    tier_rank_override: Option<u8>,
     db: &CraftDatabase,
     item: &CraftItemState,
     ilvl: u8,
 ) -> ResolvedCraftMod {
     let cm_slot = db.mod_slot(cm);
-    let tier_rank = db
-        .eligible_mods_for_item(
+    let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+    let tier_rank = tier_rank_override.or_else(|| {
+        db.eligible_mods_for_item(
             &item.effective_tag_refs(),
-            ilvl,
+            ilvl.max(cm.level),
             &[cm.pool],
             Some(cm_slot),
-            true,
+            !is_jewel,
         )
         .into_iter()
         .find(|em| em.mod_entry.id == cm.id)
         .map(|em| em.tier_rank)
-        .or(Some(1));
+        .or(Some(1))
+    });
 
     ResolvedCraftMod {
         index: item.explicit_mods.len(),
@@ -4403,5 +4670,445 @@ mod tests {
         let reparsed = CraftItemState::parse(&clip, Some(&pool));
         assert!(reparsed.explicit_mods[0].is_fractured);
         assert!(reparsed.explicit_mods[0].is_desecrated);
+    }
+
+    #[test]
+    fn r03_10_r03_11_r03_18_r03_19_r03_20_r03_21_r03_22_r03_25_sim_regressions() {
+        let mut export = crate::craft::data::CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Ruby Ring".into(),
+            item_type: "Ring".into(),
+            tags: vec!["ring".into(), "default".into()],
+            implicit: "+(20-30)% to Fire Resistance".into(),
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Ultimate Life Flask".into(),
+            item_type: "Flask".into(),
+            tags: vec!["flask".into(), "life_flask".into(), "default".into()],
+            max_prefixes: 1,
+            max_suffixes: 1,
+            ..Default::default()
+        });
+        export.mods.push(CraftMod {
+            id: "FlaskPre1".into(),
+            pool: ModPoolKind::Flask,
+            affix: "Prefix".into(),
+            name: "Saturated".into(),
+            group: "FlaskRecovery".into(),
+            level: 10,
+            stats: vec!["(40-50)% more Recovery".into()],
+            weight_keys: vec!["life_flask".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        export.mods.push(CraftMod {
+            id: "FlaskPre2".into(),
+            pool: ModPoolKind::Flask,
+            affix: "Prefix".into(),
+            name: "Bubbling".into(),
+            group: "FlaskInstant".into(),
+            level: 15,
+            stats: vec!["50% of Recovery applied Instantly".into()],
+            weight_keys: vec!["life_flask".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        export.mods.push(CraftMod {
+            id: "Veiled1".into(),
+            pool: ModPoolKind::Veiled,
+            affix: "Prefix".into(),
+            name: "Ulaman's".into(),
+            group: "VeiledG1".into(),
+            level: 65,
+            stats: vec!["+(50-60) to maximum Life".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        export.mods.push(CraftMod {
+            id: "Veiled2".into(),
+            pool: ModPoolKind::Veiled,
+            affix: "Suffix".into(),
+            name: "Kurgal's".into(),
+            group: "VeiledG2".into(),
+            level: 65,
+            stats: vec!["+(15-20)% to Fire Resistance".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        export.mods.push(CraftMod {
+            id: "Blood1".into(),
+            pool: ModPoolKind::Bloodmarked,
+            affix: "Suffix".into(),
+            name: "of Blood".into(),
+            group: "BloodG1".into(),
+            level: 65,
+            stats: vec!["+10 to Strength".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        export.mods.push(CraftMod {
+            id: "Blood2".into(),
+            pool: ModPoolKind::Bloodmarked,
+            affix: "Suffix".into(),
+            name: "of Gore".into(),
+            group: "BloodG2".into(),
+            level: 65,
+            stats: vec!["+10 to Dexterity".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        export.mods.push(CraftMod {
+            id: "CorruptedImp".into(),
+            pool: ModPoolKind::Corrupted,
+            affix: "Corrupted".into(),
+            name: "Vaal".into(),
+            group: "CorrG".into(),
+            level: 1,
+            stats: vec!["+1% to maximum Fire Resistance".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec![],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        let db = CraftPool::from_export(export);
+        let weights = WeightTable::builtin_clean_room();
+
+        // 1. R03-10 & R03-11: Flask Transmute uses ModPoolKind::Flask; Flask rejects Alchemy & Regal!
+        let flask_item = CraftItemState::parse(
+            "Item Class: Life Flasks\nRarity: Normal\nUltimate Life Flask\n--------\nItem Level: 80\n",
+            Some(&db),
+        );
+        let mut f_bench = VirtualBenchState::from_item_with_db(flask_item, 10, Some(&db));
+        assert!(f_bench.apply_action(&CraftPlanAction::Alchemy, &db, &weights, None).is_err());
+        f_bench
+            .apply_action(&CraftPlanAction::Transmute, &db, &weights, None)
+            .expect("Flask Transmute must roll from ModPoolKind::Flask");
+        assert_eq!(f_bench.item.rarity, ItemRarity::Magic);
+        assert!(f_bench.apply_action(&CraftPlanAction::Regal, &db, &weights, None).is_err());
+
+        // R03-21: What-If on Magic Flask cannot promote to Rare or exceed 1 Prefix!
+        assert!(f_bench.add_what_if_mod("FlaskPre1", 0.5, &db).is_err()
+            || f_bench.add_what_if_mod("FlaskPre2", 0.5, &db).is_err());
+        assert_eq!(f_bench.item.rarity, ItemRarity::Magic);
+
+        // R03-11: Alchemy on Normal Ring with ZERO Item mods in pool returns Err!
+        let empty_ring = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
+            Some(&db),
+        );
+        let mut empty_alch = VirtualBenchState::from_item_with_db(empty_ring, 11, Some(&db));
+        assert!(empty_alch.apply_action(&CraftPlanAction::Alchemy, &db, &weights, None).is_err());
+        assert_eq!(empty_alch.item.rarity, ItemRarity::Normal);
+
+        // 2. R03-18: Rejected action at MAX_UNDO_STACK (50) must NOT evict oldest history!
+        let ring = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n",
+            Some(&db),
+        );
+        let mut bench = VirtualBenchState::from_item_with_db(ring, 22, Some(&db));
+        for i in 0..MAX_UNDO_STACK {
+            bench.set_catalyst(Some("Life".into()), (i % 20) as u8);
+        }
+        assert_eq!(bench.undo_stack.len(), MAX_UNDO_STACK);
+        let oldest_q = bench.undo_stack[0].catalyst_quality;
+        assert!(bench.apply_action(&CraftPlanAction::Transmute, &db, &weights, None).is_err());
+        assert_eq!(bench.undo_stack.len(), MAX_UNDO_STACK);
+        assert_eq!(bench.undo_stack[0].catalyst_quality, oldest_q);
+
+        // 3. R03-21: add_what_if_mod enforces Prefix|Suffix only, max-1 Desecrated, max-1 Bloodmarked!
+        assert!(bench.add_what_if_mod("CorruptedImp", 0.5, &db).is_err());
+        bench.add_what_if_mod("Veiled1", 0.5, &db).expect("first Veiled ok");
+        assert!(bench.add_what_if_mod("Veiled2", 0.5, &db).is_err());
+        bench.add_what_if_mod("Blood1", 0.5, &db).expect("first Bloodmarked ok");
+        assert!(bench.add_what_if_mod("Blood2", 0.5, &db).is_err());
+
+        // 4. R03-19: hybrid_ambiguous clears in recompute_item_bookkeeping once unresolved mod is removed!
+        bench.item.hybrid_ambiguous = true;
+        bench.item.hybrid_warning = Some("ambig".into());
+        bench.remove_what_if_mod_with_db(0, Some(&db)).expect("remove mod 0");
+        assert!(!bench.item.hybrid_ambiguous);
+        assert!(bench.item.hybrid_warning.is_none());
+
+        // 5. R03-22: to_pob_clipboard_text splits newline-separated multi-line mods with suffix tags!
+        bench.item.explicit_mods[0].line = "Line One\nLine Two".into();
+        bench.item.explicit_mods[0].is_fractured = true;
+        let clip = bench.to_pob_clipboard_text();
+        assert!(clip.contains("Line One (fractured)\nLine Two (fractured)\n"), "clip={clip}");
+
+        // 6. R03-25: RestartFreshBase resets corrupted implicit_lines from db.find_base!
+        bench.item.implicit_lines = vec!["+1% to maximum Cold Resistance (corrupted)".into()];
+        bench
+            .apply_action(&CraftPlanAction::RestartFreshBase, &db, &weights, None)
+            .expect("restart fresh base");
+        assert_eq!(bench.item.implicit_lines, vec!["+25% to Fire Resistance".to_string()]);
+
+        // 7. R03-20: from_item_with_db(..., None) preserves element-locked tags on Volatile Wand & Gelid Staff!
+        let mut gelid = CraftItemState::parse(
+            "Item Class: Staves\nRarity: Rare\nFrost Rod\nGelid Staff\n--------\nItem Level: 82\n--------\n+5 to Level of all Cold Spell Skills\n",
+            None,
+        );
+        gelid.explicit_mods[0].added_tags = vec![
+            "no_chaos_spell_mods".into(),
+            "no_fire_spell_mods".into(),
+            "no_lightning_spell_mods".into(),
+            "no_physical_spell_mods".into(),
+        ];
+        let mut g_bench = VirtualBenchState::from_item_with_db(gelid, 33, None);
+        g_bench.remove_what_if_mod(0).expect("remove cold spell mod");
+        assert!(g_bench.item.effective_tags.contains("no_fire_spell_mods"));
+        assert!(g_bench.item.effective_tags.contains("no_lightning_spell_mods"));
+    }
+
+    #[test]
+    fn re_eval_03_04_hybrid_pair_parity_desec_frac_junk_and_restart_base_implicits() {
+        let mk_rcm = |idx: usize, line: &str, slot: AffixSlot| ResolvedCraftMod {
+            index: idx,
+            mod_id: Some(format!("Mod{idx}")),
+            group: format!("Grp{idx}"),
+            slot,
+            affix_name: Some("Test".into()),
+            tier_rank: Some(1),
+            tier_ilvl: Some(60),
+            is_fractured: false,
+            is_desecrated: false,
+            is_unrevealed_desecrated: false,
+            is_bloodmarked: false,
+            grants_skill: false,
+            mod_tags: vec![],
+            added_tags: vec![],
+            line: line.into(),
+        };
+
+        // 1. Defect 3a: Expanded classic hybrid pair families (`% increased Evasion` dual-defence,
+        //    flat defence, Sceptre Spirit+Mana, Acc/ManaRegen+Light Radius).
+        let ev_es_pair = vec![
+            mk_rcm(0, "65% increased Evasion and Energy Shield", AffixSlot::Prefix),
+            mk_rcm(1, "+45 to Evasion Rating", AffixSlot::Prefix),
+        ];
+        assert!(has_untouched_initial_hybrid_pair(&ev_es_pair, &ev_es_pair));
+        assert!(!has_untouched_initial_hybrid_pair(&ev_es_pair[..1], &ev_es_pair));
+
+        let sceptre_pair = vec![
+            mk_rcm(0, "40% increased Spirit", AffixSlot::Prefix),
+            mk_rcm(1, "+60 to maximum Mana", AffixSlot::Prefix),
+        ];
+        assert!(has_untouched_initial_hybrid_pair(&sceptre_pair, &sceptre_pair));
+
+        let light_radius_pair = vec![
+            mk_rcm(0, "+120 to Accuracy Rating", AffixSlot::Suffix),
+            mk_rcm(1, "15% increased Light Radius", AffixSlot::Suffix),
+        ];
+        assert!(has_untouched_initial_hybrid_pair(
+            &light_radius_pair,
+            &light_radius_pair
+        ));
+
+        // 2. Defect 3b: A single 2-line hybrid mod must NOT self-match across its own sublines!
+        let merged_plus_pair = vec![
+            mk_rcm(
+                0,
+                "100% increased Physical Damage / +120 to Accuracy Rating",
+                AffixSlot::Prefix,
+            ),
+            mk_rcm(1, "80% increased Armour", AffixSlot::Prefix),
+            mk_rcm(2, "+20 to Stun Threshold", AffixSlot::Suffix),
+        ];
+        assert!(has_untouched_initial_hybrid_pair(
+            &merged_plus_pair,
+            &merged_plus_pair
+        ));
+        // Once mod 2 (Stun Threshold) is removed, the single 2-line hybrid mod 0 must NOT self-match!
+        assert!(
+            !has_untouched_initial_hybrid_pair(&merged_plus_pair[..2], &merged_plus_pair),
+            "single 2-line hybrid mod must not self-match on entries[i].0 == entries[j].0"
+        );
+
+        // 3. Defect 3c: `plain_slot_ambiguous` (no classic hybrid pair in initial_item) preserves
+        //    `hybrid_ambiguous` while an initial non-fractured mod remains untouched, and clears once removed.
+        let mut export = crate::craft::data::CraftPoolExport::default();
+        export.bases.push(crate::craft::data::CraftBase {
+            name: "Ruby Ring".into(),
+            item_type: "Ring".into(),
+            tags: vec!["ring".into(), "default".into()],
+            implicit: "+(20-30)% to Fire Resistance".into(),
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(crate::craft::data::CraftBase {
+            name: "Lament Amulet".into(),
+            item_type: "Amulet".into(),
+            tags: vec!["amulet".into(), "default".into()],
+            implicit: "-1 Prefix Modifier allowed\n{variant:1}Grants Skill: Level (1-20) Arctic Armour\n{variant:2}Grants Skill: Level (1-20) Herald of Ash".into(),
+            max_prefixes: 2,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(crate::craft::data::CraftBase {
+            name: "Fists of Stone".into(),
+            item_type: "Gloves".into(),
+            tags: vec!["gloves".into(), "armour".into(), "default".into()],
+            implicit: "{unscalable}Has +(2-4) to Evasion Rating per 2 player levels\n{unscalable}Has +1 to maximum Energy Shield per 2 player levels".into(),
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.mods.push(CraftMod {
+            id: "RingLife1".into(),
+            pool: ModPoolKind::Item,
+            affix: "Prefix".into(),
+            name: "Vigorous".into(),
+            group: "IncreasedLife".into(),
+            level: 68,
+            stats: vec!["+(80-90) to maximum Life".into()],
+            weight_keys: vec!["ring".into(), "default".into()],
+            weight_vals: vec![1, 0],
+            mod_tags: vec!["life".into()],
+            added_tags: vec![],
+            trade_hashes: vec![],
+        });
+        let db = crate::craft::data::CraftPool::from_export(export);
+        let weights = WeightTable::builtin_clean_room();
+
+        let mut plain_ambig = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nLucky Band\nRuby Ring\n--------\nItem Level: 82\n",
+            Some(&db),
+        );
+        plain_ambig
+            .explicit_mods
+            .push(mk_rcm(0, "22% increased Rarity of Items found", AffixSlot::Prefix));
+        plain_ambig.hybrid_ambiguous = true;
+        plain_ambig.hybrid_warning = Some("plain slot ambiguous".into());
+        let mut plain_bench = VirtualBenchState::from_item_with_db(plain_ambig, 41, Some(&db));
+        plain_bench
+            .add_what_if_mod("RingLife1", 0.5, &db)
+            .expect("add resolved life mod");
+        assert!(
+            plain_bench.item.hybrid_ambiguous,
+            "plain_slot_ambiguous must stay true while initial non-fractured mod remains untouched"
+        );
+        plain_bench
+            .remove_what_if_mod_with_db(0, Some(&db))
+            .expect("remove initial ambiguous rarity mod");
+        assert!(
+            !plain_bench.item.hybrid_ambiguous,
+            "hybrid_ambiguous must clear once all initial non-fractured mods are removed"
+        );
+
+        // 4. Defect 4 (Cross-Boundary): SimItem::project_abstract sets desec_frac_junk(k) for
+        //    fractured revealed desecrated junk (matching solver/types.rs::project_concrete_internal).
+        let sp = ConcreteSimPool {
+            mods: vec![],
+            mod_id_to_sim_idx: HashMap::new(),
+            group_name_to_id: HashMap::new(),
+            base_neg_mask: 0,
+            target_blocker_masks: [0; MAX_TARGETS],
+            target_group_ids: [u16::MAX; MAX_TARGETS],
+            target_slots: [AffixSlot::Unknown; MAX_TARGETS],
+            slices: vec![],
+            max_p: 3,
+            max_s: 3,
+            magic_max_p: 1,
+            magic_max_s: 1,
+            k: 2,
+            l_min: 70,
+            has_elem_lock: false,
+            essence_sim_mods: HashMap::new(),
+            alchemy_splits: vec![],
+        };
+        for slot in [AffixSlot::Prefix, AffixSlot::Suffix] {
+            let mut si = SimItem::empty(2);
+            si.push(SimModInst {
+                slot,
+                group_id: 1,
+                level: 50,
+                target_idx: -1,
+                blocks_target_mask: 0,
+                is_fractured: true,
+                is_desecrated: true,
+                is_unrevealed_desec: false,
+                adds_neg_mask: 0,
+                homog_tag_mask: 0,
+            });
+            let abs = si.project_abstract(&sp);
+            assert_eq!(
+                abs.desec_state,
+                CraftAbstractState::desec_frac_junk(sp.k),
+                "fractured revealed desecrated junk ({slot:?}) must project to desec_frac_junk(k)"
+            );
+            assert!(
+                abs.has_desecrated(),
+                "has_desecrated() must be true so MC never attempts a 2nd Abyssal Bone"
+            );
+            assert_eq!(
+                abs.frac_slot,
+                if slot == AffixSlot::Suffix {
+                    CraftAbstractState::frac_junk_s(sp.k)
+                } else {
+                    CraftAbstractState::frac_junk_p(sp.k)
+                }
+            );
+        }
+
+        // 5. Defect 5: RestartFreshBase skips `{variant:` lines, preserves existing non-corrupted
+        //    `Grants Skill:` implicit, drops `(corrupted)` Grants Skill, and strips `{unscalable}`.
+        let mut lament = CraftItemState::parse(
+            "Item Class: Amulets\nRarity: Rare\nVoice of Ash\nLament Amulet\n--------\nItem Level: 82\n--------\n-1 Prefix Modifier allowed (implicit)\nGrants Skill: Level 18 Herald of Ash\nGrants Skill: Level 10 Bogus (corrupted)\n",
+            Some(&db),
+        );
+        lament.implicit_lines = vec![
+            "-1 Prefix Modifier allowed".into(),
+            "Grants Skill: Level 18 Herald of Ash".into(),
+            "Grants Skill: Level 10 Bogus (corrupted)".into(),
+        ];
+        let mut l_bench = VirtualBenchState::from_item_with_db(lament, 52, Some(&db));
+        l_bench
+            .apply_action(&CraftPlanAction::RestartFreshBase, &db, &weights, None)
+            .expect("restart fresh Lament Amulet");
+        assert_eq!(
+            l_bench.item.implicit_lines,
+            vec![
+                "-1 Prefix Modifier allowed".to_string(),
+                "Grants Skill: Level 18 Herald of Ash".to_string(),
+            ],
+            "Lament Amulet RestartFreshBase must skip {{variant:}} lines and preserve non-corrupted Grants Skill"
+        );
+
+        let fists = CraftItemState::parse(
+            "Item Class: Gloves\nRarity: Rare\nStone Grip\nFists of Stone\n--------\nItem Level: 82\n",
+            Some(&db),
+        );
+        let mut f_bench = VirtualBenchState::from_item_with_db(fists, 53, Some(&db));
+        f_bench
+            .apply_action(&CraftPlanAction::RestartFreshBase, &db, &weights, None)
+            .expect("restart fresh Fists of Stone");
+        assert_eq!(
+            f_bench.item.implicit_lines,
+            vec![
+                "Has +3 to Evasion Rating per 2 player levels".to_string(),
+                "Has +1 to maximum Energy Shield per 2 player levels".to_string(),
+            ],
+            "Fists of Stone RestartFreshBase must strip leading {{unscalable}} tags before interpolation"
+        );
     }
 }

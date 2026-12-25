@@ -691,16 +691,22 @@ fn push_line_str(buf: &mut String, line: &str) {
 
 fn parse_pob_item_block(slot: &str, item_body: &str) -> Option<EquippedSlotItem> {
     let mut iter = item_body
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .peekable();
-    let first = *iter.peek()?;
 
     let mut rarity = "Rare".to_string();
-    if let Some(rest) = first.strip_prefix("Rarity:") {
-        rarity = normalize_rarity(rest);
-        iter.next();
+    while let Some(&peeked) = iter.peek() {
+        if strip_ascii_prefix_ci(peeked, "item class:").is_some() {
+            iter.next();
+        } else if let Some(rest) = strip_ascii_prefix_ci(peeked, "rarity:") {
+            rarity = normalize_rarity(rest);
+            iter.next();
+        } else {
+            break;
+        }
     }
     let name_str = iter.next()?;
     let name = name_str.to_string();
@@ -1311,7 +1317,7 @@ fn estimate_unique_item_ex(
     }
 
     // Conservative offline fallback when the unique is absent from the cached economy snapshot.
-    let feat = ItemFeatures::from_clipboard(&item.raw_text);
+    let feat = ItemFeatures::from_clipboard_light(&item.raw_text);
     let base_fallback = if feat.ilvl <= 0 {
         3.0
     } else if feat.ilvl < 55 {
@@ -1325,7 +1331,7 @@ fn estimate_unique_item_ex(
 }
 
 fn estimate_non_unique_item_ex(item: &EquippedSlotItem, econ_scale: f64) -> f64 {
-    let mut feat = ItemFeatures::from_clipboard(&item.raw_text);
+    let mut feat = ItemFeatures::from_clipboard_light(&item.raw_text);
     // PoB XML weapons frequently omit computed `Physical Damage:` lines; synthesize a conservative
     // weapon DPS estimate from ilvl + local % phys / flat damage / attack speed so martial weapons
     // receive realistic quality scores.
@@ -1488,6 +1494,7 @@ fn synthesize_pob_weapon_dps(raw_text: &str, category: &str, ilvl: i64) -> (f64,
             | "weapon.bow"
             | "weapon.crossbow"
             | "weapon.warstaff"
+            | "weapon.talisman"
     );
     let base_aps = if is_2h { 1.25 } else { 1.40 };
     let base_phys_dps = if is_2h {
@@ -2778,5 +2785,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn r05_08_12_leading_item_class_and_talisman_2h_dps() {
+        // R05-08: PoB item block with leading BOM + `Item Class:` parses rarity, name, and base
+        let pob_block = "\u{feff}Item Class: Belts\nRarity: UNIQUE\nHeadhunter\nHeavy Belt\nItem Level: 82\n";
+        let parsed = parse_pob_item_block("Belt", pob_block).expect("must parse block with Item Class");
+        assert_eq!(parsed.rarity, "Unique");
+        assert_eq!(parsed.name, "Headhunter");
+        assert_eq!(parsed.base, "Heavy Belt");
+
+        // R05-12: `weapon.talisman` uses 2H DPS scaling (same as weapon.warstaff, > 1H weapon.claw)
+        let mod_text = "120% increased Physical Damage\nAdds 20 to 40 Physical Damage\n15% increased Attack Speed\n";
+        let (tal_pdps, _) = synthesize_pob_weapon_dps(mod_text, "weapon.talisman", 80);
+        let (qs_pdps, _) = synthesize_pob_weapon_dps(mod_text, "weapon.warstaff", 80);
+        let (claw_pdps, _) = synthesize_pob_weapon_dps(mod_text, "weapon.claw", 80);
+        assert!(
+            (tal_pdps - qs_pdps).abs() < 1e-6 && tal_pdps > claw_pdps * 1.25,
+            "talisman must use 2H DPS scaling: talisman={tal_pdps:.1} qs={qs_pdps:.1} claw={claw_pdps:.1}"
+        );
     }
 }

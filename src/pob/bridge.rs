@@ -9,10 +9,86 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+#[cfg(target_os = "linux")]
+static ACTIVE_BRIDGE_PIDFD: Mutex<Option<std::os::fd::OwnedFd>> = Mutex::new(None);
+static ACTIVE_BRIDGE_PID: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::ffi::{c_int, c_long, c_uint};
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    const SYS_PIDFD_OPEN: c_long = 434;
+    let pid_i32 = c_int::try_from(pid).ok()?;
+    if pid_i32 <= 1 {
+        return None;
+    }
+    let flags: c_uint = 0;
+    unsafe extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+    }
+    // SAFETY: `pidfd_open(pid, 0)` returns either a new O_CLOEXEC pidfd >= 0 or -1 on error
+    // (including ENOSYS on pre-5.3 kernels).
+    let ret = unsafe { syscall(SYS_PIDFD_OPEN, pid_i32, flags) };
+    if ret < 0 {
+        return None;
+    }
+    let raw_fd = c_int::try_from(ret).ok()?;
+    // SAFETY: `raw_fd >= 0` is a freshly created file descriptor exclusively owned here.
+    Some(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+fn send_sigkill_pidfd(fd: &std::os::fd::OwnedFd) -> bool {
+    use std::ffi::{c_int, c_long, c_uint, c_void};
+    use std::os::fd::AsRawFd;
+
+    const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
+    const SIGKILL: c_int = 9;
+    let flags: c_uint = 0;
+    unsafe extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+    }
+    // SAFETY: `fd` is a valid open pidfd; NULL `siginfo` with flags=0 is the documented
+    // `pidfd_send_signal(2)` signature for SIGKILL and returns ESRCH if the process exited.
+    let ret = unsafe {
+        syscall(
+            SYS_PIDFD_SEND_SIGNAL,
+            fd.as_raw_fd(),
+            SIGKILL,
+            std::ptr::null::<c_void>(),
+            flags,
+        )
+    };
+    ret == 0
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn send_sigkill_pid(pid: u32) {
+    use std::ffi::c_int;
+
+    if pid <= 1 {
+        return;
+    }
+    let Ok(pid_i32) = c_int::try_from(pid) else {
+        return;
+    };
+    unsafe extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+    const SIGKILL: c_int = 9;
+    // SAFETY: `pid_i32 > 1` is the live LuaJIT child PID cleared before `c.wait()` reaps it.
+    unsafe {
+        let _ = kill(pid_i32, SIGKILL);
+    }
+}
 
 pub(crate) type StdinWriteReq = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
 
@@ -24,18 +100,23 @@ impl Drop for RecoveryGuard {
     }
 }
 
+const BRIDGE_THREAD_STACK_BYTES: usize = 256 * 1024;
+
 pub(crate) fn spawn_stdin_writer(mut stdin: ChildStdin) -> mpsc::Sender<StdinWriteReq> {
     let (tx, rx) = mpsc::channel::<StdinWriteReq>();
-    thread::spawn(move || {
-        while let Ok((bytes, ack_tx)) = rx.recv() {
-            let res = stdin.write_all(&bytes).and_then(|_| stdin.flush());
-            let broken = res.is_err();
-            let _ = ack_tx.send(res);
-            if broken {
-                break;
+    let _ = thread::Builder::new()
+        .name("pob-stdin".to_string())
+        .stack_size(BRIDGE_THREAD_STACK_BYTES)
+        .spawn(move || {
+            while let Ok((bytes, ack_tx)) = rx.recv() {
+                let res = stdin.write_all(&bytes).and_then(|_| stdin.flush());
+                let broken = res.is_err();
+                let _ = ack_tx.send(res);
+                if broken {
+                    break;
+                }
             }
-        }
-    });
+        });
     tx
 }
 
@@ -203,27 +284,30 @@ pub(crate) fn f64_map(val: &Value) -> HashMap<String, f64> {
 
 pub(crate) fn spawn_state_writer(state_dir: PathBuf) -> mpsc::Sender<Arc<ComparisonResult>> {
     let (tx, rx) = mpsc::channel::<Arc<ComparisonResult>>();
-    thread::spawn(move || {
-        let json_path = state_dir.join("last_comparison.json");
-        let md_path = state_dir.join("last_comparison.md");
-        let json_tmp = state_dir.join(".last_comparison.json.tmp");
-        let md_tmp = state_dir.join(".last_comparison.md.tmp");
-        while let Ok(mut latest) = rx.recv() {
-            // Drain any queued older writes BEFORE serializing so rapid Ctrl+C only formats & persists the latest
-            while let Ok(newer) = rx.try_recv() {
-                latest = newer;
+    let _ = thread::Builder::new()
+        .name("pob-state-writer".to_string())
+        .stack_size(BRIDGE_THREAD_STACK_BYTES)
+        .spawn(move || {
+            let json_path = state_dir.join("last_comparison.json");
+            let md_path = state_dir.join("last_comparison.md");
+            let json_tmp = state_dir.join(".last_comparison.json.tmp");
+            let md_tmp = state_dir.join(".last_comparison.md.tmp");
+            while let Ok(mut latest) = rx.recv() {
+                // Drain any queued older writes BEFORE serializing so rapid Ctrl+C only formats & persists the latest
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                if let Ok(json_str) = serde_json::to_string(latest.as_ref())
+                    && fs::write(&json_tmp, &json_str).is_ok()
+                {
+                    let _ = fs::rename(&json_tmp, &json_path);
+                }
+                let md_str = render_markdown(latest.as_ref());
+                if fs::write(&md_tmp, &md_str).is_ok() {
+                    let _ = fs::rename(&md_tmp, &md_path);
+                }
             }
-            if let Ok(json_str) = serde_json::to_string(latest.as_ref())
-                && fs::write(&json_tmp, &json_str).is_ok()
-            {
-                let _ = fs::rename(&json_tmp, &json_path);
-            }
-            let md_str = render_markdown(latest.as_ref());
-            if fs::write(&md_tmp, &md_str).is_ok() {
-                let _ = fs::rename(&md_tmp, &md_path);
-            }
-        }
-    });
+        });
     tx
 }
 
@@ -280,7 +364,30 @@ impl PobEngine {
         self.stdin_tx = None;
         self.stdout_rx = None;
         if let Some(mut c) = self.child.take() {
+            let pid = c.id();
             let _ = c.kill();
+            // Clear active pidfd + fallback PID *before* `c.wait()` reaps the child and
+            // releases its PID back to the OS for reuse.
+            #[cfg(target_os = "linux")]
+            let old_fd = {
+                let mut guard = ACTIVE_BRIDGE_PIDFD
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if ACTIVE_BRIDGE_PID
+                    .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            #[cfg(target_os = "linux")]
+            drop(old_fd);
+            #[cfg(not(target_os = "linux"))]
+            ACTIVE_BRIDGE_PID
+                .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .ok();
             let _ = c.wait();
         }
         self.loaded_path = None;
@@ -310,77 +417,130 @@ impl PobEngine {
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_CAP)));
         if let Some(stderr) = child.stderr.take() {
             let ring = Arc::clone(&stderr_ring);
-            thread::spawn(move || {
-                let mut reader = BufReader::new(stderr);
-                let mut raw_buf = Vec::new();
-                loop {
-                    raw_buf.clear();
-                    match reader.read_until(b'\n', &mut raw_buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let line = String::from_utf8_lossy(&raw_buf);
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                eprintln!("[pob-lua] {trimmed}");
-                                if let Ok(mut buf) = ring.lock() {
-                                    if buf.len() >= STDERR_RING_CAP {
-                                        buf.pop_front();
+            let _ = thread::Builder::new()
+                .name("pob-stderr".to_string())
+                .stack_size(BRIDGE_THREAD_STACK_BYTES)
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut raw_buf = Vec::new();
+                    loop {
+                        raw_buf.clear();
+                        match reader.read_until(b'\n', &mut raw_buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let line = String::from_utf8_lossy(&raw_buf);
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    eprintln!("[pob-lua] {trimmed}");
+                                    if let Ok(mut buf) = ring.lock() {
+                                        if buf.len() >= STDERR_RING_CAP {
+                                            buf.pop_front();
+                                        }
+                                        buf.push_back(trimmed.to_string());
                                     }
-                                    buf.push_back(trimmed.to_string());
                                 }
                             }
                         }
                     }
-                }
-            });
+                });
         }
 
         let (stdout_tx, stdout_rx) = mpsc::channel::<std::io::Result<String>>();
         if let Some(stdout) = child.stdout.take() {
-            thread::spawn(move || {
-                let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-                let mut raw_buf = Vec::with_capacity(16 * 1024);
-                loop {
-                    raw_buf.clear();
-                    let read_res = reader
-                        .by_ref()
-                        .take((MAX_STDOUT_LINE_BYTES + 1) as u64)
-                        .read_until(b'\n', &mut raw_buf);
-                    match read_res {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if n > MAX_STDOUT_LINE_BYTES && !raw_buf.ends_with(b"\n") {
-                                let _ = stdout_tx.send(Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "PoB 2 LuaJIT bridge stdout line exceeded 64 MiB limit",
-                                )));
+            let _ = thread::Builder::new()
+                .name("pob-stdout".to_string())
+                .stack_size(BRIDGE_THREAD_STACK_BYTES)
+                .spawn(move || {
+                    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+                    let mut raw_buf = Vec::with_capacity(16 * 1024);
+                    loop {
+                        raw_buf.clear();
+                        let read_res = reader
+                            .by_ref()
+                            .take((MAX_STDOUT_LINE_BYTES + 1) as u64)
+                            .read_until(b'\n', &mut raw_buf);
+                        match read_res {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if n > MAX_STDOUT_LINE_BYTES && !raw_buf.ends_with(b"\n") {
+                                    let _ = stdout_tx.send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "PoB 2 LuaJIT bridge stdout line exceeded 64 MiB limit",
+                                    )));
+                                    break;
+                                }
+                                let line = match std::str::from_utf8(&raw_buf) {
+                                    Ok(s) => s.to_owned(),
+                                    Err(_) => String::from_utf8_lossy(&raw_buf).into_owned(),
+                                };
+                                if raw_buf.capacity() > SHRINK_BUF_THRESHOLD {
+                                    raw_buf = Vec::with_capacity(16 * 1024);
+                                }
+                                if stdout_tx.send(Ok(line)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = stdout_tx.send(Err(e));
                                 break;
                             }
-                            let line = match std::str::from_utf8(&raw_buf) {
-                                Ok(s) => s.to_owned(),
-                                Err(_) => String::from_utf8_lossy(&raw_buf).into_owned(),
-                            };
-                            if raw_buf.capacity() > SHRINK_BUF_THRESHOLD {
-                                raw_buf = Vec::with_capacity(16 * 1024);
-                            }
-                            if stdout_tx.send(Ok(line)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = stdout_tx.send(Err(e));
-                            break;
                         }
                     }
-                }
-            });
+                });
         }
 
         self.stderr_ring = stderr_ring;
         self.stdin_tx = child.stdin.take().map(spawn_stdin_writer);
         self.stdout_rx = Some(stdout_rx);
+        let pid = child.id();
+        #[cfg(target_os = "linux")]
+        {
+            let pidfd = open_pidfd(pid);
+            let old_fd = {
+                let mut guard = ACTIVE_BRIDGE_PIDFD
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let prev = std::mem::replace(&mut *guard, pidfd);
+                ACTIVE_BRIDGE_PID.store(pid, Ordering::Release);
+                prev
+            };
+            drop(old_fd);
+        }
+        #[cfg(not(target_os = "linux"))]
+        ACTIVE_BRIDGE_PID.store(pid, Ordering::Release);
         self.child = Some(child);
         Ok(())
+    }
+
+    /// PID-reuse-proof emergency SIGKILL for daemon shutdown when `Mutex<PobEngine>` is contended.
+    /// Uses Linux `pidfd_send_signal` under `ACTIVE_BRIDGE_PIDFD` lock (never signals a recycled PID),
+    /// gracefully falling back to `ACTIVE_BRIDGE_PID` only when `pidfd_open` is unavailable.
+    #[allow(dead_code)]
+    pub(crate) fn kill_active_bridge_emergency() {
+        #[cfg(target_os = "linux")]
+        {
+            let guard = ACTIVE_BRIDGE_PIDFD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref fd) = *guard {
+                let _ = send_sigkill_pidfd(fd);
+                return;
+            }
+            // Fallback only when `pidfd_open` was unavailable (pre-5.3 kernel); holding
+            // `ACTIVE_BRIDGE_PIDFD` lock ensures `kill_bridge()` cannot reach `c.wait()`
+            // and release this PID for OS reuse while we signal it.
+            let pid = ACTIVE_BRIDGE_PID.load(Ordering::Acquire);
+            if pid > 1 {
+                send_sigkill_pid(pid);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let pid = ACTIVE_BRIDGE_PID.load(Ordering::Acquire);
+            if pid > 1 {
+                send_sigkill_pid(pid);
+            }
+        }
     }
 
     fn write_rpc_payload_timed(
@@ -445,7 +605,7 @@ impl PobEngine {
         } else {
             Duration::from_secs(RPC_TIMEOUT_SECS)
         };
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
 
         let write_res = self.write_rpc_payload_timed(payload.clone(), deadline);
 
@@ -466,8 +626,8 @@ impl PobEngine {
             }
             self.start_bridge()?;
             restarted = true;
-            let retry_deadline = Instant::now() + timeout;
-            if let Err(e2) = self.write_rpc_payload_timed(payload, retry_deadline) {
+            deadline = Instant::now() + timeout;
+            if let Err(e2) = self.write_rpc_payload_timed(payload, deadline) {
                 self.kill_bridge();
                 let detail = self.recent_stderr_summary();
                 return Err(anyhow!(
@@ -521,6 +681,9 @@ impl PobEngine {
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                 let frame_id = v.get("id").and_then(|x| x.as_u64());
                 if frame_id.is_none() || frame_id == Some(id) {
+                    if frame_id.is_none() {
+                        self.kill_bridge();
+                    }
                     let msg = err
                         .get("message")
                         .and_then(|m| m.as_str())
@@ -642,5 +805,36 @@ mod tests {
             !flag.load(Ordering::Acquire),
             "RecoveryGuard must clear in_rpc_recovery on unwind"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_open_and_send_sigkill_kills_live_child_and_rejects_reaped_pid() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy sleep child");
+        let pid = child.id();
+        let Some(fd) = open_pidfd(pid) else {
+            // Older kernel without pidfd_open: clean up and skip.
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+        assert!(
+            send_sigkill_pidfd(&fd),
+            "pidfd_send_signal(SIGKILL) must succeed on live child"
+        );
+        let status = child.wait().expect("reap killed child");
+        assert!(!status.success(), "SIGKILLed child must not exit 0");
+        assert!(
+            !send_sigkill_pidfd(&fd),
+            "pidfd_send_signal must fail (ESRCH) after child is reaped and never target a recycled PID"
+        );
+        // No-op when no active bridge is registered
+        PobEngine::kill_active_bridge_emergency();
     }
 }

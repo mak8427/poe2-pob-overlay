@@ -340,6 +340,49 @@ impl BuildMap {
     }
 }
 
+#[inline]
+fn to_unsigned_norm_cow(norm: &str) -> Cow<'_, str> {
+    let trimmed = norm.trim_start_matches('+');
+    if !trimmed.contains('+') {
+        return Cow::Borrowed(trimmed);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' && bytes.get(i + 1) == Some(&b'#') {
+            i += 1;
+            continue;
+        }
+        let ch = trimmed[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
+#[inline]
+fn write_unsigned_norm_into(norm: &str, out: &mut String) {
+    out.clear();
+    let trimmed = norm.trim_start_matches('+');
+    if !trimmed.contains('+') {
+        out.push_str(trimmed);
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    out.reserve(trimmed.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' && bytes.get(i + 1) == Some(&b'#') {
+            i += 1;
+            continue;
+        }
+        let ch = trimmed[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
 #[derive(Debug)]
 struct TradeStatsTables {
     arena: Box<str>,
@@ -348,6 +391,8 @@ struct TradeStatsTables {
     by_unsigned_fallback: CompactStrMap,
     local_explicit_norm: CompactStrMap,
     local_explicit_unsigned_fallback: CompactStrMap,
+    jewel_explicit_norm: CompactStrMap,
+    jewel_explicit_unsigned_fallback: CompactStrMap,
     implicit_norm: CompactStrMap,
     implicit_unsigned_fallback: CompactStrMap,
 }
@@ -363,11 +408,11 @@ impl TradeStatsTables {
         let rec_idx = if let Some(idx) = norm_map.get(&self.arena, norm) {
             idx
         } else {
-            let unsigned = norm.trim_start_matches('+');
-            if let Some(idx) = uns_fallback.get(&self.arena, unsigned) {
+            let unsigned = to_unsigned_norm_cow(norm);
+            if let Some(idx) = uns_fallback.get(&self.arena, unsigned.as_ref()) {
                 idx
             } else if unsigned.len() != norm.len() {
-                norm_map.get(&self.arena, unsigned)?
+                norm_map.get(&self.arena, unsigned.as_ref())?
             } else {
                 return None;
             }
@@ -385,11 +430,14 @@ struct TradeStatsBuilder {
     by_unsigned: BuildMap,
     local_norm: BuildMap,
     local_unsigned: BuildMap,
+    jewel_norm: BuildMap,
+    jewel_unsigned: BuildMap,
     implicit_norm: BuildMap,
     implicit_unsigned: BuildMap,
     disp_buf: String,
     clean_buf: String,
     norm_buf: String,
+    uns_buf: String,
     signed_buf: String,
 }
 
@@ -404,6 +452,8 @@ impl TradeStatsBuilder {
             by_unsigned: BuildMap::with_capacity(est_norm),
             local_norm: BuildMap::with_capacity(16),
             local_unsigned: BuildMap::with_capacity(16),
+            jewel_norm: BuildMap::with_capacity(8),
+            jewel_unsigned: BuildMap::with_capacity(8),
             implicit_norm: BuildMap::with_capacity(if estimated_entries > 100 { 300 } else { 0 }),
             implicit_unsigned: BuildMap::with_capacity(if estimated_entries > 100 {
                 300
@@ -413,6 +463,7 @@ impl TradeStatsBuilder {
             disp_buf: String::with_capacity(128),
             clean_buf: String::with_capacity(128),
             norm_buf: String::with_capacity(128),
+            uns_buf: String::with_capacity(128),
             signed_buf: String::with_capacity(128),
         }
     }
@@ -467,12 +518,12 @@ impl TradeStatsBuilder {
         if self.norm_buf.is_empty() {
             return;
         }
-        let unsigned_start = self.norm_buf.len() - self.norm_buf.trim_start_matches('+').len();
+        write_unsigned_norm_into(&self.norm_buf, &mut self.uns_buf);
         let h_norm = hash_str(&self.norm_buf);
-        let h_uns = if unsigned_start == 0 {
+        let h_uns = if self.uns_buf == self.norm_buf {
             h_norm
         } else {
-            hash_str(&self.norm_buf[unsigned_start..])
+            hash_str(&self.uns_buf)
         };
 
         let need_norm = overwrite
@@ -483,7 +534,7 @@ impl TradeStatsBuilder {
         let need_uns = overwrite
             || self
                 .by_unsigned
-                .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
                 .is_none();
         let need_imp_norm = also_implicit
             && self
@@ -493,7 +544,7 @@ impl TradeStatsBuilder {
         let need_imp_uns = also_implicit
             && self
                 .implicit_unsigned
-                .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
                 .is_none();
 
         if !need_norm && !need_uns && !need_imp_norm && !need_imp_uns {
@@ -509,7 +560,7 @@ impl TradeStatsBuilder {
         if need_uns {
             self.by_unsigned.insert_with_hash(
                 &mut self.key_arena,
-                &self.norm_buf[unsigned_start..],
+                &self.uns_buf,
                 h_uns,
                 rec_idx,
                 overwrite,
@@ -522,7 +573,7 @@ impl TradeStatsBuilder {
         if need_imp_uns {
             self.implicit_unsigned.insert_with_hash(
                 &mut self.key_arena,
-                &self.norm_buf[unsigned_start..],
+                &self.uns_buf,
                 h_uns,
                 rec_idx,
                 false,
@@ -535,44 +586,46 @@ impl TradeStatsBuilder {
         if self.norm_buf.is_empty() {
             return;
         }
-        let unsigned_start = self.norm_buf.len() - self.norm_buf.trim_start_matches('+').len();
+        write_unsigned_norm_into(&self.norm_buf, &mut self.uns_buf);
+        let same_as_uns = self.uns_buf == self.norm_buf;
         let h_norm = hash_str(&self.norm_buf);
-        let h_uns = if unsigned_start == 0 {
+        let h_uns = if same_as_uns {
             h_norm
         } else {
-            hash_str(&self.norm_buf[unsigned_start..])
+            hash_str(&self.uns_buf)
         };
 
         let replace_norm = self
             .by_norm
             .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
             .is_none_or(|existing| !self.record_is_explicit(existing));
-        let replace_uns_in_norm = if unsigned_start == 0 {
+        let replace_uns_in_norm = if same_as_uns {
             false
         } else {
             self.by_norm
-                .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+                .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
                 .is_some_and(|existing| !self.record_is_explicit(existing))
         };
 
-        let (replace_signed_in_norm, h_signed) = if unsigned_start == 1 {
-            // `norm_buf` IS already `+{unsigned}`, already handled by `replace_norm`.
-            (false, h_norm)
-        } else {
-            self.signed_buf.clear();
-            self.signed_buf.push('+');
-            self.signed_buf.push_str(&self.norm_buf[unsigned_start..]);
-            let hs = hash_str(&self.signed_buf);
-            let rep = self
-                .by_norm
-                .get_with_hash(&self.key_arena, &self.signed_buf, hs)
-                .is_some_and(|existing| !self.record_is_explicit(existing));
-            (rep, hs)
-        };
+        let (replace_signed_in_norm, h_signed) =
+            if self.norm_buf.starts_with('+') && self.norm_buf[1..] == self.uns_buf {
+                // `norm_buf` IS already `+{unsigned}`, already handled by `replace_norm`.
+                (false, h_norm)
+            } else {
+                self.signed_buf.clear();
+                self.signed_buf.push('+');
+                self.signed_buf.push_str(&self.uns_buf);
+                let hs = hash_str(&self.signed_buf);
+                let rep = self
+                    .by_norm
+                    .get_with_hash(&self.key_arena, &self.signed_buf, hs)
+                    .is_some_and(|existing| !self.record_is_explicit(existing));
+                (rep, hs)
+            };
 
         let replace_uns = self
             .by_unsigned
-            .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+            .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
             .is_none_or(|existing| !self.record_is_explicit(existing));
 
         if !replace_norm && !replace_uns_in_norm && !replace_signed_in_norm && !replace_uns {
@@ -588,7 +641,7 @@ impl TradeStatsBuilder {
         if replace_uns_in_norm {
             self.by_norm.insert_with_hash(
                 &mut self.key_arena,
-                &self.norm_buf[unsigned_start..],
+                &self.uns_buf,
                 h_uns,
                 rec_idx,
                 true,
@@ -606,7 +659,7 @@ impl TradeStatsBuilder {
         if replace_uns {
             self.by_unsigned.insert_with_hash(
                 &mut self.key_arena,
-                &self.norm_buf[unsigned_start..],
+                &self.uns_buf,
                 h_uns,
                 rec_idx,
                 true,
@@ -631,12 +684,12 @@ impl TradeStatsBuilder {
         if self.norm_buf.is_empty() {
             return;
         }
-        let unsigned_start = self.norm_buf.len() - self.norm_buf.trim_start_matches('+').len();
+        write_unsigned_norm_into(&self.norm_buf, &mut self.uns_buf);
         let h_norm = hash_str(&self.norm_buf);
-        let h_uns = if unsigned_start == 0 {
+        let h_uns = if self.uns_buf == self.norm_buf {
             h_norm
         } else {
-            hash_str(&self.norm_buf[unsigned_start..])
+            hash_str(&self.uns_buf)
         };
         let need_norm = self
             .local_norm
@@ -644,7 +697,7 @@ impl TradeStatsBuilder {
             .is_none();
         let need_uns = self
             .local_unsigned
-            .get_with_hash(&self.key_arena, &self.norm_buf[unsigned_start..], h_uns)
+            .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
             .is_none();
         if !need_norm && !need_uns {
             return;
@@ -659,7 +712,60 @@ impl TradeStatsBuilder {
         if need_uns {
             self.local_unsigned.insert_with_hash(
                 &mut self.key_arena,
-                &self.norm_buf[unsigned_start..],
+                &self.uns_buf,
+                h_uns,
+                rec_idx,
+                false,
+            );
+        }
+    }
+
+    fn insert_jewel_explicit_entry(&mut self, id: &str, raw_text: &str) {
+        strip_bracket_markup_into(raw_text, &mut self.disp_buf);
+        let Some(base_len) = strip_jewel_suffix(&self.disp_buf).map(str::len) else {
+            return;
+        };
+        if !self.disp_buf[..base_len].contains('(') {
+            normalize_cleaned_into(&self.disp_buf[..base_len], &mut self.norm_buf);
+        } else {
+            normalize_mod_template_into(
+                &self.disp_buf[..base_len],
+                &mut self.clean_buf,
+                &mut self.norm_buf,
+            );
+        }
+        if self.norm_buf.is_empty() {
+            return;
+        }
+        write_unsigned_norm_into(&self.norm_buf, &mut self.uns_buf);
+        let h_norm = hash_str(&self.norm_buf);
+        let h_uns = if self.uns_buf == self.norm_buf {
+            h_norm
+        } else {
+            hash_str(&self.uns_buf)
+        };
+        let need_norm = self
+            .jewel_norm
+            .get_with_hash(&self.key_arena, &self.norm_buf, h_norm)
+            .is_none();
+        let need_uns = self
+            .jewel_unsigned
+            .get_with_hash(&self.key_arena, &self.uns_buf, h_uns)
+            .is_none();
+        if !need_norm && !need_uns {
+            return;
+        }
+        let Some(rec_idx) = self.push_record_disp(id) else {
+            return;
+        };
+        if need_norm {
+            self.jewel_norm
+                .insert_with_hash(&mut self.key_arena, &self.norm_buf, h_norm, rec_idx, false);
+        }
+        if need_uns {
+            self.jewel_unsigned.insert_with_hash(
+                &mut self.key_arena,
+                &self.uns_buf,
                 h_uns,
                 rec_idx,
                 false,
@@ -688,6 +794,9 @@ impl TradeStatsBuilder {
         let local_norm_slots: Vec<MapSlot> = self.local_norm.iter_occupied().collect();
         let local_uns_slots =
             collect_filtered_uns(&self.local_norm, &self.local_unsigned, &self.key_arena);
+        let jewel_norm_slots: Vec<MapSlot> = self.jewel_norm.iter_occupied().collect();
+        let jewel_uns_slots =
+            collect_filtered_uns(&self.jewel_norm, &self.jewel_unsigned, &self.key_arena);
         let imp_norm_slots: Vec<MapSlot> = self.implicit_norm.iter_occupied().collect();
         let imp_uns_slots =
             collect_filtered_uns(&self.implicit_norm, &self.implicit_unsigned, &self.key_arena);
@@ -697,11 +806,13 @@ impl TradeStatsBuilder {
         let mut live_rec_count = 0usize;
         let mut total_bytes = 0usize;
 
-        let all_lists: [&[MapSlot]; 6] = [
+        let all_lists: [&[MapSlot]; 8] = [
             &by_norm_slots,
             &by_uns_slots,
             &local_norm_slots,
             &local_uns_slots,
+            &jewel_norm_slots,
+            &jewel_uns_slots,
             &imp_norm_slots,
             &imp_uns_slots,
         ];
@@ -762,6 +873,8 @@ impl TradeStatsBuilder {
         let by_unsigned_fallback = pack_map(&by_uns_slots);
         let local_explicit_norm = pack_map(&local_norm_slots);
         let local_explicit_unsigned_fallback = pack_map(&local_uns_slots);
+        let jewel_explicit_norm = pack_map(&jewel_norm_slots);
+        let jewel_explicit_unsigned_fallback = pack_map(&jewel_uns_slots);
         let implicit_norm = pack_map(&imp_norm_slots);
         let implicit_unsigned_fallback = pack_map(&imp_uns_slots);
 
@@ -772,6 +885,8 @@ impl TradeStatsBuilder {
             by_unsigned_fallback,
             local_explicit_norm,
             local_explicit_unsigned_fallback,
+            jewel_explicit_norm,
+            jewel_explicit_unsigned_fallback,
             implicit_norm,
             implicit_unsigned_fallback,
         })
@@ -938,6 +1053,9 @@ const BUILTIN_EXPLICIT_STATS: &[(&str, &str)] = &[
     ("explicit.stat_4147897060", "#% increased Block chance"),
     ("explicit.stat_1702195217", "+#% to Block chance"),
     ("explicit.stat_803737631", "+# to Accuracy Rating"),
+    ("explicit.stat_2582079000", "Has # Charm Slot"),
+    ("explicit.stat_1030153674", "Recover #% of maximum Mana on Kill"),
+    ("explicit.stat_3984865854", "#% increased Spirit"),
 ];
 
 const BUILTIN_LOCAL_EXPLICIT_STATS: &[(&str, &str)] = &[
@@ -951,8 +1069,17 @@ const BUILTIN_LOCAL_EXPLICIT_STATS: &[(&str, &str)] = &[
     ("explicit.stat_691932474", "+# to Accuracy Rating (Local)"),
 ];
 
+const BUILTIN_JEWEL_EXPLICIT_STATS: &[(&str, &str)] = &[(
+    "explicit.stat_1604736568",
+    "Recover #% of maximum Mana on Kill (Jewel)",
+)];
+
 fn strip_local_suffix(s: &str) -> Option<&str> {
     strip_ascii_suffix_ci(s.trim_end(), "(local)").map(str::trim_end)
+}
+
+fn strip_jewel_suffix(s: &str) -> Option<&str> {
+    strip_ascii_suffix_ci(s.trim_end(), "(jewel)").map(str::trim_end)
 }
 
 /// Returns `true` for Unique and foil Relic rarities (both priced via exact unique name/base).
@@ -1031,11 +1158,11 @@ fn fill_missing_builtin_stats(builder: &mut TradeStatsBuilder) {
         if builder.norm_buf.is_empty() {
             continue;
         }
-        let uns_start = builder.norm_buf.len() - builder.norm_buf.trim_start_matches('+').len();
+        write_unsigned_norm_into(&builder.norm_buf, &mut builder.uns_buf);
         if builder.by_norm.get(&builder.key_arena, &builder.norm_buf).is_none()
             && builder
                 .by_unsigned
-                .get(&builder.key_arena, &builder.norm_buf[uns_start..])
+                .get(&builder.key_arena, &builder.uns_buf)
                 .is_none()
         {
             builder.insert_entry(id, text, false);
@@ -1052,17 +1179,42 @@ fn fill_missing_builtin_stats(builder: &mut TradeStatsBuilder) {
             if builder.norm_buf.is_empty() {
                 continue;
             }
-            let uns_start = builder.norm_buf.len() - builder.norm_buf.trim_start_matches('+').len();
+            write_unsigned_norm_into(&builder.norm_buf, &mut builder.uns_buf);
             if builder
                 .local_norm
                 .get(&builder.key_arena, &builder.norm_buf)
                 .is_none()
                 && builder
                     .local_unsigned
-                    .get(&builder.key_arena, &builder.norm_buf[uns_start..])
+                    .get(&builder.key_arena, &builder.uns_buf)
                     .is_none()
             {
                 builder.insert_local_explicit_entry(id, text);
+            }
+        }
+    }
+    for &(id, text) in BUILTIN_JEWEL_EXPLICIT_STATS {
+        strip_bracket_markup_into(text, &mut builder.disp_buf);
+        if let Some(base_len) = strip_jewel_suffix(&builder.disp_buf).map(str::len) {
+            normalize_mod_template_into(
+                &builder.disp_buf[..base_len],
+                &mut builder.clean_buf,
+                &mut builder.norm_buf,
+            );
+            if builder.norm_buf.is_empty() {
+                continue;
+            }
+            write_unsigned_norm_into(&builder.norm_buf, &mut builder.uns_buf);
+            if builder
+                .jewel_norm
+                .get(&builder.key_arena, &builder.norm_buf)
+                .is_none()
+                && builder
+                    .jewel_unsigned
+                    .get(&builder.key_arena, &builder.uns_buf)
+                    .is_none()
+            {
+                builder.insert_jewel_explicit_entry(id, text);
             }
         }
     }
@@ -1125,13 +1277,18 @@ impl TradeStatsIndex {
         BUILTIN
             .get_or_init(|| {
                 let mut builder = TradeStatsBuilder::new(
-                    BUILTIN_EXPLICIT_STATS.len() + BUILTIN_LOCAL_EXPLICIT_STATS.len(),
+                    BUILTIN_EXPLICIT_STATS.len()
+                        + BUILTIN_LOCAL_EXPLICIT_STATS.len()
+                        + BUILTIN_JEWEL_EXPLICIT_STATS.len(),
                 );
                 for &(id, text) in BUILTIN_EXPLICIT_STATS {
                     builder.insert_entry(id, text, false);
                 }
                 for &(id, text) in BUILTIN_LOCAL_EXPLICIT_STATS {
                     builder.insert_local_explicit_entry(id, text);
+                }
+                for &(id, text) in BUILTIN_JEWEL_EXPLICIT_STATS {
+                    builder.insert_jewel_explicit_entry(id, text);
                 }
                 Self {
                     tables: builder.finish(),
@@ -1202,6 +1359,8 @@ impl TradeStatsIndex {
                     builder.insert_explicit_canonical(id, text);
                     if strip_local_suffix(&builder.disp_buf).is_some() {
                         builder.insert_local_explicit_entry(id, text);
+                    } else if strip_jewel_suffix(&builder.disp_buf).is_some() {
+                        builder.insert_jewel_explicit_entry(id, text);
                     }
                 }
             }
@@ -1306,6 +1465,8 @@ impl TradeStatsIndex {
                         builder.insert_explicit_canonical(id, text);
                         if strip_local_suffix(&builder.disp_buf).is_some() {
                             builder.insert_local_explicit_entry(id, text);
+                        } else if strip_jewel_suffix(&builder.disp_buf).is_some() {
+                            builder.insert_jewel_explicit_entry(id, text);
                         }
                     }
                 }
@@ -1357,6 +1518,38 @@ impl TradeStatsIndex {
     fn lookup_norm_for_category_ref(&self, norm: &str, category: &str) -> Option<(&str, &str)> {
         if norm.is_empty() {
             return None;
+        }
+        let unsigned = norm.trim_start_matches('+');
+        let cat = category.trim();
+        // Category-specific PoE 2 Trade2 disambiguation where GGG maps duplicate English text
+        // to distinct stat IDs per equipment slot.
+        if unsigned == "#% increased critical hit chance"
+            && strip_ascii_prefix_ci(cat, "weapon.").is_some()
+            && !cat.eq_ignore_ascii_case("weapon.wand")
+            && !cat.eq_ignore_ascii_case("weapon.staff")
+            && !cat.eq_ignore_ascii_case("weapon.sceptre")
+        {
+            return Some(("explicit.stat_2375316951", "#% increased Critical Hit Chance"));
+        }
+        if unsigned == "#% more spell damage" {
+            if cat.eq_ignore_ascii_case("weapon.wand") {
+                return Some(("explicit.stat_586295982", "#% more Spell Damage"));
+            }
+            if cat.eq_ignore_ascii_case("armour.focus") {
+                return Some(("explicit.stat_3217704906", "#% more Spell Damage"));
+            }
+        }
+        if unsigned == "#% increased spirit" && cat.eq_ignore_ascii_case("armour.chest") {
+            return Some(("explicit.stat_1416406066", "#% increased Spirit"));
+        }
+        if cat.eq_ignore_ascii_case("jewel")
+            && let Some(jewel_hit) = self.tables.lookup_pair(
+                &self.tables.jewel_explicit_norm,
+                &self.tables.jewel_explicit_unsigned_fallback,
+                norm,
+            )
+        {
+            return Some(jewel_hit);
         }
         if should_prefer_local_explicit(norm, category)
             && let Some(local_hit) = self.tables.lookup_pair(
@@ -1430,17 +1623,30 @@ impl TradeStatsIndex {
 }
 
 /// Buffer-reusing mirror of `item_text::clean_mod_line` that avoids heap allocation when the
-/// line contains neither `[` nor `(` (the common case for >95% of trade stats & clipboard mods).
+/// line contains neither `[` nor `(` (the common case for >95% of trade stats & clipboard mods),
+/// and additionally strips PoE 2 `(forgemarked)` tags.
 fn clean_mod_line_cow<'a>(line: &'a str, buf: &'a mut String) -> &'a str {
     let trimmed = line.trim();
     if !trimmed.as_bytes().iter().any(|&b| b == b'[' || b == b'(') {
         return trimmed;
     }
-    *buf = clean_mod_line(trimmed);
-    if buf.contains('[') {
-        let stripped = strip_bracket_markup(buf);
-        *buf = stripped;
+    let mut s = clean_mod_line(trimmed);
+    if s.contains('[') {
+        s = strip_bracket_markup(&s);
     }
+    loop {
+        let trimmed_end = s.trim_end();
+        if let Some(rest) = strip_ascii_suffix_ci(trimmed_end, "(forgemarked)") {
+            let new_len = rest.trim_end().len();
+            s.truncate(new_len);
+            s = clean_mod_line(&s);
+        } else {
+            let new_len = trimmed_end.len();
+            s.truncate(new_len);
+            break;
+        }
+    }
+    *buf = s;
     buf.as_str()
 }
 
@@ -1502,6 +1708,13 @@ fn normalize_cleaned_into(cleaned: &str, out: &mut String) {
         let trim_len = out.trim_end().len();
         out.truncate(trim_len);
     }
+    if let Some(rest) = strip_ascii_suffix_ci(out, " (global)") {
+        let new_len = rest.trim_end().len();
+        out.truncate(new_len);
+    }
+    if out == "has # charm slots" || out == "# charm slots" || out == "+# charm slots" {
+        out.pop();
+    }
 }
 
 fn normalize_mod_template_into(line: &str, clean_buf: &mut String, out: &mut String) {
@@ -1518,14 +1731,73 @@ pub fn normalize_mod_template(line: &str) -> String {
     out
 }
 
+/// Parses the midpoint of any numeric `A to B` range in `low` (e.g. `"adds 10 to 20 fire damage"`,
+/// `"12 to 24 physical thorns damage"`, `"allies in your presence deal 10 to 20 added attack damage"`).
+fn extract_numeric_to_range_midpoint(low: &str) -> Option<f64> {
+    let mut search_start = 0usize;
+    while let Some(rel) = low[search_start..].find(" to ") {
+        let pos = search_start + rel;
+        let left = low[..pos].trim_end();
+        let right = low[pos + 4..].trim_start();
+        let lb = left.as_bytes();
+        let rb = right.as_bytes();
+        if lb.last().is_some_and(u8::is_ascii_digit)
+            && (rb.first().is_some_and(u8::is_ascii_digit)
+                || (rb.first().is_some_and(|&b| b == b'+' || b == b'-')
+                    && rb.get(1).is_some_and(u8::is_ascii_digit)))
+        {
+            let mut lstart = lb.len();
+            let mut ldot = false;
+            while lstart > 0 {
+                let c = lb[lstart - 1];
+                if c.is_ascii_digit() {
+                    lstart -= 1;
+                } else if c == b'.' && !ldot && lstart >= 2 && lb[lstart - 2].is_ascii_digit() {
+                    ldot = true;
+                    lstart -= 1;
+                } else {
+                    break;
+                }
+            }
+            if lstart > 0 && matches!(lb[lstart - 1], b'+' | b'-') {
+                lstart -= 1;
+            }
+            let left_boundary_ok = lstart == 0 || lb[lstart - 1].is_ascii_whitespace();
+
+            let mut rend = if matches!(rb[0], b'+' | b'-') { 1 } else { 0 };
+            let mut rdot = false;
+            while rend < rb.len() {
+                let c = rb[rend];
+                if c.is_ascii_digit() {
+                    rend += 1;
+                } else if c == b'.' && !rdot && rend + 1 < rb.len() && rb[rend + 1].is_ascii_digit()
+                {
+                    rdot = true;
+                    rend += 1;
+                } else {
+                    break;
+                }
+            }
+            let right_boundary_ok = rend == rb.len() || rb[rend].is_ascii_whitespace();
+            if left_boundary_ok
+                && right_boundary_ok
+                && let (Ok(a), Ok(b)) = (left[lstart..].parse::<f64>(), right[..rend].parse::<f64>())
+                && a.is_finite()
+                && b.is_finite()
+            {
+                return Some(0.5 * (a + b));
+            }
+        }
+        search_start = pos + 4;
+    }
+    None
+}
+
 /// Extracts numeric value from an already-cleaned, already-lowercased mod line.
 #[inline]
 fn extract_mod_filter_value_cleaned(cleaned: &str, low: &str) -> Option<f64> {
-    if low.starts_with("adds ")
-        && let Some((left, right)) = low.split_once(" to ")
-        && let (Some(a), Some(b)) = (first_signed_number(left), first_signed_number(right))
-    {
-        return Some(0.5 * (a + b));
+    if let Some(mid) = extract_numeric_to_range_midpoint(low) {
+        return Some(mid);
     }
     first_signed_number(cleaned)
 }
@@ -1601,15 +1873,6 @@ fn scaled_filter_min(val: f64, ratio: f64) -> f64 {
     } else {
         ((raw * 10.0).floor() / 10.0).max(0.1)
     }
-}
-
-fn is_non_player_target_mod(low: &str) -> bool {
-    low.contains("minion")
-        || low.contains("allies")
-        || low.contains("ally")
-        || low.contains("totem")
-        || low.contains("enemy")
-        || low.contains("enemies")
 }
 
 #[inline]
@@ -1730,31 +1993,6 @@ pub fn build_default_filters(
 
             let low = cleaned.to_lowercase();
             let is_downside = is_downside_mod(&low);
-            let non_player = is_non_player_target_mod(&low);
-
-            if low.contains("movement speed")
-                && !low.contains("penalty")
-                && !non_player
-                && let Some(val) = first_signed_number(cleaned)
-            {
-                if is_downside {
-                    explicit_ms_sum -= val.abs();
-                } else {
-                    explicit_ms_sum += val;
-                }
-            }
-            if low.contains("to spirit")
-                && !low.contains("reservation")
-                && !low.contains("efficiency")
-                && !non_player
-                && let Some(val) = first_signed_number(cleaned)
-            {
-                if is_downside {
-                    explicit_spirit_sum -= val.abs();
-                } else {
-                    explicit_spirit_sum += val;
-                }
-            }
 
             let val = if !is_downside {
                 extract_mod_filter_value_cleaned(cleaned, &low)
@@ -1768,6 +2006,41 @@ pub fn build_default_filters(
             } else {
                 None
             };
+
+            // Restrict explicit MS / Spirit anchor totals strictly to unconditional templates
+            // (`explicit.stat_2250533757` / `explicit.stat_3981240776`) so conditional mods like
+            // "while Sprinting" or "per Socket filled" never over-constrain anchors!
+            if let (Some(v), Some((stat_id, _))) = (val, stat) {
+                if stat_id == "explicit.stat_2250533757" {
+                    explicit_ms_sum += v;
+                } else if stat_id == "explicit.stat_3981240776" {
+                    explicit_spirit_sum += v;
+                }
+            } else if is_downside && let Some(v) = first_signed_number(cleaned) {
+                normalize_cleaned_into(cleaned, &mut norm_buf);
+                if norm_buf == "#% reduced movement speed"
+                    || norm_buf == "-#% increased movement speed"
+                {
+                    explicit_ms_sum -= v.abs();
+                } else if norm_buf == "-# to spirit" || norm_buf == "# reduced spirit" {
+                    explicit_spirit_sum -= v.abs();
+                }
+            }
+
+            // Aggregate duplicate `stat_id` values emitted by `Alt+Ctrl+C` hybrid+pure splits
+            // (e.g. `60% increased Energy Shield` + `24% increased Energy Shield` -> `84%`).
+            if let (Some(v), Some((stat_id, _))) = (val, stat)
+                && let Some(existing) = explicit_mods.iter_mut().find(|prev| {
+                    !prev.is_downside
+                        && prev.val.is_some()
+                        && prev.stat.is_some_and(|(prev_id, _)| prev_id == stat_id)
+                })
+            {
+                if let Some(ref mut prev_v) = existing.val {
+                    *prev_v += v;
+                }
+                continue;
+            }
 
             explicit_mods.push(ParsedExplicitMod {
                 low,
@@ -2481,6 +2754,22 @@ fn extract_clipboard_mod_lines(raw_text: &str, hdr: &ItemHeader) -> Vec<String> 
     lines
 }
 
+/// Strips PoE 2 base-type qualifier prefixes (`Superior`, `Exceptional`, `Synthesised`,
+/// `Corrupted`) from Normal or Unidentified Unique `query.type` strings.
+fn strip_item_base_prefixes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        let next = strip_ascii_prefix_ci(s, "superior ")
+            .or_else(|| strip_ascii_prefix_ci(s, "exceptional "))
+            .or_else(|| strip_ascii_prefix_ci(s, "synthesised "))
+            .or_else(|| strip_ascii_prefix_ci(s, "corrupted "));
+        match next {
+            Some(rest) => s = rest.trim_start(),
+            None => return s,
+        }
+    }
+}
+
 /// Builds a rate-limit-friendly GGG Trade2 JSON search payload.
 /// - Always uses `status: "available"` (Instant Buyout + In-Person) unless `opts.instant_only` (`"securable"`).
 /// - Always sets `trade_filters.filters.collapse = {"option": "true"}`.
@@ -2507,11 +2796,12 @@ pub fn build_trade_query(
         let is_unidentified =
             hdr.base.trim().is_empty() || hdr.base.eq_ignore_ascii_case(&hdr.name);
         if is_unidentified {
-            let base = if !features.base_type.is_empty() {
+            let base_raw = if !features.base_type.is_empty() {
                 features.base_type.as_str()
             } else {
                 hdr.name.as_str()
             };
+            let base = strip_item_base_prefixes(base_raw);
             if !base.is_empty() {
                 query_obj.insert("type".to_string(), json!(base));
             }
@@ -2542,7 +2832,7 @@ pub fn build_trade_query(
             } else {
                 features.base_type.trim()
             };
-            let stripped = raw.strip_prefix("Superior ").unwrap_or(raw).trim();
+            let stripped = strip_item_base_prefixes(raw);
             (!stripped.is_empty()).then_some(stripped)
         } else if hdr.rarity.eq_ignore_ascii_case("rare") {
             let base = hdr.base.trim();
@@ -2556,7 +2846,7 @@ pub fn build_trade_query(
     } else if opts.same_base && relax_step == 0 {
         // Only emit `query.type` for clean base types:
         // - Identified Rares (`hdr.base` non-empty)
-        // - Normal items after stripping leading `"Superior "`
+        // - Normal items after stripping leading `"Superior "` / `"Exceptional "` / `"Synthesised "` / `"Corrupted "`
         // NEVER emit affixed Magic names like `"Fleet Expert Silk Slippers of the Fox"`.
         let query_type: Option<&str> = if hdr.rarity.eq_ignore_ascii_case("rare") {
             let base = hdr.base.trim();
@@ -2567,10 +2857,7 @@ pub fn build_trade_query(
             } else {
                 features.base_type.trim()
             };
-            let stripped = raw_base
-                .strip_prefix("Superior ")
-                .unwrap_or(raw_base)
-                .trim();
+            let stripped = strip_item_base_prefixes(raw_base);
             (!stripped.is_empty()).then_some(stripped)
         } else {
             None
@@ -3070,6 +3357,31 @@ impl TradeRateLimiter {
         st.in_flight = st.in_flight.saturating_sub(1);
     }
 
+    pub(crate) fn remaining_cooldown_secs_at(&self, bucket: &str, now: Instant) -> Option<u64> {
+        self.buckets
+            .get(bucket)
+            .and_then(|st| st.cooldown_until)
+            .filter(|&until| until > now)
+            .map(|until| until.saturating_duration_since(now).as_secs().max(1))
+    }
+
+    pub(crate) fn has_burst_headroom_at(
+        &mut self,
+        bucket: &str,
+        needed: usize,
+        now: Instant,
+    ) -> bool {
+        let st = self.bucket_mut(bucket);
+        st.prune(now);
+        if st.cooldown_until.is_some_and(|u| u > now) {
+            return false;
+        }
+        st.windows.values().all(|win| {
+            let safe_limit = win.max_hits.saturating_sub(2).max(1) as usize;
+            win.hits.len().saturating_add(needed) <= safe_limit
+        })
+    }
+
     /// Updates bucket rules, observed usage, and cooldown state from HTTP response headers.
     #[allow(dead_code)]
     pub fn update_from_headers(
@@ -3208,12 +3520,14 @@ impl TradeRateLimiter {
                 if let Some(cur_hits) = cur_hits_opt {
                     let hit_cap = (win.max_hits as usize).min(4096);
                     let target_hits = (cur_hits as usize).min(hit_cap);
-                    // Account for concurrent in-flight requests that the server has not yet
-                    // observed, and NEVER pop local hits recorded at or after `started_at`
-                    // so slow >2s RTT responses cannot erase active hits from the window.
+                    // Push extra hits ONLY when the server reports strictly more hits than
+                    // locally tracked (e.g. external client sharing IP). Keep `min_floor`
+                    // strictly as the pop floor so out-of-order parallel responses never inject
+                    // phantom hits while still preventing lagging responses from popping hits
+                    // belonging to concurrent in-flight requests.
                     let min_floor = target_hits.saturating_add(st.in_flight).min(hit_cap);
-                    if min_floor > win.hits.len() {
-                        for _ in 0..(min_floor - win.hits.len()) {
+                    if target_hits > win.hits.len() {
+                        for _ in 0..(target_hits - win.hits.len()) {
                             win.hits.push_back(now);
                         }
                     } else if min_floor < win.hits.len() {
@@ -3370,7 +3684,8 @@ fn trade_http_request(
     }
 
     let parsed = parse_curl_http_response(&out.stdout)?;
-    {
+    let cooldown_429_secs = {
+        let now = Instant::now();
         let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
         lim.finish_in_flight(bucket);
         in_flight_guard.disarm();
@@ -3379,19 +3694,16 @@ fn trade_http_request(
             parsed.status,
             &parsed.headers,
             started_at,
-            Instant::now(),
+            now,
         );
-    }
+        if parsed.status == 429 {
+            Some(lim.remaining_cooldown_secs_at(bucket, now).unwrap_or(15))
+        } else {
+            None
+        }
+    };
 
-    if parsed.status == 429 {
-        let retry = parsed
-            .headers
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-            .and_then(|(_, v)| v.trim().parse::<u64>().ok())
-            .unwrap_or(15)
-            .min(3600);
+    if let Some(retry) = cooldown_429_secs {
         return Err(format!(
             "GGG Trade rate-limited — retry in {retry}s (use Open on Trade)"
         ));
@@ -3568,6 +3880,7 @@ fn validate_trade_search_query_id(total_matches: u64, query_id: &str) -> Result<
 
 /// Runs a rate-limit-safe GGG Trade2 search + 2-step progressive automatic relaxation (when
 /// `< 5` / `< 3` results and no strict `custom_filters`) + stratified 2-batch `/fetch` (up to 20 listings).
+#[allow(dead_code)]
 pub fn fetch_live_comps(
     raw_text: &str,
     hdr: &ItemHeader,
@@ -3575,11 +3888,25 @@ pub fn fetch_live_comps(
     opts: &PriceQueryOptions,
     ctx: &TradeSearchContext<'_>,
 ) -> Result<LiveTradeComps, String> {
+    fetch_live_comps_with_prefilters(raw_text, hdr, target_features, opts, ctx, None)
+}
+
+pub(crate) fn fetch_live_comps_with_prefilters(
+    raw_text: &str,
+    hdr: &ItemHeader,
+    target_features: &ItemFeatures,
+    opts: &PriceQueryOptions,
+    ctx: &TradeSearchContext<'_>,
+    prebuilt_default_filters: Option<Vec<PriceFilterSpec>>,
+) -> Result<LiveTradeComps, String> {
     validate_live_trade_target(hdr, target_features)?;
 
     let base_filters = match &opts.custom_filters {
         Some(custom) => custom.clone(),
-        None => build_default_filters(raw_text, hdr, target_features, ctx.stats_idx, opts),
+        None => match prebuilt_default_filters {
+            Some(cached) => cached,
+            None => build_default_filters(raw_text, hdr, target_features, ctx.stats_idx, opts),
+        },
     };
     let mut active_filters = base_filters.clone();
 
@@ -3691,35 +4018,61 @@ pub fn fetch_live_comps(
 
     // Stratified fetch of up to 20 items (2 batches of 10):
     // Batch 1 = [0..min(10, n)] (floor); Batch 2 = [10..n] if n <= 20, else stratified middle of top 50!
+    // Dispatch Batch 1 & Batch 2 concurrently in `std::thread::scope` whenever rate-limit
+    // headroom allows (`>= 2` tokens), halving `/fetch` latency without risking 429s!
     let batches = select_stratified_batches(&ids);
     let now_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
 
-    let mut listings: Vec<MarketListing> = Vec::with_capacity(20);
-    for (batch_idx, batch) in batches.iter().enumerate() {
-        if batch.is_empty() {
-            continue;
+    let fetch_urls: Vec<String> = batches
+        .iter()
+        .filter(|b| !b.is_empty())
+        .map(|b| format!("{TRADE_API_BASE}/fetch/{}?query={query_id}&realm=poe2", b.join(",")))
+        .collect();
+
+    let can_parallel_fetch = fetch_urls.len() == 2 && {
+        let mut lim = ctx.limiter.lock().unwrap_or_else(|e| e.into_inner());
+        lim.has_burst_headroom_at("fetch", 2, Instant::now())
+    };
+
+    let responses: Vec<Result<HttpResponse, String>> = if can_parallel_fetch {
+        let lim = ctx.limiter;
+        let url0 = fetch_urls[0].as_str();
+        let url1 = fetch_urls[1].as_str();
+        std::thread::scope(|scope| {
+            let h1 = scope.spawn(move || trade_http_request(lim, "fetch", "GET", url1, None));
+            let r0 = trade_http_request(lim, "fetch", "GET", url0, None);
+            let r1 = h1
+                .join()
+                .unwrap_or_else(|_| Err("GGG Trade fetch worker panicked".to_string()));
+            vec![r0, r1]
+        })
+    } else {
+        let mut out = Vec::with_capacity(fetch_urls.len());
+        for url in &fetch_urls {
+            let res = trade_http_request(ctx.limiter, "fetch", "GET", url, None);
+            let stop = !matches!(&res, Ok(r) if r.status == 200);
+            out.push(res);
+            if stop {
+                break;
+            }
         }
-        let joined = batch.join(",");
-        let fetch_url = format!("{TRADE_API_BASE}/fetch/{joined}?query={query_id}&realm=poe2");
-        match trade_http_request(ctx.limiter, "fetch", "GET", &fetch_url, None) {
+        out
+    };
+
+    let mut listings: Vec<MarketListing> = Vec::with_capacity(20);
+    for (batch_idx, res) in responses.into_iter().enumerate() {
+        match res {
             Ok(resp) if resp.status == 200 => {
-                if let Ok(val) = serde_json::from_str::<Value>(&resp.body)
-                    && let Some(arr) = val.get("result").and_then(Value::as_array)
-                {
-                    for entry in arr {
-                        if let Some(m) = parse_trade_listing(
-                            entry,
-                            &target_features.category,
-                            ctx.rates_in_ex,
-                            ctx.divine_ex,
-                            now_epoch,
-                        ) {
-                            listings.push(m);
-                        }
-                    }
-                }
+                parse_trade_fetch_body_into(
+                    &resp.body,
+                    &target_features.category,
+                    ctx.rates_in_ex,
+                    ctx.divine_ex,
+                    now_epoch,
+                    &mut listings,
+                );
             }
             Ok(resp) => {
                 if batch_idx == 0 {
@@ -3745,6 +4098,255 @@ pub fn fetch_live_comps(
     })
 }
 
+// =============================================================================
+// Typed Streaming DTOs for `/fetch` Response Parsing (Zero `serde_json::Value` DOM!)
+// =============================================================================
+
+#[derive(Deserialize)]
+struct TradeFetchResponseDto {
+    #[serde(default, deserialize_with = "crate::price::model_v3::de_vec_or_null")]
+    result: Vec<TradeFetchEntryDto>,
+}
+
+#[derive(Deserialize)]
+struct TradeFetchEntryDto {
+    #[serde(
+        default,
+        deserialize_with = "crate::price::model_v3::de_opt_map_or_php_empty"
+    )]
+    listing: Option<TradeFetchListingDto>,
+    #[serde(
+        default,
+        deserialize_with = "crate::price::model_v3::de_opt_map_or_php_empty"
+    )]
+    item: Option<crate::price::model_v3::TradeFetchItemDto>,
+}
+
+#[derive(Deserialize)]
+struct TradeFetchPriceDto {
+    #[serde(default)]
+    amount: Option<f64>,
+    #[serde(default)]
+    currency: Option<String>,
+}
+
+#[derive(Default)]
+struct TradeFetchOnlineDto {
+    is_online: bool,
+    is_afk: bool,
+}
+
+impl<'de> Deserialize<'de> for TradeFetchOnlineDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OnlineVis;
+        impl<'de> serde::de::Visitor<'de> for OnlineVis {
+            type Value = TradeFetchOnlineDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("null, bool, [], or online status object")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchOnlineDto::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchOnlineDto::default())
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(TradeFetchOnlineDto {
+                    is_online: v,
+                    is_afk: false,
+                })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TradeFetchOnlineDto {
+                    is_online: true,
+                    is_afk: false,
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut is_afk = false;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k.as_ref() == "status" {
+                        if let Some(st) =
+                            map.next_value::<crate::price::model_v3::OptLossyString>()?.0
+                            && (st.eq_ignore_ascii_case("afk") || st.eq_ignore_ascii_case("dnd"))
+                        {
+                            is_afk = true;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(TradeFetchOnlineDto {
+                    is_online: true,
+                    is_afk,
+                })
+            }
+        }
+        deserializer.deserialize_any(OnlineVis)
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct TradeFetchAccountDto {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    online: Option<TradeFetchOnlineDto>,
+}
+
+#[derive(Deserialize)]
+struct TradeFetchListingDto {
+    #[serde(default)]
+    indexed: Option<String>,
+    #[serde(default)]
+    fee: Option<u64>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default, deserialize_with = "crate::price::model_v3::de_bool_or_null")]
+    instant_buyout: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::price::model_v3::de_opt_map_or_php_empty"
+    )]
+    price: Option<TradeFetchPriceDto>,
+    #[serde(
+        default,
+        deserialize_with = "crate::price::model_v3::de_opt_map_or_php_empty"
+    )]
+    account: Option<TradeFetchAccountDto>,
+}
+
+fn parse_trade_fetch_entry_dto(
+    entry: &TradeFetchEntryDto,
+    fallback_category: &str,
+    rates_in_ex: &HashMap<String, f64>,
+    divine_ex: f64,
+    now_epoch_secs: i64,
+) -> Option<MarketListing> {
+    let listing = entry.listing.as_ref()?;
+    let item = entry.item.as_ref()?;
+
+    let price_obj = listing.price.as_ref()?;
+    let amount = price_obj.amount?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return None;
+    }
+    let currency_raw = price_obj
+        .currency
+        .as_deref()
+        .unwrap_or("exalted")
+        .trim();
+    let mut cur_stack = [0u8; 32];
+    let cur_owned: String;
+    let currency: &str =
+        if currency_raw.bytes().all(|b| !b.is_ascii_uppercase()) && currency_raw.is_ascii() {
+            currency_raw
+        } else if currency_raw.is_ascii() && currency_raw.len() <= cur_stack.len() {
+            for (dst, &src) in cur_stack.iter_mut().zip(currency_raw.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&cur_stack[..currency_raw.len()]).unwrap_or(currency_raw)
+        } else {
+            cur_owned = currency_raw.to_lowercase();
+            &cur_owned
+        };
+
+    let unit_ex = currency_to_exalted(currency, rates_in_ex, divine_ex)?;
+    let price_ex = amount * unit_ex;
+    if !price_ex.is_finite() || price_ex <= 0.0 {
+        return None;
+    }
+    let price_display = format_raw_trade_price(amount, currency, price_ex, divine_ex);
+
+    let has_gold_fee = listing.fee.is_some_and(|f| f > 0);
+    let is_securable_method = listing
+        .method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("securable") || m.eq_ignore_ascii_case("instant"));
+    let is_instant = has_gold_fee || is_securable_method || listing.instant_buyout;
+
+    let account = listing.account.as_ref();
+    let account_name = account.and_then(|a| a.name.as_deref()).unwrap_or("");
+    let seller_hash = if account_name.is_empty() {
+        String::new()
+    } else {
+        sha256_hex_prefix16(account_name.as_bytes())
+    };
+
+    let (is_online, is_afk) = account
+        .and_then(|a| a.online.as_ref())
+        .map_or((false, false), |o| (o.is_online, o.is_afk));
+
+    let age_hours = listing
+        .indexed
+        .as_deref()
+        .and_then(parse_iso8601_utc_epoch)
+        .map_or(1.0, |idx_ep| {
+            ((now_epoch_secs - idx_ep).max(0) as f64) / 3600.0
+        });
+    let age_label = format_age_hours(age_hours);
+
+    let features = ItemFeatures::from_trade_item_dto(item, fallback_category);
+    let summary = features.summarize();
+
+    Some(MarketListing {
+        price_ex,
+        price_display,
+        seller_hash,
+        is_instant,
+        is_online,
+        is_afk,
+        age_hours,
+        age_label,
+        features,
+        summary,
+    })
+}
+
+pub(crate) fn parse_trade_fetch_body_into(
+    body: &str,
+    fallback_category: &str,
+    rates_in_ex: &HashMap<String, f64>,
+    divine_ex: f64,
+    now_epoch_secs: i64,
+    out: &mut Vec<MarketListing>,
+) {
+    if let Ok(dto) = serde_json::from_str::<TradeFetchResponseDto>(body) {
+        for entry in dto.result {
+            if let Some(m) = parse_trade_fetch_entry_dto(
+                &entry,
+                fallback_category,
+                rates_in_ex,
+                divine_ex,
+                now_epoch_secs,
+            ) {
+                out.push(m);
+            }
+        }
+    } else if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(arr) = v.get("result").and_then(Value::as_array)
+    {
+        for entry in arr {
+            if let Some(m) = parse_trade_listing(
+                entry,
+                fallback_category,
+                rates_in_ex,
+                divine_ex,
+                now_epoch_secs,
+            ) {
+                out.push(m);
+            }
+        }
+    }
+}
+
 pub(crate) fn select_stratified_batches(ids: &[String]) -> Vec<Vec<String>> {
     let n = ids.len();
     if n == 0 {
@@ -3766,6 +4368,7 @@ pub(crate) fn select_stratified_batches(ids: &[String]) -> Vec<Vec<String>> {
 }
 
 /// Converts a single GGG Trade2 `/fetch` result entry into a normalized [`MarketListing`].
+#[allow(dead_code)]
 pub fn parse_trade_listing(
     entry: &Value,
     fallback_category: &str,
@@ -4002,7 +4605,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn sha256_digest(input: &[u8]) -> [u32; 8] {
+pub(crate) fn sha256_digest(input: &[u8]) -> [u32; 8] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -5792,5 +6395,361 @@ Item Level: 82
             };
         }
         assert_eq!(lim_mtx.lock().unwrap().buckets["fetch"].in_flight, 0);
+    }
+
+    #[test]
+    fn r06_03_04_05_07_to_14_and_typed_fetch_dto_parity() {
+        // R06-03: Category-aware stat ID overrides + (Jewel) explicit suffix indexing
+        let stats_payload = json!({
+            "result": [
+                {
+                    "id": "explicit",
+                    "entries": [
+                        { "id": "explicit.stat_587431675", "text": "#% increased Critical Hit Chance" },
+                        { "id": "explicit.stat_2375316951", "text": "#% increased Critical Hit Chance" },
+                        { "id": "explicit.stat_2886964002", "text": "#% more Spell Damage" },
+                        { "id": "explicit.stat_586295982", "text": "#% more Spell Damage" },
+                        { "id": "explicit.stat_3217704906", "text": "#% more Spell Damage" },
+                        { "id": "explicit.stat_3984865854", "text": "#% increased Spirit" },
+                        { "id": "explicit.stat_1416406066", "text": "#% increased Spirit" },
+                        { "id": "explicit.stat_1030153674", "text": "Recover #% of maximum Mana on Kill" },
+                        { "id": "explicit.stat_1604736568", "text": "Recover #% of maximum Mana on Kill (Jewel)" },
+                        { "id": "explicit.stat_2582079000", "text": "Has # Charm Slot" },
+                        { "id": "explicit.stat_554899692", "text": "# Charm Slot (Global)" },
+                        { "id": "explicit.stat_interior_plus", "text": "Skills which Reserve Life have +#% Efficiency" },
+                        { "id": "explicit.stat_thorns", "text": "# to # Physical Thorns damage" },
+                        { "id": "explicit.stat_2250533757", "text": "#% increased Movement Speed" },
+                        { "id": "explicit.stat_ms_cond", "text": "#% increased Movement Speed if you haven't been Hit Recently" },
+                        { "id": "explicit.stat_3981240776", "text": "+# to Spirit" },
+                        { "id": "explicit.stat_spirit_cond", "text": "+# to Spirit while on Low Life" }
+                    ]
+                }
+            ]
+        });
+        let idx = TradeStatsIndex::from_stats_str(&serde_json::to_string(&stats_payload).unwrap())
+            .expect("stats parse");
+        let id_of = |line: &str, cat: &str| {
+            idx.lookup_mod_for_category(line, cat).map(|(id, _)| id)
+        };
+        assert_eq!(
+            id_of("25% increased Critical Hit Chance", "weapon.bow").as_deref(),
+            Some("explicit.stat_2375316951")
+        );
+        assert_eq!(
+            id_of("25% increased Critical Hit Chance", "accessory.ring").as_deref(),
+            Some("explicit.stat_587431675")
+        );
+        assert_eq!(
+            id_of("30% more Spell Damage", "weapon.wand").as_deref(),
+            Some("explicit.stat_586295982")
+        );
+        assert_eq!(
+            id_of("30% more Spell Damage", "armour.focus").as_deref(),
+            Some("explicit.stat_3217704906")
+        );
+        assert_eq!(
+            id_of("20% increased Spirit", "armour.chest").as_deref(),
+            Some("explicit.stat_1416406066")
+        );
+        assert_eq!(
+            id_of("20% increased Spirit", "weapon.sceptre").as_deref(),
+            Some("explicit.stat_3984865854")
+        );
+        assert_eq!(
+            id_of("Recover 2% of maximum Mana on Kill", "jewel").as_deref(),
+            Some("explicit.stat_1604736568")
+        );
+        assert_eq!(
+            id_of("Recover 2% of maximum Mana on Kill", "accessory.ring").as_deref(),
+            Some("explicit.stat_1030153674")
+        );
+
+        // R06-04: (forgemarked) stripped cleanly; R06-07: interior `+#`, `(Global)`, `Charm Slots` plural
+        assert_eq!(
+            id_of("+25% increased Critical Hit Chance (forgemarked)", "weapon.bow").as_deref(),
+            Some("explicit.stat_2375316951")
+        );
+        assert_eq!(
+            id_of("Has 2 Charm Slots", "accessory.belt").as_deref(),
+            Some("explicit.stat_2582079000")
+        );
+        assert_eq!(
+            id_of("Skills which Reserve Life have 15% Efficiency", "accessory.ring").as_deref(),
+            Some("explicit.stat_interior_plus")
+        );
+
+        // R06-05: Prefix stripping on Normal and Unidentified Unique query.type
+        let opts = PriceQueryOptions::default();
+        let opts_same_base = PriceQueryOptions {
+            same_base: true,
+            ..Default::default()
+        };
+        let norm_sup = "Item Class: Bows\nRarity: Normal\nSuperior Gemini Bow\n--------\nQuality: +12%\n--------\nItem Level: 82\n";
+        let q_norm = build_trade_query(
+            &parse_item_header(norm_sup),
+            &ItemFeatures::from_clipboard_light(norm_sup),
+            &[],
+            &opts_same_base,
+            0,
+        );
+        assert_eq!(q_norm["query"]["type"], json!("Gemini Bow"));
+
+        let unid_uniq = "Item Class: Belts\nRarity: Unique\nCorrupted Heavy Belt\n--------\nUnidentified\n--------\nCorrupted\n";
+        let q_unid = build_trade_query(
+            &parse_item_header(unid_uniq),
+            &ItemFeatures::from_clipboard_light(unid_uniq),
+            &[],
+            &opts,
+            0,
+        );
+        assert_eq!(q_unid["query"]["type"], json!("Heavy Belt"));
+
+        // R06-08/09/10: Generic `A to B` midpoint, Alt+Ctrl+C duplicate stat aggregation,
+        // and unconditional-only explicit_ms_sum / explicit_spirit_sum
+        let adv_boots = "\
+Item Class: Boots
+Rarity: Rare
+Test Step
+Silk Slippers
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"A\" }
+10 to 20 Physical Thorns damage
+{ Prefix Modifier \"B\" }
++15(10-20) to Spirit
+{ Prefix Modifier \"C\" }
++25(20-30) to Spirit
+{ Suffix Modifier \"D\" }
++40 to Spirit while on Low Life
+20% increased Movement Speed if you haven't been Hit Recently";
+        let adv_hdr = parse_item_header(adv_boots);
+        let adv_feat = ItemFeatures::from_clipboard_light(adv_boots);
+        let filters = build_default_filters(adv_boots, &adv_hdr, &adv_feat, &idx, &opts);
+        let thorns = filters.iter().find(|f| f.id == "explicit.stat_thorns");
+        assert!(
+            thorns.is_some_and(|f| (f.item_value - 15.0).abs() < 1e-6),
+            "expected midpoint 15.0 for `10 to 20 Physical Thorns damage`, got {thorns:?}"
+        );
+        let spirit_filters: Vec<_> = filters
+            .iter()
+            .filter(|f| f.id == "explicit.stat_3981240776")
+            .collect();
+        assert_eq!(spirit_filters.len(), 1, "duplicate Alt+Ctrl+C stat_ids must aggregate");
+        assert!(
+            (spirit_filters[0].item_value - 40.0).abs() < 1e-6,
+            "aggregated +15 and +25 Spirit must equal 40.0, got {}",
+            spirit_filters[0].item_value
+        );
+
+        // R06-14 & P04-02: TradeRateLimiter remaining_cooldown_secs_at & has_burst_headroom_at
+        let t0 = Instant::now();
+        let mut lim = TradeRateLimiter::default();
+        assert!(lim.has_burst_headroom_at("fetch", 2, t0));
+        lim.update_from_headers_with_start(
+            "fetch",
+            429,
+            &[("Retry-After".to_string(), "18".to_string())],
+            t0,
+            t0,
+        );
+        assert_eq!(lim.remaining_cooldown_secs_at("fetch", t0), Some(19));
+        assert!(!lim.has_burst_headroom_at("fetch", 2, t0));
+
+        // P04-07: Typed fetch DTO matches untyped parse_trade_listing identically
+        let entry_val = json!({
+            "id": "abc123",
+            "listing": {
+                "method": "instant",
+                "indexed": "2026-12-20T12:00:00Z",
+                "account": { "name": "SellerOne", "online": { "status": "online" } },
+                "price": { "amount": 2.5, "currency": "divine" }
+            },
+            "item": {
+                "name": "Dusk Stride",
+                "baseType": "Silk Slippers",
+                "ilvl": 82,
+                "frameType": 2,
+                "identified": true,
+                "properties": [{ "name": "Energy Shield", "values": [["145", 1]] }],
+                "explicitMods": ["30% increased Movement Speed", "+92 to maximum Life"],
+                "extended": { "category": "armour", "subcategories": ["boots"] }
+            }
+        });
+        let fetch_body = serde_json::to_string(&json!({ "result": [entry_val] })).unwrap();
+        let rates_map = HashMap::from([("divine".to_string(), 300.0), ("exalted".to_string(), 1.0)]);
+        let now_s = 1_797_771_600i64;
+        let via_val = parse_trade_listing(&entry_val, "armour.boots", &rates_map, 300.0, now_s)
+            .expect("parse_trade_listing");
+        let mut via_dto = Vec::new();
+        parse_trade_fetch_body_into(&fetch_body, "armour.boots", &rates_map, 300.0, now_s, &mut via_dto);
+        assert_eq!(via_dto.len(), 1);
+        assert!((via_dto[0].price_ex - via_val.price_ex).abs() < 1e-9);
+        assert_eq!(via_dto[0].is_instant, via_val.is_instant);
+        assert_eq!(via_dto[0].seller_hash, via_val.seller_hash);
+        assert_eq!(
+            via_dto[0].features.v3_pred.as_ref().unwrap().nat_q50_ln.to_bits(),
+            via_val.features.v3_pred.as_ref().unwrap().nat_q50_ln.to_bits()
+        );
+    }
+
+    #[test]
+    fn p05_01_02_fetch_dto_php_quirks_fallback_and_out_of_order_rate_limit() {
+        let rates_map = HashMap::from([("divine".to_string(), 300.0), ("exalted".to_string(), 1.0)]);
+        let now_s = 1_797_771_600i64;
+
+        // 1A: Exotic valid GGG/PHP shapes (object category, PHP [] on extended/online, explicit nulls,
+        // numeric property values) deserialize directly via the fast typed DTO without dropping!
+        let php_body = serde_json::to_string(&json!({
+            "result": [
+                null,
+                {
+                    "id": "php_quirk_1",
+                    "listing": {
+                        "method": "instant",
+                        "instant_buyout": null,
+                        "indexed": "2026-12-20T12:00:00Z",
+                        "account": { "name": "PhpSeller", "online": [] },
+                        "price": { "amount": 2, "currency": "divine" }
+                    },
+                    "item": {
+                        "name": "Dusk Stride",
+                        "baseType": "Silk Slippers",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "identified": true,
+                        "corrupted": null,
+                        "fractured": null,
+                        "category": { "armour": ["boots"] },
+                        "extended": [],
+                        "sockets": [null, { "type": "S", "attr": false }],
+                        "properties": [
+                            { "name": "Energy Shield", "values": [[145, 1]] },
+                            { "name": null, "values": [42, null] }
+                        ],
+                        "explicitMods": [null, "30% increased Movement Speed", "+92 to maximum Life"]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(
+            serde_json::from_str::<TradeFetchResponseDto>(&php_body).is_ok(),
+            "typed TradeFetchResponseDto must directly handle object category, PHP [], null, and numeric property values"
+        );
+        let mut php_out = Vec::new();
+        parse_trade_fetch_body_into(&php_body, "", &rates_map, 300.0, now_s, &mut php_out);
+        assert_eq!(php_out.len(), 1);
+        assert_eq!(php_out[0].features.category, "armour.boots");
+        assert!((php_out[0].features.es - 145.0).abs() < 1e-6);
+        assert!((php_out[0].features.move_speed - 30.0).abs() < 1e-6);
+        assert!((php_out[0].features.life - 92.0).abs() < 1e-6);
+        assert_eq!(php_out[0].features.sockets, 1);
+        assert!(php_out[0].is_online && !php_out[0].is_afk);
+        assert!((php_out[0].price_ex - 600.0).abs() < 1e-6);
+
+        // 1B: If one listing in a batch has an unexpected scalar type that breaks the typed DTO,
+        // `parse_trade_fetch_body_into` falls back to serde_json::Value + parse_trade_listing
+        // instead of silently dropping the entire batch!
+        let fallback_body = serde_json::to_string(&json!({
+            "result": [
+                {
+                    "id": "weird_fee",
+                    "listing": {
+                        "fee": "not_a_u64",
+                        "indexed": "2026-12-20T12:00:00Z",
+                        "account": { "name": "SellerA", "online": { "status": "online" } },
+                        "price": { "amount": 50, "currency": "exalted" }
+                    },
+                    "item": {
+                        "baseType": "Silk Slippers",
+                        "ilvl": 80,
+                        "frameType": 2,
+                        "identified": true,
+                        "explicitMods": ["25% increased Movement Speed"]
+                    }
+                },
+                {
+                    "id": "normal_2",
+                    "listing": {
+                        "method": "instant",
+                        "indexed": "2026-12-20T12:00:00Z",
+                        "account": { "name": "SellerB", "online": { "status": "online" } },
+                        "price": { "amount": 1, "currency": "divine" }
+                    },
+                    "item": {
+                        "baseType": "Silk Slippers",
+                        "ilvl": 82,
+                        "frameType": 2,
+                        "identified": true,
+                        "explicitMods": ["30% increased Movement Speed"]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(
+            serde_json::from_str::<TradeFetchResponseDto>(&fallback_body).is_err(),
+            "test fixture must exercise the Value fallback branch"
+        );
+        let mut fb_out = Vec::new();
+        parse_trade_fetch_body_into(
+            &fallback_body,
+            "armour.boots",
+            &rates_map,
+            300.0,
+            now_s,
+            &mut fb_out,
+        );
+        assert_eq!(
+            fb_out.len(),
+            2,
+            "Value fallback must preserve all valid listings in the batch"
+        );
+        assert!((fb_out[0].price_ex - 50.0).abs() < 1e-6);
+        assert!((fb_out[1].price_ex - 300.0).abs() < 1e-6);
+
+        // 2: Out-of-order parallel /fetch responses must NOT inject phantom hits!
+        // Batch 1 & Batch 2 start in parallel (hits=2, in_flight=2). Batch 2 finishes first
+        // reporting server state 2:5:0 while Batch 1 is still in flight (in_flight=1).
+        // `win.hits.len()` MUST stay 2 (NOT 3)!
+        let t0 = Instant::now();
+        let mut lim = TradeRateLimiter::default();
+        let prime_hdrs = vec![
+            ("X-Rate-Limit-Ip".to_string(), "10:5:60".to_string()),
+            ("X-Rate-Limit-Ip-State".to_string(), "0:5:0".to_string()),
+        ];
+        lim.update_from_headers_with_start("fetch", 200, &prime_hdrs, t0, t0);
+
+        let t_b1_start = t0 + Duration::from_secs(10);
+        let t_b2_start = t_b1_start + Duration::from_millis(5);
+        lim.begin_in_flight_at("fetch", t_b1_start);
+        lim.begin_in_flight_at("fetch", t_b2_start);
+
+        let t_b2_done = t_b2_start + Duration::from_millis(120);
+        lim.finish_in_flight("fetch");
+        let b2_hdrs = vec![
+            ("X-Rate-Limit-Ip".to_string(), "10:5:60".to_string()),
+            ("X-Rate-Limit-Ip-State".to_string(), "2:5:0".to_string()),
+        ];
+        lim.update_from_headers_with_start("fetch", 200, &b2_hdrs, t_b2_start, t_b2_done);
+        let hits_after_b2 = lim.buckets["fetch"].windows[&(RateScope::Ip, 5)].hits.len();
+        assert_eq!(
+            hits_after_b2, 2,
+            "Batch 2 finishing before Batch 1 must leave win.hits.len() == 2 (not 3)"
+        );
+
+        let t_b1_done = t_b2_done + Duration::from_millis(80);
+        lim.finish_in_flight("fetch");
+        let b1_hdrs = vec![
+            ("X-Rate-Limit-Ip".to_string(), "10:5:60".to_string()),
+            ("X-Rate-Limit-Ip-State".to_string(), "1:5:0".to_string()),
+        ];
+        lim.update_from_headers_with_start("fetch", 200, &b1_hdrs, t_b1_start, t_b1_done);
+        let hits_after_b1 = lim.buckets["fetch"].windows[&(RateScope::Ip, 5)].hits.len();
+        assert_eq!(
+            hits_after_b1, 2,
+            "Batch 1 arriving out-of-order after Batch 2 must preserve win.hits.len() == 2"
+        );
     }
 }

@@ -245,8 +245,9 @@ impl PobEngine {
             guide_cache_base: None,
         };
         eng.start_bridge()?;
-        let _ = eng.ensure_build_fresh();
-        eng.sync_local_or_cached_guide();
+        if eng.ensure_build_fresh().is_err() {
+            eng.sync_local_or_cached_guide();
+        }
         Ok(eng)
     }
 
@@ -364,8 +365,77 @@ impl PobEngine {
     }
 
     pub(crate) fn clear_compare_cache(&mut self) {
+        self.cache_stamp = None;
         self.compare_cache.clear();
         self.last_active_comparison = None;
+    }
+
+    pub(crate) fn character_level(&self) -> u32 {
+        self.character.level.max(0) as u32
+    }
+
+    pub(crate) fn character_last_league(&self) -> &str {
+        self.character.last_league.trim()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_character_name(&self) -> Option<String> {
+        self.active_profile()
+            .character_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.resolved_char_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    pub(crate) fn craft_pool_export_spec(&self) -> CraftPoolExportSpec {
+        CraftPoolExportSpec {
+            pob_dir: self.pob_dir.clone(),
+            bridge_lua: self.bridge_lua.clone(),
+            luajit: self.luajit.clone(),
+            zlib_path: self.zlib_path.clone(),
+        }
+    }
+
+    fn pinned_rotation_groups(&self) -> Vec<i64> {
+        if self.rotation_overrides.is_empty() {
+            return Vec::new();
+        }
+        let mut groups = Vec::new();
+        for ls in &self.archetype_input.live_skills {
+            if ls.socket_group_index > 0 {
+                let key = ls.name.trim().to_ascii_lowercase();
+                if self.rotation_overrides.get(&key) == Some(&true)
+                    && !groups.contains(&ls.socket_group_index)
+                {
+                    groups.push(ls.socket_group_index);
+                }
+            }
+        }
+        for sg in &self.archetype_input.skill_groups {
+            if sg.socket_group_index > 0 {
+                let key = sg.active_skill.trim().to_ascii_lowercase();
+                if self.rotation_overrides.get(&key) == Some(&true)
+                    && !groups.contains(&sg.socket_group_index)
+                {
+                    groups.push(sg.socket_group_index);
+                }
+            }
+        }
+        groups.sort_unstable();
+        groups
     }
 
     fn cache_stamp_matches(&self, xml_path: &Path, mtime: SystemTime) -> bool {
@@ -403,6 +473,9 @@ impl PobEngine {
         if cached.archetype_report.is_none() && self.cached_archetype_report.is_some() {
             cached.archetype_report = self.current_archetype_report();
         }
+        for slot in &mut cached.slots {
+            rehydrate_trimmed_new_stats_if_needed(slot);
+        }
     }
 
     fn cache_insert(
@@ -410,7 +483,7 @@ impl PobEngine {
         xml_path: &Path,
         mtime: SystemTime,
         item_text: String,
-        res: Arc<ComparisonResult>,
+        res: &ComparisonResult,
     ) {
         if !self.cache_stamp_matches(xml_path, mtime) {
             self.compare_cache.clear();
@@ -427,7 +500,7 @@ impl PobEngine {
         {
             self.compare_cache.remove(&oldest_key);
         }
-        let stripped = strip_comparison_for_cache(res.as_ref());
+        let stripped = strip_comparison_for_cache(res);
         self.cache_tick = self.cache_tick.wrapping_add(1);
         self.compare_cache
             .insert(item_text, (self.cache_tick, stripped));
@@ -508,80 +581,7 @@ impl PobEngine {
     }
 
     fn run_oneshot_export_craft_pool(&self) -> Result<Vec<u8>> {
-        let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
-        let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
-        if !abs_bridge_lua.is_file() || !abs_pob_dir.is_dir() {
-            return Err(anyhow!("PoB 2 install or bridge lua missing for one-shot export"));
-        }
-
-        let mut child = Command::new(&self.luajit)
-            .arg(&abs_bridge_lua)
-            .arg("--export-craft-pool")
-            .current_dir(&abs_pob_dir)
-            .env("LUA_PATH", lua_path)
-            .env("LUA_CPATH", lua_cpath)
-            .env("POB_MCP_ZLIB_PATH", &self.zlib_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to spawn one-shot luajit craft pool exporter")?;
-
-        let stdout_handle = child.stdout.take().map(|mut out| {
-            thread::spawn(move || {
-                let mut buf = Vec::with_capacity(512 * 1024);
-                let res = out.read_to_end(&mut buf);
-                (res, buf)
-            })
-        });
-        let stderr_handle = child.stderr.take().map(|mut err| {
-            thread::spawn(move || {
-                let mut s = String::new();
-                let _ = err.read_to_string(&mut s);
-                s
-            })
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(CRAFT_POOL_ONESHOT_TIMEOUT_SECS);
-        let status = loop {
-            match child.try_wait()? {
-                Some(st) => break st,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(anyhow!(
-                        "one-shot --export-craft-pool timed out after {CRAFT_POOL_ONESHOT_TIMEOUT_SECS}s"
-                    ));
-                }
-                None => thread::sleep(Duration::from_millis(10)),
-            }
-        };
-
-        let stderr_text = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let Some((read_res, mut bytes)) = stdout_handle.and_then(|h| h.join().ok()) else {
-            return Err(anyhow!("one-shot --export-craft-pool stdout missing"));
-        };
-        read_res?;
-
-        if !status.success() {
-            return Err(anyhow!(
-                "one-shot --export-craft-pool exited with {}: {}",
-                status,
-                stderr_text.trim()
-            ));
-        }
-
-        while bytes.last().is_some_and(|b| b.is_ascii_whitespace()) {
-            bytes.pop();
-        }
-        if !is_valid_craft_pool_bytes(&bytes) {
-            return Err(anyhow!(
-                "one-shot --export-craft-pool produced invalid or empty craft pool payload"
-            ));
-        }
-        Ok(bytes)
+        self.craft_pool_export_spec().run_oneshot_export()
     }
 
     fn load_or_export_craft_pool_bytes_in(&mut self, cache_root: &Path) -> Result<Vec<u8>> {
@@ -608,6 +608,32 @@ impl PobEngine {
             }
         };
 
+        if !is_valid_craft_pool_bytes(&bytes) {
+            return Err(anyhow!(
+                "export_craft_pool returned invalid or empty bases/mods payload"
+            ));
+        }
+        let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
+        Ok(bytes)
+    }
+
+    /// Exports PoB 2's craft pool directly via the live bridge RPC (skipping the one-shot
+    /// subprocess path for callers that already attempted `CraftPoolExportSpec::load_cached_or_run_oneshot`),
+    /// validates the payload, atomically updates the disk cache, and returns the raw UTF-8 JSON bytes.
+    #[allow(dead_code)]
+    pub(crate) fn export_craft_pool_rpc_only_bytes(&mut self) -> Result<Vec<u8>> {
+        let cache_root = crate::config::cache_dir();
+        self.export_craft_pool_rpc_only_bytes_in(&cache_root)
+    }
+
+    #[allow(dead_code)]
+    fn export_craft_pool_rpc_only_bytes_in(&mut self, cache_root: &Path) -> Result<Vec<u8>> {
+        let pob_hash = pob_craft_pool_hash(&self.pob_dir);
+        let cache_path = cache_root.join(format!("craft_pool_{pob_hash}.json"));
+        let val = self
+            .rpc("export_craft_pool", json!({}))
+            .context("craft pool RPC export failed")?;
+        let bytes = serde_json::to_vec(&val)?;
         if !is_valid_craft_pool_bytes(&bytes) {
             return Err(anyhow!(
                 "export_craft_pool returned invalid or empty bases/mods payload"
@@ -1735,9 +1761,6 @@ impl PobEngine {
             self.compare_cache.get(candidate_raw).map(|(_, rc)| {
                 let mut cloned = (**rc).clone();
                 self.hydrate_cached_comparison(&mut cloned);
-                for slot in &mut cloned.slots {
-                    rehydrate_trimmed_new_stats_if_needed(slot);
-                }
                 cloned
             })
         };
@@ -1749,12 +1772,7 @@ impl PobEngine {
         self.reevaluate_comparison_for_stage(&mut res);
         self.last_active_comparison = Some((candidate_raw.to_string(), res.clone()));
         if let Some((xml_path, mtime, _)) = prev_stamp {
-            self.cache_insert(
-                &xml_path,
-                mtime,
-                candidate_raw.to_string(),
-                Arc::new(res.clone()),
-            );
+            self.cache_insert(&xml_path, mtime, candidate_raw.to_string(), &res);
         }
         Some(res)
     }
@@ -1860,31 +1878,44 @@ impl PobEngine {
         };
 
         let clip = parse_clipboard_item_extras(&result.candidate_raw);
+        let meta_unpopulated = result.item_meta.item_name.is_empty()
+            && result.item_meta.base_name.is_empty()
+            && result.item_meta.req_level == 0
+            && result.item_meta.req_str == 0
+            && result.item_meta.req_dex == 0
+            && result.item_meta.req_int == 0;
         for eval in &mut result.slots {
+            rehydrate_trimmed_new_stats_if_needed(eval);
             let eff_base_stats = if !eval.slot_base_stats.is_empty() {
                 &eval.slot_base_stats
             } else {
                 base_stats
             };
-            let ignores_attr = eff_base_stats
-                .get("IgnoreAttributeRequirements")
-                .copied()
-                .is_some_and(|v| v > 0.5)
-                || eval
-                    .new_stats
+            let ignores_attr = if !eval.new_stats.is_empty() {
+                eval.new_stats
                     .get("IgnoreAttributeRequirements")
                     .copied()
-                    .is_some_and(|v| v > 0.5);
+                    .is_some_and(|v| v > 0.5)
+            } else {
+                eff_base_stats
+                    .get("IgnoreAttributeRequirements")
+                    .copied()
+                    .is_some_and(|v| v > 0.5)
+            };
             let mut eff_meta = result.item_meta.clone();
-            eff_meta.req_level = eff_meta.req_level.max(clip.req_level);
+            if eff_meta.req_level == 0 && meta_unpopulated {
+                eff_meta.req_level = clip.req_level;
+            }
             if ignores_attr {
                 eff_meta.req_str = 0;
                 eff_meta.req_dex = 0;
                 eff_meta.req_int = 0;
-            } else {
-                eff_meta.req_str = eff_meta.req_str.max(clip.req_str);
-                eff_meta.req_dex = eff_meta.req_dex.max(clip.req_dex);
-                eff_meta.req_int = eff_meta.req_int.max(clip.req_int);
+            } else if meta_unpopulated {
+                // Only fall back to clipboard requirements when item_meta was not populated by PoB;
+                // never clobber PoB-computed reduced/converted/Jarngreipr requirements!
+                eff_meta.req_str = clip.req_str;
+                eff_meta.req_dex = clip.req_dex;
+                eff_meta.req_int = clip.req_int;
             }
             let guide_match =
                 self.evaluate_slot_guide_or_auto_match(&eval.slot, &eff_meta, stage_idx);
@@ -1945,7 +1976,9 @@ impl PobEngine {
                 Some(eff_base_stats),
                 Some(&updated.new_stats),
             );
-            tr.potential_tier_label = prev_pot_label;
+            if updated.potential.is_none() {
+                tr.potential_tier_label = prev_pot_label;
+            }
             updated.tier_report = Some(tr);
             updated.upgrade_focus = prev_focus;
             updated.breakage = breakage::analyze_slot_breakage_with_meta(
@@ -2102,14 +2135,16 @@ impl PobEngine {
             Ok(v) => v,
             Err(e) => {
                 self.loaded_mtime = None;
-                self.compare_cache.clear();
+                self.cache_stamp = None;
+                self.clear_compare_cache();
                 self.clear_mod_removal_cache();
                 return Err(e);
             }
         };
         self.resolved_char_name = Some(fetched.char_name.clone());
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
-        self.compare_cache.clear();
+        self.cache_stamp = None;
+        self.clear_compare_cache();
         self.clear_mod_removal_cache();
         if let Err(e) = self.refresh_snapshot() {
             self.loaded_mtime = None;
@@ -2309,6 +2344,9 @@ impl PobEngine {
                 if cached.archetype_report.is_none() && archetype_report.is_some() {
                     cached.archetype_report = archetype_report.clone();
                 }
+                for slot in &mut cached.slots {
+                    rehydrate_trimmed_new_stats_if_needed(slot);
+                }
                 if cached.item_demand.is_none() {
                     cached.item_demand = Some(
                         archetypes::BuildArchetypeAtlas::embedded().match_clipboard_item(raw),
@@ -2380,12 +2418,7 @@ impl PobEngine {
                                 ) {
                                     Ok(res) => {
                                         if let Some(mt) = loaded_mtime {
-                                            self.cache_insert(
-                                                &xml_path,
-                                                mt,
-                                                eval_text.clone(),
-                                                Arc::new(res.clone()),
-                                            );
+                                            self.cache_insert(&xml_path, mt, eval_text.clone(), &res);
                                         }
                                         results[*orig_idx] = Some(res);
                                     }
@@ -2448,12 +2481,7 @@ impl PobEngine {
                             ) {
                                 Ok(res) => {
                                     if let Some(mt) = loaded_mtime {
-                                        self.cache_insert(
-                                            &xml_path,
-                                            mt,
-                                            eval_text.clone(),
-                                            Arc::new(res.clone()),
-                                        );
+                                        self.cache_insert(&xml_path, mt, eval_text.clone(), &res);
                                     }
                                     results[*orig_idx] = Some(res);
                                 }
@@ -2600,18 +2628,14 @@ impl PobEngine {
                     {
                         mutated = true;
                     }
-                    let hydrated_arc = Arc::new(cached.clone());
+                    self.last_active_comparison =
+                        Some((item_text.to_string(), cached.clone()));
                     if mutated
                         && let Some(xml_path) = self.loaded_path.clone()
                     {
-                        self.cache_insert(
-                            &xml_path,
-                            mt,
-                            item_text.to_string(),
-                            Arc::clone(&hydrated_arc),
-                        );
+                        self.cache_insert(&xml_path, mt, item_text.to_string(), &cached);
                     }
-                    self.persist_comparison(hydrated_arc);
+                    self.persist_comparison(Arc::new(cached.clone()));
                     return Ok(cached);
                 }
             }
@@ -2627,9 +2651,14 @@ impl PobEngine {
             )
         });
 
+        let skip_base = !reloaded && !self.last_base_stats.is_empty();
         let raw = self.rpc(
             "compare_item_raw",
-            json!({ "text": item_text, "fields": STAT_FIELDS }),
+            json!({
+                "text": item_text,
+                "fields": STAT_FIELDS,
+                "skipBaseStats": skip_base,
+            }),
         )?;
 
         let xml_path = self.loaded_path.clone().unwrap_or_default();
@@ -2659,11 +2688,10 @@ impl PobEngine {
 
         if persist_state {
             self.last_active_comparison = Some((item_text.to_string(), result.clone()));
-            let arc = Arc::new(result.clone());
             if let Some(mt) = loaded_mtime {
-                self.cache_insert(&xml_path, mt, item_text.to_string(), Arc::clone(&arc));
+                self.cache_insert(&xml_path, mt, item_text.to_string(), &result);
             }
-            self.persist_comparison(arc);
+            self.persist_comparison(Arc::new(result.clone()));
         }
 
         Ok(result)
@@ -2711,15 +2739,17 @@ impl PobEngine {
         norm_text: &str,
     ) -> Result<(Vec<SlotEvaluation>, f64, f64)> {
         let skip_base = !self.last_base_stats.is_empty();
-        let raw = self.rpc(
-            "compare_item_raw",
-            json!({
-                "text": norm_text,
-                "fields": STAT_FIELDS,
-                "potentialMode": true,
-                "skipBaseStats": skip_base,
-            }),
-        )?;
+        let pinned_groups = self.pinned_rotation_groups();
+        let mut rpc_params = json!({
+            "text": norm_text,
+            "fields": STAT_FIELDS,
+            "potentialMode": true,
+            "skipBaseStats": skip_base,
+        });
+        if !pinned_groups.is_empty() {
+            rpc_params["pinnedRotationGroups"] = json!(pinned_groups);
+        }
+        let raw = self.rpc("compare_item_raw", rpc_params)?;
 
         let breakage_econ = self.breakage_economy_snapshot();
         let owned_base_stats = raw
@@ -2735,6 +2765,14 @@ impl PobEngine {
         let armour_new = ip.get("armour").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let phys_dps_new = ip.get("pDps").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let clip = parse_clipboard_item_extras(norm_text);
+        let raw_has_computed = raw
+            .get("hasComputedReqs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let raw_req_lvl = raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0);
+        let raw_req_str = raw.get("reqStr").and_then(|v| v.as_i64());
+        let raw_req_dex = raw.get("reqDex").and_then(|v| v.as_i64());
+        let raw_req_int = raw.get("reqInt").and_then(|v| v.as_i64());
 
         let item_meta = ItemMeta {
             item_name: raw
@@ -2757,14 +2795,14 @@ impl PobEngine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            req_level: raw
-                .get("reqLevel")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                .max(clip.req_level),
-            req_str: raw.get("reqStr").and_then(|v| v.as_i64()).unwrap_or(0),
-            req_dex: raw.get("reqDex").and_then(|v| v.as_i64()).unwrap_or(0),
-            req_int: raw.get("reqInt").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_level: if raw_req_lvl > 0 {
+                raw_req_lvl
+            } else {
+                clip.req_level
+            },
+            req_str: raw_req_str.unwrap_or(0),
+            req_dex: raw_req_dex.unwrap_or(0),
+            req_int: raw_req_int.unwrap_or(0),
             props: ItemProps {
                 armour: armour_new,
                 phys_dps: phys_dps_new,
@@ -2815,45 +2853,41 @@ impl PobEngine {
             let slot_base_stats: &HashMap<String, f64> =
                 comp_base_stats_owned.as_ref().unwrap_or(base_stats);
 
-            let comp_ignores_attr = slot_base_stats
-                .get("IgnoreAttributeRequirements")
-                .copied()
-                .is_some_and(|v| v > 0.5)
-                || comp
-                    .get("ignoreAttrReqs")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                || new_stats
-                    .get("IgnoreAttributeRequirements")
-                    .copied()
-                    .is_some_and(|v| v > 0.5);
+            let comp_ignores_attr = comp
+                .get("ignoreAttrReqs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || if !new_stats.is_empty() {
+                    new_stats
+                        .get("IgnoreAttributeRequirements")
+                        .copied()
+                        .is_some_and(|v| v > 0.5)
+                } else {
+                    slot_base_stats
+                        .get("IgnoreAttributeRequirements")
+                        .copied()
+                        .is_some_and(|v| v > 0.5)
+                };
             let comp_str_satisfies = comp
                 .get("strSatisfiesReqs")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let lua_slot_str = comp
-                .get("reqStr")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(item_meta.req_str);
-            let lua_slot_dex = comp
-                .get("reqDex")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(item_meta.req_dex);
-            let lua_slot_int = comp
-                .get("reqInt")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(item_meta.req_int);
-            let (slot_req_str, slot_req_dex, slot_req_int) = if comp_ignores_attr {
-                (0, 0, 0)
-            } else if comp_str_satisfies {
-                (lua_slot_str.max(clip.req_str), lua_slot_dex, lua_slot_int)
-            } else {
-                (
-                    lua_slot_str.max(clip.req_str),
-                    lua_slot_dex.max(clip.req_dex),
-                    lua_slot_int.max(clip.req_int),
-                )
-            };
+            let comp_has_computed = comp
+                .get("hasComputedReqs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(raw_has_computed);
+            let lua_slot_str = comp.get("reqStr").and_then(|v| v.as_i64()).or(raw_req_str);
+            let lua_slot_dex = comp.get("reqDex").and_then(|v| v.as_i64()).or(raw_req_dex);
+            let lua_slot_int = comp.get("reqInt").and_then(|v| v.as_i64()).or(raw_req_int);
+            let (slot_req_str, slot_req_dex, slot_req_int) = resolve_lua_attr_reqs(
+                lua_slot_str,
+                lua_slot_dex,
+                lua_slot_int,
+                comp_has_computed,
+                comp_ignores_attr,
+                comp_str_satisfies,
+                &clip,
+            );
             let slot_meta_owned;
             let slot_meta = if slot_req_str != item_meta.req_str
                 || slot_req_dex != item_meta.req_dex
@@ -3085,10 +3119,50 @@ impl PobEngine {
             empty_sockets,
         };
 
-        let base_ignores_attr = base_stats
-            .get("IgnoreAttributeRequirements")
-            .copied()
-            .is_some_and(|v| v > 0.5);
+        let comps = raw
+            .get("comparisons")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let raw_has_computed = raw
+            .get("hasComputedReqs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let first_comp_has_computed = comps
+            .first()
+            .and_then(|c| c.get("hasComputedReqs"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(raw_has_computed);
+        let first_comp_ignores = comps
+            .first()
+            .and_then(|c| c.get("ignoreAttrReqs"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let first_comp_str_satisfies = comps
+            .first()
+            .and_then(|c| c.get("strSatisfiesReqs"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let raw_req_lvl = raw.get("reqLevel").and_then(|v| v.as_i64()).unwrap_or(0);
+        let raw_req_str = raw.get("reqStr").and_then(|v| v.as_i64());
+        let raw_req_dex = raw.get("reqDex").and_then(|v| v.as_i64());
+        let raw_req_int = raw.get("reqInt").and_then(|v| v.as_i64());
+        let base_ignores_attr = first_comp_ignores
+            || (comps.is_empty()
+                && base_stats
+                    .get("IgnoreAttributeRequirements")
+                    .copied()
+                    .is_some_and(|v| v > 0.5));
+        let (top_req_str, top_req_dex, top_req_int) = resolve_lua_attr_reqs(
+            raw_req_str,
+            raw_req_dex,
+            raw_req_int,
+            first_comp_has_computed,
+            base_ignores_attr,
+            first_comp_str_satisfies,
+            &clip,
+        );
         let mut item_meta = ItemMeta {
             item_name: raw
                 .get("itemName")
@@ -3110,27 +3184,16 @@ impl PobEngine {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            req_level: raw
-                .get("reqLevel")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                .max(clip.req_level),
-            req_str: raw.get("reqStr").and_then(|v| v.as_i64()).unwrap_or(0),
-            req_dex: raw.get("reqDex").and_then(|v| v.as_i64()).unwrap_or(0),
-            req_int: raw.get("reqInt").and_then(|v| v.as_i64()).unwrap_or(0),
+            req_level: if raw_req_lvl > 0 {
+                raw_req_lvl
+            } else {
+                clip.req_level
+            },
+            req_str: top_req_str,
+            req_dex: top_req_dex,
+            req_int: top_req_int,
             props: item_props,
         };
-        if !base_ignores_attr {
-            item_meta.req_str = item_meta.req_str.max(clip.req_str);
-            item_meta.req_dex = item_meta.req_dex.max(clip.req_dex);
-            item_meta.req_int = item_meta.req_int.max(clip.req_int);
-        }
-
-        let comps = raw
-            .get("comparisons")
-            .and_then(|v| v.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
 
         // Deduplicate guide_match and ranked_affixes across symmetric slots (e.g. Ring 1 & Ring 2)
         let mut guide_match_cache: HashMap<String, Option<GuideItemMatch>> = HashMap::new();
@@ -3251,46 +3314,41 @@ impl PobEngine {
                 item_meta.props.open_suffixes = os;
             }
 
-            let comp_ignores_attr = base_ignores_attr
-                || slot_base_stats
-                    .get("IgnoreAttributeRequirements")
-                    .copied()
-                    .is_some_and(|v| v > 0.5)
-                || comp
-                    .get("ignoreAttrReqs")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                || new_stats
-                    .get("IgnoreAttributeRequirements")
-                    .copied()
-                    .is_some_and(|v| v > 0.5);
+            let comp_ignores_attr = comp
+                .get("ignoreAttrReqs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || if !new_stats.is_empty() {
+                    new_stats
+                        .get("IgnoreAttributeRequirements")
+                        .copied()
+                        .is_some_and(|v| v > 0.5)
+                } else {
+                    slot_base_stats
+                        .get("IgnoreAttributeRequirements")
+                        .copied()
+                        .is_some_and(|v| v > 0.5)
+                };
             let comp_str_satisfies = comp
                 .get("strSatisfiesReqs")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let lua_slot_str = comp
-                .get("reqStr")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(item_meta.req_str);
-            let lua_slot_dex = comp
-                .get("reqDex")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(item_meta.req_dex);
-            let lua_slot_int = comp
-                .get("reqInt")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(item_meta.req_int);
-            let (slot_req_str, slot_req_dex, slot_req_int) = if comp_ignores_attr {
-                (0, 0, 0)
-            } else if comp_str_satisfies {
-                (lua_slot_str.max(clip.req_str), lua_slot_dex, lua_slot_int)
-            } else {
-                (
-                    lua_slot_str.max(clip.req_str),
-                    lua_slot_dex.max(clip.req_dex),
-                    lua_slot_int.max(clip.req_int),
-                )
-            };
+            let comp_has_computed = comp
+                .get("hasComputedReqs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(raw_has_computed);
+            let lua_slot_str = comp.get("reqStr").and_then(|v| v.as_i64()).or(raw_req_str);
+            let lua_slot_dex = comp.get("reqDex").and_then(|v| v.as_i64()).or(raw_req_dex);
+            let lua_slot_int = comp.get("reqInt").and_then(|v| v.as_i64()).or(raw_req_int);
+            let (slot_req_str, slot_req_dex, slot_req_int) = resolve_lua_attr_reqs(
+                lua_slot_str,
+                lua_slot_dex,
+                lua_slot_int,
+                comp_has_computed,
+                comp_ignores_attr,
+                comp_str_satisfies,
+                &clip,
+            );
             let slot_meta_owned;
             let slot_meta = if slot_req_str != item_meta.req_str
                 || slot_req_dex != item_meta.req_dex
@@ -3455,6 +3513,184 @@ impl Drop for PobEngine {
     fn drop(&mut self) {
         self.kill_bridge();
     }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct CraftPoolExportSpec {
+    pub(crate) pob_dir: PathBuf,
+    pub(crate) bridge_lua: PathBuf,
+    pub(crate) luajit: String,
+    pub(crate) zlib_path: String,
+}
+
+#[allow(dead_code)]
+impl CraftPoolExportSpec {
+    pub(crate) fn cache_path_in(&self, cache_root: &Path) -> PathBuf {
+        let pob_hash = pob_craft_pool_hash(&self.pob_dir);
+        cache_root.join(format!("craft_pool_{pob_hash}.json"))
+    }
+
+    /// Lock-free disk-cache check + ephemeral one-shot `luajit --export-craft-pool` path.
+    /// Does not require holding `Mutex<PobEngine>`, eliminating 1-30s HUD stalls on cold misses.
+    pub(crate) fn load_cached_or_run_oneshot(&self) -> Result<Vec<u8>> {
+        let cache_root = crate::config::cache_dir();
+        let cache_path = self.cache_path_in(&cache_root);
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if is_valid_craft_pool_bytes(&bytes) {
+                return Ok(bytes);
+            }
+            eprintln!(
+                "Warning: removing corrupt/empty craft pool cache at {:?} and regenerating",
+                cache_path
+            );
+            let _ = fs::remove_file(&cache_path);
+        }
+        let bytes = self.run_oneshot_export()?;
+        if !is_valid_craft_pool_bytes(&bytes) {
+            return Err(anyhow!(
+                "export_craft_pool returned invalid or empty bases/mods payload"
+            ));
+        }
+        let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
+        Ok(bytes)
+    }
+
+    pub(crate) fn run_oneshot_export(&self) -> Result<Vec<u8>> {
+        let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
+        let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
+        if !abs_bridge_lua.is_file() || !abs_pob_dir.is_dir() {
+            return Err(anyhow!(
+                "PoB 2 install or bridge lua missing for one-shot export"
+            ));
+        }
+
+        let mut child = Command::new(&self.luajit)
+            .arg(&abs_bridge_lua)
+            .arg("--export-craft-pool")
+            .current_dir(&abs_pob_dir)
+            .env("LUA_PATH", lua_path)
+            .env("LUA_CPATH", lua_cpath)
+            .env("POB_MCP_ZLIB_PATH", &self.zlib_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn one-shot luajit craft pool exporter")?;
+
+        let stdout_handle = child.stdout.take().and_then(|mut out| {
+            thread::Builder::new()
+                .name("pob-craft-out".to_string())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::with_capacity(512 * 1024);
+                    let res = out.read_to_end(&mut buf);
+                    (res, buf)
+                })
+                .ok()
+        });
+        let stderr_handle = child.stderr.take().and_then(|mut err| {
+            thread::Builder::new()
+                .name("pob-craft-err".to_string())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut s = String::new();
+                    let _ = err.read_to_string(&mut s);
+                    s
+                })
+                .ok()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(CRAFT_POOL_ONESHOT_TIMEOUT_SECS);
+        let status = loop {
+            match child.try_wait()? {
+                Some(st) => break st,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(anyhow!(
+                        "one-shot --export-craft-pool timed out after {CRAFT_POOL_ONESHOT_TIMEOUT_SECS}s"
+                    ));
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let Some((read_res, mut bytes)) = stdout_handle.and_then(|h| h.join().ok()) else {
+            return Err(anyhow!("one-shot --export-craft-pool stdout missing"));
+        };
+        read_res?;
+
+        if !status.success() {
+            return Err(anyhow!(
+                "one-shot --export-craft-pool exited with {}: {}",
+                status,
+                stderr_text.trim()
+            ));
+        }
+
+        while bytes.last().is_some_and(|b| b.is_ascii_whitespace()) {
+            bytes.pop();
+        }
+        if !is_valid_craft_pool_bytes(&bytes) {
+            return Err(anyhow!(
+                "one-shot --export-craft-pool produced invalid or empty craft pool payload"
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn load_or_export_oneshot_bytes(&self) -> Result<Vec<u8>> {
+        self.load_or_export_oneshot_bytes_in(&crate::config::cache_dir())
+    }
+
+    pub(crate) fn load_or_export_oneshot_bytes_in(&self, cache_root: &Path) -> Result<Vec<u8>> {
+        let cache_path = self.cache_path_in(cache_root);
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if is_valid_craft_pool_bytes(&bytes) {
+                return Ok(bytes);
+            }
+            eprintln!(
+                "Warning: removing corrupt/empty craft pool cache at {:?} and regenerating",
+                cache_path
+            );
+            let _ = fs::remove_file(&cache_path);
+        }
+        let bytes = self.run_oneshot_export()?;
+        let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
+        Ok(bytes)
+    }
+}
+
+fn resolve_lua_attr_reqs(
+    lua_str: Option<i64>,
+    lua_dex: Option<i64>,
+    lua_int: Option<i64>,
+    has_computed_reqs: bool,
+    ignores_attr: bool,
+    str_satisfies: bool,
+    clip: &item_parse::ClipboardItemExtras,
+) -> (i64, i64, i64) {
+    if ignores_attr {
+        return (0, 0, 0);
+    }
+    let s = lua_str.unwrap_or(0).max(0);
+    let d = lua_dex.unwrap_or(0).max(0);
+    let i = lua_int.unwrap_or(0).max(0);
+    if has_computed_reqs {
+        return (s, d, i);
+    }
+    if str_satisfies {
+        let eff_s = if s > 0 { s } else { clip.req_str };
+        return (eff_s, d, i);
+    }
+    if s > 0 || d > 0 || i > 0 {
+        return (s, d, i);
+    }
+    (clip.req_str, clip.req_dex, clip.req_int)
 }
 
 #[derive(Deserialize)]
@@ -3777,8 +4013,41 @@ fn guide_cache_key(source: &str) -> String {
     format!("{hash:016x}.json")
 }
 
-/// Hashes mtimes and sizes of PoB 2's core craft data files (`ModItem.lua`, `Essence.lua`,
-/// `ModBloodmarked.lua`, `LiquidEmotions.lua`) under `pob_dir/Data/` into a 16-hex digest.
+fn parse_tree_version_key(name: &str) -> (Vec<u64>, String) {
+    let nums: Vec<u64> = name
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    (nums, name.to_string())
+}
+
+fn find_latest_tree_lua(pob_dir: &Path) -> Option<(String, PathBuf)> {
+    let tree_dir = pob_dir.join("TreeData");
+    let entries = fs::read_dir(&tree_dir).ok()?;
+    let mut best: Option<((Vec<u64>, String), String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let ver = entry.file_name().to_string_lossy().into_owned();
+        let candidate = entry.path().join("tree.lua");
+        if !candidate.is_file() {
+            continue;
+        }
+        let key = parse_tree_version_key(&ver);
+        if best.as_ref().is_none_or(|(bkey, _, _)| key > *bkey) {
+            best = Some((key, format!("TreeData/{ver}/tree.lua"), candidate));
+        }
+    }
+    best.map(|(_, rel, path)| (rel, path))
+}
+
+/// Hashes mtimes and sizes of PoB 2's core craft data files, all `.lua` files under
+/// `pob_dir/Data/Bases/` (sorted), and the latest `TreeData/*/tree.lua` into a 16-hex digest.
 fn pob_craft_pool_hash(pob_dir: &Path) -> String {
     const CRAFT_DATA_FILES: &[&str] = &[
         "Data/ModItem.lua",
@@ -3793,39 +4062,67 @@ fn pob_craft_pool_hash(pob_dir: &Path) -> String {
         "Data/Essence.lua",
         "Data/LiquidEmotions.lua",
         "Data/RenamedBases_1_0.lua",
-        "Data/Bases/ring.lua",
-        "Data/Bases/amulet.lua",
-        "Data/Bases/wand.lua",
-        "TreeData/1_0/tree.lua",
+        "GameVersions.lua",
         "manifest.xml",
     ];
     let mut hash: u64 = 0xcbf29ce484222325;
-    let mut feed = |bytes: &[u8]| {
+    let feed_into = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
         }
     };
-    feed(b"craft_pool_v3\0");
-    for &rel_path in CRAFT_DATA_FILES {
-        feed(rel_path.as_bytes());
-        feed(b":");
-        let path = pob_dir.join(rel_path);
-        if let Ok(meta) = fs::metadata(&path) {
-            feed(&meta.len().to_le_bytes());
+    feed_into(&mut hash, b"craft_pool_v4\0");
+    let mut hash_file = |rel_label: &str, path: &Path| {
+        feed_into(&mut hash, rel_label.as_bytes());
+        feed_into(&mut hash, b":");
+        if let Ok(meta) = fs::metadata(path) {
+            feed_into(&mut hash, &meta.len().to_le_bytes());
             if let Ok(mt) = meta.modified()
                 && let Ok(dur) = mt.duration_since(UNIX_EPOCH)
             {
-                feed(&dur.as_secs().to_le_bytes());
-                feed(&dur.subsec_nanos().to_le_bytes());
+                feed_into(&mut hash, &dur.as_secs().to_le_bytes());
+                feed_into(&mut hash, &dur.subsec_nanos().to_le_bytes());
             } else {
-                feed(&[0u8; 12]);
+                feed_into(&mut hash, &[0u8; 12]);
             }
         } else {
-            feed(b"missing");
+            feed_into(&mut hash, b"missing");
         }
-        feed(b"\n");
+        feed_into(&mut hash, b"\n");
+    };
+    for &rel_path in CRAFT_DATA_FILES {
+        hash_file(rel_path, &pob_dir.join(rel_path));
     }
+
+    // Hash every `.lua` file under `Data/Bases/` in deterministic sorted order.
+    let bases_dir = pob_dir.join("Data").join("Bases");
+    if let Ok(entries) = fs::read_dir(&bases_dir) {
+        let mut base_files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) == Some("lua") && path.is_file() {
+                    let fname = e.file_name().to_string_lossy().into_owned();
+                    Some((format!("Data/Bases/{fname}"), path))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        base_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel_label, path) in base_files {
+            hash_file(&rel_label, &path);
+        }
+    }
+
+    // Hash the latest `TreeData/*/tree.lua`.
+    if let Some((rel_label, path)) = find_latest_tree_lua(pob_dir) {
+        hash_file(&rel_label, &path);
+    } else {
+        hash_file("TreeData/1_0/tree.lua", &pob_dir.join("TreeData/1_0/tree.lua"));
+    }
+
     format!("{hash:016x}")
 }
 
@@ -5395,11 +5692,11 @@ Item Level: 78
             &xml_path,
             xml_mtime,
             cached_item.to_string(),
-            Arc::new(ComparisonResult {
+            &ComparisonResult {
                 ok: true,
                 candidate_raw: cached_item.to_string(),
                 ..Default::default()
-            }),
+            },
         );
         let tick_before = eng.cache_tick;
         assert_eq!(eng.compare_cache.len(), 1);
@@ -5556,7 +5853,7 @@ Item Level: 78
                 ..Default::default()
             };
             res.candidate_raw = format!("item-{i}");
-            eng.cache_insert(&xml, mt, format!("item-{i}"), Arc::new(res));
+            eng.cache_insert(&xml, mt, format!("item-{i}"), &res);
         }
         assert_eq!(COMPARE_CACHE_CAP, 128);
         assert_eq!(eng.compare_cache.len(), 128);
@@ -5579,5 +5876,203 @@ Item Level: 78
         assert_eq!(reeval.base_stats.get("Life"), Some(&2400.0));
         assert!((reeval.slots[0].deltas.new_life - 2600.0).abs() < 1e-6);
         assert!((reeval.slots[0].deltas.new_dps - 11_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r07_p1_computed_reqs_not_clobbered_rehydrate_cache_and_clear_stamp() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/Foible.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.character.level = 85;
+        eng.character.last_league = " Standard ".into();
+        assert_eq!(eng.character_level(), 85);
+        assert_eq!(eng.character_last_league(), "Standard");
+        assert_eq!(eng.child_pid(), None);
+        assert_eq!(eng.craft_pool_export_spec().pob_dir, eng.pob_dir);
+
+        // R07-04: Reduced + Jarngreipr requirements computed by PoB Lua must NOT be clobbered
+        // back up by raw clipboard Requirements: in build_comparison_from_raw OR reevaluate!
+        let axe_text = r#"Item Class: Two Hand Axes
+Rarity: Rare
+Grim Cleaver
+Vaal Greataxe
+--------
+Requirements:
+Level: 72
+Str: 160 (unmet)
+Dex: 90 (unmet)
+--------
+Item Level: 78
+--------
+120% increased Physical Damage"#;
+        let raw = json!({
+            "ok": true,
+            "itemName": "Grim Cleaver",
+            "baseName": "Vaal Greataxe",
+            "itemType": "Two Hand Axe",
+            "rarity": "RARE",
+            "reqLevel": 72,
+            "reqStr": 112,
+            "reqDex": 0,
+            "reqInt": 0,
+            "hasComputedReqs": true,
+            "baseStats": { "CombinedDPS": 10000.0, "TotalEHP": 20000.0, "Str": 130.0, "Dex": 20.0 },
+            "itemProps": { "itemLevel": 78, "mods": [{ "line": "120% increased Physical Damage", "kind": "explicit" }] },
+            "comparisons": [{
+                "slot": "Weapon 1",
+                "equippedItemName": "Old Axe",
+                "reqStr": 112,
+                "reqDex": 0,
+                "reqInt": 0,
+                "hasComputedReqs": true,
+                "strSatisfiesReqs": true,
+                "newStats": { "CombinedDPS": 14000.0, "TotalEHP": 20000.0, "Str": 130.0, "Dex": 20.0 },
+                "skills": [],
+                "unequipsOffhand": ""
+            }]
+        });
+        let profile = eng.active_profile();
+        let weights = profile.effective_weights();
+        let res = eng
+            .build_comparison_from_raw(
+                axe_text,
+                &raw,
+                None,
+                &profile,
+                &weights,
+                None,
+                "/tmp/fake-pob-builds/Foible.xml",
+                "Foible",
+                false,
+                1.0,
+            )
+            .expect("comparison succeeds");
+        assert_eq!(res.item_meta.req_str, 112, "reduced Str req must not be clobbered to 160");
+        assert_eq!(res.item_meta.req_dex, 0, "Jarngreipr converted Dex req must stay 0");
+        assert_ne!(res.slots[0].decision, "unusable");
+        assert!(res.slots[0].breakage.is_none());
+
+        // R07-07 + R07-04: Trimmed cached slot rehydrates in hydrate_cached_comparison AND
+        // reevaluate_comparison_for_stage without clobbering computed requirements!
+        let xml = PathBuf::from("/tmp/fake-pob-builds/Foible.xml");
+        let mt = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        eng.cache_insert(&xml, mt, axe_text.to_string(), &res);
+        let mut from_cache = (*eng.compare_cache.get(axe_text).unwrap().1).clone();
+        assert!(!from_cache.slots[0].new_stats.contains_key("TotalEHP"));
+        eng.hydrate_cached_comparison(&mut from_cache);
+        assert_eq!(from_cache.slots[0].new_stats.get("TotalEHP"), Some(&20000.0));
+        assert_eq!(from_cache.slots[0].new_stats.get("Str"), Some(&130.0));
+
+        // Direct reevaluate on a still-trimmed comparison also rehydrates and keeps reqs un-clobbered
+        let mut trimmed_direct = (*eng.compare_cache.get(axe_text).unwrap().1).clone();
+        trimmed_direct.base_stats = eng.last_base_stats.clone();
+        eng.reevaluate_comparison_for_stage(&mut trimmed_direct);
+        assert_eq!(trimmed_direct.slots[0].new_stats.get("TotalEHP"), Some(&20000.0));
+        assert_ne!(trimmed_direct.slots[0].decision, "unusable");
+
+        // R07-02: clear_compare_cache wipes cache_stamp and last_active_comparison
+        eng.last_active_comparison = Some((axe_text.to_string(), res.clone()));
+        assert!(eng.cache_stamp.is_some());
+        eng.clear_compare_cache();
+        assert!(eng.cache_stamp.is_none());
+        assert!(eng.compare_cache.is_empty());
+        assert!(eng.last_active_comparison.is_none());
+
+        // R07-16: pob_craft_pool_hash includes Data/Bases/*.lua and latest TreeData/*/tree.lua
+        let pob_root = unique_test_dir("pob-craft-hash-bases-tree");
+        fs::create_dir_all(pob_root.join("Data/Bases")).unwrap();
+        fs::create_dir_all(pob_root.join("TreeData/0_4")).unwrap();
+        fs::create_dir_all(pob_root.join("TreeData/1_0")).unwrap();
+        fs::write(pob_root.join("Data/Bases/spear.lua"), "-- v1").unwrap();
+        fs::write(pob_root.join("TreeData/0_4/tree.lua"), "-- old").unwrap();
+        fs::write(pob_root.join("TreeData/1_0/tree.lua"), "-- v1").unwrap();
+        let h_a = pob_craft_pool_hash(&pob_root);
+        fs::write(pob_root.join("Data/Bases/spear.lua"), "-- v2 longer").unwrap();
+        let h_b = pob_craft_pool_hash(&pob_root);
+        assert_ne!(h_a, h_b, "modifying Data/Bases/spear.lua must invalidate hash");
+        fs::create_dir_all(pob_root.join("TreeData/1_1")).unwrap();
+        fs::write(pob_root.join("TreeData/1_1/tree.lua"), "-- newest").unwrap();
+        let h_c = pob_craft_pool_hash(&pob_root);
+        assert_ne!(h_b, h_c, "adding newer TreeData/1_1/tree.lua must invalidate hash");
+        let _ = fs::remove_dir_all(&pob_root);
+    }
+
+    #[test]
+    fn active_character_name_and_export_craft_pool_rpc_only_bytes() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        assert_eq!(eng.active_character_name(), None);
+
+        // Falls back to sync-resolved character name when profile override is absent/blank
+        eng.resolved_char_name = Some("  SyncedExile  ".to_string());
+        assert_eq!(eng.active_character_name().as_deref(), Some("SyncedExile"));
+
+        // Explicit profile character_name takes precedence over resolved_char_name
+        eng.config.profiles.push(BuildProfile {
+            build_match: "The Wall".to_string(),
+            character_name: Some("  ProfileExile  ".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(eng.active_character_name().as_deref(), Some("ProfileExile"));
+
+        // Whitespace-only profile character_name falls back cleanly to resolved_char_name
+        eng.config.profiles.last_mut().unwrap().character_name = Some("   ".to_string());
+        assert_eq!(eng.active_character_name().as_deref(), Some("SyncedExile"));
+
+        #[cfg(unix)]
+        {
+            let pob_root = unique_test_dir("pob-rpc-only-craft-data");
+            let cache_root = unique_test_dir("pob-rpc-only-craft-cache");
+            fs::create_dir_all(&pob_root).unwrap();
+            eng.pob_dir = pob_root.clone();
+            // Nonexistent bridge_lua proves one-shot subprocess is completely skipped!
+            eng.bridge_lua = pob_root.join("missing_bridge.lua");
+
+            let mut child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dummy cat process for RPC-only craft pool test");
+            let stdin = child.stdin.take();
+            let (tx, rx) = mpsc::channel();
+            // 1. Invalid empty payload must fail without writing disk cache
+            tx.send(Ok(json!({ "id": 1, "result": {} }).to_string()))
+                .unwrap();
+            // 2. Valid payload must return bytes and atomically populate disk cache
+            tx.send(Ok(json!({
+                "id": 2,
+                "result": {
+                    "ok": true,
+                    "bases": [{ "id": "Metadata/Items/Rings/FourRing1", "name": "Iron Ring" }],
+                    "mods": [{ "id": "IncreasedLife8" }]
+                }
+            })
+            .to_string()))
+            .unwrap();
+            eng.child = Some(child);
+            eng.stdin_tx = stdin.map(spawn_stdin_writer);
+            eng.stdout_rx = Some(rx);
+
+            assert!(eng.export_craft_pool_rpc_only_bytes_in(&cache_root).is_err());
+            let expected_cache = cache_root.join(format!(
+                "craft_pool_{}.json",
+                pob_craft_pool_hash(&pob_root)
+            ));
+            assert!(!expected_cache.exists());
+
+            let bytes = eng
+                .export_craft_pool_rpc_only_bytes_in(&cache_root)
+                .expect("valid RPC-only craft pool export succeeds");
+            assert!(is_valid_craft_pool_bytes(&bytes));
+            assert_eq!(fs::read(&expected_cache).unwrap(), bytes);
+
+            eng.kill_bridge();
+            let _ = fs::remove_dir_all(&pob_root);
+            let _ = fs::remove_dir_all(&cache_root);
+        }
     }
 }

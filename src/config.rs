@@ -7,6 +7,80 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+#[cfg(unix)]
+mod config_lock {
+    use std::ffi::c_int;
+    use std::fs::{self, File, OpenOptions};
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    const LOCK_EX: c_int = 2;
+    const LOCK_UN: c_int = 8;
+
+    unsafe extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+
+    pub(crate) struct ConfigFileLock {
+        file: File,
+    }
+
+    impl ConfigFileLock {
+        pub(crate) fn acquire(cfg_path: &Path) -> Option<Self> {
+            if let Some(parent) = cfg_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut lock_name = cfg_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| "config.toml".into());
+            lock_name.push(".lock");
+            let lock_path = cfg_path.with_file_name(lock_name);
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .ok()?;
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for the lock file.
+                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+                if rc == 0 {
+                    return Some(Self { file });
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
+            }
+        }
+    }
+
+    impl Drop for ConfigFileLock {
+        fn drop(&mut self) {
+            // SAFETY: `self.file` remains open until after `flock(LOCK_UN)` returns.
+            unsafe {
+                let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod config_lock {
+    use std::path::Path;
+
+    pub(crate) struct ConfigFileLock;
+
+    impl ConfigFileLock {
+        pub(crate) fn acquire(_cfg_path: &Path) -> Option<Self> {
+            Some(Self)
+        }
+    }
+}
+
 static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
@@ -156,7 +230,7 @@ impl ScoringWeights {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// "poe2" (alias "poe-gold"), "noctalia", "obsidian"
@@ -191,7 +265,8 @@ pub struct UiConfig {
     #[serde(default)]
     pub monitor: Option<String>,
     /// GTK4 GSK renderer: `"cairo"` (default, saves 60–180 MB RAM & keeps GPU VRAM free for PoE 2),
-    /// `"auto"` (GTK4 default), `"vulkan"`, `"ngl"`, or `"gl"`. Explicit `GSK_RENDERER` env var wins.
+    /// `"auto"` (defer to ambient `GSK_RENDERER` / GTK4 default), `"vulkan"`, `"ngl"`, or `"gl"`.
+    /// `POE2_OVERLAY_GSK_RENDERER` env var overrides everything; explicit `[ui] renderer` overrides ambient `GSK_RENDERER`.
     #[serde(default = "default_ui_renderer")]
     pub renderer: String,
 }
@@ -504,6 +579,13 @@ pub fn state_dir() -> PathBuf {
 }
 
 impl AppConfig {
+    /// Runs `f` while holding an advisory `flock` on `<config.toml>.lock` so concurrent
+    /// read-modify-write updates across daemon threads and CLI invocations never clobber each other.
+    pub(crate) fn with_file_lock<T>(f: impl FnOnce() -> T) -> T {
+        let _lock = config_lock::ConfigFileLock::acquire(&config_path());
+        f()
+    }
+
     /// Strict loader that never overwrites an existing config file on read/parse error.
     pub fn try_load() -> Result<(Self, Option<SystemTime>)> {
         let path = config_path();
@@ -601,32 +683,25 @@ impl AppConfig {
         match_corrupted: bool,
         min_roll_ratio: f64,
     ) -> Result<bool> {
-        let (mut cfg, existed) = match Self::try_load() {
-            Ok((cfg, _)) => (cfg, true),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                (Self::default(), false)
+        Self::with_file_lock(|| {
+            let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+
+            let clamped_ratio = PriceConfig::clamp_min_roll_ratio(min_roll_ratio);
+            let unchanged = cfg.price.same_base_default == same_base
+                && cfg.price.instant_only_default == instant_only
+                && cfg.price.match_corrupted_default == match_corrupted
+                && (cfg.price.default_min_roll_ratio - clamped_ratio).abs() < 1e-6;
+            if existed && unchanged {
+                return Ok(false);
             }
-            Err(e) => return Err(e),
-        };
 
-        let clamped_ratio = PriceConfig::clamp_min_roll_ratio(min_roll_ratio);
-        let unchanged = cfg.price.same_base_default == same_base
-            && cfg.price.instant_only_default == instant_only
-            && cfg.price.match_corrupted_default == match_corrupted
-            && (cfg.price.default_min_roll_ratio - clamped_ratio).abs() < 1e-6;
-        if existed && unchanged {
-            return Ok(false);
-        }
-
-        cfg.price.same_base_default = same_base;
-        cfg.price.instant_only_default = instant_only;
-        cfg.price.match_corrupted_default = match_corrupted;
-        cfg.price.default_min_roll_ratio = clamped_ratio;
-        cfg.save()?;
-        Ok(true)
+            cfg.price.same_base_default = same_base;
+            cfg.price.instant_only_default = instant_only;
+            cfg.price.match_corrupted_default = match_corrupted;
+            cfg.price.default_min_roll_ratio = clamped_ratio;
+            cfg.save()?;
+            Ok(true)
+        })
     }
 
     /// Safely persist the user's dynamic `SELL!` threshold strictness and optional bounds
@@ -639,118 +714,106 @@ impl AppConfig {
         max_sell_ex: Option<f64>,
         fixed_sell_threshold_ex: Option<f64>,
     ) -> Result<()> {
-        let (mut cfg, existed) = match Self::try_load() {
-            Ok((cfg, _)) => (cfg, true),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+        Self::with_file_lock(|| {
+            let (mut cfg, existed) = match Self::try_load() {
+                Ok((cfg, _)) => (cfg, true),
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    (self.clone(), false)
+                }
+                Err(e) => return Err(e),
+            };
+
+            let trimmed_preset = preset.trim();
+            let norm_preset = if trimmed_preset.eq_ignore_ascii_case("relaxed")
+                || trimmed_preset.eq_ignore_ascii_case("loose")
+                || trimmed_preset.eq_ignore_ascii_case("low")
             {
-                (self.clone(), false)
+                "relaxed"
+            } else if trimmed_preset.eq_ignore_ascii_case("strict")
+                || trimmed_preset.eq_ignore_ascii_case("high")
+            {
+                "strict"
+            } else if trimmed_preset.eq_ignore_ascii_case("uber_strict")
+                || trimmed_preset.eq_ignore_ascii_case("uber-strict")
+                || trimmed_preset.eq_ignore_ascii_case("uber strict")
+                || trimmed_preset.eq_ignore_ascii_case("uberstrict")
+                || trimmed_preset.eq_ignore_ascii_case("uber")
+            {
+                "uber_strict"
+            } else if trimmed_preset.eq_ignore_ascii_case("custom") {
+                "custom"
+            } else {
+                "balanced"
+            };
+            let norm_mult = custom_mult
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.15, 20.0));
+            let mut norm_min = min_sell_ex.filter(|v| v.is_finite() && *v > 0.0);
+            let mut norm_max = max_sell_ex.filter(|v| v.is_finite() && *v > 0.0);
+            if let (Some(lo), Some(hi)) = (norm_min, norm_max)
+                && lo > hi
+            {
+                norm_min = Some(hi);
+                norm_max = Some(lo);
             }
-            Err(e) => return Err(e),
-        };
+            let norm_fixed = fixed_sell_threshold_ex.filter(|v| v.is_finite() && *v > 0.0);
 
-        let trimmed_preset = preset.trim();
-        let norm_preset = if trimmed_preset.eq_ignore_ascii_case("relaxed")
-            || trimmed_preset.eq_ignore_ascii_case("loose")
-            || trimmed_preset.eq_ignore_ascii_case("low")
-        {
-            "relaxed"
-        } else if trimmed_preset.eq_ignore_ascii_case("strict")
-            || trimmed_preset.eq_ignore_ascii_case("high")
-        {
-            "strict"
-        } else if trimmed_preset.eq_ignore_ascii_case("uber_strict")
-            || trimmed_preset.eq_ignore_ascii_case("uber-strict")
-            || trimmed_preset.eq_ignore_ascii_case("uber strict")
-            || trimmed_preset.eq_ignore_ascii_case("uberstrict")
-            || trimmed_preset.eq_ignore_ascii_case("uber")
-        {
-            "uber_strict"
-        } else if trimmed_preset.eq_ignore_ascii_case("custom") {
-            "custom"
-        } else {
-            "balanced"
-        };
-        let norm_mult = custom_mult
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.clamp(0.15, 20.0));
-        let mut norm_min = min_sell_ex.filter(|v| v.is_finite() && *v > 0.0);
-        let mut norm_max = max_sell_ex.filter(|v| v.is_finite() && *v > 0.0);
-        if let (Some(lo), Some(hi)) = (norm_min, norm_max)
-            && lo > hi
-        {
-            norm_min = Some(hi);
-            norm_max = Some(lo);
-        }
-        let norm_fixed = fixed_sell_threshold_ex.filter(|v| v.is_finite() && *v > 0.0);
+            let opt_eq = |a: Option<f64>, b: Option<f64>| match (a, b) {
+                (None, None) => true,
+                (Some(x), Some(y)) => (x - y).abs() < 1e-6,
+                _ => false,
+            };
+            let unchanged = cfg.price.sell_strictness == norm_preset
+                && opt_eq(cfg.price.sell_strictness_mult, norm_mult)
+                && opt_eq(cfg.price.min_sell_ex, norm_min)
+                && opt_eq(cfg.price.max_sell_ex, norm_max)
+                && opt_eq(cfg.price.fixed_sell_threshold_ex, norm_fixed);
+            if existed && unchanged {
+                return Ok(());
+            }
 
-        let opt_eq = |a: Option<f64>, b: Option<f64>| match (a, b) {
-            (None, None) => true,
-            (Some(x), Some(y)) => (x - y).abs() < 1e-6,
-            _ => false,
-        };
-        let unchanged = cfg.price.sell_strictness == norm_preset
-            && opt_eq(cfg.price.sell_strictness_mult, norm_mult)
-            && opt_eq(cfg.price.min_sell_ex, norm_min)
-            && opt_eq(cfg.price.max_sell_ex, norm_max)
-            && opt_eq(cfg.price.fixed_sell_threshold_ex, norm_fixed);
-        if existed && unchanged {
-            return Ok(());
-        }
-
-        cfg.price.sell_strictness = norm_preset.to_string();
-        cfg.price.sell_strictness_mult = norm_mult;
-        cfg.price.min_sell_ex = norm_min;
-        cfg.price.max_sell_ex = norm_max;
-        cfg.price.fixed_sell_threshold_ex = norm_fixed;
-        cfg.save()
+            cfg.price.sell_strictness = norm_preset.to_string();
+            cfg.price.sell_strictness_mult = norm_mult;
+            cfg.price.min_sell_ex = norm_min;
+            cfg.price.max_sell_ex = norm_max;
+            cfg.price.fixed_sell_threshold_ex = norm_fixed;
+            cfg.save()
+        })
     }
 
     /// Safely persist a dragged window `(pos_x, pos_y)` into `config.toml` atomically without
     /// clobbering unrelated settings or malformed user files.
     pub fn persist_ui_position(x: i32, y: i32) -> Result<bool> {
-        let (mut cfg, existed) = match Self::try_load() {
-            Ok((cfg, _)) => (cfg, true),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                (Self::default(), false)
+        Self::with_file_lock(|| {
+            let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+            let nx = x.max(0);
+            let ny = y.max(0);
+            if existed && cfg.ui.pos_x == Some(nx) && cfg.ui.pos_y == Some(ny) {
+                return Ok(false);
             }
-            Err(e) => return Err(e),
-        };
-        let nx = x.max(0);
-        let ny = y.max(0);
-        if existed && cfg.ui.pos_x == Some(nx) && cfg.ui.pos_y == Some(ny) {
-            return Ok(false);
-        }
-        cfg.ui.pos_x = Some(nx);
-        cfg.ui.pos_y = Some(ny);
-        cfg.save()?;
-        Ok(true)
+            cfg.ui.pos_x = Some(nx);
+            cfg.ui.pos_y = Some(ny);
+            cfg.save()?;
+            Ok(true)
+        })
     }
 
     /// Safely persist the user's manual UI scale multiplier (`0.65..=2.25`) into `config.toml`.
     pub fn persist_ui_scale(scale: f64) -> Result<bool> {
-        let (mut cfg, existed) = match Self::try_load() {
-            Ok((cfg, _)) => (cfg, true),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                (Self::default(), false)
+        Self::with_file_lock(|| {
+            let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+            let clamped = UiConfig::clamp_scale(scale);
+            let rounded = (clamped * 100.0).round() / 100.0;
+            if existed && (cfg.ui.scale - rounded).abs() < 1e-6 {
+                return Ok(false);
             }
-            Err(e) => return Err(e),
-        };
-        let clamped = UiConfig::clamp_scale(scale);
-        let rounded = (clamped * 100.0).round() / 100.0;
-        if existed && (cfg.ui.scale - rounded).abs() < 1e-6 {
-            return Ok(false);
-        }
-        cfg.ui.scale = rounded;
-        cfg.save()?;
-        Ok(true)
+            cfg.ui.scale = rounded;
+            cfg.save()?;
+            Ok(true)
+        })
     }
 
     /// Safely persist a docked corner anchor (`top-right`, `top-left`, `bottom-right`,
@@ -763,24 +826,18 @@ impl AppConfig {
         ) {
             anyhow::bail!("invalid anchor '{anchor}'");
         }
-        let (mut cfg, existed) = match Self::try_load() {
-            Ok((cfg, _)) => (cfg, true),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+        Self::with_file_lock(|| {
+            let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+            if existed && cfg.ui.anchor == norm && cfg.ui.pos_x.is_none() && cfg.ui.pos_y.is_none()
             {
-                (Self::default(), false)
+                return Ok(false);
             }
-            Err(e) => return Err(e),
-        };
-        if existed && cfg.ui.anchor == norm && cfg.ui.pos_x.is_none() && cfg.ui.pos_y.is_none() {
-            return Ok(false);
-        }
-        cfg.ui.anchor = norm.to_string();
-        cfg.ui.pos_x = None;
-        cfg.ui.pos_y = None;
-        cfg.save()?;
-        Ok(true)
+            cfg.ui.anchor = norm.to_string();
+            cfg.ui.pos_x = None;
+            cfg.ui.pos_y = None;
+            cfg.save()?;
+            Ok(true)
+        })
     }
 
     pub fn normalize_preset_name(preset: &str) -> &'static str {
@@ -931,7 +988,9 @@ impl AppConfig {
                 Some(b) => self.matching_profile_index(b),
                 None => (self.profiles.len() == 1).then_some(0),
             };
-            if let Some(idx) = active_idx {
+            if let Some(idx) = active_idx
+                && self.profiles[idx].build_match != "*"
+            {
                 let p = &mut self.profiles[idx];
                 mutate(p);
                 return p.build_match.clone();
@@ -1000,61 +1059,59 @@ impl AppConfig {
         explicit_match: Option<&str>,
         active_build_name: Option<&str>,
     ) -> Result<String> {
-        let (mut cfg, _) = Self::load_for_atomic_persist()?;
-        let profile_label = match source.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(src) => cfg.set_guide_source(src, explicit_match, active_build_name),
-            None => cfg.clear_guide_source(explicit_match, active_build_name),
-        };
-        cfg.save()?;
-        Ok(profile_label)
+        Self::with_file_lock(|| {
+            let (mut cfg, _) = Self::load_for_atomic_persist()?;
+            let profile_label = match source.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(src) => cfg.set_guide_source(src, explicit_match, active_build_name),
+                None => cfg.clear_guide_source(explicit_match, active_build_name),
+            };
+            cfg.save()?;
+            Ok(profile_label)
+        })
     }
 
     /// Atomically persists the selected guide stage (`Some(idx)` for pinned stage, `None` for Auto)
     /// onto the active profile matching `build_name` (never overwriting malformed `config.toml`).
     pub fn persist_guide_stage(build_name: &str, stage: Option<usize>) -> Result<bool> {
-        let (mut cfg, existed) = Self::load_for_atomic_persist()?;
-        let active_idx = if !build_name.trim().is_empty() {
-            cfg.matching_profile_index(build_name.trim())
-        } else if cfg.profiles.len() == 1 {
-            Some(0)
-        } else {
-            None
-        };
-        let target_prof = match active_idx {
-            Some(i) => &mut cfg.profiles[i],
-            None => &mut cfg.default_profile,
-        };
-        if existed && target_prof.guide_stage == stage {
-            return Ok(false);
-        }
-        target_prof.guide_stage = stage;
-        cfg.save()?;
-        Ok(true)
+        Self::with_file_lock(|| {
+            let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+            let build_opt = Some(build_name.trim()).filter(|s| !s.is_empty());
+            let mut changed = false;
+            cfg.apply_profile_mutation(None, build_opt, |p| {
+                if p.guide_stage != stage {
+                    p.guide_stage = stage;
+                    changed = true;
+                }
+            });
+            if existed && !changed {
+                return Ok(false);
+            }
+            cfg.save()?;
+            Ok(true)
+        })
     }
 
     /// Atomically persists the scoring preset (`balanced` / `tank` / `dps` / `speed`) onto the
     /// active profile matching `build_name` (never overwriting malformed `config.toml`).
     pub fn persist_preset(build_name: &str, preset: &str) -> Result<bool> {
-        let (mut cfg, existed) = Self::load_for_atomic_persist()?;
-        let norm = Self::normalize_preset_name(preset);
-        let active_idx = if !build_name.trim().is_empty() {
-            cfg.matching_profile_index(build_name.trim())
-        } else if cfg.profiles.len() == 1 {
-            Some(0)
-        } else {
-            None
-        };
-        let target_prof = match active_idx {
-            Some(i) => &mut cfg.profiles[i],
-            None => &mut cfg.default_profile,
-        };
-        if existed && target_prof.preset == norm && target_prof.weights.is_none() {
-            return Ok(false);
-        }
-        target_prof.preset = norm.to_string();
-        target_prof.weights = None;
-        cfg.save()?;
-        Ok(true)
+        Self::with_file_lock(|| {
+            let (mut cfg, existed) = Self::load_for_atomic_persist()?;
+            let norm = Self::normalize_preset_name(preset);
+            let build_opt = Some(build_name.trim()).filter(|s| !s.is_empty());
+            let mut changed = false;
+            cfg.apply_profile_mutation(None, build_opt, |p| {
+                if p.preset != norm || p.weights.is_some() {
+                    p.preset = norm.to_string();
+                    p.weights = None;
+                    changed = true;
+                }
+            });
+            if existed && !changed {
+                return Ok(false);
+            }
+            cfg.save()?;
+            Ok(true)
+        })
     }
 
     pub fn resolve_pob_dir(&self) -> PathBuf {
@@ -1176,12 +1233,11 @@ impl AppConfig {
             .sync
             .client_log_path
             .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             let p = expand_tilde(v);
-            if p.exists() {
-                return Some(p);
-            }
+            return p.is_file().then_some(p);
         }
         let home = home_dir();
         for rel in [
@@ -1190,7 +1246,7 @@ impl AppConfig {
             ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt",
         ] {
             let c = home.join(rel);
-            if c.exists() {
+            if c.is_file() {
                 return Some(c);
             }
         }
@@ -1348,6 +1404,9 @@ mod tests {
     impl Drop for ConfigEnvGuard {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
+            let mut lock_os = self.path.as_os_str().to_os_string();
+            lock_os.push(".lock");
+            let _ = fs::remove_file(PathBuf::from(lock_os));
             // SAFETY: serialized by `test_env_lock()` across all env-mutating tests in the crate.
             unsafe {
                 match &self.prev {
@@ -2255,5 +2314,58 @@ exit_when_game_closes = false
         assert!(AppConfig::persist_guide_stage("The Wall", Some(0)).is_err());
         assert!(AppConfig::persist_preset("The Wall", "dps").is_err());
         assert_eq!(fs::read_to_string(&tmp).unwrap(), bad);
+
+        // 8. persist_guide_stage & persist_preset keep `default_profile` and `"*"` wildcard in sync!
+        let mut wildcard_cfg = AppConfig::default();
+        wildcard_cfg.profiles.push(BuildProfile {
+            build_match: "*".to_string(),
+            preset: "balanced".to_string(),
+            guide_stage: None,
+            ..Default::default()
+        });
+        wildcard_cfg.save().unwrap();
+        assert!(AppConfig::persist_guide_stage("AnyBuild", Some(3)).unwrap());
+        assert!(AppConfig::persist_preset("AnyBuild", "tank").unwrap());
+        let (rw, _) = AppConfig::try_load().unwrap();
+        assert_eq!(rw.default_profile.guide_stage, Some(3));
+        assert_eq!(rw.profiles[0].guide_stage, Some(3));
+        assert_eq!(rw.default_profile.preset, "tank");
+        assert_eq!(rw.profiles[0].preset, "tank");
+    }
+
+    #[test]
+    fn resolve_client_log_does_not_hijack_to_steam_when_explicit_path_missing() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _lock = test_env_lock();
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = env::temp_dir().join(format!(
+            "poe2_overlay_client_log_no_hijack_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _guard = TempDirGuard(root.clone());
+        let steam_log =
+            root.join(".local/share/Steam/steamapps/common/Path of Exile 2/logs/Client.txt");
+        fs::create_dir_all(steam_log.parent().unwrap()).unwrap();
+        fs::write(&steam_log, "steam\n").unwrap();
+        let _g_home = EnvVarGuard::set("HOME", &root);
+
+        let mut cfg = AppConfig::default();
+        // Without explicit path, Steam auto-discovery finds steam_log.
+        assert_eq!(cfg.resolve_client_log(), Some(steam_log.clone()));
+
+        // With explicit non-existent path, MUST return None (no Steam hijack!).
+        cfg.sync.client_log_path = Some(root.join("missing/Client.txt").to_string_lossy().into());
+        assert_eq!(cfg.resolve_client_log(), None);
+
+        // With explicit directory (not a file), MUST return None.
+        cfg.sync.client_log_path = Some(root.to_string_lossy().into());
+        assert_eq!(cfg.resolve_client_log(), None);
     }
 }

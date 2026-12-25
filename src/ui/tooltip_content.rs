@@ -19,6 +19,8 @@ use crate::types::{
     WaystoneModRisk, WaystoneReport,
 };
 use crate::ui::format::{fmt_inf, fmt_num, fmt_pct, format_age_hours, format_price_ex, res_cap};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Structured section inside an EU5-style tooltip card (e.g. `In Practice`, `How It Scales`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,7 +436,7 @@ const GLOSSARY: &[GlossaryEntry] = &[
         category: "defense",
         summary: "Chance for your shield to completely negate an incoming hit so you take zero damage.",
         in_practice: "In PoE 2, passive Block works against both attacks and spells (except unblockable red-flash slams). Blocking a big hit still fills your [[heavy_stun]] bar, so keep your [[stun_threshold]] healthy.",
-        note: Some("Going from 50% to 75% Block cuts the hits that reach you in half — each point gets more valuable near the cap."),
+        note: Some("Default Block Chance is capped at 50% in PoE 2 (can be raised with '+% to Maximum Block Chance') — each point gets more valuable near the cap."),
         wiki: Some("https://www.poe2wiki.net/wiki/Block"),
     },
     GlossaryEntry {
@@ -660,7 +662,7 @@ const GLOSSARY: &[GlossaryEntry] = &[
         label: "Accuracy Rating",
         category: "offense",
         summary: "Raises Attack [[hit_chance]] and helps confirm Critical Hits (which check Accuracy twice).",
-        in_practice: "Every point of [[dexterity]] gives +5 Accuracy. Flat Accuracy on Gloves, Rings, Helmet, or Weapon fixes sub-95% Hit Chance fast.",
+        in_practice: "Every point of [[dexterity]] gives +6 Accuracy Rating. Flat Accuracy on Gloves, Rings, Helmet, or Weapon fixes sub-95% Hit Chance fast.",
         note: None,
         wiki: Some("https://www.poe2wiki.net/wiki/Accuracy"),
     },
@@ -886,7 +888,7 @@ const GLOSSARY: &[GlossaryEntry] = &[
         key: "dexterity",
         label: "Dexterity (DEX)",
         category: "stat",
-        summary: "Green attribute: grants **+5 Accuracy Rating** per point and meets requirements for Evasion gear, bows/spears, and green gems.",
+        summary: "Green attribute: grants **+6 Accuracy Rating** per point and meets requirements for Evasion gear, bows/spears, and green gems.",
         in_practice: "Keeps Attack [[hit_chance]] high and satisfies high-level Dexterity gem requirements.",
         note: None,
         wiki: Some("https://www.poe2wiki.net/wiki/Dexterity"),
@@ -1426,7 +1428,7 @@ const GLOSSARY: &[GlossaryEntry] = &[
         label: "Desecrated / Abyssal Bone Mods",
         category: "mechanic",
         summary: "Abyssal Bones add a hidden Desecrated modifier that you unveil at the Well of Souls into one of 3 distinct modifier choices (max 1 per item).",
-        in_practice: "Bone tiers set the mod-level window: **Gnawed** caps at iLv 64 or below, **Preserved** has no mod-level floor, and **Ancient** sets a minimum modifier level of 40. Unveiling draws 3 distinct modifier groups from normal + Abyssal pools unless Omen of the Abyssal Lord forces Abyssal-only mods. Once revealed, only Omen of Light + Orb of Annulment can remove a Desecrated mod.",
+        in_practice: "Bone tiers set the mod-level window: **Gnawed** caps at iLv 64 or below, **Preserved** has no mod-level floor, and **Ancient** sets a minimum modifier level of 40. Unveiling draws 3 distinct modifier groups from normal + Abyssal pools unless Omen of the Abyssal Lord forces Abyssal-only mods. Once revealed, a Desecrated mod can still be removed by Chaos Orbs, [[whittling|Omen of Whittling]], Orbs of Annulment, or Perfect/Corrupted Essences — while Omen of Light + Orb of Annulment guarantees removing ONLY the Desecrated mod.",
         note: Some("Leave a Desecrated mod unrevealed to boost [[fracturing_orb]] odds to 33.3%, but reveal it BEFORE using [[whittling]] so the in-game highlight stays accurate."),
         wiki: Some("https://www.poe2wiki.net/wiki/Desecrated_modifier"),
     },
@@ -1681,100 +1683,231 @@ const GLOSSARY: &[GlossaryEntry] = &[
     },
 ];
 
+const GLOSSARY_ALIASES: &[(&str, &str)] = &[
+    ("ar", "armour"),
+    ("armor", "armour"),
+    ("ev", "evasion"),
+    ("evade", "evasion"),
+    ("evade_chance", "evasion"),
+    ("es", "energy_shield"),
+    ("effective_hp", "ehp"),
+    ("total_ehp", "ehp"),
+    ("worst_max_hit", "max_hit"),
+    ("res", "resistances"),
+    ("resist", "resistances"),
+    ("resists", "resistances"),
+    ("elemental_resistances", "resistances"),
+    ("fire_res", "resistances"),
+    ("cold_res", "resistances"),
+    ("light_res", "resistances"),
+    ("lightning_res", "resistances"),
+    ("res_cap", "resistance_cap"),
+    ("cap", "resistance_cap"),
+    ("chaos_res", "chaos_resistance"),
+    ("ci", "chaos_inoculation"),
+    ("max_life", "life"),
+    ("hp", "life"),
+    ("ms", "move_speed"),
+    ("movement_speed", "move_speed"),
+    ("iir", "item_rarity"),
+    ("rarity", "item_rarity"),
+    ("ilvl", "item_level"),
+    ("ilv", "item_level"),
+    ("q20", "quality"),
+    ("runes", "sockets_runes"),
+    ("sockets", "sockets_runes"),
+    ("tier", "mod_tier"),
+    ("pre", "prefix"),
+    ("suf", "suffix"),
+    ("crit", "crit_chance"),
+    ("crit_multi", "crit_damage"),
+    ("crit_bonus", "crit_damage"),
+    ("speed", "attack_cast_speed"),
+    ("aps", "attack_cast_speed"),
+    ("cast_speed", "attack_cast_speed"),
+    ("attack_speed", "attack_cast_speed"),
+    ("sell", "sell_callout"),
+    ("sell_threshold", "sell_callout"),
+    ("instant", "instant_buyout"),
+    ("fixer", "price_fixer"),
+    ("price_fixers", "price_fixer"),
+    ("q25", "quick_sell"),
+    ("q50", "fair_value"),
+    ("q75", "patient_price"),
+    ("q25_q75", "price_spread"),
+    ("vs", "baseline_vs"),
+    ("stun", "stun_threshold"),
+    ("ailment", "ailment_threshold"),
+    ("chill", "freeze"),
+    ("local", "local_vs_global"),
+    ("global", "local_vs_global"),
+    ("more", "increased_vs_more"),
+    ("increased", "increased_vs_more"),
+    ("str", "strength"),
+    ("dex", "dexterity"),
+    ("int", "intelligence"),
+    ("whittle", "whittling"),
+    ("omen_of_whittling", "whittling"),
+    ("fracture", "fracturing_orb"),
+    ("fractured", "fracturing_orb"),
+    ("desecrated", "desecrated_mods"),
+    ("abyssal_bone", "desecrated_mods"),
+    ("abyssal_bones", "desecrated_mods"),
+    ("echoes", "abyssal_echoes"),
+    ("omen_of_abyssal_echoes", "abyssal_echoes"),
+    ("bloodforged", "bloodmarked"),
+    ("bloodvial", "bloodmarked"),
+    ("bloodvials", "bloodmarked"),
+    ("crystallization", "crystallisation"),
+    ("sinistral_crystallisation", "crystallisation"),
+    ("dextral_crystallisation", "crystallisation"),
+    ("sanctify", "sanctification"),
+    ("omen_of_sanctification", "sanctification"),
+    ("ilvl_cutoff", "ilvl_breakpoints"),
+    ("ilvl_cutoffs", "ilvl_breakpoints"),
+    ("drop_tier", "drop_tier_vs_mod_tier"),
+    ("reforging_bench", "reforge_3to1"),
+    ("3_to_1", "reforge_3to1"),
+    ("3to1", "reforge_3to1"),
+    ("anoint", "amulet_anoint"),
+    ("instill", "amulet_anoint"),
+    ("instilling", "amulet_anoint"),
+    ("base_caps", "craft_base_caps"),
+    ("affix_caps", "craft_base_caps"),
+    ("ange", "ange_safe_floor"),
+    ("safe_floor", "ange_safe_floor"),
+    ("ange_floor", "ange_safe_floor"),
+    ("sleeper", "meta_sleeper"),
+    ("sleeper_mod", "meta_sleeper"),
+    ("breakage", "build_breakage"),
+    ("equip_breakage", "build_breakage"),
+    ("weighted_sum", "weighted_sum_trade"),
+    ("weighted_trade", "weighted_sum_trade"),
+    ("es_stun", "ci_stun_freeze"),
+    ("ci_stun", "ci_stun_freeze"),
+    ("freeze_threshold", "ci_stun_freeze"),
+    ("weight_provenance", "craft_weights_provenance"),
+    ("craft_provenance", "craft_weights_provenance"),
+    ("provenance", "craft_weights_provenance"),
+    ("wallet", "craft_wallet"),
+    ("crafting_wallet", "craft_wallet"),
+    ("regex", "stash_regex"),
+    ("maps_regex", "stash_regex"),
+    ("vendor_regex", "stash_regex"),
+    ("session_tracker", "map_session"),
+    ("div_per_hour", "map_session"),
+    ("maps_session", "map_session"),
+    ("tablet", "precursor_tablet"),
+    ("tablets", "precursor_tablet"),
+    ("precursor_tablets", "precursor_tablet"),
+    ("relic", "sekhema_relic"),
+    ("relics", "sekhema_relic"),
+    ("sekhema_relics", "sekhema_relic"),
+    ("mdp_plan", "craft_mdp_plan"),
+    ("craft_plan", "craft_mdp_plan"),
+    ("craft_solver", "craft_mdp_plan"),
+    ("budget_dp", "budget_survival_dp"),
+    ("budget_survival", "budget_survival_dp"),
+    ("max_budget", "budget_survival_dp"),
+    ("monte_carlo", "mc_percentiles"),
+    ("mc_bar", "mc_percentiles"),
+    ("cost_distribution", "mc_percentiles"),
+    ("virtual_bench", "virtual_craft_bench"),
+    ("craft_sandbox", "virtual_craft_bench"),
+    ("craft_sim", "virtual_craft_bench"),
+    ("craft_vs_buy", "craft_vs_buy_trade"),
+    ("buy_similar", "craft_vs_buy_trade"),
+];
+
+struct GlossaryIndex {
+    /// Canonical lowercase key & normalized aliases -> index in `GLOSSARY`.
+    by_key: HashMap<&'static str, usize>,
+    /// Lowercase `GlossaryEntry::label` -> index in `GLOSSARY`.
+    by_label_lower: HashMap<Box<str>, usize>,
+}
+
+fn glossary_index() -> &'static GlossaryIndex {
+    static IDX: OnceLock<GlossaryIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let mut by_key = HashMap::with_capacity(GLOSSARY.len() + GLOSSARY_ALIASES.len() + 16);
+        let mut by_label_lower = HashMap::with_capacity(GLOSSARY.len() + 16);
+        for (i, e) in GLOSSARY.iter().enumerate() {
+            by_key.insert(e.key, i);
+            by_label_lower
+                .entry(e.label.to_ascii_lowercase().into_boxed_str())
+                .or_insert(i);
+        }
+        for &(alias, canonical) in GLOSSARY_ALIASES {
+            if let Some(&i) = by_key.get(canonical) {
+                by_key.entry(alias).or_insert(i);
+            }
+        }
+        GlossaryIndex {
+            by_key,
+            by_label_lower,
+        }
+    })
+}
+
+/// O(1) glossary lookup with zero heap allocations on canonical keys, aliases, and <=96-byte
+/// normalized keys/labels via stack-buffer normalization.
+fn lookup_glossary_index(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let idx = glossary_index();
+    // Ultra-fast path: already-canonical snake_case key or lowercase alias (1 hash probe, 0 alloc).
+    if let Some(&i) = idx.by_key.get(trimmed) {
+        return Some(i);
+    }
+    // Stack-buffer fast path (zero heap allocation for <=96 bytes).
+    // `u8::to_ascii_lowercase` and replacing ASCII `' '` / `'-'` with `'_'` preserve UTF-8 validity.
+    const STACK_CAP: usize = 96;
+    if trimmed.len() <= STACK_CAP {
+        let mut norm_buf = [0u8; STACK_CAP];
+        let mut lbl_buf = [0u8; STACK_CAP];
+        for (i, &b) in trimmed.as_bytes().iter().enumerate() {
+            let low = b.to_ascii_lowercase();
+            lbl_buf[i] = low;
+            norm_buf[i] = if low == b' ' || low == b'-' { b'_' } else { low };
+        }
+        // SAFETY: `trimmed` is valid UTF-8 and we only transformed ASCII bytes (< 0x80) to ASCII.
+        let norm_s = unsafe { std::str::from_utf8_unchecked(&norm_buf[..trimmed.len()]) };
+        if norm_s == "other" {
+            return None;
+        }
+        if let Some(&i) = idx.by_key.get(norm_s) {
+            return Some(i);
+        }
+        // SAFETY: `trimmed` is valid UTF-8 and `to_ascii_lowercase` only modifies ASCII A-Z.
+        let lbl_s = unsafe { std::str::from_utf8_unchecked(&lbl_buf[..trimmed.len()]) };
+        return idx.by_label_lower.get(lbl_s).copied();
+    }
+
+    let lbl_low = trimmed.to_ascii_lowercase();
+    let norm = lbl_low.replace([' ', '-'], "_");
+    if norm == "other" {
+        return None;
+    }
+    if let Some(&i) = idx.by_key.get(norm.as_str()) {
+        return Some(i);
+    }
+    idx.by_label_lower.get(lbl_low.as_str()).copied()
+}
+
 /// Resolves a glossary key (including common aliases) to its canonical static key.
 pub(crate) fn canonical_glossary_key(raw: &str) -> Option<&'static str> {
-    let norm = raw.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-    let mapped = match norm.as_str() {
-        "ar" | "armor" => "armour",
-        "ev" | "evade" | "evade_chance" => "evasion",
-        "es" => "energy_shield",
-        "ehp" | "effective_hp" | "total_ehp" => "ehp",
-        "max_hit" | "worst_max_hit" => "max_hit",
-        "res" | "resist" | "resists" | "elemental_resistances" | "fire_res" | "cold_res"
-        | "light_res" | "lightning_res" => "resistances",
-        "res_cap" | "cap" => "resistance_cap",
-        "chaos_res" => "chaos_resistance",
-        "ci" => "chaos_inoculation",
-        "max_life" | "hp" => "life",
-        "ms" | "movement_speed" => "move_speed",
-        "iir" | "rarity" => "item_rarity",
-        "ilvl" | "ilv" => "item_level",
-        "q20" => "quality",
-        "runes" | "sockets" => "sockets_runes",
-        "tier" => "mod_tier",
-        "pre" => "prefix",
-        "suf" => "suffix",
-        "crit" => "crit_chance",
-        "crit_multi" | "crit_bonus" => "crit_damage",
-        "speed" | "aps" | "cast_speed" | "attack_speed" => "attack_cast_speed",
-        "sell" | "sell_threshold" => "sell_callout",
-        "instant" => "instant_buyout",
-        "fixer" | "price_fixers" => "price_fixer",
-        "q25" => "quick_sell",
-        "q50" => "fair_value",
-        "q75" => "patient_price",
-        "q25_q75" => "price_spread",
-        "vs" => "baseline_vs",
-        "stun" => "stun_threshold",
-        "ailment" => "ailment_threshold",
-        "chill" => "freeze",
-        "local" | "global" => "local_vs_global",
-        "more" | "increased" => "increased_vs_more",
-        "str" => "strength",
-        "dex" => "dexterity",
-        "int" => "intelligence",
-        "whittle" | "omen_of_whittling" => "whittling",
-        "fracture" | "fractured" => "fracturing_orb",
-        "desecrated" | "abyssal_bone" | "abyssal_bones" => "desecrated_mods",
-        "echoes" | "omen_of_abyssal_echoes" => "abyssal_echoes",
-        "bloodforged" | "bloodvial" | "bloodvials" => "bloodmarked",
-        "crystallization" | "sinistral_crystallisation" | "dextral_crystallisation" => {
-            "crystallisation"
-        }
-        "sanctify" | "omen_of_sanctification" => "sanctification",
-        "ilvl_cutoff" | "ilvl_cutoffs" => "ilvl_breakpoints",
-        "drop_tier" => "drop_tier_vs_mod_tier",
-        "reforging_bench" | "3_to_1" | "3to1" => "reforge_3to1",
-        "anoint" | "instill" | "instilling" => "amulet_anoint",
-        "base_caps" | "affix_caps" => "craft_base_caps",
-        "ange" | "safe_floor" | "ange_floor" => "ange_safe_floor",
-        "sleeper" | "sleeper_mod" => "meta_sleeper",
-        "breakage" | "equip_breakage" => "build_breakage",
-        "weighted_sum" | "weighted_trade" => "weighted_sum_trade",
-        "es_stun" | "ci_stun" | "freeze_threshold" => "ci_stun_freeze",
-        "weight_provenance" | "craft_provenance" | "provenance" => "craft_weights_provenance",
-        "wallet" | "crafting_wallet" => "craft_wallet",
-        "regex" | "maps_regex" | "vendor_regex" => "stash_regex",
-        "session_tracker" | "div_per_hour" | "maps_session" => "map_session",
-        "tablet" | "tablets" | "precursor_tablets" => "precursor_tablet",
-        "relic" | "relics" | "sekhema_relics" => "sekhema_relic",
-        "mdp_plan" | "craft_plan" | "craft_solver" => "craft_mdp_plan",
-        "budget_dp" | "budget_survival" | "max_budget" => "budget_survival_dp",
-        "monte_carlo" | "mc_bar" | "cost_distribution" => "mc_percentiles",
-        "virtual_bench" | "craft_sandbox" | "craft_sim" => "virtual_craft_bench",
-        "craft_vs_buy" | "buy_similar" => "craft_vs_buy_trade",
-        "other" => return None,
-        s => s,
-    };
-    let trimmed = raw.trim();
-    GLOSSARY
-        .iter()
-        .find(|e| e.key == mapped || e.label.eq_ignore_ascii_case(trimmed))
-        .map(|e| e.key)
+    lookup_glossary_index(raw).map(|i| GLOSSARY[i].key)
 }
 
 pub(crate) fn glossary_short_label(key: &str) -> &'static str {
-    let canon = canonical_glossary_key(key).unwrap_or(key);
-    GLOSSARY
-        .iter()
-        .find(|e| e.key == canon)
-        .map_or("Concept", |e| e.label)
+    lookup_glossary_index(key).map_or("Concept", |i| GLOSSARY[i].label)
 }
 
 /// Builds a full EU5 `RichTooltip` for any glossary keyword (used for nested drill-down).
 pub(crate) fn glossary_tooltip(key: &str) -> Option<RichTooltip> {
-    let canon = canonical_glossary_key(key)?;
-    let e = GLOSSARY.iter().find(|g| g.key == canon)?;
+    let e = &GLOSSARY[lookup_glossary_index(key)?];
     let mut tip = RichTooltip::new(e.label, e.category, e.summary)
         .badge("PoE 2 Concept")
         .section("In Practice", e.in_practice);
@@ -2032,7 +2165,7 @@ pub(crate) fn explain_modifier_line(
         (
             "Block Chance",
             "Raises your [[block|Block Chance]] so your shield completely negates incoming attacks and spells.".into(),
-            "Each extra point gets stronger near the cap (50% → 75% cuts hits taken in half). Keep [[stun_threshold]] up so big blocked hits don't [[heavy_stun]] you.".into(),
+            "Default Block Chance is capped at 50% in PoE 2 (going from 25% → 50% cuts unblocked hits by a third, and '+% to Maximum Block Chance' raises the cap further). Keep [[stun_threshold]] up so big blocked hits don't [[heavy_stun]] you.".into(),
             None,
             Some("https://www.poe2wiki.net/wiki/Block"),
             vec!["block", "heavy_stun", "stun_threshold", "ehp"],
@@ -2277,7 +2410,7 @@ pub(crate) fn explain_modifier_line(
     {
         (
             "Attribute Bonus",
-            "Helps meet gear/gem requirements AND gives free base stats: STR = +2 [[life]], DEX = +5 [[accuracy]], INT = +2 [[mana]].".into(),
+            "Helps meet gear/gem requirements AND gives free base stats: STR = +2 [[life]], DEX = +6 [[accuracy]], INT = +2 [[mana]].".into(),
             "Frees up attribute travel nodes on your passive tree and scales attribute-stacking builds ([[attributes]]).".into(),
             None,
             Some("https://www.poe2wiki.net/wiki/Attribute"),
@@ -4549,7 +4682,7 @@ pub(crate) fn explain_craft_move_goal(is_profit: bool) -> RichTooltip {
         RichTooltip::new(
             "For Profit (Resale Value − Orb Cost)",
             "pricing",
-            "Ranks legal next moves by expected **market profit** (`Expected Post-Craft Price − Current Price − Orb Cost`) using the offline v3 pricing model and live Alva currency rates.",
+            "Ranks legal next moves by expected **market profit** (Expected Post-Craft Price − Current Price − Orb Cost) using the offline v3 pricing model and live Alva currency rates.",
         )
         .badge("Market EV")
         .section(
@@ -4586,7 +4719,7 @@ pub(crate) fn explain_craft_worth_banner(
         tip = tip
             .section(
                 "When Is Crafting Profitable?",
-                "A move is marked **+EV** only when expected resale value gain exceeds the orb cost PLUS a noise buffer (`max(15% of current item value, 0.40 Ex, 25% of orb cost)`). Otherwise it is shown as **Thin Margin** or **Negative EV**.",
+                "A move is marked **+EV** only when expected resale value gain exceeds the orb cost PLUS a noise buffer (the largest of 15% of current item value, 0.40 Ex, or 25% of orb cost). Otherwise it is shown as **Thin Margin** or **Negative EV**.",
             )
             .keywords(&["craft_goal_profit", "craft_goal_build", "craft_wallet"]);
     } else {
@@ -4622,7 +4755,7 @@ pub(crate) fn explain_profit_craft_move(
     let prob_pct = (profit_prob.clamp(0.0, 1.0) * 100.0).round() as u32;
 
     let headline = format!(
-        "Expected net profit: **{sign}{}** (`{}%` chance this single click beats its currency cost).",
+        "Expected net profit: **{sign}{}** (**{}%** chance this single click beats its currency cost).",
         fmt_ex_plain(net_ex.abs()),
         prob_pct,
     );
@@ -4717,6 +4850,7 @@ pub(crate) fn explain_fracture_odds(
     tip
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn explain_mod_risk_row(
     mod_line: &str,
     dps_pct: f64,
@@ -4726,11 +4860,35 @@ pub(crate) fn explain_mod_risk_row(
     is_whittle_target: bool,
     is_fractured: bool,
 ) -> RichTooltip {
+    explain_mod_risk_row_with_status(
+        mod_line,
+        dps_pct,
+        ehp_pct,
+        max_hit,
+        res_uncapped,
+        is_whittle_target,
+        is_fractured,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn explain_mod_risk_row_with_status(
+    mod_line: &str,
+    dps_pct: f64,
+    ehp_pct: f64,
+    max_hit: f64,
+    res_uncapped: &[String],
+    is_whittle_target: bool,
+    is_fractured: bool,
+    has_pob_delta: bool,
+) -> RichTooltip {
     let dps = if dps_pct.is_finite() { dps_pct } else { 0.0 };
     let ehp = if ehp_pct.is_finite() { ehp_pct } else { 0.0 };
     let mh = if max_hit.is_finite() { max_hit } else { 0.0 };
-    let high_loss = !res_uncapped.is_empty() || dps <= -8.0 || ehp <= -8.0 || mh <= -500.0;
-    let med_loss = dps <= -2.0 || ehp <= -2.0 || mh <= -150.0;
+    let high_loss = has_pob_delta
+        && (!res_uncapped.is_empty() || dps <= -8.0 || ehp <= -8.0 || mh <= -500.0);
+    let med_loss = has_pob_delta && (dps <= -2.0 || ehp <= -2.0 || mh <= -150.0);
 
     let (title, badge, summary) = if is_fractured {
         (
@@ -4738,6 +4896,20 @@ pub(crate) fn explain_mod_risk_row(
             "LOCKED",
             "This modifier is [[fracturing_orb|Fractured]]: Chaos Orbs, Annulments, Essences, and [[whittling]] cannot delete or reroll it.",
         )
+    } else if !has_pob_delta {
+        if is_whittle_target {
+            (
+                "Whittling Target — Not Evaluated",
+                "UNSIMULATED · WHITTLE TARGET",
+                "[[whittling|Omen of Whittling]] targets this modifier next, but no Path of Building 2 leave-one-mod-out simulation was computed for this line.",
+            )
+        } else {
+            (
+                "Modifier Removal Risk — Not Evaluated",
+                "NOT EVALUATED",
+                "No Path of Building 2 leave-one-mod-out delta was computed for this modifier (for example an unrevealed mod, non-equippable base, or skipped PoB eval).",
+            )
+        }
     } else if is_whittle_target {
         (
             "Whittling Target — Removal Impact",
@@ -4764,26 +4936,39 @@ pub(crate) fn explain_mod_risk_row(
         )
     };
 
-    let mh_str = if mh >= 0.0 {
-        format!("+{}", fmt_num(mh))
+    let impact = if !has_pob_delta {
+        "Not evaluated in Path of Building 2 — do not assume 0.0% build impact without checking this stat manually.".to_string()
     } else {
-        format!("-{}", fmt_num(mh.abs()))
+        let mh_str = if mh >= 0.0 {
+            format!("+{}", fmt_num(mh))
+        } else {
+            format!("-{}", fmt_num(mh.abs()))
+        };
+        let mut s = format!(
+            "DPS: {}  ·  [[ehp|EHP]]: {}  ·  [[max_hit|Worst Max Hit]]: {mh_str}",
+            fmt_pct(dps),
+            fmt_pct(ehp)
+        );
+        if !res_uncapped.is_empty() {
+            s.push_str(&format!(
+                "\nBreaks 75% [[resistance_cap]]: **{}**",
+                res_uncapped.join(", ")
+            ));
+        }
+        s
     };
-    let mut impact = format!(
-        "DPS: {}  ·  [[ehp|EHP]]: {}  ·  [[max_hit|Worst Max Hit]]: {mh_str}",
-        fmt_pct(dps),
-        fmt_pct(ehp)
-    );
-    if !res_uncapped.is_empty() {
-        impact.push_str(&format!(
-            "\nBreaks 75% [[resistance_cap]]: **{}**",
-            res_uncapped.join(", ")
-        ));
-    }
 
     let note = if is_fractured {
         "Safe to craft around — only a Vaal Orb or [[sanctification|Omen of Sanctification]] can lock or alter its roll."
             .to_string()
+    } else if !has_pob_delta {
+        if is_whittle_target {
+            "Removal impact is unsimulated — double-check whether your build relies on this line before spending an [[whittling|Omen of Whittling]]."
+                .to_string()
+        } else {
+            "Removal impact is not evaluated — verify this line manually or run a Virtual Bench PoB Diff before risking an Annul, Chaos, or Perfect Essence."
+                .to_string()
+        }
     } else if is_whittle_target && high_loss {
         "WARNING: [[whittling|Omen of Whittling]] hits THIS line next, and losing it hurts your build badly. Add Sinistral/Dextral Erasure or skip whittling."
             .to_string()
@@ -7982,6 +8167,42 @@ mod tests {
             ("orb", explain_virtual_bench_orb("Exalted Orb", 1.0, "Adds 1 random affix to a Rare.", 100.0)),
             ("omen", explain_virtual_bench_omen("Whittling", true, "Removes lowest required mod iLvl on Chaos.")),
             ("tracker", explain_compact_plan_tracker("Step 1/3: Greater Exalt (6 Ex) -> 32%", Some("Hit! +112 Life"))),
+            ("goal_build", explain_craft_move_goal(false)),
+            ("goal_profit", explain_craft_move_goal(true)),
+            (
+                "worth_build",
+                explain_craft_worth_banner("Worth Crafting", "iLv 82 base with T1 Life.", "Worth Crafting", false),
+            ),
+            (
+                "worth_profit",
+                explain_craft_worth_banner("Market-Profit Crafting Verdict", "Positive EV on Greater Exalt.", "+EV Craft", true),
+            ),
+            (
+                "profit_move",
+                explain_profit_craft_move(
+                    "Greater Exalt",
+                    45.0,
+                    35.0,
+                    60.0,
+                    62.0,
+                    5.0,
+                    12.0,
+                    0.58,
+                    110.0,
+                    "+EV Craft",
+                    true,
+                    "High chance to hit Life or Resistance tiers.",
+                    "Safe — fills open slot without removing existing mods.",
+                ),
+            ),
+            (
+                "mod_risk_unsim",
+                explain_mod_risk_row_with_status("+80 to maximum Life", 0.0, 0.0, 0.0, &[], false, false, false),
+            ),
+            (
+                "mod_risk_unsim_whittle",
+                explain_mod_risk_row_with_status("+12% Light Radius", 0.0, 0.0, 0.0, &[], true, false, false),
+            ),
         ];
         for (lbl, tip) in cases {
             assert_clean_tooltip(lbl, &tip);
@@ -7991,5 +8212,70 @@ mod tests {
                 "{lbl}: must not contain false Press Esc claim"
             );
         }
+
+        // R14-05: Unsimulated Mod Risk Ladder rows must never claim SAFE TO LOSE / 0.0%
+        let unsim = explain_mod_risk_row_with_status(
+            "+80 to maximum Life",
+            0.0,
+            0.0,
+            0.0,
+            &[],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(unsim.badge.as_deref(), Some("NOT EVALUATED"));
+        assert!(!unsim.summary.contains("SAFE TO LOSE"));
+        let unsim_wh = explain_mod_risk_row_with_status(
+            "+12% Light Radius",
+            0.0,
+            0.0,
+            0.0,
+            &[],
+            true,
+            false,
+            false,
+        );
+        assert_eq!(unsim_wh.badge.as_deref(), Some("UNSIMULATED · WHITTLE TARGET"));
+
+        // R14-16 & R14-17: Verified PoE 2 0.3+/1.0 tooltip accuracy
+        let desec = glossary_tooltip("desecrated_mods").expect("desecrated_mods");
+        assert!(desec.sections[0].body.contains("Chaos Orbs"));
+        assert!(desec.sections[0].body.contains("guarantees removing ONLY the Desecrated mod"));
+
+        let blk = glossary_tooltip("block").expect("block");
+        assert!(blk.note.as_deref().unwrap_or("").contains("50%"));
+        assert!(!blk.note.as_deref().unwrap_or("").contains("75%"));
+
+        let dex = glossary_tooltip("dexterity").expect("dexterity");
+        assert!(dex.summary.contains("+6 Accuracy Rating"));
+        let acc = glossary_tooltip("accuracy").expect("accuracy");
+        assert!(acc.sections[0].body.contains("+6 Accuracy Rating"));
+        let attr_mod = explain_modifier_line("+35 to Dexterity", Some("SUF"), Some(1), None, None, None);
+        assert!(attr_mod.summary.contains("DEX = +6"));
+
+        // P05-09: O(1) glossary index resolves every canonical key, label, and alias cleanly
+        for e in GLOSSARY {
+            assert_eq!(canonical_glossary_key(e.key), Some(e.key));
+            assert_eq!(canonical_glossary_key(&e.key.to_ascii_uppercase()), Some(e.key));
+            assert_eq!(canonical_glossary_key(e.label), Some(e.key));
+            assert_eq!(glossary_short_label(e.key), e.label);
+        }
+        for &(alias, canonical) in GLOSSARY_ALIASES {
+            assert_eq!(
+                canonical_glossary_key(alias),
+                Some(canonical),
+                "alias '{alias}' failed"
+            );
+            assert_eq!(
+                canonical_glossary_key(&alias.replace('_', "-").to_ascii_uppercase()),
+                Some(canonical),
+                "normalized alias '{alias}' failed"
+            );
+        }
+        assert_eq!(canonical_glossary_key("other"), None);
+        assert_eq!(canonical_glossary_key("OTHER"), None);
+        assert_eq!(canonical_glossary_key("   "), None);
+        assert_eq!(canonical_glossary_key("definitely_unknown_key"), None);
     }
 }

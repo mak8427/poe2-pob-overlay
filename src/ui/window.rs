@@ -9,8 +9,11 @@ use crate::ui::craft_tab::{
 use crate::ui::format::{DEEP_TAB_MAX_H, rule};
 use crate::ui::scaling::{
     self, MonitorMetrics, effective_scale, resolved_window_top_left, scale_px, scaled_card_width,
+    user_scale_bounds,
 };
-use crate::ui::theme::{build_css_scaled, is_poe2_theme};
+use crate::ui::theme::{
+    base_css_cache_key, build_unscaled_base_css, is_poe2_theme, scale_cached_base_css,
+};
 use crate::ui::tooltip::TooltipManager;
 use gtk4::gdk;
 use gtk4::glib;
@@ -380,7 +383,6 @@ impl OverlayUi {
             let mut cs = st.craft_state.borrow_mut();
             if cs.expanded {
                 cs.expanded = false;
-                cs.economy = None;
                 true
             } else {
                 false
@@ -414,7 +416,6 @@ impl OverlayUi {
                 let mut cs = st.craft_state.borrow_mut();
                 if cs.expanded {
                     cs.expanded = false;
-                    cs.economy = None;
                     true
                 } else {
                     false
@@ -502,6 +503,9 @@ impl OverlayUi {
             if let Some(id) = st.focus_hide_timer.take() {
                 id.remove();
             }
+            if let Some(id) = st.scale_rerender_timer.take() {
+                id.remove();
+            }
             st.hovered = false;
             st.dragging = false;
             st.resizing = false;
@@ -534,9 +538,10 @@ impl OverlayUi {
 
     /// Re-evaluates monitor resolution, applies CSS/icon/layout scaling, and updates the
     /// tooltip manager + scale badge without holding `RefCell` borrows across GTK mutations.
-    fn apply_scale_and_layout(&self, rerender: bool) {
+    fn apply_scale_and_layout(&self, rerender: bool, defer_rerender: bool) {
         struct ScaleSnapshot {
             css_provider: CssProvider,
+            base_css: Rc<String>,
             win: ApplicationWindow,
             card: GtkBox,
             cfg: UiConfig,
@@ -578,8 +583,14 @@ impl OverlayUi {
             let layout_scale_changed = mon != st.mon_metrics
                 || (eff - st.eff_scale).abs() >= 0.01
                 || corner_theme_changed;
+            let new_base_key = base_css_cache_key(&st.ui_cfg);
+            let base_changed = new_base_key != st.base_css_key;
+            if base_changed {
+                st.base_css_key = new_base_key;
+                st.cached_base_css = Rc::new(build_unscaled_base_css(&st.ui_cfg));
+            }
             let new_css_key = css_cache_key(&st.ui_cfg, eff);
-            let css_changed = new_css_key != st.loaded_css_key;
+            let css_changed = base_changed || new_css_key != st.loaded_css_key;
             if css_changed {
                 st.loaded_css_key = new_css_key;
             }
@@ -588,6 +599,7 @@ impl OverlayUi {
             st.eff_scale = eff;
             ScaleSnapshot {
                 css_provider: st.css_provider.clone(),
+                base_css: Rc::clone(&st.cached_base_css),
                 win: st.win.clone(),
                 card: st.card.clone(),
                 cfg: st.ui_cfg.clone(),
@@ -624,7 +636,7 @@ impl OverlayUi {
         let eff_scale = snap.eff_scale;
         if snap.css_changed {
             snap.css_provider
-                .load_from_data(&build_css_scaled(&snap.cfg, eff_scale));
+                .load_from_data(&scale_cached_base_css(&snap.base_css, eff_scale));
         }
         snap.badge
             .set_label(&format!("{}%", (eff_scale * 100.0).round() as i32));
@@ -682,7 +694,7 @@ impl OverlayUi {
             snap.craft_expanded,
         );
         snap.tips.update_context(&snap.cfg, eff_scale, snap.mon);
-        if rerender || (snap.layout_scale_changed && !snap.resizing) {
+        if !defer_rerender && (rerender || (snap.layout_scale_changed && !snap.resizing)) {
             if snap.maps_open {
                 self.render_maps_drawer_view();
             } else if snap.has_res {
@@ -692,14 +704,74 @@ impl OverlayUi {
     }
 
     pub(super) fn apply_user_scale_live(&self, new_scale: f64, rerender: bool) {
-        let clamped = UiConfig::clamp_scale(new_scale);
         {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return;
             };
+            let (lo, hi) = user_scale_bounds(&st.ui_cfg, st.mon_metrics);
+            let clamped = UiConfig::clamp_scale(new_scale).clamp(lo, hi);
             st.ui_cfg.scale = (clamped * 100.0).round() / 100.0;
+            if rerender && let Some(id) = st.scale_rerender_timer.take() {
+                id.remove();
+            }
         }
-        self.apply_scale_and_layout(rerender);
+        self.apply_scale_and_layout(rerender, !rerender);
+    }
+
+    /// Coalesces rapid `Ctrl+Scroll` zoom detents: applies scaled CSS & window geometry on the
+    /// next main-loop idle pass without tearing down the widget tree per detent, then performs one
+    /// single settle re-render after scrolling pauses (150 ms) and persists config after 400 ms.
+    pub(super) fn apply_ctrl_scroll_zoom(&self, new_scale: f64) {
+        let (final_scale, queue_idle) = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let (lo, hi) = user_scale_bounds(&st.ui_cfg, st.mon_metrics);
+            let clamped = UiConfig::clamp_scale(new_scale).clamp(lo, hi);
+            let rounded = (clamped * 100.0).round() / 100.0;
+            st.ui_cfg.scale = rounded;
+            let need_idle = !st.scale_apply_queued;
+            st.scale_apply_queued = true;
+            if let Some(id) = st.scale_rerender_timer.take() {
+                id.remove();
+            }
+            let ui_r = self.clone();
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(150),
+                move || {
+                    let (visible, maps_open, has_res) = {
+                        let Ok(mut st2) = ui_r.state.try_borrow_mut() else {
+                            return;
+                        };
+                        st2.scale_rerender_timer = None;
+                        (
+                            st2.win.is_visible(),
+                            st2.maps_state.borrow().open,
+                            st2.current_result.is_some(),
+                        )
+                    };
+                    if visible {
+                        if maps_open {
+                            ui_r.render_maps_drawer_view();
+                        } else if has_res {
+                            ui_r.render_selected();
+                        }
+                    }
+                },
+            );
+            st.scale_rerender_timer = Some(id);
+            (rounded, need_idle)
+        };
+        if queue_idle {
+            let ui_i = self.clone();
+            glib::idle_add_local_once(move || {
+                if let Ok(mut st2) = ui_i.state.try_borrow_mut() {
+                    st2.scale_apply_queued = false;
+                }
+                ui_i.apply_scale_and_layout(false, true);
+            });
+        }
+        self.schedule_persist_scale(final_scale);
     }
 
     pub(super) fn schedule_persist_scale(&self, scale: f64) {
@@ -728,7 +800,7 @@ impl OverlayUi {
             mon != st.mon_metrics || (eff - st.eff_scale).abs() >= 0.01
         };
         if changed {
-            self.apply_scale_and_layout(true);
+            self.apply_scale_and_layout(true, false);
         }
     }
 
@@ -938,6 +1010,9 @@ impl OverlayUi {
             if let Some(id) = st.scale_persist_timer.take() {
                 id.remove();
             }
+            if let Some(id) = st.scale_rerender_timer.take() {
+                id.remove();
+            }
             st.auto_hide_ms = cfg.auto_hide_ms.max(4000);
             if st.dragging || st.resizing {
                 // Never overwrite live window geometry mid-drag/resize.
@@ -955,30 +1030,37 @@ impl OverlayUi {
             }
         };
         if should_apply {
-            self.apply_scale_and_layout(should_rerender);
+            self.apply_scale_and_layout(should_rerender, false);
         }
     }
 
     pub(super) fn reset_to_dock(&self) {
-        let (win, tips, tx, anchor) = {
+        let (win, tips, drag_grip, tx, anchor) = {
             let mut st = self.state.borrow_mut();
             st.ui_cfg.pos_x = None;
             st.ui_cfg.pos_y = None;
+            st.dragging = false;
             st.hovered = false;
-            st.status_override = Some((format!("Snapped to {} dock", st.ui_cfg.anchor), false));
+            let msg = format!("Snapped to {} dock", st.ui_cfg.anchor);
+            st.status_override = Some((msg.clone(), false));
+            st.footer_lbl.remove_css_class("err");
+            st.footer_lbl.add_css_class("ok");
+            st.footer_lbl.set_text(&msg);
             (
                 st.win.clone(),
                 st.tips.clone(),
+                st.drag_grip.clone(),
                 st.action_tx.clone(),
                 st.ui_cfg.anchor.clone(),
             )
         };
+        drag_grip.remove_css_class("dragging");
+        tips.set_suppressed(false);
         tips.hide_all();
         if gtk4_layer_shell::is_supported() && win.is_layer_window() {
             win.set_keyboard_mode(KeyboardMode::None);
         }
-        self.apply_scale_and_layout(false);
-        self.render_selected();
+        self.apply_scale_and_layout(false, true);
         let _ = tx.send(UiAction::SetAnchor(anchor));
         self.reset_hide_timer();
     }
@@ -998,7 +1080,7 @@ impl OverlayUi {
         if gtk4_layer_shell::is_supported() && win.is_layer_window() {
             win.set_keyboard_mode(KeyboardMode::None);
         }
-        self.apply_scale_and_layout(false);
+        self.apply_scale_and_layout(false, true);
         let _ = tx.send(UiAction::SetAnchor(new_anchor));
         self.reset_hide_timer();
     }

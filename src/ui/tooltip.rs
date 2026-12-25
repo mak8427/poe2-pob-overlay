@@ -6,14 +6,16 @@
 //! - Depths `1..MAX_DEPTH`: nested glossary tooltips triggered either by hovering gold-underlined
 //!   inline terms (via Pango layout hit-testing) or by hovering/clicking bottom `.eu5-kw-chip`
 //!   chips, cascading outward with automatic screen-edge flipping and monitor clamping.
-//! - Hover-lock progress bar (`.eu5-lock-bar`) fills smoothly over [`LOCK_DURATION_MS`] (25 ms
-//!   ticks), or locks instantaneously on middle-click (button 2) or chip click.
+//! - Hover-lock progress bar (`.eu5-lock-bar`) fills smoothly via `add_tick_callback` over
+//!   [`LOCK_DURATION_MS`] (quantized to ~65 ms steps under software Cairo), or locks
+//!   instantaneously on middle-click (button 2) or chip click.
 //! - Dual backend: Wayland `gtk4-layer-shell` overlay windows when supported, with a clean
 //!   non-autohiding `gtk4::Popover` fallback on X11 / headless displays.
 
 use crate::config::UiConfig;
 use crate::ui::assets;
 use crate::ui::scaling::{MonitorMetrics, resolved_window_top_left, scale_px};
+use crate::ui::theme::is_software_cairo_renderer;
 use crate::ui::tooltip_content::{
     RichTooltip, canonical_glossary_key, glossary_short_label, glossary_tooltip,
     parse_rich_text_filtered,
@@ -68,7 +70,7 @@ pub(crate) const MAX_DEPTH: usize = 4;
 pub(crate) const SHOW_DELAY_MS: u64 = 170;
 /// Crisp hover delay when inspecting a nested keyword inside an open tooltip.
 pub(crate) const NESTED_DELAY_MS: u64 = 120;
-/// Signature EU5 hover-lock fill duration (ticked every [`LOCK_TICK_MS`]).
+/// Signature EU5 hover-lock fill duration (driven via `add_tick_callback`).
 pub(crate) const LOCK_DURATION_MS: u64 = 450;
 /// Grace bridge so moving diagonally from trigger -> tooltip 0 -> tooltip 1 never drops the stack.
 pub(crate) const CLOSE_GRACE_MS: u64 = 240;
@@ -78,7 +80,9 @@ pub(crate) const LOCKED_TRANSIT_GRACE_MS: u64 = 750;
 /// Anti-hijack delay before replacing a locked depth-0 tooltip when brushing a different trigger.
 pub(crate) const LOCKED_REPLACE_DELAY_MS: u64 = 450;
 
-const LOCK_TICK_MS: u64 = 25;
+/// Quantization step under software Cairo (`GSK_RENDERER=cairo`) so lock-bar progress never
+/// triggers 60 Hz CPU rasterization (~7 clean steps across 450 ms).
+const LOCK_CAIRO_STEP_MS: f64 = 65.0;
 const TOOLTIP_GAP_PX: i32 = 6;
 const MONITOR_PAD_PX: i32 = 8;
 const CASCADE_Y_OFFSET_PX: i32 = 14;
@@ -305,6 +309,92 @@ pub(crate) fn clamp_tooltip_width(natural_w: i32, scale: f64, mon: MonitorMetric
     natural_w.clamp(min_w, max_w)
 }
 
+/// Resolves the live top-left `(x, y)` of the HUD window for depth-0 tooltip placement.
+///
+/// Always prefers the shared live `hud_origin` whenever the HUD has been free-dragged
+/// (`cfg.pos_x/pos_y` set, Wayland layer-shell `Top+Left` free positioning before `SetPosition`
+/// updates `TooltipState.cfg`, or `hud_origin` populated away from `(0, 0)`). For bottom-docked
+/// HUDs that have NOT been dragged horizontally away from their docked X edge, recomputes the
+/// vertical origin from live `(host_w, host_h)` so dynamic height changes stay aligned.
+pub(crate) fn resolve_live_hud_origin(
+    cfg: &UiConfig,
+    hud_origin: (i32, i32),
+    host_w: i32,
+    host_h: i32,
+    mon: MonitorMetrics,
+    is_layer_free_positioned: bool,
+) -> (i32, i32) {
+    if is_layer_free_positioned || (cfg.pos_x.is_some() && cfg.pos_y.is_some()) {
+        return hud_origin;
+    }
+    let docked = resolved_window_top_left(cfg, host_w, host_h, mon);
+    let anchor = cfg.anchor.trim();
+    let is_bottom = anchor == "bottom-left" || anchor == "bottom-right";
+    if is_bottom && (hud_origin.0 - docked.0).abs() <= 4 {
+        return docked;
+    }
+    if hud_origin != (0, 0) || docked == (0, 0) {
+        hud_origin
+    } else {
+        docked
+    }
+}
+
+/// Computes lock-bar progress fraction `0.0..=1.0` from elapsed ms: smooth under GPU renderers
+/// and quantized to `LOCK_CAIRO_STEP_MS` (~65 ms) steps under software Cairo.
+pub(crate) fn compute_lock_bar_fraction(elapsed_ms: f64, software_cairo: bool) -> f64 {
+    if !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+        return 0.0;
+    }
+    let dur = LOCK_DURATION_MS as f64;
+    if elapsed_ms >= dur {
+        return 1.0;
+    }
+    if software_cairo {
+        let snapped = (elapsed_ms / LOCK_CAIRO_STEP_MS).floor() * LOCK_CAIRO_STEP_MS;
+        (snapped / dur).clamp(0.0, 1.0)
+    } else {
+        (elapsed_ms / dur).clamp(0.0, 1.0)
+    }
+}
+
+/// Pure close-grace depth resolver: returns `Some(from_depth)` to hide, or `None` if all open
+/// slots should remain visible. Verifies that a hovered trigger at depth `d` matches
+/// `slot_trigger_ids[d]` so a `Dynamic` trigger returning `None` never keeps a stale previous
+/// trigger's tooltip pinned open.
+pub(crate) fn compute_close_grace_hide_start(
+    slot_visible: &[bool; MAX_DEPTH],
+    slot_hovered: &[bool; MAX_DEPTH],
+    slot_trigger_ids: &[Option<u64>; MAX_DEPTH],
+    hovered_trigger_ids: &[Option<u64>; MAX_DEPTH],
+) -> Option<usize> {
+    let mut keep: Option<usize> = None;
+    for d in (0..MAX_DEPTH).rev() {
+        if slot_visible[d] && slot_hovered[d] {
+            keep = Some(d);
+            break;
+        }
+        if let Some(tid) = hovered_trigger_ids[d] {
+            if slot_visible[d] && slot_trigger_ids[d] == Some(tid) {
+                keep = Some(d);
+                break;
+            } else if d > 0 && slot_visible[d - 1] {
+                keep = Some(d - 1);
+                break;
+            }
+        }
+    }
+
+    match keep {
+        None => Some(0),
+        Some(k) if k + 1 < MAX_DEPTH => {
+            let any_deeper = slot_visible[(k + 1)..MAX_DEPTH].iter().any(|&v| v);
+            any_deeper.then_some(k + 1)
+        }
+        Some(_) => None,
+    }
+}
+
 /// Hover delay before replacing depth 0 when entering a different root trigger: longer while
 /// slot 0 is already locked so briefly grazing another widget en route to the tooltip won't hijack it.
 pub(crate) fn root_enter_delay_ms(slot0_visible: bool, slot0_locked: bool) -> u64 {
@@ -492,12 +582,16 @@ fn populate_lock_pill(pill: &GtkBox, locked: bool, scale: f64) {
     }
 }
 
-fn cleanup_popover(pop: Popover, guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>) {
+fn disconnect_anchor_guard(guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>) {
     if let Some((parent_w, sig_id)) = guard
         && let Some(parent) = parent_w.upgrade()
     {
         parent.disconnect(sig_id);
     }
+}
+
+fn cleanup_popover(pop: Popover, guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>) {
+    disconnect_anchor_guard(guard);
     pop.popdown();
     pop.set_child(None::<&Widget>);
     if pop.parent().is_some() {
@@ -508,7 +602,7 @@ fn cleanup_popover(pop: Popover, guard: Option<(glib::WeakRef<Widget>, glib::Sig
 struct TooltipSlot {
     layer_win: Option<ApplicationWindow>,
     popover: Option<Popover>,
-    popover_parent_guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
+    anchor_unmap_guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
     visible: bool,
     hovered: bool,
     locked: bool,
@@ -526,7 +620,7 @@ struct TooltipSlot {
     lock_pill: Option<glib::WeakRef<GtkBox>>,
     footer_lbl: Option<glib::WeakRef<Label>>,
     chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)>,
-    lock_timer: Option<glib::SourceId>,
+    lock_tick: Option<gtk4::TickCallbackId>,
     show_timer: Option<glib::SourceId>,
 }
 
@@ -535,7 +629,7 @@ impl TooltipSlot {
         Self {
             layer_win: None,
             popover: None,
-            popover_parent_guard: None,
+            anchor_unmap_guard: None,
             visible: false,
             hovered: false,
             locked: false,
@@ -553,7 +647,7 @@ impl TooltipSlot {
             lock_pill: None,
             footer_lbl: None,
             chip_buttons: Vec::new(),
-            lock_timer: None,
+            lock_tick: None,
             show_timer: None,
         }
     }
@@ -598,18 +692,16 @@ impl Drop for TooltipState {
             id.remove();
         }
         for slot in self.slots.iter_mut().rev() {
-            if let Some(id) = slot.lock_timer.take() {
+            if let Some(id) = slot.lock_tick.take() {
                 id.remove();
             }
             if let Some(id) = slot.show_timer.take() {
                 id.remove();
             }
             if let Some(pop) = slot.popover.take() {
-                cleanup_popover(pop, slot.popover_parent_guard.take());
-            } else if let Some((parent_w, sig_id)) = slot.popover_parent_guard.take()
-                && let Some(parent) = parent_w.upgrade()
-            {
-                parent.disconnect(sig_id);
+                cleanup_popover(pop, slot.anchor_unmap_guard.take());
+            } else {
+                disconnect_anchor_guard(slot.anchor_unmap_guard.take());
             }
             if let Some(win) = slot.layer_win.take() {
                 win.set_child(None::<&Widget>);
@@ -855,7 +947,7 @@ impl TooltipManager {
 
     fn on_root_trigger_enter(&self, widget: Widget, trigger: Rc<RootTrigger>) {
         let trigger_id = trigger.trigger_id;
-        let (old_show, old_close, already_showing, should_start_lock, delay_ms) = {
+        let (old_show, old_close, old_lock_tick, already_showing, should_start_lock, delay_ms) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
@@ -867,12 +959,22 @@ impl TooltipManager {
             let old_close = st.close_timer.take();
             let old_show = st.slots[0].show_timer.take();
             let already = st.slots[0].visible && st.slots[0].trigger_id == Some(trigger_id);
-            let need_lock = already && !st.slots[0].locked && st.slots[0].lock_timer.is_none();
+            let old_lock_tick = if !already
+                && st.slots[0].visible
+                && !st.slots[0].locked
+                && !st.slots[0].hovered
+            {
+                st.slots[0].lock_tick.take()
+            } else {
+                None
+            };
+            let need_lock = already && !st.slots[0].locked && st.slots[0].lock_tick.is_none();
             let slot_gen = st.slots[0].generation;
             let delay_ms = root_enter_delay_ms(st.slots[0].visible, st.slots[0].locked);
             (
                 old_show,
                 old_close,
+                old_lock_tick,
                 already,
                 need_lock.then_some(slot_gen),
                 delay_ms,
@@ -883,6 +985,9 @@ impl TooltipManager {
             id.remove();
         }
         if let Some(id) = old_show {
+            id.remove();
+        }
+        if let Some(id) = old_lock_tick {
             id.remove();
         }
         if already_showing {
@@ -927,6 +1032,10 @@ impl TooltipManager {
                     TooltipSource::Dynamic(builder) => {
                         if let Some(tip) = builder() {
                             mgr.open_slot(0, trigger_id, None, &tip, w, false);
+                        } else {
+                            // Dynamic trigger has no tooltip right now: close any stale previous
+                            // trigger's open tooltip cleanly.
+                            mgr.schedule_close_grace(CLOSE_GRACE_MS);
                         }
                     }
                 }
@@ -986,6 +1095,8 @@ impl TooltipManager {
             TooltipSource::Dynamic(builder) => {
                 if let Some(tip) = builder() {
                     self.open_slot(0, trigger_id, None, &tip, widget, true);
+                } else {
+                    self.schedule_close_grace(CLOSE_GRACE_MS);
                 }
             }
         }
@@ -1023,7 +1134,7 @@ impl TooltipManager {
             let old_show = st.slots[depth].show_timer.take();
             let already = st.slots[depth].visible && st.slots[depth].active_key == Some(kw);
             let need_lock =
-                already && !st.slots[depth].locked && st.slots[depth].lock_timer.is_none();
+                already && !st.slots[depth].locked && st.slots[depth].lock_tick.is_none();
             let slot_gen = st.slots[depth].generation;
             (old_show, old_close, already, need_lock.then_some(slot_gen))
         };
@@ -1154,7 +1265,7 @@ impl TooltipManager {
         if depth >= MAX_DEPTH {
             return;
         }
-        let (old_show, should_schedule_close, grace_ms, clear_parent_chip) = {
+        let (old_show, old_lock_tick, should_schedule_close, grace_ms, restore_parent_chip) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
@@ -1169,21 +1280,43 @@ impl TooltipManager {
                 st.hovered_root_trigger = None;
             }
             let old_show = st.slots[depth].show_timer.take();
+            // Cancel lock progress when leaving an unlocked trigger whose card is not hovered so
+            // it never flashes gold `Locked` unattended during close grace.
+            let old_lock_tick = if st.slots[depth].visible
+                && !st.slots[depth].locked
+                && !st.slots[depth].hovered
+            {
+                st.slots[depth].lock_tick.take()
+            } else {
+                None
+            };
             let any_visible = st.slots.iter().any(|s| s.visible);
             let grace_ms = trigger_leave_grace_ms(
                 depth,
                 st.slots[depth].visible,
                 st.slots[depth].locked,
             );
-            // If child tooltip at `depth` isn't open, clear temporary hover highlight on parent chip.
-            let clear_chip = depth > 0 && !st.slots[depth].visible;
-            (old_show, any_visible, grace_ms, clear_chip)
+            // On aborted `<120ms` nested chip hover (`depth > 0`), restore parent chip highlight
+            // to whichever keyword is actually open at `depth` (or `None` if closed).
+            let restore_chip = if depth > 0 {
+                Some(if st.slots[depth].visible {
+                    st.slots[depth].active_key
+                } else {
+                    None
+                })
+            } else {
+                None
+            };
+            (old_show, old_lock_tick, any_visible, grace_ms, restore_chip)
         };
         if let Some(id) = old_show {
             id.remove();
         }
-        if clear_parent_chip {
-            self.set_parent_active_chip(depth - 1, None);
+        if let Some(id) = old_lock_tick {
+            id.remove();
+        }
+        if let Some(target_kw) = restore_parent_chip {
+            self.set_parent_active_chip(depth - 1, target_kw);
         }
         if should_schedule_close {
             self.schedule_close_grace(grace_ms);
@@ -1194,7 +1327,7 @@ impl TooltipManager {
         if depth >= MAX_DEPTH {
             return;
         }
-        let (old_close, cancelled_shows, need_lock_gen) = {
+        let (old_close, cancelled_shows, need_lock_gen, restore_parent_chip) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
@@ -1209,9 +1342,10 @@ impl TooltipManager {
             for (dst, s) in shows.iter_mut().zip(st.slots[..=depth].iter_mut()) {
                 *dst = s.show_timer.take();
             }
-            let need_lock = !st.slots[depth].locked && st.slots[depth].lock_timer.is_none();
+            let need_lock = !st.slots[depth].locked && st.slots[depth].lock_tick.is_none();
             let slot_gen = st.slots[depth].generation;
-            (old_close, shows, need_lock.then_some(slot_gen))
+            let restore_chip = (depth > 0).then_some(st.slots[depth].active_key);
+            (old_close, shows, need_lock.then_some(slot_gen), restore_chip)
         };
 
         if let Some(id) = old_close {
@@ -1219,6 +1353,9 @@ impl TooltipManager {
         }
         for id in cancelled_shows.into_iter().flatten() {
             id.remove();
+        }
+        if let Some(target_kw) = restore_parent_chip {
+            self.set_parent_active_chip(depth - 1, target_kw);
         }
         if let Some(slot_gen) = need_lock_gen {
             self.start_lock_timer(depth, slot_gen);
@@ -1240,13 +1377,24 @@ impl TooltipManager {
         if depth >= MAX_DEPTH {
             return;
         }
-        let any_visible = {
+        let (any_visible, old_lock_tick) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
             st.slots[depth].hovered = false;
-            st.slots.iter().any(|s| s.visible)
+            let trigger_still_hovered = st.hovered_triggers[depth]
+                .as_ref()
+                .is_some_and(|(tid, _)| st.slots[depth].trigger_id == Some(*tid));
+            let old_lock_tick = if !st.slots[depth].locked && !trigger_still_hovered {
+                st.slots[depth].lock_tick.take()
+            } else {
+                None
+            };
+            (st.slots.iter().any(|s| s.visible), old_lock_tick)
         };
+        if let Some(id) = old_lock_tick {
+            id.remove();
+        }
         self.sync_hover_callback();
         if any_visible {
             self.schedule_close_grace(CLOSE_GRACE_MS);
@@ -1277,31 +1425,17 @@ impl TooltipManager {
                     st.close_timer = None;
                     prune_dead_hovered_triggers(&mut st);
 
-                    let mut keep: Option<usize> = None;
-                    for d in (0..MAX_DEPTH).rev() {
-                        if st.slots[d].visible && st.slots[d].hovered {
-                            keep = Some(d);
-                            break;
-                        }
-                        if st.hovered_triggers[d].is_some() {
-                            if st.slots[d].visible {
-                                keep = Some(d);
-                                break;
-                            } else if d > 0 && st.slots[d - 1].visible {
-                                keep = Some(d - 1);
-                                break;
-                            }
-                        }
-                    }
-
-                    match keep {
-                        None => Some(0),
-                        Some(k) if k + 1 < MAX_DEPTH => {
-                            let any_deeper = st.slots[(k + 1)..MAX_DEPTH].iter().any(|s| s.visible);
-                            any_deeper.then_some(k + 1)
-                        }
-                        Some(_) => None,
-                    }
+                    let slot_visible = std::array::from_fn(|d| st.slots[d].visible);
+                    let slot_hovered = std::array::from_fn(|d| st.slots[d].hovered);
+                    let slot_trigger_ids = std::array::from_fn(|d| st.slots[d].trigger_id);
+                    let hovered_trigger_ids =
+                        std::array::from_fn(|d| st.hovered_triggers[d].as_ref().map(|(tid, _)| *tid));
+                    compute_close_grace_hide_start(
+                        &slot_visible,
+                        &slot_hovered,
+                        &slot_trigger_ids,
+                        &hovered_trigger_ids,
+                    )
                 };
 
                 if let Some(from_depth) = hide_start {
@@ -1353,14 +1487,47 @@ impl TooltipManager {
         if depth >= MAX_DEPTH {
             return;
         }
+        let (tick_target, initial_frac) = {
+            let Ok(st) = self.inner.try_borrow() else {
+                return;
+            };
+            let slot = &st.slots[depth];
+            if !slot.visible || slot.generation != expected_gen || slot.locked {
+                return;
+            }
+            let target = slot
+                .layer_win
+                .as_ref()
+                .map(|w| w.clone().upcast::<Widget>())
+                .or_else(|| slot.popover.as_ref().map(|p| p.clone().upcast::<Widget>()))
+                .or_else(|| {
+                    slot.lock_bar
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                        .map(|b| b.upcast::<Widget>())
+                });
+            let init_f = slot
+                .lock_bar
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .map(|b| b.fraction())
+                .unwrap_or(0.0);
+            (target, init_f)
+        };
+        let Some(tick_target) = tick_target else {
+            return;
+        };
+
         let started = Instant::now();
+        let software_cairo = is_software_cairo_renderer();
+        let last_frac = Cell::new(initial_frac);
         let mgr_w = Rc::downgrade(&self.inner);
-        let source_id = glib::timeout_add_local(Duration::from_millis(LOCK_TICK_MS), move || {
+        let tick_id = tick_target.add_tick_callback(move |_w, _clock| {
             let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
                 return glib::ControlFlow::Break;
             };
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let frac = (elapsed_ms / LOCK_DURATION_MS as f64).clamp(0.0, 1.0);
+            let frac = compute_lock_bar_fraction(elapsed_ms, software_cairo);
 
             let bar_w: Option<glib::WeakRef<ProgressBar>> = {
                 let Ok(mut st) = mgr.inner.try_borrow_mut() else {
@@ -1368,11 +1535,11 @@ impl TooltipManager {
                 };
                 let slot = &mut st.slots[depth];
                 if !slot.visible || slot.generation != expected_gen || slot.locked {
-                    slot.lock_timer = None;
+                    slot.lock_tick = None;
                     return glib::ControlFlow::Break;
                 }
                 if frac >= 1.0 {
-                    slot.lock_timer = None;
+                    slot.lock_tick = None;
                 }
                 slot.lock_bar.clone()
             };
@@ -1381,8 +1548,11 @@ impl TooltipManager {
                 mgr.lock_slot(depth);
                 glib::ControlFlow::Break
             } else {
-                if let Some(bar) = bar_w.and_then(|w| w.upgrade()) {
-                    bar.set_fraction(frac);
+                if (frac - last_frac.get()).abs() > 1e-4 {
+                    last_frac.set(frac);
+                    if let Some(bar) = bar_w.and_then(|w| w.upgrade()) {
+                        bar.set_fraction(frac);
+                    }
                 }
                 glib::ControlFlow::Continue
             }
@@ -1390,14 +1560,14 @@ impl TooltipManager {
 
         let old = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
-                source_id.remove();
+                tick_id.remove();
                 return;
             };
             let slot = &mut st.slots[depth];
             if !slot.visible || slot.generation != expected_gen || slot.locked {
-                Some(source_id)
+                Some(tick_id)
             } else {
-                slot.lock_timer.replace(source_id)
+                slot.lock_tick.replace(tick_id)
             }
         };
         if let Some(id) = old {
@@ -1409,7 +1579,7 @@ impl TooltipManager {
         if depth >= MAX_DEPTH {
             return;
         }
-        let (old_timer, card_w, bar_w, pill_w, footer_w, scale) = {
+        let (old_tick, card_w, bar_w, pill_w, footer_w, scale) = {
             let Ok(mut st) = self.inner.try_borrow_mut() else {
                 return;
             };
@@ -1420,12 +1590,12 @@ impl TooltipManager {
             }
             let was_locked = slot.locked;
             slot.locked = true;
-            let old_timer = slot.lock_timer.take();
+            let old_tick = slot.lock_tick.take();
             if was_locked {
-                (old_timer, None, None, None, None, scale)
+                (old_tick, None, None, None, None, scale)
             } else {
                 (
-                    old_timer,
+                    old_tick,
                     slot.card.clone(),
                     slot.lock_bar.clone(),
                     slot.lock_pill.clone(),
@@ -1435,7 +1605,7 @@ impl TooltipManager {
             }
         };
 
-        if let Some(id) = old_timer {
+        if let Some(id) = old_tick {
             id.remove();
         }
         if let Some(card) = card_w.and_then(|w| w.upgrade()) {
@@ -1477,9 +1647,10 @@ impl TooltipManager {
                     let s = &st.slots[d];
                     s.visible
                         || s.hovered
-                        || s.lock_timer.is_some()
+                        || s.lock_tick.is_some()
                         || s.show_timer.is_some()
                         || s.popover.is_some()
+                        || s.anchor_unmap_guard.is_some()
                         || s.anchor_widget.is_some()
                         || ((clear_triggers || d > 0) && st.hovered_triggers[d].is_some())
                 });
@@ -1489,12 +1660,14 @@ impl TooltipManager {
         }
 
         let mut timers: Vec<glib::SourceId> = Vec::new();
+        let mut lock_ticks: Vec<gtk4::TickCallbackId> = Vec::new();
         let mut wins: Vec<ApplicationWindow> = Vec::new();
         #[allow(clippy::type_complexity)]
         let mut pops: Vec<(
             Popover,
             Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
         )> = Vec::new();
+        let mut guards: Vec<(glib::WeakRef<Widget>, glib::SignalHandlerId)> = Vec::new();
         let mut anchors_to_unhighlight: Vec<glib::WeakRef<Widget>> = Vec::new();
         let mut parent_chips_to_clear: Vec<glib::WeakRef<Button>> = Vec::new();
 
@@ -1547,18 +1720,16 @@ impl TooltipManager {
                 } else {
                     slot.anchor_widget = None;
                 }
-                if let Some(id) = slot.lock_timer.take() {
-                    timers.push(id);
+                if let Some(id) = slot.lock_tick.take() {
+                    lock_ticks.push(id);
                 }
                 if let Some(id) = slot.show_timer.take() {
                     timers.push(id);
                 }
                 if let Some(pop) = slot.popover.take() {
-                    pops.push((pop, slot.popover_parent_guard.take()));
-                } else if let Some((parent_w, sig_id)) = slot.popover_parent_guard.take()
-                    && let Some(parent) = parent_w.upgrade()
-                {
-                    parent.disconnect(sig_id);
+                    pops.push((pop, slot.anchor_unmap_guard.take()));
+                } else if let Some(guard) = slot.anchor_unmap_guard.take() {
+                    guards.push(guard);
                 }
                 if was_visible
                     && let Some(ref win) = slot.layer_win
@@ -1570,6 +1741,12 @@ impl TooltipManager {
 
         for id in timers {
             id.remove();
+        }
+        for id in lock_ticks {
+            id.remove();
+        }
+        for guard in guards {
+            disconnect_anchor_guard(Some(guard));
         }
         for (pop, guard) in pops {
             cleanup_popover(pop, guard);
@@ -2008,6 +2185,51 @@ impl TooltipManager {
         win
     }
 
+    fn abort_torn_down_slot(
+        &self,
+        depth: usize,
+        expected_gen: u64,
+        existing_win: Option<ApplicationWindow>,
+        win_is_new: bool,
+    ) {
+        let should_hide_win = {
+            if let Ok(mut st) = self.inner.try_borrow_mut() {
+                let slot = &mut st.slots[depth];
+                if slot.generation == expected_gen {
+                    slot.visible = false;
+                    slot.hovered = false;
+                    slot.locked = false;
+                    slot.trigger_id = None;
+                    slot.active_key = None;
+                    slot.title.clear();
+                    slot.active_child_kw = None;
+                    slot.anchor_widget = None;
+                    slot.card = None;
+                    slot.lock_bar = None;
+                    slot.lock_pill = None;
+                    slot.footer_lbl = None;
+                    slot.chip_buttons.clear();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        if let Some(win) = existing_win {
+            if win_is_new {
+                win.set_visible(false);
+                win.set_child(None::<&Widget>);
+                win.destroy();
+            } else if should_hide_win {
+                win.set_visible(false);
+                win.set_child(None::<&Widget>);
+            }
+        }
+        self.sync_hover_callback();
+    }
+
     fn open_slot(
         &self,
         depth: usize,
@@ -2017,8 +2239,25 @@ impl TooltipManager {
         anchor_widget: Widget,
         start_locked: bool,
     ) {
-        if depth >= MAX_DEPTH || anchor_widget.root().is_none() {
+        // R14-06: Validate anchor mapping & Wayland Application BEFORE locking ancestors,
+        // collapsing deeper slots, or tearing down any currently visible slot.
+        if depth >= MAX_DEPTH || anchor_widget.root().is_none() || !anchor_widget.is_mapped() {
             return;
+        }
+        let use_layer_shell = gtk4_layer_shell::is_supported();
+        {
+            let Ok(st) = self.inner.try_borrow() else {
+                return;
+            };
+            if st.suppressed {
+                return;
+            }
+            if depth >= 1 && !st.slots[depth - 1].visible {
+                return;
+            }
+            if use_layer_shell && st.app.upgrade().is_none() {
+                return;
+            }
         }
 
         // Drilling into a nested tooltip locks its entire open ancestor chain (EU5 feel).
@@ -2060,8 +2299,9 @@ impl TooltipManager {
                 Popover,
                 Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
             )>,
+            old_anchor_guard: Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>,
             old_anchor: Option<glib::WeakRef<Widget>>,
-            old_lock_timer: Option<glib::SourceId>,
+            old_lock_tick: Option<gtk4::TickCallbackId>,
             old_show_timer: Option<glib::SourceId>,
             old_close_timer: Option<glib::SourceId>,
             new_gen: u64,
@@ -2075,6 +2315,13 @@ impl TooltipManager {
                 return;
             }
             if depth >= 1 && !st.slots[depth - 1].visible {
+                return;
+            }
+            let app = st.app.upgrade();
+            if use_layer_shell && app.is_none() {
+                return;
+            }
+            if !anchor_widget.is_mapped() {
                 return;
             }
 
@@ -2120,7 +2367,6 @@ impl TooltipManager {
             };
 
             let old_close_timer = st.close_timer.take();
-            let app = st.app.upgrade();
             let host_win = st.host_win.upgrade();
             let cfg = st.cfg.clone();
             let scale = st.scale;
@@ -2130,12 +2376,13 @@ impl TooltipManager {
             let slot = &mut st.slots[depth];
             slot.generation = slot.generation.wrapping_add(1);
             let new_gen = slot.generation;
-            let old_lock_timer = slot.lock_timer.take();
+            let old_lock_tick = slot.lock_tick.take();
             let old_show_timer = slot.show_timer.take();
-            let old_popover = slot
-                .popover
-                .take()
-                .map(|pop| (pop, slot.popover_parent_guard.take()));
+            let (old_popover, old_anchor_guard) = if let Some(pop) = slot.popover.take() {
+                (Some((pop, slot.anchor_unmap_guard.take())), None)
+            } else {
+                (None, slot.anchor_unmap_guard.take())
+            };
             let old_anchor = if depth == 0 {
                 slot.anchor_widget.take()
             } else {
@@ -2158,24 +2405,26 @@ impl TooltipManager {
                 parent_placed_left,
                 existing_win,
                 old_popover,
+                old_anchor_guard,
                 old_anchor,
-                old_lock_timer,
+                old_lock_tick,
                 old_show_timer,
                 old_close_timer,
                 new_gen,
             }
         };
 
-        // Clean up replaced timers / popovers / old anchor highlight outside RefCell borrow.
+        // Clean up replaced timers / popovers / guards / old anchor highlight outside RefCell borrow.
         if let Some(id) = snap.old_close_timer {
             id.remove();
         }
-        if let Some(id) = snap.old_lock_timer {
+        if let Some(id) = snap.old_lock_tick {
             id.remove();
         }
         if let Some(id) = snap.old_show_timer {
             id.remove();
         }
+        disconnect_anchor_guard(snap.old_anchor_guard);
         if let Some((pop, guard)) = snap.old_popover {
             cleanup_popover(pop, guard);
         }
@@ -2196,10 +2445,16 @@ impl TooltipManager {
         let fallback_host_w = scale_px(snap.cfg.width.clamp(400, 660), snap.scale, 320);
         let fallback_tip_w = clamp_tooltip_width(0, snap.scale, snap.mon);
 
-        if gtk4_layer_shell::is_supported() {
+        if use_layer_shell {
             let Some(app) = snap.app else {
+                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
                 return;
             };
+            if !anchor_widget.is_mapped() {
+                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
+                return;
+            }
+            let win_is_new = snap.existing_win.is_none();
             let win = snap
                 .existing_win
                 .unwrap_or_else(|| self.create_layer_window(&app, depth, &snap.cfg));
@@ -2227,11 +2482,21 @@ impl TooltipManager {
                         .map(|w| w.height())
                         .filter(|&h| h > 0)
                         .unwrap_or(320);
-                    let (hx, hy) = if snap.cfg.pos_x.is_none() || snap.cfg.pos_y.is_none() {
-                        resolved_window_top_left(&snap.cfg, hw, hh, snap.mon)
-                    } else {
-                        snap.hud_origin
-                    };
+                    let is_layer_free = snap.host_win.as_ref().is_some_and(|w| {
+                        w.is_layer_window()
+                            && w.is_anchor(Edge::Top)
+                            && w.is_anchor(Edge::Left)
+                            && !w.is_anchor(Edge::Bottom)
+                            && !w.is_anchor(Edge::Right)
+                    });
+                    let (hx, hy) = resolve_live_hud_origin(
+                        &snap.cfg,
+                        snap.hud_origin,
+                        hw,
+                        hh,
+                        snap.mon,
+                        is_layer_free,
+                    );
                     let (ax, ay, aw, ah) = snap
                         .host_win
                         .as_ref()
@@ -2287,15 +2552,35 @@ impl TooltipManager {
             win.set_margin(Edge::Left, x);
             win.set_margin(Edge::Top, y);
 
-            let committed = {
+            // R14-15: Close Wayland layer-shell tooltip automatically if anchor widget unmaps.
+            let unmap_sig = {
+                let mgr_w = Rc::downgrade(&self.inner);
+                let expected_gen = snap.new_gen;
+                anchor_widget.connect_unmap(move |_| {
+                    let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
+                        return;
+                    };
+                    let matches = mgr.inner.try_borrow().is_ok_and(|st| {
+                        st.slots[depth].visible && st.slots[depth].generation == expected_gen
+                    });
+                    if matches {
+                        mgr.hide_from(depth, false);
+                    }
+                })
+            };
+
+            let uncommitted_sig: Option<glib::SignalHandlerId> = {
                 let Ok(mut st) = self.inner.try_borrow_mut() else {
+                    anchor_widget.disconnect(unmap_sig);
+                    self.abort_torn_down_slot(depth, snap.new_gen, Some(win), win_is_new);
                     return;
                 };
                 if st.suppressed || st.slots[depth].generation != snap.new_gen {
-                    false
+                    Some(unmap_sig)
                 } else {
                     let slot = &mut st.slots[depth];
                     slot.layer_win = Some(win.clone());
+                    slot.anchor_unmap_guard = Some((anchor_widget.downgrade(), unmap_sig));
                     slot.visible = true;
                     slot.hovered = false;
                     slot.locked = start_locked;
@@ -2312,13 +2597,13 @@ impl TooltipManager {
                     slot.lock_pill = Some(built.lock_pill.downgrade());
                     slot.footer_lbl = Some(built.footer_lbl.downgrade());
                     slot.chip_buttons = built.chip_buttons;
-                    true
+                    None
                 }
             };
 
-            if !committed {
-                win.set_visible(false);
-                win.set_child(None::<&Widget>);
+            if let Some(sig) = uncommitted_sig {
+                anchor_widget.disconnect(sig);
+                self.abort_torn_down_slot(depth, snap.new_gen, Some(win), win_is_new);
                 return;
             }
             if depth == 0 {
@@ -2328,6 +2613,7 @@ impl TooltipManager {
         } else {
             // Non-autohiding Popover fallback (X11 / headless Broadway).
             if !anchor_widget.is_mapped() {
+                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
                 return;
             }
             let placed_left = if depth == 0 {
@@ -2343,11 +2629,14 @@ impl TooltipManager {
                     .map(|w| w.height())
                     .filter(|&h| h > 0)
                     .unwrap_or(320);
-                let (hx, _) = if snap.cfg.pos_x.is_none() || snap.cfg.pos_y.is_none() {
-                    resolved_window_top_left(&snap.cfg, hw, hh, snap.mon)
-                } else {
-                    snap.hud_origin
-                };
+                let (hx, _) = resolve_live_hud_origin(
+                    &snap.cfg,
+                    snap.hud_origin,
+                    hw,
+                    hh,
+                    snap.mon,
+                    false,
+                );
                 hx + hw / 2 >= snap.mon.width.max(1) / 2
             } else {
                 snap.parent_placed_left
@@ -2422,6 +2711,7 @@ impl TooltipManager {
             let uncommitted_sig: Option<glib::SignalHandlerId> = {
                 let Ok(mut st) = self.inner.try_borrow_mut() else {
                     cleanup_popover(pop, Some((anchor_widget.downgrade(), unmap_sig)));
+                    self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
                     return;
                 };
                 if st.suppressed || st.slots[depth].generation != snap.new_gen {
@@ -2429,7 +2719,7 @@ impl TooltipManager {
                 } else {
                     let slot = &mut st.slots[depth];
                     slot.popover = Some(pop.clone());
-                    slot.popover_parent_guard = Some((anchor_widget.downgrade(), unmap_sig));
+                    slot.anchor_unmap_guard = Some((anchor_widget.downgrade(), unmap_sig));
                     slot.visible = true;
                     slot.hovered = false;
                     slot.locked = start_locked;
@@ -2450,6 +2740,7 @@ impl TooltipManager {
 
             if let Some(sig) = uncommitted_sig {
                 cleanup_popover(pop, Some((anchor_widget.downgrade(), sig)));
+                self.abort_torn_down_slot(depth, snap.new_gen, snap.existing_win, false);
                 return;
             }
             if depth == 0 {
@@ -2885,5 +3176,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn live_hud_origin_follows_free_drag_even_before_cfg_pos_refreshes() {
+        let mon = MonitorMetrics {
+            width: 1920,
+            height: 1080,
+        };
+        let cfg_top_right = UiConfig {
+            anchor: "top-right".to_string(),
+            margin_x: 18,
+            margin_y: 18,
+            pos_x: None,
+            pos_y: None,
+            ..UiConfig::default()
+        };
+        // Free-dragged from top-right to (240, 180) while cfg.pos_x/pos_y are still None:
+        assert_eq!(
+            resolve_live_hud_origin(&cfg_top_right, (240, 180), 510, 320, mon, true),
+            (240, 180)
+        );
+        // Even without Wayland free-position flag, populated hud_origin beats stale docked fallback:
+        assert_eq!(
+            resolve_live_hud_origin(&cfg_top_right, (240, 180), 510, 320, mon, false),
+            (240, 180)
+        );
+        // Free-dragged right to (0, 0) on Wayland:
+        assert_eq!(
+            resolve_live_hud_origin(&cfg_top_right, (0, 0), 510, 320, mon, true),
+            (0, 0)
+        );
+        // Bottom-right docked HUD whose height grew from 320 -> 580 tracks live Y:
+        let cfg_bot_right = UiConfig {
+            anchor: "bottom-right".to_string(),
+            margin_x: 18,
+            margin_y: 18,
+            pos_x: None,
+            pos_y: None,
+            ..UiConfig::default()
+        };
+        assert_eq!(
+            resolve_live_hud_origin(&cfg_bot_right, (1392, 742), 510, 580, mon, false),
+            (1392, 1080 - 18 - 580)
+        );
+        // Bottom-right dragged vertically up on Wayland (now free-positioned):
+        assert_eq!(
+            resolve_live_hud_origin(&cfg_bot_right, (1392, 200), 510, 580, mon, true),
+            (1392, 200)
+        );
+    }
+
+    #[test]
+    fn close_grace_verifies_trigger_id_match_so_none_dynamic_closes_stale_tooltip() {
+        // Slot 0 is showing trigger 10, but pointer moved onto trigger 20 (Dynamic -> None).
+        let vis = [true, false, false, false];
+        let hov = [false, false, false, false];
+        let slot_tids = [Some(10), None, None, None];
+        let hov_tids = [Some(20), None, None, None];
+        assert_eq!(
+            compute_close_grace_hide_start(&vis, &hov, &slot_tids, &hov_tids),
+            Some(0),
+            "mismatched root trigger_id must close stale depth-0 tooltip"
+        );
+
+        // Matching trigger_id keeps depth-0 open.
+        let hov_same = [Some(10), None, None, None];
+        assert_eq!(
+            compute_close_grace_hide_start(&vis, &hov, &slot_tids, &hov_same),
+            None
+        );
+
+        // Depth 1 showing chip 101 while pointer moved onto chip 102 inside depth 0:
+        // keep depth 0 open and collapse stale depth 1!
+        let vis2 = [true, true, false, false];
+        let slot_tids2 = [Some(10), Some(101), None, None];
+        let hov_tids2 = [None, Some(102), None, None];
+        assert_eq!(
+            compute_close_grace_hide_start(&vis2, &hov, &slot_tids2, &hov_tids2),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn lock_bar_fraction_quantizes_under_software_cairo_and_completes_at_duration() {
+        assert_eq!(compute_lock_bar_fraction(0.0, true), 0.0);
+        assert_eq!(compute_lock_bar_fraction(40.0, true), 0.0);
+        let step1 = compute_lock_bar_fraction(70.0, true);
+        let step1_b = compute_lock_bar_fraction(120.0, true);
+        assert!((step1 - step1_b).abs() < 1e-9, "same 65ms bucket must match");
+        assert!(step1 > 0.1 && step1 < 0.2);
+        assert_eq!(compute_lock_bar_fraction(LOCK_DURATION_MS as f64, true), 1.0);
+
+        // GPU mode stays smooth and continuous.
+        let gpu_a = compute_lock_bar_fraction(70.0, false);
+        let gpu_b = compute_lock_bar_fraction(120.0, false);
+        assert!(gpu_b > gpu_a + 0.05);
+        assert_eq!(compute_lock_bar_fraction(LOCK_DURATION_MS as f64, false), 1.0);
     }
 }

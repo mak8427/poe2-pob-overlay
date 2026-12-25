@@ -17,6 +17,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GTK4_LAYER_SHELL_VERSION: v1.3.0
+  GTK4_LAYER_SHELL_SHA256: 1ebb01ab14e98afd1727f68f64981c37bd23305b1f131f5667c02b94cf593192
 
 jobs:
   build-linux-x86_64:
@@ -37,6 +38,17 @@ jobs:
           if [[ ! "$tag" =~ ^v?[0-9A-Za-z._-]+$ || "$tag" == *..* ]]; then
             echo "Invalid release tag: $tag" >&2
             exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            cargo_ver="$(awk -F'"' '
+              /^\[package\]/ { in_pkg=1; next }
+              /^\[/          { in_pkg=0; next }
+              in_pkg && /^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }
+            ' Cargo.toml)"
+            if [[ -z "$cargo_ver" || "v${cargo_ver}" != "$tag" ]]; then
+              echo "Release tag '${tag}' does not match Cargo.toml version 'v${cargo_ver}'" >&2
+              exit 1
+            fi
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "archive=poe2-pob-overlay-${tag}-linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
@@ -63,8 +75,10 @@ jobs:
             sudo apt-get install -y --no-install-recommends libgtk4-layer-shell-dev
           else
             tmpdir="$(mktemp -d)"
-            curl -fsSL "https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/${GTK4_LAYER_SHELL_VERSION}.tar.gz" \
-              | tar -xz -C "$tmpdir"
+            curl -fsSL -o "$tmpdir/src.tar.gz" \
+              "https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/${GTK4_LAYER_SHELL_VERSION}.tar.gz"
+            printf '%s  %s\n' "$GTK4_LAYER_SHELL_SHA256" "$tmpdir/src.tar.gz" | sha256sum -c -
+            tar -xz -f "$tmpdir/src.tar.gz" -C "$tmpdir"
             src_dir="$(find "$tmpdir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
             meson setup "$src_dir/build" "$src_dir" \
               -Dprefix=/usr \
@@ -145,6 +159,7 @@ jobs:
           install -Dm644 LICENSE                   "$stage/LICENSE"
           install -Dm644 README.md                 "$stage/README.md"
           install -Dm644 docs/FAST_SETUP.md        "$stage/docs/FAST_SETUP.md"
+          install -Dm644 docs/WINDOWS.md           "$stage/docs/WINDOWS.md"
 
           tar -C "$dist_dir" -czf "${dist_dir}/${archive}" "$stage_name"
           (cd "$dist_dir" && sha256sum "$archive" > SHA256SUMS && sha256sum -c SHA256SUMS)

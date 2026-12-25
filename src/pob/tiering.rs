@@ -209,7 +209,7 @@ fn format_compact_num(v: f64) -> String {
 
 fn effective_single_target_log_delta(d: &StatDeltas, skills: &[SkillDelta]) -> f64 {
     let main_log = log_delta_pct(d.old_dps, d.new_dps);
-    if skills.len() > 1 && d.rotation_old_dps > 0.0 {
+    if skills.iter().filter(|s| s.in_rotation).count() > 1 && d.rotation_old_dps > 0.0 {
         let rot_log = log_delta_pct(d.rotation_old_dps, d.rotation_new_dps);
         if d.old_dps > 0.0 {
             0.5 * main_log + 0.5 * rot_log
@@ -1136,11 +1136,12 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         );
     }
     if dps_log.abs() >= 2.5 {
-        let pct_show = if skills.len() > 1 && d.rotation_old_dps > 0.0 {
-            d.rotation_dps_pct
-        } else {
-            d.dps_pct
-        };
+        let pct_show =
+            if skills.iter().filter(|s| s.in_rotation).count() > 1 && d.rotation_old_dps > 0.0 {
+                d.rotation_dps_pct
+            } else {
+                d.dps_pct
+            };
         push_note(
             &mut boss_notes,
             &mut boss_n,
@@ -1322,7 +1323,11 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         broken_slice,
         d.move_speed_pct,
         spirit_overflow,
-        &tier_code,
+        if label.starts_with('🔒') {
+            raw_tier_code
+        } else {
+            &tier_code
+        },
     );
 
     let mut report = UpgradeTierReport {
@@ -1364,12 +1369,20 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
             let rel_gain = (ehp_mult / old_mult).clamp(0.5, 2.0);
             proj.new_ehp = proj.old_ehp * ehp_mult;
             proj.ehp_pct = pot.ehp_pct;
-            proj.new_phys_max *= rel_gain;
-            proj.new_fire_max *= rel_gain;
-            proj.new_cold_max *= rel_gain;
-            proj.new_light_max *= rel_gain;
-            proj.new_chaos_max *= rel_gain;
-            proj.new_worst_max_hit *= rel_gain;
+            let scale_max_hit = |v: f64| {
+                if v.is_finite() && v > 0.0 && v < INF_SENTINEL {
+                    let scaled = v * rel_gain;
+                    if scaled < INF_SENTINEL { scaled } else { 0.0 }
+                } else {
+                    0.0
+                }
+            };
+            proj.new_phys_max = scale_max_hit(proj.new_phys_max);
+            proj.new_fire_max = scale_max_hit(proj.new_fire_max);
+            proj.new_cold_max = scale_max_hit(proj.new_cold_max);
+            proj.new_light_max = scale_max_hit(proj.new_light_max);
+            proj.new_chaos_max = scale_max_hit(proj.new_chaos_max);
+            proj.new_worst_max_hit = scale_max_hit(proj.new_worst_max_hit);
         }
         let pot_report = evaluate_upgrade_tier_with_stats(
             character,
@@ -2057,7 +2070,16 @@ mod tests {
         rot_drop.rotation_old_dps = 60_000.0;
         rot_drop.rotation_new_dps = 0.0;
         rot_drop.rotation_dps_pct = -100.0;
-        let dummy_skills = vec![SkillDelta::default(), SkillDelta::default()];
+        let dummy_skills = vec![
+            SkillDelta {
+                in_rotation: true,
+                ..Default::default()
+            },
+            SkillDelta {
+                in_rotation: true,
+                ..Default::default()
+            },
+        ];
         let rep_rot = evaluate_upgrade_tier(
             &ch,
             &meta,
@@ -2289,6 +2311,45 @@ mod tests {
         assert!(
             note.contains("Map ") && !note.contains("Mapping") && !note.contains("Bossing"),
             "expected compact Map/Boss/Tank labels, got: {note}"
+        );
+    }
+
+    #[test]
+    fn r07_locked_future_upgrade_emits_tradeoff_note_and_inf_proj_sanitizes() {
+        let bench = encounter_bench_for_level(78);
+        let ch = CharacterInfo { level: 70, ..Default::default() };
+        let meta = ItemMeta { req_level: 78, ..Default::default() };
+        let mut d = baseline_deltas(40_000.0, 25_000.0, bench.boss_slam_dmg * 1.4);
+        d.new_dps = 60_000.0;
+        d.dps_pct = 50.0;
+        d.new_avg_hit = 60_000.0 / 1.5;
+        d.old_spirit_unreserved = 10.0;
+        d.new_spirit_unreserved = -15.0;
+        d.new_fire_max = 1e15;
+
+        let pot = PotentialSummary {
+            label: "Q20".into(),
+            dps_pct: 55.0,
+            ehp_pct: 10.0,
+            ..Default::default()
+        };
+        let rep = evaluate_upgrade_tier(
+            &ch,
+            &meta,
+            "Weapon 1",
+            &d,
+            &[],
+            &["!Needs Lv 78 (you are Lv 70)".into()],
+            Some(&pot),
+            "boss",
+            Some(&bench),
+            &HashMap::new(),
+        );
+        assert!(rep.label.starts_with('🔒'), "expected locked upgrade, got {}", rep.label);
+        assert!(
+            rep.tradeoff_note.as_deref().is_some_and(|n| n.contains("Spirit") || n.contains("vs")),
+            "locked future upgrade must emit upgrade tradeoff_note, got {:?}",
+            rep.tradeoff_note
         );
     }
 }

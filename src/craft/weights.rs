@@ -492,8 +492,8 @@ pub fn normalize_base_bucket(item_type: &str) -> &'static str {
     match item_type.trim() {
         "Wand" | "Staff" | "Sceptre" | "Focus" => "caster",
         "Bow" | "Crossbow" | "One Hand Sword" | "Two Hand Sword" | "One Hand Axe"
-        | "Two Hand Axe" | "One Hand Mace" | "Two Hand Mace" | "Quarterstaff" | "Spear"
-        | "Dagger" | "Claw" | "Flail" | "Talisman" => "weapon",
+        | "Two Hand Axe" | "One Hand Mace" | "Two Hand Mace" | "Quarterstaff" | "Warstaff"
+        | "Spear" | "Dagger" | "Claw" | "Flail" | "Talisman" | "Trap" | "Trap Tool" => "weapon",
         "Boots" => "boots",
         "Body Armour" | "Helmet" | "Gloves" => "armour",
         "Shield" => "shield",
@@ -832,6 +832,7 @@ fn classify_group_family_lower(low: &str) -> Option<&'static str> {
         || low.contains("evasion")
         || low.contains("localarmour")
         || low.contains("localbasearmour")
+        || low.contains("localincreasedarmour")
     {
         return Some("local_defence");
     }
@@ -1071,5 +1072,9 @@ mod tests {
         assert_eq!(classify_group_family("AdditionalAmmo"), Some("additional_proj"));
         assert_eq!(classify_group_family("EssenceAttackSkillLevel"), Some("skill_levels"));
         assert_eq!(classify_group_family("EssenceSpellSkillLevel"), Some("skill_levels"));
+        assert_eq!(classify_group_family("LocalIncreasedArmourAndLife"), Some("local_defence"));
+        assert_eq!(normalize_base_bucket("Warstaff"), "weapon");
+        assert_eq!(normalize_base_bucket("Trap"), "weapon");
+        assert_eq!(normalize_base_bucket("Trap Tool"), "weapon");
     }
 }

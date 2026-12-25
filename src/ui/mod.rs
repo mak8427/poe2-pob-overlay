@@ -9,9 +9,9 @@ mod scaling;
 mod tabs;
 #[cfg(test)]
 mod tests;
-mod theme;
+pub(crate) mod theme;
 mod tooltip;
-mod tooltip_content;
+pub(crate) mod tooltip_content;
 mod tooltip_style;
 mod window;
 
@@ -35,10 +35,12 @@ use crate::ui::format::{
 use crate::ui::maps_drawer::{MapsDrawerHandles, MapsDrawerUiState};
 use crate::ui::scaling::{
     MonitorMetrics, clamp_window_pos, compute_monitor_auto_scale, effective_scale,
-    resolved_window_top_left, scale_from_resize_drag, scale_px,
+    resolved_window_top_left, scale_from_resize_drag, scale_px, user_scale_bounds_for_auto,
 };
 use crate::ui::tabs::{GuideUiState, PriceDraft, PriceQueueUiState};
-use crate::ui::theme::{build_css_scaled, is_poe2_theme};
+use crate::ui::theme::{
+    base_css_cache_key, build_unscaled_base_css, is_poe2_theme, scale_cached_base_css,
+};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
     RichTooltip, explain_control, explain_footer, explain_item_plate, explain_maps_header_btn,
@@ -103,7 +105,7 @@ pub enum UiAction {
     },
     PriceItem {
         candidate_raw: String,
-        options: PriceQueryOptions,
+        options: Option<PriceQueryOptions>,
         persist_prefs: bool,
         generation: u64,
     },
@@ -183,6 +185,8 @@ pub(crate) enum ActiveTab {
 
 struct UiState {
     css_provider: CssProvider,
+    base_css_key: (String, u32, bool),
+    cached_base_css: Rc<String>,
     loaded_css_key: (String, u32, i32),
     ui_cfg: UiConfig,
     mon_metrics: MonitorMetrics,
@@ -252,6 +256,8 @@ struct UiState {
     hide_timer: Option<glib::SourceId>,
     focus_hide_timer: Option<glib::SourceId>,
     scale_persist_timer: Option<glib::SourceId>,
+    scale_rerender_timer: Option<glib::SourceId>,
+    scale_apply_queued: bool,
     hovered: bool,
     dragging: bool,
     resizing: bool,
@@ -360,8 +366,10 @@ impl OverlayUi {
         let eff_scale = effective_scale(cfg, mon_metrics);
 
         let provider = CssProvider::new();
+        let base_css_key = base_css_cache_key(cfg);
+        let cached_base_css = Rc::new(build_unscaled_base_css(cfg));
         let loaded_css_key = css_cache_key(cfg, eff_scale);
-        provider.load_from_data(&build_css_scaled(cfg, eff_scale));
+        provider.load_from_data(&scale_cached_base_css(&cached_base_css, eff_scale));
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
@@ -408,7 +416,8 @@ impl OverlayUi {
 
         let badge_lbl = Label::new(Some("PoB 2"));
         badge_lbl.add_css_class("verdict");
-        badge_lbl.set_max_width_chars(20);
+        badge_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        badge_lbl.set_max_width_chars(18);
         let hint_lbl = Label::new(Some(""));
         hint_lbl.add_css_class("verdict-hint");
         hint_lbl.set_valign(Align::Baseline);
@@ -441,6 +450,8 @@ impl OverlayUi {
 
         let slot_lbl = Label::new(Some(""));
         slot_lbl.add_css_class("slot-name");
+        slot_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        slot_lbl.set_max_width_chars(14);
 
         let ctrl_box = GtkBox::new(Orientation::Horizontal, 2);
         let vs_btn = Button::new();
@@ -536,6 +547,7 @@ impl OverlayUi {
         title_lbl.set_justify(gtk4::Justification::Center);
         title_lbl.set_hexpand(true);
         title_lbl.set_wrap(true);
+        title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         title_lbl.set_max_width_chars(34);
         title_lbl.add_css_class("item-title");
         let base_lbl = Label::new(None);
@@ -543,6 +555,7 @@ impl OverlayUi {
         base_lbl.set_justify(gtk4::Justification::Center);
         base_lbl.set_hexpand(true);
         base_lbl.set_wrap(true);
+        base_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         base_lbl.set_max_width_chars(34);
         base_lbl.add_css_class("item-title");
         base_lbl.add_css_class("item-base");
@@ -560,6 +573,8 @@ impl OverlayUi {
         price_pill_icon.set_valign(Align::Center);
         let price_pill_lbl = Label::new(None);
         price_pill_lbl.set_valign(Align::Center);
+        price_pill_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        price_pill_lbl.set_max_width_chars(22);
         let price_pill_warn = icon_widget(ICON_FIXER_WARN, scale_px(12, eff_scale, 10));
         price_pill_warn.set_valign(Align::Center);
         price_pill_warn.set_visible(false);
@@ -582,13 +597,14 @@ impl OverlayUi {
         let sub_lbl = Label::new(None);
         sub_lbl.set_xalign(0.0);
         sub_lbl.set_wrap(true);
+        sub_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         sub_lbl.set_max_width_chars(54);
         sub_lbl.add_css_class("subtitle");
         card.append(&sub_lbl);
 
         // 3. Multi-slot switcher (rings / weapon sets / allocated jewel sockets)
-        // Wrapped in a non-widening ScrolledWindow (`PolicyType::External` + `propagate_natural_width(false)`)
-        // so wide multi-slot labels wrap cleanly inside `card_w` without stretching the HUD wider.
+        // Wrapped in a `PolicyType::Never` horizontal ScrolledWindow (`propagate_natural_width(false)`)
+        // so wrapped row-2 pills measure their real height via height-for-width without ever clipping.
         let slot_tabs_box = FlowBox::new();
         slot_tabs_box.add_css_class("stage-flow");
         slot_tabs_box.set_selection_mode(SelectionMode::None);
@@ -600,7 +616,7 @@ impl OverlayUi {
         slot_tabs_box.set_valign(Align::Start);
         slot_tabs_box.set_vexpand(false);
         let slot_tabs_wrap = ScrolledWindow::new();
-        slot_tabs_wrap.set_policy(PolicyType::External, PolicyType::Never);
+        slot_tabs_wrap.set_policy(PolicyType::Never, PolicyType::Never);
         slot_tabs_wrap.set_propagate_natural_width(false);
         slot_tabs_wrap.set_propagate_natural_height(true);
         slot_tabs_wrap.set_overlay_scrolling(false);
@@ -683,6 +699,7 @@ impl OverlayUi {
         footer_lbl.set_xalign(0.0);
         footer_lbl.set_hexpand(true);
         footer_lbl.set_wrap(true);
+        footer_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         footer_lbl.set_max_width_chars(54);
         footer_lbl.add_css_class("footer");
         footer_row.append(&footer_lbl);
@@ -742,6 +759,8 @@ impl OverlayUi {
         let ui = Self {
             state: Rc::new(RefCell::new(UiState {
                 css_provider: provider,
+                base_css_key,
+                cached_base_css,
                 loaded_css_key,
                 ui_cfg: cfg.clone(),
                 mon_metrics,
@@ -811,6 +830,8 @@ impl OverlayUi {
                 hide_timer: None,
                 focus_hide_timer: None,
                 scale_persist_timer: None,
+                scale_rerender_timer: None,
+                scale_apply_queued: false,
                 hovered: false,
                 dragging: false,
                 resizing: false,
@@ -1076,6 +1097,7 @@ impl OverlayUi {
             let moved_any = Rc::new(Cell::new(false));
             let detached = Rc::new(Cell::new(false));
             let start_xy = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+            let pre_drag_pos = Rc::new(Cell::new((None::<i32>, None::<i32>)));
 
             {
                 let ui_b = ui_ref.clone();
@@ -1083,6 +1105,7 @@ impl OverlayUi {
                 let ticks_b = Rc::clone(&remaining_ticks);
                 let det_b = Rc::clone(&detached);
                 let sxy_b = Rc::clone(&start_xy);
+                let pre_b = Rc::clone(&pre_drag_pos);
                 drag.connect_drag_begin(move |_, start_x, start_y| {
                     moved_b.set(false);
                     ticks_b.set(0);
@@ -1096,15 +1119,26 @@ impl OverlayUi {
                             id.remove();
                         }
                         st.dragging = true;
-                        let cur_w = {
-                            let w = st.win.width();
-                            if w > 0 { w } else { 420 }
+                        pre_b.set((st.ui_cfg.pos_x, st.ui_cfg.pos_y));
+                        let is_layer_free = gtk4_layer_shell::is_supported()
+                            && st.win.is_layer_window()
+                            && st.ui_cfg.pos_x.is_some()
+                            && st.ui_cfg.pos_y.is_some()
+                            && st.win.is_anchor(Edge::Left)
+                            && st.win.is_anchor(Edge::Top);
+                        let pos = if is_layer_free {
+                            (st.win.margin(Edge::Left), st.win.margin(Edge::Top))
+                        } else {
+                            let cur_w = {
+                                let w = st.win.width();
+                                if w > 0 { w } else { 420 }
+                            };
+                            let cur_h = {
+                                let h = st.win.height();
+                                if h > 0 { h } else { 320 }
+                            };
+                            resolved_window_top_left(&st.ui_cfg, cur_w, cur_h, st.mon_metrics)
                         };
-                        let cur_h = {
-                            let h = st.win.height();
-                            if h > 0 { h } else { 320 }
-                        };
-                        let pos = resolved_window_top_left(&st.ui_cfg, cur_w, cur_h, st.mon_metrics);
                         st.hud_origin.set(pos);
                         st.tips.clone()
                     };
@@ -1228,23 +1262,33 @@ impl OverlayUi {
                 drag.connect_drag_end(move |_, _, _| {
                     ticks_e.set(0);
                     det_e.set(false);
-                    let (tips_c, grip, persist) = {
+                    let was_moved = moved_e.replace(false);
+                    let (tips_c, grip, tip_ctx, persist) = {
                         let Ok(mut st) = ui_e.state.try_borrow_mut() else {
                             return;
                         };
+                        // If double-click `reset_to_dock()` already cleared `st.dragging` / `pos_x`,
+                        // do NOT overwrite the snapped dock position with stale drag coordinates.
+                        let still_dragging = st.dragging;
                         st.dragging = false;
-                        let pos = if moved_e.get() {
-                            Some(st.hud_origin.get())
-                        } else {
-                            None
-                        };
+                        let valid_move = still_dragging
+                            && was_moved
+                            && st.ui_cfg.pos_x.is_some()
+                            && st.ui_cfg.pos_y.is_some();
+                        let pos = valid_move.then(|| st.hud_origin.get());
+                        let tip_ctx = valid_move
+                            .then(|| (st.ui_cfg.clone(), st.eff_scale, st.mon_metrics));
                         (
                             st.tips.clone(),
                             st.drag_grip.clone(),
+                            tip_ctx,
                             pos.map(|(x, y)| (st.action_tx.clone(), x, y)),
                         )
                     };
                     grip.remove_css_class("dragging");
+                    if let Some((cfg, eff_scale, mon)) = tip_ctx {
+                        tips_c.update_context(&cfg, eff_scale, mon);
+                    }
                     tips_c.set_suppressed(false);
                     if let Some((tx, x, y)) = persist {
                         let _ = tx.send(UiAction::SetPosition { x, y });
@@ -1257,18 +1301,32 @@ impl OverlayUi {
                 let moved_c = Rc::clone(&moved_any);
                 let ticks_c = Rc::clone(&remaining_ticks);
                 let det_c = Rc::clone(&detached);
+                let pre_c = Rc::clone(&pre_drag_pos);
                 drag.connect_cancel(move |_, _| {
                     ticks_c.set(0);
-                    moved_c.set(false);
+                    let was_moved = moved_c.replace(false);
                     det_c.set(false);
-                    let (tips_c, grip) = {
+                    let (tips_c, grip, restore_ctx) = {
                         let Ok(mut st) = ui_c.state.try_borrow_mut() else {
                             return;
                         };
+                        let was_dragging = st.dragging;
                         st.dragging = false;
-                        (st.tips.clone(), st.drag_grip.clone())
+                        let restore_ctx = if was_dragging && was_moved {
+                            let (px, py) = pre_c.get();
+                            st.ui_cfg.pos_x = px;
+                            st.ui_cfg.pos_y = py;
+                            Some((st.ui_cfg.clone(), st.eff_scale, st.mon_metrics))
+                        } else {
+                            None
+                        };
+                        (st.tips.clone(), st.drag_grip.clone(), restore_ctx)
                     };
                     grip.remove_css_class("dragging");
+                    if let Some((cfg, eff_scale, mon)) = restore_ctx {
+                        ui_c.refresh_window_width_only();
+                        tips_c.update_context(&cfg, eff_scale, mon);
+                    }
                     tips_c.set_suppressed(false);
                     ui_c.reset_hide_timer();
                 });
@@ -1325,6 +1383,9 @@ impl OverlayUi {
                         if let Some(id) = st.scale_persist_timer.take() {
                             id.remove();
                         }
+                        if let Some(id) = st.scale_rerender_timer.take() {
+                            id.remove();
+                        }
                         st.resizing = true;
                         ss.set(st.ui_cfg.scale);
                         la.set(st.ui_cfg.scale);
@@ -1375,7 +1436,7 @@ impl OverlayUi {
                     // Compute (cur_ox, cur_oy) from the ACTUAL allocated win.width()/height()
                     // matching the same GTK layout pass as compute_bounds(&st.win), never from
                     // speculative pre-layout st.hud_origin (prevents high-Hz & bottom-dock feedback).
-                    let (win, cur_ox, cur_oy, cur_gx, cur_gy) = {
+                    let (win, cur_ox, cur_oy, cur_gx, cur_gy, auto_scale) = {
                         let Ok(st) = ui_u.state.try_borrow() else {
                             return;
                         };
@@ -1410,13 +1471,19 @@ impl OverlayUi {
                             .compute_bounds(&st.win)
                             .map(|r| (r.x() as f64, r.y() as f64))
                             .unwrap_or_else(|| sg.get());
-                        (st.win.clone(), ox, oy, gx, gy)
+                        let auto = if st.ui_cfg.auto_scale {
+                            compute_monitor_auto_scale(st.mon_metrics)
+                        } else {
+                            1.0
+                        };
+                        (st.win.clone(), ox, oy, gx, gy, auto)
                     };
                     let (start_ox, start_oy) = so.get();
                     let (start_gx, start_gy) = sg.get();
                     let true_dx = (cur_ox - start_ox) as f64 + (cur_gx - start_gx) + dx;
                     let true_dy = (cur_oy - start_oy) as f64 + (cur_gy - start_gy) + dy;
-                    let next = scale_from_resize_drag(ss.get(), sw.get(), true_dx, true_dy);
+                    let next =
+                        scale_from_resize_drag(ss.get(), sw.get(), true_dx, true_dy, auto_scale);
                     if (next - la.get()).abs() >= 0.02 {
                         la.set(next);
                         ra.set(true);
@@ -1452,6 +1519,9 @@ impl OverlayUi {
                         };
                         st.resizing = false;
                         if let Some(id) = st.scale_persist_timer.take() {
+                            id.remove();
+                        }
+                        if let Some(id) = st.scale_rerender_timer.take() {
                             id.remove();
                         }
                         (st.tips.clone(), st.resize_grip.clone(), st.action_tx.clone())
@@ -1501,6 +1571,9 @@ impl OverlayUi {
                     if let Some(id) = st.scale_persist_timer.take() {
                         id.remove();
                     }
+                    if let Some(id) = st.scale_rerender_timer.take() {
+                        id.remove();
+                    }
                     st.action_tx.clone()
                 };
                 ui_s.apply_user_scale_live(1.0, true);
@@ -1511,6 +1584,7 @@ impl OverlayUi {
 
         // Ctrl + Mouse Scroll anywhere on the HUD zooms smoothly ±5% (Capture phase so child
         // ScrolledWindows on Breakdown / Full PoB / Guide / Price never swallow Ctrl+Scroll).
+        // Clamped to active effective-scale bounds and coalesced without full widget teardown per detent.
         {
             let scroll = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
             scroll.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -1521,11 +1595,21 @@ impl OverlayUi {
                     return glib::Propagation::Proceed;
                 }
                 let step = if dy < 0.0 { 0.05 } else { -0.05 };
-                let cur = ui_sc.state.borrow().ui_cfg.scale;
-                let next = UiConfig::clamp_scale(((cur + step) * 20.0).round() / 20.0);
+                let (cur, auto) = {
+                    let st = ui_sc.state.borrow();
+                    let a = if st.ui_cfg.auto_scale {
+                        compute_monitor_auto_scale(st.mon_metrics)
+                    } else {
+                        1.0
+                    };
+                    (st.ui_cfg.scale, a)
+                };
+                let (lo, hi) = user_scale_bounds_for_auto(auto);
+                let cur_clamped = UiConfig::clamp_scale(cur).clamp(lo, hi);
+                let next = UiConfig::clamp_scale(((cur_clamped + step) * 20.0).round() / 20.0)
+                    .clamp(lo, hi);
                 if (next - cur).abs() >= 0.005 {
-                    ui_sc.apply_user_scale_live(next, true);
-                    ui_sc.schedule_persist_scale(next);
+                    ui_sc.apply_ctrl_scroll_zoom(next);
                 }
                 glib::Propagation::Stop
             });

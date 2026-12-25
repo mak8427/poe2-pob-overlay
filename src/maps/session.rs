@@ -31,9 +31,12 @@ pub const PORTAL_RESUME_WINDOW_SECS: u64 = 90;
 pub const MIN_COMPLETED_MAP_SECS: u64 = 15;
 /// Sliding deduplication window for passive `Ctrl+C` loot drop capture.
 pub const DROP_DEDUP_WINDOW_SECS: u64 = 180;
-/// Idle gap beyond which persisted/live map and hideout timers are cleared instead of
-/// poisoning `MAPS/HR`, `DIV/HR`, and `HO %` (e.g. closing overnight).
+/// Idle gap beyond which Hideout timers (and persisted live timers on process restart)
+/// are cleared instead of poisoning `MAPS/HR`, `DIV/HR`, and `HO %` (30 minutes).
 pub const STALE_LIVE_TIMER_SECS: u64 = 1800;
+/// Idle gap beyond which an in-progress combat map / Trial run is cleared during a live
+/// session (3 hours) so long 4-floor Sekhema & ESC-paused maps aren't dropped mid-run.
+pub const STALE_ACTIVE_MAP_SECS: u64 = 3 * 3600;
 const MAX_DEDUP_ENTRIES: usize = 256;
 const MAX_READ_BYTES_PER_POLL: usize = 4 * 1024 * 1024;
 const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -76,6 +79,11 @@ pub enum ZoneKind {
 /// Parsed PoE 2 `Client.txt` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientLogEvent {
+    InstanceSeed {
+        epoch_secs: u64,
+        area_id: String,
+        seed: u64,
+    },
     ZoneEntered {
         epoch_secs: u64,
         zone: String,
@@ -103,6 +111,8 @@ pub struct ActiveMapRun {
     pub portal_trips: u32,
     pub loot_ex: f64,
     pub drops_count: usize,
+    #[serde(default)]
+    pub instance_seed: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -115,6 +125,8 @@ struct PausedMapRun {
     portal_trips: u32,
     loot_ex: f64,
     drops_count: usize,
+    #[serde(default)]
+    instance_seed: Option<u64>,
 }
 
 /// Finished map run stored in rolling session history.
@@ -173,6 +185,8 @@ pub struct MapSessionSnapshot {
 #[serde(default)]
 pub struct SessionTracker {
     pub league: String,
+    #[serde(default)]
+    pub character_name: Option<String>,
     pub divine_exalt_rate: f64,
     pub active_zone: String,
     pub active_map: Option<ActiveMapRun>,
@@ -190,6 +204,8 @@ pub struct SessionTracker {
     pub drops_logged: usize,
     pub notable_drops: VecDeque<SessionLootEntry>,
     #[serde(skip)]
+    pending_instance_seed: Option<u64>,
+    #[serde(skip)]
     recent_drop_fingerprints: VecDeque<(u64, u64)>,
     #[serde(skip)]
     log_offset: u64,
@@ -204,6 +220,7 @@ impl Default for SessionTracker {
     fn default() -> Self {
         Self {
             league: "Standard".to_string(),
+            character_name: None,
             divine_exalt_rate: 100.0,
             active_zone: String::new(),
             active_map: None,
@@ -220,6 +237,7 @@ impl Default for SessionTracker {
             session_loot_ex: 0.0,
             drops_logged: 0,
             notable_drops: VecDeque::new(),
+            pending_instance_seed: None,
             recent_drop_fingerprints: VecDeque::new(),
             log_offset: 0,
             #[cfg(unix)]
@@ -242,14 +260,39 @@ impl SessionTracker {
         self.divine_exalt_rate = sanitize_div_rate(rate);
     }
 
+    /// Sets an optional active character-name filter so party deaths & level-ups in
+    /// `Client.txt` do not corrupt local stats when the character name is known.
+    pub fn set_character_name(&mut self, name: Option<String>) {
+        self.character_name = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    fn matches_local_character(&self, event_char: Option<&str>) -> bool {
+        let Some(expected) = self
+            .character_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return true;
+        };
+        match event_char {
+            // "You have died." has no character name and always refers to the local player.
+            None => true,
+            Some(actual) => actual.trim().eq_ignore_ascii_case(expected),
+        }
+    }
+
     /// Resets all session timers, maps, deaths, and loot totals while keeping the active
-    /// league, currency rate, and `Client.txt` tail cursor intact.
+    /// league, character filter, currency rate, and `Client.txt` tail cursor intact.
     pub fn reset(&mut self) {
         self.active_zone.clear();
         self.active_map = None;
         self.paused_map = None;
         self.hideout_since_epoch = None;
         self.last_event_epoch = 0;
+        self.pending_instance_seed = None;
         self.completed_maps.clear();
         self.completed_maps_total = 0;
         self.completed_map_secs_total = 0;
@@ -269,6 +312,7 @@ impl SessionTracker {
         self.tail.reset();
         if let Ok(meta) = fs::metadata(log_path) {
             self.log_offset = meta.len();
+            self.tail.path.push(log_path);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -283,26 +327,48 @@ impl SessionTracker {
         }
     }
 
-    /// Clears stale live Hideout/Map timers whenever `now_epoch` is more than
-    /// [`STALE_LIVE_TIMER_SECS`] (30 min) past `last_event_epoch`, preventing overnight
-    /// restarts or long AFK gaps from adding hours of idle time to `MAPS/HR`, `DIV/HR`,
-    /// or `HO %`.
+    /// Clears stale live Hideout/Map timers whenever `now_epoch` exceeds the live idle
+    /// thresholds ([`STALE_LIVE_TIMER_SECS`] = 30 min for hideout/paused maps,
+    /// [`STALE_ACTIVE_MAP_SECS`] = 3 hours for an active combat map/trial), preventing
+    /// overnight restarts or long AFK gaps from poisoning `MAPS/HR`, `DIV/HR`, or `HO %`.
     pub fn clear_stale_live_timers(&mut self, now_epoch: u64) {
         let _ = self.clear_stale_live_timers_changed(now_epoch);
     }
 
     fn clear_stale_live_timers_changed(&mut self, now_epoch: u64) -> bool {
-        if self.last_event_epoch == 0
-            || now_epoch.saturating_sub(self.last_event_epoch) <= STALE_LIVE_TIMER_SECS
-        {
+        self.clear_stale_live_timers_with_caps(now_epoch, STALE_LIVE_TIMER_SECS, STALE_ACTIVE_MAP_SECS)
+    }
+
+    fn clear_stale_live_timers_on_load(&mut self, now_epoch: u64) -> bool {
+        // On process restart / cross-session reload, cap both hideout and active combat runs at 30 min.
+        self.clear_stale_live_timers_with_caps(now_epoch, STALE_LIVE_TIMER_SECS, STALE_LIVE_TIMER_SECS)
+    }
+
+    fn clear_stale_live_timers_with_caps(
+        &mut self,
+        now_epoch: u64,
+        hideout_cap_secs: u64,
+        active_map_cap_secs: u64,
+    ) -> bool {
+        if self.last_event_epoch == 0 {
             return false;
         }
+        let gap = now_epoch.saturating_sub(self.last_event_epoch);
         let mut changed = false;
-        if self.hideout_since_epoch.take().is_some() {
-            changed = true;
+        if gap > hideout_cap_secs {
+            if self.hideout_since_epoch.take().is_some() {
+                changed = true;
+            }
+            if let Some(paused) = self.paused_map.take() {
+                changed = true;
+                self.finalize_paused_map(paused);
+            }
         }
-        if let Some(active) = self.active_map.take() {
+        if gap > active_map_cap_secs
+            && let Some(active) = self.active_map.take()
+        {
             changed = true;
+            self.active_zone.clear();
             if active.accumulated_secs >= MIN_COMPLETED_MAP_SECS {
                 self.push_completed_map(CompletedMapRun {
                     zone: active.zone,
@@ -316,10 +382,6 @@ impl SessionTracker {
                 });
             }
         }
-        if let Some(paused) = self.paused_map.take() {
-            changed = true;
-            self.finalize_paused_map(paused);
-        }
         changed
     }
 
@@ -332,9 +394,19 @@ impl SessionTracker {
     }
 
     fn poll_client_log_with_cap(&mut self, log_path: &Path, max_read_bytes: usize) -> usize {
-        let Ok(meta) = fs::metadata(log_path) else {
-            self.tail.reset();
-            return 0;
+        let meta = match fs::metadata(log_path) {
+            Ok(m) => m,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.log_offset = 0;
+                    #[cfg(unix)]
+                    {
+                        self.log_ino_dev = None;
+                    }
+                }
+                self.tail.reset();
+                return 0;
+            }
         };
         let file_len = meta.len();
 
@@ -347,7 +419,7 @@ impl SessionTracker {
             changed
         };
         #[cfg(not(unix))]
-        let rotated = false;
+        let rotated = !self.tail.path.as_os_str().is_empty() && self.tail.path != log_path;
 
         let path_changed = self.tail.path != log_path;
         if rotated || file_len < self.log_offset {
@@ -362,8 +434,19 @@ impl SessionTracker {
         }
 
         if self.tail.reader.is_none() {
-            let Ok(mut file) = File::open(log_path) else {
-                return 0;
+            let mut file = match File::open(log_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        self.log_offset = 0;
+                        #[cfg(unix)]
+                        {
+                            self.log_ino_dev = None;
+                        }
+                        self.tail.reset();
+                    }
+                    return 0;
+                }
             };
             if file.seek(SeekFrom::Start(self.log_offset)).is_err() {
                 return 0;
@@ -458,12 +541,17 @@ impl SessionTracker {
     #[allow(dead_code)]
     pub fn state_key(&self, now_epoch: u64) -> (bool, &str, usize, u32, usize) {
         let now = now_epoch.max(self.last_event_epoch);
-        let stale_gap = self.last_event_epoch > 0
-            && now.saturating_sub(self.last_event_epoch) > STALE_LIVE_TIMER_SECS;
-        let in_map = !stale_gap && self.active_map.is_some();
+        let stale_map = self.last_event_epoch > 0
+            && now.saturating_sub(self.last_event_epoch) > STALE_ACTIVE_MAP_SECS;
+        let in_map = !stale_map && self.active_map.is_some();
+        let active_zone = if stale_map && self.active_map.is_some() {
+            ""
+        } else {
+            self.active_zone.as_str()
+        };
         (
             in_map,
-            self.active_zone.as_str(),
+            active_zone,
             self.completed_maps_total,
             self.total_deaths,
             self.drops_logged,
@@ -472,13 +560,36 @@ impl SessionTracker {
 
     /// Applies a single parsed [`ClientLogEvent`] to the map timer and session stats.
     pub fn apply_event(&mut self, event: ClientLogEvent) {
+        // Ignore party member deaths/level-ups before touching timers or `last_event_epoch`.
+        match &event {
+            ClientLogEvent::PlayerDied { character, .. }
+                if !self.matches_local_character(character.as_deref()) =>
+            {
+                return;
+            }
+            ClientLogEvent::LevelUp { character, .. }
+                if !self.matches_local_character(Some(character.as_str())) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+
         let ev_epoch = match &event {
-            ClientLogEvent::ZoneEntered { epoch_secs, .. }
+            ClientLogEvent::InstanceSeed { epoch_secs, .. }
+            | ClientLogEvent::ZoneEntered { epoch_secs, .. }
             | ClientLogEvent::PlayerDied { epoch_secs, .. }
             | ClientLogEvent::LevelUp { epoch_secs, .. } => *epoch_secs,
         };
         self.clear_stale_live_timers(ev_epoch);
         match event {
+            ClientLogEvent::InstanceSeed {
+                epoch_secs, seed, ..
+            } => {
+                let ts = epoch_secs.max(self.last_event_epoch);
+                self.last_event_epoch = ts;
+                self.pending_instance_seed = Some(seed);
+            }
             ClientLogEvent::ZoneEntered {
                 epoch_secs,
                 zone,
@@ -507,6 +618,7 @@ impl SessionTracker {
     }
 
     fn handle_zone_entered(&mut self, ts: u64, zone: String, kind: ZoneKind) {
+        let current_seed = self.pending_instance_seed.take();
         match kind {
             ZoneKind::HideoutOrTown => {
                 if let Some(active) = self.active_map.take() {
@@ -521,6 +633,7 @@ impl SessionTracker {
                         portal_trips: active.portal_trips,
                         loot_ex: active.loot_ex,
                         drops_count: active.drops_count,
+                        instance_seed: active.instance_seed,
                     });
                 } else if let Some(since) = self.hideout_since_epoch {
                     let seg = ts.saturating_sub(since);
@@ -539,8 +652,13 @@ impl SessionTracker {
 
                 // If transitioning directly from one combat zone to another without hideout
                 if let Some(prev) = self.active_map.take() {
-                    if prev.zone.eq_ignore_ascii_case(&zone) {
-                        // Same zone re-entry (e.g. sub-arena or reconnect) — continue timer
+                    let same_prev = prev.zone.eq_ignore_ascii_case(&zone)
+                        && match (prev.instance_seed, current_seed) {
+                            (Some(ps), Some(cs)) => ps == cs,
+                            _ => true,
+                        };
+                    if same_prev {
+                        // Same zone/instance re-entry (e.g. sub-arena or reconnect) — continue timer
                         self.active_map = Some(prev);
                         self.active_zone = zone;
                         return;
@@ -562,12 +680,21 @@ impl SessionTracker {
                     }
                 }
 
-                // Check whether we are returning through a portal to the paused map within 90s
+                // Resume paused map only when instance seed matches (falling back to the 90s
+                // same-name heuristic only when no instance seed was observed).
                 if let Some(paused) = self.paused_map.take() {
                     let away_secs = ts.saturating_sub(paused.paused_at_epoch);
-                    if paused.zone.eq_ignore_ascii_case(&zone)
-                        && away_secs <= PORTAL_RESUME_WINDOW_SECS
-                    {
+                    let can_resume = match (paused.instance_seed, current_seed) {
+                        (Some(ps), Some(cs)) => {
+                            ps == cs && paused.zone.eq_ignore_ascii_case(&zone)
+                        }
+                        (None, None) => {
+                            paused.zone.eq_ignore_ascii_case(&zone)
+                                && away_secs <= PORTAL_RESUME_WINDOW_SECS
+                        }
+                        _ => false,
+                    };
+                    if can_resume {
                         self.active_map = Some(ActiveMapRun {
                             zone: paused.zone,
                             started_epoch: paused.started_epoch,
@@ -577,6 +704,7 @@ impl SessionTracker {
                             portal_trips: paused.portal_trips.saturating_add(1),
                             loot_ex: paused.loot_ex,
                             drops_count: paused.drops_count,
+                            instance_seed: paused.instance_seed.or(current_seed),
                         });
                         self.active_zone = zone;
                         return;
@@ -593,6 +721,7 @@ impl SessionTracker {
                     portal_trips: 0,
                     loot_ex: 0.0,
                     drops_count: 0,
+                    instance_seed: current_seed,
                 });
                 self.active_zone = zone;
             }
@@ -654,6 +783,7 @@ impl SessionTracker {
         value_ex: f64,
         now_epoch: u64,
     ) -> bool {
+        self.tick(now_epoch);
         if !value_ex.is_finite() || value_ex <= 0.0 {
             return false;
         }
@@ -745,10 +875,15 @@ impl SessionTracker {
     /// Produces a finite, NaN-free [`MapSessionSnapshot`] at timestamp `now_epoch`.
     pub fn snapshot(&self, now_epoch: u64) -> MapSessionSnapshot {
         let now = now_epoch.max(self.last_event_epoch);
-        let stale_gap = self.last_event_epoch > 0
-            && now.saturating_sub(self.last_event_epoch) > STALE_LIVE_TIMER_SECS;
+        let gap = if self.last_event_epoch > 0 {
+            now.saturating_sub(self.last_event_epoch)
+        } else {
+            0
+        };
+        let stale_hideout = self.last_event_epoch > 0 && gap > STALE_LIVE_TIMER_SECS;
+        let stale_map = self.last_event_epoch > 0 && gap > STALE_ACTIVE_MAP_SECS;
 
-        let (in_map, active_map_secs, live_map_seg) = if stale_gap {
+        let (in_map, active_map_secs, live_map_seg) = if stale_map {
             (false, 0, 0)
         } else {
             match self.active_map.as_ref() {
@@ -759,11 +894,17 @@ impl SessionTracker {
                 None => (false, 0, 0),
             }
         };
-        let live_hideout_seg = if stale_gap {
+        let live_hideout_seg = if stale_hideout {
             0
         } else {
             self.hideout_since_epoch
                 .map_or(0, |since| now.saturating_sub(since))
+        };
+
+        let active_zone = if stale_map && self.active_map.is_some() {
+            String::new()
+        } else {
+            self.active_zone.clone()
         };
 
         let total_map_secs = self.total_map_secs.saturating_add(live_map_seg);
@@ -802,7 +943,7 @@ impl SessionTracker {
 
         MapSessionSnapshot {
             league: self.league.clone(),
-            active_zone: self.active_zone.clone(),
+            active_zone,
             in_map,
             active_map_secs,
             maps_completed,
@@ -972,7 +1113,14 @@ impl SessionTracker {
         if parsed.completed_maps_total < parsed.completed_maps.len() {
             parsed.completed_maps_total = parsed.completed_maps.len();
         }
-        parsed.clear_stale_live_timers(now_epoch_secs());
+        let retained_map_secs: u64 = parsed
+            .completed_maps
+            .iter()
+            .fold(0u64, |acc, run| acc.saturating_add(run.duration_secs));
+        if parsed.completed_map_secs_total < retained_map_secs {
+            parsed.completed_map_secs_total = retained_map_secs;
+        }
+        parsed.clear_stale_live_timers_on_load(now_epoch_secs());
         Some(parsed)
     }
 
@@ -987,7 +1135,7 @@ impl SessionTracker {
                 if !loaded.session_loot_ex.is_finite() || loaded.session_loot_ex < 0.0 {
                     loaded.session_loot_ex = 0.0;
                 }
-                loaded.clear_stale_live_timers(now_epoch_secs());
+                loaded.clear_stale_live_timers_on_load(now_epoch_secs());
                 loaded
             }
             None => Self::new(league, divine_exalt_rate),
@@ -1041,6 +1189,13 @@ pub fn classify_zone(zone: &str) -> ZoneKind {
         "lioneye's watch",
         "the rogue harbour",
         "oriath",
+        "the temple of chaos",
+        "temple of chaos",
+        "the khari bazaar",
+        "khari bazaar",
+        "the glade",
+        "the well of souls",
+        "well of souls",
     ];
     if SAFE_HUBS.iter().any(|h| z.eq_ignore_ascii_case(h)) {
         return ZoneKind::HideoutOrTown;
@@ -1064,6 +1219,22 @@ pub fn parse_client_log_line_local(raw_line: &str, fallback_epoch: u64) -> Optio
     parse_client_log_line_with_tz(raw_line, fallback_epoch, true)
 }
 
+fn parse_generating_level_seed(payload: &str) -> Option<(String, u64)> {
+    let rest = payload.strip_prefix("Generating level ")?;
+    let (_, after_area) = rest.split_once(" area \"")?;
+    let (area_id, after_seed) = after_area.split_once("\" with seed ")?;
+    let area_id = area_id.trim();
+    if area_id.is_empty() {
+        return None;
+    }
+    let seed_tok = after_seed
+        .split_whitespace()
+        .next()?
+        .trim_end_matches('.');
+    let seed = seed_tok.parse::<u64>().ok()?;
+    Some((area_id.to_string(), seed))
+}
+
 fn parse_client_log_line_with_tz(
     raw_line: &str,
     fallback_epoch: u64,
@@ -1073,25 +1244,45 @@ fn parse_client_log_line_with_tz(
     if line.is_empty() {
         return None;
     }
-    let epoch_secs = if use_local_tz {
-        parse_poe_log_timestamp_local(line)
-    } else {
-        parse_poe_log_timestamp(line)
-    }
-    .unwrap_or(fallback_epoch);
 
-    let (has_bracket, payload) = if let Some((_, after_bracket)) = line.split_once("] ") {
-        (true, after_bracket.trim_start())
-    } else if let Some((_, after_bracket)) = line.split_once(']') {
-        (true, after_bracket.trim_start())
-    } else {
-        (false, line)
-    };
+    let (before_bracket, has_bracket, payload) =
+        if let Some((before, after)) = line.split_once("] ") {
+            (before, true, after.trim_start())
+        } else if let Some((before, after)) = line.split_once(']') {
+            (before, true, after.trim_start())
+        } else {
+            ("", false, line)
+        };
 
     // Reject whisper/global/trade/party/guild chat lines before stripping `: `.
     let first_byte = payload.as_bytes().first().copied()?;
     if matches!(first_byte, b'@' | b'#' | b'$' | b'%' | b'&' | b'<') {
         return None;
+    }
+
+    // Defer `parse_poe_log_timestamp_local` (`libc::mktime` / `stat("/etc/localtime")`)
+    // strictly until AFTER a session event pattern matches.
+    let parse_ts = || {
+        if use_local_tz {
+            parse_poe_log_timestamp_local(line)
+        } else {
+            parse_poe_log_timestamp(line)
+        }
+        .unwrap_or(fallback_epoch)
+    };
+
+    // 0. Instance generation seed:
+    // `[DEBUG Client N] Generating level <L> area "<id>" with seed <seed>`
+    let is_debug_client = !has_bracket
+        || before_bracket
+            .rsplit_once('[')
+            .is_some_and(|(_, tag)| tag.starts_with("DEBUG Client"));
+    if is_debug_client && let Some((area_id, seed)) = parse_generating_level_seed(payload) {
+        return Some(ClientLogEvent::InstanceSeed {
+            epoch_secs: parse_ts(),
+            area_id,
+            seed,
+        });
     }
 
     // PoE 2 system events in `[INFO Client N]` lines ALWAYS carry a leading `: ` prefix;
@@ -1111,7 +1302,7 @@ fn parse_client_log_line_with_tz(
         if !zone.is_empty() {
             let kind = classify_zone(zone);
             return Some(ClientLogEvent::ZoneEntered {
-                epoch_secs,
+                epoch_secs: parse_ts(),
                 zone: zone.to_string(),
                 kind,
             });
@@ -1119,21 +1310,23 @@ fn parse_client_log_line_with_tz(
         return None;
     }
 
-    // 2. Character death: "You have died." or "<Name> has been slain."
+    // 2. Character death: "You have died.", "<Name> has been slain.", or "<Name> has committed suicide."
     if msg.eq_ignore_ascii_case("You have died.") || msg.eq_ignore_ascii_case("You have died") {
         return Some(ClientLogEvent::PlayerDied {
-            epoch_secs,
+            epoch_secs: parse_ts(),
             character: None,
         });
     }
     if let Some(who) = msg
         .strip_suffix(" has been slain.")
         .or_else(|| msg.strip_suffix(" has been slain"))
+        .or_else(|| msg.strip_suffix(" has committed suicide."))
+        .or_else(|| msg.strip_suffix(" has committed suicide"))
     {
         let name = who.trim();
         if !name.is_empty() && !name.contains(':') {
             return Some(ClientLogEvent::PlayerDied {
-                epoch_secs,
+                epoch_secs: parse_ts(),
                 character: Some(name.to_string()),
             });
         }
@@ -1158,7 +1351,7 @@ fn parse_client_log_line_with_tz(
                 .to_string();
             if !character.is_empty() {
                 return Some(ClientLogEvent::LevelUp {
-                    epoch_secs,
+                    epoch_secs: parse_ts(),
                     character,
                     level,
                 });
@@ -2066,5 +2259,211 @@ mod tests {
             1,
         );
         assert_eq!(fp_stream, fp_ref);
+    }
+
+    #[test]
+    fn instance_seed_distinguishes_same_name_maps_and_resumes_same_seed() {
+        let log_path = temp_test_path("instance_seed");
+        fs::write(
+            &log_path,
+            "\
+2026/04/12 10:00:00 1 1 [DEBUG Client 1] Generating level 79 area \"MapBloomingField\" with seed 11111\n\
+2026/04/12 10:00:01 1 1 [INFO Client 1] : You have entered Blooming Field.\n\
+2026/04/12 10:01:41 1 1 [DEBUG Client 1] Generating level 60 area \"HideoutLimestone\" with seed 99999\n\
+2026/04/12 10:01:42 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+2026/04/12 10:02:10 1 1 [DEBUG Client 1] Generating level 79 area \"MapBloomingField\" with seed 11111\n\
+2026/04/12 10:02:11 1 1 [INFO Client 1] : You have entered Blooming Field.\n\
+2026/04/12 10:03:00 1 1 [DEBUG Client 1] Generating level 60 area \"HideoutLimestone\" with seed 99999\n\
+2026/04/12 10:03:01 1 1 [INFO Client 1] : You have entered Limestone Hideout.\n\
+2026/04/12 10:03:20 1 1 [DEBUG Client 1] Generating level 79 area \"MapBloomingField\" with seed 22222\n\
+2026/04/12 10:03:21 1 1 [INFO Client 1] : You have entered Blooming Field.\n",
+        )
+        .unwrap();
+
+        let mut tracker = SessionTracker::new("Conquerors", 100.0);
+        assert_eq!(tracker.poll_client_log(&log_path), 10);
+        // Same seed (11111) resumed -> portal_trips = 1; different seed (22222) within 20s completed run #1!
+        assert_eq!(tracker.completed_maps_total, 1);
+        let completed = tracker.completed_maps.front().unwrap();
+        assert_eq!(completed.zone, "Blooming Field");
+        assert_eq!(completed.portal_trips, 1);
+        assert_eq!(completed.duration_secs, 101 + 50);
+        let active = tracker.active_map.as_ref().unwrap();
+        assert_eq!(active.zone, "Blooming Field");
+        assert_eq!(active.instance_seed, Some(22222));
+        assert_eq!(active.portal_trips, 0);
+
+        // [INFO Client] chat cannot spoof Generating level
+        let spoof =
+            "2026/04/12 10:04:00 1 1 [INFO Client 1] Generating level 79 area \"MapX\" with seed 777";
+        assert_eq!(parse_client_log_line(spoof, 0), None);
+
+        let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn stale_active_map_cap_allows_long_sekhema_and_clears_active_zone_when_expired() {
+        let mut t = SessionTracker::new("Conquerors", 100.0);
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 1000,
+            zone: "Trial of the Sekhemas".into(),
+            kind: ZoneKind::CombatMap,
+        });
+
+        // 75 minutes (> 30m hideout timeout, < 3h combat cap) must NOT drop an active Trial run!
+        let mid_run = 1000 + 75 * 60;
+        assert!(!t.tick(mid_run));
+        assert!(t.active_map.is_some());
+        assert_eq!(t.active_zone, "Trial of the Sekhemas");
+        let snap_mid = t.snapshot(mid_run);
+        assert!(snap_mid.in_map);
+        assert_eq!(snap_mid.active_map_secs, 75 * 60);
+
+        // Past 3h live cap: clears active_map AND clears active_zone!
+        let expired = 1000 + STALE_ACTIVE_MAP_SECS + 60;
+        assert!(t.tick(expired));
+        assert!(t.active_map.is_none());
+        assert!(t.active_zone.is_empty());
+
+        // Process restart (`load_from_path`) still applies the 30-min cap and clears active_zone.
+        let mut t_reload = SessionTracker::new("Conquerors", 100.0);
+        let now = now_epoch_secs();
+        t_reload.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: now.saturating_sub(45 * 60),
+            zone: "Sandspit".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        let path = temp_test_path("reload_stale_zone");
+        t_reload.save_to_path(&path).unwrap();
+        let loaded = SessionTracker::load_from_path(&path).unwrap();
+        assert!(loaded.active_map.is_none());
+        assert!(
+            loaded.active_zone.is_empty(),
+            "stale persisted active_zone must clear with active_map on reload"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn expanded_safe_hubs_suicide_deaths_and_character_filter() {
+        for hub in [
+            "The Temple of Chaos",
+            "Temple of Chaos",
+            "The Khari Bazaar",
+            "Khari Bazaar",
+            "The Glade",
+            "The Well of Souls",
+            "Well of Souls",
+        ] {
+            assert_eq!(classify_zone(hub), ZoneKind::HideoutOrTown, "hub: {hub}");
+        }
+        assert_eq!(classify_zone("Trial of Chaos"), ZoneKind::CombatMap);
+        assert_eq!(classify_zone("Trial of the Sekhemas"), ZoneKind::CombatMap);
+
+        let sui1 =
+            "2026/04/12 19:46:12 1 1 [INFO Client 1] : ExileTitan has committed suicide.";
+        let sui2 =
+            "2026/04/12 19:46:13 1 1 [INFO Client 1] : ExileTitan has committed suicide";
+        assert!(matches!(
+            parse_client_log_line(sui1, 0),
+            Some(ClientLogEvent::PlayerDied { character: Some(ref c), .. }) if c == "ExileTitan"
+        ));
+        assert!(matches!(
+            parse_client_log_line(sui2, 0),
+            Some(ClientLogEvent::PlayerDied { character: Some(ref c), .. }) if c == "ExileTitan"
+        ));
+
+        let mut t = SessionTracker::new("Conquerors", 100.0);
+        t.set_character_name(Some("ExileTitan".into()));
+        // Party member death & level-up are ignored
+        t.apply_event(ClientLogEvent::PlayerDied {
+            epoch_secs: 100,
+            character: Some("PartyFriend".into()),
+        });
+        t.apply_event(ClientLogEvent::LevelUp {
+            epoch_secs: 101,
+            character: "PartyFriend".into(),
+            level: 99,
+        });
+        assert_eq!(t.total_deaths, 0);
+        assert_eq!(t.current_level, None);
+
+        // Local character suicide, level-up, and nameless "You have died." are recorded
+        t.apply_event(parse_client_log_line(sui1, 200).unwrap());
+        t.apply_event(ClientLogEvent::PlayerDied {
+            epoch_secs: 205,
+            character: None,
+        });
+        t.apply_event(ClientLogEvent::LevelUp {
+            epoch_secs: 210,
+            character: "exiletitan".into(),
+            level: 95,
+        });
+        assert_eq!(t.total_deaths, 2);
+        assert_eq!(t.current_level, Some(95));
+    }
+
+    #[test]
+    fn not_found_resets_log_offset_and_load_reconciles_completed_map_secs_and_drop_ticks() {
+        // R11-13: deleting Client.txt resets log_offset so a newly created larger file is read from 0
+        let log_path = temp_test_path("not_found_reset");
+        let line1 = "2026/04/12 10:00:00 1 1 [INFO Client 1] : You have entered Savannah.\n";
+        fs::write(&log_path, line1).unwrap();
+        let mut tracker = SessionTracker::new("Conquerors", 100.0);
+        assert_eq!(tracker.poll_client_log(&log_path), 1);
+        assert_eq!(tracker.log_offset, line1.len() as u64);
+
+        fs::remove_file(&log_path).unwrap();
+        assert_eq!(tracker.poll_client_log(&log_path), 0);
+        assert_eq!(tracker.log_offset, 0);
+
+        let recreated = "\
+2026/04/12 10:05:00 1 1 [INFO Client 1] : You have entered Blooming Field.\n\
+2026/04/12 10:06:00 1 1 [INFO Client 1] : Hero has been slain.\n";
+        assert!(recreated.len() > line1.len());
+        fs::write(&log_path, recreated).unwrap();
+        assert_eq!(tracker.poll_client_log(&log_path), 2);
+        assert_eq!(tracker.active_zone, "Blooming Field");
+        assert_eq!(tracker.total_deaths, 1);
+        let _ = fs::remove_file(&log_path);
+
+        // R11-16a: record_copied_drop ticks expired paused_map before attributing drop
+        let mut dt = SessionTracker::new("Conquerors", 100.0);
+        dt.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 100,
+            zone: "Savannah".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        dt.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 200,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        // 300s later (>90s pause window and >120s post-completion grace): drop attributes to Hideout, not Savannah!
+        assert!(dt.record_copied_drop("Divine Orb", "", "", 1, 100.0, 500));
+        assert_eq!(dt.completed_maps_total, 1);
+        assert_eq!(dt.completed_maps.front().unwrap().loot_ex, 0.0);
+        assert_eq!(dt.notable_drops.front().unwrap().zone, "Limestone Hideout");
+
+        // R11-16b: load_from_path reconciles completed_map_secs_total from completed_maps sum
+        let reconcile_path = temp_test_path("reconcile_secs");
+        fs::write(
+            &reconcile_path,
+            r#"{
+                "league": "Conquerors",
+                "completed_maps": [
+                    {"zone":"Savannah","started_epoch":100,"completed_epoch":280,"duration_secs":180,"deaths":0,"portal_trips":0,"loot_ex":0.0,"drops_count":0},
+                    {"zone":"Crypt","started_epoch":300,"completed_epoch":420,"duration_secs":120,"deaths":0,"portal_trips":0,"loot_ex":0.0,"drops_count":0}
+                ],
+                "completed_maps_total": 2,
+                "completed_map_secs_total": 0
+            }"#,
+        )
+        .unwrap();
+        let loaded = SessionTracker::load_from_path(&reconcile_path).unwrap();
+        let snap = loaded.snapshot(500);
+        assert_eq!(snap.maps_completed, 2);
+        assert!((snap.avg_map_secs - 150.0).abs() < 1e-6);
+        let _ = fs::remove_file(&reconcile_path);
     }
 }

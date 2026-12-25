@@ -130,6 +130,7 @@ pub(crate) struct BasePoolModel {
     pub item_type: String,
     pub base_name: String,
     pub ilvl: u8,
+    pub is_flask_or_charm: bool,
     pub max_prefixes: u8,
     pub max_suffixes: u8,
     pub magic_max_prefixes: u8,
@@ -165,7 +166,11 @@ impl BasePoolModel {
         let k = targets.len().min(MAX_TARGETS);
         let active_targets = &targets[..k];
         let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
-        let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+        let low_type = item.item_type.to_ascii_lowercase();
+        let is_jewel = low_type == "jewel";
+        let is_flask = low_type.contains("flask");
+        let is_charm = low_type.contains("charm");
+        let is_flask_or_charm = is_flask || is_charm;
         let base_bucket = normalize_base_bucket(&item.item_type);
 
         // Clean base tags (without existing mods' dynamic added_tags) & exact Rare + Magic caps.
@@ -203,13 +208,23 @@ impl BasePoolModel {
         };
         let base_tag_refs: HashSet<&str> = base_tags_owned.iter().map(String::as_str).collect();
 
-        // Collect all structurally eligible mods on the clean base (Item + Veiled or Jewel).
+        // Collect all structurally eligible mods on the clean base (Item + Veiled, Jewel, Flask, or Charm).
         let query_pools: &[ModPoolKind] = if is_jewel {
             &[ModPoolKind::Jewel]
+        } else if is_flask {
+            &[ModPoolKind::Flask]
+        } else if is_charm {
+            &[ModPoolKind::Charm]
         } else {
             &[ModPoolKind::Item, ModPoolKind::Veiled]
         };
-        let all_base_elig = pool.eligible_mods_for_item(&base_tag_refs, ilvl, query_pools, None, !is_jewel);
+        let all_base_elig = pool.eligible_mods_for_item(
+            &base_tag_refs,
+            ilvl,
+            query_pools,
+            None,
+            !is_jewel && !is_flask_or_charm,
+        );
 
         // Precompute `(mod_idx, tier_rank, w_mid)` once so `ConcreteSimPool::build` skips the
         // second 4,160-mod scan and redundant `weights.mod_weight` calls!
@@ -234,6 +249,7 @@ impl BasePoolModel {
             let spec = &active_targets[i];
             let mut min_qual = u8::MAX;
             let mut blocker_set: HashSet<String> = HashSet::new();
+            let mut saw_any_elig_for_spec = false;
             for em in &all_base_elig {
                 if !em.mod_entry.group.eq_ignore_ascii_case(&spec.group) {
                     continue;
@@ -241,6 +257,7 @@ impl BasePoolModel {
                 if spec.affix_type != AffixSlot::Unknown && pool.mod_slot(em.mod_entry) != spec.affix_type {
                     continue;
                 }
+                saw_any_elig_for_spec = true;
                 let tier_ok = spec.min_tier == 0 || em.tier_rank <= spec.min_tier;
                 let lvl_ok = spec.min_ilvl == 0 || em.mod_entry.level >= spec.min_ilvl;
                 if tier_ok && lvl_ok && em.mod_entry.level < min_qual {
@@ -255,9 +272,12 @@ impl BasePoolModel {
                     }
                 }
             }
-            // Also scan pool.mods directly if base tags blocked the target completely (e.g. Withered Wand!).
-            if blocker_set.is_empty() {
+            // Also scan pool.mods directly ONLY if base tags blocked the target completely (e.g. Withered Wand!).
+            if blocker_set.is_empty() && !saw_any_elig_for_spec {
                 for m in pool.mods_in_group(&spec.group) {
+                    if spec.affix_type != AffixSlot::Unknown && pool.mod_slot(m) != spec.affix_type {
+                        continue;
+                    }
                     for (key, is_pos) in pool.mod_weight_rules_iter(m) {
                         if !is_pos && key.starts_with("no_") {
                             blocker_set.insert(key.to_string());
@@ -296,16 +316,23 @@ impl BasePoolModel {
             let m_slot = pool.mod_slot(m);
             for i in 0..k {
                 let spec = &active_targets[i];
-                if !m.group.eq_ignore_ascii_case(&spec.group) {
-                    continue;
+                let explicit_ess_match = spec
+                    .essence_mod_id
+                    .as_deref()
+                    .is_some_and(|want| want.eq_ignore_ascii_case(&m.id));
+                if !explicit_ess_match {
+                    if !m.group.eq_ignore_ascii_case(&spec.group) {
+                        continue;
+                    }
+                    if spec.affix_type != AffixSlot::Unknown && m_slot != spec.affix_type {
+                        continue;
+                    }
                 }
-                if spec.affix_type != AffixSlot::Unknown && m_slot != spec.affix_type {
-                    continue;
-                }
-                let qualifies = m.level >= cutoffs.target_min_ilvl[i]
-                    && (spec.min_tier == 0
-                        || em.tier_rank <= spec.min_tier
-                        || spec.min_ilvl > 0);
+                let qualifies = explicit_ess_match
+                    || (m.level >= cutoffs.target_min_ilvl[i]
+                        && (spec.min_tier == 0
+                            || em.tier_rank <= spec.min_tier
+                            || spec.min_ilvl > 0));
                 if !qualifies {
                     continue;
                 }
@@ -371,7 +398,7 @@ impl BasePoolModel {
         let mut target_can_block_high_mask: u8 = 0;
 
         for &include_veiled in &[false, true] {
-            if include_veiled && is_jewel {
+            if include_veiled && (is_jewel || is_flask_or_charm) {
                 continue;
             }
             for &is_suffix in &[false, true] {
@@ -411,6 +438,7 @@ impl BasePoolModel {
                     for &elock in elem_states {
                         let stats = build_side_roll_stats(
                             pool,
+                            slot,
                             &side_elig,
                             &retained_ids,
                             active_targets,
@@ -439,13 +467,18 @@ impl BasePoolModel {
             }
         }
 
-        // Resolve applicable Essences for our `K` targets!
-        let essences = resolve_target_essences(pool, base_meta, active_targets, &cutoffs, &target_slots);
+        // Resolve applicable Essences for our `K` targets (never on Flasks or Charms)!
+        let essences = if is_flask_or_charm {
+            Vec::new()
+        } else {
+            resolve_target_essences(pool, base_meta, active_targets, &cutoffs, &target_slots)
+        };
 
         Self {
             item_type: item.item_type.clone(),
             base_name: item.base_name.clone(),
             ilvl,
+            is_flask_or_charm,
             max_prefixes,
             max_suffixes,
             magic_max_prefixes,
@@ -484,7 +517,7 @@ impl BasePoolModel {
             .or_else(|| self.side_stats[side_stats_idx(is_suffix, false, floor, el)].as_ref())
     }
 
-    /// O(1) rollability check: true if target `i` can roll natively OR via any resolved Essence.
+    /// O(1) rollability check: true if target `i` can roll natively on its target slot OR via any resolved Essence.
     pub(crate) fn is_target_rollable(&self, target_idx: usize) -> bool {
         if self.essences.iter().any(|e| e.target_idx == target_idx && e.hit_prob > 0.0) {
             return true;
@@ -494,22 +527,25 @@ impl BasePoolModel {
         } else {
             0
         };
-        for &is_suffix in &[false, true] {
-            for &include_veiled in &[false, true] {
-                for &floor in &[
-                    FloorBucket::None,
-                    FloorBucket::F35,
-                    FloorBucket::F40,
-                    FloorBucket::F44,
-                    FloorBucket::F50,
-                    FloorBucket::F70,
-                ] {
-                    if let Some(st) =
-                        self.side_stats[side_stats_idx(is_suffix, include_veiled, floor, el)].as_ref()
-                        && st.target_hit_w[target_idx] > 0.0
-                    {
-                        return true;
-                    }
+        let is_suffix = self
+            .target_slots
+            .get(target_idx)
+            .copied()
+            .is_some_and(|s| s == AffixSlot::Suffix);
+        for &include_veiled in &[false, true] {
+            for &floor in &[
+                FloorBucket::None,
+                FloorBucket::F35,
+                FloorBucket::F40,
+                FloorBucket::F44,
+                FloorBucket::F50,
+                FloorBucket::F70,
+            ] {
+                if let Some(st) =
+                    self.side_stats[side_stats_idx(is_suffix, include_veiled, floor, el)].as_ref()
+                    && st.target_hit_w[target_idx] > 0.0
+                {
+                    return true;
                 }
             }
         }
@@ -520,6 +556,7 @@ impl BasePoolModel {
 #[allow(clippy::too_many_arguments)]
 fn build_side_roll_stats(
     pool: &CraftPool,
+    slot: AffixSlot,
     side_elig: &[(&EligibleMod<'_>, f64, WeightProvenance)],
     retained_ids: &HashSet<&str>,
     targets: &[CraftTargetSpec],
@@ -546,6 +583,8 @@ fn build_side_roll_stats(
 
     let mut low_lvl_weights: BTreeMap<u8, f64> = BTreeMap::new();
     let mut high_lvl_weights: BTreeMap<u8, f64> = BTreeMap::new();
+    let mut all_low_lvl_weights: BTreeMap<u8, f64> = BTreeMap::new();
+    let mut all_high_lvl_weights: BTreeMap<u8, f64> = BTreeMap::new();
     let mut junk_group_weights: HashMap<&str, f64> = HashMap::new();
     let mut high_junk_group_max: HashMap<&str, u8> = HashMap::new();
     let mut unveil_map: HashMap<&str, UnveilGroupStat> = if need_unveil {
@@ -561,9 +600,18 @@ fn build_side_roll_stats(
         }
 
         let mut matched_target_group: Option<usize> = None;
+        let mut matched_essence_id = false;
         for (i, target) in targets.iter().enumerate().take(k) {
-            if m.group.eq_ignore_ascii_case(&target.group) {
+            let explicit_ess_match = target
+                .essence_mod_id
+                .as_deref()
+                .is_some_and(|want| want.eq_ignore_ascii_case(&m.id));
+            if explicit_ess_match
+                || ((target.affix_type == AffixSlot::Unknown || target.affix_type == slot)
+                    && m.group.eq_ignore_ascii_case(&target.group))
+            {
                 matched_target_group = Some(i);
+                matched_essence_id = explicit_ess_match;
                 break;
             }
         }
@@ -616,10 +664,11 @@ fn build_side_roll_stats(
         let is_low = m.level < side_l;
         if let Some(ti) = matched_target_group {
             target_group_all_w[ti] += w;
-            let qualifies = m.level >= cutoffs.target_min_ilvl[ti]
-                && (targets[ti].min_tier == 0
-                    || em.tier_rank <= targets[ti].min_tier
-                    || targets[ti].min_ilvl > 0);
+            let qualifies = matched_essence_id
+                || (m.level >= cutoffs.target_min_ilvl[ti]
+                    && (targets[ti].min_tier == 0
+                        || em.tier_rank <= targets[ti].min_tier
+                        || targets[ti].min_ilvl > 0));
             if qualifies {
                 target_hit_w[ti] += w;
                 if prov == WeightProvenance::UnweightedRange {
@@ -634,17 +683,23 @@ fn build_side_roll_stats(
             } else if is_low {
                 target_low_below_w[ti] += w;
                 if need_whittle_pmfs {
-                    *low_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *all_low_lvl_weights.entry(m.level).or_insert(0.0) += w;
                 }
                 if let Some(ue) = u_entry {
+                    if ue.target.is_none() {
+                        ue.target = Some((ti, 0.0));
+                    }
                     ue.low_w += w;
                 }
             } else {
                 target_low_above_w[ti] += w;
                 if need_whittle_pmfs {
-                    *high_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *all_high_lvl_weights.entry(m.level).or_insert(0.0) += w;
                 }
                 if let Some(ue) = u_entry {
+                    if ue.target.is_none() {
+                        ue.target = Some((ti, 0.0));
+                    }
                     ue.high_w += w;
                 }
             }
@@ -655,6 +710,7 @@ fn build_side_roll_stats(
             if is_low {
                 if need_whittle_pmfs {
                     *low_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *all_low_lvl_weights.entry(m.level).or_insert(0.0) += w;
                 }
                 if is_wrong_elem_mod {
                     wrong_elem_low_w += w;
@@ -667,6 +723,7 @@ fn build_side_roll_stats(
             } else {
                 if need_whittle_pmfs {
                     *high_lvl_weights.entry(m.level).or_insert(0.0) += w;
+                    *all_high_lvl_weights.entry(m.level).or_insert(0.0) += w;
                 }
                 if is_wrong_elem_mod {
                     wrong_elem_high_w += w;
@@ -701,12 +758,14 @@ fn build_side_roll_stats(
     };
 
     let low_level_pmf: Vec<(u8, f64)> = if need_whittle_pmfs {
-        let low_sum: f64 = low_lvl_weights.values().sum();
-        if low_sum > 0.0 {
+        let chosen = if low_lvl_weights.is_empty() {
+            all_low_lvl_weights
+        } else {
             low_lvl_weights
-                .into_iter()
-                .map(|(lvl, w)| (lvl, w / low_sum))
-                .collect()
+        };
+        let low_sum: f64 = chosen.values().sum();
+        if low_sum > 0.0 {
+            chosen.into_iter().map(|(lvl, w)| (lvl, w / low_sum)).collect()
         } else {
             Vec::new()
         }
@@ -714,9 +773,14 @@ fn build_side_roll_stats(
         Vec::new()
     };
     let high_level_pmf: Vec<(u8, f64)> = if need_whittle_pmfs {
-        let high_sum: f64 = high_lvl_weights.values().sum();
-        if high_sum > 0.0 {
+        let chosen = if high_lvl_weights.is_empty() {
+            all_high_lvl_weights
+        } else {
             high_lvl_weights
+        };
+        let high_sum: f64 = chosen.values().sum();
+        if high_sum > 0.0 {
+            chosen
                 .into_iter()
                 .map(|(lvl, w)| (lvl, w / high_sum))
                 .collect()
@@ -775,12 +839,11 @@ fn resolve_target_essences(
         return Vec::new();
     };
     let k = targets.len().min(MAX_TARGETS);
-    let mut best_magic: Vec<Option<(f64, ResolvedEssenceEntry)>> = vec![None; k];
-    let mut best_perfect: Vec<Option<(f64, ResolvedEssenceEntry)>> = vec![None; k];
+    let mut out: Vec<(u8, ResolvedEssenceEntry)> = Vec::new();
 
     for ess in &pool.essences {
         let tier = ess.tier_enum();
-        if !tier.is_magic_only() && tier != EssenceTier::Perfect {
+        if !tier.is_magic_only() && !tier.is_rare_only() {
             continue;
         }
         let Some(outcome) = EssenceResolver::resolve_with_pool(ess, base, pool) else {
@@ -836,29 +899,18 @@ fn resolve_target_essences(
                 added_mod_ilvl: mod_lvl,
                 mod_ids: mids.clone(),
             };
-            // Prefer higher hit_prob, then lower tier_level / cost.
-            let score = hit_prob * 1000.0 - (ess.tier_level as f64) * 0.1;
-            let slot_vec = if tier.is_magic_only() {
-                &mut best_magic
-            } else {
-                &mut best_perfect
-            };
-            let replace = match &slot_vec[i] {
-                None => true,
-                Some((prev_s, _)) => score > *prev_s,
-            };
-            if replace {
-                slot_vec[i] = Some((score, entry));
-            }
+            out.push((ess.tier_level, entry));
         }
     }
 
-    let mut out = Vec::new();
-    for entry in best_magic.into_iter().flatten() {
-        out.push(entry.1);
-    }
-    for entry in best_perfect.into_iter().flatten() {
-        out.push(entry.1);
-    }
-    out
+    // Deterministic ordering: target_idx, magic-first, higher hit_prob first, lower tier_level, id.
+    out.sort_by(|a, b| {
+        a.1.target_idx
+            .cmp(&b.1.target_idx)
+            .then_with(|| a.1.tier.is_rare_only().cmp(&b.1.tier.is_rare_only()))
+            .then_with(|| b.1.hit_prob.total_cmp(&a.1.hit_prob))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.essence_id.cmp(&b.1.essence_id))
+    });
+    out.into_iter().map(|(_, e)| e).collect()
 }

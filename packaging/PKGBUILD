@@ -8,6 +8,7 @@ url="https://github.com/mak8427/poe2-pob-overlay"
 license=('MIT')
 depends=(
   'luajit'
+  'lua51-luautf8'
   'gtk4'
   'gtk4-layer-shell'
   'webp-pixbuf-loader'

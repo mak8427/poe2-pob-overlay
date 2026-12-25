@@ -76,7 +76,6 @@ fn build_breakdown_tables(
         let box_w = GtkBox::new(Orientation::Vertical, 0);
         box_w.add_css_class("table-box");
         let g = new_table_grid(tips);
-        let mut row = 1;
 
         for sk in eval.skills.iter().take(6) {
             let check = if sk.in_rotation { "✓" } else { "·" };
@@ -102,9 +101,8 @@ fn build_breakdown_tables(
             } else {
                 diff_cls(sk.dps_delta, 0.05)
             };
-            let cells = add_table_row(
+            let (row_box, name_lbl) = add_table_row(
                 &g,
-                row,
                 &label,
                 cls,
                 &fmt_num(sk.base_dps),
@@ -112,8 +110,7 @@ fn build_breakdown_tables(
                 &d_txt,
                 d_cls,
             );
-            cells[0].add_css_class("eu5-hoverable");
-            cells[0].set_cursor_from_name(Some("pointer"));
+            name_lbl.set_cursor_from_name(Some("pointer"));
             {
                 let click = gtk4::GestureClick::new();
                 let ui_c = ui.clone();
@@ -123,10 +120,9 @@ fn build_breakdown_tables(
                 click.connect_released(move |_, _, _, _| {
                     ui_c.request_toggle_rotation_skill(skill_name.clone(), next_inc, cand.clone());
                 });
-                cells[0].add_controller(click);
+                name_lbl.add_controller(click);
             }
-            attach_skill_row_tooltip(cells, tips, sk);
-            row += 1;
+            attach_skill_row_tooltip(&row_box, tips, sk);
 
             // Show significant DoT (Ignite / Bleed / Poison) sub-row
             if sk.base_dot_dps.max(sk.new_dot_dps) >= 5.0
@@ -135,9 +131,8 @@ fn build_breakdown_tables(
                 let dot_d = sk.new_dot_dps - sk.base_dot_dps;
                 let b_s = fmt_num(sk.base_dot_dps);
                 let n_s = fmt_num(sk.new_dot_dps);
-                let cells = add_table_row(
+                let (row_box, _) = add_table_row(
                     &g,
-                    row,
                     "  ↳ DoT / Ailment",
                     "",
                     &b_s,
@@ -145,17 +140,15 @@ fn build_breakdown_tables(
                     &fmt_diff(dot_d, "", None),
                     diff_cls(dot_d, 0.5),
                 );
-                attach_stat_row_tooltip(cells, tips, Cow::Borrowed("DoT / Ailment"), b_s, n_s);
-                row += 1;
+                attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed("DoT / Ailment"), b_s, n_s);
             }
         }
 
         if eval.skills.len() > 1 && (d.rotation_old_dps > 0.0 || d.rotation_new_dps > 0.0) {
             let b_s = fmt_num(d.rotation_old_dps);
             let n_s = fmt_num(d.rotation_new_dps);
-            let cells = add_table_row(
+            let (row_box, _) = add_table_row(
                 &g,
-                row,
                 "Σ Combo Total",
                 "combo-row",
                 &b_s,
@@ -163,8 +156,7 @@ fn build_breakdown_tables(
                 &fmt_diff(d.rotation_dps_delta, "", Some(d.rotation_dps_pct)),
                 diff_cls(d.rotation_dps_delta, 0.05),
             );
-            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Combo Total DPS"), b_s, n_s);
-            row += 1;
+            attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed("Combo Total DPS"), b_s, n_s);
         }
 
         // Key offensive secondary changes
@@ -172,9 +164,8 @@ fn build_breakdown_tables(
         if hit_d.abs() >= 0.5 || (d.old_hit_chance > 0.0 && d.old_hit_chance < 85.0) {
             let b_s = format!("{:.0}%", d.old_hit_chance);
             let n_s = format!("{:.0}%", d.new_hit_chance);
-            let cells = add_table_row(
+            let (row_box, _) = add_table_row(
                 &g,
-                row,
                 "Hit Chance",
                 "",
                 &b_s,
@@ -188,16 +179,14 @@ fn build_breakdown_tables(
                     diff_cls(hit_d, 0.5)
                 },
             );
-            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Hit Chance"), b_s, n_s);
-            row += 1;
+            attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed("Hit Chance"), b_s, n_s);
         }
         let spd_d = d.new_speed - d.old_speed;
         if spd_d.abs() >= 0.02 {
             let b_s = format!("{:.2}/s", d.old_speed);
             let n_s = format!("{:.2}/s", d.new_speed);
-            let cells = add_table_row(
+            let (row_box, _) = add_table_row(
                 &g,
-                row,
                 "Attack / Cast Rate",
                 "",
                 &b_s,
@@ -205,16 +194,14 @@ fn build_breakdown_tables(
                 &fmt_signed(spd_d, 2, 0.005, "/s"),
                 diff_cls(spd_d, 0.01),
             );
-            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Attack / Cast Rate"), b_s, n_s);
-            row += 1;
+            attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed("Attack / Cast Rate"), b_s, n_s);
         }
         let crit_d = d.new_crit - d.old_crit;
         if crit_d.abs() >= 0.2 {
             let b_s = format!("{:.1}%", d.old_crit);
             let n_s = format!("{:.1}%", d.new_crit);
-            let cells = add_table_row(
+            let (row_box, _) = add_table_row(
                 &g,
-                row,
                 "Crit Chance",
                 "",
                 &b_s,
@@ -222,16 +209,14 @@ fn build_breakdown_tables(
                 &fmt_signed(crit_d, 1, 0.05, "%"),
                 diff_cls(crit_d, 0.1),
             );
-            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Crit Chance"), b_s, n_s);
-            row += 1;
+            attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed("Crit Chance"), b_s, n_s);
         }
         let cm_d = d.new_crit_multi - d.old_crit_multi;
         if cm_d.abs() >= 1.0 {
             let b_s = format!("{:.0}%", d.old_crit_multi);
             let n_s = format!("{:.0}%", d.new_crit_multi);
-            let cells = add_table_row(
+            let (row_box, _) = add_table_row(
                 &g,
-                row,
                 "Crit Damage",
                 "",
                 &b_s,
@@ -239,10 +224,10 @@ fn build_breakdown_tables(
                 &fmt_signed(cm_d, 0, 0.5, "%"),
                 diff_cls(cm_d, 0.5),
             );
-            attach_stat_row_tooltip(cells, tips, Cow::Borrowed("Crit Damage"), b_s, n_s);
+            attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed("Crit Damage"), b_s, n_s);
         }
 
-        box_w.append(&g);
+        box_w.append(&g.container);
         body.append(&box_w);
     }
 
@@ -252,15 +237,13 @@ fn build_breakdown_tables(
     let dbox = GtkBox::new(Orientation::Vertical, 0);
     dbox.add_css_class("table-box");
     let dg = new_table_grid(tips);
-    let mut r = 1;
 
     let pinned = &res.pinned_stats;
     let is_pinned = |k: &str| pinned.iter().any(|p| p.eq_ignore_ascii_case(k));
 
-    let mut add_def_row = |lbl: &'static str, name_cls: &str, now_s: String, new_s: String, diff_s: String, diff_c: &str| {
-        let cells = add_table_row(&dg, r, lbl, name_cls, &now_s, &new_s, &diff_s, diff_c);
-        attach_stat_row_tooltip(cells, tips, Cow::Borrowed(lbl), now_s, new_s);
-        r += 1;
+    let add_def_row = |lbl: &'static str, name_cls: &str, now_s: String, new_s: String, diff_s: String, diff_c: &str| {
+        let (row_box, _) = add_table_row(&dg, lbl, name_cls, &now_s, &new_s, &diff_s, diff_c);
+        attach_stat_row_tooltip(&row_box, tips, Cow::Borrowed(lbl), now_s, new_s);
     };
 
     // Life (Core Rare Gold)
@@ -284,22 +267,42 @@ fn build_breakdown_tables(
         );
     }
 
-    if d.spirit.abs() >= 1.0 || (is_pinned("spirit") && d.new_spirit > 0.0) {
+    let spirit_unres_d = d.new_spirit_unreserved - d.old_spirit_unreserved;
+    if d.spirit.abs() >= 1.0
+        || spirit_unres_d.abs() >= 1.0
+        || d.new_spirit_unreserved < 0.0
+        || (is_pinned("spirit") && d.new_spirit > 0.0)
+    {
+        let diff_s = if d.spirit.abs() >= 1.0 || spirit_unres_d.abs() < 1.0 {
+            fmt_diff(d.spirit, "", None)
+        } else {
+            format!("{} unres", fmt_diff(spirit_unres_d, "", None))
+        };
+        let spirit_cls = if d.new_spirit_unreserved < 0.0 {
+            if d.new_spirit_unreserved > d.old_spirit_unreserved + 0.5 {
+                "diff-warn"
+            } else {
+                "diff-neg"
+            }
+        } else if d.spirit.abs() >= 0.5 {
+            diff_cls(d.spirit, 0.5)
+        } else {
+            diff_cls(spirit_unres_d, 0.5)
+        };
         add_def_row(
             "Spirit (Unres)",
-            if is_pinned("spirit") || d.spirit.abs() >= 20.0 {
+            if is_pinned("spirit")
+                || d.spirit.abs() >= 20.0
+                || d.new_spirit_unreserved < 0.0
+            {
                 "poe-unique"
             } else {
                 "poe-rare"
             },
             format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
             format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
-            fmt_diff(d.spirit, "", None),
-            if d.new_spirit_unreserved < 0.0 {
-                "diff-neg"
-            } else {
-                diff_cls(d.spirit, 0.5)
-            },
+            diff_s,
+            spirit_cls,
         );
     }
 
@@ -496,12 +499,16 @@ fn build_breakdown_tables(
                 format!("{ov:.0}"),
                 format!("{nv:.0}"),
                 diff_s,
-                if breaks { "diff-neg" } else { diff_cls(dv, 0.5) },
+                if breaks {
+                    if dv > 0.5 { "diff-warn" } else { "diff-neg" }
+                } else {
+                    diff_cls(dv, 0.5)
+                },
             );
         }
     }
 
-    dbox.append(&dg);
+    dbox.append(&dg.container);
     body.append(&dbox);
 }
 
@@ -514,11 +521,11 @@ where
     let box_w = GtkBox::new(Orientation::Vertical, 0);
     box_w.add_css_class("table-box");
     let g = new_table_grid(tips);
-    for (i, (name, now_s, new_s, diff_s, cls)) in rows.into_iter().enumerate() {
-        let cells = add_table_row(&g, (i + 1) as i32, &name, "", &now_s, &new_s, &diff_s, cls);
-        attach_stat_row_tooltip(cells, tips, name, now_s, new_s);
+    for (name, now_s, new_s, diff_s, cls) in rows {
+        let (row_box, _) = add_table_row(&g, &name, "", &now_s, &new_s, &diff_s, cls);
+        attach_stat_row_tooltip(&row_box, tips, name, now_s, new_s);
     }
-    box_w.append(&g);
+    box_w.append(&g.container);
     container.append(&box_w);
 }
 
@@ -633,11 +640,24 @@ pub(crate) fn build_full_pob_body(
             Cow::Borrowed("Spirit (Unreserved)"),
             format!("{:.0} ({:.0})", d.old_spirit, d.old_spirit_unreserved),
             format!("{:.0} ({:.0})", d.new_spirit, d.new_spirit_unreserved),
-            fmt_diff(d.spirit, "", None),
-            if d.new_spirit_unreserved < 0.0 {
-                "diff-neg"
+            if d.spirit.abs() >= 1.0 || (d.new_spirit_unreserved - d.old_spirit_unreserved).abs() < 1.0 {
+                fmt_diff(d.spirit, "", None)
             } else {
+                format!(
+                    "{} unres",
+                    fmt_diff(d.new_spirit_unreserved - d.old_spirit_unreserved, "", None)
+                )
+            },
+            if d.new_spirit_unreserved < 0.0 {
+                if d.new_spirit_unreserved > d.old_spirit_unreserved + 0.5 {
+                    "diff-warn"
+                } else {
+                    "diff-neg"
+                }
+            } else if d.spirit.abs() >= 0.5 {
                 diff_cls(d.spirit, 0.5)
+            } else {
+                diff_cls(d.new_spirit_unreserved - d.old_spirit_unreserved, 0.5)
             },
         ),
     ];
@@ -738,21 +758,29 @@ pub(crate) fn build_full_pob_body(
             ),
             diff_cls(d.block + (d.new_deflect_chance - d.old_deflect_chance), 0.5),
         ),
-        (
-            Cow::Borrowed("Stun / Ailment Thr"),
-            format!(
-                "{} / {}",
-                fmt_num(d.old_stun_thresh),
-                fmt_num(d.old_ailment_thresh)
-            ),
-            format!(
-                "{} / {}",
-                fmt_num(d.new_stun_thresh),
-                fmt_num(d.new_ailment_thresh)
-            ),
-            fmt_diff(d.new_stun_thresh - d.old_stun_thresh, "", None),
-            diff_cls(d.new_stun_thresh - d.old_stun_thresh, 0.5),
-        ),
+        {
+            let stun_d = d.new_stun_thresh - d.old_stun_thresh;
+            let ail_d = d.new_ailment_thresh - d.old_ailment_thresh;
+            (
+                Cow::Borrowed("Stun / Ailment Thr"),
+                format!(
+                    "{} / {}",
+                    fmt_num(d.old_stun_thresh),
+                    fmt_num(d.old_ailment_thresh)
+                ),
+                format!(
+                    "{} / {}",
+                    fmt_num(d.new_stun_thresh),
+                    fmt_num(d.new_ailment_thresh)
+                ),
+                format!(
+                    "{} / {}",
+                    fmt_diff(stun_d, "", None),
+                    fmt_diff(ail_d, "", None)
+                ),
+                diff_cls(stun_d + ail_d, 0.5),
+            )
+        },
     ];
     add_pob_section(&inner, "MITIGATION, MAX HITS & THRESHOLDS", def_rows, tips);
 
@@ -801,13 +829,21 @@ pub(crate) fn build_full_pob_body(
                 0.2,
             ),
         ),
-        (
-            Cow::Borrowed("Life On Hit / Recoup"),
-            format!("{:.1} / {:.0}%", d.old_life_on_hit, d.old_life_recoup),
-            format!("{:.1} / {:.0}%", d.new_life_on_hit, d.new_life_recoup),
-            fmt_signed(d.new_life_on_hit - d.old_life_on_hit, 1, 0.05, ""),
-            diff_cls(d.new_life_on_hit - d.old_life_on_hit, 0.2),
-        ),
+        {
+            let loh_d = d.new_life_on_hit - d.old_life_on_hit;
+            let rec_d = d.new_life_recoup - d.old_life_recoup;
+            (
+                Cow::Borrowed("Life On Hit / Recoup"),
+                format!("{:.1} / {:.0}%", d.old_life_on_hit, d.old_life_recoup),
+                format!("{:.1} / {:.0}%", d.new_life_on_hit, d.new_life_recoup),
+                format!(
+                    "{} / {}",
+                    fmt_signed(loh_d, 1, 0.05, ""),
+                    fmt_signed(rec_d, 0, 0.5, "%")
+                ),
+                diff_cls(loh_d + rec_d, 0.2),
+            )
+        },
         (
             Cow::Borrowed("Mana Regen / Leech"),
             format!("{:.1} / {:.1}", d.old_mana_regen, d.old_mana_leech),
@@ -834,7 +870,11 @@ pub(crate) fn build_full_pob_body(
             format!("{:.0} ({:.0})", d.new_str, d.build_req_str),
             fmt_diff(d.str_delta, "", None),
             if d.build_req_str > 0.0 && d.new_str < d.build_req_str {
-                "diff-neg"
+                if d.str_delta > 0.5 {
+                    "diff-warn"
+                } else {
+                    "diff-neg"
+                }
             } else {
                 diff_cls(d.str_delta, 0.5)
             },
@@ -845,7 +885,11 @@ pub(crate) fn build_full_pob_body(
             format!("{:.0} ({:.0})", d.new_dex, d.build_req_dex),
             fmt_diff(d.dex_delta, "", None),
             if d.build_req_dex > 0.0 && d.new_dex < d.build_req_dex {
-                "diff-neg"
+                if d.dex_delta > 0.5 {
+                    "diff-warn"
+                } else {
+                    "diff-neg"
+                }
             } else {
                 diff_cls(d.dex_delta, 0.5)
             },
@@ -856,7 +900,11 @@ pub(crate) fn build_full_pob_body(
             format!("{:.0} ({:.0})", d.new_int, d.build_req_int),
             fmt_diff(d.int_delta, "", None),
             if d.build_req_int > 0.0 && d.new_int < d.build_req_int {
-                "diff-neg"
+                if d.int_delta > 0.5 {
+                    "diff-warn"
+                } else {
+                    "diff-neg"
+                }
             } else {
                 diff_cls(d.int_delta, 0.5)
             },

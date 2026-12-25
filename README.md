@@ -7,7 +7,7 @@
 Hover any item, press `Ctrl+C`, and see real PoB 2 DPS/EHP deltas, live market value, guide fit, and Waystone brick warnings right on top of fullscreen PoE 2 — in under half a second, with zero alt-tabbing.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4af37.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.92%2B-orange.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.93%2B-orange.svg)](Cargo.toml)
 [![Wayland GTK4](https://img.shields.io/badge/Linux-Wayland%20%2F%20GTK4-4a86cf.svg)](docs/FAST_SETUP.md)
 [![CI](https://github.com/mak8427/poe2-pob-overlay/actions/workflows/ci.yml/badge.svg)](https://github.com/mak8427/poe2-pob-overlay/actions/workflows/ci.yml)
 

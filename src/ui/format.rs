@@ -2,8 +2,9 @@ use crate::price::SellDecision;
 use crate::types::{ComparisonResult, PriceEstimate, SkillDelta, SlotEvaluation, StatDeltas};
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{explain_section_header, explain_table_column};
+use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Grid, Label, Orientation, PolicyType, ScrolledWindow};
+use gtk4::{Align, Box as GtkBox, Label, Orientation, PolicyType, ScrolledWindow, SizeGroup, SizeGroupMode};
 
 /// Body area of every deep tab scrolls inside this height so the HUD never
 /// reaches the skill bar / mana globe.
@@ -49,12 +50,26 @@ pub(crate) fn fmt_pct(v: f64) -> String {
 
 pub(crate) fn fmt_signed(delta: f64, decimals: usize, eps: f64, suffix: &str) -> String {
     let v = clean_zero(delta, eps);
-    if v > 0.0 {
-        format!("+{v:.decimals$}{suffix}")
-    } else if v < 0.0 {
-        format!("{v:.decimals$}{suffix}")
+    if v == 0.0 {
+        return format!("{:.decimals$}{suffix}", 0.0);
+    }
+    let mag = format!("{:.decimals$}", v.abs());
+    if mag.bytes().all(|b| b == b'0' || b == b'.') {
+        format!("{mag}{suffix}")
+    } else if v > 0.0 {
+        format!("+{mag}{suffix}")
     } else {
-        format!("{:.decimals$}{suffix}", 0.0)
+        format!("-{mag}{suffix}")
+    }
+}
+
+fn fmt_int_clean(v: f64) -> String {
+    let c = clean_zero(v, 0.5);
+    let r = c.round();
+    if r == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{r:.0}")
     }
 }
 
@@ -454,7 +469,8 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
         ("Light Res", d.old_light_res, d.new_light_res, d.light_res, true, d.light_res_max_old, d.light_res_max_new),
         ("Chaos Res", d.old_chaos_res, d.new_chaos_res, d.chaos_res, false, d.chaos_res_max_old, d.chaos_res_max_new),
     ] {
-        if dv.abs() >= 0.5 {
+        let dv = clean_zero(dv, 0.5);
+        if dv != 0.0 {
             let drops = ele && drops_res_cap(ov, old_max, nv, new_max);
             let old_cap = res_cap(old_max);
             let prio = if drops {
@@ -467,13 +483,13 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
             v.push((
                 prio,
                 lbl.into(),
-                format!("{ov:.0} → {nv:.0}%"),
+                format!("{} → {}%", fmt_int_clean(ov), fmt_int_clean(nv)),
                 if drops { "warn" } else { tone(dv) },
             ));
         }
     }
     let spirit_break = d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0;
-    if d.spirit.abs() >= 1.0 || spirit_break {
+    if d.spirit.is_finite() && (d.spirit.abs() >= 1.0 || spirit_break) {
         v.push((
             if spirit_break { 99 } else { 82 },
             "Spirit".into(),
@@ -481,21 +497,25 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
             if spirit_break { "warn" } else { tone(d.spirit) },
         ));
     }
-    if d.move_speed_pct.abs() >= 0.5 {
+    if d.move_speed_pct.is_finite() && d.move_speed_pct.abs() >= 0.5 {
         v.push((90, "Move Speed".into(), fmt_diff(d.move_speed_pct, "%", None), tone(d.move_speed_pct)));
     }
-    if d.life.abs() >= 1.0 {
+    if d.life.is_finite() && d.life.abs() >= 1.0 {
         v.push((85, "Life".into(), fmt_diff(d.life, "", None), tone(d.life)));
     }
-    if d.es.abs() >= 1.0 {
+    if d.es.is_finite() && d.es.abs() >= 1.0 {
         v.push((84, "Energy Shield".into(), fmt_diff(d.es, "", None), tone(d.es)));
     }
-    let hit_d = d.new_hit_chance - d.old_hit_chance;
-    if hit_d.abs() >= 0.5 {
+    let hit_d = clean_zero(d.new_hit_chance - d.old_hit_chance, 0.5);
+    if hit_d != 0.0 {
         v.push((
             72,
             "Hit Chance".into(),
-            format!("{:.0} → {:.0}%", d.old_hit_chance, d.new_hit_chance),
+            format!(
+                "{} → {}%",
+                fmt_int_clean(d.old_hit_chance),
+                fmt_int_clean(d.new_hit_chance)
+            ),
             if hit_d < -0.5 {
                 "neg"
             } else if d.new_hit_chance < 80.0 && hit_d <= 0.0 {
@@ -506,24 +526,24 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
         ));
     }
     let spd_d = d.new_speed - d.old_speed;
-    if spd_d.abs() >= 0.02 {
+    if spd_d.is_finite() && spd_d.abs() >= 0.02 {
         v.push((70, "Atk/Cast Rate".into(), fmt_signed(spd_d, 2, 0.005, "/s"), tone(spd_d)));
     }
-    if d.block.abs() >= 0.5 {
+    if d.block.is_finite() && d.block.abs() >= 0.5 {
         v.push((66, "Block".into(), fmt_diff(d.block, "%", None), tone(d.block)));
     }
-    if d.armour.abs() >= 1.0 {
+    if d.armour.is_finite() && d.armour.abs() >= 1.0 {
         v.push((62, "Armour".into(), fmt_diff(d.armour, "", None), tone(d.armour)));
     }
-    if d.evasion.abs() >= 1.0 {
+    if d.evasion.is_finite() && d.evasion.abs() >= 1.0 {
         v.push((61, "Evasion".into(), fmt_diff(d.evasion, "", None), tone(d.evasion)));
     }
     let crit_d = d.new_crit - d.old_crit;
-    if crit_d.abs() >= 0.2 {
+    if crit_d.is_finite() && crit_d.abs() >= 0.2 {
         v.push((52, "Crit Chance".into(), fmt_signed(crit_d, 1, 0.05, "%"), tone(crit_d)));
     }
     let cm_d = d.new_crit_multi - d.old_crit_multi;
-    if cm_d.abs() >= 1.0 {
+    if cm_d.is_finite() && cm_d.abs() >= 1.0 {
         v.push((48, "Crit Damage".into(), fmt_signed(cm_d, 0, 0.5, "%"), tone(cm_d)));
     }
     for (lbl, nv, dv, breq) in [
@@ -531,25 +551,30 @@ pub(crate) fn key_changes(d: &StatDeltas) -> Vec<(String, String, &'static str)>
         ("Dexterity", d.new_dex, d.dex_delta, d.build_req_dex),
         ("Intelligence", d.new_int, d.int_delta, d.build_req_int),
     ] {
-        let breaks = breq > 0.0 && nv < breq;
+        let breaks = breq.is_finite() && nv.is_finite() && breq > 0.0 && nv < breq;
         if breaks {
-            v.push((98, lbl.into(), format!("{nv:.0} / {breq:.0}"), "warn"));
-        } else if dv.abs() >= 1.0 {
+            v.push((
+                98,
+                lbl.into(),
+                format!("{} / {}", fmt_int_clean(nv), fmt_int_clean(breq)),
+                "warn",
+            ));
+        } else if dv.is_finite() && dv.abs() >= 1.0 {
             v.push((30, lbl.into(), fmt_diff(dv, "", None), tone(dv)));
         }
     }
     let lr_d = d.new_life_regen - d.old_life_regen;
-    if lr_d.abs() >= 1.0 {
+    if lr_d.is_finite() && lr_d.abs() >= 1.0 {
         v.push((36, "Life Regen".into(), fmt_signed(lr_d, 1, 0.05, "/s"), tone(lr_d)));
     }
-    if d.light_radius_pct.abs() >= 0.5 {
+    if d.light_radius_pct.is_finite() && d.light_radius_pct.abs() >= 0.5 {
         v.push((26, "Light Radius".into(), fmt_diff(d.light_radius_pct, "%", None), tone(d.light_radius_pct)));
     }
     let rar_d = d.new_rarity_pct - d.old_rarity_pct;
-    if rar_d.abs() >= 1.0 {
+    if rar_d.is_finite() && rar_d.abs() >= 1.0 {
         v.push((26, "Item Rarity".into(), fmt_diff(rar_d, "%", None), tone(rar_d)));
     }
-    if d.mana.abs() >= 5.0 {
+    if d.mana.is_finite() && d.mana.abs() >= 5.0 {
         v.push((20, "Mana".into(), fmt_diff(d.mana, "", None), tone(d.mana)));
     }
 
@@ -948,6 +973,7 @@ pub(crate) fn rule() -> GtkBox {
 pub(crate) fn section_header_with_tip(txt: &str, tips: &TooltipManager) -> Label {
     let l = Label::new(Some(txt));
     l.set_xalign(0.0);
+    l.set_ellipsize(EllipsizeMode::End);
     l.add_css_class("section-header");
     tips.attach(&l, explain_section_header(txt));
     l
@@ -955,7 +981,7 @@ pub(crate) fn section_header_with_tip(txt: &str, tips: &TooltipManager) -> Label
 
 pub(crate) fn wrap_scroll_scaled(body: &GtkBox, inner: &GtkBox, max_h: i32) {
     let sc = ScrolledWindow::new();
-    sc.set_policy(PolicyType::External, PolicyType::Automatic);
+    sc.set_policy(PolicyType::Never, PolicyType::Automatic);
     sc.set_propagate_natural_width(false);
     sc.set_max_content_height(max_h.max(160));
     sc.set_propagate_natural_height(true);
@@ -964,11 +990,25 @@ pub(crate) fn wrap_scroll_scaled(body: &GtkBox, inner: &GtkBox, max_h: i32) {
     body.append(&sc);
 }
 
-pub(crate) fn new_table_grid(tips: &TooltipManager) -> Grid {
-    let g = Grid::new();
-    g.set_column_spacing(10);
-    g.set_row_spacing(3);
-    g.set_hexpand(true);
+/// 4-column stat comparison table built from per-row horizontal `GtkBox`es aligned via 3
+/// `gtk4::SizeGroup`s so each row needs only 1 `EventControllerMotion` and has zero inter-cell
+/// horizontal hover flicker.
+pub(crate) struct StatTable {
+    pub(crate) container: GtkBox,
+    sg_now: SizeGroup,
+    sg_new: SizeGroup,
+    sg_diff: SizeGroup,
+}
+
+pub(crate) fn new_table_grid(tips: &TooltipManager) -> StatTable {
+    let container = GtkBox::new(Orientation::Vertical, 3);
+    container.set_hexpand(true);
+    let sg_now = SizeGroup::new(SizeGroupMode::Horizontal);
+    let sg_new = SizeGroup::new(SizeGroupMode::Horizontal);
+    let sg_diff = SizeGroup::new(SizeGroupMode::Horizontal);
+
+    let hdr = GtkBox::new(Orientation::Horizontal, 10);
+    hdr.set_hexpand(true);
     for (col, (txt, align)) in [
         ("Metric", Align::Start),
         ("Now", Align::End),
@@ -980,52 +1020,74 @@ pub(crate) fn new_table_grid(tips: &TooltipManager) -> Grid {
     {
         let l = Label::new(Some(txt));
         l.add_css_class("tbl-hdr");
-        l.set_halign(*align);
         if col == 0 {
+            l.set_halign(*align);
+            l.set_xalign(0.0);
             l.set_hexpand(true);
+        } else {
+            l.set_xalign(1.0);
+            match col {
+                1 => sg_now.add_widget(&l),
+                2 => sg_new.add_widget(&l),
+                _ => sg_diff.add_widget(&l),
+            }
         }
         tips.attach(&l, explain_table_column(txt));
-        g.attach(&l, col as i32, 0, 1, 1);
+        hdr.append(&l);
     }
-    g
+    container.append(&hdr);
+
+    StatTable {
+        container,
+        sg_now,
+        sg_new,
+        sg_diff,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_table_row(
-    grid: &Grid,
-    row: i32,
+    table: &StatTable,
     name: &str,
     name_class: &str,
     now_str: &str,
     new_str: &str,
     diff_str: &str,
     diff_class: &str,
-) -> [Label; 4] {
+) -> (GtkBox, Label) {
+    let row_box = GtkBox::new(Orientation::Horizontal, 10);
+    row_box.set_hexpand(true);
+
     let n = Label::new(Some(name));
     n.add_css_class("tbl-name");
     if !name_class.is_empty() {
         n.add_css_class(name_class);
     }
-    n.set_halign(Align::Start);
+    n.set_xalign(0.0);
     n.set_hexpand(true);
+    n.set_ellipsize(EllipsizeMode::End);
 
     let o = Label::new(Some(now_str));
     o.add_css_class("tbl-num");
-    o.set_halign(Align::End);
+    o.set_xalign(1.0);
+    table.sg_now.add_widget(&o);
 
     let nw = Label::new(Some(new_str));
     nw.add_css_class("tbl-new");
-    nw.set_halign(Align::End);
+    nw.set_xalign(1.0);
+    table.sg_new.add_widget(&nw);
 
     let df = Label::new(Some(diff_str));
     df.add_css_class(diff_class);
-    df.set_halign(Align::End);
+    df.set_xalign(1.0);
+    table.sg_diff.add_widget(&df);
 
-    grid.attach(&n, 0, row, 1, 1);
-    grid.attach(&o, 1, row, 1, 1);
-    grid.attach(&nw, 2, row, 1, 1);
-    grid.attach(&df, 3, row, 1, 1);
-    [n, o, nw, df]
+    row_box.append(&n);
+    row_box.append(&o);
+    row_box.append(&nw);
+    row_box.append(&df);
+    table.container.append(&row_box);
+    (row_box, n)
 }
 
 pub(crate) fn make_kpi(label: &str, value: &str, sub: &str, tone: &str, first: bool) -> GtkBox {
@@ -1034,15 +1096,18 @@ pub(crate) fn make_kpi(label: &str, value: &str, sub: &str, tone: &str, first: b
     k.add_css_class(if first { "first" } else { "sep" });
     let l = Label::new(Some(label));
     l.set_xalign(0.0);
+    l.set_ellipsize(EllipsizeMode::End);
     l.add_css_class("kpi-label");
     let v = Label::new(Some(value));
     v.set_xalign(0.0);
+    v.set_ellipsize(EllipsizeMode::End);
     v.add_css_class("kpi-val");
     if !tone.is_empty() {
         v.add_css_class(tone);
     }
     let s = Label::new(Some(sub));
     s.set_xalign(0.0);
+    s.set_ellipsize(EllipsizeMode::End);
     s.add_css_class("kpi-sub");
     k.append(&l);
     k.append(&v);
@@ -1115,6 +1180,45 @@ mod tests {
         assert_eq!(fmt_signed(0.004, 2, 0.005, "/s"), "0.00/s");
         assert_eq!(fmt_signed(0.25, 2, 0.005, "/s"), "+0.25/s");
         assert_eq!(fmt_signed(-3.0, 0, 0.5, ""), "-3");
+        // R12-07: exact ±0.5 under round-half-to-even and sub-half-ULP values must never emit "-0%" / "+0%"
+        assert_eq!(fmt_signed(-0.5, 0, 0.5, "%"), "0%");
+        assert_eq!(fmt_signed(0.5, 0, 0.5, "%"), "0%");
+        assert_eq!(fmt_signed(-0.04, 1, 0.01, "%"), "0.0%");
+        assert_eq!(fmt_signed(0.04, 1, 0.01, "%"), "0.0%");
+        assert_eq!(fmt_signed(-0.004, 2, 0.001, "/s"), "0.00/s");
+        assert_eq!(fmt_signed(0.004, 2, 0.001, "/s"), "0.00/s");
+        assert_eq!(fmt_signed(-0.51, 0, 0.5, "%"), "-1%");
+        assert_eq!(fmt_signed(0.51, 0, 0.5, "%"), "+1%");
+    }
+
+    #[test]
+    fn key_changes_sanitizes_negative_zero_and_non_finite_values() {
+        let d = StatDeltas {
+            old_fire_res: -0.2,
+            new_fire_res: 25.0,
+            fire_res: 25.2,
+            old_cold_res: 10.0,
+            new_cold_res: -0.3,
+            cold_res: -10.3,
+            old_hit_chance: -0.2,
+            new_hit_chance: 95.0,
+            new_str: -0.1,
+            build_req_str: 50.0,
+            str_delta: -50.1,
+            ..Default::default()
+        };
+        let changes = key_changes(&d);
+        let find = |k: &str| {
+            changes
+                .iter()
+                .find(|(name, _, _)| name == k)
+                .map(|(_, val, _)| val.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(find("Fire Res"), "0 → 25%");
+        assert_eq!(find("Cold Res"), "10 → 0%");
+        assert_eq!(find("Hit Chance"), "0 → 95%");
+        assert_eq!(find("Strength"), "0 / 50");
     }
 
     #[test]

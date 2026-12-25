@@ -236,6 +236,7 @@ pub struct CompiledRegex {
     pub remaining_chars: usize,
     pub included_ids: Vec<&'static str>,
     pub dropped_ids: Vec<&'static str>,
+    pub dropped_custom_count: usize,
     pub positive_count: usize,
     pub negative_count: usize,
     pub plain_summary: String,
@@ -364,7 +365,7 @@ const RULES: &[RegexRule] = &[
         label: "Monster Crit",
         mode: RegexMode::Waystones,
         category: RegexCategory::Brick,
-        pattern: "[do] crit",
+        pattern: "[do%] crit",
         exclude: true,
         priority: 86,
         plain_tip: "Blocks increased Monster Critical Hit Chance and Critical Damage Bonus (without blocking monster crit-reduction mods).",
@@ -723,7 +724,7 @@ const RULES: &[RegexRule] = &[
         label: "Honour Resistance",
         mode: RegexMode::SekhemaRelics,
         category: RegexCategory::Juice,
-        pattern: "honour res",
+        pattern: "honour resi",
         exclude: false,
         priority: 98,
         plain_tip: "Highlights Relics with '+X% to Honour Resistance' — capping at 75% is mandatory for smooth Floor 4 runs.",
@@ -1481,6 +1482,7 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
     let mut pos_pats: Vec<&str> = Vec::with_capacity(custom_incl.len() + candidates.len());
     let mut included_rules: Vec<&'static RegexRule> = Vec::with_capacity(candidates.len());
     let mut dropped_ids: Vec<&'static str> = Vec::new();
+    let mut dropped_custom_count: usize = 0;
     let mut tracker = QueryLenTracker::default();
 
     fn try_add<'a>(
@@ -1517,7 +1519,7 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
 
     // Pack user custom danger exclusions first (always honored if they fit)
     for pat in &custom_excl {
-        let _ = try_add(
+        if !try_add(
             &mut excl_pats,
             &mut pos_pats,
             &mut tracker,
@@ -1525,7 +1527,9 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
             pat.as_str(),
             req.positive_match_all,
             max_len,
-        );
+        ) {
+            dropped_custom_count += 1;
+        }
     }
 
     // Pack built-in rules by descending priority (patterns are static & test-verified)
@@ -1548,7 +1552,7 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
 
     // Pack user custom positive includes if space remains
     for pat in &custom_incl {
-        let _ = try_add(
+        if !try_add(
             &mut excl_pats,
             &mut pos_pats,
             &mut tracker,
@@ -1556,7 +1560,9 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
             pat.as_str(),
             req.positive_match_all,
             max_len,
-        );
+        ) {
+            dropped_custom_count += 1;
+        }
     }
 
     let best_query = format_poe2_query(&excl_pats, &pos_pats, req.positive_match_all);
@@ -1566,6 +1572,7 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
     let included_ids: Vec<&'static str> = included_rules.iter().map(|r| r.id).collect();
     let negative_count = excl_pats.len();
     let positive_count = pos_pats.len();
+    let total_dropped = dropped_ids.len() + dropped_custom_count;
     let plain_summary = build_plain_summary(
         &included_rules,
         negative_count,
@@ -1573,7 +1580,7 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
         req.positive_match_all,
         byte_len,
         max_len,
-        dropped_ids.len(),
+        total_dropped,
     );
 
     CompiledRegex {
@@ -1584,6 +1591,7 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
         remaining_chars: max_len.saturating_sub(byte_len),
         included_ids,
         dropped_ids,
+        dropped_custom_count,
         positive_count,
         negative_count,
         plain_summary,
@@ -2844,5 +2852,68 @@ Monsters take 35(30-40)% reduced Extra Damage from Critical Hits
         // 5. Degenerate nullable loop `(a*)*b` never hangs and matches accurately
         assert!(matches_poe2_search_query("(a*)*b", "aaaaaaaaab"));
         assert!(!matches_poe2_search_query("(a*)*b", "aaaaaaaaac"));
+    }
+
+    #[test]
+    fn honour_res_monster_crit_and_custom_drop_accounting() {
+        // R11-01: rel_honour_res must match Honour Resistance and NOT Honour Restored
+        let hres = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::SekhemaRelics,
+            selected_ids: vec!["rel_honour_res".into()],
+            ..Default::default()
+        });
+        assert!(matches_poe2_search_query(
+            &hres.regex,
+            "+38% to Honour Resistance"
+        ));
+        assert!(
+            !matches_poe2_search_query(&hres.regex, "20% increased Honour Restored"),
+            "rel_honour_res must not false-match Honour Restored"
+        );
+
+        // R11-02: ws_monster_crit must block +25% Critical Damage Bonus as well as Crit Chance,
+        // without blocking defensive monster crit-reduction mods
+        let crit = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::Waystones,
+            selected_ids: vec!["ws_monster_crit".into()],
+            ..Default::default()
+        });
+        assert!(!matches_poe2_search_query(
+            &crit.regex,
+            "Monsters have +25% Critical Damage Bonus"
+        ));
+        assert!(!matches_poe2_search_query(
+            &crit.regex,
+            "Monsters have +25% to Critical Damage Bonus"
+        ));
+        assert!(!matches_poe2_search_query(
+            &crit.regex,
+            "Monsters have 300% increased Critical Hit Chance"
+        ));
+        assert!(matches_poe2_search_query(
+            &crit.regex,
+            "Monsters take 35% reduced Extra Damage from Critical Hits"
+        ));
+
+        // R11-10: dropped custom excludes & includes are counted in dropped_custom_count + summary
+        let custom_overflow = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::Waystones,
+            selected_ids: Vec::new(),
+            extra_excludes: vec![
+                "first custom exclusion pattern".into(),
+                "second custom exclusion pattern".into(),
+            ],
+            extra_includes: vec!["custom positive target".into()],
+            max_len: 40,
+            ..Default::default()
+        });
+        assert!(custom_overflow.byte_len <= 40);
+        assert_eq!(custom_overflow.dropped_custom_count, 2);
+        assert!(custom_overflow.dropped_ids.is_empty());
+        assert!(
+            custom_overflow.plain_summary.contains("2 dropped"),
+            "expected dropped custom count in summary: {}",
+            custom_overflow.plain_summary
+        );
     }
 }

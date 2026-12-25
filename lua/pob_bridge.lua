@@ -838,7 +838,6 @@ local B = {
 	probeCaptureDefEnv = nil,
 	probePreDefModDB = nil,
 	probePreDefConds = nil,
-	probePreDefMults = nil,
 	probePreDefOut = nil,
 	emptyRunes = { },
 	dummyNodeTargetSize = { width = 1, height = 1 },
@@ -884,6 +883,54 @@ local B = {
 		["Heart of the Well"] = true,
 		["Loreweave"] = true,
 	},
+	noop = function() end,
+	tryMallocTrim = function() end,
+	uniqueModStatOrderBuilt = false,
+	compareItemCount = 0,
+	cachedBaseMutableSnap = nil,
+	PARSE_MOD_CACHE_LIMIT = 2048,
+	deferredItemModDefs = {
+		{ key = "Item", file = "Data/ModItem.lua" },
+		{ key = "Exclusive", file = "Data/ModItemExclusive.lua" },
+		{ key = "Desecrated", file = "Data/ModVeiled.lua" },
+		{ key = "Jewel", file = "Data/ModJewel.lua" },
+		{ key = "Corruption", file = "Data/ModCorrupted.lua" },
+		{ key = "Flask", file = "Data/ModFlask.lua" },
+		{ key = "Charm", file = "Data/ModCharm.lua" },
+		{ key = "Prospero's Coin", file = "Data/ModAssassinCoin.lua" },
+		{ key = "IncursionLimb", file = "Data/ModIncursionLimb.lua" },
+		{ key = "Bloodmarked", file = "Data/ModBloodmarked.lua" },
+	},
+	AFFIX_POOL_MOD_KEYS = {
+		["Item"] = true,
+		["Flask"] = true,
+		["Charm"] = true,
+		["Jewel"] = true,
+		["Prospero's Coin"] = true,
+		["IncursionLimb"] = true,
+	},
+	EXCLUSIVE_ONLY_KEYS = {
+		["Exclusive"] = true,
+	},
+	MUTABLE_PLAYER_DB_KEYS = {
+		["Multiplier:MomentumStacks"] = true,
+		["EnergyShieldRecoup"] = true,
+		["PhysicalEnergyShieldRecoup"] = true,
+		["LightningEnergyShieldRecoup"] = true,
+		["ColdEnergyShieldRecoup"] = true,
+		["FireEnergyShieldRecoup"] = true,
+		["ChaosEnergyShieldRecoup"] = true,
+		["CrossbowBoltCount"] = true,
+		["ReloadSpeed"] = true,
+		["SkillAttackTime"] = true,
+		["SpellDamageAppliesToAttacks"] = true,
+		["PhysicalDamage"] = true,
+		["Multiplier:BoltsReloadedPastFourSeconds"] = true,
+		["Multiplier:BoltsReloadedPastEightSeconds"] = true,
+	},
+	MUTABLE_ENEMY_DB_KEYS = {
+		["Multiplier:ImpaleStacks"] = true,
+	},
 }
 
 local function stripModTradeHashes(tbl)
@@ -894,6 +941,313 @@ local function stripModTradeHashes(tbl)
 		if type(entry) == "table" then
 			entry.tradeHashes = nil
 		end
+	end
+end
+
+function B.rebindBuildItemAffixes()
+	local b = mainObject and mainObject.main and mainObject.main.modes and mainObject.main.modes["BUILD"]
+	if not (b and b.itemsTab and type(b.itemsTab.items) == "table" and data and type(data.itemMods) == "table") then
+		return
+	end
+	for _, it in pairs(b.itemsTab.items) do
+		if type(it) == "table" then
+			if it.base and itemLib and type(itemLib.getAffixPool) == "function" then
+				it.affixes = itemLib.getAffixPool(it.base)
+			else
+				it.affixes = data.itemMods.Item
+			end
+		end
+	end
+end
+
+function B.loadItemModsIfNeeded(keyFilter)
+	if not (data and type(data.itemMods) == "table") then
+		return nil
+	end
+	local loaded = nil
+	for i = 1, #B.deferredItemModDefs do
+		local def = B.deferredItemModDefs[i]
+		local k = def.key
+		if (keyFilter == nil or keyFilter[k]) and type(data.itemMods[k]) == "table" and next(data.itemMods[k]) == nil then
+			local okM, tblM = pcall(rawLoadModule, def.file)
+			if okM and type(tblM) == "table" then
+				stripModTradeHashes(tblM)
+				-- Mirror Modules/Data.lua JewelRadius/AbyssModRadiusJewel prefix transform.
+				if k == "Jewel" or k == "Desecrated" then
+					for index, value in pairs(tblM) do
+						if type(index) == "string" and type(value) == "table"
+							and (index:find("JewelRadius", 1, true) or index:find("AbyssModRadiusJewel", 1, true))
+							and value.nodeType and type(value[1]) == "string"
+						then
+							if value.nodeType == 1 then
+								value[1] = "Small Passive Skills in Radius also grant " .. value[1]
+							elseif value.nodeType == 2 then
+								value[1] = "Notable Passive Skills in Radius also grant " .. value[1]
+							end
+						end
+					end
+				end
+				data.itemMods[k] = tblM
+				loaded = loaded or { }
+				loaded[#loaded + 1] = k
+			end
+		end
+	end
+	if loaded then
+		B.rebindBuildItemAffixes()
+	end
+	return loaded
+end
+
+function B.releaseTempItemMods(loadedKeys, skipGc)
+	if not loadedKeys or #loadedKeys == 0 or not (data and type(data.itemMods) == "table") then
+		return
+	end
+	for i = 1, #loadedKeys do
+		data.itemMods[loadedKeys[i]] = { }
+	end
+	B.rebindBuildItemAffixes()
+	if not skipGc then
+		collectgarbage("collect")
+		collectgarbage("collect")
+		if B.tryMallocTrim then
+			B.tryMallocTrim()
+		end
+	end
+end
+
+function B.buildHasCraftedItems()
+	local b = mainObject and mainObject.main and mainObject.main.modes and mainObject.main.modes["BUILD"]
+	if not (b and b.itemsTab and type(b.itemsTab.items) == "table") then
+		return false
+	end
+	for _, it in pairs(b.itemsTab.items) do
+		if type(it) == "table" and (it.crafted == true or (type(it.raw) == "string" and it.raw:find("Crafted:%s*true") ~= nil)) then
+			return true
+		end
+	end
+	return false
+end
+
+function B.xmlHasCraftedItems(xml)
+	return type(xml) == "string" and xml:find("Crafted:%s*true") ~= nil
+end
+
+function B.rawTextNeedsExclusiveMods(raw)
+	if B.uniqueModStatOrderBuilt or type(raw) ~= "string" then
+		return false
+	end
+	local low = raw:sub(1, 256):lower()
+	if not (low:find("rarity:%s*unique") or low:find("rarity:%s*relic")) then
+		return false
+	end
+	return raw:find("{ ", 1, true) ~= nil
+		or raw:find("{range:", 1, true) ~= nil
+		or raw:find("%d%(%-?%d+%.?%d*%-%-?%d+%.?%d*%)") ~= nil
+end
+
+function B.saveBuildDB(tag)
+	local b = mainObject and mainObject.main and mainObject.main.modes and mainObject.main.modes["BUILD"]
+	local loadedTemp = nil
+	if B.buildHasCraftedItems() then
+		loadedTemp = B.loadItemModsIfNeeded(B.AFFIX_POOL_MOD_KEYS)
+	end
+	local ok, xmlOrErr = pcall(b.SaveDB, b, tag)
+	if loadedTemp then
+		B.releaseTempItemMods(loadedTemp)
+	end
+	if not ok then
+		error(xmlOrErr, 0)
+	end
+	return xmlOrErr
+end
+
+function B.trimParseModCache(force)
+	if not (modLib and type(modLib.parseModCache) == "table") then
+		return
+	end
+	if force then
+		tableClear(modLib.parseModCache)
+		return
+	end
+	local count = 0
+	for _ in pairs(modLib.parseModCache) do
+		count = count + 1
+		if count > B.PARSE_MOD_CACHE_LIMIT then
+			tableClear(modLib.parseModCache)
+			return
+		end
+	end
+end
+
+function B.cloneModTable(m)
+	if type(m) ~= "table" then
+		return m
+	end
+	local mc = { }
+	for k, v in pairs(m) do
+		mc[k] = v
+	end
+	return mc
+end
+
+function B.cloneModBucket(bucket)
+	local out = { }
+	for i = 1, #bucket do
+		out[i] = B.cloneModTable(bucket[i])
+	end
+	return out
+end
+
+function B.isMutablePlayerModName(modName)
+	if type(modName) ~= "string" then
+		return false
+	end
+	return B.MUTABLE_PLAYER_DB_KEYS[modName] == true or modName:match("Leech$") ~= nil
+end
+
+function B.snapshotMutableBaseDB(playerDB, enemyDB)
+	local pSnap, eSnap = nil, nil
+	if playerDB and type(playerDB.mods) == "table" then
+		for k, bucket in pairs(playerDB.mods) do
+			if type(bucket) == "table" and #bucket > 0 and B.isMutablePlayerModName(k) then
+				pSnap = pSnap or { }
+				pSnap[k] = B.cloneModBucket(bucket)
+			end
+		end
+	end
+	if enemyDB and type(enemyDB.mods) == "table" then
+		for k, bucket in pairs(enemyDB.mods) do
+			if type(bucket) == "table" and #bucket > 0 and B.MUTABLE_ENEMY_DB_KEYS[k] then
+				eSnap = eSnap or { }
+				eSnap[k] = B.cloneModBucket(bucket)
+			end
+		end
+	end
+	if pSnap or eSnap then
+		return { player = pSnap, enemy = eSnap }
+	end
+	return nil
+end
+
+function B.restoreMutableBaseDB(playerDB, enemyDB, snap)
+	if not snap then
+		return
+	end
+	if snap.player and playerDB and type(playerDB.mods) == "table" then
+		for k, bucket in pairs(snap.player) do
+			playerDB.mods[k] = B.cloneModBucket(bucket)
+		end
+	end
+	if snap.enemy and enemyDB and type(enemyDB.mods) == "table" then
+		for k, bucket in pairs(snap.enemy) do
+			enemyDB.mods[k] = B.cloneModBucket(bucket)
+		end
+	end
+end
+
+function B.normalizeGroupIndexSet(raw)
+	if type(raw) ~= "table" or raw == json.null then
+		return nil
+	end
+	local set = nil
+	local isArray = (#raw > 0 and type(raw[1]) == "number")
+	if isArray then
+		for i = 1, #raw do
+			local idx = tonumber(raw[i])
+			if idx then
+				set = set or { }
+				set[idx] = true
+			end
+		end
+	else
+		for k, v in pairs(raw) do
+			if v then
+				local idx = tonumber(k)
+				if idx then
+					set = set or { }
+					set[idx] = true
+				end
+			end
+		end
+	end
+	return set
+end
+
+function B.stripPostLoadUiControls(bld)
+	if type(bld) ~= "table" then
+		return
+	end
+	bld.xmlSectionList = nil
+	if bld.configTab then
+		local keptVarControls = { }
+		if type(bld.configTab.varControls) == "table" then
+			for k, ctrl in pairs(bld.configTab.varControls) do
+				if type(k) == "string" and (k:sub(1, 5) == "enemy" or k == "resistancePenalty") then
+					if type(ctrl) == "table" then
+						ctrl.anchor = nil
+						ctrl.tooltipFunc = nil
+						ctrl.shown = nil
+					end
+					keptVarControls[k] = ctrl
+				end
+			end
+		end
+		bld.configTab.controls = { }
+		bld.configTab.sectionList = { }
+		bld.configTab.varControls = keptVarControls
+		bld.configTab.customSection = nil
+		bld.configTab.Draw = B.noop
+	end
+	if bld.calcsTab then
+		local bd = bld.calcsTab.controls and bld.calcsTab.controls.breakdown or nil
+		bld.calcsTab.controls = bd and { breakdown = bd } or { }
+		bld.calcsTab.sectionList = { }
+		bld.calcsTab.Draw = B.noop
+	end
+	if bld.importTab then
+		local c = bld.importTab.controls
+		if type(c) == "table" then
+			bld.importTab.controls = {
+				charImportTreeClearJewels = c.charImportTreeClearJewels,
+				charImportItemsClearItems = c.charImportItemsClearItems,
+				charImportItemsClearSkills = c.charImportItemsClearSkills,
+				charImportItemsIgnoreWeaponSwap = c.charImportItemsIgnoreWeaponSwap,
+				charSelectLeague = c.charSelectLeague,
+				enablePartyExportBuffs = c.enablePartyExportBuffs,
+				buildPlannerUseGeneratedItemText = c.buildPlannerUseGeneratedItemText,
+			}
+		end
+		bld.importTab.RefreshBuildPlannerSets = B.noop
+		bld.importTab.Draw = B.noop
+	end
+	if bld.treeTab then
+		local c = bld.treeTab.controls
+		if type(c) == "table" then
+			bld.treeTab.controls = {
+				versionSelect = c.versionSelect,
+				specSelect = c.specSelect,
+			}
+		end
+		bld.treeTab.Draw = B.noop
+	end
+	if bld.itemsTab then
+		local c = bld.itemsTab.controls
+		if type(c) == "table" then
+			bld.itemsTab.controls = {
+				specSelect = c.specSelect,
+			}
+		end
+		bld.itemsTab.Draw = B.noop
+	end
+	if bld.skillsTab then
+		bld.skillsTab.Draw = B.noop
+	end
+	if bld.notesTab then
+		bld.notesTab.Draw = B.noop
+	end
+	if bld.partyTab then
+		bld.partyTab.Draw = B.noop
 	end
 end
 
@@ -1118,15 +1472,27 @@ local function patchItemClass()
 		return origGetAugTypes(self)
 	end
 
-	cls.ParseRaw = function(self, ...)
+	cls.ParseRaw = function(self, raw, ...)
+		local loadedExcl = nil
+		if parseRawDepth == 0 and B.rawTextNeedsExclusiveMods(raw) then
+			loadedExcl = B.loadItemModsIfNeeded(B.EXCLUSIVE_ONLY_KEYS)
+		end
 		parseRawDepth = parseRawDepth + 1
-		local ok, err = pcall(origParseRaw, self, ...)
+		local ok, err = pcall(origParseRaw, self, raw, ...)
 		parseRawDepth = parseRawDepth - 1
 		if parseRawDepth == 0 and savedRunesTbl ~= nil then
 			if data and data.itemMods then
 				data.itemMods.Runes = savedRunesTbl
 			end
 			savedRunesTbl = nil
+		end
+		if ok and self.advancedCopy and (self.rarity == "UNIQUE" or self.rarity == "RELIC")
+			and not (self.UsesVersionedOrGroupedVariants and self:UsesVersionedOrGroupedVariants())
+		then
+			B.uniqueModStatOrderBuilt = true
+		end
+		if loadedExcl then
+			B.releaseTempItemMods(loadedExcl, true)
 		end
 		if not ok then
 			error(err, 0)
@@ -1327,16 +1693,12 @@ local function patchCalcsRuntimeHooks()
 				local cCopy = { }
 				for k, v in pairs(actorArg.modDB.conditions) do cCopy[k] = v end
 				B.probePreDefConds = cCopy
-				local mCopy = { }
-				for k, v in pairs(actorArg.modDB.multipliers) do mCopy[k] = v end
-				B.probePreDefMults = mCopy
 				local oCopy = { }
 				for k, v in pairs(actorArg.output) do oCopy[k] = v end
 				B.probePreDefOut = oCopy
 				local childDB = new("ModDB"):ModDB(B.probePreDefModDB)
 				childDB.actor = actorArg
 				for k, v in pairs(cCopy) do childDB.conditions[k] = v end
-				for k, v in pairs(mCopy) do childDB.multipliers[k] = v end
 				actorArg.modDB = childDB
 				envArg.modDB = childDB
 				local ms = actorArg.mainSkill
@@ -2003,6 +2365,7 @@ if ffiOk then
 		end
 	end
 end
+B.tryMallocTrim = tryMallocTrim
 
 local bootOk, bootErr = pcall(function()
 	dofile("Launch.lua")
@@ -2057,8 +2420,8 @@ end
 collectgarbage("collect")
 collectgarbage("collect")
 tryMallocTrim()
-collectgarbage("setpause", 180)
-collectgarbage("setstepmul", 200)
+collectgarbage("setpause", 120)
+collectgarbage("setstepmul", 250)
 
 -- The build module; once a build is loaded, all the good stuff is in here.
 local build = mainObject.main.modes["BUILD"]
@@ -2111,6 +2474,7 @@ local function invalidateSkillBaseCache()
 	cachedBaseEnemyDB = nil
 	cachedBaseMinionDB = nil
 	cachedBaseDBChecked = false
+	B.cachedBaseMutableSnap = nil
 	cachedProfileBuild = nil
 	cachedProfileRev = nil
 	cachedProfileMetrics = nil
@@ -2156,9 +2520,25 @@ end
 
 function B.resetBuildModeBeforeLoad()
 	mainObject.promptMsg = nil
+	B.trimParseModCache(true)
 	local bmode = mainObject.main and mainObject.main.modes and mainObject.main.modes["BUILD"]
 	if bmode then
-		bmode.treeTab, bmode.skillsTab, bmode.itemsTab, bmode.calcsTab = nil, nil, nil, nil
+		bmode.treeTab = nil
+		bmode.skillsTab = nil
+		bmode.itemsTab = nil
+		bmode.calcsTab = nil
+		bmode.configTab = nil
+		bmode.importTab = nil
+		bmode.notesTab = nil
+		bmode.partyTab = nil
+		bmode.compareTab = nil
+		bmode.spec = nil
+		bmode.xmlSectionList = nil
+		bmode.savers = nil
+		bmode.displayStats = nil
+		bmode.minionDisplayStats = nil
+		bmode.extraSaveStats = nil
+		bmode.controls = { }
 	end
 end
 
@@ -2221,20 +2601,23 @@ local function storeBaseDBCache(cp, ce, cm)
 	cachedBaseBuild = build
 	cachedBaseRev = rev
 	cachedBaseDBChecked = true
-	if cp and not isBaseDBMutable(cp, ce) then
+	if cp then
 		cachedBasePlayerDB = cp
 		cachedBaseEnemyDB = ce
 		cachedBaseMinionDB = cm
+		B.cachedBaseMutableSnap = B.snapshotMutableBaseDB(cp, ce)
 	else
 		cachedBasePlayerDB = nil
 		cachedBaseEnemyDB = nil
 		cachedBaseMinionDB = nil
+		B.cachedBaseMutableSnap = nil
 	end
 end
 
 local function getBaseDBSpecEnv()
 	local rev = build.outputRevision or 0
 	if cachedBaseBuild == build and cachedBaseRev == rev and cachedBaseDBChecked and cachedBasePlayerDB then
+		B.restoreMutableBaseDB(cachedBasePlayerDB, cachedBaseEnemyDB, B.cachedBaseMutableSnap)
 		return {
 			cachedPlayerDB = cachedBasePlayerDB,
 			cachedEnemyDB = cachedBaseEnemyDB,
@@ -2580,6 +2963,7 @@ methods.new_build = function(params)
 	B.checkBuildLoadPromptError()
 	build = mainObject.main.modes["BUILD"]
 	ensureBuildLoaded()
+	B.stripPostLoadUiControls(build)
 	return { ok = true }
 end
 
@@ -2597,27 +2981,51 @@ methods.load_build_xml = function(params)
 	tryMallocTrim()
 	collectgarbage("setpause", 110)
 	collectgarbage("setstepmul", 400)
+	local loadedTempMods = nil
+	if B.xmlHasCraftedItems(xml) then
+		loadedTempMods = B.loadItemModsIfNeeded(B.AFFIX_POOL_MOD_KEYS)
+	end
 	mainObject.main:SetMode("BUILD", false, optStr(params and params.name) or "", xml)
-	runCallback("OnFrame")
+	local okFrame, frameErr = pcall(runCallback, "OnFrame")
+	if not okFrame then
+		if loadedTempMods then
+			B.releaseTempItemMods(loadedTempMods, true)
+		end
+		B.resetBuildModeBeforeLoad()
+		collectgarbage("setpause", 120)
+		collectgarbage("setstepmul", 250)
+		error(frameErr, 0)
+	end
 	if mainObject.promptMsg then
 		local msg = tostring(mainObject.promptMsg)
+		if loadedTempMods then
+			B.releaseTempItemMods(loadedTempMods, true)
+		end
 		B.resetBuildModeBeforeLoad()
-		collectgarbage("setpause", 180)
-		collectgarbage("setstepmul", 200)
+		collectgarbage("setpause", 120)
+		collectgarbage("setstepmul", 250)
 		error(msg, 0)
 	end
 	build = mainObject.main.modes["BUILD"]
 	local okLoaded, loadedErr = pcall(ensureBuildLoaded)
 	if not okLoaded then
+		if loadedTempMods then
+			B.releaseTempItemMods(loadedTempMods, true)
+		end
 		B.resetBuildModeBeforeLoad()
-		collectgarbage("setpause", 180)
-		collectgarbage("setstepmul", 200)
+		collectgarbage("setpause", 120)
+		collectgarbage("setstepmul", 250)
 		error(loadedErr, 0)
 	end
+	if loadedTempMods then
+		B.releaseTempItemMods(loadedTempMods, true)
+	end
+	B.stripPostLoadUiControls(build)
+	B.trimParseModCache(false)
 	collectgarbage("collect")
 	tryMallocTrim()
-	collectgarbage("setpause", 180)
-	collectgarbage("setstepmul", 200)
+	collectgarbage("setpause", 120)
+	collectgarbage("setstepmul", 250)
 	return { ok = true }
 end
 
@@ -2641,13 +3049,13 @@ end
 methods.save_build_xml = function()
 	ensureBuildLoaded()
 	ensureCalcsOutputForSave()
-	return { xml = build:SaveDB("code") }
+	return { xml = B.saveBuildDB("code") }
 end
 
 methods.save_build_code = function()
 	ensureBuildLoaded()
 	ensureCalcsOutputForSave()
-	local xmlText = build:SaveDB("code")
+	local xmlText = B.saveBuildDB("code")
 	local deflated, defErr = Deflate(xmlText)
 	if not deflated or deflated == "" then
 		error("zlib deflate failed: " .. tostring(defErr or "cannot produce share code; use save_build_xml instead"), 0)
@@ -2849,7 +3257,7 @@ methods.select_class = function(params)
 	-- bad value and then errors deeper in), so this snapshots first and rolls
 	-- back through the same tested load_build_xml path on any failure --
 	-- callers should never see a partially-applied class change.
-	local snapshot = build:SaveDB("select_class_snapshot")
+	local snapshot = B.saveBuildDB("select_class_snapshot")
 	local ok, err = pcall(function()
 		if params.classId ~= nil and params.classId ~= json.null then
 			build.spec:SelectClass(tonumber(params.classId))
@@ -3074,7 +3482,20 @@ methods.equip_item_raw = function(params)
 	ensureBuildLoaded()
 	local text = optStr(params and params.text)
 	if not text then error("params.text (raw item text) is required", 0) end
-	local item = new("Item"):Item(text)
+	local loadedTempMods = nil
+	if text:find("Crafted:%s*true") or text:find("{ ", 1, true) then
+		loadedTempMods = B.loadItemModsIfNeeded(B.AFFIX_POOL_MOD_KEYS)
+	end
+	local okItem, itemOrErr = pcall(function()
+		return new("Item"):Item(text)
+	end)
+	if loadedTempMods then
+		B.releaseTempItemMods(loadedTempMods)
+	end
+	if not okItem then
+		error(itemOrErr, 0)
+	end
+	local item = itemOrErr
 	if not item.base then
 		error("could not parse item text (unrecognised base type or format)", 0)
 	end
@@ -3111,6 +3532,7 @@ methods.unequip_item = function(params)
 	local slot = build.itemsTab.slots[slotName]
 	if not slot then error("unknown slot " .. tostring(slotName), 0) end
 	slot:SetSelItemId(0)
+	build.itemsTab:PopulateSlots()
 	invalidateSkillBaseCache()
 	refreshBuild()
 	return { ok = true }
@@ -3123,6 +3545,7 @@ methods.select_slot_item = function(params)
 	local slot = build.itemsTab.slots[slotName]
 	if not slot then error("unknown slot " .. tostring(slotName), 0) end
 	slot:SetSelItemId(tonumber(params.itemId) or 0)
+	build.itemsTab:PopulateSlots()
 	invalidateSkillBaseCache()
 	refreshBuild()
 	return { ok = true }
@@ -3454,6 +3877,7 @@ local function runSecondarySkillCalc(calcs, calcFunc, sharedEnv, cachedPlayerDB,
 				local wantMinionSnap = (captureMinionSlot ~= nil) and isPureMinionSkill(activeSkill)
 				local skipPlayerOff = (skipPureMinionPlayerOff == true) and isPureMinionSkill(activeSkill)
 				local ok, out = pcall(function()
+					B.restoreMutableBaseDB(cachedPlayerDB, cachedEnemyDB, B.cachedBaseMutableSnap)
 					local nextEnv = calcs.initEnv(build, "CALCULATOR", skOverride, {
 						cachedPlayerDB = cachedPlayerDB,
 						cachedEnemyDB = cachedEnemyDB,
@@ -3524,7 +3948,7 @@ local function computeSkillSnapshots(calcFunc, outputBase, baseOverride, baseEnv
 	local ov = baseOverride or { }
 	local ws = ov.weaponSet or getActiveWeaponSet()
 	local minionSnapSlot = nil
-	if ov.repItem == nil and ov.addNodes == nil then
+	if ov.repItem == nil and ov.addNodes == nil and ov.toggleFlask == nil and ov.toggleCharm == nil then
 		minionSnapSlot = { }
 		cachedMinionSnapsByWS[ws] = minionSnapSlot
 	end
@@ -3604,13 +4028,12 @@ local function getBaseSkillSnapshots(calcFunc, outputBase, activeWeaponSet)
 	return list
 end
 
-local function computeWeaponSetOutput(calcs, calcFunc, ws, usedFullDPS)
-	local wsOverride = { weaponSet = ws }
+function B.computeOverrideBaselineOutput(calcs, calcFunc, baseOv, usedFullDPS)
 	local wsEnv, cp, ce, cm
 	local wsOut = nil
 	if calcs then
 		local specEnv = getBaseDBSpecEnv()
-		local okInit, e, c1, c2, c3 = pcall(calcs.initEnv, build, "CALCULATOR", wsOverride, specEnv)
+		local okInit, e, c1, c2, c3 = pcall(calcs.initEnv, build, "CALCULATOR", baseOv, specEnv)
 		if okInit and e then
 			wsEnv, cp, ce, cm = e, c1, c2, c3
 			if not specEnv then
@@ -3621,7 +4044,8 @@ local function computeWeaponSetOutput(calcs, calcFunc, ws, usedFullDPS)
 			if okPerf and wsEnv.player and wsEnv.player.output then
 				wsOut = wsEnv.player.output
 				if usedFullDPS then
-					local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", wsOverride, {
+					B.restoreMutableBaseDB(cp, ce, B.cachedBaseMutableSnap)
+					local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", baseOv, {
 						cachedPlayerDB = cp,
 						cachedEnemyDB = ce,
 						cachedMinionDB = cm,
@@ -3643,12 +4067,16 @@ local function computeWeaponSetOutput(calcs, calcFunc, ws, usedFullDPS)
 		end
 	end
 	if not wsOut and calcFunc then
-		local okCalc, out = pcall(calcFunc, wsOverride, true)
+		local okCalc, out = pcall(calcFunc, baseOv, true)
 		if okCalc and out then
 			wsOut = out
 		end
 	end
 	return wsOut, wsEnv, cp, ce, cm
+end
+
+local function computeWeaponSetOutput(calcs, calcFunc, ws, usedFullDPS)
+	return B.computeOverrideBaselineOutput(calcs, calcFunc, { weaponSet = ws }, usedFullDPS)
 end
 
 local function findMainBaseSkill(skills)
@@ -4015,10 +4443,10 @@ local function checkEnvSafeForDirectOffence(slotEnv, calcs, repItem)
 		or modDB:HasMod("BASE", nil, "Multiplier:MomentumStacks")
 		or modDB:HasMod("FLAG", nil, "AbyssalWasted")
 		or enemyDB:HasMod("FLAG", nil, "AbyssalWasted")
-		or enemyDB.conditions["Chilled"]
-		or enemyDB.conditions["Shocked"]
-		or enemyDB.conditions["ArmourBrokenBelowZeroMax"]
-		or modDB.conditions["OneSecondAttackTime"]
+		or enemyDB:GetCondition("Chilled")
+		or enemyDB:GetCondition("Shocked")
+		or enemyDB:GetCondition("ArmourBrokenBelowZeroMax")
+		or modDB:Flag(nil, "Condition:OneSecondAttackTime")
 	then
 		return false
 	end
@@ -4114,9 +4542,32 @@ local function runDirectOffence(calcs, slotEnv, activeSkill, reuseBuf)
 	end
 	local prevOut = slotEnv.player.output
 	local prevMain = slotEnv.player.mainSkill
+	local prevSkillModList = activeSkill and activeSkill.skillModList or nil
+	if activeSkill and activeSkill.baseSkillModList then
+		local freshModList = new("ModList"):ModList(activeSkill.baseSkillModList)
+		if prevSkillModList and prevSkillModList ~= activeSkill.baseSkillModList then
+			for i = 1, #prevSkillModList do
+				freshModList[i] = prevSkillModList[i]
+			end
+			if type(prevSkillModList.conditions) == "table" then
+				for ck, cv in pairs(prevSkillModList.conditions) do
+					freshModList.conditions[ck] = cv
+				end
+			end
+			if type(prevSkillModList.multipliers) == "table" then
+				for mk, mv in pairs(prevSkillModList.multipliers) do
+					freshModList.multipliers[mk] = mv
+				end
+			end
+		end
+		activeSkill.skillModList = freshModList
+	end
 	slotEnv.player.output = outCopy
 	slotEnv.player.mainSkill = activeSkill
 	local ok = pcall(calcs.offence, slotEnv, slotEnv.player, activeSkill)
+	if activeSkill and activeSkill.baseSkillModList then
+		activeSkill.skillModList = prevSkillModList
+	end
 	slotEnv.player.output = prevOut
 	slotEnv.player.mainSkill = prevMain
 	if ok then
@@ -4217,8 +4668,8 @@ local function tryComputeFullDPSFast(calcs, slotEnv, mainOut, repItem, directSaf
 				if not playerOut then
 					return nil
 				end
-				if precomputedGroupOut and as.socketGroup then
-					precomputedGroupOut[as.socketGroup] = playerOut
+				if precomputedGroupOut then
+					precomputedGroupOut[as] = playerOut
 				end
 			end
 			if minionOut then
@@ -4395,6 +4846,7 @@ local A = {
 		GemGlobalQuality = true,
 		Thorns = true,
 		EnemyExplode = true,
+		CanExplode = true,
 		UseFacebreakerItemDamage = true,
 		UseHollowPalmDamage = true,
 		CanAttackAsOneHandMaceUnarmed = true,
@@ -4531,6 +4983,257 @@ function A.itemAffectsMinionOrBuffs(item)
 	return false
 end
 
+function A.isNonRadiusJewel(item)
+	if not item or item.type ~= "Jewel" then
+		return false
+	end
+	if item.jewelRadiusIndex ~= nil then
+		return false
+	end
+	if item.base and (item.base.subType == "Radius" or item.base.subType == "Timeless") then
+		return false
+	end
+	if item.jewelData and (item.jewelData.funcList or item.jewelData.timeLostJewelRadiusOverride) then
+		return false
+	end
+	return true
+end
+
+function A.isWeaponOrOffhandSlot(sname)
+	return type(sname) == "string" and (sname:sub(1, 8) == "Weapon 1" or sname:sub(1, 8) == "Weapon 2")
+end
+
+function A.isWeaponDataAccelSafe(item)
+	if not item then
+		return false
+	end
+	if item.name == "The Iron Mass, Gladius" then
+		return false
+	end
+	if type(item.grantedSkills) == "table" and item.grantedSkills[1] and item.grantedSkills[1].skillId == "UniqueAnimateWeapon" then
+		return false
+	end
+	if type(item.weaponData) == "table" then
+		for i = 1, 2 do
+			local wd = item.weaponData[i]
+			if type(wd) == "table" and (wd.countsAsDualWielding or wd.countsAsAll1H or wd.cannotUseGemTag or wd.asThoughUsing) then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+function A.canUseItemSwapAccel(sname, item, eqItem, slotOverride)
+	if slotOverride and slotOverride.addNodes ~= nil then
+		return false
+	end
+	if A.itemAffectsSkillOrTreeSetup(item) or A.itemAffectsSkillOrTreeSetup(eqItem) then
+		return false
+	end
+	if A.itemSwapSlots[sname] then
+		return (not item or (item.type ~= "Jewel" and item.type ~= "Flask" and item.type ~= "Charm"))
+	end
+	if item and item.type == "Jewel" then
+		return A.isNonRadiusJewel(item) and (eqItem == nil or A.isNonRadiusJewel(eqItem))
+	end
+	if item == nil and eqItem and eqItem.type == "Jewel" then
+		return A.isNonRadiusJewel(eqItem)
+	end
+	if A.isWeaponOrOffhandSlot(sname)
+		and item ~= nil and eqItem ~= nil
+		and item.type == eqItem.type
+		and item.base and eqItem.base and item.base.type == eqItem.base.type
+		and A.isWeaponDataAccelSafe(item) and A.isWeaponDataAccelSafe(eqItem)
+	then
+		if item.type == "Sceptre" then
+			local itemUniq = (item.rarity == "UNIQUE" or item.rarity == "RELIC")
+			local eqUniq = (eqItem.rarity == "UNIQUE" or eqItem.rarity == "RELIC")
+			if itemUniq ~= eqUniq then
+				return false
+			end
+		end
+		return true
+	end
+	return false
+end
+
+function A.snapshotTemplateSkills(e)
+	local skillSnaps = { }
+	local hasMinionUseWeapon = false
+	for i, as in ipairs(e.player.activeSkillList) do
+		local sdCopy = { }
+		if type(as.skillData) == "table" then
+			for k, v in pairs(as.skillData) do
+				sdCopy[k] = v
+			end
+			if as.skillData.minionUseBowAndQuiver then
+				hasMinionUseWeapon = true
+			end
+		end
+		local sfCopy = { }
+		local ss = as.activeEffect and as.activeEffect.statSet
+		if ss and type(ss.skillFlags) == "table" then
+			for k, v in pairs(ss.skillFlags) do
+				sfCopy[k] = v
+			end
+		end
+		local mutBase = nil
+		local bml = as.baseSkillModList
+		if type(bml) == "table" then
+			for j = 1, #bml do
+				local m = bml[j]
+				if type(m) == "table" and B.isMutablePlayerModName(m.name) then
+					mutBase = mutBase or { }
+					mutBase[#mutBase + 1] = { idx = j, mod = B.cloneModTable(m) }
+				end
+			end
+		end
+		skillSnaps[i] = { skillData = sdCopy, skillFlags = sfCopy, mutableBaseMods = mutBase }
+	end
+	return skillSnaps, hasMinionUseWeapon
+end
+
+function A.refreshAccelWeaponData(tplEntry, e)
+	if not (e and e.player and type(e.player.itemList) == "table") then
+		return
+	end
+	local w1 = e.player.itemList["Weapon 1"]
+	local w2 = e.player.itemList["Weapon 2"]
+	local wd1 = (w1 and w1.weaponData and w1.weaponData[1]) or tplEntry.unarmedWeaponData1
+	e.player.weaponData1 = wd1
+	if wd1 and wd1.countsAsDualWielding and w1 and w1.weaponData then
+		e.player.weaponData2 = w1.weaponData[2] or { }
+	elseif w2 and w2.weaponData then
+		e.player.weaponData2 = w2.weaponData[2] or { }
+	else
+		e.player.weaponData2 = { }
+	end
+end
+
+function A.itemHasSlotNumberTag(item)
+	if not item then
+		return false
+	end
+	local function scan(ml)
+		if type(ml) ~= "table" then
+			return false
+		end
+		for i = 1, #ml do
+			local mod = ml[i]
+			if type(mod) == "table" then
+				for ti = 1, #mod do
+					local tag = mod[ti]
+					if type(tag) == "table" and (tag.type == "SlotNumber" or tag.type == "DisablesItem") then
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
+	return scan(item.baseModList) or scan(item.modList)
+end
+
+function A.getEmptySlotDedupKey(sname, slotObj, slotItem, eqItem, simNode, slotWeaponSet, activeWeaponSet)
+	if eqItem ~= nil or simNode ~= nil or not slotObj or not slotItem or slotItem.slotModList ~= nil then
+		return nil
+	end
+	local mainEnv = build and build.calcsTab and build.calcsTab.mainEnv
+	local wsKey = tostring(slotWeaponSet or activeWeaponSet)
+	if slotItem.type == "Jewel" then
+		if not A.isNonRadiusJewel(slotItem) then
+			return nil
+		end
+		if slotItem.jewelData and slotItem.jewelData.jewelIncEffectFromClassStart then
+			return nil
+		end
+		if slotObj.nodeId == nil or slotObj.parentSlot ~= nil then
+			return nil
+		end
+		local snode = build and build.spec and build.spec.nodes and build.spec.nodes[slotObj.nodeId]
+		if not snode or snode.sinister or snode.containJewelSocket then
+			return nil
+		end
+		if mainEnv and mainEnv.modDB and mainEnv.modDB:HasMod("LIST", nil, "ExtraJewelFunc") then
+			return nil
+		end
+		return "Jewel:empty:" .. wsKey
+	elseif sname == "Ring 1" or sname == "Ring 2" or sname == "Ring 3" then
+		if slotItem.name and slotItem.name:find("Kalandra's Touch", 1, true) then
+			return nil
+		end
+		if build and build.itemsTab and build.itemsTab.slots and build.itemsTab.items then
+			for _, rName in ipairs({ "Ring 1", "Ring 2", "Ring 3" }) do
+				local rSlot = build.itemsTab.slots[rName]
+				local rIt = rSlot and rSlot.selItemId and rSlot.selItemId ~= 0 and build.itemsTab.items[rSlot.selItemId]
+				if rIt and rIt.name and rIt.name:find("Kalandra's Touch", 1, true) then
+					return nil
+				end
+			end
+		end
+		if mainEnv then
+			if mainEnv.modDB and (mainEnv.modDB:Flag(nil, "CanNotUseLeftRing") or mainEnv.modDB:Flag(nil, "CanNotUseRightRing")) then
+				return nil
+			end
+			if type(mainEnv.conditionsUsed) == "table" then
+				for ck in pairs(mainEnv.conditionsUsed) do
+					if type(ck) == "string" and ck:find("InRing ", 1, true) then
+						return nil
+					end
+				end
+			end
+			if type(mainEnv.multipliersUsed) == "table" then
+				for mk in pairs(mainEnv.multipliersUsed) do
+					if type(mk) == "string" and mk:find("RunesSocketedInRing", 1, true) then
+						return nil
+					end
+				end
+			end
+		end
+		return "Ring:empty:" .. wsKey
+	elseif slotItem.type == "Charm" then
+		-- Never dedup empty Charm slots: PoB2 CalcPerform.lua fills charmLimit in
+		-- ascending itemSlotIndex order, so empty Charm 1 vs empty Charm 3 behave
+		-- differently when another Charm slot is occupied (at most 3 slots anyway).
+		return nil
+	elseif slotItem.type == "Flask" then
+		if slotObj.parentSlot ~= nil or A.itemHasSlotNumberTag(slotItem) then
+			return nil
+		end
+		if mainEnv and type(mainEnv.multipliersUsed) == "table" then
+			for mk in pairs(mainEnv.multipliersUsed) do
+				if type(mk) == "string" and mk:find("Flask", 1, true) and mk:find("MaxCharges", 1, true) then
+					return nil
+				end
+			end
+		end
+		return "Flask:empty:" .. tostring(slotItem.base and slotItem.base.subType or "") .. ":" .. wsKey
+	end
+	return nil
+end
+
+function A.cloneCompEntryForSlot(src, sname)
+	local copy = { }
+	for k, v in pairs(src) do
+		copy[k] = v
+	end
+	copy.slot = sname
+	return copy
+end
+
+function B.isItemActiveInOtherSlot(itemId, excludeSlotName)
+	if not (itemId and itemId ~= 0 and build and build.itemsTab and build.itemsTab.slots) then
+		return false
+	end
+	for otherName, otherSlot in pairs(build.itemsTab.slots) do
+		if otherName ~= excludeSlotName and otherSlot and otherSlot.active and otherSlot.selItemId == itemId then
+			return true
+		end
+	end
+	return false
+end
+
 function A.getOrBuildTemplateEnv(calcs, ws)
 	local rev = build and build.outputRevision or 0
 	local mainIdx = build and build.mainSocketGroup or 1
@@ -4546,9 +5249,9 @@ function A.getOrBuildTemplateEnv(calcs, ws)
 	if not specEnv then
 		storeBaseDBCache(cp, ce, cm)
 	end
+	local mutableSnap = (cp == cachedBasePlayerDB and B.cachedBaseMutableSnap) or B.snapshotMutableBaseDB(cp, ce)
 	captureSharedEnvAccelMeta(e)
 	local safe = (e.weaponSetEnvs == nil)
-		and (not isBaseDBMutable(cp, ce))
 		and (not e._bridgeHasSocketOrGroupMods)
 		and (not e._bridgeHollowPalm)
 		and (not (e._bridgeExtraJewelFuncs and #e._bridgeExtraJewelFuncs > 0))
@@ -4556,31 +5259,19 @@ function A.getOrBuildTemplateEnv(calcs, ws)
 		and (not e.radiusJewelList or #e.radiusJewelList == 0)
 		and (not e.extraRadiusNodeList or next(e.extraRadiusNodeList) == nil)
 		and (not e.grantedPassives or next(e.grantedPassives) == nil)
+		and (not e.modDB.conditions["AffectedByEnergyBlade"])
+		and (not e.theIronMass)
+		and (not e.weaponModList1)
 		and (not e.modDB:Flag(nil, "UseFacebreakerItemDamage"))
 		and (not e.modDB:Flag(nil, "UseHollowPalmDamage"))
 		and (not e.modDB:Flag(nil, "CanAttackAsOneHandMaceUnarmed"))
 		and (not e.modDB:Flag(nil, "SocketRunesOnCharacter"))
 		and (not (e.allocNodes and e.allocNodes[39935] and e.allocNodes[39935].dn == "Necromantic Talisman"))
 	local skillSnaps = nil
+	local hasMinionUseWeapon = false
 	local baseGemsLen = 0
 	if safe and e.player and type(e.player.activeSkillList) == "table" then
-		skillSnaps = { }
-		for i, as in ipairs(e.player.activeSkillList) do
-			local sdCopy = { }
-			if type(as.skillData) == "table" then
-				for k, v in pairs(as.skillData) do
-					sdCopy[k] = v
-				end
-			end
-			local sfCopy = { }
-			local ss = as.activeEffect and as.activeEffect.statSet
-			if ss and type(ss.skillFlags) == "table" then
-				for k, v in pairs(ss.skillFlags) do
-					sfCopy[k] = v
-				end
-			end
-			skillSnaps[i] = { skillData = sdCopy, skillFlags = sfCopy }
-		end
+		skillSnaps, hasMinionUseWeapon = A.snapshotTemplateSkills(e)
 		if type(e.requirementsTableGems) == "table" then
 			local n = #e.requirementsTableGems
 			if n > 0 and e.requirementsTableGems[n] and e.requirementsTableGems[n].source == "Support Gems" then
@@ -4590,6 +5281,8 @@ function A.getOrBuildTemplateEnv(calcs, ws)
 			baseGemsLen = n
 		end
 	end
+	local unarmedWD1 = (e.data and e.data.unarmedWeaponData and e.data.unarmedWeaponData[e.classId])
+		and copyTable(e.data.unarmedWeaponData[e.classId]) or { }
 	entry = {
 		build = build,
 		rev = rev,
@@ -4598,8 +5291,11 @@ function A.getOrBuildTemplateEnv(calcs, ws)
 		cp = cp,
 		ce = ce,
 		cm = cm,
+		mutableSnap = mutableSnap,
 		mainSkill = e.player and e.player.mainSkill or nil,
 		skillSnaps = skillSnaps,
+		hasMinionUseWeapon = hasMinionUseWeapon,
+		unarmedWeaponData1 = unarmedWD1,
 		baseGemsLen = baseGemsLen,
 		safe = safe,
 	}
@@ -4619,10 +5315,9 @@ function A.restoreTemplateSkillsAfterAccelInit(tplEntry, env)
 		if as and sn then
 			local sd = as.skillData
 			if type(sd) == "table" then
+				tableClear(sd)
 				for k, v in pairs(sn.skillData) do
-					if sd[k] == nil then
-						sd[k] = v
-					end
+					sd[k] = v
 				end
 			end
 			local ss = as.activeEffect and as.activeEffect.statSet
@@ -4632,19 +5327,24 @@ function A.restoreTemplateSkillsAfterAccelInit(tplEntry, env)
 					ss.skillFlags[k] = v
 				end
 			end
+			local mutBase = sn.mutableBaseMods
+			local bml = as.baseSkillModList
+			if mutBase and type(bml) == "table" then
+				for j = 1, #mutBase do
+					local entry = mutBase[j]
+					bml[entry.idx] = B.cloneModTable(entry.mod)
+				end
+			end
 		end
 	end
 end
 
 function A.initEnvForSlotSwap(calcs, sname, item, eqItem, slotOverride)
-	if slotOverride.addNodes == nil
-		and A.itemSwapSlots[sname]
-		and (not item or (item.type ~= "Jewel" and item.type ~= "Flask" and item.type ~= "Charm"))
-		and not A.itemAffectsSkillOrTreeSetup(item)
-		and not A.itemAffectsSkillOrTreeSetup(eqItem)
-	then
+	if A.canUseItemSwapAccel(sname, item, eqItem, slotOverride) then
 		local tplEntry = A.getOrBuildTemplateEnv(calcs, slotOverride.weaponSet)
-		if tplEntry and tplEntry.safe and tplEntry.env and tplEntry.mainSkill then
+		if tplEntry and tplEntry.safe and tplEntry.env and tplEntry.mainSkill
+			and not (A.isWeaponOrOffhandSlot(sname) and tplEntry.hasMinionUseWeapon)
+		then
 			local te = tplEntry.env
 			te.player.mainSkill = tplEntry.mainSkill
 			-- Leave te.minion nil before initEnv: wipeEnv indexes env.minion.modDB.mods,
@@ -4655,6 +5355,7 @@ function A.initEnvForSlotSwap(calcs, sname, item, eqItem, slotOverride)
 					te.requirementsTableGems[gi] = nil
 				end
 			end
+			B.restoreMutableBaseDB(tplEntry.cp, tplEntry.ce, tplEntry.mutableSnap)
 			local okInit, e = pcall(calcs.initEnv, build, "CALCULATOR", slotOverride, {
 				cachedPlayerDB = tplEntry.cp,
 				cachedEnemyDB = tplEntry.ce,
@@ -4664,6 +5365,7 @@ function A.initEnvForSlotSwap(calcs, sname, item, eqItem, slotOverride)
 			})
 			if okInit and e then
 				A.restoreTemplateSkillsAfterAccelInit(tplEntry, e)
+				A.refreshAccelWeaponData(tplEntry, e)
 				e.player.mainSkill = tplEntry.mainSkill
 				e.override = slotOverride
 				return e, tplEntry.cp, tplEntry.ce, tplEntry.cm
@@ -4914,11 +5616,13 @@ function Craft.injectAnointIntoRawText(itemText, notable)
 	return normalized .. "\n{enchant}Allocates " .. notable .. "\n"
 end
 
-local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode)
+local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups)
 	local item = new("Item"):Item(itemText)
 	if not item.base then
 		error("could not parse item text (unrecognised base type or format)", 0)
 	end
+	local pinnedSet = B.normalizeGroupIndexSet(pinnedRotationGroups)
+	local emptySlotCache = { }
 
 	-- Collect all compatible active/shown slots for the active calculation weapon set
 	-- (supports Weapon Set 1/2/3, Ring 3, allocated Jewel sockets, and active Flask/Charm slots).
@@ -5029,6 +5733,10 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		end
 
 		local simNode = simulatedJewelNodeBySlot and simulatedJewelNodeBySlot[sname] or nil
+		local emptyDedupKey = A.getEmptySlotDedupKey(sname, slotObj, slotItem, eqItem, simNode, slotWeaponSet, activeWeaponSet)
+		if emptyDedupKey and emptySlotCache[emptyDedupKey] then
+			comparisons[#comparisons + 1] = A.cloneCompEntryForSlot(emptySlotCache[emptyDedupKey], sname)
+		else
 		local slotOverride = {
 			repSlotName = sname,
 			repItem = slotItem,
@@ -5037,14 +5745,49 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		if simNode then
 			slotOverride.addNodes = { [simNode] = true }
 		end
-		if slotItem.type == "Flask" and slotObj and not slotObj.active then
-			slotOverride.toggleFlask = slotItem
-		elseif slotItem.type == "Charm" and slotObj and not slotObj.active then
-			slotOverride.toggleCharm = slotItem
+		local inactiveToggleKey = nil
+		if slotObj and not slotObj.active then
+			if slotItem.type == "Flask" then
+				slotOverride.toggleFlask = slotItem
+				if eqItem and eqItem.type == "Flask" and not B.isItemActiveInOtherSlot(eqId, sname) then
+					inactiveToggleKey = "toggleFlask"
+				end
+			elseif slotItem.type == "Charm" then
+				slotOverride.toggleCharm = slotItem
+				if eqItem and eqItem.type == "Charm" and not B.isItemActiveInOtherSlot(eqId, sname) then
+					inactiveToggleKey = "toggleCharm"
+				end
+			end
+		end
+		if inactiveToggleKey then
+			local baseOv = {
+				weaponSet = slotWeaponSet or activeWeaponSet,
+				[inactiveToggleKey] = eqItem,
+			}
+			local baseOut, baseEnv, baseCp, baseCe, baseCm = B.computeOverrideBaselineOutput(calcs, calcFunc, baseOv, usedFullDPS)
+			if baseOut then
+				local basePrefer = isMinionDominant(baseOut)
+				local baseHasOff = hasPrimaryOffence(baseOut)
+				local baseSt = extractStatsForFields(baseOut, fields, basePrefer)
+				B.stampSyntheticBaseFlags(baseSt, baseEnv and baseEnv.player and baseEnv.player.modDB)
+				local baseSk = computeSkillSnapshots(calcFunc, baseOut, baseOv, baseEnv, baseCp, baseCe, baseCm)
+				wsBaseline = {
+					weaponSet = baseOv.weaponSet,
+					output = baseOut,
+					stats = baseSt,
+					skills = baseSk,
+					mainBase = findMainBaseSkill(baseSk),
+					preferMinion = basePrefer,
+					hasPrimaryOffence = baseHasOff,
+					isDefault = false,
+				}
+				wsSkills = wsBaseline.skills
+				mainBase = wsBaseline.mainBase
+			end
 		end
 
 		-- Single calcs.initEnv + perform per candidate slot; reuse cached base ModDBs
-		-- and (for non-weapon/non-jewel wearable gear without skill/tree side effects)
+		-- and (for eligible gear/jewels/same-type weapons without skill/tree side effects)
 		-- reuse the per-weaponSet templateEnv with ITEM_SWAP_ACCEL to skip rebuilding
 		-- all ActiveSkill objects & passive tree tables on every item swap.
 		local slotEnv, cachedPlayerDB, cachedEnemyDB, cachedMinionDB
@@ -5073,6 +5816,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 								triggerSourceCache = slotEnv.triggerSourceCache,
 							}
 							if slotOverride.addNodes == nil then
+								B.restoreMutableBaseDB(cachedPlayerDB, cachedEnemyDB, B.cachedBaseMutableSnap)
 								fullSpecEnv.cachedPlayerDB = cachedPlayerDB
 								fullSpecEnv.cachedEnemyDB = cachedEnemyDB
 								fullSpecEnv.cachedMinionDB = cachedMinionDB
@@ -5114,12 +5858,13 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			mainLockedPrefer
 		)
 		local reqSlot = normalizeReqSlotName(sname)
-		local slotReqStr = (newOut and isFiniteNumber(newOut["StrRequirementsOn" .. reqSlot]))
-			and newOut["StrRequirementsOn" .. reqSlot] or baseReqStr
-		local slotReqDex = (newOut and isFiniteNumber(newOut["DexRequirementsOn" .. reqSlot]))
-			and newOut["DexRequirementsOn" .. reqSlot] or baseReqDex
-		local slotReqInt = (newOut and isFiniteNumber(newOut["IntRequirementsOn" .. reqSlot]))
-			and newOut["IntRequirementsOn" .. reqSlot] or baseReqInt
+		local hasStrReq = newOut and isFiniteNumber(newOut["StrRequirementsOn" .. reqSlot])
+		local hasDexReq = newOut and isFiniteNumber(newOut["DexRequirementsOn" .. reqSlot])
+		local hasIntReq = newOut and isFiniteNumber(newOut["IntRequirementsOn" .. reqSlot])
+		local slotReqStr = hasStrReq and newOut["StrRequirementsOn" .. reqSlot] or baseReqStr
+		local slotReqDex = hasDexReq and newOut["DexRequirementsOn" .. reqSlot] or baseReqDex
+		local slotReqInt = hasIntReq and newOut["IntRequirementsOn" .. reqSlot] or baseReqInt
+		local hasComputedReqs = (hasStrReq or hasDexReq or hasIntReq) and true or false
 		-- CalcPerform.lua writes Str/Dex/IntRequirementsOn<Slot> BEFORE checking
 		-- IgnoreAttributeRequirements and StrengthSatisfiesMeleeWeaponsAndSkills (Jarngreipr).
 		-- Mirror those flags here so builds never receive false CAN'T EQUIP / BLOCKED verdicts.
@@ -5132,10 +5877,12 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 			if reqModDB:Flag(nil, "IgnoreAttributeRequirements") then
 				slotReqStr, slotReqDex, slotReqInt = 0, 0, 0
 				ignoreAttrReqs = true
+				hasComputedReqs = true
 			elseif reqModDB:Flag(nil, "StrengthSatisfiesMeleeWeaponsAndSkills") then
 				local wti = item.base and item.base.weapon and data and data.weaponTypeInfo and data.weaponTypeInfo[item.base.type]
 				if wti and wti.melee then
 					strSatisfiesReqs = true
+					hasComputedReqs = true
 					local playerStr = (newOut and isFiniteNumber(newOut.Str)) and newOut.Str or 0
 					if slotReqDex > 0 and playerStr >= slotReqDex then
 						slotReqStr = math.max(slotReqStr, slotReqDex)
@@ -5157,7 +5904,8 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		end
 
 		-- In potentialMode (Q20/Rune preview), when FullDPS skills exist, scoring/tiering
-		-- only sums includeInFullDPS skills for rotation DPS; skip non-FullDPS secondary calcs.
+		-- only sums includeInFullDPS (and pinnedRotationGroups) skills for rotation DPS;
+		-- skip other non-FullDPS secondary calcs.
 		local skipNonFullDPS = false
 		if potentialMode then
 			for _, sk in ipairs(wsSkills) do
@@ -5178,7 +5926,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		for pos, sk in ipairs(wsSkills) do
 			if sk.isMain then
 				metricsByPos[pos] = mainMetrics
-			elseif skipNonFullDPS and not sk.includeInFullDPS then
+			elseif skipNonFullDPS and not sk.includeInFullDPS and not (pinnedSet and pinnedSet[sk.index]) then
 				metricsByPos[pos] = {
 					dps = sk.baseDps, avg = sk.baseAvgHit, ign = sk.baseIgniteDps,
 					bld = sk.baseBleedDps, psn = sk.basePoisonDps, dot = sk.baseDotDps,
@@ -5191,11 +5939,11 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 				if sk.dpsKey ~= nil then
 					skLockedPrefer = sk.dpsUseMinion
 				end
-				local preOut = grp and precomputedGroupOut[grp] or nil
+				local as = groupSkillMap and grp and groupSkillMap[grp] or nil
+				local preOut = as and precomputedGroupOut[as] or nil
 				if preOut then
 					metricsByPos[pos] = extractSkillMetrics(preOut, sk.dpsKey, skLockedPrefer)
 				else
-					local as = groupSkillMap and grp and groupSkillMap[grp] or nil
 					local groupSet = (slotOverride and slotOverride.weaponSet and (not grp or grp["set" .. slotOverride.weaponSet] ~= false)) and slotOverride.weaponSet
 						or (build.skillsTab and build.skillsTab.GetSocketGroupWeaponSet and grp and build.skillsTab:GetSocketGroupWeaponSet(grp))
 						or (slotEnv and slotEnv.weaponSet)
@@ -5295,13 +6043,20 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 		if strSatisfiesReqs then
 			compEntry.strSatisfiesReqs = true
 		end
+		if hasComputedReqs then
+			compEntry.hasComputedReqs = true
+		end
 		if copiedAnoint then
 			compEntry.copiedAnoint = copiedAnoint
 		end
 		if not wsBaseline.isDefault then
 			compEntry.baseStats = wsBaseline.stats
 		end
+		if emptyDedupKey then
+			emptySlotCache[emptyDedupKey] = compEntry
+		end
 		comparisons[#comparisons + 1] = compEntry
+		end
 	end
 
 	return {
@@ -5345,6 +6100,7 @@ methods.compare_item_raw = function(params)
 	local fields = (type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
 	local potentialMode = (params and params.potentialMode == true)
 	local skipBaseStats = (params and params.skipBaseStats == true)
+	local pinnedRotationGroups = B.normalizeGroupIndexSet(params and params.pinnedRotationGroups)
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
 	local usedFullDPS = (outputBase and outputBase.FullDPS ~= nil)
@@ -5357,9 +6113,13 @@ methods.compare_item_raw = function(params)
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
 	local ok, resOrErr = pcall(
 		compareSingleItem,
-		text, optStr(params.slot), fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode
+		text, optStr(params.slot), fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups
 	)
 	wipeCalcGlobalCache()
+	B.compareItemCount = (B.compareItemCount or 0) + 1
+	if (B.compareItemCount % 16) == 0 then
+		B.trimParseModCache(false)
+	end
 	if not ok then
 		error(resOrErr, 0)
 	end
@@ -5375,6 +6135,8 @@ methods.compare_batch_raw = function(params)
 		error("params.items (array of raw item strings) is required", 0)
 	end
 	local fields = (type(params.fields) == "table" and params.fields ~= json.null) and params.fields or nil
+	local potentialMode = (params and params.potentialMode == true)
+	local pinnedRotationGroups = B.normalizeGroupIndexSet(params and params.pinnedRotationGroups)
 	local calcFunc, outputBase = build.calcsTab:GetMiscCalculator()
 	local calcs = build.calcsTab and build.calcsTab.calcs
 	local usedFullDPS = (outputBase and outputBase.FullDPS ~= nil)
@@ -5393,7 +6155,7 @@ methods.compare_batch_raw = function(params)
 		else
 			local ok, resOrErr = pcall(
 				compareSingleItem,
-				itemText, nil, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, false
+				itemText, nil, fields, calcFunc, calcs, usedFullDPS, activeWeaponSet, getWeaponSetBaseline, groups, potentialMode, pinnedRotationGroups
 			)
 			if ok then
 				results[i] = resOrErr
@@ -5406,6 +6168,7 @@ methods.compare_batch_raw = function(params)
 		end
 	end
 	wipeCalcGlobalCache()
+	B.trimParseModCache(false)
 	return {
 		ok = true,
 		baseStats = baseStats,
@@ -5421,80 +6184,93 @@ methods.equip_and_save = function(params)
 	if savePath and not savePath:lower():match("%.xml$") then
 		error("params.path must end in .xml", 0)
 	end
-	local item = new("Item"):Item(text)
-	if not item.base then
-		error("could not parse item text", 0)
+	local loadedTempMods = nil
+	if B.buildHasCraftedItems() or text:find("Crafted:%s*true") or text:find("{ ", 1, true) then
+		loadedTempMods = B.loadItemModsIfNeeded(B.AFFIX_POOL_MOD_KEYS)
 	end
-	local slotName = optStr(params and params.slot)
-	if slotName then
-		if not build.itemsTab.slots[slotName] then
-			error("unknown slot: " .. tostring(slotName), 0)
+	local okFull, resOrErr = pcall(function()
+		local item = new("Item"):Item(text)
+		if not item.base then
+			error("could not parse item text", 0)
 		end
-		if not build.itemsTab:IsItemValidForSlot(item, slotName) then
-			error("item is not compatible with slot: " .. tostring(slotName), 0)
-		end
-	else
-		local activeWeaponSet = getActiveWeaponSet()
-		for _, slot in ipairs(build.itemsTab.orderedSlots) do
-			local sname = slot.slotName
-			local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
-			if shown and build.itemsTab:IsItemValidForSlot(item, sname) then
-				slotName = sname
-				break
+		local slotName = optStr(params and params.slot)
+		if slotName then
+			if not build.itemsTab.slots[slotName] then
+				error("unknown slot: " .. tostring(slotName), 0)
+			end
+			if not build.itemsTab:IsItemValidForSlot(item, slotName) then
+				error("item is not compatible with slot: " .. tostring(slotName), 0)
+			end
+		else
+			local activeWeaponSet = getActiveWeaponSet()
+			for _, slot in ipairs(build.itemsTab.orderedSlots) do
+				local sname = slot.slotName
+				local shown = isSlotActiveForWeaponSet(slot, activeWeaponSet)
+				if shown and build.itemsTab:IsItemValidForSlot(item, sname) then
+					slotName = sname
+					break
+				end
 			end
 		end
-	end
-	local slotObj = slotName and build.itemsTab.slots[slotName] or nil
-	if not slotName or not slotObj then
-		error("invalid or incompatible slot: " .. tostring(slotName), 0)
-	end
-	if slotObj.nodeId ~= nil
-		and not (build.spec and build.spec.allocNodes and build.spec.allocNodes[slotObj.nodeId] ~= nil)
-	then
-		error("Cannot equip into an unallocated Jewel socket — allocate a Jewel socket on your passive tree first", 0)
-	end
+		local slotObj = slotName and build.itemsTab.slots[slotName] or nil
+		if not slotName or not slotObj then
+			error("invalid or incompatible slot: " .. tostring(slotName), 0)
+		end
+		if slotObj.nodeId ~= nil
+			and not (build.spec and build.spec.allocNodes and build.spec.allocNodes[slotObj.nodeId] ~= nil)
+		then
+			error("Cannot equip into an unallocated Jewel socket — allocate a Jewel socket on your passive tree first", 0)
+		end
 
-	local prevXml = build:SaveDB("equip_rollback")
-	local prevName = build.buildName or "equip_rollback"
+		local prevXml = build:SaveDB("equip_rollback")
+		local prevName = build.buildName or "equip_rollback"
 
-	local okEquip, savedPathOrErr = pcall(function()
-		build.itemsTab:AddItem(item, true)
-		local slotObj = build.itemsTab.slots[slotName]
-		slotObj:SetSelItemId(item.id)
-		if item.type == "Flask" or item.type == "Charm" then
-			slotObj.active = true
-			if build.itemsTab.activeItemSet and build.itemsTab.activeItemSet[slotName] then
-				build.itemsTab.activeItemSet[slotName].active = true
+		local okEquip, savedPathOrErr = pcall(function()
+			build.itemsTab:AddItem(item, true)
+			local sObj = build.itemsTab.slots[slotName]
+			sObj:SetSelItemId(item.id)
+			if item.type == "Flask" or item.type == "Charm" then
+				sObj.active = true
+				if build.itemsTab.activeItemSet and build.itemsTab.activeItemSet[slotName] then
+					build.itemsTab.activeItemSet[slotName].active = true
+				end
 			end
-		end
-		build.itemsTab:PopulateSlots()
-		invalidateSkillBaseCache()
-		refreshBuild()
-		ensureCalcsOutputForSave()
+			build.itemsTab:PopulateSlots()
+			invalidateSkillBaseCache()
+			refreshBuild()
+			ensureCalcsOutputForSave()
 
-		local xmlText = build:SaveDB("code")
-		if type(xmlText) ~= "string" or #xmlText == 0 then
-			error("SaveDB produced empty XML", 0)
+			local xmlText = build:SaveDB("code")
+			if type(xmlText) ~= "string" or #xmlText == 0 then
+				error("SaveDB produced empty XML", 0)
+			end
+			if savePath then
+				return atomicWriteFile(savePath, xmlText)
+			end
+			return nil
+		end)
+
+		if not okEquip then
+			if type(prevXml) == "string" and #prevXml > 0 then
+				pcall(methods.load_build_xml, { xml = prevXml, name = prevName })
+			end
+			error("equip_and_save failed and was rolled back: " .. tostring(savedPathOrErr), 0)
 		end
-		if savePath then
-			return atomicWriteFile(savePath, xmlText)
-		end
-		return nil
+
+		return {
+			ok = true,
+			slot = slotName,
+			itemName = item.name or "",
+			savedPath = savedPathOrErr,
+		}
 	end)
-
-	if not okEquip then
-		if type(prevXml) == "string" and #prevXml > 0 then
-			pcall(methods.load_build_xml, { xml = prevXml, name = prevName })
-		end
-		error("equip_and_save failed and was rolled back: " .. tostring(savedPathOrErr), 0)
+	if loadedTempMods then
+		B.releaseTempItemMods(loadedTempMods)
 	end
-
-	return {
-		ok = true,
-		slot = slotName,
-		itemName = item.name or "",
-		savedPath = savedPathOrErr,
-	}
+	if not okFull then
+		error(resOrErr, 0)
+	end
+	return resOrErr
 end
 
 methods.import_character_json = function(params)
@@ -5520,8 +6296,25 @@ methods.import_character_json = function(params)
 		error("build.importTab unavailable", 0)
 	end
 
+	-- Keep data.itemMods.* materialized across BOTH rollback snapshot, ImportPassiveTreeAndJewels,
+	-- ImportItemsAndSkills, AND final build:SaveDB("code") so crafted Prefix/Suffix modIds are
+	-- never wiped to "None" or deleted on needsRecraft; release only AFTER SaveDB returns (or rollback completes).
+	local loadedTempMods = nil
+	if B.buildHasCraftedItems()
+		or (type(charData.equipment) == "table" and #charData.equipment > 0)
+		or (type(charData.jewels) == "table" and #charData.jewels > 0)
+	then
+		loadedTempMods = B.loadItemModsIfNeeded(nil)
+	end
+
 	-- Snapshot current build XML for rollback on partial import or save failure
-	local prevXml = build:SaveDB("import_rollback")
+	local okPrev, prevXml = pcall(build.SaveDB, build, "import_rollback")
+	if not okPrev then
+		if loadedTempMods then
+			B.releaseTempItemMods(loadedTempMods)
+		end
+		error(prevXml, 0)
+	end
 	local prevName = build.buildName or "import_rollback"
 
 	local okImport, savedPathOrErr = pcall(function()
@@ -5549,52 +6342,7 @@ methods.import_character_json = function(params)
 			importTab:ImportPassiveTreeAndJewels(charData)
 		end
 		if charData.equipment or charData.skills then
-			local needsTempItemMods = false
-			if type(charData.equipment) == "table" and data and type(data.itemMods) == "table" and next(data.itemMods.Item) == nil then
-				for _, eq in ipairs(charData.equipment) do
-					if type(eq) == "table" and type(eq.mods) == "table" and next(eq.mods) ~= nil then
-						needsTempItemMods = true
-						break
-					end
-				end
-			end
-			local tempModKeys = {
-				{ "Item", "Data/ModItem.lua" },
-				{ "Exclusive", "Data/ModItemExclusive.lua" },
-				{ "Desecrated", "Data/ModVeiled.lua" },
-				{ "Jewel", "Data/ModJewel.lua" },
-				{ "Corruption", "Data/ModCorrupted.lua" },
-				{ "Flask", "Data/ModFlask.lua" },
-				{ "Charm", "Data/ModCharm.lua" },
-				{ "Prospero's Coin", "Data/ModAssassinCoin.lua" },
-				{ "IncursionLimb", "Data/ModIncursionLimb.lua" },
-				{ "Bloodmarked", "Data/ModBloodmarked.lua" },
-			}
-			if needsTempItemMods then
-				for _, entry in ipairs(tempModKeys) do
-					local okM, tblM = pcall(rawLoadModule, entry[2])
-					if okM and type(tblM) == "table" then
-						stripModTradeHashes(tblM)
-						data.itemMods[entry[1]] = tblM
-					end
-				end
-			end
 			local okImp, impErr = pcall(importTab.ImportItemsAndSkills, importTab, charData)
-			if needsTempItemMods then
-				for _, entry in ipairs(tempModKeys) do
-					data.itemMods[entry[1]] = { }
-				end
-				if build.itemsTab and type(build.itemsTab.items) == "table" then
-					for _, it in pairs(build.itemsTab.items) do
-						if type(it) == "table" then
-							it.affixes = data.itemMods.Item
-						end
-					end
-				end
-				collectgarbage("collect")
-				collectgarbage("collect")
-				tryMallocTrim()
-			end
 			if not okImp then
 				error(impErr, 0)
 			end
@@ -5603,8 +6351,6 @@ methods.import_character_json = function(params)
 		invalidateSkillBaseCache()
 		refreshBuild()
 		ensureCalcsOutputForSave()
-		collectgarbage("collect")
-		tryMallocTrim()
 
 		local xmlText = build:SaveDB("code")
 		if type(xmlText) ~= "string" or #xmlText == 0 then
@@ -5620,7 +6366,17 @@ methods.import_character_json = function(params)
 		if type(prevXml) == "string" and #prevXml > 0 then
 			pcall(methods.load_build_xml, { xml = prevXml, name = prevName })
 		end
+		if loadedTempMods then
+			B.releaseTempItemMods(loadedTempMods)
+		end
 		error("character import failed and was rolled back: " .. tostring(savedPathOrErr), 0)
+	end
+
+	if loadedTempMods then
+		B.releaseTempItemMods(loadedTempMods)
+	else
+		collectgarbage("collect")
+		tryMallocTrim()
 	end
 
 	local savedPath = savedPathOrErr
@@ -5862,6 +6618,7 @@ local function computeSlotLeverage()
 								if fastCombined ~= nil then
 									unOut.FullDPS = fastCombined
 								else
+									B.restoreMutableBaseDB(cp, ce, B.cachedBaseMutableSnap)
 									local okFull, fullDPS = pcall(calcs.calcFullDPS, build, "CALCULATOR", override, {
 										cachedPlayerDB = cp,
 										cachedEnemyDB = ce,
@@ -6133,56 +6890,25 @@ B.extractLiveSkills = function()
 		end
 	end
 
-	-- Build ONE fast transient CALCULATOR env (reusing cached templateEnv when safe) to run
-	-- lightweight directOffence (~0.15ms/skill) for non-main skills so ailment chances,
-	-- armourBreak, DPS, and damageShares are live & exact with minimal snapshot latency.
+	-- Build ONE fresh isolated CALCULATOR env (NEVER reuse cachedTemplateEnvByWS!) so
+	-- lightweight directOffence (~0.15ms/skill) for non-main skills cannot pollute the
+	-- shared compare template env. Capture t0 AFTER env init/perform so cold setup does
+	-- not exhaust the per-skill 25ms budget.
 	local evalEnv = nil
 	local evalSkillByKey = { }
-	local t0 = os.clock()
 	if calcs and mainEnv and mainEnv.player then
 		local activeWS = getActiveWeaponSet()
-		local tplEntry = A.getOrBuildTemplateEnv(calcs, activeWS)
-		local e
-		if tplEntry and tplEntry.safe and tplEntry.env and tplEntry.mainSkill then
-			local te = tplEntry.env
-			te.player.mainSkill = tplEntry.mainSkill
-			te.minion = nil
-			if type(te.requirementsTableGems) == "table" then
-				for gi = #te.requirementsTableGems, tplEntry.baseGemsLen + 1, -1 do
-					te.requirementsTableGems[gi] = nil
-				end
+		local specEnv = getBaseDBSpecEnv()
+		local okInit, eFull, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWS }, specEnv)
+		if okInit and eFull and eFull.player then
+			if not specEnv then
+				storeBaseDBCache(cp, ce, cm)
 			end
-			local okAcc, eAcc = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWS }, {
-				cachedPlayerDB = tplEntry.cp,
-				cachedEnemyDB = tplEntry.ce,
-				cachedMinionDB = tplEntry.cm,
-				env = te,
-				accelerate = A.itemSwapAccel,
-			})
-			if okAcc and eAcc and eAcc.player then
-				A.restoreTemplateSkillsAfterAccelInit(tplEntry, eAcc)
-				eAcc.player.mainSkill = tplEntry.mainSkill
-				e = eAcc
-			else
-				cachedTemplateEnvByWS[activeWS] = nil
-			end
-		end
-		if not e then
-			local specEnv = getBaseDBSpecEnv()
-			local okInit, eFull, cp, ce, cm = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWS }, specEnv)
-			if okInit and eFull and eFull.player then
-				if not specEnv then
-					storeBaseDBCache(cp, ce, cm)
-				end
-				e = eFull
-			end
-		end
-		if e and e.player then
-			e.triggerSourceCache = { }
-			local okPerf = runPerformCapturingPreOffence(calcs, e, true)
-			if okPerf and e._bridgePreOffOut then
-				evalEnv = e
-				for _, eas in ipairs(e.player.activeSkillList or { }) do
+			eFull.triggerSourceCache = { }
+			local okPerf = runPerformCapturingPreOffence(calcs, eFull, true)
+			if okPerf and eFull._bridgePreOffOut then
+				evalEnv = eFull
+				for _, eas in ipairs(eFull.player.activeSkillList or { }) do
 					local ege = eas.activeEffect and eas.activeEffect.grantedEffect
 					local ek = tostring(groupIndexMap[eas.socketGroup] or 0) .. ":" .. tostring(ege and ege.id or "") .. ":" .. tostring(eas.activeEffect and eas.activeEffect.srcInstance or "")
 					evalSkillByKey[ek] = eas
@@ -6193,6 +6919,7 @@ B.extractLiveSkills = function()
 
 	local mainSkillObj = mainEnv and mainEnv.player and mainEnv.player.mainSkill or nil
 	local mainGroupIdx = build and build.mainSocketGroup or 0
+	local t0 = os.clock()
 
 	for _, as in ipairs(sourceSkills) do
 		local ae = as.activeEffect
@@ -6424,18 +7151,15 @@ B.computeStatSensitivities = function()
 	B.probeCaptureDefEnv = probeEnv
 	B.probePreDefModDB = nil
 	B.probePreDefConds = nil
-	B.probePreDefMults = nil
 	B.probePreDefOut = nil
 
 	local okBase = runPerformCapturingPreOffence(calcs, probeEnv, false)
 	local preDefModDB = B.probePreDefModDB
 	local preDefConds = B.probePreDefConds
-	local preDefMults = B.probePreDefMults
 	local preDefOut = B.probePreDefOut
 	B.probeCaptureDefEnv = nil
 	B.probePreDefModDB = nil
 	B.probePreDefConds = nil
-	B.probePreDefMults = nil
 	B.probePreDefOut = nil
 
 	if not okBase or not preDefModDB or not preDefOut or not probeEnv.player.output then
@@ -6515,7 +7239,6 @@ B.computeStatSensitivities = function()
 		tableClear(overlayDB.multipliers)
 		overlayDB.parent = preDefModDB
 		for k, v in pairs(preDefConds) do overlayDB.conditions[k] = v end
-		for k, v in pairs(preDefMults) do overlayDB.multipliers[k] = v end
 		for _, m in ipairs(mods) do overlayDB:AddMod(m) end
 
 		tableClear(probeOutBuf)
@@ -6557,7 +7280,6 @@ B.computeStatSensitivities = function()
 		tableClear(overlayDB.multipliers)
 		overlayDB.parent = basePostDefModDB
 		for k, v in pairs(basePostDefModDB.conditions) do overlayDB.conditions[k] = v end
-		for k, v in pairs(basePostDefModDB.multipliers) do overlayDB.multipliers[k] = v end
 		for _, m in ipairs(mods) do overlayDB:AddMod(m) end
 
 		tableClear(probeOutBuf)
@@ -6581,7 +7303,6 @@ B.computeStatSensitivities = function()
 			local mChild = new("ModDB"):ModDB(m.modDB)
 			mChild.actor = m
 			for k, v in pairs(m.modDB.conditions) do mChild.conditions[k] = v end
-			for k, v in pairs(m.modDB.multipliers) do mChild.multipliers[k] = v end
 			mChild:AddMod(modLib.createMod("Damage", "INC", 40, "Probe"))
 			local savedDB = m.modDB
 			local savedOut = m.output
@@ -6769,9 +7490,9 @@ B.computeStatSensitivities = function()
 		end
 	end
 	if not usedFastLvl and cp then
+		B.restoreMutableBaseDB(cp, ce, B.cachedBaseMutableSnap)
 		local lvlCP = new("ModDB"):ModDB(cp)
 		for k, v in pairs(cp.conditions) do lvlCP.conditions[k] = v end
-		for k, v in pairs(cp.multipliers) do lvlCP.multipliers[k] = v end
 		lvlCP:AddMod(modLib.createMod("GemProperty", "LIST", { keyword = "all", key = "level", value = 1, keyOfScaledMod = "value" }, "Probe"))
 		local okLvl, lvlEnv = pcall(calcs.initEnv, build, "CALCULATOR", { weaponSet = activeWeaponSet }, {
 			cachedPlayerDB = lvlCP,
@@ -7644,11 +8365,20 @@ function Craft.evalIsolatedSnapshot(calcs, slotName, itemObj, ws, usedFullDPS, l
 		repItem = itemObj,
 		weaponSet = ws,
 	}
+	local slotObj = build and build.itemsTab and build.itemsTab.slots and build.itemsTab.slots[slotName] or nil
+	local eqItem = (slotObj and slotObj.selItemId and slotObj.selItemId ~= 0 and build.itemsTab.items)
+		and build.itemsTab.items[slotObj.selItemId] or nil
+	if itemObj and slotObj and not slotObj.active then
+		if itemObj.type == "Flask" then
+			slotOverride.toggleFlask = itemObj
+		elseif itemObj.type == "Charm" then
+			slotOverride.toggleCharm = itemObj
+		end
+	end
 	local env, cp, ce, cm
 	if isoTpl and isoTpl.safe and isoTpl.env and isoTpl.mainSkill
-		and A.itemSwapSlots[slotName]
-		and (not itemObj or (itemObj.type ~= "Jewel" and itemObj.type ~= "Flask" and itemObj.type ~= "Charm"))
-		and not A.itemAffectsSkillOrTreeSetup(itemObj)
+		and A.canUseItemSwapAccel(slotName, itemObj, eqItem, slotOverride)
+		and not (A.isWeaponOrOffhandSlot(slotName) and isoTpl.hasMinionUseWeapon)
 	then
 		local te = isoTpl.env
 		te.player.mainSkill = isoTpl.mainSkill
@@ -7658,6 +8388,7 @@ function Craft.evalIsolatedSnapshot(calcs, slotName, itemObj, ws, usedFullDPS, l
 				te.requirementsTableGems[gi] = nil
 			end
 		end
+		B.restoreMutableBaseDB(isoTpl.cp, isoTpl.ce, isoTpl.mutableSnap)
 		local okInit, e = pcall(calcs.initEnv, build, "CALCULATOR", slotOverride, {
 			cachedPlayerDB = isoTpl.cp,
 			cachedEnemyDB = isoTpl.ce,
@@ -7667,6 +8398,7 @@ function Craft.evalIsolatedSnapshot(calcs, slotName, itemObj, ws, usedFullDPS, l
 		})
 		if okInit and e then
 			A.restoreTemplateSkillsAfterAccelInit(isoTpl, e)
+			A.refreshAccelWeaponData(isoTpl, e)
 			e.player.mainSkill = isoTpl.mainSkill
 			e.override = slotOverride
 			env = e
@@ -7744,9 +8476,9 @@ function Craft.buildIsolatedTemplate(calcs, ws)
 	if not specEnv then
 		storeBaseDBCache(cp, ce, cm)
 	end
+	local mutableSnap = (cp == cachedBasePlayerDB and B.cachedBaseMutableSnap) or B.snapshotMutableBaseDB(cp, ce)
 	captureSharedEnvAccelMeta(e)
 	local safe = (e.weaponSetEnvs == nil)
-		and (not isBaseDBMutable(cp, ce))
 		and (not e._bridgeHasSocketOrGroupMods)
 		and (not e._bridgeHollowPalm)
 		and (not (e._bridgeExtraJewelFuncs and #e._bridgeExtraJewelFuncs > 0))
@@ -7754,6 +8486,9 @@ function Craft.buildIsolatedTemplate(calcs, ws)
 		and (not e.radiusJewelList or #e.radiusJewelList == 0)
 		and (not e.extraRadiusNodeList or next(e.extraRadiusNodeList) == nil)
 		and (not e.grantedPassives or next(e.grantedPassives) == nil)
+		and (not e.modDB.conditions["AffectedByEnergyBlade"])
+		and (not e.theIronMass)
+		and (not e.weaponModList1)
 		and (not e.modDB:Flag(nil, "UseFacebreakerItemDamage"))
 		and (not e.modDB:Flag(nil, "UseHollowPalmDamage"))
 		and (not e.modDB:Flag(nil, "CanAttackAsOneHandMaceUnarmed"))
@@ -7763,25 +8498,10 @@ function Craft.buildIsolatedTemplate(calcs, ws)
 		return nil
 	end
 	local skillSnaps = nil
+	local hasMinionUseWeapon = false
 	local baseGemsLen = 0
 	if e.player and type(e.player.activeSkillList) == "table" then
-		skillSnaps = { }
-		for i, as in ipairs(e.player.activeSkillList) do
-			local sdCopy = { }
-			if type(as.skillData) == "table" then
-				for k, v in pairs(as.skillData) do
-					sdCopy[k] = v
-				end
-			end
-			local sfCopy = { }
-			local ss = as.activeEffect and as.activeEffect.statSet
-			if ss and type(ss.skillFlags) == "table" then
-				for k, v in pairs(ss.skillFlags) do
-					sfCopy[k] = v
-				end
-			end
-			skillSnaps[i] = { skillData = sdCopy, skillFlags = sfCopy }
-		end
+		skillSnaps, hasMinionUseWeapon = A.snapshotTemplateSkills(e)
 		if type(e.requirementsTableGems) == "table" then
 			local n = #e.requirementsTableGems
 			if n > 0 and e.requirementsTableGems[n] and e.requirementsTableGems[n].source == "Support Gems" then
@@ -7791,13 +8511,18 @@ function Craft.buildIsolatedTemplate(calcs, ws)
 			baseGemsLen = n
 		end
 	end
+	local unarmedWD1 = (e.data and e.data.unarmedWeaponData and e.data.unarmedWeaponData[e.classId])
+		and copyTable(e.data.unarmedWeaponData[e.classId]) or { }
 	return {
 		env = e,
 		cp = cp,
 		ce = ce,
 		cm = cm,
+		mutableSnap = mutableSnap,
 		mainSkill = e.player and e.player.mainSkill or nil,
 		skillSnaps = skillSnaps,
+		hasMinionUseWeapon = hasMinionUseWeapon,
+		unarmedWeaponData1 = unarmedWD1,
 		baseGemsLen = baseGemsLen,
 		safe = true,
 	}
@@ -7852,18 +8577,14 @@ methods.eval_mod_removal = function(params)
 		eqItem = build.itemsTab.items[slotObj.selItemId]
 	end
 	local isoTpl = nil
-	if A.itemSwapSlots[slotName]
-		and fullItem.type ~= "Jewel" and fullItem.type ~= "Flask" and fullItem.type ~= "Charm"
-		and not A.itemAffectsSkillOrTreeSetup(fullItem)
-		and not A.itemAffectsSkillOrTreeSetup(eqItem)
-	then
+	if A.canUseItemSwapAccel(slotName, fullItem, eqItem, nil) then
 		local cachedTpl = B.evalModRemovalTplByWS[ws]
 		if cachedTpl == nil then
 			local builtTpl = Craft.buildIsolatedTemplate(calcs, ws)
 			B.evalModRemovalTplByWS[ws] = builtTpl or false
 			cachedTpl = builtTpl
 		end
-		if cachedTpl and cachedTpl.safe then
+		if cachedTpl and cachedTpl.safe and not (A.isWeaponOrOffhandSlot(slotName) and cachedTpl.hasMinionUseWeapon) then
 			isoTpl = cachedTpl
 		end
 	end
@@ -7919,6 +8640,7 @@ methods.eval_mod_removal = function(params)
 	end
 
 	wipeCalcGlobalCache()
+	B.trimParseModCache(false)
 	return {
 		ok = true,
 		slot = slotName,
@@ -7959,7 +8681,7 @@ while true do
 					writeFrame({ id = id, error = { message = tostring(result) } })
 				end
 				result = nil
-				if encodedLen > 262144 or request.method == "export_craft_pool" then
+				if encodedLen > 1048576 or request.method == "export_craft_pool" then
 					collectgarbage("collect")
 					collectgarbage("collect")
 					tryMallocTrim()

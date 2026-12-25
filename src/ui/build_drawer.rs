@@ -300,6 +300,14 @@ fn build_anoint_row(
     name_l.add_css_class("tbl-new");
     top.append(&name_l);
 
+    if anoint.already_allocated {
+        let alloc_l = Label::new(Some("Allocated"));
+        alloc_l.add_css_class("craft-risk-tag");
+        alloc_l.add_css_class("safe");
+        alloc_l.set_valign(Align::Center);
+        top.append(&alloc_l);
+    }
+
     let cost_l = Label::new(Some(&format_price_ex(anoint.cost_ex, div_rate)));
     cost_l.add_css_class("craft-risk-tag");
     cost_l.add_css_class("locked");
@@ -392,6 +400,25 @@ pub(crate) fn build_doctor_drawer(
     tips.attach(&hdr_lbl, explain_build_doctor_toggle(true));
     top_bar.append(&hdr_lbl);
 
+    let refresh_btn = Button::with_label("↻ Refresh");
+    refresh_btn.add_css_class("drawer-act-btn");
+    refresh_btn.set_valign(Align::Center);
+    refresh_btn.set_sensitive(!loading);
+    tips.attach(
+        &refresh_btn,
+        RichTooltip::new(
+            "Refresh Build Doctor Audit",
+            "control",
+            "Re-runs the live PoB 2 T15 survivability audit, Upgrade ROI rankings, Liquid Emotion anoint prices, and weighted Trade2 slot links.",
+        )
+        .keywords(&["max_hit", "amulet_anoint", "weighted_sum_trade"]),
+    );
+    {
+        let ui_c = ui.clone();
+        refresh_btn.connect_clicked(move |_| ui_c.request_refresh_build_doctor());
+    }
+    top_bar.append(&refresh_btn);
+
     let collapse_btn = Button::with_label("⤡ Compact Guide");
     collapse_btn.add_css_class("drawer-collapse-btn");
     collapse_btn.set_valign(Align::Center);
@@ -420,8 +447,24 @@ pub(crate) fn build_doctor_drawer(
         lbl.set_max_width_chars(86);
         lbl.add_css_class("advice-text");
         strip.append(&lbl);
+        if !loading {
+            let retry_btn = Button::with_label("Retry Audit");
+            retry_btn.add_css_class("drawer-act-btn");
+            retry_btn.set_valign(Align::Center);
+            tips.attach(
+                &retry_btn,
+                RichTooltip::new(
+                    "Retry Build Doctor Audit",
+                    "control",
+                    "Runs the Build Doctor survivability and Upgrade ROI audit against your active Path of Building 2 character.",
+                ),
+            );
+            let ui_c = ui.clone();
+            retry_btn.connect_clicked(move |_| ui_c.request_refresh_build_doctor());
+            strip.append(&retry_btn);
+        }
         tips.attach(
-            &strip,
+            &lbl,
             RichTooltip::new(
                 if loading {
                     "Running Build Doctor Audit"
@@ -477,6 +520,7 @@ pub(crate) fn build_doctor_drawer(
     );
     let sub_l = Label::new(Some(&meta_sub));
     sub_l.set_xalign(0.0);
+    sub_l.set_ellipsize(EllipsizeMode::End);
     sub_l.add_css_class("subtitle");
     char_strip.append(&sub_l);
     tips.attach(
@@ -520,6 +564,7 @@ pub(crate) fn build_doctor_drawer(
     if rep.findings.is_empty() {
         let ok_l = Label::new(Some("✓ No critical survivability gaps detected."));
         ok_l.set_xalign(0.0);
+        ok_l.set_wrap(true);
         ok_l.add_css_class("diff-pos");
         left.append(&ok_l);
     } else {
@@ -562,6 +607,7 @@ pub(crate) fn build_doctor_drawer(
     if rep.upgrade_roi.is_empty() {
         let empty = Label::new(Some("No upgrade levers computed yet."));
         empty.set_xalign(0.0);
+        empty.set_wrap(true);
         empty.add_css_class("subtitle");
         right.append(&empty);
     } else {

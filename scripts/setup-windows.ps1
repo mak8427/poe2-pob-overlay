@@ -156,6 +156,7 @@ function Install-OfficialPob2 {
         if ($Mode -eq 'Portable') {
             $dest = Join-Path $env:LOCALAPPDATA 'Programs\Path of Building Community (PoE2)'
             Write-Host "  [dry-run] Would extract portable archive to: $dest" -ForegroundColor DarkGray
+            return $dest
         } else {
             $argsPreview = if ($SilentInstall) { '/S' } else { '(interactive wizard)' }
             Write-Host "  [dry-run] Would launch installer: $assetName $argsPreview" -ForegroundColor DarkGray
@@ -169,7 +170,7 @@ function Install-OfficialPob2 {
     $ProgressPreference = 'SilentlyContinue'
     try {
         try {
-            Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpPath -Headers @{ 'User-Agent' = 'poe2-pob-overlay-setup-windows' }
+            Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile $tmpPath -Headers @{ 'User-Agent' = 'poe2-pob-overlay-setup-windows' }
         } finally {
             $ProgressPreference = $prevProgress
         }
@@ -365,7 +366,9 @@ function Set-WslConfigPaths {
     $pyMerge = @'
 import os, re, sys, tempfile
 
-cfg_path = os.path.expanduser(os.environ.get("POE2_OVERLAY_CONFIG") or "~/.config/poe2-pob-overlay/config.toml")
+xdg_cfg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+default_cfg = os.path.join(xdg_cfg, "poe2-pob-overlay", "config.toml") if xdg_cfg else "~/.config/poe2-pob-overlay/config.toml"
+cfg_path = os.path.expanduser(os.environ.get("POE2_OVERLAY_CONFIG") or default_cfg)
 updates = []
 if os.environ.get("WIN_POB_BUILDS"):
     updates.append(("paths", "pob_builds_dir", os.environ["WIN_POB_BUILDS"]))
@@ -510,12 +513,16 @@ if ($clientInfo) {
 }
 
 # 4. Compute WSL2 /mnt/<drive>/... bridge paths
-$defaultDocsRoot   = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Path of Building (PoE2)'
-$defaultDocsBuilds = Join-Path $defaultDocsRoot 'Builds'
-$defaultDocsXml    = Join-Path $defaultDocsRoot 'Settings.xml'
+if ($PobInstallMode -eq 'Portable' -and $pobInstallDir) {
+    $defaultPobRoot = $pobInstallDir
+} else {
+    $defaultPobRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Path of Building (PoE2)'
+}
+$defaultPobBuilds = Join-Path $defaultPobRoot 'Builds'
+$defaultPobXml    = Join-Path $defaultPobRoot 'Settings.xml'
 
-$wslBuilds   = Convert-ToWslPath $(if ($userData.BuildsDir)   { $userData.BuildsDir }   else { $defaultDocsBuilds })
-$wslSettings = Convert-ToWslPath $(if ($userData.SettingsXml) { $userData.SettingsXml } else { $defaultDocsXml })
+$wslBuilds   = Convert-ToWslPath $(if ($userData.BuildsDir)   { $userData.BuildsDir }   else { $defaultPobBuilds })
+$wslSettings = Convert-ToWslPath $(if ($userData.SettingsXml) { $userData.SettingsXml } else { $defaultPobXml })
 $wslClient   = if ($clientInfo) { Convert-ToWslPath $clientInfo.Path } else { '' }
 
 Write-Host ""

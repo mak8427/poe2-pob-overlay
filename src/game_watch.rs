@@ -28,6 +28,9 @@ const POE2_EXES: &[&[u8]] = &[
     b"pathofexile_x64.exe",
     b"pathofexile_kg.exe",
     b"pathofexile_x64_kg.exe",
+    b"pathofexileegs.exe",
+    b"pathofexile_x64egs.exe",
+    b"pathofexile_egs.exe",
 ];
 
 const REJECTED_ARGV0: &[&[u8]] = &[
@@ -168,7 +171,11 @@ fn is_proton_wrapper_bytes(cmdline_bytes: &[u8]) -> bool {
         .filter(|s| !s.is_empty())
         .skip(1)
     {
-        if !has_proton && basename_bytes(tok).eq_ignore_ascii_case(b"proton") {
+        let base = basename_bytes(tok);
+        if base.eq_ignore_ascii_case(b"umu-run") || base.eq_ignore_ascii_case(b"umu_run") {
+            return true;
+        }
+        if !has_proton && base.eq_ignore_ascii_case(b"proton") {
             has_proton = true;
         }
         if !has_run_verb
@@ -388,11 +395,11 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     Some(acc)
 }
 
-/// Pure-Rust, zero-fork Linux `/proc` scan returning `true` when Path of Exile 2 is running.
+/// Pure-Rust, zero-fork Linux `/proc` scan returning the confirmed Path of Exile 2 PID if running.
 ///
 /// Uses an O(1) cached-PID fast path verified against `/proc/<pid>/cmdline` (immune to PID reuse)
 /// and falls back to a zero-allocation `/proc` scan only when the cached PID exits or is unset.
-pub fn is_poe2_running() -> bool {
+fn find_poe2_pid() -> Option<u32> {
     let own_pid = std::process::id();
     let mut overflow_buf = Vec::new();
 
@@ -400,14 +407,12 @@ pub fn is_poe2_running() -> bool {
     let cached = CACHED_POE2_PID.load(Ordering::Relaxed);
     if cached != 0 && cached != own_pid {
         if pid_matches_poe2(cached, &mut overflow_buf) {
-            return true;
+            return Some(cached);
         }
         let _ = CACHED_POE2_PID.compare_exchange(cached, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
 
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
+    let entries = fs::read_dir("/proc").ok()?;
 
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -419,11 +424,122 @@ pub fn is_poe2_running() -> bool {
         }
         if pid_matches_poe2(pid, &mut overflow_buf) {
             CACHED_POE2_PID.store(pid, Ordering::Relaxed);
-            return true;
+            return Some(pid);
         }
     }
 
-    false
+    None
+}
+
+/// Pure-Rust, zero-fork Linux `/proc` scan returning `true` when Path of Exile 2 is running.
+pub fn is_poe2_running() -> bool {
+    find_poe2_pid().is_some()
+}
+
+fn next_absent_poll_interval(
+    follow_game: bool,
+    ever_seen_game: bool,
+    absent_polls: u32,
+) -> Duration {
+    if ever_seen_game || follow_game {
+        return POLL_INTERVAL;
+    }
+    match absent_polls {
+        0 | 1 => Duration::from_secs(2),
+        2 => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidfdWaitResult {
+    Exited,
+    Unsupported,
+    Shutdown,
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_pid_exit_pidfd(pid: u32) -> PidfdWaitResult {
+    use std::ffi::{c_int, c_long, c_short, c_ulong};
+
+    // Standardized across Linux architectures since kernel 5.3 (`__NR_pidfd_open = 434`).
+    const SYS_PIDFD_OPEN: c_long = 434;
+    const POLLIN: c_short = 0x0001;
+    const ESRCH: i32 = 3;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+
+    struct FdGuard(c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid file descriptor owned solely by this guard.
+            unsafe {
+                let _ = close(self.0);
+            }
+        }
+    }
+
+    unsafe extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    // SAFETY: `pidfd_open(pid, 0)` takes a PID and flags (0), returning a new fd or -1.
+    let raw_fd = unsafe { syscall(SYS_PIDFD_OPEN, pid as c_long, 0 as c_long) as c_int };
+    if raw_fd < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return if errno == ESRCH {
+            PidfdWaitResult::Exited
+        } else {
+            PidfdWaitResult::Unsupported
+        };
+    }
+    let _guard = FdGuard(raw_fd);
+
+    // Re-verify cmdline after opening pidfd to close any PID-reuse window.
+    let mut overflow_buf = Vec::new();
+    if !pid_matches_poe2(pid, &mut overflow_buf) {
+        return PidfdWaitResult::Exited;
+    }
+
+    let mut pfd = PollFd {
+        fd: raw_fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    // Block with 0 CPU wakeups until the watched PoE 2 PID exits!
+    loop {
+        if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            return PidfdWaitResult::Shutdown;
+        }
+        // SAFETY: `pfd` points to 1 valid `PollFd` with an open pidfd.
+        let rc = unsafe { poll(&mut pfd, 1, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return PidfdWaitResult::Unsupported;
+        }
+        if rc > 0 {
+            return PidfdWaitResult::Exited;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_for_pid_exit_pidfd(_pid: u32) -> PidfdWaitResult {
+    PidfdWaitResult::Unsupported
+}
+
+fn sleep_game_watch(total: Duration) -> bool {
+    !crate::daemon::wait_for_shutdown_timeout(total)
 }
 
 #[derive(Debug, Clone)]
@@ -495,14 +611,57 @@ pub fn start_game_lifecycle_watcher<F>(
         .spawn(move || {
             let started_at = Instant::now();
             let mut state = GameLifecycleState::new(follow_game, exit_when_game_closes);
+            let mut absent_polls: u32 = 0;
+            let mut pidfd_supported = true;
 
             loop {
-                let running = is_poe2_running();
+                if crate::SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    return;
+                }
+                let found_pid = find_poe2_pid();
+                let running = found_pid.is_some();
                 if let Some(reason) = state.step(running, started_at.elapsed()) {
                     on_shutdown(reason);
                     return;
                 }
-                thread::sleep(POLL_INTERVAL);
+                if let Some(pid) = found_pid {
+                    absent_polls = 0;
+                    if pidfd_supported {
+                        match wait_for_pid_exit_pidfd(pid) {
+                            PidfdWaitResult::Exited => {
+                                let _ = CACHED_POE2_PID.compare_exchange(
+                                    pid,
+                                    0,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                );
+                                // Brief pause so Steam reaper -> game .exe handoff doesn't count
+                                // as a close miss before the child process spawns.
+                                if !sleep_game_watch(POLL_INTERVAL) {
+                                    return;
+                                }
+                                continue;
+                            }
+                            PidfdWaitResult::Shutdown => return,
+                            PidfdWaitResult::Unsupported => {
+                                pidfd_supported = false;
+                            }
+                        }
+                    }
+                    if !sleep_game_watch(POLL_INTERVAL) {
+                        return;
+                    }
+                } else {
+                    absent_polls = absent_polls.saturating_add(1);
+                    let wait = next_absent_poll_interval(
+                        follow_game,
+                        state.ever_seen_game,
+                        absent_polls,
+                    );
+                    if !sleep_game_watch(wait) {
+                        return;
+                    }
+                }
             }
         });
 }
@@ -545,6 +704,27 @@ mod tests {
         assert!(cmdline_is_poe2(
             b"/usr/bin/python3\0/home/user/.local/share/Steam/steamapps/common/Proton - Experimental/proton\0waitforexitandrun\0/home/user/.local/share/Steam/steamapps/common/Path of Exile 2/PathOfExileSteam.exe\0--nopatch\0"
         ));
+        // Epic Games Store binaries & umu-run / umu_run Python wrappers
+        assert!(cmdline_is_poe2(b"Z:\\games\\PathOfExileEGS.exe\0"));
+        assert!(cmdline_is_poe2(b"Z:\\games\\PathOfExile_x64EGS.exe\0"));
+        assert!(cmdline_is_poe2(b"Z:\\games\\PathOfExile_EGS.exe\0"));
+        assert!(cmdline_is_poe2(
+            b"/usr/bin/python3\0/usr/bin/umu-run\0/home/user/Games/Path of Exile 2/PathOfExile_x64EGS.exe\0"
+        ));
+        assert!(cmdline_is_poe2(
+            b"/usr/bin/python3\0/usr/local/bin/umu_run\0/home/user/Games/Path of Exile 2/PathOfExile_x64.exe\0"
+        ));
+    }
+
+    #[test]
+    fn absent_poll_backoff_ramps_2s_5s_10s_only_when_idle_absent() {
+        assert_eq!(next_absent_poll_interval(false, false, 1), Duration::from_secs(2));
+        assert_eq!(next_absent_poll_interval(false, false, 2), Duration::from_secs(5));
+        assert_eq!(next_absent_poll_interval(false, false, 3), Duration::from_secs(10));
+        assert_eq!(next_absent_poll_interval(false, false, 99), Duration::from_secs(10));
+        // Active close debounce & --follow-game grace stay at 2s
+        assert_eq!(next_absent_poll_interval(false, true, 5), Duration::from_secs(2));
+        assert_eq!(next_absent_poll_interval(true, false, 5), Duration::from_secs(2));
     }
 
     #[test]

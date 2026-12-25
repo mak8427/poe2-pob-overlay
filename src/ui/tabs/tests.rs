@@ -4,13 +4,14 @@ use super::guide::{
 };
 use super::price::{
     PriceDraft, apply_draft_filter_toggle, apply_draft_min_entry_edit, apply_min_entry_edit,
-    apply_roll_ratio_to_draft, build_reprice_options, format_item_roll_suffix,
-    format_min_entry_value, price_body_has_editable_entries, should_reuse_price_draft,
-    visible_filter_indices,
+    apply_roll_ratio_to_draft, build_reprice_options, fair_histogram_bucket_index,
+    format_item_roll_suffix, format_min_entry_value, price_body_has_editable_entries,
+    should_reuse_price_draft, visible_filter_indices,
 };
 use super::price_queue::{
     DUMP_QUEUE_CAP, DumpQueueSort, PriceQueueUiState, cheapest_breakage_fix,
-    format_ange_copy_price, format_breakage_fix_text, format_breakage_header_text,
+    dump_queue_verdict_class, format_ange_copy_price, format_breakage_fix_text,
+    format_breakage_header_text,
 };
 use super::{
     format_buyer_affix_tags, format_meta_demand_header, format_meta_share_pct,
@@ -816,4 +817,126 @@ fn breakage_header_deduplicates_summary_and_omits_redundant_free() {
         format_breakage_fix_text(&soft_brk.fixes[0], 100.0),
         "↳ Fix: Socket Glacial Rune (~3 Ex)"
     );
+
+    // Non-finite or negative estimated_ex must NOT append "(Free)"
+    let unknown_cost = AutoFixOption {
+        label: "Buy +30 Int ring".into(),
+        estimated_ex: f64::NAN,
+        solves_all: true,
+        detail: String::new(),
+    };
+    assert_eq!(
+        format_breakage_fix_text(&unknown_cost, 100.0),
+        "↳ Fix: Buy +30 Int ring"
+    );
+    let inf_cost = AutoFixOption {
+        estimated_ex: f64::INFINITY,
+        ..unknown_cost
+    };
+    assert_eq!(
+        format_breakage_fix_text(&inf_cost, 100.0),
+        "↳ Fix: Buy +30 Int ring"
+    );
+}
+
+#[test]
+fn dump_queue_verdict_class_checks_negative_before_major_upgrade() {
+    // R13-01: "▼▼ MAJOR DOWNGRADE" must NEVER render green ("safe" / "diff-pos")!
+    assert_eq!(dump_queue_verdict_class("▼▼ MAJOR DOWNGRADE", false), Some("protect"));
+    assert_eq!(dump_queue_verdict_class("▼▼ MAJOR DOWNGRADE", true), Some("diff-neg"));
+    assert_eq!(dump_queue_verdict_class("✕ UNUSABLE", false), Some("protect"));
+    assert_eq!(dump_queue_verdict_class("✕ BRICK", true), Some("diff-neg"));
+    assert_eq!(dump_queue_verdict_class("VENDOR", false), Some("protect"));
+
+    // Positive & locked upgrades still classify cleanly
+    assert_eq!(dump_queue_verdict_class("▲▲ MAJOR UPGRADE", false), Some("safe"));
+    assert_eq!(dump_queue_verdict_class("▲▲ MAJOR UPGRADE", true), Some("diff-pos"));
+    assert_eq!(dump_queue_verdict_class("★ MASSIVE UPGRADE", false), Some("locked"));
+    assert_eq!(dump_queue_verdict_class("🔒 MAJOR · Req Lv 78", false), Some("locked"));
+    assert_eq!(dump_queue_verdict_class("◆ SIDEGRADE", false), Some("warn"));
+}
+
+#[test]
+fn dump_queue_upsert_preserves_confirmed_live_safe_ange_during_loading_recheck() {
+    // R13-02: re-copying an already live-valued item with a Stage 0 loading offline estimate
+    // must preserve the confirmed live Safe Ange floor and sleeper state.
+    let mut q = PriceQueueUiState::default();
+    let live = mk_queue_result(
+        "raw_wand",
+        "Storm Wand",
+        "Siphoning Wand",
+        "Weapon 1",
+        -4.0,
+        160.0,
+        145.0,
+        true,
+        false,
+    );
+    q.upsert_from_result(&live);
+    assert_eq!(q.entries[0].effective_safe_ex(), 145.0);
+    assert!(q.entries[0].is_sleeper);
+
+    // Incoming Stage 0 offline estimate has loading=true & lower provisional value (40 Ex)
+    let mut loading_recheck = mk_queue_result(
+        "raw_wand",
+        "Storm Wand",
+        "Siphoning Wand",
+        "Weapon 1",
+        -4.0,
+        40.0,
+        35.0,
+        false,
+        false,
+    );
+    loading_recheck.price.as_mut().unwrap().loading = true;
+    q.upsert_from_result(&loading_recheck);
+    assert_eq!(q.len(), 1);
+    assert_eq!(
+        q.entries[0].effective_safe_ex(),
+        145.0,
+        "confirmed live Safe Ange floor must survive incoming loading=true placeholder"
+    );
+    assert!(q.entries[0].is_sleeper);
+    assert_eq!(
+        q.entries[0].sleeper_tag.as_deref(),
+        Some("+5 Spell Skills")
+    );
+}
+
+#[test]
+fn fair_histogram_bucket_index_uses_half_open_boundaries_for_single_match() {
+    use crate::types::PriceBucket;
+    let buckets = vec![
+        PriceBucket {
+            label: "10–20 Ex".into(),
+            min_ex: 10.0,
+            max_ex: 20.0,
+            count: 3,
+            instant_count: 2,
+        },
+        PriceBucket {
+            label: "20–30 Ex".into(),
+            min_ex: 20.0,
+            max_ex: 30.0,
+            count: 5,
+            instant_count: 4,
+        },
+        PriceBucket {
+            label: "30–40 Ex".into(),
+            min_ex: 30.0,
+            max_ex: 40.0,
+            count: 2,
+            instant_count: 1,
+        },
+    ];
+    // R13-04: boundary 20.0 belongs ONLY to bucket 1 [20, 30), never both 0 and 1
+    assert_eq!(fair_histogram_bucket_index(&buckets, 10.0), Some(0));
+    assert_eq!(fair_histogram_bucket_index(&buckets, 19.99), Some(0));
+    assert_eq!(fair_histogram_bucket_index(&buckets, 20.0), Some(1));
+    assert_eq!(fair_histogram_bucket_index(&buckets, 30.0), Some(2));
+    // Final bucket is closed [30, 40] so exact upper bound still matches
+    assert_eq!(fair_histogram_bucket_index(&buckets, 40.0), Some(2));
+    assert_eq!(fair_histogram_bucket_index(&buckets, 9.9), None);
+    assert_eq!(fair_histogram_bucket_index(&buckets, 40.1), None);
+    assert_eq!(fair_histogram_bucket_index(&buckets, f64::NAN), None);
 }

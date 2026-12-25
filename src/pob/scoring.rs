@@ -40,6 +40,11 @@ pub(crate) fn pick_dps(m: &HashMap<String, f64>) -> (&'static str, f64) {
     ("CombinedDPS", stat(m, "CombinedDPS"))
 }
 
+fn finite_max_hit(m: &HashMap<String, f64>, key: &str) -> f64 {
+    let v = stat(m, key);
+    if v >= INF_SENTINEL { 0.0 } else { v }
+}
+
 pub(crate) fn min_ele_max_hit(m: &HashMap<String, f64>) -> f64 {
     let mut best: Option<f64> = None;
     for k in [
@@ -324,8 +329,11 @@ pub(crate) fn evaluate_slot_with_rotation(
     let old_int = stat(old, "Int");
     let new_int = stat(&new, "Int");
 
-    let ignore_attr_reqs = stat(old, "IgnoreAttributeRequirements") > 0.5
-        || stat(&new, "IgnoreAttributeRequirements") > 0.5;
+    let ignore_attr_reqs = if !new.is_empty() {
+        stat(&new, "IgnoreAttributeRequirements") > 0.5
+    } else {
+        stat(old, "IgnoreAttributeRequirements") > 0.5
+    };
     let build_req_str = if ignore_attr_reqs {
         0.0
     } else {
@@ -385,14 +393,14 @@ pub(crate) fn evaluate_slot_with_rotation(
         new_ehp,
         ehp,
         ehp_pct,
-        old_phys_max: stat(old, "PhysicalMaximumHitTaken"),
-        new_phys_max: stat(&new, "PhysicalMaximumHitTaken"),
-        old_fire_max: stat(old, "FireMaximumHitTaken"),
-        new_fire_max: stat(&new, "FireMaximumHitTaken"),
-        old_cold_max: stat(old, "ColdMaximumHitTaken"),
-        new_cold_max: stat(&new, "ColdMaximumHitTaken"),
-        old_light_max: stat(old, "LightningMaximumHitTaken"),
-        new_light_max: stat(&new, "LightningMaximumHitTaken"),
+        old_phys_max: finite_max_hit(old, "PhysicalMaximumHitTaken"),
+        new_phys_max: finite_max_hit(&new, "PhysicalMaximumHitTaken"),
+        old_fire_max: finite_max_hit(old, "FireMaximumHitTaken"),
+        new_fire_max: finite_max_hit(&new, "FireMaximumHitTaken"),
+        old_cold_max: finite_max_hit(old, "ColdMaximumHitTaken"),
+        new_cold_max: finite_max_hit(&new, "ColdMaximumHitTaken"),
+        old_light_max: finite_max_hit(old, "LightningMaximumHitTaken"),
+        new_light_max: finite_max_hit(&new, "LightningMaximumHitTaken"),
         old_ele_max: min_ele_max_hit(old),
         new_ele_max: min_ele_max_hit(&new),
         old_chaos_max: if old_chaos_max_hit_inf {
@@ -908,7 +916,9 @@ fn build_advice(
         match verdict {
             "UPGRADE" => {
                 let mut reasons = Vec::new();
-                if d.rotation_dps_pct >= 2.0 && skills.len() > 1 {
+                if d.rotation_dps_pct >= 2.0
+                    && skills.iter().filter(|s| s.in_rotation).count() > 1
+                {
                     reasons.push(format!("+{:.1}% combo DPS", d.rotation_dps_pct));
                 } else if d.dps_pct >= 2.0 {
                     reasons.push(format!("+{:.1}% DPS", d.dps_pct));
@@ -1500,5 +1510,41 @@ mod tests {
         );
         assert_eq!(eval.deltas.build_req_int, 180.0);
         assert!((eval.deltas.rotation_dps_pct - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r07_sanitizes_inf_max_hits_and_uses_in_rotation_count_for_combo_headline() {
+        let mut old = HashMap::new();
+        old.insert("CombinedDPS".into(), 10_000.0);
+        old.insert("TotalEHP".into(), 20_000.0);
+        old.insert("FireMaximumHitTaken".into(), 1e15);
+        old.insert("PhysicalMaximumHitTaken".into(), 6_000.0);
+        let mut new = old.clone();
+        new.insert("CombinedDPS".into(), 12_000.0);
+        new.insert("FireMaximumHitTaken".into(), 1e15);
+        let skills = vec![
+            SkillDelta { name: "Main".into(), is_main: true, base_dps: 10_000.0, new_dps: 12_000.0, base_speed: 2.0, ..Default::default() },
+            SkillDelta { name: "Blink".into(), is_main: false, base_dps: 100.0, new_dps: 100.0, base_speed: 1.0, ..Default::default() },
+        ];
+        let eval = evaluate_slot(
+            &CharacterInfo::default(),
+            &ItemMeta::default(),
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Ring 1".into(),
+            "Old Ring".into(),
+            None,
+            &old,
+            new,
+            skills,
+        );
+        assert_eq!(eval.deltas.old_fire_max, 0.0, "INF_SENTINEL fire max hit must sanitize to 0.0");
+        assert_eq!(eval.deltas.new_fire_max, 0.0);
+        assert!(
+            eval.advice[0].contains("+20.0% DPS") && !eval.advice[0].contains("combo DPS"),
+            "single in-rotation skill must not claim combo DPS: {:?}",
+            eval.advice
+        );
     }
 }

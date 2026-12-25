@@ -91,14 +91,14 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
     // Check Magic Canvas (1–2 mod high-tier Magic starter ready for Greater Essence / Regal)
     let is_magic_canvas = state.rarity == ItemRarity::Magic
         && (1..=2).contains(&state.explicit_mods.len())
-        && has_high_tier_jackpot_mod(state)
+        && has_high_tier_jackpot_mod_with_eligible(state, precomputed_ilvl100)
         && state.ilvl >= 75;
 
     // Check Fracture Bait (Rare with 4+ mods or 3 + unrevealed Desecrated and a jackpot mod)
     let frac = evaluate_fracturing_orb(state);
     let is_fracture_bait = state.rarity == ItemRarity::Rare
         && frac.eligible
-        && has_high_tier_jackpot_mod(state)
+        && has_high_tier_jackpot_mod_with_eligible(state, precomputed_ilvl100)
         && state.ilvl >= 78;
 
     let is_endgame_base = state.ilvl >= 81
@@ -525,20 +525,73 @@ fn special_high_demand_base_note(state: &CraftItemState) -> Option<&'static str>
     }
 }
 
+fn is_dead_or_junk_jackpot_mod(group_low: &str, line_low: &str) -> bool {
+    group_low.contains("stunthreshold")
+        || group_low.contains("stunrecovery")
+        || group_low.contains("lightradius")
+        || group_low.contains("attributerequirements")
+        || group_low.contains("thorns")
+        || group_low.contains("reflect")
+        || group_low.contains("liferegeneration")
+        || group_low.contains("manaregeneration")
+        || group_low.contains("onkill")
+        || group_low.contains("flask")
+        || group_low.contains("charm")
+        || group_low.contains("ailmentthreshold")
+        || group_low.contains("reducedduration")
+        || line_low.contains("thorns")
+        || line_low.contains("light radius")
+        || line_low.contains("stun threshold")
+        || line_low.contains("stun recovery")
+        || line_low.contains("reduced attribute requirements")
+        || line_low.contains("per enemy killed")
+        || line_low.contains("life regeneration")
+        || line_low.contains("bleed duration")
+        || line_low.contains("ignite duration")
+        || line_low.contains("chill duration")
+        || line_low.contains("shock duration")
+}
+
 fn has_high_tier_jackpot_mod(state: &CraftItemState) -> bool {
+    has_high_tier_jackpot_mod_with_eligible(state, None)
+}
+
+fn has_high_tier_jackpot_mod_with_eligible(
+    state: &CraftItemState,
+    precomputed_ilvl100: Option<&[EligibleMod<'_>]>,
+) -> bool {
+    let is_jewel = state.item_type.eq_ignore_ascii_case("Jewel");
     let is_caster_staff = state.item_type == "Staff" && !is_warstaff_state(state);
     let spell_dmg_threshold = if is_caster_staff { 105.0 } else { 47.0 };
+    let base_bucket = crate::craft::weights::normalize_base_bucket(&state.item_type);
 
     for m in &state.explicit_mods {
-        if m.tier_rank == Some(1) {
-            return true;
+        if m.is_unrevealed_desecrated {
+            continue;
         }
-        if let Some(lvl) = m.tier_ilvl
-            && lvl >= 80
-        {
-            return true;
-        }
+        let group_low = m.group.to_ascii_lowercase();
         let low = m.line.to_ascii_lowercase();
+        if !is_jewel
+            && (m.tier_rank == Some(1) || m.tier_ilvl.is_some_and(|lvl| lvl >= 80))
+            && !is_dead_or_junk_jackpot_mod(&group_low, &low)
+        {
+            let univ = crate::craft::advisor::universal_mod_score(
+                &group_low,
+                &low,
+                &state.item_type,
+                base_bucket,
+            );
+            let is_single_tier = precomputed_ilvl100.is_some_and(|elig| {
+                m.mod_id.as_deref().is_some_and(|mid| {
+                    elig.iter()
+                        .find(|em| em.mod_entry.id == mid)
+                        .is_some_and(|em| em.total_tiers_for_base <= 1)
+                })
+            });
+            if univ >= 0.70 && (!is_single_tier || univ >= 0.88) {
+                return true;
+            }
+        }
         if low.contains("35% increased movement speed")
             || low.contains("+5 to level of all")
             || low.contains("+4 to level of all")
@@ -546,7 +599,7 @@ fn has_high_tier_jackpot_mod(state: &CraftItemState) -> bool {
             || low.contains("+3 to level of all melee")
             || low.contains("+3 to level of all minion")
             || low.contains("+3 to level of all projectile")
-            || low.contains("+3 to maximum ")
+            || (low.contains("+3% to maximum ") && low.contains("resistance"))
             || low.contains("loads 2 additional bolts")
             || low.contains("additional arrow")
             || low.contains("surpassing chance to fire an additional projectile")
@@ -716,5 +769,57 @@ mod tests {
             None,
         );
         assert!(has_high_tier_jackpot_mod(&strong_wand));
+    }
+
+    #[test]
+    fn r03_09_jackpot_excludes_dead_mods_jewels_and_flat_plus3_non_max_res() {
+        // 1. T1 / iLvl 80+ dead mods (Stun Threshold, Light Radius, Thorns) are NOT jackpots!
+        let mut dead_magic = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Magic\nVile Robe\n--------\nItem Level: 82\n--------\n+120 to Stun Threshold\n",
+            None,
+        );
+        dead_magic.explicit_mods[0].group = "StunThreshold".into();
+        dead_magic.explicit_mods[0].tier_rank = Some(1);
+        dead_magic.explicit_mods[0].tier_ilvl = Some(81);
+        assert!(
+            !has_high_tier_jackpot_mod(&dead_magic),
+            "T1 Stun Threshold must NOT qualify as a jackpot mod"
+        );
+
+        let mut thorns_magic = CraftItemState::parse(
+            "Item Class: Body Armours\nRarity: Magic\nVile Robe\n--------\nItem Level: 82\n--------\n40 to 60 Physical Thorns damage\n",
+            None,
+        );
+        thorns_magic.explicit_mods[0].group = "Thorns".into();
+        thorns_magic.explicit_mods[0].tier_rank = Some(1);
+        thorns_magic.explicit_mods[0].tier_ilvl = Some(82);
+        assert!(!has_high_tier_jackpot_mod(&thorns_magic));
+
+        // 2. Single-tier Jewel mods with tier_rank == Some(1) must NOT trigger jackpot shortcut!
+        let mut jewel = CraftItemState::parse(
+            "Item Class: Jewels\nRarity: Magic\nCrimson Jewel\n--------\nItem Level: 82\n--------\n10% increased Maximum Life\n",
+            None,
+        );
+        jewel.item_type = "Jewel".into();
+        jewel.explicit_mods[0].group = "IncreasedLife".into();
+        jewel.explicit_mods[0].tier_rank = Some(1);
+        jewel.explicit_mods[0].tier_ilvl = Some(82);
+        assert!(
+            !has_high_tier_jackpot_mod(&jewel),
+            "Single-tier Jewel T1 must NOT trigger MAGIC CANVAS jackpot shortcut"
+        );
+
+        // 3. `+3 to maximum Energy Shield` is NOT a jackpot, while `+3% to maximum Fire Resistance` IS!
+        let flat_3_es = CraftItemState::parse(
+            "Item Class: Shields\nRarity: Magic\nTower Shield\n--------\nItem Level: 82\n--------\n+3 to maximum Energy Shield\n",
+            None,
+        );
+        assert!(!has_high_tier_jackpot_mod(&flat_3_es));
+
+        let max_res = CraftItemState::parse(
+            "Item Class: Shields\nRarity: Magic\nTower Shield\n--------\nItem Level: 82\n--------\n+3% to maximum Fire Resistance\n",
+            None,
+        );
+        assert!(has_high_tier_jackpot_mod(&max_res));
     }
 }

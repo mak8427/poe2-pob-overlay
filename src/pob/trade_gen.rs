@@ -316,14 +316,20 @@ pub fn build_weighted_sum_trade_url_with_context(
     let is_gloves = category == "armour.gloves";
     let is_amulet = category == "accessory.amulet";
     let is_ring = category == "accessory.ring";
-    let is_belt = category == "accessory.belt";
     let is_quiver = category == "armour.quiver";
-    let is_shield = matches!(category, "armour.shield" | "armour.buckler");
+    let is_buckler = category == "armour.buckler";
+    let is_shield_non_buckler = category == "armour.shield";
+    let is_shield = is_shield_non_buckler || is_buckler;
     let is_focus = category == "armour.focus";
+    let is_jewel = category == "jewel";
     let is_armour = category.starts_with("armour.") && !is_quiver;
+    let is_wand = category == "weapon.wand";
+    let is_staff = category == "weapon.staff";
     let is_sceptre = category == "weapon.sceptre";
-    let is_caster_weapon = matches!(category, "weapon.wand" | "weapon.staff" | "weapon.sceptre");
-    let is_martial_weapon = (category.starts_with("weapon.") || category == "weapon") && !is_caster_weapon;
+    let is_spear = category == "weapon.spear";
+    let is_caster_weapon = is_wand || is_staff || is_sceptre;
+    let is_martial_weapon =
+        (category.starts_with("weapon.") || category == "weapon") && !is_caster_weapon;
     let is_weapon = category.starts_with("weapon.") || category == "weapon";
     let is_accessory = category.starts_with("accessory.");
 
@@ -408,9 +414,51 @@ pub fn build_weighted_sum_trade_url_with_context(
     }
 
     // 2. Core defensive pools & mitigation mapped from live PoB sensitivities
-    if !is_weapon && !is_quiver {
-        // Maximum Life (skip for CI)
-        if !ci {
+    if is_jewel {
+        // PoE 2 1.0 Jewels roll global % defences (never flat Life/ES or regular elemental resists).
+        let (esw, esprio) = per_unit_weight("es", 1.0);
+        if esw > 0.05 || ci {
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2482852589".to_string(),
+                "% ES",
+                if esw > 0.05 { esw } else { 1.0 },
+                esprio.max(if ci { 14.0 } else { 4.0 }),
+            );
+        }
+        let (aw, aprio) = per_unit_weight("armour", 1.0);
+        if aw > 0.05 {
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2866361420".to_string(),
+                "% Armour",
+                aw,
+                aprio,
+            );
+        }
+        let (ew, eprio) = per_unit_weight("evasion", 1.0);
+        if ew > 0.05 {
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_2106365538".to_string(),
+                "% Evasion",
+                ew,
+                eprio,
+            );
+        }
+        let (bw, bprio) = per_unit_weight("block", 1.1);
+        if bw > 0.05 {
+            push_or_boost(
+                &mut entries,
+                "explicit.stat_4147897060".to_string(),
+                "% Block",
+                bw,
+                bprio,
+            );
+        }
+    } else if !is_weapon && !is_quiver {
+        // Maximum Life (skip for CI and Focus, which cannot roll flat Life in PoE 2 1.0)
+        if !ci && !is_focus {
             let (lw, lprio) = per_unit_weight("life", 1.0);
             let base_w = if lw > 0.05 { lw } else { 0.8 };
             let life_id = resolve_stat_id(
@@ -423,56 +471,70 @@ pub fn build_weighted_sum_trade_url_with_context(
             push_or_boost(&mut entries, life_id, "Life", base_w, lprio.max(6.0));
         }
 
-        // Energy Shield
-        let (esw, esprio) = per_unit_weight("es", 1.0);
-        if esw > 0.05 || ci {
-            let w = if esw > 0.05 { esw } else { 1.0 };
-            let es_id = if is_armour {
-                "explicit.stat_4052037485".to_string() // +# to maximum Energy Shield (Local)
-            } else {
-                resolve_stat_id(
-                    craft_pool,
-                    &["EnergyShield"],
-                    "maximum energy shield",
-                    None,
-                    "explicit.stat_3489782002",
-                )
-            };
-            push_or_boost(&mut entries, es_id, "ES", w, esprio.max(if ci { 14.0 } else { 4.0 }));
+        // Energy Shield (local ES on non-Buckler armour; global flat ES ONLY on Amulet — never Ring/Belt/Buckler)
+        if (is_armour && !is_buckler) || is_amulet {
+            let (esw, esprio) = per_unit_weight("es", 1.0);
+            if esw > 0.05 || ci {
+                let w = if esw > 0.05 { esw } else { 1.0 };
+                let es_id = if is_armour {
+                    "explicit.stat_4052037485".to_string() // +# to maximum Energy Shield (Local)
+                } else {
+                    resolve_stat_id(
+                        craft_pool,
+                        &["EnergyShield"],
+                        "maximum energy shield",
+                        Some("amulet"),
+                        "explicit.stat_3489782002",
+                    )
+                };
+                push_or_boost(
+                    &mut entries,
+                    es_id,
+                    "ES",
+                    w,
+                    esprio.max(if ci { 14.0 } else { 4.0 }),
+                );
+            }
         }
 
-        // Armour / Evasion / Block / Armour-applies-to-Ele on armour slots
+        // Armour / Evasion / Block / Armour-applies-to-Ele on compatible armour slots
         if is_armour {
-            let (aw, aprio) = per_unit_weight("armour", 1.0);
-            if aw > 0.05 {
-                push_or_boost(
-                    &mut entries,
-                    "explicit.stat_3484657501".to_string(),
-                    "Armour",
-                    aw,
-                    aprio,
-                );
+            // Focus (pure int_armour) and Buckler (pure dex_shield) cannot roll Armour or Armour->Ele
+            if !is_focus && !is_buckler {
+                let (aw, aprio) = per_unit_weight("armour", 1.0);
+                if aw > 0.05 {
+                    push_or_boost(
+                        &mut entries,
+                        "explicit.stat_3484657501".to_string(),
+                        "Armour",
+                        aw,
+                        aprio,
+                    );
+                }
+                let (aew, aeprio) = per_unit_weight("armour_ele", 1.0);
+                if aew > 0.05 {
+                    let id = resolve_stat_id(
+                        craft_pool,
+                        &["ArmourAppliesToElementalDamage"],
+                        "armour also applies to elemental",
+                        None,
+                        "explicit.stat_3362812763",
+                    );
+                    push_or_boost(&mut entries, id, "Armour→Ele", aew, aeprio);
+                }
             }
-            let (ew, eprio) = per_unit_weight("evasion", 1.0);
-            if ew > 0.05 {
-                push_or_boost(
-                    &mut entries,
-                    "explicit.stat_53045048".to_string(),
-                    "Evasion",
-                    ew,
-                    eprio,
-                );
-            }
-            let (aew, aeprio) = per_unit_weight("armour_ele", 1.0);
-            if aew > 0.05 {
-                let id = resolve_stat_id(
-                    craft_pool,
-                    &["ArmourAppliesToElementalDamage"],
-                    "armour also applies to elemental",
-                    None,
-                    "explicit.stat_3362812763",
-                );
-                push_or_boost(&mut entries, id, "Armour→Ele", aew, aeprio);
+            // Focus (pure int_armour) cannot roll Evasion
+            if !is_focus {
+                let (ew, eprio) = per_unit_weight("evasion", 1.0);
+                if ew > 0.05 {
+                    push_or_boost(
+                        &mut entries,
+                        "explicit.stat_53045048".to_string(),
+                        "Evasion",
+                        ew,
+                        eprio,
+                    );
+                }
             }
             if is_shield {
                 let (bw, bprio) = per_unit_weight("block", 1.1);
@@ -516,8 +578,6 @@ pub fn build_weighted_sum_trade_url_with_context(
         || (has_melee_weapon && !has_skill_type("Projectile") && !has_proj_weapon);
     let is_proj_build = has_skill_type("Projectile") || has_proj_weapon;
 
-    let can_roll_atk = is_martial_weapon || is_gloves || is_ring || is_quiver || is_amulet;
-    let can_roll_spell = (is_caster_weapon && !is_sceptre) || is_focus || is_amulet || is_ring;
     let can_roll_levels = is_weapon || is_amulet || is_gloves || is_helm || is_focus || is_quiver;
 
     if can_roll_levels {
@@ -534,10 +594,17 @@ pub fn build_weighted_sum_trade_url_with_context(
                 is_minion.then_some(("explicit.stat_2162097452", "+Minion Lvls"))
             } else if is_focus {
                 is_spell.then_some(("explicit.stat_124131830", "+Spell Lvls"))
-            } else if is_caster_weapon {
+            } else if is_wand || is_staff {
                 Some(("explicit.stat_124131830", "+Spell Lvls"))
             } else if matches!(category, "weapon.bow" | "weapon.crossbow" | "armour.quiver") {
                 Some(("explicit.stat_1202301673", "+Proj Lvls"))
+            } else if is_spear {
+                // Spears roll BOTH +Projectile Skills (1202301673) and +Melee Skills (9187492)
+                if is_proj_build && !has_skill_type("Melee") {
+                    Some(("explicit.stat_1202301673", "+Proj Lvls"))
+                } else {
+                    Some(("explicit.stat_9187492", "+Melee Lvls"))
+                }
             } else if is_gloves {
                 (!is_spell && (!is_proj_build || is_melee_build))
                     .then_some(("explicit.stat_9187492", "+Melee Lvls"))
@@ -566,16 +633,20 @@ pub fn build_weighted_sum_trade_url_with_context(
         }
     }
 
-    if can_roll_atk {
+    // Attack stats strictly gated to PoE 2 1.0 rollable slots
+    if is_martial_weapon || is_gloves || is_quiver || is_jewel {
         let (as_w, as_prio) = per_unit_weight("atk_spd", 1.0);
         if as_w > 0.05 {
             let as_id = if is_martial_weapon {
                 "explicit.stat_210067635".to_string() // #% increased Attack Speed (Local)
             } else {
-                "explicit.stat_681332047".to_string()
+                "explicit.stat_681332047".to_string() // #% increased Attack Speed (Gloves/Quiver/Jewel)
             };
             push_or_boost(&mut entries, as_id, "Atk Spd", as_w, as_prio);
         }
+    }
+
+    if is_martial_weapon || is_quiver || is_ring || is_gloves || is_jewel {
         let (pw, pprio) = per_unit_weight("phys_dmg", 1.0);
         if pw > 0.05 {
             if is_martial_weapon {
@@ -586,7 +657,15 @@ pub fn build_weighted_sum_trade_url_with_context(
                     pw,
                     pprio,
                 );
-            } else if is_quiver || is_ring || is_gloves {
+            } else if is_jewel {
+                push_or_boost(
+                    &mut entries,
+                    "explicit.stat_1310194496".to_string(),
+                    "Phys Dmg",
+                    pw,
+                    pprio,
+                );
+            } else {
                 push_or_boost(
                     &mut entries,
                     "explicit.stat_3032590688".to_string(),
@@ -596,19 +675,38 @@ pub fn build_weighted_sum_trade_url_with_context(
                 );
             }
         }
+    }
+
+    if is_martial_weapon || is_quiver || is_jewel {
         let (ew, eprio) = per_unit_weight("ele_dmg", 1.0);
-        if ew > 0.05 && (is_martial_weapon || is_quiver || is_ring || is_belt) {
-            push_or_boost(
-                &mut entries,
-                "explicit.stat_387439868".to_string(),
-                "Ele Atk Dmg",
-                ew,
-                eprio,
-            );
+        if is_quiver {
+            // PoE 2 1.0 Quivers roll `#% increased Damage with Bow Skills` (1241625305), not 387439868
+            let (pw, pprio) = per_unit_weight("phys_dmg", 1.0);
+            let bow_w = ew.max(pw * 0.85);
+            let bow_prio = eprio.max(pprio * 0.85);
+            if bow_w > 0.05 {
+                push_or_boost(
+                    &mut entries,
+                    "explicit.stat_1241625305".to_string(),
+                    "Bow Dmg",
+                    bow_w,
+                    bow_prio,
+                );
+            }
+        } else if ew > 0.05 {
+            let (id, lbl) = if is_jewel {
+                ("explicit.stat_3141070085", "Ele Dmg")
+            } else {
+                ("explicit.stat_387439868", "Ele Atk Dmg")
+            };
+            push_or_boost(&mut entries, id.to_string(), lbl, ew, eprio);
         }
     }
 
-    if can_roll_spell {
+    // Spell stats: Cast Speed rolls on Wand/Staff/Focus/Amulet/Ring/Jewel;
+    // Spell Damage uses slot-specific PoE 2 1.0 `#% more Spell Damage` on Wand/Staff/Focus,
+    // `#% increased Spell Damage` on Amulet/Jewel, and NEVER rolls on Ring.
+    if is_wand || is_staff || is_focus || is_amulet || is_ring || is_jewel {
         let (cs_w, cs_prio) = per_unit_weight("cast_spd", 1.0);
         if cs_w > 0.05 {
             push_or_boost(
@@ -619,42 +717,60 @@ pub fn build_weighted_sum_trade_url_with_context(
                 cs_prio,
             );
         }
+    }
+    if is_wand || is_staff || is_focus || is_amulet || is_jewel {
         let (sp_w, sp_prio) = per_unit_weight("spell_dmg", 1.0);
         if sp_w > 0.05 {
-            push_or_boost(
-                &mut entries,
-                "explicit.stat_2974417149".to_string(),
-                "Spell Dmg",
-                sp_w,
-                sp_prio,
-            );
+            let sp_id = if is_wand {
+                "explicit.stat_586295982" // #% more Spell Damage (Wand)
+            } else if is_staff {
+                "explicit.stat_2886964002" // #% more Spell Damage (Staff)
+            } else if is_focus {
+                "explicit.stat_3217704906" // #% more Spell Damage (Focus)
+            } else {
+                "explicit.stat_2974417149" // #% increased Spell Damage (Amulet / Jewel)
+            };
+            push_or_boost(&mut entries, sp_id.to_string(), "Spell Dmg", sp_w, sp_prio);
         }
     }
 
-    if (is_weapon && !is_sceptre) || is_focus || is_quiver || is_amulet || is_gloves || is_helm {
+    // Critical Hit Chance (PoE 2 1.0 slot-accurate hashes; Jewels/Rings/Belts/Armour cannot roll it)
+    if is_martial_weapon || is_wand || is_staff || is_focus || is_quiver || is_amulet || is_gloves || is_helm {
         let (cw, cprio) = per_unit_weight("crit", 1.0);
         if cw > 0.05 {
             let (crit_id, crit_lbl) = if is_martial_weapon {
-                ("explicit.stat_518292764", "Crit Chance")
-            } else if is_caster_weapon || is_focus {
+                ("explicit.stat_2375316951", "Crit Chance") // Local Weapon Crit Chance (replaces dead 518292764)
+            } else if is_wand || is_staff || is_focus {
                 ("explicit.stat_737908626", "Spell Crit")
+            } else if is_quiver {
+                ("explicit.stat_2194114101", "Atk Crit")
             } else {
-                ("explicit.stat_587431675", "Crit Chance")
+                ("explicit.stat_587431675", "Crit Chance") // Amulet / Gloves / Helmet
             };
             push_or_boost(&mut entries, crit_id.to_string(), crit_lbl, cw, cprio);
         }
+    }
+
+    // Critical Damage Bonus (Gloves & Helmet cannot roll Crit Damage Bonus in PoE 2 1.0)
+    if is_martial_weapon || is_wand || is_staff || is_focus || is_quiver || is_amulet || is_jewel {
         let (cdw, cdprio) = per_unit_weight("crit_dmg", 1.0);
         if cdw > 0.05 {
-            let cd_id = if is_martial_weapon {
-                "explicit.stat_2694482655"
+            let (cd_id, cd_lbl) = if is_martial_weapon {
+                ("explicit.stat_2694482655", "Crit Dmg") // Local Weapon Crit Dmg Bonus
+            } else if is_wand || is_staff || is_focus {
+                ("explicit.stat_274716455", "Spell Crit Dmg") // Spell Crit Dmg Bonus
+            } else if is_quiver {
+                ("explicit.stat_3714003708", "Atk Crit Dmg") // Attack Crit Dmg Bonus (Quiver)
             } else {
-                "explicit.stat_3556824919"
+                ("explicit.stat_3556824919", "Crit Dmg") // Amulet / Jewel
             };
-            push_or_boost(&mut entries, cd_id.to_string(), "Crit Dmg", cdw, cdprio);
+            push_or_boost(&mut entries, cd_id.to_string(), cd_lbl, cdw, cdprio);
         }
     }
 
-    if is_sceptre || is_helm || is_amulet || is_focus {
+    // Ally/Minion Damage: Sceptre rolls Ally Dmg (1798257884); Jewels roll Minion Dmg (1589917703).
+    // Helmets/Amulets/Foci cannot roll explicit Minion Damage in PoE 2 1.0.
+    if is_sceptre || is_jewel {
         let (mw, mprio) = per_unit_weight("minion_dmg", 1.0);
         if mw > 0.05 {
             let (m_id, m_lbl) = if is_sceptre {
@@ -666,8 +782,8 @@ pub fn build_weighted_sum_trade_url_with_context(
         }
     }
 
-    // 4. Resistances + Automatic Deficit Boost (Armour & Accessories!)
-    if !is_weapon && !is_quiver {
+    // 4. Resistances + Automatic Deficit Boost (Armour & Accessories — never Weapons, Quivers, or Jewels!)
+    if !is_weapon && !is_quiver && !is_jewel {
         let fire_res = finite_stat(base_stats, "FireResist");
         let cold_res = finite_stat(base_stats, "ColdResist");
         let light_res = finite_stat(base_stats, "LightningResist");
@@ -752,7 +868,7 @@ pub fn build_weighted_sum_trade_url_with_context(
             );
         }
 
-        if is_ring || is_amulet || is_shield {
+        if is_ring || is_amulet || is_shield_non_buckler {
             let all_id = resolve_stat_id(
                 craft_pool,
                 &["AllResistances"],
@@ -798,24 +914,37 @@ pub fn build_weighted_sum_trade_url_with_context(
         }
     }
 
-    // Ensure weapon/quiver queries always have at least 2 meaningful weighted entries even if sensitivities are empty
+    // Ensure weapon/quiver/jewel queries always have at least 2 meaningful weighted entries even if sensitivities are empty
     if entries.is_empty() {
         if is_sceptre {
             push_or_boost(&mut entries, "explicit.stat_3984865854".into(), "% Spirit", 2.0, 12.0);
             push_or_boost(&mut entries, "explicit.stat_1798257884".into(), "Ally Dmg", 1.5, 10.0);
             push_or_boost(&mut entries, "explicit.stat_2162097452".into(), "+Minion Lvls", 15.0, 11.0);
-        } else if is_caster_weapon {
-            push_or_boost(&mut entries, "explicit.stat_2974417149".into(), "Spell Dmg", 1.5, 10.0);
+        } else if is_wand {
+            push_or_boost(&mut entries, "explicit.stat_586295982".into(), "Spell Dmg", 1.5, 10.0);
+            push_or_boost(&mut entries, "explicit.stat_2891184298".into(), "Cast Spd", 2.0, 9.0);
+            push_or_boost(&mut entries, "explicit.stat_124131830".into(), "+Spell Lvls", 15.0, 12.0);
+        } else if is_staff {
+            push_or_boost(&mut entries, "explicit.stat_2886964002".into(), "Spell Dmg", 1.5, 10.0);
+            push_or_boost(&mut entries, "explicit.stat_2891184298".into(), "Cast Spd", 2.0, 9.0);
+            push_or_boost(&mut entries, "explicit.stat_124131830".into(), "+Spell Lvls", 15.0, 12.0);
+        } else if is_focus {
+            push_or_boost(&mut entries, "explicit.stat_3217704906".into(), "Spell Dmg", 1.5, 10.0);
             push_or_boost(&mut entries, "explicit.stat_2891184298".into(), "Cast Spd", 2.0, 9.0);
             push_or_boost(&mut entries, "explicit.stat_124131830".into(), "+Spell Lvls", 15.0, 12.0);
         } else if is_quiver {
             push_or_boost(&mut entries, "explicit.stat_3032590688".into(), "Flat Phys", 1.5, 10.0);
+            push_or_boost(&mut entries, "explicit.stat_1241625305".into(), "Bow Dmg", 1.5, 9.5);
             push_or_boost(&mut entries, "explicit.stat_681332047".into(), "Atk Spd", 2.5, 9.0);
             push_or_boost(&mut entries, "explicit.stat_1202301673".into(), "+Proj Lvls", 15.0, 12.0);
+        } else if is_jewel {
+            push_or_boost(&mut entries, "explicit.stat_3556824919".into(), "Crit Dmg", 1.5, 10.0);
+            push_or_boost(&mut entries, "explicit.stat_2482852589".into(), "% ES", 1.5, 9.0);
+            push_or_boost(&mut entries, "explicit.stat_3141070085".into(), "Ele Dmg", 1.5, 8.0);
         } else {
             push_or_boost(&mut entries, "explicit.stat_1509134228".into(), "Phys Dmg", 1.5, 10.0);
             push_or_boost(&mut entries, "explicit.stat_210067635".into(), "Atk Spd", 2.5, 9.0);
-            push_or_boost(&mut entries, "explicit.stat_518292764".into(), "Crit Chance", 1.5, 8.0);
+            push_or_boost(&mut entries, "explicit.stat_2375316951".into(), "Crit Chance", 1.5, 8.0);
         }
     }
 
@@ -1160,7 +1289,8 @@ mod tests {
         assert_eq!(qq["query"]["filters"]["type_filters"]["filters"]["category"]["option"], "weapon.warstaff");
         let qf = qq["query"]["stats"][0]["filters"].as_array().unwrap();
         assert!(qf.iter().any(|f| f["id"] == "explicit.stat_9187492"), "Quarterstaff must weight +Melee Lvls");
-        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_518292764"), "Weapon must weight local Crit Chance");
+        assert!(qf.iter().any(|f| f["id"] == "explicit.stat_2375316951"), "Weapon must weight local Crit Chance (2375316951)");
+        assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_518292764"), "Dead Crit Chance hash 518292764 must not be emitted");
         assert!(qf.iter().any(|f| f["id"] == "explicit.stat_2694482655"), "Weapon must weight local Crit Dmg Bonus");
         assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_124131830"), "Quarterstaff must NOT weight +Spell Lvls");
         assert!(!qf.iter().any(|f| f["id"] == "explicit.stat_967627487"), "Non-rollable DoT hash must never be emitted");
@@ -1264,6 +1394,118 @@ mod tests {
         assert_eq!(
             resolve_stat_id(Some(&pool), &["EnergyShield"], "maximum energy shield", None, "fallback"),
             "explicit.stat_3489782002"
+        );
+    }
+
+    #[test]
+    fn poe2_1_0_live_hashes_and_strict_slot_gating_across_all_slots() {
+        let all_sens = vec![
+            StatSensitivity { key: "life".into(), ehp_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "es".into(), ehp_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "armour".into(), ehp_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "evasion".into(), ehp_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "armour_ele".into(), ehp_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "block".into(), ehp_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "all_lvls".into(), dps_pct: 12.0, ..Default::default() },
+            StatSensitivity { key: "spell_dmg".into(), dps_pct: 10.0, ..Default::default() },
+            StatSensitivity { key: "cast_spd".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity { key: "atk_spd".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity { key: "phys_dmg".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity { key: "ele_dmg".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity { key: "crit".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity { key: "crit_dmg".into(), dps_pct: 9.0, ..Default::default() },
+            StatSensitivity { key: "minion_dmg".into(), dps_pct: 9.0, ..Default::default() },
+        ];
+        let ids_for = |slot: &str, ctx: &TradeUrlContext<'_>| -> Vec<String> {
+            let link = build_weighted_sum_trade_url_with_context(
+                slot,
+                "Standard",
+                &all_sens,
+                &HashMap::new(),
+                100.0,
+                100.0,
+                None,
+                ctx,
+            );
+            decode_query_from_url(&link.trade_url)["query"]["stats"][0]["filters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f["id"].as_str().map(str::to_string))
+                .collect()
+        };
+
+        // 1. Wand / Staff / Focus use slot-specific `#% more Spell Damage` + Spell Crit Dmg (274716455)
+        let wand = ids_for("Wand", &TradeUrlContext::default());
+        assert!(wand.contains(&"explicit.stat_586295982".into()));
+        assert!(wand.contains(&"explicit.stat_274716455".into()));
+        assert!(!wand.contains(&"explicit.stat_2974417149".into()));
+
+        let staff = ids_for("Staff", &TradeUrlContext::default());
+        assert!(staff.contains(&"explicit.stat_2886964002".into()));
+        assert!(staff.contains(&"explicit.stat_274716455".into()));
+
+        let focus = ids_for("Focus", &TradeUrlContext::default());
+        assert!(focus.contains(&"explicit.stat_3217704906".into()));
+        assert!(focus.contains(&"explicit.stat_274716455".into()));
+        assert!(!focus.contains(&"explicit.stat_3299347043".into()), "Focus cannot roll Life");
+        assert!(!focus.contains(&"explicit.stat_3484657501".into()), "Focus cannot roll Armour");
+        assert!(!focus.contains(&"explicit.stat_53045048".into()), "Focus cannot roll Evasion");
+        assert!(!focus.contains(&"explicit.stat_1589917703".into()), "Focus cannot roll Minion Dmg");
+
+        // 2. Quiver uses Bow Dmg (1241625305), Atk Crit (2194114101), Atk Crit Dmg (3714003708)
+        let quiver = ids_for("Quiver", &TradeUrlContext::default());
+        assert!(quiver.contains(&"explicit.stat_1241625305".into()));
+        assert!(quiver.contains(&"explicit.stat_2194114101".into()));
+        assert!(quiver.contains(&"explicit.stat_3714003708".into()));
+        assert!(!quiver.contains(&"explicit.stat_387439868".into()));
+        assert!(!quiver.contains(&"explicit.stat_587431675".into()));
+        assert!(!quiver.contains(&"explicit.stat_3556824919".into()));
+
+        // 3. Ring / Belt / Gloves / Helmet / Buckler strict gating
+        let ring = ids_for("Ring 1", &TradeUrlContext::default());
+        assert!(!ring.contains(&"explicit.stat_2974417149".into()), "Ring cannot roll Spell Dmg");
+        assert!(!ring.contains(&"explicit.stat_3489782002".into()), "Ring cannot roll flat ES");
+        assert!(!ring.contains(&"explicit.stat_681332047".into()), "Ring cannot roll Atk Spd");
+        assert!(!ring.contains(&"explicit.stat_387439868".into()), "Ring cannot roll Ele Atk Dmg");
+
+        let belt = ids_for("Belt", &TradeUrlContext::default());
+        assert!(!belt.contains(&"explicit.stat_3489782002".into()), "Belt cannot roll flat ES");
+        assert!(!belt.contains(&"explicit.stat_387439868".into()), "Belt cannot roll Ele Atk Dmg");
+
+        let gloves = ids_for("Gloves", &TradeUrlContext::default());
+        assert!(!gloves.contains(&"explicit.stat_3556824919".into()), "Gloves cannot roll Crit Dmg");
+
+        let helmet = ids_for("Helmet", &TradeUrlContext::default());
+        assert!(!helmet.contains(&"explicit.stat_3556824919".into()), "Helmet cannot roll Crit Dmg");
+        assert!(!helmet.contains(&"explicit.stat_1589917703".into()), "Helmet cannot roll Minion Dmg");
+
+        let buckler = ids_for("Buckler", &TradeUrlContext::default());
+        assert!(buckler.contains(&"explicit.stat_53045048".into()));
+        assert!(!buckler.contains(&"explicit.stat_3484657501".into()), "Buckler cannot roll Armour");
+        assert!(!buckler.contains(&"explicit.stat_4052037485".into()), "Buckler cannot roll ES");
+        assert!(!buckler.contains(&"explicit.stat_2901986750".into()), "Buckler cannot roll All Ele Res");
+
+        // 4. Spear routes +Proj Lvls (1202301673) for projectile spear builds, +Melee Lvls otherwise
+        let proj_spear = ids_for(
+            "Spear",
+            &TradeUrlContext {
+                main_skill_types: &["Attack".into(), "Projectile".into()],
+                ..Default::default()
+            },
+        );
+        assert!(proj_spear.contains(&"explicit.stat_1202301673".into()));
+        assert!(proj_spear.contains(&"explicit.stat_2375316951".into()));
+
+        // 5. Jewel emits % defences/offences and NEVER flat Life / flat ES / regular resists
+        let jewel = ids_for("Jewel", &TradeUrlContext::default());
+        assert!(!jewel.contains(&"explicit.stat_3299347043".into()));
+        assert!(!jewel.contains(&"explicit.stat_3489782002".into()));
+        assert!(!jewel.contains(&"explicit.stat_3372524247".into()));
+        assert!(
+            jewel.contains(&"explicit.stat_3556824919".into())
+                || jewel.contains(&"explicit.stat_2974417149".into())
+                || jewel.contains(&"explicit.stat_2482852589".into())
         );
     }
 }

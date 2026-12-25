@@ -27,36 +27,28 @@ use gtk4::{Align, Box as GtkBox, Label, Orientation};
 use std::borrow::Cow;
 use std::rc::Rc;
 
-/// Lazily builds `explain_stat_metric` ONLY when a user hovers one of the 4 cells in a stat row,
-/// sharing one `Rc` payload across all 4 cells instead of eagerly constructing and 4× cloning a
-/// full `RichTooltip` on every render.
+/// Lazily builds `explain_stat_metric` ONLY when a user hovers the row box (1 motion controller
+/// per row instead of 4 per-cell controllers, eliminating horizontal inter-cell hover flicker).
 fn attach_stat_row_tooltip(
-    cells: [Label; 4],
+    row: &GtkBox,
     tips: &TooltipManager,
     name: Cow<'static, str>,
     now_s: String,
     new_s: String,
 ) {
-    let data = Rc::new((name, now_s, new_s));
-    for cell in cells {
-        let d = Rc::clone(&data);
-        tips.attach_dynamic(&cell, move || {
-            Some(explain_stat_metric(&d.0, Some(&d.1), Some(&d.2)))
-        });
-    }
+    tips.attach_dynamic(row, move || {
+        Some(explain_stat_metric(&name, Some(&now_s), Some(&new_s)))
+    });
 }
 
-/// Lazily builds `explain_skill_row` ONLY on hover, sharing one `Rc<SkillDelta>` across all 4 cells.
+/// Lazily builds `explain_skill_row` ONLY on hover using 1 motion controller on the row box.
 fn attach_skill_row_tooltip(
-    cells: [Label; 4],
+    row: &GtkBox,
     tips: &TooltipManager,
     sk: &crate::types::SkillDelta,
 ) {
-    let data = Rc::new(sk.clone());
-    for cell in cells {
-        let d = Rc::clone(&data);
-        tips.attach_dynamic(&cell, move || Some(explain_skill_row(&d)));
-    }
+    let data = sk.clone();
+    tips.attach_dynamic(row, move || Some(explain_skill_row(&data)));
 }
 
 fn append_affix_rows(
@@ -114,6 +106,7 @@ fn append_affix_rows(
         txt_l.set_xalign(0.0);
         txt_l.set_hexpand(true);
         txt_l.set_wrap(true);
+        txt_l.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         txt_l.set_max_width_chars(48);
         row_w.append(&txt_l);
 

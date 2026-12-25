@@ -138,25 +138,34 @@ pub(super) fn summary_price_signature(
 }
 
 impl OverlayUi {
+    /// Captures the active owner window for focus-loss auto-hide and clears stale focus-hide
+    /// timers whenever presenting the overlay (item compare, Maps drawer, or RPC `set_drawer`).
+    pub(super) fn prepare_for_present(
+        st: &mut UiState,
+        active_ctx: Option<focus_watch::FocusContext>,
+    ) {
+        if let Some(id) = st.focus_hide_timer.take() {
+            id.remove();
+        }
+        if !st.win.is_visible() {
+            st.hovered = false;
+        }
+        let keep_existing_owner = st.win.is_visible()
+            && st.owner_focus.is_some()
+            && (active_ctx.as_ref().is_some_and(|c| c.is_self_overlay())
+                || (active_ctx.is_none() && st.win.is_active()));
+        if !keep_existing_owner {
+            st.owner_focus = active_ctx.filter(|c| !c.is_self_overlay());
+        }
+        st.hidden_by_focus_loss = false;
+    }
+
     pub fn show_result(&self, res: ComparisonResult, price_gen: Option<u64>) {
         let active_ctx = focus_watch::current_focus();
         let win = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
-            if let Some(id) = st.focus_hide_timer.take() {
-                id.remove();
-            }
-            if !st.win.is_visible() {
-                st.hovered = false;
-            }
-            let keep_existing_owner = st.win.is_visible()
-                && st.owner_focus.is_some()
-                && (active_ctx.as_ref().is_some_and(|c| c.is_self_overlay())
-                    || (active_ctx.is_none() && st.win.is_active()));
-            if !keep_existing_owner {
-                st.owner_focus = active_ctx.filter(|c| !c.is_self_overlay());
-            }
-            st.hidden_by_focus_loss = false;
+            Self::prepare_for_present(st, active_ctx);
             let rc = Rc::new(res);
             if let Some(p) = &rc.price
                 && p.divine_ex_rate.is_finite()
@@ -260,9 +269,6 @@ impl OverlayUi {
                 if g.active_source.is_none() {
                     g.active_source = Some(gp.source_url.clone());
                 }
-                if g.draft_text.is_empty() {
-                    g.draft_text = gp.source_url.clone();
-                }
             }
             let tr_opt = st.tablet_relic_for(&rc);
             let has_tr = tr_opt.is_some();
@@ -291,23 +297,21 @@ impl OverlayUi {
             let keep_maps_open = st.maps_state.borrow().open && has_tr;
             // Preserve active tab while pinned so users inspecting Breakdown/Full PoB/Guide/Price/Craft
             // can Ctrl+C multiple items without getting bounced back to Summary.
-            if !st.pinned
+            // Price-only cards always switch to ActiveTab::Price so Dump Queue & Price controls work.
+            if rc.price_only {
+                st.active_tab = ActiveTab::Price;
+            } else if !st.pinned
                 || (st.active_tab == ActiveTab::Price
                     && rc.price.is_none()
                     && (rc.waystone.is_some() || has_tr || is_err_item))
                 || (st.active_tab == ActiveTab::Guide
-                    && (rc.price_only || rc.waystone.is_some() || has_tr || is_err_item))
+                    && (rc.waystone.is_some() || has_tr || is_err_item))
                 || (st.active_tab == ActiveTab::Craft
-                    && (rc.price_only
-                        || rc.waystone.is_some()
+                    && (rc.waystone.is_some()
                         || has_tr
                         || (is_err_item && !error_has_craft_tab(&rc))))
             {
-                st.active_tab = if rc.price_only {
-                    ActiveTab::Price
-                } else {
-                    ActiveTab::Summary
-                };
+                st.active_tab = ActiveTab::Summary;
             }
             let collapsed = if keep_maps_open {
                 false
@@ -510,10 +514,23 @@ impl OverlayUi {
         Self::set_nav_active_idx(st, active_idx);
     }
 
-    fn set_btn_label_if_changed(btn: &Button, text: &str) {
+    pub(super) fn set_btn_label_if_changed(btn: &Button, text: &str) {
         if btn.label().as_deref() != Some(text) {
             btn.set_label(text);
         }
+    }
+
+    pub(super) fn configure_nav_single_tab(st: &UiState, first_label: &str) {
+        st.nav_row.set_visible(true);
+        Self::set_btn_label_if_changed(&st.nav_tab_btns[0], first_label);
+        st.nav_tab_btns[0].set_visible(true);
+        for b in &st.nav_tab_btns[1..] {
+            b.set_visible(false);
+        }
+        st.nav_tab_btns[4].remove_css_class("tab-price-sell");
+        st.nav_spacer.set_visible(false);
+        st.nav_equip_btn.set_visible(false);
+        Self::set_nav_active_idx(st, 0);
     }
 
     pub(super) fn configure_nav_two_tab(st: &UiState, first_label: &str, active_tab: ActiveTab) {
@@ -531,7 +548,7 @@ impl OverlayUi {
         Self::set_nav_active_classes(st, active_tab, true);
     }
 
-    fn configure_nav_error(
+    pub(super) fn configure_nav_error(
         st: &UiState,
         has_price: bool,
         has_craft: bool,
@@ -985,6 +1002,9 @@ impl OverlayUi {
         res: &ComparisonResult,
         active_decision: Option<&str>,
     ) {
+        let title_max_chars = if res.price.is_some() { 22 } else { 34 };
+        st.title_lbl.set_max_width_chars(title_max_chars);
+        st.base_lbl.set_max_width_chars(title_max_chars);
         let Some(p) = &res.price else {
             st.price_pill_btn.set_visible(false);
             return;
@@ -1850,11 +1870,11 @@ impl OverlayUi {
         if res.slots.len() > 1 {
             if res.slots.len() <= 4 {
                 st.slot_tabs_wrap
-                    .set_policy(PolicyType::External, PolicyType::Never);
+                    .set_policy(PolicyType::Never, PolicyType::Never);
                 st.slot_tabs_box.set_halign(Align::Start);
             } else {
                 st.slot_tabs_wrap
-                    .set_policy(PolicyType::External, PolicyType::Automatic);
+                    .set_policy(PolicyType::Never, PolicyType::Automatic);
                 st.slot_tabs_wrap
                     .set_max_content_height(scale_px(84, eff_scale, 64));
                 st.slot_tabs_box.set_halign(Align::Fill);
@@ -1929,6 +1949,7 @@ impl OverlayUi {
                 let l = Label::new(Some(&txt));
                 l.set_xalign(0.0);
                 l.set_wrap(true);
+                l.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
                 l.set_max_width_chars(54);
                 l.add_css_class("blocker");
                 if hard {

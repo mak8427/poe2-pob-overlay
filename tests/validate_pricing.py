@@ -3217,6 +3217,11 @@ def main() -> int:
             ok_adv,
             f"{sota_adv.mean_shift_pct:.2f}% vs {b_adv.mean_shift_pct:.2f}%",
         ))
+    checks.append((
+        "SOTA Q25-Q75 Cov in [35%, 65%]",
+        35.0 <= sota_acc.cov50_pct <= 65.0,
+        f"{sota_acc.cov50_pct:.1f}%",
+    ))
 
     if args.rust_bin:
         if rust_error is not None or rust_acc is None or rust_adv is None:
@@ -3235,6 +3240,29 @@ def main() -> int:
                     _adv_gate_ok(rust_adv.mean_shift_pct, b_adv.mean_shift_pct),
                     f"{rust_adv.mean_shift_pct:.2f}% vs {b_adv.mean_shift_pct:.2f}%",
                 ))
+            checks.append((
+                "Rust Q25-Q75 Cov in [35%, 65%]",
+                35.0 <= rust_acc.cov50_pct <= 65.0,
+                f"{rust_acc.cov50_pct:.1f}%",
+            ))
+            # Note: Rust runs full Empirical-Bayes fusion with the embedded Wave-7 ML v3 prior
+            # (bit-exact Py<->Rust v3 parity <= 1e-3 is separately gated by
+            # `v3_parity_500_items_and_latency_bench`), whereas Python SOTA here is pure synthetic
+            # Theil-Sen; gate against severe drift while allowing legitimate EB prior blending.
+            checks.append((
+                "Py↔Rust Parity MdAPE <= 20.0%",
+                rust_parity_mdape is not None
+                and math.isfinite(rust_parity_mdape)
+                and rust_parity_mdape <= 20.0,
+                f"{rust_parity_mdape:.2f}%" if rust_parity_mdape is not None else "n/a",
+            ))
+            checks.append((
+                "Py↔Rust Parity r >= 0.85",
+                rust_parity_corr is not None
+                and math.isfinite(rust_parity_corr)
+                and rust_parity_corr >= 0.85,
+                f"{rust_parity_corr:.4f}" if rust_parity_corr is not None else "n/a",
+            ))
 
     all_passed = all(ok for _, ok, _ in checks)
     elapsed_total = time.perf_counter() - t_start

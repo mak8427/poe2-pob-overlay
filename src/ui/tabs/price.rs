@@ -292,13 +292,47 @@ pub(super) fn price_body_has_editable_entries(
     show_editor && filter_count > 0
 }
 
+/// Finds the single histogram bucket containing `fair_ex` using half-open `[min_ex, max_ex)`
+/// intervals for all non-final buckets (and closed `[min_ex, max_ex]` for the final bucket or
+/// zero-width single-price buckets) so boundary values never highlight two adjacent buckets.
+pub(super) fn fair_histogram_bucket_index(
+    buckets: &[crate::types::PriceBucket],
+    fair_ex: f64,
+) -> Option<usize> {
+    if !fair_ex.is_finite() || fair_ex <= 0.0 || buckets.is_empty() {
+        return None;
+    }
+    let last = buckets.len() - 1;
+    buckets.iter().enumerate().find_map(|(i, b)| {
+        let lo = if i == 0 { b.min_ex * (1.0 - 1e-9) } else { b.min_ex };
+        let hi = if i == last { b.max_ex * (1.0 + 1e-9) } else { b.max_ex };
+        let in_bucket = if i == last || b.min_ex >= b.max_ex {
+            fair_ex >= lo && fair_ex <= hi
+        } else {
+            fair_ex >= lo && fair_ex < hi
+        };
+        in_bucket.then_some(i)
+    })
+}
+
+fn has_invalid_filter_entry(entries: &[glib::WeakRef<Entry>]) -> bool {
+    entries
+        .iter()
+        .any(|w| w.upgrade().is_some_and(|e| e.has_css_class("filter-entry-invalid")))
+}
+
 fn trigger_reprice(
     ui: &OverlayUi,
     raw_c: &str,
     draft_store: &Rc<RefCell<Option<(String, PriceDraft)>>>,
     fallback_snap: &PriceDraft,
+    entries: &Rc<RefCell<Vec<glib::WeakRef<Entry>>>>,
     persist_prefs: bool,
 ) {
+    if has_invalid_filter_entry(&entries.borrow()) {
+        ui.show_status_toast("Fix invalid filter number before re-pricing", true);
+        return;
+    }
     let options = {
         let guard = draft_store.borrow();
         let d = guard
@@ -307,7 +341,7 @@ fn trigger_reprice(
             .map_or(fallback_snap, |(_, d)| d);
         build_reprice_options(d)
     };
-    ui.request_price_item(raw_c.to_string(), options, persist_prefs);
+    ui.request_price_item(raw_c.to_string(), Some(options), persist_prefs);
 }
 
 fn format_filter_pill_label(f: &PriceFilterSpec) -> String {
@@ -382,14 +416,20 @@ pub(crate) fn build_price_kpis(
     }
 
     let rate = p.divine_ex_rate;
+    let offline_est = is_offline_estimate(p);
     let spread = has_price_spread(p.quick_sell_ex, p.fair_ex, p.patient_ex, rate);
     let has_stack = p.stack_size.is_some_and(|s| s > 1);
 
     if spread {
         let q25 = p.quick_sell_ex;
         let q75 = p.patient_ex;
+        let (q25_hdr, q50_hdr, q75_hdr) = if offline_est {
+            ("EST. QUICK-SELL", "OFFLINE EST.", "EST. PATIENT")
+        } else {
+            ("QUICK-SELL", "FAIR VALUE", "PATIENT")
+        };
         let q25_b = make_kpi(
-            "QUICK-SELL",
+            q25_hdr,
             &format_price_ex(q25, rate),
             &price_alt_or_fallback(q25, rate, "Q25"),
             "",
@@ -399,9 +439,13 @@ pub(crate) fn build_price_kpis(
         container.append(&q25_b);
 
         let fair_box = make_kpi(
-            "FAIR VALUE",
+            q50_hdr,
             &format!("~{}", format_price_ex(p.fair_ex, rate)),
-            &price_alt_or_fallback(p.fair_ex, rate, "Q50"),
+            &price_alt_or_fallback(
+                p.fair_ex,
+                rate,
+                if offline_est { "local model" } else { "Q50" },
+            ),
             "price-fair-val",
             false,
         );
@@ -412,7 +456,7 @@ pub(crate) fn build_price_kpis(
         container.append(&fair_box);
 
         let q75_b = make_kpi(
-            "PATIENT",
+            q75_hdr,
             &format_price_ex(q75, rate),
             &price_alt_or_fallback(q75, rate, "Q75"),
             "",
@@ -422,17 +466,35 @@ pub(crate) fn build_price_kpis(
         tips.attach(&q75_b, explain_price_kpi("PATIENT", p));
         container.append(&q75_b);
     } else {
-        let unit_lbl = if has_stack { "UNIT VALUE" } else { "FAIR VALUE" };
+        let (unit_lbl, tip_key, val_txt) = if has_stack {
+            ("UNIT VALUE", "UNIT VALUE", format_price_ex(p.fair_ex, rate))
+        } else if offline_est {
+            (
+                "OFFLINE EST.",
+                "FAIR VALUE",
+                format!("~{}", format_price_ex(p.fair_ex, rate)),
+            )
+        } else {
+            ("FAIR VALUE", "FAIR VALUE", format_price_ex(p.fair_ex, rate))
+        };
         let fair_box = make_kpi(
             unit_lbl,
-            &format_price_ex(p.fair_ex, rate),
-            &price_alt_or_fallback(p.fair_ex, rate, "market median"),
+            &val_txt,
+            &price_alt_or_fallback(
+                p.fair_ex,
+                rate,
+                if offline_est {
+                    "local model"
+                } else {
+                    "market median"
+                },
+            ),
             "price-fair-val",
             true,
         );
         fair_box.add_css_class("price-kpi-fair");
         kpi_with_orb(&fair_box, p.fair_ex, rate, scale);
-        tips.attach(&fair_box, explain_price_kpi(unit_lbl, p));
+        tips.attach(&fair_box, explain_price_kpi(tip_key, p));
         container.append(&fair_box);
 
         if let Some(stack) = p.stack_size
@@ -716,7 +778,7 @@ pub(crate) fn build_price_body(
         let raw_c = res.candidate_raw.clone();
         let ui_fetch = ui.clone();
         fetch_btn.connect_clicked(move |_| {
-            ui_fetch.request_price_item(raw_c.clone(), PriceQueryOptions::default(), false);
+            ui_fetch.request_price_item(raw_c.clone(), None, false);
         });
         btn_row.append(&fetch_btn);
 
@@ -932,6 +994,8 @@ pub(crate) fn build_price_body(
             let lg = Label::new(Some(&sub_txt));
             lg.add_css_class("subtitle");
             lg.set_xalign(0.0);
+            lg.set_wrap(true);
+            lg.set_max_width_chars(60);
             lbox.append(&lg);
         }
         if offline_est && let Some(t) = glossary_tooltip("offline_estimate") {
@@ -941,7 +1005,7 @@ pub(crate) fn build_price_body(
 
         let enabled_filters: Vec<&PriceFilterSpec> =
             p.active_filters.iter().filter(|f| f.enabled).collect();
-        if !enabled_filters.is_empty() {
+        if !compact && !enabled_filters.is_empty() {
             inner.append(&section_header_with_tip("QUERYING MOD FILTERS", tips));
             let flow = FlowBox::new();
             flow.add_css_class("filter-flow");
@@ -950,13 +1014,18 @@ pub(crate) fn build_price_body(
             flow.set_row_spacing(4);
             flow.set_column_spacing(4);
             flow.set_min_children_per_line(1);
-            flow.set_max_children_per_line(4);
+            flow.set_max_children_per_line(2);
             for f in enabled_filters {
                 let chip = Label::new(Some(&format_filter_pill_label(f)));
                 chip.add_css_class("filter-pill");
                 chip.add_css_class("filter-pill-on");
+                chip.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                chip.set_max_width_chars(32);
                 tips.attach(&chip, explain_price_filter_row(f, slot_hint));
                 flow.insert(&chip, -1);
+                if let Some(fc) = chip.parent() {
+                    fc.set_focusable(false);
+                }
             }
             inner.append(&flow);
         }
@@ -990,7 +1059,11 @@ pub(crate) fn build_price_body(
             inner.append(&row);
         }
 
-        body.append(&inner);
+        if compact {
+            body.append(&inner);
+        } else {
+            wrap_scroll_scaled(body, &inner, scroll_max_h);
+        }
         return false;
     }
 
@@ -1179,7 +1252,12 @@ pub(crate) fn build_price_body(
             .unwrap_or(1)
             .max(1);
         let hbox = GtkBox::new(Orientation::Vertical, 2);
-        for bucket in &p.histogram {
+        let fair_idx = if p.ok {
+            fair_histogram_bucket_index(&p.histogram, p.fair_ex)
+        } else {
+            None
+        };
+        for (i, bucket) in p.histogram.iter().enumerate() {
             let row = GtkBox::new(Orientation::Horizontal, 6);
             row.add_css_class("hist-row");
 
@@ -1194,8 +1272,7 @@ pub(crate) fn build_price_body(
             bar.set_hexpand(true);
             bar.set_valign(Align::Center);
             bar.set_show_text(false);
-            let is_fair =
-                p.ok && p.fair_ex > 0.0 && (bucket.min_ex..=bucket.max_ex).contains(&p.fair_ex);
+            let is_fair = fair_idx == Some(i);
             if is_fair {
                 bar.add_css_class("hist-bar-fair");
             }
@@ -1243,12 +1320,17 @@ pub(crate) fn build_price_body(
 
     let show_editor = !compact && (!draft_snap.filters.is_empty() || !res.price_only);
     let mut built_editable_entries = false;
+    let all_entries: Rc<RefCell<Vec<glib::WeakRef<Entry>>>> =
+        Rc::new(RefCell::new(Vec::with_capacity(draft_snap.filters.len())));
     if show_editor {
         let crit_hdr = GtkBox::new(Orientation::Horizontal, 6);
         let sh = section_header_with_tip("SEARCH CRITERIA", tips);
         sh.set_hexpand(true);
         crit_hdr.append(&sh);
 
+        type FilterRowList = Rc<RefCell<Vec<(usize, glib::WeakRef<GtkBox>)>>>;
+        let all_rows: FilterRowList =
+            Rc::new(RefCell::new(Vec::with_capacity(draft_snap.filters.len())));
         let total_filters = draft_snap.filters.len();
         let mut exp_btn_weak: Option<glib::WeakRef<Button>> = None;
         if total_filters > 2 {
@@ -1261,33 +1343,66 @@ pub(crate) fn build_price_body(
                 exp_btn.add_css_class("active");
             }
             exp_btn.set_valign(Align::Center);
-            tips.attach(
-                &exp_btn,
-                RichTooltip::new(
-                    "Expand / Collapse Modifier Filters",
-                    "control",
-                    if expanded {
-                        "Collapse back to the top 2 active search modifiers."
-                    } else {
-                        "Expand all item modifiers in full view so you can comfortably check, uncheck, and tune every ≥ min roll threshold."
-                    },
-                )
-                .keywords(&["roll_floor"]),
-            );
             {
                 let draft_c = Rc::clone(&draft_store);
                 let raw_c = res.candidate_raw.clone();
+                tips.attach_dynamic(&exp_btn, move || {
+                    let is_exp = draft_c
+                        .try_borrow()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref()
+                                .filter(|(stored_raw, _)| *stored_raw == raw_c)
+                                .map(|(_, d)| d.filters_expanded)
+                        })
+                        .unwrap_or(expanded);
+                    Some(
+                        RichTooltip::new(
+                            "Expand / Collapse Modifier Filters",
+                            "control",
+                            if is_exp {
+                                "Collapse back to the top 2 active search modifiers."
+                            } else {
+                                "Expand all item modifiers in full view so you can comfortably check, uncheck, and tune every ≥ min roll threshold."
+                            },
+                        )
+                        .keywords(&["roll_floor"]),
+                    )
+                });
+            }
+            {
+                let draft_c = Rc::clone(&draft_store);
+                let raw_c = res.candidate_raw.clone();
+                let rows_c = Rc::clone(&all_rows);
                 let ui_c = ui.clone();
-                exp_btn.connect_clicked(move |_| {
-                    {
+                exp_btn.connect_clicked(move |btn| {
+                    let toggle_state = {
                         let mut guard = draft_c.borrow_mut();
                         if let Some((stored_raw, d)) = guard.as_mut()
                             && *stored_raw == raw_c
                         {
                             d.filters_expanded = !d.filters_expanded;
+                            let vis = visible_filter_indices(&d.filters, d.filters_expanded);
+                            let active_cnt = d.filters.iter().filter(|f| f.enabled).count();
+                            Some((d.filters_expanded, active_cnt, d.filters.len(), vis))
+                        } else {
+                            None
                         }
+                    };
+                    if let Some((now_exp, active_cnt, total_cnt, vis)) = toggle_state {
+                        btn.set_label(&format_expand_filters_label(now_exp, active_cnt, total_cnt));
+                        if now_exp {
+                            btn.add_css_class("active");
+                        } else {
+                            btn.remove_css_class("active");
+                        }
+                        for (idx, w_row) in rows_c.borrow().iter() {
+                            if let Some(r) = w_row.upgrade() {
+                                r.set_visible(vis.contains(idx));
+                            }
+                        }
+                        ui_c.reset_hide_timer();
                     }
-                    ui_c.rerender_current();
                 });
             }
             exp_btn_weak = Some(exp_btn.downgrade());
@@ -1298,14 +1413,13 @@ pub(crate) fn build_price_body(
         let syncing_entries = Rc::new(Cell::new(false));
         let visible_indices =
             visible_filter_indices(&draft_snap.filters, draft_snap.filters_expanded);
-        let mut filter_entries: Vec<(usize, Entry)> = Vec::with_capacity(visible_indices.len());
-        if !visible_indices.is_empty() {
+        let mut filter_entries: Vec<(usize, Entry)> = Vec::with_capacity(draft_snap.filters.len());
+        if !draft_snap.filters.is_empty() {
             let filter_list = GtkBox::new(Orientation::Vertical, 2);
             filter_list.add_css_class("filter-scroll");
             filter_list.add_css_class("filter-list");
 
-            for &i in &visible_indices {
-                let spec = &draft_snap.filters[i];
+            for (i, spec) in draft_snap.filters.iter().enumerate() {
                 let row = GtkBox::new(Orientation::Horizontal, 5);
                 row.add_css_class("filter-row");
                 row.add_css_class(if spec.enabled {
@@ -1313,6 +1427,7 @@ pub(crate) fn build_price_body(
                 } else {
                     "filter-row-off"
                 });
+                row.set_visible(visible_indices.contains(&i));
 
                 let toggle_btn = Button::with_label(if spec.enabled { "✓" } else { "○" });
                 toggle_btn.add_css_class("filter-toggle");
@@ -1348,7 +1463,7 @@ pub(crate) fn build_price_body(
                         Some(explain_price_filter_row(&live_spec, slot_owned.as_deref()))
                     }
                 };
-                tips.attach_dynamic(&row, live_filter_tip);
+                tips.attach_dynamic(&mod_lbl, live_filter_tip);
 
                 row.append(&toggle_btn);
                 row.append(&mod_lbl);
@@ -1499,11 +1614,21 @@ pub(crate) fn build_price_body(
                     let raw_c = res.candidate_raw.clone();
                     let draft_c = Rc::clone(&draft_store);
                     let fallback_snap = draft_snap.clone();
+                    let entries_c = Rc::clone(&all_entries);
                     min_entry.connect_activate(move |_| {
-                        trigger_reprice(&ui_c, &raw_c, &draft_c, &fallback_snap, show_editor);
+                        trigger_reprice(
+                            &ui_c,
+                            &raw_c,
+                            &draft_c,
+                            &fallback_snap,
+                            &entries_c,
+                            show_editor,
+                        );
                     });
                 }
 
+                all_rows.borrow_mut().push((i, row.downgrade()));
+                all_entries.borrow_mut().push(min_entry.downgrade());
                 filter_list.append(&row);
                 filter_entries.push((i, min_entry));
                 built_editable_entries = true;
@@ -1701,8 +1826,16 @@ pub(crate) fn build_price_body(
         let raw_c = res.candidate_raw.clone();
         let draft_c = Rc::clone(&draft_store);
         let fallback_snap = draft_snap.clone();
+        let entries_c = Rc::clone(&all_entries);
         reprice_btn.connect_clicked(move |_| {
-            trigger_reprice(&ui_c, &raw_c, &draft_c, &fallback_snap, show_editor);
+            trigger_reprice(
+                &ui_c,
+                &raw_c,
+                &draft_c,
+                &fallback_snap,
+                &entries_c,
+                show_editor,
+            );
         });
     }
     act_row.append(&reprice_btn);
@@ -1777,4 +1910,54 @@ pub(crate) fn build_price_body(
         price_body_has_editable_entries(Some(p), res.price_only, compact, draft_snap.filters.len())
     );
     built_editable_entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fair_histogram_bucket_index;
+    use crate::types::PriceBucket;
+
+    #[test]
+    fn fair_histogram_bucket_index_tolerates_log_exp_outer_endpoint_drift() {
+        let drifted = 3.0_f64.ln().exp();
+        assert_ne!(drifted, 3.0_f64);
+
+        let buckets_lo = vec![
+            PriceBucket {
+                label: "3–10 Ex".into(),
+                min_ex: drifted,
+                max_ex: 10.0,
+                count: 2,
+                instant_count: 1,
+            },
+            PriceBucket {
+                label: "10–30 Ex".into(),
+                min_ex: 10.0,
+                max_ex: 30.0,
+                count: 4,
+                instant_count: 3,
+            },
+        ];
+        assert_eq!(fair_histogram_bucket_index(&buckets_lo, 3.0), Some(0));
+
+        let buckets_hi = vec![
+            PriceBucket {
+                label: "1–2 Ex".into(),
+                min_ex: 1.0,
+                max_ex: 2.0,
+                count: 2,
+                instant_count: 1,
+            },
+            PriceBucket {
+                label: "2–3 Ex".into(),
+                min_ex: 2.0,
+                max_ex: 3.0,
+                count: 3,
+                instant_count: 2,
+            },
+        ];
+        assert_eq!(fair_histogram_bucket_index(&buckets_hi, drifted), Some(1));
+        assert_eq!(fair_histogram_bucket_index(&buckets_hi, 0.99), None);
+        assert_eq!(fair_histogram_bucket_index(&buckets_hi, 3.01), None);
+    }
 }

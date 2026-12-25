@@ -265,16 +265,9 @@ pub fn solve_craft_policy(
         0.0
     };
 
-    // Run Exact Budget Survival DP whenever a goal exists AND either a positive budget cap,
-    // OwnedFree Step-0, free Unveil, or MaxBudgetSurvival mode applies (skipping wasted DP on
-    // infeasible zero-goal crafts!).
+    // Run Exact Budget Survival DP ONLY in MaxBudgetSurvival mode (saving CPU & RAM in MinEV/SSF!).
     let has_any_goal = graph.is_goal.iter().any(|&g| g);
-    let run_budget_dp = has_any_goal
-        && (abstract_ev_ex.is_finite() || config.mode == SolveMode::MaxBudgetSurvival)
-        && (budget_ex > 0.0
-            || isolate_step0
-            || config.mode == SolveMode::MaxBudgetSurvival
-            || item.has_unrevealed_desecrated());
+    let run_budget_dp = has_any_goal && config.mode == SolveMode::MaxBudgetSurvival;
     let (budget_start_curve, budget_dp_policy, budget_delta, budget_num_buckets) = if run_budget_dp {
         solve_budget_survival_graph(
             &graph,
@@ -282,7 +275,7 @@ pub fn solve_craft_policy(
             step0_costs.as_deref(),
             budget_ex,
             config.budget_buckets,
-            config.mode == SolveMode::MaxBudgetSurvival,
+            true,
         )
     } else {
         (Vec::new(), Vec::new(), 1.0, 0)
@@ -300,11 +293,19 @@ pub fn solve_craft_policy(
             .unwrap_or(0.0) as f64
     };
 
-    let feasible = abstract_ev_ex.is_finite()
-        || (config.mode == SolveMode::MaxBudgetSurvival && dp_budget_success_prob > 0.0);
+    let feasible = if config.mode == SolveMode::MaxBudgetSurvival {
+        reachable_states > 0 && (graph.is_goal[0] || dp_budget_success_prob > 0.0)
+    } else {
+        abstract_ev_ex.is_finite()
+    };
     let warning = if !feasible {
         if model.base_elem_lock == 2 {
             Some("Base tags permanently block one or more target spell elements (e.g. Withered Wand blocks Fire/Cold/Lightning/Physical spell mods).".to_string())
+        } else if config.mode == SolveMode::MaxBudgetSurvival && abstract_ev_ex.is_finite() {
+            Some(format!(
+                "Current budget ({:.0} Ex) is insufficient to reach all target modifiers.",
+                budget_ex
+            ))
         } else if ssf_mode {
             Some("No legal craft path exists with your current SSF currency stock.".to_string())
         } else {
@@ -511,7 +512,6 @@ pub fn extract_plan_report(
             }
 
             let cur_ev = policy.min_ev_values.get(cur_sid).copied().unwrap_or(f64::INFINITY);
-            let cur_hits = st.target_mask.count_ones();
 
             // Classify progress ("hit") vs setback ("miss") transitions.
             let mut hit_edges: Vec<(usize, f64)> = Vec::new();
@@ -519,7 +519,8 @@ pub fn extract_plan_report(
             for &(to, p) in &edges {
                 let ns = policy.graph.states[to];
                 let to_ev = policy.min_ev_values.get(to).copied().unwrap_or(f64::INFINITY);
-                let gained_target = ns.target_mask.count_ones() > cur_hits;
+                let preserved_targets = (ns.target_mask & st.target_mask) == st.target_mask;
+                let gained_target = preserved_targets && ns.target_mask != st.target_mask;
                 let fractured_target = !st.has_fractured()
                     && ns.frac_slot >= 1
                     && ns.frac_slot <= (policy.targets.len() as u8);
@@ -529,8 +530,7 @@ pub fn extract_plan_report(
                     || gained_target
                     || fractured_target
                     || staged_for_frac
-                    || (ns.rarity > st.rarity && ns.target_mask >= st.target_mask)
-                    || (to_ev + 0.5 < cur_ev && ns.target_mask >= st.target_mask);
+                    || (to_ev + 0.5 < cur_ev && preserved_targets);
                 if clean_progress {
                     hit_edges.push((to, p));
                 } else {
@@ -538,10 +538,13 @@ pub fn extract_plan_report(
                 }
             }
 
-            let hit_prob: f64 = if hit_edges.is_empty() {
-                edges.iter().map(|(_, p)| *p).sum::<f64>().clamp(0.0, 1.0)
-            } else {
+            let is_deterministic = edges.len() == 1;
+            let hit_prob: f64 = if !hit_edges.is_empty() {
                 hit_edges.iter().map(|(_, p)| *p).sum::<f64>().clamp(0.0, 1.0)
+            } else if is_deterministic {
+                edges[0].1.clamp(0.0, 1.0)
+            } else {
+                0.0
             };
 
             let step_prov = action_provenance(act, &policy.model);
@@ -659,12 +662,38 @@ pub fn extract_plan_report(
         .map(|m| m.mean_ex)
         .filter(|&v| v.is_finite() && v > 0.0)
         .unwrap_or(policy.abstract_ev_ex);
-    let craft_vs_buy_verdict = evaluate_craft_vs_buy(
-        ev_for_verdict,
-        policy.config.buy_now_market_ex,
-        policy.config.buy_now_q25_ex,
-        policy.config.buy_now_q75_ex,
-    );
+    let craft_vs_buy_verdict = if !policy.feasible {
+        if let Some(buy_ex) = policy
+            .config
+            .buy_now_market_ex
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            CraftVsBuyVerdict::BuyInstead {
+                expected_craft_ex: 0.0,
+                market_buy_ex: buy_ex,
+                extra_cost_ex: 0.0,
+                summary: format!(
+                    "Buy instead (~{:.0} Ex) — craft is not feasible with current base/constraints",
+                    buy_ex
+                ),
+            }
+        } else {
+            CraftVsBuyVerdict::UnpricedCheckTrade2 {
+                expected_craft_ex: 0.0,
+                reason: policy
+                    .warning
+                    .clone()
+                    .unwrap_or_else(|| "Craft is not feasible with current base or constraints.".to_string()),
+            }
+        }
+    } else {
+        evaluate_craft_vs_buy(
+            ev_for_verdict,
+            policy.config.buy_now_market_ex,
+            policy.config.buy_now_q25_ex,
+            policy.config.buy_now_q75_ex,
+        )
+    };
 
     CraftPlanReport {
         mode: policy.config.mode,
@@ -1031,7 +1060,19 @@ fn infer_used_currency(
                 _ => false,
             };
             if matches_shape {
-                return Some((primary_mat.clone(), *qty));
+                let mat_name = match &step1.action {
+                    CraftPlanAction::EssenceMagic { .. }
+                    | CraftPlanAction::PerfectEssence { .. } => step1
+                        .action_label
+                        .split(" + ")
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("Metadata/"))
+                        .unwrap_or(primary_mat.as_str())
+                        .to_string(),
+                    _ => primary_mat.clone(),
+                };
+                return Some((mat_name, *qty));
             }
         }
     }

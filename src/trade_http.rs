@@ -82,7 +82,7 @@ const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_COUNT: usize = 64;
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_BATCH_ITEMS: usize = 100;
-const ENGINE_LOCK_CHUNK_SIZE: usize = 8;
+const ENGINE_LOCK_CHUNK_SIZE: usize = 16;
 const REQUEST_DEADLINE_SECS: u64 = 10;
 const MAX_RANK_CLIENTS: usize = 64;
 
@@ -930,7 +930,9 @@ fn read_http_headers(
     deadline: Instant,
 ) -> Result<HttpHeaders, (u16, &'static str, &'static str)> {
     read_http_headers_from(reader, deadline, |r, d| {
-        let _ = r.get_mut().set_read_timeout(Some(d));
+        if r.buffer().is_empty() {
+            let _ = r.get_mut().set_read_timeout(Some(d));
+        }
     })
 }
 
@@ -1076,7 +1078,9 @@ fn read_http_body(
             let _ = r.get_mut().flush();
         },
         |r, d| {
-            let _ = r.get_mut().set_read_timeout(Some(d));
+            if r.buffer().is_empty() {
+                let _ = r.get_mut().set_read_timeout(Some(d));
+            }
         },
     )
 }
@@ -1162,14 +1166,19 @@ fn write_http_response_to<W: Write>(
              Access-Control-Allow-Headers: Content-Type\r\n\
              Access-Control-Allow-Private-Network: true\r\n"
         );
+        if status == 204 {
+            buf.extend_from_slice(b"Access-Control-Max-Age: 600\r\n");
+        }
     }
     buf.extend_from_slice(
         b"X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
-         Content-Security-Policy: frame-ancestors 'none'\r\n\
-         Cache-Control: no-store\r\n\
-         Connection: close\r\n\r\n",
+         Content-Security-Policy: frame-ancestors 'none'\r\n",
     );
+    if !(status == 204 && allowed_origin.is_some()) {
+        buf.extend_from_slice(b"Cache-Control: no-store\r\n");
+    }
+    buf.extend_from_slice(b"Connection: close\r\n\r\n");
     if include_body {
         buf.extend_from_slice(body);
     }
@@ -1194,10 +1203,47 @@ fn round2(v: f64) -> f64 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchBuildSnap {
+    loaded_path: Option<PathBuf>,
+    loaded_mtime: Option<SystemTime>,
+    preset_name: String,
+    weight_bits: (u64, u64, u64),
+    guide_source: Option<String>,
+    guide_stage: Option<usize>,
+}
+
+fn capture_batch_build_snap(eng: &PobEngine) -> BatchBuildSnap {
+    let weights = eng.active_profile_weights();
+    let guide_stage = eng
+        .current_guide_progress()
+        .map(|g| g.active_stage_index)
+        .or(eng.active_profile().guide_stage);
+    BatchBuildSnap {
+        loaded_path: eng.loaded_path.clone(),
+        loaded_mtime: eng.loaded_mtime,
+        preset_name: eng.active_profile().preset,
+        weight_bits: (
+            weights.dps.max(0.1).to_bits(),
+            weights.ehp.max(0.1).to_bits(),
+            weights.max_hit.max(0.1).to_bits(),
+        ),
+        guide_source: eng
+            .loaded_guide_source()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        guide_stage,
+    }
+}
+
 fn compute_build_rev(
     loaded_path: Option<&Path>,
     loaded_mtime: Option<SystemTime>,
     preset_name: &str,
+    weights: &ScoringWeights,
+    guide_source: Option<&str>,
+    guide_stage: Option<usize>,
 ) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut mix = |bytes: &[u8]| {
@@ -1219,6 +1265,12 @@ fn compute_build_rev(
     mix(&secs.to_le_bytes());
     mix(&nanos.to_le_bytes());
     mix(preset_name.trim().to_ascii_lowercase().as_bytes());
+    mix(&weights.dps.max(0.1).to_bits().to_le_bytes());
+    mix(&weights.ehp.max(0.1).to_bits().to_le_bytes());
+    mix(&weights.max_hit.max(0.1).to_bits().to_le_bytes());
+    mix(guide_source.map(str::trim).unwrap_or("").as_bytes());
+    let stage_encoded: u64 = guide_stage.map_or(u64::MAX, |s| s as u64);
+    mix(&stage_encoded.to_le_bytes());
     format!("{hash:016x}")
 }
 
@@ -1307,7 +1359,7 @@ fn handle_rank_batch(
     // Release engine lock between small chunks so in-game Ctrl+C hotkeys and /status never
     // starve behind a large batch. Capture weights, config, league, rates, and build_rev AFTER
     // `ensure_build_fresh()` on chunk 0 so chunk 0 is never scored with the old build's weights!
-    let mut batch_build_snap: Option<(Option<PathBuf>, Option<SystemTime>, String)> = None;
+    let mut batch_build_snap: Option<BatchBuildSnap> = None;
     let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
     struct CapturedBatchMeta {
         weights: ScoringWeights,
@@ -1335,15 +1387,19 @@ fn handle_rank_batch(
         let _ = eng.ensure_build_fresh();
         let league = resolve_active_league(&mut eng, Some(price_svc));
         let pending = eng.pending_remote_guide_source();
-        let preset_name = eng.active_profile().preset;
+        let weights = eng.active_profile_weights();
+        let snap = capture_batch_build_snap(&eng);
         let build_rev = compute_build_rev(
-            eng.loaded_path.as_deref(),
-            eng.loaded_mtime,
-            &preset_name,
+            snap.loaded_path.as_deref(),
+            snap.loaded_mtime,
+            &snap.preset_name,
+            &weights,
+            snap.guide_source.as_deref(),
+            snap.guide_stage,
         );
         let (fallback_char_class, fallback_char_level) = extract_char_meta_from_ping(&eng.ping());
         captured_meta = Some(CapturedBatchMeta {
-            weights: eng.active_profile_weights(),
+            weights,
             div_fallback: resolve_divine_exalt_rate(&eng.config),
             chaos_fallback: resolve_chaos_exalt_rate(&eng.config),
             league,
@@ -1378,10 +1434,9 @@ fn handle_rank_batch(
                     reload_config_and_notify_ui(&mut eng, Some(price_svc));
                     let _ = eng.ensure_build_fresh();
                 }
-                let pre_preset = eng.active_profile().preset;
+                let pre_snap = capture_batch_build_snap(&eng);
                 if let Some(ref expected) = batch_build_snap
-                    && (&eng.loaded_path, &eng.loaded_mtime, &pre_preset)
-                        != (&expected.0, &expected.1, &expected.2)
+                    && *expected != pre_snap
                 {
                     return RankResponse::Cancelled {
                         ok: false,
@@ -1392,15 +1447,10 @@ fn handle_rank_batch(
                 let comps = eng.compare_batch_items(chunk, normalize_q20, || {
                     !is_rank_gen_current(&client_key, my_gen)
                 });
-                let post_preset = eng.active_profile().preset;
-                let cur_snap = (
-                    eng.loaded_path.clone(),
-                    eng.loaded_mtime,
-                    post_preset.clone(),
-                );
+                let cur_snap = capture_batch_build_snap(&eng);
                 let changed = match &batch_build_snap {
                     None => {
-                        batch_build_snap = Some(cur_snap);
+                        batch_build_snap = Some(cur_snap.clone());
                         false
                     }
                     Some(expected) => {
@@ -1418,10 +1468,14 @@ fn handle_rank_batch(
                         resolve_active_league(&mut eng, Some(price_svc))
                     };
                     let pending_g = eng.pending_remote_guide_source();
+                    let weights = eng.active_profile_weights();
                     let build_rev = compute_build_rev(
-                        eng.loaded_path.as_deref(),
-                        eng.loaded_mtime,
-                        &post_preset,
+                        cur_snap.loaded_path.as_deref(),
+                        cur_snap.loaded_mtime,
+                        &cur_snap.preset_name,
+                        &weights,
+                        cur_snap.guide_source.as_deref(),
+                        cur_snap.guide_stage,
                     );
                     let (fallback_char_class, fallback_char_level) =
                         if comps.iter().any(|c| c.ok) {
@@ -1430,7 +1484,7 @@ fn handle_rank_batch(
                             extract_char_meta_from_ping(&eng.ping())
                         };
                     captured_meta = Some(CapturedBatchMeta {
-                        weights: eng.active_profile_weights(),
+                        weights,
                         div_fallback: resolve_divine_exalt_rate(&eng.config),
                         chaos_fallback: resolve_chaos_exalt_rate(&eng.config),
                         league,
@@ -1516,6 +1570,19 @@ fn handle_rank_batch(
         .zip(comparisons)
     {
         latch_build_meta_from_comparison(&mut build_name, &mut char_class, &mut char_level, &cmp);
+
+        if cmp.ok && cmp.slots.is_empty()
+            && let Some(ref ws) = cmp.waystone
+        {
+            ranked.push(score_waystone_trade_item(
+                item,
+                &cmp,
+                ws,
+                &weights_snap,
+                &rank_ctx,
+            ));
+            continue;
+        }
 
         if !cmp.ok || cmp.slots.is_empty() {
             let (age_hours, freshness_str) =
@@ -2112,6 +2179,166 @@ fn detect_sustain_mods(raw_text: &str) -> (bool, bool, bool) {
         }
     }
     (mana_on_kill, mana_leech, life_sustain)
+}
+
+fn score_waystone_trade_item(
+    item: TradeItemInput,
+    cmp: &ComparisonResult,
+    ws: &crate::types::WaystoneReport,
+    weights_snap: &ScoreWeightsSnap,
+    ctx: &RankContext<'_>,
+) -> RankedTradeItem {
+    let (age_hours, freshness_str) = parse_age_hours_static(&item.age_text, &item.online_status);
+    let freshness = freshness_str.to_string();
+    let fresh_bonus = freshness_bonus(freshness_str);
+    let (price_exalt, price_raw_divines) =
+        parse_price_exalt_with_rates(&item.price_text, ctx.div_rate, ctx.chaos_rate);
+
+    let mut blockers: Vec<String> = Vec::new();
+    let mut warn_count = 0usize;
+    for m in &ws.mods {
+        if m.severity == "brick" {
+            let entry = if !m.reason.is_empty() {
+                format!("{} ({})", m.text, m.reason)
+            } else {
+                m.text.clone()
+            };
+            blockers.push(entry);
+        } else if m.severity == "warn" {
+            warn_count += 1;
+            if blockers.len() < 4 {
+                blockers.push(m.text.clone());
+            }
+        }
+    }
+
+    let mut highlights: Vec<String> = Vec::with_capacity(4);
+    if ws.tier > 0 {
+        highlights.push(format!("T{} (Area Lv {})", ws.tier, ws.area_level));
+    }
+    if ws.item_rarity_pct > 0 {
+        highlights.push(format!("+{}% IIR", ws.item_rarity_pct));
+    }
+    if ws.pack_size_pct > 0 {
+        highlights.push(format!("+{}% Pack", ws.pack_size_pct));
+    }
+    if ws.waystone_drop_pct > 0 {
+        highlights.push(format!("+{}% Waystones", ws.waystone_drop_pct));
+    }
+    if highlights.is_empty() && !ws.summary.is_empty() {
+        highlights.push(ws.summary.clone());
+    }
+
+    let unusable = ws.decision == "unusable";
+    let blocker_penalty = if unusable {
+        (blockers.len().max(1) as f64) * 10.0
+    } else {
+        (warn_count as f64) * 6.0
+    };
+    let juice_score = (ws.item_rarity_pct as f64) * 0.20
+        + (ws.pack_size_pct as f64) * 0.55
+        + (ws.waystone_drop_pct as f64) * 0.08
+        + (ws.tier.max(0) as f64) * 1.2
+        + if ws.decision == "good" { 15.0 } else { 0.0 }
+        - blocker_penalty;
+    let score = if unusable {
+        -1000.0
+    } else {
+        round1(juice_score)
+    };
+    let value_score = if unusable {
+        -1000.0
+    } else if let Some(px) = price_exalt.filter(|p| p.is_finite() && *p > 0.0) {
+        let denom = px.max(0.5);
+        if score > 0.0 {
+            round2(score / denom.powf(0.65))
+        } else {
+            score
+        }
+    } else {
+        -1000.0
+    };
+
+    let slot = if ws.tier > 0 {
+        format!("Waystone T{}", ws.tier)
+    } else {
+        "Waystone".to_string()
+    };
+    let display_name = if !item.name.is_empty() {
+        item.name
+    } else if !ws.name.is_empty() {
+        ws.name.clone()
+    } else {
+        cmp.item_meta.item_name.clone()
+    };
+    let display_base = if !item.base.is_empty() {
+        item.base
+    } else {
+        cmp.item_meta.base_name.clone()
+    };
+
+    RankedTradeItem {
+        id: item.id,
+        rank: 0,
+        tier: String::new(),
+        score,
+        value_score,
+        name: display_name,
+        base: display_base,
+        rarity: cmp.item_meta.rarity.clone(),
+        slot,
+        price_text: item.price_text,
+        price_exalt,
+        seller: item.seller,
+        age_text: item.age_text,
+        age_hours,
+        freshness: freshness.clone(),
+        online_status: item.online_status,
+        decision: ws.decision.clone(),
+        verdict: ws.verdict.clone(),
+        focus_label: "Waystone".to_string(),
+        dps_old: 0.0,
+        dps_new: 0.0,
+        dps_pct: 0.0,
+        ehp_pct: 0.0,
+        ehp_inf: false,
+        max_hit_pct: 0.0,
+        life_diff: 0.0,
+        armour_item: 0.0,
+        res_summary: ws.summary.clone(),
+        guide_pct: None,
+        highlights,
+        blockers,
+        breakage: None,
+        skills: Vec::new(),
+        base_score_parts: BaseScoreParts {
+            ehp_pct: 0.0,
+            ehp_inf: false,
+            max_hit_pct: 0.0,
+            res_bonus: 0.0,
+            qol_bonus: round2(juice_score),
+            guide_bonus: 0.0,
+            fresh_bonus: round2(fresh_bonus),
+            blocker_penalty: round2(blocker_penalty),
+            price_exalt,
+            price_raw_divines,
+            weights: weights_snap.clone(),
+            unusable,
+            hard_equip_blocked: unusable,
+            freshness,
+            age_hours,
+            main_label: "Waystone".to_string(),
+            main_dps_old: 0.0,
+            main_dps_new: 0.0,
+            main_dps_pct: 0.0,
+            combo_dps_old: 0.0,
+            combo_dps_new: 0.0,
+            combo_dps_pct: 0.0,
+        },
+        slot_options: Vec::new(),
+        ok: true,
+        error: None,
+    }
 }
 
 fn score_trade_item(
@@ -3712,7 +3939,8 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: 127.0.0.1:47621\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n\r\n";
         assert!(is_sec_fetch_allowed(&parse(xsite_nav).unwrap()));
 
-        // 204 omits Content-Length and emits security headers
+        // 204 omits Content-Length, sets Access-Control-Max-Age: 600, omits Cache-Control: no-store
+        // so browsers cache CORS preflight, and keeps all other security headers.
         let mut resp_204 = Vec::new();
         write_http_response_to(
             &mut resp_204,
@@ -3724,6 +3952,8 @@ mod tests {
         );
         let s204 = String::from_utf8(resp_204).unwrap();
         assert!(!s204.contains("Content-Length:"));
+        assert!(s204.contains("Access-Control-Max-Age: 600"));
+        assert!(!s204.contains("Cache-Control: no-store"));
         assert!(s204.contains("X-Content-Type-Options: nosniff"));
         assert!(s204.contains("X-Frame-Options: DENY"));
         assert!(s204.contains("Content-Security-Policy: frame-ancestors 'none'"));
@@ -4150,18 +4380,113 @@ mod tests {
         assert_eq!(char_class, "Titan");
         assert_eq!(char_level, 92);
 
-        // Deterministic build_rev changes whenever path, mtime, or preset changes.
+        // Deterministic build_rev changes whenever path, mtime, preset, weights, or guide changes.
         let p1 = PathBuf::from("/tmp/build_a.xml");
         let p2 = PathBuf::from("/tmp/build_b.xml");
         let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let t2 = UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+        let w_bal = ScoringWeights::for_preset("balanced");
+        let mut w_custom = w_bal.clone();
+        w_custom.dps = 2.5;
 
-        let rev_a = compute_build_rev(Some(&p1), Some(t1), "balanced");
+        let rev_a = compute_build_rev(
+            Some(&p1),
+            Some(t1),
+            "balanced",
+            &w_bal,
+            Some("https://pobb.in/abc"),
+            Some(1),
+        );
         assert_eq!(rev_a.len(), 16);
-        assert_eq!(rev_a, compute_build_rev(Some(&p1), Some(t1), "Balanced"));
-        assert_ne!(rev_a, compute_build_rev(Some(&p2), Some(t1), "balanced"));
-        assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t2), "balanced"));
-        assert_ne!(rev_a, compute_build_rev(Some(&p1), Some(t1), "dps"));
+        assert_eq!(
+            rev_a,
+            compute_build_rev(
+                Some(&p1),
+                Some(t1),
+                "Balanced",
+                &w_bal,
+                Some("https://pobb.in/abc"),
+                Some(1),
+            )
+        );
+        assert_ne!(
+            rev_a,
+            compute_build_rev(Some(&p2), Some(t1), "balanced", &w_bal, Some("https://pobb.in/abc"), Some(1))
+        );
+        assert_ne!(
+            rev_a,
+            compute_build_rev(Some(&p1), Some(t2), "balanced", &w_bal, Some("https://pobb.in/abc"), Some(1))
+        );
+        assert_ne!(
+            rev_a,
+            compute_build_rev(Some(&p1), Some(t1), "dps", &w_bal, Some("https://pobb.in/abc"), Some(1))
+        );
+        assert_ne!(
+            rev_a,
+            compute_build_rev(Some(&p1), Some(t1), "balanced", &w_custom, Some("https://pobb.in/abc"), Some(1))
+        );
+        assert_ne!(
+            rev_a,
+            compute_build_rev(Some(&p1), Some(t1), "balanced", &w_bal, Some("https://pobb.in/other"), Some(1))
+        );
+        assert_ne!(
+            rev_a,
+            compute_build_rev(Some(&p1), Some(t1), "balanced", &w_bal, Some("https://pobb.in/abc"), Some(2))
+        );
+
+        // Waystones in Trade Ranker score cleanly instead of returning PARSE ERROR
+        let ws_cmp = ComparisonResult {
+            ok: true,
+            item_meta: crate::types::ItemMeta {
+                item_name: "Waystone (Tier 15)".into(),
+                base_name: "Waystone (Tier 15)".into(),
+                rarity: "RARE".into(),
+                ..Default::default()
+            },
+            waystone: Some(crate::types::WaystoneReport {
+                name: "Waystone (Tier 15)".into(),
+                tier: 15,
+                area_level: 79,
+                item_rarity_pct: 80,
+                pack_size_pct: 32,
+                waystone_drop_pct: 240,
+                decision: "good".into(),
+                verdict: "SAFE TO RUN".into(),
+                summary: "Safe T15 juice".into(),
+                mods: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let ws_item = TradeItemInput {
+            id: "ws1".into(),
+            name: "Waystone (Tier 15)".into(),
+            base: "Waystone (Tier 15)".into(),
+            price_text: "5 exalted".into(),
+            seller: "Exile".into(),
+            age_text: "5 minutes ago".into(),
+            online_status: "online".into(),
+            raw_text: String::new(),
+        };
+        let w_snap = ScoreWeightsSnap { dps: 1.2, ehp: 0.95, max_hit: 0.65 };
+        let rctx = RankContext {
+            focus_skill: None,
+            sort_by: "overall",
+            weights: &w_bal,
+            div_rate: 100.0,
+            chaos_rate: 3.0,
+        };
+        let ws_ranked = score_waystone_trade_item(
+            ws_item,
+            &ws_cmp,
+            ws_cmp.waystone.as_ref().unwrap(),
+            &w_snap,
+            &rctx,
+        );
+        assert!(ws_ranked.ok);
+        assert_eq!(ws_ranked.decision, "good");
+        assert_eq!(ws_ranked.verdict, "SAFE TO RUN");
+        assert_eq!(ws_ranked.slot, "Waystone T15");
+        assert!(ws_ranked.score > 0.0);
     }
 
     #[test]

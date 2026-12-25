@@ -19,7 +19,9 @@ use crate::item_text::{
     clean_mod_multiline, collapse_ws, first_signed_num, normalize_mod_skeleton, parse_range_avg,
     strip_bracket_markup as strip_poe2_brackets,
 };
+use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -200,6 +202,18 @@ const JEWEL_CLUSTER_KWDS: [&[&str]; 10] = [
     ],
 ];
 
+/// Controls which boosters of the `POE2M3` ensemble are evaluated:
+/// - `Full`: all 8 boosters (6 point-estimate + Q25/Q75 Split-CQR quantile boosters).
+/// - `PointOnly`: boosters 0..6 only (exact `q50_ln` and `nat_q50_ln`, skipping Q25/Q75 boosters 6 & 7).
+/// - `NatOnly`: booster 4 (`LightGBM Natural-Debiased L1`) only, saving ~85% compute on Trade2 comps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum V3EvalMode {
+    Full,
+    PointOnly,
+    NatOnly,
+}
+
 /// Compact `Copy` prediction produced by the v3 `POE2M3` model in natural log-Exalt space
 /// at `ref_divine_ex` (shifted cleanly by `(live_div / ref_divine_ex).ln()` at pricing time).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -314,6 +328,7 @@ fn read_f32(b: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
+#[cfg(any(debug_assertions, test))]
 fn ieee_crc32(data: &[u8]) -> u32 {
     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
     let tbl = TABLE.get_or_init(|| {
@@ -345,12 +360,41 @@ fn ieee_crc32(data: &[u8]) -> u32 {
 
 #[inline]
 pub fn fnv1a_32_salted(s: &str, seed: u32) -> u32 {
+    fnv1a_32_parts(&[s.as_bytes()], seed)
+}
+
+#[inline]
+fn fnv1a_32_parts(parts: &[&[u8]], seed: u32) -> u32 {
     let mut h: u32 = 0x811c_9dc5 ^ seed;
-    for &b in s.as_bytes() {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
+    for &part in parts {
+        for &b in part {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
     }
     h
+}
+
+/// Formats a small signed integer into a stack byte buffer without heap allocation.
+#[inline]
+fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &[u8] {
+    if v == 0 {
+        buf[23] = b'0';
+        return &buf[23..];
+    }
+    let neg = v < 0;
+    let mut n = v.unsigned_abs();
+    let mut idx = buf.len();
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if neg {
+        idx -= 1;
+        buf[idx] = b'-';
+    }
+    &buf[idx..]
 }
 
 pub fn model_v3() -> Option<&'static Poe2M3Model> {
@@ -394,9 +438,12 @@ impl Poe2M3Model {
         {
             return None;
         }
+        #[cfg(any(debug_assertions, test))]
         if ieee_crc32(&blob[40..]) != expected_crc {
             return None;
         }
+        #[cfg(not(any(debug_assertions, test)))]
+        let _ = expected_crc;
 
         // --- SEC_STATIC ---
         let mut off = sec_static_off;
@@ -696,11 +743,7 @@ impl Poe2M3Model {
 
     #[inline]
     fn lookup_mod_meta(&self, slot_g: &str, skel: &str) -> Option<(u8, u8, f32)> {
-        let mut buf = String::with_capacity(slot_g.len() + 2 + skel.len());
-        buf.push_str(slot_g);
-        buf.push_str("::");
-        buf.push_str(skel);
-        let h = fnv1a_32_salted(&buf, self.hash_seed);
+        let h = fnv1a_32_parts(&[slot_g.as_bytes(), b"::", skel.as_bytes()], self.hash_seed);
         let off = self.bsearch_entry(self.mod_meta_off, self.mod_meta_count, 12, h)?;
         Some((
             self.blob[off + 4],
@@ -711,19 +754,14 @@ impl Poe2M3Model {
 
     #[inline]
     fn lookup_roll_q(&self, cat: &str, skel: &str) -> Option<[f32; 6]> {
-        let mut buf = String::with_capacity(cat.len() + skel.len() + 8);
-        buf.push_str("cm::");
-        buf.push_str(cat);
-        buf.push_str("::");
-        buf.push_str(skel);
-        let h_cm = fnv1a_32_salted(&buf, self.hash_seed);
+        let h_cm = fnv1a_32_parts(
+            &[b"cm::", cat.as_bytes(), b"::", skel.as_bytes()],
+            self.hash_seed,
+        );
         let off = if let Some(o) = self.bsearch_entry(self.roll_q_off, self.roll_q_count, 28, h_cm) {
             o
         } else {
-            buf.clear();
-            buf.push_str("gm::");
-            buf.push_str(skel);
-            let h_gm = fnv1a_32_salted(&buf, self.hash_seed);
+            let h_gm = fnv1a_32_parts(&[b"gm::", skel.as_bytes()], self.hash_seed);
             self.bsearch_entry(self.roll_q_off, self.roll_q_count, 28, h_gm)?
         };
         let b = self.blob;
@@ -1009,6 +1047,7 @@ impl Poe2M3Model {
         roll_dense: &[f32; N_ROLL_V3],
         tokens: &[(u32, f32)],
         te_hashes: &[Option<u32>; 7],
+        mode: V3EvalMode,
     ) -> V3Prediction {
         // 1. Sparse FNV-1a Linear accumulation (exact mirror of SparseLinearV3Prod::transform)
         let mut acc: HashMap<u32, (u8, f64, f32, f32, f32, f32)> =
@@ -1182,26 +1221,57 @@ impl Poe2M3Model {
         x[N_STATIC_V3 + N_ROLL_V3..N_STATIC_V3 + N_ROLL_V3 + N_LIN_V3].copy_from_slice(&lin_vec);
         x[N_STATIC_V3 + N_ROLL_V3 + N_LIN_V3..].copy_from_slice(&te_vec);
 
-        let mut ps = [0.0f64; 6];
-        for (i, slot) in ps.iter_mut().enumerate() {
-            *slot = self.eval_booster(i, &x);
-        }
-        let mut q50 = self.blend_bias as f64;
-        for i in 0..6 {
-            q50 += (self.blend_w[i] as f64) * ps[i];
-        }
-        let q25_r = self.eval_booster(6, &x).min(q50 - 0.12);
-        let q75_r = self.eval_booster(7, &x).max(q50 + 0.12);
-        let q25 = (q25_r - self.cqr_50 as f64).min(q50 - 0.08);
-        let q75 = (q75_r + self.cqr_50 as f64).max(q50 + 0.08);
-        let q10 = (q25_r - self.cqr_80 as f64).min(q25);
-        let q90 = (q75_r + self.cqr_80 as f64).max(q75);
-
         let cid = dense_static[0].round() as i32;
         let sigma = if (0..N_CATS as i32).contains(&cid) {
             self.cat_sigma[cid as usize] as f64
         } else {
             self.cat_sigma[N_CATS] as f64
+        };
+
+        let (q50, q25, q75, q10, q90, nat_q50) = match mode {
+            V3EvalMode::NatOnly => {
+                let nat = self.eval_booster(4, &x);
+                let half50 = (0.6745 * sigma).max(0.08);
+                let half80 = (1.2816 * sigma).max(half50);
+                (nat, nat - half50, nat + half50, nat - half80, nat + half80, nat)
+            }
+            V3EvalMode::PointOnly => {
+                let mut ps = [0.0f64; 6];
+                for (i, slot) in ps.iter_mut().enumerate() {
+                    *slot = self.eval_booster(i, &x);
+                }
+                let mut q50 = self.blend_bias as f64;
+                for i in 0..6 {
+                    q50 += (self.blend_w[i] as f64) * ps[i];
+                }
+                let half50 = (0.6745 * sigma).max(0.08);
+                let half80 = (1.2816 * sigma).max(half50);
+                (
+                    q50,
+                    q50 - half50,
+                    q50 + half50,
+                    q50 - half80,
+                    q50 + half80,
+                    ps[4],
+                )
+            }
+            V3EvalMode::Full => {
+                let mut ps = [0.0f64; 6];
+                for (i, slot) in ps.iter_mut().enumerate() {
+                    *slot = self.eval_booster(i, &x);
+                }
+                let mut q50 = self.blend_bias as f64;
+                for i in 0..6 {
+                    q50 += (self.blend_w[i] as f64) * ps[i];
+                }
+                let q25_r = self.eval_booster(6, &x).min(q50 - 0.12);
+                let q75_r = self.eval_booster(7, &x).max(q50 + 0.12);
+                let q25 = (q25_r - self.cqr_50 as f64).min(q50 - 0.08);
+                let q75 = (q75_r + self.cqr_50 as f64).max(q50 + 0.08);
+                let q10 = (q25_r - self.cqr_80 as f64).min(q25);
+                let q90 = (q75_r + self.cqr_80 as f64).max(q75);
+                (q50, q25, q75, q10, q90, ps[4])
+            }
         };
 
         V3Prediction {
@@ -1211,7 +1281,7 @@ impl Poe2M3Model {
             q75_ln: q75,
             q10_ln: q10,
             q90_ln: q90,
-            nat_q50_ln: ps[4],
+            nat_q50_ln: nat_q50,
             cat_sigma: sigma,
             lin_h_total: h_tot,
         }
@@ -1439,6 +1509,10 @@ pub(crate) struct V3RawExtract {
 }
 
 pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
+    evaluate_v3_raw_mode(raw, V3EvalMode::Full)
+}
+
+pub(crate) fn evaluate_v3_raw_mode(raw: &V3RawExtract, mode: V3EvalMode) -> Option<V3Prediction> {
     if raw.is_unique {
         return None;
     }
@@ -2487,29 +2561,46 @@ pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
     let sk = raw.sockets.clamp(0, 4);
 
     let mut tokens: Vec<(u32, f32)> = Vec::with_capacity(96);
-    let mut push_tok = |s: &str, v: f32| {
-        tokens.push((fnv1a_32_salted(s, seed), v));
+    let mut push_tok = |parts: &[&[u8]], v: f32| {
+        tokens.push((fnv1a_32_parts(parts, seed), v));
     };
 
+    let mut b_rar = [0u8; 24];
+    let mut b_ib = [0u8; 24];
+    let mut b_st = [0u8; 24];
+    let mut b_oa = [0u8; 24];
+    let mut b_sk = [0u8; 24];
+    let mut b_jr = [0u8; 24];
+    let rar_b = fmt_i64_stack(rarity_code as i64, &mut b_rar);
+    let ib_b = fmt_i64_stack(ib as i64, &mut b_ib);
+    let st_b = fmt_i64_stack(state_code as i64, &mut b_st);
+    let oa_b = fmt_i64_stack(oa as i64, &mut b_oa);
+    let sk_b = fmt_i64_stack(sk, &mut b_sk);
+    let cat_b = cat.as_bytes();
+    let base_b = base_low.as_bytes();
+
     if !base_low.is_empty() {
-        push_tok(&format!("base::{base_low}"), 1.0);
-        push_tok(&format!("cb::{cat}::{base_low}"), 1.0);
+        push_tok(&[b"base::", base_b], 1.0);
+        push_tok(&[b"cb::", cat_b, b"::", base_b], 1.0);
     }
-    push_tok(&format!("cat::{cat}"), 1.0);
-    push_tok(&format!("cri::{cat}::{rarity_code}::{ib}"), 1.0);
-    push_tok(&format!("cs::{cat}::{state_code}"), 1.0);
-    push_tok(&format!("co::{cat}::{rarity_code}::{oa}"), 1.0);
-    push_tok(&format!("csock::{cat}::{sk}"), 1.0);
+    push_tok(&[b"cat::", cat_b], 1.0);
+    push_tok(&[b"cri::", cat_b, b"::", rar_b, b"::", ib_b], 1.0);
+    push_tok(&[b"cs::", cat_b, b"::", st_b], 1.0);
+    push_tok(&[b"co::", cat_b, b"::", rar_b, b"::", oa_b], 1.0);
+    push_tok(&[b"csock::", cat_b, b"::", sk_b], 1.0);
     if !raw.catalyst_type.is_empty() {
-        push_tok(&format!("catq::{}", raw.catalyst_type), 1.0);
-        push_tok(&format!("catqc::{cat}::{}", raw.catalyst_type), 1.0);
+        let ct_b = raw.catalyst_type.as_bytes();
+        push_tok(&[b"catq::", ct_b], 1.0);
+        push_tok(&[b"catqc::", cat_b, b"::", ct_b], 1.0);
     }
     if raw.jewel_radius > 0.0 {
-        push_tok(&format!("jrad::{}", raw.jewel_radius as i32), 1.0);
+        let jr_b = fmt_i64_stack(raw.jewel_radius as i32 as i64, &mut b_jr);
+        push_tok(&[b"jrad::", jr_b], 1.0);
     }
     for gs in &granted_skill_names {
-        push_tok(&format!("gs::{gs}"), 1.0);
-        push_tok(&format!("cgs::{cat}::{gs}"), 1.0);
+        let gs_b = gs.as_bytes();
+        push_tok(&[b"gs::", gs_b], 1.0);
+        push_tok(&[b"cgs::", cat_b, b"::", gs_b], 1.0);
     }
 
     let mut exp_pcts: Vec<f64> = Vec::with_capacity(8);
@@ -2526,7 +2617,8 @@ pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
     let mut n_down = 0usize;
     let mut pair_skels: BTreeSet<&str> = BTreeSet::new();
 
-    const G_NAMES: [&str; 6] = ["exp", "frac", "desec", "imp", "ench", "rune"];
+    const G_NAMES: [&[u8]; 6] = [b"exp", b"frac", b"desec", b"imp", b"ench", b"rune"];
+    const TBIN_TAGS: [&[u8]; 4] = [b"::b0", b"::b1", b"::b2", b"::b3"];
     for m in &parsed_mods {
         let (mut pct, z) = model.roll_pct_and_z(cat, &m.skel, m.num_v);
         if m.downside {
@@ -2543,23 +2635,24 @@ pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
             0
         };
 
+        let skel_b = m.skel.as_bytes();
         if m.gid != 0 {
             let gname = G_NAMES[m.gid];
-            push_tok(&format!("sp::{gname}::{}", m.skel), 1.0);
+            push_tok(&[b"sp::", gname, b"::", skel_b], 1.0);
             if (m.gid == 1 || m.gid == 2) && tbin >= 2 {
-                push_tok(&format!("sp::{gname}::hi::{}", m.skel), 1.0);
+                push_tok(&[b"sp::", gname, b"::hi::", skel_b], 1.0);
             }
         }
-        push_tok(&format!("mp::{}", m.skel), 1.0);
-        push_tok(&format!("mt::{}::b{tbin}", m.skel), 1.0);
+        push_tok(&[b"mp::", skel_b], 1.0);
+        push_tok(&[b"mt::", skel_b, TBIN_TAGS[tbin as usize]], 1.0);
         if m.num_v > 0.0 {
-            push_tok(&format!("mv::{}", m.skel), pct as f32);
+            push_tok(&[b"mv::", skel_b], pct as f32);
         }
-        push_tok(&format!("cm::{cat}::{}", m.skel), 1.0);
+        push_tok(&[b"cm::", cat_b, b"::", skel_b], 1.0);
         if tbin == 3 {
-            push_tok(&format!("ct::{cat}::t1::{}", m.skel), 1.0);
+            push_tok(&[b"ct::", cat_b, b"::t1::", skel_b], 1.0);
         } else if tbin == 0 {
-            push_tok(&format!("ct::{cat}::lo::{}", m.skel), 1.0);
+            push_tok(&[b"ct::", cat_b, b"::lo::", skel_b], 1.0);
         }
 
         if matches!(m.gid, 0 | 1 | 2 | 4 | 5)
@@ -2602,10 +2695,11 @@ pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
     let uniq_ps: Vec<&str> = pair_skels.into_iter().take(12).collect();
     if uniq_ps.len() >= 2 {
         for a_i in 0..uniq_ps.len() {
-            let sa = uniq_ps[a_i];
+            let sa_b = uniq_ps[a_i].as_bytes();
             for &sb in &uniq_ps[a_i + 1..] {
-                push_tok(&format!("pr::{sa}|{sb}"), 1.0);
-                push_tok(&format!("cp::{cat}::{sa}|{sb}"), 1.0);
+                let sb_b = sb.as_bytes();
+                push_tok(&[b"pr::", sa_b, b"|", sb_b], 1.0);
+                push_tok(&[b"cp::", cat_b, b"::", sa_b, b"|", sb_b], 1.0);
             }
         }
     }
@@ -2671,7 +2765,10 @@ pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
 
-    push_tok(&format!("ct1::{cat}::{rarity_code}::{}", n_t1.min(4)), 1.0);
+    let mut b_t1 = [0u8; 24];
+    let mut b_t1b = [0u8; 24];
+    let t1_b = fmt_i64_stack(n_t1.min(4) as i64, &mut b_t1);
+    push_tok(&[b"ct1::", cat_b, b"::", rar_b, b"::", t1_b], 1.0);
     let cluster_coh = dense_static[204] as f64;
     let roll_dense: [f32; N_ROLL_V3] = [
         n_t1 as f32,
@@ -2708,26 +2805,35 @@ pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
         (((n_t1 + n_t2) as f64) * cluster_coh) as f32,
     ];
 
-    let t1b = n_t1.min(3);
+    let t1b_b = fmt_i64_stack(n_t1.min(3) as i64, &mut b_t1b);
     let te_hashes: [Option<u32>; 7] = [
-        Some(fnv1a_32_salted(&format!("te_cat::{cat}"), seed)),
+        Some(fnv1a_32_parts(&[b"te_cat::", cat_b], seed)),
         if base_low.is_empty() {
             None
         } else {
-            Some(fnv1a_32_salted(&format!("te_base::{base_low}"), seed))
+            Some(fnv1a_32_parts(&[b"te_base::", base_b], seed))
         },
-        Some(fnv1a_32_salted(&format!("te_cri::{cat}::{rarity_code}::{ib}"), seed)),
-        Some(fnv1a_32_salted(&format!("te_cs::{cat}::{state_code}"), seed)),
-        Some(fnv1a_32_salted(&format!("te_co::{cat}::{rarity_code}::{oa}"), seed)),
-        Some(fnv1a_32_salted(&format!("te_ct1::{cat}::{rarity_code}::{t1b}"), seed)),
+        Some(fnv1a_32_parts(
+            &[b"te_cri::", cat_b, b"::", rar_b, b"::", ib_b],
+            seed,
+        )),
+        Some(fnv1a_32_parts(&[b"te_cs::", cat_b, b"::", st_b], seed)),
+        Some(fnv1a_32_parts(
+            &[b"te_co::", cat_b, b"::", rar_b, b"::", oa_b],
+            seed,
+        )),
+        Some(fnv1a_32_parts(
+            &[b"te_ct1::", cat_b, b"::", rar_b, b"::", t1b_b],
+            seed,
+        )),
         if base_low.is_empty() {
             None
         } else {
-            Some(fnv1a_32_salted(&format!("te_bi::{base_low}::{ib}"), seed))
+            Some(fnv1a_32_parts(&[b"te_bi::", base_b, b"::", ib_b], seed))
         },
     ];
 
-    Some(model.predict(&dense_static, &roll_dense, &tokens, &te_hashes))
+    Some(model.predict(&dense_static, &roll_dense, &tokens, &te_hashes, mode))
 }
 
 /// Parses PoE 2 `Ctrl+C` / `Alt+Ctrl+C` clipboard text into a reusable `V3RawExtract`
@@ -2757,6 +2863,7 @@ pub(crate) fn extract_v3_from_clipboard(
     };
 
     let mut in_flavor_or_note = false;
+    let mut saw_adv_headers = false;
     let mut sec_idx = 0usize;
 
     for raw_sec in raw.split("--------") {
@@ -2772,18 +2879,21 @@ pub(crate) fn extract_v3_from_clipboard(
         }
 
         // Join wrapped multiline mods (e.g. `Bonded: ... gain an\nadditional ... (rune)` or
-        // `Ambushing Hits ... Corrupted Blood on\nHit equal to 30% ... (implicit)`):
-        // merge when the continuation starts lowercase, OR when `prev` ends with a dangling
-        // preposition, OR inside non-explicit tagged sections (`(implicit)/(rune)/(enchant)`).
+        // `Ambushing Hits ... Corrupted Blood on\nHit equal to 30% ... (implicit)`), plus
+        // wrapped multi-line `(reminder ...)` text so it is discarded cleanly, while never
+        // mangling complete `Bonded:` lines onto following `(rune)` lines.
         let is_non_exp_tag = |s: &str| {
             let l = s.to_ascii_lowercase();
             l.ends_with("(implicit)") || l.ends_with("(rune)") || l.ends_with("(enchant)")
         };
         let ends_dangling = |s: &str| {
             let l = s.to_ascii_lowercase();
-            [" on", " to", " of", " an", " a", " the", " with", " in", " for", " from", " per", " and", " or"]
-                .iter()
-                .any(|w| l.ends_with(w))
+            [
+                " on", " to", " of", " an", " a", " the", " with", " in", " for", " from", " per",
+                " and", " or", " if", " as",
+            ]
+            .iter()
+            .any(|w| l.ends_with(w))
         };
         let raw_lines: Vec<&str> = raw_sec
             .lines()
@@ -2793,17 +2903,40 @@ pub(crate) fn extract_v3_from_clipboard(
         let mut merged_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
         for rl in raw_lines {
             let starts_lower = rl.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase());
-            if let Some(prev) = merged_lines.last_mut()
-                && !prev.ends_with(':')
-                && !prev.starts_with('{')
-                && !prev.starts_with('(')
-                && (starts_lower
-                    || ends_dangling(prev)
-                    || (is_non_exp_tag(rl) && !is_non_exp_tag(prev)))
-            {
-                prev.push(' ');
-                prev.push_str(rl);
-                continue;
+            if let Some(prev) = merged_lines.last_mut() {
+                if prev.starts_with('(') && !prev.ends_with(')') {
+                    if !rl.starts_with('{') && !rl.starts_with('(') {
+                        prev.push(' ');
+                        prev.push_str(rl);
+                        continue;
+                    }
+                } else if !prev.ends_with(':')
+                    && !prev.starts_with('{')
+                    && !prev.starts_with('(')
+                {
+                    let prev_is_bonded = prev
+                        .get(..7)
+                        .is_some_and(|h| h.eq_ignore_ascii_case("bonded:"));
+                    let rl_starts_new_mod = rl
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&b| b == b'+' || b == b'-' || b.is_ascii_digit())
+                        || rl.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("bonded:"))
+                        || rl
+                            .get(..13)
+                            .is_some_and(|h| h.eq_ignore_ascii_case("grants skill:"));
+                    if starts_lower
+                        || ends_dangling(prev)
+                        || (is_non_exp_tag(rl)
+                            && !is_non_exp_tag(prev)
+                            && !prev_is_bonded
+                            && !rl_starts_new_mod)
+                    {
+                        prev.push(' ');
+                        prev.push_str(rl);
+                        continue;
+                    }
+                }
             }
             merged_lines.push(rl.to_string());
         }
@@ -2815,6 +2948,7 @@ pub(crate) fn extract_v3_from_clipboard(
             }
             let bytes = line.as_bytes();
             if bytes[0] == b'{' && bytes[bytes.len() - 1] == b'}' {
+                saw_adv_headers = true;
                 let low = line.to_ascii_lowercase();
                 if low.contains("forgemarked") {
                     ext.is_forgemarked = true;
@@ -2902,11 +3036,22 @@ pub(crate) fn extract_v3_from_clipboard(
                 }
                 continue;
             }
+            if let Some(rest) = line
+                .get(..9)
+                .filter(|h| h.eq_ignore_ascii_case("requires "))
+                .map(|_| &line[9..])
+            {
+                parse_inline_requirements(rest, &mut ext);
+                continue;
+            }
             if let Some((k_raw, rest)) = line.split_once(':') {
                 let k = k_raw.trim();
                 let kl = k.to_ascii_lowercase();
                 if kl == "note" {
                     in_flavor_or_note = true;
+                    continue;
+                } else if kl == "requires" || kl == "requirements" {
+                    parse_inline_requirements(rest, &mut ext);
                     continue;
                 } else if kl == "item level" {
                     if let Some(v) = first_signed_num(rest) {
@@ -3030,7 +3175,9 @@ pub(crate) fn extract_v3_from_clipboard(
             if line == name || line == base_type || crate::affix::is_property_line(line) {
                 continue;
             }
-            let low = line.to_ascii_lowercase();
+            let cleaned_adv = strip_adv_roll_annotations(line);
+            let mod_line = cleaned_adv.as_ref();
+            let low = mod_line.to_ascii_lowercase();
             let group = if low.contains("(forgemarked)") {
                 ext.is_forgemarked = true;
                 ext.n_forgemarked += 1;
@@ -3049,17 +3196,199 @@ pub(crate) fn extract_v3_from_clipboard(
                 pending_adv_tag.unwrap_or("exp")
             };
             match group {
-                "frac" => ext.frac_mods.push(line.to_string()),
-                "desec" => ext.desec_mods.push(line.to_string()),
-                "imp" => ext.imp_mods.push(line.to_string()),
-                "ench" => ext.ench_mods.push(line.to_string()),
-                "rune" => ext.rune_mods.push(line.to_string()),
-                _ => ext.pure_exp_mods.push(line.to_string()),
+                "frac" => ext.frac_mods.push(mod_line.to_string()),
+                "desec" => ext.desec_mods.push(mod_line.to_string()),
+                "imp" => ext.imp_mods.push(mod_line.to_string()),
+                "ench" => ext.ench_mods.push(mod_line.to_string()),
+                "rune" => ext.rune_mods.push(mod_line.to_string()),
+                _ => ext.pure_exp_mods.push(mod_line.to_string()),
             }
         }
     }
 
+    if saw_adv_headers && ext.pure_exp_mods.len() >= 2 {
+        merge_identical_skeleton_mods(&mut ext.pure_exp_mods);
+    }
+
     Some(ext)
+}
+
+/// Parses single-line PoE 2 `Requires: Level 60, 121 Int` (and inline `Requirements: ...`).
+fn parse_inline_requirements(rest: &str, ext: &mut V3RawExtract) {
+    for part in rest.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let Some(v) = first_signed_num(p) else {
+            continue;
+        };
+        let iv = v.abs().round() as i64;
+        for tok in p.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')')) {
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("level") {
+                ext.req_level = iv;
+                break;
+            }
+            if tok.eq_ignore_ascii_case("str") || tok.eq_ignore_ascii_case("strength") {
+                ext.req_str = iv;
+                break;
+            }
+            if tok.eq_ignore_ascii_case("dex") || tok.eq_ignore_ascii_case("dexterity") {
+                ext.req_dex = iv;
+                break;
+            }
+            if tok.eq_ignore_ascii_case("int") || tok.eq_ignore_ascii_case("intelligence") {
+                ext.req_int = iv;
+                break;
+            }
+        }
+    }
+}
+
+/// Strips `Alt+Ctrl+C` inline numeric roll annotations like `(64-79)`, `(-10--5)`, `(3)` and
+/// `(unscalable)` while leaving plain `Ctrl+C` lines untouched (zero-copy `Cow::Borrowed`).
+fn strip_adv_roll_annotations(s: &str) -> Cow<'_, str> {
+    if !s.contains('(') {
+        return Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copy = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(rel_close) = s[i + 1..].find(')')
+        {
+            let inside = s[i + 1..i + 1 + rel_close].trim();
+            let is_unscalable = inside.eq_ignore_ascii_case("unscalable");
+            let is_fixed_num = !inside.is_empty()
+                && inside.bytes().any(|b| b.is_ascii_digit())
+                && inside.parse::<f64>().is_ok_and(f64::is_finite);
+            let is_range = !inside.is_empty()
+                && inside.contains('-')
+                && inside.bytes().any(|b| b.is_ascii_digit())
+                && inside
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b' '));
+            if is_unscalable || is_fixed_num || is_range {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+                buf.push_str(&s[last_copy..i]);
+                let next_i = i + rel_close + 2;
+                if is_unscalable && buf.ends_with(' ') && s[next_i..].starts_with(' ') {
+                    buf.pop();
+                }
+                i = next_i;
+                last_copy = i;
+                continue;
+            }
+        }
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&s[last_copy..]);
+            let trimmed_end = buf.trim_end().len();
+            buf.truncate(trimmed_end);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(s),
+    }
+}
+
+/// Extracts all signed numeric token spans `(start, end, val, had_plus, is_float)` from `s`.
+fn extract_numeric_spans(s: &str) -> Vec<(usize, usize, f64, bool, bool)> {
+    let bytes = s.as_bytes();
+    let mut spans = Vec::with_capacity(2);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let is_num_start = b.is_ascii_digit()
+            || ((b == b'+' || b == b'-')
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_digit());
+        if is_num_start {
+            let start = i;
+            let had_plus = b == b'+';
+            if b == b'+' || b == b'-' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let mut is_float = false;
+            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if let Ok(val) = s[start..i].parse::<f64>()
+                && val.is_finite()
+            {
+                spans.push((start, i, val, had_plus, is_float));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+fn try_sum_same_skeleton_lines(a: &str, b: &str) -> Option<String> {
+    let sa = extract_numeric_spans(a);
+    let sb = extract_numeric_spans(b);
+    if sa.is_empty() || sa.len() != sb.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(a.len() + 4);
+    let mut cursor = 0usize;
+    for (pa, pb) in sa.iter().zip(sb.iter()) {
+        out.push_str(&a[cursor..pa.0]);
+        let sum = pa.2 + pb.2;
+        if (pa.3 || pb.3) && sum >= 0.0 {
+            out.push('+');
+        }
+        if !pa.4 && !pb.4 && (sum - sum.round()).abs() < 1e-6 {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{}", sum.round() as i64);
+        } else {
+            let s = format!("{sum:.2}");
+            let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+            out.push_str(trimmed);
+        }
+        cursor = pa.1;
+    }
+    out.push_str(&a[cursor..]);
+    Some(out)
+}
+
+/// Merges identical-skeleton split hybrid+pure explicit lines produced by `Alt+Ctrl+C`
+/// (e.g. `60% increased Energy Shield` + `24% increased Energy Shield` -> `84% increased Energy Shield`).
+fn merge_identical_skeleton_mods(mods: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::with_capacity(mods.len());
+    let mut skel_to_idx: HashMap<String, usize> = HashMap::with_capacity(mods.len());
+    for line in mods.drain(..) {
+        let skel = normalize_mod_skeleton(&clean_mod_multiline(&line));
+        if skel.is_empty() {
+            out.push(line);
+            continue;
+        }
+        if let Some(&prev_idx) = skel_to_idx.get(&skel)
+            && let Some(merged) = try_sum_same_skeleton_lines(&out[prev_idx], &line)
+        {
+            out[prev_idx] = merged;
+            continue;
+        }
+        let idx = out.len();
+        skel_to_idx.insert(skel, idx);
+        out.push(line);
+    }
+    *mods = out;
 }
 
 /// Parses PoE 2 `Ctrl+C` / `Alt+Ctrl+C` clipboard text directly into `V3RawExtract` and evaluates `model_v3`.
@@ -3075,8 +3404,18 @@ pub(crate) fn evaluate_v3_from_clipboard(
 }
 
 /// Parses a GGG Trade2 JSON `item` object into `V3RawExtract` (using ONLY clipboard-visible
-/// fields, never `extended`!) and evaluates `model_v3`.
+/// fields, never `extended`!) and evaluates `model_v3` in full mode.
+#[allow(dead_code)]
 pub(crate) fn evaluate_v3_from_trade_json(item: &Value, category: &str) -> Option<V3Prediction> {
+    evaluate_v3_from_trade_json_mode(item, category, V3EvalMode::Full)
+}
+
+/// Parses a GGG Trade2 JSON `item` object and evaluates `model_v3` with the requested [`V3EvalMode`].
+pub(crate) fn evaluate_v3_from_trade_json_mode(
+    item: &Value,
+    category: &str,
+    mode: V3EvalMode,
+) -> Option<V3Prediction> {
     let frame_type = item.get("frameType").and_then(Value::as_u64);
     let rarity_str = match frame_type {
         Some(0) => "Normal",
@@ -3371,7 +3710,979 @@ pub(crate) fn evaluate_v3_from_trade_json(item: &Value, category: &str) -> Optio
     }
     push_simple_mods("craftedMods", &mut ext.pure_exp_mods);
 
-    evaluate_v3_raw(&ext)
+    evaluate_v3_raw_mode(&ext, mode)
+}
+
+// =============================================================================
+// Typed Streaming DTOs for GGG Trade2 `/fetch` Items (Zero `serde_json::Value` DOM!)
+// =============================================================================
+
+pub(crate) fn normalize_trade_cat_root(k: &str) -> &str {
+    let t = k.trim();
+    if t.eq_ignore_ascii_case("weapons") {
+        "weapon"
+    } else if t.eq_ignore_ascii_case("accessories") {
+        "accessory"
+    } else if t.eq_ignore_ascii_case("jewels") {
+        "jewel"
+    } else if t.eq_ignore_ascii_case("maps") {
+        "map"
+    } else {
+        t
+    }
+}
+
+pub(crate) fn de_bool_or_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    struct BoolVis;
+    impl<'de> serde::de::Visitor<'de> for BoolVis {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bool, integer, or null")
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v != 0)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v != 0)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+    }
+    deserializer.deserialize_any(BoolVis)
+}
+
+fn de_string_or_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    struct StrVis;
+    impl<'de> serde::de::Visitor<'de> for StrVis {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string or null")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+    }
+    deserializer.deserialize_any(StrVis)
+}
+
+pub(crate) fn de_vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct VecVis<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for VecVis<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence or null")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+            while let Some(elem) = seq.next_element::<Option<T>>()? {
+                if let Some(v) = elem {
+                    out.push(v);
+                }
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_any(VecVis(std::marker::PhantomData))
+}
+
+pub(crate) fn de_opt_map_or_php_empty<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct MapOrEmptyVis<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOrEmptyVis<T> {
+        type Value = Option<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object, null, or PHP empty array []")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> Result<Self::Value, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    deserializer.deserialize_any(MapOrEmptyVis(std::marker::PhantomData))
+}
+
+pub(crate) struct OptLossyString(pub(crate) Option<String>);
+
+impl<'de> Deserialize<'de> for OptLossyString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LossyVis;
+        impl<'de> serde::de::Visitor<'de> for LossyVis {
+            type Value = OptLossyString;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or ignorable non-string value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptLossyString(Some(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptLossyString(Some(v)))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptLossyString(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptLossyString(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptLossyString(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptLossyString(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptLossyString(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptLossyString(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptLossyString(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptLossyString(None))
+            }
+        }
+        deserializer.deserialize_any(LossyVis)
+    }
+}
+
+struct CategorySubVal(Option<String>);
+
+impl<'de> Deserialize<'de> for CategorySubVal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SubVis;
+        impl<'de> serde::de::Visitor<'de> for SubVis {
+            type Value = CategorySubVal;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a subcategory string, array of strings, or null")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let t = v.trim();
+                Ok(CategorySubVal((!t.is_empty()).then(|| t.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                let t = v.trim();
+                Ok(CategorySubVal((!t.is_empty()).then(|| t.to_string())))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut first = None;
+                while let Some(elem) = seq.next_element::<OptLossyString>()? {
+                    if first.is_none()
+                        && let Some(s) = elem.0
+                    {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            first = Some(t.to_string());
+                        }
+                    }
+                }
+                Ok(CategorySubVal(first))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CategorySubVal(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CategorySubVal(None))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CategorySubVal(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CategorySubVal(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CategorySubVal(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CategorySubVal(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(CategorySubVal(None))
+            }
+        }
+        deserializer.deserialize_any(SubVis)
+    }
+}
+
+fn de_trade_category<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    struct CatVis;
+    impl<'de> serde::de::Visitor<'de> for CatVis {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a category string, map {\"armour\":[\"boots\"]}, null, or []")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let t = v.trim();
+            Ok((!t.is_empty()).then(|| t.to_string()))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            let t = v.trim();
+            Ok((!t.is_empty()).then(|| t.to_string()))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out: Option<String> = None;
+            while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                if out.is_none() && !k.trim().is_empty() {
+                    let sub = map.next_value::<CategorySubVal>()?.0;
+                    let k_norm = normalize_trade_cat_root(k.as_ref());
+                    out = Some(match sub {
+                        Some(s) => format!("{k_norm}.{s}"),
+                        None => k_norm.to_string(),
+                    });
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_any(CatVis)
+}
+
+struct PropScalar(String);
+
+impl<'de> Deserialize<'de> for PropScalar {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ScalarVis;
+        impl<'de> serde::de::Visitor<'de> for ScalarVis {
+            type Value = PropScalar;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a property scalar value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(PropScalar(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(PropScalar(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(PropScalar(v.to_string()))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(PropScalar(v.to_string()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(PropScalar(v.to_string()))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PropScalar(String::new()))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PropScalar(String::new()))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(PropScalar(String::new()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PropScalar(String::new()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(PropScalar(String::new()))
+            }
+        }
+        deserializer.deserialize_any(ScalarVis)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TradeFetchPropVal(pub(crate) String);
+
+impl<'de> Deserialize<'de> for TradeFetchPropVal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PropValVis;
+        impl<'de> serde::de::Visitor<'de> for PropValVis {
+            type Value = TradeFetchPropVal;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a scalar or [scalar, ...] property value tuple")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(v.to_string()))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(v.to_string()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(v.to_string()))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(String::new()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let first = seq
+                    .next_element::<PropScalar>()?
+                    .map(|s| s.0)
+                    .unwrap_or_default();
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TradeFetchPropVal(first))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(TradeFetchPropVal(String::new()))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(String::new()))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchPropVal(String::new()))
+            }
+        }
+        deserializer.deserialize_any(PropValVis)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TradeFetchPropDto {
+    #[serde(default, deserialize_with = "de_string_or_null")]
+    pub(crate) name: String,
+    #[serde(default, deserialize_with = "de_vec_or_null")]
+    pub(crate) values: Vec<TradeFetchPropVal>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TradeFetchSocketDto {
+    pub(crate) sock_type: Option<String>,
+    pub(crate) attr: Option<String>,
+    pub(crate) s_colour: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for TradeFetchSocketDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SockVis;
+        impl<'de> serde::de::Visitor<'de> for SockVis {
+            type Value = TradeFetchSocketDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a socket object, string, null, or []")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TradeFetchSocketDto {
+                    sock_type: Some(v.to_string()),
+                    attr: None,
+                    s_colour: None,
+                })
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TradeFetchSocketDto {
+                    sock_type: Some(v),
+                    attr: None,
+                    s_colour: None,
+                })
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchSocketDto::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchSocketDto::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TradeFetchSocketDto::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = TradeFetchSocketDto::default();
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "type" => out.sock_type = map.next_value::<OptLossyString>()?.0,
+                        "attr" => out.attr = map.next_value::<OptLossyString>()?.0,
+                        "sColour" => out.s_colour = map.next_value::<OptLossyString>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(SockVis)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TradeFetchGrantedSkillDto(pub(crate) Option<String>);
+
+impl<'de> Deserialize<'de> for TradeFetchGrantedSkillDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct GsVis;
+        impl<'de> serde::de::Visitor<'de> for GsVis {
+            type Value = TradeFetchGrantedSkillDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a granted skill string, object, null, or []")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TradeFetchGrantedSkillDto(Some(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TradeFetchGrantedSkillDto(Some(v)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TradeFetchGrantedSkillDto(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut vals: Option<Vec<TradeFetchPropVal>> = None;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    if k.as_ref() == "values" {
+                        vals = map.next_value()?;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let first = vals
+                    .and_then(|mut v| if v.is_empty() { None } else { Some(v.swap_remove(0).0) })
+                    .filter(|s| !s.is_empty());
+                Ok(TradeFetchGrantedSkillDto(first))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchGrantedSkillDto(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchGrantedSkillDto(None))
+            }
+        }
+        deserializer.deserialize_any(GsVis)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TradeFetchModFlagsDto {
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) fractured: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) desecrated: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) forgemarked: bool,
+}
+
+struct OptModFlags(Option<TradeFetchModFlagsDto>);
+
+impl<'de> Deserialize<'de> for OptModFlags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de_opt_map_or_php_empty(deserializer).map(OptModFlags)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TradeFetchModDto {
+    pub(crate) text: String,
+    pub(crate) domain: Option<String>,
+    pub(crate) flags: TradeFetchModFlagsDto,
+    pub(crate) is_object: bool,
+}
+
+impl<'de> Deserialize<'de> for TradeFetchModDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModVis;
+        impl<'de> serde::de::Visitor<'de> for ModVis {
+            type Value = TradeFetchModDto;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mod string, structured mod object, null, or []")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TradeFetchModDto {
+                    text: v.to_string(),
+                    domain: None,
+                    flags: TradeFetchModFlagsDto::default(),
+                    is_object: false,
+                })
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(TradeFetchModDto {
+                    text: v,
+                    domain: None,
+                    flags: TradeFetchModFlagsDto::default(),
+                    is_object: false,
+                })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(TradeFetchModDto::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut desc: Option<String> = None;
+                let mut text: Option<String> = None;
+                let mut domain: Option<String> = None;
+                let mut flags: Option<TradeFetchModFlagsDto> = None;
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "description" => desc = map.next_value::<OptLossyString>()?.0,
+                        "text" => text = map.next_value::<OptLossyString>()?.0,
+                        "domain" => domain = map.next_value::<OptLossyString>()?.0,
+                        "flags" => flags = map.next_value::<OptModFlags>()?.0,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(TradeFetchModDto {
+                    text: desc.or(text).unwrap_or_default(),
+                    domain,
+                    flags: flags.unwrap_or_default(),
+                    is_object: true,
+                })
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchModDto::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TradeFetchModDto::default())
+            }
+        }
+        deserializer.deserialize_any(ModVis)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TradeFetchExtendedDto {
+    #[serde(default, deserialize_with = "de_trade_category")]
+    pub(crate) category: Option<String>,
+    #[serde(default, deserialize_with = "de_vec_or_null")]
+    pub(crate) subcategories: Vec<String>,
+    #[serde(default)]
+    pub(crate) pdps: Option<f64>,
+    #[serde(default)]
+    pub(crate) edps: Option<f64>,
+    #[serde(default)]
+    pub(crate) ar: Option<f64>,
+    #[serde(default)]
+    pub(crate) ev: Option<f64>,
+    #[serde(default)]
+    pub(crate) es: Option<f64>,
+    #[serde(default)]
+    pub(crate) prefixes: Option<u64>,
+    #[serde(default)]
+    pub(crate) suffixes: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TradeFetchItemDto {
+    #[serde(default, rename = "baseType")]
+    pub(crate) base_type: Option<String>,
+    #[serde(default, rename = "typeLine")]
+    pub(crate) type_line: Option<String>,
+    #[serde(default)]
+    pub(crate) ilvl: Option<i64>,
+    #[serde(default, rename = "frameType")]
+    pub(crate) frame_type: Option<u64>,
+    #[serde(default)]
+    pub(crate) rarity: Option<String>,
+    #[serde(default)]
+    pub(crate) identified: Option<bool>,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) corrupted: bool,
+    #[serde(
+        default,
+        rename = "doubleCorrupted",
+        deserialize_with = "de_bool_or_null"
+    )]
+    pub(crate) double_corrupted: bool,
+    #[serde(
+        default,
+        rename = "double_corrupted",
+        deserialize_with = "de_bool_or_null"
+    )]
+    pub(crate) double_corrupted_snake: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) duplicated: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) mirrored: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) sanctified: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) fractured: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) desecrated: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) is_forgemarked: bool,
+    #[serde(default, deserialize_with = "de_bool_or_null")]
+    pub(crate) forgemarked: bool,
+    #[serde(default, deserialize_with = "de_trade_category")]
+    pub(crate) category: Option<String>,
+    #[serde(default, deserialize_with = "de_vec_or_null")]
+    pub(crate) sockets: Vec<TradeFetchSocketDto>,
+    #[serde(default, deserialize_with = "de_vec_or_null")]
+    pub(crate) requirements: Vec<TradeFetchPropDto>,
+    #[serde(default, deserialize_with = "de_vec_or_null")]
+    pub(crate) properties: Vec<TradeFetchPropDto>,
+    #[serde(default, rename = "grantedSkills", deserialize_with = "de_vec_or_null")]
+    pub(crate) granted_skills: Vec<TradeFetchGrantedSkillDto>,
+    #[serde(default, deserialize_with = "de_opt_map_or_php_empty")]
+    pub(crate) extended: Option<TradeFetchExtendedDto>,
+    #[serde(default, rename = "implicitMods", deserialize_with = "de_vec_or_null")]
+    pub(crate) implicit_mods: Vec<TradeFetchModDto>,
+    #[serde(default, rename = "enchantMods", deserialize_with = "de_vec_or_null")]
+    pub(crate) enchant_mods: Vec<TradeFetchModDto>,
+    #[serde(default, rename = "runeMods", deserialize_with = "de_vec_or_null")]
+    pub(crate) rune_mods: Vec<TradeFetchModDto>,
+    #[serde(default, rename = "fracturedMods", deserialize_with = "de_vec_or_null")]
+    pub(crate) fractured_mods: Vec<TradeFetchModDto>,
+    #[serde(default, rename = "explicitMods", deserialize_with = "de_vec_or_null")]
+    pub(crate) explicit_mods: Vec<TradeFetchModDto>,
+    #[serde(default, rename = "craftedMods", deserialize_with = "de_vec_or_null")]
+    pub(crate) crafted_mods: Vec<TradeFetchModDto>,
+    #[serde(default, rename = "desecratedMods", deserialize_with = "de_vec_or_null")]
+    pub(crate) desecrated_mods: Vec<TradeFetchModDto>,
+}
+
+/// Evaluates `model_v3` directly from a typed [`TradeFetchItemDto`] (using ONLY clipboard-visible
+/// fields, never `extended`!), avoiding `serde_json::Value` DOM allocations on `/fetch`.
+pub(crate) fn evaluate_v3_from_trade_item_dto(
+    item: &TradeFetchItemDto,
+    category: &str,
+    mode: V3EvalMode,
+) -> Option<V3Prediction> {
+    let rarity_str = match item.frame_type {
+        Some(0) => "Normal",
+        Some(1) => "Magic",
+        Some(2) => "Rare",
+        Some(3 | 9) => "Unique",
+        _ => item.rarity.as_deref().unwrap_or("Rare"),
+    };
+    let is_unique = matches!(item.frame_type, Some(3 | 9))
+        || rarity_str.eq_ignore_ascii_case("unique")
+        || rarity_str.eq_ignore_ascii_case("relic");
+    if is_unique || canonical_cat_id(category).0 < 0 {
+        return None;
+    }
+    if item.identified == Some(false) {
+        return None;
+    }
+
+    let base_type = item
+        .base_type
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(item.type_line.as_deref())
+        .unwrap_or("")
+        .to_string();
+
+    let mut ext = V3RawExtract {
+        category: category.to_string(),
+        base_type,
+        rarity: rarity_str.to_string(),
+        is_unique,
+        ilvl: item.ilvl.unwrap_or(0),
+        corrupted: item.corrupted,
+        double_corrupted: item.double_corrupted || item.double_corrupted_snake,
+        sanctified: item.sanctified,
+        mirrored: item.duplicated || item.mirrored,
+        fractured: item.fractured,
+        desecrated: item.desecrated,
+        is_forgemarked: item.is_forgemarked || item.forgemarked,
+        ..Default::default()
+    };
+
+    for sk in &item.sockets {
+        let is_j = sk
+            .sock_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("J"));
+        if is_j {
+            ext.jewel_sockets += 1;
+        } else {
+            ext.sockets += 1;
+        }
+    }
+
+    for rq in &item.requirements {
+        let rn = strip_poe2_brackets(&rq.name);
+        let rnl = rn.trim().to_ascii_lowercase();
+        let fv = rq.values.first().map(|v| v.0.as_str()).unwrap_or("");
+        let Some(v) = first_signed_num(fv) else {
+            continue;
+        };
+        let iv = v.abs().round() as i64;
+        if rnl == "level" {
+            ext.req_level = iv;
+        } else if rnl == "str" || rnl == "strength" {
+            ext.req_str = iv;
+        } else if rnl == "dex" || rnl == "dexterity" {
+            ext.req_dex = iv;
+        } else if rnl == "int" || rnl == "intelligence" {
+            ext.req_int = iv;
+        }
+    }
+
+    for prop in &item.properties {
+        let pn = strip_poe2_brackets(&prop.name);
+        let pnl = pn.trim().to_ascii_lowercase();
+        let first_v = prop.values.first().map(|v| v.0.as_str()).unwrap_or("");
+        if pnl == "quality" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.quality = ext.quality.max(v.abs());
+            }
+        } else if let Some(cat_k) = parse_catalyst_key(&pn) {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.catalyst_qual = ext.catalyst_qual.max(v.abs());
+                ext.quality = ext.quality.max(v.abs());
+                ext.catalyst_type = cat_k;
+            }
+        } else if pnl == "radius" {
+            let rl = first_v.trim().to_ascii_lowercase();
+            if rl.contains("large") {
+                ext.jewel_radius = 3.0;
+            } else if rl.contains("medium") {
+                ext.jewel_radius = 2.0;
+            } else if rl.contains("small") {
+                ext.jewel_radius = 1.0;
+            }
+        } else if pnl.contains("ward") {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.runic_ward = ext.runic_ward.max(v.abs());
+            }
+        } else if pnl == "reload time" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.reload_time = ext.reload_time.max(v.abs());
+            }
+        } else if pnl == "armour" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.armour = v.abs();
+            }
+        } else if pnl == "evasion rating" || pnl == "evasion" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.evasion = v.abs();
+            }
+        } else if pnl == "energy shield" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.prop_es = v.abs();
+            }
+        } else if pnl == "block chance" || pnl == "chance to block" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.block = v.abs();
+            }
+        } else if pnl == "spirit" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.prop_spirit = v.abs();
+            }
+        } else if pnl == "physical damage" {
+            for pv in &prop.values {
+                if !pv.0.is_empty() {
+                    ext.phys_avg += parse_range_avg(&pv.0);
+                }
+            }
+        } else if pnl == "elemental damage"
+            || pnl == "fire damage"
+            || pnl == "cold damage"
+            || pnl == "lightning damage"
+        {
+            for pv in &prop.values {
+                if !pv.0.is_empty() {
+                    ext.ele_avg += parse_range_avg(&pv.0);
+                }
+            }
+        } else if pnl == "chaos damage" {
+            for pv in &prop.values {
+                if !pv.0.is_empty() {
+                    ext.chaos_avg += parse_range_avg(&pv.0);
+                }
+            }
+        } else if pnl == "attacks per second" {
+            if let Some(v) = first_signed_num(first_v) {
+                ext.aps = v.abs();
+            }
+        } else if (pnl == "critical hit chance" || pnl == "critical strike chance")
+            && let Some(v) = first_signed_num(first_v)
+        {
+            ext.crit_base = v.abs();
+        }
+    }
+
+    for g in &item.granted_skills {
+        if let Some(ref s) = g.0 {
+            ext.has_granted_skill = true;
+            ext.granted_skills.push(s.clone());
+        }
+    }
+
+    let push_simple_mods = |src: &[TradeFetchModDto], dst: &mut Vec<String>| {
+        for m in src {
+            if !m.text.trim().is_empty() {
+                dst.push(m.text.clone());
+            }
+        }
+    };
+    push_simple_mods(&item.fractured_mods, &mut ext.frac_mods);
+    push_simple_mods(&item.desecrated_mods, &mut ext.desec_mods);
+    push_simple_mods(&item.implicit_mods, &mut ext.imp_mods);
+    push_simple_mods(&item.enchant_mods, &mut ext.ench_mods);
+    push_simple_mods(&item.rune_mods, &mut ext.rune_mods);
+
+    let mut frac_set: BTreeSet<String> = ext
+        .frac_mods
+        .iter()
+        .map(|m| clean_mod_multiline(m).to_lowercase())
+        .collect();
+    let mut desec_set: BTreeSet<String> = ext
+        .desec_mods
+        .iter()
+        .map(|m| clean_mod_multiline(m).to_lowercase())
+        .collect();
+
+    for m in &item.explicit_mods {
+        if !m.is_object {
+            let cl = clean_mod_multiline(&m.text).to_lowercase();
+            if !cl.is_empty() && !frac_set.contains(&cl) && !desec_set.contains(&cl) {
+                ext.pure_exp_mods.push(m.text.clone());
+            }
+        } else {
+            if m.flags.forgemarked {
+                ext.is_forgemarked = true;
+                ext.n_forgemarked += 1;
+            }
+            let desc = m.text.trim();
+            if desc.is_empty() {
+                continue;
+            }
+            let cl = clean_mod_multiline(desc).to_lowercase();
+            let dom = m.domain.as_deref().unwrap_or("");
+            let is_fr = m.flags.fractured || dom.eq_ignore_ascii_case("fractured");
+            let is_ds = m.flags.desecrated || dom.eq_ignore_ascii_case("desecrated");
+            if is_fr {
+                if frac_set.insert(cl) {
+                    ext.frac_mods.push(desc.to_string());
+                }
+            } else if is_ds {
+                if desec_set.insert(cl) {
+                    ext.desec_mods.push(desc.to_string());
+                }
+            } else if !frac_set.contains(&cl) && !desec_set.contains(&cl) {
+                ext.pure_exp_mods.push(desc.to_string());
+            }
+        }
+    }
+    push_simple_mods(&item.crafted_mods, &mut ext.pure_exp_mods);
+
+    evaluate_v3_raw_mode(&ext, mode)
 }
 
 #[cfg(test)]
@@ -3527,5 +4838,295 @@ Item Level: 81
             "Parity mismatch! max_diff={max_diff:.6} ({worst_info})"
         );
         assert!(p99_us < 5000.0, "Warm p99 latency exceeded 5ms: {p99_us:.0}µs");
+    }
+
+    #[test]
+    fn r06_01_02_13_alt_ctrl_c_requires_multiline_reminder_and_bonded() {
+        let plain = "\
+Item Class: Body Armours
+Rarity: Rare
+Grim Shell
+Silk Robe
+--------
+Energy Shield: 310 (augmented)
+--------
+Requires: Level 60, 121 Int
+--------
+Item Level: 81
+--------
+112% increased Energy Shield
++72 to maximum Life
++38% to Fire Resistance
++30 to Spirit (rune)
+Bonded: +20% to Cold Resistance
++15% to Lightning Resistance (rune)";
+
+        let alt_ctrl_c = "\
+Item Class: Body Armours
+Rarity: Rare
+Grim Shell
+Silk Robe
+--------
+Energy Shield: 310 (augmented)
+--------
+Requires: Level 60, 121 Int
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Resplendent\" (Tier: 3) — Defences }
+72(68-79)% increased Energy Shield
+{ Prefix Modifier \"Seraphim's\" (Tier: 2) — Defences }
+40(35-42)% increased Energy Shield
++14(12-16) to Stun Threshold
+(Stun Threshold determines how much damage is needed to Stun you
+and also increases your resistance against Heavy Stun)
+{ Prefix Modifier \"Vigorous\" (Tier: 3) — Life }
++72(70-79) to maximum Life
+{ Suffix Modifier \"of the Furnace\" (Tier: 2) — Elemental, Fire, Resistance }
++38(36-41)% to Fire Resistance (unscalable)
+{ Rune Modifier }
++30(30) to Spirit (rune)
+Bonded: +20% to Cold Resistance
++15% to Lightning Resistance (rune)";
+
+        let ext_plain = extract_v3_from_clipboard(plain, "armour.chest", "Rare", "Grim Shell", "Silk Robe")
+            .expect("plain extract");
+        let ext_alt = extract_v3_from_clipboard(alt_ctrl_c, "armour.chest", "Rare", "Grim Shell", "Silk Robe")
+            .expect("alt extract");
+
+        // R06-02: Single-line `Requires: Level 60, 121 Int` and inline `Requirements:`
+        assert_eq!(ext_plain.req_level, 60);
+        assert_eq!(ext_plain.req_int, 121);
+        assert_eq!(ext_alt.req_level, 60);
+        assert_eq!(ext_alt.req_int, 121);
+        let inline_req = "Item Class: Wands\nRarity: Rare\nTest\nAttuned Wand\n--------\nRequirements: Level 52, 88 Int, 30 Dex\n--------\nItem Level: 75\n--------\n+2 to Level of all Spell Skills";
+        let ext_req = extract_v3_from_clipboard(inline_req, "weapon.wand", "Rare", "Test", "Attuned Wand")
+            .expect("inline req extract");
+        assert_eq!(ext_req.req_level, 52);
+        assert_eq!(ext_req.req_int, 88);
+        assert_eq!(ext_req.req_dex, 30);
+
+        // R06-01: Split hybrid+pure `% increased Energy Shield` (72 + 40 = 112) merged on Alt+Ctrl+C,
+        // inline `(a-b)` / `(N)` and `(unscalable)` stripped.
+        assert!(
+            ext_alt.pure_exp_mods.iter().any(|m| m == "112% increased Energy Shield"),
+            "expected merged 112% increased Energy Shield, got: {:?}",
+            ext_alt.pure_exp_mods
+        );
+        assert!(
+            ext_alt.pure_exp_mods.iter().any(|m| m == "+38% to Fire Resistance"),
+            "expected stripped Fire Res without (a-b)/(unscalable), got: {:?}",
+            ext_alt.pure_exp_mods
+        );
+
+        // R06-13: Wrapped multi-line `(reminder ...)` discarded, complete `Bonded:` + `(rune)` kept separate.
+        assert!(
+            !ext_alt.pure_exp_mods.iter().any(|m| m.contains("Heavy Stun")),
+            "multi-line reminder leaked into mods: {:?}",
+            ext_alt.pure_exp_mods
+        );
+        assert!(
+            ext_alt
+                .rune_mods
+                .iter()
+                .any(|m| m == "+15% to Lightning Resistance (rune)"),
+            "following (rune) line was mangled onto Bonded: line! rune_mods={:?}",
+            ext_alt.rune_mods
+        );
+
+        // Verify dangling wrapped `Bonded:` still merges properly
+        let dangling = "\
+Item Class: Gloves
+Rarity: Rare
+Test
+Linen Wraps
+--------
+Item Level: 75
+--------
+Bonded: Gain 10% of Damage as
+Extra Fire Damage
++60 to maximum Life";
+        let ext_dang = extract_v3_from_clipboard(dangling, "armour.gloves", "Rare", "Test", "Linen Wraps")
+            .expect("dangling extract");
+        assert!(
+            ext_dang
+                .pure_exp_mods
+                .iter()
+                .any(|m| m == "Bonded: Gain 10% of Damage as Extra Fire Damage"),
+            "dangling Bonded wrap should merge: {:?}",
+            ext_dang.pure_exp_mods
+        );
+    }
+
+    #[test]
+    fn p04_01_06_v3_eval_modes_dto_and_streaming_fnv1a() {
+        // Streaming zero-alloc fnv1a_32_parts must be bit-identical to fnv1a_32_salted
+        for seed in [0u32, 1337, 0x9E37_79B9] {
+            assert_eq!(
+                fnv1a_32_parts(&[b"armour.boots", b"|", b"+# to maximum life"], seed),
+                fnv1a_32_salted("armour.boots|+# to maximum life", seed)
+            );
+            assert_eq!(
+                fnv1a_32_parts(&[b"m:", b"armour.boots", b":", b"e:+# to spirit"], seed),
+                fnv1a_32_salted("m:armour.boots:e:+# to spirit", seed)
+            );
+        }
+
+        // V3EvalMode::PointOnly & NatOnly match Full on their active outputs
+        let clip = "\
+Item Class: Boots
+Rarity: Rare
+Dusk Stride
+Silk Slippers
+--------
+Energy Shield: 145
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
++92 to maximum Life
++42% to Fire Resistance";
+        let raw = extract_v3_from_clipboard(clip, "armour.boots", "Rare", "Dusk Stride", "Silk Slippers")
+            .expect("boots extract");
+        let full = evaluate_v3_raw_mode(&raw, V3EvalMode::Full).unwrap();
+        let point = evaluate_v3_raw_mode(&raw, V3EvalMode::PointOnly).unwrap();
+        let nat = evaluate_v3_raw_mode(&raw, V3EvalMode::NatOnly).unwrap();
+        assert_eq!(point.q50_ln.to_bits(), full.q50_ln.to_bits());
+        assert_eq!(point.nat_q50_ln.to_bits(), full.nat_q50_ln.to_bits());
+        assert_eq!(nat.nat_q50_ln.to_bits(), full.nat_q50_ln.to_bits());
+
+        // Typed TradeFetchItemDto matches untyped serde_json::Value bit-for-bit
+        let item_val = serde_json::json!({
+            "name": "Dusk Stride",
+            "baseType": "Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "properties": [
+                { "name": "Energy Shield", "values": [["145", 1]] }
+            ],
+            "explicitMods": [
+                "30% increased Movement Speed",
+                "+92 to maximum Life",
+                "+42% to Fire Resistance"
+            ],
+            "extended": { "category": "armour", "subcategories": ["boots"] }
+        });
+        let dto: TradeFetchItemDto = serde_json::from_value(item_val.clone()).unwrap();
+        let p_val = evaluate_v3_from_trade_json(&item_val, "armour.boots").unwrap();
+        let p_dto = evaluate_v3_from_trade_item_dto(&dto, "armour.boots", V3EvalMode::Full).unwrap();
+        assert_eq!(p_dto.q50_ln.to_bits(), p_val.q50_ln.to_bits());
+        assert_eq!(p_dto.nat_q50_ln.to_bits(), p_val.nat_q50_ln.to_bits());
+    }
+
+    #[test]
+    fn p05_07_colonless_requires_matches_colon_requires_and_dto_php_shapes() {
+        let with_colon = "\
+Item Class: Wands
+Rarity: Rare
+Storm Rod
+Attuned Wand
+--------
+Requires: Level 60, 121 Int
+--------
+Item Level: 81
+--------
++4 to Level of all Lightning Spell Skills
+24% increased Cast Speed
++140 to maximum Mana";
+        let without_colon = "\
+Item Class: Wands
+Rarity: Rare
+Storm Rod
+Attuned Wand
+--------
+Requires Level 60, 121 Int
+--------
+Item Level: 81
+--------
++4 to Level of all Lightning Spell Skills
+24% increased Cast Speed
++140 to maximum Mana";
+
+        let raw_c = extract_v3_from_clipboard(
+            with_colon,
+            "weapon.wand",
+            "Rare",
+            "Storm Rod",
+            "Attuned Wand",
+        )
+        .expect("with colon");
+        let raw_nc = extract_v3_from_clipboard(
+            without_colon,
+            "weapon.wand",
+            "Rare",
+            "Storm Rod",
+            "Attuned Wand",
+        )
+        .expect("without colon");
+
+        assert_eq!(raw_c.req_level, 60);
+        assert_eq!(raw_c.req_int, 121);
+        assert_eq!(raw_nc.req_level, 60);
+        assert_eq!(raw_nc.req_int, 121);
+        assert_eq!(raw_nc.pure_exp_mods, raw_c.pure_exp_mods);
+
+        let pred_c = evaluate_v3_raw_mode(&raw_c, V3EvalMode::Full).expect("pred colon");
+        let pred_nc = evaluate_v3_raw_mode(&raw_nc, V3EvalMode::Full).expect("pred colonless");
+        assert_eq!(pred_nc.q50_ln.to_bits(), pred_c.q50_ln.to_bits());
+        assert_eq!(pred_nc.nat_q50_ln.to_bits(), pred_c.nat_q50_ln.to_bits());
+
+        // Multi-attribute colon-less line
+        let all_reqs = "\
+Item Class: Body Armours
+Rarity: Rare
+Titan Coat
+Expert Waxed Jacket
+--------
+Requires Level 72, 65 Str, 44 Dex, 108 Int
+--------
+Item Level: 82
+--------
++110 to maximum Life";
+        let raw_all = extract_v3_from_clipboard(
+            all_reqs,
+            "armour.chest",
+            "Rare",
+            "Titan Coat",
+            "Expert Waxed Jacket",
+        )
+        .expect("all reqs");
+        assert_eq!(
+            (raw_all.req_level, raw_all.req_str, raw_all.req_dex, raw_all.req_int),
+            (72, 65, 44, 108)
+        );
+        assert_eq!(raw_all.pure_exp_mods.len(), 1);
+
+        // TradeFetchItemDto tolerates object category, PHP [], null fields, and numeric property values
+        let exotic_item = serde_json::json!({
+            "baseType": "Silk Slippers",
+            "ilvl": 82,
+            "frameType": 2,
+            "identified": true,
+            "corrupted": null,
+            "fractured": null,
+            "category": { "armour": ["boots"] },
+            "extended": [],
+            "sockets": [null, { "type": "S", "attr": false }],
+            "properties": [
+                { "name": "Energy Shield", "values": [[145, 1]] },
+                { "name": null, "values": [99, null] }
+            ],
+            "explicitMods": [null, "30% increased Movement Speed", "+92 to maximum Life"]
+        });
+        let dto: TradeFetchItemDto =
+            serde_json::from_value(exotic_item).expect("exotic item dto must deserialize");
+        assert_eq!(dto.category.as_deref(), Some("armour.boots"));
+        assert!(dto.extended.is_none());
+        assert!(!dto.corrupted);
+        assert_eq!(dto.sockets.len(), 1);
+        assert_eq!(dto.properties[0].values[0].0, "145");
+        assert_eq!(dto.properties[1].values[0].0, "99");
+        assert_eq!(dto.explicit_mods.len(), 2);
     }
 }

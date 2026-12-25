@@ -110,12 +110,13 @@ pub fn sha1_hex(input: &[u8]) -> String {
     out
 }
 
-fn xml_escape_attr(s: &str) -> String {
+fn xml_escape_attr_for_quote(s: &str, quote: u8) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
+            '"' if quote == b'"' => out.push_str("&quot;"),
+            '\'' if quote == b'\'' => out.push_str("&apos;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             _ => out.push(ch),
@@ -158,17 +159,120 @@ fn xml_unescape_attr(s: &str) -> String {
 }
 
 fn find_attr_value_bounds(xml: &str, attr: &str) -> Option<(usize, usize)> {
-    let mut offset = 0usize;
-    while let Some(rel) = xml[offset..].find(attr) {
-        let start = offset + rel;
-        let after_name = start + attr.len();
-        if let Some(rest) = xml[after_name..].strip_prefix("=\"")
-            && let Some(val_len) = rest.find('"')
-        {
-            let val_start = after_name + 2;
-            return Some((val_start, val_start + val_len));
+    let bytes = xml.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
         }
-        offset = after_name;
+        if xml[i..].starts_with("<!--") {
+            if let Some(end) = xml[i + 4..].find("-->") {
+                i += 4 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[i + 9..].find("]]>") {
+                i += 9 + end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if xml[i..].starts_with("<?") {
+            if let Some(end) = xml[i + 2..].find("?>") {
+                i += 2 + end + 2;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        i += 1;
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'/' || bytes[i] == b'!' {
+            while i < len && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip element tag name
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'>' | b'/' | b'<' | b'"' | b'\'')
+        {
+            i += 1;
+        }
+
+        // Scan attributes within this opening / self-closing tag
+        while i < len {
+            let ws_start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' {
+                i += 1;
+                if i < len && bytes[i] == b'>' {
+                    i += 1;
+                }
+                break;
+            }
+            // Require whitespace separator before every attribute name
+            if i == ws_start {
+                i += 1;
+                continue;
+            }
+            let name_start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'>' | b'/' | b'"' | b'\'')
+            {
+                i += 1;
+            }
+            let name_end = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'=' {
+                i += 1;
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                    let quote = bytes[i];
+                    i += 1;
+                    let val_start = i;
+                    while i < len && bytes[i] != quote {
+                        i += 1;
+                    }
+                    let val_end = i;
+                    if i < len {
+                        i += 1;
+                        if &xml[name_start..name_end] == attr {
+                            return Some((val_start, val_end));
+                        }
+                    }
+                }
+            }
+        }
     }
     None
 }
@@ -179,8 +283,13 @@ fn extract_attr(xml: &str, attr: &str) -> Option<String> {
 }
 
 fn set_or_insert_attr(xml: &str, attr: &str, new_val: &str, anchor_attr: &str) -> String {
-    let escaped = xml_escape_attr(new_val);
     if let Some((val_start, val_end)) = find_attr_value_bounds(xml, attr) {
+        let quote = val_start
+            .checked_sub(1)
+            .and_then(|idx| xml.as_bytes().get(idx).copied())
+            .filter(|&q| q == b'"' || q == b'\'')
+            .unwrap_or(b'"');
+        let escaped = xml_escape_attr_for_quote(new_val, quote);
         let mut out = String::with_capacity(xml.len() + escaped.len());
         out.push_str(&xml[..val_start]);
         out.push_str(&escaped);
@@ -188,6 +297,7 @@ fn set_or_insert_attr(xml: &str, attr: &str, new_val: &str, anchor_attr: &str) -
         return out;
     }
     if let Some((_, anchor_end)) = find_attr_value_bounds(xml, anchor_attr) {
+        let escaped = xml_escape_attr_for_quote(new_val, b'"');
         let mut out = String::with_capacity(xml.len() + attr.len() + escaped.len() + 4);
         out.push_str(&xml[..anchor_end + 1]);
         out.push(' ');
@@ -402,16 +512,23 @@ pub fn backup_build_xml(xml_path: &Path) -> Result<Option<PathBuf>> {
 pub fn read_pob_tokens(settings_xml: &Path) -> Result<PobOAuthTokens> {
     let raw = fs::read_to_string(settings_xml)
         .with_context(|| format!("Cannot read PoB 2 Settings.xml at {:?}", settings_xml))?;
-    let access_token = extract_attr(&raw, "lastToken")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            anyhow!(
-                "PoB 2 is not authorized with Path of Exile yet (authorize in PoB 2 Import tab first)"
-            )
-        })?;
+    let access_token = extract_attr(&raw, "lastToken").unwrap_or_default();
     let refresh_token = extract_attr(&raw, "lastRefreshToken").unwrap_or_default();
+    if access_token.is_empty() && refresh_token.is_empty() {
+        return Err(anyhow!(
+            "PoB 2 is not authorized with Path of Exile yet (authorize in PoB 2 Import tab first)"
+        ));
+    }
     let expiry = extract_attr(&raw, "tokenExpiry")
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(|s| {
+            let t = s.trim();
+            t.parse::<u64>().ok().or_else(|| {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u64::MAX as f64)
+                    .map(|v| v.floor() as u64)
+            })
+        })
         .unwrap_or(0);
     Ok(PobOAuthTokens {
         access_token,
@@ -473,7 +590,7 @@ fn refresh_pob_tokens(settings_xml: &Path, refresh_token: &str) -> Result<PobOAu
 
     // Atomically persist refreshed tokens back into PoB 2 Settings.xml so PoB 2 stays signed in
     if let Ok(mut xml) = fs::read_to_string(settings_xml) {
-        xml = set_or_insert_attr(&xml, "lastToken", &access, "lastToken");
+        xml = set_or_insert_attr(&xml, "lastToken", &access, "lastRefreshToken");
         xml = set_or_insert_attr(&xml, "lastRefreshToken", &new_refresh, "lastToken");
         xml = set_or_insert_attr(&xml, "tokenExpiry", &expiry.to_string(), "lastToken");
         if let Err(e) = atomic_write(settings_xml, &xml) {
@@ -497,7 +614,7 @@ fn ensure_valid_token(settings_xml: &Path) -> Result<PobOAuthTokens> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if tok.expiry > 0 && tok.expiry <= now.saturating_add(60) {
+    if tok.access_token.is_empty() || (tok.expiry > 0 && tok.expiry <= now.saturating_add(60)) {
         refresh_pob_tokens(settings_xml, &tok.refresh_token)
     } else {
         Ok(tok)
@@ -659,21 +776,45 @@ pub fn fetch_character_for_sync(req: &SyncRequest) -> Result<FetchedCharacter> {
 }
 
 fn classify_client_log_line(line: &str) -> Option<&'static str> {
-    if line.contains("You have entered ")
-        || line.contains("Connecting to instance server")
-        || (line.contains("[SCENE] Set Source [")
-            && !line.contains("[(null)]")
-            && !line.contains("[Login]"))
-    {
-        Some("zone change")
-    } else if line.contains(" is now level ") {
-        Some("level up")
-    } else {
-        None
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    // 1. Anchor gameplay system messages strictly at `] : ` so whisper (`@From`), global (`#`),
+    //    trade (`$`), party (`%`), guild (`&`), and local town chat (`Player: ...`) can never
+    //    spoof zone changes or level-ups and trigger GGG OAuth syncs.
+    if let Some((_, msg)) = trimmed.split_once("] : ") {
+        let msg = msg.trim_start();
+        if msg.starts_with("You have entered ") {
+            return Some("zone change");
+        }
+        if let Some((who, rest)) = msg.split_once(" is now level ")
+            && !who.is_empty()
+            && !who.contains(':')
+            && !who.starts_with(['@', '#', '$', '%', '&', '<'])
+            && rest
+                .trim_start()
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+        {
+            return Some("level up");
+        }
+        return None;
     }
+
+    // 2. Engine-level transition lines appear immediately after `] ` (never prefixed by chat symbols).
+    if let Some((_, after)) = trimmed.split_once("] ") {
+        let after = after.trim_start();
+        if after.starts_with("Connecting to instance server")
+            || (after.starts_with("[SCENE] Set Source [")
+                && !after.contains("[(null)]")
+                && !after.contains("[Login]"))
+        {
+            return Some("zone change");
+        }
+    }
+    None
 }
 
-fn drain_client_log_lines(
+pub(crate) fn drain_client_log_lines(
     log_path: &Path,
     pos: &mut u64,
     open_reader: &mut Option<(u64, BufReader<File>)>,
@@ -745,6 +886,7 @@ fn drain_client_log_lines(
 
 /// Watches PoE 2's Client.txt for zone changes and level-ups and invokes `on_trigger`
 /// with cooldown + settle delay so GGG's character API has flushed the latest gear/passives.
+#[allow(dead_code)]
 pub fn spawn_client_log_watcher<F>(
     log_path: PathBuf,
     cooldown_secs: u64,
@@ -840,22 +982,61 @@ mod tests {
     }
 
     #[test]
-    fn client_log_classifier_handles_lossy_utf8() {
-        let raw = b"2026/01/01 [INFO] \xff\xfe : You have entered Clearfell Encampment.\n";
+    fn client_log_classifier_handles_lossy_utf8_and_blocks_chat_spoofing() {
+        let raw = b"2026/01/01 12:00:00 100 a [INFO Client 1] : You have entered Clearfell \xff\xfe Encampment.\n";
         let line = String::from_utf8_lossy(raw);
         assert_eq!(classify_client_log_line(&line), Some("zone change"));
         assert_eq!(
-            classify_client_log_line("2026/01/01 [SCENE] Set Source [Login]"),
+            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] [SCENE] Set Source [Login]"),
             None
         );
         assert_eq!(
-            classify_client_log_line("2026/01/01 [SCENE] Set Source [Act2_Town]"),
+            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] [SCENE] Set Source [Act2_Town]"),
             Some("zone change")
         );
         assert_eq!(
-            classify_client_log_line("2026/01/01 Hero is now level 42"),
+            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] Connecting to instance server at 1.2.3.4:6112"),
+            Some("zone change")
+        );
+        assert_eq!(
+            classify_client_log_line("2026/01/01 12:00:00 100 a [INFO Client 1] : Hero (Titan) is now level 42"),
             Some("level up")
         );
+        // Chat lines MUST NEVER trigger GGG OAuth syncs!
+        for spoof in [
+            "2026/01/01 12:00:00 100 a [INFO Client 1] #Global: You have entered Clearfell Encampment.",
+            "2026/01/01 12:00:00 100 a [INFO Client 1] @From Troll: Hero is now level 99",
+            "2026/01/01 12:00:00 100 a [INFO Client 1] &Guildie: [SCENE] Set Source [Act2_Town]",
+            "2026/01/01 12:00:00 100 a [INFO Client 1] $Trade: Connecting to instance server",
+            "2026/01/01 12:00:00 100 a [INFO Client 1] : SomeTroll: Bob is now level 100",
+            "2026/01/01 12:00:00 100 a [INFO Client 1] You have entered Clearfell Encampment.",
+        ] {
+            assert_eq!(classify_client_log_line(spoof), None, "spoof must be ignored: {spoof}");
+        }
+    }
+
+    #[test]
+    fn xml_attr_parser_skips_comments_and_quotes_and_supports_single_quotes_and_refresh_only() {
+        let xml = r#"<!-- <Misc lastToken="commented"/> -->
+<PathOfBuilding>
+  <Note text="lastToken=&quot;quoted&quot;" mylastToken="wrong"/>
+  <Misc lastToken='' lastRefreshToken='ref&apos;tok' tokenExpiry='1740000000.5'/>
+</PathOfBuilding>"#;
+        assert_eq!(extract_attr(xml, "lastToken").as_deref(), Some(""));
+        assert_eq!(extract_attr(xml, "lastRefreshToken").as_deref(), Some("ref'tok"));
+        assert_eq!(extract_attr(xml, "tokenExpiry").as_deref(), Some("1740000000.5"));
+
+        let updated = set_or_insert_attr(xml, "lastToken", "a'b", "lastRefreshToken");
+        assert_eq!(extract_attr(&updated, "lastToken").as_deref(), Some("a'b"));
+        assert!(updated.contains("lastToken='a&apos;b'"));
+
+        let tmp = std::env::temp_dir().join(format!("poe2_sync_tok_test_{}.xml", std::process::id()));
+        fs::write(&tmp, xml).unwrap();
+        let tok = read_pob_tokens(&tmp).expect("refresh-only Settings.xml should load");
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(tok.access_token, "");
+        assert_eq!(tok.refresh_token, "ref'tok");
+        assert_eq!(tok.expiry, 1_740_000_000);
     }
 
     #[test]

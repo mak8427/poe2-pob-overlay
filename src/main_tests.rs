@@ -14,8 +14,52 @@ use crate::workers::{
     check_price_superseded, drain_latest_price_job, ensure_map_session_loaded,
     panic_payload_message,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+static TEST_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempCacheEnvGuard {
+    dir: PathBuf,
+    prev_xdg_cache: Option<OsString>,
+}
+
+impl TempCacheEnvGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_overlay_{prefix}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create isolated temp cache dir");
+        let prev_xdg_cache = std::env::var_os("XDG_CACHE_HOME");
+        // SAFETY: callers hold `config::test_env_lock()`.
+        unsafe {
+            std::env::set_var("XDG_CACHE_HOME", &dir);
+        }
+        Self {
+            dir,
+            prev_xdg_cache,
+        }
+    }
+}
+
+impl Drop for TempCacheEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold `config::test_env_lock()`.
+        unsafe {
+            match &self.prev_xdg_cache {
+                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
+                None => std::env::remove_var("XDG_CACHE_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 #[test]
 fn safe_trade_url_rejects_traversal_queries_fragments_and_backslashes() {
@@ -144,6 +188,8 @@ fn check_price_superseded_distinguishes_new_item_vs_same_item_recheck() {
 
 #[test]
 fn attach_sell_policy_marks_manual_fixed_threshold_as_custom() {
+    let _env_lock = config::test_env_lock();
+    let _cache = TempCacheEnvGuard::new("sell_policy");
     let cfg = PriceConfig {
         fixed_sell_threshold_ex: Some(75.0),
         ..Default::default()
@@ -194,6 +240,7 @@ fn price_dispatcher_generation_reservation_and_stale_rejection() {
     let disp = PriceDispatcher {
         tx,
         state: Arc::new(Mutex::new(ActivePriceState::default())),
+        wakeup: Arc::new(Condvar::new()),
     };
 
     // Reserve gen1 (before Show), cancel (e.g. /inspect), then attempt enqueue_reserved(gen1):
@@ -270,6 +317,20 @@ fn price_dispatcher_generation_reservation_and_stale_rejection() {
         Some(("item_stale".to_string(), g1))
     );
     assert!(rx.try_recv().is_err(), "stale UI generation must not enqueue");
+
+    // Closed receiver must surface PriceCancelled rather than stranding UI spinner forever.
+    drop(rx);
+    let g3 = disp.reserve_generation("item_closed");
+    assert_eq!(
+        disp.enqueue_reserved_inner(
+            g3,
+            "item_closed".to_string(),
+            "Standard".to_string(),
+            PriceQueryOptions::default(),
+            0,
+        ),
+        Some(("item_closed".to_string(), g3))
+    );
 }
 
 #[test]
@@ -378,31 +439,63 @@ fn parse_daemon_args_handles_follow_game_always_on_and_subcommands() {
 }
 
 #[test]
-fn resolve_effective_gsk_renderer_honors_env_override_and_config() {
+fn resolve_effective_gsk_renderer_honors_overlay_env_config_and_ambient_fallback() {
     let def_ui = UiConfig::default();
-    assert_eq!(resolve_effective_gsk_renderer(None, &def_ui), Some("cairo"));
     assert_eq!(
-        resolve_effective_gsk_renderer(Some("   "), &def_ui),
+        resolve_effective_gsk_renderer(None, None, &def_ui).as_deref(),
         Some("cairo")
     );
-    // Explicit user env override ALWAYS wins over config.toml
-    assert_eq!(resolve_effective_gsk_renderer(Some("vulkan"), &def_ui), None);
-    assert_eq!(resolve_effective_gsk_renderer(Some("ngl"), &def_ui), None);
+    assert_eq!(
+        resolve_effective_gsk_renderer(Some("   "), Some("vulkan"), &def_ui).as_deref(),
+        Some("cairo")
+    );
+    // Explicit `[ui] renderer = "cairo"` overrides ambient session `GSK_RENDERER` (saves ~83MB RSS)
+    assert_eq!(
+        resolve_effective_gsk_renderer(None, Some("vulkan"), &def_ui).as_deref(),
+        Some("cairo")
+    );
+    assert_eq!(
+        resolve_effective_gsk_renderer(None, Some("ngl"), &def_ui).as_deref(),
+        Some("cairo")
+    );
+    // Dedicated `POE2_OVERLAY_GSK_RENDERER` wins over both config.toml and ambient `GSK_RENDERER`
+    assert_eq!(
+        resolve_effective_gsk_renderer(Some("vulkan"), Some("ngl"), &def_ui).as_deref(),
+        Some("vulkan")
+    );
+    assert_eq!(
+        resolve_effective_gsk_renderer(Some("auto"), Some("vulkan"), &def_ui).as_deref(),
+        None
+    );
 
-    // Config "auto" defers to GTK4 auto-selection
+    // Config "auto" defers to ambient `GSK_RENDERER` / GTK4 auto-selection
     let auto_ui = UiConfig {
         renderer: "auto".to_string(),
         ..UiConfig::default()
     };
-    assert_eq!(resolve_effective_gsk_renderer(None, &auto_ui), None);
+    assert_eq!(resolve_effective_gsk_renderer(None, None, &auto_ui), None);
+    assert_eq!(
+        resolve_effective_gsk_renderer(None, Some("vulkan"), &auto_ui),
+        None
+    );
 
-    // Config explicit GPU renderer works when env unset
+    // Config explicit GPU renderer overrides ambient `GSK_RENDERER`, while overlay env overrides config
     let vk_ui = UiConfig {
         renderer: "vulkan".to_string(),
         ..UiConfig::default()
     };
-    assert_eq!(resolve_effective_gsk_renderer(None, &vk_ui), Some("vulkan"));
-    assert_eq!(resolve_effective_gsk_renderer(Some("cairo"), &vk_ui), None);
+    assert_eq!(
+        resolve_effective_gsk_renderer(None, None, &vk_ui).as_deref(),
+        Some("vulkan")
+    );
+    assert_eq!(
+        resolve_effective_gsk_renderer(None, Some("cairo"), &vk_ui).as_deref(),
+        Some("vulkan")
+    );
+    assert_eq!(
+        resolve_effective_gsk_renderer(Some("gl"), Some("cairo"), &vk_ui).as_deref(),
+        Some("gl")
+    );
 }
 
 #[test]
@@ -543,7 +636,10 @@ fn clipboard_copy_rejects_oversized_payload_and_worker_helpers_handle_panics() {
 
 #[test]
 fn drawer_name_validation_accepts_known_drawers_and_rejects_bogus() {
-    for good in ["none", "craft", "doctor", "queue", "maps", "MAPS", " Craft "] {
+    for good in [
+        "none", "close", "compact", "craft", "doctor", "guide", "queue", "price", "maps", "MAPS",
+        " Craft ",
+    ] {
         assert!(is_valid_drawer_name(good), "expected valid: {good}");
     }
     for bad in ["", "unknown", "../etc", "settings"] {
@@ -581,13 +677,15 @@ fn craft_target_trade_query_url_passes_is_safe_open_url() {
 fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail() {
     use std::io::Write as _;
 
+    let _env_lock = config::test_env_lock();
+    let cache = TempCacheEnvGuard::new("map_session_h1");
     let pid = std::process::id();
     let league_a = format!("TestWave3FixA_{pid}");
     let league_b = format!("TestWave3FixB_{pid}");
-    let log_path = std::env::temp_dir().join(format!("poe2_overlay_h1_test_{pid}.txt"));
+    let log_path = cache.dir.join("Client.txt");
     let _ = std::fs::write(
         &log_path,
-        "2026/01/01 10:00:00 1000 a [INFO Client 1] : You have entered Ancient History.\n",
+        "[INFO Client 1] : You have entered Ancient History.\n",
     );
 
     let price_svc = PriceService::new(&config::PriceConfig::default());
@@ -606,7 +704,7 @@ fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail
             .expect("open log");
         writeln!(
             f,
-            "2026/01/01 10:05:00 1001 a [INFO Client 1] : You have entered Crimson Temple."
+            "[INFO Client 1] : You have entered Crimson Temple."
         )
         .expect("write log");
     }
@@ -630,7 +728,7 @@ fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail
             .expect("open log");
         writeln!(
             f,
-            "2026/01/01 10:06:00 1002 a [INFO Client 1] : You have entered Vaal Foundry."
+            "[INFO Client 1] : You have entered Vaal Foundry."
         )
         .expect("write log");
     }
@@ -640,9 +738,4 @@ fn ensure_map_session_loaded_saves_previous_league_and_preserves_client_log_tail
     let events = ms.tracker.poll_client_log(&log_path);
     assert_eq!(events, 1, "event written right after league switch must not be dropped");
     assert_eq!(ms.tracker.active_zone, "Vaal Foundry");
-
-    // Cleanup temporary files
-    let _ = std::fs::remove_file(&log_path);
-    let _ = std::fs::remove_file(crate::maps::SessionTracker::path_for_league(&league_a));
-    let _ = std::fs::remove_file(crate::maps::SessionTracker::path_for_league(&league_b));
 }

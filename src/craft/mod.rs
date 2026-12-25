@@ -202,6 +202,10 @@ impl CraftService {
         self.weights.as_deref()
     }
 
+    pub fn rules_config(&self) -> RulesConfig {
+        self.rules_config
+    }
+
     /// Instant (`< 0.5 ms`) base & iLvl breakpoint hint for Summary / Craft badges.
     pub fn evaluate_base(&self, raw_text: &str) -> BaseCraftHint {
         evaluate_base_craft_hint_raw(raw_text, self.pool.as_deref())
@@ -223,147 +227,178 @@ impl CraftService {
         sensitivities: &[StatSensitivity],
         guide_targets: &[String],
     ) -> DeterministicCraftReport {
-        let pool_ref = self.pool.as_deref();
-        let item = CraftItemState::parse(raw_text, pool_ref);
-        let craftable = item.is_craftable();
-        let status_label = if craftable {
-            format!(
-                "Craftable ({}/{}P · {}/{}S open)",
-                item.open_prefixes, item.max_prefixes, item.open_suffixes, item.max_suffixes
-            )
-        } else {
-            item.lock_reason()
-                .unwrap_or("Not craftable")
-                .to_string()
-        };
+        analyze_item_with_pool_arc(
+            self.pool.as_deref(),
+            self.weights.as_deref(),
+            &self.rules_config,
+            raw_text,
+            wallet,
+            economy,
+            sensitivities,
+            guide_targets,
+        )
+    }
+}
 
-        let whittling = item.whittling_target();
-        let whittling_sinistral = if item.non_fractured_count(Some(AffixSlot::Prefix)) > 0 {
-            Some(item.whittling_with_erasure_target(AffixSlot::Prefix))
-        } else {
-            None
-        };
-        let whittling_dextral = if item.non_fractured_count(Some(AffixSlot::Suffix)) > 0 {
-            Some(item.whittling_with_erasure_target(AffixSlot::Suffix))
-        } else {
-            None
-        };
+/// Lock-free item crafting report builder accepting detached `CraftPool`, `WeightTable`,
+/// and `RulesConfig` references so callers (such as background workers) can drop
+/// `Mutex<CraftService>` immediately after cloning `Arc` handles.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_item_with_pool_arc(
+    pool: Option<&CraftPool>,
+    weights: Option<&WeightTable>,
+    rules_cfg: &RulesConfig,
+    raw_text: &str,
+    wallet: Option<&WalletState>,
+    economy: Option<&EconomySnapshot>,
+    sensitivities: &[StatSensitivity],
+    guide_targets: &[String],
+) -> DeterministicCraftReport {
+    let item = CraftItemState::parse(raw_text, pool);
+    let craftable = item.is_craftable();
+    let status_label = if craftable {
+        format!(
+            "Craftable ({}/{}P · {}/{}S open)",
+            item.open_prefixes, item.max_prefixes, item.open_suffixes, item.max_suffixes
+        )
+    } else {
+        item.lock_reason()
+            .unwrap_or("Not craftable")
+            .to_string()
+    };
 
-        let fracture = evaluate_fracturing_orb(&item);
-        let safety_warnings = item.safety_warnings();
-        let pre_lock_checklist = item.pre_lock_checklist();
+    let whittling = item.whittling_target();
+    let whittling_sinistral = if item.non_fractured_count(Some(AffixSlot::Prefix)) > 0 {
+        Some(item.whittling_with_erasure_target(AffixSlot::Prefix))
+    } else {
+        None
+    };
+    let whittling_dextral = if item.non_fractured_count(Some(AffixSlot::Suffix)) > 0 {
+        Some(item.whittling_with_erasure_target(AffixSlot::Suffix))
+    } else {
+        None
+    };
 
-        let (
+    let fracture = evaluate_fracturing_orb(&item);
+    let safety_warnings = item.safety_warnings();
+    let pre_lock_checklist = item.pre_lock_checklist();
+
+    let (
+        base_hint,
+        available_essences,
+        prefix_pool,
+        suffix_pool,
+        bloodmarked_pool,
+        advisor_out,
+        profit_report,
+    ) = if let Some(p) = pool {
+        // Single pool scan for `[Item/Jewel/Flask/Charm, (Veiled)]` at `ilvl = 100` shared across
+        // `base_eval`, `recommend_next_moves`, `prefix_pool`, and `suffix_pool`
+        // (replaces 4 redundant `eligible_mods_for_item` scans with 1!).
+        let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+        let is_flask = item.item_type.eq_ignore_ascii_case("Flask");
+        let is_charm = item.item_type.eq_ignore_ascii_case("Charm");
+        let is_non_equip = is_jewel || is_flask || is_charm;
+        let item_ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
+        let tag_refs = item.effective_tag_refs();
+        let main_pools: &[ModPoolKind] = if is_jewel {
+            &[ModPoolKind::Jewel, ModPoolKind::Veiled]
+        } else if is_flask {
+            &[ModPoolKind::Flask]
+        } else if is_charm {
+            &[ModPoolKind::Charm]
+        } else {
+            &[ModPoolKind::Item, ModPoolKind::Veiled]
+        };
+        let main_100 =
+            p.eligible_mods_for_item(&tag_refs, 100, main_pools, None, !is_non_equip);
+
+        let base_hint = base_eval::evaluate_base_craft_hint_with_eligible(
+            &item,
+            Some(p),
+            Some(&main_100),
+        );
+
+        let main_at_ilvl: Vec<EligibleMod<'_>> = main_100
+            .into_iter()
+            .filter(|em| em.mod_entry.level <= item_ilvl)
+            .collect();
+
+        let wt = weights
+            .unwrap_or_else(|| BUILTIN_WEIGHTS_CACHE.get_or_init(WeightTable::builtin_clean_room));
+        let default_wallet = WalletState::default();
+        let active_wallet = wallet.unwrap_or(&default_wallet);
+        let adv = advisor::recommend_next_moves_with_precomputed(
+            p,
+            &item,
+            wt,
+            active_wallet,
+            economy,
+            sensitivities,
+            guide_targets,
+            rules_cfg,
+            Some(&main_at_ilvl),
+        );
+        let profit_rep = profit::recommend_profit_moves(
+            raw_text,
+            p,
+            &item,
+            wt,
+            active_wallet,
+            economy,
+            rules_cfg,
+            &main_at_ilvl,
+        );
+        let (pre_views, suf_views) =
+            build_prefix_suffix_pool_views_from_slice(p, &item, &main_at_ilvl);
+        let blood_views = if is_flask || is_charm {
+            Vec::new()
+        } else {
+            build_pool_views(p, &item, &[ModPoolKind::Bloodmarked], AffixSlot::Suffix)
+        };
+        (
             base_hint,
-            available_essences,
-            prefix_pool,
-            suffix_pool,
-            bloodmarked_pool,
-            advisor_out,
-            profit_report,
-        ) = if let Some(p) = pool_ref {
-                // Single pool scan for `[Item/Jewel, Veiled]` at `ilvl = 100` shared across
-                // `base_eval`, `recommend_next_moves`, `prefix_pool`, and `suffix_pool`
-                // (replaces 4 redundant `eligible_mods_for_item` scans with 1!).
-                let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
-                let item_ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
-                let tag_refs = item.effective_tag_refs();
-                let main_pools: &[ModPoolKind] = if is_jewel {
-                    &[ModPoolKind::Jewel, ModPoolKind::Veiled]
-                } else {
-                    &[ModPoolKind::Item, ModPoolKind::Veiled]
-                };
-                let main_100 =
-                    p.eligible_mods_for_item(&tag_refs, 100, main_pools, None, !is_jewel);
+            build_essence_views(p, &item),
+            pre_views,
+            suf_views,
+            blood_views,
+            adv,
+            profit_rep,
+        )
+    } else {
+        (
+            evaluate_base_craft_hint(&item, None),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            AdvisorOutput {
+                next_moves: Vec::new(),
+                weight_provenance: WeightProvenance::Deterministic,
+            },
+            ProfitCraftReport::default(),
+        )
+    };
 
-                let base_hint = base_eval::evaluate_base_craft_hint_with_eligible(
-                    &item,
-                    Some(p),
-                    Some(&main_100),
-                );
-
-                let main_at_ilvl: Vec<EligibleMod<'_>> = main_100
-                    .into_iter()
-                    .filter(|em| em.mod_entry.level <= item_ilvl)
-                    .collect();
-
-                let wt = self
-                    .weights
-                    .as_deref()
-                    .unwrap_or_else(|| {
-                        BUILTIN_WEIGHTS_CACHE.get_or_init(WeightTable::builtin_clean_room)
-                    });
-                let default_wallet = WalletState::default();
-                let active_wallet = wallet.unwrap_or(&default_wallet);
-                let adv = advisor::recommend_next_moves_with_precomputed(
-                    p,
-                    &item,
-                    wt,
-                    active_wallet,
-                    economy,
-                    sensitivities,
-                    guide_targets,
-                    &self.rules_config,
-                    Some(&main_at_ilvl),
-                );
-                let profit_rep = profit::recommend_profit_moves(
-                    raw_text,
-                    p,
-                    &item,
-                    wt,
-                    active_wallet,
-                    economy,
-                    &self.rules_config,
-                    &main_at_ilvl,
-                );
-                let (pre_views, suf_views) =
-                    build_prefix_suffix_pool_views_from_slice(p, &item, &main_at_ilvl);
-                let blood_views =
-                    build_pool_views(p, &item, &[ModPoolKind::Bloodmarked], AffixSlot::Suffix);
-                (
-                    base_hint,
-                    build_essence_views(p, &item),
-                    pre_views,
-                    suf_views,
-                    blood_views,
-                    adv,
-                    profit_rep,
-                )
-            } else {
-                (
-                    evaluate_base_craft_hint(&item, None),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    AdvisorOutput {
-                        next_moves: Vec::new(),
-                        weight_provenance: WeightProvenance::Deterministic,
-                    },
-                    ProfitCraftReport::default(),
-                )
-            };
-
-        DeterministicCraftReport {
-            item,
-            craftable,
-            status_label,
-            whittling,
-            whittling_sinistral,
-            whittling_dextral,
-            fracture,
-            safety_warnings,
-            pre_lock_checklist,
-            base_hint,
-            available_essences,
-            prefix_pool,
-            suffix_pool,
-            bloodmarked_pool,
-            mod_removal_risks: Vec::new(),
-            next_moves: advisor_out.next_moves,
-            weight_provenance: advisor_out.weight_provenance,
-            profit_report,
-        }
+    DeterministicCraftReport {
+        item,
+        craftable,
+        status_label,
+        whittling,
+        whittling_sinistral,
+        whittling_dextral,
+        fracture,
+        safety_warnings,
+        pre_lock_checklist,
+        base_hint,
+        available_essences,
+        prefix_pool,
+        suffix_pool,
+        bloodmarked_pool,
+        mod_removal_risks: Vec::new(),
+        next_moves: advisor_out.next_moves,
+        weight_provenance: advisor_out.weight_provenance,
+        profit_report,
     }
 }
 
@@ -445,14 +480,25 @@ fn build_pool_views(
 
     let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
     let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
-    let query_pools: Vec<ModPoolKind> = if is_jewel && pools.contains(&ModPoolKind::Item) {
-        vec![ModPoolKind::Jewel, ModPoolKind::Veiled]
+    let is_flask = item.item_type.eq_ignore_ascii_case("Flask");
+    let is_charm = item.item_type.eq_ignore_ascii_case("Charm");
+    let is_non_equip = is_jewel || is_flask || is_charm;
+    let query_pools: Vec<ModPoolKind> = if pools.contains(&ModPoolKind::Item) {
+        if is_jewel {
+            vec![ModPoolKind::Jewel, ModPoolKind::Veiled]
+        } else if is_flask {
+            vec![ModPoolKind::Flask]
+        } else if is_charm {
+            vec![ModPoolKind::Charm]
+        } else {
+            pools.to_vec()
+        }
     } else {
         pools.to_vec()
     };
 
     let mut entries: Vec<PoolEntryView> = pool
-        .eligible_mods_for_item(&tag_refs, ilvl, &query_pools, Some(slot), !is_jewel)
+        .eligible_mods_for_item(&tag_refs, ilvl, &query_pools, Some(slot), !is_non_equip)
         .iter()
         .map(|em| pool_entry_from_eligible(pool, em, &existing_groups))
         .collect();
@@ -462,8 +508,33 @@ fn build_pool_views(
 }
 
 fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGuaranteeView> {
+    let is_excluded_type = item.item_type.eq_ignore_ascii_case("Flask")
+        || item.item_type.eq_ignore_ascii_case("Charm")
+        || item.item_type.eq_ignore_ascii_case("Jewel");
+    if is_excluded_type {
+        return Vec::new();
+    }
     let Some(base) = pool.find_base(&item.base_name) else {
         return Vec::new();
+    };
+    if base.item_type.eq_ignore_ascii_case("Flask")
+        || base.item_type.eq_ignore_ascii_case("Charm")
+        || base.item_type.eq_ignore_ascii_case("Jewel")
+    {
+        return Vec::new();
+    }
+    let can_craft = item.is_craftable();
+    let has_removable_for_slot = |slot: AffixSlot| -> bool {
+        let has_open_target = match slot {
+            AffixSlot::Prefix => item.open_prefixes > 0,
+            AffixSlot::Suffix => item.open_suffixes > 0,
+            _ => true,
+        };
+        if has_open_target {
+            item.non_fractured_count(None) > 0
+        } else {
+            item.non_fractured_count(Some(slot)) > 0
+        }
     };
     let existing_groups: std::collections::HashSet<&str> = item
         .explicit_mods
@@ -508,8 +579,11 @@ fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGu
                     AffixSlot::Suffix => item.rare_open_suffixes() > 0,
                     _ => true,
                 };
-                let applies = (tier.is_magic_only() && item.rarity == ItemRarity::Magic && rare_room)
-                    || (tier.is_rare_only() && item.rarity == ItemRarity::Rare);
+                let applies = can_craft
+                    && ((tier.is_magic_only() && item.rarity == ItemRarity::Magic && rare_room)
+                        || (tier.is_rare_only()
+                            && item.rarity == ItemRarity::Rare
+                            && has_removable_for_slot(slot)));
                 out.push(EssenceGuaranteeView {
                     essence_name: ess.name.clone(),
                     tier,
@@ -541,8 +615,11 @@ fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGu
                     AffixSlot::Suffix => item.rare_open_suffixes() > 0,
                     _ => true,
                 };
-                let applies = (tier.is_magic_only() && item.rarity == ItemRarity::Magic && rare_room)
-                    || (tier.is_rare_only() && item.rarity == ItemRarity::Rare);
+                let applies = can_craft
+                    && ((tier.is_magic_only() && item.rarity == ItemRarity::Magic && rare_room)
+                        || (tier.is_rare_only()
+                            && item.rarity == ItemRarity::Rare
+                            && has_removable_for_slot(slot)));
                 let stat = if remaining_mids.len() == 1 {
                     pool.find_mod(&remaining_mids[0])
                         .map(CraftMod::joined_stats)
@@ -568,7 +645,10 @@ fn build_essence_views(pool: &CraftPool, item: &CraftItemState) -> Vec<EssenceGu
                 });
             }
             ResolvedEssenceOutcome::MarkOfTheAbyssalLord => {
-                let applies = tier.is_rare_only() && item.rarity == ItemRarity::Rare;
+                let applies = can_craft
+                    && tier.is_rare_only()
+                    && item.rarity == ItemRarity::Rare
+                    && item.non_fractured_count(None) > 0;
                 out.push(EssenceGuaranteeView {
                     essence_name: ess.name.clone(),
                     tier,
@@ -2208,5 +2288,164 @@ Allocates Élan — Test (enchant)
             ctx_report.weight_provenance,
             WeightProvenance::CalibratedEst | WeightProvenance::UnweightedRange
         ));
+    }
+
+    #[test]
+    fn r03_08_r03_10_p03_01_essence_views_gating_flask_pool_and_lock_free_helper() {
+        let svc = test_service();
+        let pool = svc.pool().expect("pool loaded");
+
+        // 1. R03-08: Corrupted Magic Ring -> essence views exist for info, but applies == false!
+        let corr_magic = "Item Class: Rings\nRarity: Magic\nRuby Ring of the Whelpling\n--------\nItem Level: 82\n--------\n+25% to Fire Resistance (implicit)\n--------\n+10% to Fire Resistance\n--------\nCorrupted\n";
+        let corr_rep = svc.analyze_item(corr_magic);
+        assert!(!corr_rep.craftable);
+        assert!(
+            corr_rep
+                .available_essences
+                .iter()
+                .all(|e| !e.applies_to_current_rarity),
+            "Corrupted items must NEVER mark any essence as applies_to_current_rarity"
+        );
+
+        // 2. R03-08: Rare with full fractured Prefixes -> Prefix Perfect Essence must have applies == false!
+        let mut export = CraftPoolExport::default();
+        export.bases.push(CraftBase {
+            name: "Ruby Ring".into(),
+            item_type: "Ring".into(),
+            tags: vec!["ring".into(), "default".into()],
+            max_prefixes: 1,
+            max_suffixes: 1,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Ultimate Life Flask".into(),
+            item_type: "Flask".into(),
+            tags: vec!["flask".into(), "life_flask".into(), "default".into()],
+            max_prefixes: 1,
+            max_suffixes: 1,
+            ..Default::default()
+        });
+        export.mods.push(mk_mod(
+            "Mana1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Cobalt",
+            "IncreasedMana",
+            10,
+            &["+(20-30) to maximum Mana"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+        ));
+        export.mods.push(mk_mod(
+            "PerfLife1",
+            ModPoolKind::Item,
+            "Prefix",
+            "Essence",
+            "IncreasedLife",
+            70,
+            &["+(120-130) to maximum Life"],
+            &["default"],
+            &[0],
+            &[],
+        ));
+        export.mods.push(mk_mod(
+            "FireRes1",
+            ModPoolKind::Item,
+            "Suffix",
+            "of the Whelpling",
+            "FireResistance",
+            1,
+            &["+(6-10)% to Fire Resistance"],
+            &["ring", "default"],
+            &[1, 0],
+            &[],
+        ));
+        export.mods.push(mk_mod(
+            "FlaskRecov1",
+            ModPoolKind::Flask,
+            "Prefix",
+            "Saturated",
+            "FlaskRecoveryAmount",
+            10,
+            &["(40-50)% more Recovery"],
+            &["life_flask", "default"],
+            &[1, 0],
+            &[],
+        ));
+        export.essences.push(CraftEssence {
+            id: "PerfLife".into(),
+            name: "Perfect Essence of the Body".into(),
+            tier: "Perfect".into(),
+            tier_level: 75,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Ring".into(), "PerfLife1".into())]),
+        });
+        let custom_pool = CraftPool::from_export(export);
+
+        let full_frac_pref_ring = "\
+Item Class: Rings
+Rarity: Rare
+Locked Band
+Ruby Ring
+--------
+Item Level: 82
+--------
++25 to maximum Mana (fractured)
++8% to Fire Resistance
+";
+        let item_full_p = CraftItemState::parse(full_frac_pref_ring, Some(&custom_pool));
+        assert_eq!(item_full_p.open_prefixes, 0);
+        assert_eq!(item_full_p.non_fractured_count(Some(AffixSlot::Prefix)), 0);
+        let ess_views = build_essence_views(&custom_pool, &item_full_p);
+        assert_eq!(ess_views.len(), 1);
+        assert!(
+            !ess_views[0].applies_to_current_rarity,
+            "Full fractured Prefix side must block Prefix Perfect Essence"
+        );
+
+        // 3. R03-10 + P03-01: Flask queries ModPoolKind::Flask & lock-free helper matches!
+        let flask_raw = "\
+Item Class: Life Flasks
+Rarity: Normal
+Ultimate Life Flask
+--------
+Item Level: 80
+";
+        let rep_arc = analyze_item_with_pool_arc(
+            Some(&custom_pool),
+            None,
+            &RulesConfig::default(),
+            flask_raw,
+            None,
+            None,
+            &[],
+            &[],
+        );
+        assert!(
+            rep_arc
+                .prefix_pool
+                .iter()
+                .any(|e| e.pool == ModPoolKind::Flask && e.mod_id == "FlaskRecov1"),
+            "Flask must query ModPoolKind::Flask: {:?}",
+            rep_arc.prefix_pool
+        );
+        assert!(rep_arc.available_essences.is_empty());
+
+        // Lock-free helper matches CraftService::analyze_item_with_context identically.
+        let ring_raw = "Item Class: Rings\nRarity: Rare\nDoom Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+20 to maximum Mana\n";
+        let r_svc = svc.analyze_item_with_context(ring_raw, None, None, &[], &[]);
+        let r_free = analyze_item_with_pool_arc(
+            Some(pool),
+            svc.weights(),
+            &svc.rules_config,
+            ring_raw,
+            None,
+            None,
+            &[],
+            &[],
+        );
+        assert_eq!(r_svc.next_moves.len(), r_free.next_moves.len());
+        assert_eq!(r_svc.prefix_pool.len(), r_free.prefix_pool.len());
     }
 }

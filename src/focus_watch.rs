@@ -199,23 +199,31 @@ where
         })
         .spawn(move || {
             // 1. Env-first compositor detection: active compositor env vars win over scanning
-            //    `$XDG_RUNTIME_DIR` (preventing stale Niri sockets from hijacking Hyprland/Sway).
+            //    `$XDG_RUNTIME_DIR` (preventing stale sockets from hijacking the active compositor).
             if let Some(sock) = discover_niri_socket_from_env() {
                 run_niri_loop(sock, &on_change);
                 return;
             }
-            if let Some(sock) = discover_hyprland_socket2() {
+            if let Some(sock) = discover_hyprland_socket2_from_env() {
                 run_hyprland_loop(sock, &on_change);
                 return;
             }
-            if discover_sway_socket().is_some() {
-                run_sway_loop(&on_change);
+            if let Some(sock) = discover_sway_socket_from_env() {
+                run_sway_loop(sock, &on_change);
                 return;
             }
-            // 2. Fallback: scan `$XDG_RUNTIME_DIR` for live `niri.*.sock` (e.g. systemd user
-            //    service launched before `$NIRI_SOCKET` was imported into the environment).
+            // 2. Fallback: scan `$XDG_RUNTIME_DIR` for live Niri / Hyprland / Sway sockets
+            //    (e.g. systemd user service launched before compositor env vars were imported).
             if let Some(sock) = discover_niri_socket_from_runtime_dir() {
                 run_niri_loop(sock, &on_change);
+                return;
+            }
+            if let Some(sock) = discover_hyprland_socket2_from_runtime_dir() {
+                run_hyprland_loop(sock, &on_change);
+                return;
+            }
+            if let Some(sock) = discover_sway_socket_from_runtime_dir() {
+                run_sway_loop(sock, &on_change);
                 return;
             }
             // 3. X11 fallback when no Wayland compositor socket matched.
@@ -513,27 +521,35 @@ where
     F: Fn(FocusSnapshot),
 {
     let mut sock_path = initial_sock;
-    loop {
+    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
         if let Ok(mut stream) = UnixStream::connect(&sock_path)
             && stream.write_all(b"\"EventStream\"\n").is_ok()
         {
             let mut reader = BufReader::new(stream);
             let mut state = NiriState::default();
             let mut line = String::with_capacity(512);
-            while let Ok(n) = reader.read_line(&mut line) {
-                if n == 0 {
-                    break;
-                }
-                if state.apply_line(&line) {
-                    update_focus_and_notify(state.snapshot(), on_change);
-                }
-                line.clear();
-                if line.capacity() > 16_384 {
-                    line.shrink_to(1024);
+            while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if state.apply_line(&line) {
+                            update_focus_and_notify(state.snapshot(), on_change);
+                        }
+                        line.clear();
+                        if line.capacity() > 16_384 {
+                            line.shrink_to(1024);
+                        }
+                    }
                 }
             }
         }
+        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
         thread::sleep(Duration::from_secs(2));
+        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
         if let Some(fresh) = discover_niri_socket() {
             sock_path = fresh;
         }
@@ -542,7 +558,7 @@ where
 
 // ── Hyprland native Unix socket2 ─────────────────────────────────────────────
 
-fn discover_hyprland_socket2() -> Option<PathBuf> {
+fn discover_hyprland_socket2_from_env() -> Option<PathBuf> {
     let sig = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let sig = sig.trim();
     if sig.is_empty() {
@@ -564,6 +580,33 @@ fn discover_hyprland_socket2() -> Option<PathBuf> {
     (tmp.exists() && UnixStream::connect(&tmp).is_ok()).then_some(tmp)
 }
 
+fn discover_hyprland_socket2_from_runtime_dir() -> Option<PathBuf> {
+    let xdg = env::var("XDG_RUNTIME_DIR").ok()?;
+    let xdg = xdg.trim();
+    if xdg.is_empty() {
+        return None;
+    }
+    let hypr_dir = PathBuf::from(xdg).join("hypr");
+    let entries = std::fs::read_dir(&hypr_dir).ok()?;
+    let mut candidates: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+    for entry in entries.flatten() {
+        let sock = entry.path().join(".socket2.sock");
+        if sock.exists() {
+            let mtime = std::fs::metadata(&sock).and_then(|m| m.modified()).ok();
+            candidates.push((sock, mtime));
+        }
+    }
+    candidates.sort_by(|(pa, ma), (pb, mb)| mb.cmp(ma).then_with(|| pa.cmp(pb)));
+    candidates
+        .into_iter()
+        .map(|(p, _)| p)
+        .find(|p| UnixStream::connect(p).is_ok())
+}
+
+fn discover_hyprland_socket2() -> Option<PathBuf> {
+    discover_hyprland_socket2_from_env().or_else(discover_hyprland_socket2_from_runtime_dir)
+}
+
 fn normalize_hypr_address_into(raw: &str, dst: &mut String) {
     let trimmed = raw.trim();
     let stripped = trimmed
@@ -582,6 +625,15 @@ struct HyprState {
     app_id: String,
     title: String,
     workspace_id: String,
+    /// Last non-special workspace ID so closing a special workspace (`activespecialv2>>,,MON`)
+    /// restores the underlying normal workspace cleanly.
+    prev_normal_workspace_id: String,
+    /// Buffered `(app_id, title)` from `activewindow>>` waiting for the paired `activewindowv2>>`
+    /// address event so we never publish a torn `(old_window_id, new_app_id)` `FocusContext`.
+    pending_meta: Option<(String, String)>,
+    /// Buffered window address from `activewindowv2>>` waiting for the paired `activewindow>>`
+    /// metadata event so we never publish a torn `(new_window_id, "")` `FocusContext`.
+    pending_id: Option<String>,
 }
 
 impl HyprState {
@@ -594,30 +646,65 @@ impl HyprState {
                 let (class, title) = payload.split_once(',').unwrap_or((payload, ""));
                 let class = class.trim();
                 let title = title.trim();
-                self.app_id.clear();
-                self.app_id.push_str(class);
-                self.title.clear();
-                self.title.push_str(title);
-                if self.app_id.is_empty() && self.title.is_empty() {
+                if class.is_empty() && title.is_empty() {
                     self.window_id.clear();
-                }
-                true
-            }
-            "activewindowv2" => {
-                normalize_hypr_address_into(payload, &mut self.window_id);
-                if self.window_id.is_empty() {
                     self.app_id.clear();
                     self.title.clear();
+                    self.pending_meta = None;
+                    self.pending_id = None;
+                    return true;
                 }
-                true
+                if let Some(pid) = self.pending_id.take() {
+                    self.window_id = pid;
+                    self.app_id.clear();
+                    self.app_id.push_str(class);
+                    self.title.clear();
+                    self.title.push_str(title);
+                    self.pending_meta = None;
+                    return true;
+                }
+                // Buffer metadata until `activewindowv2>>` commits the matching window address.
+                self.pending_meta = Some((class.to_string(), title.to_string()));
+                false
+            }
+            "activewindowv2" => {
+                let mut new_id = String::new();
+                normalize_hypr_address_into(payload, &mut new_id);
+                if new_id.is_empty() {
+                    self.window_id.clear();
+                    self.app_id.clear();
+                    self.title.clear();
+                    self.pending_meta = None;
+                    self.pending_id = None;
+                    return true;
+                }
+                if let Some((class, title)) = self.pending_meta.take() {
+                    self.window_id = new_id;
+                    self.app_id = class;
+                    self.title = title;
+                    self.pending_id = None;
+                    return true;
+                }
+                if new_id == self.window_id {
+                    self.pending_id = None;
+                    return false;
+                }
+                // Buffer new address until its paired `activewindow>>` arrives so we never
+                // publish a torn `(new_id, "", "")` snapshot or desync subsequent pairs.
+                self.pending_id = Some(new_id);
+                false
             }
             "workspacev2" => {
                 // Payload format: `WORKSPACEID,WORKSPACENAME` -> use numeric ID matching
                 // `hyprctl activeworkspace -j` (ignore legacy `workspace` which sends NAME).
                 let ws_id = payload.split(',').next().unwrap_or("").trim();
-                if !ws_id.is_empty() && ws_id.parse::<i64>().is_ok() {
+                if let Ok(num) = ws_id.parse::<i64>() {
                     self.workspace_id.clear();
                     self.workspace_id.push_str(ws_id);
+                    if num >= 0 {
+                        self.prev_normal_workspace_id.clear();
+                        self.prev_normal_workspace_id.push_str(ws_id);
+                    }
                     return true;
                 }
                 false
@@ -626,11 +713,30 @@ impl HyprState {
                 // Payload format: `MONNAME,WORKSPACEID`
                 if let Some((_, ws_raw)) = payload.rsplit_once(',') {
                     let ws_id = ws_raw.trim();
-                    if !ws_id.is_empty() && ws_id.parse::<i64>().is_ok() {
+                    if let Ok(num) = ws_id.parse::<i64>() {
                         self.workspace_id.clear();
                         self.workspace_id.push_str(ws_id);
+                        if num >= 0 {
+                            self.prev_normal_workspace_id.clear();
+                            self.prev_normal_workspace_id.push_str(ws_id);
+                        }
                         return true;
                     }
+                }
+                false
+            }
+            "activespecialv2" => {
+                // Payload format: `WORKSPACEID,WORKSPACENAME,MONNAME` (empty ID when closed)
+                let ws_id = payload.split(',').next().unwrap_or("").trim();
+                if !ws_id.is_empty() && ws_id.parse::<i64>().is_ok() {
+                    self.workspace_id.clear();
+                    self.workspace_id.push_str(ws_id);
+                    return true;
+                }
+                if ws_id.is_empty() && !self.prev_normal_workspace_id.is_empty() {
+                    self.workspace_id.clear();
+                    self.workspace_id.push_str(&self.prev_normal_workspace_id);
+                    return true;
                 }
                 false
             }
@@ -700,11 +806,13 @@ fn query_hyprctl_json(subcmd: &str) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
-fn seed_hyprland_state(state: &mut HyprState, sock2: &Path) {
+fn seed_hyprland_state(state: &mut HyprState, sock2: &Path) -> bool {
     let sock1 = sock2.with_file_name(".socket.sock");
+    let mut seeded = false;
     let active_win = query_hyprland_ipc_json(&sock1, b"j/activewindow")
         .or_else(|| query_hyprctl_json("activewindow"));
     if let Some(v) = active_win {
+        seeded = true;
         if let Some(addr) = v.get("address").and_then(|x| x.as_str()) {
             normalize_hypr_address_into(addr, &mut state.window_id);
         }
@@ -724,6 +832,9 @@ fn seed_hyprland_state(state: &mut HyprState, sock2: &Path) {
             .and_then(|x| x.as_i64())
         {
             state.workspace_id = ws.to_string();
+            if ws >= 0 {
+                state.prev_normal_workspace_id = state.workspace_id.clone();
+            }
         }
     }
     if state.workspace_id.is_empty()
@@ -731,8 +842,13 @@ fn seed_hyprland_state(state: &mut HyprState, sock2: &Path) {
             .or_else(|| query_hyprctl_json("activeworkspace"))
         && let Some(ws) = v.get("id").and_then(|x| x.as_i64())
     {
+        seeded = true;
         state.workspace_id = ws.to_string();
+        if ws >= 0 {
+            state.prev_normal_workspace_id = state.workspace_id.clone();
+        }
     }
+    seeded
 }
 
 fn update_focus_from_hypr<F>(state: &HyprState, on_change: &F)
@@ -778,16 +894,19 @@ where
     }
 }
 
-fn run_hyprland_loop<F>(sock: PathBuf, on_change: &F)
+fn run_hyprland_loop<F>(initial_sock: PathBuf, on_change: &F)
 where
     F: Fn(FocusSnapshot),
 {
+    let mut sock = initial_sock;
     while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
-        let mut state = HyprState::default();
-        seed_hyprland_state(&mut state, &sock);
-        update_focus_from_hypr(&state, on_change);
-
+        // Connect `.socket2.sock` BEFORE seeding so events arriving during the seed query are
+        // buffered in the socket stream rather than missed; never publish empty state on seed failure.
         if let Ok(stream) = UnixStream::connect(&sock) {
+            let mut state = HyprState::default();
+            if seed_hyprland_state(&mut state, &sock) {
+                update_focus_from_hypr(&state, on_change);
+            }
             let reader = BufReader::new(stream);
             read_hyprland_stream(reader, &mut state, on_change);
         }
@@ -795,12 +914,18 @@ where
             break;
         }
         thread::sleep(Duration::from_secs(2));
+        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some(fresh) = discover_hyprland_socket2() {
+            sock = fresh;
+        }
     }
 }
 
 // ── Sway subscribe loop ──────────────────────────────────────────────────────
 
-fn discover_sway_socket() -> Option<PathBuf> {
+fn discover_sway_socket_from_env() -> Option<PathBuf> {
     let raw = env::var("SWAYSOCK").ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -810,8 +935,38 @@ fn discover_sway_socket() -> Option<PathBuf> {
     (p.exists() && UnixStream::connect(&p).is_ok()).then_some(p)
 }
 
-fn query_sway_snapshot() -> Option<FocusSnapshot> {
+fn discover_sway_socket_from_runtime_dir() -> Option<PathBuf> {
+    let xdg = env::var("XDG_RUNTIME_DIR").ok()?;
+    let xdg = xdg.trim();
+    if xdg.is_empty() {
+        return None;
+    }
+    let entries = std::fs::read_dir(xdg).ok()?;
+    let mut candidates: Vec<(PathBuf, Option<SystemTime>)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("sway-ipc.") && s.ends_with(".sock") {
+            let path = entry.path();
+            let mtime = entry.metadata().and_then(|m| m.modified()).ok();
+            candidates.push((path, mtime));
+        }
+    }
+    candidates.sort_by(|(pa, ma), (pb, mb)| mb.cmp(ma).then_with(|| pa.cmp(pb)));
+    candidates
+        .into_iter()
+        .map(|(p, _)| p)
+        .find(|p| UnixStream::connect(p).is_ok())
+}
+
+fn discover_sway_socket() -> Option<PathBuf> {
+    discover_sway_socket_from_env().or_else(discover_sway_socket_from_runtime_dir)
+}
+
+fn query_sway_snapshot(sock: &Path) -> Option<FocusSnapshot> {
     let out = Command::new("swaymsg")
+        .arg("-s")
+        .arg(sock)
         .args(["-t", "get_tree"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -918,15 +1073,18 @@ fn find_sway_focused(node: &Value, current_ws: &str) -> Option<FocusContext> {
     None
 }
 
-fn run_sway_loop<F>(on_change: &F)
+fn run_sway_loop<F>(initial_sock: PathBuf, on_change: &F)
 where
     F: Fn(FocusSnapshot),
 {
+    let mut sock = initial_sock;
     while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
-        if let Some(snap) = query_sway_snapshot() {
+        if let Some(snap) = query_sway_snapshot(&sock) {
             update_focus_and_notify(snap, on_change);
         }
         let child = Command::new("swaymsg")
+            .arg("-s")
+            .arg(&sock)
             .args(["-t", "subscribe", "-m", r#"["window","workspace"]"#])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -950,7 +1108,7 @@ where
                     match reader.read_until(b'\n', &mut raw_buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            if let Some(snap) = query_sway_snapshot() {
+                            if let Some(snap) = query_sway_snapshot(&sock) {
                                 update_focus_and_notify(snap, on_change);
                             }
                             if raw_buf.capacity() > 8192 {
@@ -965,6 +1123,12 @@ where
             break;
         }
         thread::sleep(Duration::from_secs(2));
+        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
+        if let Some(fresh) = discover_sway_socket() {
+            sock = fresh;
+        }
     }
 }
 
@@ -1001,46 +1165,62 @@ where
     let own_pid = std::process::id();
     let mut cached_wid = String::new();
     let mut cached_app_id = String::new();
-    loop {
-        let ws = Command::new("xdotool")
+    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+        let ws = match Command::new("xdotool")
             .args(["get_desktop"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
+        {
+            Ok(o) if o.status.success() => {
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            }
+            Ok(_) => String::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Info: xdotool not found; disabling X11 focus watcher");
+                return;
+            }
+            Err(_) => String::new(),
+        };
 
-        let window = Command::new("xdotool")
+        let window = match Command::new("xdotool")
             .args(["getactivewindow"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|id| !id.is_empty())
-            .map(|id| {
-                // Avoid re-spawning getwindowpid + getwindowclassname every 350 ms when focus
-                // remains on the same X11 window ID.
-                let app_id = if id == cached_wid {
-                    cached_app_id.clone()
+        {
+            Ok(o) if o.status.success() => {
+                let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                if id.is_empty() {
+                    None
                 } else {
-                    let fresh = query_x11_window_app_id(&id, own_pid);
-                    cached_wid.clear();
-                    cached_wid.push_str(&id);
-                    cached_app_id.clear();
-                    cached_app_id.push_str(&fresh);
-                    fresh
-                };
-                FocusContext {
-                    window_id: id,
-                    app_id,
-                    title: String::new(),
-                    workspace_id: ws.clone(),
+                    // Avoid re-spawning getwindowpid + getwindowclassname every 350 ms when focus
+                    // remains on the same X11 window ID.
+                    let app_id = if id == cached_wid {
+                        cached_app_id.clone()
+                    } else {
+                        let fresh = query_x11_window_app_id(&id, own_pid);
+                        cached_wid.clear();
+                        cached_wid.push_str(&id);
+                        cached_app_id.clear();
+                        cached_app_id.push_str(&fresh);
+                        fresh
+                    };
+                    Some(FocusContext {
+                        window_id: id,
+                        app_id,
+                        title: String::new(),
+                        workspace_id: ws.clone(),
+                    })
                 }
-            });
+            }
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Info: xdotool not found; disabling X11 focus watcher");
+                return;
+            }
+            Err(_) => None,
+        };
         if window.is_none() {
             cached_wid.clear();
             cached_app_id.clear();
@@ -1053,6 +1233,9 @@ where
             },
             on_change,
         );
+        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
         thread::sleep(Duration::from_millis(350));
     }
 }
@@ -1154,8 +1337,9 @@ mod tests {
         assert!(st.apply_line("workspacev2>>2,main"));
         assert_eq!(st.snapshot().active_workspace_id, "2");
 
-        // `activewindowv2` strips `0x` / `0X` prefix cleanly
-        assert!(st.apply_line("activewindowv2>>0x55a"));
+        // `activewindowv2` strips `0x` / `0X` prefix cleanly and waits for `activewindow`
+        // so it never emits a torn `(id, "", "")` snapshot.
+        assert!(!st.apply_line("activewindowv2>>0x55a"));
         assert!(st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
         let snap = st.snapshot();
         let poe = snap.window.clone().expect("poe");
@@ -1180,7 +1364,7 @@ mod tests {
 
         // Returning to workspace 2 with same window matches owner; self overlay never hides
         assert!(st.apply_line("workspacev2>>2,main"));
-        assert!(st.apply_line("activewindowv2>>0X55a"));
+        assert!(!st.apply_line("activewindowv2>>0X55a"));
         assert!(st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
         assert!(FocusContext::matches_owner(&poe, st.snapshot().window.as_ref()));
 
@@ -1320,5 +1504,107 @@ mod tests {
                 .is_some_and(|w| w.app_id == "firefox"),
             "subsequent event after non-UTF-8 title must be processed"
         );
+    }
+
+    #[test]
+    fn hyprland_buffers_activewindow_until_activewindowv2_and_handles_activespecialv2() {
+        let mut st = HyprState::default();
+        assert!(st.apply_line("workspacev2>>2,main"));
+
+        // Real Hyprland ordering: `activewindow` precedes `activewindowv2`
+        assert!(!st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
+        assert!(st.snapshot().window.is_none(), "must not emit torn state before activewindowv2");
+        assert!(st.apply_line("activewindowv2>>0x111"));
+        let poe = st.snapshot().window.expect("poe committed");
+        assert_eq!(poe.window_id, "111");
+        assert_eq!(poe.app_id, "steam_app_2694490");
+
+        // Switching to Firefox: `activewindow` buffers without mutating PoE's window_id!
+        assert!(!st.apply_line("activewindow>>firefox,Mozilla Firefox"));
+        let still_poe = st.snapshot().window.expect("still poe before v2 commits");
+        assert_eq!(still_poe.window_id, "111");
+        assert_eq!(still_poe.app_id, "steam_app_2694490");
+
+        assert!(st.apply_line("activewindowv2>>0x222"));
+        let ff = st.snapshot().window.expect("firefox committed atomically");
+        assert_eq!(ff.window_id, "222");
+        assert_eq!(ff.app_id, "firefox");
+        assert_eq!(ff.title, "Mozilla Firefox");
+
+        // Special workspace activation switches workspace_id to negative ID, closing restores "2"
+        assert!(st.apply_line("activespecialv2>>-98,special:magic,DP-1"));
+        assert_eq!(st.snapshot().active_workspace_id, "-98");
+        assert!(st.apply_line("activespecialv2>>,,DP-1"));
+        assert_eq!(st.snapshot().active_workspace_id, "2");
+    }
+
+    #[test]
+    fn hyprland_solo_activewindowv2_never_phase_desyncs_or_emits_torn_snapshots() {
+        let mut st = HyprState {
+            window_id: "111".to_string(),
+            app_id: "steam_app_2694490".to_string(),
+            title: "Path of Exile 2".to_string(),
+            workspace_id: "2".to_string(),
+            prev_normal_workspace_id: "2".to_string(),
+            pending_meta: None,
+            pending_id: None,
+        };
+
+        // 1. Solo `activewindowv2>>` matching seeded ID is a clean no-op and must NOT arm a
+        //    phase-desyncing flag before subsequent normal `activewindow>>` / `activewindowv2>>`!
+        assert!(!st.apply_line("activewindowv2>>0x111"));
+        let after_same = st.snapshot().window.expect("poe intact");
+        assert_eq!(after_same.window_id, "111");
+        assert_eq!(after_same.app_id, "steam_app_2694490");
+
+        // Normal switch to Firefox: `activewindow>>` buffers without mutating PoE's window_id.
+        assert!(!st.apply_line("activewindow>>firefox,Mozilla Firefox"));
+        let before_ff_v2 = st.snapshot().window.expect("poe still intact before v2");
+        assert_eq!(before_ff_v2.window_id, "111");
+        assert_eq!(before_ff_v2.app_id, "steam_app_2694490");
+        assert!(st.apply_line("activewindowv2>>0x222"));
+        let ff = st.snapshot().window.expect("firefox committed");
+        assert_eq!(ff.window_id, "222");
+        assert_eq!(ff.app_id, "firefox");
+        assert_eq!(ff.title, "Mozilla Firefox");
+
+        // 2. Solo `activewindowv2>>` with a NEW ID buffers in `pending_id` without publishing a
+        //    torn `(new_id, "", "")` snapshot; paired `activewindow>>` commits both atomically,
+        //    and subsequent normal `activewindow>>` / `activewindowv2>>` stays cleanly in phase.
+        assert!(!st.apply_line("activewindowv2>>0x333"));
+        let before_kitty_v1 = st.snapshot().window.expect("firefox intact until paired v1");
+        assert_eq!(before_kitty_v1.window_id, "222");
+        assert_eq!(before_kitty_v1.app_id, "firefox");
+
+        assert!(st.apply_line("activewindow>>kitty,Terminal"));
+        let kitty = st.snapshot().window.expect("kitty committed atomically");
+        assert_eq!(kitty.window_id, "333");
+        assert_eq!(kitty.app_id, "kitty");
+        assert_eq!(kitty.title, "Terminal");
+
+        assert!(!st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
+        assert_eq!(st.snapshot().window.as_ref().map(|w| w.window_id.as_str()), Some("333"));
+        assert!(st.apply_line("activewindowv2>>0x111"));
+        let poe = st.snapshot().window.expect("poe committed atomically");
+        assert_eq!(poe.window_id, "111");
+        assert_eq!(poe.app_id, "steam_app_2694490");
+
+        // 3. Stale `pending_id` from a new ID is cleared by bounce-back to current ID or empty desktop.
+        assert!(!st.apply_line("activewindowv2>>0x444"));
+        assert!(!st.apply_line("activewindowv2>>0x111"));
+        assert!(!st.apply_line("activewindow>>firefox,Mozilla Firefox"));
+        assert!(st.apply_line("activewindowv2>>0x222"));
+        let ff2 = st.snapshot().window.expect("firefox after bounce-back");
+        assert_eq!(ff2.window_id, "222");
+        assert_eq!(ff2.app_id, "firefox");
+
+        assert!(!st.apply_line("activewindowv2>>0x555"));
+        assert!(st.apply_line("activewindow>>,"));
+        assert!(st.snapshot().window.is_none());
+        assert!(!st.apply_line("activewindow>>steam_app_2694490,Path of Exile 2"));
+        assert!(st.apply_line("activewindowv2>>0x111"));
+        let poe2 = st.snapshot().window.expect("poe after empty desktop");
+        assert_eq!(poe2.window_id, "111");
+        assert_eq!(poe2.app_id, "steam_app_2694490");
     }
 }

@@ -21,6 +21,9 @@ mod workers;
 #[path = "main_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+mod golden_tests;
+
 pub(crate) use daemon::{
     attach_sell_policy, default_price_options, reload_config_and_notify_ui,
     resolve_active_league, resolve_league_with_hint, spawn_background_guide_fetch,
@@ -44,6 +47,7 @@ use crate::workers::{
 use gtk4::Application;
 use gtk4::glib;
 use gtk4::prelude::*;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs;
@@ -53,7 +57,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const MAX_CLIPBOARD_BYTES: usize = 128 * 1024;
@@ -75,7 +79,13 @@ pub(crate) static CLIPBOARD_CHILD: OnceLock<Mutex<Option<std::process::Child>>> 
 mod glibc_mem {
     use std::ffi::c_int;
 
-    // glibc `<malloc.h>` constant limiting per-thread malloc arenas (`M_ARENA_MAX = -8`).
+    // glibc `<malloc.h>` tuning constants:
+    // - `M_TRIM_THRESHOLD = -1`: return freed top-of-heap pages aggressively above 128 KiB.
+    // - `M_MMAP_THRESHOLD = -3`: serve >= 128 KiB transient JSON/XML/HTML buffers via direct
+    //   `mmap`/`munmap` so they immediately return to the OS instead of fragmenting arenas.
+    // - `M_ARENA_MAX = -8`: cap per-thread malloc arenas to 2.
+    const M_TRIM_THRESHOLD: c_int = -1;
+    const M_MMAP_THRESHOLD: c_int = -3;
     const M_ARENA_MAX: c_int = -8;
 
     unsafe extern "C" {
@@ -83,12 +93,14 @@ mod glibc_mem {
         fn malloc_trim(pad: usize) -> c_int;
     }
 
-    /// Cap glibc per-thread malloc arenas to 2 before worker threads spawn so idle background
-    /// threads do not hoard multi-megabyte per-arena heaps.
+    /// Cap glibc per-thread malloc arenas and tighten mmap/trim thresholds before worker threads
+    /// spawn so transient JSON/XML/HTTP buffers do not hoard multi-megabyte per-arena heaps.
     pub(crate) fn configure_arenas() {
         // SAFETY: invoked once on the main thread before spawning threads or initializing GTK.
         unsafe {
             let _ = mallopt(M_ARENA_MAX, 2);
+            let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
         }
     }
 
@@ -112,16 +124,30 @@ pub(crate) fn trim_process_heap() {
 }
 
 /// Resolves the `GSK_RENDERER` value to set before GTK4 initializes.
-/// An explicit non-empty `GSK_RENDERER` environment variable always wins (`None` = do not overwrite);
-/// `[ui] renderer = "auto"` also returns `None` to let GTK4 auto-select.
+/// Precedence:
+/// 1. Explicit non-empty `POE2_OVERLAY_GSK_RENDERER` (`"auto"` defers to ambient `GSK_RENDERER` / GTK4).
+/// 2. Explicit `[ui] renderer` (`"cairo"`, `"gl"`, `"ngl"`, `"vulkan"` — anything other than `"auto"`),
+///    overriding any ambient session-wide `GSK_RENDERER` so the overlay stays low-RSS on Cairo by default.
+/// 3. When `[ui] renderer == "auto"`, returns `None` to defer to ambient `GSK_RENDERER` / GTK4 auto-selection.
 fn resolve_effective_gsk_renderer(
+    env_overlay_gsk_renderer: Option<&str>,
     env_gsk_renderer: Option<&str>,
     ui_cfg: &UiConfig,
-) -> Option<&'static str> {
-    if env_gsk_renderer.is_some_and(|v| !v.trim().is_empty()) {
-        return None;
+) -> Option<Cow<'static, str>> {
+    if let Some(raw) = env_overlay_gsk_renderer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        return Some(Cow::Owned(raw.to_ascii_lowercase()));
     }
-    ui_cfg.gsk_renderer_override()
+    if let Some(cfg_rend) = ui_cfg.gsk_renderer_override() {
+        return Some(Cow::Borrowed(cfg_rend));
+    }
+    let _ = env_gsk_renderer;
+    None
 }
 
 pub(crate) fn next_price_generation() -> u64 {
@@ -379,7 +405,9 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 message,
             } => {
                 ui.clear_craft_loading(generation);
-                ui.show_status_toast(&message, true);
+                if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation {
+                    ui.show_status_toast(&message, true);
+                }
             }
             UiEvent::CraftPlanReady {
                 candidate_raw,
@@ -393,7 +421,9 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 message,
             } => {
                 ui.show_craft_plan_error(generation, message.clone());
-                ui.show_status_toast(&message, true);
+                if CRAFT_PLAN_GEN.load(Ordering::Acquire) == generation {
+                    ui.show_status_toast(&message, true);
+                }
             }
             UiEvent::BenchPobDeltaReady {
                 generation,
@@ -416,7 +446,9 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 message,
             } => {
                 ui.clear_doctor_loading(generation);
-                ui.show_status_toast(&message, true);
+                if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation {
+                    ui.show_status_toast(&message, true);
+                }
             }
             UiEvent::MapSessionUpdate {
                 snapshot,
@@ -496,11 +528,16 @@ fn main() {
     // threads spawn (strictly single-threaded here -> sound to call `mallopt` / `env::set_var`).
     glibc_mem::configure_arenas();
     let (boot_cfg, _) = AppConfig::load_or_create();
+    let env_overlay_gsk = env::var("POE2_OVERLAY_GSK_RENDERER").ok();
     let env_gsk = env::var("GSK_RENDERER").ok();
-    if let Some(rend) = resolve_effective_gsk_renderer(env_gsk.as_deref(), &boot_cfg.ui) {
+    if let Some(rend) = resolve_effective_gsk_renderer(
+        env_overlay_gsk.as_deref(),
+        env_gsk.as_deref(),
+        &boot_cfg.ui,
+    ) {
         // SAFETY: called strictly single-threaded at process startup before GTK init or thread spawns.
         unsafe {
-            env::set_var("GSK_RENDERER", rend);
+            env::set_var("GSK_RENDERER", rend.as_ref());
         }
     }
     let boot_cfg_slot = RefCell::new(Some(boot_cfg));
@@ -570,7 +607,20 @@ fn main() {
             dispatch_ui(UiEvent::Shutdown(reason.to_string()));
         });
 
-        thread::spawn(move || {
+        let boot_ui_cfg = boot_cfg.ui.clone();
+        let boot_price_cfg = boot_cfg.price.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("daemon-init".to_string())
+            .stack_size(worker_stack_medium())
+            .spawn(move || {
+            // Construct PriceService and kick off economy/Trade2 cache warmup immediately in
+            // parallel with cold LuaJIT / PoB 2 startup!
+            let price_svc = Arc::new(PriceService::new(&boot_price_cfg));
+            let boot_league = resolve_league_with_hint(&boot_price_cfg, "");
+            if boot_price_cfg.enabled {
+                PriceService::warm_cache_async(price_svc.clone(), boot_league.clone());
+            }
+
             let engine = match PobEngine::new() {
                 Ok(e) => Arc::new(Mutex::new(e)),
                 Err(err) => {
@@ -596,7 +646,8 @@ fn main() {
                 init_stage_manual,
             ) = {
                 let mut eng = lock_engine(&engine);
-                let league = resolve_active_league(&mut eng, None);
+                price_svc.update_config(&eng.config.price);
+                let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
                 let prof = eng.active_profile();
                 (
                     eng.config.ui.clone(),
@@ -612,7 +663,9 @@ fn main() {
                     prof.guide_stage.is_some(),
                 )
             };
-            dispatch_ui(UiEvent::ReloadUiConfig(ui_cfg));
+            if ui_cfg != boot_ui_cfg {
+                dispatch_ui(UiEvent::ReloadUiConfig(ui_cfg));
+            }
             if init_guide_src.is_some() || init_stage_manual {
                 dispatch_ui(UiEvent::GuideStatus {
                     loading: false,
@@ -626,11 +679,14 @@ fn main() {
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
 
-            let price_svc = Arc::new(PriceService::new(&price_cfg));
             let map_session = Arc::new(Mutex::new(DaemonMapSession::default()));
             let last_base_stats =
                 Arc::new(Mutex::new(std::collections::HashMap::<String, f64>::new()));
-            if price_cfg.enabled {
+            if price_cfg.enabled
+                && (!boot_price_cfg.enabled
+                    || (!active_league.is_empty()
+                        && !active_league.eq_ignore_ascii_case(&boot_league)))
+            {
                 PriceService::warm_cache_async(price_svc.clone(), active_league.clone());
             }
             let price_dispatcher = spawn_price_worker(price_svc.clone(), map_session.clone());
@@ -672,60 +728,13 @@ fn main() {
                     });
             }
 
-            // Client.txt watcher for automatic zone-change & level-up sync
-            if sync_cfg.auto_sync {
-                if let Some(log_path) = client_log {
-                    start_client_log_watcher(
-                        engine.clone(),
-                        price_svc.clone(),
-                        log_path,
-                        sync_cfg.cooldown_secs,
-                        sync_cfg.zone_settle_ms,
-                    );
-                } else {
-                    println!(
-                        "PoE 2 Client.txt not found yet; retrying every 30s (set [sync] client_log_path in config.toml if needed)"
-                    );
-                    let eng_retry = engine.clone();
-                    let psvc_retry = price_svc.clone();
-                    let _ = thread::Builder::new()
-                        .name("client-log-retry".to_string())
-                        .stack_size(worker_stack_small())
-                        .spawn(move || loop {
-                        thread::sleep(Duration::from_secs(30));
-                        let (found, pending) = {
-                            let mut eng = lock_engine(&eng_retry);
-                            reload_config_and_notify_ui(&mut eng, Some(psvc_retry.as_ref()));
-                            let pending = eng.pending_remote_guide_source();
-                            let found = if !eng.config.sync.auto_sync {
-                                None
-                            } else {
-                                eng.config.resolve_client_log().map(|p| {
-                                    (
-                                        p,
-                                        eng.config.sync.cooldown_secs,
-                                        eng.config.sync.zone_settle_ms,
-                                    )
-                                })
-                            };
-                            (found, pending)
-                        };
-                        if let Some(src) = pending {
-                            spawn_background_guide_fetch(eng_retry.clone(), src, false);
-                        }
-                        if let Some((log_path, cooldown_secs, settle_ms)) = found {
-                            start_client_log_watcher(
-                                eng_retry,
-                                psvc_retry,
-                                log_path,
-                                cooldown_secs,
-                                settle_ms,
-                            );
-                            break;
-                        }
-                    });
-                }
-            }
+            // Dynamic Client.txt watcher supporting live hot-reload of [sync] settings
+            start_client_log_watcher(
+                engine.clone(),
+                price_svc.clone(),
+                sync_cfg,
+                client_log,
+            );
 
             let craft_svc = Arc::new(Mutex::new(crate::craft::CraftService::new()));
             let wallet = Arc::new(Mutex::new(DaemonWallet::default()));
@@ -769,7 +778,10 @@ fn main() {
             spawn_control_socket(engine, price_svc, craft_svc, last_base_stats);
             // Reclaim transient cold-startup TOML/JSON/XML parse heap pages back to the OS.
             trim_process_heap();
-        });
+        }) {
+            eprintln!("Fatal: failed to spawn daemon-init thread: {err}");
+            std::process::exit(1);
+        }
     });
 
     let prog = args.first().map(String::as_str).unwrap_or("poe2-pob-overlay");

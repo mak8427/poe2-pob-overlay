@@ -112,12 +112,42 @@ fn first_number(s: &str) -> f64 {
     0.0
 }
 
+/// Returns `true` if `s` is enclosed by a single matching `(...)` pair (e.g. a PoE 2
+/// `Alt+Ctrl+C` keyword reminder line like `(Resists Fire Damage)`), while returning `false`
+/// for template lines like `(10-20)% increased Fire Damage (implicit)`.
+fn is_balanced_parenthesized_reminder(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return idx == bytes.len() - 1;
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true for clipboard lines that are item *properties / requirements / metadata*, not modifiers
 /// (e.g. `Strength: 20`, `Str: 20`, `Level: 16`, `Requirements:`, `Requires Level 16, 20 Str`,
 /// `Armour: 89 (augmented)`, `Item Level: 70`, `Sockets: S S`, `Corrupted`, `Unidentified`).
 pub fn is_property_line(line: &str) -> bool {
     let l = line.trim();
-    if l.is_empty() || l.starts_with("---") || l.starts_with("{ ") {
+    if l.is_empty()
+        || l.starts_with("---")
+        || l.starts_with("{ ")
+        || (l.starts_with('{') && l.ends_with('}'))
+        || is_balanced_parenthesized_reminder(l)
+    {
         return true;
     }
     if l.eq_ignore_ascii_case("corrupted")
@@ -128,6 +158,9 @@ pub fn is_property_line(line: &str) -> bool {
         || l.eq_ignore_ascii_case("split")
         || l.eq_ignore_ascii_case("synthesised")
         || l.eq_ignore_ascii_case("relic")
+        || l.eq_ignore_ascii_case("forgemarked")
+        || l.eq_ignore_ascii_case("fractured item")
+        || l.eq_ignore_ascii_case("desecrated")
     {
         return true;
     }
@@ -142,11 +175,19 @@ pub fn is_property_line(line: &str) -> bool {
         || starts_with_ascii_ci(l, "note:")
         || starts_with_ascii_ci(l, "limited to:")
         || starts_with_ascii_ci(l, "quality:")
+        || starts_with_ascii_ci(l, "quality (")
         || starts_with_ascii_ci(l, "catalyst:")
         || starts_with_ascii_ci(l, "charm slots:")
         || starts_with_ascii_ci(l, "radius:")
         || starts_with_ascii_ci(l, "place into an allocated")
+        || starts_with_ascii_ci(l, "place into a charm slot")
+        || starts_with_ascii_ci(l, "can be used in a map device")
+        || starts_with_ascii_ci(l, "place in a map device")
         || starts_with_ascii_ci(l, "right click to")
+        || starts_with_ascii_ci(l, "recovers ")
+        || starts_with_ascii_ci(l, "consumes ")
+        || starts_with_ascii_ci(l, "currently has ")
+        || starts_with_ascii_ci(l, "lasts ")
     {
         return true;
     }
@@ -180,35 +221,133 @@ pub fn is_property_line(line: &str) -> bool {
     false
 }
 
-/// Detects negative / downside modifiers (e.g. `-20% to Fire Resistance`, `5% reduced Movement Speed`)
-/// while preserving beneficial reductions (`reduced Attribute Requirements`, `reduced Mana Cost`,
-/// `reduced Spirit Reservation`, `reduced Damage taken`, etc.).
+/// Detects negative / downside modifiers (e.g. `-20% to Fire Resistance`, `5% reduced Movement Speed`,
+/// `Cannot Regenerate Life`, `Deal no Physical Damage`, `20% increased Damage taken`)
+/// while preserving beneficial reductions and immunities (`reduced Attribute Requirements`,
+/// `reduced Mana Cost`, `reduced Spirit Reservation`, `reduced Damage taken`, `Cannot be Frozen`, etc.).
 pub(crate) fn is_downside_mod(m: &str) -> bool {
     let t = m.trim_start();
-    if t.starts_with('-') {
+    let beneficial_negative = m.contains("cost -")
+        || m.contains("mana cost")
+        || m.contains("life cost")
+        || m.contains("delay");
+    if t.starts_with('-') && !beneficial_negative {
+        return true;
+    }
+    let has_enemy = m.contains("enemy") || m.contains("enemies");
+    // Mid-line negative value like `You have -15% to Fire Resistance` (not enemy debuffs
+    // or beneficial cost/delay reductions like `Non-Channelling Skills Cost -8 Mana`).
+    if !has_enemy
+        && !beneficial_negative
+        && t.as_bytes()
+            .windows(3)
+            .any(|w| w[0] == b' ' && w[1] == b'-' && w[2].is_ascii_digit())
+    {
+        return true;
+    }
+    if m.contains("cannot ") {
+        let beneficial_cannot = m.contains("cannot be frozen")
+            || m.contains("cannot be shocked")
+            || m.contains("cannot be chilled")
+            || m.contains("cannot be ignited")
+            || m.contains("cannot be bleeding")
+            || m.contains("cannot be poisoned")
+            || m.contains("cannot be stunned")
+            || m.contains("cannot be light stunned")
+            || m.contains("cannot be heavy stunned")
+            || m.contains("cannot be knocked back")
+            || m.contains("cannot be slowed")
+            || m.contains("cannot be cursed")
+            || m.contains("cannot be blinded")
+            || m.contains("cannot be maimed")
+            || m.contains("cannot be hindered")
+            || m.contains("cannot be pinned")
+            || m.contains("cannot be electrocuted")
+            || m.contains("cannot be reflected")
+            || m.contains("cannot be evaded")
+            || m.contains("cannot be inflicted")
+            || m.contains("cannot be broken")
+            || m.contains("cannot bypass")
+            || m.contains("enemies cannot ")
+            || m.contains("enemy cannot ");
+        if !beneficial_cannot {
+            return true;
+        }
+    }
+    if !has_enemy && m.contains("deal no ") {
+        return true;
+    }
+    if !has_enemy && m.contains("slower ") && !m.contains("buffs on you") {
+        return true;
+    }
+    if !has_enemy
+        && m.contains("damage taken")
+        && !m.contains("recoup")
+        && !m.contains("gained as")
+        && (m.contains("increased ") || m.contains("more ") || m.contains("take "))
+    {
+        return true;
+    }
+    if !has_enemy
+        && m.contains("take ")
+        && m.contains("damage")
+        && !m.contains("reduced ")
+        && !m.contains("less ")
+        && !m.contains("no extra")
+        && (m.contains("increased ") || m.contains("more "))
+    {
         return true;
     }
     if m.contains("reduced ") || m.contains("less ") {
         let explicit_downside = m.contains("cooldown recovery")
-            || ((m.contains("enemy") || m.contains("enemies")) && m.contains("against "));
+            || (has_enemy && m.contains("against "));
         if explicit_downside {
             return true;
         }
+        let reduces_harmful_effect = m.contains("effect of ")
+            && (m.contains("ailment")
+                || m.contains("curse")
+                || m.contains("debuff")
+                || m.contains("chill")
+                || m.contains("shock")
+                || m.contains("ignite")
+                || m.contains("freeze")
+                || m.contains("electrocute")
+                || m.contains("bleed")
+                || m.contains("poison")
+                || m.contains("slow")
+                || m.contains("hinder")
+                || m.contains("maim")
+                || m.contains("blind")
+                || m.contains("wither")
+                || m.contains("exposure")
+                || m.contains("scorch")
+                || m.contains("brittle")
+                || m.contains("sap")
+                || m.contains("stun"));
+        let reduces_duration_on_you = m.contains("duration of ")
+            && m.contains(" on you")
+            && !m.contains("buff")
+            && !m.contains("flask")
+            && !m.contains("charm")
+            && !m.contains("aura");
         let beneficial = m.contains("attribute requirement")
             || m.contains("requirements")
             || m.contains("mana cost")
             || m.contains("life cost")
             || m.contains("cost of skills")
+            || m.contains("cost of attacks")
+            || m.contains("reload time")
             || m.contains("charges used")
             || m.contains("spirit reservation")
             || m.contains("reservation")
             || m.contains("damage taken")
             || m.contains("extra damage from critical")
-            || m.contains("enemy")
-            || m.contains("enemies")
+            || has_enemy
             || m.contains("duration on you")
             || m.contains("duration of ailments on you")
-            || m.contains("effect of ")
+            || reduces_duration_on_you
+            || reduces_harmful_effect
             || m.contains("curse effect")
             || m.contains("reflected")
             || m.contains("slow potency")
@@ -228,7 +367,7 @@ fn is_caster_or_minion_skill_prefix_class(item_class: &str) -> bool {
     if c.is_empty() {
         return false;
     }
-    if contains_ascii_ci(c, "quarterstaff") || contains_ascii_ci(c, "warstaff") {
+    if contains_ascii_ci(c, "quartersta") || contains_ascii_ci(c, "warsta") {
         return false;
     }
     contains_ascii_ci(c, "wand")
@@ -257,23 +396,85 @@ pub fn classify_affix_type_for_class(line: &str, item_class: &str) -> &'static s
     classify_affix_type_with_kind("explicit", &low, item_class)
 }
 
+#[inline]
+fn is_unrevealed_desecrated_prefix_ci(l: &str) -> bool {
+    l.eq_ignore_ascii_case("desecrated prefix")
+        || starts_with_ascii_ci(l, "desecrated prefix ")
+        || l.eq_ignore_ascii_case("unrevealed desecrated prefix")
+        || starts_with_ascii_ci(l, "unrevealed desecrated prefix ")
+}
+
+#[inline]
+fn is_unrevealed_desecrated_suffix_ci(l: &str) -> bool {
+    l.eq_ignore_ascii_case("desecrated suffix")
+        || starts_with_ascii_ci(l, "desecrated suffix ")
+        || l.eq_ignore_ascii_case("unrevealed desecrated suffix")
+        || starts_with_ascii_ci(l, "unrevealed desecrated suffix ")
+}
+
+fn infer_kind_from_trailing_tags(line: &str) -> Option<&'static str> {
+    let mut s = line.trim();
+    loop {
+        if ends_with_ascii_ci(s, "(implicit)") {
+            return Some("implicit");
+        }
+        if ends_with_ascii_ci(s, "(rune)") {
+            return Some("rune");
+        }
+        if ends_with_ascii_ci(s, "(enchant)") {
+            return Some("enchant");
+        }
+        if ends_with_ascii_ci(s, "(fractured)") {
+            return Some("fractured");
+        }
+        if ends_with_ascii_ci(s, "(forgemarked)") {
+            return Some("forgemarked");
+        }
+        if ends_with_ascii_ci(s, "(crafted)") {
+            return Some("crafted");
+        }
+        let mut stripped = false;
+        for neutral in [
+            "(unscalable)",
+            "(augmented)",
+            "(desecrated)",
+            "(unmet)",
+            "(scourged)",
+            "(mutated)",
+        ] {
+            if ends_with_ascii_ci(s, neutral) {
+                let new_len = s.len().saturating_sub(neutral.len());
+                if s.is_char_boundary(new_len) {
+                    s = s[..new_len].trim_end();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    None
+}
+
 /// Classifies a PoE 2 modifier line (already lowercased) with its mod kind and item class.
-/// Implicits, Runes, Enchants, Fractured, Crafted keep their tag.
+/// Implicits, Runes, Enchants, Fractured, Forgemarked, Crafted keep their tag.
 fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'static str {
     match kind {
         "implicit" => return "IMP",
         "rune" => return "RUNE",
         "enchant" => return "ENC",
-        "fractured" => return "FRAC",
+        "fractured" | "forgemarked" => return "FRAC",
         "crafted" => return "CRAFT",
         _ => {}
     }
 
     // Unrevealed Desecrated Prefix / Suffix lines occupy a real Prefix / Suffix slot.
-    if m == "desecrated prefix" || m.starts_with("desecrated prefix ") {
+    if is_unrevealed_desecrated_prefix_ci(m) {
         return "PRE";
     }
-    if m == "desecrated suffix" || m.starts_with("desecrated suffix ") {
+    if is_unrevealed_desecrated_suffix_ci(m) {
         return "SUF";
     }
 
@@ -344,6 +545,7 @@ fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'sta
         || m.contains("movement speed")
         || m.contains("spirit")
         || m.contains("adds ")
+        || (m.contains("gain ") && m.contains("as extra ") && m.contains("damage"))
         || m.contains("increased elemental damage")
         || m.contains("increased spell damage")
         || m.contains("increased fire damage")
@@ -362,6 +564,31 @@ fn classify_affix_type_with_kind(kind: &str, m: &str, item_class: &str) -> &'sta
     }
 
     "MOD"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AdvKindBucket {
+    Explicit = 0,
+    Implicit = 1,
+    Enchant = 2,
+    Rune = 3,
+}
+
+impl AdvKindBucket {
+    #[inline]
+    fn from_kind(kind: &str) -> Self {
+        match kind {
+            "implicit" => Self::Implicit,
+            "enchant" => Self::Enchant,
+            "rune" => Self::Rune,
+            _ => Self::Explicit,
+        }
+    }
+
+    #[inline]
+    fn as_index(self) -> usize {
+        self as usize
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -403,14 +630,18 @@ fn strip_ranges_and_compute_roll(line: &str) -> (String, Option<u8>) {
                     i += rel_end + 2;
                     continue;
                 }
-            } else if inner.parse::<f64>().is_ok()
+            } else if inner.parse::<f64>().is_ok_and(f64::is_finite)
                 || inner.eq_ignore_ascii_case("implicit")
                 || inner.eq_ignore_ascii_case("fractured")
+                || inner.eq_ignore_ascii_case("forgemarked")
                 || inner.eq_ignore_ascii_case("crafted")
                 || inner.eq_ignore_ascii_case("enchant")
                 || inner.eq_ignore_ascii_case("rune")
                 || inner.eq_ignore_ascii_case("desecrated")
                 || inner.eq_ignore_ascii_case("augmented")
+                || inner.eq_ignore_ascii_case("mutated")
+                || inner.eq_ignore_ascii_case("scourged")
+                || inner.eq_ignore_ascii_case("unmet")
                 || inner.eq_ignore_ascii_case("unscalable")
             {
                 i += rel_end + 2;
@@ -507,14 +738,17 @@ fn trailing_number(s: &str) -> Option<f64> {
 }
 
 /// Parses PoE 2 `Alt+Ctrl+C` advanced mod descriptions (`{ Prefix Modifier "..." (Tier: N) }`)
-/// and roll ranges `val(min-max)` into a lookup table keyed by normalized lowercase mod line.
-fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, AdvancedModInfo> {
-    let mut map = HashMap::new();
+/// and roll ranges `val(min-max)` into a lookup table partitioned by `(kind_bucket, norm)`
+/// (stored as `norm -> [Explicit, Implicit, Enchant, Rune]`) so explicit rows never overwrite
+/// identical implicit/rune/enchant rows and non-explicit rows never carry `mod_tier`.
+fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, [Option<AdvancedModInfo>; 4]> {
+    let mut map: HashMap<String, [Option<AdvancedModInfo>; 4]> = HashMap::new();
     if candidate_raw.is_empty()
         || (!candidate_raw.contains('{') && !candidate_raw.contains('('))
     {
         return map;
     }
+    let mut cur_bucket = AdvKindBucket::Explicit;
     let mut cur_prefix: Option<bool> = None;
     let mut cur_tier: Option<u8> = None;
 
@@ -523,46 +757,100 @@ fn parse_advanced_mod_info(candidate_raw: &str) -> HashMap<String, AdvancedModIn
         if l.is_empty() {
             continue;
         }
+        if starts_with_ascii_ci(l, "note:") {
+            break;
+        }
         if l.starts_with("--------") {
+            cur_bucket = AdvKindBucket::Explicit;
             cur_prefix = None;
             cur_tier = None;
             continue;
         }
         if l.starts_with('{') && l.ends_with('}') {
-            cur_prefix = if contains_ascii_ci(l, "prefix modifier")
-                || contains_ascii_ci(l, "desecrated prefix")
-            {
-                Some(true)
-            } else if contains_ascii_ci(l, "suffix modifier")
-                || contains_ascii_ci(l, "desecrated suffix")
-            {
-                Some(false)
-            } else {
-                None
+            let inner = l[1..l.len() - 1].trim();
+            let parse_tier = |s: &str| {
+                find_ascii_ci(s, "(tier:").and_then(|pos| {
+                    let rest = s[pos + 6..].trim_start();
+                    let end = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    rest[..end].parse::<u8>().ok()
+                })
             };
-            cur_tier = find_ascii_ci(l, "(tier:").and_then(|pos| {
-                let rest = l[pos + 6..].trim_start();
-                let end = rest
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                rest[..end].parse::<u8>().ok()
-            });
+            // Classify explicit headers FIRST so quoted affix names like "Enchanter's",
+            // "Trenchant", "Eidolon's", or "of Enchanting" are never misclassified as Enchant/Rune.
+            if contains_ascii_ci(inner, "prefix modifier")
+                || contains_ascii_ci(inner, "desecrated prefix")
+            {
+                cur_bucket = AdvKindBucket::Explicit;
+                cur_prefix = Some(true);
+                cur_tier = parse_tier(l);
+            } else if contains_ascii_ci(inner, "suffix modifier")
+                || contains_ascii_ci(inner, "desecrated suffix")
+            {
+                cur_bucket = AdvKindBucket::Explicit;
+                cur_prefix = Some(false);
+                cur_tier = parse_tier(l);
+            } else if contains_ascii_ci(inner, "implicit modifier")
+                || starts_with_ascii_ci(inner, "implicit")
+                || starts_with_ascii_ci(inner, "corrupted implicit")
+            {
+                cur_bucket = AdvKindBucket::Implicit;
+                cur_prefix = None;
+                cur_tier = None;
+            } else if contains_ascii_ci(inner, "enchant modifier")
+                || starts_with_ascii_ci(inner, "enchant")
+            {
+                cur_bucket = AdvKindBucket::Enchant;
+                cur_prefix = None;
+                cur_tier = None;
+            } else if starts_with_ascii_ci(inner, "rune")
+                || starts_with_ascii_ci(inner, "soul core")
+                || starts_with_ascii_ci(inner, "idol")
+                || starts_with_ascii_ci(inner, "augment")
+            {
+                cur_bucket = AdvKindBucket::Rune;
+                cur_prefix = None;
+                cur_tier = None;
+            } else {
+                cur_bucket = AdvKindBucket::Explicit;
+                cur_prefix = None;
+                cur_tier = parse_tier(l);
+            }
+            continue;
+        }
+        if is_balanced_parenthesized_reminder(l) {
             continue;
         }
 
-        if cur_prefix.is_some() || cur_tier.is_some() || l.contains('(') {
+        let line_bucket = match infer_kind_from_trailing_tags(l) {
+            Some("implicit") => AdvKindBucket::Implicit,
+            Some("enchant") => AdvKindBucket::Enchant,
+            Some("rune") => AdvKindBucket::Rune,
+            _ => cur_bucket,
+        };
+        let eff_prefix = if line_bucket == AdvKindBucket::Explicit {
+            cur_prefix
+        } else {
+            None
+        };
+        let eff_tier = if line_bucket == AdvKindBucket::Explicit {
+            cur_tier
+        } else {
+            None
+        };
+
+        if eff_prefix.is_some() || eff_tier.is_some() || l.contains('(') {
             let (norm, roll_pct) = strip_ranges_and_compute_roll(l);
-            if !norm.is_empty() && (cur_prefix.is_some() || cur_tier.is_some() || roll_pct.is_some())
+            if !norm.is_empty() && (eff_prefix.is_some() || eff_tier.is_some() || roll_pct.is_some())
             {
-                map.insert(
-                    norm,
-                    AdvancedModInfo {
-                        is_prefix: cur_prefix,
-                        mod_tier: cur_tier,
-                        roll_pct,
-                    },
-                );
+                let slots = map.entry(norm).or_insert([None, None, None, None]);
+                slots[line_bucket.as_index()] = Some(AdvancedModInfo {
+                    is_prefix: eff_prefix,
+                    mod_tier: eff_tier,
+                    roll_pct,
+                });
             }
         }
     }
@@ -579,8 +867,9 @@ fn normalize_lookup_key_into(line: &str, out: &mut String) {
     out.push_str(&norm);
 }
 
-/// Counts `{ Prefix Modifier ... }` and `{ Suffix Modifier ... }` header blocks in
-/// `Alt+Ctrl+C` advanced clipboard text so multi-line hybrid modifiers count as 1 slot each.
+/// Counts `{ Prefix Modifier ... }` and `{ Suffix Modifier ... }` header blocks (plus plain
+/// unrevealed Desecrated Prefix/Suffix lines) in `Alt+Ctrl+C` advanced clipboard text so
+/// multi-line hybrid modifiers count as 1 slot each. Stops at `Note:`.
 fn count_advanced_modifier_blocks(candidate_raw: &str) -> Option<(u8, u8)> {
     if candidate_raw.is_empty() || !candidate_raw.contains('{') {
         return None;
@@ -588,23 +877,55 @@ fn count_advanced_modifier_blocks(candidate_raw: &str) -> Option<(u8, u8)> {
     let mut pre: u8 = 0;
     let mut suf: u8 = 0;
     let mut found_any = false;
+    let mut saw_brace_header = false;
+    let mut prev_was_desecrated_hdr = false;
     for raw_line in candidate_raw.lines() {
         let l = raw_line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if starts_with_ascii_ci(l, "note:") {
+            break;
+        }
+        if l.starts_with("--------") {
+            prev_was_desecrated_hdr = false;
+            continue;
+        }
         if l.starts_with('{') && l.ends_with('}') {
+            saw_brace_header = true;
             if contains_ascii_ci(l, "prefix modifier")
                 || contains_ascii_ci(l, "desecrated prefix")
             {
                 pre = pre.saturating_add(1);
                 found_any = true;
+                prev_was_desecrated_hdr = contains_ascii_ci(l, "desecrated");
             } else if contains_ascii_ci(l, "suffix modifier")
                 || contains_ascii_ci(l, "desecrated suffix")
             {
                 suf = suf.saturating_add(1);
                 found_any = true;
+                prev_was_desecrated_hdr = contains_ascii_ci(l, "desecrated");
+            } else {
+                prev_was_desecrated_hdr = false;
+            }
+            continue;
+        }
+        if !prev_was_desecrated_hdr {
+            if is_unrevealed_desecrated_prefix_ci(l) {
+                pre = pre.saturating_add(1);
+                found_any = true;
+            } else if is_unrevealed_desecrated_suffix_ci(l) {
+                suf = suf.saturating_add(1);
+                found_any = true;
             }
         }
+        prev_was_desecrated_hdr = false;
     }
-    if found_any { Some((pre, suf)) } else { None }
+    if saw_brace_header && found_any {
+        Some((pre, suf))
+    } else {
+        None
+    }
 }
 
 /// Parses a PoE 2 modifier line that changes maximum allowed Prefix or Suffix modifiers,
@@ -785,12 +1106,15 @@ fn base_affix_caps_inner(
 
     for raw_line in raw_text.lines() {
         let l = raw_line.trim();
+        if starts_with_ascii_ci(l, "note:") {
+            break;
+        }
         if l.eq_ignore_ascii_case("corrupted") || l.eq_ignore_ascii_case("twice corrupted") {
             is_corrupted = true;
             continue;
         }
         if let Some((dp, ds)) = parse_affix_cap_mod_line(l) {
-            if ends_with_ascii_ci(l, "(rune)") || ends_with_ascii_ci(l, "(enchant)") {
+            if matches!(infer_kind_from_trailing_tags(l), Some("rune" | "enchant")) {
                 extra_dp = extra_dp.saturating_add(dp);
                 extra_ds = extra_ds.saturating_add(ds);
             } else {
@@ -930,8 +1254,10 @@ pub fn rank_item_affixes(
         || contains_ascii_ci(itype, "crossbow")
         || contains_ascii_ci(itype, "wand")
         || contains_ascii_ci(itype, "staff")
+        || contains_ascii_ci(itype, "staves")
         || contains_ascii_ci(itype, "spear")
-        || contains_ascii_ci(itype, "quarterstaff")
+        || contains_ascii_ci(itype, "quartersta")
+        || contains_ascii_ci(itype, "warsta")
         || contains_ascii_ci(itype, "flail")
         || contains_ascii_ci(itype, "dagger")
         || contains_ascii_ci(itype, "claw")
@@ -950,7 +1276,8 @@ pub fn rank_item_affixes(
     let is_body = slot == "Body Armour";
     let is_helm = slot == "Helmet";
     let is_belt = slot == "Belt";
-    let is_unique_item = item_meta.rarity.eq_ignore_ascii_case("unique");
+    let is_unique_item = item_meta.rarity.eq_ignore_ascii_case("unique")
+        || item_meta.rarity.eq_ignore_ascii_case("relic");
 
     let has_base_stats = !base_stats.is_empty();
     let hit_chance = stat_val(base_stats, "HitChance");
@@ -991,6 +1318,14 @@ pub fn rank_item_affixes(
         if is_property_line(line_trimmed) {
             continue;
         }
+        let effective_kind: &str = if raw_kind == "explicit" {
+            infer_kind_from_trailing_tags(line_trimmed).unwrap_or("explicit")
+        } else {
+            raw_kind
+        };
+        let adv_bucket = AdvKindBucket::from_kind(effective_kind);
+        let is_explicit_row = adv_bucket == AdvKindBucket::Explicit;
+
         lowercase_into(line_trimmed, &mut m_buf);
         let m = m_buf.as_str();
         let val = first_number(line_trimmed);
@@ -998,19 +1333,25 @@ pub fn rank_item_affixes(
             None
         } else {
             normalize_lookup_key_into(line_trimmed, &mut lookup_buf);
-            adv_info.get(&lookup_buf)
+            adv_info
+                .get(&lookup_buf)
+                .and_then(|slots| slots[adv_bucket.as_index()].as_ref())
         };
 
-        let affix_type_str: &'static str = if raw_kind == "explicit" {
+        let affix_type_str: &'static str = if effective_kind == "explicit" {
             match adv.and_then(|a| a.is_prefix) {
                 Some(true) => "PRE",
                 Some(false) => "SUF",
-                None => classify_affix_type_with_kind(raw_kind, m, itype),
+                None => classify_affix_type_with_kind(effective_kind, m, itype),
             }
         } else {
-            classify_affix_type_with_kind(raw_kind, m, itype)
+            classify_affix_type_with_kind(effective_kind, m, itype)
         };
-        let mod_tier = adv.and_then(|a| a.mod_tier);
+        let mod_tier = if is_explicit_row {
+            adv.and_then(|a| a.mod_tier)
+        } else {
+            None
+        };
         let roll_pct = adv.and_then(|a| a.roll_pct);
 
         let is_block_recovery =
@@ -1019,7 +1360,8 @@ pub fn rank_item_affixes(
         let is_minion_line = m.starts_with("minions ")
             || m.contains("minions have ")
             || m.contains("minions gain ")
-            || m.contains("minions deal ");
+            || m.contains("minions deal ")
+            || m.contains("minions regenerate ");
         let is_skill_level_mod = m.contains("level of all")
             || (m.contains("to level of") && (m.contains("skill") || m.contains("gem")));
         let is_resist_line = m.contains("resistance")
@@ -1049,11 +1391,7 @@ pub fn rank_item_affixes(
         let mut tag: &'static str = "";
         let mut score: i32;
 
-        if m == "desecrated prefix"
-            || m == "desecrated suffix"
-            || m.starts_with("desecrated prefix ")
-            || m.starts_with("desecrated suffix ")
-        {
+        if is_unrevealed_desecrated_prefix_ci(m) || is_unrevealed_desecrated_suffix_ci(m) {
             score = 55;
             tag = "Unrevealed";
         } else if downside {
@@ -1062,7 +1400,7 @@ pub fn rank_item_affixes(
         } else if is_skill_level_mod {
             score = 96;
             tag = "Chase";
-        } else if m.contains("movement speed") {
+        } else if !is_minion_line && m.contains("movement speed") {
             score = if is_boots {
                 if val >= 20.0 { 98 } else { 92 }
             } else {
@@ -1071,31 +1409,32 @@ pub fn rank_item_affixes(
             if is_boots {
                 tag = "Mandatory";
             }
-        } else if m.contains("armour") && m.contains("elemental") && !is_armour_break {
+        } else if !is_minion_line && m.contains("armour") && m.contains("elemental") && !is_armour_break {
             score = 94;
             tag = "Chase";
-        } else if m.contains("spirit") && !m.contains("spirit reservation") {
+        } else if !is_minion_line && m.contains("spirit") && !m.contains("spirit reservation") {
             score = if is_body || is_amulet {
                 if val >= 30.0 { 95 } else { 86 }
             } else {
                 88
             };
             tag = "Core";
-        } else if m.contains("spirit reservation") {
+        } else if !is_minion_line && m.contains("spirit reservation") {
             score = 84;
             tag = "Core";
-        } else if m.contains("charm slot") && is_belt {
+        } else if !is_minion_line && m.contains("charm slot") && is_belt {
             score = 94;
             tag = "Chase";
-        } else if m.contains("increased physical damage") && is_weapon {
+        } else if !is_minion_line && m.contains("increased physical damage") && is_weapon {
             score = if val >= 80.0 { 96 } else { 88 };
             tag = "Weapon Core";
-        } else if m.contains("increased spell damage")
-            || m.contains("increased elemental damage")
-            || m.contains("increased fire damage")
-            || m.contains("increased cold damage")
-            || m.contains("increased lightning damage")
-            || m.contains("increased chaos damage")
+        } else if !is_minion_line
+            && (m.contains("increased spell damage")
+                || m.contains("increased elemental damage")
+                || m.contains("increased fire damage")
+                || m.contains("increased cold damage")
+                || m.contains("increased lightning damage")
+                || m.contains("increased chaos damage"))
         {
             if is_weapon || is_caster_offhand {
                 score = if val >= 60.0 { 92 } else { 85 };
@@ -1106,7 +1445,7 @@ pub fn rank_item_affixes(
             } else {
                 score = 74;
             }
-        } else if m.contains("adds ") && m.contains("damage") {
+        } else if !is_minion_line && m.contains("adds ") && m.contains("damage") {
             if is_weapon {
                 score = 93;
                 tag = "Weapon Core";
@@ -1116,7 +1455,20 @@ pub fn rank_item_affixes(
             } else {
                 score = 78;
             }
-        } else if m.contains("maximum life") {
+        } else if !is_minion_line
+            && m.contains("gain ")
+            && m.contains("as extra ")
+            && m.contains("damage")
+        {
+            score = if is_weapon || is_caster_offhand {
+                if val >= 20.0 { 92 } else { 88 }
+            } else if is_ring || is_amulet || is_gloves {
+                84
+            } else {
+                80
+            };
+            tag = "DPS Core";
+        } else if !is_minion_line && m.contains("maximum life") {
             score = if is_body
                 || is_belt
                 || is_helm
@@ -1131,23 +1483,27 @@ pub fn rank_item_affixes(
                 76
             };
             tag = "Core";
-        } else if m.contains("maximum energy shield")
-            || m.contains("to energy shield")
-            || m.contains("increased energy shield")
+        } else if !is_minion_line
+            && (m.contains("maximum energy shield")
+                || m.contains("to energy shield")
+                || m.contains("increased energy shield"))
         {
             score = if is_body || is_helm || is_shield {
                 82
             } else {
                 74
             };
-        } else if is_block_recovery {
+        } else if !is_minion_line && is_block_recovery {
             score = 38;
-        } else if m.contains("block") {
+        } else if !is_minion_line && m.contains("block") {
             score = if is_shield { 93 } else { 82 };
             if is_shield {
                 tag = "Shield Core";
             }
-        } else if (m.contains("increased armour") || m.contains("to armour")) && !is_armour_break {
+        } else if !is_minion_line
+            && (m.contains("increased armour") || m.contains("to armour"))
+            && !is_armour_break
+        {
             score = if is_shield {
                 92
             } else if is_body || is_helm {
@@ -1158,7 +1514,7 @@ pub fn rank_item_affixes(
             if is_shield {
                 tag = "Shield Core";
             }
-        } else if m.contains("increased evasion") || m.contains("to evasion") {
+        } else if !is_minion_line && (m.contains("increased evasion") || m.contains("to evasion")) {
             score = if is_body || is_helm || is_boots {
                 78
             } else {
@@ -1213,7 +1569,7 @@ pub fn rank_item_affixes(
             if has_base_stats && chaos_res < 0.0 {
                 tag = "Fixes Chaos";
             }
-        } else if m.contains("attack speed") || m.contains("cast speed") {
+        } else if !is_minion_line && (m.contains("attack speed") || m.contains("cast speed")) {
             score = if is_weapon || is_gloves {
                 88
             } else if is_ring || is_amulet {
@@ -1222,7 +1578,7 @@ pub fn rank_item_affixes(
                 75
             };
             tag = "DPS Core";
-        } else if m.contains("critical") {
+        } else if !is_minion_line && m.contains("critical") {
             score = if is_weapon || is_amulet {
                 86
             } else if is_gloves || is_helm {
@@ -1230,41 +1586,61 @@ pub fn rank_item_affixes(
             } else {
                 74
             };
-        } else if m.contains("rarity of items") {
+        } else if !is_minion_line && m.contains("rarity of items") {
             score = 78;
-        } else if m.contains("all attributes") {
+        } else if !is_minion_line && m.contains("all attributes") {
             score = if is_amulet || is_ring { 82 } else { 74 };
-        } else if m.contains("accuracy") {
+        } else if !is_minion_line && m.contains("accuracy") {
             if hit_chance > 0.0 && hit_chance < 88.0 {
                 score = 86;
                 tag = "Fixes Hit";
             } else {
                 score = 54;
             }
-        } else if m.contains("strength") || m.contains("dexterity") || m.contains("intelligence") {
+        } else if !is_minion_line
+            && (m.contains("strength") || m.contains("dexterity") || m.contains("intelligence"))
+        {
             score = if is_amulet || is_ring { 64 } else { 56 };
-        } else if m.contains("leech") || m.contains("life regeneration") || m.contains("regenerate") {
+        } else if !is_minion_line
+            && (m.contains("leech") || m.contains("life regeneration") || m.contains("regenerate"))
+        {
             score = 62;
-        } else if m.contains("mana regeneration")
-            || m.contains("maximum mana")
-            || m.contains("on kill")
-            || m.contains("on hit")
-            || m.contains("recoup")
+        } else if !is_minion_line
+            && (m.contains("mana regeneration")
+                || m.contains("maximum mana")
+                || m.contains("on kill")
+                || m.contains("on hit")
+                || m.contains("recoup"))
         {
             score = 58;
-        } else if m.contains("area of effect") || m.contains("skill effect duration") {
+        } else if !is_minion_line
+            && (m.contains("area of effect") || m.contains("skill effect duration"))
+        {
             score = 66;
-        } else if m.contains("stun threshold") || m.contains("ailment threshold") {
+        } else if !is_minion_line
+            && (m.contains("stun threshold") || m.contains("ailment threshold"))
+        {
             score = 56;
-        } else if m.contains("light radius") {
+        } else if !is_minion_line && m.contains("light radius") {
             score = 42;
-        } else if m.contains("thorns")
-            || m.contains("attribute requirements")
-            || m.contains("stun duration")
+        } else if !is_minion_line
+            && (m.contains("thorns")
+                || m.contains("attribute requirements")
+                || m.contains("stun duration"))
         {
             score = 32;
+        } else if is_minion_line {
+            score = if m.contains("damage")
+                || m.contains("attack and cast speed")
+                || m.contains("attack speed")
+                || m.contains("cast speed")
+            {
+                68
+            } else {
+                56
+            };
         } else if is_unique_item {
-            // Unique-exclusive special mechanics deserve Unique Orange!
+            // Unique/Relic special mechanics deserve Unique Orange!
             score = 93;
             tag = "Unique";
         } else {
@@ -1272,20 +1648,21 @@ pub fn rank_item_affixes(
         }
 
         if !downside {
-            // 2. Player-pinned build stats promotion
-            if (is_pinned("light_radius") && m.contains("light radius"))
-                || (is_pinned("spirit") && m.contains("spirit"))
-                || (is_pinned("armour") && m.contains("armour") && !is_armour_break)
-                || (is_pinned("ele_armour")
-                    && m.contains("armour")
-                    && m.contains("elemental")
-                    && !is_armour_break)
-                || (is_pinned("block") && m.contains("block") && !is_block_recovery)
-                || (is_pinned("es") && m.contains("energy shield"))
-                || (is_pinned("crit") && m.contains("critical"))
-                || (is_pinned("leech") && m.contains("leech"))
-                || (is_pinned("rarity") && m.contains("rarity"))
-                || (is_pinned("thorns") && m.contains("thorns"))
+            // 2. Player-pinned build stats promotion (player-only; never promote minion lines)
+            if !is_minion_line
+                && ((is_pinned("light_radius") && m.contains("light radius"))
+                    || (is_pinned("spirit") && m.contains("spirit"))
+                    || (is_pinned("armour") && m.contains("armour") && !is_armour_break)
+                    || (is_pinned("ele_armour")
+                        && m.contains("armour")
+                        && m.contains("elemental")
+                        && !is_armour_break)
+                    || (is_pinned("block") && m.contains("block") && !is_block_recovery)
+                    || (is_pinned("es") && m.contains("energy shield"))
+                    || (is_pinned("crit") && m.contains("critical"))
+                    || (is_pinned("leech") && m.contains("leech"))
+                    || (is_pinned("rarity") && m.contains("rarity"))
+                    || (is_pinned("thorns") && m.contains("thorns")))
             {
                 score = (score + 18).min(99);
                 if tag.is_empty() {
@@ -2448,5 +2825,238 @@ Ruby Ring
 -2147483647 Suffix Modifier allowed (enchant)
 -2147483647 Suffix Modifier allowed (enchant)";
         assert_eq!(max_affix_caps_from_raw(neg_extreme, "Ruby Ring"), (0, 0));
+    }
+
+    #[test]
+    fn r01_property_downside_buckets_caps_plural_and_minion_guards() {
+        // 1. Expanded property lines (keep Desecrated Prefix/Suffix false!)
+        assert!(is_property_line("Quality (Life Modifiers): +20%"));
+        assert!(is_property_line("{Prefix Modifier \"Vigorous\" (Tier: 1)}"));
+        assert!(is_property_line("(Resists Fire Damage)"));
+        assert!(is_property_line("Forgemarked"));
+        assert!(is_property_line("Fractured Item"));
+        assert!(is_property_line("Desecrated"));
+        assert!(is_property_line("Recovers 920 Life over 3.00 Seconds"));
+        assert!(is_property_line("Consumes 10 of 75 Charges on use"));
+        assert!(is_property_line("Currently has 75 Charges"));
+        assert!(is_property_line("Lasts 3.00 Seconds"));
+        assert!(is_property_line("Place into a Charm slot to gain its effect"));
+        assert!(is_property_line("Can be used in a Map Device"));
+        assert!(is_property_line("Place in a Map Device"));
+        assert!(!is_property_line("Desecrated Prefix"));
+        assert!(!is_property_line("Unrevealed Desecrated Suffix"));
+        assert!(!is_property_line("(10-20)% increased Fire Damage (implicit)"));
+
+        // 2. Expanded downside detection
+        assert!(is_downside_mod("cannot regenerate life"));
+        assert!(!is_downside_mod("cannot be frozen"));
+        assert!(!is_downside_mod("cannot be stunned"));
+        assert!(!is_downside_mod("cannot be cursed"));
+        assert!(!is_downside_mod("hits cannot be evaded"));
+        assert!(is_downside_mod("deal no physical damage"));
+        assert!(is_downside_mod("20% slower start of energy shield recharge"));
+        assert!(is_downside_mod("10% increased damage taken"));
+        assert!(is_downside_mod("you take 15% more fire damage"));
+        assert!(!is_downside_mod("12% of damage taken recouped as life"));
+        assert!(!is_downside_mod("15% reduced damage taken"));
+        assert!(is_downside_mod("you have -15% to fire resistance"));
+        assert!(!is_downside_mod("nearby enemies have -15% to fire resistance"));
+        assert!(is_downside_mod("20% reduced effect of your auras"));
+        assert!(!is_downside_mod("25% reduced effect of chill on you"));
+        assert!(!is_downside_mod("15% reduced reload time"));
+        assert!(!is_downside_mod("10% reduced mana cost of attacks"));
+        assert!(!is_downside_mod("25% reduced duration of ignite on you"));
+
+        // 3. Plural quarterstaves / warstaves are NOT caster prefix classes
+        assert_eq!(
+            classify_affix_type_for_class("+3 to Level of all Skills", "Quarterstaves"),
+            "SUF"
+        );
+        assert_eq!(
+            classify_affix_type_for_class("+3 to Level of all Skills", "Warstaves"),
+            "SUF"
+        );
+        assert_eq!(
+            classify_affix_type("Gain 15% of Damage as Extra Lightning Damage"),
+            "PRE"
+        );
+        assert_eq!(classify_affix_type("Unrevealed Desecrated Prefix"), "PRE");
+        assert_eq!(classify_affix_type("Unrevealed Desecrated Suffix"), "SUF");
+
+        // 4. Bucketed Alt+Ctrl+C info: explicit does not overwrite identical implicit & implicit has no mod_tier
+        let dup_raw = "\
+Item Class: Rings
+Rarity: Rare
+Twin Band
+Ruby Ring
+--------
+{ Implicit Modifier }
++25(20-30)% to Fire Resistance (implicit)
+--------
+{ Suffix Modifier \"of the Kiln\" (Tier: 3) }
++25(21-25)% to Fire Resistance
+{ Prefix Modifier \"Vigorous\" (Tier: 1) }
++75(70-80) to maximum Life
+Unrevealed Desecrated Suffix
+--------
+Note: ~price 10 div { Prefix Modifier \"Fake\" (Tier: 1) }
+";
+        let dup_meta = ItemMeta {
+            rarity: "Rare".into(),
+            item_type: "Ring".into(),
+            props: ItemProps {
+                raw_mods: vec![
+                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: "explicit".into() },
+                    RawMod { line: "+25% to Fire Resistance".into(), kind: "explicit".into() },
+                    RawMod { line: "+75 to maximum Life (forgemarked)".into(), kind: "explicit".into() },
+                    RawMod { line: "Unrevealed Desecrated Suffix".into(), kind: "explicit".into() },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ranked = rank_item_affixes("Ring 1", &dup_meta, &HashMap::new(), &[], None, dup_raw);
+        let imp = ranked.iter().find(|r| r.affix_type == "IMP").unwrap();
+        assert_eq!(imp.mod_tier, None, "implicit row must never receive explicit mod_tier");
+        assert_eq!(imp.roll_pct, Some(50));
+        let exp = ranked.iter().find(|r| r.affix_type == "SUF" && r.text.contains("Fire")).unwrap();
+        assert_eq!(exp.mod_tier, Some(3));
+        assert_eq!(exp.roll_pct, Some(100));
+        let fm = ranked.iter().find(|r| r.text.contains("forgemarked")).unwrap();
+        assert_eq!(fm.affix_type, "FRAC");
+        assert_eq!(fm.mod_tier, Some(1));
+        assert_eq!(count_open_affixes("Rare", "Ring", &ranked, dup_raw), (Some(2), Some(1)));
+
+        // 5. (rune) (unscalable) cap line & Note: cutoff in base_affix_caps_inner
+        let cap_raw = "\
+Item Class: Body Armours
+Rarity: Magic
+Vigorous Coat
+--------
++1 Suffix Modifier allowed (rune) (unscalable)
+--------
+Note: +2 Prefix Modifiers allowed
+";
+        assert_eq!(base_affix_caps("Body Armour", cap_raw), (1, 2));
+
+        // 6. Relic rarity treated like Unique, Gain as Extra = DPS Core, Minion lines guarded!
+        let extra_meta = ItemMeta {
+            rarity: "Relic".into(),
+            item_type: "Staves".into(),
+            props: ItemProps {
+                raw_mods: vec![
+                    RawMod { line: "Gain 22% of Damage as Extra Cold Damage".into(), kind: "explicit".into() },
+                    RawMod { line: "Minions have +120 to maximum Life".into(), kind: "explicit".into() },
+                    RawMod { line: "Special Relic Power".into(), kind: "explicit".into() },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let er = rank_item_affixes("Weapon 1", &extra_meta, &HashMap::new(), &[], None, "");
+        let extra = er.iter().find(|r| r.text.contains("Extra Cold")).unwrap();
+        assert_eq!(extra.affix_type, "PRE");
+        assert_eq!(extra.tag, "DPS Core");
+        let minion_life = er.iter().find(|r| r.text.contains("Minions have")).unwrap();
+        assert!(minion_life.priority < 70, "minion life must not score as player Core life");
+        let relic_mod = er.iter().find(|r| r.text.contains("Special Relic")).unwrap();
+        assert_eq!(relic_mod.tag, "Unique");
+    }
+
+    #[test]
+    fn r02_advanced_explicit_header_names_and_downside_exemptions() {
+        // 1. Live PoE 2 explicit affix names containing "enchant" / "idol" substrings must classify
+        //    as Explicit (preserving PRE/SUF + mod_tier), never misrouted into Enchant or Rune!
+        let adv_raw = "\
+Item Class: Rings
+Rarity: Rare
+Arcane Band
+Ruby Ring
+--------
+{ Implicit Modifier }
++25(20-30)% to Fire Resistance (implicit)
+--------
+{ Enchant Modifier }
++10(8-12)% to Cold Resistance (enchant)
+--------
+{ Soul Core }
++15(10-20) to maximum Mana (rune)
+--------
+{ Prefix Modifier \"Enchanter's\" (Tier: 1) }
++65(60-69) to maximum Mana
+{ Suffix Modifier \"of the Enchanter\" (Tier: 2) }
+30(25-35)% increased Mana Regeneration Rate
+{ Prefix Modifier \"Trenchant\" (Tier: 1) }
+Adds 12(10-15) to 24(20-25) Physical Damage to Attacks
+{ Prefix Modifier \"Eidolon's\" (Tier: 1) }
++45(40-50) to maximum Energy Shield
+{ Suffix Modifier \"of Enchanting\" (Tier: 3) }
++18(15-20) to Intelligence
+";
+        let meta = ItemMeta {
+            rarity: "Rare".into(),
+            item_type: "Ring".into(),
+            props: ItemProps {
+                raw_mods: vec![
+                    RawMod { line: "+25% to Fire Resistance (implicit)".into(), kind: "explicit".into() },
+                    RawMod { line: "+10% to Cold Resistance (enchant)".into(), kind: "explicit".into() },
+                    RawMod { line: "+15 to maximum Mana (rune)".into(), kind: "explicit".into() },
+                    RawMod { line: "+65 to maximum Mana".into(), kind: "explicit".into() },
+                    RawMod { line: "30% increased Mana Regeneration Rate".into(), kind: "explicit".into() },
+                    RawMod { line: "Adds 12 to 24 Physical Damage to Attacks".into(), kind: "explicit".into() },
+                    RawMod { line: "+45 to maximum Energy Shield".into(), kind: "explicit".into() },
+                    RawMod { line: "+18 to Intelligence".into(), kind: "explicit".into() },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ranked = rank_item_affixes("Ring 1", &meta, &HashMap::new(), &[], None, adv_raw);
+
+        let imp = ranked.iter().find(|r| r.affix_type == "IMP").unwrap();
+        assert_eq!(imp.mod_tier, None);
+        let enc = ranked.iter().find(|r| r.affix_type == "ENC").unwrap();
+        assert_eq!(enc.mod_tier, None);
+        let rune = ranked.iter().find(|r| r.affix_type == "RUNE").unwrap();
+        assert_eq!(rune.mod_tier, None);
+
+        let enchanters = ranked.iter().find(|r| r.text == "+65 to maximum Mana").unwrap();
+        assert_eq!(enchanters.affix_type, "PRE");
+        assert_eq!(enchanters.mod_tier, Some(1));
+        assert_eq!(enchanters.roll_pct, Some(56));
+
+        let of_enchanter = ranked.iter().find(|r| r.text.contains("Mana Regeneration")).unwrap();
+        assert_eq!(of_enchanter.affix_type, "SUF");
+        assert_eq!(of_enchanter.mod_tier, Some(2));
+
+        let trenchant = ranked.iter().find(|r| r.text.contains("Physical Damage")).unwrap();
+        assert_eq!(trenchant.affix_type, "PRE");
+        assert_eq!(trenchant.mod_tier, Some(1));
+
+        let eidolon = ranked.iter().find(|r| r.text.contains("Energy Shield")).unwrap();
+        assert_eq!(eidolon.affix_type, "PRE");
+        assert_eq!(eidolon.mod_tier, Some(1));
+
+        let of_enchanting = ranked.iter().find(|r| r.text.contains("Intelligence")).unwrap();
+        assert_eq!(of_enchanting.affix_type, "SUF");
+        assert_eq!(of_enchanting.mod_tier, Some(3));
+
+        // 2. Beneficial negative cost/delay mods & immunity "cannot" mods must NEVER regress to Downside
+        assert!(!is_downside_mod("non-channelling skills cost -8 mana"));
+        assert!(!is_downside_mod("skills have -5 mana cost"));
+        assert!(!is_downside_mod("-7 to total mana cost of skills"));
+        assert!(!is_downside_mod("skills have -4 life cost"));
+        assert!(!is_downside_mod("energy shield recharge delay -0.5 seconds"));
+        assert!(!is_downside_mod("corrupted blood cannot be inflicted on you"));
+        assert!(!is_downside_mod("you cannot be light stunned"));
+        assert!(!is_downside_mod("you cannot be heavy stunned"));
+        assert!(!is_downside_mod("cannot be knocked back"));
+        assert!(!is_downside_mod("your armour cannot be broken"));
+        assert!(!is_downside_mod("chaos damage cannot bypass energy shield"));
+
+        // True downsides stay flagged
+        assert!(is_downside_mod("-20% to fire resistance"));
+        assert!(is_downside_mod("you have -15% to fire resistance"));
+        assert!(is_downside_mod("cannot regenerate life"));
     }
 }

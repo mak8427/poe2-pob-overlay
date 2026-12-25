@@ -15,12 +15,14 @@
       packages = forAllSystems (system:
         let
           pkgs = pkgsFor system;
-          runtimeDeps = with pkgs; [
-            luajit
-            wl-clipboard
-            curl
-            gawk
-            xdg-utils
+          luajitWithUtf8 = pkgs.luajit.withPackages (ps: [ ps.luautf8 ]);
+          luautf8CPath = "${pkgs.luajitPackages.luautf8}/lib/lua/${pkgs.luajit.luaversion}/?.so";
+          runtimeDeps = [
+            luajitWithUtf8
+            pkgs.wl-clipboard
+            pkgs.curl
+            pkgs.gawk
+            pkgs.xdg-utils
           ];
           poe2-pob-overlay = pkgs.rustPlatform.buildRustPackage {
             pname = "poe2-pob-overlay";
@@ -41,7 +43,7 @@
               gtk4
               gtk4-layer-shell
               webp-pixbuf-loader
-              luajit
+              luajitWithUtf8
               zlib
             ];
 
@@ -54,6 +56,7 @@
             '';
 
             postInstall = ''
+              install -Dm755 packaging/poe2-pob-launch "$out/bin/poe2-pob-launch"
               install -Dm644 lua/pob_bridge.lua "$out/share/poe2-pob-overlay/lua/pob_bridge.lua"
               install -Dm644 lua/json.lua       "$out/share/poe2-pob-overlay/lua/json.lua"
               install -Dm644 LICENSE            "$out/share/licenses/poe2-pob-overlay/LICENSE"
@@ -64,15 +67,18 @@
                 > "$out/share/applications/poe2-pob-overlay-trade.desktop"
 
               sed \
-                -e "s|^ExecStart=.*|ExecStart=$out/bin/poe2-pob-overlay|" \
+                -e "s|^ExecStart=.*|ExecStart=$out/bin/poe2-pob-overlay --follow-game|" \
                 packaging/poe2-pob-overlay.service \
                 > "$out/share/systemd/user/poe2-pob-overlay.service"
+              install -Dm644 packaging/poe2-pob-overlay.path \
+                "$out/share/systemd/user/poe2-pob-overlay.path"
             '';
 
             preFixup = ''
               gappsWrapperArgs+=(
-                --set-default POB_MCP_LUAJIT "${pkgs.luajit}/bin/luajit"
+                --set-default POB_MCP_LUAJIT "${luajitWithUtf8}/bin/luajit"
                 --set-default POB_MCP_ZLIB_PATH "${pkgs.zlib}/lib/libz.so.1"
+                --suffix LUA_CPATH ";" "${luautf8CPath};;"
                 --prefix PATH : "${pkgs.lib.makeBinPath runtimeDeps}"
               )
             '';
@@ -101,6 +107,8 @@
       devShells = forAllSystems (system:
         let
           pkgs = pkgsFor system;
+          luajitWithUtf8 = pkgs.luajit.withPackages (ps: [ ps.luautf8 ]);
+          luautf8CPath = "${pkgs.luajitPackages.luautf8}/lib/lua/${pkgs.luajit.luaversion}/?.so";
         in
         {
           default = pkgs.mkShell {
@@ -115,7 +123,7 @@
               gtk4
               gtk4-layer-shell
               webp-pixbuf-loader
-              luajit
+              luajitWithUtf8
               wl-clipboard
               zlib
               curl
@@ -123,8 +131,9 @@
               xdg-utils
             ];
 
-            POB_MCP_LUAJIT = "${pkgs.luajit}/bin/luajit";
+            POB_MCP_LUAJIT = "${luajitWithUtf8}/bin/luajit";
             POB_MCP_ZLIB_PATH = "${pkgs.zlib}/lib/libz.so.1";
+            LUA_CPATH = "${luautf8CPath};;";
           };
         });
     };

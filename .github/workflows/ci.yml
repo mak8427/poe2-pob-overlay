@@ -17,14 +17,20 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GTK4_LAYER_SHELL_VERSION: v1.3.0
+  GTK4_LAYER_SHELL_SHA256: 1ebb01ab14e98afd1727f68f64981c37bd23305b1f131f5667c02b94cf593192
 
 jobs:
   scripts-check:
-    name: Shell script syntax
+    name: Script & asset syntax checks
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install syntax check tools (luajit)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends luajit
 
       - name: Bash syntax check (bash -n)
         run: |
@@ -32,6 +38,17 @@ jobs:
           bash -n uninstall.sh
           bash -n packaging/poe2-pob-launch
           bash -n scripts/setup-pob2.sh
+
+      - name: Python syntax check (py_compile)
+        run: python3 -m py_compile tests/*.py
+
+      - name: LuaJIT syntax check (luajit -bl)
+        run: |
+          luajit -bl lua/pob_bridge.lua >/dev/null
+          luajit -bl lua/json.lua >/dev/null
+
+      - name: JavaScript syntax check (node --check)
+        run: node --check assets/trade_ranker.js
 
   rust-check:
     name: Clippy & Unit Tests (Linux x86_64)
@@ -61,8 +78,10 @@ jobs:
             sudo apt-get install -y --no-install-recommends libgtk4-layer-shell-dev
           else
             tmpdir="$(mktemp -d)"
-            curl -fsSL "https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/${GTK4_LAYER_SHELL_VERSION}.tar.gz" \
-              | tar -xz -C "$tmpdir"
+            curl -fsSL -o "$tmpdir/src.tar.gz" \
+              "https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/${GTK4_LAYER_SHELL_VERSION}.tar.gz"
+            printf '%s  %s\n' "$GTK4_LAYER_SHELL_SHA256" "$tmpdir/src.tar.gz" | sha256sum -c -
+            tar -xz -f "$tmpdir/src.tar.gz" -C "$tmpdir"
             src_dir="$(find "$tmpdir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
             meson setup "$src_dir/build" "$src_dir" \
               -Dprefix=/usr \

@@ -1,4 +1,5 @@
-use crate::affix::{contains_ascii_ci, is_property_line, lowercase_into};
+use crate::affix::{contains_ascii_ci, ends_with_ascii_ci, is_property_line, lowercase_into};
+use crate::item_text::{clean_mod_line_fast, strip_ascii_suffix_ci};
 use crate::types::{ItemHeader, ItemMeta, ItemProps};
 use std::borrow::Cow;
 
@@ -49,30 +50,49 @@ fn is_non_equippable_class(item_class: &str) -> bool {
 }
 
 pub fn is_poe_item(text: &str) -> bool {
-    let t = text.trim_start();
+    let t = text.trim_start().trim_start_matches('\u{feff}').trim_start();
     if !(t.starts_with("Item Class:") || t.starts_with("Rarity:")) {
         return false;
     }
-    if let Some(first_line) = t.lines().next() {
-        if let Some((_, cls)) = first_line.split_once("Item Class:") {
+    for raw in t.lines() {
+        let line = raw.trim();
+        if line.starts_with("--------") {
+            break;
+        }
+        if let Some(cls) = strip_ascii_prefix_ci(line, "Item Class:") {
             if is_non_equippable_class(cls.trim()) {
                 return false;
             }
-        } else if let Some((_, rarity)) = first_line.split_once("Rarity:")
-            && rarity.trim().eq_ignore_ascii_case("currency")
-        {
-            return false;
+        } else if let Some(rarity) = strip_ascii_prefix_ci(line, "Rarity:") {
+            let r = rarity.trim();
+            if r.eq_ignore_ascii_case("currency")
+                || r.eq_ignore_ascii_case("gem")
+                || r.eq_ignore_ascii_case("divination card")
+            {
+                return false;
+            }
         }
     }
     true
 }
 
 pub(crate) fn is_unidentified_item(item_text: &str) -> bool {
-    item_text.lines().any(|l| l.trim() == "Unidentified")
+    for raw in item_text.lines() {
+        let l = raw.trim();
+        if strip_ascii_prefix_ci(l, "Note:").is_some() {
+            break;
+        }
+        if l == "Unidentified" {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn parse_item_header(item_text: &str) -> ItemHeader {
     let mut lines = item_text
+        .trim_start()
+        .trim_start_matches('\u{feff}')
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -139,29 +159,80 @@ fn parse_req_int(rest: &str) -> Option<i64> {
     parse_leading_f64(rest).map(|v| v.round() as i64).filter(|&v| v > 0)
 }
 
+fn skip_paren_tags(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix('(')
+            && let Some(close) = rest.find(')')
+        {
+            s = &rest[close + 1..];
+            continue;
+        }
+        return s;
+    }
+}
+
+fn strip_req_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = strip_ascii_prefix_ci(s, kw)?;
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        Some(after_colon)
+    } else if rest.starts_with(char::is_whitespace) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 fn parse_req_fragment(frag: &str, out: &mut ClipboardItemExtras) {
     let f = frag.trim();
-    if let Some(rest) = strip_ascii_prefix_ci(f, "Level:") {
+    if f.is_empty() {
+        return;
+    }
+    // Prefix forms: `Level: 65 (unmet)`, `Level 65`, `Str: 150 (augmented)`, `Strength 150`
+    if let Some(rest) = strip_req_keyword(f, "Level") {
         if let Some(v) = parse_req_int(rest) {
             out.req_level = out.req_level.max(v);
         }
-    } else if let Some(rest) = strip_ascii_prefix_ci(f, "Str:")
-        .or_else(|| strip_ascii_prefix_ci(f, "Strength:"))
-    {
+        return;
+    }
+    if let Some(rest) = strip_req_keyword(f, "Strength").or_else(|| strip_req_keyword(f, "Str")) {
         if let Some(v) = parse_req_int(rest) {
             out.req_str = out.req_str.max(v);
         }
-    } else if let Some(rest) = strip_ascii_prefix_ci(f, "Dex:")
-        .or_else(|| strip_ascii_prefix_ci(f, "Dexterity:"))
-    {
+        return;
+    }
+    if let Some(rest) = strip_req_keyword(f, "Dexterity").or_else(|| strip_req_keyword(f, "Dex")) {
         if let Some(v) = parse_req_int(rest) {
             out.req_dex = out.req_dex.max(v);
         }
-    } else if let Some(rest) = strip_ascii_prefix_ci(f, "Int:")
-        .or_else(|| strip_ascii_prefix_ci(f, "Intelligence:"))
-        && let Some(v) = parse_req_int(rest)
+        return;
+    }
+    if let Some(rest) = strip_req_keyword(f, "Intelligence").or_else(|| strip_req_keyword(f, "Int"))
     {
-        out.req_int = out.req_int.max(v);
+        if let Some(v) = parse_req_int(rest) {
+            out.req_int = out.req_int.max(v);
+        }
+        return;
+    }
+
+    // Suffix forms: `120 Str`, `120 (unmet) Str`, `120 (augmented) (unmet) Strength`, `80 Dex (unmet)`
+    if let Some(v) = parse_req_int(f) {
+        let after_num_start = f.trim_start().trim_start_matches('+');
+        let num_end = after_num_start
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(after_num_start.len());
+        let tail = skip_paren_tags(&after_num_start[num_end..]);
+        let word_end = tail
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(tail.len());
+        let word = &tail[..word_end];
+        if word.eq_ignore_ascii_case("str") || word.eq_ignore_ascii_case("strength") {
+            out.req_str = out.req_str.max(v);
+        } else if word.eq_ignore_ascii_case("dex") || word.eq_ignore_ascii_case("dexterity") {
+            out.req_dex = out.req_dex.max(v);
+        } else if word.eq_ignore_ascii_case("int") || word.eq_ignore_ascii_case("intelligence") {
+            out.req_int = out.req_int.max(v);
+        }
     }
 }
 
@@ -169,11 +240,30 @@ pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> ClipboardItemExtra
     let mut out = ClipboardItemExtras::default();
     let mut rune_lines = 0i64;
     let mut in_requirements = false;
+    let mut in_bonded = false;
 
     for raw in item_text.lines() {
         let l = raw.trim();
+        if strip_ascii_prefix_ci(l, "Note:").is_some() {
+            break;
+        }
         if l.starts_with("--------") {
             in_requirements = false;
+            in_bonded = false;
+            continue;
+        }
+        if l.is_empty() {
+            in_bonded = false;
+            continue;
+        }
+        if strip_ascii_prefix_ci(l, "Bonded:").is_some() {
+            in_bonded = !ends_with_ascii_ci(l, "(rune)");
+            continue;
+        }
+        if in_bonded {
+            if ends_with_ascii_ci(l, "(rune)") {
+                in_bonded = false;
+            }
             continue;
         }
         if l.eq_ignore_ascii_case("corrupted")
@@ -182,7 +272,10 @@ pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> ClipboardItemExtra
             || l.eq_ignore_ascii_case("sanctified")
         {
             out.corrupted = true;
-        } else if let Some(rest) = strip_ascii_prefix_ci(l, "Requirements:") {
+        } else if let Some(rest) = strip_ascii_prefix_ci(l, "Requirements:")
+            .or_else(|| strip_ascii_prefix_ci(l, "Requires:"))
+            .or_else(|| strip_ascii_prefix_ci(l, "Requires "))
+        {
             in_requirements = true;
             if !rest.trim().is_empty() {
                 for frag in rest.split(',') {
@@ -190,19 +283,21 @@ pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> ClipboardItemExtra
                 }
             }
         } else if in_requirements {
-            parse_req_fragment(l, &mut out);
+            for frag in l.split(',') {
+                parse_req_fragment(frag, &mut out);
+            }
         } else if let Some(rest) = strip_ascii_prefix_ci(l, "LevelReq:")
             && let Some(v) = parse_req_int(rest)
         {
             out.req_level = out.req_level.max(v);
         } else if let Some(rest) = strip_ascii_prefix_ci(l, "Item Level:")
-            && let Ok(ilvl) = rest.trim().parse::<i64>()
+            && let Some(ilvl) = parse_req_int(rest)
         {
             out.item_level = ilvl;
         } else if let Some(rest) = strip_ascii_prefix_ci(l, "Sockets:") {
             // Count ONLY 'S' (rune/soul core) and 'A' (abyssal/augment) tokens; never count 'J' jewel sockets!
             out.sockets = out.sockets.max(count_rune_sockets(rest));
-        } else if l.ends_with("(rune)") && !l.starts_with("Bonded:") {
+        } else if ends_with_ascii_ci(l, "(rune)") {
             rune_lines += 1;
         }
     }
@@ -214,53 +309,123 @@ pub(crate) fn parse_clipboard_item_extras(item_text: &str) -> ClipboardItemExtra
     out
 }
 
+fn is_pure_prose_unique_flavor_section(raw_sec: &str) -> bool {
+    let mut saw_line = false;
+    for l in raw_sec.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        saw_line = true;
+        if l.as_bytes().iter().any(u8::is_ascii_digit)
+            || l.starts_with('{')
+            || (l.starts_with('(') && l.ends_with(')'))
+            || is_property_line(l)
+            || strip_ascii_prefix_ci(l, "Grants Skill:").is_some()
+            || strip_ascii_prefix_ci(l, "Allocates").is_some()
+            || strip_ascii_prefix_ci(l, "Bonded:").is_some()
+            || ends_with_ascii_ci(l, "(implicit)")
+            || ends_with_ascii_ci(l, "(enchant)")
+            || ends_with_ascii_ci(l, "(rune)")
+            || ends_with_ascii_ci(l, "(fractured)")
+            || ends_with_ascii_ci(l, "(desecrated)")
+            || ends_with_ascii_ci(l, "(crafted)")
+            || ends_with_ascii_ci(l, "(mutated)")
+            || ends_with_ascii_ci(l, "(augmented)")
+        {
+            return false;
+        }
+    }
+    saw_line
+}
+
 pub(crate) fn parse_lightweight_item_meta(raw_item: &str) -> ItemMeta {
     let hdr = parse_item_header(raw_item);
+    let is_unique = hdr.rarity.eq_ignore_ascii_case("unique")
+        || hdr.rarity.eq_ignore_ascii_case("relic");
     let mut props = ItemProps::default();
     let mut mods = Vec::new();
-    for raw in raw_item.lines() {
-        let l = raw.trim();
-        if l.is_empty() || l.starts_with("--------") {
+    let mut b_stack = [0u8; 256];
+    let mut c_stack = [0u8; 256];
+    let mut bracket_buf = String::new();
+    let mut clean_buf = String::new();
+    let mut non_empty_sec_idx = 0usize;
+
+    'sections: for raw_sec in raw_item.split("--------") {
+        let has_any = raw_sec.lines().any(|l| !l.trim().is_empty());
+        if !has_any {
             continue;
         }
-        if let Some(rest) = strip_ascii_prefix_ci(l, "Armour:") {
-            if let Some(v) = parse_leading_f64(rest) {
-                props.armour = v;
+        let sec_idx = non_empty_sec_idx;
+        non_empty_sec_idx += 1;
+
+        if is_unique && sec_idx > 0 && is_pure_prose_unique_flavor_section(raw_sec) {
+            continue;
+        }
+
+        for raw in raw_sec.lines() {
+            let l = raw.trim();
+            if l.is_empty() {
+                continue;
             }
-            continue;
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(l, "Evasion Rating:")
-            .or_else(|| strip_ascii_prefix_ci(l, "Evasion:"))
-        {
-            if let Some(v) = parse_leading_f64(rest) {
-                props.evasion = v;
+            if strip_ascii_prefix_ci(l, "Note:").is_some() {
+                break 'sections;
             }
-            continue;
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(l, "Energy Shield:") {
-            if let Some(v) = parse_leading_f64(rest) {
-                props.energy_shield = v;
+            if l.starts_with('{') || (l.starts_with('(') && l.ends_with(')')) {
+                continue;
             }
-            continue;
-        }
-        if let Some(rest) = strip_ascii_prefix_ci(l, "Block Chance:")
-            .or_else(|| strip_ascii_prefix_ci(l, "Chance to Block:"))
-        {
-            if let Some(v) = parse_leading_f64(rest) {
-                props.block_chance = v;
+            if let Some(rest) = strip_ascii_prefix_ci(l, "Armour:") {
+                if let Some(v) = parse_leading_f64(rest) {
+                    props.armour = v;
+                }
+                continue;
             }
-            continue;
-        }
-        if strip_ascii_prefix_ci(l, "Physical Damage:").is_some() {
-            props.phys_dps = 1.0;
-            continue;
-        }
-        if strip_ascii_prefix_ci(l, "Elemental Damage:").is_some() {
-            props.ele_dps = 1.0;
-            continue;
-        }
-        if !is_property_line(l) && l != hdr.name && l != hdr.base {
-            mods.push(l.to_string());
+            if let Some(rest) = strip_ascii_prefix_ci(l, "Evasion Rating:")
+                .or_else(|| strip_ascii_prefix_ci(l, "Evasion:"))
+            {
+                if let Some(v) = parse_leading_f64(rest) {
+                    props.evasion = v;
+                }
+                continue;
+            }
+            if let Some(rest) = strip_ascii_prefix_ci(l, "Energy Shield:") {
+                if let Some(v) = parse_leading_f64(rest) {
+                    props.energy_shield = v;
+                }
+                continue;
+            }
+            if let Some(rest) = strip_ascii_prefix_ci(l, "Block Chance:")
+                .or_else(|| strip_ascii_prefix_ci(l, "Chance to Block:"))
+            {
+                if let Some(v) = parse_leading_f64(rest) {
+                    props.block_chance = v;
+                }
+                continue;
+            }
+            if strip_ascii_prefix_ci(l, "Physical Damage:").is_some() {
+                props.phys_dps = 1.0;
+                continue;
+            }
+            if strip_ascii_prefix_ci(l, "Elemental Damage:").is_some()
+                || strip_ascii_prefix_ci(l, "Fire Damage:").is_some()
+                || strip_ascii_prefix_ci(l, "Cold Damage:").is_some()
+                || strip_ascii_prefix_ci(l, "Lightning Damage:").is_some()
+            {
+                props.ele_dps = 1.0;
+                continue;
+            }
+            if strip_ascii_prefix_ci(l, "Chaos Damage:").is_some() {
+                props.chaos_dps = 1.0;
+                continue;
+            }
+            if !is_property_line(l) && l != hdr.name && l != hdr.base {
+                let cleaned = clean_mod_line_fast(
+                    l,
+                    &mut b_stack,
+                    &mut c_stack,
+                    &mut bracket_buf,
+                    &mut clean_buf,
+                );
+                if !cleaned.is_empty() {
+                    mods.push(cleaned.to_string());
+                }
+            }
         }
     }
     props.mods = mods;
@@ -293,8 +458,10 @@ pub(crate) fn is_two_hand_type(item_type: &str) -> bool {
     contains_ascii_ci(item_type, "two hand")
         || contains_ascii_ci(item_type, "bow")
         || contains_ascii_ci(item_type, "crossbow")
-        || contains_ascii_ci(item_type, "quarterstaff")
+        || contains_ascii_ci(item_type, "quartersta")
+        || contains_ascii_ci(item_type, "warsta")
         || contains_ascii_ci(item_type, "staff")
+        || contains_ascii_ci(item_type, "staves")
         || contains_ascii_ci(item_type, "talisman")
 }
 
@@ -314,7 +481,7 @@ fn classify_potential_item(item_class: &str) -> Option<PotentialClass> {
         || contains_ascii_ci(item_class, "bow")
         || contains_ascii_ci(item_class, "crossbow")
         || contains_ascii_ci(item_class, "quartersta")
-        || contains_ascii_ci(item_class, "warstaff")
+        || contains_ascii_ci(item_class, "warsta")
         || contains_ascii_ci(item_class, "spear")
         || contains_ascii_ci(item_class, "flail")
         || contains_ascii_ci(item_class, "dagger")
@@ -519,7 +686,7 @@ fn infer_rune_slot_context(raw_text: &str, header_opt: Option<&ItemHeader>) -> R
     };
 
     if !cls.is_empty() {
-        if contains_ascii_ci(cls, "quartersta") || contains_ascii_ci(cls, "warstaff") {
+        if contains_ascii_ci(cls, "quartersta") || contains_ascii_ci(cls, "warsta") {
             return RuneSlotContext::MartialWeapon;
         }
         if contains_ascii_ci(cls, "wand")
@@ -529,6 +696,8 @@ fn infer_rune_slot_context(raw_text: &str, header_opt: Option<&ItemHeader>) -> R
         {
             return RuneSlotContext::CasterWeapon;
         }
+    } else if contains_ascii_ci(base_src, "quartersta") || contains_ascii_ci(base_src, "warsta") {
+        return RuneSlotContext::MartialWeapon;
     } else if has_whole_phrase_ci(base_src, "wand")
         || has_whole_phrase_ci(base_src, "wands")
         || has_whole_phrase_ci(base_src, "staff")
@@ -649,9 +818,27 @@ fn estimate_used_rune_sockets_with_header(
     let mut ctx_opt: Option<RuneSlotContext> = None;
     let mut low_buf = String::new();
     let mut used = 0i64;
+    let mut in_bonded = false;
     for raw in raw_text.lines() {
         let l = raw.trim();
-        if !l.ends_with("(rune)") || l.starts_with("Bonded:") {
+        if strip_ascii_prefix_ci(l, "Note:").is_some() {
+            break;
+        }
+        if l.starts_with("--------") || l.is_empty() {
+            in_bonded = false;
+            continue;
+        }
+        if strip_ascii_prefix_ci(l, "Bonded:").is_some() {
+            in_bonded = !ends_with_ascii_ci(l, "(rune)");
+            continue;
+        }
+        if in_bonded {
+            if ends_with_ascii_ci(l, "(rune)") {
+                in_bonded = false;
+            }
+            continue;
+        }
+        if !ends_with_ascii_ci(l, "(rune)") {
             continue;
         }
         let ctx = *ctx_opt.get_or_insert_with(|| infer_rune_slot_context(raw_text, header_opt));
@@ -694,6 +881,26 @@ pub fn normalize_item_potential_for_level(
     normalize_item_potential_with_runes(raw_text, char_level, None)
 }
 
+fn is_exact_plain_iron_rune_line(line: &str, rune_stat_needle: &str) -> bool {
+    let t = line.trim();
+    let Some(body) = strip_ascii_suffix_ci(t, "(rune)") else {
+        return false;
+    };
+    let body = body.trim_end();
+    let after_plus = body.trim_start_matches('+');
+    let num_end = after_plus
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(after_plus.len());
+    if num_end == 0 {
+        return false;
+    }
+    let rest = after_plus[num_end..].trim_start();
+    let Some(after_pct) = rest.strip_prefix('%') else {
+        return false;
+    };
+    after_pct.trim().eq_ignore_ascii_case(rune_stat_needle)
+}
+
 /// Same as [`normalize_item_potential_for_level`], but trusts `known_used_runes` (e.g. PoB 2's
 /// exact Lua `runeCount`) when provided instead of heuristically estimating socket occupancy.
 pub(crate) fn normalize_item_potential_with_runes(
@@ -713,6 +920,9 @@ pub(crate) fn normalize_item_potential_with_runes(
 
     for raw in raw_text.lines() {
         let l = raw.trim();
+        if strip_ascii_prefix_ci(l, "Note:").is_some() {
+            break;
+        }
         if l.eq_ignore_ascii_case("corrupted")
             || l.eq_ignore_ascii_case("twice corrupted")
             || l.eq_ignore_ascii_case("mirrored")
@@ -752,7 +962,14 @@ pub(crate) fn normalize_item_potential_with_runes(
 
     // 1. Set Quality: +20% in the properties section (before explicit mods)
     if needs_q20 {
-        lines.retain(|l| !l.trim().starts_with("Quality:"));
+        let mut seen_note = false;
+        lines.retain(|l| {
+            let t = l.trim();
+            if strip_ascii_prefix_ci(t, "Note:").is_some() {
+                seen_note = true;
+            }
+            seen_note || strip_ascii_prefix_ci(t, "Quality:").is_none()
+        });
         if let Some(first_sep) = lines.iter().position(|l| l.trim() == "--------") {
             lines.insert(first_sep + 1, Cow::Borrowed("Quality: +20% (augmented)"));
         } else {
@@ -786,13 +1003,35 @@ pub(crate) fn normalize_item_potential_with_runes(
         };
         let bonus_pct = empty_sockets.saturating_mul(iron_pct);
 
-        // If an Iron Rune line already exists, add bonus_pct into it in-place
-        let existing_idx = lines.iter().position(|l| {
+        // If an exact plain Iron Rune line already exists (before Note: and outside Bonded:),
+        // add bonus_pct into it in-place.
+        let note_limit = lines
+            .iter()
+            .position(|l| strip_ascii_prefix_ci(l.trim(), "Note:").is_some())
+            .unwrap_or(lines.len());
+        let mut existing_idx = None;
+        let mut in_bonded = false;
+        for (idx, l) in lines[..note_limit].iter().enumerate() {
             let t = l.trim();
-            t.ends_with("(rune)")
-                && !t.starts_with("Bonded:")
-                && contains_ascii_ci(t, rune_stat_needle)
-        });
+            if t.starts_with("--------") || t.is_empty() {
+                in_bonded = false;
+                continue;
+            }
+            if strip_ascii_prefix_ci(t, "Bonded:").is_some() {
+                in_bonded = !ends_with_ascii_ci(t, "(rune)");
+                continue;
+            }
+            if in_bonded {
+                if ends_with_ascii_ci(t, "(rune)") {
+                    in_bonded = false;
+                }
+                continue;
+            }
+            if is_exact_plain_iron_rune_line(t, rune_stat_needle) {
+                existing_idx = Some(idx);
+                break;
+            }
+        }
 
         if let Some(idx) = existing_idx {
             let cur_val = parse_leading_f64(lines[idx].trim()).unwrap_or(0.0).round() as i64;
@@ -803,17 +1042,24 @@ pub(crate) fn normalize_item_potential_with_runes(
             ));
         } else {
             let new_rune_line = Cow::Owned(format!("{bonus_pct}% {rune_stat_text} (rune)"));
-            if let Some(last_rune_idx) = lines.iter().rposition(|l| l.trim().ends_with("(rune)")) {
+            if let Some(last_rune_idx) = lines[..note_limit]
+                .iter()
+                .rposition(|l| ends_with_ascii_ci(l.trim(), "(rune)"))
+            {
                 lines.insert(last_rune_idx + 1, new_rune_line);
             } else {
                 // Insert a dedicated rune section right after Item Level (or Sockets) section,
                 // matching PoE 2's native clipboard section order so PoB 2's gameModeStage stays exact.
-                let anchor = lines
+                let anchor = lines[..note_limit]
                     .iter()
-                    .position(|l| l.trim().starts_with("Item Level:"))
-                    .or_else(|| lines.iter().position(|l| l.trim().starts_with("Sockets:")));
+                    .position(|l| strip_ascii_prefix_ci(l.trim(), "Item Level:").is_some())
+                    .or_else(|| {
+                        lines[..note_limit]
+                            .iter()
+                            .position(|l| strip_ascii_prefix_ci(l.trim(), "Sockets:").is_some())
+                    });
                 if let Some(anchor_idx) = anchor {
-                    if let Some(rel_sep) = lines[anchor_idx + 1..]
+                    if let Some(rel_sep) = lines[anchor_idx + 1..note_limit]
                         .iter()
                         .position(|l| l.trim() == "--------")
                     {
@@ -821,12 +1067,12 @@ pub(crate) fn normalize_item_potential_with_runes(
                         lines.insert(sep_idx + 1, new_rune_line);
                         lines.insert(sep_idx + 2, Cow::Borrowed("--------"));
                     } else {
-                        lines.push(Cow::Borrowed("--------"));
-                        lines.push(new_rune_line);
+                        lines.insert(note_limit, Cow::Borrowed("--------"));
+                        lines.insert(note_limit + 1, new_rune_line);
                     }
                 } else {
-                    lines.push(Cow::Borrowed("--------"));
-                    lines.push(new_rune_line);
+                    lines.insert(note_limit, Cow::Borrowed("--------"));
+                    lines.insert(note_limit + 1, new_rune_line);
                 }
             }
         }
@@ -1330,5 +1576,103 @@ Sockets: S S
         let (norm, _) = normalize_item_potential_with_runes(huge_existing, Some(80), Some(1))
             .expect("normalizing with 1 empty socket must saturate without overflow panic");
         assert!(norm.contains("(rune)"));
+    }
+
+    #[test]
+    fn r01_requires_single_line_bonded_multiline_iron_rune_guard_and_lightweight_meta() {
+        // R01-02 (P1): Requires: and Requires <comma fragments>, Level <N>, <N> Str/Dex/Int w/ tags
+        let req_item = "\
+Item Class: Warstaves
+Rarity: Rare
+Storm Pillar
+Gothic Quarterstaff
+--------
+Requires Level 68 (unmet), 115 (augmented) (unmet) Str, 88 Dex (unmet), 42 (unmet) Intelligence
+--------
+Sockets: S S
+--------
+Item Level: 82 (augmented)
+--------
+Minions deal 20% increased Physical Damage (rune)
+Bonded: Hits against you have 20% reduced
+Critical Damage Bonus (rune)
+--------
+120% increased Physical Damage
+--------
+Note: ~price 5 div corrupted";
+
+        let ex = parse_clipboard_item_extras(req_item);
+        assert_eq!(ex.req_level, 68);
+        assert_eq!(ex.req_str, 115);
+        assert_eq!(ex.req_dex, 88);
+        assert_eq!(ex.req_int, 42);
+        assert_eq!(ex.item_level, 82);
+        assert!(!ex.corrupted, "Note: line containing 'corrupted' must not mark item corrupted");
+        // R01-11: Wrapped Bonded: continuation ending in (rune) must NOT be counted as 2nd socket
+        assert_eq!(ex.est_runes, 1);
+
+        // R01-07: Plural Warstaves / Quarterstaves / Staves
+        assert!(is_two_hand_type("Staves"));
+        assert!(is_two_hand_type("Warstaves"));
+        assert!(is_two_hand_type("Quarterstaves"));
+        assert_eq!(classify_potential_item("Warstaves"), Some(PotentialClass::MartialWeapon));
+        assert_eq!(
+            infer_rune_slot_context(req_item, None),
+            RuneSlotContext::MartialWeapon
+        );
+
+        // R01-10: Minion Phys rune must NOT be merged in-place into a plain Iron Rune!
+        let (norm, label) = normalize_item_potential_for_level(req_item, Some(70))
+            .expect("Warstaves with 1 open socket should normalize");
+        assert_eq!(label, "Q20 + 1× Iron Rune");
+        assert!(norm.contains("Minions deal 20% increased Physical Damage (rune)"));
+        assert!(norm.contains("20% increased Physical Damage (rune)"));
+
+        // R01-14: Reject Rarity: Currency|Gem|Divination Card even with new/omitted Item Class
+        assert!(!is_poe_item("Item Class: Brand New Currency\nRarity: Currency\nOrb\n"));
+        assert!(!is_poe_item("Rarity: Gem\nSpark\n"));
+        assert!(!is_poe_item("Rarity: Divination Card\nThe Doctor\n"));
+
+        // R01-12: parse_lightweight_item_meta stops at Note:, skips reminders/{...}/Unique flavor,
+        // cleans Alt+Ctrl+C ranges, and parses Fire/Cold/Lightning/Chaos Damage properties
+        let unique_adv = "\
+Item Class: Wands
+Rarity: Unique
+Lifesprig
+Attuned Wand
+--------
+Fire Damage: 10-20
+Chaos Damage: 5-12
+--------
+{ Explicit Modifier \"of the Storm\" (Tier: 1) }
++25(20-30)% to Lightning Resistance
+(Lightning Resistance reduces Lightning Damage taken)
+--------
+A branch that remembers the first flame.
+--------
+Note: ~b/o 10 ex";
+        let meta = parse_lightweight_item_meta(unique_adv);
+        assert_eq!(meta.props.ele_dps, 1.0);
+        assert_eq!(meta.props.chaos_dps, 1.0);
+        assert_eq!(meta.props.mods, vec!["+25% to Lightning Resistance".to_string()]);
+    }
+
+    #[test]
+    fn parse_item_header_and_is_poe_item_strip_leading_utf8_bom() {
+        let bom_item = "\u{feff}Item Class: Rings\nRarity: Rare\nBom Band\nGold Ring\n--------\nItem Level: 80\n--------\n+70 to maximum Life";
+        assert!(is_poe_item(bom_item));
+        let hdr = parse_item_header(bom_item);
+        assert_eq!(hdr.item_class, "Rings");
+        assert_eq!(hdr.rarity, "Rare");
+        assert_eq!(hdr.name, "Bom Band");
+        assert_eq!(hdr.base, "Gold Ring");
+
+        let bom_headerless = " \n\u{feff}Rarity: Unique\nHeadhunter\nHeavy Belt\n--------\nItem Level: 82";
+        assert!(is_poe_item(bom_headerless));
+        let hdr2 = parse_item_header(bom_headerless);
+        assert_eq!(hdr2.item_class, "");
+        assert_eq!(hdr2.rarity, "Unique");
+        assert_eq!(hdr2.name, "Headhunter");
+        assert_eq!(hdr2.base, "Heavy Belt");
     }
 }

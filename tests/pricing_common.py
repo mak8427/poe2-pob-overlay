@@ -80,6 +80,9 @@ _MOD_TAG_SUFFIXES = (
     "(augmented)",
     "(unmet)",
     "(scourged)",
+    "(forgemarked)",
+    "(mutated)",
+    "(unscalable)",
 )
 
 _DOWNSIDE_PHRASES = (
@@ -312,6 +315,7 @@ def is_ignored_mod(cleaned: str) -> bool:
         or low == "twice corrupted"
         or low == "mirrored"
         or low == "sanctified"
+        or low == "forgemarked"
         or low == "unidentified"
     )
 

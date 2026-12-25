@@ -1900,3 +1900,1682 @@ fn bug_hunter_2_solver_regressions_dead_end_overflow_magic_caps_elem_lock_and_di
         );
     }
 }
+
+#[test]
+fn r04_01_vi_and_pe_reject_improper_loops_and_converge_accurately_on_high_ev() {
+    // 1. Synthetic MDP with an improper 0%-goal cycle (0 <-> 1) and a dead-end-tainted goal action:
+    //    State 0: Action 0 -> {0.5 Goal(2), 0.5 DeadEnd(3)}; Action 1 -> {1.0 State 1}
+    //    State 1: Action 1 -> {1.0 State 0}
+    //    State 2: Goal
+    //    State 3: DeadEnd (no actions)
+    let mk_st = |r: u8, tm: u8| CraftAbstractState {
+        rarity: r,
+        target_mask: tm,
+        frac_slot: 0,
+        desec_state: 0,
+        junk_p_low: 0,
+        junk_p_high: 0,
+        junk_s_low: 0,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+    let improper_graph = MdpGraph {
+        states: vec![mk_st(0, 0), mk_st(1, 0), mk_st(2, 1), mk_st(2, 0)],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, false, true, false],
+        action_catalog: vec![CraftPlanAction::Transmute, CraftPlanAction::Augment],
+        state_action_offset: vec![0, 2, 3, 3, 3],
+        sa_action_id: vec![0, 1, 1],
+        sa_edge_offset: vec![0, 2, 3, 4],
+        edge_to: vec![2, 3, 1, 0],
+        edge_prob: vec![0.5, 0.5, 1.0, 1.0],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let costs = vec![1.0, 1.0];
+    let (vals, pol, _sweeps, _conv) = solve_min_ev_graph(&improper_graph, &costs, None, 400, 1e-4);
+    assert!(
+        vals[0].is_infinite() && vals[1].is_infinite(),
+        "0%-goal improper cycle must NEVER be certified finite/feasible, got v={vals:?}"
+    );
+    assert_eq!(pol[0], u8::MAX);
+
+    // 2. High-EV proper craft: 2-state cycle with p_goal = 1e-5 per round-trip (cost 2.0/round-trip)
+    //    Exact true EV: V*(0) = 1 + 0.99999 * (1 + V*(0)) => 1e-5 * V*(0) = 1.99999 => V*(0) = 199_999.0!
+    //    Old `rel <= eps` early-stop stopped falsely around ~10,000 Ex!
+    let high_ev_graph = MdpGraph {
+        states: vec![mk_st(0, 0), mk_st(1, 0), mk_st(2, 1)],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, false, true],
+        action_catalog: vec![CraftPlanAction::Transmute, CraftPlanAction::Augment],
+        state_action_offset: vec![0, 1, 2, 2],
+        sa_action_id: vec![0, 1],
+        sa_edge_offset: vec![0, 2, 3],
+        edge_to: vec![2, 1, 0],
+        edge_prob: vec![1e-5_f32, 1.0 - 1e-5_f32, 1.0],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let (hv, hpol, _hsw, hconv) = solve_min_ev_graph(&high_ev_graph, &costs, None, 400, 1e-4);
+    assert!(hconv, "High-EV 200k-Ex proper MDP must converge cleanly");
+    let p_goal_f64 = high_ev_graph.edge_prob[0] as f64;
+    let p_loop_f64 = high_ev_graph.edge_prob[1] as f64;
+    let exact_ev = (1.0 + p_loop_f64) / (1.0 - p_loop_f64);
+    assert!(
+        (hv[0] - exact_ev).abs() < 1.0,
+        "High-EV MDP must converge to exact {exact_ev:.2} (p_goal={p_goal_f64}), got {:.2}",
+        hv[0]
+    );
+    assert_eq!(hpol[0], 0);
+}
+
+#[test]
+fn r04_02_r04_10_r04_16_budget_survival_cheap_orb_interpolation_no_holes_and_tiny_probs() {
+    let mk_st = |r: u8, tm: u8| CraftAbstractState {
+        rarity: r,
+        target_mask: tm,
+        frac_slot: 0,
+        desec_state: 0,
+        junk_p_low: 0,
+        junk_p_high: 0,
+        junk_s_low: 0,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+    // 1. R04-02: Budget = 5,000 Ex (delta = 33.33 Ex).
+    //    Action 0 costs 1 Ex (p_hit = 0.05, EV = 20 Ex).
+    //    Action 1 costs 25 Ex (p_hit = 0.06, EV = 416 Ex).
+    //    With old integer-ceil, both cost 1 bucket (33.33 Ex) so Action 1 wrongly won!
+    let graph = MdpGraph {
+        states: vec![mk_st(0, 0), mk_st(2, 1)],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, true],
+        action_catalog: vec![CraftPlanAction::Exalt, CraftPlanAction::GreaterChaos],
+        state_action_offset: vec![0, 2, 2],
+        sa_action_id: vec![0, 1],
+        sa_edge_offset: vec![0, 2, 4],
+        edge_to: vec![1, 0, 1, 0],
+        edge_prob: vec![0.05, 0.95, 0.06, 0.94],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let costs = vec![1.0, 25.0];
+    let (curve, pol, _delta, nb) = solve_budget_survival_graph(&graph, &costs, None, 5_000.0, 150, true);
+    assert_eq!(nb, 150);
+    assert_eq!(
+        pol[1], 0,
+        "Cheap 1 Ex orb (EV 20 Ex) must beat 25 Ex orb (EV 416 Ex) at delta=33.33 Ex"
+    );
+    assert!(
+        curve[1] > 0.50,
+        "At 1 bucket (33.33 Ex), 1 Ex orb with p=0.05 must achieve >50% survival (not 5%!), got {:.4}",
+        curve[1]
+    );
+
+    // 2. R04-16: Tiny positive survival probability (1e-8 <= 1e-7) must NOT be zeroed out!
+    let tiny_graph = MdpGraph {
+        states: vec![mk_st(0, 0), mk_st(2, 1)],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, true],
+        action_catalog: vec![CraftPlanAction::Exalt],
+        state_action_offset: vec![0, 1, 1],
+        sa_action_id: vec![0],
+        sa_edge_offset: vec![0, 2],
+        edge_to: vec![1, 0],
+        edge_prob: vec![1e-8_f32, 1.0 - 1e-8_f32],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let (tiny_curve, tiny_pol, _, tiny_nb) =
+        solve_budget_survival_graph(&tiny_graph, &[1.0], None, 10.0, 150, true);
+    assert!(
+        tiny_curve[tiny_nb] > 0.0,
+        "Tiny positive survival prob (1e-8) must not be zeroed out, got {}",
+        tiny_curve[tiny_nb]
+    );
+    assert_eq!(
+        tiny_pol[tiny_nb], 0,
+        "Action producing tiny positive survival prob must be selected (not u8::MAX)"
+    );
+
+    // 3. R04-10: No `u8::MAX` holes above `max_useful_b[s]`!
+    //    State 0 -> (cost 10) State 1 -> (cost 1) Goal(2). With B=20, max_useful_b[1] = 10,
+    //    yet policy for state 1 at b = 15..=20 MUST be forward-filled (not u8::MAX!).
+    let hole_graph = MdpGraph {
+        states: vec![mk_st(0, 0), mk_st(1, 0), mk_st(2, 1)],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, false, true],
+        action_catalog: vec![CraftPlanAction::Chaos, CraftPlanAction::Exalt],
+        state_action_offset: vec![0, 1, 2, 2],
+        sa_action_id: vec![0, 1],
+        sa_edge_offset: vec![0, 1, 2],
+        edge_to: vec![1, 2],
+        edge_prob: vec![1.0, 1.0],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let (_hc, hpol, _, hnb) =
+        solve_budget_survival_graph(&hole_graph, &[10.0, 1.0], None, 20.0, 150, true);
+    let stride = hnb + 1;
+    for b in 1..=hnb {
+        assert_eq!(
+            hpol[stride + b], 1,
+            "State 1 must have no u8::MAX hole at bucket {b} above max_useful_b"
+        );
+    }
+}
+
+#[test]
+fn r04_03_r04_04_r04_05_cross_side_frac_desec_and_whittle_high_junk() {
+    // 1. R04-03: Cross-side group collision — Prefix mod and Suffix mod share group "DualSideGroup".
+    let mut export = CraftPoolExport {
+        pob_version: "r04-test".into(),
+        ..Default::default()
+    };
+    export.bases.push(CraftBase {
+        id: "RingBase".into(),
+        name: "Test Ring".into(),
+        item_type: "Ring".into(),
+        tags: vec!["ring".into(), "default".into()],
+        max_prefixes: 3,
+        max_suffixes: 3,
+        ..Default::default()
+    });
+    export.mods.push(mk_mod(
+        "DualSidePrefix1",
+        ModPoolKind::Item,
+        "Prefix",
+        "DualP",
+        "DualSideGroup",
+        75,
+        &["+100 to Accuracy"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[1001],
+    ));
+    export.mods.push(mk_mod(
+        "DualSidePrefixVeiled",
+        ModPoolKind::Veiled,
+        "Prefix",
+        "Ulaman's",
+        "DualSideGroup",
+        75,
+        &["+120 to Accuracy"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[1001],
+    ));
+    export.mods.push(mk_mod(
+        "PlainJunkPrefix1",
+        ModPoolKind::Item,
+        "Prefix",
+        "JunkP",
+        "JunkPrefixA",
+        60,
+        &["+10 to Life"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[1002],
+    ));
+    export.mods.push(mk_mod(
+        "PlainJunkPrefix2",
+        ModPoolKind::Item,
+        "Prefix",
+        "JunkP2",
+        "JunkPrefixB",
+        80,
+        &["+20 to Mana"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[1003],
+    ));
+    export.mods.push(mk_mod(
+        "PlainJunkSuffix1",
+        ModPoolKind::Item,
+        "Suffix",
+        "of High",
+        "JunkSuffixA",
+        82,
+        &["+40% to Cold Resistance"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[1004],
+    ));
+    export.mods.push(mk_mod(
+        "TargetSuffix1",
+        ModPoolKind::Item,
+        "Suffix",
+        "of Target",
+        "TargetSuffixGroup",
+        75,
+        &["+40% to Fire Resistance"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[1005],
+    ));
+    let pool = CraftPool::from_export(export);
+    let weights = WeightTable::builtin_clean_room();
+    let ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Normal\nTest Ring\n--------\nItem Level: 82\n",
+        Some(&pool),
+    );
+    // Target explicitly requests Suffix "DualSideGroup", which only exists on Prefix!
+    let wrong_side_targets = vec![mk_target(
+        "DualSideGroup",
+        "Suffix DualSide",
+        AffixSlot::Suffix,
+        1,
+        75,
+        None,
+        &["1001"],
+        None,
+    )];
+    let model_ws = BasePoolModel::build(&pool, &ring, &wrong_side_targets, &weights);
+    assert!(
+        !model_ws.is_target_rollable(0),
+        "Suffix target must NOT be rollable when group only exists on Prefix!"
+    );
+    let pref_stats = model_ws
+        .get_side_stats(AffixSlot::Prefix, true, FloorBucket::None, 0)
+        .unwrap();
+    assert_eq!(
+        pref_stats.target_hit_w[0], 0.0,
+        "Prefix SideRollStats must NOT match Suffix target of same group name"
+    );
+
+    // 2. R04-04: Fractured revealed desecrated junk preserves has_desecrated() without double-counting or AnnulLight!
+    let std_pool = build_m3_test_pool();
+    let std_targets = vec![
+        mk_target("IncreasedLife", "T1 Life", AffixSlot::Prefix, 1, 75, None, &["3299347043"], None),
+        mk_target("FireResistance", "T1 Fire", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+    ];
+    let mut frac_desec_item = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Desecrated Prefix Modifier \"Beryl\" (Tier: 3) }\n+14 to maximum Mana (desecrated)\n{ Prefix Modifier \"Vigorous\" (Tier: 1) }\n+150 to maximum Life\n{ Suffix Modifier \"of the Inuit\" (Tier: 2) }\n+8% to Cold Resistance\n",
+        Some(&std_pool),
+    );
+    frac_desec_item.explicit_mods[0].is_fractured = true;
+    frac_desec_item.explicit_mods[0].is_desecrated = true;
+    let abs_fd = CraftAbstractState::project_from_concrete(&frac_desec_item, &std_targets);
+    assert!(abs_fd.has_desecrated(), "Fractured desecrated junk must keep has_desecrated() == true");
+    assert!(abs_fd.is_desec_fractured_junk(2));
+    assert_eq!(
+        abs_fd.prefix_count(&[AffixSlot::Prefix, AffixSlot::Suffix]),
+        2,
+        "Fractured desecrated junk must NOT double-count prefix slots!"
+    );
+    let std_model = BasePoolModel::build(&std_pool, &frac_desec_item, &std_targets, &weights);
+    assert!(
+        abstract_transitions(abs_fd, &CraftPlanAction::AnnulLight, &std_model, RulesConfig::default(), None).is_empty(),
+        "AnnulLight must be illegal on fractured desecrated junk"
+    );
+    assert!(
+        abstract_transitions(
+            abs_fd,
+            &CraftPlanAction::DesecrateBone {
+                bone_tier: AbyssalBoneTier::Preserved,
+                necro: None,
+                echoes: false,
+            },
+            &std_model,
+            RulesConfig::default(),
+            None
+        )
+        .is_empty(),
+        "2nd Abyssal Bone must be blocked when desecrated junk is fractured"
+    );
+    // Abstract FractureOrb on revealed desecrated junk must transition to `desec_frac_junk(k)`!
+    let rev_desec_4mod = CraftAbstractState {
+        rarity: 2,
+        target_mask: 0b01,
+        frac_slot: 0,
+        desec_state: CraftAbstractState::desec_rev_junk_p_low(2),
+        junk_p_low: 0,
+        junk_p_high: 0,
+        junk_s_low: 2,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+    let frac_tr = abstract_transitions(
+        rev_desec_4mod,
+        &CraftPlanAction::FractureOrb,
+        &std_model,
+        RulesConfig::default(),
+        None,
+    );
+    assert!(
+        frac_tr
+            .iter()
+            .any(|(ns, _)| ns.frac_slot == CraftAbstractState::frac_junk_p(2)
+                && ns.is_desec_fractured_junk(2)),
+        "Fracturing revealed desecrated junk must preserve desec_frac_junk(k)"
+    );
+
+    // 3. R04-05: High-junk Whittling math — `hi_p_cnt as f64`, conditioned P-vs-S split, & `lowest_len == 0` PMF compare!
+    let whittle_targets = vec![
+        mk_target("TargetSuffixGroup", "T1 Fire", AffixSlot::Suffix, 1, 75, None, &["1005"], None),
+        mk_target("JunkPrefixA", "Low-ish Target", AffixSlot::Prefix, 1, 50, None, &["1002"], None),
+    ];
+    let w_model = BasePoolModel::build(&pool, &ring, &whittle_targets, &weights);
+    // State with T1 Fire (iLv 75, non-fractured), NO low junk, 1 high Prefix junk (can be iLv 60 < 75 or 80) vs 1 high Suffix junk (ONLY iLv 82 > 75!)
+    let st_1p_1s = CraftAbstractState {
+        rarity: 2,
+        target_mask: 0b01, // TargetSuffixGroup (iLv 75)
+        frac_slot: 0,
+        desec_state: 0,
+        junk_p_low: 0,
+        junk_p_high: 1,
+        junk_s_low: 0,
+        junk_s_high: 1,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+    let st_2p_1s = CraftAbstractState {
+        junk_p_high: 2,
+        ..st_1p_1s
+    };
+    let tr_1p = abstract_transitions(st_1p_1s, &CraftPlanAction::WhittleChaos, &w_model, RulesConfig::default(), None);
+    let tr_2p = abstract_transitions(st_2p_1s, &CraftPlanAction::WhittleChaos, &w_model, RulesConfig::default(), None);
+    let p_keep_tgt_1p: f64 = tr_1p.iter().filter(|(s, _)| (s.target_mask & 1) != 0).map(|(_, p)| *p).sum();
+    let p_keep_tgt_2p: f64 = tr_2p.iter().filter(|(s, _)| (s.target_mask & 1) != 0).map(|(_, p)| *p).sum();
+    assert!(
+        p_keep_tgt_2p > p_keep_tgt_1p + 0.05,
+        "2 high Prefix junk mods must protect target strictly more than 1 (p2={p_keep_tgt_2p:.4} vs p1={p_keep_tgt_1p:.4})"
+    );
+    // Conditioned on junk beating target (iLv 75): Suffix high junk is iLv 82 (> 75!), so ONLY Prefix can beat target!
+    // Hence Suffix count must NEVER drop when target is kept (before Chaos re-add)!
+    // And when target IS fractured (`lowest_len == 0`), Prefix (iLv 60/75/80) beats Suffix (iLv 82) with prob > 0.5!
+    let st_frac_tgt = CraftAbstractState {
+        frac_slot: 1,
+        ..st_1p_1s
+    };
+    let tr_no_tgt = abstract_transitions(
+        st_frac_tgt,
+        &CraftPlanAction::WhittleChaos,
+        &w_model,
+        RulesConfig::default(),
+        None,
+    );
+    // Removing Prefix (100% of removals since all Prefix high mods <= 80 < 82 Suffix!) frees Prefix,
+    // leaving Suffix = 2 (Target + JunkS), so `junk_s_high` stays >= 1 on ALL transitions!
+    let p_lost_s: f64 = tr_no_tgt
+        .iter()
+        .filter(|(s, _)| s.junk_s_high == 0)
+        .map(|(_, p)| *p)
+        .sum();
+    assert!(
+        p_lost_s < 1e-6,
+        "When lowest_len == 0 and all Prefix high mods (<=80) are below Suffix high mod (82), Whittle must remove Prefix, got p_lost_s={p_lost_s}"
+    );
+}
+
+#[test]
+fn r04_06_r04_07_flask_charm_solver_and_owned_magic_corrupted_essences() {
+    // 1. R04-06: Flask & Charm solver queries ModPoolKind::Flask / Charm and restricts actions to Magic+Annul+Restart!
+    let mut export = CraftPoolExport {
+        pob_version: "r04-flask-test".into(),
+        ..Default::default()
+    };
+    export.bases.push(CraftBase {
+        id: "LifeFlask1".into(),
+        name: "Ultimate Life Flask".into(),
+        item_type: "Flask".into(),
+        tags: vec!["flask".into(), "life_flask".into(), "default".into()],
+        max_prefixes: 1,
+        max_suffixes: 1,
+        ..Default::default()
+    });
+    export.bases.push(CraftBase {
+        id: "Charm1".into(),
+        name: "Thawing Charm".into(),
+        item_type: "Charm".into(),
+        tags: vec!["charm".into(), "default".into()],
+        max_prefixes: 1,
+        max_suffixes: 1,
+        ..Default::default()
+    });
+    export.mods.push(mk_mod(
+        "FlaskLifeRecovery1",
+        ModPoolKind::Flask,
+        "Prefix",
+        "Saturated",
+        "FlaskIncreasedRecoveryAmount",
+        60,
+        &["60% increased Amount Recovered"],
+        &["life_flask", "default"],
+        &[1, 0],
+        &[],
+        &[5001],
+    ));
+    export.mods.push(mk_mod(
+        "FlaskCharges1",
+        ModPoolKind::Flask,
+        "Prefix",
+        "Ample",
+        "FlaskExtraCharges",
+        40,
+        &["+20 to Maximum Charges"],
+        &["flask", "default"],
+        &[1, 0],
+        &[],
+        &[5002],
+    ));
+    export.mods.push(mk_mod(
+        "FlaskInstant1",
+        ModPoolKind::Flask,
+        "Suffix",
+        "of the Hare",
+        "FlaskRecoverySpeed",
+        50,
+        &["30% increased Recovery rate"],
+        &["flask", "default"],
+        &[1, 0],
+        &[],
+        &[5003],
+    ));
+    export.mods.push(mk_mod(
+        "CharmDuration1",
+        ModPoolKind::Charm,
+        "Prefix",
+        "Enduring",
+        "CharmIncreasedDuration",
+        50,
+        &["30% increased Duration"],
+        &["charm", "default"],
+        &[1, 0],
+        &[],
+        &[6001],
+    ));
+    export.mods.push(mk_mod(
+        "CharmCharges1",
+        ModPoolKind::Charm,
+        "Suffix",
+        "of Plenty",
+        "CharmChargesGained",
+        50,
+        &["25% increased Charges gained"],
+        &["charm", "default"],
+        &[1, 0],
+        &[],
+        &[6002],
+    ));
+    let fc_pool = CraftPool::from_export(export);
+    let eco = build_m3_test_economy();
+    let weights = WeightTable::builtin_clean_room();
+    let wallet = WalletState::default();
+
+    let flask = CraftItemState::parse(
+        "Item Class: Life Flasks\nRarity: Normal\nUltimate Life Flask\n--------\nItem Level: 82\n",
+        Some(&fc_pool),
+    );
+    let flask_tags: HashSet<&str> = ["flask", "life_flask", "default"].into_iter().collect();
+    let flask_target = CraftTargetSpec::from_pool_group(
+        &fc_pool,
+        &flask_tags,
+        82,
+        "FlaskIncreasedRecoveryAmount",
+        "T1 Recovery",
+        AffixSlot::Prefix,
+        1,
+    );
+    assert_eq!(flask_target.min_ilvl, 60);
+    let flask_pol = solve_min_ev(
+        &fc_pool,
+        &flask,
+        &[flask_target],
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
+    assert!(flask_pol.feasible, "Flask solver must be feasible using ModPoolKind::Flask");
+    for act in &flask_pol.graph.action_catalog {
+        assert!(
+            matches!(
+                act,
+                CraftPlanAction::Transmute
+                    | CraftPlanAction::GreaterTransmute
+                    | CraftPlanAction::PerfectTransmute
+                    | CraftPlanAction::Augment
+                    | CraftPlanAction::GreaterAugment
+                    | CraftPlanAction::PerfectAugment
+                    | CraftPlanAction::Annul
+                    | CraftPlanAction::AnnulSinistral
+                    | CraftPlanAction::AnnulDextral
+                    | CraftPlanAction::RestartFreshBase
+            ),
+            "Illegal Rare/Essence/Bone action leaked into Flask catalog: {act:?}"
+        );
+    }
+
+    let charm = CraftItemState::parse(
+        "Item Class: Charms\nRarity: Normal\nThawing Charm\n--------\nItem Level: 82\n",
+        Some(&fc_pool),
+    );
+    let charm_tags: HashSet<&str> = ["charm", "default"].into_iter().collect();
+    let charm_target = CraftTargetSpec::from_pool_group(
+        &fc_pool,
+        &charm_tags,
+        82,
+        "CharmIncreasedDuration",
+        "T1 Charm Duration",
+        AffixSlot::Prefix,
+        1,
+    );
+    assert_eq!(charm_target.min_ilvl, 50);
+    let charm_pol = solve_min_ev(
+        &fc_pool,
+        &charm,
+        &[charm_target],
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
+    assert!(charm_pol.feasible, "Charm solver must be feasible using ModPoolKind::Charm");
+
+    // 2. R04-07: Retain ALL qualifying Magic essences (so owned Greater isn't shadowed by Lesser in SSF!)
+    //    AND retain Corrupted (`tier.is_rare_only()`) essences!
+    let mut ess_export = CraftPoolExport {
+        pob_version: "r04-ess-test".into(),
+        ..Default::default()
+    };
+    ess_export.bases.push(CraftBase {
+        id: "FourRing3".into(),
+        name: "Ruby Ring".into(),
+        item_type: "Ring".into(),
+        tags: vec!["ring".into(), "default".into()],
+        max_prefixes: 3,
+        max_suffixes: 3,
+        ..Default::default()
+    });
+    ess_export.mods.push(mk_mod(
+        "IncreasedLife5",
+        ModPoolKind::Item,
+        "Prefix",
+        "Sanguine",
+        "IncreasedLife",
+        36,
+        &["+(60-79) to maximum Life"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[3299347043],
+    ));
+    ess_export.mods.push(mk_mod(
+        "IncreasedLife7",
+        ModPoolKind::Item,
+        "Prefix",
+        "Rotund",
+        "IncreasedLife",
+        54,
+        &["+(100-119) to maximum Life"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[3299347043],
+    ));
+    ess_export.mods.push(mk_mod(
+        "CorruptedEssenceHorrorLife",
+        ModPoolKind::Item,
+        "Prefix",
+        "of Horror",
+        "IncreasedLife",
+        75,
+        &["+(150-160) to maximum Life"],
+        &["default"],
+        &[0],
+        &[],
+        &[3299347043],
+    ));
+    ess_export.mods.push(mk_mod(
+        "FireResist8",
+        ModPoolKind::Item,
+        "Suffix",
+        "of Tzteosh",
+        "FireResistance",
+        80,
+        &["+(41-45)% to Fire Resistance"],
+        &["ring", "default"],
+        &[1, 0],
+        &[],
+        &[3372524247],
+    ));
+    ess_export.essences = vec![
+        CraftEssence {
+            id: "Metadata/Items/Currency/CurrencyLesserEssenceLife".into(),
+            name: "Lesser Essence of the Body".into(),
+            tier: "Lesser".into(),
+            tier_level: 36,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Ring".into(), "IncreasedLife5".into())]),
+        },
+        CraftEssence {
+            id: "Metadata/Items/Currency/CurrencyGreaterEssenceLife".into(),
+            name: "Greater Essence of the Body".into(),
+            tier: "Greater".into(),
+            tier_level: 60,
+            essence_type: "Life".into(),
+            mods: HashMap::from([("Ring".into(), "IncreasedLife7".into())]),
+        },
+        CraftEssence {
+            id: "Metadata/Items/Currency/CurrencyEssenceHorror".into(),
+            name: "Essence of Horror".into(),
+            tier: "Corrupted".into(),
+            tier_level: 80,
+            essence_type: "Horror".into(),
+            mods: HashMap::from([("Ring".into(), "CorruptedEssenceHorrorLife".into())]),
+        },
+    ];
+    let ess_pool = CraftPool::from_export(ess_export);
+    let magic_ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Magic\nRuby Ring of Tzteosh\n--------\nItem Level: 82\n--------\n{ Suffix Modifier \"of Tzteosh\" (Tier: 1) }\n+44% to Fire Resistance\n",
+        Some(&ess_pool),
+    );
+    let ess_targets = vec![
+        mk_target("IncreasedLife", "Life 36+", AffixSlot::Prefix, 0, 36, None, &["3299347043"], None),
+        mk_target("FireResistance", "T1 Fire", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+    ];
+    let ess_model = BasePoolModel::build(&ess_pool, &magic_ring, &ess_targets, &weights);
+    assert_eq!(
+        ess_model.essences.len(),
+        3,
+        "Must retain Lesser + Greater Magic essences AND Corrupted Rare essence!"
+    );
+
+    // SSF player owning ONLY Greater Essence of the Body (0 Lesser!) must succeed in 1 step!
+    let mut ssf_w = WalletState::new("SSF");
+    ssf_w.mode = BudgetMode::SsfOwnedOnly;
+    ssf_w.add_to_stack("Greater Essence of the Body", 2);
+    let ssf_pol = solve_ssf_lagrangian(
+        &ess_pool,
+        &magic_ring,
+        &ess_targets,
+        &weights,
+        &ssf_w,
+        Some(&eco),
+        &CraftSolverConfig {
+            base_stock_ssf: 0,
+            ..CraftSolverConfig::default()
+        },
+    );
+    assert!(
+        ssf_pol.feasible,
+        "SSF owning Greater Essence (without Lesser) must succeed!"
+    );
+
+    // Rare ring with Corrupted Essence of Horror (`tier.is_rare_only()`) must be legal & feasible!
+    let rare_ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Rare\nHorror Ring\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Suffix Modifier \"of Tzteosh\" (Tier: 1) }\n+44% to Fire Resistance\n",
+        Some(&ess_pool),
+    );
+    let horror_targets = vec![mk_target(
+        "IncreasedLife",
+        "Horror Life",
+        AffixSlot::Prefix,
+        1,
+        75,
+        Some("CorruptedEssenceHorrorLife"),
+        &["3299347043"],
+        None,
+    )];
+    let mut ssf_horror = WalletState::new("SSF");
+    ssf_horror.mode = BudgetMode::SsfOwnedOnly;
+    ssf_horror.add_to_stack("Essence of Horror", 2);
+    let horror_pol = solve_ssf_lagrangian(
+        &ess_pool,
+        &rare_ring,
+        &horror_targets,
+        &weights,
+        &ssf_horror,
+        Some(&eco),
+        &CraftSolverConfig {
+            base_stock_ssf: 0,
+            ..CraftSolverConfig::default()
+        },
+    );
+    assert!(
+        horror_pol.feasible,
+        "Corrupted Rare-only Essence of Horror must be retained and usable!"
+    );
+}
+
+#[test]
+fn r04_08_r04_09_r04_11_to_r04_18_and_perf_gate_regressions() {
+    let pool = build_m3_test_pool();
+    let eco = build_m3_test_economy();
+    let weights = WeightTable::builtin_clean_room();
+    let wallet = WalletState::default();
+
+    // 1. P03-02 perf gate: MinExpectedCost skips Budget Survival DP (`budget_start_curve.is_empty()`),
+    //    while MaxBudgetSurvival computes it!
+    let normal_ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
+        Some(&pool),
+    );
+    let targets = vec![
+        mk_target("IncreasedLife", "T2+ Life", AffixSlot::Prefix, 2, 54, Some("IncreasedLife7"), &["3299347043"], None),
+        mk_target("FireResistance", "T1 Fire", AffixSlot::Suffix, 1, 80, None, &["3372524247"], None),
+    ];
+    let min_ev_pol = solve_min_ev(
+        &pool,
+        &normal_ring,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
+    assert!(min_ev_pol.budget_start_curve.is_empty());
+    assert!(min_ev_pol.budget_dp_policy.is_empty());
+
+    // 2. R04-14: extract_plan_report does NOT mark stochastic Transmute as 100% hit!
+    let min_ev_rep = extract_plan_report(&min_ev_pol, &pool, &wallet, Some(&eco), None);
+    assert!(!min_ev_rep.steps.is_empty());
+    if matches!(
+        min_ev_rep.steps[0].action,
+        CraftPlanAction::Transmute
+            | CraftPlanAction::GreaterTransmute
+            | CraftPlanAction::PerfectTransmute
+    ) {
+        assert!(
+            min_ev_rep.steps[0].hit_prob < 0.99,
+            "Stochastic Transmute must not falsely report 100% hit prob, got {}",
+            min_ev_rep.steps[0].hit_prob
+        );
+    }
+
+    // 3. R04-09: infer_used_currency resolves Essence display name (never raw `Metadata/Items/Currency/...`)!
+    let magic_ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Magic\nBeryl Ruby Ring of Tzteosh\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Beryl\" (Tier: 3) }\n+14 to maximum Mana\n{ Suffix Modifier \"of Tzteosh\" (Tier: 1) }\n+44% to Fire Resistance\n",
+        Some(&pool),
+    );
+    let after_ess_ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Rare\nLife Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Rotund\" (Tier: 2) }\n+110 to maximum Life\n{ Prefix Modifier \"Beryl\" (Tier: 3) }\n+14 to maximum Mana\n{ Suffix Modifier \"of Tzteosh\" (Tier: 1) }\n+44% to Fire Resistance\n",
+        Some(&pool),
+    );
+    let (ess_plan, _) = solve_and_verify_plan(
+        &pool,
+        &magic_ring,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+        0,
+        1,
+    );
+    let ess_diff = diff_craft_progress(&magic_ring, &after_ess_ring, &ess_plan, &targets);
+    assert_eq!(
+        ess_diff.suggested_deduct_currency,
+        Some(("Greater Essence of the Body".to_string(), 1)),
+        "Essence deduction must return display name, not raw Metadata ID!"
+    );
+
+    // 4. R04-17: MaxBudgetSurvival with 0 Ex OpportunityCost budget is INFEASIBLE,
+    //    and extract_plan_report NEVER emits CraftWins when `!policy.feasible`!
+    let zero_w = WalletState {
+        valuation: WalletValuationMode::OpportunityCost,
+        budget_ex: Some(0.0),
+        ..WalletState::default()
+    };
+    let buy_cfg = CraftSolverConfig {
+        buy_now_market_ex: Some(500.0),
+        ..CraftSolverConfig::default()
+    };
+    let zero_pol = solve_budget_survival(
+        &pool,
+        &normal_ring,
+        &targets,
+        &weights,
+        &zero_w,
+        Some(&eco),
+        &buy_cfg,
+    );
+    assert!(!zero_pol.feasible, "0-Ex budget with 0% survival must be infeasible");
+    let zero_rep = extract_plan_report(&zero_pol, &pool, &zero_w, Some(&eco), None);
+    assert!(
+        !matches!(zero_rep.craft_vs_buy_verdict, CraftVsBuyVerdict::CraftWins { .. }),
+        "Infeasible policy must NEVER emit CraftWins, got {:?}",
+        zero_rep.craft_vs_buy_verdict
+    );
+
+    // 5. R04-08: SSF Lagrangian values across ALL 0..n states are on market-Exalt scale!
+    let mut ssf_w = WalletState::new("SSF");
+    ssf_w.mode = BudgetMode::SsfOwnedOnly;
+    ssf_w.add_to_stack("Orb of Transmutation", 20);
+    ssf_w.add_to_stack("Orb of Augmentation", 20);
+    ssf_w.add_to_stack("Greater Essence of the Body", 1); // scarce -> huge shadow price!
+    ssf_w.add_to_stack("Regal Orb", 10);
+    ssf_w.add_to_stack("Exalted Orb", 30);
+    let ssf_pol = solve_ssf_lagrangian(
+        &pool,
+        &magic_ring,
+        &targets,
+        &weights,
+        &ssf_w,
+        Some(&eco),
+        &CraftSolverConfig::default(),
+    );
+    assert!(ssf_pol.feasible);
+    // Start state is 1 Greater Essence (8 Ex market cost) away from goal -> every non-goal state
+    // using Greater Essence directly must have market-scale value ~8 Ex, NOT shadow-price ~20+ Ex!
+    assert!(
+        (ssf_pol.min_ev_values[0] - 8.0).abs() < 0.5,
+        "SSF state 0 should be ~8 Ex market cost, got {}",
+        ssf_pol.min_ev_values[0]
+    );
+    for (s, &val) in ssf_pol.min_ev_values.iter().enumerate() {
+        if !ssf_pol.graph.is_goal[s] && ssf_pol.min_ev_policy[s] != u8::MAX && val.is_finite() {
+            let aid = ssf_pol.min_ev_policy[s] as usize;
+            if matches!(ssf_pol.graph.action_catalog[aid], CraftPlanAction::EssenceMagic { .. }) {
+                let st = ssf_pol.graph.states[s];
+                if (st.target_mask | 1) == 0b11 {
+                    assert!(
+                        (val - 8.0).abs() < 0.5,
+                        "Non-zero SSF state {s} must also be on market-Exalt scale (~8 Ex), got {val}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. R04-11 & R04-12: Fractured junk in unblock denominator + `1 / prev_wrong_capable_junk` elem_lock clear!
+    let wand = CraftItemState::parse(
+        "Item Class: Wands\nRarity: Normal\nAttuned Wand\n--------\nItem Level: 82\n",
+        Some(&pool),
+    );
+    let wand_targets = vec![
+        mk_target("GlobalIncreaseFireSpellSkillGemLevelWeapon", "+4 Fire", AffixSlot::Prefix, 1, 75, None, &["2442523699"], None),
+        mk_target("Intelligence", "T1 Int", AffixSlot::Suffix, 1, 60, None, &["328541901"], None),
+    ];
+    let wand_model = BasePoolModel::build(&pool, &wand, &wand_targets, &weights);
+    // 2 Prefix junk mods (one of which is Cold Spell setting elem_lock = 2) -> Annul clears elem_lock with 50%!
+    let locked_wand_st = CraftAbstractState {
+        rarity: 2,
+        target_mask: 0,
+        frac_slot: 0,
+        desec_state: 0,
+        junk_p_low: 2,
+        junk_p_high: 0,
+        junk_s_low: 0,
+        junk_s_high: 0,
+        elem_lock: 2,
+        blocked_target_mask: 0,
+    };
+    let annul_tr = abstract_transitions(
+        locked_wand_st,
+        &CraftPlanAction::Annul,
+        &wand_model,
+        RulesConfig::default(),
+        None,
+    );
+    let p_cleared: f64 = annul_tr.iter().filter(|(s, _)| s.elem_lock == 0).map(|(_, p)| *p).sum();
+    assert!(
+        (p_cleared - 0.5).abs() < 1e-6,
+        "Annul on 2 Prefix junk with elem_lock=2 must clear elem_lock with p=1/2, got {p_cleared}"
+    );
+    // Fractured junk Prefix + 1 regular junk_p_low + blocked target 0 -> Annul unblock prob <= 0.5 (not 1.0!)
+    let ring_model = BasePoolModel::build(&pool, &normal_ring, &targets, &weights);
+    let frac_blocked_st = CraftAbstractState {
+        rarity: 2,
+        target_mask: 0,
+        frac_slot: CraftAbstractState::frac_junk_p(2),
+        desec_state: 0,
+        junk_p_low: 1,
+        junk_p_high: 0,
+        junk_s_low: 0,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0b01,
+    };
+    let frac_annul_tr = abstract_transitions(
+        frac_blocked_st,
+        &CraftPlanAction::Annul,
+        &ring_model,
+        RulesConfig::default(),
+        None,
+    );
+    let p_unblocked: f64 = frac_annul_tr
+        .iter()
+        .filter(|(s, _)| (s.blocked_target_mask & 1) == 0)
+        .map(|(_, p)| *p)
+        .sum();
+    assert!(
+        p_unblocked <= 0.5 + 1e-6,
+        "Unblock denominator must include fractured junk (p_unblocked <= 0.5), got {p_unblocked}"
+    );
+
+    // 7. R04-15: Mid-priced base (80 Ex) with fractured junk Prefix + 1 Suffix target should NOT force Restart!
+    let frac_junk_ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Rare\nFrac Ring\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Beryl\" (Tier: 3) }\n+14 to maximum Mana (fractured)\n",
+        Some(&pool),
+    );
+    let one_suffix = vec![mk_target(
+        "FireResistance",
+        "T1 Fire",
+        AffixSlot::Suffix,
+        1,
+        80,
+        None,
+        &["3372524247"],
+        None,
+    )];
+    let mid_cfg = CraftSolverConfig {
+        base_cost_ex: 80.0,
+        ..CraftSolverConfig::default()
+    };
+    let mid_pol = solve_min_ev(
+        &pool,
+        &frac_junk_ring,
+        &one_suffix,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &mid_cfg,
+    );
+    assert!(mid_pol.feasible);
+    let frac_abs_st = CraftAbstractState::project_from_concrete(&frac_junk_ring, &one_suffix);
+    assert_ne!(
+        mid_pol.select_action(&frac_abs_st, true, None),
+        Some(&CraftPlanAction::RestartFreshBase),
+        "Mid-priced (80 Ex) fractured-junk ring for 1 Suffix target must continue crafting instead of forcing Restart!"
+    );
+    // Also check an abstract fractured-junk state with 2 mods is NOT forced to OVERFLOW_SENTINEL / Restart!
+    let mid_abs_frac = CraftAbstractState {
+        rarity: 2,
+        target_mask: 0,
+        frac_slot: CraftAbstractState::frac_junk_p(1),
+        desec_state: 0,
+        junk_p_low: 0,
+        junk_p_high: 0,
+        junk_s_low: 1,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+    assert_ne!(
+        mid_pol.select_action(&mid_abs_frac, false, None),
+        Some(&CraftPlanAction::RestartFreshBase),
+        "Abstract fractured-junk state on 80 Ex base must not be forced to RestartFreshBase"
+    );
+
+    // 8. R04-18: `spec.essence_mod_id` honored in `build_side_roll_stats`!
+    let ess_override_targets = vec![mk_target(
+        "IncreasedLife",
+        "Essence Life",
+        AffixSlot::Prefix,
+        1,
+        75,
+        Some("IncreasedLife7"), // iLv 54 < 75, explicitly accepted via essence_mod_id!
+        &["3299347043"],
+        None,
+    )];
+    let plain_targets = vec![mk_target(
+        "IncreasedLife",
+        "T1 Life",
+        AffixSlot::Prefix,
+        1,
+        75,
+        None,
+        &["3299347043"],
+        None,
+    )];
+    let m_ess_ov = BasePoolModel::build(&pool, &normal_ring, &ess_override_targets, &weights);
+    let m_plain = BasePoolModel::build(&pool, &normal_ring, &plain_targets, &weights);
+    let st_ov = m_ess_ov.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0).unwrap();
+    let st_pl = m_plain.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, 0).unwrap();
+    assert!(
+        st_ov.target_hit_w[0] > st_pl.target_hit_w[0],
+        "spec.essence_mod_id must count IncreasedLife7 as a hit in SideRollStats ({} vs {})",
+        st_ov.target_hit_w[0],
+        st_pl.target_hit_w[0]
+    );
+}
+
+#[test]
+fn reeval04_01_parallel_state_cuts_round_up_and_thread0_owns_state0() {
+    // 1. Direct unit verification of `compute_parallel_state_cuts` on extreme front-loaded work:
+    //    State 0 carries 50,000 actions while states 1..2100 carry 1 action each, so `cur_a` stops
+    //    at `active_states[1] = 1` (< 16). Rounding DOWN produced `state_cuts[1] == 0`; rounding
+    //    UP guarantees `state_cuts[1] >= 16.min(n) >= 1` while preserving 64-byte alignment!
+    let n = 2_100usize;
+    let active_states: Vec<usize> = (0..n).collect();
+    let mut paid_off = vec![0u32; n + 1];
+    let sub_off = vec![0u32; n + 1];
+    paid_off[1] = 50_000;
+    for s in 1..n {
+        paid_off[s + 1] = paid_off[s] + 1;
+    }
+
+    for num_threads in [2usize, 4] {
+        let cuts = super::dp::compute_parallel_state_cuts(
+            n,
+            &active_states,
+            &paid_off,
+            &sub_off,
+            num_threads,
+        );
+        assert_eq!(cuts.len(), num_threads + 1);
+        assert_eq!(cuts[0], 0);
+        assert_eq!(cuts[num_threads], n);
+        assert!(
+            cuts[1] >= 16.min(n) && cuts[1] >= 1,
+            "state_cuts[1] must be >= 16.min(n) >= 1 on front-loaded work (t={num_threads}), got {cuts:?}"
+        );
+        assert_eq!(cuts[1], 16);
+        for w in cuts.windows(2) {
+            assert!(w[0] <= w[1], "state_cuts must be monotonic: {cuts:?}");
+        }
+        for &c in &cuts[1..num_threads] {
+            assert!(
+                c == n || c % 16 == 0,
+                "Internal cut {c} must preserve 16-state (64-byte) alignment: {cuts:?}"
+            );
+        }
+    }
+
+    // Small `n < 16` front-loaded edge case: `state_cuts[1] == n >= 1`.
+    let small_n = 5usize;
+    let small_active: Vec<usize> = (0..small_n).collect();
+    let small_paid = vec![0, 500, 501, 502, 503, 504];
+    let small_sub = vec![0; small_n + 1];
+    let small_cuts =
+        super::dp::compute_parallel_state_cuts(small_n, &small_active, &small_paid, &small_sub, 2);
+    assert!(
+        small_cuts[1] >= 1 && small_cuts[1] == small_n,
+        "Small-n front-loaded state_cuts[1] must clamp to n >= 1, got {small_cuts:?}"
+    );
+
+    // 2. End-to-end parallel Budget Survival DP with front-loaded actions at state 0 + step-0 free
+    //    action (`has_step0_free = true`, `need_policy = true`, >= 2048 active states, >= 16 buckets).
+    //    Before the fix, `state_cuts[1] == 0` made thread 0's `my_pol` empty and panicked on `my_pol[b]`.
+    let mk_st = |r: u8, tm: u8| CraftAbstractState {
+        rarity: r,
+        target_mask: tm,
+        frac_slot: 0,
+        desec_state: 0,
+        junk_p_low: 0,
+        junk_p_high: 0,
+        junk_s_low: 0,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+    let n_par = 2_100usize; // 0..2099 active, 2099 = goal
+    let goal = (n_par - 1) as u16;
+    let mut states = vec![mk_st(2, 0); n_par];
+    states[0] = mk_st(1, 0);
+    states[goal as usize] = mk_st(2, 1);
+    let mut is_goal = vec![false; n_par];
+    is_goal[goal as usize] = true;
+
+    // Give state 0 5,000 paid actions (`aid = 1`) plus 1 free step-0 action (`aid = 0`) fanning
+    // out uniformly across `1..goal` so all 2,099 non-goal states have `dist_b == 0` and remain
+    // active in the parallel solver. Since state 0 holds >50% of total work, `cur_a` stops at
+    // `active_states[1] == 1` (< 16), which rounded DOWN to `state_cuts[1] == 0` before the fix!
+    let action_catalog = vec![
+        CraftPlanAction::Transmute, // aid 0: free at step 0 -> uniform fanout 1..goal
+        CraftPlanAction::Exalt,     // aid 1: paid 1 Ex -> goal
+    ];
+
+    let mut state_action_offset = Vec::with_capacity(n_par + 1);
+    let mut sa_action_id = Vec::new();
+    let mut sa_edge_offset = Vec::new();
+    let mut edge_to = Vec::new();
+    let mut edge_prob = Vec::new();
+
+    let fan_cnt = (n_par - 2) as f32;
+    for s in 0..n_par {
+        state_action_offset.push(sa_action_id.len() as u32);
+        if s == goal as usize {
+            continue;
+        }
+        if s == 0 {
+            sa_edge_offset.push(edge_to.len() as u32);
+            sa_action_id.push(0u8);
+            for target_s in 1..(n_par - 1) {
+                edge_to.push(target_s as u16);
+                edge_prob.push(1.0 / fan_cnt);
+            }
+            for _ in 0..5_000 {
+                sa_edge_offset.push(edge_to.len() as u32);
+                sa_action_id.push(1u8);
+                edge_to.push(goal);
+                edge_prob.push(1.0f32);
+            }
+        } else {
+            sa_edge_offset.push(edge_to.len() as u32);
+            sa_action_id.push(1u8);
+            edge_to.push(goal);
+            edge_prob.push(1.0f32);
+        }
+    }
+    state_action_offset.push(sa_action_id.len() as u32);
+    sa_edge_offset.push(edge_to.len() as u32);
+
+    let par_graph = MdpGraph {
+        states,
+        state_to_id: FastStateMap::empty(),
+        is_goal,
+        action_catalog,
+        state_action_offset,
+        sa_action_id,
+        sa_edge_offset,
+        edge_to,
+        edge_prob,
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let costs = vec![1.0f64, 1.0];
+    let step0_costs = vec![0.0f64, 1.0]; // free step-0 action -> `has_step0_free == true`!
+    let (curve, pol, _delta, nb) = solve_budget_survival_graph(
+        &par_graph,
+        &costs,
+        Some(&step0_costs),
+        20.0,
+        20,
+        true,
+    );
+    assert_eq!(nb, 20);
+    for b in 1..=nb {
+        assert!(
+            (curve[b] - 1.0).abs() < 1e-4,
+            "Parallel front-loaded DP must reach survival 1.0 at b={b}, got {}",
+            curve[b]
+        );
+        assert_ne!(
+            pol[b],
+            u8::MAX,
+            "Thread 0 must write valid policy for state 0 at b={b}"
+        );
+    }
+}
+
+#[test]
+fn reeval04_02_pass1b_subdelta_converges_through_desecrate_unveil_same_bucket() {
+    // Deterministic chain:
+    //   State 0 --(120 Ex sub-delta)--> State 1 (unrevealed desecrated)
+    //           --(  0 Ex Unveil   )--> State 2 (revealed)
+    //           --(  1 Ex sub-delta)--> State 3 (Goal)
+    // with `delta = 200 Ex` (budget = 30,000 Ex / 150 buckets = 200 Ex/bucket).
+    //
+    // Under Pass 1b fractional interpolation `P(s, b) = (1 - f) * P(s', b) + f * P(s', b - 1)`:
+    //   - `dp[1][3] = 1.0`, `dp[1][2] = (1 - 1/200)*1 + (1/200)*1 = 1.0`
+    //   - `dp[1][1] = dp[1][2] = 1.0` (0-cost Unveil inside Pass 1b!)
+    //   - `dp[1][0] = (1 - 120/200)*dp[1][1] + (120/200)*dp[0][1] = 0.4 * 1.0 + 0.6 * 0.0 = 0.4`
+    //   - `dp[2][0] = 0.4 * 1.0 + 0.6 * 1.0 = 1.0`
+    // Before the fix, omitting `unrev_states` from the Pass 1b sweep loop left `dp[1][1] == 0.0`
+    // during Pass 1b, causing `dp[1][0] == 0.0` (zero survival at `b = 1`!) and a 1-bucket lag
+    // relative to the identical cost chain without an intervening 0-Ex Unveil!
+    let mk_st = |desec_state: u8, tm: u8| CraftAbstractState {
+        rarity: 2,
+        target_mask: tm,
+        frac_slot: 0,
+        desec_state,
+        junk_p_low: 0,
+        junk_p_high: 0,
+        junk_s_low: 0,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+
+    // 1. Single-threaded: 1-unveil chain vs exact no-unveil reference (`120 Ex -> 1 Ex -> Goal`).
+    let unveil_graph = MdpGraph {
+        states: vec![
+            mk_st(0, 0), // 0: start
+            mk_st(1, 0), // 1: unrevealed desecrated (`has_unrevealed_desecrated() == true`)
+            mk_st(3, 0), // 2: revealed desecrated (`has_unrevealed_desecrated() == false`)
+            mk_st(3, 1), // 3: goal
+        ],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, false, false, true],
+        action_catalog: vec![
+            CraftPlanAction::DesecrateBone {
+                bone_tier: AbyssalBoneTier::Preserved,
+                necro: None,
+                echoes: false,
+            },
+            CraftPlanAction::DesecrateUnveil {
+                bone_tier: AbyssalBoneTier::Preserved,
+                echoes: false,
+            },
+            CraftPlanAction::Exalt,
+        ],
+        state_action_offset: vec![0, 1, 2, 3, 3],
+        sa_action_id: vec![0, 1, 2],
+        sa_edge_offset: vec![0, 1, 2, 3],
+        edge_to: vec![1, 2, 3],
+        edge_prob: vec![1.0, 1.0, 1.0],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let no_unveil_ref = MdpGraph {
+        states: vec![mk_st(0, 0), mk_st(3, 0), mk_st(3, 1)],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, false, true],
+        action_catalog: vec![
+            CraftPlanAction::DesecrateBone {
+                bone_tier: AbyssalBoneTier::Preserved,
+                necro: None,
+                echoes: false,
+            },
+            CraftPlanAction::Exalt,
+        ],
+        state_action_offset: vec![0, 1, 2, 2],
+        sa_action_id: vec![0, 1],
+        sa_edge_offset: vec![0, 1, 2],
+        edge_to: vec![1, 2],
+        edge_prob: vec![1.0, 1.0],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+
+    let (curve, pol, delta, nb) = solve_budget_survival_graph(
+        &unveil_graph,
+        &[120.0, 0.0, 1.0],
+        None,
+        30_000.0,
+        150,
+        true,
+    );
+    let (ref_curve, _ref_pol, ref_delta, ref_nb) = solve_budget_survival_graph(
+        &no_unveil_ref,
+        &[120.0, 1.0],
+        None,
+        30_000.0,
+        150,
+        true,
+    );
+    assert!((delta - 200.0).abs() < 1e-9 && (ref_delta - 200.0).abs() < 1e-9);
+    assert_eq!(nb, 150);
+    assert_eq!(ref_nb, 150);
+    assert!(
+        (curve[1] - 0.4).abs() < 1e-5,
+        "120 Ex -> 0 Ex Unveil -> 1 Ex -> Goal at delta=200 must yield exact fractional dp[1][0]=0.4 (not 0.0!), got {}",
+        curve[1]
+    );
+    assert!(
+        (curve[2] - 1.0).abs() < 1e-5,
+        "dp[2][0] must reach 1.0, got {}",
+        curve[2]
+    );
+    assert_eq!(pol[1], 0, "State 0 must select action 0 at b=1");
+    for b in 0..=nb {
+        assert!(
+            (curve[b] - ref_curve[b]).abs() < 1e-5,
+            "0-Ex Unveil must match no-unveil curve at bucket {b}: got {} vs ref {}",
+            curve[b],
+            ref_curve[b]
+        );
+    }
+
+    // 2. Multi-step 2-unveil chain: `120 Ex -> 0 Ex Unveil -> 1 Ex -> 0 Ex Unveil -> 1 Ex -> Goal`
+    //    must converge within the SAME bucket `b = 1` with zero lag vs `120 Ex -> 1 Ex -> 1 Ex -> Goal`.
+    let chain2_graph = MdpGraph {
+        states: vec![
+            mk_st(0, 0), // 0: 120 Ex -> 1
+            mk_st(1, 0), // 1: 0 Ex Unveil -> 2
+            mk_st(3, 0), // 2: 1 Ex -> 3
+            mk_st(2, 0), // 3: 0 Ex Unveil -> 4
+            mk_st(3, 0), // 4: 1 Ex -> 5
+            mk_st(3, 1), // 5: Goal
+        ],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, false, false, false, false, true],
+        action_catalog: vec![
+            CraftPlanAction::DesecrateBone {
+                bone_tier: AbyssalBoneTier::Preserved,
+                necro: None,
+                echoes: false,
+            },
+            CraftPlanAction::DesecrateUnveil {
+                bone_tier: AbyssalBoneTier::Preserved,
+                echoes: false,
+            },
+            CraftPlanAction::Exalt,
+        ],
+        state_action_offset: vec![0, 1, 2, 3, 4, 5, 5],
+        sa_action_id: vec![0, 1, 2, 1, 2],
+        sa_edge_offset: vec![0, 1, 2, 3, 4, 5],
+        edge_to: vec![1, 2, 3, 4, 5],
+        edge_prob: vec![1.0, 1.0, 1.0, 1.0, 1.0],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let chain2_ref = MdpGraph {
+        states: vec![mk_st(0, 0), mk_st(3, 0), mk_st(3, 0), mk_st(3, 1)],
+        state_to_id: FastStateMap::empty(),
+        is_goal: vec![false, false, false, true],
+        action_catalog: vec![
+            CraftPlanAction::DesecrateBone {
+                bone_tier: AbyssalBoneTier::Preserved,
+                necro: None,
+                echoes: false,
+            },
+            CraftPlanAction::Exalt,
+        ],
+        state_action_offset: vec![0, 1, 2, 3, 3],
+        sa_action_id: vec![0, 1, 1],
+        sa_edge_offset: vec![0, 1, 2, 3],
+        edge_to: vec![1, 2, 3],
+        edge_prob: vec![1.0, 1.0, 1.0],
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let (c2_curve, _, _, _) = solve_budget_survival_graph(
+        &chain2_graph,
+        &[120.0, 0.0, 1.0],
+        None,
+        30_000.0,
+        150,
+        true,
+    );
+    let (c2_ref_curve, _, _, _) = solve_budget_survival_graph(
+        &chain2_ref,
+        &[120.0, 1.0],
+        None,
+        30_000.0,
+        150,
+        true,
+    );
+    let expected_b1 = 0.4 * (1.0 - 1.0 / 200.0);
+    assert!(
+        (c2_curve[1] - expected_b1).abs() < 1e-4,
+        "2-unveil chain must converge at b=1 to {expected_b1:.5}, got {}",
+        c2_curve[1]
+    );
+    for b in 0..=150 {
+        assert!(
+            (c2_curve[b] - c2_ref_curve[b]).abs() < 1e-4,
+            "2-unveil chain diverged from no-unveil ref at bucket {b}: {} vs {}",
+            c2_curve[b],
+            c2_ref_curve[b]
+        );
+    }
+
+    // 3. Parallel path (`>= 2048` active states, `num_buckets = 20`, `budget = 4000 Ex`, `delta = 200 Ex`):
+    //    Place unrev state `1` in Thread 0 and revealed target state `2000` in Thread 1 so
+    //    `run_unrev` inside Pass 1b MUST synchronize across threads via `barrier_ref.wait()`!
+    let n_par = 2_100usize;
+    let revealed_s = 2_000usize;
+    let goal_s = n_par - 1;
+    let mut p_states = vec![mk_st(3, 0); n_par];
+    p_states[0] = mk_st(0, 0);
+    p_states[1] = mk_st(1, 0); // unrev in Thread 0
+    p_states[goal_s] = mk_st(3, 1);
+    let mut p_is_goal = vec![false; n_par];
+    p_is_goal[goal_s] = true;
+
+    let mut p_sao = Vec::with_capacity(n_par + 1);
+    let mut p_sa_aid = Vec::new();
+    let mut p_sa_eo = Vec::new();
+    let mut p_eto = Vec::new();
+    let mut p_eprob = Vec::new();
+
+    for s in 0..n_par {
+        p_sao.push(p_sa_aid.len() as u32);
+        if s == goal_s {
+            continue;
+        }
+        if s == 0 {
+            // Action 0 (120 Ex): 100% -> unrev state 1
+            p_sa_eo.push(p_eto.len() as u32);
+            p_sa_aid.push(0u8);
+            p_eto.push(1u16);
+            p_eprob.push(1.0f32);
+            // Action 3 (2000 Ex dummy paid, strictly dominated): fans out to padding states `2..goal_s`
+            // so all 2099 non-goal states are reachable & active in the parallel solver!
+            p_sa_eo.push(p_eto.len() as u32);
+            p_sa_aid.push(3u8);
+            let fan = (goal_s - 2) as f32;
+            for pad in 2..goal_s {
+                p_eto.push(pad as u16);
+                p_eprob.push(1.0 / fan);
+            }
+        } else if s == 1 {
+            // Action 1 (0 Ex Unveil): 100% -> revealed state `2000` (owned by Thread 1!)
+            p_sa_eo.push(p_eto.len() as u32);
+            p_sa_aid.push(1u8);
+            p_eto.push(revealed_s as u16);
+            p_eprob.push(1.0f32);
+        } else {
+            // Revealed state `2000` and padding states: Action 2 (1 Ex sub-delta) -> Goal
+            p_sa_eo.push(p_eto.len() as u32);
+            p_sa_aid.push(2u8);
+            p_eto.push(goal_s as u16);
+            p_eprob.push(1.0f32);
+        }
+    }
+    p_sao.push(p_sa_aid.len() as u32);
+    p_sa_eo.push(p_eto.len() as u32);
+
+    let par_unveil_graph = MdpGraph {
+        states: p_states,
+        state_to_id: FastStateMap::empty(),
+        is_goal: p_is_goal,
+        action_catalog: vec![
+            CraftPlanAction::DesecrateBone {
+                bone_tier: AbyssalBoneTier::Preserved,
+                necro: None,
+                echoes: false,
+            },
+            CraftPlanAction::DesecrateUnveil {
+                bone_tier: AbyssalBoneTier::Preserved,
+                echoes: false,
+            },
+            CraftPlanAction::Exalt,
+            CraftPlanAction::Chaos,
+        ],
+        state_action_offset: p_sao,
+        sa_action_id: p_sa_aid,
+        sa_edge_offset: p_sa_eo,
+        edge_to: p_eto,
+        edge_prob: p_eprob,
+        fresh_normal_id: 0,
+        overflow_restart_id: None,
+    };
+    let (p_curve, p_pol, p_delta, p_nb) = solve_budget_survival_graph(
+        &par_unveil_graph,
+        &[120.0, 0.0, 1.0, 2_000.0],
+        None,
+        4_000.0,
+        20,
+        true,
+    );
+    assert!((p_delta - 200.0).abs() < 1e-9);
+    assert_eq!(p_nb, 20);
+    assert!(
+        (p_curve[1] - 0.4).abs() < 1e-5,
+        "Parallel Pass 1b must converge cross-thread Unveil chain to dp[1][0]=0.4 (not 0.0!), got {}",
+        p_curve[1]
+    );
+    assert!(
+        (p_curve[2] - 1.0).abs() < 1e-5,
+        "Parallel Pass 1b dp[2][0] must reach 1.0, got {}",
+        p_curve[2]
+    );
+    assert_eq!(p_pol[1], 0);
+}
+
+#[test]
+fn reeval04_03_magic_zero_target_retains_annul_actions_while_rare_prunes_them() {
+    let pool = build_m3_test_pool();
+    let weights = WeightTable::builtin_clean_room();
+    let normal_ring = CraftItemState::parse(
+        "Item Class: Rings\nRarity: Normal\nRuby Ring\n--------\nItem Level: 82\n",
+        Some(&pool),
+    );
+    let targets = vec![mk_target(
+        "IncreasedLife",
+        "T1 Life",
+        AffixSlot::Prefix,
+        1,
+        75,
+        None,
+        &["3299347043"],
+        None,
+    )];
+    let model = BasePoolModel::build(&pool, &normal_ring, &targets, &weights);
+
+    // 1. Direct dominance check: 2-mod Magic (`rarity == 1`, `target_mask == 0`, 1P+1S junk)
+    //    must RETAIN `Annul`, `AnnulSinistral`, and `AnnulDextral` in Trade mode!
+    let magic_2mod_junk = CraftAbstractState {
+        rarity: 1,
+        target_mask: 0,
+        frac_slot: 0,
+        desec_state: 0,
+        junk_p_low: 1,
+        junk_p_high: 0,
+        junk_s_low: 1,
+        junk_s_high: 0,
+        elem_lock: 0,
+        blocked_target_mask: 0,
+    };
+    for act in [
+        CraftPlanAction::Annul,
+        CraftPlanAction::AnnulSinistral,
+        CraftPlanAction::AnnulDextral,
+    ] {
+        assert!(
+            !super::dp::is_dominated_abstract_action(
+                magic_2mod_junk,
+                &act,
+                &model,
+                false,
+                true,
+                0,
+                0,
+                1,
+                1,
+                true,
+                false,
+                true,
+                false,
+            ),
+            "Magic 2-mod target_mask==0 must retain {act:?} in Trade mode"
+        );
+    }
+
+    // 1-mod Magic (`non_frac_p == 1, non_frac_s == 0`) retains plain `Annul` while still pruning
+    // redundant `AnnulSinistral` (identical to plain `Annul` when `non_frac_s == 0`).
+    let magic_1mod_junk = CraftAbstractState {
+        junk_s_low: 0,
+        ..magic_2mod_junk
+    };
+    assert!(!super::dp::is_dominated_abstract_action(
+        magic_1mod_junk,
+        &CraftPlanAction::Annul,
+        &model,
+        false,
+        true,
+        0,
+        1,
+        1,
+        0,
+        true,
+        false,
+        true,
+        false,
+    ));
+    assert!(super::dp::is_dominated_abstract_action(
+        magic_1mod_junk,
+        &CraftPlanAction::AnnulSinistral,
+        &model,
+        false,
+        true,
+        0,
+        1,
+        1,
+        0,
+        true,
+        false,
+        true,
+        false,
+    ));
+
+    // Rare (`rarity == 2`, `target_mask == 0`, 1P+1S junk, non-Flask/Charm) MUST still prune
+    // `Annul*` in Trade mode (Chaos is strictly cheaper on Rare items!).
+    let rare_2mod_junk = CraftAbstractState {
+        rarity: 2,
+        ..magic_2mod_junk
+    };
+    for act in [
+        CraftPlanAction::Annul,
+        CraftPlanAction::AnnulSinistral,
+        CraftPlanAction::AnnulDextral,
+    ] {
+        assert!(
+            super::dp::is_dominated_abstract_action(
+                rare_2mod_junk,
+                &act,
+                &model,
+                false,
+                true,
+                2,
+                2,
+                1,
+                1,
+                true,
+                false,
+                true,
+                false,
+            ),
+            "Rare target_mask==0 must still prune {act:?} in Trade mode"
+        );
+    }
+
+    // 2. End-to-end expensive base check: with an expensive base (`base_cost_ex = 5,000 Ex`),
+    //    expensive Chaos/Regal, and cheap Annul + Perfect Augment, an abstract 2-mod Magic
+    //    `target_mask == 0` state chooses Magic `Annul` / `AnnulSinistral` to stay Magic for
+    //    `Perfect Augment` instead of being forced to Regal -> Chaos or RestartFreshBase!
+    let mut eco = build_m3_test_economy();
+    eco.exchange_items.get_mut("orb of annulment").unwrap().price_ex = 10.0;
+    eco.exchange_items
+        .get_mut("omen of sinistral annulment")
+        .unwrap()
+        .price_ex = 5.0;
+    eco.exchange_items
+        .get_mut("perfect orb of augmentation")
+        .unwrap()
+        .price_ex = 5.0;
+    eco.exchange_items.get_mut("regal orb").unwrap().price_ex = 300.0;
+    eco.exchange_items.get_mut("greater regal orb").unwrap().price_ex = 300.0;
+    eco.exchange_items.get_mut("perfect regal orb").unwrap().price_ex = 300.0;
+    eco.exchange_items.get_mut("chaos orb").unwrap().price_ex = 300.0;
+    eco.exchange_items.get_mut("greater chaos orb").unwrap().price_ex = 400.0;
+    eco.exchange_items.get_mut("perfect chaos orb").unwrap().price_ex = 500.0;
+
+    let wallet = WalletState::default();
+    let cfg = CraftSolverConfig {
+        base_cost_ex: 5_000.0,
+        ..CraftSolverConfig::default()
+    };
+    let pol = solve_min_ev(
+        &pool,
+        &normal_ring,
+        &targets,
+        &weights,
+        &wallet,
+        Some(&eco),
+        &cfg,
+    );
+    assert!(pol.feasible);
+    let chosen = pol.select_action(&magic_2mod_junk, false, None);
+    assert!(
+        matches!(
+            chosen,
+            Some(CraftPlanAction::Annul | CraftPlanAction::AnnulSinistral)
+        ),
+        "Expensive base at abstract 2-mod Magic target_mask==0 must pick Annul/AnnulSinistral to stay Magic for Perfect Augment, got {chosen:?}"
+    );
+}

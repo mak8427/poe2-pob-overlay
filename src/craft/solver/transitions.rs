@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::craft::data::{AffixSlot, CraftMod, CraftPool, EssenceTier, ModPoolKind};
+use crate::craft::data::{AffixSlot, CraftMod, CraftPool, ModPoolKind};
 use crate::craft::item_state::{CraftItemState, ItemRarity};
 use crate::craft::rules::{
     AbyssalBoneTier, ChaosOmens, CurrencyOrb, RulesConfig, SideOmen,
@@ -343,6 +343,10 @@ pub(super) struct CachedUnveilDist {
     target_hits_len: u8,
     p_miss_low: f64,
     p_miss_high: f64,
+    p_wrong_low: f64,
+    p_wrong_high: f64,
+    p_block_low: [f64; MAX_TARGETS],
+    p_block_high: [f64; MAX_TARGETS],
 }
 
 #[inline]
@@ -379,16 +383,21 @@ fn unveil_transitions_on_side_into(
 ) {
     let k = model.target_slots.len();
     let is_suffix = side == AffixSlot::Suffix;
+    let blocked_on_side = (0..k)
+        .filter(|&i| model.target_slots[i] == side && (state.blocked_target_mask & (1u8 << i)) != 0)
+        .count() as u8;
     let existing_junk = match side {
         AffixSlot::Prefix => {
-            state.junk_p_low
+            (state.junk_p_low
                 + state.junk_p_high
-                + u8::from(state.frac_slot == CraftAbstractState::frac_junk_p(k))
+                + u8::from(state.frac_slot == CraftAbstractState::frac_junk_p(k)))
+                .saturating_sub(blocked_on_side)
         }
         AffixSlot::Suffix => {
-            state.junk_s_low
+            (state.junk_s_low
                 + state.junk_s_high
-                + u8::from(state.frac_slot == CraftAbstractState::frac_junk_s(k))
+                + u8::from(state.frac_slot == CraftAbstractState::frac_junk_s(k)))
+                .saturating_sub(blocked_on_side)
         }
         _ => 0,
     };
@@ -423,6 +432,20 @@ fn unveil_transitions_on_side_into(
     }
     if dist.p_miss_high > 1e-12 {
         sum += dist.p_miss_high;
+    }
+    if dist.p_wrong_low > 1e-12 {
+        sum += dist.p_wrong_low;
+    }
+    if dist.p_wrong_high > 1e-12 {
+        sum += dist.p_wrong_high;
+    }
+    for i in 0..k {
+        if dist.p_block_low[i] > 1e-12 {
+            sum += dist.p_block_low[i];
+        }
+        if dist.p_block_high[i] > 1e-12 {
+            sum += dist.p_block_high[i];
+        }
     }
     if sum <= 0.0 {
         return;
@@ -462,6 +485,32 @@ fn unveil_transitions_on_side_into(
         ns.desec_state = high_code;
         outcomes.push((ns, dist.p_miss_high * norm));
     }
+    if dist.p_wrong_low > 1e-12 {
+        let mut ns = state;
+        ns.desec_state = low_code;
+        ns.elem_lock = 2;
+        outcomes.push((ns, dist.p_wrong_low * norm));
+    }
+    if dist.p_wrong_high > 1e-12 {
+        let mut ns = state;
+        ns.desec_state = high_code;
+        ns.elem_lock = 2;
+        outcomes.push((ns, dist.p_wrong_high * norm));
+    }
+    for i in 0..k {
+        if dist.p_block_low[i] > 1e-12 {
+            let mut ns = state;
+            ns.desec_state = low_code;
+            ns.blocked_target_mask |= 1u8 << i;
+            outcomes.push((ns, dist.p_block_low[i] * norm));
+        }
+        if dist.p_block_high[i] > 1e-12 {
+            let mut ns = state;
+            ns.desec_state = high_code;
+            ns.blocked_target_mask |= 1u8 << i;
+            outcomes.push((ns, dist.p_block_high[i] * norm));
+        }
+    }
 }
 
 fn compute_unveil_dist(
@@ -477,6 +526,10 @@ fn compute_unveil_dist(
         target_hits_len: 0,
         p_miss_low: 0.0,
         p_miss_high: 0.0,
+        p_wrong_low: 0.0,
+        p_wrong_high: 0.0,
+        p_block_low: [0.0; MAX_TARGETS],
+        p_block_high: [0.0; MAX_TARGETS],
     };
     let Some(stats) = model.get_side_stats(side, true, floor, state.elem_lock) else {
         return empty;
@@ -485,12 +538,18 @@ fn compute_unveil_dist(
         return empty;
     }
 
+    let k = model.target_slots.len();
+    let is_side_target = |g: &UnveilGroupStat| -> Option<(usize, f64)> {
+        g.target
+            .filter(|&(ti, _)| ti < k && model.target_slots[ti] == side)
+    };
+
     // Exclude `existing_junk` non-target groups evenly across the sorted weight spectrum
     // (never biasing by dropping only the heaviest or lightest groups!).
     let total_junk_groups = stats
         .unveil_groups
         .iter()
-        .filter(|g| g.target.is_none())
+        .filter(|g| is_side_target(g).is_none())
         .count();
     let skip_cnt = if total_junk_groups > existing_junk + 3 {
         existing_junk
@@ -502,7 +561,7 @@ fn compute_unveil_dist(
     let mut junk_idx = 0usize;
     let mut skipped_junk = 0usize;
     for g in &stats.unveil_groups {
-        if let Some((ti, _)) = g.target {
+        if let Some((ti, _)) = is_side_target(g) {
             if (state.target_mask & (1u8 << ti)) != 0
                 || (state.blocked_target_mask & (1u8 << ti)) != 0
             {
@@ -533,22 +592,40 @@ fn compute_unveil_dist(
     let mut any_q: Vec<f64> = Vec::with_capacity(active_groups.len());
     let mut unhit_targets_on_side = [0usize; MAX_TARGETS];
     let mut unhit_len = 0usize;
-    let mut junk_low_w = 0.0f64;
-    let mut junk_high_w = 0.0f64;
+    let mut pure_low_w = 0.0f64;
+    let mut pure_high_w = 0.0f64;
+    let mut wrong_low_w = 0.0f64;
+    let mut wrong_high_w = 0.0f64;
+    let mut block_low_w = [0.0f64; MAX_TARGETS];
+    let mut block_high_w = [0.0f64; MAX_TARGETS];
 
     for g in &active_groups {
         g_weights.push(g.total_w);
-        if let Some((ti, hw)) = g.target {
-            let q = (hw / g.total_w).clamp(0.0, 1.0);
+        if let Some((ti, hw)) = is_side_target(g) {
+            let q = if hw > 0.0 && g.total_w > 0.0 {
+                (hw / g.total_w).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             any_q.push(q);
-            if !unhit_targets_on_side[..unhit_len].contains(&ti) && unhit_len < MAX_TARGETS {
+            if hw > 0.0
+                && !unhit_targets_on_side[..unhit_len].contains(&ti)
+                && unhit_len < MAX_TARGETS
+            {
                 unhit_targets_on_side[unhit_len] = ti;
                 unhit_len += 1;
             }
+            block_low_w[ti] += g.low_w;
+            block_high_w[ti] += g.high_w;
         } else {
             any_q.push(0.0);
-            junk_low_w += g.low_w;
-            junk_high_w += g.high_w;
+            if g.wrong_elem && state.elem_lock != 2 {
+                wrong_low_w += g.low_w;
+                wrong_high_w += g.high_w;
+            } else {
+                pure_low_w += g.low_w;
+                pure_high_w += g.high_w;
+            }
         }
     }
 
@@ -571,8 +648,8 @@ fn compute_unveil_dist(
             for (idx, &ti) in unhit_targets_on_side[..unhit_len].iter().enumerate() {
                 let q_i: Vec<f64> = active_groups
                     .iter()
-                    .map(|g| match g.target {
-                        Some((t, hw)) if t == ti => (hw / g.total_w).clamp(0.0, 1.0),
+                    .map(|g| match is_side_target(g) {
+                        Some((t, hw)) if t == ti && hw > 0.0 => (hw / g.total_w).clamp(0.0, 1.0),
                         _ => 0.0,
                     })
                     .collect();
@@ -595,24 +672,74 @@ fn compute_unveil_dist(
     }
 
     let p_miss = (1.0 - p_hit_any).max(0.0);
-    let (p_miss_low, p_miss_high) = if p_miss > 1e-12 {
-        let tot_j = junk_low_w + junk_high_w;
-        let p_low_single = if tot_j > 0.0 {
-            (junk_low_w / tot_j).clamp(0.0, 1.0)
+    let mut p_miss_low = 0.0f64;
+    let mut p_miss_high = 0.0f64;
+    let mut p_wrong_low = 0.0f64;
+    let mut p_wrong_high = 0.0f64;
+    let mut p_block_low = [0.0f64; MAX_TARGETS];
+    let mut p_block_high = [0.0f64; MAX_TARGETS];
+
+    if p_miss > 1e-12 {
+        let pure_w = pure_low_w + pure_high_w;
+        let wrong_w = wrong_low_w + wrong_high_w;
+        let block_w: f64 = (0..k).map(|i| block_low_w[i] + block_high_w[i]).sum();
+        let tot_miss_w = pure_w + wrong_w + block_w;
+
+        if tot_miss_w <= 0.0 {
+            p_miss_low = p_miss * 0.5;
+            p_miss_high = p_miss * 0.5;
         } else {
-            0.5
-        };
-        let p_low_best_of_3 = 1.0 - (1.0 - p_low_single).powi(3);
-        (p_miss * p_low_best_of_3, p_miss * (1.0 - p_low_best_of_3))
-    } else {
-        (0.0, 0.0)
-    };
+            // Rational crafter prefers harmless pure junk (and low-iLvl over high-iLvl for safe
+            // Whittling); only forced into a blocking lower-tier target or wrong_elem when all 3
+            // unveiled options are harmful!
+            let p_pure_1 = (pure_w / tot_miss_w).clamp(0.0, 1.0);
+            let p_any_pure = 1.0 - (1.0 - p_pure_1).powi(3);
+            let p_all_harmful = (1.0 - p_pure_1).powi(3);
+
+            if p_any_pure > 1e-12 && pure_w > 0.0 {
+                let p_pure_low_1 = (pure_low_w / tot_miss_w).clamp(0.0, 1.0);
+                let p_any_pure_low = (1.0 - (1.0 - p_pure_low_1).powi(3)).min(p_any_pure);
+                p_miss_low = p_miss * p_any_pure_low;
+                p_miss_high = p_miss * (p_any_pure - p_any_pure_low).max(0.0);
+            }
+
+            if p_all_harmful > 1e-12 {
+                // Forced into wrong_elem ONLY when all 3 options are wrong_elem (or no blocked option exists).
+                let p_all_wrong = if block_w <= 0.0 {
+                    p_all_harmful
+                } else {
+                    (wrong_w / tot_miss_w).clamp(0.0, 1.0).powi(3).min(p_all_harmful)
+                };
+                if p_all_wrong > 1e-12 && wrong_w > 0.0 {
+                    let frac_low = (wrong_low_w / wrong_w).clamp(0.0, 1.0);
+                    p_wrong_low = p_miss * p_all_wrong * frac_low;
+                    p_wrong_high = p_miss * p_all_wrong * (1.0 - frac_low);
+                }
+                let p_forced_block = (p_all_harmful - p_all_wrong).max(0.0);
+                if p_forced_block > 1e-12 && block_w > 0.0 {
+                    for i in 0..k {
+                        let bw_i = block_low_w[i] + block_high_w[i];
+                        if bw_i > 0.0 {
+                            let share_i = p_miss * p_forced_block * (bw_i / block_w);
+                            let frac_low = (block_low_w[i] / bw_i).clamp(0.0, 1.0);
+                            p_block_low[i] = share_i * frac_low;
+                            p_block_high[i] = share_i * (1.0 - frac_low);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     CachedUnveilDist {
         target_hits,
         target_hits_len,
         p_miss_low,
         p_miss_high,
+        p_wrong_low,
+        p_wrong_high,
+        p_block_low,
+        p_block_high,
     }
 }
 
@@ -630,7 +757,8 @@ fn recompute_elem_lock_after_target_removal(ns: &mut CraftAbstractState, model: 
 }
 
 /// Splits a junk-removal outcome `(ns_base, slot, weight)` across blocked-target unmasking
-/// probabilities when `ns_base.blocked_target_mask` has 1+ blocked targets on `slot`.
+/// probabilities (including fractured & revealed desecrated junk in denominators) AND the
+/// `1 / prev_wrong_capable_junk` branch to clear `elem_lock = 2` on junk removal.
 fn push_junk_removal_with_unblock(
     out: &mut Vec<(CraftAbstractState, AffixSlot, f64)>,
     ns_base: CraftAbstractState,
@@ -657,23 +785,54 @@ fn push_junk_removal_with_unblock(
         }
     }
     // Count ALL remaining junk mods on this side, including fractured and revealed desecrated junk!
-    let (rem_regular_junk, rem_total_junk) = if slot == AffixSlot::Prefix {
+    let (rem_same_bucket, rem_total_junk) = if slot == AffixSlot::Prefix {
         let reg = ns_base.junk_p_low + ns_base.junk_p_high;
         let frac = u8::from(ns_base.frac_slot == CraftAbstractState::frac_junk_p(k));
-        let desec = u8::from(
-            ns_base.desec_state == CraftAbstractState::desec_rev_junk_p_low(k)
-                || ns_base.desec_state == CraftAbstractState::desec_rev_junk_p_high(k),
-        );
-        (reg, reg + frac + desec)
+        let rev_lo = u8::from(ns_base.desec_state == CraftAbstractState::desec_rev_junk_p_low(k));
+        let rev_hi = u8::from(ns_base.desec_state == CraftAbstractState::desec_rev_junk_p_high(k));
+        let same = if is_low_removed {
+            ns_base.junk_p_low + rev_lo + frac
+        } else {
+            ns_base.junk_p_high + rev_hi + frac
+        };
+        (same, reg + frac + rev_lo + rev_hi)
     } else {
         let reg = ns_base.junk_s_low + ns_base.junk_s_high;
         let frac = u8::from(ns_base.frac_slot == CraftAbstractState::frac_junk_s(k));
-        let desec = u8::from(
-            ns_base.desec_state == CraftAbstractState::desec_rev_junk_s_low(k)
-                || ns_base.desec_state == CraftAbstractState::desec_rev_junk_s_high(k),
-        );
-        (reg, reg + frac + desec)
+        let rev_lo = u8::from(ns_base.desec_state == CraftAbstractState::desec_rev_junk_s_low(k));
+        let rev_hi = u8::from(ns_base.desec_state == CraftAbstractState::desec_rev_junk_s_high(k));
+        let same = if is_low_removed {
+            ns_base.junk_s_low + rev_lo + frac
+        } else {
+            ns_base.junk_s_high + rev_hi + frac
+        };
+        (same, reg + frac + rev_lo + rev_hi)
     };
+
+    // Probability that the removed junk mod was the wrong-element blocker (`elem_lock == 2`).
+    let wrong_mask = if model.wrong_elem_sides_mask == 0 {
+        3u8
+    } else {
+        model.wrong_elem_sides_mask
+    };
+    let slot_bit = if slot == AffixSlot::Prefix { 1u8 } else { 2u8 };
+    let rem_wrong_capable = wrong_capable_junk_count(ns_base, model);
+    let can_clear_elem = ns_base.elem_lock == 2
+        && model.base_elem_lock == 0
+        && (wrong_mask & slot_bit) != 0;
+    let cleared_elem_lock = if (0..k).any(|j| {
+        (ns_base.target_mask & (1u8 << j)) != 0 && !model.target_elem_blockers[j].is_empty()
+    }) {
+        1u8
+    } else {
+        0u8
+    };
+    let p_clear_elem = if can_clear_elem && rem_wrong_capable > 0 {
+        1.0 / ((rem_wrong_capable as f64) + 1.0)
+    } else {
+        0.0
+    };
+
     if rem_total_junk == 0 {
         let mut ns = ns_base;
         for (i, &tslot) in model.target_slots.iter().enumerate().take(k) {
@@ -681,36 +840,51 @@ fn push_junk_removal_with_unblock(
                 ns.blocked_target_mask &= !(1u8 << i);
             }
         }
-        out.push((ns, slot, weight));
+        if p_clear_elem > 1e-12 {
+            let mut ns_clr = ns;
+            ns_clr.elem_lock = cleared_elem_lock;
+            out.push((ns_clr, slot, weight * p_clear_elem));
+            let p_keep = (1.0 - p_clear_elem).max(0.0);
+            if p_keep > 1e-12 {
+                out.push((ns, slot, weight * p_keep));
+            }
+        } else {
+            out.push((ns, slot, weight));
+        }
         return;
     }
-    if blocked_len == 0 || prev_bucket_cnt == 0 {
+
+    let prev_side_total = rem_total_junk.saturating_add(1);
+    let prev_bucket_total = rem_same_bucket.saturating_add(1).max(prev_bucket_cnt);
+
+    if (blocked_len == 0 || prev_bucket_total == 0) && p_clear_elem <= 1e-12 {
         out.push((ns_base, slot, weight));
         return;
     }
 
     // Only when a target actually HAS blocking tiers inside `[l_min, target_min_ilvl[i])`
     // (`target_can_block_high_mask`) can its blocker sit in `junk_high` as well as `junk_low`;
-    // in that case weight unblock probability by total side junk so removing `junk_low = 1`
-    // cannot force `p = 1.0` while `junk_high > 0`. Otherwise the blocker is strictly in `junk_low`!
-    let prev_side_total = rem_regular_junk.saturating_add(1);
-    let mut p_unblock_total = 0.0f64;
+    // in that case weight unblock probability by total side junk (including fractured & desecrated)
+    // so removing `junk_low = 1` cannot force `p = 1.0` while other junk remains!
+    let mut p_event_total = p_clear_elem;
     let mut per_target_p = [0.0f64; MAX_TARGETS];
-    for idx in 0..blocked_len {
-        let ti = blocked_indices[idx];
-        let can_block_high = (model.target_can_block_high_mask & (1u8 << ti)) != 0;
-        let denom_u8 = if can_block_high {
-            prev_side_total.max(prev_bucket_cnt)
-        } else {
-            prev_bucket_cnt
-        };
-        let denom = (denom_u8 as f64).max(blocked_len as f64);
-        let p_i = (1.0 / denom).min(1.0 / (blocked_len as f64));
-        per_target_p[idx] = p_i;
-        p_unblock_total += p_i;
+    if prev_bucket_total > 0 {
+        for idx in 0..blocked_len {
+            let ti = blocked_indices[idx];
+            let can_block_high = (model.target_can_block_high_mask & (1u8 << ti)) != 0;
+            let denom_u8 = if can_block_high {
+                prev_side_total.max(prev_bucket_total)
+            } else {
+                prev_bucket_total
+            };
+            let denom = (denom_u8 as f64).max(blocked_len as f64);
+            let p_i = (1.0 / denom).min(1.0 / (blocked_len as f64));
+            per_target_p[idx] = p_i;
+            p_event_total += p_i;
+        }
     }
-    let scale = if p_unblock_total > 1.0 {
-        1.0 / p_unblock_total
+    let scale = if p_event_total > 1.0 {
+        1.0 / p_event_total
     } else {
         1.0
     };
@@ -723,6 +897,15 @@ fn push_junk_removal_with_unblock(
             ns.blocked_target_mask &= !(1u8 << ti);
             out.push((ns, slot, weight * p_i));
             sum_emitted += p_i;
+        }
+    }
+    if p_clear_elem > 1e-12 {
+        let p_c = (p_clear_elem * scale).clamp(0.0, 1.0);
+        if p_c > 1e-12 {
+            let mut ns_clr = ns_base;
+            ns_clr.elem_lock = cleared_elem_lock;
+            out.push((ns_clr, slot, weight * p_c));
+            sum_emitted += p_c;
         }
     }
     let p_keep = (1.0 - sum_emitted).max(0.0);
@@ -851,41 +1034,51 @@ fn remove_uniform_non_fractured_into(
     }
 }
 
+#[inline]
+fn wrong_capable_junk_count(ns: CraftAbstractState, model: &BasePoolModel) -> u8 {
+    let k = model.target_slots.len();
+    let mask = if model.wrong_elem_sides_mask == 0 {
+        3u8
+    } else {
+        model.wrong_elem_sides_mask
+    };
+    let mut rem_junk = 0u8;
+    if (mask & 1) != 0 {
+        rem_junk = rem_junk
+            .saturating_add(ns.junk_p_low)
+            .saturating_add(ns.junk_p_high)
+            .saturating_add(u8::from(ns.frac_slot == CraftAbstractState::frac_junk_p(k)))
+            .saturating_add(u8::from(
+                ns.desec_state == CraftAbstractState::desec_rev_junk_p_low(k)
+                    || ns.desec_state == CraftAbstractState::desec_rev_junk_p_high(k),
+            ));
+    }
+    if (mask & 2) != 0 {
+        rem_junk = rem_junk
+            .saturating_add(ns.junk_s_low)
+            .saturating_add(ns.junk_s_high)
+            .saturating_add(u8::from(ns.frac_slot == CraftAbstractState::frac_junk_s(k)))
+            .saturating_add(u8::from(
+                ns.desec_state == CraftAbstractState::desec_rev_junk_s_low(k)
+                    || ns.desec_state == CraftAbstractState::desec_rev_junk_s_high(k),
+            ));
+    }
+    rem_junk
+}
+
 /// If `elem_lock == 2` came from a rolled junk mod (not permanently baked into the base like
-/// `Withered Wand`), clear `elem_lock` ONLY when zero non-fractured, fractured, and desecrated
+/// `Withered Wand`), clear `elem_lock` when zero non-fractured, fractured, and desecrated
 /// junk mods remain on wrong-element-capable side(s).
 fn clear_wrong_elem_if_no_junk(ns: &mut CraftAbstractState, model: &BasePoolModel) {
-    if ns.elem_lock == 2 && model.base_elem_lock == 0 {
+    if ns.elem_lock == 2 && model.base_elem_lock == 0 && wrong_capable_junk_count(*ns, model) == 0 {
         let k = model.target_slots.len();
-        let mask = if model.wrong_elem_sides_mask == 0 {
-            3u8
+        ns.elem_lock = if (0..k).any(|j| {
+            (ns.target_mask & (1u8 << j)) != 0 && !model.target_elem_blockers[j].is_empty()
+        }) {
+            1
         } else {
-            model.wrong_elem_sides_mask
+            0
         };
-        let mut rem_junk = 0u8;
-        if (mask & 1) != 0 {
-            rem_junk = rem_junk
-                .saturating_add(ns.junk_p_low)
-                .saturating_add(ns.junk_p_high)
-                .saturating_add(u8::from(ns.frac_slot == CraftAbstractState::frac_junk_p(k)))
-                .saturating_add(u8::from(
-                    ns.desec_state == CraftAbstractState::desec_rev_junk_p_low(k)
-                        || ns.desec_state == CraftAbstractState::desec_rev_junk_p_high(k),
-                ));
-        }
-        if (mask & 2) != 0 {
-            rem_junk = rem_junk
-                .saturating_add(ns.junk_s_low)
-                .saturating_add(ns.junk_s_high)
-                .saturating_add(u8::from(ns.frac_slot == CraftAbstractState::frac_junk_s(k)))
-                .saturating_add(u8::from(
-                    ns.desec_state == CraftAbstractState::desec_rev_junk_s_low(k)
-                        || ns.desec_state == CraftAbstractState::desec_rev_junk_s_high(k),
-                ));
-        }
-        if rem_junk == 0 {
-            ns.elem_lock = 0;
-        }
     }
 }
 
@@ -941,7 +1134,76 @@ fn prob_min_prefix_beats_suffix(
     p_win.clamp(0.0, 1.0)
 }
 
-/// Exact probability that `min(n draws from pmf)` is `< target_lvl` (plus 50% of exact tie at `target_lvl`).
+/// Exact conditional probability that Prefix's minimum beats Suffix's minimum GIVEN that
+/// at least one high junk mod beats `target_lvl` (`< target_lvl`, or 50% tie at `== target_lvl`).
+fn prob_prefix_beats_suffix_given_below(
+    pmf_p: &[(u8, f64)],
+    n_p: u8,
+    pmf_s: &[(u8, f64)],
+    n_s: u8,
+    target_lvl: u8,
+) -> Option<f64> {
+    if n_p == 0 {
+        return Some(0.0);
+    }
+    if n_s == 0 {
+        return Some(1.0);
+    }
+    if pmf_p.is_empty() || pmf_s.is_empty() {
+        return None;
+    }
+
+    let tie_share = (n_p as f64) / ((n_p + n_s) as f64);
+    let mut rem_p: f64 = pmf_p.iter().map(|&(_, p)| p).sum();
+    let mut rem_s: f64 = pmf_s.iter().map(|&(_, p)| p).sum();
+    let mut ip = 0usize;
+    let mut is = 0usize;
+    let mut win_p = 0.0f64;
+    let mut win_s = 0.0f64;
+
+    while ip < pmf_p.len() || is < pmf_s.len() {
+        let lp = pmf_p.get(ip).map_or(u8::MAX, |&(l, _)| l);
+        let ls = pmf_s.get(is).map_or(u8::MAX, |&(l, _)| l);
+        let x = lp.min(ls);
+        if x > target_lvl {
+            break;
+        }
+
+        let sp_ge = rem_p.clamp(0.0, 1.0).powi(n_p as i32);
+        let ss_ge = rem_s.clamp(0.0, 1.0).powi(n_s as i32);
+
+        if lp == x {
+            rem_p -= pmf_p[ip].1;
+            ip += 1;
+        }
+        if ls == x {
+            rem_s -= pmf_s[is].1;
+            is += 1;
+        }
+
+        let sp_gt = rem_p.clamp(0.0, 1.0).powi(n_p as i32);
+        let ss_gt = rem_s.clamp(0.0, 1.0).powi(n_s as i32);
+        let dp_eq = (sp_ge - sp_gt).max(0.0);
+        let ds_eq = (ss_ge - ss_gt).max(0.0);
+
+        let w_lvl = if x < target_lvl { 1.0 } else { 0.5 };
+        win_p += w_lvl * dp_eq * (ss_gt + tie_share * ds_eq);
+        win_s += w_lvl * ds_eq * (sp_gt + (1.0 - tie_share) * dp_eq);
+    }
+
+    let tot = win_p + win_s;
+    if tot > 1e-12 {
+        Some((win_p / tot).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// Exact Markovian Whittling survivorship probability for `n_eff` high-junk mods against
+/// `target_lvl`: matches the exact expected hitting time `1 + n_eff * p1 / (1 - p1)` of the
+/// repeated-Whittle pure-birth process (where surviving `>= target_lvl` junk mods persist across
+/// Whittles instead of being re-drawn i.i.d.). Reduces identically to `p1` at `n_eff == 1.0`
+/// and increases strictly with `n_eff`.
 fn prob_min_junk_below_target(pmf: &[(u8, f64)], n_eff: f64, target_lvl: u8) -> f64 {
     if n_eff <= 0.0 || pmf.is_empty() {
         return 0.0;
@@ -958,9 +1220,15 @@ fn prob_min_junk_below_target(pmf: &[(u8, f64)], n_eff: f64, target_lvl: u8) -> 
         .map(|&(_, p)| p)
         .sum::<f64>()
         .clamp(0.0, 1.0);
-    let p_min_lt = (1.0 - p_ge.powf(n_eff)).clamp(0.0, 1.0);
-    let p_min_eq = (p_ge.powf(n_eff) - p_gt.powf(n_eff)).max(0.0);
-    (p_min_lt + 0.5 * p_min_eq).clamp(0.0, 1.0)
+    let p1 = ((1.0 - p_ge) + 0.5 * (p_ge - p_gt)).clamp(0.0, 1.0);
+    let q1 = (1.0 - p1).clamp(0.0, 1.0);
+    let num = n_eff * p1;
+    let denom = num + q1;
+    if denom > 0.0 {
+        (num / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Computes Whittling removal distribution `(post_removal_state, removed_slot, prob)` into `out`.
@@ -1081,8 +1349,12 @@ fn whittle_removal_abstract_into(
     let hi_p_cnt = if allow_p { state.junk_p_high + rev_p_hi } else { 0 };
     let hi_s_cnt = if allow_s { state.junk_s_high + rev_s_hi } else { 0 };
 
-    if lowest_len == 0 {
-        remove_uniform_non_fractured_into(state, model, erasure_side, out);
+    let stats_p = model.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, state.elem_lock);
+    let stats_s = model.get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, state.elem_lock);
+    let pmf_hi_p = stats_p.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
+    let pmf_hi_s = stats_s.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
+
+    if lowest_len == 0 && hi_p_cnt + hi_s_cnt == 0 {
         return;
     }
     if hi_p_cnt + hi_s_cnt == 0 {
@@ -1100,52 +1372,87 @@ fn whittle_removal_abstract_into(
     }
 
     // Exact Pigeonhole + Whittle survivorship check on `high` junk mods:
-    let stats_p = model.get_side_stats(AffixSlot::Prefix, false, FloorBucket::None, state.elem_lock);
-    let stats_s = model.get_side_stats(AffixSlot::Suffix, false, FloorBucket::None, state.elem_lock);
-    let pmf_hi_p = stats_p.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
-    let pmf_hi_s = stats_s.map(|s| s.high_level_pmf.as_slice()).unwrap_or(&[]);
-    let ge_groups_p = stats_p
-        .map(|s| {
-            s.high_junk_group_max_lvls
-                .iter()
-                .filter(|&&ml| ml >= min_active_target_lvl)
-                .count()
-        })
-        .unwrap_or(0);
-    let ge_groups_s = stats_s
-        .map(|s| {
-            s.high_junk_group_max_lvls
-                .iter()
-                .filter(|&&ml| ml >= min_active_target_lvl)
-                .count()
-        })
-        .unwrap_or(0);
-
-    let p_hi_p_beats_tgt = if hi_p_cnt == 0 {
-        0.0
-    } else if (hi_p_cnt as usize) > ge_groups_p {
-        1.0
-    } else {
-        prob_min_junk_below_target(pmf_hi_p, 1.0, min_active_target_lvl)
-    };
-    let p_hi_s_beats_tgt = if hi_s_cnt == 0 {
-        0.0
-    } else if (hi_s_cnt as usize) > ge_groups_s {
-        1.0
-    } else {
-        prob_min_junk_below_target(pmf_hi_s, 1.0, min_active_target_lvl)
-    };
-    let p_junk = (1.0 - (1.0 - p_hi_p_beats_tgt) * (1.0 - p_hi_s_beats_tgt)).clamp(0.0, 1.0);
-    let p_tgt = (1.0 - p_junk).clamp(0.0, 1.0);
-
-    if p_junk > 1e-9 {
-        let p_side_p = if hi_s_cnt == 0 {
+    let (p_junk, p_tgt, p_side_p) = if lowest_len == 0 {
+        // No non-fractured target on allowed side(s): compare `pmf_hi_p` vs `pmf_hi_s` directly!
+        let p_p = if hi_s_cnt == 0 {
             1.0
         } else if hi_p_cnt == 0 {
             0.0
         } else {
             prob_min_prefix_beats_suffix(pmf_hi_p, hi_p_cnt, pmf_hi_s, hi_s_cnt)
         };
+        (1.0, 0.0, p_p)
+    } else {
+        let ge_groups_p = stats_p
+            .map(|s| {
+                s.high_junk_group_max_lvls
+                    .iter()
+                    .filter(|&&ml| ml >= min_active_target_lvl)
+                    .count()
+            })
+            .unwrap_or(0);
+        let ge_groups_s = stats_s
+            .map(|s| {
+                s.high_junk_group_max_lvls
+                    .iter()
+                    .filter(|&&ml| ml >= min_active_target_lvl)
+                    .count()
+            })
+            .unwrap_or(0);
+
+        let p_hi_p_beats_tgt = if hi_p_cnt == 0 {
+            0.0
+        } else if (hi_p_cnt as usize) > ge_groups_p {
+            1.0
+        } else {
+            prob_min_junk_below_target(pmf_hi_p, hi_p_cnt as f64, min_active_target_lvl)
+        };
+        let p_hi_s_beats_tgt = if hi_s_cnt == 0 {
+            0.0
+        } else if (hi_s_cnt as usize) > ge_groups_s {
+            1.0
+        } else {
+            prob_min_junk_below_target(pmf_hi_s, hi_s_cnt as f64, min_active_target_lvl)
+        };
+        let pj = (1.0 - (1.0 - p_hi_p_beats_tgt) * (1.0 - p_hi_s_beats_tgt)).clamp(0.0, 1.0);
+        let pt = (1.0 - pj).clamp(0.0, 1.0);
+
+        // Condition Prefix-vs-Suffix split strictly on beating `min_active_target_lvl`!
+        let p_p = if hi_s_cnt == 0 || p_hi_s_beats_tgt <= 1e-12 {
+            1.0
+        } else if hi_p_cnt == 0 || p_hi_p_beats_tgt <= 1e-12 {
+            0.0
+        } else if (hi_p_cnt as usize) <= ge_groups_p && (hi_s_cnt as usize) <= ge_groups_s {
+            prob_prefix_beats_suffix_given_below(
+                pmf_hi_p,
+                hi_p_cnt,
+                pmf_hi_s,
+                hi_s_cnt,
+                min_active_target_lvl,
+            )
+            .unwrap_or_else(|| {
+                (p_hi_p_beats_tgt / (p_hi_p_beats_tgt + p_hi_s_beats_tgt)).clamp(0.0, 1.0)
+            })
+        } else {
+            // Pigeonhole forced one or both sides below target: weight exact solo vs joint wins.
+            let p_only_p = p_hi_p_beats_tgt * (1.0 - p_hi_s_beats_tgt);
+            let p_both = p_hi_p_beats_tgt * p_hi_s_beats_tgt;
+            let p_p_given_both = prob_prefix_beats_suffix_given_below(
+                pmf_hi_p,
+                hi_p_cnt,
+                pmf_hi_s,
+                hi_s_cnt,
+                min_active_target_lvl,
+            )
+            .unwrap_or_else(|| {
+                prob_min_prefix_beats_suffix(pmf_hi_p, hi_p_cnt, pmf_hi_s, hi_s_cnt)
+            });
+            ((p_only_p + p_both * p_p_given_both) / pj.max(1e-12)).clamp(0.0, 1.0)
+        };
+        (pj, pt, p_p)
+    };
+
+    if p_junk > 1e-9 {
         let p_side_s = (1.0 - p_side_p).clamp(0.0, 1.0);
 
         if hi_p_cnt > 0 && p_side_p > 1e-9 {
@@ -1273,6 +1580,24 @@ pub(super) fn abstract_transitions_into(
     scratch: &mut GraphBuildScratch,
 ) {
     scratch.trans.clear();
+    // Flasks & Charms can NEVER be Rare or use Rare/Essence/Bone/Fracture orbs in PoE 2 1.0.
+    if model.is_flask_or_charm
+        && !matches!(
+            action,
+            CraftPlanAction::Transmute
+                | CraftPlanAction::GreaterTransmute
+                | CraftPlanAction::PerfectTransmute
+                | CraftPlanAction::Augment
+                | CraftPlanAction::GreaterAugment
+                | CraftPlanAction::PerfectAugment
+                | CraftPlanAction::Annul
+                | CraftPlanAction::AnnulSinistral
+                | CraftPlanAction::AnnulDextral
+                | CraftPlanAction::RestartFreshBase
+        )
+    {
+        return;
+    }
     let k = model.target_slots.len();
     let p_cnt = state.prefix_count(&model.target_slots);
     let s_cnt = state.suffix_count(&model.target_slots);
@@ -1564,7 +1889,7 @@ pub(super) fn abstract_transitions_into(
         }
 
         CraftPlanAction::AnnulLight => {
-            if state.rarity == 0 || !state.has_desecrated() {
+            if state.rarity == 0 || !state.has_desecrated() || state.is_desec_fractured_junk(k) {
                 return;
             }
             // Cannot remove a fractured desecrated target mod.
@@ -1686,7 +2011,7 @@ pub(super) fn abstract_transitions_into(
             let Some(ess) = model
                 .essences
                 .iter()
-                .find(|e| e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier == EssenceTier::Perfect)
+                .find(|e| e.essence_id == *essence_id && e.target_idx == *target_idx && e.tier.is_rare_only())
             else {
                 return;
             };
@@ -1997,11 +2322,13 @@ pub(super) fn abstract_transitions_into(
                 n_frac += c;
             }
             // Revealed desecrated junk (unrevealed 1/2 are strictly EXCLUDED -> 1/3 trick!)
+            // Keep `desec_state = desec_frac_junk(k)` so `has_desecrated()` stays `true` (blocking
+            // a 2nd Abyssal Bone) without double-counting affix slots or allowing `AnnulLight`!
             if state.desec_state == CraftAbstractState::desec_rev_junk_p_low(k)
                 || state.desec_state == CraftAbstractState::desec_rev_junk_p_high(k)
             {
                 let mut ns = state;
-                ns.desec_state = 0;
+                ns.desec_state = CraftAbstractState::desec_frac_junk(k);
                 ns.frac_slot = CraftAbstractState::frac_junk_p(k);
                 scratch.trans.push((ns, 1.0));
                 n_frac += 1.0;
@@ -2009,7 +2336,7 @@ pub(super) fn abstract_transitions_into(
                 || state.desec_state == CraftAbstractState::desec_rev_junk_s_high(k)
             {
                 let mut ns = state;
-                ns.desec_state = 0;
+                ns.desec_state = CraftAbstractState::desec_frac_junk(k);
                 ns.frac_slot = CraftAbstractState::frac_junk_s(k);
                 scratch.trans.push((ns, 1.0));
                 n_frac += 1.0;
@@ -2044,6 +2371,23 @@ pub(super) fn concrete_step0_transitions(
 ) -> Vec<(CraftAbstractState, f64)> {
     let k = targets.len().min(MAX_TARGETS);
     let active_targets = &targets[..k];
+    if model.is_flask_or_charm
+        && !matches!(
+            action,
+            CraftPlanAction::Transmute
+                | CraftPlanAction::GreaterTransmute
+                | CraftPlanAction::PerfectTransmute
+                | CraftPlanAction::Augment
+                | CraftPlanAction::GreaterAugment
+                | CraftPlanAction::PerfectAugment
+                | CraftPlanAction::Annul
+                | CraftPlanAction::AnnulSinistral
+                | CraftPlanAction::AnnulDextral
+                | CraftPlanAction::RestartFreshBase
+        )
+    {
+        return Vec::new();
+    }
     let base_abs = project_concrete_internal(
         item,
         active_targets,
@@ -2051,10 +2395,17 @@ pub(super) fn concrete_step0_transitions(
         Some(&model.target_elem_blockers),
     );
     let ilvl = model.ilvl;
-    let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+    let low_type = item.item_type.to_ascii_lowercase();
+    let is_jewel = low_type == "jewel";
+    let is_flask = low_type.contains("flask");
+    let is_charm = low_type.contains("charm");
     let base_bucket = normalize_base_bucket(&item.item_type);
     let item_pools: &[ModPoolKind] = if is_jewel {
         &[ModPoolKind::Jewel]
+    } else if is_flask {
+        &[ModPoolKind::Flask]
+    } else if is_charm {
+        &[ModPoolKind::Charm]
     } else {
         &[ModPoolKind::Item]
     };
@@ -2067,34 +2418,16 @@ pub(super) fn concrete_step0_transitions(
                               next_rarity: ItemRarity,
                               homogenising: bool|
      -> Vec<(CraftAbstractState, f64)> {
-        let tag_refs = cur_item.effective_tag_refs();
         let existing_groups: HashSet<&str> = cur_item
             .explicit_mods
             .iter()
             .filter(|m| !m.group.is_empty())
             .map(|m| m.group.as_str())
             .collect();
-        let elig = pool.eligible_mods_for_item(&tag_refs, ilvl, item_pools, None, !is_jewel);
-        let mut raw_refs: Vec<&CraftMod> = elig
+        let has_added_tags = cur_item
+            .explicit_mods
             .iter()
-            .filter(|em| {
-                allowed_slots.contains(&pool.mod_slot(em.mod_entry))
-                    && (em.mod_entry.group.is_empty()
-                        || !existing_groups.contains(em.mod_entry.group.as_str()))
-            })
-            .map(|em| em.mod_entry)
-            .collect();
-        if homogenising {
-            let homog_tags = collect_item_homogenising_tags(cur_item);
-            if !homog_tags.is_empty() {
-                raw_refs = filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(pool));
-            }
-        }
-        let retained_ids: HashSet<&str> =
-            filter_mods_with_floor_and_retention(&raw_refs, ilvl, floor)
-                .into_iter()
-                .map(|m| m.id.as_str())
-                .collect();
+            .any(|m| !m.added_tags.is_empty());
 
         let cur_abs = project_concrete_internal(
             cur_item,
@@ -2115,23 +2448,106 @@ pub(super) fn concrete_step0_transitions(
 
         let mut wp = 0.0f64;
         let mut ws = 0.0f64;
-        let mut scored: Vec<(&CraftMod, AffixSlot, f64)> = Vec::with_capacity(retained_ids.len());
-        for em in &elig {
-            let m = em.mod_entry;
-            if !retained_ids.contains(m.id.as_str()) {
-                continue;
+        let mut scored: Vec<(&CraftMod, AffixSlot, f64)>;
+
+        if !has_added_tags && !model.cached_base_elig.is_empty() {
+            // Fast path: reuse clean-base precomputed `(mod_idx, tier_rank, w_mid)` instead of
+            // rescanning all 2,672+ mods and recomputing weights up to 31x on Step 0!
+            let mut raw_refs: Vec<&CraftMod> = Vec::with_capacity(model.cached_base_elig.len() / 2 + 16);
+            let mut weight_by_mid: Vec<(usize, AffixSlot, f64)> =
+                Vec::with_capacity(model.cached_base_elig.len() / 2 + 16);
+            for &(midx, _tr, w) in &model.cached_base_elig {
+                if w <= 0.0 {
+                    continue;
+                }
+                let idx = midx as usize;
+                let Some(m) = pool.mods.get(idx) else {
+                    continue;
+                };
+                if !item_pools.contains(&m.pool) {
+                    continue;
+                }
+                let slot = pool.mod_slot(m);
+                if !allowed_slots.contains(&slot) {
+                    continue;
+                }
+                if !m.group.is_empty() && existing_groups.contains(m.group.as_str()) {
+                    continue;
+                }
+                raw_refs.push(m);
+                weight_by_mid.push((idx, slot, w));
             }
-            let (w, _) = weights.mod_weight(em, base_bucket, ALPHA_MID);
-            if w <= 0.0 {
-                continue;
+            if homogenising {
+                let homog_tags = collect_item_homogenising_tags(cur_item);
+                if !homog_tags.is_empty() {
+                    raw_refs = filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(pool));
+                }
             }
-            let slot = pool.mod_slot(m);
-            if slot == AffixSlot::Prefix {
-                wp += w;
-            } else if slot == AffixSlot::Suffix {
-                ws += w;
+            let retained_ids: HashSet<&str> =
+                filter_mods_with_floor_and_retention(&raw_refs, ilvl, floor)
+                    .into_iter()
+                    .map(|m| m.id.as_str())
+                    .collect();
+            scored = Vec::with_capacity(retained_ids.len());
+            for (idx, slot, w) in weight_by_mid {
+                let m = &pool.mods[idx];
+                if !retained_ids.contains(m.id.as_str()) {
+                    continue;
+                }
+                if slot == AffixSlot::Prefix {
+                    wp += w;
+                } else if slot == AffixSlot::Suffix {
+                    ws += w;
+                }
+                scored.push((m, slot, w));
             }
-            scored.push((m, slot, w));
+        } else {
+            let tag_refs = cur_item.effective_tag_refs();
+            let elig = pool.eligible_mods_for_item(
+                &tag_refs,
+                ilvl,
+                item_pools,
+                None,
+                !is_jewel && !is_flask && !is_charm,
+            );
+            let mut raw_refs: Vec<&CraftMod> = elig
+                .iter()
+                .filter(|em| {
+                    allowed_slots.contains(&pool.mod_slot(em.mod_entry))
+                        && (em.mod_entry.group.is_empty()
+                            || !existing_groups.contains(em.mod_entry.group.as_str()))
+                })
+                .map(|em| em.mod_entry)
+                .collect();
+            if homogenising {
+                let homog_tags = collect_item_homogenising_tags(cur_item);
+                if !homog_tags.is_empty() {
+                    raw_refs = filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(pool));
+                }
+            }
+            let retained_ids: HashSet<&str> =
+                filter_mods_with_floor_and_retention(&raw_refs, ilvl, floor)
+                    .into_iter()
+                    .map(|m| m.id.as_str())
+                    .collect();
+            scored = Vec::with_capacity(retained_ids.len());
+            for em in &elig {
+                let m = em.mod_entry;
+                if !retained_ids.contains(m.id.as_str()) {
+                    continue;
+                }
+                let (w, _) = weights.mod_weight(em, base_bucket, ALPHA_MID);
+                if w <= 0.0 {
+                    continue;
+                }
+                let slot = pool.mod_slot(m);
+                if slot == AffixSlot::Prefix {
+                    wp += w;
+                } else if slot == AffixSlot::Suffix {
+                    ws += w;
+                }
+                scored.push((m, slot, w));
+            }
         }
         if wp <= 0.0 && ws <= 0.0 {
             return Vec::new();
@@ -2161,11 +2577,18 @@ pub(super) fn concrete_step0_transitions(
             ns.rarity = next_rar_u8;
             let mut hit_i = None;
             for i in 0..k {
-                if (ns.target_mask & (1u8 << i)) == 0
-                    && m.group.eq_ignore_ascii_case(&active_targets[i].group)
-                    && (active_targets[i].affix_type == AffixSlot::Unknown
-                        || slot == active_targets[i].affix_type)
-                    && m.level >= model.cutoffs.target_min_ilvl[i]
+                if (ns.target_mask & (1u8 << i)) != 0 {
+                    continue;
+                }
+                let explicit_ess_match = active_targets[i]
+                    .essence_mod_id
+                    .as_deref()
+                    .is_some_and(|want| want.eq_ignore_ascii_case(&m.id));
+                if explicit_ess_match
+                    || (m.group.eq_ignore_ascii_case(&active_targets[i].group)
+                        && (active_targets[i].affix_type == AffixSlot::Unknown
+                            || slot == active_targets[i].affix_type)
+                        && m.level >= model.cutoffs.target_min_ilvl[i])
                 {
                     hit_i = Some(i);
                     break;

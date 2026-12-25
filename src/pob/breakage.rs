@@ -215,8 +215,11 @@ fn ignores_attr_reqs(
     base_stats: &HashMap<String, f64>,
     new_stats: &HashMap<String, f64>,
 ) -> bool {
-    finite_stat(base_stats, "IgnoreAttributeRequirements").is_some_and(|v| v > 0.5)
-        || finite_stat(new_stats, "IgnoreAttributeRequirements").is_some_and(|v| v > 0.5)
+    if !new_stats.is_empty() {
+        finite_stat(new_stats, "IgnoreAttributeRequirements").is_some_and(|v| v > 0.5)
+    } else {
+        finite_stat(base_stats, "IgnoreAttributeRequirements").is_some_and(|v| v > 0.5)
+    }
 }
 
 /// Analyzes pre-buy / pre-equip build breakages caused by equipping `eval`, and computes
@@ -291,7 +294,8 @@ fn analyze_slot_breakage_inner(
                 .unwrap_or(0.0);
             let new_req = build_new_req.max(item_req);
             let new_have = finite_stat(&eval.new_stats, val_key).unwrap_or(d_new);
-            let old_req_opt = finite_stat(base_stats, req_key);
+            let old_req_opt = finite_stat(base_stats, req_key)
+                .or_else(|| base_stats.contains_key(val_key).then_some(0.0));
             let old_have = finite_stat(base_stats, val_key).unwrap_or(d_old);
 
             let direct_item_block = item_req > 0.0 && new_have + 0.5 < item_req;
@@ -483,6 +487,7 @@ fn analyze_slot_breakage_inner(
 
     let has_hard_break = issues.iter().any(|i| i.severity == "hard");
     let fixes = solve_cheapest_fixes(
+        &eval.slot,
         &attr_shortfalls,
         &resist_deficits,
         spirit_missing,
@@ -508,6 +513,7 @@ fn socket_cap_note(sockets: i64) -> &'static str {
 }
 
 fn solve_cheapest_fixes(
+    slot: &str,
     attr_shortfalls: &[(&'static str, i64)],
     resist_deficits: &[(&'static str, i64)],
     spirit_missing: i64,
@@ -519,6 +525,12 @@ fn solve_cheapest_fixes(
     let has_spirit_break = spirit_missing > 0;
     let has_attr = !attr_shortfalls.is_empty();
     let has_res = !resist_deficits.is_empty();
+    let is_weapon_slot = slot.starts_with("Weapon ");
+    // On non-weapon slots (Ring, Amulet, Armour, Belt, etc.), a Spirit or attribute deficit
+    // disables Herald/Minion/buff skills — weapon compatibility is NOT the cause!
+    let skill_explained_by_non_weapon_deficit =
+        has_skill_break && !is_weapon_slot && (has_spirit_break || has_attr);
+    let blocks_full_solve = has_skill_break && !skill_explained_by_non_weapon_deficit;
 
     // Precompute resist rune package, comparing individual elemental runes against
     // Soul Core of Citaqualotl (+6% All Ele Res) on multi-element shortfalls.
@@ -716,7 +728,7 @@ fn solve_cheapest_fixes(
                     "{pkg_label} + Disable 1 reservation (≥{spirit_missing} Spirit)"
                 ),
                 estimated_ex: round1(*pkg_cost),
-                solves_all: !has_skill_break && fits_sockets,
+                solves_all: !blocks_full_solve && fits_sockets,
                 detail: format!(
                     "{pkg_detail}; also toggle off a secondary Spirit reservation (frees ≥{spirit_missing} Spirit)"
                 ),
@@ -729,7 +741,7 @@ fn solve_cheapest_fixes(
                     "{best_label} + Roll +{spirit_missing}+ Spirit on Amulet/Chest"
                 ),
                 estimated_ex: round1(*best_cost + 15.0),
-                solves_all: !has_skill_break && fits_sockets,
+                solves_all: !blocks_full_solve && fits_sockets,
                 detail: format!(
                     "{best_detail}; roll +Spirit on Solar Amulet/Chest to keep all reservations active"
                 ),
@@ -741,14 +753,14 @@ fn solve_cheapest_fixes(
             fixes.push(AutoFixOption {
                 label: pkg_label,
                 estimated_ex: round1(pkg_cost),
-                solves_all: !has_skill_break && !has_spirit_break && fits_sockets,
+                solves_all: !blocks_full_solve && !has_spirit_break && fits_sockets,
                 detail: pkg_detail,
             });
         }
 
         // Spirit-only deficit recovery options (when no Attr/Res issues coexist)
         if has_spirit_break {
-            let solves_all = !has_skill_break;
+            let solves_all = !blocks_full_solve;
             fixes.push(AutoFixOption {
                 label: format!("Disable lowest-priority reservation (frees ≥{spirit_missing} Spirit)"),
                 estimated_ex: 0.0,
@@ -766,26 +778,39 @@ fn solve_cheapest_fixes(
         }
     }
 
-    // Disabled active skill recovery note (if not already explained solely by an attr shortage)
-    if has_skill_break {
+    // Disabled active skill recovery note (skip bogus weapon-compatibility note when a
+    // non-weapon Spirit or attribute deficit already explains the disabled Herald/Minion skill).
+    if has_skill_break && !skill_explained_by_non_weapon_deficit {
         let skill_list = disabled_skills.join(", ");
-        let detail = if has_attr {
-            format!("Fixing the attribute shortage may re-enable {skill_list}; otherwise this weapon/offhand class cannot cast it")
+        let (label, detail) = if is_weapon_slot {
+            let detail = if has_attr || has_spirit_break {
+                format!("Fixing the Spirit/attribute shortage may re-enable {skill_list}; otherwise this weapon/offhand class cannot use it")
+            } else {
+                format!("Equipped weapon/offhand type cannot use {skill_list} — requires a compatible base or skill swap")
+            };
+            (format!("Check weapon compatibility for {skill_list}"), detail)
         } else {
-            format!("Equipped weapon/offhand type cannot use {skill_list} — requires a compatible base or skill swap")
+            (
+                format!("Check skill grant/source for {skill_list}"),
+                format!("Replacing this item removes {skill_list} — check item-granted skills or skill requirements"),
+            )
         };
         fixes.push(AutoFixOption {
-            label: format!("Check weapon compatibility for {skill_list}"),
+            label,
             estimated_ex: 0.0,
             solves_all: false,
             detail,
         });
     }
 
-    // Prefer full-solve options over partial options, then sort cheapest first
+    // Prefer full-solve options over partial options, keep advisory "Check ..." notes behind
+    // actionable Spirit/Attr/Res fixes, then sort cheapest first.
     fixes.sort_by(|a, b| {
+        let a_check = a.label.starts_with("Check ");
+        let b_check = b.label.starts_with("Check ");
         b.solves_all
             .cmp(&a.solves_all)
+            .then_with(|| a_check.cmp(&b_check))
             .then_with(|| a.estimated_ex.total_cmp(&b.estimated_ex))
     });
     fixes.truncate(3);
@@ -1072,5 +1097,56 @@ mod tests {
         let rep_u = analyze_slot_breakage(&eval_u, &base_u, None)
             .expect("large uncapped ele res drop must be flagged");
         assert!(rep_u.issues.iter().any(|i| i.kind == "resist" && i.label == "-26% Fire Res"));
+    }
+
+    #[test]
+    fn r08_ignore_attr_checks_new_stats_absent_req_key_and_non_weapon_skill_fix() {
+        // R08-06 (P1): Removing an IgnoreAttributeRequirements item (base=1, new=0) MUST flag breakage!
+        let (mut eval, mut base) = mk_clean_eval();
+        base.insert("IgnoreAttributeRequirements".into(), 1.0);
+        eval.new_stats.insert("Int".into(), 60.0); // ReqInt = 100 -> -40 Int!
+        let rep_rm = analyze_slot_breakage(&eval, &base, None)
+            .expect("removing IgnoreAttributeRequirements item must flag attribute shortage");
+        assert!(rep_rm.issues.iter().any(|i| i.kind == "attr" && i.label == "-40 Int"));
+
+        // Fallback to base_stats still applies ONLY when new_stats is empty
+        let mut eval_empty = eval.clone();
+        eval_empty.new_stats.clear();
+        eval_empty.deltas.new_int = 60.0;
+        eval_empty.deltas.build_req_int = 100.0;
+        eval_empty.deltas.new_fire_res = 75.0;
+        eval_empty.deltas.new_cold_res = 75.0;
+        eval_empty.deltas.new_light_res = 75.0;
+        eval_empty.deltas.new_chaos_res = 45.0;
+        eval_empty.deltas.new_spirit_unreserved = 20.0;
+        assert!(analyze_slot_breakage(&eval_empty, &base, None).is_none());
+
+        // R08-07 (P1): Absent ReqStr on populated base_stats (contains "Str") treated as 0.0
+        let (mut eval_abs, mut base_abs) = mk_clean_eval();
+        base_abs.remove("ReqStr");
+        base_abs.insert("Str".into(), 12.0);
+        eval_abs.new_stats.insert("Str".into(), 22.0); // higher than old_have=12!
+        eval_abs.new_stats.insert("ReqStr".into(), 120.0); // newly introduced req!
+        let rep_abs = analyze_slot_breakage(&eval_abs, &base_abs, None)
+            .expect("absent ReqStr on populated base_stats must catch newly introduced -98 Str");
+        assert!(rep_abs.issues.iter().any(|i| i.kind == "attr" && i.label == "-98 Str"));
+
+        // R08-08 (P2): Non-weapon Spirit deficit disabling Herald must NOT emit "Check weapon compatibility"
+        let (mut eval_sp, base_sp) = mk_clean_eval();
+        eval_sp.slot = "Amulet".into();
+        eval_sp.new_stats.insert("SpiritUnreserved".into(), -25.0);
+        eval_sp.skills.push(SkillDelta {
+            name: "Herald of Ash".into(),
+            base_dps: 8_000.0,
+            new_dps: 0.0,
+            ..Default::default()
+        });
+        let rep_sp = analyze_slot_breakage(&eval_sp, &base_sp, None).expect("spirit breakage");
+        assert!(
+            !rep_sp.fixes.iter().any(|f| f.label.contains("weapon compatibility")),
+            "non-weapon Spirit deficit must not suggest weapon compatibility: {:?}",
+            rep_sp.fixes
+        );
+        assert!(rep_sp.fixes[0].label.contains("Spirit") && rep_sp.fixes[0].solves_all);
     }
 }

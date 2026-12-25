@@ -72,7 +72,7 @@ fn write_poe2_trade_css(css: &mut String) {
 }}
 .item-title.rare {{ color: #ffff77; }}
 .item-title.item-base.rare {{ color: #f5e29e; }}
-.item-title.unique, .item-title.item-base.unique {{ color: #af6025; }}
+.item-title.unique, .item-title.item-base.unique {{ color: #d47a38; }}
 .item-title.magic, .item-title.item-base.magic {{ color: #8888ff; }}
 .item-title.currency, .item-title.item-base.currency {{ color: #aa9e82; }}
 .item-title.gem, .item-title.item-base.gem {{ color: #1ba29b; }}
@@ -380,13 +380,13 @@ fn write_poe2_trade_css(css: &mut String) {
 
 /* Instant Buyout / Online badges & primary equip */
 .equip-btn.primary {{
-    background-color: #2a8f3e;
+    background-color: #227a34;
     border-color: #3fb456;
     color: #ffffff;
 }}
-.equip-btn.primary:hover {{ background-color: #33a84a; color: #ffffff; }}
+.equip-btn.primary:hover {{ background-color: #26873a; color: #ffffff; }}
 .comp-badge.comp-instant, .comp-badge.comp-online {{
-    background-color: #2a8f3e;
+    background-color: #227a34;
     color: #ffffff;
     border-radius: 1px;
     padding: 0 5px;
@@ -2986,17 +2986,160 @@ pub(crate) fn strip_css_transitions(css: &str) -> String {
     out
 }
 
-/// Builds the full theme stylesheet scaled proportionally by `effective_scale` (1.0 = baseline 1080p),
-/// omitting CSS hover transitions when running under the software Cairo renderer.
-pub(crate) fn build_css_scaled(cfg: &UiConfig, scale: f64) -> String {
+/// Returns true when a single CSS `box-shadow` layer has a non-zero blur radius
+/// (the 3rd numeric length token in `<offset-x> <offset-y> [<blur-radius> [<spread-radius>]]`).
+fn box_shadow_layer_has_blur(layer: &str) -> bool {
+    let mut len_idx = 0usize;
+    let bytes = layer.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth = 0u32;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if paren_depth > 0 || b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Scan one token outside parentheses.
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' && bytes[i] != b')' {
+            i += 1;
+        }
+        let tok = &layer[start..i];
+        let tb = tok.as_bytes();
+        let is_len = !tb.is_empty()
+            && (tb[0].is_ascii_digit()
+                || ((tb[0] == b'-' || tb[0] == b'+') && tb.len() > 1 && tb[1].is_ascii_digit()));
+        if is_len {
+            len_idx += 1;
+            if len_idx == 3 {
+                let num_part = tok.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+                return num_part.parse::<f64>().is_ok_and(|v| v.abs() > 1e-6);
+            }
+        }
+    }
+    false
+}
+
+/// Flattens blurred CSS `box-shadow` declarations (`blur > 0`) to crisp 0-blur borders/insets
+/// (or `box-shadow: none;` when every shadow layer in a declaration was blurred), avoiding
+/// costly software Gaussian blur passes under GTK4's Cairo renderer.
+pub(crate) fn flatten_blurred_box_shadows(css: &str) -> String {
+    if !css.contains("box-shadow:") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len());
+    for line in css.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed
+            .strip_prefix("box-shadow:")
+            .and_then(|s| s.strip_suffix(';'))
+        {
+            let val_t = val.trim();
+            if val_t.eq_ignore_ascii_case("none") {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            // Split comma-separated shadow layers outside `rgba(...)` parentheses.
+            let mut kept: Vec<&str> = Vec::new();
+            let mut depth = 0u32;
+            let mut seg_start = 0usize;
+            for (idx, b) in val_t.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => depth = depth.saturating_sub(1),
+                    b',' if depth == 0 => {
+                        let layer = val_t[seg_start..idx].trim();
+                        if !layer.is_empty() && !box_shadow_layer_has_blur(layer) {
+                            kept.push(layer);
+                        }
+                        seg_start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            let last_layer = val_t[seg_start..].trim();
+            if !last_layer.is_empty() && !box_shadow_layer_has_blur(last_layer) {
+                kept.push(last_layer);
+            }
+            let indent_len = line.len() - line.trim_start().len();
+            out.push_str(&line[..indent_len]);
+            if kept.is_empty() {
+                out.push_str("box-shadow: none;\n");
+            } else {
+                out.push_str("box-shadow: ");
+                for (k, layer) in kept.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(layer);
+                }
+                out.push_str(";\n");
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Cache key `(theme_lowercase, opacity_pct, is_software_cairo)` for the unscaled base CSS
+/// so live zoom/resize only scales pixel lengths instead of re-formatting `theme.rs` + `tooltip_style.rs`.
+pub(crate) fn base_css_cache_key(cfg: &UiConfig) -> (String, u32, bool) {
+    let op = if cfg.opacity.is_finite() {
+        cfg.opacity.clamp(0.4, 1.0)
+    } else {
+        0.94
+    };
+    (
+        cfg.theme.trim().to_ascii_lowercase(),
+        (op * 100.0).round() as u32,
+        is_software_cairo_renderer(),
+    )
+}
+
+/// Builds the unscaled base stylesheet for `cfg`, stripping transitions and blurred box-shadows
+/// when running under GTK4's software Cairo renderer.
+pub(crate) fn build_unscaled_base_css(cfg: &UiConfig) -> String {
     let mut base = build_css(cfg);
     if is_software_cairo_renderer() {
         base = strip_css_transitions(&base);
+        base = flatten_blurred_box_shadows(&base);
     }
+    base
+}
+
+#[cfg(test)]
+pub(crate) fn build_cairo_base_css(cfg: &UiConfig) -> String {
+    let base = build_css(cfg);
+    flatten_blurred_box_shadows(&strip_css_transitions(&base))
+}
+
+/// Scales a cached unscaled base stylesheet by `scale` (`1.0` = identity).
+pub(crate) fn scale_cached_base_css(base_css: &str, scale: f64) -> String {
     if !scale.is_finite() || (scale - 1.0).abs() < 0.005 {
-        return base;
+        return base_css.to_string();
     }
-    scale_css_px(&base, scale)
+    scale_css_px(base_css, scale)
+}
+
+/// Builds the full theme stylesheet scaled proportionally by `effective_scale` (1.0 = baseline 1080p),
+/// omitting CSS hover transitions and blurred box-shadows when running under software Cairo.
+#[cfg(test)]
+pub(crate) fn build_css_scaled(cfg: &UiConfig, scale: f64) -> String {
+    let base = build_unscaled_base_css(cfg);
+    scale_cached_base_css(&base, scale)
 }
 
 #[cfg(test)]
@@ -3049,7 +3192,7 @@ mod tests {
             "rgba(110, 91, 52, 0.95)",
             "#ffff77",
             "#f5e29e",
-            "#af6025",
+            "#d47a38",
             "#8888ff",
             "#aa9e82",
             "#1ba29b",
@@ -3062,7 +3205,8 @@ mod tests {
             "#1e3d61",
             "#5e4419",
             "#8c682b",
-            "#2a8f3e",
+            "#227a34",
+            "#26873a",
         ] {
             assert!(poe2.contains(needle), "poe2 missing {needle}");
         }
@@ -3572,5 +3716,42 @@ mod tests {
         let stripped = strip_css_transitions(&poe2);
         assert!(!stripped.contains("transition:"));
         assert_eq!(stripped.matches('{').count(), stripped.matches('}').count());
+
+        // R12-10: WCAG AA 4.5:1 contrast on poe2 primary equip, comp badges, and unique title
+        assert!(poe2.contains(".item-title.unique, .item-title.item-base.unique {\n    color: #d47a38;")
+            || poe2.contains(".item-title.unique, .item-title.item-base.unique { color: #d47a38; }"));
+        assert!(poe2.contains(".equip-btn.primary {\n    background-color: #227a34;"));
+        assert!(poe2.contains(".equip-btn.primary:hover { background-color: #26873a; color: #ffffff; }"));
+        assert!(poe2.contains(".comp-badge.comp-instant, .comp-badge.comp-online {\n    background-color: #227a34;"));
+
+        // P05-02: Cairo box-shadow flattener drops blurred layers (`blur > 0`) while keeping crisp 0-blur insets
+        let flat = flatten_blurred_box_shadows(&poe2);
+        assert_eq!(flat.matches('{').count(), flat.matches('}').count());
+        assert!(
+            flat.contains("box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.92), inset 0 0 0 2px rgba(110, 91, 52, 0.22);"),
+            ".card must keep crisp 0-blur inset borders and drop 10px blur"
+        );
+        assert!(!flat.contains("0 2px 10px rgba(0, 0, 0, 0.55)"));
+        assert!(!flat.contains("0 1px 3px rgba(0, 0, 0, 0.7)"));
+        for line in flat.lines() {
+            if let Some(val) = line.trim().strip_prefix("box-shadow:").and_then(|s| s.strip_suffix(';')) {
+                let vt = val.trim();
+                if !vt.eq_ignore_ascii_case("none") {
+                    assert!(
+                        !box_shadow_layer_has_blur(vt),
+                        "flattened CSS still had blurred box-shadow: {line}"
+                    );
+                }
+            }
+        }
+
+        // P05-01: base CSS cache key ignores scale & layout fields and tracks theme + opacity
+        let mut c1 = cfg("poe2");
+        c1.scale = 1.0;
+        let mut c2 = cfg("PoE2");
+        c2.scale = 1.35;
+        assert_eq!(base_css_cache_key(&c1), base_css_cache_key(&c2));
+        c2.opacity = 0.80;
+        assert_ne!(base_css_cache_key(&c1), base_css_cache_key(&c2));
     }
 }

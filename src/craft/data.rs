@@ -1111,8 +1111,35 @@ impl CraftPool {
         trimmed
     }
 
-    /// Looks up a base item by exact display name (case-insensitive, applying `RenamedBases_1_0`).
-    pub fn find_base(&self, name: &str) -> Option<&CraftBase> {
+    /// Strips leading PoE 2 base item qualifiers (`Superior `, `Exceptional `, `Socketed `)
+    /// and returns `(trimmed_rest, byte_offset_in_original)`.
+    pub(crate) fn strip_leading_qualifiers(name: &str) -> (&str, usize) {
+        let trimmed_start = name.trim_start();
+        let mut off = name.len() - trimmed_start.len();
+        let mut s = trimmed_start.trim_end();
+        loop {
+            let mut stripped = false;
+            for lead in ["Superior ", "Exceptional ", "Socketed "] {
+                if s.len() >= lead.len()
+                    && s.is_char_boundary(lead.len())
+                    && s[..lead.len()].eq_ignore_ascii_case(lead)
+                {
+                    let rest = &s[lead.len()..];
+                    let rest_trim = rest.trim_start();
+                    off += lead.len() + (rest.len() - rest_trim.len());
+                    s = rest_trim;
+                    stripped = true;
+                    break;
+                }
+            }
+            if !stripped {
+                break;
+            }
+        }
+        (s, off)
+    }
+
+    fn find_base_exact(&self, name: &str) -> Option<&CraftBase> {
         let canonical = self.normalize_base_name(name);
         let low = canonical.to_ascii_lowercase();
         if let Some(&(off, len)) = self.base_by_name_lower.get(low.as_str())
@@ -1132,30 +1159,84 @@ impl CraftPool {
         None
     }
 
-    /// Finds the longest known base name occurring as a suffix inside a Magic item title
-    /// (e.g. `"Athlete's Dusk Ring of Tzteosh"` -> `Dusk Ring`).
-    pub fn find_base_in_magic_name(&self, magic_name: &str) -> Option<&CraftBase> {
-        let cleaned = magic_name.trim();
-        if let Some(b) = self.find_base(cleaned) {
+    /// Looks up a base item by exact display name (case-insensitive, applying `RenamedBases_1_0`
+    /// and stripping leading `"Superior "` / `"Exceptional "` / `"Socketed "` qualifiers).
+    pub fn find_base(&self, name: &str) -> Option<&CraftBase> {
+        if let Some(b) = self.find_base_exact(name) {
             return Some(b);
         }
-        // Strip trailing " of ..." suffix first if present.
-        let without_of = cleaned
-            .split_once(" of ")
-            .map(|(head, _)| head.trim())
-            .unwrap_or(cleaned);
-        if let Some(b) = self.find_base(without_of) {
-            return Some(b);
+        let (stripped, _) = Self::strip_leading_qualifiers(name);
+        if stripped.len() < name.trim().len() {
+            return self.find_base_exact(stripped);
         }
-        // Try dropping leading prefix words (1..=3 words) and matching against known bases.
-        let words: Vec<&str> = without_of.split_whitespace().collect();
-        for start in 1..words.len() {
-            let candidate = words[start..].join(" ");
-            if let Some(b) = self.find_base(&candidate) {
-                return Some(b);
+        None
+    }
+
+    /// Finds the longest known base name occurring inside a Magic item title, returning
+    /// `(base, start_byte, end_byte)` as a byte span within `magic_name`.
+    ///
+    /// Handles bases containing `" of "` (such as `"Fists of Stone"` in
+    /// `"Bully's Fists of Stone of the Lizard"`) by testing `" of "` boundaries right-to-left,
+    /// handles renamed pre-1.0 bases (returning the matched substring span in `magic_name`),
+    /// and enforces word-boundary starts.
+    pub fn find_base_span_in_magic_name(
+        &self,
+        magic_name: &str,
+    ) -> Option<(&CraftBase, usize, usize)> {
+        let (title, lead_off) = Self::strip_leading_qualifiers(magic_name);
+        if title.is_empty() {
+            return None;
+        }
+
+        // Collect candidate end positions right-to-left: full title first, then every " of " boundary.
+        let title_low = title.to_ascii_lowercase();
+        let mut candidate_ends: Vec<usize> = Vec::with_capacity(4);
+        candidate_ends.push(title.len());
+        let mut search_end = title_low.len();
+        while let Some(pos) = title_low[..search_end].rfind(" of ") {
+            if pos > 0 {
+                candidate_ends.push(pos);
+            }
+            search_end = pos;
+        }
+
+        // Collect word-boundary byte starts within `title`.
+        let mut word_starts: Vec<usize> = Vec::with_capacity(8);
+        let mut prev_ws = true;
+        for (idx, ch) in title.char_indices() {
+            if ch.is_whitespace() {
+                prev_ws = true;
+            } else if prev_ws {
+                word_starts.push(idx);
+                prev_ws = false;
+            }
+        }
+
+        for end in candidate_ends {
+            let head = title[..end].trim_end();
+            let head_len = head.len();
+            if head_len == 0 {
+                continue;
+            }
+            for &ws in &word_starts {
+                if ws >= head_len {
+                    break;
+                }
+                let candidate = &head[ws..head_len];
+                if let Some(b) = self.find_base_exact(candidate) {
+                    return Some((b, lead_off + ws, lead_off + head_len));
+                }
             }
         }
         None
+    }
+
+    /// Finds the longest known base name occurring inside a Magic item title
+    /// (e.g. `"Athlete's Dusk Ring of Tzteosh"` -> `Dusk Ring`,
+    /// `"Bully's Fists of Stone of the Lizard"` -> `Fists of Stone`).
+    pub fn find_base_in_magic_name(&self, magic_name: &str) -> Option<&CraftBase> {
+        self.find_base_span_in_magic_name(magic_name)
+            .map(|(b, _, _)| b)
     }
 
     pub fn find_mod(&self, id: &str) -> Option<&CraftMod> {
@@ -1574,8 +1655,10 @@ fn parse_signed_affix_cap_delta(lower_line: &str, needle: &str) -> Option<i16> {
         prefix = stripped.trim_end();
     }
     let token = prefix.split_whitespace().last()?;
-    if token.starts_with('+') || token.starts_with('-') {
-        token.parse::<i16>().ok()
+    // Strip Alt+Ctrl+C roll annotation such as `+1(1)` or `-1(-1)`.
+    let num_tok = token.split('(').next().unwrap_or(token);
+    if num_tok.starts_with('+') || num_tok.starts_with('-') {
+        num_tok.parse::<i16>().ok()
     } else {
         None
     }
@@ -1589,13 +1672,13 @@ pub(crate) fn extract_template_ranges_f32(stat: &str, out: &mut Vec<(f32, f32)>)
         if bytes[i] == b'('
             && let Some(close_rel) = stat[i + 1..].find(')')
         {
-            let inner = &stat[i + 1..i + 1 + close_rel];
+            let inner = stat[i + 1..i + 1 + close_rel].trim();
             let search_start = usize::from(inner.starts_with('-'));
             if let Some(dash_rel) = inner[search_start..].find('-') {
                 let dash = search_start + dash_rel;
                 if let (Ok(a), Ok(b)) = (
-                    inner[..dash].parse::<f32>(),
-                    inner[dash + 1..].parse::<f32>(),
+                    inner[..dash].trim().parse::<f32>(),
+                    inner[dash + 1..].trim().parse::<f32>(),
                 ) {
                     out.push((a, b));
                     i += close_rel + 2;
@@ -1626,16 +1709,39 @@ pub(crate) fn extract_template_ranges_f32(stat: &str, out: &mut Vec<(f32, f32)>)
 
 /// Normalizes a stat template or rolled stat line into a numeric-stripped skeleton
 /// for fast fuzzy mod matching (e.g. `"+(80-99) to maximum Life"` and `"+92 to maximum Life"`
-/// both normalize to `"+# to maximum life"`). Single heap allocation!
+/// both normalize to `"+# to maximum life"`, and signed ranges `(-50-30)%` / `-20(-50-30)%` / `-20%`
+/// all normalize to `#%`). Single heap allocation!
 pub fn normalize_stat_skeleton(line: &str) -> String {
-    let trimmed = line
-        .trim()
-        .trim_end_matches("(fractured)")
-        .trim_end_matches("(desecrated)")
-        .trim_end_matches("(implicit)")
-        .trim_end_matches("(enchant)")
-        .trim_end_matches("(rune)")
-        .trim();
+    let mut trimmed = line.trim();
+    loop {
+        let mut stripped = false;
+        for suf in [
+            "(fractured)",
+            "(forgemarked)",
+            "(desecrated)",
+            "(implicit)",
+            "(enchant)",
+            "(rune)",
+            "(crafted)",
+            "(augmented)",
+            "(unmet)",
+            "(scourged)",
+            "(mutated)",
+            "(unscalable)",
+        ] {
+            if trimmed.len() >= suf.len()
+                && trimmed.is_char_boundary(trimmed.len() - suf.len())
+                && trimmed[trimmed.len() - suf.len()..].eq_ignore_ascii_case(suf)
+            {
+                trimmed = trimmed[..trimmed.len() - suf.len()].trim_end();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
 
     let mut out = String::with_capacity(trimmed.len());
     let bytes = trimmed.as_bytes();
@@ -1643,15 +1749,19 @@ pub fn normalize_stat_skeleton(line: &str) -> String {
     let mut pending_space = false;
     while i < bytes.len() {
         let b = bytes[i];
-        // Handle parenthesized numeric ranges like `(80-99)` or `(-50-30)`
+        // Handle parenthesized numeric ranges like `(80-99)` / `(-50-30)` and inline `(unscalable)`.
         if b == b'('
             && let Some(close_rel) = trimmed[i + 1..].find(')')
         {
-            let inner = &trimmed[i + 1..i + 1 + close_rel];
+            let inner = trimmed[i + 1..i + 1 + close_rel].trim();
+            if inner.eq_ignore_ascii_case("unscalable") {
+                i += close_rel + 2;
+                continue;
+            }
             if !inner.is_empty()
                 && inner
                     .bytes()
-                    .all(|c| c.is_ascii_digit() || c == b'-' || c == b'.' || c == b'+')
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'.' | b'+' | b' '))
                 && inner.bytes().any(|c| c.is_ascii_digit())
             {
                 if pending_space {
@@ -1665,8 +1775,30 @@ pub fn normalize_stat_skeleton(line: &str) -> String {
                 continue;
             }
         }
-        // Handle rolled numbers (with optional decimal)
-        if b.is_ascii_digit() {
+        // Handle rolled numbers (including leading `-` on negative numbers like `-20%` or `-0.3`,
+        // so negative rolls match signed templates like `(-50-30)%`).
+        let is_leading_neg_num = b == b'-'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_digit()
+                || (bytes[i + 1] == b'('
+                    && trimmed[i + 2..].find(')').is_some_and(|rel| {
+                        let inner = trimmed[i + 2..i + 2 + rel].trim();
+                        !inner.is_empty()
+                            && inner
+                                .bytes()
+                                .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'.' | b'+' | b' '))
+                            && inner.bytes().any(|c| c.is_ascii_digit())
+                    })));
+        if is_leading_neg_num {
+            if bytes[i + 1] == b'(' {
+                // Skip leading `-` and let the next iteration consume `(...)` as `#`.
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i].is_ascii_digit() {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
@@ -1675,11 +1807,11 @@ pub fn normalize_stat_skeleton(line: &str) -> String {
                 && bytes[i] == b'('
                 && let Some(close_rel) = trimmed[i + 1..].find(')')
             {
-                let inner = &trimmed[i + 1..i + 1 + close_rel];
+                let inner = trimmed[i + 1..i + 1 + close_rel].trim();
                 if !inner.is_empty()
                     && inner
                         .bytes()
-                        .all(|c| c.is_ascii_digit() || c == b'-' || c == b'.' || c == b'+')
+                        .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'.' | b'+' | b' '))
                     && inner.bytes().any(|c| c.is_ascii_digit())
                 {
                     i += close_rel + 2;
@@ -1791,7 +1923,13 @@ impl EssenceResolver {
             "Focus" => "Focus",
             "Quiver" => "Quiver",
             "Wand" => "Wand",
-            "Staff" => "Staff",
+            "Staff" => {
+                if base.sub_type.eq_ignore_ascii_case("Warstaff") || has_tag("warstaff") {
+                    "Warstaff"
+                } else {
+                    "Staff"
+                }
+            }
             "Sceptre" => "Sceptre",
             "Bow" => "Bow",
             "Crossbow" => "Crossbow",
@@ -2584,5 +2722,102 @@ mod tests {
         assert_eq!((item_lo.tier_rank, item_lo.total_tiers_for_base), (2, 2));
         assert_eq!((veiled.tier_rank, veiled.total_tiers_for_base), (1, 1));
         assert!(!elig.iter().any(|e| e.mod_entry.id.starts_with("Unique")));
+    }
+
+    #[test]
+    fn r02_03_08_10_14_warstaff_qualifiers_fists_of_stone_skeleton_and_cap_parens() {
+        let mut export = CraftPoolExport::default();
+        export
+            .renamed_bases
+            .insert("Armoured Vest".into(), "Adorned Coat".into());
+        export.bases.push(CraftBase {
+            name: "Adorned Coat".into(),
+            item_type: "Body Armour".into(),
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Fists of Stone".into(),
+            item_type: "Gloves".into(),
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Slicing Quarterstaff".into(),
+            item_type: "Staff".into(),
+            sub_type: "Warstaff".into(),
+            tags: vec!["weapon".into(), "warstaff".into(), "two_hand_weapon".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        export.bases.push(CraftBase {
+            name: "Voltaic Staff".into(),
+            item_type: "Staff".into(),
+            sub_type: String::new(),
+            tags: vec!["staff".into(), "twohand".into()],
+            max_prefixes: 3,
+            max_suffixes: 3,
+            ..Default::default()
+        });
+        let pool = CraftPool::from_export(export);
+
+        // R02-03: Staff with sub_type == "Warstaff" / tag "warstaff" maps to "Warstaff"
+        let qstaff = pool.find_base("Slicing Quarterstaff").unwrap();
+        let caster_staff = pool.find_base("Voltaic Staff").unwrap();
+        assert_eq!(
+            EssenceResolver::essence_slot_key_with_pool(qstaff, Some(&pool)),
+            "Warstaff"
+        );
+        assert_eq!(
+            EssenceResolver::essence_slot_key_with_pool(caster_staff, Some(&pool)),
+            "Staff"
+        );
+
+        // R02-08: Leading Superior / Exceptional / Socketed stripped in find_base
+        assert_eq!(pool.find_base("Superior Adorned Coat").unwrap().name, "Adorned Coat");
+        assert_eq!(pool.find_base("Exceptional Armoured Vest").unwrap().name, "Adorned Coat");
+        assert_eq!(pool.find_base("Socketed Fists of Stone").unwrap().name, "Fists of Stone");
+
+        // R02-10: Right-to-left " of " split & span for "Fists of Stone" and renamed bases
+        let magic_fists = "Bully's Fists of Stone of the Lizard";
+        let (b_fists, s, e) = pool.find_base_span_in_magic_name(magic_fists).unwrap();
+        assert_eq!(b_fists.name, "Fists of Stone");
+        assert_eq!(&magic_fists[s..e], "Fists of Stone");
+        assert_eq!(magic_fists[..s].trim(), "Bully's");
+        assert_eq!(magic_fists[e..].trim(), "of the Lizard");
+
+        let magic_ren = "Superior Bully's Armoured Vest of the Lizard";
+        let (b_ren, rs, re) = pool.find_base_span_in_magic_name(magic_ren).unwrap();
+        assert_eq!(b_ren.name, "Adorned Coat");
+        assert_eq!(&magic_ren[rs..re], "Armoured Vest");
+
+        // R02-14: normalize_stat_skeleton strips (unscalable) and normalizes negative ranges
+        assert_eq!(
+            normalize_stat_skeleton("+3(3) to Level of all Spell Skills (unscalable) (fractured)"),
+            "+# to level of all spell skills"
+        );
+        assert_eq!(
+            normalize_stat_skeleton("Curse Skills have (-50-30)% reduced Skill Effect Duration"),
+            normalize_stat_skeleton("Curse Skills have -20(-50-30)% reduced Skill Effect Duration")
+        );
+        assert_eq!(
+            normalize_stat_skeleton("Curse Skills have (-50-30)% reduced Skill Effect Duration"),
+            normalize_stat_skeleton("Curse Skills have -20% reduced Skill Effect Duration")
+        );
+        // Alt+Ctrl+C `(1)` / `(-1)` cap annotations parse cleanly!
+        assert_eq!(
+            parse_base_affix_caps_from_implicits(
+                "Dusk Ring",
+                "Ring",
+                &[
+                    "+1(1) Prefix Modifier allowed".into(),
+                    "-1(-1) Suffix Modifier allowed".into(),
+                ]
+            ),
+            (4, 2)
+        );
     }
 }

@@ -147,7 +147,46 @@ expand_tilde() {
   fi
 }
 
+canonicalize_path() {
+  local p="$1"
+  [[ -n "$p" ]] || return 1
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$p" 2>/dev/null && return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$p" 2>/dev/null && return 0
+  fi
+  if [[ "$p" != /* ]]; then
+    p="$PWD/$p"
+  fi
+  local parent base
+  parent="$(dirname -- "$p")"
+  base="$(basename -- "$p")"
+  if [[ -d "$parent" ]]; then
+    parent="$(cd "$parent" && pwd -P)"
+    if [[ "$parent" == "/" ]]; then
+      printf '/%s' "$base"
+    else
+      printf '%s/%s' "$parent" "$base"
+    fi
+  else
+    printf '%s' "$p"
+  fi
+}
+
 HEADLESS_DIR="$(expand_tilde "$HEADLESS_DIR")"
+if [[ -z "${HEADLESS_DIR//[[:space:]]/}" ]]; then
+  err "Target --dir path cannot be empty."
+  exit 2
+fi
+HEADLESS_DIR="$(canonicalize_path "$HEADLESS_DIR")"
+while [[ "$HEADLESS_DIR" != "/" && "$HEADLESS_DIR" == */ ]]; do
+  HEADLESS_DIR="${HEADLESS_DIR%/}"
+done
+if [[ -z "$HEADLESS_DIR" || "$HEADLESS_DIR" == "/" ]]; then
+  err "Refusing to use empty path or root '/' as --dir."
+  exit 2
+fi
 
 prompt_yes_no() {
   local question="$1"
@@ -247,12 +286,17 @@ set_config_paths_key() {
   local cfg="$1"
   local key="$2"
   local val="$3"
+  local replace="${4:-0}"
 
   if [[ "$UPDATE_CONFIG" -eq 0 ]]; then
     return 0
   fi
+  local has_key=0
   if config_has_paths_key "$cfg" "$key"; then
-    return 0
+    has_key=1
+    if [[ "$replace" -eq 0 ]]; then
+      return 0
+    fi
   fi
 
   local escaped
@@ -260,7 +304,11 @@ set_config_paths_key() {
   local toml_line="${key} = \"${escaped}\""
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    info "[dry-run] Would add to $cfg under [paths]: $toml_line"
+    if [[ "$has_key" -eq 1 ]]; then
+      info "[dry-run] Would update in $cfg under [paths]: $toml_line"
+    else
+      info "[dry-run] Would add to $cfg under [paths]: $toml_line"
+    fi
     return 0
   fi
 
@@ -277,22 +325,51 @@ set_config_paths_key() {
 ${toml_line}
 EOF
   else
-    TOML_LINE="$toml_line" awk '
-      BEGIN { inserted = 0; line = ENVIRON["TOML_LINE"] }
+    TOML_KEY="$key" TOML_LINE="$toml_line" awk '
+      BEGIN {
+        inserted = 0
+        in_paths = 0
+        key = ENVIRON["TOML_KEY"]
+        line = ENVIRON["TOML_LINE"]
+      }
       /^[[:space:]]*\[paths\][[:space:]]*(#.*)?$/ {
+        in_paths = 1
         print
-        if (!inserted) {
+        next
+      }
+      /^[[:space:]]*\[/ {
+        if (in_paths && !inserted) {
           print line
           inserted = 1
         }
+        in_paths = 0
+        print
         next
+      }
+      in_paths {
+        trimmed = $0
+        sub(/^[[:space:]]+/, "", trimmed)
+        if (index(trimmed, key) == 1) {
+          rest = substr(trimmed, length(key) + 1)
+          if (rest ~ /^[[:space:]]*=/) {
+            if (!inserted) {
+              print line
+              inserted = 1
+            }
+            next
+          }
+        }
       }
       { print }
       END {
         if (!inserted) {
-          print ""
-          print "[paths]"
-          print line
+          if (in_paths) {
+            print line
+          } else {
+            print ""
+            print "[paths]"
+            print line
+          }
         }
       }
     ' "$cfg" > "$tmp_cfg"
@@ -452,9 +529,15 @@ end
 
 function M.find(s, pattern, init, plain)
 	local binit = init and char_to_byte_idx(s, init) or 1
-	local bs, be = string.find(s, pattern, binit, plain and true or false)
+	local res = { string.find(s, pattern, binit, plain and true or false) }
+	local bs, be = res[1], res[2]
 	if not bs then return nil end
-	return byte_to_char_idx(s, bs), byte_to_char_idx(s, be)
+	local cs = (bs > #s) and (M.len(s) + 1) or byte_to_char_idx(s, bs)
+	local ce = (be >= bs) and byte_to_char_idx(s, be) or (cs - 1)
+	if #res > 2 then
+		return cs, ce, unpack(res, 3)
+	end
+	return cs, ce
 end
 
 function M.gsub(s, pattern, repl, n)
@@ -470,10 +553,45 @@ function M.gmatch(s, pattern)
 	return string.gmatch(s, pattern)
 end
 
+local function encode_utf8(cp)
+	cp = math.floor(tonumber(cp) or 0)
+	if cp < 0 or cp > 0x10FFFF then
+		error("bad argument to 'char' (value out of range)", 2)
+	end
+	if cp < 0x80 then
+		return string.char(cp)
+	elseif cp < 0x800 then
+		return string.char(
+			0xC0 + math.floor(cp / 0x40),
+			0x80 + (cp % 0x40)
+		)
+	elseif cp < 0x10000 then
+		return string.char(
+			0xE0 + math.floor(cp / 0x1000),
+			0x80 + (math.floor(cp / 0x40) % 0x40),
+			0x80 + (cp % 0x40)
+		)
+	else
+		return string.char(
+			0xF0 + math.floor(cp / 0x40000),
+			0x80 + (math.floor(cp / 0x1000) % 0x40),
+			0x80 + (math.floor(cp / 0x40) % 0x40),
+			0x80 + (cp % 0x40)
+		)
+	end
+end
+
 function M.lower(s) return string.lower(s) end
 function M.upper(s) return string.upper(s) end
 function M.byte(s, i, j) return string.byte(s, i, j) end
-function M.char(...) return string.char(...) end
+function M.char(...)
+	local n = select("#", ...)
+	local out = {}
+	for i = 1, n do
+		out[i] = encode_utf8(select(i, ...))
+	end
+	return table.concat(out)
+end
 
 return M
 LUAEOF
@@ -632,18 +750,24 @@ install_via_flatpak() {
 
   local fp_dir="$HOME/.var/app/$FLATPAK_ID/data/RustyPathOfBuilding2"
 
-  set_config_paths_key "$CONFIG_FILE" "pob_install_dir" "$fp_dir"
-
-  if [[ "$DRY_RUN" -eq 0 ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
     if is_valid_pob2_dir "$fp_dir"; then
-      ensure_lua_utf8 "$fp_dir"
-      smoke_test_bridge "$fp_dir"
+      set_config_paths_key "$CONFIG_FILE" "pob_install_dir" "$fp_dir"
     else
-      warn "Launch PoB 2 once to initialize its data directory & authorize your PoE 2 account:"
-      printf '    %sflatpak run %s poe2%s\n' "$C_BOLD" "$FLATPAK_ID" "$C_RESET"
-      printf '  (Or open "Path of Building PoE 2" from your app launcher.)\n'
-      printf '  Then re-run %s./scripts/setup-pob2.sh%s (<0.2s) to install the lua-utf8 bridge shim.\n' "$C_BOLD" "$C_RESET"
+      info "[dry-run] Skipping [paths] pob_install_dir until Flatpak PoB 2 is launched once and creates $fp_dir"
     fi
+    return 0
+  fi
+
+  if is_valid_pob2_dir "$fp_dir"; then
+    set_config_paths_key "$CONFIG_FILE" "pob_install_dir" "$fp_dir"
+    ensure_lua_utf8 "$fp_dir"
+    smoke_test_bridge "$fp_dir"
+  else
+    warn "Launch PoB 2 once to initialize its data directory & authorize your PoE 2 account:"
+    printf '    %sflatpak run %s poe2%s\n' "$C_BOLD" "$FLATPAK_ID" "$C_RESET"
+    printf '  (Or open "Path of Building PoE 2" from your app launcher.)\n'
+    printf '  Then re-run %s./scripts/setup-pob2.sh%s (<0.2s) to save [paths] pob_install_dir and install the lua-utf8 bridge shim.\n' "$C_BOLD" "$C_RESET"
   fi
 }
 
@@ -693,8 +817,19 @@ install_via_headless() {
   while [[ "$dest" != "/" && "$dest" == */ ]]; do
     dest="${dest%/}"
   done
+  if [[ -z "$dest" || "$dest" == "/" ]]; then
+    err "Refusing to install headless PoB 2 into empty or root directory."
+    exit 2
+  fi
   local ref
   ref="$(resolve_latest_pob2_tag)"
+
+  local replace_stale_cfg=0
+  local cfg_pob_existing=""
+  cfg_pob_existing="$(read_config_path_key "$CONFIG_FILE" "pob_install_dir" 2>/dev/null || true)"
+  if [[ -n "$cfg_pob_existing" ]] && ! is_valid_pob2_dir "$(expand_tilde "$cfg_pob_existing")"; then
+    replace_stale_cfg=1
+  fi
 
   info "Installing headless Path of Building 2 engine ($ref) into $dest..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -705,8 +840,8 @@ install_via_headless() {
       printf '  [dry-run] curl -fsSL https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/archive/%s.tar.gz | tar -xz (Lua/Data only)\n' "$ref"
     fi
     printf '  [dry-run] stage into %s + install lua/lua-utf8.lua shim\n' "$dest"
-    if needs_explicit_config_dir "$dest"; then
-      set_config_paths_key "$CONFIG_FILE" "pob_install_dir" "$dest"
+    if [[ "$replace_stale_cfg" -eq 1 ]] || needs_explicit_config_dir "$dest"; then
+      set_config_paths_key "$CONFIG_FILE" "pob_install_dir" "$dest" "$replace_stale_cfg"
     fi
     return 0
   fi
@@ -723,7 +858,7 @@ install_via_headless() {
     info "Fetching calculation engine via sparse shallow clone (~32 MiB, skipping 440 MiB GUI textures)..."
     git clone --depth 1 --branch "$ref" --filter=blob:none --no-checkout --quiet "$POB2_REPO_URL" "$repo"
     git -C "$repo" sparse-checkout init --no-cone
-    git -C "$repo" sparse-checkout set --no-cone --stdin <<'SPARSE'
+    git -C "$repo" sparse-checkout set --stdin <<'SPARSE'
 /src/*.lua
 /src/Classes/
 /src/Data/
@@ -787,7 +922,13 @@ SPARSE
     backup="${dest}.old.$$"
     mv "$dest" "$backup"
   fi
-  mv "$stage" "$dest"
+  if ! mv "$stage" "$dest"; then
+    if [[ -n "$backup" && -e "$backup" && ! -e "$dest" ]]; then
+      mv "$backup" "$dest" || warn "Failed to restore previous installation from $backup"
+    fi
+    err "Failed to move staged PoB 2 files into $dest"
+    exit 1
+  fi
   [[ -n "$backup" ]] && rm -rf "$backup"
 
   rm -rf "$SETUP_WORK_DIR"
@@ -796,8 +937,8 @@ SPARSE
 
   ensure_lua_utf8 "$dest"
   ok "Headless PoB 2 engine ($ref) ready at: $dest"
-  if needs_explicit_config_dir "$dest"; then
-    set_config_paths_key "$CONFIG_FILE" "pob_install_dir" "$dest"
+  if [[ "$replace_stale_cfg" -eq 1 ]] || needs_explicit_config_dir "$dest"; then
+    set_config_paths_key "$CONFIG_FILE" "pob_install_dir" "$dest" "$replace_stale_cfg"
   fi
   smoke_test_bridge "$dest"
   printf '\n  %sNote:%s Headless mode provides the full PoB 2 calculation engine with zero GUI.\n' "$C_BOLD" "$C_RESET"

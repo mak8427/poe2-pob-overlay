@@ -268,7 +268,21 @@ pub(crate) fn prepare_sock_dir(sock_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn send_daemon_rpc(payload: Value) -> Result<Value, String> {
+#[derive(Debug)]
+enum DaemonRpcError {
+    NotRunning(String),
+    Other(String),
+}
+
+impl DaemonRpcError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotRunning(s) | Self::Other(s) => s,
+        }
+    }
+}
+
+fn send_daemon_rpc(payload: Value) -> Result<Value, DaemonRpcError> {
     let sock_path = runtime_sock_path();
     let using_tmp_fallback = env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty());
     if using_tmp_fallback
@@ -277,28 +291,62 @@ fn send_daemon_rpc(payload: Value) -> Result<Value, String> {
         match verify_sock_dir_owned(parent) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(format!("Overlay daemon not running ({e})"));
+                return Err(DaemonRpcError::NotRunning(format!(
+                    "Overlay daemon not running ({e})"
+                )));
             }
-            Err(e) => return Err(format!("Unsafe daemon socket directory ({e})")),
+            Err(e) => {
+                return Err(DaemonRpcError::Other(format!(
+                    "Unsafe daemon socket directory ({e})"
+                )));
+            }
         }
         if let Ok(sm) = fs::symlink_metadata(&sock_path)
             && (sm.file_type().is_symlink() || sm.uid() != current_uid())
         {
-            return Err(format!(
+            return Err(DaemonRpcError::Other(format!(
                 "Refusing to connect to unsafe socket {:?}",
                 sock_path
-            ));
+            )));
         }
     }
-    let mut stream = UnixStream::connect(&sock_path)
-        .map_err(|e| format!("Overlay daemon not running ({e})"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
-    let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    stream.write_all(&bytes).map_err(|e| e.to_string())?;
+    let mut stream = UnixStream::connect(&sock_path).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) {
+            DaemonRpcError::NotRunning(format!("Overlay daemon not running ({e})"))
+        } else {
+            DaemonRpcError::Other(format!("Failed to connect to overlay daemon ({e})"))
+        }
+    })?;
+    let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let timeout_secs = if matches!(action, "price" | "sync" | "reload_guide") {
+        60
+    } else {
+        20
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+    let bytes = serde_json::to_vec(&payload).map_err(|e| DaemonRpcError::Other(e.to_string()))?;
+    stream
+        .write_all(&bytes)
+        .map_err(|e| DaemonRpcError::Other(e.to_string()))?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut out = String::new();
-    stream.read_to_string(&mut out).map_err(|e| e.to_string())?;
-    serde_json::from_str(&out).map_err(|e| format!("Invalid daemon response: {e}"))
+    stream.read_to_string(&mut out).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            DaemonRpcError::Other(format!(
+                "Overlay daemon timed out after {timeout_secs}s waiting for '{action}'"
+            ))
+        } else {
+            DaemonRpcError::Other(e.to_string())
+        }
+    })?;
+    serde_json::from_str(&out)
+        .map_err(|e| DaemonRpcError::Other(format!("Invalid daemon response: {e}")))
 }
 
 fn is_valid_preset(s: &str) -> bool {
@@ -322,6 +370,44 @@ pub(crate) fn is_valid_anchor(s: &str) -> bool {
     )
 }
 
+fn scan_build_xmls_recursive(dir: &Path) -> (usize, Option<String>) {
+    if !dir.is_dir() {
+        return (0, None);
+    }
+    let mut count = 0usize;
+    let mut newest: Option<(SystemTime, String)> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && p.extension().and_then(|e| e.to_str()) == Some("xml") {
+                count += 1;
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let mt = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    if newest.as_ref().is_none_or(|(best_t, _)| mt > *best_t) {
+                        newest = Some((mt, stem.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    (count, newest.map(|(_, stem)| stem))
+}
+
 fn detect_active_build_name_for_cli(cfg: &AppConfig) -> Option<String> {
     if let Ok(v) = send_daemon_rpc(json!({ "action": "ping" }))
         && let Some(build_path) = v.get("build").and_then(|b| b.as_str()).filter(|s| !s.is_empty())
@@ -331,24 +417,7 @@ fn detect_active_build_name_for_cli(cfg: &AppConfig) -> Option<String> {
         return Some(stem.to_string());
     }
     let builds_dir = cfg.resolve_builds_dir();
-    let rd = fs::read_dir(&builds_dir).ok()?;
-    let mut newest: Option<(SystemTime, String)> = None;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("xml") {
-            continue;
-        }
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let mt = fs::metadata(&p)
-            .and_then(|m| m.modified())
-            .unwrap_or(UNIX_EPOCH);
-        if newest.as_ref().is_none_or(|(best_t, _)| mt > *best_t) {
-            newest = Some((mt, stem.to_string()));
-        }
-    }
-    newest.map(|(_, stem)| stem)
+    scan_build_xmls_recursive(&builds_dir).1
 }
 
 fn percent_decode_file_uri_path(raw: &str) -> String {
@@ -404,7 +473,7 @@ pub(crate) fn normalize_pasted_guide_source(raw: &str) -> String {
 
 pub(crate) fn read_clipboard_guide_source() -> Result<String, String> {
     let out = match Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain"])
+        .args(["--no-newline", "--type", "text"])
         .output()
     {
         Ok(o) if o.status.success() && !o.stdout.is_empty() => o,
@@ -536,6 +605,31 @@ fn load_config_for_cli_mutation() -> Result<AppConfig, String> {
     }
 }
 
+/// Resolves the active build (which may send a daemon `ping` RPC) **before** acquiring
+/// `config.toml.lock` so CLI mutations can never form a cross-process AB-BA deadlock with
+/// daemon workers holding `Mutex<PobEngine>` while waiting on `config.toml.lock`.
+fn mutate_cli_config_with_active_build<F>(
+    explicit_match: Option<&str>,
+    detect_active_build: impl FnOnce(&AppConfig) -> Option<String>,
+    mutate: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&mut AppConfig, Option<&str>, Option<&str>) -> String,
+{
+    let active_build = if explicit_match.is_none() {
+        let pre_cfg = load_config_for_cli_mutation()?;
+        detect_active_build(&pre_cfg)
+    } else {
+        None
+    };
+    AppConfig::with_file_lock(|| -> Result<String, String> {
+        let mut cfg = load_config_for_cli_mutation()?;
+        let target = mutate(&mut cfg, explicit_match, active_build.as_deref());
+        cfg.save().map_err(|e| format!("Failed to save config: {e}"))?;
+        Ok(target)
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DaemonLaunchOpts {
     pub(crate) follow_game: bool,
@@ -625,21 +719,14 @@ Usage:\n  \
             let pob_dir = cfg.resolve_pob_dir();
             chk(pob_dir.exists(), "PoB 2 dir", pob_dir.display().to_string());
             let builds_dir = cfg.resolve_builds_dir();
-            let xml_count = fs::read_dir(&builds_dir)
-                .map(|rd| {
-                    rd.flatten()
-                        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("xml"))
-                        .count()
-                })
-                .unwrap_or(0);
+            let (xml_count, _) = scan_build_xmls_recursive(&builds_dir);
             chk(
                 builds_dir.exists() && xml_count > 0,
                 "PoB 2 builds",
                 format!("{} ({xml_count} .xml files)", builds_dir.display()),
             );
             let settings_xml = cfg.resolve_settings_xml();
-            let has_tok = fs::read_to_string(&settings_xml)
-                .is_ok_and(|s| s.contains("lastToken=\"") && !s.contains("lastToken=\"\""));
+            let has_tok = crate::sync::read_pob_tokens(&settings_xml).is_ok();
             chk(
                 has_tok,
                 "GGG OAuth token",
@@ -729,10 +816,17 @@ Usage:\n  \
             let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
             let url = format!("http://127.0.0.1:{}/", trade_http::resolve_port(&cfg));
             if send_daemon_rpc(json!({ "action": "ping" })).is_err() {
-                eprintln!(
-                    "Warning: poe2-pob-overlay daemon does not appear to be running.\n\
-                     Start it with: systemctl --user start poe2-pob-overlay.service"
-                );
+                if game_watch::is_poe2_running() {
+                    eprintln!(
+                        "Warning: poe2-pob-overlay daemon does not appear to be running.\n\
+                         Start it with: systemctl --user start poe2-pob-overlay.service"
+                    );
+                } else {
+                    eprintln!(
+                        "Warning: poe2-pob-overlay daemon is not running (PoE 2 is closed).\n\
+                         Start it without PoE 2 open using: poe2-pob-overlay --always-on"
+                    );
+                }
             }
             println!("Opening {url}");
             let _ = Command::new("xdg-open").arg(&url).spawn();
@@ -748,7 +842,7 @@ Usage:\n  \
                 Some(0)
             }
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("{}", e.into_message());
                 Some(1)
             }
         },
@@ -759,7 +853,7 @@ Usage:\n  \
                 Some(if ok { 0 } else { 1 })
             }
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("{}", e.into_message());
                 Some(1)
             }
         },
@@ -772,7 +866,7 @@ Usage:\n  \
                     Some(0)
                 }
                 Err(e) => {
-                    eprintln!("{e}");
+                    eprintln!("{}", e.into_message());
                     Some(1)
                 }
             }
@@ -780,7 +874,7 @@ Usage:\n  \
         "set-drawer" => {
             let Some(drawer) = args.get(2) else {
                 eprintln!(
-                    "Usage: poe2-pob-overlay set-drawer <none|craft|doctor|queue|maps> [sub_tab]"
+                    "Usage: poe2-pob-overlay set-drawer <none|close|compact|craft|doctor|guide|queue|price|maps> [sub_tab]"
                 );
                 return Some(2);
             };
@@ -795,7 +889,7 @@ Usage:\n  \
                     Some(if ok { 0 } else { 1 })
                 }
                 Err(e) => {
-                    eprintln!("{e}");
+                    eprintln!("{}", e.into_message());
                     Some(1)
                 }
             }
@@ -806,27 +900,28 @@ Usage:\n  \
                 return Some(2);
             };
             let explicit_match = args.get(3).map(String::as_str);
-            let mut cfg = match load_config_for_cli_mutation() {
-                Ok(c) => c,
+            let target = match mutate_cli_config_with_active_build(
+                explicit_match,
+                detect_active_build_name_for_cli,
+                |cfg, exp, active| cfg.set_guide_source(url, exp, active),
+            ) {
+                Ok(t) => t,
                 Err(e) => {
                     eprintln!("{e}");
                     return Some(1);
                 }
             };
-            let active_build = if explicit_match.is_none() {
-                detect_active_build_name_for_cli(&cfg)
-            } else {
-                None
-            };
-            let target = cfg.set_guide_source(url, explicit_match, active_build.as_deref());
-            if let Err(e) = cfg.save() {
-                eprintln!("Failed to save config: {e}");
-                return Some(1);
-            }
             println!("Saved guide for profile '{target}': {url}");
-            if let Ok(v) = send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+            match send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                        return Some(1);
+                    }
+                }
+                Err(DaemonRpcError::NotRunning(_)) => {}
+                Err(DaemonRpcError::Other(msg)) => {
+                    eprintln!("Warning: daemon guide reload failed: {msg}");
                     return Some(1);
                 }
             }
@@ -834,26 +929,26 @@ Usage:\n  \
         }
         "clear-guide" => {
             let explicit_match = args.get(2).map(String::as_str);
-            let mut cfg = match load_config_for_cli_mutation() {
-                Ok(c) => c,
+            let target = match mutate_cli_config_with_active_build(
+                explicit_match,
+                detect_active_build_name_for_cli,
+                |cfg, exp, active| cfg.clear_guide_source(exp, active),
+            ) {
+                Ok(t) => t,
                 Err(e) => {
                     eprintln!("{e}");
                     return Some(1);
                 }
             };
-            let active_build = if explicit_match.is_none() {
-                detect_active_build_name_for_cli(&cfg)
-            } else {
-                None
-            };
-            let target = cfg.clear_guide_source(explicit_match, active_build.as_deref());
-            if let Err(e) = cfg.save() {
-                eprintln!("Failed to save config: {e}");
-                return Some(1);
-            }
             println!("Cleared build guide for profile '{target}'");
-            if let Ok(v) = send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            match send_daemon_rpc(json!({ "action": "reload_guide", "force": false })) {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                }
+                Err(DaemonRpcError::NotRunning(_)) => {}
+                Err(DaemonRpcError::Other(msg)) => {
+                    eprintln!("Warning: daemon guide reload failed: {msg}");
+                }
             }
             Some(0)
         }
@@ -870,23 +965,17 @@ Usage:\n  \
             }
             let norm_preset = AppConfig::normalize_preset_name(preset);
             let explicit_match = args.get(3).map(String::as_str);
-            let mut cfg = match load_config_for_cli_mutation() {
-                Ok(c) => c,
+            let target = match mutate_cli_config_with_active_build(
+                explicit_match,
+                detect_active_build_name_for_cli,
+                |cfg, exp, active| cfg.set_preset(norm_preset, exp, active),
+            ) {
+                Ok(t) => t,
                 Err(e) => {
                     eprintln!("{e}");
                     return Some(1);
                 }
             };
-            let active_build = if explicit_match.is_none() {
-                detect_active_build_name_for_cli(&cfg)
-            } else {
-                None
-            };
-            let target = cfg.set_preset(norm_preset, explicit_match, active_build.as_deref());
-            if let Err(e) = cfg.save() {
-                eprintln!("Failed to save config: {e}");
-                return Some(1);
-            }
             println!("Updated preset for '{target}' -> {norm_preset}");
             let _ = send_daemon_rpc(json!({ "action": "ping" }));
             Some(0)
@@ -901,16 +990,12 @@ Usage:\n  \
                 return Some(2);
             }
             let norm_theme = theme.to_lowercase();
-            let mut cfg = match load_config_for_cli_mutation() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return Some(1);
-                }
-            };
-            cfg.ui.theme = norm_theme.clone();
-            if let Err(e) = cfg.save() {
-                eprintln!("Failed to save config: {e}");
+            if let Err(e) = AppConfig::with_file_lock(|| -> Result<(), String> {
+                let mut cfg = load_config_for_cli_mutation()?;
+                cfg.ui.theme = norm_theme.clone();
+                cfg.save().map_err(|e| format!("Failed to save config: {e}"))
+            }) {
+                eprintln!("{e}");
                 return Some(1);
             }
             if send_daemon_rpc(json!({ "action": "reload_ui" })).is_ok() {
@@ -931,18 +1016,14 @@ Usage:\n  \
                 );
                 return Some(2);
             }
-            let mut cfg = match load_config_for_cli_mutation() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return Some(1);
-                }
-            };
-            cfg.ui.anchor = anchor.clone();
-            cfg.ui.pos_x = None;
-            cfg.ui.pos_y = None;
-            if let Err(e) = cfg.save() {
-                eprintln!("Failed to save config: {e}");
+            if let Err(e) = AppConfig::with_file_lock(|| -> Result<(), String> {
+                let mut cfg = load_config_for_cli_mutation()?;
+                cfg.ui.anchor = anchor.clone();
+                cfg.ui.pos_x = None;
+                cfg.ui.pos_y = None;
+                cfg.save().map_err(|e| format!("Failed to save config: {e}"))
+            }) {
+                eprintln!("{e}");
                 return Some(1);
             }
             if send_daemon_rpc(json!({ "action": "reload_ui" })).is_ok() {
@@ -973,7 +1054,7 @@ Usage:\n  \
                     let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
                     Some(if ok { 0 } else { 1 })
                 }
-                Err(_) => {
+                Err(DaemonRpcError::NotRunning(_)) => {
                     let cfg = AppConfig::try_load().map(|(c, _)| c).unwrap_or_default();
                     let league = resolve_cli_price_league(
                         &cfg.price,
@@ -989,6 +1070,10 @@ Usage:\n  \
                         serde_json::to_string_pretty(&est).unwrap_or_default()
                     );
                     Some(if est.ok { 0 } else { 1 })
+                }
+                Err(DaemonRpcError::Other(msg)) => {
+                    eprintln!("{msg}");
+                    Some(1)
                 }
             }
         }
@@ -1056,7 +1141,7 @@ fn read_price_cli_input(arg: Option<&str>) -> Result<String, String> {
     }
 
     let out = match Command::new("wl-paste")
-        .args(["--type", "text/plain"])
+        .args(["--type", "text"])
         .output()
     {
         Ok(o) if o.status.success() && !o.stdout.is_empty() => o,
@@ -1109,5 +1194,137 @@ pub(crate) fn open_safe_url_detached(url: &str) {
                 is_err: true,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::atomic::AtomicU64;
+
+    static CLI_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempConfigEnvGuard {
+        dir: PathBuf,
+        prev_xdg_config: Option<OsString>,
+    }
+
+    impl TempConfigEnvGuard {
+        fn new(prefix: &str) -> Self {
+            let seq = CLI_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "poe2_cli_{prefix}_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp config dir");
+            let prev_xdg_config = env::var_os("XDG_CONFIG_HOME");
+            // SAFETY: callers hold `crate::config::test_env_lock()`.
+            unsafe {
+                env::set_var("XDG_CONFIG_HOME", &dir);
+            }
+            Self {
+                dir,
+                prev_xdg_config,
+            }
+        }
+    }
+
+    impl Drop for TempConfigEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold `crate::config::test_env_lock()`.
+            unsafe {
+                match &self.prev_xdg_config {
+                    Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+                    None => env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn cli_config_mutation_detects_active_build_before_acquiring_file_lock() {
+        let _env_lock = crate::config::test_env_lock();
+        let _cfg_env = TempConfigEnvGuard::new("lock_order");
+
+        let mut seed_cfg = AppConfig::default();
+        seed_cfg.set_preset("balanced", Some("TitanSlam"), None);
+        seed_cfg.save().expect("seed config.toml");
+
+        // During `detect_active_build`, `config.toml.lock` MUST NOT be held, so a concurrent
+        // `AppConfig::with_file_lock` mutation succeeds immediately (no AB-BA deadlock) and its
+        // edit is preserved when `mutate_cli_config_with_active_build` reloads under the lock!
+        let target = mutate_cli_config_with_active_build(
+            None,
+            |_pre_cfg| {
+                #[cfg(unix)]
+                {
+                    use std::ffi::c_int;
+                    use std::os::unix::io::AsRawFd;
+                    const LOCK_EX: c_int = 2;
+                    const LOCK_NB: c_int = 4;
+                    const LOCK_UN: c_int = 8;
+                    unsafe extern "C" {
+                        fn flock(fd: c_int, operation: c_int) -> c_int;
+                    }
+                    let cfg_p = config_path();
+                    let mut lock_name = cfg_p.file_name().unwrap().to_os_string();
+                    lock_name.push(".lock");
+                    let lock_path = cfg_p.with_file_name(lock_name);
+                    let f = fs::OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&lock_path)
+                        .expect("open lock probe");
+                    // SAFETY: valid open fd.
+                    let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) };
+                    assert_eq!(
+                        rc, 0,
+                        "config.toml.lock must NOT be held while detecting active build"
+                    );
+                    unsafe {
+                        let _ = flock(f.as_raw_fd(), LOCK_UN);
+                    }
+                }
+
+                // Simulate a concurrent daemon config save happening during the unlocked RPC.
+                AppConfig::with_file_lock(|| {
+                    let mut c = load_config_for_cli_mutation().expect("load inside concurrent edit");
+                    c.ui.theme = "obsidian".to_string();
+                    c.save().expect("save concurrent edit");
+                });
+                Some("TitanSlam".to_string())
+            },
+            |cfg, exp, active| cfg.set_preset("tank", exp, active),
+        )
+        .expect("preset mutation succeeds");
+
+        assert_eq!(target, "TitanSlam");
+        let (reloaded, _) = AppConfig::try_load().expect("reload saved config");
+        assert_eq!(
+            reloaded.ui.theme, "obsidian",
+            "concurrent config edit during unlocked active-build detection must be preserved"
+        );
+        assert!(
+            reloaded
+                .profiles
+                .iter()
+                .any(|p| p.build_match == "TitanSlam" && p.preset == "tank"),
+            "preset must be saved for detected active build"
+        );
+
+        // When an explicit match is supplied, `detect_active_build` is skipped completely.
+        let target2 = mutate_cli_config_with_active_build(
+            Some("Stormweaver"),
+            |_| panic!("explicit match must not invoke active-build detection"),
+            |cfg, exp, active| cfg.set_guide_source("https://pobb.in/abc", exp, active),
+        )
+        .expect("explicit set-guide succeeds");
+        assert_eq!(target2, "Stormweaver");
     }
 }

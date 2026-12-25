@@ -22,7 +22,9 @@ use std::rc::Rc;
 pub(crate) struct GuideUiState {
     /// `None` = auto (expanded when no guide is linked or when a fetch error is displayed).
     pub source_expanded: Option<bool>,
-    pub draft_text: String,
+    /// `None` = unedited (falls back to linked `guide_progress.source_url` / `active_source`);
+    /// `Some(s)` = explicit user draft (including `Some("")` when cleared).
+    pub draft_text: Option<String>,
     pub loading: bool,
     pub status: Option<String>,
     pub error: Option<String>,
@@ -193,8 +195,8 @@ pub(crate) fn build_guide_body(
         src_entry.set_placeholder_text(Some(
             "Maxroll, pobb.in, poe.ninja, PoB code, or .xml/.build path…",
         ));
-        let initial_txt = if !state_snap.draft_text.is_empty() {
-            state_snap.draft_text.clone()
+        let initial_txt = if let Some(ref draft) = state_snap.draft_text {
+            draft.clone()
         } else if let Some(gp) = &res.guide_progress {
             gp.source_url.clone()
         } else {
@@ -203,6 +205,7 @@ pub(crate) fn build_guide_body(
         if !initial_txt.is_empty() {
             src_entry.set_text(&initial_txt);
         }
+        src_entry.set_sensitive(!state_snap.loading);
         tips.attach(&src_entry, explain_control("guide_source_entry", None));
 
         // Grant Wayland layer-shell keyboard input on Entry focus (same proven pattern as Price tab).
@@ -217,14 +220,18 @@ pub(crate) fn build_guide_body(
         {
             let gs_c = Rc::clone(&guide_state);
             src_entry.connect_changed(move |e| {
-                gs_c.borrow_mut().draft_text = e.text().to_string();
+                gs_c.borrow_mut().draft_text = Some(e.text().to_string());
             });
         }
         {
+            let gs_c = Rc::clone(&guide_state);
             let ui_c = ui.clone();
             let slots_c = slots_vec.clone();
             let raw_c = raw_item.clone();
             src_entry.connect_activate(move |e| {
+                if gs_c.borrow().loading {
+                    return;
+                }
                 let txt = e.text().trim().to_string();
                 if !txt.is_empty() {
                     ui_c.request_set_guide_source(txt, slots_c.clone(), raw_c.clone());
@@ -249,7 +256,14 @@ pub(crate) fn build_guide_body(
                 let txt = entry_w
                     .upgrade()
                     .map(|e| e.text().trim().to_string())
-                    .unwrap_or_else(|| gs_c.borrow().draft_text.trim().to_string());
+                    .unwrap_or_else(|| {
+                        gs_c.borrow()
+                            .draft_text
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    });
                 ui_c.request_set_guide_source(txt, slots_c.clone(), raw_c.clone());
             });
         }
@@ -370,6 +384,7 @@ pub(crate) fn build_guide_body(
         if !state_snap.stage_manual {
             auto_btn.add_css_class("active");
         }
+        auto_btn.set_sensitive(!state_snap.loading);
         tips.attach(&auto_btn, explain_control("guide_stage_auto", None));
         {
             let ui_c = ui.clone();
@@ -393,6 +408,7 @@ pub(crate) fn build_guide_body(
             if is_active {
                 b.add_css_class("active");
             }
+            b.set_sensitive(!state_snap.loading);
             tips.attach(
                 &b,
                 RichTooltip::new(
@@ -515,6 +531,7 @@ pub(crate) fn build_guide_body(
     if gp.next_nodes.is_empty() {
         let done = Label::new(Some("✓ All passive nodes for this stage are allocated!"));
         done.set_xalign(0.0);
+        done.set_wrap(true);
         done.add_css_class("diff-pos");
         nbox.append(&done);
     } else {
@@ -527,6 +544,7 @@ pub(crate) fn build_guide_body(
             };
             let title = Label::new(Some(&format!("{}. {icon} {}", i + 1, node.name)));
             title.set_xalign(0.0);
+            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             title.add_css_class(cls);
             nrow.append(&title);
             if !node.stats.is_empty() {

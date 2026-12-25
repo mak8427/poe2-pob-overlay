@@ -1,8 +1,8 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use crate::craft::data::{AffixSlot, CraftPool, EssenceTier};
+use crate::craft::data::{AffixSlot, CraftPool};
 use crate::craft::item_state::CraftItemState;
 use crate::craft::rules::AbyssalBoneTier;
 use crate::craft::wallet::{BudgetMode, WalletState, canonicalize_currency_name};
@@ -217,8 +217,8 @@ impl SolvedCraftPolicy {
             } else {
                 0
             };
-            let ns = self.graph.states.len();
-            let act_u8 = self.budget_dp_policy[b_idx * ns + sid];
+            let stride = self.budget_num_buckets + 1;
+            let act_u8 = self.budget_dp_policy[sid * stride + b_idx];
             if act_u8 != u8::MAX {
                 return Some(act_u8 as usize);
             }
@@ -281,98 +281,115 @@ pub(super) fn build_action_catalog(
     config: &CraftSolverConfig,
     pool: &CraftPool,
 ) -> Vec<CraftPlanAction> {
-    let mut actions = vec![
-        CraftPlanAction::Transmute,
-        CraftPlanAction::GreaterTransmute,
-        CraftPlanAction::PerfectTransmute,
-        CraftPlanAction::Augment,
-        CraftPlanAction::GreaterAugment,
-        CraftPlanAction::PerfectAugment,
-        CraftPlanAction::Regal,
-        CraftPlanAction::GreaterRegal,
-        CraftPlanAction::PerfectRegal,
-        CraftPlanAction::Alchemy,
-        CraftPlanAction::Exalt,
-        CraftPlanAction::GreaterExalt,
-        CraftPlanAction::PerfectExalt,
-        CraftPlanAction::ExaltSinistral,
-        CraftPlanAction::ExaltDextral,
-        CraftPlanAction::ExaltGreaterSinistral,
-        CraftPlanAction::ExaltGreaterDextral,
-        CraftPlanAction::ExaltPerfectSinistral,
-        CraftPlanAction::ExaltPerfectDextral,
-        CraftPlanAction::Chaos,
-        CraftPlanAction::GreaterChaos,
-        CraftPlanAction::PerfectChaos,
-        CraftPlanAction::WhittleChaos,
-        CraftPlanAction::WhittleSinistralErasure,
-        CraftPlanAction::WhittleDextralErasure,
-        CraftPlanAction::Annul,
-        CraftPlanAction::AnnulSinistral,
-        CraftPlanAction::AnnulDextral,
-        CraftPlanAction::AnnulLight,
-        CraftPlanAction::FractureOrb,
-    ];
+    let mut actions = if model.is_flask_or_charm {
+        // Flasks & Charms can NEVER become Rare in PoE 2 1.0: restrict strictly to Magic orbs + Annul.
+        vec![
+            CraftPlanAction::Transmute,
+            CraftPlanAction::GreaterTransmute,
+            CraftPlanAction::PerfectTransmute,
+            CraftPlanAction::Augment,
+            CraftPlanAction::GreaterAugment,
+            CraftPlanAction::PerfectAugment,
+            CraftPlanAction::Annul,
+            CraftPlanAction::AnnulSinistral,
+            CraftPlanAction::AnnulDextral,
+        ]
+    } else {
+        vec![
+            CraftPlanAction::Transmute,
+            CraftPlanAction::GreaterTransmute,
+            CraftPlanAction::PerfectTransmute,
+            CraftPlanAction::Augment,
+            CraftPlanAction::GreaterAugment,
+            CraftPlanAction::PerfectAugment,
+            CraftPlanAction::Regal,
+            CraftPlanAction::GreaterRegal,
+            CraftPlanAction::PerfectRegal,
+            CraftPlanAction::Alchemy,
+            CraftPlanAction::Exalt,
+            CraftPlanAction::GreaterExalt,
+            CraftPlanAction::PerfectExalt,
+            CraftPlanAction::ExaltSinistral,
+            CraftPlanAction::ExaltDextral,
+            CraftPlanAction::ExaltGreaterSinistral,
+            CraftPlanAction::ExaltGreaterDextral,
+            CraftPlanAction::ExaltPerfectSinistral,
+            CraftPlanAction::ExaltPerfectDextral,
+            CraftPlanAction::Chaos,
+            CraftPlanAction::GreaterChaos,
+            CraftPlanAction::PerfectChaos,
+            CraftPlanAction::WhittleChaos,
+            CraftPlanAction::WhittleSinistralErasure,
+            CraftPlanAction::WhittleDextralErasure,
+            CraftPlanAction::Annul,
+            CraftPlanAction::AnnulSinistral,
+            CraftPlanAction::AnnulDextral,
+            CraftPlanAction::AnnulLight,
+            CraftPlanAction::FractureOrb,
+        ]
+    };
 
-    // Add target-matching Magic and Perfect Essences
-    for ess in &model.essences {
-        if ess.tier.is_magic_only() {
-            actions.push(CraftPlanAction::EssenceMagic {
-                essence_id: ess.essence_id.clone(),
-                target_idx: ess.target_idx,
-            });
-        } else if ess.tier == EssenceTier::Perfect {
-            for crys in [None, Some(AffixSlot::Prefix), Some(AffixSlot::Suffix)] {
-                actions.push(CraftPlanAction::PerfectEssence {
+    if !model.is_flask_or_charm {
+        // Add all qualifying Magic and Rare-only (Perfect + Corrupted) Essences
+        for ess in &model.essences {
+            if ess.tier.is_magic_only() {
+                actions.push(CraftPlanAction::EssenceMagic {
                     essence_id: ess.essence_id.clone(),
                     target_idx: ess.target_idx,
-                    crystallisation: crys,
                 });
+            } else if ess.tier.is_rare_only() {
+                for crys in [None, Some(AffixSlot::Prefix), Some(AffixSlot::Suffix)] {
+                    actions.push(CraftPlanAction::PerfectEssence {
+                        essence_id: ess.essence_id.clone(),
+                        target_idx: ess.target_idx,
+                        crystallisation: crys,
+                    });
+                }
             }
         }
-    }
 
-    // Add Abyssal Bone actions for equipment items that support Bones
-    if CraftPlanAction::bone_noun_for_type(&model.item_type).is_some() {
-        let mut bone_tiers = vec![AbyssalBoneTier::Preserved, AbyssalBoneTier::Ancient];
-        if model.ilvl <= 64 {
-            bone_tiers.insert(0, AbyssalBoneTier::Gnawed);
-        }
-        for &bt in &bone_tiers {
-            for &necro in &[None, Some(AffixSlot::Prefix), Some(AffixSlot::Suffix)] {
-                actions.push(CraftPlanAction::DesecrateBone {
-                    bone_tier: bt,
-                    necro,
-                    echoes: false,
-                });
-                actions.push(CraftPlanAction::DesecrateBone {
-                    bone_tier: bt,
-                    necro,
-                    echoes: true,
-                });
+        // Add Abyssal Bone actions for equipment items that support Bones
+        if CraftPlanAction::bone_noun_for_type(&model.item_type).is_some() {
+            let mut bone_tiers = vec![AbyssalBoneTier::Preserved, AbyssalBoneTier::Ancient];
+            if model.ilvl <= 64 {
+                bone_tiers.insert(0, AbyssalBoneTier::Gnawed);
             }
-        }
-        if config.allow_fracture_trick {
-            for &necro in &[None, Some(AffixSlot::Prefix), Some(AffixSlot::Suffix)] {
-                actions.push(CraftPlanAction::DesecrateStageUnrevealed {
-                    bone_tier: AbyssalBoneTier::Preserved,
-                    necro,
-                });
+            for &bt in &bone_tiers {
+                for &necro in &[None, Some(AffixSlot::Prefix), Some(AffixSlot::Suffix)] {
+                    actions.push(CraftPlanAction::DesecrateBone {
+                        bone_tier: bt,
+                        necro,
+                        echoes: false,
+                    });
+                    actions.push(CraftPlanAction::DesecrateBone {
+                        bone_tier: bt,
+                        necro,
+                        echoes: true,
+                    });
+                }
             }
+            if config.allow_fracture_trick {
+                for &necro in &[None, Some(AffixSlot::Prefix), Some(AffixSlot::Suffix)] {
+                    actions.push(CraftPlanAction::DesecrateStageUnrevealed {
+                        bone_tier: AbyssalBoneTier::Preserved,
+                        necro,
+                    });
+                }
+            }
+            actions.push(CraftPlanAction::DesecrateUnveil {
+                bone_tier: AbyssalBoneTier::Preserved,
+                echoes: false,
+            });
+            actions.push(CraftPlanAction::DesecrateUnveil {
+                bone_tier: AbyssalBoneTier::Preserved,
+                echoes: true,
+            });
         }
-        actions.push(CraftPlanAction::DesecrateUnveil {
-            bone_tier: AbyssalBoneTier::Preserved,
-            echoes: false,
-        });
-        actions.push(CraftPlanAction::DesecrateUnveil {
-            bone_tier: AbyssalBoneTier::Preserved,
-            echoes: true,
-        });
-    }
 
-    // Legacy Standard-only Homogenising (strictly disabled in PoE 2 1.0 by default!)
-    if config.rules_config.allow_legacy_standard_omens {
-        actions.push(CraftPlanAction::LegacyHomogenisingExalt);
+        // Legacy Standard-only Homogenising (strictly disabled in PoE 2 1.0 by default!)
+        if config.rules_config.allow_legacy_standard_omens {
+            actions.push(CraftPlanAction::LegacyHomogenisingExalt);
+        }
     }
 
     // RestartFreshBase (in SSF, strictly requires base_stock_ssf > 0!)
@@ -405,13 +422,12 @@ pub(super) fn build_action_catalog(
 /// Fracturing Orb or Whittling on 0-target items) before evaluating transitions.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn is_dominated_abstract_action(
+pub(super) fn is_dominated_abstract_action(
     st: CraftAbstractState,
     act: &CraftPlanAction,
     model: &BasePoolModel,
     ssf_mode: bool,
     has_plain_chaos: bool,
-    cheap_restart: bool,
     open_p: u8,
     open_s: u8,
     non_frac_p: u8,
@@ -422,10 +438,6 @@ fn is_dominated_abstract_action(
     has_unhit_any_s: bool,
 ) -> bool {
     let k = model.target_slots.len();
-    // On a cheap base, a 0-target Rare with a fractured junk mod is strictly a Restart brick.
-    if st.frac_slot > (k as u8) && st.target_mask == 0 && cheap_restart {
-        return !matches!(act, CraftPlanAction::RestartFreshBase);
-    }
     let rev_p_lo = u8::from(st.desec_state == CraftAbstractState::desec_rev_junk_p_low(k));
     let rev_s_lo = u8::from(st.desec_state == CraftAbstractState::desec_rev_junk_s_low(k));
     let low_p_cnt = st.junk_p_low + rev_p_lo;
@@ -555,18 +567,45 @@ fn is_dominated_abstract_action(
                 || (st.target_mask == 0 && has_plain_chaos)
                 || (!ssf_mode && (non_frac_p == 0 || (low_s_cnt > 0 && low_p_cnt == 0)))
         }
-        CraftPlanAction::Annul => st.rarity == 0 || (!ssf_mode && st.target_mask == 0),
+        CraftPlanAction::Annul => {
+            st.rarity == 0
+                || (!ssf_mode
+                    && st.rarity != 1
+                    && st.target_mask == 0
+                    && st.elem_lock != 2
+                    && st.blocked_target_mask == 0
+                    && !model.is_flask_or_charm)
+        }
         CraftPlanAction::AnnulSinistral => {
             st.rarity == 0
                 || non_frac_p == 0
-                || (!ssf_mode && (st.target_mask == 0 || non_frac_s == 0))
+                || (!ssf_mode
+                    && ((st.rarity != 1
+                        && st.target_mask == 0
+                        && st.elem_lock != 2
+                        && st.blocked_target_mask == 0
+                        && !model.is_flask_or_charm)
+                        || non_frac_s == 0))
         }
         CraftPlanAction::AnnulDextral => {
             st.rarity == 0
                 || non_frac_s == 0
-                || (!ssf_mode && (st.target_mask == 0 || non_frac_p == 0))
+                || (!ssf_mode
+                    && ((st.rarity != 1
+                        && st.target_mask == 0
+                        && st.elem_lock != 2
+                        && st.blocked_target_mask == 0
+                        && !model.is_flask_or_charm)
+                        || non_frac_p == 0))
         }
-        CraftPlanAction::AnnulLight => st.rarity == 0 || !st.has_desecrated(),
+        CraftPlanAction::AnnulLight => {
+            st.rarity == 0
+                || !st.has_desecrated()
+                || st.is_desec_fractured_junk(k)
+                || (st.desec_state >= 3
+                    && st.desec_state < 3 + (k as u8)
+                    && st.is_target_fractured((st.desec_state - 3) as usize))
+        }
         CraftPlanAction::PerfectEssence {
             target_idx,
             crystallisation,
@@ -609,7 +648,7 @@ pub(super) fn build_mdp_graph(
     weights: &WeightTable,
     mut action_catalog: Vec<CraftPlanAction>,
     config: &CraftSolverConfig,
-    wallet_budget_ex: Option<f64>,
+    _wallet_budget_ex: Option<f64>,
     ssf_mode: bool,
     isolate_step0: bool,
 ) -> MdpGraph {
@@ -625,14 +664,10 @@ pub(super) fn build_mdp_graph(
     let restart_aid = action_catalog
         .iter()
         .position(|a| matches!(a, CraftPlanAction::RestartFreshBase));
-    let cheap_restart = restart_aid.is_some()
-        && !ssf_mode
-        && config.base_cost_ex <= 100.0
-        && (config.mode != SolveMode::MaxBudgetSurvival
-            || wallet_budget_ex.is_none_or(|b| !b.is_finite() || config.base_cost_ex <= b * 0.5));
 
-    // Count how many targets sit on Prefix vs Suffix to detect impossible fractured-junk bricks
-    // (e.g. fractured Prefix junk on a 4-Prefix-target Dusk Ring can NEVER reach goal!).
+    // Count how many targets sit on Prefix vs Suffix to detect mathematically impossible
+    // fractured-junk bricks (e.g. fractured Prefix junk on a 4-Prefix-target Dusk Ring can
+    // NEVER reach goal!). Never force a Restart brick when targets can still fit on the base.
     let p_target_cnt = model
         .target_slots
         .iter()
@@ -650,7 +685,6 @@ pub(super) fn build_mdp_graph(
     let is_impossible_frac_brick = |s: CraftAbstractState| -> bool {
         (s.frac_slot == frac_junk_p_code && p_target_cnt >= model.max_prefixes)
             || (s.frac_slot == frac_junk_s_code && s_target_cnt >= model.max_suffixes)
-            || (cheap_restart && s.frac_slot > (k as u8) && s.target_mask == 0)
     };
 
     let start_abs = project_concrete_internal(
@@ -797,7 +831,6 @@ pub(super) fn build_mdp_graph(
                     model,
                     ssf_mode,
                     has_plain_chaos,
-                    cheap_restart,
                     open_p,
                     open_s,
                     non_frac_p,
@@ -892,8 +925,10 @@ pub(super) fn build_mdp_graph(
     }
 }
 
-/// Backward reachability from goal states using a deduplicated `u16` flat CSR reverse adjacency
-/// (~6-7x smaller transient peak RAM than storing duplicate `u32` edges per action!).
+/// Exact almost-sure backward reachability from goal states using a deduplicated `u16` flat CSR
+/// reverse adjacency (~6-7x smaller transient peak RAM than storing duplicate `u32` edges per
+/// action!). When dead-ends exist, iterates the qualitative MDP attractor fixed point so states
+/// whose only goal paths leak into dead-ends (or 0%-goal infinite cycles) are eliminated cleanly.
 fn compute_goal_reachability(graph: &MdpGraph) -> Vec<bool> {
     let n = graph.states.len();
     if n == 0 {
@@ -972,15 +1007,332 @@ fn compute_goal_reachability(graph: &MdpGraph) -> Vec<bool> {
             }
         }
     }
+
+    // Fast path: when every state can reach a goal, every non-self-loop action stays inside `reach`!
+    if q.len() == n {
+        return reach;
+    }
+
+    // Qualitative almost-sure reachability fixed point: drop any action whose positive-prob edges
+    // leak outside `reach`, then re-run backward BFS from goals using only remaining safe actions.
+    let mut next_reach = vec![false; n];
+    loop {
+        rev_deg.fill(0);
+        seen_stamp.fill(0);
+        for s in 0..n {
+            if !reach[s] || graph.is_goal[s] {
+                continue;
+            }
+            let stamp = (s as u32) + 1;
+            let a0 = graph.state_action_offset[s] as usize;
+            let a1 = graph.state_action_offset[s + 1] as usize;
+            for sa in a0..a1 {
+                let e0 = graph.sa_edge_offset[sa] as usize;
+                let e1 = graph.sa_edge_offset[sa + 1] as usize;
+                let mut safe = true;
+                let mut p_self = 0.0f64;
+                for e in e0..e1 {
+                    let p = graph.edge_prob[e] as f64;
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let to = graph.edge_to[e] as usize;
+                    if !reach[to] {
+                        safe = false;
+                        break;
+                    }
+                    if to == s {
+                        p_self += p;
+                    }
+                }
+                if !safe || p_self >= 1.0 - 1e-12 {
+                    continue;
+                }
+                for e in e0..e1 {
+                    if graph.edge_prob[e] > 0.0 {
+                        let to = graph.edge_to[e] as usize;
+                        if seen_stamp[to] != stamp {
+                            seen_stamp[to] = stamp;
+                            rev_deg[to] += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        rev_off[0] = 0;
+        for i in 0..n {
+            rev_off[i + 1] = rev_off[i] + rev_deg[i];
+        }
+        let total_rev = rev_off[n] as usize;
+        if rev_src.len() < total_rev {
+            rev_src.resize(total_rev, 0);
+        }
+        cursor.copy_from_slice(&rev_off[..n]);
+        seen_stamp.fill(0);
+
+        for s in 0..n {
+            if !reach[s] || graph.is_goal[s] {
+                continue;
+            }
+            let stamp = (s as u32) + 1;
+            let a0 = graph.state_action_offset[s] as usize;
+            let a1 = graph.state_action_offset[s + 1] as usize;
+            for sa in a0..a1 {
+                let e0 = graph.sa_edge_offset[sa] as usize;
+                let e1 = graph.sa_edge_offset[sa + 1] as usize;
+                let mut safe = true;
+                let mut p_self = 0.0f64;
+                for e in e0..e1 {
+                    let p = graph.edge_prob[e] as f64;
+                    if p <= 0.0 {
+                        continue;
+                    }
+                    let to = graph.edge_to[e] as usize;
+                    if !reach[to] {
+                        safe = false;
+                        break;
+                    }
+                    if to == s {
+                        p_self += p;
+                    }
+                }
+                if !safe || p_self >= 1.0 - 1e-12 {
+                    continue;
+                }
+                for e in e0..e1 {
+                    if graph.edge_prob[e] > 0.0 {
+                        let to = graph.edge_to[e] as usize;
+                        if seen_stamp[to] != stamp {
+                            seen_stamp[to] = stamp;
+                            rev_src[cursor[to] as usize] = s as u16;
+                            cursor[to] += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        next_reach.fill(false);
+        q.clear();
+        for s in 0..n {
+            if graph.is_goal[s] {
+                next_reach[s] = true;
+                q.push(s as u16);
+            }
+        }
+        head = 0;
+        while head < q.len() {
+            let u = q[head] as usize;
+            head += 1;
+            let r0 = rev_off[u] as usize;
+            let r1 = rev_off[u + 1] as usize;
+            for &prev in &rev_src[r0..r1] {
+                if !next_reach[prev as usize] {
+                    next_reach[prev as usize] = true;
+                    q.push(prev);
+                }
+            }
+        }
+
+        if next_reach == reach {
+            break;
+        }
+        std::mem::swap(&mut reach, &mut next_reach);
+    }
+
     reach
+}
+
+/// Checks proper-policy goal reachability on a fixed deterministic policy `policy_sa`:
+/// returns `proper[s] == true` iff starting from `s` under `policy_sa`, the Markov chain
+/// reaches a goal state with probability 1 (i.e., `s` can reach a goal AND cannot reach any
+/// dead-end or 0%-goal infinite loop under `policy_sa`).
+fn compute_proper_policy_states(graph: &MdpGraph, policy_sa: &[u32]) -> Vec<bool> {
+    let n = graph.states.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut rev_deg = vec![0u32; n];
+    for s in 0..n {
+        if graph.is_goal[s] || policy_sa[s] == u32::MAX {
+            continue;
+        }
+        let sa = policy_sa[s] as usize;
+        let e0 = graph.sa_edge_offset[sa] as usize;
+        let e1 = graph.sa_edge_offset[sa + 1] as usize;
+        let mut p_self = 0.0f64;
+        for e in e0..e1 {
+            if graph.edge_to[e] as usize == s {
+                p_self += graph.edge_prob[e] as f64;
+            }
+        }
+        if p_self >= 1.0 - 1e-12 {
+            continue;
+        }
+        for e in e0..e1 {
+            if graph.edge_prob[e] > 0.0 {
+                let to = graph.edge_to[e] as usize;
+                if to != s {
+                    rev_deg[to] += 1;
+                }
+            }
+        }
+    }
+
+    let mut rev_off = vec![0u32; n + 1];
+    for i in 0..n {
+        rev_off[i + 1] = rev_off[i] + rev_deg[i];
+    }
+    let mut rev_src = vec![0u16; rev_off[n] as usize];
+    let mut cursor = rev_off[..n].to_vec();
+    for s in 0..n {
+        if graph.is_goal[s] || policy_sa[s] == u32::MAX {
+            continue;
+        }
+        let sa = policy_sa[s] as usize;
+        let e0 = graph.sa_edge_offset[sa] as usize;
+        let e1 = graph.sa_edge_offset[sa + 1] as usize;
+        let mut p_self = 0.0f64;
+        for e in e0..e1 {
+            if graph.edge_to[e] as usize == s {
+                p_self += graph.edge_prob[e] as f64;
+            }
+        }
+        if p_self >= 1.0 - 1e-12 {
+            continue;
+        }
+        for e in e0..e1 {
+            if graph.edge_prob[e] > 0.0 {
+                let to = graph.edge_to[e] as usize;
+                if to != s {
+                    rev_src[cursor[to] as usize] = s as u16;
+                    cursor[to] += 1;
+                }
+            }
+        }
+    }
+
+    // Pass 1: states with a directed path to Goal under `policy_sa`.
+    let mut reaches_goal = vec![false; n];
+    let mut q: Vec<u16> = Vec::with_capacity(n);
+    for s in 0..n {
+        if graph.is_goal[s] {
+            reaches_goal[s] = true;
+            q.push(s as u16);
+        }
+    }
+    let mut head = 0usize;
+    while head < q.len() {
+        let u = q[head] as usize;
+        head += 1;
+        let r0 = rev_off[u] as usize;
+        let r1 = rev_off[u + 1] as usize;
+        for &prev in &rev_src[r0..r1] {
+            if !reaches_goal[prev as usize] {
+                reaches_goal[prev as usize] = true;
+                q.push(prev);
+            }
+        }
+    }
+
+    // Pass 2: states that can reach any `!reaches_goal` trap/loop/dead-end under `policy_sa`.
+    let mut can_hit_bad = vec![false; n];
+    q.clear();
+    for s in 0..n {
+        if !reaches_goal[s] {
+            can_hit_bad[s] = true;
+            q.push(s as u16);
+        }
+    }
+    head = 0;
+    while head < q.len() {
+        let u = q[head] as usize;
+        head += 1;
+        let r0 = rev_off[u] as usize;
+        let r1 = rev_off[u + 1] as usize;
+        for &prev in &rev_src[r0..r1] {
+            if !can_hit_bad[prev as usize] {
+                can_hit_bad[prev as usize] = true;
+                q.push(prev);
+            }
+        }
+    }
+
+    can_hit_bad.into_iter().map(|bad| !bad).collect()
+}
+
+/// Conservative MacQueen-Porteus / Collatz-Wielandt extrapolation for fixed-policy Gauss-Seidel PE:
+/// accelerates slow-absorbing high-EV 3-4 target crafts from ~50,000 sweeps down to ~50 sweeps
+/// while NEVER overshooting `V*` and NEVER triggering on improper (`rho >= 1`) cycles!
+fn try_macqueen_porteus_extrapolate(
+    v: &mut [f64],
+    prev_d: &[f64],
+    cur_d: &[f64],
+    active: &[bool],
+) -> bool {
+    let mut max_abs = 0.0f64;
+    let mut sign = 0.0f64;
+    for (s, &d) in cur_d.iter().enumerate() {
+        if !active[s] || !v[s].is_finite() {
+            continue;
+        }
+        let a = d.abs();
+        if a > max_abs {
+            max_abs = a;
+            sign = d.signum();
+        }
+    }
+    if max_abs <= 1e-13 || sign == 0.0 {
+        return false;
+    }
+    let mut r_min = f64::INFINITY;
+    let mut r_max = 0.0f64;
+    let mut saw_ratio = false;
+    for s in 0..v.len() {
+        if !active[s] || !v[s].is_finite() {
+            continue;
+        }
+        let dp = prev_d[s] * sign;
+        let dc = cur_d[s] * sign;
+        if dp < -1e-14 || dc < -1e-14 {
+            return false;
+        }
+        if dp > 1e-14 {
+            let r = dc / dp;
+            if !r.is_finite() || r < 0.0 {
+                return false;
+            }
+            if r < r_min {
+                r_min = r;
+            }
+            if r > r_max {
+                r_max = r;
+            }
+            saw_ratio = true;
+        } else if dc > 1e-13 {
+            return false;
+        }
+    }
+    if !saw_ratio || r_min <= 0.5 || r_max >= 1.0 - 1e-11 || r_min > r_max {
+        return false;
+    }
+    let alpha = (r_min / (1.0 - r_min)).min(1e9);
+    for s in 0..v.len() {
+        if active[s] && v[s].is_finite() && cur_d[s] != 0.0 {
+            v[s] = (v[s] + alpha * cur_d[s]).max(0.0);
+        }
+    }
+    true
 }
 
 /// **Solver 1 — Unconstrained Min-EV MDP (`solve_min_ev`)**
 ///
 /// Runs Modified Policy Iteration (Gauss-Seidel Bellman optimality sweeps accelerated by
-/// up to 60-sweep Gauss-Seidel Policy Evaluation on the greedy action, with exact self-loop
-/// elimination, `eps = 1e-4`, max 400 sweeps). Convergence is strictly certified on a full
-/// Bellman optimality sweep (`|T v - v| <= eps`), guaranteeing the exact unique fixed point `V*`.
+/// Gauss-Seidel Policy Evaluation + conservative MacQueen-Porteus extrapolation on the greedy
+/// action, with exact self-loop elimination, `eps = 1e-4`, max 400 sweeps). Convergence is
+/// strictly certified on a full Bellman optimality sweep (`|T v - v| <= eps` with NO `rel <= eps`
+/// bypass and NO `1e12` clamp) AND a proper-policy goal-reachability check on `policy_sa`.
 pub(crate) fn solve_min_ev_graph(
     graph: &MdpGraph,
     action_costs: &[f64],
@@ -989,7 +1341,7 @@ pub(crate) fn solve_min_ev_graph(
     eps: f64,
 ) -> (Vec<f64>, Vec<u8>, usize, bool) {
     let can_reach = compute_goal_reachability(graph);
-    solve_min_ev_graph_with_reach(
+    let (v, policy, _policy_sa, sweeps, converged) = solve_min_ev_graph_with_reach(
         graph,
         action_costs,
         step0_action_costs,
@@ -997,7 +1349,8 @@ pub(crate) fn solve_min_ev_graph(
         None,
         max_sweeps,
         eps,
-    )
+    );
+    (v, policy, sweeps, converged)
 }
 
 pub(crate) fn solve_min_ev_graph_with_reach(
@@ -1008,7 +1361,7 @@ pub(crate) fn solve_min_ev_graph_with_reach(
     warm_v: Option<&[f64]>,
     max_sweeps: usize,
     eps: f64,
-) -> (Vec<f64>, Vec<u8>, usize, bool) {
+) -> (Vec<f64>, Vec<u8>, Vec<u32>, usize, bool) {
     let n = graph.states.len();
     let max_sweeps = max_sweeps.max(1);
 
@@ -1028,6 +1381,9 @@ pub(crate) fn solve_min_ev_graph_with_reach(
 
     let mut sweeps = 0usize;
     let mut converged = false;
+    let mut prev_d = vec![0.0f64; n];
+    let mut cur_d = vec![0.0f64; n];
+    let mut pe_active = vec![false; n];
 
     for sweep in 1..=max_sweeps {
         sweeps = sweep;
@@ -1086,8 +1442,7 @@ pub(crate) fn solve_min_ev_graph_with_reach(
 
             if best_q.is_finite() {
                 let diff = (best_q - v[s]).abs();
-                let rel = diff / best_q.abs().max(1.0);
-                if diff > eps && rel > eps && diff > max_delta {
+                if diff > max_delta {
                     max_delta = diff;
                 }
                 v[s] = best_q;
@@ -1105,27 +1460,50 @@ pub(crate) fn solve_min_ev_graph_with_reach(
         }
 
         if max_delta <= eps {
-            converged = true;
-            break;
+            // Strictly certify proper-policy goal reachability before declaring convergence!
+            let proper = compute_proper_policy_states(graph, &policy_sa);
+            let mut any_improper = false;
+            for s in 0..n {
+                if !graph.is_goal[s] && v[s].is_finite() && !proper[s] {
+                    any_improper = true;
+                    v[s] = (v[s] * 4.0).max(1e4);
+                }
+            }
+            if !any_improper {
+                converged = true;
+                break;
+            }
+        } else if sweep % 16 == 0 {
+            // Periodically kick any state trapped in a cheap improper cycle below an expensive exit.
+            let proper = compute_proper_policy_states(graph, &policy_sa);
+            for s in 0..n {
+                if !graph.is_goal[s] && v[s].is_finite() && !proper[s] {
+                    v[s] = (v[s] * 4.0).max(1e4);
+                }
+            }
         }
 
         // 2. Modified Policy Iteration accelerator: adaptive inner Gauss-Seidel policy-eval
-        //    sweeps (8 on sweeps 1–2 while the greedy policy is still forming, ramping up to 60
-        //    on long-horizon crafts!) evaluating ONLY the single greedy action `policy_sa[s]`.
+        //    sweeps with conservative MacQueen-Porteus extrapolation (NO `.min(1e12)` clamp!).
         let mpi_k = match sweep {
             1..=2 => 8,
             3..=6 => 16,
             7..=12 => 32,
-            _ => 60,
+            _ => 64,
         };
-        for _ in 0..mpi_k {
+        for s in 0..n {
+            pe_active[s] = policy_sa[s] != u32::MAX && !graph.is_goal[s] && v[s].is_finite();
+        }
+        let mut prev_d_valid = false;
+        let mut since_jump = 0usize;
+        for _inner in 0..mpi_k {
             let mut pe_delta = 0.0f64;
             for s in (0..n).rev() {
-                let sa_u32 = policy_sa[s];
-                if sa_u32 == u32::MAX || graph.is_goal[s] {
+                if !pe_active[s] {
+                    cur_d[s] = 0.0;
                     continue;
                 }
-                let sa = sa_u32 as usize;
+                let sa = policy_sa[s] as usize;
                 let aid = graph.sa_action_id[sa] as usize;
                 let cost = if s == 0 {
                     step0_action_costs.map_or(action_costs[aid], |c0| c0[aid])
@@ -1152,32 +1530,113 @@ pub(crate) fn solve_min_ev_graph_with_reach(
                     }
                 }
                 if !valid || p_self >= 1.0 - 1e-12 {
+                    cur_d[s] = 0.0;
                     continue;
                 }
-                let q = ((cost.max(1e-6) + sum_other) / (1.0 - p_self)).min(1e12);
-                let diff = (q - v[s]).abs();
-                if diff > pe_delta {
-                    pe_delta = diff;
+                let q = (cost.max(1e-6) + sum_other) / (1.0 - p_self);
+                let delta_s = q - v[s];
+                cur_d[s] = delta_s;
+                let abs_d = delta_s.abs();
+                if abs_d > pe_delta {
+                    pe_delta = abs_d;
                 }
                 v[s] = q;
             }
             if pe_delta <= eps * 0.5 {
                 break;
             }
+            since_jump += 1;
+            if prev_d_valid && since_jump >= 16 {
+                if try_macqueen_porteus_extrapolate(&mut v, &prev_d, &cur_d, &pe_active) {
+                    prev_d_valid = false;
+                    since_jump = 0;
+                    continue;
+                }
+                since_jump = 8;
+            }
+            std::mem::swap(&mut prev_d, &mut cur_d);
+            prev_d_valid = true;
         }
     }
 
-    (v, policy, sweeps, converged)
+    // Final proper-policy certification: NEVER leave a 0%-goal infinite loop finite or feasible!
+    let proper = compute_proper_policy_states(graph, &policy_sa);
+    for s in 0..n {
+        if !graph.is_goal[s] && !proper[s] {
+            if v[s].is_finite() {
+                converged = false;
+            }
+            v[s] = f64::INFINITY;
+            policy[s] = u8::MAX;
+            policy_sa[s] = u32::MAX;
+        }
+    }
+
+    (v, policy, policy_sa, sweeps, converged)
+}
+
+#[inline]
+fn is_strictly_better_prob(p_acc: f32, best_p: f32) -> bool {
+    if best_p <= 0.0 {
+        p_acc > 0.0
+    } else {
+        p_acc > best_p + best_p * 1e-6
+    }
+}
+
+/// Partitions state IDs along 16-state (64-byte cache-line) boundaries balanced by action
+/// count so NO two threads ever false-share a cache line in `dp_ref`, rounding UP so
+/// `state_cuts[1] >= 16.min(n) >= 1` (for `n >= 1`) and thread 0 always owns state 0.
+pub(super) fn compute_parallel_state_cuts(
+    n: usize,
+    active_states: &[usize],
+    paid_off: &[u32],
+    sub_off: &[u32],
+    num_threads: usize,
+) -> Vec<usize> {
+    if num_threads <= 1 {
+        return vec![0, n];
+    }
+    let total_work: usize = active_states
+        .iter()
+        .map(|&s| {
+            (paid_off[s + 1] - paid_off[s]) as usize + (sub_off[s + 1] - sub_off[s]) as usize + 1
+        })
+        .sum();
+    let target_per_t = (total_work / num_threads).max(1);
+    let mut state_cuts: Vec<usize> = Vec::with_capacity(num_threads + 1);
+    state_cuts.push(0);
+    let mut cur_a = 0usize;
+    for _ in 0..(num_threads - 1) {
+        let mut acc = 0usize;
+        while cur_a < active_states.len() && acc < target_per_t {
+            let s = active_states[cur_a];
+            acc += (paid_off[s + 1] - paid_off[s]) as usize
+                + (sub_off[s + 1] - sub_off[s]) as usize
+                + 1;
+            cur_a += 1;
+        }
+        let cut = if cur_a < active_states.len() {
+            ((active_states[cur_a] + 15) & !15usize).min(n)
+        } else {
+            n
+        };
+        let prev_cut = *state_cuts.last().unwrap();
+        state_cuts.push(cut.max(prev_cut));
+    }
+    state_cuts.push(n);
+    state_cuts
 }
 
 /// **Solver 2 — Exact Budget-Constrained Survival DP (`solve_budget_survival`)**
 ///
 /// Discretizes budget `B` into `M <= 150` buckets (`delta = max(1.0, B / 150.0)`) and executes
-/// a strict bottom-up DAG sweep `b = 0..=M` computing exact `P*(s, b)` and `pi_budget(s, b)`.
-/// Streams directly over compact `graph.edge_to` / `graph.edge_prob` (ZERO duplicate edge copy!),
-/// prunes by `act.min_b = cb + min_to(min_lucky_b[to])`, parallelizes across up to 4 threads via
-/// `std::thread::scope` + `Barrier` when `active_states >= 1024`, and drops the full `dp` matrix
-/// before returning only the `604 B` start-state curve `budget_start_curve`!
+/// a bottom-up sweep `b = 0..=M` computing `P*(s, b)` and `pi_budget(s, b)` with exact
+/// fractional/linear interpolation for both `c >= delta` and sub-`delta` (`0 < c < delta`)
+/// cheap actions (`Transmute`, `Augment`, `Regal`, `Exalt` are never overcharged to 1 full bucket!).
+/// Uses a rolling ring buffer `(max_cb.min(num_buckets) + 1) * n` for `dp`, zero-copy
+/// `AtomicU8::from_mut_slice(&mut pol)`, `OwnedFree`-aware forward Dijkstra, pre-indexed 0-cost
+/// unveil actions, and forward-fills policy above `max_useful_b[s]` (zero `u8::MAX` holes!).
 pub(crate) fn solve_budget_survival_graph(
     graph: &MdpGraph,
     action_costs: &[f64],
@@ -1207,138 +1666,198 @@ pub(crate) fn solve_budget_survival_graph(
         return (Vec::new(), Vec::new(), delta, num_buckets);
     }
 
-    // Precompute bucket cost per action (`0` for free Well-of-Souls unveil or `OwnedFree` Step-0 orbs).
-    let bucket_costs: Vec<usize> = action_costs
-        .iter()
-        .map(|&c| {
-            if !c.is_finite() {
-                usize::MAX
-            } else if c <= 1e-9 {
-                0
+    #[derive(Clone, Copy)]
+    struct FracCost {
+        /// `u16::MAX` = infeasible / unaffordable within `num_buckets`.
+        cb_lo: u16,
+        cb_hi: u16,
+        /// Interpolation weight on row `b - cb_hi` (`0.0` for exact integer, `(0, 1)` for fractional).
+        frac: f32,
+    }
+    impl FracCost {
+        const INFEASIBLE: Self = Self {
+            cb_lo: u16::MAX,
+            cb_hi: u16::MAX,
+            frac: 0.0,
+        };
+        #[inline]
+        fn from_cost(c: f64, delta: f64, num_buckets: usize) -> Self {
+            if !c.is_finite() || c < 0.0 {
+                return Self::INFEASIBLE;
+            }
+            if c <= 1e-9 {
+                return Self {
+                    cb_lo: 0,
+                    cb_hi: 0,
+                    frac: 0.0,
+                };
+            }
+            if num_buckets == 0 {
+                return Self::INFEASIBLE;
+            }
+            let f = c / delta;
+            if f < 1.0 - 1e-6 {
+                return Self {
+                    cb_lo: 0,
+                    cb_hi: 1,
+                    frac: f.clamp(1e-6, 1.0 - 1e-6) as f32,
+                };
+            }
+            let lo_f = f.floor();
+            let rem = f - lo_f;
+            let (cb_lo, cb_hi, frac) = if rem <= 1e-6 {
+                let k = (lo_f as usize).max(1);
+                (k, k, 0.0f32)
+            } else if rem >= 1.0 - 1e-6 {
+                let k = (lo_f as usize) + 1;
+                (k, k, 0.0f32)
             } else {
-                (c / delta).ceil().max(1.0) as usize
+                let lo = lo_f as usize;
+                (lo, lo + 1, rem as f32)
+            };
+            if cb_hi > num_buckets || cb_hi >= (u16::MAX as usize) {
+                return Self::INFEASIBLE;
             }
-        })
-        .collect();
-    let step0_bucket_costs: Option<Vec<usize>> = step0_action_costs.map(|costs| {
-        costs
-            .iter()
-            .map(|&c| {
-                if !c.is_finite() {
-                    usize::MAX
-                } else if c <= 1e-9 {
-                    0
-                } else {
-                    (c / delta).ceil().max(1.0) as usize
-                }
-            })
-            .collect()
-    });
-
-    // Exact forward lower bound `min_from_start_b[s] = floor(min_ex_from_0[s] / delta)`:
-    // any trajectory starting from state 0 with budget <= B visits state `s` with remaining
-    // budget bucket `b <= num_buckets - min_from_start_b[s] = max_useful_b[s]`.
-    // Disabled when `OwnedFree` (`step0_action_costs.is_some()`).
-    let mut max_useful_b = vec![num_buckets as u16; n];
-    let mut reachable_from_start = vec![true; n];
-    if step0_action_costs.is_none() {
-        let budget_milli = (clean_b * 1000.0).ceil() as u64;
-        let act_milli: Vec<u64> = action_costs
-            .iter()
-            .map(|&c| {
-                if !c.is_finite() || c < 0.0 {
-                    u64::MAX
-                } else {
-                    (c * 1000.0).floor() as u64
-                }
-            })
-            .collect();
-        let mut dist_milli = vec![u64::MAX; n];
-        dist_milli[0] = 0;
-        let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::with_capacity(256);
-        heap.push(Reverse((0, 0)));
-        while let Some(Reverse((d, u_u32))) = heap.pop() {
-            let u = u_u32 as usize;
-            if d > dist_milli[u] || d > budget_milli {
-                continue;
-            }
-            if graph.is_goal[u] {
-                continue;
-            }
-            let a0 = graph.state_action_offset[u] as usize;
-            let a1 = graph.state_action_offset[u + 1] as usize;
-            for sa in a0..a1 {
-                let cm = act_milli[graph.sa_action_id[sa] as usize];
-                if cm == u64::MAX {
-                    continue;
-                }
-                let nd = d.saturating_add(cm);
-                if nd > budget_milli {
-                    continue;
-                }
-                let e0 = graph.sa_edge_offset[sa] as usize;
-                let e1 = graph.sa_edge_offset[sa + 1] as usize;
-                for &to_u16 in &graph.edge_to[e0..e1] {
-                    let to = to_u16 as usize;
-                    if nd < dist_milli[to] {
-                        dist_milli[to] = nd;
-                        heap.push(Reverse((nd, to_u16 as u32)));
-                    }
-                }
+            Self {
+                cb_lo: cb_lo as u16,
+                cb_hi: cb_hi as u16,
+                frac,
             }
         }
-        for s in 0..n {
-            if dist_milli[s] == u64::MAX {
-                reachable_from_start[s] = false;
-                max_useful_b[s] = 0;
-            } else {
-                let min_ex = (dist_milli[s] as f64) * 0.001;
-                let min_b = (min_ex / delta).floor() as usize;
-                max_useful_b[s] = num_buckets.saturating_sub(min_b) as u16;
+        #[inline]
+        const fn is_infeasible(self) -> bool {
+            self.cb_lo == u16::MAX
+        }
+        #[inline]
+        const fn is_free(self) -> bool {
+            self.cb_hi == 0
+        }
+        #[inline]
+        const fn is_sub_delta(self) -> bool {
+            self.cb_lo == 0 && self.cb_hi == 1
+        }
+    }
+
+    let frac_costs: Vec<FracCost> = action_costs
+        .iter()
+        .map(|&c| FracCost::from_cost(c, delta, num_buckets))
+        .collect();
+    let step0_frac_costs: Option<Vec<FracCost>> = step0_action_costs.map(|costs| {
+        costs
+            .iter()
+            .map(|&c| FracCost::from_cost(c, delta, num_buckets))
+            .collect()
+    });
+    let cost_of = |s: usize, aid: usize| -> FracCost {
+        if s == 0 {
+            step0_frac_costs
+                .as_ref()
+                .map_or(frac_costs[aid], |v| v[aid])
+        } else {
+            frac_costs[aid]
+        }
+    };
+
+    // Exact DP-dependency forward Dijkstra (enabled for BOTH TradeLiquid AND OwnedFree!):
+    // edge weight = `cb_lo` (highest row of `to` read from row `b` of `u` is `b - cb_lo`).
+    // Also seed `overflow_restart_id` at distance 0 so fallback queries and its downstream
+    // `RestartFreshBase -> fresh_normal_id` edges are solved across the full `0..=num_buckets`
+    // range with zero stale ring-buffer reads or `u8::MAX` holes!
+    let mut dist_b = vec![u32::MAX; n];
+    dist_b[0] = 0;
+    let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::with_capacity(256);
+    heap.push(Reverse((0, 0)));
+    if let Some(oid) = graph.overflow_restart_id {
+        let o = oid as usize;
+        if o < n && o != 0 {
+            dist_b[o] = 0;
+            heap.push(Reverse((0, oid)));
+        }
+    }
+    while let Some(Reverse((d, u_u32))) = heap.pop() {
+        let u = u_u32 as usize;
+        if d > dist_b[u] || (d as usize) > num_buckets {
+            continue;
+        }
+        if graph.is_goal[u] {
+            continue;
+        }
+        let a0 = graph.state_action_offset[u] as usize;
+        let a1 = graph.state_action_offset[u + 1] as usize;
+        for sa in a0..a1 {
+            let fc = cost_of(u, graph.sa_action_id[sa] as usize);
+            if fc.is_infeasible() {
+                continue;
+            }
+            // Action at `u` requires remaining budget `num_buckets - d >= cb_hi`.
+            if (d as usize).saturating_add(fc.cb_hi as usize) > num_buckets {
+                continue;
+            }
+            let nd = d.saturating_add(fc.cb_lo as u32);
+            if (nd as usize) > num_buckets {
+                continue;
+            }
+            let e0 = graph.sa_edge_offset[sa] as usize;
+            let e1 = graph.sa_edge_offset[sa + 1] as usize;
+            for &to_u16 in &graph.edge_to[e0..e1] {
+                let to = to_u16 as usize;
+                if nd < dist_b[to] {
+                    dist_b[to] = nd;
+                    heap.push(Reverse((nd, to_u16 as u32)));
+                }
             }
         }
     }
 
-    // Exact backward lower bound `min_lucky_b[s]`: minimum bucket cost of ANY path from `s` to a goal!
+    let mut max_useful_b = vec![0u16; n];
+    let mut reachable_from_start = vec![false; n];
+    for s in 0..n {
+        if dist_b[s] != u32::MAX {
+            reachable_from_start[s] = true;
+            max_useful_b[s] = num_buckets.saturating_sub(dist_b[s] as usize) as u16;
+        }
+    }
+
+    // Exact backward lower bound `min_lucky_b[s]`: minimum bucket `b` where `dp[b][s] > 0`!
     let mut min_lucky_b = vec![(num_buckets + 1) as u16; n];
     for s in 0..n {
         if graph.is_goal[s] {
             min_lucky_b[s] = 0;
         }
     }
-    for _ in 0..64 {
+    for _ in 0..128 {
         let mut changed = false;
         for s in (0..n).rev() {
             if graph.is_goal[s] || !reachable_from_start[s] {
                 continue;
             }
-            let mut best = min_lucky_b[s];
+            let max_b_s = max_useful_b[s] as usize;
+            let mut best = min_lucky_b[s] as usize;
             let a0 = graph.state_action_offset[s] as usize;
             let a1 = graph.state_action_offset[s + 1] as usize;
             for sa in a0..a1 {
-                let aid = graph.sa_action_id[sa] as usize;
-                let cb = if s == 0 {
-                    step0_bucket_costs
-                        .as_ref()
-                        .map_or(bucket_costs[aid], |v| v[aid])
-                } else {
-                    bucket_costs[aid]
-                };
-                if cb > (max_useful_b[s] as usize) {
+                let fc = cost_of(s, graph.sa_action_id[sa] as usize);
+                if fc.is_infeasible() || (fc.cb_hi as usize) > max_b_s {
                     continue;
                 }
                 let e0 = graph.sa_edge_offset[sa] as usize;
                 let e1 = graph.sa_edge_offset[sa + 1] as usize;
                 for &to_u16 in &graph.edge_to[e0..e1] {
                     let to_b = min_lucky_b[to_u16 as usize] as usize;
-                    let cand = to_b.saturating_add(cb);
-                    if cand < (best as usize) {
-                        best = cand as u16;
+                    let cand = if fc.is_free() {
+                        to_b
+                    } else if fc.is_sub_delta() {
+                        to_b.max(1)
+                    } else {
+                        (fc.cb_hi as usize).max((fc.cb_lo as usize).saturating_add(to_b))
+                    };
+                    if cand < best {
+                        best = cand;
                     }
                 }
             }
-            if best < min_lucky_b[s] {
-                min_lucky_b[s] = best;
+            if best < (min_lucky_b[s] as usize) {
+                min_lucky_b[s] = best as u16;
                 changed = true;
             }
         }
@@ -1347,88 +1866,151 @@ pub(crate) fn solve_budget_survival_graph(
         }
     }
 
-    // Zero-edge-copy `DpAct`: streams directly over `graph.edge_to[e0..e1]` & `graph.edge_prob[e0..e1]`,
-    // sorted by `min_b = cb + min_to(min_lucky_b[to])` for tight early break (`act.min_b > b`)!
+    // Zero-edge-copy `DpAct`: streams directly over `graph.edge_to[e0..e1]` & `graph.edge_prob[e0..e1]`.
     #[derive(Clone, Copy)]
     struct DpAct {
         min_b: u16,
-        cb: u16,
+        cb_lo: u16,
+        cb_hi: u16,
+        frac: f32,
         aid: u8,
         e0: u32,
         e1: u32,
     }
-    let mut act_off: Vec<u32> = vec![0; n + 1];
-    let mut acts_flat: Vec<DpAct> = Vec::with_capacity(graph.sa_action_id.len() / 2 + 16);
+    #[derive(Clone, Copy)]
+    struct FreeAct {
+        aid: u8,
+        e0: u32,
+        e1: u32,
+    }
+
+    let mut paid_off: Vec<u32> = vec![0; n + 1];
+    let mut paid_acts: Vec<DpAct> = Vec::with_capacity(graph.sa_action_id.len() / 2 + 16);
+    let mut sub_off: Vec<u32> = vec![0; n + 1];
+    let mut sub_acts: Vec<DpAct> = Vec::with_capacity(graph.sa_action_id.len() / 4 + 16);
     let mut unrev_states: Vec<usize> = Vec::new();
-    let mut step0_free_actions: Vec<usize> = Vec::new();
+    let mut unrev_act_off: Vec<u32> = Vec::new();
+    let mut unrev_acts: Vec<FreeAct> = Vec::new();
+    let mut step0_free_acts: Vec<FreeAct> = Vec::new();
     let mut active_states: Vec<usize> = Vec::with_capacity(n / 2 + 16);
-    let mut tmp_acts: Vec<DpAct> = Vec::with_capacity(32);
+    let mut sub_active_states: Vec<usize> = Vec::with_capacity(n / 4 + 16);
+    let mut tmp_paid: Vec<DpAct> = Vec::with_capacity(32);
+    let mut tmp_sub: Vec<DpAct> = Vec::with_capacity(16);
+    let mut tmp_unrev: Vec<FreeAct> = Vec::with_capacity(4);
+
+    let edge_to = &graph.edge_to;
+    let edge_prob = &graph.edge_prob;
 
     for s in 0..n {
-        act_off[s] = acts_flat.len() as u32;
+        paid_off[s] = paid_acts.len() as u32;
+        sub_off[s] = sub_acts.len() as u32;
         if graph.is_goal[s] || min_lucky_b[s] > max_useful_b[s] {
             continue;
         }
         let max_b_s = max_useful_b[s] as usize;
         let a0 = graph.state_action_offset[s] as usize;
         let a1 = graph.state_action_offset[s + 1] as usize;
-        tmp_acts.clear();
-        let mut has_free_unveil = false;
+        tmp_paid.clear();
+        tmp_sub.clear();
+        tmp_unrev.clear();
 
         for sa in a0..a1 {
             let aid = graph.sa_action_id[sa] as usize;
-            let cb = if s == 0 {
-                step0_bucket_costs
-                    .as_ref()
-                    .map_or(bucket_costs[aid], |v| v[aid])
-            } else {
-                bucket_costs[aid]
-            };
-            if cb == 0 {
-                if s == 0 {
-                    step0_free_actions.push(sa);
-                } else if graph.states[s].has_unrevealed_desecrated() {
-                    has_free_unveil = true;
-                }
+            let fc = cost_of(s, aid);
+            if fc.is_infeasible() || (fc.cb_hi as usize) > max_b_s {
                 continue;
             }
-            if cb <= max_b_s {
-                let ge0 = graph.sa_edge_offset[sa] as usize;
-                let ge1 = graph.sa_edge_offset[sa + 1] as usize;
-                let mut min_to_b = (num_buckets + 1) as u16;
-                for &to_u16 in &graph.edge_to[ge0..ge1] {
-                    let tb = min_lucky_b[to_u16 as usize];
-                    if tb < min_to_b {
-                        min_to_b = tb;
+            let ge0 = graph.sa_edge_offset[sa] as usize;
+            let ge1 = graph.sa_edge_offset[sa + 1] as usize;
+            if fc.is_free() {
+                if s == 0 {
+                    if !edge_to[ge0..ge1].contains(&0u16) {
+                        step0_free_acts.push(FreeAct {
+                            aid: aid as u8,
+                            e0: ge0 as u32,
+                            e1: ge1 as u32,
+                        });
                     }
-                }
-                let act_min_b = cb.saturating_add(min_to_b as usize);
-                if act_min_b <= max_b_s {
-                    tmp_acts.push(DpAct {
-                        min_b: act_min_b as u16,
-                        cb: cb as u16,
+                } else if graph.states[s].has_unrevealed_desecrated()
+                    && edge_to[ge0..ge1]
+                        .iter()
+                        .all(|&to| !graph.states[to as usize].has_unrevealed_desecrated())
+                {
+                    tmp_unrev.push(FreeAct {
                         aid: aid as u8,
                         e0: ge0 as u32,
                         e1: ge1 as u32,
                     });
                 }
+                continue;
+            }
+            let mut min_to_b = (num_buckets + 1) as u16;
+            for &to_u16 in &edge_to[ge0..ge1] {
+                let tb = min_lucky_b[to_u16 as usize];
+                if tb < min_to_b {
+                    min_to_b = tb;
+                }
+            }
+            let act_min_b = if fc.is_sub_delta() {
+                (min_to_b as usize).max(1)
+            } else {
+                (fc.cb_hi as usize).max((fc.cb_lo as usize).saturating_add(min_to_b as usize))
+            };
+            if act_min_b <= max_b_s {
+                let dpa = DpAct {
+                    min_b: act_min_b as u16,
+                    cb_lo: fc.cb_lo,
+                    cb_hi: fc.cb_hi,
+                    frac: fc.frac,
+                    aid: aid as u8,
+                    e0: ge0 as u32,
+                    e1: ge1 as u32,
+                };
+                if fc.is_sub_delta() {
+                    tmp_sub.push(dpa);
+                } else {
+                    tmp_paid.push(dpa);
+                }
             }
         }
-        tmp_acts.sort_unstable_by_key(|a| (a.min_b, a.cb));
-        acts_flat.extend_from_slice(&tmp_acts);
-        if has_free_unveil {
+
+        tmp_paid.sort_unstable_by_key(|a| (a.min_b, a.cb_hi));
+        tmp_sub.sort_unstable_by_key(|a| a.min_b);
+        paid_acts.extend_from_slice(&tmp_paid);
+        sub_acts.extend_from_slice(&tmp_sub);
+
+        let has_any_unrev = !tmp_unrev.is_empty();
+        if has_any_unrev {
             unrev_states.push(s);
+            unrev_act_off.push(unrev_acts.len() as u32);
+            unrev_acts.extend_from_slice(&tmp_unrev);
         }
-        if acts_flat.len() > (act_off[s] as usize) {
+        let has_paid = paid_acts.len() > (paid_off[s] as usize);
+        let has_sub = sub_acts.len() > (sub_off[s] as usize);
+        if has_sub {
+            sub_active_states.push(s);
+        }
+        if has_paid || has_sub || has_any_unrev || (s == 0 && !step0_free_acts.is_empty()) {
             active_states.push(s);
         }
     }
-    act_off[n] = acts_flat.len() as u32;
+    paid_off[n] = paid_acts.len() as u32;
+    sub_off[n] = sub_acts.len() as u32;
+    unrev_act_off.push(unrev_acts.len() as u32);
 
     let goal_states: Vec<usize> = (0..n).filter(|&s| graph.is_goal[s]).collect();
-    // Adaptive parallel DP worker count: 4 threads for huge 3T/4T graphs (`>= 8k` active states
-    // & `>= 800k` edges), 2 threads for medium graphs (`>= 2k` active states, low cache snoop +
-    // padded `SpinBarrier`), 1 thread for small graphs!
+    let max_cb = paid_acts
+        .iter()
+        .map(|a| a.cb_hi as usize)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let ring_rows = if num_buckets == 0 {
+        1
+    } else {
+        max_cb.min(num_buckets) + 1
+    };
+
     let avail_par = std::thread::available_parallelism().map_or(1, |p| p.get());
     let num_threads = if num_buckets >= 4
         && active_states.len() >= 8_192
@@ -1441,102 +2023,88 @@ pub(crate) fn solve_budget_survival_graph(
         1
     };
 
-    let edge_to = &graph.edge_to;
-    let edge_prob = &graph.edge_prob;
+    let pol_stride = num_buckets + 1;
+    let mut pol: Vec<u8> = if need_policy {
+        vec![u8::MAX; n * pol_stride]
+    } else {
+        Vec::new()
+    };
+    let mut start_curve = vec![0.0f32; num_buckets + 1];
 
     if num_threads >= 2 {
-        // Safe lock-free parallel sweep across `num_threads` workers synchronized by a `Barrier`.
-        // Every thread writes strictly disjoint state indices `s` in row `b` while reading only
-        // completed earlier rows `< b` (Relaxed loads/stores compile to plain `mov`/`movss`!).
-        let total_cells = (num_buckets + 1) * n;
-        let dp_atomic: Vec<AtomicU32> = (0..total_cells).map(|_| AtomicU32::new(0)).collect();
-        let pol_atomic: Vec<AtomicU8> = if need_policy {
-            (0..total_cells).map(|_| AtomicU8::new(u8::MAX)).collect()
-        } else {
-            Vec::new()
-        };
+        // Safe lock-free parallel sweep over rolling ring buffer `dp_atomic` (`ring_rows * n`)
+        // and disjoint state-major `&mut [u8]` slices of `pol` (ZERO duplicate 3.78 MB copy,
+        // ZERO `unsafe`, MSRV 1.93 compliant, and adjacent `(s, b-1)/(s, b)` cache lines!).
+        let dp_atomic: Vec<AtomicU32> = (0..(ring_rows * n))
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        let dp_ref: &[AtomicU32] = &dp_atomic;
+        let start_curve_atomic: Vec<AtomicU32> = (0..=num_buckets)
+            .map(|_| AtomicU32::new(0))
+            .collect();
+        let start_curve_ref: &[AtomicU32] = &start_curve_atomic;
 
         // Base case b = 0 on main thread
         let one_bits = 1.0f32.to_bits();
         for &gs in &goal_states {
-            dp_atomic[gs].store(one_bits, Ordering::Relaxed);
+            dp_ref[gs].store(one_bits, Ordering::Relaxed);
         }
-        for &s in &unrev_states {
+        for (ui, &s) in unrev_states.iter().enumerate() {
             if min_lucky_b[s] > 0 {
                 continue;
             }
-            let mut best_p = f32::from_bits(dp_atomic[s].load(Ordering::Relaxed));
+            let mut best_p = f32::from_bits(dp_ref[s].load(Ordering::Relaxed));
             let mut best_act = if need_policy {
-                pol_atomic[s].load(Ordering::Relaxed)
+                pol[s * pol_stride]
             } else {
                 u8::MAX
             };
-            let a0 = graph.state_action_offset[s] as usize;
-            let a1 = graph.state_action_offset[s + 1] as usize;
-            for sa in a0..a1 {
-                let aid = graph.sa_action_id[sa] as usize;
-                if bucket_costs[aid] != 0 {
-                    continue;
-                }
-                let e0 = graph.sa_edge_offset[sa] as usize;
-                let e1 = graph.sa_edge_offset[sa + 1] as usize;
+            let u0 = unrev_act_off[ui] as usize;
+            let u1 = unrev_act_off[ui + 1] as usize;
+            for act in &unrev_acts[u0..u1] {
                 let mut p_acc = 0.0f32;
-                let mut strictly_acyclic = true;
-                for (&to_u16, &ep) in edge_to[e0..e1].iter().zip(&edge_prob[e0..e1]) {
-                    let to = to_u16 as usize;
-                    if graph.states[to].has_unrevealed_desecrated() {
-                        strictly_acyclic = false;
-                        break;
-                    }
-                    p_acc += ep * f32::from_bits(dp_atomic[to].load(Ordering::Relaxed));
+                for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                    .iter()
+                    .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                {
+                    p_acc += ep * f32::from_bits(dp_ref[to_u16 as usize].load(Ordering::Relaxed));
                 }
-                if strictly_acyclic && p_acc > best_p + 1e-7 {
+                if is_strictly_better_prob(p_acc, best_p) {
                     best_p = p_acc;
-                    best_act = aid as u8;
+                    best_act = act.aid;
                 }
             }
-            dp_atomic[s].store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            dp_ref[s].store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
             if need_policy {
-                pol_atomic[s].store(best_act, Ordering::Relaxed);
+                pol[s * pol_stride] = best_act;
             }
         }
-        if !step0_free_actions.is_empty() && !graph.is_goal[0] {
-            let mut best_p = f32::from_bits(dp_atomic[0].load(Ordering::Relaxed));
-            let mut best_act = if need_policy {
-                pol_atomic[0].load(Ordering::Relaxed)
-            } else {
-                u8::MAX
-            };
-            for &sa in &step0_free_actions {
-                let aid = graph.sa_action_id[sa] as usize;
-                let e0 = graph.sa_edge_offset[sa] as usize;
-                let e1 = graph.sa_edge_offset[sa + 1] as usize;
+        if !step0_free_acts.is_empty() && !graph.is_goal[0] {
+            let mut best_p = f32::from_bits(dp_ref[0].load(Ordering::Relaxed));
+            let mut best_act = if need_policy { pol[0] } else { u8::MAX };
+            for act in &step0_free_acts {
                 let mut p_acc = 0.0f32;
-                let mut strictly_acyclic = true;
-                for (&to_u16, &ep) in edge_to[e0..e1].iter().zip(&edge_prob[e0..e1]) {
-                    let to = to_u16 as usize;
-                    if to == 0 {
-                        strictly_acyclic = false;
-                        break;
-                    }
-                    p_acc += ep * f32::from_bits(dp_atomic[to].load(Ordering::Relaxed));
+                for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                    .iter()
+                    .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                {
+                    p_acc += ep * f32::from_bits(dp_ref[to_u16 as usize].load(Ordering::Relaxed));
                 }
-                if strictly_acyclic && p_acc > best_p + 1e-7 {
+                if is_strictly_better_prob(p_acc, best_p) {
                     best_p = p_acc;
-                    best_act = aid as u8;
+                    best_act = act.aid;
                 }
             }
-            dp_atomic[0].store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            dp_ref[0].store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
             if need_policy {
-                pol_atomic[0].store(best_act, Ordering::Relaxed);
+                pol[0] = best_act;
             }
         }
+        start_curve_ref[0].store(dp_ref[0].load(Ordering::Relaxed), Ordering::Relaxed);
 
         #[repr(align(64))]
         struct CacheLineUsize(AtomicUsize);
 
-        // Ultra-low-latency sense-reversing atomic spin-then-yield barrier with cache-line
-        // isolated counters (`~150 ns` vs `~300 us` Linux futex `std::sync::Barrier`!).
         struct SpinBarrier {
             n: usize,
             arrived: CacheLineUsize,
@@ -1573,55 +2141,61 @@ pub(crate) fn solve_budget_survival_graph(
         }
 
         // Partition state IDs along 16-state (64-byte cache-line) boundaries balanced by action
-        // count so NO two threads ever false-share a cache line in `dp_atomic[row + ..]`!
-        let total_work: usize = active_states
-            .iter()
-            .map(|&s| (act_off[s + 1] - act_off[s]) as usize + 1)
-            .sum();
-        let target_per_t = (total_work / num_threads).max(1);
-        let mut state_cuts: Vec<usize> = Vec::with_capacity(num_threads + 1);
-        state_cuts.push(0);
-        let mut cur_a = 0usize;
-        for _ in 0..(num_threads - 1) {
-            let mut acc = 0usize;
-            while cur_a < active_states.len() && acc < target_per_t {
-                let s = active_states[cur_a];
-                acc += (act_off[s + 1] - act_off[s]) as usize + 1;
-                cur_a += 1;
-            }
-            let cut = if cur_a < active_states.len() {
-                (active_states[cur_a] & !15usize).min(n)
-            } else {
-                n
-            };
-            let prev_cut = *state_cuts.last().unwrap();
-            state_cuts.push(cut.max(prev_cut));
-        }
-        state_cuts.push(n);
+        // count so NO two threads ever false-share a cache line in `dp_ref`, rounding UP so
+        // `state_cuts[1] >= 16.min(n) >= 1` and thread 0 always owns state 0.
+        let state_cuts =
+            compute_parallel_state_cuts(n, &active_states, &paid_off, &sub_off, num_threads);
 
         let has_unrev = !unrev_states.is_empty();
-        let has_step0_free = !step0_free_actions.is_empty() && !graph.is_goal[0];
+        let has_sub = !sub_active_states.is_empty();
+        let has_step0_free = !step0_free_acts.is_empty() && !graph.is_goal[0];
         let barrier = SpinBarrier::new(num_threads);
+        let sub_changed: [AtomicBool; 3] = [
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        ];
 
-        let dp_ref = &dp_atomic;
-        let pol_ref = &pol_atomic;
-        let acts_ref = &acts_flat;
-        let act_off_ref = &act_off;
+        let paid_ref = &paid_acts;
+        let paid_off_ref = &paid_off;
+        let sub_ref = &sub_acts;
+        let sub_off_ref = &sub_off;
         let min_lucky_ref = &min_lucky_b;
         let max_useful_ref = &max_useful_b;
         let active_ref = &active_states;
+        let sub_active_ref = &sub_active_states;
         let goal_ref = &goal_states;
         let unrev_ref = &unrev_states;
-        let step0_ref = &step0_free_actions;
-        let bucket_costs_ref = &bucket_costs;
+        let unrev_off_ref = &unrev_act_off;
+        let unrev_acts_ref = &unrev_acts;
+        let step0_ref = &step0_free_acts;
         let barrier_ref = &barrier;
+        let sub_changed_ref = &sub_changed;
+
+        // Split `pol` cleanly into disjoint `&mut [u8]` slices matching `state_cuts[t]..state_cuts[t+1]`.
+        let mut pol_chunks: Vec<&mut [u8]> = Vec::with_capacity(num_threads);
+        if need_policy {
+            let mut rem: &mut [u8] = &mut pol;
+            for t in 0..num_threads {
+                let len = (state_cuts[t + 1] - state_cuts[t]) * pol_stride;
+                let (head, tail) = rem.split_at_mut(len);
+                pol_chunks.push(head);
+                rem = tail;
+            }
+        } else {
+            for _ in 0..num_threads {
+                pol_chunks.push(&mut []);
+            }
+        }
 
         std::thread::scope(|scope| {
-            for t in 0..num_threads {
+            for (t, my_pol) in pol_chunks.into_iter().enumerate() {
                 let s_lo = state_cuts[t];
                 let s_hi = state_cuts[t + 1];
                 let a_lo = active_ref.partition_point(|&s| s < s_lo);
                 let a_hi = active_ref.partition_point(|&s| s < s_hi);
+                let sa_lo = sub_active_ref.partition_point(|&s| s < s_lo);
+                let sa_hi = sub_active_ref.partition_point(|&s| s < s_hi);
                 let g_lo = goal_ref.partition_point(|&s| s < s_lo);
                 let g_hi = goal_ref.partition_point(|&s| s < s_hi);
                 let u_lo = unrev_ref.partition_point(|&s| s < s_lo);
@@ -1629,17 +2203,18 @@ pub(crate) fn solve_budget_survival_graph(
 
                 scope.spawn(move || {
                     let my_active = &active_ref[a_lo..a_hi];
+                    let my_sub_active = &sub_active_ref[sa_lo..sa_hi];
                     let my_goals = &goal_ref[g_lo..g_hi];
-                    let my_unrev = &unrev_ref[u_lo..u_hi];
 
                     for b in 1..=num_buckets {
-                        let row = b * n;
-                        let prev_row = (b - 1) * n;
+                        let row = (b % ring_rows) * n;
+                        let prev_row = ((b - 1) % ring_rows) * n;
 
                         for &gs in my_goals {
                             dp_ref[row + gs].store(one_bits, Ordering::Relaxed);
                         }
 
+                        // Pass 1: Paid (`c >= delta`) actions reading completed rows `< b`.
                         if need_policy {
                             for &s in my_active {
                                 if b < (min_lucky_ref[s] as usize)
@@ -1647,42 +2222,74 @@ pub(crate) fn solve_budget_survival_graph(
                                 {
                                     continue;
                                 }
+                                let p_idx = (s - s_lo) * pol_stride + b;
                                 let prev_p =
                                     f32::from_bits(dp_ref[prev_row + s].load(Ordering::Relaxed));
-                                let prev_act = pol_ref[prev_row + s].load(Ordering::Relaxed);
+                                let prev_act = my_pol[p_idx - 1];
                                 if prev_p >= 1.0 - 1e-6 {
                                     dp_ref[row + s].store(one_bits, Ordering::Relaxed);
-                                    pol_ref[row + s].store(prev_act, Ordering::Relaxed);
+                                    my_pol[p_idx] = prev_act;
                                     continue;
                                 }
                                 let mut best_p = prev_p;
                                 let mut best_act = prev_act;
-                                let i0 = act_off_ref[s] as usize;
-                                let i1 = act_off_ref[s + 1] as usize;
-                                for act in &acts_ref[i0..i1] {
+                                let i0 = paid_off_ref[s] as usize;
+                                let i1 = paid_off_ref[s + 1] as usize;
+                                for act in &paid_ref[i0..i1] {
                                     if (act.min_b as usize) > b {
                                         break;
                                     }
-                                    let rem_slice = &dp_ref[(b - (act.cb as usize)) * n..];
-                                    let mut p_acc = 0.0f32;
-                                    for (&to_u16, &ep) in edge_to
-                                        [(act.e0 as usize)..(act.e1 as usize)]
-                                        .iter()
-                                        .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
-                                    {
-                                        p_acc += ep
-                                            * f32::from_bits(
-                                                rem_slice[to_u16 as usize].load(Ordering::Relaxed),
+                                    let p_acc = if act.frac == 0.0 {
+                                        let rem_slice = &dp_ref
+                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let mut acc = 0.0f32;
+                                        for (&to_u16, &ep) in edge_to
+                                            [(act.e0 as usize)..(act.e1 as usize)]
+                                            .iter()
+                                            .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                        {
+                                            acc += ep
+                                                * f32::from_bits(
+                                                    rem_slice[to_u16 as usize]
+                                                        .load(Ordering::Relaxed),
+                                                );
+                                        }
+                                        acc
+                                    } else {
+                                        let lo_slice = &dp_ref
+                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let hi_slice = &dp_ref
+                                            [((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                        let w_lo = 1.0 - act.frac;
+                                        let w_hi = act.frac;
+                                        let mut acc = 0.0f32;
+                                        for (&to_u16, &ep) in edge_to
+                                            [(act.e0 as usize)..(act.e1 as usize)]
+                                            .iter()
+                                            .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                        {
+                                            let to = to_u16 as usize;
+                                            let plo = f32::from_bits(
+                                                lo_slice[to].load(Ordering::Relaxed),
                                             );
-                                    }
-                                    if p_acc > best_p + 1e-7 {
+                                            let phi = f32::from_bits(
+                                                hi_slice[to].load(Ordering::Relaxed),
+                                            );
+                                            acc += ep * (w_lo * plo + w_hi * phi);
+                                        }
+                                        acc
+                                    };
+                                    if is_strictly_better_prob(p_acc, best_p) {
                                         best_p = p_acc;
                                         best_act = act.aid;
+                                        if best_p >= 1.0 - 1e-6 {
+                                            break;
+                                        }
                                     }
                                 }
                                 dp_ref[row + s]
                                     .store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-                                pol_ref[row + s].store(best_act, Ordering::Relaxed);
+                                my_pol[p_idx] = best_act;
                             }
                         } else {
                             for &s in my_active {
@@ -1698,13 +2305,97 @@ pub(crate) fn solve_budget_survival_graph(
                                     continue;
                                 }
                                 let mut best_p = prev_p;
-                                let i0 = act_off_ref[s] as usize;
-                                let i1 = act_off_ref[s + 1] as usize;
-                                for act in &acts_ref[i0..i1] {
+                                let i0 = paid_off_ref[s] as usize;
+                                let i1 = paid_off_ref[s + 1] as usize;
+                                for act in &paid_ref[i0..i1] {
                                     if (act.min_b as usize) > b {
                                         break;
                                     }
-                                    let rem_slice = &dp_ref[(b - (act.cb as usize)) * n..];
+                                    let p_acc = if act.frac == 0.0 {
+                                        let rem_slice = &dp_ref
+                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let mut acc = 0.0f32;
+                                        for (&to_u16, &ep) in edge_to
+                                            [(act.e0 as usize)..(act.e1 as usize)]
+                                            .iter()
+                                            .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                        {
+                                            acc += ep
+                                                * f32::from_bits(
+                                                    rem_slice[to_u16 as usize]
+                                                        .load(Ordering::Relaxed),
+                                                );
+                                        }
+                                        acc
+                                    } else {
+                                        let lo_slice = &dp_ref
+                                            [((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                        let hi_slice = &dp_ref
+                                            [((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                        let w_lo = 1.0 - act.frac;
+                                        let w_hi = act.frac;
+                                        let mut acc = 0.0f32;
+                                        for (&to_u16, &ep) in edge_to
+                                            [(act.e0 as usize)..(act.e1 as usize)]
+                                            .iter()
+                                            .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                        {
+                                            let to = to_u16 as usize;
+                                            let plo = f32::from_bits(
+                                                lo_slice[to].load(Ordering::Relaxed),
+                                            );
+                                            let phi = f32::from_bits(
+                                                hi_slice[to].load(Ordering::Relaxed),
+                                            );
+                                            acc += ep * (w_lo * plo + w_hi * phi);
+                                        }
+                                        acc
+                                    };
+                                    if p_acc > best_p {
+                                        best_p = p_acc;
+                                        if best_p >= 1.0 - 1e-6 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                dp_ref[row + s]
+                                    .store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                            }
+                        }
+
+                        if has_sub && t == 0 {
+                            sub_changed_ref[0].store(false, Ordering::Relaxed);
+                            sub_changed_ref[1].store(false, Ordering::Relaxed);
+                            sub_changed_ref[2].store(false, Ordering::Relaxed);
+                        }
+                        if has_unrev || has_sub || has_step0_free {
+                            barrier_ref.wait();
+                        }
+
+                        let run_unrev = |pol_slice: &mut [u8], u_lo_i: usize, u_hi_i: usize| -> bool {
+                            let mut changed = false;
+                            for ui in u_lo_i..u_hi_i {
+                                let s = unrev_ref[ui];
+                                if b < (min_lucky_ref[s] as usize)
+                                    || b > (max_useful_ref[s] as usize)
+                                {
+                                    continue;
+                                }
+                                let old_p =
+                                    f32::from_bits(dp_ref[row + s].load(Ordering::Relaxed));
+                                if old_p >= 1.0 - 1e-6 {
+                                    continue;
+                                }
+                                let p_idx = (s - s_lo) * pol_stride + b;
+                                let mut best_p = old_p;
+                                let mut best_act = if need_policy {
+                                    pol_slice[p_idx]
+                                } else {
+                                    u8::MAX
+                                };
+                                let u0 = unrev_off_ref[ui] as usize;
+                                let u1 = unrev_off_ref[ui + 1] as usize;
+                                for act in &unrev_acts_ref[u0..u1] {
                                     let mut p_acc = 0.0f32;
                                     for (&to_u16, &ep) in edge_to
                                         [(act.e0 as usize)..(act.e1 as usize)]
@@ -1713,371 +2404,530 @@ pub(crate) fn solve_budget_survival_graph(
                                     {
                                         p_acc += ep
                                             * f32::from_bits(
-                                                rem_slice[to_u16 as usize].load(Ordering::Relaxed),
+                                                dp_ref[row + (to_u16 as usize)]
+                                                    .load(Ordering::Relaxed),
                                             );
                                     }
-                                    if p_acc > best_p {
+                                    if is_strictly_better_prob(p_acc, best_p) {
                                         best_p = p_acc;
+                                        best_act = act.aid;
                                     }
                                 }
-                                dp_ref[row + s]
-                                    .store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                                let clamped = best_p.clamp(0.0, 1.0);
+                                if clamped > old_p {
+                                    if clamped - old_p > 1e-5 || old_p == 0.0 {
+                                        changed = true;
+                                    }
+                                    dp_ref[row + s]
+                                        .store(clamped.to_bits(), Ordering::Relaxed);
+                                    if need_policy {
+                                        pol_slice[p_idx] = best_act;
+                                    }
+                                }
                             }
-                        }
+                            changed
+                        };
 
                         if has_unrev {
-                            barrier_ref.wait();
-                            for &s in my_unrev {
-                                if b < (min_lucky_ref[s] as usize)
-                                    || b > (max_useful_ref[s] as usize)
-                                {
-                                    continue;
+                            let _ = run_unrev(my_pol, u_lo, u_hi);
+                            if has_sub || has_step0_free {
+                                barrier_ref.wait();
+                            }
+                        }
+
+                        // Pass 1b: Sub-`delta` (`0 < c < delta`) fractional interpolation inside row `b`,
+                        // interleaved with `run_unrev` so `sub-delta -> DesecrateUnveil -> sub-delta`
+                        // chains converge within the same bucket `b`.
+                        if has_sub {
+                            let cur_slice = &dp_ref[row..row + n];
+                            let prev_slice = &dp_ref[prev_row..prev_row + n];
+                            for sweep in 0..128usize {
+                                let cur_slot = sweep % 3;
+                                let next_slot = (sweep + 1) % 3;
+                                if t == 0 {
+                                    sub_changed_ref[next_slot].store(false, Ordering::Relaxed);
                                 }
-                                let mut best_p =
-                                    f32::from_bits(dp_ref[row + s].load(Ordering::Relaxed));
-                                let mut best_act = if need_policy {
-                                    pol_ref[row + s].load(Ordering::Relaxed)
-                                } else {
-                                    u8::MAX
-                                };
-                                let prev_p =
-                                    f32::from_bits(dp_ref[prev_row + s].load(Ordering::Relaxed));
-                                if prev_p > best_p {
-                                    best_p = prev_p;
-                                    if need_policy {
-                                        best_act = pol_ref[prev_row + s].load(Ordering::Relaxed);
-                                    }
-                                }
-                                let a0 = graph.state_action_offset[s] as usize;
-                                let a1 = graph.state_action_offset[s + 1] as usize;
-                                for sa in a0..a1 {
-                                    let aid = graph.sa_action_id[sa] as usize;
-                                    if bucket_costs_ref[aid] != 0 {
+                                let mut local_changed = false;
+                                for &s in my_sub_active.iter().rev() {
+                                    if b < (min_lucky_ref[s] as usize)
+                                        || b > (max_useful_ref[s] as usize)
+                                    {
                                         continue;
                                     }
-                                    let e0 = graph.sa_edge_offset[sa] as usize;
-                                    let e1 = graph.sa_edge_offset[sa + 1] as usize;
-                                    let mut p_acc = 0.0f32;
-                                    let mut strictly_acyclic = true;
-                                    for (&to_u16, &ep) in
-                                        edge_to[e0..e1].iter().zip(&edge_prob[e0..e1])
-                                    {
-                                        let to = to_u16 as usize;
-                                        if graph.states[to].has_unrevealed_desecrated() {
-                                            strictly_acyclic = false;
+                                    let old_p =
+                                        f32::from_bits(cur_slice[s].load(Ordering::Relaxed));
+                                    if old_p >= 1.0 - 1e-6 {
+                                        continue;
+                                    }
+                                    let p_idx = (s - s_lo) * pol_stride + b;
+                                    let mut best_p = old_p;
+                                    let mut best_act = if need_policy {
+                                        my_pol[p_idx]
+                                    } else {
+                                        u8::MAX
+                                    };
+                                    let i0 = sub_off_ref[s] as usize;
+                                    let i1 = sub_off_ref[s + 1] as usize;
+                                    for act in &sub_ref[i0..i1] {
+                                        if (act.min_b as usize) > b {
                                             break;
                                         }
-                                        p_acc += ep
-                                            * f32::from_bits(
-                                                dp_ref[row + to].load(Ordering::Relaxed),
-                                            );
+                                        let mut sum_cur = 0.0f32;
+                                        let mut sum_prev = 0.0f32;
+                                        let mut p_self = 0.0f32;
+                                        for (&to_u16, &ep) in edge_to
+                                            [(act.e0 as usize)..(act.e1 as usize)]
+                                            .iter()
+                                            .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                        {
+                                            let to = to_u16 as usize;
+                                            sum_prev += ep
+                                                * f32::from_bits(
+                                                    prev_slice[to].load(Ordering::Relaxed),
+                                                );
+                                            if to == s {
+                                                p_self += ep;
+                                            } else {
+                                                sum_cur += ep
+                                                    * f32::from_bits(
+                                                        cur_slice[to].load(Ordering::Relaxed),
+                                                    );
+                                            }
+                                        }
+                                        let one_m_f = 1.0 - act.frac;
+                                        let denom = (1.0 - one_m_f * p_self).max(1e-7);
+                                        let p_acc =
+                                            (one_m_f * sum_cur + act.frac * sum_prev) / denom;
+                                        if need_policy {
+                                            if is_strictly_better_prob(p_acc, best_p) {
+                                                best_p = p_acc;
+                                                best_act = act.aid;
+                                                if best_p >= 1.0 - 1e-6 {
+                                                    break;
+                                                }
+                                            }
+                                        } else if p_acc > best_p {
+                                            best_p = p_acc;
+                                            if best_p >= 1.0 - 1e-6 {
+                                                break;
+                                            }
+                                        }
                                     }
-                                    if strictly_acyclic && p_acc > best_p + 1e-7 {
-                                        best_p = p_acc;
-                                        best_act = aid as u8;
+                                    let clamped = best_p.clamp(0.0, 1.0);
+                                    if clamped > old_p {
+                                        if clamped - old_p > 1e-5 || old_p == 0.0 {
+                                            local_changed = true;
+                                        }
+                                        cur_slice[s].store(clamped.to_bits(), Ordering::Relaxed);
+                                        if need_policy {
+                                            my_pol[p_idx] = best_act;
+                                        }
                                     }
                                 }
-                                dp_ref[row + s]
-                                    .store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-                                if need_policy {
-                                    pol_ref[row + s].store(best_act, Ordering::Relaxed);
+                                if has_unrev {
+                                    barrier_ref.wait();
+                                    if run_unrev(my_pol, u_lo, u_hi) {
+                                        local_changed = true;
+                                    }
+                                }
+                                if local_changed {
+                                    sub_changed_ref[cur_slot].store(true, Ordering::Relaxed);
+                                }
+                                barrier_ref.wait();
+                                if !sub_changed_ref[cur_slot].load(Ordering::Relaxed) {
+                                    break;
                                 }
                             }
                         }
 
-                        if has_step0_free {
-                            barrier_ref.wait();
-                            if t == 0 {
-                                let mut best_p =
-                                    f32::from_bits(dp_ref[row].load(Ordering::Relaxed));
-                                let mut best_act = if need_policy {
-                                    pol_ref[row].load(Ordering::Relaxed)
-                                } else {
-                                    u8::MAX
-                                };
-                                let prev_p =
-                                    f32::from_bits(dp_ref[prev_row].load(Ordering::Relaxed));
-                                if prev_p > best_p {
-                                    best_p = prev_p;
-                                    if need_policy {
-                                        best_act = pol_ref[prev_row].load(Ordering::Relaxed);
-                                    }
+                        if has_step0_free && t == 0 {
+                            let mut best_p = f32::from_bits(dp_ref[row].load(Ordering::Relaxed));
+                            let mut best_act = if need_policy { my_pol[b] } else { u8::MAX };
+                            for act in step0_ref {
+                                let mut p_acc = 0.0f32;
+                                for (&to_u16, &ep) in edge_to
+                                    [(act.e0 as usize)..(act.e1 as usize)]
+                                    .iter()
+                                    .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                {
+                                    p_acc += ep
+                                        * f32::from_bits(
+                                            dp_ref[row + (to_u16 as usize)]
+                                                .load(Ordering::Relaxed),
+                                        );
                                 }
-                                for &sa in step0_ref {
-                                    let aid = graph.sa_action_id[sa] as usize;
-                                    let e0 = graph.sa_edge_offset[sa] as usize;
-                                    let e1 = graph.sa_edge_offset[sa + 1] as usize;
-                                    let mut p_acc = 0.0f32;
-                                    let mut strictly_acyclic = true;
-                                    for (&to_u16, &ep) in
-                                        edge_to[e0..e1].iter().zip(&edge_prob[e0..e1])
-                                    {
-                                        let to = to_u16 as usize;
-                                        if to == 0 {
-                                            strictly_acyclic = false;
-                                            break;
-                                        }
-                                        p_acc += ep
-                                            * f32::from_bits(
-                                                dp_ref[row + to].load(Ordering::Relaxed),
-                                            );
-                                    }
-                                    if strictly_acyclic && p_acc > best_p + 1e-7 {
-                                        best_p = p_acc;
-                                        best_act = aid as u8;
-                                    }
+                                if is_strictly_better_prob(p_acc, best_p) {
+                                    best_p = p_acc;
+                                    best_act = act.aid;
                                 }
-                                dp_ref[row]
-                                    .store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-                                if need_policy {
-                                    pol_ref[row].store(best_act, Ordering::Relaxed);
-                                }
+                            }
+                            dp_ref[row]
+                                .store(best_p.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                            if need_policy {
+                                my_pol[b] = best_act;
                             }
                         }
 
+                        if t == 0 {
+                            start_curve_ref[b]
+                                .store(dp_ref[row].load(Ordering::Relaxed), Ordering::Relaxed);
+                        }
                         barrier_ref.wait();
                     }
                 });
             }
         });
 
-        let start_curve: Vec<f32> = (0..=num_buckets)
-            .map(|b| f32::from_bits(dp_atomic[b * n].load(Ordering::Relaxed)))
-            .collect();
-        // Drop full `dp_atomic` (`14.4 MB` at 25k states) BEFORE materializing `pol: Vec<u8>`
-        // so peak RAM never increases!
-        drop(dp_atomic);
-        let pol: Vec<u8> = if need_policy {
-            pol_atomic.into_iter().map(AtomicU8::into_inner).collect()
-        } else {
-            Vec::new()
-        };
-        return (start_curve, pol, delta, num_buckets);
-    }
-
-    // Single-threaded fast path (zero thread/barrier overhead for small graphs)
-    let mut dp = vec![0.0f32; (num_buckets + 1) * n];
-    let mut pol = if need_policy {
-        vec![u8::MAX; (num_buckets + 1) * n]
+        for b in 0..=num_buckets {
+            start_curve[b] = f32::from_bits(start_curve_atomic[b].load(Ordering::Relaxed));
+        }
     } else {
-        Vec::new()
-    };
+        // Single-threaded fast path over compact rolling ring buffer `dp` (`ring_rows * n`)
+        let mut dp = vec![0.0f32; ring_rows * n];
+        for &gs in &goal_states {
+            dp[gs] = 1.0;
+        }
 
-    for &gs in &goal_states {
-        dp[gs] = 1.0;
-    }
+        for b in 0..=num_buckets {
+            let row = (b % ring_rows) * n;
 
-    // Strict bottom-up DAG sweep b = 0..=num_buckets (ZERO cycles!)
-    for b in 0..=num_buckets {
-        let row = b * n;
+            if b >= 1 {
+                let prev_row = ((b - 1) % ring_rows) * n;
 
-        if b >= 1 {
-            let prev_row = (b - 1) * n;
+                for &gs in &goal_states {
+                    dp[row + gs] = 1.0;
+                }
 
-            for &gs in &goal_states {
-                dp[row + gs] = 1.0;
+                // Pass 1: Paid (`c >= delta`) actions + fresh base initialization from `b - 1`.
+                if need_policy {
+                    for &s in &active_states {
+                        if b < (min_lucky_b[s] as usize) || b > (max_useful_b[s] as usize) {
+                            continue;
+                        }
+                        let p_idx = s * pol_stride + b;
+                        let prev_p = dp[prev_row + s];
+                        let prev_act = pol[p_idx - 1];
+                        if prev_p >= 1.0 - 1e-6 {
+                            dp[row + s] = 1.0;
+                            pol[p_idx] = prev_act;
+                            continue;
+                        }
+                        let mut best_p = prev_p;
+                        let mut best_act = prev_act;
+                        let i0 = paid_off[s] as usize;
+                        let i1 = paid_off[s + 1] as usize;
+                        for act in &paid_acts[i0..i1] {
+                            if (act.min_b as usize) > b {
+                                break;
+                            }
+                            let p_acc = if act.frac == 0.0 {
+                                let rem_slice =
+                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let mut acc = 0.0f32;
+                                for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                                    .iter()
+                                    .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                {
+                                    acc += ep * rem_slice[to_u16 as usize];
+                                }
+                                acc
+                            } else {
+                                let lo_slice =
+                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let hi_slice =
+                                    &dp[((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                let w_lo = 1.0 - act.frac;
+                                let w_hi = act.frac;
+                                let mut acc = 0.0f32;
+                                for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                                    .iter()
+                                    .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                {
+                                    let to = to_u16 as usize;
+                                    acc += ep * (w_lo * lo_slice[to] + w_hi * hi_slice[to]);
+                                }
+                                acc
+                            };
+                            if is_strictly_better_prob(p_acc, best_p) {
+                                best_p = p_acc;
+                                best_act = act.aid;
+                                if best_p >= 1.0 - 1e-6 {
+                                    break;
+                                }
+                            }
+                        }
+                        dp[row + s] = best_p.clamp(0.0, 1.0);
+                        pol[p_idx] = best_act;
+                    }
+                } else {
+                    for &s in &active_states {
+                        if b < (min_lucky_b[s] as usize) || b > (max_useful_b[s] as usize) {
+                            continue;
+                        }
+                        let prev_p = dp[prev_row + s];
+                        if prev_p >= 1.0 - 1e-6 {
+                            dp[row + s] = 1.0;
+                            continue;
+                        }
+                        let mut best_p = prev_p;
+                        let i0 = paid_off[s] as usize;
+                        let i1 = paid_off[s + 1] as usize;
+                        for act in &paid_acts[i0..i1] {
+                            if (act.min_b as usize) > b {
+                                break;
+                            }
+                            let p_acc = if act.frac == 0.0 {
+                                let rem_slice =
+                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let mut acc = 0.0f32;
+                                for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                                    .iter()
+                                    .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                {
+                                    acc += ep * rem_slice[to_u16 as usize];
+                                }
+                                acc
+                            } else {
+                                let lo_slice =
+                                    &dp[((b - (act.cb_lo as usize)) % ring_rows) * n..];
+                                let hi_slice =
+                                    &dp[((b - (act.cb_hi as usize)) % ring_rows) * n..];
+                                let w_lo = 1.0 - act.frac;
+                                let w_hi = act.frac;
+                                let mut acc = 0.0f32;
+                                for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                                    .iter()
+                                    .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                                {
+                                    let to = to_u16 as usize;
+                                    acc += ep * (w_lo * lo_slice[to] + w_hi * hi_slice[to]);
+                                }
+                                acc
+                            };
+                            if p_acc > best_p {
+                                best_p = p_acc;
+                                if best_p >= 1.0 - 1e-6 {
+                                    break;
+                                }
+                            }
+                        }
+                        dp[row + s] = best_p.clamp(0.0, 1.0);
+                    }
+                }
             }
 
-            if need_policy {
-                for &s in &active_states {
+            // Helper closure for pre-indexed 0-cost unveil actions (`unrev_states`).
+            let run_unrev_st = |dp_buf: &mut [f32], pol_buf: &mut [u8]| -> (f32, bool) {
+                let mut max_diff = 0.0f32;
+                let mut newly_pos = false;
+                for (ui, &s) in unrev_states.iter().enumerate() {
                     if b < (min_lucky_b[s] as usize) || b > (max_useful_b[s] as usize) {
                         continue;
                     }
-                    let prev_p = dp[prev_row + s];
-                    if prev_p >= 1.0 - 1e-6 {
-                        dp[row + s] = 1.0;
-                        pol[row + s] = pol[prev_row + s];
+                    let old_p = dp_buf[row + s];
+                    if old_p >= 1.0 - 1e-6 {
                         continue;
                     }
-                    let mut best_p = prev_p;
-                    let mut best_act = pol[prev_row + s];
-
-                    let i0 = act_off[s] as usize;
-                    let i1 = act_off[s + 1] as usize;
-                    for act in &acts_flat[i0..i1] {
-                        if (act.min_b as usize) > b {
-                            break;
-                        }
-                        let rem_slice = &dp[(b - (act.cb as usize)) * n..];
+                    let p_idx = s * pol_stride + b;
+                    let mut best_p = old_p;
+                    let mut best_act = if need_policy { pol_buf[p_idx] } else { u8::MAX };
+                    let u0 = unrev_act_off[ui] as usize;
+                    let u1 = unrev_act_off[ui + 1] as usize;
+                    for act in &unrev_acts[u0..u1] {
                         let mut p_acc = 0.0f32;
                         for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
                             .iter()
                             .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
                         {
-                            p_acc += ep * rem_slice[to_u16 as usize];
+                            p_acc += ep * dp_buf[row + (to_u16 as usize)];
                         }
-                        if p_acc > best_p + 1e-7 {
+                        if is_strictly_better_prob(p_acc, best_p) {
                             best_p = p_acc;
                             best_act = act.aid;
-                            if best_p >= 1.0 - 1e-6 {
+                        }
+                    }
+                    let clamped = best_p.clamp(0.0, 1.0);
+                    if clamped > old_p {
+                        let diff = clamped - old_p;
+                        if diff > max_diff {
+                            max_diff = diff;
+                        }
+                        if old_p == 0.0 {
+                            newly_pos = true;
+                        }
+                        dp_buf[row + s] = clamped;
+                        if need_policy {
+                            pol_buf[p_idx] = best_act;
+                        }
+                    }
+                }
+                (max_diff, newly_pos)
+            };
+
+            if !unrev_states.is_empty() {
+                let _ = run_unrev_st(&mut dp, &mut pol);
+            }
+
+            // Pass 1b: Sub-`delta` (`0 < c < delta`) fractional interpolation inside row `b >= 1`,
+            // interleaved with `run_unrev_st` so `sub-delta -> DesecrateUnveil -> sub-delta`
+            // chains converge within the same bucket `b`.
+            if b >= 1 && !sub_active_states.is_empty() {
+                let prev_row = ((b - 1) % ring_rows) * n;
+                let has_unrev_st = !unrev_states.is_empty();
+                for _sweep in 0..128usize {
+                    let mut max_diff = 0.0f32;
+                    let mut newly_pos = false;
+                    for &s in sub_active_states.iter().rev() {
+                        if b < (min_lucky_b[s] as usize) || b > (max_useful_b[s] as usize) {
+                            continue;
+                        }
+                        let old_p = dp[row + s];
+                        if old_p >= 1.0 - 1e-6 {
+                            continue;
+                        }
+                        let p_idx = s * pol_stride + b;
+                        let mut best_p = old_p;
+                        let mut best_act = if need_policy { pol[p_idx] } else { u8::MAX };
+                        let i0 = sub_off[s] as usize;
+                        let i1 = sub_off[s + 1] as usize;
+                        for act in &sub_acts[i0..i1] {
+                            if (act.min_b as usize) > b {
                                 break;
+                            }
+                            let mut sum_cur = 0.0f32;
+                            let mut sum_prev = 0.0f32;
+                            let mut p_self = 0.0f32;
+                            for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                                .iter()
+                                .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                            {
+                                let to = to_u16 as usize;
+                                sum_prev += ep * dp[prev_row + to];
+                                if to == s {
+                                    p_self += ep;
+                                } else {
+                                    sum_cur += ep * dp[row + to];
+                                }
+                            }
+                            let one_m_f = 1.0 - act.frac;
+                            let denom = (1.0 - one_m_f * p_self).max(1e-7);
+                            let p_acc = (one_m_f * sum_cur + act.frac * sum_prev) / denom;
+                            if need_policy {
+                                if is_strictly_better_prob(p_acc, best_p) {
+                                    best_p = p_acc;
+                                    best_act = act.aid;
+                                    if best_p >= 1.0 - 1e-6 {
+                                        break;
+                                    }
+                                }
+                            } else if p_acc > best_p {
+                                best_p = p_acc;
+                                if best_p >= 1.0 - 1e-6 {
+                                    break;
+                                }
+                            }
+                        }
+                        let clamped = best_p.clamp(0.0, 1.0);
+                        if clamped > old_p {
+                            let diff = clamped - old_p;
+                            if diff > max_diff {
+                                max_diff = diff;
+                            }
+                            if old_p == 0.0 {
+                                newly_pos = true;
+                            }
+                            dp[row + s] = clamped;
+                            if need_policy {
+                                pol[p_idx] = best_act;
                             }
                         }
                     }
-                    dp[row + s] = best_p.clamp(0.0, 1.0);
-                    pol[row + s] = best_act;
-                }
-            } else {
-                for &s in &active_states {
-                    if b < (min_lucky_b[s] as usize) || b > (max_useful_b[s] as usize) {
-                        continue;
-                    }
-                    let prev_p = dp[prev_row + s];
-                    if prev_p >= 1.0 - 1e-6 {
-                        dp[row + s] = 1.0;
-                        continue;
-                    }
-                    let mut best_p = prev_p;
-
-                    let i0 = act_off[s] as usize;
-                    let i1 = act_off[s + 1] as usize;
-                    for act in &acts_flat[i0..i1] {
-                        if (act.min_b as usize) > b {
-                            break;
+                    if has_unrev_st {
+                        let (unrev_diff, unrev_pos) = run_unrev_st(&mut dp, &mut pol);
+                        if unrev_diff > max_diff {
+                            max_diff = unrev_diff;
                         }
-                        let rem_slice = &dp[(b - (act.cb as usize)) * n..];
-                        let mut p_acc = 0.0f32;
-                        for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
-                            .iter()
-                            .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
-                        {
-                            p_acc += ep * rem_slice[to_u16 as usize];
-                        }
-                        if p_acc > best_p {
-                            best_p = p_acc;
-                            if best_p >= 1.0 - 1e-6 {
-                                break;
-                            }
-                        }
+                        newly_pos |= unrev_pos;
                     }
-                    dp[row + s] = best_p.clamp(0.0, 1.0);
-                }
-            }
-        }
-
-        // Pass 2a: Free 0-cost DAG transitions for s != 0 (DesecrateUnveil without Echoes: Unrev -> Rev).
-        for &s in &unrev_states {
-            if b < (min_lucky_b[s] as usize) || b > (max_useful_b[s] as usize) {
-                continue;
-            }
-            let mut best_p = dp[row + s];
-            let mut best_act = if need_policy { pol[row + s] } else { u8::MAX };
-            if b > 0 {
-                let prev_p = dp[(b - 1) * n + s];
-                if prev_p > best_p {
-                    best_p = prev_p;
-                    if need_policy {
-                        best_act = pol[(b - 1) * n + s];
-                    }
-                }
-            }
-            let a0 = graph.state_action_offset[s] as usize;
-            let a1 = graph.state_action_offset[s + 1] as usize;
-            for sa in a0..a1 {
-                let aid = graph.sa_action_id[sa] as usize;
-                if bucket_costs[aid] != 0 {
-                    continue;
-                }
-                let e0 = graph.sa_edge_offset[sa] as usize;
-                let e1 = graph.sa_edge_offset[sa + 1] as usize;
-                let mut p_acc = 0.0f32;
-                let mut strictly_acyclic = true;
-                for (&to_u16, &ep) in edge_to[e0..e1].iter().zip(&edge_prob[e0..e1]) {
-                    let to = to_u16 as usize;
-                    if graph.states[to].has_unrevealed_desecrated() {
-                        strictly_acyclic = false;
+                    if max_diff <= 1e-5 && !newly_pos {
                         break;
                     }
-                    p_acc += ep * dp[row + to];
-                }
-                if strictly_acyclic && p_acc > best_p + 1e-7 {
-                    best_p = p_acc;
-                    best_act = aid as u8;
                 }
             }
-            dp[row + s] = best_p.clamp(0.0, 1.0);
-            if need_policy {
-                pol[row + s] = best_act;
-            }
-        }
 
-        // Pass 2b: Step-0 0-cost DAG sweep across ALL `b = 0..=num_buckets` (OwnedFree & free Unveil).
-        if !step0_free_actions.is_empty() && !graph.is_goal[0] {
-            let mut best_p = dp[row];
-            let mut best_act = if need_policy { pol[row] } else { u8::MAX };
-            if b > 0 {
-                let prev_p = dp[(b - 1) * n];
-                if prev_p > best_p {
-                    best_p = prev_p;
-                    if need_policy {
-                        best_act = pol[(b - 1) * n];
+            // Pass 2b: Step-0 0-cost DAG sweep (OwnedFree & free Unveil).
+            if !step0_free_acts.is_empty() && !graph.is_goal[0] {
+                let mut best_p = dp[row];
+                let mut best_act = if need_policy { pol[b] } else { u8::MAX };
+                for act in &step0_free_acts {
+                    let mut p_acc = 0.0f32;
+                    for (&to_u16, &ep) in edge_to[(act.e0 as usize)..(act.e1 as usize)]
+                        .iter()
+                        .zip(&edge_prob[(act.e0 as usize)..(act.e1 as usize)])
+                    {
+                        p_acc += ep * dp[row + (to_u16 as usize)];
+                    }
+                    if is_strictly_better_prob(p_acc, best_p) {
+                        best_p = p_acc;
+                        best_act = act.aid;
                     }
                 }
-            }
-            for &sa in &step0_free_actions {
-                let aid = graph.sa_action_id[sa] as usize;
-                let e0 = graph.sa_edge_offset[sa] as usize;
-                let e1 = graph.sa_edge_offset[sa + 1] as usize;
-                let mut p_acc = 0.0f32;
-                let mut strictly_acyclic = true;
-                for (&to_u16, &ep) in edge_to[e0..e1].iter().zip(&edge_prob[e0..e1]) {
-                    let to = to_u16 as usize;
-                    if to == 0 {
-                        strictly_acyclic = false;
-                        break;
-                    }
-                    p_acc += ep * dp[row + to];
-                }
-                if strictly_acyclic && p_acc > best_p + 1e-7 {
-                    best_p = p_acc;
-                    best_act = aid as u8;
+                dp[row] = best_p.clamp(0.0, 1.0);
+                if need_policy {
+                    pol[b] = best_act;
                 }
             }
-            dp[row] = best_p.clamp(0.0, 1.0);
-            if need_policy {
-                pol[row] = best_act;
+
+            start_curve[b] = dp[row];
+        }
+    }
+
+    // Forward-fill policy above `max_useful_b[s]` (contiguous slice fill!) so fallback / mid-craft
+    // queries NEVER hit `u8::MAX` holes!
+    if need_policy && num_buckets > 0 {
+        for (s, &ub_u16) in max_useful_b.iter().enumerate() {
+            let ub = ub_u16 as usize;
+            if ub < num_buckets {
+                let base = s * pol_stride;
+                let fill_act = pol[base + ub];
+                if fill_act != u8::MAX {
+                    pol[(base + ub + 1)..(base + pol_stride)].fill(fill_act);
+                }
             }
         }
     }
 
-    let start_curve: Vec<f32> = (0..=num_buckets).map(|b| dp[b * n]).collect();
     (start_curve, pol, delta, num_buckets)
 }
 
-/// Computes expected state visit counts under deterministic `policy` starting at node `0`.
+/// Computes expected state visit counts under deterministic `policy_sa` starting at node `0`.
 /// Uses sparse active-list propagation up to 5,000 steps (with exact quasi-stationary geometric
 /// tail compensation if residual mass > 1e-7 remains), avoiding the 120-step truncation bias on
 /// long-horizon T1 SSF crafts!
-fn expected_policy_visits(graph: &MdpGraph, policy: &[u8]) -> Vec<f64> {
+fn expected_policy_visits(graph: &MdpGraph, policy_sa: &[u32]) -> Vec<f64> {
     let n = graph.states.len();
     let mut visits = vec![0.0f64; n];
     if n == 0 || graph.is_goal[0] {
         return visits;
     }
 
-    // Pre-resolve `(policy_sa[s], 1 / (1 - p_self))` once so every step is O(|active|).
-    let mut pol_sa = vec![u32::MAX; n];
+    // Pre-compute `1 / (1 - p_self)` directly from `policy_sa` (zero linear scans!).
     let mut inv_non_self = vec![0.0f64; n];
     for s in 0..n {
-        if graph.is_goal[s] || policy[s] == u8::MAX {
+        if graph.is_goal[s] || policy_sa[s] == u32::MAX {
             continue;
         }
-        let aid = policy[s];
-        let a0 = graph.state_action_offset[s] as usize;
-        let a1 = graph.state_action_offset[s + 1] as usize;
-        if let Some(sa) = (a0..a1).find(|&i| graph.sa_action_id[i] == aid) {
-            let e0 = graph.sa_edge_offset[sa] as usize;
-            let e1 = graph.sa_edge_offset[sa + 1] as usize;
-            let mut p_self = 0.0f64;
-            for e in e0..e1 {
-                if graph.edge_to[e] as usize == s {
-                    p_self += graph.edge_prob[e] as f64;
-                }
+        let sa = policy_sa[s] as usize;
+        let e0 = graph.sa_edge_offset[sa] as usize;
+        let e1 = graph.sa_edge_offset[sa + 1] as usize;
+        let mut p_self = 0.0f64;
+        for e in e0..e1 {
+            if graph.edge_to[e] as usize == s {
+                p_self += graph.edge_prob[e] as f64;
             }
-            if p_self < 1.0 - 1e-9 {
-                pol_sa[s] = sa as u32;
-                inv_non_self[s] = 1.0 / (1.0 - p_self);
-            }
+        }
+        if p_self < 1.0 - 1e-9 {
+            inv_non_self[s] = 1.0 / (1.0 - p_self);
         }
     }
 
@@ -2103,8 +2953,8 @@ fn expected_policy_visits(graph: &MdpGraph, policy: &[u8]) -> Vec<f64> {
             if m <= 1e-13 || graph.is_goal[s] {
                 continue;
             }
-            let sa_u32 = pol_sa[s];
-            if sa_u32 == u32::MAX {
+            let sa_u32 = policy_sa[s];
+            if sa_u32 == u32::MAX || inv_non_self[s] <= 0.0 {
                 continue;
             }
             let sa = sa_u32 as usize;
@@ -2151,73 +3001,107 @@ fn expected_policy_visits(graph: &MdpGraph, policy: &[u8]) -> Vec<f64> {
     visits
 }
 
-/// Exact backward Gauss-Seidel Policy Evaluation for a fixed deterministic `policy`,
-/// returning exact expected cost `V_pi(0)` with zero horizon truncation!
+/// Exact backward Gauss-Seidel Policy Evaluation for a fixed deterministic `policy_sa`,
+/// returning the FULL `Vec<f64>` of exact expected costs `V_pi(0..n)` (with proper-policy
+/// verification, NO `rel <= eps` early-stop bypass, NO `.min(1e12)` clamp, and MacQueen-Porteus
+/// extrapolation for accurate convergence on high-EV crafts!).
 fn evaluate_policy_ev_exact(
     graph: &MdpGraph,
-    policy: &[u8],
+    policy_sa: &[u32],
     action_costs: &[f64],
     max_sweeps: usize,
     eps: f64,
-) -> f64 {
+) -> Vec<f64> {
     let n = graph.states.len();
-    if n == 0 || graph.is_goal[0] {
-        return 0.0;
+    if n == 0 {
+        return Vec::new();
     }
-    let mut pol_sa = vec![u32::MAX; n];
+    let proper = compute_proper_policy_states(graph, policy_sa);
+    let mut v = vec![f64::INFINITY; n];
+    let mut active = vec![false; n];
     for s in 0..n {
-        if graph.is_goal[s] || policy[s] == u8::MAX {
-            continue;
-        }
-        let aid = policy[s];
-        let a0 = graph.state_action_offset[s] as usize;
-        let a1 = graph.state_action_offset[s + 1] as usize;
-        if let Some(sa) = (a0..a1).find(|&i| graph.sa_action_id[i] == aid) {
-            pol_sa[s] = sa as u32;
+        if graph.is_goal[s] {
+            v[s] = 0.0;
+        } else if proper[s] && policy_sa[s] != u32::MAX {
+            v[s] = 0.0;
+            active[s] = true;
         }
     }
-    let mut v = vec![0.0f64; n];
+    if graph.is_goal[0] && active.iter().all(|&a| !a) {
+        return v;
+    }
+
+    let mut prev_d = vec![0.0f64; n];
+    let mut cur_d = vec![0.0f64; n];
+    let mut prev_d_valid = false;
+    let mut since_jump = 0usize;
+
     for _ in 0..max_sweeps.max(1) {
         let mut max_delta = 0.0f64;
         for s in (0..n).rev() {
-            let sa_u32 = pol_sa[s];
-            if sa_u32 == u32::MAX || graph.is_goal[s] {
+            if !active[s] {
+                cur_d[s] = 0.0;
                 continue;
             }
-            let sa = sa_u32 as usize;
+            let sa = policy_sa[s] as usize;
             let cost = action_costs[graph.sa_action_id[sa] as usize];
             if !cost.is_finite() {
+                v[s] = f64::INFINITY;
+                active[s] = false;
+                cur_d[s] = 0.0;
                 continue;
             }
             let e0 = graph.sa_edge_offset[sa] as usize;
             let e1 = graph.sa_edge_offset[sa + 1] as usize;
             let mut sum_other = 0.0f64;
             let mut p_self = 0.0f64;
+            let mut valid = true;
             for e in e0..e1 {
                 let to = graph.edge_to[e] as usize;
                 let p = graph.edge_prob[e] as f64;
                 if to == s {
                     p_self += p;
                 } else {
-                    sum_other += p * v[to];
+                    let vt = v[to];
+                    if !vt.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    sum_other += p * vt;
                 }
             }
-            if p_self >= 1.0 - 1e-12 {
+            if !valid || p_self >= 1.0 - 1e-12 {
+                v[s] = f64::INFINITY;
+                active[s] = false;
+                cur_d[s] = 0.0;
                 continue;
             }
-            let q = ((cost.max(0.0) + sum_other) / (1.0 - p_self)).min(1e12);
-            let diff = (q - v[s]).abs();
-            let rel = diff / q.abs().max(1.0);
-            if diff > eps && rel > eps && diff > max_delta {
-                max_delta = diff;
+            let q = (cost.max(0.0) + sum_other) / (1.0 - p_self);
+            let delta_s = q - v[s];
+            cur_d[s] = delta_s;
+            let abs_d = delta_s.abs();
+            if abs_d > max_delta {
+                max_delta = abs_d;
             }
             v[s] = q;
         }
         if max_delta <= eps {
             break;
         }
+        since_jump += 1;
+        if prev_d_valid && since_jump >= 16 {
+            if try_macqueen_porteus_extrapolate(&mut v, &prev_d, &cur_d, &active) {
+                prev_d_valid = false;
+                since_jump = 0;
+                continue;
+            }
+            since_jump = 8;
+        }
+        std::mem::swap(&mut prev_d, &mut cur_d);
+        prev_d_valid = true;
     }
-    v[0]
+
+    v
 }
 
 pub(super) struct SsfSolveResult {
@@ -2234,7 +3118,7 @@ pub(super) struct SsfSolveResult {
 ///
 /// Assumes `graph` was already filtered with hard zero-stock mask (`owned == 0` disallowed,
 /// finite `base_stock_ssf`). Runs 15 subgradient iterations adjusting shadow prices `lambda_i`
-/// in log-space so expected currency consumption fits `wallet.owned`.
+/// in log-space using interned dense `0..M` currency IDs and `policy_sa` directly.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_ssf_lagrangian_graph(
     graph: &MdpGraph,
@@ -2247,60 +3131,88 @@ pub(super) fn solve_ssf_lagrangian_graph(
     let iters = config.ssf_subgradient_iters.max(1);
     let can_reach = compute_goal_reachability(graph);
 
-    // Precompute canonicalized materials per catalog action + stock limits.
-    let mut act_mats: Vec<Vec<(String, u32)>> = Vec::with_capacity(graph.action_catalog.len());
-    let mut stock_limits: BTreeMap<String, f64> = BTreeMap::new();
+    // Intern canonical currency names to dense `0..M` IDs (eliminating all String/BTreeMap ops
+    // inside the 15-iteration Lagrangian subgradient hot loop!).
+    let mut mat_names: Vec<String> = Vec::new();
+    let mut mat_name_to_id: HashMap<String, usize> = HashMap::new();
+    let mut stock_limits: Vec<f64> = Vec::new();
+    let mut intern_mat = |name: String, stock: f64| -> usize {
+        if let Some(&id) = mat_name_to_id.get(&name) {
+            return id;
+        }
+        let id = mat_names.len();
+        mat_name_to_id.insert(name.clone(), id);
+        mat_names.push(name);
+        stock_limits.push(stock);
+        id
+    };
+
+    let mut act_mats: Vec<Vec<(usize, u32)>> = Vec::with_capacity(graph.action_catalog.len());
     let mut base_priors: Vec<f64> = Vec::with_capacity(graph.action_catalog.len());
 
     for act in &graph.action_catalog {
         if matches!(act, CraftPlanAction::RestartFreshBase) {
-            stock_limits.insert(SSF_BASE_STOCK_KEY.to_string(), config.base_stock_ssf.max(1) as f64);
-            act_mats.push(vec![(SSF_BASE_STOCK_KEY.to_string(), 1)]);
+            let mid = intern_mat(
+                SSF_BASE_STOCK_KEY.to_string(),
+                config.base_stock_ssf.max(1) as f64,
+            );
+            act_mats.push(vec![(mid, 1)]);
             base_priors.push(config.base_cost_ex.max(1.0));
         } else {
-            let mats: Vec<(String, u32)> = act
+            let mats: Vec<(usize, u32)> = act
                 .materials(&model.item_type, Some(pool))
                 .into_iter()
-                .map(|(n, q)| (canonicalize_currency_name(&n), q))
+                .map(|(n, q)| {
+                    let canon = canonicalize_currency_name(&n);
+                    let owned = wallet.owned_qty(&canon).max(1) as f64;
+                    let mid = intern_mat(canon, owned);
+                    (mid, q)
+                })
                 .collect();
-            for (m, _) in &mats {
-                let owned = wallet.owned_qty(m).max(1) as f64;
-                stock_limits.insert(m.clone(), owned);
-            }
-            let c = action_cost_ex(act, &model.item_type, Some(pool), None, economy, config.base_cost_ex, false);
+            let c = action_cost_ex(
+                act,
+                &model.item_type,
+                Some(pool),
+                None,
+                economy,
+                config.base_cost_ex,
+                false,
+            );
             base_priors.push(c.max(0.25));
             act_mats.push(mats);
         }
     }
 
+    let num_mats = mat_names.len();
     // Initialize shadow prices inversely proportional to owned stack size (scarcer orbs cost more!).
-    let mut lambda: BTreeMap<String, f64> = stock_limits
+    let mut lambda: Vec<f64> = stock_limits
         .iter()
-        .map(|(m, &stk)| (m.clone(), (20.0 / stk.max(1.0)).clamp(0.1, 200.0)))
+        .map(|&stk| (20.0 / stk.max(1.0)).clamp(0.1, 200.0))
         .collect();
+    let mut usage: Vec<f64> = vec![0.0; num_mats];
+    let mut shadow_costs: Vec<f64> = vec![0.0; graph.action_catalog.len()];
 
     let mut best_values = vec![f64::INFINITY; graph.states.len()];
     let mut best_policy: Vec<u8> = vec![u8::MAX; graph.states.len()];
+    let mut best_policy_sa: Vec<u32> = vec![u32::MAX; graph.states.len()];
     let mut best_sweeps = 0usize;
     let mut best_conv = false;
-    let mut best_lambda = lambda.clone();
-    let mut best_usage: BTreeMap<String, f64> = BTreeMap::new();
+    let mut best_lambda: Vec<f64> = lambda.clone();
+    let mut best_usage: Vec<f64> = vec![0.0; num_mats];
     let mut best_excess = f64::INFINITY;
     let mut best_weighted_score = f64::INFINITY;
     let mut warm_v: Option<Vec<f64>> = None;
 
     for iter in 0..iters {
-        let shadow_costs: Vec<f64> = (0..graph.action_catalog.len())
-            .map(|aid| {
-                let mut c = 0.05 + base_priors[aid] * 0.05;
-                for (m, qty) in &act_mats[aid] {
-                    c += (*qty as f64) * lambda.get(m).copied().unwrap_or(1.0);
-                }
-                c.max(0.05)
-            })
-            .collect();
+        for aid in 0..graph.action_catalog.len() {
+            let mut c = 0.05 + base_priors[aid] * 0.05;
+            for &(mid, qty) in &act_mats[aid] {
+                c += (qty as f64) * lambda[mid];
+            }
+            shadow_costs[aid] = c.max(0.05);
+        }
 
-        let (vals, pol, sweeps, conv) = solve_min_ev_graph_with_reach(
+        let (vals, pol, pol_sa, sweeps, conv) = solve_min_ev_graph_with_reach(
             graph,
             &shadow_costs,
             None,
@@ -2309,23 +3221,23 @@ pub(super) fn solve_ssf_lagrangian_graph(
             config.max_vi_sweeps,
             config.vi_eps,
         );
-        let visits = expected_policy_visits(graph, &pol);
+        let visits = expected_policy_visits(graph, &pol_sa);
 
-        let mut usage: BTreeMap<String, f64> = BTreeMap::new();
+        usage.fill(0.0);
         for (s, &vis) in visits.iter().enumerate() {
             if vis <= 1e-9 || pol[s] == u8::MAX {
                 continue;
             }
-            for (m, qty) in &act_mats[pol[s] as usize] {
-                *usage.entry(m.clone()).or_insert(0.0) += vis * (*qty as f64);
+            for &(mid, qty) in &act_mats[pol[s] as usize] {
+                usage[mid] += vis * (qty as f64);
             }
         }
 
         let mut max_excess = 0.0f64;
         let mut scarcity_score = 0.0f64;
-        for (m, &stk) in &stock_limits {
-            let used = usage.get(m).copied().unwrap_or(0.0);
-            let ratio = used / stk.max(1.0);
+        for mid in 0..num_mats {
+            let stk = stock_limits[mid].max(1.0);
+            let ratio = usage[mid] / stk;
             if ratio > 1.0 {
                 max_excess = max_excess.max(ratio - 1.0);
             }
@@ -2342,47 +3254,68 @@ pub(super) fn solve_ssf_lagrangian_graph(
             best_weighted_score = scarcity_score;
             best_values = vals.clone();
             best_policy = pol;
+            best_policy_sa = pol_sa;
             best_sweeps = sweeps;
             best_conv = conv;
-            best_lambda = lambda.clone();
-            best_usage = usage.clone();
+            best_lambda.copy_from_slice(&lambda);
+            best_usage.copy_from_slice(&usage);
         }
         warm_v = Some(vals);
 
         // Smooth log-space multiplicative subgradient update (eliminates bang-bang oscillation!).
         let step = 0.5 / ((iter + 2) as f64).sqrt();
-        for (m, &stk) in &stock_limits {
-            let used = usage.get(m).copied().unwrap_or(0.0);
-            let grad = ((used - stk) / stk.max(1.0)).clamp(-2.0, 4.0);
-            let cur = lambda.get(m).copied().unwrap_or(1.0);
-            let next = (cur * (step * grad).exp()).clamp(0.05, 10_000.0);
-            lambda.insert(m.clone(), next);
+        for mid in 0..num_mats {
+            let stk = stock_limits[mid].max(1.0);
+            let grad = ((usage[mid] - stk) / stk).clamp(-2.0, 4.0);
+            lambda[mid] = (lambda[mid] * (step * grad).exp()).clamp(0.05, 10_000.0);
         }
     }
 
-    // Re-evaluate exact market-equivalent EV of `best_policy` via Gauss-Seidel Policy Evaluation!
+    // Re-evaluate exact market-equivalent EV of `best_policy` across ALL `0..n` states!
     let market_costs: Vec<f64> = graph
         .action_catalog
         .iter()
-        .map(|a| action_cost_ex(a, &model.item_type, Some(pool), Some(wallet), economy, config.base_cost_ex, false))
+        .map(|a| {
+            action_cost_ex(
+                a,
+                &model.item_type,
+                Some(pool),
+                Some(wallet),
+                economy,
+                config.base_cost_ex,
+                false,
+            )
+        })
         .collect();
     if !best_values.is_empty() && best_values[0].is_finite() {
-        best_values[0] = evaluate_policy_ev_exact(
+        best_values = evaluate_policy_ev_exact(
             graph,
-            &best_policy,
+            &best_policy_sa,
             &market_costs,
             2_000,
             config.vi_eps,
         );
     }
 
+    let shadow_prices: BTreeMap<String, f64> = mat_names
+        .iter()
+        .enumerate()
+        .map(|(mid, name)| (name.clone(), best_lambda[mid]))
+        .collect();
+    let expected_usage: BTreeMap<String, f64> = mat_names
+        .iter()
+        .enumerate()
+        .filter(|&(mid, _)| best_usage[mid] > 0.0)
+        .map(|(mid, name)| (name.clone(), best_usage[mid]))
+        .collect();
+
     SsfSolveResult {
         values: best_values,
         policy: best_policy,
         sweeps: best_sweeps,
         converged: best_conv,
-        shadow_prices: best_lambda,
-        expected_usage: best_usage,
+        shadow_prices,
+        expected_usage,
         within_stock: best_excess <= 1e-6,
     }
 }
