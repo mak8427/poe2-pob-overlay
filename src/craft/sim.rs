@@ -2534,6 +2534,8 @@ impl VirtualBenchState {
                 self.item.unidentified = false;
                 self.item.hybrid_ambiguous = false;
                 self.item.hybrid_warning = None;
+                self.item.hybrid_min_possible_ilvl = None;
+                self.item.hybrid_ambiguous_slot = None;
                 self.item.quality = 0;
                 self.item.catalyst_kind = None;
                 self.catalyst_tag = None;

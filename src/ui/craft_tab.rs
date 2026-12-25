@@ -635,7 +635,8 @@ pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedMod
         .iter()
         .map(|m| {
             let delta = find_mod_removal_delta(&report.mod_removal_risks, m);
-            let is_whittle_target = !report.whittling.blocked_by_unrevealed_desecrated
+            let is_whittle_target = report.item.rarity == ItemRarity::Rare
+                && !report.whittling.blocked_by_unrevealed_desecrated
                 && report.whittling.target_indices.contains(&m.index);
             let (has_pob_delta, dps_pct, ehp_pct, max_hit, res_uncapped) = match delta {
                 Some(d) => (
@@ -6771,6 +6772,8 @@ mod tests {
             effective_tags: std::collections::HashSet::new(),
             hybrid_ambiguous: false,
             hybrid_warning: None,
+            hybrid_min_possible_ilvl: None,
+            hybrid_ambiguous_slot: None,
         };
         let whittling = item.whittling_target();
         DeterministicCraftReport {

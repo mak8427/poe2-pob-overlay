@@ -145,6 +145,10 @@ pub struct CraftItemState {
     pub effective_tags: HashSet<String>,
     pub hybrid_ambiguous: bool,
     pub hybrid_warning: Option<String>,
+    #[serde(default)]
+    pub hybrid_min_possible_ilvl: Option<u8>,
+    #[serde(default)]
+    pub hybrid_ambiguous_slot: Option<AffixSlot>,
 }
 
 const HYBRID_ALT_CTRL_C_MSG: &str =
@@ -480,6 +484,24 @@ impl CraftItemState {
             }
         }
 
+        // Magic items carry their exact Prefix & Suffix names right in the item title
+        // (e.g. "Bully's Vagabond Armour of the Lizard"), so plain Ctrl+C resolves exact
+        // tiers and mod levels without ever needing Alt+Ctrl+C!
+        if rarity == ItemRarity::Magic
+            && !is_advanced_copy
+            && let Some(p) = pool
+        {
+            refine_magic_mods_from_title(
+                &item_name,
+                &base_name,
+                &mut explicit_mods,
+                p,
+                &effective_tags,
+                ilvl,
+                &mut tier_cache,
+            );
+        }
+
         // Also inspect explicit lines for Allocates (rare/unique edge cases) & check Bloodmark skills.
         for m in &explicit_mods {
             for tag in &m.added_tags {
@@ -497,14 +519,7 @@ impl CraftItemState {
             m.index = i;
         }
 
-        // 4. Hybrid ambiguity check (only on normal Ctrl+C without Alt!).
-        let (hybrid_ambiguous, hybrid_warning) = if !is_advanced_copy && rarity != ItemRarity::Normal {
-            detect_hybrid_ambiguity(&explicit_mods, pool, &effective_tags, ilvl)
-        } else {
-            (false, None)
-        };
-
-        // 5. True (max_prefixes, max_suffixes) and underlying Rare caps (before Magic clamping),
+        // 4. True (max_prefixes, max_suffixes) and underlying Rare caps (before Magic clamping),
         //    layering rune/enchant/explicit cap modifiers (e.g., Serle's Triumph, Potent Liquid Contempt)
         //    and refusing base-name fallback on corrupted items whose implicit was overwritten.
         let mut extra_cap_lines: Vec<String> =
@@ -555,6 +570,22 @@ impl CraftItemState {
                 corrupted,
             )
         };
+
+        // 5. Hybrid ambiguity check — ONLY on plain Ctrl+C Rare items (Magic/Normal items cannot
+        //    stack hybrid + standalone prefixes and cannot be Whittled or Fractured), using an
+        //    exact pool decomposition solver so unambiguous Rares never nag for Alt+Ctrl+C!
+        let (hybrid_ambiguous, hybrid_warning, hybrid_min_possible_ilvl, hybrid_ambiguous_slot) =
+            if !is_advanced_copy && rarity == ItemRarity::Rare {
+                detect_hybrid_ambiguity(
+                    &explicit_mods,
+                    pool,
+                    &effective_tags,
+                    ilvl,
+                    rare_max_prefixes,
+                )
+            } else {
+                (false, None, None, None)
+            };
 
         let used_prefixes = explicit_mods
             .iter()
@@ -614,6 +645,8 @@ impl CraftItemState {
             effective_tags,
             hybrid_ambiguous,
             hybrid_warning,
+            hybrid_min_possible_ilvl,
+            hybrid_ambiguous_slot,
         }
     }
 
@@ -790,9 +823,30 @@ impl CraftItemState {
         let target_indices: Vec<usize> = tied.iter().map(|m| m.index).collect();
         let target_lines: Vec<String> = tied.iter().map(|m| m.line.clone()).collect();
         let is_tie = target_indices.len() > 1;
-        let is_ambiguous = any_unknown_ilvl || self.hybrid_ambiguous;
 
-        let warning = if self.hybrid_ambiguous {
+        // Hybrid ambiguity only makes THIS Whittling check uncertain when:
+        // 1) it is on the same affix side (Prefix hybrid ambiguity NEVER affects Suffix Dextral Erasure!), AND
+        // 2) an unambiguous lower-iLvl mod does NOT already strictly dominate every possible hybrid decomposition.
+        let hybrid_affects_whittle = if !self.hybrid_ambiguous {
+            false
+        } else if let (Some(req_side), Some(ambig_side)) = (side_filter, self.hybrid_ambiguous_slot)
+            && req_side != ambig_side
+        {
+            false
+        } else if let Some(h_min) = self.hybrid_min_possible_ilvl
+            && min_lvl < h_min
+            && tied
+                .iter()
+                .all(|m| self.hybrid_ambiguous_slot.is_none_or(|s| m.slot != s))
+        {
+            false
+        } else {
+            true
+        };
+
+        let is_ambiguous = any_unknown_ilvl || hybrid_affects_whittle;
+
+        let warning = if hybrid_affects_whittle {
             self.hybrid_warning.clone()
         } else if any_unknown_ilvl {
             Some(
@@ -2242,13 +2296,17 @@ fn parse_plain_explicit_mods<'a>(
                     )
                 };
 
+            let tier_rank = matched.and_then(|m| {
+                pool.and_then(|p| candidate_tier_rank_in_pool(p, m, &tag_refs, tier_cache))
+            });
+
             out.push(ResolvedCraftMod {
                 index: out.len(),
                 mod_id,
                 group,
                 slot,
                 affix_name,
-                tier_rank: None,
+                tier_rank,
                 tier_ilvl,
                 is_fractured,
                 is_desecrated,
@@ -2677,40 +2735,213 @@ fn is_unrevealed_desecrated_line(line: &str) -> bool {
         || low.contains("desecrated suffix (unrevealed)")
 }
 
-/// Detects merged hybrid lines on plain `Ctrl+C` (no `Alt`) where standalone + hybrid
-/// mods combine into a single displayed stat total, making exact `tier_ilvl` ambiguous.
+/// Resolves a Magic item's exact Prefix and Suffix mods from its title
+/// (e.g. `"Bully's Vagabond Armour of the Lizard"` -> Prefix `"Bully's"`, Suffix `"of the Lizard"`)
+/// so plain `Ctrl+C` gets exact `mod_id`, `tier_rank`, and `tier_ilvl` with zero ambiguity.
+fn refine_magic_mods_from_title<'a>(
+    item_name: &str,
+    base_name: &str,
+    explicit_mods: &mut Vec<ResolvedCraftMod>,
+    pool: &'a CraftPool,
+    effective_tags: &HashSet<String>,
+    ilvl: u8,
+    tier_cache: &mut TierRankCache<'a>,
+) {
+    let base_trim = base_name.trim();
+    if base_trim.is_empty() || explicit_mods.is_empty() {
+        return;
+    }
+    let mut title = item_name.trim();
+    for lead in ["Superior ", "Exceptional ", "Socketed "] {
+        if let Some(rest) = strip_ascii_prefix_ci(title, lead) {
+            title = rest.trim_start();
+        }
+    }
+    let title_low = title.to_ascii_lowercase();
+    let base_low = base_trim.to_ascii_lowercase();
+    let Some(base_pos) = title_low.find(&base_low) else {
+        return;
+    };
+    let prefix_name = title
+        .get(..base_pos)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let suffix_name = title
+        .get(base_pos + base_low.len()..)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
+
+    for (want_name_opt, want_slot) in [
+        (prefix_name, AffixSlot::Prefix),
+        (suffix_name, AffixSlot::Suffix),
+    ] {
+        let Some(want_name) = want_name_opt else {
+            continue;
+        };
+        let cands: Vec<&'a CraftMod> = pool
+            .mods
+            .iter()
+            .filter(|m| {
+                m.pool == ModPoolKind::Item
+                    && m.name.eq_ignore_ascii_case(want_name)
+                    && pool.mod_slot(m) == want_slot
+                    && pool.is_mod_eligible(m, &tag_refs)
+                    && (ilvl == 0 || m.level <= ilvl)
+            })
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
+
+        // 1) Try matching an existing `ResolvedCraftMod` (single or already-merged multi-line).
+        let mut applied = false;
+        for rm in explicit_mods.iter_mut() {
+            if rm.is_unrevealed_desecrated {
+                continue;
+            }
+            let lines: Vec<&str> = rm.line.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let skels: Vec<String> = lines.iter().map(|l| normalize_stat_skeleton(l)).collect();
+            let nums: Vec<f64> = lines.iter().flat_map(|l| extract_rolled_numbers(l)).collect();
+            if let Some(best) = pick_magic_title_candidate(pool, &cands, &skels, &nums) {
+                stamp_resolved_from_craft_mod(rm, best, pool, &tag_refs, tier_cache);
+                applied = true;
+                break;
+            }
+        }
+        if applied {
+            continue;
+        }
+
+        // 2) If a 2-line hybrid Magic Prefix was parsed as 2 separate lines, merge them cleanly!
+        if explicit_mods.len() >= 2 {
+            let mut merge_pair: Option<(usize, usize, &'a CraftMod)> = None;
+            'outer: for i in 0..explicit_mods.len() {
+                if explicit_mods[i].line.contains('\n') {
+                    continue;
+                }
+                for j in (i + 1)..explicit_mods.len() {
+                    if explicit_mods[j].line.contains('\n') {
+                        continue;
+                    }
+                    let skels = vec![
+                        normalize_stat_skeleton(&explicit_mods[i].line),
+                        normalize_stat_skeleton(&explicit_mods[j].line),
+                    ];
+                    let mut nums = extract_rolled_numbers(&explicit_mods[i].line);
+                    nums.extend(extract_rolled_numbers(&explicit_mods[j].line));
+                    if let Some(best) = pick_magic_title_candidate(pool, &cands, &skels, &nums) {
+                        merge_pair = Some((i, j, best));
+                        break 'outer;
+                    }
+                    let skels_rev = vec![skels[1].clone(), skels[0].clone()];
+                    let mut nums_rev = extract_rolled_numbers(&explicit_mods[j].line);
+                    nums_rev.extend(extract_rolled_numbers(&explicit_mods[i].line));
+                    if let Some(best) = pick_magic_title_candidate(pool, &cands, &skels_rev, &nums_rev)
+                    {
+                        merge_pair = Some((j, i, best));
+                        break 'outer;
+                    }
+                }
+            }
+            if let Some((first_idx, second_idx, best)) = merge_pair {
+                let merged_line = format!(
+                    "{}\n{}",
+                    explicit_mods[first_idx].line, explicit_mods[second_idx].line
+                );
+                let keep_idx = first_idx.min(second_idx);
+                let drop_idx = first_idx.max(second_idx);
+                explicit_mods[keep_idx].line = merged_line;
+                stamp_resolved_from_craft_mod(
+                    &mut explicit_mods[keep_idx],
+                    best,
+                    pool,
+                    &tag_refs,
+                    tier_cache,
+                );
+                explicit_mods.remove(drop_idx);
+            }
+        }
+    }
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn pick_magic_title_candidate<'a>(
+    pool: &'a CraftPool,
+    cands: &[&'a CraftMod],
+    line_skels: &[String],
+    rolled_nums: &[f64],
+) -> Option<&'a CraftMod> {
+    let mut best: Option<(&'a CraftMod, i32)> = None;
+    for &m in cands {
+        if m.stats.len() != line_skels.len() {
+            continue;
+        }
+        let mod_skels: Vec<String> = m.stats.iter().map(|s| normalize_stat_skeleton(s)).collect();
+        if mod_skels != line_skels {
+            continue;
+        }
+        let mut score = 40;
+        if !rolled_nums.is_empty() && mod_stat_ranges_contain(Some(pool), m, rolled_nums) {
+            score += 60;
+        }
+        if best.is_none_or(|(_, bs)| score > bs) {
+            best = Some((m, score));
+        }
+    }
+    best.map(|(m, _)| m)
+}
+
+fn stamp_resolved_from_craft_mod<'a>(
+    rm: &mut ResolvedCraftMod,
+    m: &'a CraftMod,
+    pool: &'a CraftPool,
+    tag_refs: &HashSet<&str>,
+    tier_cache: &mut TierRankCache<'a>,
+) {
+    rm.mod_id = Some(m.id.clone());
+    rm.group = m.group.clone();
+    rm.slot = pool.mod_slot(m);
+    rm.affix_name = if m.name.is_empty() {
+        None
+    } else {
+        Some(m.name.clone())
+    };
+    rm.tier_ilvl = Some(m.level);
+    rm.tier_rank = candidate_tier_rank_in_pool(pool, m, tag_refs, tier_cache);
+    rm.mod_tags = pool.mod_tags_iter(m).map(str::to_string).collect();
+    rm.added_tags = pool.mod_added_tags_iter(m).map(str::to_string).collect();
+}
+
+/// Detects genuine merged hybrid ambiguity on plain `Ctrl+C` Rare items (no `Alt`).
+///
+/// Uses an exact mod-pool decomposition solver (respecting `ilvl` and `rare_max_prefixes`)
+/// so unambiguous Rares (e.g., 3-prefix Life + %Armour + flat Armour) never nag for `Alt+Ctrl+C`,
+/// while truly ambiguous items (e.g., `205% Phys + 52 Acc`) stay strictly protected and report
+/// `min_possible_ilvl` + `ambiguous_slot` so unrelated Whittling targets remain deterministic.
 fn detect_hybrid_ambiguity(
     mods: &[ResolvedCraftMod],
     pool: Option<&CraftPool>,
     effective_tags: &HashSet<String>,
     ilvl: u8,
-) -> (bool, Option<String>) {
-    let lows: Vec<String> = mods.iter().map(|m| m.line.to_ascii_lowercase()).collect();
-    let has = |needle: &str| lows.iter().any(|l| l.contains(needle));
-
-    // Classic PoE 2 merged hybrid pairs:
-    // 1) % increased Physical Damage + to Accuracy Rating (Weapon hybrid Phys/Acc)
-    let phys_acc = has("% increased physical damage") && has("to accuracy rating");
-    // 2) % increased Armour/Evasion/ES + +to maximum Life / +to maximum Mana / +to Stun Threshold
-    let def_pct = has("% increased armour")
-        || has("% increased evasion rating")
-        || has("% increased energy shield");
-    let def_hybrid = def_pct
-        && (has("to maximum life") || has("to maximum mana") || has("to stun threshold"));
-    // 3) % more/increased Spell Damage + +to maximum Mana (Wand/Staff/Focus hybrid Spell/Mana)
-    let spell_mana = (has("more spell damage") || has("increased spell damage"))
-        && has("to maximum mana");
-
-    if phys_acc || def_hybrid || spell_mana {
-        return (true, Some(HYBRID_ALT_CTRL_C_MSG.to_string()));
-    }
-
-    // Pool-backed check: if a rolled value EXCEEDS every single standalone tier range for its
-    // stat skeleton (e.g. +210% increased Physical Damage = Tyrannical + Dictator's merged!).
+    rare_max_prefixes: u8,
+) -> (bool, Option<String>, Option<u8>, Option<AffixSlot>) {
+    // 1. Pool-backed overflow check: if a rolled value EXCEEDS every single standalone tier range
+    //    for its stat skeleton (e.g. `205% increased Physical Damage` = Tyrannical + Squire's),
+    //    two mods definitely merged into one displayed line!
     if let Some(p) = pool {
         let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
         for m in mods {
-            if m.is_unrevealed_desecrated || m.is_fractured {
+            if m.is_unrevealed_desecrated || m.is_fractured || m.line.contains('\n') {
                 continue;
             }
             let nums = extract_rolled_numbers(&m.line);
@@ -2737,12 +2968,410 @@ fn detect_hybrid_ambiguity(
                 }
             }
             if saw_elig && !any_contained {
-                return (true, Some(HYBRID_ALT_CTRL_C_MSG.to_string()));
+                let (min_lvl, slot) = estimate_overflow_bounds(p, mods, m, &tag_refs, ilvl);
+                return (
+                    true,
+                    Some(HYBRID_ALT_CTRL_C_MSG.to_string()),
+                    min_lvl,
+                    Some(slot),
+                );
             }
         }
     }
 
-    (false, None)
+    // 2. Classic PoE 2 merged hybrid pairs (all 3 families are Prefixes):
+    //    - Phys% + Accuracy
+    //    - %Armour / %Evasion / %ES + +Life / +Mana / +Stun Threshold
+    //    - %Spell Damage + +Mana
+    let classic_pairs = find_classic_hybrid_pairs(mods);
+    if classic_pairs.is_empty() {
+        return (false, None, None, None);
+    }
+
+    // Without a loaded CraftPool (e.g. unit tests passing `None`), fall back conservatively.
+    let Some(p) = pool else {
+        return (
+            true,
+            Some(HYBRID_ALT_CTRL_C_MSG.to_string()),
+            None,
+            Some(AffixSlot::Prefix),
+        );
+    };
+
+    // With CraftPool loaded, mathematically solve each candidate hybrid pair against `ilvl`
+    // and `rare_max_prefixes` — only flag ambiguity when >= 2 distinct decompositions fit!
+    let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
+    let mut any_ambig = false;
+    let mut min_possible_ilvl: Option<u8> = None;
+
+    for pair in classic_pairs {
+        if let Some(pair_min_ilvl) =
+            solve_hybrid_pair_ambiguity(p, mods, &pair, &tag_refs, ilvl, rare_max_prefixes)
+        {
+            any_ambig = true;
+            if let Some(lv) = pair_min_ilvl {
+                min_possible_ilvl = Some(min_possible_ilvl.map_or(lv, |cur| cur.min(lv)));
+            }
+        }
+    }
+
+    if any_ambig {
+        (
+            true,
+            Some(HYBRID_ALT_CTRL_C_MSG.to_string()),
+            min_possible_ilvl,
+            Some(AffixSlot::Prefix),
+        )
+    } else {
+        (false, None, None, None)
+    }
+}
+
+struct HybridPairRef {
+    /// Index of the mod carrying stat A (`% Phys`, `% Armour/Eva/ES`, `% Spell`).
+    idx_a: usize,
+    /// Index of the mod carrying stat B (`+Acc`, `+Life`, `+Mana`, `+Stun`).
+    /// Equals `idx_a` if `parse_plain_explicit_mods` already merged both lines into one mod.
+    idx_b: usize,
+    line_a: String,
+    line_b: String,
+}
+
+fn find_classic_hybrid_pairs(mods: &[ResolvedCraftMod]) -> Vec<HybridPairRef> {
+    // Flatten `(mod_index, subline)` across non-fractured, non-desecrated explicit lines.
+    let mut entries: Vec<(usize, String, String)> = Vec::new();
+    for m in mods {
+        if m.is_unrevealed_desecrated || m.is_fractured {
+            continue;
+        }
+        for sub in m.line.lines() {
+            let t = sub.trim();
+            if !t.is_empty() {
+                entries.push((m.index, t.to_string(), t.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    let mut pairs = Vec::new();
+    for (i, (mi_a, raw_a, low_a)) in entries.iter().enumerate() {
+        let family = if low_a.contains("% increased physical damage") {
+            1u8
+        } else if low_a.contains("% increased armour")
+            || low_a.contains("% increased evasion rating")
+            || low_a.contains("% increased energy shield")
+        {
+            2u8
+        } else if low_a.contains("more spell damage") || low_a.contains("increased spell damage") {
+            3u8
+        } else {
+            0u8
+        };
+        if family == 0 {
+            continue;
+        }
+        for (j, (mi_b, raw_b, low_b)) in entries.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let matches_b = match family {
+                1 => low_b.contains("to accuracy rating"),
+                2 => {
+                    low_b.contains("to maximum life")
+                        || low_b.contains("to maximum mana")
+                        || low_b.contains("to stun threshold")
+                }
+                3 => low_b.contains("to maximum mana"),
+                _ => false,
+            };
+            if matches_b {
+                pairs.push(HybridPairRef {
+                    idx_a: *mi_a,
+                    idx_b: *mi_b,
+                    line_a: raw_a.clone(),
+                    line_b: raw_b.clone(),
+                });
+            }
+        }
+    }
+    pairs
+}
+
+fn first_stat_range_of(pool: &CraftPool, m: &CraftMod, stat_idx: usize) -> Option<(f64, f64)> {
+    if let Some(ranges) = pool.mod_stat_ranges(m)
+        && let Some(&(lo, hi)) = ranges.get(stat_idx)
+    {
+        let (a, b) = (f64::from(lo), f64::from(hi));
+        return Some(if a <= b { (a, b) } else { (b, a) });
+    }
+    let st = m.stats.get(stat_idx)?;
+    let rs = extract_template_ranges(st);
+    let &(a, b) = rs.first()?;
+    Some(if a <= b { (a, b) } else { (b, a) })
+}
+
+#[inline]
+fn range_contains(r: (f64, f64), val: f64) -> bool {
+    val >= r.0 - 0.01 && val <= r.1 + 0.01
+}
+
+/// Checks if a classic hybrid pair `(line_a, line_b)` admits >= 2 structurally distinct valid
+/// decompositions in `pool` within `ilvl` and `rare_max_prefixes`.
+///
+/// Returns `None` if mathematically unambiguous (<= 1 decomposition);
+/// returns `Some(min_possible_ilvl)` if genuinely ambiguous.
+fn solve_hybrid_pair_ambiguity(
+    pool: &CraftPool,
+    mods: &[ResolvedCraftMod],
+    pair: &HybridPairRef,
+    tag_refs: &HashSet<&str>,
+    ilvl: u8,
+    rare_max_prefixes: u8,
+) -> Option<Option<u8>> {
+    let nums_a = extract_rolled_numbers(&pair.line_a);
+    let nums_b = extract_rolled_numbers(&pair.line_b);
+    let (&val_a, &val_b) = (nums_a.first()?, nums_b.first()?);
+
+    let skel_a = normalize_stat_skeleton(&pair.line_a);
+    let skel_b = normalize_stat_skeleton(&pair.line_b);
+
+    let other_prefixes = mods
+        .iter()
+        .filter(|m| {
+            m.slot == AffixSlot::Prefix && m.index != pair.idx_a && m.index != pair.idx_b
+        })
+        .count() as u8;
+    let avail_prefixes = rare_max_prefixes.saturating_sub(other_prefixes);
+
+    // Gather eligible standalone A, standalone B, and 2-stat hybrid (A, B) mods at `<= ilvl`.
+    type HybridRangeEntry = ((f64, f64), (f64, f64), u8);
+    let mut sa_list: Vec<(f64, f64, u8)> = Vec::new();
+    let mut sb_list: Vec<(f64, f64, u8)> = Vec::new();
+    let mut hyb_list: Vec<HybridRangeEntry> = Vec::new();
+
+    if let Some((_, idxs, _)) = pool.stat_skeleton_lookup(&skel_a) {
+        for &idx in idxs {
+            let c = &pool.mods[idx as usize];
+            if c.pool != ModPoolKind::Item
+                || !pool.is_mod_eligible(c, tag_refs)
+                || (ilvl > 0 && c.level > ilvl)
+            {
+                continue;
+            }
+            if c.stats.len() == 1 {
+                if let Some(r) = first_stat_range_of(pool, c, 0) {
+                    sa_list.push((r.0, r.1, c.level));
+                }
+            } else if c.stats.len() == 2 {
+                let s0 = normalize_stat_skeleton(&c.stats[0]);
+                let s1 = normalize_stat_skeleton(&c.stats[1]);
+                if s0 == skel_a && s1 == skel_b {
+                    if let (Some(ra), Some(rb)) = (
+                        first_stat_range_of(pool, c, 0),
+                        first_stat_range_of(pool, c, 1),
+                    ) {
+                        hyb_list.push((ra, rb, c.level));
+                    }
+                } else if s0 == skel_b && s1 == skel_a
+                    && let (Some(rb), Some(ra)) = (
+                        first_stat_range_of(pool, c, 0),
+                        first_stat_range_of(pool, c, 1),
+                    )
+                {
+                    hyb_list.push((ra, rb, c.level));
+                }
+            }
+        }
+    }
+
+    // If no eligible hybrid mod even exists for this base/ilvl, there is ZERO hybrid ambiguity!
+    if hyb_list.is_empty() {
+        return None;
+    }
+
+    if let Some((_, idxs, _)) = pool.stat_skeleton_lookup(&skel_b) {
+        for &idx in idxs {
+            let c = &pool.mods[idx as usize];
+            if c.pool == ModPoolKind::Item
+                && c.stats.len() == 1
+                && pool.is_mod_eligible(c, tag_refs)
+                && (ilvl == 0 || c.level <= ilvl)
+                && let Some(r) = first_stat_range_of(pool, c, 0)
+            {
+                sb_list.push((r.0, r.1, c.level));
+            }
+        }
+    }
+
+    // Track distinct `(decomposition_kind, n_mods_used)` + distinct lowest-iLvl possibilities.
+    let mut kinds: u8 = 0; // bitmask over the 5 decomposition kinds
+    let mut min_ilvl_all: Option<u8> = None;
+    let mut distinct_min_ilvls: Vec<u8> = Vec::new();
+    let mut record = |kind_bit: u8, min_lv: u8| -> bool {
+        kinds |= 1u8 << kind_bit;
+        min_ilvl_all = Some(min_ilvl_all.map_or(min_lv, |cur| cur.min(min_lv)));
+        if !distinct_min_ilvls.contains(&min_lv) {
+            distinct_min_ilvls.push(min_lv);
+        }
+        distinct_min_ilvls.len() >= 2 && kinds.count_ones() >= 2
+    };
+
+    // Case 1 (1 prefix): pure single hybrid `h`
+    if avail_prefixes >= 1 {
+        for &(ra, rb, hl) in &hyb_list {
+            if range_contains(ra, val_a) && range_contains(rb, val_b) {
+                record(0, hl);
+            }
+        }
+    }
+
+    // Case 2 (2 prefixes): standalone A + standalone B
+    if avail_prefixes >= 2 {
+        let mut sa_hit_min: Option<u8> = None;
+        for &(lo, hi, lv) in &sa_list {
+            if range_contains((lo, hi), val_a) {
+                sa_hit_min = Some(sa_hit_min.map_or(lv, |c| c.min(lv)));
+            }
+        }
+        let mut sb_hit_min: Option<u8> = None;
+        for &(lo, hi, lv) in &sb_list {
+            if range_contains((lo, hi), val_b) {
+                sb_hit_min = Some(sb_hit_min.map_or(lv, |c| c.min(lv)));
+            }
+        }
+        if let (Some(la), Some(lb)) = (sa_hit_min, sb_hit_min) {
+            record(1, la.min(lb));
+        }
+
+        // Case 3 (2 prefixes): hybrid `h` + standalone A (sums A, hybrid supplies B)
+        for &(ra, rb, hl) in &hyb_list {
+            if !range_contains(rb, val_b) {
+                continue;
+            }
+            for &(lo, hi, lv) in &sa_list {
+                if range_contains((ra.0 + lo, ra.1 + hi), val_a) {
+                    record(2, hl.min(lv));
+                }
+            }
+        }
+
+        // Case 4 (2 prefixes): hybrid `h` + standalone B (hybrid supplies A, sums B)
+        for &(ra, rb, hl) in &hyb_list {
+            if !range_contains(ra, val_a) {
+                continue;
+            }
+            for &(lo, hi, lv) in &sb_list {
+                if range_contains((rb.0 + lo, rb.1 + hi), val_b) {
+                    record(3, hl.min(lv));
+                }
+            }
+        }
+    }
+
+    // Case 5 (3 prefixes): hybrid `h` + standalone A + standalone B
+    if avail_prefixes >= 3 {
+        'c5: for &(ra, rb, hl) in &hyb_list {
+            let mut a_min: Option<u8> = None;
+            for &(lo, hi, lv) in &sa_list {
+                if range_contains((ra.0 + lo, ra.1 + hi), val_a) {
+                    a_min = Some(a_min.map_or(lv, |c| c.min(lv)));
+                }
+            }
+            let Some(la) = a_min else { continue };
+            for &(lo, hi, lv) in &sb_list {
+                if range_contains((rb.0 + lo, rb.1 + hi), val_b)
+                    && record(4, hl.min(la).min(lv))
+                {
+                    break 'c5;
+                }
+            }
+        }
+    }
+
+    // Ambiguous iff >= 2 structurally distinct decompositions fit (or multiple distinct min iLvls
+    // inside a merged hybrid+standalone case, or 0 valid matches when hybrid pool exists).
+    let n_kinds = kinds.count_ones();
+    if n_kinds == 0 {
+        return Some(None);
+    }
+    if n_kinds >= 2 || (distinct_min_ilvls.len() >= 2 && (kinds & !0b10) != 0) {
+        Some(min_ilvl_all)
+    } else {
+        None
+    }
+}
+
+fn estimate_overflow_bounds(
+    pool: &CraftPool,
+    mods: &[ResolvedCraftMod],
+    overflow_mod: &ResolvedCraftMod,
+    tag_refs: &HashSet<&str>,
+    ilvl: u8,
+) -> (Option<u8>, AffixSlot) {
+    let slot = if overflow_mod.slot != AffixSlot::Unknown {
+        overflow_mod.slot
+    } else {
+        AffixSlot::Prefix
+    };
+    let nums = extract_rolled_numbers(&overflow_mod.line);
+    let Some(&overflow_val) = nums.first() else {
+        return (None, slot);
+    };
+    let skel = normalize_stat_skeleton(&overflow_mod.line);
+    let mut standalones: Vec<((f64, f64), u8)> = Vec::new();
+    let mut hybrids: Vec<((f64, f64), u8)> = Vec::new();
+
+    if let Some((_, idxs, _)) = pool.stat_skeleton_lookup(&skel) {
+        let partner_lines: Vec<String> = mods
+            .iter()
+            .filter(|m| m.index != overflow_mod.index && !m.is_fractured)
+            .map(|m| m.line.clone())
+            .collect();
+        for &idx in idxs {
+            let c = &pool.mods[idx as usize];
+            if c.pool != ModPoolKind::Item
+                || !pool.is_mod_eligible(c, tag_refs)
+                || (ilvl > 0 && c.level > ilvl)
+            {
+                continue;
+            }
+            if c.stats.len() == 1 {
+                if let Some(r) = first_stat_range_of(pool, c, 0) {
+                    standalones.push((r, c.level));
+                }
+            } else if c.stats.len() == 2 {
+                let s0 = normalize_stat_skeleton(&c.stats[0]);
+                let s1 = normalize_stat_skeleton(&c.stats[1]);
+                let (my_idx, other_idx, other_skel) = if s0 == skel {
+                    (0, 1, &s1)
+                } else if s1 == skel {
+                    (1, 0, &s0)
+                } else {
+                    continue;
+                };
+                let partner_ok = partner_lines.iter().any(|pl| {
+                    normalize_stat_skeleton(pl) == *other_skel
+                        && extract_rolled_numbers(pl).first().is_some_and(|&v| {
+                            first_stat_range_of(pool, c, other_idx)
+                                .is_some_and(|r| range_contains(r, v))
+                        })
+                });
+                if partner_ok && let Some(r) = first_stat_range_of(pool, c, my_idx) {
+                    hybrids.push((r, c.level));
+                }
+            }
+        }
+    }
+
+    let mut min_lv: Option<u8> = None;
+    for &(sr, sl) in &standalones {
+        for &(hr, hl) in &hybrids {
+            if range_contains((sr.0 + hr.0, sr.1 + hr.1), overflow_val) {
+                let pair_min = sl.min(hl);
+                min_lv = Some(min_lv.map_or(pair_min, |cur| cur.min(pair_min)));
+            }
+        }
+    }
+    (min_lv, slot)
 }
 
 fn heuristic_slot_from_line(line: &str) -> AffixSlot {
@@ -3200,5 +3829,193 @@ Item Level: 28
             "PoE 2 `Requires:` line must not leak into explicit_mods: {:?}",
             st_req.explicit_mods
         );
+        // Magic items resolve exact mods and never emit the Rare-only Whittling hybrid banner!
+        assert!(
+            !st_req.hybrid_ambiguous,
+            "Magic item must never trigger hybrid_ambiguous: {:?}",
+            st_req.hybrid_warning
+        );
+        assert!(st_req.hybrid_warning.is_none());
+    }
+
+    #[test]
+    fn rare_3_prefix_unambiguous_and_whittling_dominance_avoid_alt_ctrl_c() {
+        use crate::craft::data::{CraftBase, CraftMod, CraftPoolExport};
+
+        // Build a focused exact-range pool covering Magic title resolution, Rare Body Armour
+        // standalone vs hybrid decomposition, and Rare Weapon overflow + Whittling dominance.
+        let mut export = CraftPoolExport {
+            pob_version: "0.27.0-hybrid-solver-test".into(),
+            ..Default::default()
+        };
+        export.bases = vec![
+            CraftBase {
+                id: "BodyStr1".into(),
+                name: "Titan Plate".into(),
+                item_type: "Body Armour".into(),
+                tags: vec!["default".into(), "armour".into(), "body_armour".into(), "str_armour".into()],
+                max_prefixes: 3,
+                max_suffixes: 3,
+                ..Default::default()
+            },
+            CraftBase {
+                id: "BodyStrDex1".into(),
+                name: "Vagabond Armour".into(),
+                item_type: "Body Armour".into(),
+                tags: vec!["default".into(), "armour".into(), "body_armour".into(), "str_dex_armour".into()],
+                max_prefixes: 3,
+                max_suffixes: 3,
+                ..Default::default()
+            },
+            CraftBase {
+                id: "TwoHandMace1".into(),
+                name: "Cultist Greathammer".into(),
+                item_type: "Two Handed Mace".into(),
+                tags: vec!["default".into(), "weapon".into(), "two_hand_weapon".into(), "mace".into()],
+                max_prefixes: 3,
+                max_suffixes: 3,
+                ..Default::default()
+            },
+        ];
+        let mk_mod = |id: &str, affix: &str, name: &str, group: &str, level: u8, stats: Vec<&str>, tag: &str| CraftMod {
+            id: id.into(),
+            pool: ModPoolKind::Item,
+            affix: affix.into(),
+            name: name.into(),
+            group: group.into(),
+            level,
+            stats: stats.into_iter().map(str::to_string).collect(),
+            weight_keys: vec![tag.into(), "default".into()],
+            weight_vals: vec![1000, 0],
+            mod_tags: Vec::new(),
+            added_tags: Vec::new(),
+            trade_hashes: Vec::new(),
+        };
+        export.mods = vec![
+            // Armour standalone & hybrid prefixes
+            mk_mod("LifeT1", "Prefix", "Vigorous", "IncreasedLife", 70, vec!["+(120-139) to maximum Life"], "body_armour"),
+            mk_mod("LifeT4", "Prefix", "Stout", "IncreasedLife", 40, vec!["+(80-99) to maximum Life"], "body_armour"),
+            mk_mod("ArmPctT1", "Prefix", "Unconquerable", "DefencesPercent", 72, vec!["(80-100)% increased Armour"], "str_armour"),
+            mk_mod("ArmPctT4", "Prefix", "Fortified", "DefencesPercent", 42, vec!["(50-67)% increased Armour"], "str_armour"),
+            mk_mod("ArmFlatT1", "Prefix", "Impenetrable", "BaseLocalDefences", 68, vec!["+(100-130) to Armour"], "str_armour"),
+            mk_mod("ArmHybT1", "Prefix", "Fencer's", "BaseLocalDefencesAndLife", 45, vec!["(25-35)% increased Armour", "+(25-35) to maximum Life"], "str_armour"),
+            // Magic Vagabond Armour exact affixes
+            mk_mod("BullyT6", "Prefix", "Bully's", "ArmEvaLife", 8, vec!["(8-12)% increased Armour and Evasion", "+(5-9) to maximum Life"], "str_dex_armour"),
+            mk_mod("BullyT1", "Prefix", "Champion's", "ArmEvaLife", 60, vec!["(30-42)% increased Armour and Evasion", "+(30-42) to maximum Life"], "str_dex_armour"),
+            mk_mod("LizardT10", "Suffix", "of the Lizard", "LifeRegen", 5, vec!["(2.0-3.5) Life Regeneration per second"], "armour"),
+            mk_mod("LizardT1", "Suffix", "of the Phoenix", "LifeRegen", 75, vec!["(45-60) Life Regeneration per second"], "armour"),
+            mk_mod("FireResT1", "Suffix", "of Tzteosh", "FireResistance", 82, vec!["+(41-45)% to Fire Resistance"], "default"),
+            // Weapon Phys / Hybrid Phys+Acc + Low-iLv Suffix
+            mk_mod("PhysT1", "Prefix", "Merciless", "LocalPhysicalDamagePercent", 82, vec!["(170-179)% increased Physical Damage"], "weapon"),
+            mk_mod("PhysT2", "Prefix", "Tyrannical", "LocalPhysicalDamagePercent", 73, vec!["(155-169)% increased Physical Damage"], "weapon"),
+            mk_mod("PhysLow", "Prefix", "Heavy", "LocalPhysicalDamagePercent", 1, vec!["(40-49)% increased Physical Damage"], "weapon"),
+            mk_mod("HybSquire", "Prefix", "Squire's", "LocalPhysicalDamagePercentAndAccuracyRating", 23, vec!["(30-39)% increased Physical Damage", "+(41-60) to Accuracy Rating"], "weapon"),
+            mk_mod("HybEmp", "Prefix", "Emperor's", "LocalPhysicalDamagePercentAndAccuracyRating", 60, vec!["(40-50)% increased Physical Damage", "+(41-60) to Accuracy Rating"], "weapon"),
+            mk_mod("WeapRegen", "Suffix", "of the Newt", "LifeRegen", 5, vec!["(2.0-3.5) Life Regeneration per second"], "weapon"),
+        ];
+        let pool = CraftPool::from_export(export);
+
+        // 1. Magic item title resolves exact mod IDs, tier ranks (T2/T2 in this 2-tier pool), and zero ambiguity!
+        let magic_chest = "\
+Item Class: Body Armours
+Rarity: Magic
+Bully's Vagabond Armour of the Lizard
+--------
+Requires: Level 16, 17 Str, 17 Dex
+--------
+Item Level: 28
+--------
+9% increased Armour and Evasion
++7 to maximum Life
+2.9 Life Regeneration per second
+";
+        let st_mag = CraftItemState::parse(magic_chest, Some(&pool));
+        assert!(!st_mag.hybrid_ambiguous);
+        assert_eq!(st_mag.explicit_mods.len(), 2);
+        assert_eq!(st_mag.explicit_mods[0].affix_name.as_deref(), Some("Bully's"));
+        assert_eq!(st_mag.explicit_mods[0].tier_rank, Some(2));
+        assert_eq!(st_mag.explicit_mods[0].tier_ilvl, Some(8));
+        assert_eq!(st_mag.explicit_mods[1].affix_name.as_deref(), Some("of the Lizard"));
+        assert_eq!(st_mag.explicit_mods[1].tier_rank, Some(2));
+        assert_eq!(st_mag.explicit_mods[1].tier_ilvl, Some(5));
+
+        // 2. Rare Body Armour with 3 prefixes (+135 Life, +92% Armour, +120 flat Armour):
+        //    `other_prefixes == 1` rules out 3-mod split and rolls exceed hybrid max -> ONLY Case 2 fits -> ZERO ambiguity!
+        let three_prefix_chest = "\
+Item Class: Body Armours
+Rarity: Rare
+Iron Shell
+Titan Plate
+--------
+Item Level: 82
+--------
++135 to maximum Life
+92% increased Armour
++120 to Armour
++42% to Fire Resistance
+";
+        let st_chest = CraftItemState::parse(three_prefix_chest, Some(&pool));
+        assert!(
+            !st_chest.hybrid_ambiguous,
+            "3-prefix Rare Body Armour with standalone rolls outside hybrid range must not require Alt+Ctrl+C: {:?}",
+            st_chest.hybrid_warning
+        );
+        assert_eq!(st_chest.explicit_mods[0].tier_rank, Some(1));
+
+        // 3. Rare Body Armour with ONLY 2 prefixes (+125 Life, +92% Armour) where a 3-prefix split
+        //    (Stout 80-99 + Fencer's 25-35 = 105-134 Life; Fortified 50-67 + Fencer's 25-35 = 75-102% Armour)
+        //    IS mathematically possible -> honestly stays flagged hybrid_ambiguous!
+        let two_prefix_ambig = "\
+Item Class: Body Armours
+Rarity: Rare
+Border Shell
+Titan Plate
+--------
+Item Level: 82
+--------
++125 to maximum Life
+92% increased Armour
++42% to Fire Resistance
+";
+        let st_ambig = CraftItemState::parse(two_prefix_ambig, Some(&pool));
+        assert!(
+            st_ambig.hybrid_ambiguous,
+            "Genuine 2-prefix vs 3-prefix hybrid overlap must stay flagged!"
+        );
+
+        // 4. Rare Mace with genuinely ambiguous Prefix (208% Phys + 55 Acc -> Merciless+Squire's iLv 23 OR Tyrannical+Emperor's iLv 60)
+        //    PLUS an unambiguous Suffix (2.9 Life Regen iLv 5):
+        //    - hybrid_ambiguous stays true (Fracture/Prefix count still guarded!)
+        //    - hybrid_min_possible_ilvl == Some(23) (NOT iLv 1 Heavy, since 49 + 50 < 208!)
+        //    - Dextral Suffix Erasure ignores Prefix ambiguity -> deterministic!
+        //    - Plain Whittling sees Suffix iLv 5 < 23 strictly dominates -> deterministic!
+        let mace_with_low_suf = "\
+Item Class: Two Hand Maces
+Rarity: Rare
+Skull Crusher
+Cultist Greathammer
+--------
+Item Level: 82
+--------
+208% increased Physical Damage
++55 to Accuracy Rating
+2.9 Life Regeneration per second
++42% to Fire Resistance
+";
+        let st_mace = CraftItemState::parse(mace_with_low_suf, Some(&pool));
+        assert!(st_mace.hybrid_ambiguous);
+        assert_eq!(st_mace.hybrid_ambiguous_slot, Some(AffixSlot::Prefix));
+        assert_eq!(st_mace.hybrid_min_possible_ilvl, Some(23));
+
+        let dex = st_mace.whittling_with_erasure_target(AffixSlot::Suffix);
+        assert!(!dex.is_ambiguous, "Dextral Suffix Erasure must ignore Prefix ambiguity: {dex:?}");
+        assert_eq!(dex.target_ilvl, Some(5));
+
+        let all_w = st_mace.whittling_target();
+        assert!(
+            !all_w.is_ambiguous,
+            "Unambiguous iLv 5 Suffix strictly below min possible Prefix iLv 23 must make Whittling deterministic: {all_w:?}"
+        );
+        assert_eq!(all_w.target_ilvl, Some(5));
     }
 }
