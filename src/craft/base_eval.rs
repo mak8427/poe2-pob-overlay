@@ -7,7 +7,7 @@
 //! for real crafting bases (`CRAFT BASE!`), high-tier 1–2 mod Magic canvases (`MAGIC CANVAS`),
 //! Fracture targets (`FRACTURE BAIT`), near-miss iLvl warnings, and Unidentified Drop-Tier notes.
 
-use crate::craft::data::{CraftPool, ModPoolKind};
+use crate::craft::data::{CraftPool, EligibleMod, ModPoolKind};
 use crate::craft::item_state::{CraftItemState, ItemRarity};
 use crate::craft::rules::evaluate_fracturing_orb;
 use crate::types::BaseCraftHint;
@@ -21,6 +21,16 @@ struct BreakpointDef {
 pub fn evaluate_base_craft_hint(
     state: &CraftItemState,
     pool: Option<&CraftPool>,
+) -> BaseCraftHint {
+    evaluate_base_craft_hint_with_eligible(state, pool, None)
+}
+
+/// Evaluates an already-parsed `CraftItemState` reusing a precomputed `ilvl = 100` eligible mod
+/// slice (avoiding a duplicate `eligible_mods_for_item` scan inside `CraftService`).
+pub(crate) fn evaluate_base_craft_hint_with_eligible(
+    state: &CraftItemState,
+    pool: Option<&CraftPool>,
+    precomputed_ilvl100: Option<&[EligibleMod<'_>]>,
 ) -> BaseCraftHint {
     let ilvl = state.ilvl as i64;
 
@@ -70,8 +80,13 @@ pub fn evaluate_base_craft_hint(
     let is_warstaff = is_warstaff_state(state);
     let is_ilvl_80_class = is_ilvl_80_endgame_class(state, is_warstaff);
     let special_base_note = special_high_demand_base_note(state);
-    let (mut unlocked, mut missed) =
-        evaluate_ilvl_breakpoints(state, pool, is_warstaff, is_ilvl_80_class);
+    let (mut unlocked, mut missed) = evaluate_ilvl_breakpoints(
+        state,
+        pool,
+        precomputed_ilvl100,
+        is_warstaff,
+        is_ilvl_80_class,
+    );
 
     // Check Magic Canvas (1–2 mod high-tier Magic starter ready for Greater Essence / Regal)
     let is_magic_canvas = state.rarity == ItemRarity::Magic
@@ -170,12 +185,36 @@ pub fn evaluate_base_craft_hint(
 }
 
 /// Convenience helper that parses raw clipboard text and evaluates its `BaseCraftHint`.
+///
+/// Fast-paths low-iLvl items (`ilvl < 75`) without running pool-backed explicit mod / rune
+/// resolution, since neither breakpoint evaluation nor Magic Canvas / Fracture Bait can trigger
+/// below iLvl 75.
 pub fn evaluate_base_craft_hint_raw(
     raw_text: &str,
     pool: Option<&CraftPool>,
 ) -> BaseCraftHint {
-    let state = CraftItemState::parse(raw_text, pool);
-    evaluate_base_craft_hint(&state, pool)
+    let quick_ilvl = quick_extract_ilvl(raw_text);
+    let parse_pool = if quick_ilvl.is_some_and(|v| v > 0 && v < 75) {
+        None
+    } else {
+        pool
+    };
+    let state = CraftItemState::parse(raw_text, parse_pool);
+    evaluate_base_craft_hint(&state, parse_pool)
+}
+
+fn quick_extract_ilvl(raw_text: &str) -> Option<u8> {
+    for line in raw_text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Item Level:") {
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            return digits.parse::<u8>().ok();
+        }
+    }
+    None
 }
 
 fn is_warstaff_state(state: &CraftItemState) -> bool {
@@ -193,6 +232,7 @@ fn is_ilvl_80_endgame_class(state: &CraftItemState, is_warstaff: bool) -> bool {
 fn evaluate_ilvl_breakpoints(
     state: &CraftItemState,
     pool: Option<&CraftPool>,
+    precomputed_ilvl100: Option<&[EligibleMod<'_>]>,
     is_warstaff: bool,
     is_ilvl_80_class: bool,
 ) -> (Vec<String>, Vec<String>) {
@@ -214,20 +254,28 @@ fn evaluate_ilvl_breakpoints(
         }
     }
 
-    // 2. When CraftPool is loaded, enrich with exact top-tier iLvl 80/81/82 unlocks on this exact base!
-    if let Some(p) = pool {
+    // 2. When CraftPool is loaded AND `ilvl >= min_miss_ilvl`, enrich with exact top-tier
+    //    iLvl 80/81/82 unlocks on this exact base! (Zero pool scan on low-iLvl items!)
+    if state.ilvl >= min_miss_ilvl
+        && (precomputed_ilvl100.is_some() || pool.is_some())
+    {
         let min_top_lvl: u8 = if is_ilvl_80_class { 80 } else { 81 };
-        let tag_refs = state.effective_tag_refs();
-        let all_top = p.eligible_mods_for_item(
-            &tag_refs,
-            100,
-            &[ModPoolKind::Item],
-            None,
-            true,
-        );
+        let owned_top;
+        let all_top: &[EligibleMod<'_>] = if let Some(pre) = precomputed_ilvl100 {
+            pre
+        } else {
+            let p = pool.unwrap();
+            let tag_refs = state.effective_tag_refs();
+            owned_top = p.eligible_mods_for_item(&tag_refs, 100, &[ModPoolKind::Item], None, true);
+            &owned_top
+        };
         let mut exact_top: Vec<(u8, String)> = all_top
-            .into_iter()
-            .filter(|em| em.tier_rank == 1 && em.mod_entry.level >= min_top_lvl)
+            .iter()
+            .filter(|em| {
+                em.mod_entry.pool == ModPoolKind::Item
+                    && em.tier_rank == 1
+                    && em.mod_entry.level >= min_top_lvl
+            })
             .map(|em| {
                 (
                     em.mod_entry.level,

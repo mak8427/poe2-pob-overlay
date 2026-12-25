@@ -484,8 +484,14 @@ pub fn start_game_lifecycle_watcher<F>(
         return;
     }
 
+    let stack_bytes = if cfg!(debug_assertions) {
+        512 * 1024
+    } else {
+        256 * 1024
+    };
     let _ = thread::Builder::new()
         .name("game-watch".to_string())
+        .stack_size(stack_bytes)
         .spawn(move || {
             let started_at = Instant::now();
             let mut state = GameLifecycleState::new(follow_game, exit_when_game_closes);

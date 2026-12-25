@@ -263,9 +263,17 @@ fn write_poe2_trade_css(css: &mut String) {
     color: #ffffff;
 }}
 .maps-copy-btn.copied {{
-    background-color: #2a8f3e;
+    background-color: #227a34;
     border-color: #3fb456;
     color: #ffffff;
+}}
+.maps-chip {{
+    border-color: rgba(110, 91, 52, 0.20);
+    background-color: rgba(255, 255, 255, 0.012);
+    color: #827b6f;
+}}
+.roi-rank {{
+    color: #e6cc80;
 }}
 .maps-regex-box {{
     background-color: rgba(12, 12, 16, 0.88);
@@ -296,10 +304,17 @@ fn write_poe2_trade_css(css: &mut String) {
     border-color: #b08540;
     color: #ffffff;
 }}
+.craft-mini-btn.active {{
+    border-color: #8c682b;
+    color: #e6cc80;
+}}
 .craft-bench-orb {{
     font-family: {font};
     font-variant-caps: small-caps;
     border-radius: 1px;
+}}
+.craft-bench-orb.orb-premium {{
+    border-left: 2px solid rgba(200, 168, 107, 0.72);
 }}
 .drawer-card, .reforge-ev-strip, .breakage-strip, .ange-strip, .doctor-finding {{
     background-color: rgba(255, 255, 255, 0.022);
@@ -452,6 +467,8 @@ pub(crate) struct Palette {
     pub accent: &'static str,
     pub accent_dim: &'static str,
     pub accent_bg: &'static str,
+    pub accent_hover_bg: &'static str,
+    pub border_accent: &'static str,
     pub text: &'static str,
     pub soft: &'static str,
     pub muted: &'static str,
@@ -476,6 +493,8 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
             accent: "#c8a86b",
             accent_dim: "#a38d6d",
             accent_bg: "rgba(200, 168, 107, 0.08)",
+            accent_hover_bg: "rgba(200, 168, 107, 0.18)",
+            border_accent: "rgba(200, 168, 107, 0.58)",
             text: "#e6dfd0",
             soft: "#c8bfae",
             muted: "#7f7f7f",
@@ -491,6 +510,8 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
             accent: "#38bdf8",
             accent_dim: "#6f9fbf",
             accent_bg: "rgba(56, 189, 248, 0.08)",
+            accent_hover_bg: "rgba(56, 189, 248, 0.18)",
+            border_accent: "rgba(56, 189, 248, 0.55)",
             text: "#f1f5f9",
             soft: "#c6d0dc",
             muted: "#7f8b9c",
@@ -507,6 +528,8 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
             accent: "#bfc6e0",
             accent_dim: "#8d95ad",
             accent_bg: "rgba(191, 198, 224, 0.08)",
+            accent_hover_bg: "rgba(191, 198, 224, 0.18)",
+            border_accent: "rgba(191, 198, 224, 0.52)",
             text: "#e8ecf7",
             soft: "#c3c9db",
             muted: "#868ea6",
@@ -527,6 +550,8 @@ pub(crate) fn build_css(cfg: &UiConfig) -> String {
         accent,
         accent_dim,
         accent_bg,
+        accent_hover_bg,
+        border_accent,
         text,
         soft,
         muted,
@@ -536,7 +561,7 @@ pub(crate) fn build_css(cfg: &UiConfig) -> String {
         radius,
     } = &pal;
 
-    let mut css = String::with_capacity(if is_poe2_theme(cfg) { 60 * 1024 } else { 50 * 1024 });
+    let mut css = String::with_capacity(if is_poe2_theme(cfg) { 84 * 1024 } else { 64 * 1024 });
     let _ = write!(
         css,
         r#"
@@ -570,9 +595,9 @@ window {{
 .verdict-band.d-unusable {{ background-image: linear-gradient(to right, rgba(255, 90, 78, 0.26), rgba(255, 90, 78, 0.0)); }}
 
 .verdict {{
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 800;
-    letter-spacing: 1px;
+    letter-spacing: 0.7px;
     color: {text};
 }}
 .verdict.d-massive {{ color: #f5d77f; }}
@@ -602,8 +627,8 @@ window {{
     font-size: 10.5px;
     font-weight: 700;
     min-height: 20px;
-    min-width: 20px;
-    padding: 0 6px;
+    min-width: 19px;
+    padding: 0 4px;
 }}
 .hdr-btn:hover {{
     color: {text};
@@ -637,8 +662,8 @@ window {{
     font-size: 11px;
     font-weight: 800;
     min-height: 18px;
-    min-width: 18px;
-    padding: 0 4px;
+    min-width: 16px;
+    padding: 0 3px;
 }}
 .hist-btn:hover {{
     color: {text};
@@ -757,9 +782,9 @@ window {{
     border: none;
     border-bottom: 2px solid transparent;
     border-radius: 0;
-    padding: 2px 6px;
+    padding: 2px 4px;
     min-height: 22px;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 700;
     color: {muted};
 }}
@@ -778,9 +803,9 @@ window {{
     border: 1px solid {hair};
     border-radius: 2px;
     color: {text};
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 800;
-    padding: 1px 10px;
+    padding: 1px 7px;
     min-height: 22px;
 }}
 .nav-row .equip-btn {{
@@ -1512,7 +1537,7 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     font-size: 9.5px;
     font-weight: 700;
     font-feature-settings: "tnum";
-    color: {muted};
+    color: {accent_dim};
 }}
 .price-meta-demand {{
     padding: 3px 6px;
@@ -1679,9 +1704,7 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
 
 /* ── Craft Tab: De-Boxed Craft Inspector & Craft M3 Bench ── */
 .craft-status-bar {{
-    padding: 1px 0 3px 0;
-    margin-bottom: 1px;
-    border-bottom: 1px solid {hair_soft};
+    padding: 0 0 2px 0;
 }}
 .craft-status-txt {{
     font-size: 10.5px;
@@ -1708,13 +1731,13 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     color: {text};
 }}
 .craft-plan-tracker:hover {{
-    background-color: rgba(200, 168, 107, 0.16);
+    background-color: {accent_hover_bg};
 }}
 .craft-diag-strip {{
     border-top: 1px solid {hair_soft};
     border-bottom: 1px solid {hair_soft};
     padding: 3px 0;
-    margin-top: 2px;
+    margin-top: 0;
 }}
 .craft-diag-cell {{
     padding: 0 6px;
@@ -1725,6 +1748,7 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
 .craft-diag-cell.sep {{
     border-left: 1px solid {hair_soft};
     padding-left: 8px;
+    min-width: 118px;
 }}
 .craft-diag-hdr {{
     font-size: 8.5px;
@@ -1772,17 +1796,17 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: rgba(232, 115, 106, 0.09);
 }}
 .craft-strip.gold {{
-    border-left-color: #c8a86b;
-    background-color: rgba(200, 168, 107, 0.06);
+    border-left-color: {accent};
+    background-color: {accent_bg};
 }}
 .craft-expand-btn {{
     background: none;
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(200, 168, 107, 0.48);
-    background-color: rgba(200, 168, 107, 0.09);
+    border: 1px solid {border_accent};
+    background-color: {accent_bg};
     border-radius: 2px;
-    color: #e6cc80;
+    color: {accent};
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.4px;
@@ -1790,9 +1814,9 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     padding: 0 7px;
 }}
 .craft-expand-btn:hover {{
-    border-color: #e6cc80;
-    background-color: rgba(200, 168, 107, 0.19);
-    color: #fff3cf;
+    border-color: {accent};
+    background-color: {accent_hover_bg};
+    color: {text};
 }}
 .craft-expand-btn:disabled {{
     opacity: 0.45;
@@ -1837,15 +1861,18 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: {accent_bg};
 }}
 .craft-filter-pill.active {{
-    border-color: rgba(200, 168, 107, 0.72);
-    background-color: rgba(200, 168, 107, 0.14);
-    color: #e6cc80;
+    border-color: {border_accent};
+    background-color: {accent_bg};
+    color: {accent};
     font-weight: 700;
 }}
 .craft-filter-pill.active:hover {{
-    border-color: #e6cc80;
-    background-color: rgba(200, 168, 107, 0.22);
-    color: #fff3cf;
+    border-color: {accent};
+    background-color: {accent_hover_bg};
+    color: {text};
+}}
+.craft-filter-pill.empty {{
+    opacity: 0.45;
 }}
 .craft-lock-pill {{
     font-size: 9.5px;
@@ -1942,7 +1969,8 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     font-size: 9.5px;
     font-weight: 700;
     font-feature-settings: "tnum";
-    min-width: 46px;
+    min-width: 52px;
+    margin-left: 6px;
     color: {muted};
 }}
 .craft-risk-flag.keep {{
@@ -2069,9 +2097,9 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: {accent_bg};
 }}
 .craft-omen-toggle.active {{
-    border-color: rgba(200, 168, 107, 0.72);
-    background-color: rgba(200, 168, 107, 0.14);
-    color: #e6cc80;
+    border-color: {border_accent};
+    background-color: {accent_bg};
+    color: {accent};
     font-weight: 700;
 }}
 .craft-bench-orb {{
@@ -2096,6 +2124,31 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
 .craft-bench-orb:disabled {{
     opacity: 0.36;
 }}
+.craft-orb-name {{
+    font-size: 9.5px;
+    font-weight: 700;
+    color: {text};
+}}
+.craft-orb-price {{
+    font-family: sans-serif;
+    font-variant-caps: normal;
+    font-size: 9px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+    color: {muted};
+}}
+.craft-bench-orb.orb-danger {{
+    border-left: 2px solid rgba(232, 115, 106, 0.55);
+}}
+.craft-bench-orb.orb-premium {{
+    border-left: 2px solid {accent};
+}}
+.craft-bench-orb.orb-abyssal {{
+    border-left: 2px solid rgba(138, 150, 232, 0.62);
+}}
+.craft-bench-orb.orb-ineligible {{
+    opacity: 0.45;
+}}
 .craft-target-chip {{
     background: none;
     background-image: none;
@@ -2114,9 +2167,9 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     color: {text};
 }}
 .craft-target-chip.active {{
-    border-color: rgba(200, 168, 107, 0.72);
-    background-color: rgba(200, 168, 107, 0.13);
-    color: #e6cc80;
+    border-color: {border_accent};
+    background-color: {accent_bg};
+    color: {accent};
     font-weight: 700;
 }}
 .craft-mini-btn {{
@@ -2138,8 +2191,8 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     color: {text};
 }}
 .craft-mini-btn.active {{
-    border-color: rgba(200, 168, 107, 0.70);
-    color: #e6cc80;
+    border-color: {border_accent};
+    color: {accent};
 }}
 .craft-mini-btn:disabled {{
     opacity: 0.45;
@@ -2309,6 +2362,13 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     border-left-color: {accent};
     background-color: {accent_bg};
 }}
+.roi-rank {{
+    font-size: 9.5px;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+    min-width: 20px;
+    color: {accent};
+}}
 .trade-shop-btn {{
     background: none;
     background-image: none;
@@ -2350,15 +2410,15 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: {accent_bg};
 }}
 .wallet-pill.active {{
-    border-color: rgba(200, 168, 107, 0.72);
-    background-color: rgba(200, 168, 107, 0.14);
-    color: #e6cc80;
+    border-color: {border_accent};
+    background-color: {accent_bg};
+    color: {accent};
     font-weight: 700;
 }}
 .wallet-pill.active:hover {{
-    border-color: #e6cc80;
-    background-color: rgba(200, 168, 107, 0.22);
-    color: #fff3cf;
+    border-color: {accent};
+    background-color: {accent_hover_bg};
+    color: {text};
 }}
 .wallet-owned-tag {{
     font-size: 8.5px;
@@ -2370,6 +2430,11 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     border: 1px solid rgba(140, 207, 126, 0.48);
     background-color: rgba(140, 207, 126, 0.11);
     color: #8ccf7e;
+}}
+.wallet-owned-tag.zero {{
+    color: {muted};
+    border-color: {hair_soft};
+    background-color: rgba(255, 255, 255, 0.02);
 }}
 
 .queue-row {{
@@ -2520,10 +2585,10 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background: none;
     background-image: none;
     box-shadow: none;
-    border: 1px solid rgba(200, 168, 107, 0.48);
-    background-color: rgba(200, 168, 107, 0.09);
+    border: 1px solid {border_accent};
+    background-color: {accent_bg};
     border-radius: 2px;
-    color: #e6cc80;
+    color: {accent};
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.4px;
@@ -2531,13 +2596,17 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     padding: 0 7px;
 }}
 .drawer-collapse-btn:hover {{
-    border-color: #e6cc80;
-    background-color: rgba(200, 168, 107, 0.19);
-    color: #fff3cf;
+    border-color: {accent};
+    background-color: {accent_hover_bg};
+    color: {text};
 }}
 .drawer-cols {{
     margin-top: 3px;
-    padding: 1px 0;
+    padding: 1px 4px 1px 0;
+}}
+.drawer-col-right {{
+    border-left: 1px solid {hair_soft};
+    padding-left: 10px;
 }}
 .drawer-card {{
     padding: 4px 7px;
@@ -2548,8 +2617,8 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: rgba(255, 255, 255, 0.022);
 }}
 .drawer-card.gold {{
-    border-left-color: #c8a86b;
-    background-color: rgba(200, 168, 107, 0.07);
+    border-left-color: {accent};
+    background-color: {accent_bg};
 }}
 .drawer-card.good {{
     border-left-color: #7ad36b;
@@ -2564,8 +2633,8 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     background-color: rgba(232, 115, 106, 0.10);
 }}
 .drawer-card.scanner {{
-    border-left-color: #c8a86b;
-    background-color: rgba(200, 168, 107, 0.06);
+    border-left-color: {accent};
+    background-color: {accent_bg};
 }}
 .drawer-kpi-strip {{
     padding: 3px 0 4px 0;
@@ -2641,9 +2710,9 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     box-shadow: none;
     border: 1px solid {hair_soft};
     border-radius: 2px;
-    padding: 1px 6px;
-    min-height: 19px;
-    font-size: 9.5px;
+    padding: 1px 5px;
+    min-height: 17px;
+    font-size: 9px;
     font-weight: 600;
     color: {muted};
 }}
@@ -2677,7 +2746,7 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
 .maps-chip.dropped {{
     border-style: dashed;
     border-color: rgba(240, 180, 60, 0.58);
-    opacity: 0.72;
+    opacity: 0.82;
 }}
 .maps-char-count {{
     font-size: 9.5px;
@@ -2751,6 +2820,7 @@ progressbar.maps-budget-bar.over trough > progress {{
 }}
 .maps-copy-btn:hover {{
     border-color: {accent};
+    background-color: {accent_hover_bg};
     color: #ffffff;
 }}
 .maps-copy-btn.copied {{
@@ -2841,9 +2911,38 @@ scrollbar slider {{
     css
 }
 
-/// Builds the full theme stylesheet scaled proportionally by `effective_scale` (1.0 = baseline 1080p).
+/// Returns true when the GTK4 software Cairo renderer is explicitly selected,
+/// in which case CSS hover `transition:` rules should be omitted to avoid 60 FPS CPU repaints.
+pub(crate) fn is_software_cairo_renderer() -> bool {
+    std::env::var("GSK_RENDERER")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cairo"))
+}
+
+/// Strips `transition: ...;` CSS declarations without altering selector blocks or braces.
+pub(crate) fn strip_css_transitions(css: &str) -> String {
+    if !css.contains("transition:") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len());
+    for line in css.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("transition:") && trimmed.ends_with(';') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Builds the full theme stylesheet scaled proportionally by `effective_scale` (1.0 = baseline 1080p),
+/// omitting CSS hover transitions when running under the software Cairo renderer.
 pub(crate) fn build_css_scaled(cfg: &UiConfig, scale: f64) -> String {
-    let base = build_css(cfg);
+    let mut base = build_css(cfg);
+    if is_software_cairo_renderer() {
+        base = strip_css_transitions(&base);
+    }
     if !scale.is_finite() || (scale - 1.0).abs() < 0.005 {
         return base;
     }
@@ -3360,5 +3459,68 @@ mod tests {
             rail_pos > shared_pos,
             "poe2 .reforge-ev-strip green left rail must come after shared brown border-color rule"
         );
+    }
+
+    #[test]
+    fn wcag_copied_contrast_zero_gold_leaks_in_slate_themes_and_cairo_transition_strip() {
+        let poe2 = build_css(&cfg("poe2"));
+        assert!(
+            poe2.contains(".maps-copy-btn.copied {\n    background-color: #227a34;"),
+            "poe2 .maps-copy-btn.copied must use #227a34 (>= 4.5:1 WCAG AA contrast with white)"
+        );
+
+        for cls in [
+            ".roi-rank {",
+            ".drawer-col-right {",
+            ".craft-orb-name {",
+            ".craft-orb-price {",
+            ".craft-bench-orb.orb-danger {",
+            ".craft-bench-orb.orb-premium {",
+            ".craft-bench-orb.orb-abyssal {",
+            ".craft-bench-orb.orb-ineligible {",
+            ".craft-filter-pill.empty {",
+            ".wallet-owned-tag.zero {",
+        ] {
+            for theme in ["poe2", "obsidian", "noctalia"] {
+                let css = build_css(&cfg(theme));
+                assert!(css.contains(cls), "{theme}: missing new class {cls}");
+            }
+        }
+
+        // Verify Wave 3 drawer & craft active/collapse/card controls never leak PoE 2 gold
+        // (`#c8a86b`, `#e6cc80`, `200, 168, 107`) in `obsidian` or `noctalia`.
+        let tokenized_selectors = [
+            ".drawer-collapse-btn {",
+            ".drawer-collapse-btn:hover {",
+            ".craft-expand-btn {",
+            ".craft-expand-btn:hover {",
+            ".drawer-card.gold {",
+            ".drawer-card.scanner {",
+            ".craft-plan-tracker:hover {",
+            ".craft-filter-pill.active {",
+            ".craft-omen-toggle.active {",
+            ".craft-target-chip.active {",
+            ".craft-mini-btn.active {",
+            ".wallet-pill.active {",
+        ];
+        for theme in ["obsidian", "noctalia"] {
+            let css = build_css(&cfg(theme));
+            for sel in tokenized_selectors {
+                let start = css.find(sel).unwrap_or_else(|| panic!("{theme}: missing {sel}"));
+                let end = css[start..].find('}').unwrap() + start;
+                let block = &css[start..end];
+                assert!(
+                    !block.contains("#c8a86b")
+                        && !block.contains("#e6cc80")
+                        && !block.contains("200, 168, 107"),
+                    "{theme}: {sel} leaked hardcoded PoE 2 gold: {block}"
+                );
+            }
+        }
+
+        // Verify software Cairo transition stripper removes `transition:` lines while keeping braces balanced.
+        let stripped = strip_css_transitions(&poe2);
+        assert!(!stripped.contains("transition:"));
+        assert_eq!(stripped.matches('{').count(), stripped.matches('}').count());
     }
 }

@@ -825,18 +825,18 @@ fn base_affix_caps_inner(
     };
 
     if is_magic {
-        let magic_p = (1 + base_dp).clamp(0, 2);
-        let magic_s = (1 + base_ds).clamp(0, 2);
+        let magic_p = 1i32.saturating_add(base_dp).clamp(0, 2);
+        let magic_s = 1i32.saturating_add(base_ds).clamp(0, 2);
         (
-            (magic_p + extra_dp).clamp(0, 6) as usize,
-            (magic_s + extra_ds).clamp(0, 6) as usize,
+            magic_p.saturating_add(extra_dp).clamp(0, 6) as usize,
+            magic_s.saturating_add(extra_ds).clamp(0, 6) as usize,
         )
     } else {
-        let rare_p = (default_p + base_dp).clamp(0, 6);
-        let rare_s = (default_s + base_ds).clamp(0, 6);
+        let rare_p = default_p.saturating_add(base_dp).clamp(0, 6);
+        let rare_s = default_s.saturating_add(base_ds).clamp(0, 6);
         (
-            (rare_p + extra_dp).clamp(0, 6) as usize,
-            (rare_s + extra_ds).clamp(0, 6) as usize,
+            rare_p.saturating_add(extra_dp).clamp(0, 6) as usize,
+            rare_s.saturating_add(extra_ds).clamp(0, 6) as usize,
         )
     }
 }
@@ -2413,5 +2413,40 @@ Absent Amulet
             count_open_affixes("Rare", "Jewel", &jewel_ranked, ""),
             (Some(1), Some(0))
         );
+    }
+
+    #[test]
+    fn affix_caps_saturate_on_extreme_i32_delta_without_overflow_panic() {
+        let rare_extreme = "\
+Item Class: Rings
+Rarity: Rare
+Test Band
+Ruby Ring
+--------
++2147483647 Prefix Modifier allowed
++2147483647 Suffix Modifier allowed (rune)";
+        assert_eq!(max_affix_caps_from_raw(rare_extreme, "Ruby Ring"), (6, 6));
+
+        let magic_extreme = "\
+Item Class: Rings
+Rarity: Magic
+Test Ring
+Ruby Ring
+--------
++2147483647 Prefix Modifier allowed
++2147483647 Suffix Modifier allowed (rune)";
+        assert_eq!(max_affix_caps_from_raw(magic_extreme, "Ruby Ring"), (2, 6));
+
+        let neg_extreme = "\
+Item Class: Rings
+Rarity: Rare
+Test Band
+Ruby Ring
+--------
+-2147483647 Prefix Modifier allowed
+-2147483647 Prefix Modifier allowed
+-2147483647 Suffix Modifier allowed (enchant)
+-2147483647 Suffix Modifier allowed (enchant)";
+        assert_eq!(max_affix_caps_from_raw(neg_extreme, "Ruby Ring"), (0, 0));
     }
 }

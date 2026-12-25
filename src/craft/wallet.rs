@@ -15,14 +15,15 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::price::economy::{parse_stack_size, sanitize_league_filename};
 
+const MAX_WALLET_FILE_BYTES: u64 = 16 * 1024 * 1024;
 static WALLET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Budget constraint mode for craft recommendations.
@@ -320,37 +321,50 @@ impl WalletState {
         Ok(path)
     }
 
-    /// Loads a wallet from `path`, returning `None` if missing or invalid JSON.
-    /// Distinguishes `NotFound` from JSON parse errors: corrupt JSON files are logged and
-    /// moved to `<path>.corrupt.<epoch>.bak` so subsequent saves never silently destroy them.
+    /// Loads a wallet from `path`, returning `None` if missing, oversized, invalid UTF-8,
+    /// or invalid JSON. Distinguishes `NotFound` from corruption: corrupt/oversized/non-UTF-8
+    /// files are logged and moved to `<path>.corrupt.<epoch>.bak` so subsequent saves never
+    /// silently destroy them.
     pub fn load_from_path(path: &Path) -> Option<Self> {
-        let raw = match fs::read_to_string(path) {
-            Ok(s) => s,
+        let file = match File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => {
                 eprintln!("Warning: failed reading wallet {}: {e}", path.display());
                 return None;
             }
         };
+        let meta_len = file.metadata().ok().map(|m| m.len());
+        if meta_len.is_some_and(|len| len > MAX_WALLET_FILE_BYTES) {
+            backup_corrupt_wallet_file(path, "file exceeds 16 MiB size cap");
+            return None;
+        }
+        let cap = meta_len
+            .map(|len| (len as usize).min(MAX_WALLET_FILE_BYTES as usize).saturating_add(1))
+            .unwrap_or(0);
+        let mut raw_bytes = Vec::with_capacity(cap);
+        if let Err(e) = file
+            .take(MAX_WALLET_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
+        {
+            eprintln!("Warning: failed reading wallet {}: {e}", path.display());
+            return None;
+        }
+        if (raw_bytes.len() as u64) > MAX_WALLET_FILE_BYTES {
+            backup_corrupt_wallet_file(path, "file exceeds 16 MiB size cap");
+            return None;
+        }
+        let raw = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                backup_corrupt_wallet_file(path, &format!("invalid UTF-8: {e}"));
+                return None;
+            }
+        };
         let mut parsed: Self = match serde_json::from_str(&raw) {
             Ok(w) => w,
             Err(e) => {
-                let epoch = now_epoch_secs();
-                let mut bak_os = path.as_os_str().to_os_string();
-                bak_os.push(format!(".corrupt.{epoch}.bak"));
-                let bak_path = PathBuf::from(bak_os);
-                eprintln!(
-                    "Warning: corrupt wallet JSON at {} ({e}); backing up to {}",
-                    path.display(),
-                    bak_path.display()
-                );
-                if let Err(rename_err) = fs::rename(path, &bak_path) {
-                    eprintln!(
-                        "Warning: failed backing up corrupt wallet {} -> {}: {rename_err}",
-                        path.display(),
-                        bak_path.display()
-                    );
-                }
+                backup_corrupt_wallet_file(path, &format!("invalid JSON: {e}"));
                 return None;
             }
         };
@@ -511,6 +525,25 @@ fn parse_wallet_clipboard_item(raw_text: &str) -> Option<(String, u32)> {
         .unwrap_or(1);
 
     Some((display_name.to_string(), qty.max(1)))
+}
+
+fn backup_corrupt_wallet_file(path: &Path, reason: &str) {
+    let epoch = now_epoch_secs();
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(format!(".corrupt.{epoch}.bak"));
+    let bak_path = PathBuf::from(bak_os);
+    eprintln!(
+        "Warning: corrupt wallet at {} ({reason}); backing up to {}",
+        path.display(),
+        bak_path.display()
+    );
+    if let Err(rename_err) = fs::rename(path, &bak_path) {
+        eprintln!(
+            "Warning: failed backing up corrupt wallet {} -> {}: {rename_err}",
+            path.display(),
+            bak_path.display()
+        );
+    }
 }
 
 fn now_epoch_secs() -> u64 {
@@ -846,6 +879,25 @@ Item Level: 82
             })
             .count();
         assert_eq!(bak_count, 1, "expected exactly one .corrupt.<epoch>.bak backup");
+
+        // 5. Invalid non-UTF-8 bytes are ALSO backed up to `.corrupt.<epoch>.bak`
+        let utf8_path = dir.join("wallet_utf8.json");
+        fs::write(&utf8_path, [0xffu8, 0xfe, 0xfd, b'{']).unwrap();
+        assert!(WalletState::load_from_path(&utf8_path).is_none());
+        assert!(
+            !utf8_path.exists(),
+            "non-UTF-8 corrupt wallet file must be moved aside to .corrupt.<epoch>.bak"
+        );
+        let utf8_baks = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("wallet_utf8.json.corrupt.") && n.ends_with(".bak"))
+            })
+            .count();
+        assert_eq!(utf8_baks, 1, "expected .corrupt.<epoch>.bak for invalid UTF-8 wallet");
 
         let _ = fs::remove_dir_all(&dir);
     }

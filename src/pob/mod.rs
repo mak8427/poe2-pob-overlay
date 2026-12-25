@@ -23,31 +23,82 @@ use crate::guide::{
 use crate::sync::{FetchedCharacter, SyncRequest};
 use crate::types::*;
 use anyhow::{Context, Result, anyhow};
-use bridge::{STAT_FIELDS, f64_map, scan_newest_build_xml, spawn_state_writer};
+use bridge::{
+    STAT_FIELDS, StdinWriteReq, bridge_lua_env, f64_map, resolve_abs_path, scan_newest_build_xml,
+    spawn_state_writer,
+};
+#[cfg(test)]
+use bridge::spawn_stdin_writer;
 use item_parse::{
     is_two_hand_type, is_unidentified_item, normalize_item_potential_with_runes,
     parse_clipboard_item_extras, parse_lightweight_item_meta,
 };
 use scoring::{RotationContext, evaluate_slot_with_rotation};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waystone::{build_waystone_comparison, evaluate_waystone};
 
-const COMPARE_CACHE_CAP: usize = 512;
+const COMPARE_CACHE_CAP: usize = 128;
 const MOD_REMOVAL_CACHE_CAP: usize = 32;
 const BATCH_CHUNK_SIZE: usize = 16;
+const CRAFT_POOL_ONESHOT_TIMEOUT_SECS: u64 = 30;
+
+const CACHED_NEW_STATS_KEYS: &[&str] = &[
+    "ManaOnHitRate",
+    "ManaPerSecondCost",
+    "IgnoreAttributeRequirements",
+    "EnergyShieldProtectsMana",
+    "ChaosInoculation",
+    "ChaosMaximumHitTaken",
+    "Cooldown",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigFileStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+fn config_file_stamp(path: &Path) -> Option<ConfigFileStamp> {
+    let md = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(ConfigFileStamp {
+            mtime: md.modified().ok(),
+            len: md.len(),
+            ino: md.ino(),
+            dev: md.dev(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(ConfigFileStamp {
+            mtime: md.modified().ok(),
+            len: md.len(),
+        })
+    }
+}
 
 type ModRemovalCacheKey = (String, String, Vec<(usize, String)>);
 type ModRemovalCache = HashMap<ModRemovalCacheKey, (u64, Vec<ModRemovalDelta>)>;
 
 pub struct PobEngine {
     pub config: AppConfig,
-    config_mtime: Option<SystemTime>,
+    config_stamp: Option<ConfigFileStamp>,
     pub(crate) pob_dir: PathBuf,
     builds_dir: PathBuf,
     watched_build_dirs: Vec<(PathBuf, Option<SystemTime>)>,
@@ -58,11 +109,11 @@ pub struct PobEngine {
     pub(crate) zlib_path: String,
     state_writer: mpsc::Sender<Arc<ComparisonResult>>,
     pub(crate) child: Option<Child>,
-    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) stdin_tx: Option<mpsc::Sender<StdinWriteReq>>,
     pub(crate) stdout_rx: Option<mpsc::Receiver<std::io::Result<String>>>,
     pub(crate) stderr_ring: Arc<Mutex<VecDeque<String>>>,
     pub(crate) rpc_write_buf: Vec<u8>,
-    pub(crate) in_rpc_recovery: bool,
+    pub(crate) in_rpc_recovery: Arc<AtomicBool>,
     pub(crate) next_id: u64,
     pub(crate) loaded_path: Option<PathBuf>,
     pub(crate) loaded_mtime: Option<SystemTime>,
@@ -77,6 +128,7 @@ pub struct PobEngine {
     encounter_bench: EncounterBench,
     slot_leverage: HashMap<String, SlotLeverage>,
     stat_sensitivities: Vec<archetypes::StatSensitivity>,
+    cached_auto_target_guide: Option<ParsedGuide>,
     // Live rotation role metadata & explicit user rotation overrides (skill_lower -> include)
     cached_skill_types: HashMap<String, Vec<String>>,
     rotation_overrides: HashMap<String, bool>,
@@ -85,6 +137,7 @@ pub struct PobEngine {
     cached_archetype_report: Option<archetypes::BuildArchetypeReport>,
     allocated_notable_names: HashSet<String>,
     main_gem_info: Option<(String, i64, i64)>,
+    shared_economy: Option<(String, Arc<crate::price::economy::EconomySnapshot>)>,
     cached_breakage_economy:
         Option<(String, Instant, Arc<crate::price::economy::EconomySnapshot>)>,
     // Guide state
@@ -95,9 +148,10 @@ pub struct PobEngine {
     guide_gem_meta: HashMap<String, ResolvedGemMeta>,
     stage_override: Option<usize>,
     cached_guide_progress: Option<GuideProgress>,
-    // O(1) zero-alloc comparison LRU cache (item_text -> (monotonic tick, Arc<ComparisonResult>))
+    // O(1) comparison LRU cache (item_text -> (monotonic tick, stripped Arc<ComparisonResult>))
     pub(crate) cache_stamp: Option<(PathBuf, SystemTime, Option<usize>)>,
     pub(crate) compare_cache: HashMap<String, (u64, Arc<ComparisonResult>)>,
+    pub(crate) last_active_comparison: Option<(String, ComparisonResult)>,
     cache_tick: u64,
     // Bounded Leave-One-Mod-Out removal LRU cache ((slot, item_text, mods_key) -> (tick, Vec<ModRemovalDelta>))
     mod_removal_stamp: Option<(PathBuf, SystemTime)>,
@@ -115,7 +169,8 @@ pub struct PobEngine {
 
 impl PobEngine {
     pub fn new() -> Result<Self> {
-        let (config, config_mtime) = AppConfig::load_or_create();
+        let (config, _config_mtime) = AppConfig::load_or_create();
+        let config_stamp = config_file_stamp(&config_path());
         let pob_dir = config.resolve_pob_dir();
         let builds_dir = config.resolve_builds_dir();
         let settings_xml = config.resolve_settings_xml();
@@ -128,7 +183,7 @@ impl PobEngine {
 
         let mut eng = Self {
             config,
-            config_mtime,
+            config_stamp,
             pob_dir,
             builds_dir,
             watched_build_dirs: Vec::new(),
@@ -139,11 +194,11 @@ impl PobEngine {
             zlib_path,
             state_writer,
             child: None,
-            stdin: None,
+            stdin_tx: None,
             stdout_rx: None,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
             rpc_write_buf: Vec::with_capacity(2048),
-            in_rpc_recovery: false,
+            in_rpc_recovery: Arc::new(AtomicBool::new(false)),
             next_id: 1,
             loaded_path: None,
             loaded_mtime: None,
@@ -158,12 +213,14 @@ impl PobEngine {
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
             stat_sensitivities: Vec::new(),
+            cached_auto_target_guide: None,
             cached_skill_types: HashMap::new(),
             rotation_overrides: HashMap::new(),
             archetype_input: archetypes::BuildDetectionInput::default(),
             cached_archetype_report: None,
             allocated_notable_names: HashSet::new(),
             main_gem_info: None,
+            shared_economy: None,
             cached_breakage_economy: None,
             loaded_guide_src: None,
             parsed_guide: None,
@@ -174,6 +231,7 @@ impl PobEngine {
             cached_guide_progress: None,
             cache_stamp: None,
             compare_cache: HashMap::with_capacity(COMPARE_CACHE_CAP),
+            last_active_comparison: None,
             cache_tick: 0,
             mod_removal_stamp: None,
             mod_removal_cache: HashMap::with_capacity(MOD_REMOVAL_CACHE_CAP),
@@ -192,7 +250,7 @@ impl PobEngine {
         Ok(eng)
     }
 
-    fn apply_reloaded_config(&mut self, cfg: AppConfig, new_mt: Option<SystemTime>) {
+    fn apply_reloaded_config(&mut self, cfg: AppConfig, new_stamp: Option<ConfigFileStamp>) {
         let prev_prof = self.active_profile();
         let prev_guide_src = prev_prof
             .guide_source
@@ -202,7 +260,7 @@ impl PobEngine {
             .map(str::to_string);
         let prev_guide_stage = prev_prof.guide_stage;
         self.config = cfg;
-        self.config_mtime = new_mt;
+        self.config_stamp = new_stamp;
         let new_prof = self.active_profile();
         let new_guide_src = new_prof
             .guide_source
@@ -236,7 +294,7 @@ impl PobEngine {
             self.zlib_path = new_zlib_path;
             self.kill_bridge();
         }
-        self.compare_cache.clear();
+        self.clear_compare_cache();
         self.clear_mod_removal_cache();
         self.sync_local_or_cached_guide();
         self.rebuild_guide_progress_cache();
@@ -248,19 +306,20 @@ impl PobEngine {
             return false;
         }
         let p = config_path();
-        let mt = fs::metadata(&p).and_then(|m| m.modified()).ok();
-        if mt != self.config_mtime {
+        let stamp = config_file_stamp(&p);
+        if stamp != self.config_stamp {
             match AppConfig::try_load() {
-                Ok((cfg, new_mt)) => {
-                    self.apply_reloaded_config(cfg, new_mt);
+                Ok((cfg, _)) => {
+                    let post_stamp = config_file_stamp(&p).or(stamp);
+                    self.apply_reloaded_config(cfg, post_stamp);
                     return true;
                 }
                 Err(e) => {
-                    // Never overwrite user's config.toml on syntax error or partial save!
+                    // Never overwrite user's config.toml or advance config_stamp on partial/invalid
+                    // writes so the completed write in the same mtime tick is still reloaded!
                     eprintln!(
                         "Warning: ignoring invalid config.toml reload ({e}); keeping previous config"
                     );
-                    self.config_mtime = mt;
                 }
             }
         }
@@ -304,6 +363,11 @@ impl PobEngine {
         self.last_sync_status = format!("Sync failed: {err}");
     }
 
+    pub(crate) fn clear_compare_cache(&mut self) {
+        self.compare_cache.clear();
+        self.last_active_comparison = None;
+    }
+
     fn cache_stamp_matches(&self, xml_path: &Path, mtime: SystemTime) -> bool {
         matches!(
             &self.cache_stamp,
@@ -329,6 +393,18 @@ impl PobEngine {
         None
     }
 
+    fn hydrate_cached_comparison(&self, cached: &mut ComparisonResult) {
+        if cached.base_stats.is_empty() && !self.last_base_stats.is_empty() {
+            cached.base_stats = self.last_base_stats.clone();
+        }
+        if cached.guide_progress.is_none() && self.cached_guide_progress.is_some() {
+            cached.guide_progress = self.current_guide_progress();
+        }
+        if cached.archetype_report.is_none() && self.cached_archetype_report.is_some() {
+            cached.archetype_report = self.current_archetype_report();
+        }
+    }
+
     fn cache_insert(
         &mut self,
         xml_path: &Path,
@@ -338,6 +414,7 @@ impl PobEngine {
     ) {
         if !self.cache_stamp_matches(xml_path, mtime) {
             self.compare_cache.clear();
+            self.last_active_comparison = None;
             self.cache_stamp = Some((xml_path.to_path_buf(), mtime, self.stage_override));
         }
         if self.compare_cache.len() >= COMPARE_CACHE_CAP
@@ -350,8 +427,10 @@ impl PobEngine {
         {
             self.compare_cache.remove(&oldest_key);
         }
+        let stripped = strip_comparison_for_cache(res.as_ref());
         self.cache_tick = self.cache_tick.wrapping_add(1);
-        self.compare_cache.insert(item_text, (self.cache_tick, res));
+        self.compare_cache
+            .insert(item_text, (self.cache_tick, stripped));
     }
 
     fn clear_mod_removal_cache(&mut self) {
@@ -413,10 +492,134 @@ impl PobEngine {
             .insert(key, (self.mod_removal_tick, deltas));
     }
 
-    /// Exports PoB 2's craft mod/essence/bloodmarked/liquid-emotion pool JSON via the LuaJIT
-    /// bridge, backed by an atomic disk cache at `~/.cache/poe2-pob-overlay/craft_pool_<hash>.json`
-    /// keyed on the mtimes and sizes of `ModItem.lua`, `Essence.lua`, `ModBloodmarked.lua`, and
-    /// `LiquidEmotions.lua` inside `self.pob_dir/Data/` for `< 10 ms` warm startup.
+    /// Exports PoB 2's craft mod/essence/bloodmarked/liquid-emotion pool as raw JSON bytes,
+    /// backed by an atomic versioned disk cache at `~/.cache/poe2-pob-overlay/craft_pool_<hash>.json`.
+    ///
+    /// On a cold cache miss, spawns an ephemeral one-shot `luajit pob_bridge.lua --export-craft-pool`
+    /// process (~18 MiB peak, exits immediately with 0 MiB retained in the long-lived daemon!),
+    /// falling back to the bridge RPC only if the one-shot process cannot run. Validates cached
+    /// files so corrupt/empty `{}` caches automatically regenerate, and returns raw UTF-8 JSON
+    /// bytes so callers can deserialize directly into `CraftPoolExport` without a `serde_json::Value`
+    /// DOM spike.
+    #[allow(dead_code)]
+    pub fn load_or_export_craft_pool_bytes(&mut self) -> Result<Vec<u8>> {
+        let cache_root = crate::config::cache_dir();
+        self.load_or_export_craft_pool_bytes_in(&cache_root)
+    }
+
+    fn run_oneshot_export_craft_pool(&self) -> Result<Vec<u8>> {
+        let (abs_pob_dir, lua_path, lua_cpath) = bridge_lua_env(&self.pob_dir);
+        let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
+        if !abs_bridge_lua.is_file() || !abs_pob_dir.is_dir() {
+            return Err(anyhow!("PoB 2 install or bridge lua missing for one-shot export"));
+        }
+
+        let mut child = Command::new(&self.luajit)
+            .arg(&abs_bridge_lua)
+            .arg("--export-craft-pool")
+            .current_dir(&abs_pob_dir)
+            .env("LUA_PATH", lua_path)
+            .env("LUA_CPATH", lua_cpath)
+            .env("POB_MCP_ZLIB_PATH", &self.zlib_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn one-shot luajit craft pool exporter")?;
+
+        let stdout_handle = child.stdout.take().map(|mut out| {
+            thread::spawn(move || {
+                let mut buf = Vec::with_capacity(512 * 1024);
+                let res = out.read_to_end(&mut buf);
+                (res, buf)
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut err| {
+            thread::spawn(move || {
+                let mut s = String::new();
+                let _ = err.read_to_string(&mut s);
+                s
+            })
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(CRAFT_POOL_ONESHOT_TIMEOUT_SECS);
+        let status = loop {
+            match child.try_wait()? {
+                Some(st) => break st,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(anyhow!(
+                        "one-shot --export-craft-pool timed out after {CRAFT_POOL_ONESHOT_TIMEOUT_SECS}s"
+                    ));
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let Some((read_res, mut bytes)) = stdout_handle.and_then(|h| h.join().ok()) else {
+            return Err(anyhow!("one-shot --export-craft-pool stdout missing"));
+        };
+        read_res?;
+
+        if !status.success() {
+            return Err(anyhow!(
+                "one-shot --export-craft-pool exited with {}: {}",
+                status,
+                stderr_text.trim()
+            ));
+        }
+
+        while bytes.last().is_some_and(|b| b.is_ascii_whitespace()) {
+            bytes.pop();
+        }
+        if !is_valid_craft_pool_bytes(&bytes) {
+            return Err(anyhow!(
+                "one-shot --export-craft-pool produced invalid or empty craft pool payload"
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn load_or_export_craft_pool_bytes_in(&mut self, cache_root: &Path) -> Result<Vec<u8>> {
+        let pob_hash = pob_craft_pool_hash(&self.pob_dir);
+        let cache_path = cache_root.join(format!("craft_pool_{pob_hash}.json"));
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if is_valid_craft_pool_bytes(&bytes) {
+                return Ok(bytes);
+            }
+            eprintln!(
+                "Warning: removing corrupt/empty craft pool cache at {:?} and regenerating",
+                cache_path
+            );
+            let _ = fs::remove_file(&cache_path);
+        }
+
+        let bytes = match self.run_oneshot_export_craft_pool() {
+            Ok(raw) => raw,
+            Err(oneshot_err) => {
+                let val = self.rpc("export_craft_pool", json!({})).with_context(|| {
+                    format!("craft pool export failed (one-shot: {oneshot_err})")
+                })?;
+                serde_json::to_vec(&val)?
+            }
+        };
+
+        if !is_valid_craft_pool_bytes(&bytes) {
+            return Err(anyhow!(
+                "export_craft_pool returned invalid or empty bases/mods payload"
+            ));
+        }
+        let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
+        Ok(bytes)
+    }
+
+    /// Exports PoB 2's craft mod/essence/bloodmarked/liquid-emotion pool JSON, backed by the
+    /// atomic disk cache and ephemeral one-shot exporter. Prefer [`Self::load_or_export_craft_pool_bytes`]
+    /// when deserializing straight into `CraftPoolExport` to avoid intermediate `Value` DOM memory.
     #[allow(dead_code)]
     pub fn export_craft_pool_json(&mut self) -> Result<Value> {
         let cache_root = crate::config::cache_dir();
@@ -424,23 +627,8 @@ impl PobEngine {
     }
 
     fn export_craft_pool_json_in(&mut self, cache_root: &Path) -> Result<Value> {
-        let pob_hash = pob_craft_pool_hash(&self.pob_dir);
-        let cache_path = cache_root.join(format!("craft_pool_{pob_hash}.json"));
-        if let Ok(bytes) = fs::read(&cache_path)
-            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-            && val.is_object()
-        {
-            return Ok(val);
-        }
-
-        let val = self.rpc("export_craft_pool", json!({}))?;
-        if val.is_object()
-            && val.get("ok").and_then(|v| v.as_bool()) != Some(false)
-            && let Ok(body) = serde_json::to_string(&val)
-        {
-            let _ = atomic_write_craft_cache(&cache_path, &body);
-        }
-        Ok(val)
+        let bytes = self.load_or_export_craft_pool_bytes_in(cache_root)?;
+        serde_json::from_slice::<Value>(&bytes).context("failed to parse craft pool JSON")
     }
 
     /// Evaluates exact Leave-One-Mod-Out PoB impact for removing up to 6 explicit modifiers
@@ -640,14 +828,14 @@ impl PobEngine {
             equipped_gem_names_lower: gem_names,
             equipped_gem_ids_lower: gem_ids,
         };
-        self.update_archetype_from_snapshot(&snap);
-        self.refresh_allocated_notable_names();
+        self.update_archetype_input_from_snapshot(&snap);
+        self.refresh_allocated_notable_names_from_snapshot(&snap);
         self.refresh_profile_metrics();
         self.rebuild_guide_progress_cache();
         Ok(())
     }
 
-    fn refresh_allocated_notable_names(&mut self) {
+    fn refresh_allocated_notable_names_from_snapshot(&mut self, snap: &Value) {
         self.allocated_notable_names.clear();
         for ks in &self.archetype_input.allocated_keystones {
             let low = ks.trim().to_ascii_lowercase();
@@ -665,6 +853,18 @@ impl PobEngine {
             if !low.is_empty() {
                 self.allocated_notable_names.insert(low);
             }
+        }
+        // Prefer inline `allocatedNotables` emitted directly by `get_build_snapshot` (zero extra RPC).
+        if let Some(arr) = snap.get("allocatedNotables").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(name) = item.as_str() {
+                    let low = name.trim().to_ascii_lowercase();
+                    if !low.is_empty() {
+                        self.allocated_notable_names.insert(low);
+                    }
+                }
+            }
+            return;
         }
         if self.snapshot.allocated_node_ids.is_empty() {
             return;
@@ -689,35 +889,61 @@ impl PobEngine {
         }
     }
 
+    /// Shares `PriceService`'s live `Arc<EconomySnapshot>` with `PobEngine` so breakage pricing
+    /// and Build Doctor never duplicate the economy snapshot or stall `Ctrl+C` on synchronous disk I/O.
+    pub fn set_shared_economy(
+        &mut self,
+        league: String,
+        snap: Arc<crate::price::economy::EconomySnapshot>,
+    ) {
+        self.shared_economy = Some((league, snap));
+    }
+
+    /// Returns the cached character league from the currently loaded PoB 2 build without a LuaJIT RPC.
+    pub fn cached_character_league(&self) -> &str {
+        self.character.last_league.trim()
+    }
+
     fn breakage_economy_snapshot(&mut self) -> Option<Arc<crate::price::economy::EconomySnapshot>> {
         #[cfg(test)]
         if self.skip_config_reload {
             return self
-                .cached_breakage_economy
+                .shared_economy
                 .as_ref()
-                .map(|(_, _, s)| Arc::clone(s));
+                .map(|(_, s)| Arc::clone(s))
+                .or_else(|| {
+                    self.cached_breakage_economy
+                        .as_ref()
+                        .map(|(_, _, s)| Arc::clone(s))
+                });
         }
-        let league = if !self.character.last_league.trim().is_empty() {
-            self.character.last_league.trim().to_string()
-        } else if let Some(cfg_l) = self
-            .config
-            .price
-            .league
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        {
-            cfg_l.to_string()
+        let explicit_league = if !self.character.last_league.trim().is_empty() {
+            Some(self.character.last_league.trim())
         } else {
-            crate::price::economy::load_cached_detected_league()
-                .unwrap_or_else(|| "Standard".to_string())
+            self.config
+                .price
+                .league
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         };
-        if let Some((ref cached_l, ts, ref snap)) = self.cached_breakage_economy
-            && cached_l.eq_ignore_ascii_case(&league)
-            && ts.elapsed() < std::time::Duration::from_secs(60)
+        if let Some((ref shared_l, ref snap)) = self.shared_economy
+            && explicit_league.is_none_or(|exp| shared_l.eq_ignore_ascii_case(exp))
         {
             return Some(Arc::clone(snap));
         }
+        // Check the 60s in-memory TTL BEFORE hitting disk via `load_cached_detected_league()`.
+        if let Some((ref cached_l, ts, ref snap)) = self.cached_breakage_economy
+            && ts.elapsed() < Duration::from_secs(60)
+            && explicit_league.is_none_or(|exp| cached_l.eq_ignore_ascii_case(exp))
+        {
+            return Some(Arc::clone(snap));
+        }
+        let league = match explicit_league {
+            Some(l) => l.to_string(),
+            None => crate::price::economy::load_cached_detected_league()
+                .unwrap_or_else(|| "Standard".to_string()),
+        };
         let loaded = crate::price::economy::load_cached_economy(&league).map(|(s, _)| Arc::new(s));
         if let Some(ref snap) = loaded {
             self.cached_breakage_economy = Some((league, Instant::now(), Arc::clone(snap)));
@@ -726,7 +952,10 @@ impl PobEngine {
     }
 
     fn cached_breakage_economy_ref(&self) -> Option<&crate::price::economy::EconomySnapshot> {
-        self.cached_breakage_economy.as_ref().map(|(_, _, s)| s.as_ref())
+        self.shared_economy
+            .as_ref()
+            .map(|(_, s)| s.as_ref())
+            .or_else(|| self.cached_breakage_economy.as_ref().map(|(_, _, s)| s.as_ref()))
     }
 
     /// Runs the pure-Rust (`< 5 ms`, zero Lua calls) live PoB 2 Build Doctor, Upgrade ROI
@@ -791,7 +1020,7 @@ impl PobEngine {
         })
     }
 
-    pub(crate) fn update_archetype_from_snapshot(&mut self, snap: &Value) {
+    fn update_archetype_input_from_snapshot(&mut self, snap: &Value) {
         let mut skill_groups = Vec::new();
         if let Some(groups) = snap.get("skills").and_then(|v| v.as_array()) {
             for grp in groups {
@@ -980,10 +1209,64 @@ impl PobEngine {
             live_skills,
             stat_sensitivities: self.stat_sensitivities.clone(),
         };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_archetype_from_snapshot(&mut self, snap: &Value) {
+        self.update_archetype_input_from_snapshot(snap);
         self.cached_archetype_report = Some(
             archetypes::BuildArchetypeAtlas::embedded()
                 .detect_build_archetype(&self.archetype_input),
         );
+    }
+
+    fn rebuild_auto_target_guide_cache(&mut self) {
+        if self.stat_sensitivities.is_empty() {
+            self.cached_auto_target_guide = None;
+            return;
+        }
+        const CANONICAL_SLOTS: &[&str] = &[
+            "Weapon 1",
+            "Weapon 2",
+            "Body Armour",
+            "Helmet",
+            "Gloves",
+            "Boots",
+            "Amulet",
+            "Ring",
+            "Belt",
+            "Jewel",
+        ];
+        let mut slot_affixes = HashMap::with_capacity(CANONICAL_SLOTS.len());
+        for &slot in CANONICAL_SLOTS {
+            let targets = archetypes::auto_target_affixes_from_sensitivities(
+                slot,
+                &self.stat_sensitivities,
+                &self.last_base_stats,
+                &self.archetype_input.live_skills,
+            );
+            if !targets.is_empty() {
+                slot_affixes.insert(slot.to_string(), targets);
+            }
+        }
+        if slot_affixes.is_empty() {
+            self.cached_auto_target_guide = None;
+            return;
+        }
+        self.cached_auto_target_guide = Some(ParsedGuide {
+            title: "PoB Live Scaling".to_string(),
+            provider: "pob2-live".to_string(),
+            source_url: String::new(),
+            stages: vec![ParsedGuideStage {
+                name: "Auto Targets".to_string(),
+                min_level: 1,
+                max_level: 100,
+                passive_order: Vec::new(),
+                skill_groups: Vec::new(),
+                slot_affixes,
+                notes: Vec::new(),
+            }],
+        });
     }
 
     /// Queries Lua once per build load/reload for PoB 2's live encounter scaling tables
@@ -1017,14 +1300,11 @@ impl PobEngine {
             }
         }
         self.archetype_input.stat_sensitivities = self.stat_sensitivities.clone();
-        if !self.archetype_input.live_skills.is_empty()
-            || !self.archetype_input.stat_sensitivities.is_empty()
-        {
-            self.cached_archetype_report = Some(
-                archetypes::BuildArchetypeAtlas::embedded()
-                    .detect_build_archetype(&self.archetype_input),
-            );
-        }
+        self.cached_archetype_report = Some(
+            archetypes::BuildArchetypeAtlas::embedded()
+                .detect_build_archetype(&self.archetype_input),
+        );
+        self.rebuild_auto_target_guide_cache();
     }
 
     fn build_dirs_unchanged(&self) -> bool {
@@ -1097,7 +1377,7 @@ impl PobEngine {
             self.loaded_path = Some(xml_path);
             self.loaded_mtime = Some(mtime);
             self.cache_stamp = None;
-            self.compare_cache.clear();
+            self.clear_compare_cache();
             self.clear_mod_removal_cache();
             self.refresh_snapshot()?;
             self.sync_local_or_cached_guide();
@@ -1230,7 +1510,7 @@ impl PobEngine {
         self.cached_guide_progress = None;
         if had_guide {
             self.stage_override = None;
-            self.compare_cache.clear();
+            self.clear_compare_cache();
         }
     }
 
@@ -1313,7 +1593,7 @@ impl PobEngine {
         self.resolve_guide_metadata_for(&parsed);
         self.loaded_guide_src = Some(trimmed.to_string());
         self.parsed_guide = Some(parsed);
-        self.compare_cache.clear();
+        self.clear_compare_cache();
         self.rebuild_guide_progress_cache();
         Ok(())
     }
@@ -1340,7 +1620,7 @@ impl PobEngine {
             {
                 self.resolve_guide_metadata_for(&parsed);
                 self.rebuild_guide_progress_cache();
-                self.compare_cache.clear();
+                self.clear_compare_cache();
             }
             return;
         }
@@ -1411,7 +1691,7 @@ impl PobEngine {
     pub fn set_stage_override(&mut self, idx: Option<usize>) {
         if self.stage_override != idx {
             self.stage_override = idx;
-            self.compare_cache.clear();
+            self.clear_compare_cache();
         }
         self.rebuild_guide_progress_cache();
     }
@@ -1431,7 +1711,7 @@ impl PobEngine {
                 self.rotation_overrides.remove(&key);
             }
         }
-        self.compare_cache.clear();
+        self.clear_compare_cache();
     }
 
     /// Snapshots a cached comparison for `candidate_raw` (if present), applies `mutate(self)`
@@ -1447,10 +1727,19 @@ impl PobEngine {
     {
         let prev = if candidate_raw.is_empty() {
             None
+        } else if let Some((ref active_raw, ref active_res)) = self.last_active_comparison
+            && active_raw == candidate_raw
+        {
+            Some(active_res.clone())
         } else {
-            self.compare_cache
-                .get(candidate_raw)
-                .map(|(_, rc)| (**rc).clone())
+            self.compare_cache.get(candidate_raw).map(|(_, rc)| {
+                let mut cloned = (**rc).clone();
+                self.hydrate_cached_comparison(&mut cloned);
+                for slot in &mut cloned.slots {
+                    rehydrate_trimmed_new_stats_if_needed(slot);
+                }
+                cloned
+            })
         };
         let prev_stamp = self.cache_stamp.clone();
         mutate(self);
@@ -1458,6 +1747,7 @@ impl PobEngine {
         res.guide_progress = self.current_guide_progress();
         res.archetype_report = self.current_archetype_report();
         self.reevaluate_comparison_for_stage(&mut res);
+        self.last_active_comparison = Some((candidate_raw.to_string(), res.clone()));
         if let Some((xml_path, mtime, _)) = prev_stamp {
             self.cache_insert(
                 &xml_path,
@@ -1469,10 +1759,10 @@ impl PobEngine {
         Some(res)
     }
 
-    fn build_rotation_context(&self) -> RotationContext {
+    fn build_rotation_context(&self) -> RotationContext<'_> {
         RotationContext {
-            skill_types_by_name: self.cached_skill_types.clone(),
-            user_overrides: self.rotation_overrides.clone(),
+            skill_types_by_name: &self.cached_skill_types,
+            user_overrides: &self.rotation_overrides,
         }
     }
 
@@ -1492,6 +1782,11 @@ impl PobEngine {
     ) -> Option<GuideItemMatch> {
         if let (Some(g), Some(st_i)) = (&self.parsed_guide, guide_stage_idx)
             && let Some(gm) = evaluate_item_against_guide(g, st_i, slot, item_meta)
+        {
+            return Some(gm);
+        }
+        if let Some(ref auto_guide) = self.cached_auto_target_guide
+            && let Some(gm) = evaluate_item_against_guide(auto_guide, 0, slot, item_meta)
         {
             return Some(gm);
         }
@@ -1746,13 +2041,13 @@ impl PobEngine {
             Ok(v) => v,
             Err(e) => {
                 self.loaded_mtime = None;
-                self.compare_cache.clear();
+                self.clear_compare_cache();
                 self.clear_mod_removal_cache();
                 return Err(e);
             }
         };
         self.loaded_mtime = fs::metadata(&xml_path).and_then(|m| m.modified()).ok();
-        self.compare_cache.clear();
+        self.clear_compare_cache();
         self.clear_mod_removal_cache();
         if let Err(e) = self.refresh_snapshot() {
             self.loaded_mtime = None;
@@ -2005,6 +2300,9 @@ impl PobEngine {
                 cached.elapsed_ms = 0.0;
                 cached.timestamp = now_epoch_f64();
                 cached.sync_info = sync_info.clone();
+                if cached.base_stats.is_empty() && !self.last_base_stats.is_empty() {
+                    cached.base_stats = self.last_base_stats.clone();
+                }
                 if cached.guide_progress.is_none() && guide_progress.is_some() {
                     cached.guide_progress = guide_progress.clone();
                 }
@@ -2282,12 +2580,7 @@ impl PobEngine {
                     cached.elapsed_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
                     cached.timestamp = now_epoch_f64();
                     cached.sync_info = self.sync_info();
-                    if cached.guide_progress.is_none() && self.cached_guide_progress.is_some() {
-                        cached.guide_progress = self.current_guide_progress();
-                    }
-                    if cached.archetype_report.is_none() && self.cached_archetype_report.is_some() {
-                        cached.archetype_report = self.current_archetype_report();
-                    }
+                    self.hydrate_cached_comparison(&mut cached);
                     let mut mutated = false;
                     if cached.item_demand.is_none() {
                         cached.item_demand = Some(
@@ -2307,20 +2600,18 @@ impl PobEngine {
                     {
                         mutated = true;
                     }
-                    if mutated {
-                        let updated_arc = Arc::new(cached.clone());
-                        if let Some(xml_path) = self.loaded_path.clone() {
-                            self.cache_insert(
-                                &xml_path,
-                                mt,
-                                item_text.to_string(),
-                                Arc::clone(&updated_arc),
-                            );
-                        }
-                        self.persist_comparison(updated_arc);
-                    } else {
-                        self.persist_comparison(arc_cached);
+                    let hydrated_arc = Arc::new(cached.clone());
+                    if mutated
+                        && let Some(xml_path) = self.loaded_path.clone()
+                    {
+                        self.cache_insert(
+                            &xml_path,
+                            mt,
+                            item_text.to_string(),
+                            Arc::clone(&hydrated_arc),
+                        );
                     }
+                    self.persist_comparison(hydrated_arc);
                     return Ok(cached);
                 }
             }
@@ -2367,6 +2658,7 @@ impl PobEngine {
         }
 
         if persist_state {
+            self.last_active_comparison = Some((item_text.to_string(), result.clone()));
             let arc = Arc::new(result.clone());
             if let Some(mt) = loaded_mtime {
                 self.cache_insert(&xml_path, mt, item_text.to_string(), Arc::clone(&arc));
@@ -2491,6 +2783,7 @@ impl PobEngine {
 
         let profile = self.active_profile();
         let weights = profile.effective_weights();
+        let rot_ctx = self.build_rotation_context();
         let mut pot_slots = Vec::with_capacity(comps.len());
 
         for comp in comps {
@@ -2584,7 +2877,6 @@ impl PobEngine {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let rot_ctx = self.build_rotation_context();
             let mut eval = evaluate_slot_with_rotation(
                 &self.character,
                 slot_meta,
@@ -2849,6 +3141,7 @@ impl PobEngine {
         let parsed_demand = archetypes::ParsedDemandItem::from_clipboard(item_text);
         let item_demand = atlas.match_item_to_archetypes(&parsed_demand);
         let breakage_econ = self.breakage_economy_snapshot();
+        let rot_ctx = self.build_rotation_context();
 
         let mut slots = Vec::with_capacity(comps.len());
         for comp in comps {
@@ -3021,7 +3314,6 @@ impl PobEngine {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let rot_ctx = self.build_rotation_context();
             let mut eval = evaluate_slot_with_rotation(
                 &self.character,
                 slot_meta,
@@ -3163,6 +3455,144 @@ impl Drop for PobEngine {
     fn drop(&mut self) {
         self.kill_bridge();
     }
+}
+
+#[derive(Deserialize)]
+struct CraftPoolProbe {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    bases: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    mods: Option<Vec<serde::de::IgnoredAny>>,
+}
+
+fn is_valid_craft_pool_bytes(bytes: &[u8]) -> bool {
+    let Ok(probe) = serde_json::from_slice::<CraftPoolProbe>(bytes) else {
+        return false;
+    };
+    probe.ok != Some(false)
+        && probe.bases.as_ref().is_some_and(|b| !b.is_empty())
+        && probe.mods.as_ref().is_some_and(|m| !m.is_empty())
+}
+
+fn trim_cached_slot_new_stats(stats: &mut HashMap<String, f64>) {
+    stats.retain(|k, _| CACHED_NEW_STATS_KEYS.contains(&k.as_str()));
+    stats.shrink_to_fit();
+}
+
+fn strip_comparison_for_cache(res: &ComparisonResult) -> Arc<ComparisonResult> {
+    let mut slim = res.clone();
+    slim.base_stats = HashMap::new();
+    slim.archetype_report = None;
+    slim.guide_progress = None;
+    for slot in &mut slim.slots {
+        trim_cached_slot_new_stats(&mut slot.new_stats);
+    }
+    Arc::new(slim)
+}
+
+fn rehydrate_trimmed_new_stats_if_needed(slot: &mut SlotEvaluation) {
+    let d = &slot.deltas;
+    if slot.new_stats.contains_key("TotalEHP") || slot.new_stats.contains_key("Life") {
+        return;
+    }
+    if d.new_dps <= 0.0
+        && d.new_ehp <= 0.0
+        && d.new_life <= 0.0
+        && d.new_es <= 0.0
+        && d.new_str <= 0.0
+        && d.new_dex <= 0.0
+        && d.new_int <= 0.0
+    {
+        return;
+    }
+    let m = &mut slot.new_stats;
+    if !d.dps_key.is_empty() {
+        m.insert(d.dps_key.clone(), d.new_dps);
+    }
+    m.insert("AverageDamage".into(), d.new_avg_hit);
+    m.insert("TotalDotDPS".into(), d.new_dot_dps);
+    m.insert("HitChance".into(), d.new_hit_chance);
+    m.insert("Speed".into(), d.new_speed);
+    m.insert("ActionSpeedMod".into(), d.new_action_speed / 100.0);
+    m.insert("CritChance".into(), d.new_crit);
+    m.insert("CritMultiplier".into(), d.new_crit_multi / 100.0);
+    m.insert("AreaOfEffectMod".into(), d.new_aoe_mod / 100.0);
+    m.insert("ArmourBreakPerHit".into(), d.new_armour_break);
+    m.insert("HeavyStunBuildupAvg".into(), d.new_stun_buildup);
+    m.insert("ManaCost".into(), d.new_mana_cost);
+    m.insert(
+        "TotalEHP".into(),
+        if d.new_ehp_inf { 1e15 } else { d.new_ehp },
+    );
+    m.insert("PhysicalMaximumHitTaken".into(), d.new_phys_max);
+    m.insert("FireMaximumHitTaken".into(), d.new_fire_max);
+    m.insert("ColdMaximumHitTaken".into(), d.new_cold_max);
+    m.insert("LightningMaximumHitTaken".into(), d.new_light_max);
+    m.entry("ChaosMaximumHitTaken".into()).or_insert_with(|| {
+        if d.new_chaos_max_hit_inf {
+            1e15
+        } else {
+            d.new_chaos_max
+        }
+    });
+    m.insert("Life".into(), d.new_life);
+    m.insert("EnergyShield".into(), d.new_es);
+    m.insert("Mana".into(), d.new_mana);
+    m.insert("Spirit".into(), d.new_spirit);
+    m.insert("SpiritUnreserved".into(), d.new_spirit_unreserved);
+    m.insert("Armour".into(), d.new_armour);
+    m.insert("PhysicalDamageReduction".into(), d.new_pdr);
+    m.insert("FireEffectiveAppliedArmour".into(), d.new_ele_armour);
+    m.insert("ColdEffectiveAppliedArmour".into(), d.new_ele_armour);
+    m.insert("LightningEffectiveAppliedArmour".into(), d.new_ele_armour);
+    m.insert("Evasion".into(), d.new_evasion);
+    m.insert("EvadeChance".into(), d.new_evade_chance);
+    m.insert("DeflectChance".into(), d.new_deflect_chance);
+    m.insert("EffectiveBlockChance".into(), d.new_block);
+    m.insert("BlockChance".into(), d.new_block);
+    m.insert("EffectiveSpellBlockChance".into(), d.new_spell_block);
+    m.insert("LifeRegenRecovery".into(), d.new_life_regen);
+    m.insert("LifeLeechRateTotal".into(), d.new_life_leech);
+    m.insert("LifeOnHitRate".into(), d.new_life_on_hit);
+    m.insert("LifeOnBlock".into(), d.new_life_on_block);
+    m.insert("LifeRecoup".into(), d.new_life_recoup);
+    m.insert("EnergyShieldRegenRecovery".into(), d.new_es_regen);
+    m.insert("EnergyShieldRecharge".into(), d.new_es_recharge);
+    m.insert("ManaRegenRecovery".into(), d.new_mana_regen);
+    m.insert("ManaLeechRateTotal".into(), d.new_mana_leech);
+    m.insert("FireResist".into(), d.new_fire_res);
+    m.insert("ColdResist".into(), d.new_cold_res);
+    m.insert("LightningResist".into(), d.new_light_res);
+    m.insert("ChaosResist".into(), d.new_chaos_res);
+    m.insert("FireResistMax".into(), d.fire_res_max_new);
+    m.insert("ColdResistMax".into(), d.cold_res_max_new);
+    m.insert("LightningResistMax".into(), d.light_res_max_new);
+    m.insert("ChaosResistMax".into(), d.chaos_res_max_new);
+    m.insert("FireResistOverCap".into(), d.new_fire_overcap);
+    m.insert("ColdResistOverCap".into(), d.new_cold_overcap);
+    m.insert("LightningResistOverCap".into(), d.new_light_overcap);
+    m.insert("ChaosResistOverCap".into(), d.new_chaos_overcap);
+    m.insert("StunThreshold".into(), d.new_stun_thresh);
+    m.insert("AilmentThreshold".into(), d.new_ailment_thresh);
+    m.insert("CritExtraDamageReduction".into(), d.new_crit_dr);
+    m.insert("Str".into(), d.new_str);
+    m.insert("Dex".into(), d.new_dex);
+    m.insert("Int".into(), d.new_int);
+    m.insert("ReqStr".into(), d.build_req_str);
+    m.insert("ReqDex".into(), d.build_req_dex);
+    m.insert("ReqInt".into(), d.build_req_int);
+    m.insert(
+        "EffectiveMovementSpeedMod".into(),
+        1.0 + d.new_ms_pct / 100.0,
+    );
+    m.insert("LightRadiusMod".into(), d.new_light_radius_pct / 100.0);
+    m.insert(
+        "EffectiveLootRarityMod".into(),
+        1.0 + d.new_rarity_pct / 100.0,
+    );
+    m.insert("PresenceRadiusMetres".into(), d.new_presence_m);
 }
 
 fn parse_comp_skills(comp: &Value) -> Vec<SkillDelta> {
@@ -3399,7 +3829,7 @@ fn pob_craft_pool_hash(pob_dir: &Path) -> String {
     format!("{hash:016x}")
 }
 
-fn atomic_write_craft_cache(path: &Path, content: &str) -> Result<()> {
+fn atomic_write_craft_cache_bytes(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -3420,6 +3850,11 @@ fn atomic_write_craft_cache(path: &Path, content: &str) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn atomic_write_craft_cache(path: &Path, content: &str) -> Result<()> {
+    atomic_write_craft_cache_bytes(path, content.as_bytes())
 }
 
 /// Parses `eval_mod_removal` RPC response JSON (`{ "deltas": [...] }`) into `Vec<ModRemovalDelta>`,
@@ -3539,7 +3974,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         PobEngine {
             config: AppConfig::default(),
-            config_mtime: None,
+            config_stamp: None,
             pob_dir: PathBuf::from("/nonexistent/pob"),
             builds_dir,
             watched_build_dirs: Vec::new(),
@@ -3550,11 +3985,11 @@ mod tests {
             zlib_path: String::new(),
             state_writer: tx,
             child: None,
-            stdin: None,
+            stdin_tx: None,
             stdout_rx: None,
             stderr_ring: Arc::new(Mutex::new(VecDeque::new())),
             rpc_write_buf: Vec::new(),
-            in_rpc_recovery: false,
+            in_rpc_recovery: Arc::new(AtomicBool::new(false)),
             next_id: 1,
             loaded_path,
             loaded_mtime: None,
@@ -3573,12 +4008,14 @@ mod tests {
             encounter_bench: EncounterBench::default(),
             slot_leverage: HashMap::new(),
             stat_sensitivities: Vec::new(),
+            cached_auto_target_guide: None,
             cached_skill_types: HashMap::new(),
             rotation_overrides: HashMap::new(),
             archetype_input: archetypes::BuildDetectionInput::default(),
             cached_archetype_report: None,
             allocated_notable_names: HashSet::new(),
             main_gem_info: None,
+            shared_economy: None,
             cached_breakage_economy: None,
             loaded_guide_src: None,
             parsed_guide: None,
@@ -3589,6 +4026,7 @@ mod tests {
             cached_guide_progress: None,
             cache_stamp: None,
             compare_cache: HashMap::new(),
+            last_active_comparison: None,
             cache_tick: 0,
             mod_removal_stamp: None,
             mod_removal_cache: HashMap::new(),
@@ -4773,7 +5211,11 @@ Item Level: 78
         // Warm cache hit returns cached JSON directly without spawning LuaJIT!
         let cache_root = unique_test_dir("pob-craft-cache");
         let cache_file = cache_root.join(format!("craft_pool_{h1}.json"));
-        let payload = json!({ "ok": true, "mods": [{ "id": "IncreasedLife8" }] });
+        let payload = json!({
+            "ok": true,
+            "bases": [{ "id": "Metadata/Items/Rings/FourRing1", "name": "Iron Ring" }],
+            "mods": [{ "id": "IncreasedLife8" }]
+        });
         atomic_write_craft_cache(&cache_file, &payload.to_string()).unwrap();
 
         let mut eng = make_stub_engine(None, PathBuf::from("/nonexistent/builds"));
@@ -4782,6 +5224,22 @@ Item Level: 78
             .export_craft_pool_json_in(&cache_root)
             .expect("warm craft pool cache hit must succeed without LuaJIT");
         assert_eq!(loaded["mods"][0]["id"], "IncreasedLife8");
+        let raw_bytes = eng
+            .load_or_export_craft_pool_bytes_in(&cache_root)
+            .expect("raw bytes craft pool cache hit must succeed without LuaJIT");
+        assert!(is_valid_craft_pool_bytes(&raw_bytes));
+
+        // Corrupt/empty `{}` cache file is rejected and deleted instead of returning an empty pool!
+        atomic_write_craft_cache(&cache_file, "{}").unwrap();
+        assert!(cache_file.exists());
+        assert!(
+            eng.load_or_export_craft_pool_bytes_in(&cache_root).is_err(),
+            "corrupt empty {{}} craft pool cache must fail regeneration when LuaJIT is unavailable"
+        );
+        assert!(
+            !cache_file.exists(),
+            "corrupt empty {{}} craft pool cache file must be removed on validation failure"
+        );
 
         // Changing any tracked PoB Data Lua file alters the hash
         fs::write(data_dir.join("Essence.lua"), "-- Essence.lua v2 updated!\n").unwrap();
@@ -4987,7 +5445,7 @@ Item Level: 78
             tx.send(Ok(json!({ "id": 2, "result": mock_result }).to_string()))
                 .unwrap();
             eng.child = Some(child);
-            eng.stdin = stdin;
+            eng.stdin_tx = stdin.map(spawn_stdin_writer);
             eng.stdout_rx = Some(rx);
 
             // 1. Readonly compare of a brand-new synthetic item must NOT populate compare_cache,
@@ -5035,5 +5493,91 @@ Item Level: 78
         assert_eq!(eng.last_base_stats.get("Life"), Some(&2500.0));
 
         let _ = fs::remove_dir_all(&builds_dir);
+    }
+
+    #[test]
+    fn compare_cache_strips_dedups_trims_and_caps_at_128_and_shared_economy_and_inline_notables_work() {
+        let mut eng = make_stub_engine(
+            Some(PathBuf::from("/tmp/fake-pob-builds/The Wall.xml")),
+            PathBuf::from("/nonexistent/builds"),
+        );
+        eng.last_base_stats.insert("Life".into(), 2400.0);
+        eng.last_base_stats.insert("CombinedDPS".into(), 10_000.0);
+        eng.last_base_stats.insert("TotalEHP".into(), 18_000.0);
+
+        // 1. Inline allocatedNotables in get_build_snapshot avoids extra RPC
+        let snap = json!({
+            "allocatedNotables": ["Beef", "Resolute Technique", "Icebreaker"]
+        });
+        eng.refresh_allocated_notable_names_from_snapshot(&snap);
+        assert!(eng.allocated_notable_names.contains("icebreaker"));
+        assert!(eng.allocated_notable_names.contains("resolute technique"));
+
+        // 2. set_shared_economy injects Arc<EconomySnapshot> without disk I/O
+        let shared = Arc::new(crate::price::economy::EconomySnapshot {
+            league: "Conquerors of Wraeclast".into(),
+            divine_ex_rate: 145.0,
+            ..Default::default()
+        });
+        eng.set_shared_economy("Conquerors of Wraeclast".into(), Arc::clone(&shared));
+        let got_econ = eng.breakage_economy_snapshot().expect("shared economy returned");
+        assert!(Arc::ptr_eq(&got_econ, &shared));
+
+        // 3. compare_cache strips base_stats / archetype_report / guide_progress, trims new_stats,
+        //    and caps at COMPARE_CACHE_CAP = 128
+        let xml = PathBuf::from("/tmp/fake-pob-builds/The Wall.xml");
+        let mt = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut full_new_stats = HashMap::new();
+        full_new_stats.insert("Life".into(), 2600.0);
+        full_new_stats.insert("TotalEHP".into(), 20_000.0);
+        full_new_stats.insert("CombinedDPS".into(), 11_000.0);
+        full_new_stats.insert("ManaOnHitRate".into(), 14.0);
+        full_new_stats.insert("EnergyShieldProtectsMana".into(), 1.0);
+        full_new_stats.insert("Cooldown".into(), 2.0);
+        for i in 0..=COMPARE_CACHE_CAP {
+            let mut res = ComparisonResult {
+                ok: true,
+                base_stats: eng.last_base_stats.clone(),
+                slots: vec![SlotEvaluation {
+                    slot: "Ring 1".into(),
+                    new_stats: full_new_stats.clone(),
+                    deltas: StatDeltas {
+                        dps_key: "CombinedDPS".into(),
+                        old_dps: 10_000.0,
+                        new_dps: 11_000.0,
+                        old_ehp: 18_000.0,
+                        new_ehp: 20_000.0,
+                        old_life: 2400.0,
+                        new_life: 2600.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            res.candidate_raw = format!("item-{i}");
+            eng.cache_insert(&xml, mt, format!("item-{i}"), Arc::new(res));
+        }
+        assert_eq!(COMPARE_CACHE_CAP, 128);
+        assert_eq!(eng.compare_cache.len(), 128);
+        assert!(!eng.compare_cache.contains_key("item-0"));
+        let last_key = format!("item-{COMPARE_CACHE_CAP}");
+        let stored = eng.compare_cache.get(&last_key).unwrap().1.clone();
+        assert!(stored.base_stats.is_empty(), "cached entry must strip base_stats");
+        assert!(stored.archetype_report.is_none());
+        assert!(stored.guide_progress.is_none());
+        let ns = &stored.slots[0].new_stats;
+        assert!(!ns.contains_key("Life"), "non-essential new_stats key must be trimmed");
+        assert_eq!(ns.get("ManaOnHitRate"), Some(&14.0));
+        assert_eq!(ns.get("EnergyShieldProtectsMana"), Some(&1.0));
+        assert_eq!(ns.get("Cooldown"), Some(&2.0));
+
+        // 4. mutate_and_reevaluate_cached cleanly rehydrates trimmed entries
+        let reeval = eng
+            .mutate_and_reevaluate_cached(&last_key, |_| {})
+            .expect("trimmed cached entry must re-evaluate cleanly");
+        assert_eq!(reeval.base_stats.get("Life"), Some(&2400.0));
+        assert!((reeval.slots[0].deltas.new_life - 2600.0).abs() < 1e-6);
+        assert!((reeval.slots[0].deltas.new_dps - 11_000.0).abs() < 1e-6);
     }
 }

@@ -244,17 +244,43 @@ impl CraftService {
         let fracture = evaluate_fracturing_orb(&item);
         let safety_warnings = item.safety_warnings();
         let pre_lock_checklist = item.pre_lock_checklist();
-        let base_hint = evaluate_base_craft_hint(&item, pool_ref);
 
-        let (available_essences, prefix_pool, suffix_pool, bloodmarked_pool, advisor_out) =
+        let (base_hint, available_essences, prefix_pool, suffix_pool, bloodmarked_pool, advisor_out) =
             if let Some(p) = pool_ref {
+                // Single pool scan for `[Item/Jewel, Veiled]` at `ilvl = 100` shared across
+                // `base_eval`, `recommend_next_moves`, `prefix_pool`, and `suffix_pool`
+                // (replaces 4 redundant `eligible_mods_for_item` scans with 1!).
+                let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+                let item_ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
+                let tag_refs = item.effective_tag_refs();
+                let main_pools: &[ModPoolKind] = if is_jewel {
+                    &[ModPoolKind::Jewel, ModPoolKind::Veiled]
+                } else {
+                    &[ModPoolKind::Item, ModPoolKind::Veiled]
+                };
+                let main_100 =
+                    p.eligible_mods_for_item(&tag_refs, 100, main_pools, None, !is_jewel);
+
+                let base_hint = base_eval::evaluate_base_craft_hint_with_eligible(
+                    &item,
+                    Some(p),
+                    Some(&main_100),
+                );
+
+                let main_at_ilvl: Vec<EligibleMod<'_>> = main_100
+                    .into_iter()
+                    .filter(|em| em.mod_entry.level <= item_ilvl)
+                    .collect();
+
                 let wt = self
                     .weights
                     .as_deref()
-                    .unwrap_or_else(|| BUILTIN_WEIGHTS_CACHE.get_or_init(WeightTable::builtin_clean_room));
+                    .unwrap_or_else(|| {
+                        BUILTIN_WEIGHTS_CACHE.get_or_init(WeightTable::builtin_clean_room)
+                    });
                 let default_wallet = WalletState::default();
                 let active_wallet = wallet.unwrap_or(&default_wallet);
-                let adv = recommend_next_moves(
+                let adv = advisor::recommend_next_moves_with_precomputed(
                     p,
                     &item,
                     wt,
@@ -263,16 +289,23 @@ impl CraftService {
                     sensitivities,
                     guide_targets,
                     &self.rules_config,
+                    Some(&main_at_ilvl),
                 );
+                let (pre_views, suf_views) =
+                    build_prefix_suffix_pool_views_from_slice(p, &item, &main_at_ilvl);
+                let blood_views =
+                    build_pool_views(p, &item, &[ModPoolKind::Bloodmarked], AffixSlot::Suffix);
                 (
+                    base_hint,
                     build_essence_views(p, &item),
-                    build_pool_views(p, &item, &[ModPoolKind::Item, ModPoolKind::Veiled], AffixSlot::Prefix),
-                    build_pool_views(p, &item, &[ModPoolKind::Item, ModPoolKind::Veiled], AffixSlot::Suffix),
-                    build_pool_views(p, &item, &[ModPoolKind::Bloodmarked], AffixSlot::Suffix),
+                    pre_views,
+                    suf_views,
+                    blood_views,
                     adv,
                 )
             } else {
                 (
+                    evaluate_base_craft_hint(&item, None),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -306,6 +339,68 @@ impl CraftService {
     }
 }
 
+fn pool_entry_from_eligible(
+    pool: &CraftPool,
+    em: &EligibleMod<'_>,
+    existing_groups: &std::collections::HashSet<&str>,
+) -> PoolEntryView {
+    PoolEntryView {
+        mod_id: em.mod_entry.id.clone(),
+        pool: em.mod_entry.pool,
+        slot: pool.mod_slot(em.mod_entry),
+        affix_name: em.mod_entry.name.clone(),
+        group: em.mod_entry.group.clone(),
+        stat_line: em.mod_entry.joined_stats(),
+        required_ilvl: em.mod_entry.level,
+        tier_rank: em.tier_rank,
+        total_tiers: em.total_tiers_for_base,
+        mod_tags: pool
+            .mod_tags_iter(em.mod_entry)
+            .map(str::to_string)
+            .collect(),
+        added_tags: pool
+            .mod_added_tags_iter(em.mod_entry)
+            .map(str::to_string)
+            .collect(),
+        trade_hashes: em.mod_entry.trade_hashes.clone(),
+        already_on_item_group: existing_groups.contains(em.mod_entry.group.as_str()),
+    }
+}
+
+fn sort_pool_entries(entries: &mut [PoolEntryView]) {
+    entries.sort_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then_with(|| b.required_ilvl.cmp(&a.required_ilvl))
+            .then_with(|| a.mod_id.cmp(&b.mod_id))
+    });
+}
+
+fn build_prefix_suffix_pool_views_from_slice(
+    pool: &CraftPool,
+    item: &CraftItemState,
+    eligible: &[EligibleMod<'_>],
+) -> (Vec<PoolEntryView>, Vec<PoolEntryView>) {
+    let existing_groups: std::collections::HashSet<&str> = item
+        .explicit_mods
+        .iter()
+        .filter(|m| !m.group.is_empty())
+        .map(|m| m.group.as_str())
+        .collect();
+    let mut prefixes = Vec::new();
+    let mut suffixes = Vec::new();
+    for em in eligible {
+        match pool.mod_slot(em.mod_entry) {
+            AffixSlot::Prefix => prefixes.push(pool_entry_from_eligible(pool, em, &existing_groups)),
+            AffixSlot::Suffix => suffixes.push(pool_entry_from_eligible(pool, em, &existing_groups)),
+            _ => {}
+        }
+    }
+    sort_pool_entries(&mut prefixes);
+    sort_pool_entries(&mut suffixes);
+    (prefixes, suffixes)
+}
+
 fn build_pool_views(
     pool: &CraftPool,
     item: &CraftItemState,
@@ -330,30 +425,11 @@ fn build_pool_views(
 
     let mut entries: Vec<PoolEntryView> = pool
         .eligible_mods_for_item(&tag_refs, ilvl, &query_pools, Some(slot), !is_jewel)
-        .into_iter()
-        .map(|em| PoolEntryView {
-            mod_id: em.mod_entry.id.clone(),
-            pool: em.mod_entry.pool,
-            slot: em.mod_entry.slot(),
-            affix_name: em.mod_entry.name.clone(),
-            group: em.mod_entry.group.clone(),
-            stat_line: em.mod_entry.joined_stats(),
-            required_ilvl: em.mod_entry.level,
-            tier_rank: em.tier_rank,
-            total_tiers: em.total_tiers_for_base,
-            mod_tags: em.mod_entry.mod_tags.clone(),
-            added_tags: em.mod_entry.added_tags.clone(),
-            trade_hashes: em.mod_entry.trade_hashes.clone(),
-            already_on_item_group: existing_groups.contains(em.mod_entry.group.as_str()),
-        })
+        .iter()
+        .map(|em| pool_entry_from_eligible(pool, em, &existing_groups))
         .collect();
 
-    entries.sort_by(|a, b| {
-        a.group
-            .cmp(&b.group)
-            .then_with(|| b.required_ilvl.cmp(&a.required_ilvl))
-            .then_with(|| a.mod_id.cmp(&b.mod_id))
-    });
+    sort_pool_entries(&mut entries);
     entries
 }
 
@@ -854,13 +930,13 @@ mod tests {
     fn g02_ordered_weight_key_withered_wand_blocks_fire_allows_chaos() {
         let pool = build_test_pool();
         let base = pool.find_base("Withered Wand").unwrap();
-        let tags: HashSet<&str> = base.tags.iter().map(String::as_str).collect();
+        let tags: HashSet<&str> = pool.base_tags_iter(base).collect();
         let fire = pool.find_mod("GlobalFireSpellGemsLevelWeaponPrefix4").unwrap();
         let cold = pool.find_mod("GlobalColdSpellGemsLevelWeaponPrefix4").unwrap();
         let chaos = pool.find_mod("GlobalChaosSpellGemsLevelWeaponPrefix4").unwrap();
-        assert!(!is_mod_eligible_ordered(fire, &tags));
-        assert!(!is_mod_eligible_ordered(cold, &tags));
-        assert!(is_mod_eligible_ordered(chaos, &tags));
+        assert!(!pool.is_mod_eligible(fire, &tags));
+        assert!(!pool.is_mod_eligible(cold, &tags));
+        assert!(pool.is_mod_eligible(chaos, &tags));
     }
 
     #[test]
@@ -873,8 +949,8 @@ mod tests {
         assert!(tags.contains("no_chaos_spell_mods"));
         let cold = pool.find_mod("GlobalColdSpellGemsLevelWeaponPrefix4").unwrap();
         let chaos = pool.find_mod("GlobalChaosSpellGemsLevelWeaponPrefix4").unwrap();
-        assert!(!is_mod_eligible_ordered(cold, &tags));
-        assert!(!is_mod_eligible_ordered(chaos, &tags));
+        assert!(!pool.is_mod_eligible(cold, &tags));
+        assert!(!pool.is_mod_eligible(chaos, &tags));
     }
 
     #[test]
@@ -1945,7 +2021,7 @@ mod tests {
         for base_name in ["Vile Robe", "Satin Slippers", "Ruby Ring", "Solar Amulet", "Adorned Coat"] {
             if let Some(base) = pool.find_base(base_name) {
                 for ess in &pool.essences {
-                    if let Some(outcome) = EssenceResolver::resolve(ess, base) {
+                    if let Some(outcome) = EssenceResolver::resolve_with_pool(ess, base, pool) {
                         match outcome {
                             ResolvedEssenceOutcome::GuaranteedMod(mid) => {
                                 // Skip PoB display-only exclusive mods not in ModItem.lua

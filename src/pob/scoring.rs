@@ -76,15 +76,15 @@ pub(crate) fn avg_ele_armour(m: &HashMap<String, f64>) -> f64 {
         / 3.0
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RotationContext {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RotationContext<'a> {
     /// Lowercased skill name -> PoB 2 native `SkillType` names
-    pub skill_types_by_name: HashMap<String, Vec<String>>,
+    pub skill_types_by_name: &'a HashMap<String, Vec<String>>,
     /// Lowercased skill name -> explicit user override (`true` = pinned include, `false` = pinned exclude)
-    pub user_overrides: HashMap<String, bool>,
+    pub user_overrides: &'a HashMap<String, bool>,
 }
 
-impl RotationContext {
+impl RotationContext<'_> {
     pub(crate) fn user_override(&self, skill_name: &str) -> Option<bool> {
         let key = skill_name.trim().to_ascii_lowercase();
         self.user_overrides.get(&key).copied()
@@ -117,7 +117,7 @@ fn has_excluded_rotation_skill_type(types: &[String]) -> bool {
 
 pub(crate) fn is_dps_rotation_skill_with_context(
     sk: &SkillDelta,
-    rotation: Option<&RotationContext>,
+    rotation: Option<&RotationContext<'_>>,
 ) -> bool {
     if let Some(pinned) = rotation.and_then(|r| r.user_override(&sk.name)) {
         return pinned;
@@ -197,7 +197,7 @@ pub(crate) fn evaluate_slot_with_rotation(
     old: &HashMap<String, f64>,
     new: HashMap<String, f64>,
     mut skills: Vec<SkillDelta>,
-    rotation: Option<&RotationContext>,
+    rotation: Option<&RotationContext<'_>>,
 ) -> SlotEvaluation {
     // Compare `new_dps` using the EXACT same metric key as `old_dps` when `old_dps > 0.0`!
     let (dps_key, old_dps) = pick_dps(old);
@@ -236,6 +236,8 @@ pub(crate) fn evaluate_slot_with_rotation(
     let rotation_dps_delta = rotation_new_dps - rotation_old_dps;
     let rotation_dps_pct = if rotation_old_dps > 0.0 {
         rotation_dps_delta / rotation_old_dps * 100.0
+    } else if rotation_new_dps > 0.0 {
+        100.0
     } else {
         0.0
     };
@@ -327,17 +329,23 @@ pub(crate) fn evaluate_slot_with_rotation(
     let build_req_str = if ignore_attr_reqs {
         0.0
     } else {
-        stat(&new, "ReqStr").max(stat(&new, "ReqStrString"))
+        stat(&new, "ReqStr")
+            .max(stat(&new, "ReqStrString"))
+            .max(item_meta.req_str.max(0) as f64)
     };
     let build_req_dex = if ignore_attr_reqs {
         0.0
     } else {
-        stat(&new, "ReqDex").max(stat(&new, "ReqDexString"))
+        stat(&new, "ReqDex")
+            .max(stat(&new, "ReqDexString"))
+            .max(item_meta.req_dex.max(0) as f64)
     };
     let build_req_int = if ignore_attr_reqs {
         0.0
     } else {
-        stat(&new, "ReqInt").max(stat(&new, "ReqIntString"))
+        stat(&new, "ReqInt")
+            .max(stat(&new, "ReqIntString"))
+            .max(item_meta.req_int.max(0) as f64)
     };
 
     let d = StatDeltas {
@@ -1344,43 +1352,48 @@ mod tests {
 
     #[test]
     fn rotation_role_detection_excludes_travel_hex_aura_warcry_by_tag_and_respects_overrides() {
-        let mut ctx = RotationContext::default();
-        ctx.skill_types_by_name.insert(
+        let mut skill_types_by_name = HashMap::new();
+        let mut user_overrides = HashMap::new();
+        skill_types_by_name.insert(
             "frost blink".into(),
             vec!["Spell".into(), "Travel".into(), "Blink".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "custom dash".into(),
             vec!["Attack".into(), "DodgeReplacement".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "flammability".into(),
             vec!["Spell".into(), "Hex".into(), "AppliesCurse".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "archmage".into(),
             vec!["Aura".into(), "Persistent".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "war banner".into(),
             vec!["Banner".into(), "Area".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "infernal cry".into(),
             vec!["Warcry".into(), "EmpowersOtherSkill".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "fortifying cry".into(),
             vec!["Warcry".into(), "Area".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "shield wall".into(),
             vec!["Wall".into(), "Attack".into(), "Area".into()],
         );
-        ctx.skill_types_by_name.insert(
+        skill_types_by_name.insert(
             "sunder".into(),
             vec!["Slam".into(), "Attack".into(), "Area".into()],
         );
+        let ctx = RotationContext {
+            skill_types_by_name: &skill_types_by_name,
+            user_overrides: &user_overrides,
+        };
 
         let make_sk = |name: &str, is_main: bool, full: bool, dps: f64| SkillDelta {
             name: name.into(),
@@ -1406,8 +1419,12 @@ mod tests {
         assert!(is_dps_rotation_skill_with_context(&make_sk("Fortifying Cry", false, true, 4000.0), Some(&ctx)));
 
         // 3. Explicit user overrides take top precedence (pinned include & pinned exclude!)
-        ctx.user_overrides.insert("infernal cry".into(), true);
-        ctx.user_overrides.insert("sunder".into(), false);
+        user_overrides.insert("infernal cry".into(), true);
+        user_overrides.insert("sunder".into(), false);
+        let ctx = RotationContext {
+            skill_types_by_name: &skill_types_by_name,
+            user_overrides: &user_overrides,
+        };
         assert!(is_dps_rotation_skill_with_context(&make_sk("Infernal Cry", false, false, 500.0), Some(&ctx)));
         assert!(!is_dps_rotation_skill_with_context(&make_sk("Sunder", false, true, 3000.0), Some(&ctx)));
 
@@ -1442,5 +1459,46 @@ mod tests {
         assert!((eval.deltas.rotation_old_dps - 6000.0).abs() < 1e-6);
         assert!((eval.deltas.rotation_new_dps - 6600.0).abs() < 1e-6);
         assert!((eval.deltas.rotation_dps_pct - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn build_req_merges_item_meta_reqs_and_zero_to_positive_rotation_dps_returns_100_pct() {
+        let mut old = HashMap::new();
+        old.insert("CombinedDPS".into(), 0.0);
+        old.insert("TotalEHP".into(), 5000.0);
+        old.insert("Int".into(), 28.0);
+        old.insert("ReqInt".into(), 121.0);
+        let mut new = old.clone();
+        new.insert("CombinedDPS".into(), 1500.0);
+        new.insert("ReqInt".into(), 121.0);
+
+        let meta = ItemMeta {
+            req_int: 180,
+            ..Default::default()
+        };
+        let skills = vec![SkillDelta {
+            name: "Spark".into(),
+            is_main: true,
+            base_dps: 0.0,
+            new_dps: 1500.0,
+            base_speed: 2.0,
+            new_speed: 2.0,
+            ..Default::default()
+        }];
+        let eval = evaluate_slot(
+            &CharacterInfo { level: 80, ..Default::default() },
+            &meta,
+            &crate::config::ScoringWeights::default(),
+            None,
+            Vec::new(),
+            "Body Armour".into(),
+            "Old Robe".into(),
+            None,
+            &old,
+            new,
+            skills,
+        );
+        assert_eq!(eval.deltas.build_req_int, 180.0);
+        assert!((eval.deltas.rotation_dps_pct - 100.0).abs() < 1e-6);
     }
 }

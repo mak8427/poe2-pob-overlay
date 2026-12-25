@@ -434,14 +434,37 @@ fn evaluate_mana_loop(
     old_stats: Option<&HashMap<String, f64>>,
     new_stats: Option<&HashMap<String, f64>>,
 ) -> ManaLoopDiag {
+    if stat_opt_nonneg(old_stats, "EnergyShieldProtectsMana").is_some_and(|v| v > 0.5)
+        || stat_opt_nonneg(new_stats, "EnergyShieldProtectsMana").is_some_and(|v| v > 0.5)
+    {
+        return ManaLoopDiag {
+            warning: false,
+            mapping_pts: 0.0,
+            bossing_pts: 0.0,
+            new_net: 0.0,
+            fixed_loop: false,
+        };
+    }
     let old_on_hit = stat_opt_nonneg(old_stats, "ManaOnHitRate").unwrap_or(0.0);
     let new_on_hit = stat_opt_nonneg(new_stats, "ManaOnHitRate").unwrap_or(0.0);
     let old_in = d.old_mana_regen.max(0.0) + d.old_mana_leech.max(0.0) + old_on_hit;
     let new_in = d.new_mana_regen.max(0.0) + d.new_mana_leech.max(0.0) + new_on_hit;
-    let old_spend = stat_opt_nonneg(old_stats, "ManaPerSecondCost")
-        .unwrap_or_else(|| d.old_mana_cost.max(0.0) * d.old_speed.max(0.0));
-    let new_spend = stat_opt_nonneg(new_stats, "ManaPerSecondCost")
-        .unwrap_or_else(|| d.new_mana_cost.max(0.0) * d.new_speed.max(0.0));
+    let old_has_cd = stat_opt_nonneg(old_stats, "Cooldown").is_some_and(|v| v > 0.5);
+    let new_has_cd = stat_opt_nonneg(new_stats, "Cooldown").is_some_and(|v| v > 0.5);
+    let old_spend = stat_opt_nonneg(old_stats, "ManaPerSecondCost").unwrap_or_else(|| {
+        if old_has_cd || new_has_cd {
+            0.0
+        } else {
+            d.old_mana_cost.max(0.0) * d.old_speed.max(0.0)
+        }
+    });
+    let new_spend = stat_opt_nonneg(new_stats, "ManaPerSecondCost").unwrap_or_else(|| {
+        if new_has_cd {
+            0.0
+        } else {
+            d.new_mana_cost.max(0.0) * d.new_speed.max(0.0)
+        }
+    });
     let old_net = old_in - old_spend;
     let new_net = new_in - new_spend;
 
@@ -742,10 +765,10 @@ fn build_tradeoff_note(
 ) -> Option<String> {
     let is_upgrade = matches!(raw_tier_code, "U4" | "U3" | "U2" | "U1");
 
-    // Check strong axis divergence first (e.g. Bossing ▲▲ vs Tank ▼▼)
+    // Check strong axis divergence first (e.g. Boss ▲▲ vs Tank ▼▼)
     let axes = [
-        ("Mapping", mapping),
-        ("Bossing", bossing),
+        ("Map", mapping),
+        ("Boss", bossing),
         ("Tank", tankiness),
     ];
     let best = axes.iter().max_by(|a, b| a.1.score.total_cmp(&b.1.score));
@@ -2207,5 +2230,65 @@ mod tests {
         assert!(format_axis_focus_pill(&d2, Some(&boss_focus)).is_none());
         assert!(format_axis_focus_pill(&unusable, Some(&boss_focus)).is_none());
         assert!(format_axis_focus_pill(&u3, None).is_none());
+    }
+
+    #[test]
+    fn mana_loop_skips_es_protects_mana_and_cooldown_skills_and_tradeoff_uses_compact_labels() {
+        let bench = encounter_bench_for_level(78);
+        let ch = CharacterInfo {
+            level: 78,
+            ..Default::default()
+        };
+        let meta = ItemMeta::default();
+        let lev = HashMap::new();
+
+        // Speed upgrade that would look like a broken mana loop under naive ManaCost * Speed
+        let mut d = baseline_deltas(50_000.0, 25_000.0, bench.pinnacle_slam_dmg * 1.4);
+        d.old_speed = 1.5;
+        d.new_speed = 3.0;
+        d.old_mana_cost = 25.0;
+        d.new_mana_cost = 25.0;
+        d.old_mana_regen = 40.0;
+        d.new_mana_regen = 40.0;
+
+        // 1. EnergyShieldProtectsMana returns neutral (no false mana_warning)
+        let mut eb_stats = HashMap::new();
+        eb_stats.insert("EnergyShieldProtectsMana".into(), 1.0);
+        let rep_eb = evaluate_upgrade_tier_with_stats(
+            &ch, &meta, "Wand", &d, &[], &[], None, "balanced", Some(&bench), &lev,
+            Some(&eb_stats), Some(&eb_stats),
+        );
+        assert!(!rep_eb.mana_warning, "EnergyShieldProtectsMana must not trigger mana_warning");
+
+        // 2. Cooldown skill without ManaPerSecondCost returns neutral (no false mana_warning)
+        let mut cd_stats = HashMap::new();
+        cd_stats.insert("Cooldown".into(), 6.0);
+        let rep_cd = evaluate_upgrade_tier_with_stats(
+            &ch, &meta, "Wand", &d, &[], &[], None, "balanced", Some(&bench), &lev,
+            Some(&cd_stats), Some(&cd_stats),
+        );
+        assert!(!rep_cd.mana_warning, "Cooldown skill without ManaPerSecondCost must not trigger mana_warning");
+
+        // 3. Compact axis labels in tradeoff_note use "Map" / "Boss" / "Tank"
+        let mut mixed = baseline_deltas(120_000.0, 30_000.0, bench.pinnacle_slam_dmg * 1.25);
+        mixed.new_ms_pct = 25.0;
+        mixed.move_speed_pct = 25.0;
+        mixed.new_aoe_mod = 120.0;
+        mixed.new_dps = 138_000.0;
+        mixed.dps_pct = 15.0;
+        mixed.new_avg_hit = mixed.new_dps / 1.5;
+        mixed.new_phys_max = mixed.old_phys_max * 0.78;
+        mixed.new_chaos_max = mixed.old_chaos_max * 0.78;
+        mixed.new_worst_max_hit = mixed.old_worst_max_hit * 0.78;
+        mixed.new_ehp = 23_000.0;
+        mixed.ehp_pct = -23.3;
+        let rep_mixed = evaluate_upgrade_tier(
+            &ch, &meta, "Boots", &mixed, &[], &[], None, "mapper", Some(&bench), &lev,
+        );
+        let note = rep_mixed.tradeoff_note.expect("mixed boots should emit tradeoff_note");
+        assert!(
+            note.contains("Map ") && !note.contains("Mapping") && !note.contains("Bossing"),
+            "expected compact Map/Boss/Tank labels, got: {note}"
+        );
     }
 }

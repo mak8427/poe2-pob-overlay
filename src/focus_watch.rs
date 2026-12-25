@@ -12,10 +12,43 @@ use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
+
+static FOCUS_WATCH_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static SWAY_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+fn sway_child_slot() -> &'static Mutex<Option<Child>> {
+    SWAY_CHILD.get_or_init(|| Mutex::new(None))
+}
+
+/// Kills and reaps any active `swaymsg -t subscribe` child process spawned by the focus watcher
+/// and signals background watcher loops to stop.
+#[allow(dead_code)]
+pub fn shutdown_focus_watcher() {
+    FOCUS_WATCH_SHUTDOWN.store(true, Ordering::Release);
+    kill_tracked_sway_child();
+}
+
+fn kill_tracked_sway_child() {
+    if let Some(slot) = SWAY_CHILD.get()
+        && let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+struct SwayChildGuard;
+
+impl Drop for SwayChildGuard {
+    fn drop(&mut self) {
+        kill_tracked_sway_child();
+    }
+}
 
 #[inline]
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
@@ -156,8 +189,14 @@ pub fn start_focus_watcher<F>(on_change: F)
 where
     F: Fn(FocusSnapshot) + Send + Sync + 'static,
 {
+    FOCUS_WATCH_SHUTDOWN.store(false, Ordering::Release);
     let _ = thread::Builder::new()
         .name("focus-watch".into())
+        .stack_size(if cfg!(debug_assertions) {
+            512 * 1024
+        } else {
+            256 * 1024
+        })
         .spawn(move || {
             // 1. Env-first compositor detection: active compositor env vars win over scanning
             //    `$XDG_RUNTIME_DIR` (preventing stale Niri sockets from hijacking Hyprland/Sway).
@@ -715,30 +754,45 @@ where
     }
 }
 
+fn read_hyprland_stream<R, F>(mut reader: R, state: &mut HyprState, on_change: &F)
+where
+    R: BufRead,
+    F: Fn(FocusSnapshot),
+{
+    let mut raw_buf = Vec::with_capacity(256);
+    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+        raw_buf.clear();
+        match reader.read_until(b'\n', &mut raw_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&raw_buf);
+                if state.apply_line(&line) {
+                    update_focus_from_hypr(state, on_change);
+                }
+                if raw_buf.capacity() > 8192 {
+                    raw_buf.shrink_to(512);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn run_hyprland_loop<F>(sock: PathBuf, on_change: &F)
 where
     F: Fn(FocusSnapshot),
 {
-    loop {
+    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
         let mut state = HyprState::default();
         seed_hyprland_state(&mut state, &sock);
         update_focus_from_hypr(&state, on_change);
 
         if let Ok(stream) = UnixStream::connect(&sock) {
-            let mut reader = BufReader::new(stream);
-            let mut line = String::with_capacity(256);
-            while let Ok(n) = reader.read_line(&mut line) {
-                if n == 0 {
-                    break;
-                }
-                if state.apply_line(&line) {
-                    update_focus_from_hypr(&state, on_change);
-                }
-                line.clear();
-                if line.capacity() > 8192 {
-                    line.shrink_to(512);
-                }
-            }
+            let reader = BufReader::new(stream);
+            read_hyprland_stream(reader, &mut state, on_change);
+        }
+        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            break;
         }
         thread::sleep(Duration::from_secs(2));
     }
@@ -868,7 +922,7 @@ fn run_sway_loop<F>(on_change: &F)
 where
     F: Fn(FocusSnapshot),
 {
-    loop {
+    while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
         if let Some(snap) = query_sway_snapshot() {
             update_focus_and_notify(snap, on_change);
         }
@@ -879,20 +933,36 @@ where
             .stderr(Stdio::null())
             .spawn();
         if let Ok(mut proc) = child {
-            if let Some(stdout) = proc.stdout.take() {
+            let stdout = proc.stdout.take();
+            // Track child before blocking on stdout so `shutdown_focus_watcher()` or drop
+            // immediately kills & reaps `swaymsg`.
+            kill_tracked_sway_child();
+            {
+                let mut slot = sway_child_slot().lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(proc);
+            }
+            let _guard = SwayChildGuard;
+            if let Some(stdout) = stdout {
                 let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line) {
-                    if n == 0 {
-                        break;
+                let mut raw_buf = Vec::with_capacity(256);
+                while !FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+                    raw_buf.clear();
+                    match reader.read_until(b'\n', &mut raw_buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some(snap) = query_sway_snapshot() {
+                                update_focus_and_notify(snap, on_change);
+                            }
+                            if raw_buf.capacity() > 8192 {
+                                raw_buf.shrink_to(512);
+                            }
+                        }
                     }
-                    if let Some(snap) = query_sway_snapshot() {
-                        update_focus_and_notify(snap, on_change);
-                    }
-                    line.clear();
                 }
             }
-            let _ = proc.wait();
+        }
+        if FOCUS_WATCH_SHUTDOWN.load(Ordering::Acquire) {
+            break;
         }
         thread::sleep(Duration::from_secs(2));
     }
@@ -1213,5 +1283,42 @@ mod tests {
         assert_eq!(state.title, "Path of Exile 2");
         assert_eq!(state.workspace_id, "3");
         assert!(state.matches_snapshot(&state.snapshot()));
+    }
+
+    #[test]
+    fn hyprland_stream_survives_non_utf8_window_title_and_continues_processing_events() {
+        FOCUS_WATCH_SHUTDOWN.store(false, Ordering::Release);
+        let mut raw_stream = Vec::new();
+        raw_stream.extend_from_slice(b"workspacev2>>2,main\n");
+        raw_stream.extend_from_slice(b"activewindowv2>>0x111\n");
+        raw_stream.extend_from_slice(b"activewindow>>steam_app_2694490,Path of \xff\xfe Exile 2\n");
+        raw_stream.extend_from_slice(b"activewindowv2>>0x222\n");
+        raw_stream.extend_from_slice(b"activewindow>>firefox,Mozilla Firefox\n");
+
+        let mut state = HyprState::default();
+        let emitted = std::cell::RefCell::new(Vec::new());
+        read_hyprland_stream(std::io::Cursor::new(raw_stream), &mut state, &|snap| {
+            emitted.borrow_mut().push(snap);
+        });
+
+        // Stream MUST NOT terminate on invalid UTF-8; it must reach the subsequent firefox event!
+        assert_eq!(state.window_id, "222");
+        assert_eq!(state.app_id, "firefox");
+        assert_eq!(state.title, "Mozilla Firefox");
+        assert_eq!(state.workspace_id, "2");
+        let events = emitted.borrow();
+        assert!(
+            events
+                .iter()
+                .any(|s| s.window.as_ref().is_some_and(|w| w.app_id == "steam_app_2694490" && w.title.contains('\u{FFFD}'))),
+            "non-UTF-8 title should be lossy-decoded instead of aborting stream"
+        );
+        assert!(
+            events
+                .last()
+                .and_then(|s| s.window.as_ref())
+                .is_some_and(|w| w.app_id == "firefox"),
+            "subsequent event after non-UTF-8 title must be processed"
+        );
     }
 }

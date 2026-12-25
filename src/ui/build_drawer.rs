@@ -229,7 +229,8 @@ fn build_roi_row(
 
     let head = GtkBox::new(Orientation::Horizontal, 5);
     let rank_l = Label::new(Some(&format!("#{}", item.rank.max(1))));
-    rank_l.add_css_class("craft-pool-tier");
+    rank_l.add_css_class("roi-rank");
+    rank_l.set_xalign(0.0);
     rank_l.set_valign(Align::Center);
     head.append(&rank_l);
 
@@ -250,7 +251,8 @@ fn build_roi_row(
     if !item.impact_label.trim().is_empty() {
         let imp = Label::new(Some(item.impact_label.trim()));
         imp.set_xalign(0.0);
-        imp.set_wrap(true);
+        imp.set_wrap(false);
+        imp.set_ellipsize(EllipsizeMode::End);
         imp.set_max_width_chars(42);
         imp.add_css_class("diff-pos");
         left.append(&imp);
@@ -266,7 +268,7 @@ fn build_roi_row(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let shop_btn = Button::with_label("Shop Trade2 ↗");
+        let shop_btn = Button::with_label("Trade2 ↗");
         shop_btn.add_css_class("trade-shop-btn");
         shop_btn.set_valign(Align::Center);
         let u_btn = item.clone();
@@ -528,8 +530,23 @@ pub(crate) fn build_doctor_drawer(
         left.append(&flist);
     }
 
-    // ── Right Column: Upgrade ROI + Live Liquid Emotion Anoints + Weighted-Sum Slot Shop ──
+    if !rep.weighted_trade_links.is_empty() {
+        left.append(&doctor_section_header(
+            "QUICK WEIGHTED-SUM SLOT SHOP",
+            RichTooltip::new(
+                "Quick Weighted-Sum Slot Shop",
+                "pricing",
+                "Opens instant-buyout PoE 2 Trade2 searches pre-weighted by your character's live PoB 2 DPS, EHP, and resistance deficits.",
+            )
+            .keywords(&["weighted_sum_trade", "instant_buyout", "build_breakage"]),
+            tips,
+        ));
+        build_slot_shop_buttons(&left, &rep.weighted_trade_links, &ui, tips);
+    }
+
+    // ── Right Column: Upgrade ROI + Live Liquid Emotion Anoints ──
     let right = GtkBox::new(Orientation::Vertical, 4);
+    right.add_css_class("drawer-col-right");
 
     right.append(&doctor_section_header(
         "NEXT BEST UPGRADE PER DIVINE",
@@ -584,23 +601,9 @@ pub(crate) fn build_doctor_drawer(
         right.append(&alist);
     }
 
-    if !rep.weighted_trade_links.is_empty() {
-        right.append(&doctor_section_header(
-            "QUICK WEIGHTED-SUM SLOT SHOP",
-            RichTooltip::new(
-                "Quick Weighted-Sum Slot Shop",
-                "pricing",
-                "Opens instant-buyout PoE 2 Trade2 searches pre-weighted by your character's live PoB 2 DPS, EHP, and resistance deficits.",
-            )
-            .keywords(&["weighted_sum_trade", "instant_buyout", "build_breakage"]),
-            tips,
-        ));
-        build_slot_shop_buttons(&right, &rep.weighted_trade_links, &ui, tips);
-    }
-
     cols.append(&left);
     cols.append(&right);
-    wrap_scroll_scaled(body, &cols, (scroll_max_h - 48).max(200));
+    wrap_scroll_scaled(body, &cols, (scroll_max_h - 48).clamp(200, 520));
 }
 
 #[cfg(test)]

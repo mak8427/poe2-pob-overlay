@@ -3270,7 +3270,7 @@ fn extract_pob_xml_slot_scope_affixes(
 
         // Fast-path: 99.9% of PoB XML items start directly with `Rarity:` on the first non-empty line.
         let saw_rarity = iter.peek().is_some_and(|l| l.starts_with("Rarity:"))
-            || unescaped.contains("Rarity:");
+            || unescaped.lines().any(|l| l.trim_start().starts_with("Rarity:"));
         if saw_rarity {
             while let Some(line) = iter.next() {
                 if let Some(r) = line.strip_prefix("Rarity:") {
@@ -5473,5 +5473,27 @@ Chance to Block: 26%
         assert!(gloves.contains(&"Chaos Resistance".to_string()));
 
         let _ = fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[test]
+    fn pob_xml_slot_extraction_ignores_midline_rarity_substring_when_no_rarity_header() {
+        let mut items_by_id = HashMap::new();
+        items_by_id.insert(
+            Cow::Borrowed("1"),
+            "Item Rarity: +40%\n+85 to maximum Life\n+35% to Fire Resistance\n",
+        );
+        let map = extract_pob_xml_slot_scope_affixes(
+            r#"<Slot name="Ring 1" itemId="1"/>"#,
+            &items_by_id,
+            1,
+        );
+        let ring = map
+            .get("Ring")
+            .expect("Ring affixes must not be drained by mid-line Rarity:");
+        assert!(ring.contains(&"Maximum Life".to_string()), "got: {ring:?}");
+        assert!(
+            ring.contains(&"Fire Resistance".to_string()),
+            "got: {ring:?}"
+        );
     }
 }

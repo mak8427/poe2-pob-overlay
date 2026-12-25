@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ECONOMY_TTL_SECS: u64 = 15 * 60;
+pub(crate) const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const ECONOMY_UA: &str = concat!(
     "poe2-pob-overlay/",
     env!("CARGO_PKG_VERSION"),
@@ -46,8 +47,13 @@ pub struct ExchangeItemEntry {
     pub trend_7d_pct: Option<f64>,
     pub volume: f64,
     pub category: String,
-    /// Public poe.ninja CDN artwork URL (`https://assets.poe.ninja/poe2/items/…webp`), if known.
-    #[serde(default)]
+    /// Legacy CDN artwork URL field retained for struct-literal compatibility; never populated
+    /// during ingestion or deserialization (`skip_serializing_if = "Option::is_none"`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_ignored_option_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub image_url: Option<String>,
 }
 
@@ -58,9 +64,251 @@ pub struct UniqueItemEntry {
     pub price_ex: f64,
     pub trend_7d_pct: Option<f64>,
     pub quantity: u64,
-    /// Public poe2scout / poecdn artwork URL (`https://web.poecdn.com/gen/image/…png`), if known.
-    #[serde(default)]
+    /// Legacy CDN artwork URL field retained for struct-literal compatibility; never populated
+    /// during ingestion or deserialization (`skip_serializing_if = "Option::is_none"`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_ignored_option_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub image_url: Option<String>,
+}
+
+fn deserialize_ignored_option_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(None)
+}
+
+/// Compact storage for unique variants sharing a lowercase name: stores the >99% single-variant
+/// uniques inline with zero separate `Vec` heap allocation, spilling to `Box<[UniqueItemEntry]>`
+/// only when multiple base types share a name.
+#[derive(Debug, Clone)]
+pub enum UniqueBucket {
+    Single(UniqueItemEntry),
+    Multi(Box<[UniqueItemEntry]>),
+}
+
+impl UniqueBucket {
+    #[inline]
+    pub fn as_slice(&self) -> &[UniqueItemEntry] {
+        match self {
+            UniqueBucket::Single(entry) => std::slice::from_ref(entry),
+            UniqueBucket::Multi(entries) => entries,
+        }
+    }
+
+    fn upsert(&mut self, entry: UniqueItemEntry) {
+        match self {
+            UniqueBucket::Single(existing) => {
+                if existing.base_type.eq_ignore_ascii_case(&entry.base_type) {
+                    *existing = entry;
+                } else {
+                    let prev = existing.clone();
+                    *self = UniqueBucket::Multi(vec![prev, entry].into_boxed_slice());
+                }
+            }
+            UniqueBucket::Multi(entries) => {
+                if let Some(existing) = entries
+                    .iter_mut()
+                    .find(|e| e.base_type.eq_ignore_ascii_case(&entry.base_type))
+                {
+                    *existing = entry;
+                } else {
+                    let mut v = Vec::with_capacity(entries.len() + 1);
+                    v.extend(entries.iter().cloned());
+                    v.push(entry);
+                    *self = UniqueBucket::Multi(v.into_boxed_slice());
+                }
+            }
+        }
+    }
+}
+
+impl From<UniqueItemEntry> for UniqueBucket {
+    fn from(entry: UniqueItemEntry) -> Self {
+        UniqueBucket::Single(entry)
+    }
+}
+
+impl From<Vec<UniqueItemEntry>> for UniqueBucket {
+    fn from(mut entries: Vec<UniqueItemEntry>) -> Self {
+        if entries.len() == 1 {
+            UniqueBucket::Single(entries.pop().unwrap())
+        } else {
+            UniqueBucket::Multi(entries.into_boxed_slice())
+        }
+    }
+}
+
+/// Compact unique item map backed by [`UniqueBucket`] (eliminates per-unique `Vec` allocations
+/// while preserving `insert(key, vec![...])`, `get(key)`, `Index<&str>`, and array JSON wire format).
+#[derive(Debug, Clone, Default)]
+pub struct UniqueMap(HashMap<String, UniqueBucket>);
+
+impl UniqueMap {
+    pub fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    #[allow(dead_code)]
+    pub fn insert(
+        &mut self,
+        key: String,
+        entries: impl Into<UniqueBucket>,
+    ) -> Option<UniqueBucket> {
+        self.0.insert(key, entries.into())
+    }
+
+    pub fn upsert(&mut self, key: String, entry: UniqueItemEntry) {
+        match self.0.get_mut(&key) {
+            Some(bucket) => bucket.upsert(entry),
+            None => {
+                self.0.insert(key, UniqueBucket::Single(entry));
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&[UniqueItemEntry]> {
+        self.0.get(key).map(UniqueBucket::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket(&self, key: &str) -> Option<&UniqueBucket> {
+        self.0.get(key)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+
+    #[allow(dead_code)]
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &[UniqueItemEntry])> {
+        self.0.iter().map(|(k, b)| (k, b.as_slice()))
+    }
+
+    fn merge_missing_from(&mut self, other: &UniqueMap) {
+        for (k, bucket) in &other.0 {
+            self.0.entry(k.clone()).or_insert_with(|| bucket.clone());
+        }
+    }
+}
+
+impl std::ops::Index<&str> for UniqueMap {
+    type Output = [UniqueItemEntry];
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.0[key].as_slice()
+    }
+}
+
+impl Serialize for UniqueMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, bucket) in &self.0 {
+            map.serialize_entry(k, bucket.as_slice())?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for UniqueMap {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct BucketDe(UniqueBucket);
+
+        impl<'de> Deserialize<'de> for BucketDe {
+            #[inline]
+            fn deserialize<D2: serde::Deserializer<'de>>(
+                d: D2,
+            ) -> std::result::Result<Self, D2::Error> {
+                struct SeqVis;
+                impl<'de> serde::de::Visitor<'de> for SeqVis {
+                    type Value = BucketDe;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a sequence of unique entries")
+                    }
+                    #[inline]
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> std::result::Result<Self::Value, A::Error> {
+                        let Some(first) = seq.next_element::<UniqueItemEntry>()? else {
+                            return Ok(BucketDe(UniqueBucket::Multi(Box::new([]))));
+                        };
+                        let Some(second) = seq.next_element::<UniqueItemEntry>()? else {
+                            return Ok(BucketDe(UniqueBucket::Single(first)));
+                        };
+                        let mut v =
+                            Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(2));
+                        v.push(first);
+                        v.push(second);
+                        while let Some(elem) = seq.next_element::<UniqueItemEntry>()? {
+                            v.push(elem);
+                        }
+                        Ok(BucketDe(UniqueBucket::Multi(v.into_boxed_slice())))
+                    }
+                }
+                d.deserialize_seq(SeqVis)
+            }
+        }
+
+        struct MapVis;
+        impl<'de> serde::de::Visitor<'de> for MapVis {
+            type Value = UniqueMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of unique item lists")
+            }
+            #[inline]
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some((k, BucketDe(bucket))) = map.next_entry::<String, BucketDe>()? {
+                    out.insert(k, bucket);
+                }
+                out.shrink_to_fit();
+                Ok(UniqueMap(out))
+            }
+        }
+
+        deserializer.deserialize_map(MapVis)
+    }
 }
 
 /// Built-in public poe.ninja CDN artwork for the core trade currencies, used whenever the cached
@@ -86,71 +334,6 @@ pub const KNOWN_CURRENCY_ICONS: &[(&str, &str)] = &[
 
 fn default_true() -> bool {
     true
-}
-
-/// Deserializes `HashMap<String, Vec<UniqueItemEntry>>` using exact capacity (`with_capacity(1)`
-/// for the >99% single-variant unique entries instead of Rust `Vec`'s default growth to capacity 4,
-/// saving ~155 KB of dead heap slack per cached economy snapshot).
-fn deserialize_compact_uniques<'de, D>(
-    deserializer: D,
-) -> std::result::Result<HashMap<String, Vec<UniqueItemEntry>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct CompactUniqueVec(Vec<UniqueItemEntry>);
-
-    impl<'de> Deserialize<'de> for CompactUniqueVec {
-        #[inline]
-        fn deserialize<D2: serde::Deserializer<'de>>(
-            d: D2,
-        ) -> std::result::Result<Self, D2::Error> {
-            struct SeqVis;
-            impl<'de> serde::de::Visitor<'de> for SeqVis {
-                type Value = CompactUniqueVec;
-                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str("a sequence of unique entries")
-                }
-                #[inline]
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> std::result::Result<Self::Value, A::Error> {
-                    let Some(first) = seq.next_element::<UniqueItemEntry>()? else {
-                        return Ok(CompactUniqueVec(Vec::new()));
-                    };
-                    let mut v = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(1));
-                    v.push(first);
-                    while let Some(elem) = seq.next_element::<UniqueItemEntry>()? {
-                        v.push(elem);
-                    }
-                    Ok(CompactUniqueVec(v))
-                }
-            }
-            d.deserialize_seq(SeqVis)
-        }
-    }
-
-    struct MapVis;
-    impl<'de> serde::de::Visitor<'de> for MapVis {
-        type Value = HashMap<String, Vec<UniqueItemEntry>>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map of unique item lists")
-        }
-        #[inline]
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
-            while let Some((k, CompactUniqueVec(v))) = map.next_entry::<String, CompactUniqueVec>()?
-            {
-                out.insert(k, v);
-            }
-            Ok(out)
-        }
-    }
-
-    deserializer.deserialize_map(MapVis)
 }
 
 #[inline]
@@ -241,9 +424,9 @@ pub struct EconomySnapshot {
     pub rates_in_ex: HashMap<String, f64>,
     /// Lowercase exchange item name -> entry.
     pub exchange_items: HashMap<String, ExchangeItemEntry>,
-    /// Lowercase unique item name -> list of entries (disambiguated by `base_type` if multiple).
-    #[serde(default, deserialize_with = "deserialize_compact_uniques")]
-    pub uniques: HashMap<String, Vec<UniqueItemEntry>>,
+    /// Lowercase unique item name -> compact unique bucket (disambiguated by `base_type` if multiple).
+    #[serde(default)]
+    pub uniques: UniqueMap,
     /// Currency API ID (e.g. `"divine"`) -> public poe.ninja CDN artwork URL.
     #[serde(default)]
     pub currency_icons: HashMap<String, String>,
@@ -263,7 +446,7 @@ impl Default for EconomySnapshot {
             currency_rates_live: false,
             rates_in_ex,
             exchange_items: HashMap::new(),
-            uniques: HashMap::new(),
+            uniques: UniqueMap::new(),
             currency_icons: HashMap::new(),
         }
     }
@@ -296,7 +479,16 @@ impl EconomySnapshot {
 
     pub fn is_fresh(&self) -> bool {
         let now = now_epoch_secs();
-        self.fetched_epoch > 0 && now.saturating_sub(self.fetched_epoch) < ECONOMY_TTL_SECS
+        self.fetched_epoch > 0
+            && self.fetched_epoch <= now.saturating_add(60)
+            && now.saturating_sub(self.fetched_epoch) < ECONOMY_TTL_SECS
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.rates_in_ex.shrink_to_fit();
+        self.exchange_items.shrink_to_fit();
+        self.uniques.shrink_to_fit();
+        self.currency_icons.shrink_to_fit();
     }
 
     /// `<1 ms` case-insensitive item lookup in the cached economy snapshot (zero heap allocations
@@ -578,17 +770,63 @@ pub(crate) fn normalize_icon_url(raw: &str) -> Option<String> {
         .then(|| u.to_string())
 }
 
-/// Locally known currency artwork URLs (`id -> url`) for the core trade currencies
-/// (`divine`, `exalted`, `chaos`, `mirror`), read from the newest cached economy snapshot on disk
-/// (no network I/O) and completed with the built-in [`KNOWN_CURRENCY_ICONS`] fallbacks.
-pub fn cached_currency_icon_urls() -> HashMap<String, String> {
-    let snap = load_cached_detected_league()
-        .and_then(|league| load_cached_economy(&league))
-        .map(|(s, _)| s)
-        .or_else(|| newest_cached_economy(&cache_dir()));
-    currency_icon_urls_from(snap.as_ref())
+#[derive(Deserialize)]
+struct EconomyIconsOnly {
+    #[serde(default)]
+    currency_icons: HashMap<String, String>,
 }
 
+fn read_bounded_cache_bytes(path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() > MAX_CACHE_BYTES {
+        return None;
+    }
+    let cap = (meta.len() as usize)
+        .min(MAX_CACHE_BYTES as usize)
+        .saturating_add(1);
+    let mut raw = Vec::with_capacity(cap);
+    file.take(MAX_CACHE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if (raw.len() as u64) > MAX_CACHE_BYTES {
+        return None;
+    }
+    Some(raw)
+}
+
+fn load_cached_currency_icons_from_file(path: &Path) -> Option<HashMap<String, String>> {
+    let raw = read_bounded_cache_bytes(path)?;
+    let raw_str = String::from_utf8(raw).ok()?;
+    let parsed = serde_json::from_str::<EconomyIconsOnly>(&raw_str).ok()?;
+    Some(parsed.currency_icons)
+}
+
+/// Locally known currency artwork URLs (`id -> url`) for the core trade currencies
+/// (`divine`, `exalted`, `chaos`, `mirror`), read from the newest cached economy snapshot on disk
+/// (no network I/O, parsing only `currency_icons` without materializing full item tables) and
+/// completed with the built-in [`KNOWN_CURRENCY_ICONS`] fallbacks.
+pub fn cached_currency_icon_urls() -> HashMap<String, String> {
+    let icons = load_cached_detected_league()
+        .and_then(|league| load_cached_currency_icons_from_file(&economy_cache_path(&league)))
+        .or_else(|| newest_cached_currency_icons(&cache_dir()));
+    currency_icon_urls_from_map(icons.as_ref())
+}
+
+fn currency_icon_urls_from_map(icons: Option<&HashMap<String, String>>) -> HashMap<String, String> {
+    KNOWN_CURRENCY_ICONS
+        .iter()
+        .map(|(id, fallback)| {
+            let url = icons
+                .and_then(|m| m.get(*id))
+                .and_then(|u| normalize_icon_url(u))
+                .unwrap_or_else(|| (*fallback).to_string());
+            ((*id).to_string(), url)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn currency_icon_urls_from(snap: Option<&EconomySnapshot>) -> HashMap<String, String> {
     KNOWN_CURRENCY_ICONS
         .iter()
@@ -601,7 +839,26 @@ fn currency_icon_urls_from(snap: Option<&EconomySnapshot>) -> HashMap<String, St
         .collect()
 }
 
-/// Newest `economy_*.json` snapshot in `dir` that still deserializes.
+fn newest_cached_currency_icons(dir: &Path) -> Option<HashMap<String, String>> {
+    let mut candidates: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("economy_") && n.ends_with(".json"))
+        })
+        .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .collect();
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    candidates
+        .into_iter()
+        .find_map(|(_, p)| load_cached_currency_icons_from_file(&p))
+}
+
+/// Newest `economy_*.json` snapshot in `dir` that still deserializes (bounded by `MAX_CACHE_BYTES`).
+#[cfg(test)]
 fn newest_cached_economy(dir: &Path) -> Option<EconomySnapshot> {
     let mut candidates: Vec<(SystemTime, PathBuf)> = fs::read_dir(dir)
         .ok()?
@@ -616,8 +873,9 @@ fn newest_cached_economy(dir: &Path) -> Option<EconomySnapshot> {
         .collect();
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
     candidates.into_iter().find_map(|(_, p)| {
-        let bytes = fs::read(p).ok()?;
-        serde_json::from_slice::<EconomySnapshot>(&bytes).ok()
+        let bytes = read_bounded_cache_bytes(&p)?;
+        let raw_str = String::from_utf8(bytes).ok()?;
+        serde_json::from_str::<EconomySnapshot>(&raw_str).ok()
     })
 }
 
@@ -742,23 +1000,64 @@ pub fn economy_cache_path(league: &str) -> PathBuf {
     cache_dir().join(format!("economy_{}.json", sanitize_league_filename(league)))
 }
 
-/// Loads a cached economy snapshot from disk (returning `(snapshot, is_fresh)`).
+/// Loads a cached economy snapshot from disk (returning `(snapshot, is_fresh)`),
+/// bounding reads to `MAX_CACHE_BYTES` (16 MiB) and sanitizing invalid/non-positive currency rates.
 pub fn load_cached_economy(league: &str) -> Option<(EconomySnapshot, bool)> {
     let path = economy_cache_path(league);
-    let mut file = File::open(&path).ok()?;
+    load_cached_economy_from_path(&path)
+}
+
+fn load_cached_economy_from_path(path: &Path) -> Option<(EconomySnapshot, bool)> {
+    let file = File::open(path).ok()?;
     let meta = file.metadata().ok();
+    if meta.as_ref().is_some_and(|m| m.len() > MAX_CACHE_BYTES) {
+        return None;
+    }
     let fresh_by_mtime = meta
         .as_ref()
         .and_then(|m| m.modified().ok())
         .and_then(|mt| SystemTime::now().duration_since(mt).ok())
         .is_some_and(|age| age < Duration::from_secs(ECONOMY_TTL_SECS));
     // +1 prevents `read_to_end` from doubling capacity on EOF check!
-    let cap = meta.map_or(0, |m| (m.len() as usize).saturating_add(1));
+    let cap = meta.map_or(0, |m| {
+        (m.len() as usize)
+            .min(MAX_CACHE_BYTES as usize)
+            .saturating_add(1)
+    });
     let mut raw = Vec::with_capacity(cap);
-    file.read_to_end(&mut raw).ok()?;
+    file.take(MAX_CACHE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if (raw.len() as u64) > MAX_CACHE_BYTES {
+        return None;
+    }
     // Single-pass SIMD UTF-8 validation -> `serde_json::from_str` fast `StrRead` path (zero copy!)
     let raw_str = String::from_utf8(raw).ok()?;
-    let snap = serde_json::from_str::<EconomySnapshot>(&raw_str).ok()?;
+    let mut snap = serde_json::from_str::<EconomySnapshot>(&raw_str).ok()?;
+    let rates_valid = snap.divine_ex_rate.is_finite()
+        && snap.divine_ex_rate > 0.0
+        && snap.chaos_ex_rate.is_finite()
+        && snap.chaos_ex_rate > 0.0;
+    if !rates_valid {
+        snap.currency_rates_live = false;
+        if !snap.divine_ex_rate.is_finite() || snap.divine_ex_rate <= 0.0 {
+            snap.divine_ex_rate = 100.0;
+        }
+        if !snap.chaos_ex_rate.is_finite() || snap.chaos_ex_rate <= 0.0 {
+            snap.chaos_ex_rate = 3.0;
+        }
+    }
+    snap.rates_in_ex.insert("exalted".to_string(), 1.0);
+    snap.rates_in_ex
+        .entry("divine".to_string())
+        .or_insert(snap.divine_ex_rate);
+    snap.rates_in_ex
+        .entry("chaos".to_string())
+        .or_insert(snap.chaos_ex_rate);
+    // Keep only the 4 core currency icons in memory.
+    snap.currency_icons
+        .retain(|k, _| KNOWN_CURRENCY_ICONS.iter().any(|(known, _)| known.eq_ignore_ascii_case(k)));
+    snap.shrink_to_fit();
     let is_fresh = snap.is_fresh() && fresh_by_mtime;
     Some((snap, is_fresh))
 }
@@ -996,11 +1295,10 @@ pub(crate) fn parse_poe_ninja_overview(
         }
     }
     for (&id, &(_, img_opt)) in &id_meta {
-        if let Some(img) = img_opt {
-            let core_id = KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| *k == id);
-            if is_currency_cat || core_id {
-                snap.currency_icons.insert(id.to_string(), img.to_string());
-            }
+        if let Some(img) = img_opt
+            && KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| *k == id)
+        {
+            snap.currency_icons.insert(id.to_string(), img.to_string());
         }
     }
 
@@ -1010,7 +1308,7 @@ pub(crate) fn parse_poe_ninja_overview(
         ("divine", snap.divine_ex_rate),
         ("chaos", snap.chaos_ex_rate),
     ] {
-        if let Some(&(Some(name), img_opt)) = id_meta.get(core_id)
+        if let Some(&(Some(name), _)) = id_meta.get(core_id)
             && ex_val.is_finite()
             && ex_val > 0.0
         {
@@ -1022,7 +1320,7 @@ pub(crate) fn parse_poe_ninja_overview(
                     trend_7d_pct: None,
                     volume: 1000.0,
                     category: "Currency".to_string(),
-                    image_url: img_opt.map(str::to_string),
+                    image_url: None,
                 });
         }
     }
@@ -1069,7 +1367,7 @@ pub(crate) fn parse_poe_ninja_overview(
                 }
             }
 
-            if let Some(&(Some(name), img_opt)) = id_meta.get(id) {
+            if let Some(&(Some(name), _)) = id_meta.get(id) {
                 snap.exchange_items.insert(
                     name.to_lowercase(),
                     ExchangeItemEntry {
@@ -1078,7 +1376,7 @@ pub(crate) fn parse_poe_ninja_overview(
                         trend_7d_pct,
                         volume,
                         category: category.to_string(),
-                        image_url: img_opt.map(str::to_string),
+                        image_url: None,
                     },
                 );
                 count += 1;
@@ -1128,10 +1426,6 @@ pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let trend_7d_pct = compute_price_log_trend(item.get("PriceLogs"));
-        let image_url = item
-            .get("IconUrl")
-            .and_then(Value::as_str)
-            .and_then(normalize_icon_url);
 
         let entry = UniqueItemEntry {
             name: name.to_string(),
@@ -1139,21 +1433,9 @@ pub(crate) fn parse_poe2scout_uniques(val: &Value, snap: &mut EconomySnapshot) -
             price_ex,
             trend_7d_pct,
             quantity,
-            image_url,
+            image_url: None,
         };
-        let key = name.to_lowercase();
-        let bucket = snap
-            .uniques
-            .entry(key)
-            .or_insert_with(|| Vec::with_capacity(1));
-        if let Some(existing) = bucket
-            .iter_mut()
-            .find(|e| e.base_type.eq_ignore_ascii_case(&entry.base_type))
-        {
-            *existing = entry;
-        } else {
-            bucket.push(entry);
-        }
+        snap.uniques.upsert(name.to_lowercase(), entry);
         added += 1;
     }
     (added, pages)
@@ -1267,8 +1549,6 @@ struct ScoutUniqueItemDto {
     current_quantity: Option<u64>,
     #[serde(default, rename = "PriceLogs")]
     price_logs: Option<Vec<Option<ScoutPriceLogDto>>>,
-    #[serde(default, rename = "IconUrl")]
-    icon_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1370,11 +1650,10 @@ fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySn
         }
     }
     for (&id, &(_, img_opt)) in &id_meta {
-        if let Some(img) = img_opt {
-            let core_id = KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| *k == id);
-            if is_currency_cat || core_id {
-                snap.currency_icons.insert(id.to_string(), img.to_string());
-            }
+        if let Some(img) = img_opt
+            && KNOWN_CURRENCY_ICONS.iter().any(|(k, _)| *k == id)
+        {
+            snap.currency_icons.insert(id.to_string(), img.to_string());
         }
     }
     for (core_id, ex_val) in [
@@ -1382,7 +1661,7 @@ fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySn
         ("divine", snap.divine_ex_rate),
         ("chaos", snap.chaos_ex_rate),
     ] {
-        if let Some(&(Some(name), img_opt)) = id_meta.get(core_id)
+        if let Some(&(Some(name), _)) = id_meta.get(core_id)
             && ex_val.is_finite()
             && ex_val > 0.0
         {
@@ -1394,7 +1673,7 @@ fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySn
                     trend_7d_pct: None,
                     volume: 1000.0,
                     category: "Currency".to_string(),
-                    image_url: img_opt.map(str::to_string),
+                    image_url: None,
                 });
         }
     }
@@ -1435,7 +1714,7 @@ fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySn
                 snap.chaos_ex_rate = price_ex;
             }
         }
-        if let Some(&(Some(name), img_opt)) = id_meta.get(id) {
+        if let Some(&(Some(name), _)) = id_meta.get(id) {
             snap.exchange_items.insert(
                 name.to_lowercase(),
                 ExchangeItemEntry {
@@ -1444,7 +1723,7 @@ fn ingest_ninja_dto(dto: &NinjaOverviewDto, category: &str, snap: &mut EconomySn
                     trend_7d_pct,
                     volume,
                     category: category.to_string(),
-                    image_url: img_opt.map(str::to_string),
+                    image_url: None,
                 },
             );
             count += 1;
@@ -1498,28 +1777,15 @@ fn ingest_scout_dto(dto: &ScoutUniquesDto, snap: &mut EconomySnapshot) -> (usize
             let pct = ((newest? - oldest) / oldest) * 100.0;
             pct.is_finite().then(|| (pct * 10.0).round() / 10.0)
         });
-        let image_url = item.icon_url.as_deref().and_then(normalize_icon_url);
         let entry = UniqueItemEntry {
             name: name.to_string(),
             base_type,
             price_ex,
             trend_7d_pct,
             quantity,
-            image_url,
+            image_url: None,
         };
-        let key = name.to_lowercase();
-        let bucket = snap
-            .uniques
-            .entry(key)
-            .or_insert_with(|| Vec::with_capacity(1));
-        if let Some(existing) = bucket
-            .iter_mut()
-            .find(|e| e.base_type.eq_ignore_ascii_case(&entry.base_type))
-        {
-            *existing = entry;
-        } else {
-            bucket.push(entry);
-        }
+        snap.uniques.upsert(name.to_lowercase(), entry);
         added += 1;
     }
     (added, pages)
@@ -1611,7 +1877,7 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         currency_rates_live: false,
         rates_in_ex: HashMap::from([("exalted".to_string(), 1.0)]),
         exchange_items: HashMap::new(),
-        uniques: HashMap::new(),
+        uniques: UniqueMap::new(),
         currency_icons: HashMap::new(),
     };
 
@@ -1697,6 +1963,7 @@ pub fn fetch_or_load_economy(league: &str, force_refresh: bool) -> Result<Econom
         scout_failures,
     );
 
+    snap.shrink_to_fit();
     save_cached_economy(&snap);
     Ok(snap)
 }
@@ -1802,11 +2069,7 @@ fn merge_partial_stale_fallback(
     if scout_loaded == 0 {
         snap.uniques = stale.uniques.clone();
     } else if scout_failures > 0 {
-        for (k, entries) in &stale.uniques {
-            snap.uniques
-                .entry(k.clone())
-                .or_insert_with(|| entries.clone());
-        }
+        snap.uniques.merge_missing_from(&stale.uniques);
     }
 }
 
@@ -1959,14 +2222,16 @@ mod tests {
         parse_poe_ninja_overview(&payload, "Currency", &mut snap);
 
         let mirror = snap.exchange_items.get("mirror of kalandra").expect("mirror");
-        assert_eq!(
-            mirror.image_url.as_deref(),
-            Some("https://assets.poe.ninja/poe2/items/stackablecurrency/currencyduplicate.webp")
-        );
+        // Unused per-item `image_url` is intentionally omitted to cut snapshot RAM & disk JSON.
+        assert!(mirror.image_url.is_none());
         // Non-HTTPS images are dropped, never stored.
         assert!(snap.exchange_items["orb of alchemy"].image_url.is_none());
         assert!(!snap.currency_icons.contains_key("alch"));
-        // Snapshot image wins over the built-in fallback; blank image falls back.
+        // Core currency icons are still captured in `currency_icons`; blank image falls back.
+        assert_eq!(
+            snap.currency_icon_url("mirror").as_deref(),
+            Some("https://assets.poe.ninja/poe2/items/stackablecurrency/currencyduplicate.webp")
+        );
         assert_eq!(
             snap.currency_icon_url("Divine").as_deref(),
             Some("https://assets.poe.ninja/poe2/items/stackablecurrency/currencymodvalues-new.webp")
@@ -2007,11 +2272,14 @@ mod tests {
         let mut snap = EconomySnapshot::default();
         let (added, _) = parse_poe2scout_uniques(&payload, &mut snap);
         assert_eq!(added, 2);
-        assert_eq!(
-            snap.uniques["ingenuity"][0].image_url.as_deref(),
-            Some("https://web.poecdn.com/gen/image/WzI1LDE0/abc123/Ingenuity.png")
-        );
+        // Unused per-unique `image_url` is not populated (saves ~104 KB RAM + 43% disk JSON).
+        assert!(snap.uniques["ingenuity"][0].image_url.is_none());
         assert!(snap.uniques["bones of ullr"][0].image_url.is_none());
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(
+            !serialized.contains("image_url"),
+            "skip_serializing_if must omit None image_url from disk JSON"
+        );
     }
 
     #[test]
@@ -2334,7 +2602,10 @@ mod tests {
             snap_val.uniques["headhunter"][0].trend_7d_pct,
             snap_dto.uniques["headhunter"][0].trend_7d_pct
         );
-        assert_eq!(snap_dto.uniques["headhunter"].capacity(), 1);
+        assert!(matches!(
+            snap_dto.uniques.bucket("headhunter"),
+            Some(UniqueBucket::Single(_))
+        ));
     }
 
     #[test]
@@ -2499,5 +2770,117 @@ mod tests {
             sanitize_league_filename("Conquerors of Wraeclast"),
             "conquerors_of_wraeclast"
         );
+    }
+
+    #[test]
+    fn future_fetched_epoch_is_not_fresh_and_load_sanitizes_rates_and_compacts_uniques() {
+        let now = now_epoch_secs();
+        let future_snap = EconomySnapshot {
+            league: "Future".into(),
+            fetched_epoch: now + 3600,
+            ..Default::default()
+        };
+        assert!(
+            !future_snap.is_fresh(),
+            "future fetched_epoch (> now + 60s) must never be considered fresh"
+        );
+
+        let slight_skew = EconomySnapshot {
+            league: "Skew".into(),
+            fetched_epoch: now + 30,
+            ..Default::default()
+        };
+        assert!(slight_skew.is_fresh(), "small <=60s NTP skew stays fresh");
+
+        // Multi-variant unique spills cleanly from Single -> Multi and roundtrips JSON array format
+        let mut map = UniqueMap::new();
+        map.upsert(
+            "against the darkness".into(),
+            UniqueItemEntry {
+                name: "Against the Darkness".into(),
+                base_type: "Time-Lost Diamond".into(),
+                price_ex: 120.0,
+                trend_7d_pct: None,
+                quantity: 10,
+                image_url: None,
+            },
+        );
+        assert!(matches!(
+            map.bucket("against the darkness"),
+            Some(UniqueBucket::Single(_))
+        ));
+        map.upsert(
+            "against the darkness".into(),
+            UniqueItemEntry {
+                name: "Against the Darkness".into(),
+                base_type: "Time-Lost Ruby".into(),
+                price_ex: 240.0,
+                trend_7d_pct: None,
+                quantity: 5,
+                image_url: None,
+            },
+        );
+        assert!(matches!(
+            map.bucket("against the darkness"),
+            Some(UniqueBucket::Multi(_))
+        ));
+        assert_eq!(map["against the darkness"].len(), 2);
+
+        // Disk load sanitizes non-positive rates, clears currency_rates_live, and strips legacy image_url
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+            "poe2_econ_sanitize_{}_{nanos}.json",
+            std::process::id()
+        ));
+        let bad_json = format!(
+            r#"{{
+                "league": "Test",
+                "fetched_epoch": {now},
+                "divine_ex_rate": 0.0,
+                "chaos_ex_rate": -5.0,
+                "currency_rates_live": true,
+                "rates_in_ex": {{}},
+                "exchange_items": {{
+                    "divine orb": {{
+                        "name": "Divine Orb",
+                        "price_ex": 100.0,
+                        "trend_7d_pct": null,
+                        "volume": 50.0,
+                        "category": "Currency",
+                        "image_url": "https://assets.poe.ninja/old.webp"
+                    }}
+                }},
+                "uniques": {{
+                    "headhunter": [{{
+                        "name": "Headhunter",
+                        "base_type": "Heavy Belt",
+                        "price_ex": 5000.0,
+                        "trend_7d_pct": null,
+                        "quantity": 10,
+                        "image_url": "https://web.poecdn.com/old.png"
+                    }}]
+                }},
+                "currency_icons": {{
+                    "divine": "https://assets.poe.ninja/div.webp",
+                    "alch": "https://assets.poe.ninja/alch.webp"
+                }}
+            }}"#
+        );
+        fs::write(&p, bad_json).unwrap();
+        let (loaded, _fresh) = load_cached_economy_from_path(&p).expect("loads and sanitizes");
+        let _ = fs::remove_file(&p);
+        assert!(!loaded.currency_rates_live);
+        assert!((loaded.divine_ex_rate - 100.0).abs() < 1e-9);
+        assert!((loaded.chaos_ex_rate - 3.0).abs() < 1e-9);
+        assert!(loaded.exchange_items["divine orb"].image_url.is_none());
+        assert!(loaded.uniques["headhunter"][0].image_url.is_none());
+        assert!(matches!(
+            loaded.uniques.bucket("headhunter"),
+            Some(UniqueBucket::Single(_))
+        ));
+        assert!(loaded.currency_icons.contains_key("divine"));
+        assert!(!loaded.currency_icons.contains_key("alch"));
     }
 }

@@ -198,68 +198,108 @@ pub fn evaluate_tablet_or_relic(
     let kind = detect_kind_fast(raw_text)?;
     let header = parse_item_header(raw_text);
 
+    let is_unique = header.rarity.eq_ignore_ascii_case("unique")
+        || header.rarity.eq_ignore_ascii_case("relic");
     let mut item_level: Option<u32> = None;
     let mut maps_in_range: Option<u32> = None;
     let mut unidentified = false;
     let mut corrupted = false;
-    let mut implicit_lines: Vec<String> = Vec::new();
-    let mut explicit_lines: Vec<String> = Vec::new();
+    let mut implicit_lines: Vec<&str> = Vec::new();
+    let mut explicit_lines: Vec<&str> = Vec::new();
 
-    for raw_line in raw_text.lines() {
-        let l = raw_line.trim();
-        if l.is_empty() || l.starts_with("--------") || l.starts_with("{ ") {
-            continue;
-        }
-        if l == header.name || l == header.base {
-            continue;
-        }
-        if l.eq_ignore_ascii_case("unidentified") {
-            unidentified = true;
-            continue;
-        }
-        if l.eq_ignore_ascii_case("corrupted")
-            || l.eq_ignore_ascii_case("twice corrupted")
-            || l.eq_ignore_ascii_case("mirrored")
-        {
-            corrupted = true;
-            continue;
-        }
-        if let Some(rest) = strip_prefix_ci(l, "Item Level:") {
-            if let Some(v) = parse_first_positive_f64(rest) {
-                item_level = Some(v.round() as u32);
+    let has_dividers = raw_text.contains("--------");
+    let mut non_empty_sec_idx = 0usize;
+    let mut seen_explicit_section = false;
+
+    for raw_sec in raw_text.split("--------") {
+        let mut has_any = false;
+        for line in raw_sec.lines().map(str::trim) {
+            if !line.is_empty() {
+                has_any = true;
+                break;
             }
+        }
+        if !has_any {
             continue;
         }
-        if let Some(rest) = strip_prefix_ci(l, "Uses Remaining:")
-            .or_else(|| strip_prefix_ci(l, "Uses:"))
+        let sec_idx = non_empty_sec_idx;
+        non_empty_sec_idx += 1;
+
+        // Skip Unique prose flavor-text section (digit-free prose block appearing after explicit mods)
+        // while preserving status flag sections (`Corrupted`, `Unidentified`, `Mirrored`).
+        if has_dividers
+            && sec_idx > 0
+            && is_unique
+            && seen_explicit_section
+            && is_unique_flavor_section(raw_sec)
         {
-            if let Some(v) = parse_first_positive_f64(rest) {
-                maps_in_range = Some(v.round() as u32);
+            continue;
+        }
+
+        let mut sec_added_explicit = false;
+        for raw_line in raw_sec.lines() {
+            let l = raw_line.trim();
+            if l.is_empty() || l.starts_with("{ ") {
+                continue;
             }
-            continue;
-        }
-        if is_non_mod_metadata_line(l) {
-            continue;
+            if l == header.name || l == header.base {
+                continue;
+            }
+            if l.eq_ignore_ascii_case("unidentified") {
+                unidentified = true;
+                continue;
+            }
+            if l.eq_ignore_ascii_case("corrupted")
+                || l.eq_ignore_ascii_case("twice corrupted")
+                || l.eq_ignore_ascii_case("mirrored")
+            {
+                corrupted = true;
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ci(l, "Item Level:") {
+                if let Some(v) = parse_first_positive_f64(rest) {
+                    item_level = Some(v.round() as u32);
+                }
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ci(l, "Uses Remaining:")
+                .or_else(|| strip_prefix_ci(l, "Uses:"))
+            {
+                if let Some(v) = parse_first_positive_f64(rest) {
+                    maps_in_range = Some(v.round() as u32);
+                }
+                continue;
+            }
+            if is_non_mod_metadata_line(l) {
+                continue;
+            }
+
+            let is_implicit = ends_with_ascii_ci(l, "(implicit)");
+            let clean = strip_trailing_tags(l);
+            if clean.is_empty() {
+                continue;
+            }
+
+            if kind == TabletRelicKind::PrecursorTablet
+                && is_implicit
+                && maps_in_range.is_none()
+                && let Some(n) = parse_maps_in_range_line(clean)
+            {
+                maps_in_range = Some(n);
+                implicit_lines.push(clean);
+                continue;
+            }
+
+            if is_implicit {
+                implicit_lines.push(clean);
+            } else {
+                explicit_lines.push(clean);
+                sec_added_explicit = true;
+            }
         }
 
-        let is_implicit = ends_with_ascii_ci(l, "(implicit)");
-        let clean = strip_trailing_tags(l);
-        if clean.is_empty() {
-            continue;
-        }
-
-        if kind == TabletRelicKind::PrecursorTablet && maps_in_range.is_none()
-            && let Some(n) = parse_maps_in_range_line(clean)
-        {
-            maps_in_range = Some(n);
-            implicit_lines.push(clean.to_string());
-            continue;
-        }
-
-        if is_implicit {
-            implicit_lines.push(clean.to_string());
-        } else {
-            explicit_lines.push(clean.to_string());
+        if sec_added_explicit {
+            seen_explicit_section = true;
         }
     }
 
@@ -309,7 +349,6 @@ pub fn evaluate_tablet_or_relic(
         });
     }
 
-    let is_unique = header.rarity.eq_ignore_ascii_case("unique");
     let mut low_buf = String::with_capacity(96);
 
     match kind {
@@ -395,8 +434,8 @@ pub fn evaluate_tablet_or_relic(
 fn detect_tablet_mechanic(
     name: &str,
     base: &str,
-    implicits: &[String],
-    explicits: &[String],
+    implicits: &[&str],
+    explicits: &[&str],
 ) -> TabletMechanic {
     let check_all = |needle: &str| {
         contains_ascii_ci(name, needle)
@@ -606,28 +645,28 @@ fn finalize_tablet_score(
 
     if has("Item Quantity") && has("Item Rarity") {
         score += 18.0;
-        synergies.push(format!("Combo: Quantity + Rarity{map_suffix}"));
+        synergies.push("Combo: Quantity + Rarity".to_string());
     } else if has("Item Quantity") && has("Rare Monsters") {
         score += 16.0;
-        synergies.push(format!("Combo: Quantity + Rare Monsters{map_suffix}"));
+        synergies.push("Combo: Quantity + Rare Monsters".to_string());
     } else if has("Item Quantity") && has("Pack Size") {
         score += 16.0;
-        synergies.push(format!("Combo: Quantity + Pack Size{map_suffix}"));
+        synergies.push("Combo: Quantity + Pack Size".to_string());
     } else if has("Item Quantity") && has("Mechanic Juice") {
         score += 18.0;
-        synergies.push(format!("Combo: Quantity + Mechanic Juice{map_suffix}"));
+        synergies.push("Combo: Quantity + Mechanic Juice".to_string());
     } else if has("Item Rarity") && (has("Rare Monsters") || has("Pack Size")) {
         score += 12.0;
-        synergies.push(format!("Combo: Rarity + Monster Density{map_suffix}"));
+        synergies.push("Combo: Rarity + Monster Density".to_string());
     } else if has("Pack Size") && has("Rare Monsters") {
         score += 10.0;
-        synergies.push(format!("Combo: Pack Size + Rare Monsters{map_suffix}"));
+        synergies.push("Combo: Pack Size + Rare Monsters".to_string());
     }
 
     if let Some(maps) = maps_in_range {
         if maps >= 8 {
             score *= 1.18;
-            synergies.push(format!("High Tower reach: {maps} maps in range"));
+            synergies.push("High Tower reach".to_string());
         } else if maps >= 6 {
             score *= 1.05;
         } else if maps <= 4 {
@@ -1048,7 +1087,39 @@ fn parse_first_positive_f64(s: &str) -> Option<f64> {
     None
 }
 
+fn is_unique_flavor_section(raw_sec: &str) -> bool {
+    raw_sec
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .all(|l| {
+            !l.as_bytes().iter().any(u8::is_ascii_digit)
+                && !l.starts_with("{ ")
+                && !ends_with_ascii_ci(l, "(implicit)")
+                && !ends_with_ascii_ci(l, "(enchant)")
+                && !ends_with_ascii_ci(l, "(fractured)")
+                && !l.eq_ignore_ascii_case("unidentified")
+                && !l.eq_ignore_ascii_case("corrupted")
+                && !l.eq_ignore_ascii_case("twice corrupted")
+                && !l.eq_ignore_ascii_case("mirrored")
+                && !starts_with_ascii_ci(l, "item level:")
+                && !starts_with_ascii_ci(l, "uses remaining:")
+                && !starts_with_ascii_ci(l, "uses:")
+                && !starts_with_ascii_ci(l, "note:")
+        })
+}
+
 fn parse_maps_in_range_line(line: &str) -> Option<u32> {
+    if line.contains('%')
+        || contains_ascii_ci(line, "increased")
+        || contains_ascii_ci(line, "more")
+        || contains_ascii_ci(line, "reduced")
+        || contains_ascii_ci(line, "less")
+        || contains_ascii_ci(line, "patches of")
+        || contains_ascii_ci(line, "additional")
+    {
+        return None;
+    }
     if contains_ascii_ci(line, "maps in range")
         || contains_ascii_ci(line, "map in range")
         || (starts_with_ascii_ci(line, "affects ") && contains_ascii_ci(line, "map"))
@@ -1090,7 +1161,13 @@ Can be used in a completed Tower on your Atlas to influence surrounding Maps.";
         assert_eq!(rep.tier, "S");
         assert_eq!(rep.verdict, "KEEP / JUICE");
         assert!(rep.juice_score >= 85);
-        assert!(rep.synergies.iter().any(|s| s.contains("Quantity + Rare Monsters across 9 maps")));
+        assert!(rep.synergies.iter().any(|s| s == "Combo: Quantity + Rare Monsters"));
+        assert!(rep.synergies.iter().any(|s| s == "High Tower reach"));
+        assert!(
+            !rep.synergies.iter().any(|s| s.contains("9 maps")),
+            "header already shows 9 MAPS; synergies must not repeat map count: {:?}",
+            rep.synergies
+        );
 
         // Delirium Tablet
         let del = "\
@@ -1305,5 +1382,84 @@ The Boss drops Against the Darkness";
         assert_eq!(scrape_rep.economy_price_ex, Some(320.0));
         assert_eq!(scrape_rep.tier, "S");
         assert_eq!(scrape_rep.verdict, "KEEP / JUICE");
+    }
+
+    #[test]
+    fn explicit_maps_in_range_mods_not_swallowed_and_unique_flavor_not_scored_as_filler() {
+        // 1. Precursor Tablet missing implicit/Uses Remaining line with explicit "Maps in Range" mods:
+        //    must NOT swallow explicit Quant/Pack Size as implicit `maps_in_range`!
+        let trade_tab = "\
+Item Class: Tablet
+Rarity: Magic
+Breach Precursor Tablet
+--------
+Item Level: 81
+--------
+Maps in Range have 15% increased Quantity of Items found in your Maps
+20% increased Pack Size in Maps in Range";
+        let rep = evaluate_tablet_or_relic(trade_tab, None).expect("valid tablet");
+        assert_eq!(rep.maps_in_range, None);
+        assert_eq!(rep.mods.len(), 2);
+        assert!(rep.mods.iter().any(|m| m.tag == "Item Quantity" && m.tier == "S"));
+        assert!(rep.mods.iter().any(|m| m.tag == "Pack Size" && m.tier == "A"));
+        assert_eq!(rep.tier, "S");
+
+        // 2. Unique Relic & Unique Tablet with multi-line prose flavor text + trailing Corrupted:
+        //    flavor text must NOT be scored as Filler mods, while Corrupted is preserved!
+        let unique_relic_with_flavor = "\
+Item Class: Relics
+Rarity: Unique
+The Last Flame
+Incense Relic
+--------
+Item Level: 80
+--------
+Maximum Honour is 1
+The Boss drops Temporalis
+--------
+The flame burns brightest just before the dark.
+Only those who risk everything can bend time itself.
+--------
+Corrupted";
+        let ur = evaluate_tablet_or_relic(unique_relic_with_flavor, None).expect("unique relic");
+        assert!(ur.corrupted);
+        assert_eq!(ur.mods.len(), 2, "flavor text lines must not leak into mods: {:?}", ur.mods);
+        assert!(
+            !ur.mods.iter().any(|m| m.text.contains("burns brightest")),
+            "flavor text must be skipped"
+        );
+
+        let unique_tablet_with_flavor = "\
+Item Class: Tablet
+Rarity: Unique
+Visions of Paradise
+Precursor Tablet
+--------
+8 Maps in Range are Irradiated (implicit)
+--------
+Maps in Range can be run twice
+--------
+A fleeting mirage of a world untouched by corruption.";
+        let ut = evaluate_tablet_or_relic(unique_tablet_with_flavor, None).expect("unique tablet");
+        assert_eq!(ut.maps_in_range, Some(8));
+        assert_eq!(ut.mods.len(), 1, "unique tablet flavor must not leak: {:?}", ut.mods);
+        assert!(ut.mods[0].text.contains("run twice"));
+
+        // 3. Deduplicated "8 maps" subtitle: synergies never repeat "8 maps" when header shows it
+        let eight_map_tab = "\
+Item Class: Tablet
+Rarity: Magic
+Breach Precursor Tablet
+--------
+8 Maps in Range contain a Breach (implicit)
+--------
+7% increased Quantity of Items found in your Maps
+10% increased Pack Size in your Maps";
+        let r8 = evaluate_tablet_or_relic(eight_map_tab, None).expect("8-map tablet");
+        assert_eq!(r8.maps_in_range, Some(8));
+        assert_eq!(
+            r8.synergies,
+            vec!["Combo: Quantity + Pack Size".to_string(), "High Tower reach".to_string()]
+        );
     }
 }

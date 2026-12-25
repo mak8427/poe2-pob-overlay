@@ -130,6 +130,9 @@ pub(crate) struct CraftUiState {
     pub weights: Option<Arc<WeightTable>>,
     pub economy: Option<Arc<EconomySnapshot>>,
 
+    // ── Cached pre-grouped Pool & Essences index (computed once per report) ──
+    pub cached_pool_index: Option<Rc<CachedPoolIndex>>,
+
     // ── Plan & Risk (MDP + 10k MC) state ──
     pub selected_targets: Vec<CraftTargetSpec>,
     pub targets_seeded_for_raw: Option<String>,
@@ -195,6 +198,7 @@ impl CraftUiState {
         self.bench_pob_gen = crate::next_bench_pob_generation();
         self.report = None;
         self.report_slot = None;
+        self.cached_pool_index = None;
         self.loading_raw = None;
         self.loading_slot = None;
         self.plan_loading = false;
@@ -232,6 +236,7 @@ impl CraftUiState {
     pub(crate) fn reset_pool_search(&mut self) {
         self.search_query.clear();
         self.pool_filter = CraftPoolFilter::All;
+        self.cached_pool_index = None;
         self.plan_generation = crate::next_craft_plan_generation();
         self.plan_loading = false;
         self.plan_report = None;
@@ -244,6 +249,21 @@ impl CraftUiState {
         self.bench_pob_gen = crate::next_bench_pob_generation();
         self.bench_pob_loading = false;
         self.bench_pob_delta = None;
+    }
+
+    pub(crate) fn pool_index_for(
+        &mut self,
+        report: &Rc<DeterministicCraftReport>,
+    ) -> Rc<CachedPoolIndex> {
+        let ptr = Rc::as_ptr(report) as usize;
+        if let Some(ref cached) = self.cached_pool_index
+            && cached.report_ptr == ptr
+        {
+            return Rc::clone(cached);
+        }
+        let built = Rc::new(CachedPoolIndex::build(report));
+        self.cached_pool_index = Some(Rc::clone(&built));
+        built
     }
 
     /// Updates `last_pinned_plan` mid-craft progress diff when a newly copied item matches the
@@ -454,13 +474,14 @@ fn wrap_craft_scroll_scaled(body: &GtkBox, inner: &GtkBox, max_h: i32) {
     sw.set_max_content_height(max_h.max(160));
     sw.set_propagate_natural_height(true);
     sw.set_propagate_natural_width(false);
+    sw.set_overlay_scrolling(false);
     sw.set_child(Some(inner));
     body.append(&sw);
 }
 
 /// Scaled vertical chrome headroom reserved above/below expanded drawer scroll areas.
 pub(crate) fn expanded_chrome_headroom(eff_scale: f64) -> i32 {
-    scale_px(330, eff_scale, 250)
+    scale_px(350, eff_scale, 260)
 }
 
 /// Computes the expanded Craft Bench logical width (`1.65×` compact width clamped to scaled
@@ -483,8 +504,8 @@ pub(crate) fn compute_expanded_card_width(
     }
 }
 
-/// Computes the expanded drawer scroll height (`~62%` of monitor height, reserving scaled chrome
-/// headroom so header + KPIs + expanded body never clip vertically at any zoom or monitor size).
+/// Computes the expanded drawer scroll height (`~48%` of monitor height, capped at scaled `510px`
+/// and reserving chrome headroom so Plan & Risk / Pool & Essences never bloat vertically).
 pub(crate) fn compute_expanded_scroll_max_height(
     compact_scroll_h: i32,
     eff_scale: f64,
@@ -493,11 +514,13 @@ pub(crate) fn compute_expanded_scroll_max_height(
     let floor_h = compact_scroll_h.max(200);
     if mon.height > 0 {
         let chrome_h = expanded_chrome_headroom(eff_scale);
-        let max_fit = (mon.height - chrome_h - 16).max(200);
-        let desired = (((mon.height as f64) * 0.62).round() as i32).min(max_fit);
+        let max_fit = (mon.height - chrome_h - 24).max(200);
+        let pct_h = ((mon.height as f64) * 0.48).round() as i32;
+        let abs_cap = scale_px(510, eff_scale, 340);
+        let desired = pct_h.min(abs_cap).min(max_fit);
         desired.max(floor_h.min(max_fit))
     } else {
-        floor_h.max(520)
+        floor_h.max(460)
     }
 }
 
@@ -793,28 +816,172 @@ fn group_pool_entries<'a>(
     out
 }
 
-/// Computes grouped counts for every Pool & Essences filter pill.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedPoolEntry {
+    pub entry: GroupedPoolEntry,
+    pub clean_stat: String,
+    pub search_haystack: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedPoolIndex {
+    pub report_ptr: usize,
+    pub counts: PoolFilterCounts,
+    pub all: Vec<IndexedPoolEntry>,
+}
+
+impl CachedPoolIndex {
+    pub(crate) fn build(report: &Rc<DeterministicCraftReport>) -> Self {
+        let grouped = group_pool_entries(
+            report
+                .prefix_pool
+                .iter()
+                .chain(report.suffix_pool.iter())
+                .chain(report.bloodmarked_pool.iter()),
+        );
+        let mut counts = PoolFilterCounts {
+            essences: report.available_essences.len(),
+            ..PoolFilterCounts::default()
+        };
+        let mut all = Vec::with_capacity(grouped.len());
+        for entry in grouped {
+            counts.all += 1;
+            if entry.pool == ModPoolKind::Bloodmarked {
+                counts.bloodmarked += 1;
+            } else {
+                match entry.slot {
+                    AffixSlot::Prefix => counts.prefix += 1,
+                    AffixSlot::Suffix => counts.suffix += 1,
+                    _ => {}
+                }
+                if entry.pool == ModPoolKind::Veiled {
+                    counts.desecrated += 1;
+                }
+            }
+            let clean_stat = clean_pool_stat_display(&entry.stat_line);
+            let mut hay = String::with_capacity(
+                entry.stat_line.len() + entry.group.len() + entry.affix_name.len() + 32,
+            );
+            hay.push_str(&entry.stat_line.to_ascii_lowercase());
+            hay.push('\x1f');
+            hay.push_str(&entry.group.to_ascii_lowercase());
+            hay.push('\x1f');
+            hay.push_str(&entry.affix_name.to_ascii_lowercase());
+            hay.push('\x1f');
+            hay.push_str(&entry.slot.short_label().to_ascii_lowercase());
+            hay.push('\x1f');
+            hay.push_str(pool_kind_label(entry.pool));
+            for tag in &entry.mod_tags {
+                hay.push('\x1f');
+                hay.push_str(&tag.to_ascii_lowercase());
+            }
+            all.push(IndexedPoolEntry {
+                entry,
+                clean_stat,
+                search_haystack: hay,
+            });
+        }
+        Self {
+            report_ptr: Rc::as_ptr(report) as usize,
+            counts,
+            all,
+        }
+    }
+
+    pub(crate) fn filter_indices(&self, filter: CraftPoolFilter, query: &str) -> Vec<usize> {
+        if filter == CraftPoolFilter::Essences {
+            return Vec::new();
+        }
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut out = Vec::with_capacity(self.all.len().min(MAX_POOL_ROWS));
+        for (idx, item) in self.all.iter().enumerate() {
+            let e = &item.entry;
+            let pass_filter = match filter {
+                CraftPoolFilter::All => true,
+                CraftPoolFilter::Prefix => {
+                    e.pool != ModPoolKind::Bloodmarked && e.slot == AffixSlot::Prefix
+                }
+                CraftPoolFilter::Suffix => {
+                    e.pool != ModPoolKind::Bloodmarked && e.slot == AffixSlot::Suffix
+                }
+                CraftPoolFilter::Bloodmarked => e.pool == ModPoolKind::Bloodmarked,
+                CraftPoolFilter::Desecrated => {
+                    e.pool == ModPoolKind::Veiled
+                        && matches!(e.slot, AffixSlot::Prefix | AffixSlot::Suffix)
+                }
+                CraftPoolFilter::Essences => false,
+            };
+            if !pass_filter {
+                continue;
+            }
+            if !tokens.is_empty()
+                && !tokens
+                    .iter()
+                    .all(|tok| item.search_haystack.contains(tok.as_str()))
+            {
+                continue;
+            }
+            out.push(idx);
+        }
+        out
+    }
+}
+
+fn count_unique_pool_groups<'a>(
+    entries: impl IntoIterator<Item = &'a PoolEntryView>,
+) -> (usize, usize) {
+    let mut keys: HashSet<(u8, u8, &'a str)> = HashSet::new();
+    let mut desec = 0usize;
+    for e in entries {
+        let slot_ord = match e.slot {
+            AffixSlot::Prefix => 0,
+            AffixSlot::Suffix => 1,
+            AffixSlot::Corrupted => 2,
+            AffixSlot::Unknown => 3,
+        };
+        let pool_ord = match e.pool {
+            ModPoolKind::Item => 0,
+            ModPoolKind::Jewel => 1,
+            ModPoolKind::Flask => 2,
+            ModPoolKind::Charm => 3,
+            ModPoolKind::AssassinCoin => 4,
+            ModPoolKind::Veiled => 5,
+            ModPoolKind::Bloodmarked => 6,
+            ModPoolKind::Corrupted => 7,
+            ModPoolKind::Unknown => 8,
+        };
+        let key_group = if e.group.is_empty() {
+            e.mod_id.as_str()
+        } else {
+            e.group.as_str()
+        };
+        if keys.insert((slot_ord, pool_ord, key_group)) && e.pool == ModPoolKind::Veiled {
+            desec += 1;
+        }
+    }
+    (keys.len(), desec)
+}
+
+/// Computes grouped counts for every Pool & Essences filter pill (zero String clones).
 pub(crate) fn compute_pool_counts(report: &DeterministicCraftReport) -> PoolFilterCounts {
-    let pre = group_pool_entries(report.prefix_pool.iter());
-    let suf = group_pool_entries(report.suffix_pool.iter());
-    let blood = group_pool_entries(report.bloodmarked_pool.iter());
-    let desec = pre
-        .iter()
-        .chain(suf.iter())
-        .filter(|g| g.pool == ModPoolKind::Veiled)
-        .count();
+    let (pre_len, pre_desec) = count_unique_pool_groups(report.prefix_pool.iter());
+    let (suf_len, suf_desec) = count_unique_pool_groups(report.suffix_pool.iter());
+    let (blood_len, _) = count_unique_pool_groups(report.bloodmarked_pool.iter());
     PoolFilterCounts {
-        all: pre.len() + suf.len() + blood.len(),
-        prefix: pre.len(),
-        suffix: suf.len(),
-        bloodmarked: blood.len(),
-        desecrated: desec,
+        all: pre_len + suf_len + blood_len,
+        prefix: pre_len,
+        suffix: suf_len,
+        bloodmarked: blood_len,
+        desecrated: pre_desec + suf_desec,
         essences: report.available_essences.len(),
     }
 }
 
-/// Groups, filters by `CraftPoolFilter`, and applies case-insensitive multi-term search across
-/// stat text, group name, affix name, tags, slot, and pool kind.
+#[cfg(test)]
 pub(crate) fn filter_grouped_pool(
     report: &DeterministicCraftReport,
     filter: CraftPoolFilter,
@@ -856,6 +1023,7 @@ pub(crate) fn filter_grouped_pool(
         .collect()
 }
 
+#[cfg(test)]
 fn matches_pool_tokens(entry: &GroupedPoolEntry, tokens: &[String]) -> bool {
     let stat_low = entry.stat_line.to_ascii_lowercase();
     let group_low = entry.group.to_ascii_lowercase();
@@ -974,6 +1142,9 @@ pub(crate) fn clean_pool_stat_display(s: &str) -> String {
                 } else {
                     out.push('#');
                 }
+                if fmt_opt.is_some_and(|f| f.contains('%')) && !s[close + 1..].starts_with('%') {
+                    out.push('%');
+                }
                 i = close + 1;
                 continue;
             }
@@ -1026,18 +1197,38 @@ fn short_target_label(stat_line: &str, group: &str) -> String {
         }
         return "+Skill Lvl".to_string();
     }
-    if low.contains("increased physical damage") && !low.contains("accuracy") {
+    let is_hybrid = stat_line.contains(" / ");
+    if low.contains("increased physical damage") && !low.contains("accuracy") && !is_hybrid {
         return "Phys %".to_string();
     }
-    if low.contains("increased energy shield") && !low.contains("evasion") && !low.contains("armour")
+    if low.contains("increased energy shield")
+        && !low.contains("evasion")
+        && !low.contains("armour")
+        && !is_hybrid
     {
         return "ES %".to_string();
     }
     if low.contains("increased armour") && !low.contains("evasion") && !low.contains("energy") {
-        return "Armour %".to_string();
+        if low.contains("stun threshold") {
+            return "Armour % / Stun".to_string();
+        }
+        if !is_hybrid {
+            return "Armour %".to_string();
+        }
     }
-    if low.contains("increased evasion") && !low.contains("armour") && !low.contains("energy") {
+    if low.contains("increased evasion")
+        && !low.contains("armour")
+        && !low.contains("energy")
+        && !is_hybrid
+    {
         return "Evasion %".to_string();
+    }
+    if low.contains("to armour")
+        && !low.contains("increased")
+        && !low.contains("elemental")
+        && !is_hybrid
+    {
+        return "Flat Armour".to_string();
     }
     if low.contains("attack speed") {
         return "Atk Speed".to_string();
@@ -1155,13 +1346,27 @@ fn suggest_extra_targets(
             .chain(report.suffix_pool.iter())
             .filter(|e| e.pool == ModPoolKind::Item),
     );
+    let mut seen_labels: HashSet<String> = selected
+        .iter()
+        .map(|t| t.label.trim().to_ascii_lowercase())
+        .collect();
     all.retain(|e| {
         !selected
             .iter()
             .any(|t| t.group.eq_ignore_ascii_case(&e.group) && t.affix_type == e.slot)
     });
     all.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
-    all.into_iter().take(limit).collect()
+    let mut picked = Vec::with_capacity(limit);
+    for e in all {
+        let lbl_key = short_target_label(&e.stat_line, &e.group).to_ascii_lowercase();
+        if seen_labels.insert(lbl_key) {
+            picked.push(e);
+            if picked.len() >= limit {
+                break;
+            }
+        }
+    }
+    picked
 }
 
 fn essence_tier_label(tier: EssenceTier) -> &'static str {
@@ -1209,10 +1414,14 @@ fn format_compact_delta(r: &RankedModRisk) -> (String, &'static str) {
     }
 
     let mut parts = Vec::new();
-    if r.dps_delta_pct.abs() >= 0.1 {
+    let show_dps = r.dps_delta_pct.abs() >= 0.1
+        && (r.ehp_delta_pct.abs() < 5.0 || r.dps_delta_pct.abs() >= 1.0);
+    let show_ehp = r.ehp_delta_pct.abs() >= 0.1
+        && (r.dps_delta_pct.abs() < 5.0 || r.ehp_delta_pct.abs() >= 1.0);
+    if show_dps {
         parts.push(format!("{} DPS", fmt_pct(r.dps_delta_pct)));
     }
-    if r.ehp_delta_pct.abs() >= 0.1 {
+    if show_ehp {
         parts.push(format!("{} EHP", fmt_pct(r.ehp_delta_pct)));
     }
     if parts.is_empty() && r.max_hit_delta.abs() >= 10.0 {
@@ -1230,6 +1439,67 @@ fn format_compact_delta(r: &RankedModRisk) -> (String, &'static str) {
         "diff-pos"
     };
     (parts.join(" · "), cls)
+}
+
+/// Single dominant headline delta for the expanded Mod Risk Ladder top line
+/// (where line 2 already lists full `DPS · EHP · Max Hit`).
+fn format_headline_delta(r: &RankedModRisk) -> (String, &'static str) {
+    if !r.has_pob_delta {
+        return format_compact_delta(r);
+    }
+    if !r.res_uncapped.is_empty() {
+        let res_txt = if r.res_uncapped.len() == 1 {
+            format!("Uncaps {}", r.res_uncapped[0])
+        } else {
+            let short: Vec<String> = r
+                .res_uncapped
+                .iter()
+                .map(|s| s.chars().take(1).collect())
+                .collect();
+            format!("Uncaps {}", short.join("/"))
+        };
+        return (
+            res_txt,
+            if r.dps_delta_pct <= -2.0 {
+                "diff-neg"
+            } else {
+                "diff-warn"
+            },
+        );
+    }
+    let dps_abs = r.dps_delta_pct.abs();
+    let ehp_abs = r.ehp_delta_pct.abs();
+    if dps_abs >= 0.1 && dps_abs >= ehp_abs {
+        let cls = if r.dps_delta_pct <= -2.0 {
+            "diff-neg"
+        } else if r.dps_delta_pct < -0.1 {
+            "diff-warn"
+        } else {
+            "diff-pos"
+        };
+        (format!("{} DPS", fmt_pct(r.dps_delta_pct)), cls)
+    } else if ehp_abs >= 0.1 {
+        let cls = if r.ehp_delta_pct <= -2.0 {
+            "diff-neg"
+        } else if r.ehp_delta_pct < -0.1 {
+            "diff-warn"
+        } else {
+            "diff-pos"
+        };
+        (format!("{} EHP", fmt_pct(r.ehp_delta_pct)), cls)
+    } else if r.max_hit_delta.abs() >= 10.0 {
+        let sign = if r.max_hit_delta > 0.0 { "+" } else { "-" };
+        let cls = if r.max_hit_delta <= -150.0 {
+            "diff-neg"
+        } else if r.max_hit_delta < 0.0 {
+            "diff-warn"
+        } else {
+            "diff-pos"
+        };
+        (format!("{sign}{} MH", fmt_num(r.max_hit_delta.abs())), cls)
+    } else {
+        ("~0%".to_string(), "diff-pos")
+    }
 }
 
 fn short_prelock_pill_text(item: &PreLockCheckItem) -> String {
@@ -1868,20 +2138,21 @@ fn build_mod_risk_ladder(
         let line_l = Label::new(Some(&r.line));
         line_l.set_xalign(0.0);
         line_l.set_hexpand(true);
-        if detailed {
-            line_l.set_wrap(true);
-            line_l.set_max_width_chars(30);
-        } else {
-            line_l.set_ellipsize(EllipsizeMode::End);
-            line_l.set_max_width_chars(24);
-        }
+        line_l.set_ellipsize(EllipsizeMode::End);
+        line_l.set_max_width_chars(if detailed { 28 } else { 24 });
         line_l.add_css_class("advice-text");
         top.append(&line_l);
 
         // Right Col 5: PoB Delta
-        let (delta_txt, delta_cls) = format_compact_delta(&r);
+        let (delta_txt, delta_cls) = if detailed {
+            format_headline_delta(&r)
+        } else {
+            format_compact_delta(&r)
+        };
+        let top_shows_uncaps = delta_txt.starts_with("Uncaps ");
         let delta_l = Label::new(Some(&delta_txt));
         delta_l.add_css_class(delta_cls);
+        delta_l.set_margin_start(8);
         delta_l.set_halign(Align::End);
         delta_l.set_valign(Align::Center);
         top.append(&delta_l);
@@ -1893,6 +2164,7 @@ fn build_mod_risk_ladder(
             if !r.role_css.is_empty() {
                 role_l.add_css_class(r.role_css);
             }
+            role_l.set_margin_start(4);
             role_l.set_xalign(1.0);
             role_l.set_valign(Align::Center);
             top.append(&role_l);
@@ -1910,7 +2182,7 @@ fn build_mod_risk_ladder(
                 fmt_pct(r.dps_delta_pct),
                 fmt_pct(r.ehp_delta_pct),
             );
-            if !r.res_uncapped.is_empty() {
+            if !r.res_uncapped.is_empty() && !top_shows_uncaps {
                 sub.push_str(&format!("  ·  Uncaps {}", r.res_uncapped.join(", ")));
             }
             if r.is_bloodmarked {
@@ -1920,6 +2192,7 @@ fn build_mod_risk_ladder(
             }
             let sub_l = Label::new(Some(&sub));
             sub_l.set_xalign(0.0);
+            sub_l.set_margin_start(28);
             sub_l.set_wrap(true);
             sub_l.add_css_class("subtitle");
             row.append(&sub_l);
@@ -1963,15 +2236,8 @@ fn build_pre_lock_guard(
         tips,
     ));
 
-    let flow = FlowBox::new();
-    flow.add_css_class("stage-flow");
-    flow.set_selection_mode(SelectionMode::None);
-    flow.set_homogeneous(false);
-    flow.set_row_spacing(4);
-    flow.set_column_spacing(5);
-    flow.set_min_children_per_line(1);
-    flow.set_max_children_per_line(6);
-
+    let pill_row = GtkBox::new(Orientation::Horizontal, 5);
+    pill_row.set_halign(Align::Start);
     for item in &applicable {
         let pill = Label::new(Some(&short_prelock_pill_text(item)));
         pill.add_css_class("craft-lock-pill");
@@ -1982,22 +2248,28 @@ fn build_pre_lock_guard(
         tips.attach_dynamic(&pill, move || {
             Some(explain_pre_lock_item(&lbl, passed, &detail))
         });
-        flow.insert(&pill, -1);
+        pill_row.append(&pill);
     }
-    container.append(&flow);
+    container.append(&pill_row);
 
     if show_details {
+        let mut details: Vec<String> = Vec::new();
         for item in &applicable {
             if !item.passed {
-                let dl = Label::new(Some(&format!("  ↳ {}", item.detail)));
-                dl.set_xalign(0.0);
-                dl.set_wrap(true);
-                dl.add_css_class("subtitle");
-                let lbl = item.label.clone();
-                let detail = item.detail.clone();
-                tips.attach_dynamic(&dl, move || Some(explain_pre_lock_item(&lbl, false, &detail)));
-                container.append(&dl);
+                let d = item.detail.trim();
+                if !d.is_empty() && !details.iter().any(|prev| prev.eq_ignore_ascii_case(d)) {
+                    details.push(d.to_string());
+                }
             }
+        }
+        if !details.is_empty() {
+            let merged = format!("↳ {}", details.join(" · "));
+            let dl = Label::new(Some(&merged));
+            dl.set_xalign(0.0);
+            dl.set_wrap(true);
+            dl.set_max_width_chars(56);
+            dl.add_css_class("subtitle");
+            container.append(&dl);
         }
     }
 }
@@ -2010,6 +2282,12 @@ fn provenance_ui_meta(prov: WeightProvenance) -> (&'static str, &'static str, &'
     }
 }
 
+fn condense_compact_action_label(label: &str) -> String {
+    label
+        .replace("Exalted Orb + Omen of ", "Exalt + ")
+        .replace("Greater Exaltation", "Greater Exalt Omen")
+}
+
 /// De-boxed deduplicated `TOP NEXT MOVES` section:
 /// - Row 0 ONLY gets `.rank-top` gold left rail + subtle wash; Rows 1+ are calm borderless hairlines.
 /// - Extracts shared `Targets: ...` into ONE quiet `.subtitle` line under the header!
@@ -2020,6 +2298,7 @@ fn build_next_moves_section(
     overall_prov: WeightProvenance,
     limit: usize,
     detailed: bool,
+    show_prov_pill: bool,
     tips: &TooltipManager,
 ) {
     let shown: Vec<&NextMoveRecommendation> = moves.iter().take(limit).collect();
@@ -2028,7 +2307,7 @@ fn build_next_moves_section(
     }
 
     let hdr_row = GtkBox::new(Orientation::Horizontal, 6);
-    hdr_row.set_margin_top(2);
+    hdr_row.set_margin_top(5);
     let hdr = craft_section_header(
         "TOP NEXT MOVES",
         RichTooltip::new(
@@ -2044,25 +2323,29 @@ fn build_next_moves_section(
         ]),
         tips,
     );
+    hdr.set_margin_top(0);
+    hdr.set_valign(Align::Center);
     hdr.set_hexpand(true);
     hdr_row.append(&hdr);
 
-    let (prov_lbl, prov_cls, _) = provenance_ui_meta(overall_prov);
-    let prov_pill = Label::new(Some(prov_lbl));
-    prov_pill.add_css_class("prov-pill");
-    prov_pill.add_css_class(prov_cls);
-    prov_pill.set_valign(Align::Center);
-    tips.attach(
-        &prov_pill,
-        RichTooltip::new(
-            format!("Weight Provenance: {}", overall_prov.badge_label()),
-            "mechanic",
-            overall_prov.tooltip(),
-        )
-        .badge(prov_lbl)
-        .keywords(&["craft_weights_provenance"]),
-    );
-    hdr_row.append(&prov_pill);
+    if show_prov_pill {
+        let (prov_lbl, prov_cls, _) = provenance_ui_meta(overall_prov);
+        let prov_pill = Label::new(Some(prov_lbl));
+        prov_pill.add_css_class("prov-pill");
+        prov_pill.add_css_class(prov_cls);
+        prov_pill.set_valign(Align::Center);
+        tips.attach(
+            &prov_pill,
+            RichTooltip::new(
+                format!("Weight Provenance: {}", overall_prov.badge_label()),
+                "mechanic",
+                overall_prov.tooltip(),
+            )
+            .badge(prov_lbl)
+            .keywords(&["craft_weights_provenance"]),
+        );
+        hdr_row.append(&prov_pill);
+    }
     container.append(&hdr_row);
 
     let shared_target = extract_shared_move_targets(&shown);
@@ -2070,7 +2353,7 @@ fn build_next_moves_section(
         let tgt_l = Label::new(Some(shared));
         tgt_l.set_xalign(0.0);
         tgt_l.set_ellipsize(EllipsizeMode::End);
-        tgt_l.set_max_width_chars(if detailed { 64 } else { 46 });
+        tgt_l.set_max_width_chars(if detailed { 68 } else { 58 });
         tgt_l.add_css_class("subtitle");
         container.append(&tgt_l);
     }
@@ -2084,8 +2367,13 @@ fn build_next_moves_section(
         }
 
         let top = GtkBox::new(Orientation::Horizontal, 5);
-        let left_text = if let Some(cue) = short_risk_cue(&mv.risk_note) {
-            format!("{} · {cue}", mv.action_label)
+        let left_text = if !detailed {
+            let base_lbl = condense_compact_action_label(&mv.action_label);
+            if let Some(cue) = short_risk_cue(&mv.risk_note) {
+                format!("{base_lbl} · {cue}")
+            } else {
+                base_lbl
+            }
         } else {
             mv.action_label.clone()
         };
@@ -2093,7 +2381,7 @@ fn build_next_moves_section(
         act_l.set_xalign(0.0);
         act_l.set_hexpand(true);
         act_l.set_ellipsize(EllipsizeMode::End);
-        act_l.set_max_width_chars(if detailed { 38 } else { 29 });
+        act_l.set_max_width_chars(if detailed { 46 } else { 29 });
         act_l.add_css_class(if idx == 0 { "tbl-new" } else { "advice-text" });
         top.append(&act_l);
 
@@ -2308,6 +2596,7 @@ fn build_compact_craft_view(
             report.weight_provenance,
             3,
             false,
+            true,
             tips,
         );
     }
@@ -2378,7 +2667,8 @@ fn build_expanded_craft_bench(
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) {
-    let counts = compute_pool_counts(&report);
+    let pool_index = craft_state.borrow_mut().pool_index_for(&report);
+    let counts = pool_index.counts;
 
     // Unified `.drawer-topbar`: CRAFT BENCH + 4 underline `.craft-subtab`s + status + [⤡ Compact]
     let top_bar = GtkBox::new(Orientation::Horizontal, 5);
@@ -2414,11 +2704,15 @@ fn build_expanded_craft_bench(
         ),
     ];
 
+    let mut wallet_tab_btn_weak: Option<glib::WeakRef<Button>> = None;
     for (tab_id, lbl, tip_body) in subtab_specs {
         let btn = Button::with_label(&lbl);
         btn.add_css_class("craft-subtab");
         if sub_tab == tab_id {
             btn.add_css_class("active");
+        }
+        if tab_id == CraftSubTab::Wallet {
+            wallet_tab_btn_weak = Some(btn.downgrade());
         }
         tips.attach(
             &btn,
@@ -2498,7 +2792,7 @@ fn build_expanded_craft_bench(
             body,
             candidate_raw,
             report,
-            counts,
+            pool_index,
             pool_filter,
             search_query,
             ui,
@@ -2512,6 +2806,7 @@ fn build_expanded_craft_bench(
             wallet,
             divine_ex_rate,
             craft_state,
+            wallet_tab_btn_weak,
             ui,
             tips,
             scroll_max_h,
@@ -2523,9 +2818,10 @@ fn build_expanded_craft_bench(
 // Expanded Sub-Tab 1: Plan & Risk (58% Left / 42% Right, KeyboardMode::None)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Draws the 44px Cairo 10,000-trial Concrete MC Cost Distribution Bar:
-/// track, `p10..p90` whisker with end ticks, `p25..p75` IQR gradient bar, solid gold `p50`
-/// diamond, hollow `mean` circle, and dashed Budget Cap vertical line (green/amber/crimson).
+/// Draws the 52px Cairo 10,000-trial Concrete MC Cost Distribution Bar:
+/// track, `p10..p90` whisker with end ticks & labels, centered `p25..p75` IQR gradient bar,
+/// solid gold `p50` diamond, hollow `mean` circle (offset above bar with stem when overlapping `p50`),
+/// dashed Budget Cap vertical line (green/amber/crimson), and crisp in-canvas labels.
 fn draw_mc_distribution_bar(
     cr: &cairo::Context,
     width: i32,
@@ -2534,11 +2830,11 @@ fn draw_mc_distribution_bar(
     budget_ex: f64,
 ) {
     let w = width.max(60) as f64;
-    let h = height.max(28) as f64;
-    let pad_l = 10.0;
-    let pad_r = 10.0;
+    let h = height.max(36) as f64;
+    let pad_l = 12.0;
+    let pad_r = 12.0;
     let track_w = (w - pad_l - pad_r).max(20.0);
-    let cy = h * 0.50;
+    let cy = h * 0.56;
 
     let has_budget = budget_ex.is_finite() && budget_ex > 0.0;
     let p10 = sanitize_f64(mc.p10_ex).max(0.0);
@@ -2576,23 +2872,25 @@ fn draw_mc_distribution_bar(
     cr.line_to(x90, cy + 6.0);
     let _ = cr.stroke();
 
-    // 3. p25..p75 IQR burnished-gold gradient bar
+    // 3. p25..p75 IQR burnished-gold gradient bar (centered on midpoint even when p25 == p75)
     let x25 = map_x(p25);
     let x75 = map_x(p75);
     let iqr_w = (x75 - x25).max(3.0);
+    let iqr_mid = (x25 + x75) * 0.5;
+    let iqr_left = (iqr_mid - iqr_w * 0.5).clamp(pad_l, pad_l + track_w - iqr_w);
     let bar_h = 12.0;
-    let grad = cairo::LinearGradient::new(x25, 0.0, x25 + iqr_w, 0.0);
+    let grad = cairo::LinearGradient::new(iqr_left, 0.0, iqr_left + iqr_w, 0.0);
     grad.add_color_stop_rgba(0.0, 0.78, 0.66, 0.42, 0.34);
     grad.add_color_stop_rgba(1.0, 0.85, 0.72, 0.44, 0.68);
     let _ = cr.set_source(&grad);
-    cr.rectangle(x25, cy - bar_h * 0.5, iqr_w, bar_h);
+    cr.rectangle(iqr_left, cy - bar_h * 0.5, iqr_w, bar_h);
     let _ = cr.fill_preserve();
     cr.set_source_rgba(0.86, 0.74, 0.48, 0.85);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
 
     // 4. Dashed Budget Cap vertical line (green >=70%, amber >=35%, crimson <35%)
-    if has_budget {
+    let xb_opt = if has_budget {
         let xb = map_x(budget_ex);
         let (r, g, b) = if mc.prob_within_budget >= 0.70 {
             (0.48, 0.83, 0.42)
@@ -2604,24 +2902,39 @@ fn draw_mc_distribution_bar(
         cr.set_source_rgba(r, g, b, 0.92);
         cr.set_line_width(1.6);
         cr.set_dash(&[3.0, 2.5], 0.0);
-        cr.move_to(xb, 4.0);
-        cr.line_to(xb, h - 4.0);
+        cr.move_to(xb, 11.0);
+        cr.line_to(xb, h - 10.0);
         let _ = cr.stroke();
         cr.set_dash(&[], 0.0);
-    }
+        Some((xb, r, g, b))
+    } else {
+        None
+    };
 
-    // 5. Hollow `mean` circle
     let xm = map_x(mean);
-    cr.arc(xm, cy, 4.2, 0.0, std::f64::consts::TAU);
+    let x50 = map_x(p50);
+
+    // 5. Hollow `mean` circle (offset above bar with 1px stem when close to `p50` diamond)
+    let mean_cy = if (xm - x50).abs() < 11.0 {
+        let top_y = (cy - 10.0).max(12.0);
+        cr.set_source_rgba(0.92, 0.89, 0.82, 0.75);
+        cr.set_line_width(1.0);
+        cr.move_to(xm, top_y + 3.6);
+        cr.line_to(xm, cy);
+        let _ = cr.stroke();
+        top_y
+    } else {
+        cy
+    };
+    cr.arc(xm, mean_cy, 3.8, 0.0, std::f64::consts::TAU);
     cr.set_source_rgba(0.06, 0.06, 0.08, 0.92);
     let _ = cr.fill_preserve();
     cr.set_source_rgba(0.92, 0.89, 0.82, 0.95);
-    cr.set_line_width(1.6);
+    cr.set_line_width(1.5);
     let _ = cr.stroke();
 
     // 6. Solid gold `p50` (median) diamond
-    let x50 = map_x(p50);
-    let d = 5.5;
+    let d = 5.2;
     cr.move_to(x50, cy - d);
     cr.line_to(x50 + d, cy);
     cr.line_to(x50, cy + d);
@@ -2632,26 +2945,54 @@ fn draw_mc_distribution_bar(
     cr.set_source_rgba(0.10, 0.08, 0.05, 0.95);
     cr.set_line_width(1.1);
     let _ = cr.stroke();
+
+    // 7. Crisp in-canvas 8.5px labels (`Cap`, `p50`, and `p10`/`p90` when wide enough)
+    cr.select_font_face("sans-serif", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(8.5);
+    let draw_centered_lbl = |cr: &cairo::Context, x: f64, y: f64, txt: &str| {
+        if let Ok(ext) = cr.text_extents(txt) {
+            let lx = (x - ext.width() * 0.5).clamp(2.0, (w - ext.width() - 2.0).max(2.0));
+            cr.move_to(lx, y);
+            let _ = cr.show_text(txt);
+        }
+    };
+
+    let mut p50_bottom = false;
+    if let Some((xb, r, g, b)) = xb_opt {
+        cr.set_source_rgba(r, g, b, 0.95);
+        draw_centered_lbl(cr, xb, 9.0, "Cap");
+        if (xb - x50).abs() < 34.0 {
+            p50_bottom = true;
+        }
+    }
+    cr.set_source_rgba(0.96, 0.84, 0.50, 0.95);
+    draw_centered_lbl(cr, x50, if p50_bottom { h - 2.5 } else { 9.0 }, "p50");
+
+    if (x90 - x10) >= 42.0 {
+        cr.set_source_rgba(0.75, 0.72, 0.66, 0.72);
+        if !p50_bottom || (x10 - x50).abs() >= 26.0 {
+            draw_centered_lbl(cr, x10, h - 2.5, "p10");
+        }
+        if !p50_bottom || (x90 - x50).abs() >= 26.0 {
+            draw_centered_lbl(cr, x90, h - 2.5, "p90");
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_plan_and_risk_subtab(
-    body: &GtkBox,
+fn populate_plan_left_column(
+    left: &GtkBox,
     candidate_raw: &str,
     slot_name: &str,
     report: Rc<DeterministicCraftReport>,
     wallet: &WalletState,
-    divine_ex_rate: f64,
+    div_rate: f64,
     ui: OverlayUi,
     craft_state: Rc<RefCell<CraftUiState>>,
     tips: &TooltipManager,
-    scroll_max_h: i32,
 ) {
-    let div_rate = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
-        divine_ex_rate
-    } else {
-        100.0
-    };
+    clear_box(left);
+
     let (selected_targets, solve_mode, plan_loading, plan_report, plan_error, is_pinned) = {
         let st = craft_state.borrow();
         let cur_plan = st.plan_report_for(candidate_raw);
@@ -2669,14 +3010,6 @@ fn build_plan_and_risk_subtab(
             pinned_same,
         )
     };
-
-    let cols = GtkBox::new(Orientation::Horizontal, 10);
-    cols.add_css_class("craft-cols");
-    cols.set_homogeneous(false);
-
-    // ── Left Column (~58%): Targets, Solve Controls, Craft-vs-Buy, 10k MC Bar, Recipe ──
-    let left = GtkBox::new(Orientation::Vertical, 4);
-    left.set_hexpand(true);
 
     // 1. Target Mod Pills Header + `[+ Pick from Pool]` jump button
     let tgt_hdr_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -2722,111 +3055,153 @@ fn build_plan_and_risk_subtab(
     tgt_hdr_row.append(&pick_btn);
     left.append(&tgt_hdr_row);
 
-    // Active target chips + quick-add suggested chips
-    let tgt_flow = FlowBox::new();
-    tgt_flow.add_css_class("stage-flow");
-    tgt_flow.set_selection_mode(SelectionMode::None);
-    tgt_flow.set_homogeneous(false);
-    tgt_flow.set_row_spacing(4);
-    tgt_flow.set_column_spacing(4);
-    tgt_flow.set_min_children_per_line(1);
-    tgt_flow.set_max_children_per_line(4);
+    let left_w = left.downgrade();
+    let wallet_owned = wallet.clone();
+    let raw_owned = candidate_raw.to_string();
+    let slot_owned = slot_name.to_string();
 
-    for (idx, spec) in selected_targets.iter().enumerate() {
-        let chip_box = GtkBox::new(Orientation::Horizontal, 3);
-        chip_box.add_css_class("craft-target-chip");
-        chip_box.add_css_class("active");
-
-        let (slot_code, side_cls) = slot_short_code(spec.affix_type);
-        let sl = Label::new(Some(slot_code));
-        sl.add_css_class("affix-kind");
-        if let Some(c) = side_cls {
-            sl.add_css_class(c);
+    // Helper closure to refresh ONLY the left Plan column while keeping the ~130-widget right column mounted!
+    let make_refresh_left = || {
+        let lw = left_w.clone();
+        let raw_c = raw_owned.clone();
+        let slot_c = slot_owned.clone();
+        let rep_c = Rc::clone(&report);
+        let wal_c = wallet_owned.clone();
+        let ui_c = ui.clone();
+        let st_c = Rc::clone(&craft_state);
+        let tips_c = tips.clone();
+        move || {
+            tips_c.hide_all();
+            if let Some(lbox) = lw.upgrade() {
+                populate_plan_left_column(
+                    &lbox,
+                    &raw_c,
+                    &slot_c,
+                    Rc::clone(&rep_c),
+                    &wal_c,
+                    div_rate,
+                    ui_c.clone(),
+                    Rc::clone(&st_c),
+                    &tips_c,
+                );
+            }
         }
-        chip_box.append(&sl);
+    };
 
-        let name_l = Label::new(Some(&spec.label));
-        name_l.set_ellipsize(EllipsizeMode::End);
-        name_l.set_max_width_chars(16);
-        chip_box.append(&name_l);
+    // Active target chips in a balanced 2-column homogeneous Grid ([T2+] [×] pinned flush right)
+    if !selected_targets.is_empty() {
+        let tgt_grid = Grid::new();
+        tgt_grid.set_column_homogeneous(true);
+        tgt_grid.set_column_spacing(4);
+        tgt_grid.set_row_spacing(4);
 
-        let tier_txt = match spec.min_tier {
-            1 => "T1",
-            2 => "T2+",
-            3 => "T3+",
-            _ => "Any",
-        };
-        let tier_btn = Button::with_label(tier_txt);
-        tier_btn.add_css_class("craft-mini-btn");
-        tier_btn.add_css_class("active");
-        {
-            let st_c = Rc::clone(&craft_state);
-            let rep_c = Rc::clone(&report);
-            let ui_c = ui.clone();
-            tier_btn.connect_clicked(move |_| {
-                st_c.borrow_mut().cycle_plan_target_tier(idx, &rep_c);
-                ui_c.rerender_craft_panel();
-            });
-        }
-        chip_box.append(&tier_btn);
+        for (idx, spec) in selected_targets.iter().enumerate() {
+            let chip_box = GtkBox::new(Orientation::Horizontal, 3);
+            chip_box.add_css_class("craft-target-chip");
+            chip_box.add_css_class("active");
 
-        let rm_btn = Button::with_label("×");
-        rm_btn.add_css_class("craft-mini-btn");
-        {
-            let st_c = Rc::clone(&craft_state);
-            let ui_c = ui.clone();
-            rm_btn.connect_clicked(move |_| {
-                st_c.borrow_mut().remove_plan_target(idx);
-                ui_c.rerender_craft_panel();
-            });
-        }
-        chip_box.append(&rm_btn);
+            let (slot_code, side_cls) = slot_short_code(spec.affix_type);
+            let sl = Label::new(Some(slot_code));
+            sl.add_css_class("affix-kind");
+            if let Some(c) = side_cls {
+                sl.add_css_class(c);
+            }
+            chip_box.append(&sl);
 
-        let lbl_owned = spec.label.clone();
-        let mt = spec.min_tier;
-        let mi = spec.min_ilvl;
-        tips.attach_dynamic(&chip_box, move || {
-            Some(explain_craft_target_chip(&lbl_owned, slot_code, mt, mi, true))
-        });
-        tgt_flow.insert(&chip_box, -1);
-        if let Some(fc) = chip_box.parent() {
-            fc.set_focusable(false);
-        }
-    }
+            let name_l = Label::new(Some(&spec.label));
+            name_l.set_xalign(0.0);
+            name_l.set_hexpand(true);
+            name_l.set_ellipsize(EllipsizeMode::End);
+            name_l.set_max_width_chars(18);
+            chip_box.append(&name_l);
 
-    if selected_targets.len() < crate::craft::MAX_TARGETS {
-        let extras = suggest_extra_targets(&report, &selected_targets, 3);
-        for extra in extras {
-            let short = short_target_label(&extra.stat_line, &extra.group);
-            let (slot_code, _) = slot_short_code(extra.slot);
-            let add_btn = Button::with_label(&format!("+ {short}"));
-            add_btn.add_css_class("craft-target-chip");
-            let spec = pool_entry_to_target_spec(&extra, &report, 2);
-            let lbl_o = spec.label.clone();
-            let mt = spec.min_tier;
-            let mi = spec.min_ilvl;
-            tips.attach_dynamic(&add_btn, move || {
-                Some(explain_craft_target_chip(&lbl_o, slot_code, mt, mi, false))
-            });
+            let tier_txt = match spec.min_tier {
+                1 => "T1",
+                2 => "T2+",
+                3 => "T3+",
+                _ => "Any",
+            };
+            let tier_btn = Button::with_label(tier_txt);
+            tier_btn.add_css_class("craft-mini-btn");
+            tier_btn.add_css_class("active");
             {
                 let st_c = Rc::clone(&craft_state);
-                let ui_c = ui.clone();
-                add_btn.connect_clicked(move |_| {
-                    let _ = st_c.borrow_mut().add_plan_target(spec.clone());
-                    ui_c.rerender_craft_panel();
+                let rep_c = Rc::clone(&report);
+                let refresh = make_refresh_left();
+                tier_btn.connect_clicked(move |_| {
+                    st_c.borrow_mut().cycle_plan_target_tier(idx, &rep_c);
+                    refresh();
                 });
             }
-            tgt_flow.insert(&add_btn, -1);
-            if let Some(fc) = add_btn.parent() {
-                fc.set_focusable(false);
+            chip_box.append(&tier_btn);
+
+            let rm_btn = Button::with_label("×");
+            rm_btn.add_css_class("craft-mini-btn");
+            {
+                let st_c = Rc::clone(&craft_state);
+                let refresh = make_refresh_left();
+                rm_btn.connect_clicked(move |_| {
+                    st_c.borrow_mut().remove_plan_target(idx);
+                    refresh();
+                });
             }
+            chip_box.append(&rm_btn);
+
+            let lbl_owned = spec.label.clone();
+            let mt = spec.min_tier;
+            let mi = spec.min_ilvl;
+            tips.attach_dynamic(&chip_box, move || {
+                Some(explain_craft_target_chip(&lbl_owned, slot_code, mt, mi, true))
+            });
+            tgt_grid.attach(&chip_box, (idx % 2) as i32, (idx / 2) as i32, 1, 1);
+        }
+        left.append(&tgt_grid);
+    }
+
+    // Separate natural-width `Quick add:` row (zero stretched slabs!)
+    if selected_targets.len() < crate::craft::MAX_TARGETS {
+        let extras = suggest_extra_targets(&report, &selected_targets, 3);
+        if !extras.is_empty() {
+            let qa_row = GtkBox::new(Orientation::Horizontal, 4);
+            qa_row.set_halign(Align::Start);
+            qa_row.set_margin_top(1);
+
+            let qa_lbl = Label::new(Some("Quick add:"));
+            qa_lbl.add_css_class("tbl-hdr");
+            qa_lbl.set_valign(Align::Center);
+            qa_row.append(&qa_lbl);
+
+            for extra in extras {
+                let short = short_target_label(&extra.stat_line, &extra.group);
+                let (slot_code, _) = slot_short_code(extra.slot);
+                let add_btn = Button::with_label(&format!("+ {short}"));
+                add_btn.add_css_class("craft-mini-btn");
+                add_btn.set_valign(Align::Center);
+                let spec = pool_entry_to_target_spec(&extra, &report, 2);
+                let lbl_o = spec.label.clone();
+                let mt = spec.min_tier;
+                let mi = spec.min_ilvl;
+                tips.attach_dynamic(&add_btn, move || {
+                    Some(explain_craft_target_chip(&lbl_o, slot_code, mt, mi, false))
+                });
+                {
+                    let st_c = Rc::clone(&craft_state);
+                    let refresh = make_refresh_left();
+                    add_btn.connect_clicked(move |_| {
+                        let _ = st_c.borrow_mut().add_plan_target(spec.clone());
+                        refresh();
+                    });
+                }
+                qa_row.append(&add_btn);
+            }
+            left.append(&qa_row);
         }
     }
-    left.append(&tgt_flow);
 
     // 2. Solve Mode Row: [Min EV] [Max Budget %] [SSF] + [Solve Plan] + provenance pill
     let mode_row = GtkBox::new(Orientation::Horizontal, 5);
     mode_row.set_margin_top(2);
+    let mut mode_btns: Vec<(SolveMode, Button)> = Vec::with_capacity(3);
     for (mode_id, lbl) in [
         (SolveMode::MinExpectedCost, "Min EV"),
         (SolveMode::MaxBudgetSurvival, "Max Budget %"),
@@ -2838,8 +3213,16 @@ fn build_plan_and_risk_subtab(
             btn.add_css_class("active");
         }
         tips.attach(&btn, explain_craft_solve_mode(mode_id));
+        mode_row.append(&btn);
+        mode_btns.push((mode_id, btn));
+    }
+    let weak_mode_btns: Vec<(SolveMode, glib::WeakRef<Button>)> = mode_btns
+        .iter()
+        .map(|(m, b)| (*m, b.downgrade()))
+        .collect();
+    for (mode_id, btn) in mode_btns {
         let st_c = Rc::clone(&craft_state);
-        let ui_c = ui.clone();
+        let btns_w = weak_mode_btns.clone();
         btn.connect_clicked(move |_| {
             let changed = {
                 let mut st = st_c.borrow_mut();
@@ -2851,10 +3234,17 @@ fn build_plan_and_risk_subtab(
                 }
             };
             if changed {
-                ui_c.rerender_craft_panel();
+                for (other_m, bw) in &btns_w {
+                    if let Some(b) = bw.upgrade() {
+                        if *other_m == mode_id {
+                            b.add_css_class("active");
+                        } else {
+                            b.remove_css_class("active");
+                        }
+                    }
+                }
             }
         });
-        mode_row.append(&btn);
     }
 
     let solve_spacer = GtkBox::new(Orientation::Horizontal, 0);
@@ -2879,16 +3269,18 @@ fn build_plan_and_risk_subtab(
     );
     {
         let ui_c = ui.clone();
+        let st_c = Rc::clone(&craft_state);
         let raw_c = candidate_raw.to_string();
         let slot_c = slot_name.to_string();
         let tgts_c = selected_targets.clone();
         let budget_c = wallet.budget_ex;
         solve_btn.connect_clicked(move |_| {
+            let live_mode = st_c.borrow().solve_mode;
             ui_c.request_solve_craft_plan(
                 raw_c.clone(),
                 slot_c.clone(),
                 tgts_c.clone(),
-                solve_mode,
+                live_mode,
                 budget_c,
             );
         });
@@ -2938,7 +3330,7 @@ fn build_plan_and_risk_subtab(
                 .to_string(),
         });
     build_craft_vs_buy_strip(
-        &left,
+        left,
         &verdict_for_strip,
         &report.item,
         &selected_targets,
@@ -2950,7 +3342,7 @@ fn build_plan_and_risk_subtab(
     // 4. Solved Plan View: Cairo 10k MC Bar + Branching Recipe + Action Buttons
     if let Some(ref plan) = plan_report {
         if let Some(ref mc) = plan.mc_summary {
-            build_mc_distribution_section(&left, mc, plan.budget_ex, div_rate, tips);
+            build_mc_distribution_section(left, mc, plan.budget_ex, div_rate, tips);
         }
         if let Some(ref w) = plan.warning {
             let ws = GtkBox::new(Orientation::Horizontal, 5);
@@ -3040,7 +3432,7 @@ fn build_plan_and_risk_subtab(
             let raw_c = candidate_raw.to_string();
             let tgts_c = selected_targets.clone();
             let ui_c = ui.clone();
-            pin_btn.connect_clicked(move |_| {
+            pin_btn.connect_clicked(move |btn| {
                 {
                     let mut st = st_c.borrow_mut();
                     st.last_pinned_plan = Some(PinnedCraftPlan {
@@ -3053,21 +3445,22 @@ fn build_plan_and_risk_subtab(
                         last_diff: None,
                     });
                 }
+                btn.set_label("✓ Pinned to Compact");
                 ui_c.show_status_toast("✓ Plan pinned to Compact Craft tracker", false);
-                ui_c.rerender_craft_panel();
             });
         }
         act_row.append(&pin_btn);
         left.append(&act_row);
     } else {
-        // Before solving: Top 5 Next Moves + quiet solver hint
+        // Before solving: Top 5 Next Moves (no duplicate provenance pill!) + quiet solver hint
         if !report.next_moves.is_empty() {
             build_next_moves_section(
-                &left,
+                left,
                 &report.next_moves,
                 report.weight_provenance,
                 5,
                 true,
+                false,
                 tips,
             );
         }
@@ -3080,11 +3473,50 @@ fn build_plan_and_risk_subtab(
         hint_l.set_margin_top(2);
         left.append(&hint_l);
     }
+}
 
-    // ── Right Column (~42%): Full Risk Ladder, Mechanics, Pre-Vaal Guard, Base iLv ──
+#[allow(clippy::too_many_arguments)]
+fn build_plan_and_risk_subtab(
+    body: &GtkBox,
+    candidate_raw: &str,
+    slot_name: &str,
+    report: Rc<DeterministicCraftReport>,
+    wallet: &WalletState,
+    divine_ex_rate: f64,
+    ui: OverlayUi,
+    craft_state: Rc<RefCell<CraftUiState>>,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let div_rate = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
+        divine_ex_rate
+    } else {
+        100.0
+    };
+
+    let cols = GtkBox::new(Orientation::Horizontal, 10);
+    cols.add_css_class("craft-cols");
+    cols.set_homogeneous(false);
+
+    // ── Left Column (~55%): Targets, Solve Controls, Craft-vs-Buy, 10k MC Bar, Recipe ──
+    let left = GtkBox::new(Orientation::Vertical, 4);
+    left.set_hexpand(true);
+    populate_plan_left_column(
+        &left,
+        candidate_raw,
+        slot_name,
+        Rc::clone(&report),
+        wallet,
+        div_rate,
+        ui,
+        craft_state,
+        tips,
+    );
+
+    // ── Right Column (~45%): Full Risk Ladder, Mechanics, Pre-Vaal Guard, Base iLv ──
     let right = GtkBox::new(Orientation::Vertical, 4);
     right.add_css_class("craft-col-right");
-    right.set_size_request(315, -1);
+    right.set_size_request(340, -1);
 
     if !report.safety_warnings.is_empty() {
         build_safety_warnings(&right, &report.safety_warnings, tips);
@@ -3284,7 +3716,7 @@ fn format_mc_distribution_caption(
     div_rate: f64,
 ) -> String {
     let mut caption = format!(
-        "p10 {}  ·  p50 {}  ·  mean {}  ·  p90 {}",
+        "p10 {}  ·  ◆ p50 {}  ·  ○ mean {}  ·  p90 {}",
         format_price_ex(mc.p10_ex, div_rate),
         format_price_ex(mc.p50_ex, div_rate),
         format_price_ex(mc.mean_ex, div_rate),
@@ -3317,7 +3749,7 @@ fn build_mc_distribution_section(
 
     let area = DrawingArea::new();
     area.add_css_class("craft-mc-canvas");
-    area.set_content_height(44);
+    area.set_content_height(52);
     area.set_hexpand(true);
     {
         let mc_draw = mc.clone();
@@ -3551,24 +3983,199 @@ fn resolve_bench_orb_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_virtual_bench_subtab(
-    body: &GtkBox,
-    candidate_raw: &str,
-    slot_name: &str,
-    report: Rc<DeterministicCraftReport>,
-    divine_ex_rate: f64,
-    ui: OverlayUi,
-    craft_state: Rc<RefCell<CraftUiState>>,
-    tips: &TooltipManager,
-    scroll_max_h: i32,
-) {
-    let div_rate = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
-        divine_ex_rate
-    } else {
-        100.0
-    };
+fn bench_orb_family_class(orb: BenchOrbButton) -> Option<&'static str> {
+    match orb {
+        BenchOrbButton::Annul | BenchOrbButton::Chaos | BenchOrbButton::GreaterChaos => {
+            Some("orb-danger")
+        }
+        BenchOrbButton::Fracture | BenchOrbButton::PerfectExalt => Some("orb-premium"),
+        BenchOrbButton::AbyssalBone => Some("orb-abyssal"),
+        _ => None,
+    }
+}
 
+fn bench_orb_is_ineligible(orb: BenchOrbButton, item: &CraftItemState) -> bool {
+    match orb {
+        BenchOrbButton::Transmute | BenchOrbButton::Alchemy => item.rarity != ItemRarity::Normal,
+        BenchOrbButton::Augment => {
+            item.rarity != ItemRarity::Magic || item.explicit_mods.len() >= 2
+        }
+        BenchOrbButton::Regal => item.rarity != ItemRarity::Magic,
+        BenchOrbButton::Exalt | BenchOrbButton::GreaterExalt | BenchOrbButton::PerfectExalt => {
+            item.rarity != ItemRarity::Rare || (item.open_prefixes == 0 && item.open_suffixes == 0)
+        }
+        BenchOrbButton::Chaos | BenchOrbButton::GreaterChaos | BenchOrbButton::Annul => {
+            item.rarity != ItemRarity::Rare || item.explicit_mods.is_empty()
+        }
+        BenchOrbButton::Fracture => !evaluate_fracturing_orb(item).eligible,
+        BenchOrbButton::AbyssalBone => {
+            item.rarity != ItemRarity::Rare && !item.has_unrevealed_desecrated()
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BenchOrbHandle {
+    orb: BenchOrbButton,
+    btn: glib::WeakRef<Button>,
+    name_l: glib::WeakRef<Label>,
+    price_l: glib::WeakRef<Label>,
+}
+
+#[derive(Clone)]
+struct VirtualBenchHandles {
+    sim_hdr: glib::WeakRef<Label>,
+    undo_btn: glib::WeakRef<Button>,
+    reset_btn: glib::WeakRef<Button>,
+    kpi_container: glib::WeakRef<GtkBox>,
+    mods_hdr: glib::WeakRef<Label>,
+    sim_mods_box: glib::WeakRef<GtkBox>,
+    picker_container: glib::WeakRef<GtkBox>,
+    add_toggle: glib::WeakRef<Button>,
+    live_foot: glib::WeakRef<Label>,
+    status_box: glib::WeakRef<GtkBox>,
+    log_hdr: glib::WeakRef<Label>,
+    log_box: glib::WeakRef<GtkBox>,
+    orb_handles: Vec<BenchOrbHandle>,
+}
+
+fn refresh_bench_orb_buttons(
+    orb_handles: &[BenchOrbHandle],
+    omens: VirtualBenchOmens,
+    item: &CraftItemState,
+    pool_opt: Option<&CraftPool>,
+    econ_opt: Option<&EconomySnapshot>,
+    div_rate: f64,
+) {
+    for h in orb_handles {
+        let (action, short_lbl, _) = resolve_bench_orb_action(h.orb, omens, item);
+        let cost_ex = crate::craft::action_cost_ex(
+            &action,
+            &item.item_type,
+            pool_opt,
+            None,
+            econ_opt,
+            5.0,
+            false,
+        );
+        let price_txt = format_price_ex(cost_ex, div_rate);
+        if let Some(nl) = h.name_l.upgrade()
+            && nl.text().as_str() != short_lbl
+        {
+            nl.set_text(short_lbl);
+        }
+        if let Some(pl) = h.price_l.upgrade()
+            && pl.text().as_str() != price_txt
+        {
+            pl.set_text(&price_txt);
+        }
+        if let Some(btn) = h.btn.upgrade() {
+            if bench_orb_is_ineligible(h.orb, item) {
+                btn.add_css_class("orb-ineligible");
+            } else {
+                btn.remove_css_class("orb-ineligible");
+            }
+        }
+    }
+}
+
+fn populate_bench_kpi_container(
+    kpi_container: &GtkBox,
+    pob_loading: bool,
+    pob_delta: Option<&BenchPobDelta>,
+) {
+    clear_box(kpi_container);
+    if let Some(d) = pob_delta {
+        let kpi_strip = GtkBox::new(Orientation::Horizontal, 0);
+        kpi_strip.add_css_class("craft-bench-kpi");
+        kpi_strip.set_homogeneous(true);
+        let items = [
+            (
+                "COMBO DPS",
+                fmt_pct(d.dps_pct),
+                if d.dps_pct > 0.5 {
+                    "pos"
+                } else if d.dps_pct < -0.5 {
+                    "neg"
+                } else {
+                    ""
+                },
+            ),
+            (
+                "EFF. HP",
+                fmt_pct(d.ehp_pct),
+                if d.ehp_pct > 0.5 {
+                    "pos"
+                } else if d.ehp_pct < -0.5 {
+                    "neg"
+                } else {
+                    ""
+                },
+            ),
+            (
+                "MAX HIT",
+                fmt_diff(d.max_hit_delta, "", None),
+                if d.max_hit_delta > 10.0 {
+                    "pos"
+                } else if d.max_hit_delta < -10.0 {
+                    "neg"
+                } else {
+                    ""
+                },
+            ),
+        ];
+        for (i, (lbl, val, cls)) in items.into_iter().enumerate() {
+            let cell = GtkBox::new(Orientation::Vertical, 0);
+            cell.add_css_class("craft-diag-cell");
+            cell.add_css_class(if i == 0 { "first" } else { "sep" });
+            let hl = Label::new(Some(lbl));
+            hl.set_xalign(0.0);
+            hl.add_css_class("craft-diag-hdr");
+            cell.append(&hl);
+            let vl = Label::new(Some(&val));
+            vl.set_xalign(0.0);
+            vl.add_css_class("craft-diag-val");
+            match cls {
+                "pos" => vl.add_css_class("good"),
+                "neg" => vl.add_css_class("danger"),
+                _ => {}
+            }
+            cell.append(&vl);
+            kpi_strip.append(&cell);
+        }
+        kpi_container.append(&kpi_strip);
+
+        if !d.summary.trim().is_empty() {
+            let sl = Label::new(Some(d.summary.trim()));
+            sl.set_xalign(0.0);
+            sl.set_ellipsize(EllipsizeMode::End);
+            sl.add_css_class("subtitle");
+            kpi_container.append(&sl);
+        }
+    } else {
+        let prompt_box = GtkBox::new(Orientation::Horizontal, 4);
+        prompt_box.add_css_class("craft-bench-kpi");
+        let msg = if pob_loading {
+            "Simulating virtual item in PoB 2…"
+        } else {
+            "Click ⚡ PoB Diff to simulate live DPS / EHP / Max Hit delta"
+        };
+        let pl = Label::new(Some(msg));
+        pl.set_xalign(0.0);
+        pl.set_hexpand(true);
+        pl.set_ellipsize(EllipsizeMode::End);
+        pl.add_css_class("subtitle");
+        prompt_box.append(&pl);
+        kpi_container.append(&prompt_box);
+    }
+}
+
+fn refresh_virtual_bench_in_place(
+    handles: &VirtualBenchHandles,
+    craft_state: &Rc<RefCell<CraftUiState>>,
+    report: &Rc<DeterministicCraftReport>,
+    div_rate: f64,
+) {
     let (
         bench_item,
         undo_count,
@@ -3583,9 +4190,10 @@ fn build_virtual_bench_subtab(
         pool_opt,
         econ_opt,
     ) = {
-        let mut st = craft_state.borrow_mut();
-        st.ensure_bench_initialized(candidate_raw, &report);
-        let b = st.bench.as_ref().expect("bench initialized");
+        let st = craft_state.borrow();
+        let Some(b) = st.bench.as_ref() else {
+            return;
+        };
         let recent_log: Vec<VirtualBenchLogEntry> =
             b.step_log.iter().rev().take(24).cloned().collect();
         (
@@ -3604,14 +4212,6 @@ fn build_virtual_bench_subtab(
         )
     };
 
-    let cols = GtkBox::new(Orientation::Horizontal, 10);
-    cols.add_css_class("craft-cols");
-    cols.set_homogeneous(false);
-
-    // ── Left Column (~46%): Simulated Item, Toolbar, PoB Diff KPIs, Mods & What-If Editor ──
-    let left = GtkBox::new(Orientation::Vertical, 4);
-    left.set_size_request(355, -1);
-
     let used_p = bench_item
         .explicit_mods
         .iter()
@@ -3623,16 +4223,323 @@ fn build_virtual_bench_subtab(
         .filter(|m| m.slot == AffixSlot::Suffix)
         .count();
 
-    let sim_hdr = Label::new(Some(&format!(
-        "{} · {} · {}/{}P {}/{}S · Spent {}",
-        bench_item.base_name,
-        bench_item.rarity.as_str(),
-        used_p,
-        bench_item.max_prefixes,
-        used_s,
-        bench_item.max_suffixes,
-        format_price_ex(total_spent_ex, div_rate),
-    )));
+    if let Some(sh) = handles.sim_hdr.upgrade() {
+        sh.set_text(&format!(
+            "{} · {} · {}/{}P {}/{}S · Spent {}",
+            bench_item.base_name,
+            bench_item.rarity.as_str(),
+            used_p,
+            bench_item.max_prefixes,
+            used_s,
+            bench_item.max_suffixes,
+            format_price_ex(total_spent_ex, div_rate),
+        ));
+    }
+    if let Some(ub) = handles.undo_btn.upgrade() {
+        ub.set_label(&format!("Undo ({undo_count})"));
+        ub.set_sensitive(undo_count > 0);
+    }
+    if let Some(rb) = handles.reset_btn.upgrade() {
+        rb.set_sensitive(undo_count > 0 || step_log_len > 0);
+    }
+    if let Some(kc) = handles.kpi_container.upgrade() {
+        populate_bench_kpi_container(&kc, pob_loading, pob_delta.as_ref());
+    }
+    if let Some(mh) = handles.mods_hdr.upgrade() {
+        mh.set_text(&format!("SIMULATED MODS ({})", bench_item.explicit_mods.len()));
+    }
+    if let Some(at) = handles.add_toggle.upgrade() {
+        at.set_label(if picker_open { "Hide Picker" } else { "+ Add Mod" });
+    }
+
+    let sim_whittle = bench_item.whittling_target();
+    if let Some(sim_mods_box) = handles.sim_mods_box.upgrade() {
+        clear_box(&sim_mods_box);
+        if bench_item.explicit_mods.is_empty() {
+            let empty = Label::new(Some("Normal base — click Transmute, Alchemy, or + Add Mod."));
+            empty.set_xalign(0.0);
+            empty.add_css_class("subtitle");
+            sim_mods_box.append(&empty);
+        } else {
+            for (idx, m) in bench_item.explicit_mods.iter().enumerate() {
+                let row = GtkBox::new(Orientation::Horizontal, 4);
+                row.add_css_class("craft-risk-row");
+                let is_wh = !sim_whittle.blocked_by_unrevealed_desecrated
+                    && sim_whittle.target_indices.contains(&m.index);
+                if m.is_fractured {
+                    row.add_css_class("risk-locked");
+                } else if is_wh {
+                    row.add_css_class("risk-whittle");
+                } else {
+                    row.add_css_class("risk-safe");
+                }
+
+                let (slot_code, side_cls) = slot_short_code(m.slot);
+                let sl = Label::new(Some(slot_code));
+                sl.add_css_class("affix-kind");
+                if let Some(c) = side_cls {
+                    sl.add_css_class(c);
+                }
+                row.append(&sl);
+
+                let ilv_txt = m
+                    .tier_ilvl
+                    .map(|l| format!("i{l}"))
+                    .unwrap_or_else(|| "—".to_string());
+                let il = Label::new(Some(&ilv_txt));
+                il.add_css_class("craft-risk-ilv");
+                if is_wh {
+                    il.add_css_class("whittle-min");
+                }
+                row.append(&il);
+
+                let line_l = Label::new(Some(&m.line));
+                line_l.set_xalign(0.0);
+                line_l.set_hexpand(true);
+                line_l.set_ellipsize(EllipsizeMode::End);
+                line_l.set_max_width_chars(24);
+                line_l.add_css_class("advice-text");
+                row.append(&line_l);
+
+                if m.mod_id.is_some() && pool_opt.is_some() {
+                    for (lbl, pct) in [("50%", 0.5), ("100%", 1.0)] {
+                        let rb = Button::with_label(lbl);
+                        rb.add_css_class("craft-mini-btn");
+                        let st_c = Rc::clone(craft_state);
+                        let rep_c = Rc::clone(report);
+                        let h_c = handles.clone();
+                        rb.connect_clicked(move |_| {
+                            {
+                                let mut st = st_c.borrow_mut();
+                                let pool_c = st.pool.clone();
+                                if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                                    match b.edit_what_if_roll(idx, pct, p) {
+                                        Ok(()) => {
+                                            st.bench_status =
+                                                Some((format!("Set mod roll to {lbl}"), false));
+                                            st.bench_pob_delta = None;
+                                        }
+                                        Err(e) => st.bench_status = Some((e, true)),
+                                    }
+                                }
+                            }
+                            refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+                        });
+                        row.append(&rb);
+                    }
+                }
+
+                let rm = Button::with_label("×");
+                rm.add_css_class("craft-mini-btn");
+                {
+                    let st_c = Rc::clone(craft_state);
+                    let rep_c = Rc::clone(report);
+                    let h_c = handles.clone();
+                    rm.connect_clicked(move |_| {
+                        {
+                            let mut st = st_c.borrow_mut();
+                            if let Some(ref mut b) = st.bench {
+                                let _ = b.remove_what_if_mod(idx);
+                            }
+                            st.bench_pob_delta = None;
+                        }
+                        refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+                    });
+                }
+                row.append(&rm);
+                sim_mods_box.append(&row);
+            }
+        }
+    }
+
+    if let Some(picker_box) = handles.picker_container.upgrade() {
+        clear_box(&picker_box);
+        if picker_open {
+            let pick_box = GtkBox::new(Orientation::Vertical, 2);
+            pick_box.add_css_class("craft-strip");
+            pick_box.add_css_class("gold");
+            let existing_groups: HashSet<String> = bench_item
+                .explicit_mods
+                .iter()
+                .map(|m| m.group.to_ascii_lowercase())
+                .collect();
+            let mut quick = group_pool_entries(
+                report
+                    .prefix_pool
+                    .iter()
+                    .chain(report.suffix_pool.iter())
+                    .filter(|e| e.pool == ModPoolKind::Item),
+            );
+            quick.retain(|e| !existing_groups.contains(&e.group.to_ascii_lowercase()));
+            quick.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
+
+            let flow = FlowBox::new();
+            flow.add_css_class("stage-flow");
+            flow.set_selection_mode(SelectionMode::None);
+            flow.set_row_spacing(3);
+            flow.set_column_spacing(3);
+            flow.set_min_children_per_line(1);
+            flow.set_max_children_per_line(3);
+
+            for cand in quick.into_iter().take(9) {
+                let short = short_target_label(&cand.stat_line, &cand.group);
+                let (sc, _) = slot_short_code(cand.slot);
+                let btn = Button::with_label(&format!("+ {sc} {short}"));
+                btn.add_css_class("craft-mini-btn");
+                let mid = cand.best_mod_id.clone();
+                let st_c = Rc::clone(craft_state);
+                let rep_c = Rc::clone(report);
+                let h_c = handles.clone();
+                btn.connect_clicked(move |_| {
+                    {
+                        let mut st = st_c.borrow_mut();
+                        let pool_c = st.pool.clone();
+                        if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                            match b.add_what_if_mod(&mid, 0.75, p) {
+                                Ok(()) => {
+                                    st.bench_status =
+                                        Some((format!("Added {short} (75% roll)"), false));
+                                    st.bench_pob_delta = None;
+                                }
+                                Err(e) => st.bench_status = Some((e, true)),
+                            }
+                        }
+                    }
+                    refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+                });
+                flow.insert(&btn, -1);
+                if let Some(fc) = btn.parent() {
+                    fc.set_focusable(false);
+                }
+            }
+            pick_box.append(&flow);
+            picker_box.append(&pick_box);
+            picker_box.set_visible(true);
+        } else {
+            picker_box.set_visible(false);
+        }
+    }
+
+    let sim_frac = evaluate_fracturing_orb(&bench_item);
+    let wh_short = sim_whittle
+        .target_ilvl
+        .map(|l| format!("iLv {l}"))
+        .unwrap_or_else(|| "—".to_string());
+    let fr_short = if sim_frac.eligible && !sim_frac.fracturable_mod_indices.is_empty() {
+        format!(
+            "1/{} ({:.0}%)",
+            sim_frac.fracturable_mod_indices.len(),
+            sim_frac.per_mod_probability * 100.0
+        )
+    } else {
+        "Need 4 mods".to_string()
+    };
+    if let Some(lf) = handles.live_foot.upgrade() {
+        lf.set_text(&format!("Live Whittle: {wh_short}  ·  Fracture: {fr_short}"));
+    }
+
+    if let Some(sb) = handles.status_box.upgrade() {
+        clear_box(&sb);
+        if let Some((ref msg, is_err)) = bench_status {
+            let sl = Label::new(Some(msg));
+            sl.set_xalign(0.0);
+            sl.set_wrap(true);
+            sl.add_css_class(if is_err { "diff-warn" } else { "diff-pos" });
+            sb.append(&sl);
+            sb.set_visible(true);
+        } else {
+            sb.set_visible(false);
+        }
+    }
+
+    if let Some(lh) = handles.log_hdr.upgrade() {
+        lh.set_text(&format!("BENCH LOG ({step_log_len} STEPS)"));
+    }
+    if let Some(log_box) = handles.log_box.upgrade() {
+        clear_box(&log_box);
+        if recent_log.is_empty() {
+            let empty = Label::new(Some("Click any currency orb above to start simulating."));
+            empty.set_xalign(0.0);
+            empty.add_css_class("subtitle");
+            log_box.append(&empty);
+        } else {
+            for entry in &recent_log {
+                let lr = GtkBox::new(Orientation::Vertical, 0);
+                lr.add_css_class("craft-log-row");
+                let top = GtkBox::new(Orientation::Horizontal, 5);
+                let al = Label::new(Some(&format!("#{} {}", entry.step_num, entry.action_label)));
+                al.set_xalign(0.0);
+                al.set_hexpand(true);
+                al.set_ellipsize(EllipsizeMode::End);
+                al.add_css_class("tbl-new");
+                top.append(&al);
+
+                let cl = Label::new(Some(&format_price_ex(entry.cost_ex, div_rate)));
+                cl.add_css_class("subtitle");
+                top.append(&cl);
+                lr.append(&top);
+
+                let sum = Label::new(Some(&entry.summary));
+                sum.set_xalign(0.0);
+                sum.set_wrap(true);
+                sum.set_max_width_chars(50);
+                sum.add_css_class("subtitle");
+                lr.append(&sum);
+                log_box.append(&lr);
+            }
+        }
+    }
+
+    refresh_bench_orb_buttons(
+        &handles.orb_handles,
+        omens,
+        &bench_item,
+        pool_opt.as_deref(),
+        econ_opt.as_deref(),
+        div_rate,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_virtual_bench_subtab(
+    body: &GtkBox,
+    candidate_raw: &str,
+    slot_name: &str,
+    report: Rc<DeterministicCraftReport>,
+    divine_ex_rate: f64,
+    ui: OverlayUi,
+    craft_state: Rc<RefCell<CraftUiState>>,
+    tips: &TooltipManager,
+    scroll_max_h: i32,
+) {
+    let div_rate = if divine_ex_rate.is_finite() && divine_ex_rate > 1.0 {
+        divine_ex_rate
+    } else {
+        100.0
+    };
+
+    let (bench_item, omens, pob_loading, pool_opt, econ_opt) = {
+        let mut st = craft_state.borrow_mut();
+        st.ensure_bench_initialized(candidate_raw, &report);
+        let b = st.bench.as_ref().expect("bench initialized");
+        (
+            b.item.clone(),
+            st.bench_omens,
+            st.bench_pob_loading,
+            st.pool.clone(),
+            st.economy.clone(),
+        )
+    };
+
+    let cols = GtkBox::new(Orientation::Horizontal, 10);
+    cols.add_css_class("craft-cols");
+    cols.set_homogeneous(false);
+
+    // ── Left Column (~46%): Simulated Item, Toolbar, PoB Diff KPIs, Mods & What-If Editor ──
+    let left = GtkBox::new(Orientation::Vertical, 4);
+    left.set_size_request(355, -1);
+
+    let sim_hdr = Label::new(None);
     sim_hdr.set_xalign(0.0);
     sim_hdr.set_ellipsize(EllipsizeMode::End);
     sim_hdr.add_css_class("tbl-new");
@@ -3640,44 +4547,12 @@ fn build_virtual_bench_subtab(
 
     // Toolbar: [Undo (N)] [Reset] [⚡ PoB Diff]
     let toolbar = GtkBox::new(Orientation::Horizontal, 5);
-    let undo_btn = Button::with_label(&format!("Undo ({undo_count})"));
+    let undo_btn = Button::with_label("Undo (0)");
     undo_btn.add_css_class("drawer-act-btn");
-    undo_btn.set_sensitive(undo_count > 0);
-    {
-        let st_c = Rc::clone(&craft_state);
-        let ui_c = ui.clone();
-        undo_btn.connect_clicked(move |_| {
-            {
-                let mut st = st_c.borrow_mut();
-                if let Some(ref mut b) = st.bench {
-                    b.undo();
-                }
-                st.bench_status = None;
-                st.bench_pob_delta = None;
-            }
-            ui_c.rerender_craft_panel();
-        });
-    }
     toolbar.append(&undo_btn);
 
     let reset_btn = Button::with_label("Reset");
     reset_btn.add_css_class("drawer-act-btn");
-    reset_btn.set_sensitive(undo_count > 0 || step_log_len > 0);
-    {
-        let st_c = Rc::clone(&craft_state);
-        let ui_c = ui.clone();
-        reset_btn.connect_clicked(move |_| {
-            {
-                let mut st = st_c.borrow_mut();
-                if let Some(ref mut b) = st.bench {
-                    b.reset();
-                }
-                st.bench_status = None;
-                st.bench_pob_delta = None;
-            }
-            ui_c.rerender_craft_panel();
-        });
-    }
     toolbar.append(&reset_btn);
 
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
@@ -3718,82 +4593,14 @@ fn build_virtual_bench_subtab(
     toolbar.append(&pob_btn);
     left.append(&toolbar);
 
-    // Live PoB Delta KPI Strip
-    let kpi_strip = GtkBox::new(Orientation::Horizontal, 0);
-    kpi_strip.add_css_class("craft-bench-kpi");
-    kpi_strip.set_homogeneous(true);
-    let (dps_val, dps_cls, ehp_val, ehp_cls, mh_val, mh_cls) = if let Some(ref d) = pob_delta {
-        (
-            fmt_pct(d.dps_pct),
-            if d.dps_pct > 0.5 {
-                "pos"
-            } else if d.dps_pct < -0.5 {
-                "neg"
-            } else {
-                ""
-            },
-            fmt_pct(d.ehp_pct),
-            if d.ehp_pct > 0.5 {
-                "pos"
-            } else if d.ehp_pct < -0.5 {
-                "neg"
-            } else {
-                ""
-            },
-            fmt_diff(d.max_hit_delta, "", None),
-            if d.max_hit_delta > 10.0 {
-                "pos"
-            } else if d.max_hit_delta < -10.0 {
-                "neg"
-            } else {
-                ""
-            },
-        )
-    } else {
-        ("—".to_string(), "", "—".to_string(), "", "—".to_string(), "")
-    };
-    for (i, (lbl, val, cls)) in [
-        ("COMBO DPS", dps_val, dps_cls),
-        ("EFF. HP", ehp_val, ehp_cls),
-        ("MAX HIT", mh_val, mh_cls),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let cell = GtkBox::new(Orientation::Vertical, 0);
-        cell.add_css_class("craft-diag-cell");
-        cell.add_css_class(if i == 0 { "first" } else { "sep" });
-        let hl = Label::new(Some(lbl));
-        hl.set_xalign(0.0);
-        hl.add_css_class("craft-diag-hdr");
-        cell.append(&hl);
-        let vl = Label::new(Some(&val));
-        vl.set_xalign(0.0);
-        vl.add_css_class("craft-diag-val");
-        match cls {
-            "pos" => vl.add_css_class("good"),
-            "neg" => vl.add_css_class("danger"),
-            _ => {}
-        }
-        cell.append(&vl);
-        kpi_strip.append(&cell);
-    }
-    left.append(&kpi_strip);
+    // Live PoB Delta KPI Strip (compact 1-line prompt before simulating; 3-col strip after)
+    let kpi_container = GtkBox::new(Orientation::Vertical, 1);
+    left.append(&kpi_container);
 
-    if let Some(ref d) = pob_delta
-        && !d.summary.trim().is_empty()
-    {
-        let sl = Label::new(Some(d.summary.trim()));
-        sl.set_xalign(0.0);
-        sl.set_ellipsize(EllipsizeMode::End);
-        sl.add_css_class("subtitle");
-        left.append(&sl);
-    }
-
-    // Simulated Explicit Mods List with per-mod What-If `[50%]` / `[100%]` / `[×]`
+    // Simulated Explicit Mods Header + `[+ Add Mod]` toggle
     let mod_hdr_row = GtkBox::new(Orientation::Horizontal, 6);
-    let mh = craft_section_header(
-        &format!("SIMULATED MODS ({})", bench_item.explicit_mods.len()),
+    let mods_hdr = craft_section_header(
+        "SIMULATED MODS (0)",
         RichTooltip::new(
             "Virtual Item Modifiers & What-If Editor",
             "mechanic",
@@ -3802,202 +4609,23 @@ fn build_virtual_bench_subtab(
         .keywords(&["virtual_craft_bench"]),
         tips,
     );
-    mh.set_hexpand(true);
-    mod_hdr_row.append(&mh);
+    mods_hdr.set_hexpand(true);
+    mod_hdr_row.append(&mods_hdr);
 
-    let add_toggle = Button::with_label(if picker_open { "Hide Picker" } else { "+ Add Mod" });
+    let add_toggle = Button::with_label("+ Add Mod");
     add_toggle.add_css_class("craft-mini-btn");
     add_toggle.set_valign(Align::Center);
-    {
-        let st_c = Rc::clone(&craft_state);
-        let ui_c = ui.clone();
-        add_toggle.connect_clicked(move |_| {
-            {
-                let mut st = st_c.borrow_mut();
-                st.bench_picker_open = !st.bench_picker_open;
-            }
-            ui_c.rerender_craft_panel();
-        });
-    }
     mod_hdr_row.append(&add_toggle);
     left.append(&mod_hdr_row);
 
-    let sim_whittle = bench_item.whittling_target();
     let sim_mods_box = GtkBox::new(Orientation::Vertical, 1);
-    if bench_item.explicit_mods.is_empty() {
-        let empty = Label::new(Some("Normal base — click Transmute, Alchemy, or + Add Mod."));
-        empty.set_xalign(0.0);
-        empty.add_css_class("subtitle");
-        sim_mods_box.append(&empty);
-    } else {
-        for (idx, m) in bench_item.explicit_mods.iter().enumerate() {
-            let row = GtkBox::new(Orientation::Horizontal, 4);
-            row.add_css_class("craft-risk-row");
-            let is_wh = !sim_whittle.blocked_by_unrevealed_desecrated
-                && sim_whittle.target_indices.contains(&m.index);
-            if m.is_fractured {
-                row.add_css_class("risk-locked");
-            } else if is_wh {
-                row.add_css_class("risk-whittle");
-            } else {
-                row.add_css_class("risk-safe");
-            }
-
-            let (slot_code, side_cls) = slot_short_code(m.slot);
-            let sl = Label::new(Some(slot_code));
-            sl.add_css_class("affix-kind");
-            if let Some(c) = side_cls {
-                sl.add_css_class(c);
-            }
-            row.append(&sl);
-
-            let ilv_txt = m
-                .tier_ilvl
-                .map(|l| format!("i{l}"))
-                .unwrap_or_else(|| "—".to_string());
-            let il = Label::new(Some(&ilv_txt));
-            il.add_css_class("craft-risk-ilv");
-            if is_wh {
-                il.add_css_class("whittle-min");
-            }
-            row.append(&il);
-
-            let line_l = Label::new(Some(&m.line));
-            line_l.set_xalign(0.0);
-            line_l.set_hexpand(true);
-            line_l.set_ellipsize(EllipsizeMode::End);
-            line_l.set_max_width_chars(24);
-            line_l.add_css_class("advice-text");
-            row.append(&line_l);
-
-            if m.mod_id.is_some() && pool_opt.is_some() {
-                for (lbl, pct) in [("50%", 0.5), ("100%", 1.0)] {
-                    let rb = Button::with_label(lbl);
-                    rb.add_css_class("craft-mini-btn");
-                    let st_c = Rc::clone(&craft_state);
-                    let ui_c = ui.clone();
-                    rb.connect_clicked(move |_| {
-                        {
-                            let mut st = st_c.borrow_mut();
-                            let pool_c = st.pool.clone();
-                            if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                                match b.edit_what_if_roll(idx, pct, p) {
-                                    Ok(()) => {
-                                        st.bench_status =
-                                            Some((format!("Set mod roll to {lbl}"), false));
-                                        st.bench_pob_delta = None;
-                                    }
-                                    Err(e) => st.bench_status = Some((e, true)),
-                                }
-                            }
-                        }
-                        ui_c.rerender_craft_panel();
-                    });
-                    row.append(&rb);
-                }
-            }
-
-            let rm = Button::with_label("×");
-            rm.add_css_class("craft-mini-btn");
-            {
-                let st_c = Rc::clone(&craft_state);
-                let ui_c = ui.clone();
-                rm.connect_clicked(move |_| {
-                    {
-                        let mut st = st_c.borrow_mut();
-                        if let Some(ref mut b) = st.bench {
-                            let _ = b.remove_what_if_mod(idx);
-                        }
-                        st.bench_pob_delta = None;
-                    }
-                    ui_c.rerender_craft_panel();
-                });
-            }
-            row.append(&rm);
-            sim_mods_box.append(&row);
-        }
-    }
     left.append(&sim_mods_box);
 
-    // Inline click-only Quick Mod Picker (ZERO text inputs -> KeyboardMode::None!)
-    if picker_open {
-        let pick_box = GtkBox::new(Orientation::Vertical, 2);
-        pick_box.add_css_class("craft-strip");
-        pick_box.add_css_class("gold");
-        let existing_groups: HashSet<String> = bench_item
-            .explicit_mods
-            .iter()
-            .map(|m| m.group.to_ascii_lowercase())
-            .collect();
-        let mut quick = group_pool_entries(
-            report
-                .prefix_pool
-                .iter()
-                .chain(report.suffix_pool.iter())
-                .filter(|e| e.pool == ModPoolKind::Item),
-        );
-        quick.retain(|e| !existing_groups.contains(&e.group.to_ascii_lowercase()));
-        quick.sort_by_key(|a| std::cmp::Reverse(target_priority_score(a)));
+    let picker_container = GtkBox::new(Orientation::Vertical, 0);
+    picker_container.set_visible(false);
+    left.append(&picker_container);
 
-        let flow = FlowBox::new();
-        flow.add_css_class("stage-flow");
-        flow.set_selection_mode(SelectionMode::None);
-        flow.set_row_spacing(3);
-        flow.set_column_spacing(3);
-        flow.set_min_children_per_line(1);
-        flow.set_max_children_per_line(3);
-
-        for cand in quick.into_iter().take(9) {
-            let short = short_target_label(&cand.stat_line, &cand.group);
-            let (sc, _) = slot_short_code(cand.slot);
-            let btn = Button::with_label(&format!("+ {sc} {short}"));
-            btn.add_css_class("craft-mini-btn");
-            let mid = cand.best_mod_id.clone();
-            let st_c = Rc::clone(&craft_state);
-            let ui_c = ui.clone();
-            btn.connect_clicked(move |_| {
-                {
-                    let mut st = st_c.borrow_mut();
-                    let pool_c = st.pool.clone();
-                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                        match b.add_what_if_mod(&mid, 0.75, p) {
-                            Ok(()) => {
-                                st.bench_status = Some((format!("Added {short} (75% roll)"), false));
-                                st.bench_pob_delta = None;
-                            }
-                            Err(e) => st.bench_status = Some((e, true)),
-                        }
-                    }
-                }
-                ui_c.rerender_craft_panel();
-            });
-            flow.insert(&btn, -1);
-            if let Some(fc) = btn.parent() {
-                fc.set_focusable(false);
-            }
-        }
-        pick_box.append(&flow);
-        left.append(&pick_box);
-    }
-
-    // Live Whittle / Fracture footer line on simulated item
-    let sim_frac = evaluate_fracturing_orb(&bench_item);
-    let wh_short = sim_whittle
-        .target_ilvl
-        .map(|l| format!("iLv {l}"))
-        .unwrap_or_else(|| "—".to_string());
-    let fr_short = if sim_frac.eligible && !sim_frac.fracturable_mod_indices.is_empty() {
-        format!(
-            "1/{} ({:.0}%)",
-            sim_frac.fracturable_mod_indices.len(),
-            sim_frac.per_mod_probability * 100.0
-        )
-    } else {
-        "Need 4 mods".to_string()
-    };
-    let live_foot = Label::new(Some(&format!(
-        "Live Whittle: {wh_short}  ·  Fracture: {fr_short}"
-    )));
+    let live_foot = Label::new(None);
     live_foot.set_xalign(0.0);
     live_foot.add_css_class("subtitle");
     live_foot.set_margin_top(2);
@@ -4027,17 +4655,26 @@ fn build_virtual_bench_subtab(
     omen_flow.set_min_children_per_line(1);
     omen_flow.set_max_children_per_line(6);
 
-    type BenchOmenSpec = (&'static str, bool, &'static str, fn(&mut VirtualBenchOmens));
+    type OmenCheckFn = fn(VirtualBenchOmens) -> bool;
+    type BenchOmenSpec = (
+        &'static str,
+        &'static str,
+        OmenCheckFn,
+        &'static str,
+        fn(&mut VirtualBenchOmens),
+    );
     let omen_specs: [BenchOmenSpec; 6] = [
         (
             "Whittling",
-            omens.whittling,
+            "Whittling",
+            |o| o.whittling,
             "Forces Chaos Orb to remove the lowest required mod iLvl.",
             |o| o.whittling = !o.whittling,
         ),
         (
             "Sinistral",
-            omens.sinistral,
+            "Sinistral",
+            |o| o.sinistral,
             "Restricts Exalt, Whittling Erasure, Annul, or Bone Necromancy to Prefixes.",
             |o| {
                 o.sinistral = !o.sinistral;
@@ -4048,7 +4685,8 @@ fn build_virtual_bench_subtab(
         ),
         (
             "Dextral",
-            omens.dextral,
+            "Dextral",
+            |o| o.dextral,
             "Restricts Exalt, Whittling Erasure, Annul, or Bone Necromancy to Suffixes.",
             |o| {
                 o.dextral = !o.dextral;
@@ -4059,41 +4697,47 @@ fn build_virtual_bench_subtab(
         ),
         (
             "Greater Ex",
-            omens.greater_ex,
+            "Greater Ex",
+            |o| o.greater_ex,
             "Upgrades plain Exalt clicks to Greater Exalt (mod level floor 35).",
             |o| o.greater_ex = !o.greater_ex,
         ),
         (
+            "Crystallise",
             "Crystallisation",
-            omens.crystallisation,
+            |o| o.crystallisation,
             "Protects the opposite side when applying Perfect Essences from Pool & Essences.",
             |o| o.crystallisation = !o.crystallisation,
         ),
         (
+            "Echoes",
             "Abyssal Echoes",
-            omens.abyssal_echoes,
+            |o| o.abyssal_echoes,
             "Enables 1-time Well of Souls reroll on Abyssal Bone unveils.",
             |o| o.abyssal_echoes = !o.abyssal_echoes,
         ),
     ];
 
-    for (name, active, detail, toggle_fn) in omen_specs {
-        let btn = Button::with_label(name);
+    let mut omen_btns: Vec<(OmenCheckFn, Button)> = Vec::with_capacity(6);
+    for (btn_lbl, full_name, is_active_fn, detail, _) in omen_specs {
+        let active = is_active_fn(omens);
+        let btn = Button::with_label(btn_lbl);
         btn.add_css_class("craft-omen-toggle");
         if active {
             btn.add_css_class("active");
         }
-        tips.attach(&btn, explain_virtual_bench_omen(name, active, detail));
-        let st_c = Rc::clone(&craft_state);
-        let ui_c = ui.clone();
-        btn.connect_clicked(move |_| {
-            toggle_fn(&mut st_c.borrow_mut().bench_omens);
-            ui_c.rerender_craft_panel();
-        });
+        {
+            let st_c = Rc::clone(&craft_state);
+            tips.attach_dynamic(&btn, move || {
+                let cur = is_active_fn(st_c.try_borrow().ok()?.bench_omens);
+                Some(explain_virtual_bench_omen(full_name, cur, detail))
+            });
+        }
         omen_flow.insert(&btn, -1);
         if let Some(fc) = btn.parent() {
             fc.set_focusable(false);
         }
+        omen_btns.push((is_active_fn, btn));
     }
     right.append(&omen_flow);
 
@@ -4128,8 +4772,11 @@ fn build_virtual_bench_subtab(
         BenchOrbButton::AbyssalBone,
     ];
 
+    let mut orb_handles: Vec<BenchOrbHandle> = Vec::with_capacity(orb_list.len());
+    let mut orb_buttons_built: Vec<(BenchOrbButton, Button)> = Vec::with_capacity(orb_list.len());
+
     for (i, orb) in orb_list.into_iter().enumerate() {
-        let (action, short_lbl, detail) = resolve_bench_orb_action(orb, omens, &bench_item);
+        let (action, short_lbl, _) = resolve_bench_orb_action(orb, omens, &bench_item);
         let cost_ex = crate::craft::action_cost_ex(
             &action,
             &bench_item.item_type,
@@ -4139,60 +4786,66 @@ fn build_virtual_bench_subtab(
             5.0,
             false,
         );
-        let btn = Button::with_label(&format!("{short_lbl}\n{}", format_price_ex(cost_ex, div_rate)));
+        let btn = Button::new();
+        let inner_box = GtkBox::new(Orientation::Vertical, 0);
+        inner_box.set_halign(Align::Center);
+        inner_box.set_valign(Align::Center);
+
+        let name_l = Label::new(Some(short_lbl));
+        name_l.add_css_class("craft-orb-name");
+        name_l.set_halign(Align::Center);
+        inner_box.append(&name_l);
+
+        let price_l = Label::new(Some(&format_price_ex(cost_ex, div_rate)));
+        price_l.add_css_class("craft-orb-price");
+        price_l.set_halign(Align::Center);
+        inner_box.append(&price_l);
+
+        btn.set_child(Some(&inner_box));
         btn.add_css_class("craft-bench-orb");
+        if let Some(fam) = bench_orb_family_class(orb) {
+            btn.add_css_class(fam);
+        }
+        if bench_orb_is_ineligible(orb, &bench_item) {
+            btn.add_css_class("orb-ineligible");
+        }
         btn.set_sensitive(pool_opt.is_some());
-        tips.attach(
-            &btn,
-            explain_virtual_bench_orb(short_lbl, cost_ex, detail, div_rate),
-        );
         {
             let st_c = Rc::clone(&craft_state);
-            let ui_c = ui.clone();
-            btn.connect_clicked(move |_| {
-                {
-                    let mut st = st_c.borrow_mut();
-                    let pool_c = st.pool.clone();
-                    let wt_c = st.weights.clone();
-                    let econ_c = st.economy.clone();
-                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                        let fallback_wt;
-                        let wt_ref = match wt_c.as_deref() {
-                            Some(w) => w,
-                            None => {
-                                fallback_wt = WeightTable::builtin_clean_room();
-                                &fallback_wt
-                            }
-                        };
-                        match b.apply_action(&action, p, wt_ref, econ_c.as_deref()) {
-                            Ok(res) => {
-                                st.bench_status = Some((res.summary, false));
-                                st.bench_pob_delta = None;
-                            }
-                            Err(err) => {
-                                st.bench_status = Some((err, true));
-                            }
-                        }
-                    }
-                }
-                ui_c.rerender_craft_panel();
+            tips.attach_dynamic(&btn, move || {
+                let st = st_c.try_borrow().ok()?;
+                let item = &st.bench.as_ref()?.item;
+                let (act, lbl, det) = resolve_bench_orb_action(orb, st.bench_omens, item);
+                let c_ex = crate::craft::action_cost_ex(
+                    &act,
+                    &item.item_type,
+                    st.pool.as_deref(),
+                    None,
+                    st.economy.as_deref(),
+                    5.0,
+                    false,
+                );
+                Some(explain_virtual_bench_orb(lbl, c_ex, det, div_rate))
             });
         }
+        orb_handles.push(BenchOrbHandle {
+            orb,
+            btn: btn.downgrade(),
+            name_l: name_l.downgrade(),
+            price_l: price_l.downgrade(),
+        });
         grid.attach(&btn, (i % 3) as i32, (i / 3) as i32, 1, 1);
+        orb_buttons_built.push((orb, btn));
     }
     right.append(&grid);
 
-    if let Some((ref msg, is_err)) = bench_status {
-        let sl = Label::new(Some(msg));
-        sl.set_xalign(0.0);
-        sl.set_wrap(true);
-        sl.add_css_class(if is_err { "diff-warn" } else { "diff-pos" });
-        right.append(&sl);
-    }
+    let status_box = GtkBox::new(Orientation::Vertical, 0);
+    status_box.set_visible(false);
+    right.append(&status_box);
 
     // Bench Log (newest first!)
-    right.append(&craft_section_header(
-        &format!("BENCH LOG ({step_log_len} STEPS)"),
+    let log_hdr = craft_section_header(
+        "BENCH LOG (0 STEPS)",
         RichTooltip::new(
             "Virtual Craft Step Log",
             "mechanic",
@@ -4200,41 +4853,153 @@ fn build_virtual_bench_subtab(
         )
         .keywords(&["virtual_craft_bench"]),
         tips,
-    ));
+    );
+    right.append(&log_hdr);
 
     let log_box = GtkBox::new(Orientation::Vertical, 2);
-    if recent_log.is_empty() {
-        let empty = Label::new(Some("Click any currency orb above to start simulating."));
-        empty.set_xalign(0.0);
-        empty.add_css_class("subtitle");
-        log_box.append(&empty);
-    } else {
-        for entry in &recent_log {
-            let lr = GtkBox::new(Orientation::Vertical, 0);
-            lr.add_css_class("craft-log-row");
-            let top = GtkBox::new(Orientation::Horizontal, 5);
-            let al = Label::new(Some(&format!("#{} {}", entry.step_num, entry.action_label)));
-            al.set_xalign(0.0);
-            al.set_hexpand(true);
-            al.set_ellipsize(EllipsizeMode::End);
-            al.add_css_class("tbl-new");
-            top.append(&al);
-
-            let cl = Label::new(Some(&format_price_ex(entry.cost_ex, div_rate)));
-            cl.add_css_class("subtitle");
-            top.append(&cl);
-            lr.append(&top);
-
-            let sum = Label::new(Some(&entry.summary));
-            sum.set_xalign(0.0);
-            sum.set_wrap(true);
-            sum.set_max_width_chars(50);
-            sum.add_css_class("subtitle");
-            lr.append(&sum);
-            log_box.append(&lr);
-        }
-    }
     right.append(&log_box);
+
+    let handles = VirtualBenchHandles {
+        sim_hdr: sim_hdr.downgrade(),
+        undo_btn: undo_btn.downgrade(),
+        reset_btn: reset_btn.downgrade(),
+        kpi_container: kpi_container.downgrade(),
+        mods_hdr: mods_hdr.downgrade(),
+        sim_mods_box: sim_mods_box.downgrade(),
+        picker_container: picker_container.downgrade(),
+        add_toggle: add_toggle.downgrade(),
+        live_foot: live_foot.downgrade(),
+        status_box: status_box.downgrade(),
+        log_hdr: log_hdr.downgrade(),
+        log_box: log_box.downgrade(),
+        orb_handles: orb_handles.clone(),
+    };
+
+    // Wire Omen toggles in-place (< 0.1 ms: flips .active + updates 12 orb labels/costs!)
+    let weak_omens: Vec<(OmenCheckFn, glib::WeakRef<Button>)> = omen_btns
+        .iter()
+        .map(|(f, b)| (*f, b.downgrade()))
+        .collect();
+    for ((_, btn), (_, _, _, _, toggle_fn)) in omen_btns.into_iter().zip(omen_specs) {
+        let st_c = Rc::clone(&craft_state);
+        let om_w = weak_omens.clone();
+        let orbs_c = orb_handles.clone();
+        btn.connect_clicked(move |_| {
+            let (new_omens, item_opt, pool_c, econ_c) = {
+                let mut st = st_c.borrow_mut();
+                toggle_fn(&mut st.bench_omens);
+                (
+                    st.bench_omens,
+                    st.bench.as_ref().map(|b| b.item.clone()),
+                    st.pool.clone(),
+                    st.economy.clone(),
+                )
+            };
+            for (chk_fn, bw) in &om_w {
+                if let Some(b) = bw.upgrade() {
+                    if chk_fn(new_omens) {
+                        b.add_css_class("active");
+                    } else {
+                        b.remove_css_class("active");
+                    }
+                }
+            }
+            if let Some(item) = item_opt.as_ref() {
+                refresh_bench_orb_buttons(
+                    &orbs_c,
+                    new_omens,
+                    item,
+                    pool_c.as_deref(),
+                    econ_c.as_deref(),
+                    div_rate,
+                );
+            }
+        });
+    }
+
+    // Wire Undo / Reset / Add Mod / 12 Orb clicks to in-place partial updates!
+    {
+        let st_c = Rc::clone(&craft_state);
+        let rep_c = Rc::clone(&report);
+        let h_c = handles.clone();
+        undo_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                if let Some(ref mut b) = st.bench {
+                    b.undo();
+                }
+                st.bench_status = None;
+                st.bench_pob_delta = None;
+            }
+            refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+        });
+    }
+    {
+        let st_c = Rc::clone(&craft_state);
+        let rep_c = Rc::clone(&report);
+        let h_c = handles.clone();
+        reset_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                if let Some(ref mut b) = st.bench {
+                    b.reset();
+                }
+                st.bench_status = None;
+                st.bench_pob_delta = None;
+            }
+            refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+        });
+    }
+    {
+        let st_c = Rc::clone(&craft_state);
+        let rep_c = Rc::clone(&report);
+        let h_c = handles.clone();
+        add_toggle.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                st.bench_picker_open = !st.bench_picker_open;
+            }
+            refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+        });
+    }
+    for (orb, btn) in orb_buttons_built {
+        let st_c = Rc::clone(&craft_state);
+        let rep_c = Rc::clone(&report);
+        let h_c = handles.clone();
+        btn.connect_clicked(move |_| {
+            {
+                let mut st = st_c.borrow_mut();
+                let omens_now = st.bench_omens;
+                let pool_c = st.pool.clone();
+                let wt_c = st.weights.clone();
+                let econ_c = st.economy.clone();
+                if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                    let (action, _, _) = resolve_bench_orb_action(orb, omens_now, &b.item);
+                    let fallback_wt;
+                    let wt_ref = match wt_c.as_deref() {
+                        Some(w) => w,
+                        None => {
+                            fallback_wt = WeightTable::builtin_clean_room();
+                            &fallback_wt
+                        }
+                    };
+                    match b.apply_action(&action, p, wt_ref, econ_c.as_deref()) {
+                        Ok(res) => {
+                            st.bench_status = Some((res.summary, false));
+                            st.bench_pob_delta = None;
+                        }
+                        Err(err) => {
+                            st.bench_status = Some((err, true));
+                        }
+                    }
+                }
+            }
+            refresh_virtual_bench_in_place(&h_c, &st_c, &rep_c, div_rate);
+        });
+    }
+
+    // Initial populate of left dynamic area, status, log, and orb states
+    refresh_virtual_bench_in_place(&handles, &craft_state, &report, div_rate);
 
     cols.append(&left);
     cols.append(&right);
@@ -4245,12 +5010,272 @@ fn build_virtual_bench_subtab(
 // Expanded Sub-Tab 3: Pool & Essences (100% width, KeyboardMode::OnDemand)
 // ═══════════════════════════════════════════════════════════════════════════
 
+struct PoolRowSlot {
+    row: glib::WeakRef<GtkBox>,
+    slot_l: glib::WeakRef<Label>,
+    tier_l: glib::WeakRef<Label>,
+    ilv_l: glib::WeakRef<Label>,
+    stat_l: glib::WeakRef<Label>,
+    blood_tag: glib::WeakRef<Label>,
+    desec_tag: glib::WeakRef<Label>,
+    plan_btn: glib::WeakRef<Button>,
+    data: Rc<RefCell<Option<IndexedPoolEntry>>>,
+}
+
+impl PoolRowSlot {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        parent: &GtkBox,
+        candidate_raw: &str,
+        report: &Rc<DeterministicCraftReport>,
+        craft_state: &Rc<RefCell<CraftUiState>>,
+        ui: &OverlayUi,
+        tips: &TooltipManager,
+    ) -> Self {
+        let data: Rc<RefCell<Option<IndexedPoolEntry>>> = Rc::new(RefCell::new(None));
+
+        let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.add_css_class("craft-pool-row");
+
+        let slot_l = Label::new(None);
+        slot_l.add_css_class("affix-kind");
+        slot_l.set_valign(Align::Center);
+        row.append(&slot_l);
+
+        let tier_l = Label::new(None);
+        tier_l.add_css_class("craft-pool-tier");
+        tier_l.set_xalign(0.0);
+        tier_l.set_valign(Align::Center);
+        row.append(&tier_l);
+
+        let ilv_l = Label::new(None);
+        ilv_l.add_css_class("craft-pool-ilvl");
+        ilv_l.set_xalign(0.0);
+        ilv_l.set_valign(Align::Center);
+        row.append(&ilv_l);
+
+        let stat_l = Label::new(None);
+        stat_l.set_xalign(0.0);
+        stat_l.set_hexpand(true);
+        stat_l.set_wrap(true);
+        stat_l.set_max_width_chars(68);
+        stat_l.add_css_class("advice-text");
+        row.append(&stat_l);
+
+        let blood_tag = Label::new(Some("BLOOD"));
+        blood_tag.add_css_class("craft-risk-tag");
+        blood_tag.add_css_class("protect");
+        blood_tag.set_margin_end(2);
+        blood_tag.set_valign(Align::Center);
+        blood_tag.set_visible(false);
+        row.append(&blood_tag);
+
+        let desec_tag = Label::new(Some("DESEC"));
+        desec_tag.add_css_class("craft-risk-tag");
+        desec_tag.add_css_class("locked");
+        desec_tag.set_margin_end(2);
+        desec_tag.set_valign(Align::Center);
+        desec_tag.set_visible(false);
+        row.append(&desec_tag);
+
+        // 1-click [+Plan] button (lazily builds CraftTargetSpec ONLY on click; drops RefMut before GTK calls!)
+        let plan_btn = Button::with_label("+Plan");
+        plan_btn.add_css_class("craft-mini-btn");
+        plan_btn.set_valign(Align::Center);
+        {
+            let data_c = Rc::clone(&data);
+            let rep_c = Rc::clone(report);
+            let st_c = Rc::clone(craft_state);
+            let ui_c = ui.clone();
+            let pb_w = plan_btn.downgrade();
+            plan_btn.connect_clicked(move |_| {
+                let Some(indexed) = data_c.borrow().clone() else {
+                    return;
+                };
+                let spec = pool_entry_to_target_spec(&indexed.entry, &rep_c, 2);
+                let lbl = spec.label.clone();
+                let res = st_c.borrow_mut().add_plan_target(spec);
+                match res {
+                    Ok(true) => {
+                        if let Some(b) = pb_w.upgrade() {
+                            b.set_label("✓ Plan");
+                            b.add_css_class("active");
+                        }
+                        ui_c.show_status_toast(&format!("✓ Added {lbl} to Craft Plan"), false);
+                    }
+                    Ok(false) => {
+                        ui_c.show_status_toast(&format!("{lbl} is already in Craft Plan"), false);
+                    }
+                    Err(e) => ui_c.show_status_toast(&e, true),
+                }
+            });
+        }
+        row.append(&plan_btn);
+
+        // 1-click [+Sim] button (adds concrete mod to Virtual Bench)
+        let sim_btn = Button::with_label("+Sim");
+        sim_btn.add_css_class("craft-mini-btn");
+        sim_btn.set_valign(Align::Center);
+        {
+            let data_c = Rc::clone(&data);
+            let st_c = Rc::clone(craft_state);
+            let rep_c = Rc::clone(report);
+            let raw_c = candidate_raw.to_string();
+            let ui_c = ui.clone();
+            sim_btn.connect_clicked(move |_| {
+                let Some(indexed) = data_c.borrow().clone() else {
+                    return;
+                };
+                let mid = indexed.entry.best_mod_id.clone();
+                let lbl = short_target_label(&indexed.entry.stat_line, &indexed.entry.group);
+                let res_msg = {
+                    let mut st = st_c.borrow_mut();
+                    st.ensure_bench_initialized(&raw_c, &rep_c);
+                    let pool_c = st.pool.clone();
+                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
+                        match b.add_what_if_mod(&mid, 0.75, p) {
+                            Ok(()) => {
+                                st.bench_status = Some((format!("Added {lbl} (75% roll)"), false));
+                                st.bench_pob_delta = None;
+                                st.sub_tab = CraftSubTab::VirtualBench;
+                                Ok(format!("✓ Added {lbl} to Virtual Bench"))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Err("Craft pool still loading.".to_string())
+                    }
+                };
+                match res_msg {
+                    Ok(m) => {
+                        ui_c.show_status_toast(&m, false);
+                        ui_c.rerender_craft_panel();
+                    }
+                    Err(e) => ui_c.show_status_toast(&e, true),
+                }
+            });
+        }
+        row.append(&sim_btn);
+
+        {
+            let data_c = Rc::clone(&data);
+            tips.attach_dynamic(&row, move || {
+                let guard = data_c.try_borrow().ok()?;
+                let item = guard.as_ref()?;
+                let e = &item.entry;
+                Some(explain_pool_entry(
+                    &item.clean_stat,
+                    &e.group,
+                    e.best_ilvl,
+                    e.best_tier_rank,
+                    e.total_tiers,
+                    pool_kind_label(e.pool),
+                    &e.mod_tags,
+                    e.already_on_item_group,
+                ))
+            });
+        }
+
+        parent.append(&row);
+        Self {
+            row: row.downgrade(),
+            slot_l: slot_l.downgrade(),
+            tier_l: tier_l.downgrade(),
+            ilv_l: ilv_l.downgrade(),
+            stat_l: stat_l.downgrade(),
+            blood_tag: blood_tag.downgrade(),
+            desec_tag: desec_tag.downgrade(),
+            plan_btn: plan_btn.downgrade(),
+            data,
+        }
+    }
+
+    fn bind(&self, item: &IndexedPoolEntry, in_plan: bool) {
+        let entry = &item.entry;
+        *self.data.borrow_mut() = Some(item.clone());
+        if let Some(row) = self.row.upgrade() {
+            if entry.already_on_item_group {
+                row.add_css_class("blocked");
+            } else {
+                row.remove_css_class("blocked");
+            }
+            row.set_visible(true);
+        }
+        if let Some(slot_l) = self.slot_l.upgrade() {
+            let (slot_code, side_cls) = slot_short_code(entry.slot);
+            if slot_l.text().as_str() != slot_code {
+                slot_l.set_text(slot_code);
+            }
+            slot_l.remove_css_class("affix-pre");
+            slot_l.remove_css_class("affix-suf");
+            if let Some(c) = side_cls {
+                slot_l.add_css_class(c);
+            }
+        }
+        if let Some(tier_l) = self.tier_l.upgrade() {
+            let tier_txt = if entry.best_tier_rank > 0 && entry.total_tiers > 0 {
+                if entry.worst_tier_rank > entry.best_tier_rank {
+                    format!(
+                        "T{}-T{}/{}",
+                        entry.best_tier_rank, entry.worst_tier_rank, entry.total_tiers
+                    )
+                } else {
+                    format!("T{}/{}", entry.best_tier_rank, entry.total_tiers)
+                }
+            } else {
+                format!("{}t", entry.rollable_tiers)
+            };
+            if tier_l.text().as_str() != tier_txt {
+                tier_l.set_text(&tier_txt);
+            }
+        }
+        if let Some(ilv_l) = self.ilv_l.upgrade() {
+            let ilv_txt = if entry.min_ilvl < entry.best_ilvl {
+                format!("iLv {}-{}", entry.min_ilvl, entry.best_ilvl)
+            } else {
+                format!("iLv {}", entry.best_ilvl)
+            };
+            if ilv_l.text().as_str() != ilv_txt {
+                ilv_l.set_text(&ilv_txt);
+            }
+        }
+        if let Some(stat_l) = self.stat_l.upgrade()
+            && stat_l.text().as_str() != item.clean_stat
+        {
+            stat_l.set_text(&item.clean_stat);
+        }
+        if let Some(bt) = self.blood_tag.upgrade() {
+            bt.set_visible(entry.pool == ModPoolKind::Bloodmarked);
+        }
+        if let Some(dt) = self.desec_tag.upgrade() {
+            dt.set_visible(entry.pool == ModPoolKind::Veiled);
+        }
+        if let Some(pb) = self.plan_btn.upgrade() {
+            let lbl = if in_plan { "✓ Plan" } else { "+Plan" };
+            if pb.label().as_deref() != Some(lbl) {
+                pb.set_label(lbl);
+            }
+            if in_plan {
+                pb.add_css_class("active");
+            } else {
+                pb.remove_css_class("active");
+            }
+        }
+    }
+
+    fn hide(&self) {
+        if let Some(row) = self.row.upgrade() {
+            row.set_visible(false);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pool_and_essences_subtab(
     body: &GtkBox,
     candidate_raw: &str,
     report: Rc<DeterministicCraftReport>,
-    counts: PoolFilterCounts,
+    pool_index: Rc<CachedPoolIndex>,
     initial_filter: CraftPoolFilter,
     initial_query: &str,
     ui: OverlayUi,
@@ -4258,25 +5283,41 @@ fn build_pool_and_essences_subtab(
     tips: &TooltipManager,
     scroll_max_h: i32,
 ) {
+    let counts = pool_index.counts;
     let controls = GtkBox::new(Orientation::Horizontal, 4);
     controls.set_margin_top(2);
     controls.set_margin_bottom(2);
 
     let filter_specs = [
-        (CraftPoolFilter::All, format!("All ({})", counts.all)),
-        (CraftPoolFilter::Prefix, format!("Prefix ({})", counts.prefix)),
-        (CraftPoolFilter::Suffix, format!("Suffix ({})", counts.suffix)),
-        (CraftPoolFilter::Bloodmarked, format!("Blood ({})", counts.bloodmarked)),
-        (CraftPoolFilter::Desecrated, format!("Desec ({})", counts.desecrated)),
-        (CraftPoolFilter::Essences, format!("Essences ({})", counts.essences)),
+        (CraftPoolFilter::All, format!("All ({})", counts.all), counts.all),
+        (CraftPoolFilter::Prefix, format!("Prefix ({})", counts.prefix), counts.prefix),
+        (CraftPoolFilter::Suffix, format!("Suffix ({})", counts.suffix), counts.suffix),
+        (
+            CraftPoolFilter::Bloodmarked,
+            format!("Blood ({})", counts.bloodmarked),
+            counts.bloodmarked,
+        ),
+        (
+            CraftPoolFilter::Desecrated,
+            format!("Desec ({})", counts.desecrated),
+            counts.desecrated,
+        ),
+        (
+            CraftPoolFilter::Essences,
+            format!("Essences ({})", counts.essences),
+            counts.essences,
+        ),
     ];
 
-    let mut filter_btns: Vec<(CraftPoolFilter, Button)> = Vec::with_capacity(filter_specs.len());
-    for (fid, flbl) in filter_specs {
+    let mut filter_btns: Vec<(CraftPoolFilter, usize, Button)> =
+        Vec::with_capacity(filter_specs.len());
+    for (fid, flbl, cnt) in filter_specs {
         let btn = Button::with_label(&flbl);
         btn.add_css_class("craft-filter-pill");
         if initial_filter == fid {
             btn.add_css_class("active");
+        } else if cnt == 0 {
+            btn.add_css_class("empty");
         }
         let tip_summary = match fid {
             CraftPoolFilter::All => "Show all legal Prefix, Suffix, Desecrated, and Bloodmarked modifier groups for this base and iLvl.",
@@ -4292,7 +5333,7 @@ fn build_pool_and_essences_subtab(
                 .keywords(&["ilvl_breakpoints", "bloodmarked", "desecrated_mods", "crystallisation"]),
         );
         controls.append(&btn);
-        filter_btns.push((fid, btn));
+        filter_btns.push((fid, cnt, btn));
     }
 
     let search_entry = Entry::new();
@@ -4329,13 +5370,34 @@ fn build_pool_and_essences_subtab(
     count_lbl.add_css_class("subtitle");
     body.append(&count_lbl);
 
-    let list_box = GtkBox::new(Orientation::Vertical, 2);
+    let list_box = GtkBox::new(Orientation::Vertical, 1);
+    let pool_rows_box = GtkBox::new(Orientation::Vertical, 1);
+    let empty_lbl = Label::new(Some(
+        "No legal modifiers match the active filter and search query at this item's iLvl.",
+    ));
+    empty_lbl.set_xalign(0.0);
+    empty_lbl.set_wrap(true);
+    empty_lbl.add_css_class("subtitle");
+    empty_lbl.set_visible(false);
+    let essences_box = GtkBox::new(Orientation::Vertical, 1);
+    essences_box.set_visible(false);
+
+    list_box.append(&pool_rows_box);
+    list_box.append(&empty_lbl);
+    list_box.append(&essences_box);
+
+    let pool_slots: Rc<RefCell<Vec<PoolRowSlot>>> = Rc::new(RefCell::new(Vec::new()));
     let raw_owned = candidate_raw.to_string();
-    populate_pool_or_essences_rows(
-        &list_box,
+
+    update_pool_or_essences_view(
+        &pool_rows_box,
+        &empty_lbl,
+        &essences_box,
         &count_lbl,
+        &pool_slots,
         &raw_owned,
         &report,
+        &pool_index,
         initial_filter,
         initial_query,
         &craft_state,
@@ -4343,84 +5405,125 @@ fn build_pool_and_essences_subtab(
         tips,
     );
 
-    // Filter pills update ONLY `list_box` + `count_lbl` in place (keeps Entry focus!)
-    let weak_btns: Vec<(CraftPoolFilter, glib::WeakRef<Button>)> = filter_btns
+    // Shared debounce handle cancelled on BOTH filter-pill click and new search typing!
+    let debounce_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+
+    // Filter pills update ONLY reusable rows / essences in place (keeps Entry focus!)
+    let weak_btns: Vec<(CraftPoolFilter, usize, glib::WeakRef<Button>)> = filter_btns
         .iter()
-        .map(|(fid, b)| (*fid, b.downgrade()))
+        .map(|(fid, cnt, b)| (*fid, *cnt, b.downgrade()))
         .collect();
-    for (fid, btn) in filter_btns {
+    for (fid, _, btn) in filter_btns {
         let st_c = Rc::clone(&craft_state);
         let rep_c = Rc::clone(&report);
+        let idx_c = Rc::clone(&pool_index);
+        let slots_c = Rc::clone(&pool_slots);
         let tips_c = tips.clone();
         let ui_c = ui.clone();
         let raw_c = raw_owned.clone();
-        let list_w = list_box.downgrade();
+        let pool_w = pool_rows_box.downgrade();
+        let empty_w = empty_lbl.downgrade();
+        let ess_w = essences_box.downgrade();
         let cnt_w = count_lbl.downgrade();
         let btns_w = weak_btns.clone();
+        let deb_c = Rc::clone(&debounce_id);
         btn.connect_clicked(move |_| {
+            if let Some(prev) = deb_c.borrow_mut().take() {
+                prev.remove();
+            }
             let query = {
                 let mut st = st_c.borrow_mut();
                 st.pool_filter = fid;
                 st.search_query.clone()
             };
-            for (other_id, bw) in &btns_w {
+            for (other_id, other_cnt, bw) in &btns_w {
                 if let Some(b) = bw.upgrade() {
                     if *other_id == fid {
                         b.add_css_class("active");
+                        b.remove_css_class("empty");
                     } else {
                         b.remove_css_class("active");
+                        if *other_cnt == 0 {
+                            b.add_css_class("empty");
+                        } else {
+                            b.remove_css_class("empty");
+                        }
                     }
                 }
             }
-            if let (Some(lb), Some(cl)) = (list_w.upgrade(), cnt_w.upgrade()) {
-                populate_pool_or_essences_rows(
-                    &lb, &cl, &raw_c, &rep_c, fid, &query, &st_c, &ui_c, &tips_c,
+            if let (Some(pb), Some(el), Some(eb), Some(cl)) = (
+                pool_w.upgrade(),
+                empty_w.upgrade(),
+                ess_w.upgrade(),
+                cnt_w.upgrade(),
+            ) {
+                update_pool_or_essences_view(
+                    &pb, &el, &eb, &cl, &slots_c, &raw_c, &rep_c, &idx_c, fid, &query, &st_c,
+                    &ui_c, &tips_c,
                 );
             }
         });
     }
 
-    // Debounced live search updating ONLY `list_box` + `count_lbl` in place.
-    let debounce_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    // 120ms debounced live search reading LIVE `(pool_filter, search_query)` on fire!
     {
         let st_c = Rc::clone(&craft_state);
         let rep_c = Rc::clone(&report);
+        let idx_c = Rc::clone(&pool_index);
+        let slots_c = Rc::clone(&pool_slots);
         let tips_c = tips.clone();
         let ui_c = ui;
         let raw_c = raw_owned;
-        let list_w = list_box.downgrade();
+        let pool_w = pool_rows_box.downgrade();
+        let empty_w = empty_lbl.downgrade();
+        let ess_w = essences_box.downgrade();
         let cnt_w = count_lbl.downgrade();
         let deb_c = Rc::clone(&debounce_id);
         search_entry.connect_changed(move |entry| {
             let q = entry.text().to_string();
-            let active_filter = {
-                let mut st = st_c.borrow_mut();
-                st.search_query = q.clone();
-                st.pool_filter
-            };
+            {
+                st_c.borrow_mut().search_query = q;
+            }
             if let Some(prev) = deb_c.borrow_mut().take() {
                 prev.remove();
             }
             let rep_t = Rc::clone(&rep_c);
+            let idx_t = Rc::clone(&idx_c);
+            let slots_t = Rc::clone(&slots_c);
             let st_t = Rc::clone(&st_c);
             let tips_t = tips_c.clone();
             let ui_t = ui_c.clone();
             let raw_t = raw_c.clone();
-            let list_t = list_w.clone();
+            let pool_t = pool_w.clone();
+            let empty_t = empty_w.clone();
+            let ess_t = ess_w.clone();
             let cnt_t = cnt_w.clone();
             let deb_clear = Rc::clone(&deb_c);
             let id = glib::timeout_add_local_once(
-                std::time::Duration::from_millis(45),
+                std::time::Duration::from_millis(120),
                 move || {
                     *deb_clear.borrow_mut() = None;
-                    if let (Some(lb), Some(cl)) = (list_t.upgrade(), cnt_t.upgrade()) {
-                        populate_pool_or_essences_rows(
-                            &lb,
+                    let (live_filter, live_query) = {
+                        let st = st_t.borrow();
+                        (st.pool_filter, st.search_query.clone())
+                    };
+                    if let (Some(pb), Some(el), Some(eb), Some(cl)) = (
+                        pool_t.upgrade(),
+                        empty_t.upgrade(),
+                        ess_t.upgrade(),
+                        cnt_t.upgrade(),
+                    ) {
+                        update_pool_or_essences_view(
+                            &pb,
+                            &el,
+                            &eb,
                             &cl,
+                            &slots_t,
                             &raw_t,
                             &rep_t,
-                            active_filter,
-                            &q,
+                            &idx_t,
+                            live_filter,
+                            &live_query,
                             &st_t,
                             &ui_t,
                             &tips_t,
@@ -4436,22 +5539,28 @@ fn build_pool_and_essences_subtab(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn populate_pool_or_essences_rows(
-    list_box: &GtkBox,
+fn update_pool_or_essences_view(
+    pool_rows_box: &GtkBox,
+    empty_lbl: &Label,
+    essences_box: &GtkBox,
     count_lbl: &Label,
+    pool_slots: &Rc<RefCell<Vec<PoolRowSlot>>>,
     candidate_raw: &str,
     report: &Rc<DeterministicCraftReport>,
+    pool_index: &Rc<CachedPoolIndex>,
     filter: CraftPoolFilter,
     query: &str,
     craft_state: &Rc<RefCell<CraftUiState>>,
     ui: &OverlayUi,
     tips: &TooltipManager,
 ) {
-    clear_box(list_box);
-
     if filter == CraftPoolFilter::Essences {
+        pool_rows_box.set_visible(false);
+        empty_lbl.set_visible(false);
+        tips.hide_all();
+        clear_box(essences_box);
         populate_essences_rows(
-            list_box,
+            essences_box,
             count_lbl,
             candidate_raw,
             report,
@@ -4460,24 +5569,24 @@ fn populate_pool_or_essences_rows(
             ui,
             tips,
         );
+        essences_box.set_visible(true);
         return;
     }
 
-    let matches = filter_grouped_pool(report, filter, query);
-    let total = matches.len();
+    essences_box.set_visible(false);
+    let matched_indices = pool_index.filter_indices(filter, query);
+    let total = matched_indices.len();
     let shown = total.min(MAX_POOL_ROWS);
 
     if total == 0 {
         count_lbl.set_text("0 matching mod groups");
-        let empty = Label::new(Some(
-            "No legal modifiers match the active filter and search query at this item's iLvl.",
-        ));
-        empty.set_xalign(0.0);
-        empty.set_wrap(true);
-        empty.add_css_class("subtitle");
-        list_box.append(&empty);
+        pool_rows_box.set_visible(false);
+        empty_lbl.set_visible(true);
         return;
     }
+
+    empty_lbl.set_visible(false);
+    pool_rows_box.set_visible(true);
 
     if total > MAX_POOL_ROWS {
         count_lbl.set_text(&format!(
@@ -4498,162 +5607,26 @@ fn populate_pool_or_essences_rows(
         .map(|t| (t.group.to_ascii_lowercase(), t.affix_type))
         .collect();
 
-    for entry in matches.into_iter().take(MAX_POOL_ROWS) {
-        let row = GtkBox::new(Orientation::Horizontal, 6);
-        row.add_css_class("craft-pool-row");
-        if entry.already_on_item_group {
-            row.add_css_class("blocked");
-        }
+    let mut slots = pool_slots.borrow_mut();
+    while slots.len() < shown {
+        slots.push(PoolRowSlot::create(
+            pool_rows_box,
+            candidate_raw,
+            report,
+            craft_state,
+            ui,
+            tips,
+        ));
+    }
 
-        let (slot_code, side_cls) = slot_short_code(entry.slot);
-        let slot_l = Label::new(Some(slot_code));
-        slot_l.add_css_class("affix-kind");
-        if let Some(c) = side_cls {
-            slot_l.add_css_class(c);
-        }
-        slot_l.set_valign(Align::Center);
-        row.append(&slot_l);
-
-        let tier_txt = if entry.best_tier_rank > 0 && entry.total_tiers > 0 {
-            if entry.worst_tier_rank > entry.best_tier_rank {
-                format!("T{}-T{}/{}", entry.best_tier_rank, entry.worst_tier_rank, entry.total_tiers)
-            } else {
-                format!("T{}/{}", entry.best_tier_rank, entry.total_tiers)
-            }
-        } else {
-            format!("{}t", entry.rollable_tiers)
-        };
-        let tier_l = Label::new(Some(&tier_txt));
-        tier_l.add_css_class("craft-pool-tier");
-        tier_l.set_xalign(0.0);
-        tier_l.set_valign(Align::Center);
-        row.append(&tier_l);
-
-        let ilv_txt = if entry.min_ilvl < entry.best_ilvl {
-            format!("iLv {}-{}", entry.min_ilvl, entry.best_ilvl)
-        } else {
-            format!("iLv {}", entry.best_ilvl)
-        };
-        let ilv_l = Label::new(Some(&ilv_txt));
-        ilv_l.add_css_class("craft-pool-ilvl");
-        ilv_l.set_xalign(0.0);
-        ilv_l.set_valign(Align::Center);
-        row.append(&ilv_l);
-
-        let clean_stat = clean_pool_stat_display(&entry.stat_line);
-        let stat_l = Label::new(Some(&clean_stat));
-        stat_l.set_xalign(0.0);
-        stat_l.set_hexpand(true);
-        stat_l.set_wrap(true);
-        stat_l.set_max_width_chars(52);
-        stat_l.add_css_class("advice-text");
-        row.append(&stat_l);
-
-        if entry.pool == ModPoolKind::Bloodmarked {
-            let b = Label::new(Some("BLOOD"));
-            b.add_css_class("craft-risk-tag");
-            b.add_css_class("protect");
-            b.set_valign(Align::Center);
-            row.append(&b);
-        } else if entry.pool == ModPoolKind::Veiled {
-            let b = Label::new(Some("DESEC"));
-            b.add_css_class("craft-risk-tag");
-            b.add_css_class("locked");
-            b.set_valign(Align::Center);
-            row.append(&b);
-        }
-
-        // 1-click [+Plan] button
-        let in_plan = existing_plan_keys.contains(&(entry.group.to_ascii_lowercase(), entry.slot));
-        let plan_btn = Button::with_label(if in_plan { "✓ Plan" } else { "+Plan" });
-        plan_btn.add_css_class("craft-mini-btn");
-        if in_plan {
-            plan_btn.add_css_class("active");
-        }
-        plan_btn.set_valign(Align::Center);
-        {
-            let spec = pool_entry_to_target_spec(&entry, report, 2);
-            let st_c = Rc::clone(craft_state);
-            let ui_c = ui.clone();
-            let pb_w = plan_btn.downgrade();
-            plan_btn.connect_clicked(move |_| match st_c.borrow_mut().add_plan_target(spec.clone()) {
-                Ok(true) => {
-                    if let Some(b) = pb_w.upgrade() {
-                        b.set_label("✓ Plan");
-                        b.add_css_class("active");
-                    }
-                    ui_c.show_status_toast(&format!("✓ Added {} to Craft Plan", spec.label), false);
-                }
-                Ok(false) => {
-                    ui_c.show_status_toast(&format!("{} is already in Craft Plan", spec.label), false);
-                }
-                Err(e) => ui_c.show_status_toast(&e, true),
-            });
-        }
-        row.append(&plan_btn);
-
-        // 1-click [+Sim] button (adds concrete mod to Virtual Bench)
-        let sim_btn = Button::with_label("+Sim");
-        sim_btn.add_css_class("craft-mini-btn");
-        sim_btn.set_valign(Align::Center);
-        {
-            let mid = entry.best_mod_id.clone();
-            let lbl = short_target_label(&entry.stat_line, &entry.group);
-            let st_c = Rc::clone(craft_state);
-            let rep_c = Rc::clone(report);
-            let raw_c = candidate_raw.to_string();
-            let ui_c = ui.clone();
-            sim_btn.connect_clicked(move |_| {
-                let res_msg = {
-                    let mut st = st_c.borrow_mut();
-                    st.ensure_bench_initialized(&raw_c, &rep_c);
-                    let pool_c = st.pool.clone();
-                    if let (Some(b), Some(p)) = (st.bench.as_mut(), pool_c.as_deref()) {
-                        match b.add_what_if_mod(&mid, 0.75, p) {
-                            Ok(()) => {
-                                st.bench_status = Some((format!("Added {lbl} (75% roll)"), false));
-                                st.bench_pob_delta = None;
-                                st.sub_tab = CraftSubTab::VirtualBench;
-                                Ok(format!("✓ Added {lbl} to Virtual Bench"))
-                            }
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        Err("Craft pool still loading.".to_string())
-                    }
-                };
-                match res_msg {
-                    Ok(m) => {
-                        ui_c.show_status_toast(&m, false);
-                        ui_c.rerender_craft_panel();
-                    }
-                    Err(e) => ui_c.show_status_toast(&e, true),
-                }
-            });
-        }
-        row.append(&sim_btn);
-
-        let stat_owned = clean_stat;
-        let group_owned = entry.group.clone();
-        let best_ilvl = entry.best_ilvl;
-        let best_rank = entry.best_tier_rank;
-        let total_tiers = entry.total_tiers;
-        let pk_label = pool_kind_label(entry.pool);
-        let tags_owned = entry.mod_tags.clone();
-        let blocked = entry.already_on_item_group;
-        tips.attach_dynamic(&row, move || {
-            Some(explain_pool_entry(
-                &stat_owned,
-                &group_owned,
-                best_ilvl,
-                best_rank,
-                total_tiers,
-                pk_label,
-                &tags_owned,
-                blocked,
-            ))
-        });
-        list_box.append(&row);
+    for (i, &entry_idx) in matched_indices.iter().take(shown).enumerate() {
+        let item = &pool_index.all[entry_idx];
+        let in_plan =
+            existing_plan_keys.contains(&(item.entry.group.to_ascii_lowercase(), item.entry.slot));
+        slots[i].bind(item, in_plan);
+    }
+    for slot in slots.iter().skip(shown) {
+        slot.hide();
     }
 }
 
@@ -4965,6 +5938,39 @@ pub(crate) fn sort_wallet_stacks(wallet: &WalletState) -> Vec<(String, String, u
     rows
 }
 
+#[derive(Clone)]
+struct WalletHeaderHandles {
+    budget_lbl: String,
+    cap_sub: glib::WeakRef<Label>,
+    stacks_hdr: glib::WeakRef<Label>,
+    wallet_tab_btn: Option<glib::WeakRef<Button>>,
+}
+
+impl WalletHeaderHandles {
+    fn sync_tracked_count(&self, count: usize) {
+        if let Some(cs) = self.cap_sub.upgrade() {
+            cs.set_text(&format!("Cap: {} · {count} tracked stacks", self.budget_lbl));
+        }
+        if let Some(sh) = self.stacks_hdr.upgrade() {
+            sh.set_text(&format!("STASH STACKS ({count})"));
+        }
+        if let Some(tb) = self.wallet_tab_btn.as_ref().and_then(|w| w.upgrade()) {
+            tb.set_label(&format!("Wallet ({count})"));
+        }
+    }
+}
+
+/// Starter currencies shown when the Wallet has 0 tracked stacks and no active plan needs,
+/// preventing an empty right-column void and allowing 1-click `+1` tracking.
+const WALLET_STARTER_ORBS: [&str; 6] = [
+    "Exalted Orb",
+    "Chaos Orb",
+    "Divine Orb",
+    "Omen of Whittling",
+    "Fracturing Orb",
+    "Greater Exalted Orb",
+];
+
 /// Sub-tab 4: 38/62 Split Crafting Wallet (de-boxed Policy & Budget Left, Stash Stacks + Plan
 /// `Need ~N` badges Right). Zero text inputs — strictly `KeyboardMode::None` on Wayland!
 #[allow(clippy::too_many_arguments)]
@@ -4974,6 +5980,7 @@ fn build_wallet_subtab(
     wallet: &WalletState,
     divine_ex_rate: f64,
     craft_state: Rc<RefCell<CraftUiState>>,
+    wallet_tab_btn_weak: Option<glib::WeakRef<Button>>,
     ui: OverlayUi,
     tips: &TooltipManager,
     scroll_max_h: i32,
@@ -5093,7 +6100,7 @@ fn build_wallet_subtab(
     }
     left.append(&val_row);
 
-    // Budget presets (Trade Liquid)
+    // Budget presets (Trade Liquid) in balanced 3x2 homogeneous Grid
     if wallet.mode == BudgetMode::TradeLiquid {
         let bl = Label::new(Some("BUDGET CAP"));
         bl.set_xalign(0.0);
@@ -5102,16 +6109,12 @@ fn build_wallet_subtab(
         left.append(&bl);
 
         let presets = WalletState::budget_presets(div_rate);
-        let flow = FlowBox::new();
-        flow.add_css_class("stage-flow");
-        flow.set_selection_mode(SelectionMode::None);
-        flow.set_homogeneous(false);
-        flow.set_row_spacing(4);
-        flow.set_column_spacing(4);
-        flow.set_min_children_per_line(1);
-        flow.set_max_children_per_line(4);
+        let bgrid = Grid::new();
+        bgrid.set_column_homogeneous(true);
+        bgrid.set_column_spacing(4);
+        bgrid.set_row_spacing(4);
 
-        for (label, preset_ex) in presets {
+        for (i, (label, preset_ex)) in presets.into_iter().enumerate() {
             let btn = Button::with_label(label);
             btn.add_css_class("wallet-pill");
             if budget_preset_matches(wallet.budget_ex, preset_ex) {
@@ -5128,16 +6131,13 @@ fn build_wallet_subtab(
             );
             let ui_c = ui.clone();
             btn.connect_clicked(move |_| ui_c.request_set_wallet_budget(preset_ex));
-            flow.insert(&btn, -1);
-            if let Some(fc) = btn.parent() {
-                fc.set_focusable(false);
-            }
+            bgrid.attach(&btn, (i % 3) as i32, (i / 3) as i32, 1, 1);
         }
-        left.append(&flow);
+        left.append(&bgrid);
     }
 
     let sync_hint = Label::new(Some(
-        "Hover any orb, Omen, Essence, or Bone stack in stash and press Ctrl+C to sync counts automatically.",
+        "Auto-syncs stacks on Ctrl+C from your PoE 2 stash.",
     ));
     sync_hint.set_xalign(0.0);
     sync_hint.set_wrap(true);
@@ -5151,7 +6151,7 @@ fn build_wallet_subtab(
     right.add_css_class("craft-col-right");
     right.set_hexpand(true);
 
-    right.append(&craft_section_header(
+    let stacks_hdr = craft_section_header(
         &format!("STASH STACKS ({owned_count})"),
         explain_wallet_mode(
             wallet_mode_tip_key(wallet.mode),
@@ -5160,25 +6160,37 @@ fn build_wallet_subtab(
             owned_count,
         ),
         tips,
-    ));
+    );
+    right.append(&stacks_hdr);
+
+    let hdr_handles = WalletHeaderHandles {
+        budget_lbl,
+        cap_sub: cap_sub.downgrade(),
+        stacks_hdr: stacks_hdr.downgrade(),
+        wallet_tab_btn: wallet_tab_btn_weak,
+    };
 
     let stacks = sort_wallet_stacks(wallet);
+    let list = GtkBox::new(Orientation::Vertical, 2);
     if stacks.is_empty() && plan_needs.is_empty() {
-        let empty = Label::new(Some(
-            "No stash currency stacks recorded yet. Press Ctrl+C on Exalted Orbs, Omens, Essences, or Abyssal Bones in stash to populate.",
+        let hint = Label::new(Some(
+            "Hover any currency in stash + Ctrl+C to sync, or tap +1 below:",
         ));
-        empty.set_xalign(0.0);
-        empty.set_wrap(true);
-        empty.add_css_class("subtitle");
-        right.append(&empty);
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        hint.add_css_class("subtitle");
+        right.append(&hint);
+
+        for name in WALLET_STARTER_ORBS {
+            build_wallet_stack_row(&list, name, 0, None, hdr_handles.clone(), ui.clone(), tips);
+        }
     } else {
-        let list = GtkBox::new(Orientation::Vertical, 2);
         let mut shown_canons: HashSet<String> = HashSet::new();
 
         for (canon, display, qty) in stacks {
             shown_canons.insert(canon.clone());
             let need = plan_needs.get(&canon).copied();
-            build_wallet_stack_row(&list, &display, qty, need, ui.clone(), tips);
+            build_wallet_stack_row(&list, &display, qty, need, hdr_handles.clone(), ui.clone(), tips);
         }
         // Also surface any plan-needed material with 0 owned so player sees missing mats immediately!
         let mut missing_needs: Vec<(String, f64)> = plan_needs
@@ -5188,21 +6200,31 @@ fn build_wallet_subtab(
         missing_needs.sort_by(|a, b| b.1.total_cmp(&a.1));
         for (canon, need) in missing_needs {
             let display = format_wallet_currency_name(&canon);
-            build_wallet_stack_row(&list, &display, 0, Some(need), ui.clone(), tips);
+            build_wallet_stack_row(
+                &list,
+                &display,
+                0,
+                Some(need),
+                hdr_handles.clone(),
+                ui.clone(),
+                tips,
+            );
         }
-        right.append(&list);
     }
+    right.append(&list);
 
     cols.append(&left);
     cols.append(&right);
     wrap_craft_scroll_scaled(body, &cols, (scroll_max_h - 50).max(200));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_wallet_stack_row(
     list: &GtkBox,
     display: &str,
     qty: u32,
     need: Option<f64>,
+    hdr_handles: WalletHeaderHandles,
     ui: OverlayUi,
     tips: &TooltipManager,
 ) {
@@ -5217,7 +6239,7 @@ fn build_wallet_stack_row(
     name_l.add_css_class("advice-text");
     row.append(&name_l);
 
-    if let Some(n) = need {
+    let need_l_weak = if let Some(n) = need {
         let need_txt = if n >= 10.0 {
             format!("Need ~{:.0}", n.round())
         } else {
@@ -5228,44 +6250,103 @@ fn build_wallet_stack_row(
         need_l.add_css_class(if (qty as f64) >= n { "safe" } else { "warn" });
         need_l.set_valign(Align::Center);
         row.append(&need_l);
-    }
+        Some(need_l.downgrade())
+    } else {
+        None
+    };
 
+    let live_qty = Rc::new(std::cell::Cell::new(qty));
     let qty_l = Label::new(Some(&format!("×{qty}")));
     qty_l.add_css_class("wallet-owned-tag");
+    if qty == 0 {
+        qty_l.add_css_class("zero");
+    }
     qty_l.set_valign(Align::Center);
     row.append(&qty_l);
 
-    let stack_tip = RichTooltip::new(
-        format!("{display} (×{qty})"),
-        "mechanic",
-        format!(
-            "Tracked in your [[craft_wallet|Crafting Wallet]] for this league. Press Ctrl+C on your **{display}** stack in stash to refresh automatically, or use −1 / +1 mid-craft."
-        ),
-    )
-    .keywords(&["craft_wallet"]);
-    tips.attach(&name_l, stack_tip.clone());
-    tips.attach(&qty_l, stack_tip);
+    {
+        let disp_owned = display.to_string();
+        let qty_c = Rc::clone(&live_qty);
+        tips.attach_dynamic(&row, move || {
+            let cur_q = qty_c.get();
+            Some(
+                RichTooltip::new(
+                    format!("{disp_owned} (×{cur_q})"),
+                    "mechanic",
+                    format!(
+                        "Tracked in your [[craft_wallet|Crafting Wallet]] for this league. Press Ctrl+C on your **{disp_owned}** stack in stash to refresh automatically, or use −1 / +1 mid-craft."
+                    ),
+                )
+                .keywords(&["craft_wallet"]),
+            )
+        });
+    }
 
     let minus_btn = Button::with_label("−1");
     minus_btn.add_css_class("craft-mini-btn");
     minus_btn.set_valign(Align::Center);
     minus_btn.set_sensitive(qty > 0);
-    {
-        let ui_c = ui.clone();
-        let nm = display.to_string();
-        minus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), -1));
-    }
     row.append(&minus_btn);
 
     let plus_btn = Button::with_label("+1");
     plus_btn.add_css_class("craft-mini-btn");
     plus_btn.set_valign(Align::Center);
+    row.append(&plus_btn);
+
+    let apply_delta_ui = |delta: i32,
+                          ui_c: &OverlayUi,
+                          nm: &str,
+                          live_qty: &std::cell::Cell<u32>,
+                          qty_w: &glib::WeakRef<Label>,
+                          minus_w: &glib::WeakRef<Button>,
+                          need_w: Option<&glib::WeakRef<Label>>,
+                          need_val: Option<f64>,
+                          hdr: &WalletHeaderHandles| {
+        let (new_q, tracked_cnt) = ui_c.request_adjust_wallet_stack_in_place(nm.to_string(), delta);
+        live_qty.set(new_q);
+        if let Some(ql) = qty_w.upgrade() {
+            ql.set_text(&format!("×{new_q}"));
+            if new_q == 0 {
+                ql.add_css_class("zero");
+            } else {
+                ql.remove_css_class("zero");
+            }
+        }
+        if let Some(mb) = minus_w.upgrade() {
+            mb.set_sensitive(new_q > 0);
+        }
+        if let (Some(nl), Some(n)) = (need_w.and_then(|w| w.upgrade()), need_val) {
+            nl.remove_css_class("safe");
+            nl.remove_css_class("warn");
+            nl.add_css_class(if (new_q as f64) >= n { "safe" } else { "warn" });
+        }
+        hdr.sync_tracked_count(tracked_cnt);
+    };
+
+    {
+        let ui_c = ui.clone();
+        let nm = display.to_string();
+        let lq = Rc::clone(&live_qty);
+        let qw = qty_l.downgrade();
+        let mw = minus_btn.downgrade();
+        let nw = need_l_weak.clone();
+        let hh = hdr_handles.clone();
+        minus_btn.connect_clicked(move |_| {
+            apply_delta_ui(-1, &ui_c, &nm, &lq, &qw, &mw, nw.as_ref(), need, &hh);
+        });
+    }
     {
         let ui_c = ui;
         let nm = display.to_string();
-        plus_btn.connect_clicked(move |_| ui_c.request_adjust_wallet_stack(nm.clone(), 1));
+        let lq = Rc::clone(&live_qty);
+        let qw = qty_l.downgrade();
+        let mw = minus_btn.downgrade();
+        let nw = need_l_weak;
+        let hh = hdr_handles;
+        plus_btn.connect_clicked(move |_| {
+            apply_delta_ui(1, &ui_c, &nm, &lq, &qw, &mw, nw.as_ref(), need, &hh);
+        });
     }
-    row.append(&plus_btn);
 
     list.append(&row);
 }
@@ -5624,7 +6705,7 @@ mod tests {
             1.0,
             MonitorMetrics { width: 1920, height: 1080 },
         );
-        assert_eq!(h_1080, 670);
+        assert_eq!(h_1080, 510);
         assert!(h_1080 + expanded_chrome_headroom(1.0) <= 1080);
 
         let h_1080_zoom = compute_expanded_scroll_max_height(
@@ -5639,7 +6720,7 @@ mod tests {
             0.78,
             MonitorMetrics { width: 1280, height: 800 },
         );
-        assert_eq!(h_deck, 496);
+        assert_eq!(h_deck, 384);
         assert!(h_deck + expanded_chrome_headroom(0.78) <= 800);
     }
 
@@ -6011,5 +7092,114 @@ mod tests {
             resolve_essence_crystallisation_side(omens, AffixSlot::Suffix),
             Some(AffixSlot::Prefix)
         );
+    }
+
+    #[test]
+    fn hybrid_target_labels_and_compact_delta_suppression_and_placeholder_percent() {
+        // Hybrid armour/stun must not collide with pure Armour %
+        assert_eq!(
+            short_target_label("(39-42)% increased Armour / +(95-136) to Stun Threshold", "G1"),
+            "Armour % / Stun"
+        );
+        assert_eq!(
+            short_target_label("(92-110)% increased Armour", "G2"),
+            "Armour %"
+        );
+        // `{0:+%}` without trailing `%` must preserve `%`
+        assert_eq!(clean_pool_stat_display("You take {0:+%} of damage"), "You take +#% of damage");
+        assert_eq!(clean_pool_stat_display("You take {0:+%}% of damage"), "You take +#% of damage");
+
+        // Compact delta drops `< 1.0%` secondary EHP noise when primary DPS >= 5.0%
+        let r = RankedModRisk {
+            mod_index: 0,
+            slot: AffixSlot::Prefix,
+            line: "+115% increased Armour".to_string(),
+            tier_rank: Some(1),
+            tier_ilvl: Some(72),
+            is_fractured: false,
+            is_whittle_target: false,
+            is_desecrated: false,
+            is_unrevealed_desecrated: false,
+            is_bloodmarked: false,
+            has_pob_delta: true,
+            dps_delta_pct: -31.4,
+            ehp_delta_pct: -0.3,
+            max_hit_delta: 0.0,
+            res_uncapped: Vec::new(),
+            loss_score: 31.4,
+            role_label: "★ Keep",
+            role_css: "keep",
+            row_risk_css: "risk-protect",
+        };
+        let (compact_txt, _) = format_compact_delta(&r);
+        assert_eq!(compact_txt, "-31.4% DPS");
+
+        // Headline delta picks single dominant metric
+        let (head_txt, _) = format_headline_delta(&r);
+        assert_eq!(head_txt, "-31.4% DPS");
+
+        // Caption includes symbol legend
+        let mc = McVerificationReport {
+            trials: 10_000,
+            p10_ex: 10.0,
+            p25_ex: 20.0,
+            p50_ex: 35.0,
+            p75_ex: 55.0,
+            p90_ex: 80.0,
+            mean_ex: 40.0,
+            success_rate: 1.0,
+            prob_within_budget: 0.75,
+            abstract_ev_ex: 39.0,
+            abstract_vs_concrete_gap_pct: 2.5,
+            gap_warning: None,
+            avg_currency_used: Vec::new(),
+            elapsed_ms: 1.8,
+        };
+        let cap = format_mc_distribution_caption(&mc, 50.0, 100.0);
+        assert!(cap.contains("◆ p50"));
+        assert!(cap.contains("○ mean"));
+
+        // CachedPoolIndex matches filter_grouped_pool results & counts exactly
+        let mut rep = mk_report(Vec::new(), Vec::new());
+        rep.prefix_pool.push(PoolEntryView {
+            mod_id: "Life1".to_string(),
+            slot: AffixSlot::Prefix,
+            pool: ModPoolKind::Item,
+            group: "IncreasedLife".to_string(),
+            affix_name: "Hale".to_string(),
+            stat_line: "+(40-50) to maximum Life".to_string(),
+            tier_rank: 1,
+            total_tiers: 3,
+            required_ilvl: 50,
+            mod_tags: vec!["life".to_string()],
+            added_tags: Vec::new(),
+            trade_hashes: Vec::new(),
+            already_on_item_group: false,
+        });
+        rep.suffix_pool.push(PoolEntryView {
+            mod_id: "Desec1".to_string(),
+            slot: AffixSlot::Suffix,
+            pool: ModPoolKind::Veiled,
+            group: "DesecChaos".to_string(),
+            affix_name: "of the Abyss".to_string(),
+            stat_line: "+(15-20)% to Chaos Resistance".to_string(),
+            tier_rank: 1,
+            total_tiers: 1,
+            required_ilvl: 65,
+            mod_tags: vec!["chaos".to_string(), "resistance".to_string()],
+            added_tags: Vec::new(),
+            trade_hashes: Vec::new(),
+            already_on_item_group: false,
+        });
+        let rep_rc = Rc::new(rep);
+        let idx = CachedPoolIndex::build(&rep_rc);
+        assert_eq!(idx.counts, compute_pool_counts(&rep_rc));
+        assert_eq!(idx.counts.all, 2);
+        assert_eq!(idx.counts.prefix, 1);
+        assert_eq!(idx.counts.suffix, 1);
+        assert_eq!(idx.counts.desecrated, 1);
+        assert_eq!(idx.filter_indices(CraftPoolFilter::All, "life").len(), 1);
+        assert_eq!(idx.filter_indices(CraftPoolFilter::Desecrated, "chaos").len(), 1);
+        assert_eq!(idx.filter_indices(CraftPoolFilter::Prefix, "chaos").len(), 0);
     }
 }

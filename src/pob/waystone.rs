@@ -672,7 +672,7 @@ pub fn evaluate_waystone(
         }
     }
     if area_level == 0 && tier > 0 {
-        area_level = 64 + tier;
+        area_level = tier.saturating_add(64);
     }
 
     // Order bricks first, then warnings, then safe mods
@@ -1079,5 +1079,18 @@ Monsters have +30(25-35)% to Maximum Elemental Resistances (mutated)
         let rep_block = evaluate_waystone(block_ws, &parse_item_header(block_ws), &HashMap::new(), &[]);
         assert_eq!(rep_block.decision, "analyze");
         assert_eq!(rep_block.mods[0].severity, "warn");
+    }
+
+    #[test]
+    fn huge_waystone_tier_saturates_area_level_without_overflow() {
+        let raw = "\
+Item Class: Waystones
+Rarity: Rare
+Waystone (Tier 99999999999999999999)
+--------
+Waystone Tier: 99999999999999999999";
+        let hdr = parse_item_header(raw);
+        let rep = evaluate_waystone(raw, &hdr, &HashMap::new(), &[]);
+        assert_eq!(rep.area_level, i64::MAX);
     }
 }

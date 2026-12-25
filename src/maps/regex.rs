@@ -1254,9 +1254,12 @@ pub fn validate_poe2_regex_fragment(pat: &str) -> bool {
     if pat.is_empty() || pat.contains('"') || pat.chars().any(|c| c.is_control()) {
         return false;
     }
-    parse_regex_ast(pat).is_some()
+    parse_regex_ast(pat)
+        .and_then(|ast| compile_nfa(&ast))
+        .is_some()
 }
 
+#[inline]
 fn needs_quotes(pat: &str) -> bool {
     pat.bytes().any(|b| b == b' ' || b == b'|' || b == b'\t')
 }
@@ -1266,37 +1269,160 @@ fn format_poe2_query(
     pos_pats: &[&str],
     positive_match_all: bool,
 ) -> String {
-    let mut clauses: Vec<String> = Vec::new();
+    let total_cap = query_byte_len(excl_pats, pos_pats, positive_match_all);
+    let mut out = String::with_capacity(total_cap);
 
     if !excl_pats.is_empty() {
-        let joined = excl_pats.join("|");
-        if needs_quotes(&joined) {
-            clauses.push(format!("\"!{joined}\""));
-        } else {
-            clauses.push(format!("!{joined}"));
+        let quoted = excl_pats.len() > 1 || needs_quotes(excl_pats[0]);
+        if quoted {
+            out.push('"');
+        }
+        out.push('!');
+        for (i, pat) in excl_pats.iter().enumerate() {
+            if i > 0 {
+                out.push('|');
+            }
+            out.push_str(pat);
+        }
+        if quoted {
+            out.push('"');
         }
     }
 
     if !pos_pats.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
         if positive_match_all {
-            for &pat in pos_pats {
-                if needs_quotes(pat) {
-                    clauses.push(format!("\"{pat}\""));
-                } else {
-                    clauses.push(pat.to_string());
+            for (i, &pat) in pos_pats.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let quoted = needs_quotes(pat);
+                if quoted {
+                    out.push('"');
+                }
+                out.push_str(pat);
+                if quoted {
+                    out.push('"');
                 }
             }
         } else {
-            let joined = pos_pats.join("|");
-            if needs_quotes(&joined) {
-                clauses.push(format!("\"{joined}\""));
-            } else {
-                clauses.push(joined);
+            let quoted = pos_pats.len() > 1 || needs_quotes(pos_pats[0]);
+            if quoted {
+                out.push('"');
+            }
+            for (i, pat) in pos_pats.iter().enumerate() {
+                if i > 0 {
+                    out.push('|');
+                }
+                out.push_str(pat);
+            }
+            if quoted {
+                out.push('"');
             }
         }
     }
 
-    clauses.join(" ")
+    debug_assert_eq!(out.len(), total_cap);
+    out
+}
+
+fn query_byte_len(excl_pats: &[&str], pos_pats: &[&str], positive_match_all: bool) -> usize {
+    let mut len = 0usize;
+    if !excl_pats.is_empty() {
+        let joined_len: usize =
+            excl_pats.iter().map(|p| p.len()).sum::<usize>() + excl_pats.len() - 1;
+        let quoted = excl_pats.len() > 1 || needs_quotes(excl_pats[0]);
+        len += 1 + joined_len + if quoted { 2 } else { 0 };
+    }
+    if !pos_pats.is_empty() {
+        if len > 0 {
+            len += 1;
+        }
+        if positive_match_all {
+            for (i, &pat) in pos_pats.iter().enumerate() {
+                if i > 0 {
+                    len += 1;
+                }
+                len += pat.len() + if needs_quotes(pat) { 2 } else { 0 };
+            }
+        } else {
+            let joined_len: usize =
+                pos_pats.iter().map(|p| p.len()).sum::<usize>() + pos_pats.len() - 1;
+            let quoted = pos_pats.len() > 1 || needs_quotes(pos_pats[0]);
+            len += joined_len + if quoted { 2 } else { 0 };
+        }
+    }
+    len
+}
+
+/// O(1) running byte-length tracker for [`compile_regex`] so packing `N` rules never rebuilds
+/// the full query string on each candidate.
+#[derive(Default, Clone, Copy)]
+struct QueryLenTracker {
+    excl_count: usize,
+    excl_raw_sum: usize,
+    excl_first_needs_quotes: bool,
+    pos_count: usize,
+    pos_raw_sum: usize,
+    pos_first_needs_quotes: bool,
+    pos_all_clauses_len: usize,
+}
+
+impl QueryLenTracker {
+    #[inline]
+    fn byte_len(&self, positive_match_all: bool) -> usize {
+        let mut len = 0usize;
+        if self.excl_count > 0 {
+            let quoted = self.excl_count > 1 || self.excl_first_needs_quotes;
+            len += 1 + self.excl_raw_sum + (self.excl_count - 1) + if quoted { 2 } else { 0 };
+        }
+        if self.pos_count > 0 {
+            if len > 0 {
+                len += 1;
+            }
+            if positive_match_all {
+                len += self.pos_all_clauses_len + (self.pos_count - 1);
+            } else {
+                let quoted = self.pos_count > 1 || self.pos_first_needs_quotes;
+                len += self.pos_raw_sum + (self.pos_count - 1) + if quoted { 2 } else { 0 };
+            }
+        }
+        len
+    }
+
+    #[inline]
+    fn try_fit(
+        &mut self,
+        is_exclude: bool,
+        pat: &str,
+        positive_match_all: bool,
+        max_len: usize,
+    ) -> bool {
+        let pat_quoted = needs_quotes(pat);
+        let mut next = *self;
+        if is_exclude {
+            if next.excl_count == 0 {
+                next.excl_first_needs_quotes = pat_quoted;
+            }
+            next.excl_count += 1;
+            next.excl_raw_sum += pat.len();
+        } else {
+            if next.pos_count == 0 {
+                next.pos_first_needs_quotes = pat_quoted;
+            }
+            next.pos_count += 1;
+            next.pos_raw_sum += pat.len();
+            next.pos_all_clauses_len += pat.len() + if pat_quoted { 2 } else { 0 };
+        }
+        if next.byte_len(positive_match_all) <= max_len {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Compiles a [`RegexCompileRequest`] into a validated PoE 2 stash/vendor search string
@@ -1309,8 +1435,9 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
     let max_len = req.max_len.min(MAX_POE2_REGEX_LEN);
 
     // 1. Resolve unique built-in rules for this mode
-    let mut seen_ids: HashSet<&'static str> = HashSet::new();
-    let mut candidates: Vec<(usize, &'static RegexRule)> = Vec::new();
+    let mut seen_ids: HashSet<&'static str> = HashSet::with_capacity(req.selected_ids.len());
+    let mut candidates: Vec<(usize, &'static RegexRule)> =
+        Vec::with_capacity(req.selected_ids.len());
     for raw_id in &req.selected_ids {
         if let Some((cat_idx, rule)) = RULES
             .iter()
@@ -1330,8 +1457,8 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
             .then_with(|| idx_a.cmp(idx_b))
     });
 
-    // 2. Sanitize custom extra excludes/includes (highest user priority)
-    let mut custom_excl: Vec<String> = Vec::new();
+    // 2. Sanitize & validate custom extra excludes/includes once (highest user priority)
+    let mut custom_excl: Vec<String> = Vec::with_capacity(req.extra_excludes.len());
     for raw in &req.extra_excludes {
         if let Some(pat) = sanitize_literal_fragment(raw)
             && validate_poe2_regex_fragment(&pat)
@@ -1340,7 +1467,7 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
             custom_excl.push(pat);
         }
     }
-    let mut custom_incl: Vec<String> = Vec::new();
+    let mut custom_incl: Vec<String> = Vec::with_capacity(req.extra_includes.len());
     for raw in &req.extra_includes {
         if let Some(pat) = sanitize_literal_fragment(raw)
             && validate_poe2_regex_fragment(&pat)
@@ -1350,62 +1477,68 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
         }
     }
 
-    let mut excl_pats: Vec<String> = Vec::new();
-    let mut pos_pats: Vec<String> = Vec::new();
-    let mut included_rules: Vec<&'static RegexRule> = Vec::new();
+    let mut excl_pats: Vec<&str> = Vec::with_capacity(custom_excl.len() + candidates.len());
+    let mut pos_pats: Vec<&str> = Vec::with_capacity(custom_incl.len() + candidates.len());
+    let mut included_rules: Vec<&'static RegexRule> = Vec::with_capacity(candidates.len());
     let mut dropped_ids: Vec<&'static str> = Vec::new();
-    let mut best_query = String::new();
+    let mut tracker = QueryLenTracker::default();
 
-    // Helper closure to test whether appending `pat` (exclude or include) stays <= max_len
-    let try_add = |excl: &mut Vec<String>,
-                   pos: &mut Vec<String>,
-                   best: &mut String,
-                   is_exclude: bool,
-                   pat: &str|
-     -> bool {
-        if !validate_poe2_regex_fragment(pat) {
-            return false;
-        }
+    fn try_add<'a>(
+        excl: &mut Vec<&'a str>,
+        pos: &mut Vec<&'a str>,
+        tracker: &mut QueryLenTracker,
+        is_exclude: bool,
+        pat: &'a str,
+        positive_match_all: bool,
+        max_len: usize,
+    ) -> bool {
         if is_exclude {
-            if excl.iter().any(|p| p == pat) {
+            if excl.contains(&pat) {
                 return true;
             }
-            excl.push(pat.to_string());
-        } else {
-            if pos.iter().any(|p| p == pat) {
-                return true;
-            }
-            pos.push(pat.to_string());
-        }
-        let excl_refs: Vec<&str> = excl.iter().map(String::as_str).collect();
-        let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
-        let candidate = format_poe2_query(&excl_refs, &pos_refs, req.positive_match_all);
-        if candidate.len() <= max_len {
-            *best = candidate;
-            true
-        } else {
-            if is_exclude {
-                excl.pop();
+            if tracker.try_fit(true, pat, positive_match_all, max_len) {
+                excl.push(pat);
+                true
             } else {
-                pos.pop();
+                false
             }
-            false
+        } else {
+            if pos.contains(&pat) {
+                return true;
+            }
+            if tracker.try_fit(false, pat, positive_match_all, max_len) {
+                pos.push(pat);
+                true
+            } else {
+                false
+            }
         }
-    };
+    }
 
     // Pack user custom danger exclusions first (always honored if they fit)
     for pat in &custom_excl {
-        let _ = try_add(&mut excl_pats, &mut pos_pats, &mut best_query, true, pat);
+        let _ = try_add(
+            &mut excl_pats,
+            &mut pos_pats,
+            &mut tracker,
+            true,
+            pat.as_str(),
+            req.positive_match_all,
+            max_len,
+        );
     }
 
-    // Pack built-in rules by descending priority
+    // Pack built-in rules by descending priority (patterns are static & test-verified)
     for (_, rule) in candidates {
+        debug_assert!(validate_poe2_regex_fragment(rule.pattern));
         if try_add(
             &mut excl_pats,
             &mut pos_pats,
-            &mut best_query,
+            &mut tracker,
             rule.exclude,
             rule.pattern,
+            req.positive_match_all,
+            max_len,
         ) {
             included_rules.push(rule);
         } else {
@@ -1415,9 +1548,18 @@ pub fn compile_regex(req: &RegexCompileRequest) -> CompiledRegex {
 
     // Pack user custom positive includes if space remains
     for pat in &custom_incl {
-        let _ = try_add(&mut excl_pats, &mut pos_pats, &mut best_query, false, pat);
+        let _ = try_add(
+            &mut excl_pats,
+            &mut pos_pats,
+            &mut tracker,
+            false,
+            pat.as_str(),
+            req.positive_match_all,
+            max_len,
+        );
     }
 
+    let best_query = format_poe2_query(&excl_pats, &pos_pats, req.positive_match_all);
     let byte_len = best_query.len();
     debug_assert!(byte_len <= max_len && byte_len <= MAX_POE2_REGEX_LEN);
 
@@ -1531,22 +1673,36 @@ fn build_plain_summary(
 }
 
 // =============================================================================
-// Lightweight Pure-Rust PoE 2 Stash Regex Evaluator (Zero External Crates)
+// Linear-Time Pure-Rust Thompson NFA PoE 2 Stash Regex Evaluator (Zero External Crates)
 // =============================================================================
+
+const MAX_REGEX_PARSE_DEPTH: usize = 64;
+const MAX_REGEX_REPEAT_BOUND: usize = 64;
+const MAX_NFA_STATES: usize = 4096;
+const MAX_NFA_STEPS: usize = 50_000_000;
 
 /// Evaluates a PoE 2 stash/vendor search string (space-separated AND clauses, quoted groups,
 /// leading `!` negations, and case-insensitive regex fragments) against raw item text.
+///
+/// Uses a linear-time Thompson NFA (`O(|states| * |text|)`, zero backtracking) and fails closed
+/// (`false`) if a clause fails to parse, exceeds nesting/state caps, or exhausts step budget.
 pub fn matches_poe2_search_query(query: &str, item_text: &str) -> bool {
     let tokens = tokenize_poe2_query(query);
     if tokens.is_empty() {
         return true;
     }
-    let hay: Vec<char> = item_text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut scratch = NfaScratch::default();
     for (negated, pattern) in tokens {
-        let Some(ast) = parse_regex_ast(&pattern) else {
+        let Some(ast) = parse_regex_ast(pattern) else {
             return false;
         };
-        let found = regex_search_anywhere(&ast, &hay);
+        let Some(nfa) = compile_nfa(&ast) else {
+            return false;
+        };
+        let Some(found) = nfa.search_anywhere(item_text, &mut scratch) else {
+            // Fail closed on step-budget exhaustion even for negated exclusion clauses.
+            return false;
+        };
         if negated {
             if found {
                 return false;
@@ -1558,7 +1714,7 @@ pub fn matches_poe2_search_query(query: &str, item_text: &str) -> bool {
     true
 }
 
-fn tokenize_poe2_query(query: &str) -> Vec<(bool, String)> {
+fn tokenize_poe2_query(query: &str) -> Vec<(bool, &str)> {
     let mut out = Vec::new();
     let bytes = query.as_bytes();
     let len = bytes.len();
@@ -1593,7 +1749,7 @@ fn tokenize_poe2_query(query: &str) -> Vec<(bool, String)> {
                 inner = stripped;
             }
             if !inner.is_empty() {
-                out.push((negated, inner.to_string()));
+                out.push((negated, inner));
             }
         } else {
             let start = i;
@@ -1602,7 +1758,7 @@ fn tokenize_poe2_query(query: &str) -> Vec<(bool, String)> {
             }
             let tok = &query[start..i];
             if !tok.is_empty() {
-                out.push((negated, tok.to_string()));
+                out.push((negated, tok));
             }
         }
     }
@@ -1620,6 +1776,7 @@ enum CharMatcher {
 }
 
 impl CharMatcher {
+    #[inline]
     fn matches(&self, ch: char) -> bool {
         match self {
             CharMatcher::AnyNonNewline => ch != '\n' && ch != '\r',
@@ -1650,6 +1807,7 @@ enum RegexNode {
 struct RegexParser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     _src: &'a str,
 }
 
@@ -1658,6 +1816,7 @@ impl<'a> RegexParser<'a> {
         Self {
             chars: src.chars().collect(),
             pos: 0,
+            depth: 0,
             _src: src,
         }
     }
@@ -1673,16 +1832,24 @@ impl<'a> RegexParser<'a> {
     }
 
     fn parse_alt(&mut self) -> Option<RegexNode> {
-        let mut branches = vec![self.parse_seq()?];
-        while self.peek() == Some('|') {
-            self.next();
-            branches.push(self.parse_seq()?);
+        if self.depth >= MAX_REGEX_PARSE_DEPTH {
+            return None;
         }
-        if branches.len() == 1 {
-            Some(branches.pop().unwrap())
-        } else {
-            Some(RegexNode::Alt(branches))
-        }
+        self.depth += 1;
+        let res = (|| {
+            let mut branches = vec![self.parse_seq()?];
+            while self.peek() == Some('|') {
+                self.next();
+                branches.push(self.parse_seq()?);
+            }
+            if branches.len() == 1 {
+                Some(branches.pop().unwrap())
+            } else {
+                Some(RegexNode::Alt(branches))
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_seq(&mut self) -> Option<RegexNode> {
@@ -1765,8 +1932,11 @@ impl<'a> RegexParser<'a> {
                 if self.next() != Some('}') {
                     return None;
                 }
+                if min > MAX_REGEX_REPEAT_BOUND {
+                    return None;
+                }
                 if let Some(m) = max
-                    && m < min
+                    && (m < min || m > MAX_REGEX_REPEAT_BOUND)
                 {
                     return None;
                 }
@@ -1860,99 +2030,213 @@ fn parse_regex_ast(pat: &str) -> Option<RegexNode> {
     }
 }
 
-fn regex_search_anywhere(node: &RegexNode, hay: &[char]) -> bool {
-    let mut budget = 50_000usize;
-    for start in 0..=hay.len() {
-        if !match_node(node, hay, start, &mut budget).is_empty() {
-            return true;
-        }
-        if budget == 0 {
-            return false;
-        }
-    }
-    false
+enum NfaState {
+    Match,
+    Char { matcher: CharMatcher, next: usize },
+    Split(usize, usize),
 }
 
-fn match_node(node: &RegexNode, hay: &[char], pos: usize, budget: &mut usize) -> Vec<usize> {
-    if *budget == 0 {
-        return Vec::new();
-    }
-    *budget -= 1;
+struct Nfa {
+    states: Vec<NfaState>,
+    start: usize,
+}
 
+#[derive(Default)]
+struct NfaScratch {
+    cur: Vec<usize>,
+    next: Vec<usize>,
+    eps_stack: Vec<usize>,
+    visited_epoch: Vec<u32>,
+    epoch: u32,
+}
+
+fn push_nfa_state(states: &mut Vec<NfaState>, st: NfaState) -> Option<usize> {
+    if states.len() >= MAX_NFA_STATES {
+        return None;
+    }
+    let idx = states.len();
+    states.push(st);
+    Some(idx)
+}
+
+fn compile_nfa_node(states: &mut Vec<NfaState>, node: &RegexNode, next: usize) -> Option<usize> {
     match node {
-        RegexNode::Atom(m) => {
-            if pos < hay.len() && m.matches(hay[pos]) {
-                vec![pos + 1]
-            } else {
-                Vec::new()
+        RegexNode::Atom(m) => push_nfa_state(
+            states,
+            NfaState::Char {
+                matcher: m.clone(),
+                next,
+            },
+        ),
+        RegexNode::Seq(items) => {
+            let mut cur_next = next;
+            for item in items.iter().rev() {
+                cur_next = compile_nfa_node(states, item, cur_next)?;
             }
+            Some(cur_next)
         }
         RegexNode::Alt(branches) => {
-            let mut out = Vec::new();
+            let mut entries = Vec::with_capacity(branches.len());
             for br in branches {
-                for end in match_node(br, hay, pos, budget) {
-                    if !out.contains(&end) {
-                        out.push(end);
-                    }
-                }
+                entries.push(compile_nfa_node(states, br, next)?);
             }
-            out
-        }
-        RegexNode::Seq(items) => {
-            let mut states = vec![pos];
-            for item in items {
-                let mut next_states = Vec::new();
-                for st in states {
-                    for end in match_node(item, hay, st, budget) {
-                        if !next_states.contains(&end) {
-                            next_states.push(end);
-                        }
-                    }
-                }
-                if next_states.is_empty() {
-                    return Vec::new();
-                }
-                states = next_states;
+            let mut acc = entries.pop()?;
+            while let Some(e) = entries.pop() {
+                acc = push_nfa_state(states, NfaState::Split(e, acc))?;
             }
-            states
+            Some(acc)
         }
         RegexNode::Repeat {
             node: inner,
             min,
             max,
         } => {
-            let mut results = Vec::new();
-            let mut current = vec![pos];
-            if *min == 0 {
-                results.push(pos);
-            }
-            let limit = max.unwrap_or(hay.len().saturating_sub(pos) + 1);
-            for count in 1..=limit {
-                let mut next = Vec::new();
-                for st in &current {
-                    for end in match_node(inner, hay, *st, budget) {
-                        if end > *st && !next.contains(&end) {
-                            next.push(end);
-                        }
+            let mut cur_next = match *max {
+                None => {
+                    let loop_split = push_nfa_state(states, NfaState::Split(0, next))?;
+                    let body = compile_nfa_node(states, inner, loop_split)?;
+                    states[loop_split] = NfaState::Split(body, next);
+                    loop_split
+                }
+                Some(hi) => {
+                    let opt_count = hi.saturating_sub(*min);
+                    let mut tail = next;
+                    for _ in 0..opt_count {
+                        let body = compile_nfa_node(states, inner, tail)?;
+                        tail = push_nfa_state(states, NfaState::Split(body, tail))?;
                     }
+                    tail
                 }
-                if next.is_empty() {
-                    break;
-                }
-                if count >= *min {
-                    for &end in &next {
-                        if !results.contains(&end) {
-                            results.push(end);
-                        }
-                    }
-                }
-                current = next;
-                if *budget == 0 {
-                    break;
-                }
+            };
+            for _ in 0..*min {
+                cur_next = compile_nfa_node(states, inner, cur_next)?;
             }
-            results
+            Some(cur_next)
         }
+    }
+}
+
+fn compile_nfa(node: &RegexNode) -> Option<Nfa> {
+    let mut states = Vec::with_capacity(32);
+    states.push(NfaState::Match);
+    let start = compile_nfa_node(&mut states, node, 0)?;
+    Some(Nfa { states, start })
+}
+
+impl Nfa {
+    /// Linear-time unanchored Thompson NFA search over `item_text` (case-insensitive ASCII).
+    /// Returns `Some(true)` on match, `Some(false)` on non-match, or `None` if `MAX_NFA_STEPS`
+    /// is exhausted (allowing callers to fail closed).
+    fn search_anywhere(&self, item_text: &str, scratch: &mut NfaScratch) -> Option<bool> {
+        let num_states = self.states.len();
+        if scratch.visited_epoch.len() < num_states {
+            scratch.visited_epoch.resize(num_states, 0);
+        }
+        scratch.cur.clear();
+        scratch.next.clear();
+        scratch.eps_stack.clear();
+
+        let mut steps = 0usize;
+
+        let next_epoch = |scratch: &mut NfaScratch| -> u32 {
+            if scratch.epoch == u32::MAX {
+                scratch.visited_epoch[..num_states].fill(0);
+                scratch.epoch = 1;
+            } else {
+                scratch.epoch += 1;
+            }
+            scratch.epoch
+        };
+
+        // Helper: iterative epsilon-closure insertion into `dst` (guaranteed cycle-safe via visited_epoch).
+        let add_state = |states: &[NfaState],
+                         start_s: usize,
+                         dst: &mut Vec<usize>,
+                         eps_stack: &mut Vec<usize>,
+                         visited_epoch: &mut [u32],
+                         epoch: u32,
+                         steps: &mut usize|
+         -> Option<bool> {
+            eps_stack.push(start_s);
+            while let Some(s) = eps_stack.pop() {
+                if visited_epoch[s] == epoch {
+                    continue;
+                }
+                visited_epoch[s] = epoch;
+                *steps += 1;
+                if *steps > MAX_NFA_STEPS {
+                    eps_stack.clear();
+                    return None;
+                }
+                match states[s] {
+                    NfaState::Match => {
+                        eps_stack.clear();
+                        return Some(true);
+                    }
+                    NfaState::Split(a, b) => {
+                        eps_stack.push(b);
+                        eps_stack.push(a);
+                    }
+                    NfaState::Char { .. } => {
+                        dst.push(s);
+                    }
+                }
+            }
+            Some(false)
+        };
+
+        let e0 = next_epoch(scratch);
+        if add_state(
+            &self.states,
+            self.start,
+            &mut scratch.cur,
+            &mut scratch.eps_stack,
+            &mut scratch.visited_epoch,
+            e0,
+            &mut steps,
+        )? {
+            return Some(true);
+        }
+
+        for raw_ch in item_text.chars() {
+            let ch = raw_ch.to_ascii_lowercase();
+            let ep = next_epoch(scratch);
+            scratch.next.clear();
+
+            for &s in &scratch.cur {
+                if let NfaState::Char { matcher, next } = &self.states[s]
+                    && matcher.matches(ch)
+                    && add_state(
+                        &self.states,
+                        *next,
+                        &mut scratch.next,
+                        &mut scratch.eps_stack,
+                        &mut scratch.visited_epoch,
+                        ep,
+                        &mut steps,
+                    )?
+                {
+                    return Some(true);
+                }
+            }
+
+            // Unanchored search: allow a fresh match starting after this character.
+            if add_state(
+                &self.states,
+                self.start,
+                &mut scratch.next,
+                &mut scratch.eps_stack,
+                &mut scratch.visited_epoch,
+                ep,
+                &mut steps,
+            )? {
+                return Some(true);
+            }
+
+            std::mem::swap(&mut scratch.cur, &mut scratch.next);
+        }
+
+        Some(false)
     }
 }
 
@@ -2471,5 +2755,94 @@ Armour: 42";
         assert!(ven_req.selected_ids.iter().any(|id| id == "ven_es"));
         assert!(ven_req.selected_ids.iter().any(|id| id == "ven_wep_wand"));
         assert!(!ven_req.selected_ids.iter().any(|id| id == "ven_sockets"));
+    }
+
+    #[test]
+    fn thompson_nfa_catches_bottom_brick_on_long_alt_ctrl_c_waystone_and_resists_dos_and_deep_nesting() {
+        // 1. Realistic long Alt+Ctrl+C 8-mod Waystone (>1,800 chars) with brick at the very bottom:
+        //    previously exhausted the 50,000-tick backtracking budget and failed open (`true`)!
+        let all_excl: Vec<String> = rules_for_mode(RegexMode::Waystones)
+            .iter()
+            .filter(|r| r.exclude)
+            .map(|r| r.id.to_string())
+            .collect();
+        let compiled = compile_regex(&RegexCompileRequest {
+            mode: RegexMode::Waystones,
+            selected_ids: all_excl,
+            ..Default::default()
+        });
+        assert!(compiled.included_ids.contains(&"ws_minus_max_res"));
+        let long_alt_ctrl_c_waystone = "\
+Item Class: Waystones
+Rarity: Rare
+Cataclysmic Labyrinth
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+Item Rarity: +92% (augmented)
+Monster Pack Size: +36% (augmented)
+Waystone Drop Chance: +245% (augmented)
+Revives Available: 2
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Overwhelming\" (Tier: 1) — Damage }
+Monsters deal 38(35-40)% increased Damage
+(Monsters deal increased Hit and Ailment Damage in this Area)
+{ Prefix Modifier \"Armoured\" (Tier: 1) — Defences }
+Monsters have 50(40-50)% increased Armour
+(Armour mitigates Physical Damage from Hits taken by Monsters)
+{ Prefix Modifier \"Fecund\" (Tier: 1) — Life }
+Monsters have 45(40-49)% increased Maximum Life
+(Monsters in this Area have higher Maximum Life pools)
+{ Prefix Modifier \"Bountiful\" (Tier: 1) — Drop }
+35(30-40)% increased Rare Monsters
+(Increases the number of Rare Monster packs spawned in this Area)
+{ Suffix Modifier \"of Warding\" (Tier: 1) — Defences }
+Monsters have +30(25-30)% to Maximum Elemental Resistances
+(Elemental Resistances reduce Fire, Cold, and Lightning Damage taken)
+{ Suffix Modifier \"of Resilience\" (Tier: 1) — Defences }
+Monsters take 35(30-40)% reduced Extra Damage from Critical Hits
+(Critical Hits deal reduced bonus damage against Monsters in this Area)
+{ Suffix Modifier \"of Wealth\" (Tier: 1) — Drop }
+40(35-45)% increased Gold found in this Area
+(Monsters and Chests drop additional Gold in this Area)
+{ Suffix Modifier \"of Exposure\" (Tier: 1) — Elemental, Resistance }
+-12(-15--10)% maximum Player Resistances
+(Reduces your maximum Fire, Cold, Lightning, and Chaos Resistances)";
+        assert!(long_alt_ctrl_c_waystone.len() > 1400);
+        assert!(
+            !matches_poe2_search_query(&compiled.regex, long_alt_ctrl_c_waystone),
+            "NFA must NEVER fail open on long Alt+Ctrl+C 8-mod Waystone with bottom -max res brick!"
+        );
+
+        // Removing the brick line must pass cleanly
+        let safe_long = long_alt_ctrl_c_waystone
+            .replace("-12(-15--10)% maximum Player Resistances", "20% increased Pack Size");
+        assert!(matches_poe2_search_query(&compiled.regex, &safe_long));
+
+        // 2. Quadratic `.*` DoS immunity: 50 KB haystack completes in linear time (~milliseconds)
+        let mut huge_line = String::with_capacity(50_010);
+        huge_line.push('a');
+        for _ in 0..50_000 {
+            huge_line.push('x');
+        }
+        assert!(!matches_poe2_search_query("a.*z", &huge_line));
+        huge_line.push('z');
+        assert!(matches_poe2_search_query("a.*z", &huge_line));
+
+        // 3. Deep nesting recursion cap (<= 64) prevents stack overflow & fails closed even when negated
+        let deep = format!("{}a{}", "(".repeat(200), ")".repeat(200));
+        assert!(!validate_poe2_regex_fragment(&deep));
+        assert!(!matches_poe2_search_query(&deep, "a"));
+        assert!(!matches_poe2_search_query(&format!("!{deep}"), "b"));
+
+        // 4. Excessive repeat bounds are rejected cleanly
+        assert!(!validate_poe2_regex_fragment("a{10000}"));
+        assert!(!matches_poe2_search_query("!a{10000}", "b"));
+
+        // 5. Degenerate nullable loop `(a*)*b` never hangs and matches accurately
+        assert!(matches_poe2_search_query("(a*)*b", "aaaaaaaaab"));
+        assert!(!matches_poe2_search_query("(a*)*b", "aaaaaaaaac"));
     }
 }

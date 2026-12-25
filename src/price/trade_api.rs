@@ -1565,19 +1565,40 @@ fn trade_stats_cache_path() -> PathBuf {
     cache_dir().join("trade2_stats.json")
 }
 
-/// Loads `trade2_stats.json` from local disk cache along with its age (elapsed since mtime).
-pub(crate) fn load_cached_trade_stats_with_age() -> Option<(TradeStatsIndex, Option<Duration>)> {
+/// Returns the elapsed age of `trade2_stats.json` via `fs::metadata` alone (zero file read / parse).
+pub(crate) fn trade_stats_cache_age() -> Option<Duration> {
     let path = trade_stats_cache_path();
-    let mut file = File::open(&path).ok()?;
+    let mt = std::fs::metadata(&path).ok()?.modified().ok()?;
+    SystemTime::now().duration_since(mt).ok()
+}
+
+/// Loads `trade2_stats.json` from local disk cache along with its age (elapsed since mtime),
+/// rejecting corrupt/oversized files above `MAX_CACHE_BYTES` (16 MiB).
+pub(crate) fn load_cached_trade_stats_with_age() -> Option<(TradeStatsIndex, Option<Duration>)> {
+    use super::economy::MAX_CACHE_BYTES;
+    let path = trade_stats_cache_path();
+    let file = File::open(&path).ok()?;
     let meta = file.metadata().ok();
+    if meta.as_ref().is_some_and(|m| m.len() > MAX_CACHE_BYTES) {
+        return None;
+    }
     let age = meta
         .as_ref()
         .and_then(|m| m.modified().ok())
         .and_then(|mt| SystemTime::now().duration_since(mt).ok());
     // +1 prevents `read_to_end` from doubling capacity on EOF check!
-    let cap = meta.map_or(0, |m| (m.len() as usize).saturating_add(1));
+    let cap = meta.map_or(0, |m| {
+        (m.len() as usize)
+            .min(MAX_CACHE_BYTES as usize)
+            .saturating_add(1)
+    });
     let mut raw = Vec::with_capacity(cap);
-    file.read_to_end(&mut raw).ok()?;
+    file.take(MAX_CACHE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if (raw.len() as u64) > MAX_CACHE_BYTES {
+        return None;
+    }
     let raw_str = String::from_utf8(raw).ok()?;
     let built = TradeStatsIndex::build_from_stats_str(&raw_str)?;
     // Free the ~1 MB raw JSON buffer BEFORE `builder.finish()` allocates the final arena!
@@ -2951,6 +2972,7 @@ impl WindowState {
 struct BucketState {
     windows: BTreeMap<(RateScope, u64), WindowState>,
     cooldown_until: Option<Instant>,
+    in_flight: usize,
 }
 
 impl BucketState {
@@ -2966,6 +2988,7 @@ impl BucketState {
         Self {
             windows,
             cooldown_until: None,
+            in_flight: 0,
         }
     }
 
@@ -3003,6 +3026,7 @@ impl TradeRateLimiter {
 
     /// Checks whether a request in `bucket` is permitted right now.
     /// If blocked, immediately returns a friendly user-facing error WITHOUT making a request.
+    #[allow(dead_code)]
     pub fn check_allowed(&mut self, bucket: &str) -> Result<(), String> {
         self.check_allowed_at(bucket, Instant::now())
     }
@@ -3053,6 +3077,7 @@ impl TradeRateLimiter {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn record_request(&mut self, bucket: &str) {
         self.record_request_at(bucket, Instant::now());
     }
@@ -3065,7 +3090,19 @@ impl TradeRateLimiter {
         }
     }
 
+    pub(crate) fn begin_in_flight_at(&mut self, bucket: &str, now: Instant) {
+        self.record_request_at(bucket, now);
+        let st = self.bucket_mut(bucket);
+        st.in_flight = st.in_flight.saturating_add(1);
+    }
+
+    pub(crate) fn finish_in_flight(&mut self, bucket: &str) {
+        let st = self.bucket_mut(bucket);
+        st.in_flight = st.in_flight.saturating_sub(1);
+    }
+
     /// Updates bucket rules, observed usage, and cooldown state from HTTP response headers.
+    #[allow(dead_code)]
     pub fn update_from_headers(
         &mut self,
         bucket: &str,
@@ -3075,11 +3112,24 @@ impl TradeRateLimiter {
         self.update_from_headers_at(bucket, status, headers, Instant::now());
     }
 
+    #[allow(dead_code)]
     pub(crate) fn update_from_headers_at(
         &mut self,
         bucket: &str,
         status: u16,
         headers: &[(String, String)],
+        now: Instant,
+    ) {
+        let fallback_start = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+        self.update_from_headers_with_start(bucket, status, headers, fallback_start, now);
+    }
+
+    pub(crate) fn update_from_headers_with_start(
+        &mut self,
+        bucket: &str,
+        status: u16,
+        headers: &[(String, String)],
+        started_at: Instant,
         now: Instant,
     ) {
         let find_header = |name: &str| -> Option<&str> {
@@ -3189,20 +3239,21 @@ impl TradeRateLimiter {
                 if let Some(cur_hits) = cur_hits_opt {
                     let hit_cap = (win.max_hits as usize).min(4096);
                     let target_hits = (cur_hits as usize).min(hit_cap);
-                    if target_hits > win.hits.len() {
-                        for _ in 0..(target_hits - win.hits.len()) {
+                    // Account for concurrent in-flight requests that the server has not yet
+                    // observed, and NEVER pop local hits recorded at or after `started_at`
+                    // so slow >2s RTT responses cannot erase active hits from the window.
+                    let min_floor = target_hits.saturating_add(st.in_flight).min(hit_cap);
+                    if min_floor > win.hits.len() {
+                        for _ in 0..(min_floor - win.hits.len()) {
                             win.hits.push_back(now);
                         }
-                    } else if target_hits < win.hits.len() {
-                        // Never pop concurrent in-flight hits recorded within the last 2 seconds
-                        // so Thread A's response never erases Thread B's in-flight request!
+                    } else if min_floor < win.hits.len() {
                         let recent_guard = Duration::from_secs(2);
-                        while win.hits.len() > target_hits {
-                            if win
-                                .hits
-                                .front()
-                                .is_some_and(|t| now.saturating_duration_since(*t) < recent_guard)
-                            {
+                        while win.hits.len() > min_floor {
+                            if win.hits.front().is_some_and(|t| {
+                                *t >= started_at
+                                    || now.saturating_duration_since(*t) < recent_guard
+                            }) {
                                 break;
                             }
                             win.hits.pop_front();
@@ -3254,6 +3305,27 @@ pub(crate) struct HttpResponse {
     body: String,
 }
 
+struct InFlightGuard<'a> {
+    limiter: &'a Mutex<TradeRateLimiter>,
+    bucket: &'a str,
+    active: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut lim = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
+            lim.finish_in_flight(self.bucket);
+        }
+    }
+}
+
 fn trade_http_request(
     limiter: &Mutex<TradeRateLimiter>,
     bucket: &str,
@@ -3261,11 +3333,17 @@ fn trade_http_request(
     url: &str,
     json_body: Option<&str>,
 ) -> Result<HttpResponse, String> {
+    let started_at = Instant::now();
     {
         let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
-        lim.check_allowed(bucket)?;
-        lim.record_request(bucket);
+        lim.check_allowed_at(bucket, started_at)?;
+        lim.begin_in_flight_at(bucket, started_at);
     }
+    let mut in_flight_guard = InFlightGuard {
+        limiter,
+        bucket,
+        active: true,
+    };
 
     let mut cmd = Command::new("curl");
     cmd.args([
@@ -3325,7 +3403,15 @@ fn trade_http_request(
     let parsed = parse_curl_http_response(&out.stdout)?;
     {
         let mut lim = limiter.lock().unwrap_or_else(|e| e.into_inner());
-        lim.update_from_headers(bucket, parsed.status, &parsed.headers);
+        lim.finish_in_flight(bucket);
+        in_flight_guard.disarm();
+        lim.update_from_headers_with_start(
+            bucket,
+            parsed.status,
+            &parsed.headers,
+            started_at,
+            Instant::now(),
+        );
     }
 
     if parsed.status == 429 {
@@ -5663,5 +5749,79 @@ Item Level: 82
                 "implicit mismatch for {line}"
             );
         }
+    }
+
+    #[test]
+    fn rate_limiter_slow_rtt_in_flight_does_not_erase_concurrent_hits() {
+        let t0 = Instant::now();
+        let mut lim = TradeRateLimiter::default();
+        // Bucket "search" has rule 5:10:60 (safe_limit = 3).
+        // Threads A, B, C launch concurrently at t=0.0s, 0.2s, 0.4s.
+        lim.begin_in_flight_at("search", t0);
+        lim.begin_in_flight_at("search", t0 + Duration::from_millis(200));
+        lim.begin_in_flight_at("search", t0 + Duration::from_millis(400));
+        assert_eq!(lim.buckets["search"].in_flight, 3);
+        assert_eq!(lim.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(), 3);
+
+        // At t=2.5s (> 2s RTT!), Thread A returns server state `1:10:0` (captured before B & C).
+        lim.finish_in_flight("search");
+        assert_eq!(lim.buckets["search"].in_flight, 2);
+        lim.update_from_headers_with_start(
+            "search",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "5:10:60".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "1:10:0".to_string()),
+            ],
+            t0,
+            t0 + Duration::from_millis(2500),
+        );
+
+        // Active hits from A, B, C MUST all be preserved (len == 3) so Thread D at t=2.6s is blocked!
+        assert_eq!(
+            lim.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(),
+            3,
+            "slow >2s RTT response must not erase concurrent active hits"
+        );
+        assert!(
+            lim.check_allowed_at("search", t0 + Duration::from_millis(2600)).is_err(),
+            "4th request inside 10s safe_limit=3 window must be blocked"
+        );
+
+        // Even if B & C already finished (`in_flight == 0`), a delayed response for `started_at = t0`
+        // must STILL never pop hits recorded at or after `t0`!
+        lim.finish_in_flight("search");
+        lim.finish_in_flight("search");
+        assert_eq!(lim.buckets["search"].in_flight, 0);
+        lim.update_from_headers_with_start(
+            "search",
+            200,
+            &[
+                ("X-Rate-Limit-Ip".to_string(), "5:10:60".to_string()),
+                ("X-Rate-Limit-Ip-State".to_string(), "1:10:0".to_string()),
+            ],
+            t0,
+            t0 + Duration::from_millis(3000),
+        );
+        assert_eq!(
+            lim.buckets["search"].windows[&(RateScope::Ip, 10)].hits.len(),
+            3
+        );
+
+        // RAII InFlightGuard decrements `in_flight` even on early error return.
+        let lim_mtx = Mutex::new(TradeRateLimiter::default());
+        {
+            let mut g_lim = lim_mtx.lock().unwrap();
+            g_lim.begin_in_flight_at("fetch", t0);
+            assert_eq!(g_lim.buckets["fetch"].in_flight, 1);
+        }
+        {
+            let _guard = InFlightGuard {
+                limiter: &lim_mtx,
+                bucket: "fetch",
+                active: true,
+            };
+        }
+        assert_eq!(lim_mtx.lock().unwrap().buckets["fetch"].in_flight, 0);
     }
 }

@@ -40,7 +40,7 @@ use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, Entry, EventControllerFocus, FlowBox, Grid, Label, Orientation,
-    ProgressBar, SelectionMode,
+    ProgressBar, SelectionMode, SizeGroup, SizeGroupMode,
 };
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -80,6 +80,7 @@ fn attach_skill_row_tooltip(
 
 pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &TooltipManager) {
     let d = &eval.deltas;
+    let eval_rc = Rc::new(eval.clone());
     // 1. Offense KPI (Combo if multi-skill else Main DPS)
     let (dps_lbl, dps_pct, old_v, new_v) = if eval.skills.len() > 1 && d.rotation_old_dps > 0.0 {
         ("COMBO DPS", d.rotation_dps_pct, d.rotation_old_dps, d.rotation_new_dps)
@@ -108,7 +109,10 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
         dps_tone,
         true,
     );
-    tips.attach(&dps_box, explain_hero_kpi(dps_lbl, eval));
+    {
+        let ev = Rc::clone(&eval_rc);
+        tips.attach_dynamic(&dps_box, move || Some(explain_hero_kpi(dps_lbl, &ev)));
+    }
     container.append(&dps_box);
 
     // 2. EHP KPI (supports ∞ EHP)
@@ -133,7 +137,10 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
         )
     };
     let ehp_box = make_kpi("EFF. HP", &ehp_val, &ehp_sub, ehp_tone, false);
-    tips.attach(&ehp_box, explain_hero_kpi("EFF. HP", eval));
+    {
+        let ev = Rc::clone(&eval_rc);
+        tips.attach_dynamic(&ehp_box, move || Some(explain_hero_kpi("EFF. HP", &ev)));
+    }
     container.append(&ehp_box);
 
     // 3. Worst Max Hit KPI
@@ -156,7 +163,10 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
         wm_tone,
         false,
     );
-    tips.attach(&max_box, explain_hero_kpi("MAX HIT", eval));
+    {
+        let ev = Rc::clone(&eval_rc);
+        tips.attach_dynamic(&max_box, move || Some(explain_hero_kpi("MAX HIT", &ev)));
+    }
     container.append(&max_box);
 
     // 4. Resists / Spirit KPI (accurate old_cap vs new_cap resist uncap check)
@@ -208,7 +218,7 @@ pub(crate) fn build_hero_kpis(container: &GtkBox, eval: &SlotEvaluation, tips: &
         )
     };
     let res_box = make_kpi(r_lbl, &r_val, &r_sub, r_tone, false);
-    tips.attach(&res_box, explain_hero_kpi(r_lbl, eval));
+    tips.attach_dynamic(&res_box, move || Some(explain_hero_kpi(r_lbl, &eval_rc)));
     container.append(&res_box);
 }
 
@@ -367,6 +377,7 @@ fn append_affix_rows(
     tips: &TooltipManager,
 ) {
     let iter_len = limit.map_or(affixes.len(), |n| n.min(affixes.len()));
+    let has_any_tier = affixes[..iter_len].iter().any(|a| a.mod_tier.is_some());
     let slot_rc: Option<Rc<str>> = slot_hint.map(Rc::from);
     for af in &affixes[..iter_len] {
         let tier_cls = match af.tier.as_str() {
@@ -394,8 +405,9 @@ fn append_affix_rows(
         kind_l.set_valign(Align::Center);
         row_w.append(&kind_l);
 
-        if let Some(t) = af.mod_tier {
-            let tier_l = Label::new(Some(&format!("T{t}")));
+        if has_any_tier {
+            let tier_txt = af.mod_tier.map(|t| format!("T{t}")).unwrap_or_default();
+            let tier_l = Label::new(Some(&tier_txt));
             tier_l.add_css_class("affix-tier");
             tier_l.add_css_class(tier_cls);
             if let Some(c) = side_cls {
@@ -693,7 +705,7 @@ pub(crate) fn build_summary_body(
         let l = Label::new(Some(&format!("›  {first}")));
         l.set_xalign(0.0);
         l.set_wrap(true);
-        l.set_max_width_chars(64);
+        l.set_max_width_chars(54);
         l.add_css_class("takeaway");
         tips.attach(
             &l,
@@ -3942,7 +3954,7 @@ fn build_breakage_strip(
     let head = Label::new(Some(&format_breakage_header_text(brk)));
     head.set_xalign(0.0);
     head.set_wrap(true);
-    head.set_max_width_chars(62);
+    head.set_max_width_chars(54);
     head.add_css_class("blocker");
     if brk.has_hard_break {
         head.add_css_class("hard");
@@ -3953,7 +3965,7 @@ fn build_breakage_strip(
         let fl = Label::new(Some(&format_breakage_fix_text(fix, div_rate)));
         fl.set_xalign(0.0);
         fl.set_wrap(true);
-        fl.set_max_width_chars(62);
+        fl.set_max_width_chars(54);
         fl.add_css_class("breakage-fix-note");
         strip.append(&fl);
     }
@@ -4162,25 +4174,40 @@ fn build_price_queue_view(
         return;
     }
 
-    // Column headers
+    // Column headers aligned with row cells via shared horizontal SizeGroups
+    let sg_sig = SizeGroup::new(SizeGroupMode::Horizontal);
+    let sg_price = SizeGroup::new(SizeGroupMode::Horizontal);
+    let sg_copy = SizeGroup::new(SizeGroupMode::Horizontal);
+
     let hdr = GtkBox::new(Orientation::Horizontal, 8);
-    hdr.set_margin_start(8);
-    hdr.set_margin_end(6);
-    for (txt, hexpand, xalign, min_w) in [
-        ("ITEM / BASE", true, 0.0_f32, 0),
-        ("VERDICT / SIGNALS", false, 0.0_f32, 22),
-        ("SAFE ANGE", false, 1.0_f32, 10),
-        ("COPY", false, 1.0_f32, 6),
-    ] {
-        let l = Label::new(Some(txt));
-        l.add_css_class("tbl-hdr");
-        l.set_hexpand(hexpand);
-        l.set_xalign(xalign);
-        if min_w > 0 {
-            l.set_width_chars(min_w);
-        }
-        hdr.append(&l);
-    }
+    hdr.set_margin_start(9);
+    hdr.set_margin_end(5);
+
+    let h_item = Label::new(Some("ITEM / BASE"));
+    h_item.add_css_class("tbl-hdr");
+    h_item.set_hexpand(true);
+    h_item.set_xalign(0.0);
+    hdr.append(&h_item);
+
+    let h_sig = Label::new(Some("VERDICT / SIGNALS"));
+    h_sig.add_css_class("tbl-hdr");
+    h_sig.set_xalign(0.0);
+    sg_sig.add_widget(&h_sig);
+    hdr.append(&h_sig);
+
+    let h_price = Label::new(Some("SAFE ANGE"));
+    h_price.add_css_class("tbl-hdr");
+    h_price.set_xalign(1.0);
+    h_price.set_width_chars(9);
+    sg_price.add_widget(&h_price);
+    hdr.append(&h_price);
+
+    let h_copy = Label::new(Some("COPY"));
+    h_copy.add_css_class("tbl-hdr");
+    h_copy.set_xalign(0.5);
+    sg_copy.add_widget(&h_copy);
+    hdr.append(&h_copy);
+
     body.append(&hdr);
 
     let rows_box = GtkBox::new(Orientation::Vertical, 3);
@@ -4195,7 +4222,7 @@ fn build_price_queue_view(
             row.add_css_class("sleeper");
         }
 
-        // 1. Item Name + Base / Slot
+        // 1. Item Name + Base / Slot (dedupe identical base vs item name, e.g. Dusk Ring)
         let id_col = GtkBox::new(Orientation::Vertical, 0);
         id_col.set_hexpand(true);
 
@@ -4206,7 +4233,16 @@ fn build_price_queue_view(
         name_l.add_css_class("tbl-new");
         id_col.append(&name_l);
 
-        let sub_txt = match (entry.base_name.trim(), entry.slot.trim()) {
+        let base = if entry
+            .base_name
+            .trim()
+            .eq_ignore_ascii_case(entry.item_name.trim())
+        {
+            ""
+        } else {
+            entry.base_name.trim()
+        };
+        let sub_txt = match (base, entry.slot.trim()) {
             ("", "") => String::new(),
             (b, "") => b.to_string(),
             ("", s) => s.to_string(),
@@ -4221,28 +4257,40 @@ fn build_price_queue_view(
             sub_l.add_css_class("subtitle");
             id_col.append(&sub_l);
         }
-        let item_tip_body = match (sub_txt.is_empty(), entry.verdict_badge.is_empty()) {
-            (true, true) => "Logged from your clipboard this session for Merchant Tab triage.".to_string(),
-            (true, false) => format!("Logged from your clipboard this session · Verdict: {}.", entry.verdict_badge),
-            (false, true) => format!("{sub_txt} — logged from your clipboard this session."),
-            (false, false) => format!("{sub_txt} · Verdict: {}.", entry.verdict_badge),
-        };
-        tips.attach(
-            &id_col,
-            RichTooltip::new(entry.item_name.clone(), "pricing", item_tip_body)
-                .keywords(&["ange_safe_floor", "meta_sleeper"]),
-        );
+        {
+            let nm = entry.item_name.clone();
+            let sub_c = sub_txt;
+            let vb_c = entry.verdict_badge.clone();
+            tips.attach_dynamic(&id_col, move || {
+                let body_txt = match (sub_c.is_empty(), vb_c.is_empty()) {
+                    (true, true) => {
+                        "Logged from your clipboard this session for Merchant Tab triage."
+                            .to_string()
+                    }
+                    (true, false) => format!(
+                        "Logged from your clipboard this session · Verdict: {vb_c}."
+                    ),
+                    (false, true) => format!("{sub_c} — logged from your clipboard this session."),
+                    (false, false) => format!("{sub_c} · Verdict: {vb_c}."),
+                };
+                Some(
+                    RichTooltip::new(nm.clone(), "pricing", body_txt)
+                        .keywords(&["ange_safe_floor", "meta_sleeper"]),
+                )
+            });
+        }
         row.append(&id_col);
 
         // 2. Verdict / Sleeper / Craft-Base signals (strictly capped at max 2 bordered badges)
         let sig_box = GtkBox::new(Orientation::Horizontal, 4);
+        sig_box.set_halign(Align::Start);
         sig_box.set_valign(Align::Center);
         let has_signal_badge = entry.is_sleeper || entry.craft_base_badge.is_some();
         if !entry.verdict_badge.is_empty() {
             let vb = Label::new(Some(&entry.verdict_badge));
+            let up = entry.verdict_badge.to_ascii_uppercase();
             if has_signal_badge {
                 vb.add_css_class("queue-verdict-txt");
-                let up = entry.verdict_badge.to_ascii_uppercase();
                 if up.contains("UPGRADE") || up.contains("MASSIVE") || up.contains("MAJOR") {
                     vb.add_css_class("diff-pos");
                 } else if up.contains("SIDE") || up.contains("LOOK") || up.contains("MARKET") {
@@ -4252,8 +4300,14 @@ fn build_price_queue_view(
                 }
             } else {
                 vb.add_css_class("craft-risk-tag");
+                if entry.verdict_badge.starts_with('🔒') || up.contains("MASSIVE") {
+                    vb.add_css_class("locked");
+                } else if up.contains("UPGRADE") || up.contains("MAJOR") {
+                    vb.add_css_class("safe");
+                } else if up.contains("SIDE") || up.contains("LOOK") || up.contains("MARKET") {
+                    vb.add_css_class("warn");
+                }
             }
-            vb.set_ellipsize(EllipsizeMode::End);
             vb.set_max_width_chars(18);
             sig_box.append(&vb);
         }
@@ -4261,32 +4315,37 @@ fn build_price_queue_view(
             let sb = Label::new(Some("★ SLEEPER"));
             sb.add_css_class("ange-badge");
             sb.add_css_class("sleeper");
-            let sleeper_detail = entry.sleeper_tag.as_deref().unwrap_or(
-                "Cross-build high-value mod combination flagged as a [[meta_sleeper|Meta Sleeper]] — double-check pricing before listing.",
-            );
-            tips.attach(
-                &sb,
-                RichTooltip::new("Meta Sleeper Signal", "pricing", sleeper_detail)
-                    .badge("★ Sleeper")
-                    .keywords(&["meta_sleeper", "ange_safe_floor"]),
-            );
+            let sleeper_tag = entry.sleeper_tag.clone();
+            tips.attach_dynamic(&sb, move || {
+                let detail = sleeper_tag.as_deref().unwrap_or(
+                    "Cross-build high-value mod combination flagged as a [[meta_sleeper|Meta Sleeper]] — double-check pricing before listing.",
+                );
+                Some(
+                    RichTooltip::new("Meta Sleeper Signal", "pricing", detail)
+                        .badge("★ Sleeper")
+                        .keywords(&["meta_sleeper", "ange_safe_floor"]),
+                )
+            });
             sig_box.append(&sb);
         }
         if let Some(ref cb) = entry.craft_base_badge {
             let cl = Label::new(Some(cb));
             cl.add_css_class("base-hint-badge");
             cl.add_css_class("good");
-            tips.attach(
-                &cl,
-                RichTooltip::new(
-                    format!("Craft Base: {cb}"),
-                    "mechanic",
-                    "Base meets key PoE 2 [[ilvl_breakpoints|iLvl breakpoints]] for top-tier crafting mods.",
+            let cb_owned = cb.clone();
+            tips.attach_dynamic(&cl, move || {
+                Some(
+                    RichTooltip::new(
+                        format!("Craft Base: {cb_owned}"),
+                        "mechanic",
+                        "Base meets key PoE 2 [[ilvl_breakpoints|iLvl breakpoints]] for top-tier crafting mods.",
+                    )
+                    .keywords(&["ilvl_breakpoints", "craft_base_caps"]),
                 )
-                .keywords(&["ilvl_breakpoints", "craft_base_caps"]),
-            );
+            });
             sig_box.append(&cl);
         }
+        sg_sig.add_widget(&sig_box);
         row.append(&sig_box);
 
         // 3. Safe Ange Price
@@ -4304,29 +4363,36 @@ fn build_price_queue_view(
         } else {
             "tbl-new"
         });
-        let price_tip = if safe_ex > 0.0 {
-            let fair_str = if entry.fair_ex.is_finite() && entry.fair_ex > 0.0 {
-                format_price_ex(entry.fair_ex, entry.divine_ex_rate)
-            } else {
-                price_txt.clone()
-            };
-            RichTooltip::new(
-                format!("Safe Ange Floor: {price_txt}"),
-                "pricing",
-                format!(
-                    "Do-not-undercut [[ange_safe_floor|Safe Ange]] floor for instant Merchant Tab listing ([[fair_value|Fair Value]]: **{fair_str}**)."
-                ),
-            )
-            .keywords(&["ange_safe_floor", "fair_value"])
-        } else {
-            RichTooltip::new(
-                "Waiting on Market Price",
-                "pricing",
-                "No confirmed Exalt/Divine valuation yet for this queued item. Re-check on the compact Price tab once Trade finishes.",
-            )
-            .keywords(&["fair_value"])
-        };
-        tips.attach(&price_l, price_tip);
+        {
+            let fair_ex = entry.fair_ex;
+            let div_r = entry.divine_ex_rate;
+            let p_txt = price_txt;
+            tips.attach_dynamic(&price_l, move || {
+                Some(if safe_ex > 0.0 {
+                    let fair_str = if fair_ex.is_finite() && fair_ex > 0.0 {
+                        format_price_ex(fair_ex, div_r)
+                    } else {
+                        p_txt.clone()
+                    };
+                    RichTooltip::new(
+                        format!("Safe Ange Floor: {p_txt}"),
+                        "pricing",
+                        format!(
+                            "Do-not-undercut [[ange_safe_floor|Safe Ange]] floor for instant Merchant Tab listing ([[fair_value|Fair Value]]: **{fair_str}**)."
+                        ),
+                    )
+                    .keywords(&["ange_safe_floor", "fair_value"])
+                } else {
+                    RichTooltip::new(
+                        "Waiting on Market Price",
+                        "pricing",
+                        "No confirmed Exalt/Divine valuation yet for this queued item. Re-check on the compact Price tab once Trade finishes.",
+                    )
+                    .keywords(&["fair_value"])
+                })
+            });
+        }
+        sg_price.add_widget(&price_l);
         row.append(&price_l);
 
         // 4. 1-click Copy button
@@ -4335,33 +4401,38 @@ fn build_price_queue_view(
         copy_btn.set_valign(Align::Center);
         if safe_ex > 0.0 {
             let (copy_num, disp_lbl) = format_ange_copy_price(safe_ex, entry.divine_ex_rate);
-            tips.attach(
-                &copy_btn,
-                RichTooltip::new(
-                    format!("Copy {disp_lbl}"),
-                    "control",
-                    format!(
-                        "Copies **{copy_num}** to your Wayland clipboard for instant paste into an Ange Merchant Tab buyout box."
-                    ),
+            let cn_tip = copy_num.clone();
+            let dl_tip = disp_lbl.clone();
+            tips.attach_dynamic(&copy_btn, move || {
+                Some(
+                    RichTooltip::new(
+                        format!("Copy {dl_tip}"),
+                        "control",
+                        format!(
+                            "Copies **{cn_tip}** to your Wayland clipboard for instant paste into an Ange Merchant Tab buyout box."
+                        ),
+                    )
+                    .keywords(&["ange_safe_floor", "instant_buyout"]),
                 )
-                .keywords(&["ange_safe_floor", "instant_buyout"]),
-            );
+            });
             let ui_c = ui.clone();
             copy_btn.connect_clicked(move |_| {
                 ui_c.copy_price_text(copy_num.clone(), disp_lbl.clone());
             });
         } else {
             copy_btn.set_sensitive(false);
-            tips.attach(
-                &copy_btn,
-                RichTooltip::new(
-                    "Copy Unavailable",
-                    "control",
-                    "Waiting for a valid Safe Ange price before this listing value can be copied to your clipboard.",
+            tips.attach_dynamic(&copy_btn, || {
+                Some(
+                    RichTooltip::new(
+                        "Copy Unavailable",
+                        "control",
+                        "Waiting for a valid Safe Ange price before this listing value can be copied to your clipboard.",
+                    )
+                    .keywords(&["ange_safe_floor"]),
                 )
-                .keywords(&["ange_safe_floor"]),
-            );
+            });
         }
+        sg_copy.add_widget(&copy_btn);
         row.append(&copy_btn);
 
         rows_box.append(&row);
@@ -5055,8 +5126,7 @@ pub(crate) fn build_price_body(
                         Some(explain_price_filter_row(&live_spec, slot_owned.as_deref()))
                     }
                 };
-                tips.attach_dynamic(&mod_lbl, live_filter_tip.clone());
-                tips.attach_dynamic(&toggle_btn, live_filter_tip);
+                tips.attach_dynamic(&row, live_filter_tip);
 
                 row.append(&toggle_btn);
                 row.append(&mod_lbl);
@@ -5065,30 +5135,12 @@ pub(crate) fn build_price_body(
                     let roll_lbl = Label::new(Some(&roll_txt));
                     roll_lbl.add_css_class("filter-roll-lbl");
                     roll_lbl.set_valign(Align::Center);
-                    tips.attach(
-                        &roll_lbl,
-                        RichTooltip::new(
-                            "Your Item's Roll",
-                            "pricing",
-                            "Exact number rolled on your item for this modifier, shown beside the search cutoff so you can compare at a glance.",
-                        )
-                        .keywords(&["roll_floor"]),
-                    );
                     row.append(&roll_lbl);
                 }
 
                 let ge_lbl = Label::new(Some("≥"));
                 ge_lbl.add_css_class("filter-ge-lbl");
                 ge_lbl.set_valign(Align::Center);
-                tips.attach(
-                    &ge_lbl,
-                    RichTooltip::new(
-                        "Minimum Cutoff Searched On Trade2",
-                        "pricing",
-                        "Only Trade2 listings rolling at least this value or higher are included as comparables.",
-                    )
-                    .keywords(&["roll_floor"]),
-                );
                 row.append(&ge_lbl);
 
                 let min_entry = Entry::new();
@@ -5099,15 +5151,16 @@ pub(crate) fn build_price_body(
                 gtk4::prelude::EntryExt::set_alignment(&min_entry, 1.0);
                 min_entry.set_placeholder_text(Some("any"));
                 min_entry.set_text(&format_min_entry_value(spec.min_value));
-                tips.attach(
-                    &min_entry,
-                    RichTooltip::new(
-                        "Minimum Roll Threshold",
-                        "control",
-                        "Type a custom minimum value for this modifier (leave blank for any roll) and press **Enter** to re-query Trade immediately.",
+                tips.attach_dynamic(&min_entry, || {
+                    Some(
+                        RichTooltip::new(
+                            "Minimum Roll Threshold",
+                            "control",
+                            "Type a custom minimum value for this modifier (leave blank for any roll) and press **Enter** to re-query Trade immediately.",
+                        )
+                        .keywords(&["roll_floor"]),
                     )
-                    .keywords(&["roll_floor"]),
-                );
+                });
                 row.append(&min_entry);
 
                 // Downgrade sibling/ancestor widget handles to WeakRef to guarantee zero
@@ -5404,8 +5457,8 @@ pub(crate) fn build_price_body(
         inner.append(&opt_row);
     }
 
-    // 6. Action buttons row (Re-price / Retry + Open on Trade)
-    let act_row = GtkBox::new(Orientation::Horizontal, 6);
+    // 6. Action buttons row (Re-price / Retry + Trade + Queue)
+    let act_row = GtkBox::new(Orientation::Horizontal, 4);
     act_row.add_css_class("price-actions-row");
 
     let reprice_lbl = if p.error.is_some() || !p.ok {
@@ -5438,7 +5491,7 @@ pub(crate) fn build_price_body(
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Open on Trade");
+        let trade_btn = icon_button(ICON_TRADE_EXT, icon_sm, "Trade");
         trade_btn.add_css_class("equip-btn");
         trade_btn.add_css_class("price-trade-btn");
         trade_btn.add_css_class("trade-btn");
@@ -5451,7 +5504,7 @@ pub(crate) fn build_price_body(
     }
 
     // In-HUD Batch Dump-Tab Triage Queue toggle
-    let queue_btn = Button::with_label(&format!("⤢ Dump Queue ({queue_len})"));
+    let queue_btn = Button::with_label(&format!("⤢ Queue ({queue_len})"));
     queue_btn.add_css_class("craft-expand-btn");
     queue_btn.set_valign(Align::Center);
     tips.attach(&queue_btn, explain_dump_queue_button(queue_len));

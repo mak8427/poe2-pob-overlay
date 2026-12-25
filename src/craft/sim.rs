@@ -15,13 +15,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::craft::data::{
-    AffixSlot, CraftBase, CraftMod, CraftPool, EssenceResolver, EssenceTier, ModPoolKind,
-    ResolvedEssenceOutcome, is_mod_eligible_ordered,
+    AffixSlot, CraftBase, CraftMod, CraftPool, EssenceResolver, ModPoolKind, ResolvedEssenceOutcome,
 };
 use crate::craft::item_state::{CraftItemState, ItemRarity, ResolvedCraftMod};
 use crate::craft::rules::{
     AbyssalBoneTier, ChaosOmens, CurrencyOrb, SideOmen, alchemy_affix_splits,
-    chaos_add_possible_slots, chaos_removal_distribution, evaluate_fracturing_orb,
+    chaos_add_possible_slots, chaos_removal_distribution, collect_item_homogenising_tags,
+    evaluate_fracturing_orb, filter_homogenising_pool_with_pool,
     filter_mods_with_floor_and_retention, orb_level_floor,
 };
 use crate::craft::solver::{
@@ -147,13 +147,83 @@ struct SimMod {
     blocks_target_mask: u8,
     blocked_by_neg_mask: u32,
     adds_neg_mask: u32,
+    /// Precomputed bitmask of homogenising `mod_tags` (populated only when legacy omens enabled).
+    homog_tag_mask: u64,
 }
 
+/// O(1) Vose Alias Table for discrete weighted sampling (`~3.3 ns/draw` vs `8.6 ns/draw` CDF binary search).
 #[derive(Debug, Clone)]
 struct FloorSlice {
     mod_indices: Vec<u16>,
-    cdf: Vec<f64>,
+    prob: Vec<f32>,
+    alias: Vec<u16>,
     total_w: f64,
+}
+
+impl FloorSlice {
+    fn from_weighted(mod_indices: Vec<u16>, weights: &[f64], total_w: f64) -> Self {
+        let n = mod_indices.len();
+        if n == 0 || total_w <= 0.0 {
+            return Self {
+                mod_indices: Vec::new(),
+                prob: Vec::new(),
+                alias: Vec::new(),
+                total_w: 0.0,
+            };
+        }
+        let mut prob = vec![1.0f32; n];
+        let mut alias = vec![0u16; n];
+        let mut scaled: Vec<f64> = weights
+            .iter()
+            .map(|&w| (w * (n as f64)) / total_w)
+            .collect();
+        let mut small: Vec<usize> = Vec::with_capacity(n);
+        let mut large: Vec<usize> = Vec::with_capacity(n);
+        for (i, &sc) in scaled.iter().enumerate() {
+            if sc < 1.0 {
+                small.push(i);
+            } else {
+                large.push(i);
+            }
+        }
+        while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+            prob[s] = scaled[s] as f32;
+            alias[s] = l as u16;
+            scaled[l] = (scaled[l] + scaled[s]) - 1.0;
+            if scaled[l] < 1.0 {
+                small.push(l);
+            } else {
+                large.push(l);
+            }
+        }
+        for l in large {
+            prob[l] = 1.0;
+            alias[l] = l as u16;
+        }
+        for s in small {
+            prob[s] = 1.0;
+            alias[s] = s as u16;
+        }
+        Self {
+            mod_indices,
+            prob,
+            alias,
+            total_w,
+        }
+    }
+
+    #[inline]
+    fn sample(&self, rng: &mut SplitMix64) -> u16 {
+        let n = self.mod_indices.len();
+        let r = rng.next_u64();
+        let i = (((r as u32) as u64 * (n as u64)) >> 32) as usize;
+        let u = ((r >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+        if u < self.prob[i] {
+            self.mod_indices[i]
+        } else {
+            self.mod_indices[self.alias[i] as usize]
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +231,6 @@ struct ConcreteSimPool {
     mods: Vec<SimMod>,
     mod_id_to_sim_idx: HashMap<String, u16>,
     group_name_to_id: HashMap<String, u16>,
-    num_groups: usize,
     base_neg_mask: u32,
     target_blocker_masks: [u32; MAX_TARGETS],
     /// `group_id` of each target `0..K` (`u16::MAX` if unknown) for exact `blocked_target_mask` projection.
@@ -171,6 +240,8 @@ struct ConcreteSimPool {
     slices: Vec<Option<FloorSlice>>,
     max_p: u8,
     max_s: u8,
+    magic_max_p: u8,
+    magic_max_s: u8,
     k: usize,
     l_min: u8,
     has_elem_lock: bool,
@@ -195,6 +266,7 @@ struct SimModInst {
     is_desecrated: bool,
     is_unrevealed_desec: bool,
     adds_neg_mask: u32,
+    homog_tag_mask: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -202,6 +274,11 @@ struct SimItem {
     rarity: u8,
     mods: [SimModInst; 8],
     len: u8,
+    p_cnt: u8,
+    s_cnt: u8,
+    target_mask: u8,
+    neg_mask: u32,
+    homog_mask: u64,
 }
 
 impl SimItem {
@@ -216,11 +293,17 @@ impl SimItem {
             is_desecrated: false,
             is_unrevealed_desec: false,
             adds_neg_mask: 0,
+            homog_tag_mask: 0,
         };
         Self {
             rarity,
             mods: [EMPTY_MOD; 8],
             len: 0,
+            p_cnt: 0,
+            s_cnt: 0,
+            target_mask: 0,
+            neg_mask: 0,
+            homog_mask: 0,
         }
     }
 
@@ -229,6 +312,16 @@ impl SimItem {
         if (self.len as usize) < 8 {
             self.mods[self.len as usize] = inst;
             self.len += 1;
+            if inst.slot == AffixSlot::Prefix {
+                self.p_cnt += 1;
+            } else if inst.slot == AffixSlot::Suffix {
+                self.s_cnt += 1;
+            }
+            if inst.target_idx >= 0 && !inst.is_unrevealed_desec {
+                self.target_mask |= 1u8 << (inst.target_idx as u8);
+            }
+            self.neg_mask |= inst.adds_neg_mask;
+            self.homog_mask |= inst.homog_tag_mask;
         }
     }
 
@@ -240,29 +333,45 @@ impl SimItem {
             self.mods[i] = self.mods[i + 1];
         }
         self.len = last as u8;
+        if removed.slot == AffixSlot::Prefix {
+            self.p_cnt = self.p_cnt.saturating_sub(1);
+        } else if removed.slot == AffixSlot::Suffix {
+            self.s_cnt = self.s_cnt.saturating_sub(1);
+        }
+        if removed.target_idx >= 0 && !removed.is_unrevealed_desec {
+            let mut tm = 0u8;
+            for m in self.mods.iter().take(last) {
+                if m.target_idx >= 0 && !m.is_unrevealed_desec {
+                    tm |= 1u8 << (m.target_idx as u8);
+                }
+            }
+            self.target_mask = tm;
+        }
+        if removed.adds_neg_mask != 0 {
+            let mut nm = 0u32;
+            for m in self.mods.iter().take(last) {
+                nm |= m.adds_neg_mask;
+            }
+            self.neg_mask = nm;
+        }
+        if removed.homog_tag_mask != 0 {
+            let mut hm = 0u64;
+            for m in self.mods.iter().take(last) {
+                hm |= m.homog_tag_mask;
+            }
+            self.homog_mask = hm;
+        }
         removed
     }
 
     #[inline]
     fn prefix_count(&self) -> u8 {
-        let mut c = 0u8;
-        for m in self.mods.iter().take(self.len as usize) {
-            if m.slot == AffixSlot::Prefix {
-                c += 1;
-            }
-        }
-        c
+        self.p_cnt
     }
 
     #[inline]
     fn suffix_count(&self) -> u8 {
-        let mut c = 0u8;
-        for m in self.mods.iter().take(self.len as usize) {
-            if m.slot == AffixSlot::Suffix {
-                c += 1;
-            }
-        }
-        c
+        self.s_cnt
     }
 
     #[inline]
@@ -290,29 +399,18 @@ impl SimItem {
 
     #[inline]
     fn current_neg_mask(&self, base_neg_mask: u32) -> u32 {
-        let mut mask = base_neg_mask;
-        for m in self.mods.iter().take(self.len as usize) {
-            mask |= m.adds_neg_mask;
-        }
-        mask
+        base_neg_mask | self.neg_mask
     }
 
     #[inline]
     fn target_mask(&self) -> u8 {
-        let mut mask = 0u8;
-        for m in self.mods.iter().take(self.len as usize) {
-            let ti = m.target_idx;
-            if ti >= 0 && !m.is_unrevealed_desec {
-                mask |= 1u8 << (ti as u8);
-            }
-        }
-        mask
+        self.target_mask
     }
 
     #[inline]
     fn is_goal(&self, k: usize) -> bool {
         let goal_mask = if k == 0 { 0 } else { (1u8 << k.min(MAX_TARGETS)) - 1 };
-        (self.target_mask() & goal_mask) == goal_mask
+        (self.target_mask & goal_mask) == goal_mask
     }
 
     /// Zero-allocation exact projection of concrete `SimItem` to `CraftAbstractState`.
@@ -419,17 +517,16 @@ impl ConcreteSimPool {
         policy: &SolvedCraftPolicy,
         item: &CraftItemState,
         db: &CraftDatabase,
-        weights: &WeightTable,
+        _weights: &WeightTable,
     ) -> Self {
         let model = &policy.model;
         let k = policy.targets.len().min(MAX_TARGETS);
         let ilvl = model.ilvl;
         let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
-        let base_bucket = normalize_base_bucket(&item.item_type);
         let base_meta: Option<&CraftBase> = db.find_base(&item.base_name);
 
         let base_tags_owned: HashSet<String> = if let Some(b) = base_meta {
-            b.tags.iter().cloned().collect()
+            db.base_tags_iter(b).map(str::to_string).collect()
         } else {
             let mut t = item.effective_tags.clone();
             for m in &item.explicit_mods {
@@ -440,13 +537,10 @@ impl ConcreteSimPool {
             t
         };
         let base_tag_refs: HashSet<&str> = base_tags_owned.iter().map(String::as_str).collect();
-        let query_pools: &[ModPoolKind] = if is_jewel {
-            &[ModPoolKind::Jewel]
-        } else {
-            &[ModPoolKind::Item, ModPoolKind::Veiled]
-        };
-        let all_base_elig =
-            db.eligible_mods_for_item(&base_tag_refs, ilvl, query_pools, None, !is_jewel);
+
+        // Reuse precomputed `(mod_idx, tier_rank, weight)` from `BasePoolModel`!
+        // Eliminates the redundant 4,160-mod scan and `weights.mod_weight` calls!
+        let cached_elig = &model.cached_base_elig;
 
         // Build dynamic negative-tag bit index (exact equivalence with ordered weightKey!)
         let mut neg_tag_index: HashMap<String, u32> = HashMap::new();
@@ -463,10 +557,12 @@ impl ConcreteSimPool {
             bit
         };
 
-        for em in &all_base_elig {
-            for at in &em.mod_entry.added_tags {
-                if at.starts_with("no_") {
-                    register_neg(at);
+        for &(midx, _, _) in cached_elig {
+            if let Some(m) = db.mods.get(midx as usize) {
+                for at in db.mod_added_tags_iter(m) {
+                    if at.starts_with("no_") {
+                        register_neg(at);
+                    }
                 }
             }
         }
@@ -492,6 +588,38 @@ impl ConcreteSimPool {
             target_blocker_masks[i] = mask;
         }
 
+        // Optional homogenising mod_tags bitmask (populated only when legacy omens enabled)
+        let track_homog = policy.config.rules_config.allow_legacy_standard_omens;
+        let mut homog_tag_index: HashMap<String, u64> = HashMap::new();
+        let mut calc_homog_mask = |m: &CraftMod| -> u64 {
+            if !track_homog {
+                return 0;
+            }
+            let mut mask = 0u64;
+            for t in db.mod_tags_iter(m) {
+                if t.is_empty()
+                    || t.eq_ignore_ascii_case("unveiled_mod")
+                    || t.eq_ignore_ascii_case("amanamu_mod")
+                    || t.eq_ignore_ascii_case("ulaman_mod")
+                    || t.eq_ignore_ascii_case("kurgal_mod")
+                    || t.eq_ignore_ascii_case("default")
+                {
+                    continue;
+                }
+                let bit = if let Some(&b) = homog_tag_index.get(t) {
+                    b
+                } else if homog_tag_index.len() < 64 {
+                    let b = 1u64 << (homog_tag_index.len() as u32);
+                    homog_tag_index.insert(t.to_string(), b);
+                    b
+                } else {
+                    0
+                };
+                mask |= bit;
+            }
+            mask
+        };
+
         // Index all eligible mods + essence-only mods (weightVal = 0 on normal pool)
         let mut group_name_to_id: HashMap<String, u16> = HashMap::new();
         let mut get_gid = |group: &str, fallback_id: &str| -> u16 {
@@ -502,21 +630,18 @@ impl ConcreteSimPool {
                 .or_insert(next_id)
         };
 
-        let mut mods: Vec<SimMod> = Vec::with_capacity(all_base_elig.len() + 16);
-        let mut mod_id_to_sim_idx: HashMap<String, u16> = HashMap::with_capacity(all_base_elig.len());
+        let mut mods: Vec<SimMod> = Vec::with_capacity(cached_elig.len() + 16);
+        let mut mod_id_to_sim_idx: HashMap<String, u16> = HashMap::with_capacity(cached_elig.len());
 
-        // Helper to compute exact `blocked_by_neg_mask` from ordered `weight_keys`
+        // Helper to compute exact `blocked_by_neg_mask` from interned ordered weight rules
         let calc_blocked_mask = |m: &CraftMod, neg_map: &HashMap<String, u32>| -> u32 {
-            let n = m.weight_keys.len().min(m.weight_vals.len());
             let mut bmask = 0u32;
-            for i in 0..n {
-                let key = &m.weight_keys[i];
-                let val = m.weight_vals[i];
-                if val == 0 {
+            for (key, is_pos) in db.mod_weight_rules_iter(m) {
+                if !is_pos {
                     if let Some(&bit) = neg_map.get(key) {
                         bmask |= bit;
                     }
-                } else if base_tag_refs.contains(key.as_str()) {
+                } else if base_tag_refs.contains(key) {
                     // First positive static base tag reached; any negative tag AFTER this
                     // can never override the earlier positive match!
                     break;
@@ -525,17 +650,24 @@ impl ConcreteSimPool {
             bmask
         };
 
-        for em in &all_base_elig {
-            let m = em.mod_entry;
+        for &(midx, tier_rank, w) in cached_elig {
+            let Some(m) = db.mods.get(midx as usize) else {
+                continue;
+            };
+            let m_slot = db.mod_slot(m);
             let gid = get_gid(&m.group, &m.id);
-            let (w, _) = weights.mod_weight(em, base_bucket, ALPHA_MID);
             let mut target_idx = -1i8;
             for i in 0..k {
                 let spec = &policy.targets[i];
-                if m.group.eq_ignore_ascii_case(&spec.group)
-                    && (spec.affix_type == AffixSlot::Unknown || m.slot() == spec.affix_type)
-                    && m.level >= model.cutoffs.target_min_ilvl[i]
-                    && (spec.min_tier == 0 || em.tier_rank <= spec.min_tier || spec.min_ilvl > 0)
+                let id_match = spec
+                    .essence_mod_id
+                    .as_deref()
+                    .is_some_and(|wanted| wanted.eq_ignore_ascii_case(&m.id));
+                if id_match
+                    || (m.group.eq_ignore_ascii_case(&spec.group)
+                        && (spec.affix_type == AffixSlot::Unknown || m_slot == spec.affix_type)
+                        && m.level >= model.cutoffs.target_min_ilvl[i]
+                        && (spec.min_tier == 0 || tier_rank <= spec.min_tier || spec.min_ilvl > 0))
                 {
                     target_idx = i as i8;
                     break;
@@ -543,7 +675,7 @@ impl ConcreteSimPool {
             }
             let blocked_by_neg_mask = calc_blocked_mask(m, &neg_tag_index);
             let mut adds_neg_mask = 0u32;
-            for at in &m.added_tags {
+            for at in db.mod_added_tags_iter(m) {
                 if let Some(&bit) = neg_tag_index.get(at) {
                     adds_neg_mask |= bit;
                 }
@@ -552,34 +684,51 @@ impl ConcreteSimPool {
             if target_idx < 0 {
                 for (i, spec) in policy.targets.iter().enumerate().take(k) {
                     if m.group.eq_ignore_ascii_case(&spec.group)
-                        && (spec.affix_type == AffixSlot::Unknown || m.slot() == spec.affix_type)
+                        && (spec.affix_type == AffixSlot::Unknown || m_slot == spec.affix_type)
                     {
                         blocks_target_mask |= 1u8 << i;
                     }
                 }
             }
+            let homog_tag_mask = calc_homog_mask(m);
             let sim_idx = mods.len() as u16;
             mod_id_to_sim_idx.insert(m.id.clone(), sim_idx);
             mods.push(SimMod {
                 group_id: gid,
-                slot: m.slot(),
+                slot: m_slot,
                 level: m.level,
                 weight: w.max(0.0),
                 target_idx,
                 blocks_target_mask,
                 blocked_by_neg_mask,
                 adds_neg_mask,
+                homog_tag_mask,
             });
         }
 
         // Also register Essence-only target mods (e.g., Perfect Essence mods with weightVal = 0)
+        // AND ensure pool-indexed Essence mods update `target_idx` if matched by `spec.essence_mod_id`!
         let mut essence_sim_mods: HashMap<String, Vec<u16>> = HashMap::new();
         for ess in &model.essences {
             let mut idxs = Vec::with_capacity(ess.mod_ids.len());
             for mid in &ess.mod_ids {
                 if let Some(&existing_idx) = mod_id_to_sim_idx.get(mid) {
+                    if mods[existing_idx as usize].target_idx < 0 {
+                        for (i, spec) in policy.targets.iter().enumerate().take(k) {
+                            if spec
+                                .essence_mod_id
+                                .as_deref()
+                                .is_some_and(|w| w.eq_ignore_ascii_case(mid))
+                            {
+                                mods[existing_idx as usize].target_idx = i as i8;
+                                mods[existing_idx as usize].blocks_target_mask &= !(1u8 << i);
+                                break;
+                            }
+                        }
+                    }
                     idxs.push(existing_idx);
                 } else if let Some(cm) = db.find_mod(mid) {
+                    let cm_slot = db.mod_slot(cm);
                     let gid = get_gid(&cm.group, &cm.id);
                     let mut target_idx = -1i8;
                     for i in 0..k {
@@ -590,6 +739,8 @@ impl ConcreteSimPool {
                             .is_some_and(|w| w.eq_ignore_ascii_case(mid));
                         if id_match
                             || (cm.group.eq_ignore_ascii_case(&spec.group)
+                                && (spec.affix_type == AffixSlot::Unknown
+                                    || cm_slot == spec.affix_type)
                                 && cm.level >= model.cutoffs.target_min_ilvl[i])
                         {
                             target_idx = i as i8;
@@ -597,7 +748,7 @@ impl ConcreteSimPool {
                         }
                     }
                     let mut adds_neg_mask = 0u32;
-                    for at in &cm.added_tags {
+                    for at in db.mod_added_tags_iter(cm) {
                         if let Some(&bit) = neg_tag_index.get(at) {
                             adds_neg_mask |= bit;
                         }
@@ -607,23 +758,25 @@ impl ConcreteSimPool {
                         for (i, spec) in policy.targets.iter().enumerate().take(k) {
                             if cm.group.eq_ignore_ascii_case(&spec.group)
                                 && (spec.affix_type == AffixSlot::Unknown
-                                    || cm.slot() == spec.affix_type)
+                                    || cm_slot == spec.affix_type)
                             {
                                 blocks_target_mask |= 1u8 << i;
                             }
                         }
                     }
+                    let homog_tag_mask = calc_homog_mask(cm);
                     let sim_idx = mods.len() as u16;
                     mod_id_to_sim_idx.insert(cm.id.clone(), sim_idx);
                     mods.push(SimMod {
                         group_id: gid,
-                        slot: cm.slot(),
+                        slot: cm_slot,
                         level: cm.level,
                         weight: 0.0,
                         target_idx,
                         blocks_target_mask,
                         blocked_by_neg_mask: 0,
                         adds_neg_mask,
+                        homog_tag_mask,
                     });
                     idxs.push(sim_idx);
                 }
@@ -631,7 +784,7 @@ impl ConcreteSimPool {
             essence_sim_mods.insert(ess.essence_id.clone(), idxs);
         }
 
-        // Build pre-filtered CDF slices per `(is_suffix, include_veiled, floor)` WITH Max-Tier Retention!
+        // Build pre-filtered O(1) Vose Alias slices per `(is_suffix, include_veiled, floor)` WITH Max-Tier Retention!
         let floors = [
             FloorBucket::None,
             FloorBucket::F35,
@@ -651,13 +804,14 @@ impl ConcreteSimPool {
                 } else {
                     AffixSlot::Prefix
                 };
-                let raw_side: Vec<&CraftMod> = all_base_elig
+                let raw_side: Vec<&CraftMod> = cached_elig
                     .iter()
-                    .filter(|em| {
-                        em.mod_entry.slot() == slot
-                            && (include_veiled || em.mod_entry.pool != ModPoolKind::Veiled)
+                    .filter_map(|&(midx, _, _)| {
+                        let m = db.mods.get(midx as usize)?;
+                        (db.mod_slot(m) == slot
+                            && (include_veiled || m.pool != ModPoolKind::Veiled))
+                            .then_some(m)
                     })
-                    .map(|em| em.mod_entry)
                     .collect();
 
                 for &fb in &floors {
@@ -666,7 +820,7 @@ impl ConcreteSimPool {
                     }
                     let retained = filter_mods_with_floor_and_retention(&raw_side, ilvl, fb.level());
                     let mut mod_indices = Vec::with_capacity(retained.len());
-                    let mut cdf = Vec::with_capacity(retained.len());
+                    let mut slice_w = Vec::with_capacity(retained.len());
                     let mut acc = 0.0f64;
                     for m in retained {
                         if let Some(&sidx) = mod_id_to_sim_idx.get(&m.id) {
@@ -674,21 +828,17 @@ impl ConcreteSimPool {
                             if w > 0.0 {
                                 acc += w;
                                 mod_indices.push(sidx);
-                                cdf.push(acc);
+                                slice_w.push(w);
                             }
                         }
                     }
-                    slices[sim_slice_idx(is_suffix, include_veiled, fb)] = Some(FloorSlice {
-                        mod_indices,
-                        cdf,
-                        total_w: acc,
-                    });
+                    slices[sim_slice_idx(is_suffix, include_veiled, fb)] =
+                        Some(FloorSlice::from_weighted(mod_indices, &slice_w, acc));
                 }
             }
         }
 
         let alchemy_splits = alchemy_affix_splits(model.max_prefixes, model.max_suffixes);
-        let num_groups = group_name_to_id.len();
         let mut target_group_ids = [u16::MAX; MAX_TARGETS];
         let mut target_slots = [AffixSlot::Unknown; MAX_TARGETS];
         for i in 0..k {
@@ -702,7 +852,6 @@ impl ConcreteSimPool {
             mods,
             mod_id_to_sim_idx,
             group_name_to_id,
-            num_groups,
             base_neg_mask,
             target_blocker_masks,
             target_group_ids,
@@ -710,6 +859,8 @@ impl ConcreteSimPool {
             slices,
             max_p: model.max_prefixes,
             max_s: model.max_suffixes,
+            magic_max_p: model.magic_max_prefixes,
+            magic_max_s: model.magic_max_suffixes,
             k,
             l_min: model.cutoffs.l_min,
             has_elem_lock: model.has_elem_lock_mechanics,
@@ -737,6 +888,7 @@ impl ConcreteSimPool {
                     is_desecrated: true,
                     is_unrevealed_desec: true,
                     adds_neg_mask: 0,
+                    homog_tag_mask: 0,
                 });
                 continue;
             }
@@ -754,6 +906,7 @@ impl ConcreteSimPool {
                     is_desecrated: m.is_desecrated,
                     is_unrevealed_desec: false,
                     adds_neg_mask: sm.adds_neg_mask,
+                    homog_tag_mask: sm.homog_tag_mask,
                 });
                 continue;
             }
@@ -795,86 +948,73 @@ impl ConcreteSimPool {
                 is_desecrated: m.is_desecrated,
                 is_unrevealed_desec: false,
                 adds_neg_mask: 0,
+                homog_tag_mask: 0,
             });
         }
         si
     }
 
-    /// Samples 1 concrete mod from `allowed_slots` at `floor` honoring group exclusion and
-    /// exact ordered `weightKey` dynamic negative-tag bitmasks!
-    fn sample_one_mod(
+    /// Samples 1 concrete mod from `sl` honoring group exclusion, dynamic negative tags,
+    /// and optional legacy homogenising tag intersection (`homog_mask != 0`).
+    #[inline]
+    fn sample_from_slice(
         &self,
         item: &SimItem,
-        allow_p: bool,
-        allow_s: bool,
-        floor: FloorBucket,
+        sl: &FloorSlice,
+        neg_mask: u32,
+        homog_mask: u64,
         rng: &mut SplitMix64,
     ) -> Option<SimModInst> {
-        let neg_mask = item.current_neg_mask(self.base_neg_mask);
-        let slice_p = if allow_p {
-            self.slices[sim_slice_idx(false, false, floor)].as_ref()
-        } else {
-            None
-        };
-        let slice_s = if allow_s {
-            self.slices[sim_slice_idx(true, false, floor)].as_ref()
-        } else {
-            None
-        };
-
-        let wp = slice_p.map_or(0.0, |s| s.total_w);
-        let ws = slice_s.map_or(0.0, |s| s.total_w);
-        let wtot = wp + ws;
-        if wtot <= 0.0 {
+        if sl.total_w <= 0.0 || sl.mod_indices.is_empty() {
             return None;
         }
-
-        // Fast rejection-sampling path (4 attempts, ~10 ns binary search!)
-        for _ in 0..4 {
-            let u = rng.next_f64() * wtot;
-            let (sl, local_u) = if u < wp {
-                (slice_p.unwrap(), u)
-            } else {
-                (slice_s.unwrap(), u - wp)
-            };
-            let pos = sl
-                .cdf
-                .partition_point(|&c| c < local_u)
-                .min(sl.mod_indices.len().saturating_sub(1));
-            let sm = &self.mods[sl.mod_indices[pos] as usize];
-            if !item.has_group(sm.group_id) && (neg_mask & sm.blocked_by_neg_mask) == 0 {
-                return Some(SimModInst {
-                    group_id: sm.group_id,
-                    slot: sm.slot,
-                    level: sm.level,
-                    target_idx: sm.target_idx,
-                    blocks_target_mask: sm.blocks_target_mask,
-                    is_fractured: false,
-                    is_desecrated: false,
-                    is_unrevealed_desec: false,
-                    adds_neg_mask: sm.adds_neg_mask,
-                });
-            }
-        }
-
-        // Exact fallback linear scan over remaining valid mods (zero infinite-loop risk!)
-        let mut avail_w = 0.0f64;
-        for sl in [slice_p, slice_s].into_iter().flatten() {
-            for &sidx in &sl.mod_indices {
+        // O(1) Vose Alias fast rejection-sampling path (4 attempts, ~3.3 ns/draw!)
+        if homog_mask == 0 {
+            for _ in 0..4 {
+                let sidx = sl.sample(rng);
                 let sm = &self.mods[sidx as usize];
                 if !item.has_group(sm.group_id) && (neg_mask & sm.blocked_by_neg_mask) == 0 {
-                    avail_w += sm.weight;
+                    return Some(SimModInst {
+                        group_id: sm.group_id,
+                        slot: sm.slot,
+                        level: sm.level,
+                        target_idx: sm.target_idx,
+                        blocks_target_mask: sm.blocks_target_mask,
+                        is_fractured: false,
+                        is_desecrated: false,
+                        is_unrevealed_desec: false,
+                        adds_neg_mask: sm.adds_neg_mask,
+                        homog_tag_mask: sm.homog_tag_mask,
+                    });
                 }
             }
         }
-        if avail_w <= 0.0 {
-            return None;
-        }
-        let mut pick = rng.next_f64() * avail_w;
-        for sl in [slice_p, slice_s].into_iter().flatten() {
+
+        // Exact fallback linear scan over remaining valid mods (with `last_valid` guard against
+        // IEEE-754 rounding residual!)
+        let scan_with_homog = |req_homog: u64, rng: &mut SplitMix64| -> Option<SimModInst> {
+            let mut avail_w = 0.0f64;
             for &sidx in &sl.mod_indices {
                 let sm = &self.mods[sidx as usize];
-                if !item.has_group(sm.group_id) && (neg_mask & sm.blocked_by_neg_mask) == 0 {
+                if !item.has_group(sm.group_id)
+                    && (neg_mask & sm.blocked_by_neg_mask) == 0
+                    && (req_homog == 0 || (sm.homog_tag_mask & req_homog) != 0)
+                {
+                    avail_w += sm.weight;
+                }
+            }
+            if avail_w <= 0.0 {
+                return None;
+            }
+            let mut pick = rng.next_f64() * avail_w;
+            let mut last_valid: Option<&SimMod> = None;
+            for &sidx in &sl.mod_indices {
+                let sm = &self.mods[sidx as usize];
+                if !item.has_group(sm.group_id)
+                    && (neg_mask & sm.blocked_by_neg_mask) == 0
+                    && (req_homog == 0 || (sm.homog_tag_mask & req_homog) != 0)
+                {
+                    last_valid = Some(sm);
                     pick -= sm.weight;
                     if pick <= 0.0 {
                         return Some(SimModInst {
@@ -887,12 +1027,78 @@ impl ConcreteSimPool {
                             is_desecrated: false,
                             is_unrevealed_desec: false,
                             adds_neg_mask: sm.adds_neg_mask,
+                            homog_tag_mask: sm.homog_tag_mask,
                         });
                     }
                 }
             }
+            last_valid.map(|sm| SimModInst {
+                group_id: sm.group_id,
+                slot: sm.slot,
+                level: sm.level,
+                target_idx: sm.target_idx,
+                blocks_target_mask: sm.blocks_target_mask,
+                is_fractured: false,
+                is_desecrated: false,
+                is_unrevealed_desec: false,
+                adds_neg_mask: sm.adds_neg_mask,
+                homog_tag_mask: sm.homog_tag_mask,
+            })
+        };
+
+        if homog_mask != 0 {
+            scan_with_homog(homog_mask, rng).or_else(|| scan_with_homog(0, rng))
+        } else {
+            scan_with_homog(0, rng)
         }
-        None
+    }
+
+    /// Samples 1 concrete mod from `allowed_slots` at `floor` honoring PoE 2's 50/50
+    /// Prefix/Suffix side selection, group exclusion, and dynamic negative-tag bitmasks!
+    fn sample_one_mod(
+        &self,
+        item: &SimItem,
+        allow_p: bool,
+        allow_s: bool,
+        floor: FloorBucket,
+        homog_mask: u64,
+        rng: &mut SplitMix64,
+    ) -> Option<SimModInst> {
+        let neg_mask = if self.has_elem_lock {
+            item.current_neg_mask(self.base_neg_mask)
+        } else {
+            0
+        };
+        let slice_p = if allow_p {
+            self.slices[sim_slice_idx(false, false, floor)]
+                .as_ref()
+                .filter(|s| s.total_w > 0.0)
+        } else {
+            None
+        };
+        let slice_s = if allow_s {
+            self.slices[sim_slice_idx(true, false, floor)]
+                .as_ref()
+                .filter(|s| s.total_w > 0.0)
+        } else {
+            None
+        };
+
+        match (slice_p, slice_s) {
+            (Some(sp), Some(ss)) => {
+                // Exact PoE 2 50/50 Prefix/Suffix side selection (matches M2 advisor & M3 MDP!).
+                let (first, second) = if (rng.next_u64() & 1) == 0 {
+                    (sp, ss)
+                } else {
+                    (ss, sp)
+                };
+                self.sample_from_slice(item, first, neg_mask, homog_mask, rng)
+                    .or_else(|| self.sample_from_slice(item, second, neg_mask, homog_mask, rng))
+            }
+            (Some(sp), None) => self.sample_from_slice(item, sp, neg_mask, homog_mask, rng),
+            (None, Some(ss)) => self.sample_from_slice(item, ss, neg_mask, homog_mask, rng),
+            (None, None) => None,
+        }
     }
 
     /// Exact concrete Plackett-Luce 3-distinct-group unveil on `side` at `floor`
@@ -909,7 +1115,11 @@ impl ConcreteSimPool {
         let sl = self.slices[sim_slice_idx(is_suffix, true, floor)]
             .as_ref()
             .or_else(|| self.slices[sim_slice_idx(is_suffix, false, floor)].as_ref())?;
-        let neg_mask = item.current_neg_mask(self.base_neg_mask);
+        let neg_mask = if self.has_elem_lock {
+            item.current_neg_mask(self.base_neg_mask)
+        } else {
+            0
+        };
         let cur_tmask = item.target_mask();
 
         let draw_batch_of_3 = |rng: &mut SplitMix64| -> ([Option<SimModInst>; 3], usize) {
@@ -918,16 +1128,12 @@ impl ConcreteSimPool {
             let mut count = 0usize;
 
             for slot_i in 0..3 {
-                // Fast rejection sampling over precomputed CDF (O(log N) binary search!)
+                // Fast O(1) Vose Alias rejection sampling!
                 let mut fast_pick: Option<&SimMod> = None;
                 if sl.total_w > 0.0 && !sl.mod_indices.is_empty() {
                     for _ in 0..4 {
-                        let u = rng.next_f64() * sl.total_w;
-                        let pos = sl
-                            .cdf
-                            .partition_point(|&c| c < u)
-                            .min(sl.mod_indices.len() - 1);
-                        let sm = &self.mods[sl.mod_indices[pos] as usize];
+                        let sidx = sl.sample(rng);
+                        let sm = &self.mods[sidx as usize];
                         if !item.has_group(sm.group_id)
                             && (neg_mask & sm.blocked_by_neg_mask) == 0
                             && !chosen_gids[..slot_i].contains(&sm.group_id)
@@ -956,6 +1162,7 @@ impl ConcreteSimPool {
                     }
                     let mut pick = rng.next_f64() * avail_w;
                     let mut found = None;
+                    let mut last_valid = None;
                     for &sidx in &sl.mod_indices {
                         let sm = &self.mods[sidx as usize];
                         if item.has_group(sm.group_id)
@@ -964,13 +1171,14 @@ impl ConcreteSimPool {
                         {
                             continue;
                         }
+                        last_valid = Some(sm);
                         pick -= sm.weight;
                         if pick <= 0.0 {
                             found = Some(sm);
                             break;
                         }
                     }
-                    found
+                    found.or(last_valid)
                 };
                 if let Some(sm) = picked {
                     chosen_gids[slot_i] = sm.group_id;
@@ -984,6 +1192,7 @@ impl ConcreteSimPool {
                         is_desecrated: true,
                         is_unrevealed_desec: false,
                         adds_neg_mask: sm.adds_neg_mask,
+                        homog_tag_mask: sm.homog_tag_mask,
                     });
                     count += 1;
                 }
@@ -1038,14 +1247,16 @@ impl ConcreteSimPool {
 /// Applies `action` directly to the concrete `SimItem`. Returns `true` if applied legally.
 fn apply_sim_action(
     item: &mut SimItem,
+    aid: usize,
     action: &CraftPlanAction,
+    act_essence_mods: &[Vec<u16>],
     sp: &ConcreteSimPool,
     rng: &mut SplitMix64,
 ) -> bool {
     let p_cnt = item.prefix_count();
     let s_cnt = item.suffix_count();
     let (cap_p, cap_s) = if item.rarity == 1 {
-        (sp.max_p.min(1), sp.max_s.min(1))
+        (sp.magic_max_p, sp.magic_max_s)
     } else {
         (sp.max_p, sp.max_s)
     };
@@ -1061,7 +1272,7 @@ fn apply_sim_action(
         CraftPlanAction::Transmute
         | CraftPlanAction::GreaterTransmute
         | CraftPlanAction::PerfectTransmute => {
-            if item.rarity != 0 {
+            if item.rarity != 0 || (sp.magic_max_p == 0 && sp.magic_max_s == 0) {
                 return false;
             }
             let floor = match action {
@@ -1069,7 +1280,14 @@ fn apply_sim_action(
                 CraftPlanAction::PerfectTransmute => FloorBucket::F70,
                 _ => FloorBucket::None,
             };
-            let Some(m) = sp.sample_one_mod(item, sp.max_p > 0, sp.max_s > 0, floor, rng) else {
+            let Some(m) = sp.sample_one_mod(
+                item,
+                sp.magic_max_p > 0,
+                sp.magic_max_s > 0,
+                floor,
+                0,
+                rng,
+            ) else {
                 return false;
             };
             item.rarity = 1;
@@ -1088,7 +1306,7 @@ fn apply_sim_action(
                 CraftPlanAction::PerfectAugment => FloorBucket::F70,
                 _ => FloorBucket::None,
             };
-            let Some(m) = sp.sample_one_mod(item, open_p > 0, open_s > 0, floor, rng) else {
+            let Some(m) = sp.sample_one_mod(item, open_p > 0, open_s > 0, floor, 0, rng) else {
                 return false;
             };
             item.push(m);
@@ -1106,7 +1324,7 @@ fn apply_sim_action(
             };
             let rp = sp.max_p.saturating_sub(p_cnt);
             let rs = sp.max_s.saturating_sub(s_cnt);
-            let Some(m) = sp.sample_one_mod(item, rp > 0, rs > 0, floor, rng) else {
+            let Some(m) = sp.sample_one_mod(item, rp > 0, rs > 0, floor, 0, rng) else {
                 return false;
             };
             item.rarity = 2;
@@ -1121,12 +1339,12 @@ fn apply_sim_action(
             let (np, ns) = sp.alchemy_splits[rng.gen_range_usize(sp.alchemy_splits.len())];
             item.rarity = 2;
             for _ in 0..np {
-                if let Some(m) = sp.sample_one_mod(item, true, false, FloorBucket::None, rng) {
+                if let Some(m) = sp.sample_one_mod(item, true, false, FloorBucket::None, 0, rng) {
                     item.push(m);
                 }
             }
             for _ in 0..ns {
-                if let Some(m) = sp.sample_one_mod(item, false, true, FloorBucket::None, rng) {
+                if let Some(m) = sp.sample_one_mod(item, false, true, FloorBucket::None, 0, rng) {
                     item.push(m);
                 }
             }
@@ -1146,24 +1364,25 @@ fn apply_sim_action(
             if item.rarity != 2 {
                 return false;
             }
-            let (allow_p, allow_s, floor) = match action {
-                CraftPlanAction::Exalt | CraftPlanAction::LegacyHomogenisingExalt => {
-                    (open_p > 0, open_s > 0, FloorBucket::None)
+            let (allow_p, allow_s, floor, homog_mask) = match action {
+                CraftPlanAction::Exalt => (open_p > 0, open_s > 0, FloorBucket::None, 0u64),
+                CraftPlanAction::LegacyHomogenisingExalt => {
+                    (open_p > 0, open_s > 0, FloorBucket::None, item.homog_mask)
                 }
-                CraftPlanAction::GreaterExalt => (open_p > 0, open_s > 0, FloorBucket::F35),
-                CraftPlanAction::PerfectExalt => (open_p > 0, open_s > 0, FloorBucket::F50),
-                CraftPlanAction::ExaltSinistral => (open_p > 0, false, FloorBucket::None),
-                CraftPlanAction::ExaltDextral => (false, open_s > 0, FloorBucket::None),
-                CraftPlanAction::ExaltGreaterSinistral => (open_p > 0, false, FloorBucket::F35),
-                CraftPlanAction::ExaltGreaterDextral => (false, open_s > 0, FloorBucket::F35),
-                CraftPlanAction::ExaltPerfectSinistral => (open_p > 0, false, FloorBucket::F50),
-                CraftPlanAction::ExaltPerfectDextral => (false, open_s > 0, FloorBucket::F50),
-                _ => (false, false, FloorBucket::None),
+                CraftPlanAction::GreaterExalt => (open_p > 0, open_s > 0, FloorBucket::F35, 0u64),
+                CraftPlanAction::PerfectExalt => (open_p > 0, open_s > 0, FloorBucket::F50, 0u64),
+                CraftPlanAction::ExaltSinistral => (open_p > 0, false, FloorBucket::None, 0u64),
+                CraftPlanAction::ExaltDextral => (false, open_s > 0, FloorBucket::None, 0u64),
+                CraftPlanAction::ExaltGreaterSinistral => (open_p > 0, false, FloorBucket::F35, 0u64),
+                CraftPlanAction::ExaltGreaterDextral => (false, open_s > 0, FloorBucket::F35, 0u64),
+                CraftPlanAction::ExaltPerfectSinistral => (open_p > 0, false, FloorBucket::F50, 0u64),
+                CraftPlanAction::ExaltPerfectDextral => (false, open_s > 0, FloorBucket::F50, 0u64),
+                _ => (false, false, FloorBucket::None, 0u64),
             };
             if !allow_p && !allow_s {
                 return false;
             }
-            let Some(m) = sp.sample_one_mod(item, allow_p, allow_s, floor, rng) else {
+            let Some(m) = sp.sample_one_mod(item, allow_p, allow_s, floor, homog_mask, rng) else {
                 return false;
             };
             item.push(m);
@@ -1229,7 +1448,7 @@ fn apply_sim_action(
 
             let np = item.prefix_count();
             let ns = item.suffix_count();
-            let Some(m) = sp.sample_one_mod(item, np < sp.max_p, ns < sp.max_s, floor, rng) else {
+            let Some(m) = sp.sample_one_mod(item, np < sp.max_p, ns < sp.max_s, floor, 0, rng) else {
                 return false;
             };
             item.push(m);
@@ -1275,25 +1494,32 @@ fn apply_sim_action(
             false
         }
 
-        CraftPlanAction::EssenceMagic { essence_id, .. } => {
+        CraftPlanAction::EssenceMagic { .. } => {
             if item.rarity != 1 {
                 return false;
             }
-            let Some(sidxs) = sp.essence_sim_mods.get(essence_id) else {
-                return false;
-            };
+            let sidxs = act_essence_mods.get(aid).map(Vec::as_slice).unwrap_or(&[]);
             if sidxs.is_empty() {
                 return false;
             }
-            let sm = &sp.mods[sidxs[rng.gen_range_usize(sidxs.len())] as usize];
-            if item.has_group(sm.group_id) {
+            // Filter out existing explicit groups cleanly (supports AttributeChoice essences!).
+            let mut valid = [0u16; 8];
+            let mut v_cnt = 0usize;
+            for &si in sidxs {
+                let sm = &sp.mods[si as usize];
+                if !item.has_group(sm.group_id)
+                    && ((sm.slot == AffixSlot::Prefix && p_cnt < sp.max_p)
+                        || (sm.slot == AffixSlot::Suffix && s_cnt < sp.max_s))
+                    && v_cnt < 8
+                {
+                    valid[v_cnt] = si;
+                    v_cnt += 1;
+                }
+            }
+            if v_cnt == 0 {
                 return false;
             }
-            if (sm.slot == AffixSlot::Prefix && p_cnt >= sp.max_p)
-                || (sm.slot == AffixSlot::Suffix && s_cnt >= sp.max_s)
-            {
-                return false;
-            }
+            let sm = &sp.mods[valid[rng.gen_range_usize(v_cnt)] as usize];
             item.rarity = 2;
             item.push(SimModInst {
                 group_id: sm.group_id,
@@ -1305,25 +1531,36 @@ fn apply_sim_action(
                 is_desecrated: false,
                 is_unrevealed_desec: false,
                 adds_neg_mask: sm.adds_neg_mask,
+                homog_tag_mask: sm.homog_tag_mask,
             });
             true
         }
 
         CraftPlanAction::PerfectEssence {
-            essence_id,
             crystallisation,
             ..
         } => {
             if item.rarity != 2 {
                 return false;
             }
-            let Some(sidxs) = sp.essence_sim_mods.get(essence_id) else {
-                return false;
-            };
+            let sidxs = act_essence_mods.get(aid).map(Vec::as_slice).unwrap_or(&[]);
             if sidxs.is_empty() {
                 return false;
             }
-            let sm = &sp.mods[sidxs[rng.gen_range_usize(sidxs.len())] as usize];
+            // Filter AttributeChoice mods against existing explicit groups BEFORE removal!
+            let mut valid = [0u16; 8];
+            let mut v_cnt = 0usize;
+            for &si in sidxs {
+                let sm = &sp.mods[si as usize];
+                if !item.has_group(sm.group_id) && v_cnt < 8 {
+                    valid[v_cnt] = si;
+                    v_cnt += 1;
+                }
+            }
+            if v_cnt == 0 {
+                return false;
+            }
+            let sm = &sp.mods[valid[rng.gen_range_usize(v_cnt)] as usize];
             let target_open = if sm.slot == AffixSlot::Prefix {
                 open_p > 0
             } else {
@@ -1348,12 +1585,7 @@ fn apply_sim_action(
                 return false;
             }
             let rem_idx = cand[rng.gen_range_usize(cnt)];
-            let removed = item.remove(rem_idx);
-            // If item STILL has the essence mod group on another slot (cannot happen after removal unless duplicate), guard safely.
-            if item.has_group(sm.group_id) {
-                item.push(removed);
-                return false;
-            }
+            item.remove(rem_idx);
             item.push(SimModInst {
                 group_id: sm.group_id,
                 slot: sm.slot,
@@ -1364,6 +1596,7 @@ fn apply_sim_action(
                 is_desecrated: false,
                 is_unrevealed_desec: false,
                 adds_neg_mask: sm.adds_neg_mask,
+                homog_tag_mask: sm.homog_tag_mask,
             });
             true
         }
@@ -1398,7 +1631,7 @@ fn apply_sim_action(
                     Some(AffixSlot::Suffix) if open_s > 0 => AffixSlot::Suffix,
                     None => match (open_p > 0, open_s > 0) {
                         (true, true) => {
-                            if rng.next_f64() < 0.5 {
+                            if (rng.next_u64() & 1) == 0 {
                                 AffixSlot::Prefix
                             } else {
                                 AffixSlot::Suffix
@@ -1442,7 +1675,7 @@ fn apply_sim_action(
                     Some(AffixSlot::Suffix) if open_s > 0 => AffixSlot::Suffix,
                     None => match (open_p > 0, open_s > 0) {
                         (true, true) => {
-                            if rng.next_f64() < 0.5 {
+                            if (rng.next_u64() & 1) == 0 {
                                 AffixSlot::Prefix
                             } else {
                                 AffixSlot::Suffix
@@ -1465,6 +1698,7 @@ fn apply_sim_action(
                 is_desecrated: true,
                 is_unrevealed_desec: true,
                 adds_neg_mask: 0,
+                homog_tag_mask: 0,
             });
             true
         }
@@ -1510,6 +1744,65 @@ fn apply_sim_action(
     }
 }
 
+/// Compact 8-byte open-addressed `packed_state_40bit -> aid_u8` lookup table for MinEV/SSF MC
+/// (single L1/L2 cache-line probe per step instead of 2 dependent loads!).
+struct FastPolicyTable {
+    slots: Vec<u64>,
+    mask: usize,
+}
+
+impl FastPolicyTable {
+    const EMPTY: u64 = u64::MAX;
+
+    fn from_policy(policy: &SolvedCraftPolicy) -> Self {
+        let n = policy.graph.states.len();
+        let cap = (n.max(16) * 2).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![Self::EMPTY; cap];
+        for (sid, &st) in policy.graph.states.iter().enumerate() {
+            if st.rarity == 255 || policy.graph.is_goal[sid] {
+                continue;
+            }
+            let aid = policy.min_ev_policy[sid];
+            if aid == u8::MAX {
+                continue;
+            }
+            // Skip node 0 if it is isolated concrete step-0 (its abstract projection may collide with a later node)
+            if sid == 0 && policy.graph.state_to_id.get(&st) != Some(0) {
+                continue;
+            }
+            let k = st.pack_u64();
+            let packed = (k << 8) | (aid as u64);
+            let mut idx = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & mask;
+            loop {
+                let cur = slots[idx];
+                if cur == Self::EMPTY || (cur >> 8) == k {
+                    slots[idx] = packed;
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        Self { slots, mask }
+    }
+
+    #[inline]
+    fn get(&self, st: &CraftAbstractState) -> Option<usize> {
+        let k = st.pack_u64();
+        let mut idx = ((k.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & self.mask;
+        loop {
+            let entry = self.slots[idx];
+            if entry == Self::EMPTY {
+                return None;
+            }
+            if (entry >> 8) == k {
+                return Some((entry & 0xFF) as usize);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
 /// Runs `trials` (default `10,000`) concrete-pool Monte Carlo simulations of `policy` starting
 /// from `start_item`, returning ground-truth cost percentiles, survival rate, gap warning,
 /// and average currency consumed per trial.
@@ -1547,7 +1840,8 @@ pub fn verify_policy_mc(
     let sp = ConcreteSimPool::build(policy, start_item, db, weights);
     let initial_sim = sp.item_to_sim_item(start_item, policy);
 
-    // Pre-index dense currency material IDs & unit prices for ZERO-alloc inner loop!
+    // Pre-index dense currency material IDs, unit prices & dense `act_essence_mods[aid]`
+    // for ZERO-alloc, ZERO-String-hash inner MC loop!
     let mut mat_names: Vec<String> = Vec::new();
     let mut mat_to_id: HashMap<String, usize> = HashMap::new();
     let mut get_mat_id = |name: &str| -> usize {
@@ -1560,12 +1854,24 @@ pub fn verify_policy_mc(
         id
     };
 
-    let mut act_costs: Vec<f64> = Vec::with_capacity(policy.graph.action_catalog.len());
-    let mut act_mats_dense: Vec<Vec<(usize, u32, f64)>> =
-        Vec::with_capacity(policy.graph.action_catalog.len());
+    let num_actions = policy.graph.action_catalog.len();
+    let mut act_costs: Vec<f64> = Vec::with_capacity(num_actions);
+    let mut act_mats_dense: Vec<Vec<(usize, u32, f64)>> = Vec::with_capacity(num_actions);
+    let mut act_essence_mods: Vec<Vec<u16>> = Vec::with_capacity(num_actions);
     let mut restart_aid: Option<usize> = None;
 
     for (aid, act) in policy.graph.action_catalog.iter().enumerate() {
+        let ess_mods = match act {
+            CraftPlanAction::EssenceMagic { essence_id, .. }
+            | CraftPlanAction::PerfectEssence { essence_id, .. } => sp
+                .essence_sim_mods
+                .get(essence_id)
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        act_essence_mods.push(ess_mods);
+
         if matches!(act, CraftPlanAction::RestartFreshBase) {
             restart_aid = Some(aid);
             let mid = get_mat_id(SSF_BASE_STOCK_KEY);
@@ -1608,148 +1914,218 @@ pub fn verify_policy_mc(
         }
     }
 
-    let mut rng = SplitMix64::new(seed);
-    let mut costs: Vec<f64> = Vec::with_capacity(trials);
-    let mut action_counts: Vec<u64> = vec![0; policy.graph.action_catalog.len()];
-    let mut trial_stock: Vec<u32> = vec![0; num_mats];
     let track_stock = ssf_mode || owned_free;
-
-    let mut successes = 0usize;
-    let mut within_budget_count = 0usize;
-    let mut sum_cost_success = 0.0f64;
-
     let step0_aid_cached = policy.select_action_id(
         &initial_sim.project_abstract(&sp),
         true,
         budget_mode.then_some(budget_ex),
     );
-    let state_to_id = &policy.graph.state_to_id;
-    let min_ev_policy = &policy.min_ev_policy;
+    let fast_pol = (!budget_mode || owned_free).then(|| FastPolicyTable::from_policy(policy));
+    let overflow_min_ev_aid = policy.graph.overflow_restart_id.and_then(|oid| {
+        let a = policy.min_ev_policy.get(oid as usize).copied().unwrap_or(u8::MAX);
+        (a != u8::MAX).then_some(a as usize)
+    });
     let action_catalog = &policy.graph.action_catalog;
 
-    for _ in 0..trials {
-        let mut item = initial_sim;
-        let mut spent_ex = 0.0f64;
-        let mut is_step_zero = true;
-        if track_stock {
-            trial_stock.copy_from_slice(&init_stock);
+    let calc_step_cost = |a: usize, stock: &[u32]| -> f64 {
+        if owned_free {
+            let mut c = 0.0f64;
+            for &(mid, qty, unit_ex) in &act_mats_dense[a] {
+                let avail = stock[mid];
+                let paid = qty.saturating_sub(avail);
+                c += (paid as f64) * unit_ex;
+            }
+            c
+        } else {
+            act_costs[a]
         }
+    };
 
-        for _step in 0..MAX_MC_STEPS_PER_TRIAL {
-            if item.is_goal(sp.k) {
-                break;
-            }
+    let run_chunk = |chunk_trials: usize, chunk_seed: u64| -> (Vec<f64>, Vec<u64>, usize, usize, f64) {
+        let mut rng = SplitMix64::new(chunk_seed);
+        let mut costs: Vec<f64> = Vec::with_capacity(chunk_trials);
+        let mut action_counts: Vec<u64> = vec![0; num_actions];
+        let mut trial_stock: Vec<u32> = if track_stock {
+            vec![0; num_mats]
+        } else {
+            Vec::new()
+        };
+        let mut successes = 0usize;
+        let mut within_budget_count = 0usize;
+        let mut sum_cost_success = 0.0f64;
 
-            let mut chosen_aid = if is_step_zero {
-                step0_aid_cached
-            } else if !budget_mode {
-                let abs_st = item.project_abstract(&sp);
-                state_to_id
-                    .get(&abs_st)
-                    .and_then(|sid| min_ev_policy[sid as usize].map(|a| a as usize))
-                    .or_else(|| {
-                        if abs_st.blocked_target_mask != 0 && abs_st.desec_state != 0 {
-                            let mut relaxed = abs_st;
-                            relaxed.blocked_target_mask = 0;
-                            state_to_id
-                                .get(&relaxed)
-                                .and_then(|sid| min_ev_policy[sid as usize].map(|a| a as usize))
-                        } else {
-                            None
-                        }
-                    })
-            } else {
-                let abs_st = item.project_abstract(&sp);
-                let rem_b = Some((budget_ex - spent_ex).max(0.0));
-                policy.select_action_id(&abs_st, false, rem_b).or_else(|| {
-                    if abs_st.blocked_target_mask != 0 && abs_st.desec_state != 0 {
-                        let mut relaxed = abs_st;
-                        relaxed.blocked_target_mask = 0;
-                        policy.select_action_id(&relaxed, false, rem_b)
-                    } else {
-                        None
-                    }
-                })
-            };
-
-            if chosen_aid.is_none() {
-                if budget_mode {
-                    break;
-                }
-                chosen_aid = restart_aid;
-            }
-            let Some(aid) = chosen_aid else {
-                break;
-            };
-
-            let step_cost = if owned_free {
-                let mut c = 0.0f64;
-                for &(mid, qty, unit_ex) in &act_mats_dense[aid] {
-                    let avail = trial_stock[mid];
-                    let paid = qty.saturating_sub(avail);
-                    c += (paid as f64) * unit_ex;
-                }
-                c
-            } else {
-                act_costs[aid]
-            };
-
-            if budget_mode && spent_ex + step_cost > budget_ex + 1e-6 {
-                break;
-            }
-            if ssf_mode {
-                let can_pay = act_mats_dense[aid]
-                    .iter()
-                    .all(|&(mid, qty, _)| trial_stock[mid] >= qty);
-                if !can_pay {
-                    break;
-                }
-            }
-
-            let act = &action_catalog[aid];
-            let applied = apply_sim_action(&mut item, act, &sp, &mut rng);
-            if !applied {
-                if let Some(r_aid) = restart_aid
-                    && r_aid != aid
-                    && (!budget_mode || spent_ex + act_costs[r_aid] <= budget_ex + 1e-6)
-                    && (!ssf_mode
-                        || act_mats_dense[r_aid]
-                            .iter()
-                            .all(|&(mid, qty, _)| trial_stock[mid] >= qty))
-                {
-                    spent_ex += act_costs[r_aid];
-                    action_counts[r_aid] += 1;
-                    if track_stock {
-                        for &(mid, qty, _) in &act_mats_dense[r_aid] {
-                            trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
-                        }
-                    }
-                    apply_sim_action(&mut item, &CraftPlanAction::RestartFreshBase, &sp, &mut rng);
-                    is_step_zero = false;
-                    continue;
-                }
-                break;
-            }
-
-            spent_ex += step_cost;
-            action_counts[aid] += 1;
+        for _ in 0..chunk_trials {
+            let mut item = initial_sim;
+            let mut spent_ex = 0.0f64;
+            let mut is_step_zero = true;
             if track_stock {
-                for &(mid, qty, _) in &act_mats_dense[aid] {
-                    trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
+                trial_stock.copy_from_slice(&init_stock);
+            }
+
+            for _step in 0..MAX_MC_STEPS_PER_TRIAL {
+                if item.is_goal(sp.k) {
+                    break;
+                }
+
+                let mut chosen_aid = if is_step_zero {
+                    step0_aid_cached
+                } else if !budget_mode {
+                    let abs_st = item.project_abstract(&sp);
+                    let fpol = fast_pol.as_ref().unwrap();
+                    fpol.get(&abs_st)
+                        .or_else(|| {
+                            if abs_st.blocked_target_mask != 0 && abs_st.desec_state != 0 {
+                                let mut relaxed = abs_st;
+                                relaxed.blocked_target_mask = 0;
+                                fpol.get(&relaxed)
+                            } else {
+                                None
+                            }
+                        })
+                        .or(overflow_min_ev_aid)
+                } else {
+                    let abs_st = item.project_abstract(&sp);
+                    let rem_b = Some((budget_ex - spent_ex).max(0.0));
+                    // `select_action_id` checks exact state, relaxed desecrated state, AND
+                    // `overflow_restart_id` (impossible fractured brick / max_states restart)!
+                    let mut dp_aid = policy.select_action_id(&abs_st, false, rem_b);
+                    // In OwnedFree + MaxBudgetSurvival, if remaining liquid budget hits a bucket
+                    // where DP has no market-priced action, still allow using owned stash orbs
+                    // whose marginal liquid cost fits within `budget_ex - spent_ex`!
+                    if dp_aid.is_none()
+                        && owned_free
+                        && let Some(ref fpol) = fast_pol
+                        && let Some(cand) = fpol.get(&abs_st)
+                        && spent_ex + calc_step_cost(cand, &trial_stock) <= budget_ex + 1e-6
+                    {
+                        dp_aid = Some(cand);
+                    }
+                    dp_aid
+                };
+
+                if chosen_aid.is_none() {
+                    if budget_mode {
+                        break;
+                    }
+                    chosen_aid = restart_aid;
+                }
+                let Some(aid) = chosen_aid else {
+                    break;
+                };
+
+                let step_cost = calc_step_cost(aid, &trial_stock);
+
+                if budget_mode && spent_ex + step_cost > budget_ex + 1e-6 {
+                    break;
+                }
+                if ssf_mode {
+                    let can_pay = act_mats_dense[aid]
+                        .iter()
+                        .all(|&(mid, qty, _)| trial_stock[mid] >= qty);
+                    if !can_pay {
+                        break;
+                    }
+                }
+
+                let act = &action_catalog[aid];
+                let applied = apply_sim_action(&mut item, aid, act, &act_essence_mods, &sp, &mut rng);
+                if !applied {
+                    if let Some(r_aid) = restart_aid
+                        && r_aid != aid
+                    {
+                        let r_cost = calc_step_cost(r_aid, &trial_stock);
+                        if (!budget_mode || spent_ex + r_cost <= budget_ex + 1e-6)
+                            && (!ssf_mode
+                                || act_mats_dense[r_aid]
+                                    .iter()
+                                    .all(|&(mid, qty, _)| trial_stock[mid] >= qty))
+                        {
+                            spent_ex += r_cost;
+                            action_counts[r_aid] += 1;
+                            if track_stock {
+                                for &(mid, qty, _) in &act_mats_dense[r_aid] {
+                                    trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
+                                }
+                            }
+                            apply_sim_action(
+                                &mut item,
+                                r_aid,
+                                &CraftPlanAction::RestartFreshBase,
+                                &act_essence_mods,
+                                &sp,
+                                &mut rng,
+                            );
+                            is_step_zero = false;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                spent_ex += step_cost;
+                action_counts[aid] += 1;
+                if track_stock {
+                    for &(mid, qty, _) in &act_mats_dense[aid] {
+                        trial_stock[mid] = trial_stock[mid].saturating_sub(qty);
+                    }
+                }
+                is_step_zero = false;
+            }
+
+            if item.is_goal(sp.k) {
+                successes += 1;
+                sum_cost_success += spent_ex;
+                costs.push(spent_ex);
+                if spent_ex <= budget_ex + 1e-6 {
+                    within_budget_count += 1;
                 }
             }
-            is_step_zero = false;
         }
 
-        if item.is_goal(sp.k) {
-            successes += 1;
-            sum_cost_success += spent_ex;
-            costs.push(spent_ex);
-            if spent_ex <= budget_ex + 1e-6 {
-                within_budget_count += 1;
+        (costs, action_counts, successes, within_budget_count, sum_cost_success)
+    };
+
+    let num_threads = if trials >= 2_000 {
+        std::thread::available_parallelism()
+            .map_or(1, |p| p.get())
+            .min(4)
+    } else {
+        1
+    };
+
+    let (mut costs, action_counts, successes, within_budget_count, sum_cost_success) =
+        if num_threads >= 2 {
+            let base_per = trials / num_threads;
+            let rem = trials % num_threads;
+            let chunk_results: Vec<_> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for t in 0..num_threads {
+                    let ct = base_per + usize::from(t < rem);
+                    let cseed = seed ^ ((t as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    handles.push(scope.spawn(move || run_chunk(ct, cseed)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("MC worker thread panicked"))
+                    .collect()
+            });
+            let total_succ: usize = chunk_results.iter().map(|r| r.2).sum();
+            let mut merged_costs = Vec::with_capacity(total_succ);
+            let mut merged_counts = vec![0u64; num_actions];
+            let mut merged_within = 0usize;
+            let mut merged_sum = 0.0f64;
+            for (c_vec, ac_vec, _succ, wb, sc) in chunk_results {
+                merged_costs.extend_from_slice(&c_vec);
+                for (dst, src) in merged_counts.iter_mut().zip(ac_vec.iter()) {
+                    *dst += *src;
+                }
+                merged_within += wb;
+                merged_sum += sc;
             }
-        }
-    }
+            (merged_costs, merged_counts, total_succ, merged_within, merged_sum)
+        } else {
+            run_chunk(trials, seed)
+        };
 
     let mut total_mat_used: Vec<u64> = vec![0; num_mats];
     for (aid, &cnt) in action_counts.iter().enumerate() {
@@ -1769,13 +2145,28 @@ pub fn verify_policy_mc(
         0.0
     };
 
-    costs.sort_unstable_by(f64::total_cmp);
-    let pct = |q: f64| -> f64 {
-        if costs.is_empty() {
-            return 0.0;
-        }
-        let idx = ((costs.len() - 1) as f64 * q).round() as usize;
-        costs[idx.min(costs.len() - 1)]
+    // O(N) cascaded `select_nth_unstable_by` quantiles (`3.7x` faster than full sort!).
+    let (p10_ex, p25_ex, p50_ex, p75_ex, p90_ex) = if costs.is_empty() {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    } else {
+        let last = costs.len() - 1;
+        let idx_of = |q: f64| ((last as f64 * q).round() as usize).min(last);
+        let i90 = idx_of(0.90);
+        let i75 = idx_of(0.75);
+        let i50 = idx_of(0.50);
+        let i25 = idx_of(0.25);
+        let i10 = idx_of(0.10);
+        let (_, v90, _) = costs.select_nth_unstable_by(i90, f64::total_cmp);
+        let p90 = *v90;
+        let (_, v75, _) = costs[..=i90].select_nth_unstable_by(i75, f64::total_cmp);
+        let p75 = *v75;
+        let (_, v50, _) = costs[..=i75].select_nth_unstable_by(i50, f64::total_cmp);
+        let p50 = *v50;
+        let (_, v25, _) = costs[..=i50].select_nth_unstable_by(i25, f64::total_cmp);
+        let p25 = *v25;
+        let (_, v10, _) = costs[..=i25].select_nth_unstable_by(i10, f64::total_cmp);
+        let p10 = *v10;
+        (p10, p25, p50, p75, p90)
     };
 
     let (abstract_vs_concrete_gap_pct, gap_warning) = if budget_mode {
@@ -1813,11 +2204,11 @@ pub fn verify_policy_mc(
 
     McVerificationReport {
         trials,
-        p10_ex: pct(0.10),
-        p25_ex: pct(0.25),
-        p50_ex: pct(0.50),
-        p75_ex: pct(0.75),
-        p90_ex: pct(0.90),
+        p10_ex,
+        p25_ex,
+        p50_ex,
+        p75_ex,
+        p90_ex,
         mean_ex,
         success_rate,
         prob_within_budget,
@@ -1887,13 +2278,43 @@ pub struct VirtualBenchState {
 impl VirtualBenchState {
     /// Initializes a Virtual Crafting Bench session from a concrete `CraftItemState` and RNG seed.
     pub fn from_item(item: CraftItemState, seed: u64) -> Self {
+        Self::from_item_with_db(item, seed, None)
+    }
+
+    /// Initializes a Virtual Crafting Bench session with optional `CraftDatabase` lookup so
+    /// intrinsic base tags (e.g. `Withered Wand` `no_*_spell_mods`) are preserved even when an
+    /// explicit mod carries identical `added_tags`.
+    pub fn from_item_with_db(
+        item: CraftItemState,
+        seed: u64,
+        db: Option<&CraftDatabase>,
+    ) -> Self {
         let rng = SplitMix64::new(seed);
-        let mut base_tags = item.effective_tags.clone();
-        for m in &item.explicit_mods {
-            for t in &m.added_tags {
-                base_tags.remove(t);
+        let base_tags: HashSet<String> = if let Some(pool) = db
+            && let Some(b) = pool.find_base(&item.base_name)
+        {
+            pool.base_tags_iter(b).map(str::to_string).collect()
+        } else {
+            let mut t = item.effective_tags.clone();
+            let preserve_withered_blockers = item.base_name.eq_ignore_ascii_case("Withered Wand");
+            for m in &item.explicit_mods {
+                for tag in &m.added_tags {
+                    if preserve_withered_blockers
+                        && matches!(
+                            tag.as_str(),
+                            "no_fire_spell_mods"
+                                | "no_cold_spell_mods"
+                                | "no_lightning_spell_mods"
+                                | "no_physical_spell_mods"
+                        )
+                    {
+                        continue;
+                    }
+                    t.remove(tag);
+                }
             }
-        }
+            t
+        };
         let catalyst_tag = item.catalyst_kind.clone();
         let catalyst_quality = item.quality;
         Self {
@@ -1930,21 +2351,52 @@ impl VirtualBenchState {
     }
 
     fn recompute_item_bookkeeping(&mut self, db: Option<&CraftDatabase>) {
-        let (base_p, base_s) = if let Some(pool) = db
-            && let Some(b) = pool.find_base(&self.item.base_name)
-        {
-            (b.max_prefixes, b.max_suffixes)
-        } else {
-            crate::craft::data::parse_base_affix_caps_from_implicits(
+        let mut extra_cap_lines: Vec<String> = Vec::with_capacity(
+            self.item.runes.len()
+                + self.item.enchant_lines.len()
+                + self.item.explicit_mods.len(),
+        );
+        extra_cap_lines.extend(self.item.runes.iter().cloned());
+        extra_cap_lines.extend(self.item.enchant_lines.iter().cloned());
+        extra_cap_lines.extend(self.item.explicit_mods.iter().map(|m| m.line.clone()));
+
+        let (base_p, base_s) = if let Some(pool) = db {
+            pool.max_affix_caps_detailed(
                 &self.item.base_name,
                 &self.item.item_type,
+                "Rare",
                 &self.item.implicit_lines,
+                &extra_cap_lines,
+                self.item.corrupted,
+            )
+        } else {
+            crate::craft::data::parse_base_affix_caps_detailed(
+                &self.item.base_name,
+                &self.item.item_type,
+                "Rare",
+                &self.item.implicit_lines,
+                &extra_cap_lines,
+                self.item.corrupted,
             )
         };
-        let (mp, ms) = if self.item.rarity == ItemRarity::Magic {
-            (base_p.min(1), base_s.min(1))
+        let (mp, ms) = if let Some(pool) = db {
+            pool.max_affix_caps_detailed(
+                &self.item.base_name,
+                &self.item.item_type,
+                self.item.rarity.as_str(),
+                &self.item.implicit_lines,
+                &extra_cap_lines,
+                self.item.corrupted,
+            )
         } else {
-            (base_p, base_s)
+            crate::craft::data::parse_base_affix_caps_detailed(
+                &self.item.base_name,
+                &self.item.item_type,
+                self.item.rarity.as_str(),
+                &self.item.implicit_lines,
+                &extra_cap_lines,
+                self.item.corrupted,
+            )
         };
         self.item.rare_max_prefixes = base_p;
         self.item.rare_max_suffixes = base_s;
@@ -1973,7 +2425,10 @@ impl VirtualBenchState {
         let mut tags = if let Some(pool) = db
             && let Some(b) = pool.find_base(&self.item.base_name)
         {
-            b.tags.iter().cloned().collect::<HashSet<String>>()
+            let fresh_base_tags: HashSet<String> =
+                pool.base_tags_iter(b).map(str::to_string).collect();
+            self.base_tags = fresh_base_tags.clone();
+            fresh_base_tags
         } else {
             self.base_tags.clone()
         };
@@ -2076,6 +2531,19 @@ impl VirtualBenchState {
                 self.item.corrupted = false;
                 self.item.sanctified = false;
                 self.item.mirrored = false;
+                self.item.unidentified = false;
+                self.item.hybrid_ambiguous = false;
+                self.item.hybrid_warning = None;
+                self.item.quality = 0;
+                self.item.catalyst_kind = None;
+                self.catalyst_tag = None;
+                self.catalyst_quality = 0;
+                self.item.sockets = 0;
+                self.item.filled_rune_sockets = 0;
+                self.item.empty_sockets = 0;
+                self.item.runes.clear();
+                self.item.enchant_lines.clear();
+                self.item.anoint = None;
                 self.recompute_item_bookkeeping(Some(db));
                 Ok((
                     format!("Swapped to a fresh Normal {} (iLv {ilvl})", self.item.base_name),
@@ -2090,14 +2558,38 @@ impl VirtualBenchState {
                 if self.item.rarity != ItemRarity::Normal {
                     return Err("Orb of Transmutation only works on Normal items.".to_string());
                 }
+                let mut extra_cap_lines: Vec<String> =
+                    Vec::with_capacity(self.item.runes.len() + self.item.enchant_lines.len());
+                extra_cap_lines.extend(self.item.runes.iter().cloned());
+                extra_cap_lines.extend(self.item.enchant_lines.iter().cloned());
+                let (magic_p, magic_s) = db.max_affix_caps_detailed(
+                    &self.item.base_name,
+                    &self.item.item_type,
+                    "Magic",
+                    &self.item.implicit_lines,
+                    &extra_cap_lines,
+                    self.item.corrupted,
+                );
+                let mut slots = Vec::with_capacity(2);
+                if magic_p > 0 {
+                    slots.push(AffixSlot::Prefix);
+                }
+                if magic_s > 0 {
+                    slots.push(AffixSlot::Suffix);
+                }
+                if slots.is_empty() {
+                    return Err(format!(
+                        "{} cannot hold Magic modifiers (0P/0S Magic cap).",
+                        self.item.base_name
+                    ));
+                }
                 let floor = match action {
                     CraftPlanAction::GreaterTransmute => Some(44),
                     CraftPlanAction::PerfectTransmute => Some(70),
                     _ => None,
                 };
-                let slots = [AffixSlot::Prefix, AffixSlot::Suffix];
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, weights, base_bucket, rng,
+                    db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
                 .ok_or_else(|| "No eligible modifier found in pool.".to_string())?;
                 added.push(rolled.line.clone());
@@ -2120,7 +2612,7 @@ impl VirtualBenchState {
                     slots.push(AffixSlot::Suffix);
                 }
                 if slots.is_empty() {
-                    return Err("Magic item already has both Prefix and Suffix.".to_string());
+                    return Err("Magic item already has all allowed Magic affixes.".to_string());
                 }
                 let floor = match action {
                     CraftPlanAction::GreaterAugment => Some(44),
@@ -2128,7 +2620,7 @@ impl VirtualBenchState {
                     _ => None,
                 };
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, weights, base_bucket, rng,
+                    db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
                 .ok_or_else(|| "No eligible modifier found for Augment.".to_string())?;
                 added.push(rolled.line.clone());
@@ -2155,7 +2647,7 @@ impl VirtualBenchState {
                     slots.push(AffixSlot::Suffix);
                 }
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, weights, base_bucket, rng,
+                    db, &self.item, item_pools, &slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
                 .ok_or_else(|| "No eligible modifier found for Regal.".to_string())?;
                 added.push(rolled.line.clone());
@@ -2182,6 +2674,7 @@ impl VirtualBenchState {
                         &[AffixSlot::Prefix],
                         ilvl,
                         None,
+                        false,
                         weights,
                         base_bucket,
                         rng,
@@ -2199,6 +2692,7 @@ impl VirtualBenchState {
                         &[AffixSlot::Suffix],
                         ilvl,
                         None,
+                        false,
                         weights,
                         base_bucket,
                         rng,
@@ -2228,6 +2722,7 @@ impl VirtualBenchState {
                 if self.item.rarity != ItemRarity::Rare {
                     return Err("Exalted Orb only works on Rare items.".to_string());
                 }
+                let is_homog = matches!(action, CraftPlanAction::LegacyHomogenisingExalt);
                 let (side, floor) = match action {
                     CraftPlanAction::Exalt | CraftPlanAction::LegacyHomogenisingExalt => (None, None),
                     CraftPlanAction::GreaterExalt => (None, Some(35)),
@@ -2263,7 +2758,7 @@ impl VirtualBenchState {
                     return Err("No open affix slot on the targeted side.".to_string());
                 }
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &slots, ilvl, floor, weights, base_bucket, rng,
+                    db, &self.item, item_pools, &slots, ilvl, floor, is_homog, weights, base_bucket, rng,
                 )
                 .ok_or_else(|| "No eligible modifier remaining in pool.".to_string())?;
                 added.push(rolled.line.clone());
@@ -2308,7 +2803,7 @@ impl VirtualBenchState {
                 self.recompute_item_bookkeeping(Some(db));
 
                 let rolled = roll_concrete_virtual_mod(
-                    db, &self.item, item_pools, &add_slots, ilvl, floor, weights, base_bucket, rng,
+                    db, &self.item, item_pools, &add_slots, ilvl, floor, false, weights, base_bucket, rng,
                 )
                 .ok_or_else(|| "No eligible replacement modifier in pool.".to_string())?;
                 added.push(rolled.line.clone());
@@ -2378,9 +2873,9 @@ impl VirtualBenchState {
                 let base = db
                     .find_base(&self.item.base_name)
                     .ok_or_else(|| format!("Unknown base '{}'.", self.item.base_name))?;
-                let outcome = EssenceResolver::resolve(ess, base)
+                let outcome = EssenceResolver::resolve_with_pool(ess, base, db)
                     .ok_or_else(|| format!("{} does not apply to {}.", ess.name, base.name))?;
-                let cm = pick_essence_mod(db, &outcome, rng)?;
+                let cm = pick_essence_mod(db, &outcome, &self.item.explicit_mods, rng)?;
                 if self
                     .item
                     .explicit_mods
@@ -2391,6 +2886,17 @@ impl VirtualBenchState {
                 }
                 self.item.rarity = ItemRarity::Rare;
                 self.recompute_item_bookkeeping(Some(db));
+                let cm_slot = db.mod_slot(cm);
+                if (cm_slot == AffixSlot::Prefix && self.item.open_prefixes == 0)
+                    || (cm_slot == AffixSlot::Suffix && self.item.open_suffixes == 0)
+                {
+                    return Err(format!(
+                        "No open Rare {} slot available on {} for {}.",
+                        cm_slot.short_label(),
+                        base.name,
+                        ess.name
+                    ));
+                }
                 let roll_pct = rng.next_f64();
                 let inst = craft_mod_to_resolved(cm, roll_pct, false, false, db, &self.item, ilvl);
                 added.push(inst.line.clone());
@@ -2404,23 +2910,36 @@ impl VirtualBenchState {
                 ..
             } => {
                 if self.item.rarity != ItemRarity::Rare {
-                    return Err("Perfect Essences only apply to Rare items in PoE 2 1.0.".to_string());
+                    return Err("Perfect/Corrupted Essences only apply to Rare items in PoE 2 1.0.".to_string());
                 }
                 let ess = db
                     .essences
                     .iter()
                     .find(|e| e.id == *essence_id || e.name.eq_ignore_ascii_case(essence_id))
                     .ok_or_else(|| format!("Essence '{essence_id}' not found in database."))?;
-                if ess.tier_enum() != EssenceTier::Perfect {
-                    return Err("Expected a Perfect Essence.".to_string());
+                if !ess.tier_enum().is_rare_only() {
+                    return Err("Expected a Perfect or Corrupted Essence.".to_string());
                 }
                 let base = db
                     .find_base(&self.item.base_name)
                     .ok_or_else(|| format!("Unknown base '{}'.", self.item.base_name))?;
-                let outcome = EssenceResolver::resolve(ess, base)
+                let outcome = EssenceResolver::resolve_with_pool(ess, base, db)
                     .ok_or_else(|| format!("{} does not apply to {}.", ess.name, base.name))?;
-                let cm = pick_essence_mod(db, &outcome, rng)?;
-                let target_slot = cm.slot();
+                let cm = pick_essence_mod(db, &outcome, &self.item.explicit_mods, rng)?;
+                // Check group collision BEFORE removing a random mod (matches PoE 2 in-game rules!).
+                if !cm.group.is_empty()
+                    && self
+                        .item
+                        .explicit_mods
+                        .iter()
+                        .any(|m| m.group.eq_ignore_ascii_case(&cm.group))
+                {
+                    return Err(format!(
+                        "Item already has modifier group '{}' (Perfect Essence cannot create duplicate mod groups).",
+                        cm.group
+                    ));
+                }
+                let target_slot = db.mod_slot(cm);
                 let target_open = if target_slot == AffixSlot::Prefix {
                     self.item.open_prefixes > 0
                 } else {
@@ -2451,19 +2970,6 @@ impl VirtualBenchState {
                 let rm = self.item.explicit_mods.remove(rem_idx);
                 removed.push(rm.line.clone());
                 self.recompute_item_bookkeeping(Some(db));
-
-                if !cm.group.is_empty()
-                    && self
-                        .item
-                        .explicit_mods
-                        .iter()
-                        .any(|m| m.group.eq_ignore_ascii_case(&cm.group))
-                {
-                    return Err(format!(
-                        "Item already has modifier group '{}' (Perfect Essence cannot create duplicate mod groups).",
-                        cm.group
-                    ));
-                }
 
                 let roll_pct = rng.next_f64();
                 let inst = craft_mod_to_resolved(cm, roll_pct, false, false, db, &self.item, ilvl);
@@ -2699,11 +3205,11 @@ impl VirtualBenchState {
             self.item.rarity = ItemRarity::Rare;
             self.recompute_item_bookkeeping(Some(db));
         }
-        let slot = cm.slot();
+        let slot = db.mod_slot(cm);
         if (slot == AffixSlot::Prefix && self.item.open_prefixes == 0)
             || (slot == AffixSlot::Suffix && self.item.open_suffixes == 0)
         {
-            // If Magic item ran out of 1P/1S cap, promote to Rare automatically for What-If convenience.
+            // If Magic item ran out of Magic cap, promote to Rare automatically for What-If convenience.
             if self.item.rarity == ItemRarity::Magic {
                 self.item.rarity = ItemRarity::Rare;
                 self.recompute_item_bookkeeping(Some(db));
@@ -2716,10 +3222,15 @@ impl VirtualBenchState {
             return Err(format!("No open {} slot remaining on item.", slot.short_label()));
         }
 
+        let safe_pct = if roll_pct.is_finite() {
+            roll_pct.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let ilvl = if self.item.ilvl > 0 { self.item.ilvl } else { 82 };
         let inst = craft_mod_to_resolved(
             cm,
-            roll_pct.clamp(0.0, 1.0),
+            safe_pct,
             false,
             cm.pool == ModPoolKind::Veiled,
             db,
@@ -2733,12 +3244,22 @@ impl VirtualBenchState {
 
     /// What-If Editor: removes explicit modifier at `mod_index`.
     pub fn remove_what_if_mod(&mut self, mod_index: usize) -> Result<(), String> {
+        self.remove_what_if_mod_with_db(mod_index, None)
+    }
+
+    /// What-If Editor: removes explicit modifier at `mod_index` with optional `CraftDatabase`
+    /// so base tags and affix caps are recomputed directly from the database.
+    pub fn remove_what_if_mod_with_db(
+        &mut self,
+        mod_index: usize,
+        db: Option<&CraftDatabase>,
+    ) -> Result<(), String> {
         if mod_index >= self.item.explicit_mods.len() {
             return Err(format!("Mod index {mod_index} out of bounds."));
         }
         self.push_undo_snapshot();
         self.item.explicit_mods.remove(mod_index);
-        self.recompute_item_bookkeeping(None);
+        self.recompute_item_bookkeeping(db);
         Ok(())
     }
 
@@ -2752,7 +3273,11 @@ impl VirtualBenchState {
         if mod_index >= self.item.explicit_mods.len() {
             return Err(format!("Mod index {mod_index} out of bounds."));
         }
-        let pct = roll_pct.clamp(0.0, 1.0);
+        let pct = if roll_pct.is_finite() {
+            roll_pct.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let mod_id = self.item.explicit_mods[mod_index]
             .mod_id
             .clone()
@@ -2913,19 +3438,23 @@ impl VirtualBenchState {
                     out.push('\n');
                     continue;
                 }
-                let suffix_tag = if m.is_fractured {
-                    " (fractured)"
-                } else if m.is_desecrated {
-                    " (desecrated)"
-                } else {
-                    ""
+                let suffix_tag = match (m.is_fractured, m.is_desecrated) {
+                    (true, true) => " (desecrated) (fractured)",
+                    (true, false) => " (fractured)",
+                    (false, true) => " (desecrated)",
+                    (false, false) => "",
                 };
                 for subline in m.line.split(" / ") {
-                    let clean = subline
-                        .trim()
-                        .trim_end_matches("(fractured)")
-                        .trim_end_matches("(desecrated)")
-                        .trim();
+                    let mut clean = subline.trim();
+                    loop {
+                        if let Some(s) = clean.strip_suffix("(fractured)") {
+                            clean = s.trim();
+                        } else if let Some(s) = clean.strip_suffix("(desecrated)") {
+                            clean = s.trim();
+                        } else {
+                            break;
+                        }
+                    }
                     if !clean.is_empty() {
                         out.push_str(&format!("{clean}{suffix_tag}\n"));
                     }
@@ -2960,6 +3489,7 @@ fn roll_concrete_virtual_mod(
     allowed_slots: &[AffixSlot],
     ilvl: u8,
     floor: Option<u8>,
+    homogenising: bool,
     weights: &WeightTable,
     base_bucket: &str,
     rng: &mut SplitMix64,
@@ -2974,39 +3504,67 @@ fn roll_concrete_virtual_mod(
     let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
     let elig = db.eligible_mods_for_item(&tag_refs, ilvl, pools, None, !is_jewel);
 
-    let raw_refs: Vec<&CraftMod> = elig
+    let mut raw_refs: Vec<&CraftMod> = elig
         .iter()
         .filter(|em| {
-            allowed_slots.contains(&em.mod_entry.slot())
+            allowed_slots.contains(&db.mod_slot(em.mod_entry))
                 && (em.mod_entry.group.is_empty()
                     || !existing_groups.contains(em.mod_entry.group.as_str()))
-                && is_mod_eligible_ordered(em.mod_entry, &tag_refs)
+                && db.is_mod_eligible(em.mod_entry, &tag_refs)
         })
         .map(|em| em.mod_entry)
         .collect();
+    if homogenising {
+        let homog_tags = collect_item_homogenising_tags(item);
+        if !homog_tags.is_empty() {
+            raw_refs = filter_homogenising_pool_with_pool(&raw_refs, &homog_tags, Some(db));
+        }
+    }
     let retained_ids: HashSet<&str> = filter_mods_with_floor_and_retention(&raw_refs, ilvl, floor)
         .into_iter()
         .map(|m| m.id.as_str())
         .collect();
 
-    let mut weighted: Vec<(&CraftMod, u8, f64)> = Vec::new();
-    let mut total_w = 0.0f64;
+    let mut pref_w: Vec<(&CraftMod, u8, f64)> = Vec::new();
+    let mut suff_w: Vec<(&CraftMod, u8, f64)> = Vec::new();
+    let mut tot_p = 0.0f64;
+    let mut tot_s = 0.0f64;
     for em in &elig {
         if !retained_ids.contains(em.mod_entry.id.as_str()) {
             continue;
         }
         let (w, _) = weights.mod_weight(em, base_bucket, ALPHA_MID);
-        if w > 0.0 {
-            total_w += w;
-            weighted.push((em.mod_entry, em.tier_rank, w));
+        if w <= 0.0 {
+            continue;
+        }
+        match db.mod_slot(em.mod_entry) {
+            AffixSlot::Prefix => {
+                tot_p += w;
+                pref_w.push((em.mod_entry, em.tier_rank, w));
+            }
+            AffixSlot::Suffix => {
+                tot_s += w;
+                suff_w.push((em.mod_entry, em.tier_rank, w));
+            }
+            _ => {}
         }
     }
-    if weighted.is_empty() || total_w <= 0.0 {
-        return None;
-    }
+    // Exact PoE 2 50/50 Prefix/Suffix side selection when both sides are open & non-empty!
+    let (weighted, total_w) = match (tot_p > 0.0, tot_s > 0.0) {
+        (true, true) => {
+            if (rng.next_u64() & 1) == 0 {
+                (pref_w, tot_p)
+            } else {
+                (suff_w, tot_s)
+            }
+        }
+        (true, false) => (pref_w, tot_p),
+        (false, true) => (suff_w, tot_s),
+        (false, false) => return None,
+    };
 
     let mut pick = rng.next_f64() * total_w;
-    let mut chosen = weighted[0];
+    let mut chosen = *weighted.last()?;
     for entry in weighted {
         pick -= entry.2;
         if pick <= 0.0 {
@@ -3084,18 +3642,24 @@ fn unveil_concrete_virtual_mod(
                 break;
             }
             let mut pick = rng.next_f64() * avail_w;
+            let mut picked_entry: Option<(&CraftMod, u8)> = None;
+            let mut last_valid: Option<(&CraftMod, u8)> = None;
             for &(m, tr, w) in &candidates {
                 if !m.group.is_empty() && used_groups.contains(m.group.as_str()) {
                     continue;
                 }
+                last_valid = Some((m, tr));
                 pick -= w;
                 if pick <= 0.0 {
-                    if !m.group.is_empty() {
-                        used_groups.insert(m.group.as_str());
-                    }
-                    out.push((m, tr));
+                    picked_entry = Some((m, tr));
                     break;
                 }
+            }
+            if let Some((m, tr)) = picked_entry.or(last_valid) {
+                if !m.group.is_empty() {
+                    used_groups.insert(m.group.as_str());
+                }
+                out.push((m, tr));
             }
         }
         out
@@ -3134,6 +3698,7 @@ fn unveil_concrete_virtual_mod(
 fn pick_essence_mod<'a>(
     db: &'a CraftDatabase,
     outcome: &ResolvedEssenceOutcome,
+    existing_mods: &[ResolvedCraftMod],
     rng: &mut SplitMix64,
 ) -> Result<&'a CraftMod, String> {
     match outcome {
@@ -3144,9 +3709,20 @@ fn pick_essence_mod<'a>(
             if mids.is_empty() {
                 return Err("Essence yielded no attribute mods.".to_string());
             }
-            let mid = &mids[rng.gen_range_usize(mids.len())];
-            db.find_mod(mid)
-                .ok_or_else(|| format!("Essence mod '{mid}' not found in database."))
+            let candidates: Vec<&CraftMod> = mids
+                .iter()
+                .filter_map(|mid| db.find_mod(mid))
+                .filter(|cm| {
+                    cm.group.is_empty()
+                        || !existing_mods
+                            .iter()
+                            .any(|em| em.group.eq_ignore_ascii_case(&cm.group))
+                })
+                .collect();
+            if candidates.is_empty() {
+                return Err("Item already has all attribute modifier groups from this Essence.".to_string());
+            }
+            Ok(candidates[rng.gen_range_usize(candidates.len())])
         }
         ResolvedEssenceOutcome::MarkOfTheAbyssalLord => {
             Err("Essence of the Abyss applies Mark of the Abyssal Lord rather than a direct stat mod.".to_string())
@@ -3163,12 +3739,13 @@ fn craft_mod_to_resolved(
     item: &CraftItemState,
     ilvl: u8,
 ) -> ResolvedCraftMod {
+    let cm_slot = db.mod_slot(cm);
     let tier_rank = db
         .eligible_mods_for_item(
             &item.effective_tag_refs(),
             ilvl,
             &[cm.pool],
-            Some(cm.slot()),
+            Some(cm_slot),
             true,
         )
         .into_iter()
@@ -3180,7 +3757,7 @@ fn craft_mod_to_resolved(
         index: item.explicit_mods.len(),
         mod_id: Some(cm.id.clone()),
         group: cm.group.clone(),
-        slot: cm.slot(),
+        slot: cm_slot,
         affix_name: if cm.name.is_empty() {
             None
         } else {
@@ -3193,8 +3770,8 @@ fn craft_mod_to_resolved(
         is_unrevealed_desecrated: false,
         is_bloodmarked: cm.pool == ModPoolKind::Bloodmarked,
         grants_skill: cm.grants_skill(),
-        mod_tags: cm.mod_tags.clone(),
-        added_tags: cm.added_tags.clone(),
+        mod_tags: db.mod_tags_iter(cm).map(str::to_string).collect(),
+        added_tags: db.mod_added_tags_iter(cm).map(str::to_string).collect(),
         line: render_mod_stats_at_roll(&cm.stats, roll_pct),
     }
 }
@@ -3202,7 +3779,11 @@ fn craft_mod_to_resolved(
 /// Interpolates all `(min-max)` numeric ranges inside a `CraftMod.stats` template slice
 /// at `roll_pct` (`0.0` = minimum roll, `0.5` = midpoint, `1.0` = maximum roll).
 pub fn render_mod_stats_at_roll(stats: &[String], roll_pct: f64) -> String {
-    let pct = roll_pct.clamp(0.0, 1.0);
+    let pct = if roll_pct.is_finite() {
+        roll_pct.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     let rendered: Vec<String> = stats
         .iter()
         .map(|line| interpolate_stat_line(line, pct))
@@ -3241,8 +3822,10 @@ fn interpolate_stat_line(line: &str, pct: f64) -> String {
 
 fn parse_numeric_range(inner: &str) -> Option<(f64, f64, bool)> {
     let s = inner.trim();
-    // Find separator `-` after index 0 (so negative start numbers like `-50-30` parse cleanly).
-    let dash_pos = s[1..].find('-')? + 1;
+    // Safe UTF-8 / empty-string check: skip first char so negative starts like `-50-30` parse cleanly.
+    let first = s.chars().next()?;
+    let start = first.len_utf8();
+    let dash_pos = s[start..].find('-')? + start;
     let lo_s = s[..dash_pos].trim();
     let hi_s = s[dash_pos + 1..].trim();
     let lo = lo_s.parse::<f64>().ok()?;
@@ -3747,5 +4330,76 @@ mod tests {
             .expect("re-applied restart succeeds");
         assert_eq!(bench.step_log.len(), MAX_STEP_LOG);
         assert_eq!(bench.step_log.last().unwrap().step_num, 150);
+    }
+
+    #[test]
+    fn bug_hunter_2_sim_and_virtual_bench_regressions() {
+        let pool = build_m3_test_pool();
+        let eco = build_m3_test_economy();
+        let weights = WeightTable::builtin_clean_room();
+
+        // 1. [HIGH #5 + LOW #14] parse_numeric_range / render_mod_stats_at_roll must never panic on
+        //    "()", non-ASCII first char, or NaN roll_pct!
+        assert_eq!(render_mod_stats_at_roll(&["Grants () effect".into()], 0.5), "Grants () effect");
+        assert_eq!(
+            render_mod_stats_at_roll(&["(–10-20)% reduced Cost".into()], 0.5),
+            "(–10-20)% reduced Cost"
+        );
+        let nan_rendered = render_mod_stats_at_roll(&["+(10.0-20.0) to Life".into()], f64::NAN);
+        assert!(!nan_rendered.contains("NaN"), "NaN roll_pct must default to 0.5, got {nan_rendered}");
+        assert_eq!(nan_rendered, "+15.0 to Life");
+
+        // 2. [HIGH #8] Withered Wand remove_what_if_mod preserves intrinsic base negative tags!
+        let withered = CraftItemState::parse(
+            "Item Class: Wands\nRarity: Rare\nChaos Stick\nWithered Wand\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Chaotic\" (Tier: 1) }\n+4 to Level of all Chaos Spell Skills\n",
+            Some(&pool),
+        );
+        let mut w_bench = VirtualBenchState::from_item(withered, 7);
+        w_bench.remove_what_if_mod(0).expect("remove chaos spell mod");
+        assert!(
+            w_bench.item.effective_tags.contains("no_fire_spell_mods")
+                && w_bench.item.effective_tags.contains("no_cold_spell_mods")
+                && w_bench.item.effective_tags.contains("no_lightning_spell_mods")
+                && w_bench.item.effective_tags.contains("no_physical_spell_mods"),
+            "Withered Wand base tags must survive remove_what_if_mod: {:?}",
+            w_bench.item.effective_tags
+        );
+
+        // 3. [HIGH #8] RestartFreshBase clears unidentified, hybrid_ambiguous, quality, runes, enchants!
+        let mut messy = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nMessy Band\nRuby Ring\n--------\nQuality (Life Modifiers): +20% (augmented)\nSockets: S\n--------\nItem Level: 82\n--------\nAllocates Inspiring Ally (enchant)\n--------\n+12% to Fire Resistance (rune)\n--------\n+150 to maximum Life\n",
+            Some(&pool),
+        );
+        messy.unidentified = true;
+        messy.hybrid_ambiguous = true;
+        messy.hybrid_warning = Some("ambiguous".into());
+        let mut m_bench = VirtualBenchState::from_item(messy, 9);
+        m_bench
+            .apply_action(&CraftPlanAction::RestartFreshBase, &pool, &weights, Some(&eco))
+            .expect("restart fresh base should succeed even on unidentified item");
+        assert!(!m_bench.item.unidentified);
+        assert!(!m_bench.item.hybrid_ambiguous);
+        assert!(m_bench.item.hybrid_warning.is_none());
+        assert_eq!(m_bench.item.quality, 0);
+        assert!(m_bench.item.catalyst_kind.is_none());
+        assert_eq!(m_bench.catalyst_quality, 0);
+        assert!(m_bench.catalyst_tag.is_none());
+        assert_eq!(m_bench.item.sockets, 0);
+        assert!(m_bench.item.runes.is_empty());
+        assert!(m_bench.item.enchant_lines.is_empty());
+        assert!(m_bench.item.anoint.is_none());
+        assert!(m_bench.item.is_craftable());
+
+        // 4. [HIGH #8] to_pob_clipboard_text preserves BOTH fractured AND desecrated on roundtrip!
+        let frac_desec = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nLocked Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+150 to maximum Life (desecrated) (fractured)\n",
+            Some(&pool),
+        );
+        let fd_bench = VirtualBenchState::from_item(frac_desec, 11);
+        let clip = fd_bench.to_pob_clipboard_text();
+        assert!(clip.contains("(desecrated)") && clip.contains("(fractured)"), "clip={clip}");
+        let reparsed = CraftItemState::parse(&clip, Some(&pool));
+        assert!(reparsed.explicit_mods[0].is_fractured);
+        assert!(reparsed.explicit_mods[0].is_desecrated);
     }
 }

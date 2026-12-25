@@ -18,10 +18,11 @@ use crate::craft::rules::{
     DesecrateUnveilOmens, EssenceOmens, ExaltOmens, RegalOmens, RulesConfig, SideOmen,
     abyssal_echoes_single_target_prob, alchemy_affix_splits, chaos_add_possible_slots,
     chaos_removal_distribution, collect_item_homogenising_tags, evaluate_fracturing_orb,
-    filter_homogenising_pool, filter_mods_with_floor_and_retention, mod_matches_abyssal_lord,
-    orb_level_floor, unveil_3_without_replacement_prob, validate_action,
+    filter_homogenising_pool_with_pool, filter_mods_with_floor_and_retention,
+    mod_matches_abyssal_lord_with_pool, orb_level_floor, unveil_3_without_replacement_prob,
+    validate_action,
 };
-use crate::craft::wallet::{WalletState, canonicalize_currency_name};
+use crate::craft::wallet::{BudgetMode, WalletState, WalletValuationMode};
 use crate::craft::weights::{
     ALPHA_HI, ALPHA_LO, ALPHA_MID, ProbabilityEstimate, WeightProvenance, WeightTable,
     ensure_unweighted_envelope, hit_prob_with_range, normalize_base_bucket, tier_decay_prior,
@@ -259,6 +260,33 @@ pub fn recommend_next_moves(
     guide_targets: &[String],
     rules_cfg: &RulesConfig,
 ) -> AdvisorOutput {
+    recommend_next_moves_with_precomputed(
+        pool,
+        item,
+        weights,
+        wallet,
+        economy,
+        sensitivities,
+        guide_targets,
+        rules_cfg,
+        None,
+    )
+}
+
+/// Internal entry point reusing a precomputed `[Item/Jewel, Veiled]` eligible slice at `item.ilvl`
+/// from `CraftService::analyze_item_with_context` (eliminates duplicate `eligible_mods_for_item`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recommend_next_moves_with_precomputed(
+    pool: &CraftPool,
+    item: &CraftItemState,
+    weights: &WeightTable,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    sensitivities: &[StatSensitivity],
+    guide_targets: &[String],
+    rules_cfg: &RulesConfig,
+    precomputed_eligible: Option<&[EligibleMod<'_>]>,
+) -> AdvisorOutput {
     if !item.is_craftable() {
         return AdvisorOutput {
             next_moves: Vec::new(),
@@ -277,21 +305,24 @@ pub fn recommend_next_moves(
     };
 
     // Precompute eligible base pools ONCE for `< 5 ms` speed!
-    // For Rare non-Jewel items without a revealed Desecrated mod (either no Desecrated mod yet
-    // or an unrevealed Desecrated mod ready to unveil), fetch Item + Veiled in ONE pass so
-    // Abyssal Bone / Well of Souls evaluation never rescans the full mod pool.
     let include_veiled = item.rarity == ItemRarity::Rare
         && !is_jewel
         && (!item.has_desecrated() || item.has_unrevealed_desecrated());
-    let tag_refs = item.effective_tag_refs();
-    let query_pools: &[ModPoolKind] = if is_jewel {
-        &[ModPoolKind::Jewel]
-    } else if include_veiled {
-        &[ModPoolKind::Item, ModPoolKind::Veiled]
+    let owned_eligible;
+    let all_eligible: &[EligibleMod<'_>] = if let Some(pre) = precomputed_eligible {
+        pre
     } else {
-        &[ModPoolKind::Item]
+        let tag_refs = item.effective_tag_refs();
+        let query_pools: &[ModPoolKind] = if is_jewel {
+            &[ModPoolKind::Jewel]
+        } else if include_veiled {
+            &[ModPoolKind::Item, ModPoolKind::Veiled]
+        } else {
+            &[ModPoolKind::Item]
+        };
+        owned_eligible = pool.eligible_mods_for_item(&tag_refs, ilvl, query_pools, None, !is_jewel);
+        &owned_eligible
     };
-    let all_eligible = pool.eligible_mods_for_item(&tag_refs, ilvl, query_pools, None, !is_jewel);
     let existing_groups: HashSet<&str> = item
         .explicit_mods
         .iter()
@@ -301,20 +332,17 @@ pub fn recommend_next_moves(
 
     // Single-pass scoring + threshold derivation + weighting (ZERO duplicate score_mod calls!).
     let (prepared_all, target_threshold) = prepare_mods_with_threshold(
-        &all_eligible,
+        all_eligible,
         &existing_groups,
         &scorer,
         weights,
         base_bucket,
+        include_veiled,
     );
-    let prepared_item_refs: Vec<&PreparedMod<'_>> = if include_veiled {
-        prepared_all
-            .iter()
-            .filter(|pm| pm.em.mod_entry.pool != ModPoolKind::Veiled)
-            .collect()
-    } else {
-        prepared_all.iter().collect()
-    };
+    let prepared_item_refs: Vec<&PreparedMod<'_>> = prepared_all
+        .iter()
+        .filter(|pm| pm.em.mod_entry.pool != ModPoolKind::Veiled)
+        .collect();
     let prepared_bone_refs: Vec<&PreparedMod<'_>> = if include_veiled {
         prepared_all.iter().collect()
     } else {
@@ -363,9 +391,9 @@ pub fn recommend_next_moves(
                     orb_level_floor(orb),
                     false,
                 );
-                if let Some(rec) = score_single_roll_mixed_slots(
+                if let Some(rec) = score_single_roll_mixed_slots_str(
                     short_label,
-                    &[(orb_name.to_string(), 1)],
+                    &[(orb_name, 1)],
                     &filtered,
                     &open_slots,
                     wallet,
@@ -404,9 +432,9 @@ pub fn recommend_next_moves(
                         orb_level_floor(orb),
                         false,
                     );
-                    if let Some(rec) = score_single_roll_mixed_slots(
+                    if let Some(rec) = score_single_roll_mixed_slots_str(
                         short_label,
-                        &[(orb_name.to_string(), 1)],
+                        &[(orb_name, 1)],
                         &filtered,
                         &rare_slots,
                         wallet,
@@ -430,14 +458,11 @@ pub fn recommend_next_moves(
                         };
                         if validate_action(item, &homog_action, *rules_cfg).legal {
                             let homog_filtered =
-                                filter_prepared_homogenising(&filtered, &homog_tags);
+                                filter_prepared_homogenising(pool, &filtered, &homog_tags);
                             if homog_filtered.len() < filtered.len()
-                                && let Some(rec) = score_single_roll_mixed_slots(
+                                && let Some(rec) = score_single_roll_mixed_slots_str(
                                     &format!("{short_label} + Omen of Homogenising Coronation"),
-                                    &[
-                                        (orb_name.to_string(), 1),
-                                        ("Omen of Homogenising Coronation".to_string(), 1),
-                                    ],
+                                    &[(orb_name, 1), ("Omen of Homogenising Coronation", 1)],
                                     &homog_filtered,
                                     &rare_slots,
                                     wallet,
@@ -471,6 +496,7 @@ pub fn recommend_next_moves(
         ItemRarity::Rare => {
             // 1. Exalted / Greater Exalted / Perfect Exalted × {None, Sinistral, Dextral} × {None, Greater Exaltation}
             evaluate_rare_exalts(
+                pool,
                 item,
                 &prepared_item_refs,
                 &existing_groups,
@@ -602,9 +628,9 @@ pub fn recommend_next_moves(
                     orb_level_floor(orb),
                     false,
                 );
-                if let Some(rec) = score_single_roll_mixed_slots(
+                if let Some(rec) = score_single_roll_mixed_slots_str(
                     label,
-                    &[(orb_name.to_string(), 1)],
+                    &[(orb_name, 1)],
                     &filtered,
                     &slots,
                     wallet,
@@ -704,6 +730,29 @@ pub fn greater_exaltation_hit_prob_at_alpha(
     side: Option<SideOmen>,
     base_effective_tags: &HashSet<&str>,
 ) -> f64 {
+    greater_exaltation_hit_prob_at_alpha_inner(
+        None,
+        pool_mods,
+        is_target,
+        mod_weights,
+        open_prefixes,
+        open_suffixes,
+        side,
+        base_effective_tags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn greater_exaltation_hit_prob_at_alpha_inner(
+    pool: Option<&CraftPool>,
+    pool_mods: &[EligibleMod<'_>],
+    is_target: &[bool],
+    mod_weights: &[f64],
+    open_prefixes: u8,
+    open_suffixes: u8,
+    side: Option<SideOmen>,
+    base_effective_tags: &HashSet<&str>,
+) -> f64 {
     let n = pool_mods.len().min(is_target.len()).min(mod_weights.len());
     if n == 0 {
         return 0.0;
@@ -727,7 +776,11 @@ pub fn greater_exaltation_hit_prob_at_alpha(
             continue;
         }
         let m = pool_mods[i].mod_entry;
-        if !m.added_tags.is_empty() {
+        let has_added = match pool {
+            Some(p) => p.mod_has_added_tags(m),
+            None => !m.added_tags.is_empty(),
+        };
+        if has_added {
             any_added_tags = true;
         }
         match m.slot() {
@@ -761,10 +814,10 @@ pub fn greater_exaltation_hit_prob_at_alpha(
         return p1_hit;
     }
 
-    // Aggregate per `(group, slot)` total & target weights, and per miss bucket `(group, slot, added_tags)`
+    // Aggregate per `(group, slot)` total & target weights, and per miss bucket `(group, slot, sample_idx)`
     // its exact Roll-1 draw probability `p_bucket`.
     let mut group_slot_totals: HashMap<(&str, AffixSlot), (f64, f64)> = HashMap::with_capacity(48);
-    let mut miss_buckets: HashMap<(&str, AffixSlot, &[String]), f64> = HashMap::with_capacity(48);
+    let mut miss_buckets: HashMap<(&str, AffixSlot, Option<usize>), f64> = HashMap::with_capacity(48);
 
     for i in 0..n {
         let w = mod_weights[i];
@@ -784,18 +837,19 @@ pub fn greater_exaltation_hit_prob_at_alpha(
         if is_target[i] {
             entry.1 += w;
         } else {
-            let tags_slice: &[String] = if any_added_tags {
-                m.added_tags.as_slice()
-            } else {
-                &[]
-            };
-            *miss_buckets.entry((g, slot, tags_slice)).or_insert(0.0) += side_prob * (w / side_tot);
+            let has_added = any_added_tags
+                && match pool {
+                    Some(p) => p.mod_has_added_tags(m),
+                    None => !m.added_tags.is_empty(),
+                };
+            let tag_key = if has_added { Some(i) } else { None };
+            *miss_buckets.entry((g, slot, tag_key)).or_insert(0.0) += side_prob * (w / side_tot);
         }
     }
 
     let mut p2_given_miss_weighted = 0.0f64;
 
-    for ((g, slot, added_tags), p_bucket) in miss_buckets {
+    for ((g, slot, tag_sample_idx), p_bucket) in miss_buckets {
         if !p_bucket.is_finite() || p_bucket <= 0.0 {
             continue;
         }
@@ -815,7 +869,63 @@ pub fn greater_exaltation_hit_prob_at_alpha(
             continue;
         }
 
-        let (rem_p_tot, rem_p_tgt, rem_s_tot, rem_s_tgt) = if added_tags.is_empty() {
+        let (rem_p_tot, rem_p_tgt, rem_s_tot, rem_s_tgt) = if let Some(s_idx) = tag_sample_idx {
+            let mut updated_tags: HashSet<&str> = base_effective_tags.clone();
+            let sm = pool_mods[s_idx].mod_entry;
+            match pool {
+                Some(p) => {
+                    for t in p.mod_added_tags_iter(sm) {
+                        updated_tags.insert(t);
+                    }
+                }
+                None => {
+                    for t in &sm.added_tags {
+                        updated_tags.insert(t.as_str());
+                    }
+                }
+            }
+            let mut rp_tot = 0.0f64;
+            let mut rp_tgt = 0.0f64;
+            let mut rs_tot = 0.0f64;
+            let mut rs_tgt = 0.0f64;
+            for i in 0..n {
+                let w = mod_weights[i];
+                if !w.is_finite() || w <= 0.0 {
+                    continue;
+                }
+                let m = pool_mods[i].mod_entry;
+                if !g.is_empty() && m.group == g {
+                    continue;
+                }
+                let ms = m.slot();
+                if (ms == AffixSlot::Prefix && !allow2_p) || (ms == AffixSlot::Suffix && !allow2_s) {
+                    continue;
+                }
+                let elig = match pool {
+                    Some(p) => p.is_mod_eligible(m, &updated_tags),
+                    None => is_mod_eligible_ordered(m, &updated_tags),
+                };
+                if !elig {
+                    continue;
+                }
+                match ms {
+                    AffixSlot::Prefix => {
+                        rp_tot += w;
+                        if is_target[i] {
+                            rp_tgt += w;
+                        }
+                    }
+                    AffixSlot::Suffix => {
+                        rs_tot += w;
+                        if is_target[i] {
+                            rs_tgt += w;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (rp_tot, rp_tgt, rs_tot, rs_tgt)
+        } else {
             let (gp_w, gp_tw) = if !g.is_empty() {
                 group_slot_totals
                     .get(&(g, AffixSlot::Prefix))
@@ -838,48 +948,6 @@ pub fn greater_exaltation_hit_prob_at_alpha(
                 if allow2_s { (tot_s - gs_w).max(0.0) } else { 0.0 },
                 if allow2_s { (tgt_s - gs_tw).max(0.0) } else { 0.0 },
             )
-        } else {
-            let mut updated_tags: HashSet<&str> = base_effective_tags.clone();
-            for t in added_tags {
-                updated_tags.insert(t.as_str());
-            }
-            let mut rp_tot = 0.0f64;
-            let mut rp_tgt = 0.0f64;
-            let mut rs_tot = 0.0f64;
-            let mut rs_tgt = 0.0f64;
-            for i in 0..n {
-                let w = mod_weights[i];
-                if !w.is_finite() || w <= 0.0 {
-                    continue;
-                }
-                let m = pool_mods[i].mod_entry;
-                if !g.is_empty() && m.group == g {
-                    continue;
-                }
-                let ms = m.slot();
-                if (ms == AffixSlot::Prefix && !allow2_p) || (ms == AffixSlot::Suffix && !allow2_s) {
-                    continue;
-                }
-                if !is_mod_eligible_ordered(m, &updated_tags) {
-                    continue;
-                }
-                match ms {
-                    AffixSlot::Prefix => {
-                        rp_tot += w;
-                        if is_target[i] {
-                            rp_tgt += w;
-                        }
-                    }
-                    AffixSlot::Suffix => {
-                        rs_tot += w;
-                        if is_target[i] {
-                            rs_tgt += w;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (rp_tot, rp_tgt, rs_tot, rs_tgt)
         };
 
         let p2_hit = match (rem_p_tot > 0.0, rem_s_tot > 0.0) {
@@ -1309,6 +1377,7 @@ fn prepare_mods_with_threshold<'a>(
     scorer: &BuildModScorer,
     weights: &WeightTable,
     base_bucket: &str,
+    include_veiled: bool,
 ) -> (Vec<PreparedMod<'a>>, f64) {
     // Cache score per distinct `(group, slot)` — all tiers of a single-stat group share the same
     // stat identity (ignoring rolled magnitudes), giving high cache hit rate across tiers!
@@ -1320,6 +1389,9 @@ fn prepare_mods_with_threshold<'a>(
 
     for em in eligible {
         let m = em.mod_entry;
+        if !include_veiled && m.pool == ModPoolKind::Veiled {
+            continue;
+        }
         let slot = m.slot();
         let gkey = (m.group.as_str(), slot);
         let e_all = gmax_all.entry(gkey).or_insert(0);
@@ -1398,6 +1470,7 @@ fn prepare_mods<'a>(
     weights: &WeightTable,
     base_bucket: &str,
 ) -> Vec<PreparedMod<'a>> {
+    let mut score_cache: HashMap<(&str, AffixSlot), f64> = HashMap::with_capacity(64);
     let mut gmax: HashMap<(&str, AffixSlot), u8> = HashMap::with_capacity(64);
     for em in eligible {
         let e = gmax
@@ -1409,7 +1482,15 @@ fn prepare_mods<'a>(
     }
     let mut out = Vec::with_capacity(eligible.len());
     for em in eligible {
-        let score = scorer.score_mod(em.mod_entry);
+        let m = em.mod_entry;
+        let slot = m.slot();
+        let score = if !m.group.is_empty() && m.stats.len() <= 1 {
+            *score_cache
+                .entry((m.group.as_str(), slot))
+                .or_insert_with(|| scorer.score_mod(m))
+        } else {
+            scorer.score_mod(m)
+        };
         let value = score * tier_quality_factor(em.tier_rank, em.total_tiers_for_base);
         let is_target =
             score >= target_threshold && (em.tier_rank <= 3 || em.total_tiers_for_base <= 3);
@@ -1429,9 +1510,9 @@ fn prepare_mods<'a>(
             )
         };
         let ml = gmax
-            .get(&(em.mod_entry.group.as_str(), em.mod_entry.slot()))
+            .get(&(m.group.as_str(), slot))
             .copied()
-            .unwrap_or(em.mod_entry.level);
+            .unwrap_or(m.level);
         out.push(PreparedMod {
             em: em.clone(),
             score,
@@ -1446,6 +1527,77 @@ fn prepare_mods<'a>(
         });
     }
     out
+}
+
+/// Zero-alloc filter applying open slots, excluded groups slice, and PoE 2's Max-Tier Retention.
+fn filter_prepared_refs_excluding_slice_into<'a, 'b>(
+    prepared: &[&'b PreparedMod<'a>],
+    excluded_groups: &[&str],
+    allowed_slots: &[AffixSlot],
+    floor: Option<u8>,
+    use_all_pool_max: bool,
+    out: &mut Vec<&'b PreparedMod<'a>>,
+) {
+    out.clear();
+    let allow_p = allowed_slots.contains(&AffixSlot::Prefix);
+    let allow_s = allowed_slots.contains(&AffixSlot::Suffix);
+
+    for &pm in prepared {
+        let m = pm.em.mod_entry;
+        let slot = m.slot();
+        if !((slot == AffixSlot::Prefix && allow_p) || (slot == AffixSlot::Suffix && allow_s)) {
+            continue;
+        }
+        if !m.group.is_empty() && excluded_groups.contains(&m.group.as_str()) {
+            continue;
+        }
+        if let Some(min_lvl) = floor {
+            let gmax = if use_all_pool_max {
+                pm.group_max_level_all
+            } else {
+                pm.group_max_level_item
+            };
+            if m.level < min_lvl && !(gmax < min_lvl && m.level == gmax) {
+                continue;
+            }
+        }
+        out.push(pm);
+    }
+}
+
+fn filter_prepared_slice_excluding_into<'a, 'b>(
+    prepared: &'b [PreparedMod<'a>],
+    excluded_groups: &[&str],
+    allowed_slots: &[AffixSlot],
+    floor: Option<u8>,
+    use_all_pool_max: bool,
+    out: &mut Vec<&'b PreparedMod<'a>>,
+) {
+    out.clear();
+    let allow_p = allowed_slots.contains(&AffixSlot::Prefix);
+    let allow_s = allowed_slots.contains(&AffixSlot::Suffix);
+
+    for pm in prepared {
+        let m = pm.em.mod_entry;
+        let slot = m.slot();
+        if !((slot == AffixSlot::Prefix && allow_p) || (slot == AffixSlot::Suffix && allow_s)) {
+            continue;
+        }
+        if !m.group.is_empty() && excluded_groups.contains(&m.group.as_str()) {
+            continue;
+        }
+        if let Some(min_lvl) = floor {
+            let gmax = if use_all_pool_max {
+                pm.group_max_level_all
+            } else {
+                pm.group_max_level_item
+            };
+            if m.level < min_lvl && !(gmax < min_lvl && m.level == gmax) {
+                continue;
+            }
+        }
+        out.push(pm);
+    }
 }
 
 /// Zero-HashMap, zero-sort filter applying open slots, excluded groups, and PoE 2's
@@ -1485,20 +1637,12 @@ fn filter_prepared_refs_for_roll<'a, 'b>(
     out
 }
 
-fn filter_prepared_for_roll<'a, 'b>(
-    prepared: &'b [PreparedMod<'a>],
-    excluded_groups: &HashSet<&str>,
-    allowed_slots: &[AffixSlot],
-    floor: Option<u8>,
-) -> Vec<&'b PreparedMod<'a>> {
-    let refs: Vec<&'b PreparedMod<'a>> = prepared.iter().collect();
-    filter_prepared_refs_for_roll(&refs, excluded_groups, allowed_slots, floor, false)
-}
-
-fn single_roll_stats_prepared(filtered: &[&PreparedMod<'_>]) -> (ProbabilityEstimate, f64, f64) {
-    if filtered.is_empty() {
-        return (ProbabilityEstimate::deterministic(0.0), 0.0, 0.0);
-    }
+/// Single-roll statistics for a single side filter (zero allocations).
+fn single_roll_stats_prepared_side(
+    filtered: &[&PreparedMod<'_>],
+    slot_filter: Option<AffixSlot>,
+) -> (ProbabilityEstimate, f64, f64, usize) {
+    let mut count = 0usize;
     let mut tw_mid = 0.0f64;
     let mut tot_mid = 0.0f64;
     let mut val_w = 0.0f64;
@@ -1508,6 +1652,12 @@ fn single_roll_stats_prepared(filtered: &[&PreparedMod<'_>]) -> (ProbabilityEsti
     let mut tgt_count = 0usize;
 
     for pm in filtered {
+        if let Some(sf) = slot_filter
+            && pm.em.mod_entry.slot() != sf
+        {
+            continue;
+        }
+        count += 1;
         tot_mid += pm.w_mid;
         val_w += pm.w_mid * pm.value;
         if pm.prov == WeightProvenance::UnweightedRange {
@@ -1523,13 +1673,13 @@ fn single_roll_stats_prepared(filtered: &[&PreparedMod<'_>]) -> (ProbabilityEsti
         }
     }
 
-    if tot_mid <= 0.0 || tgt_count == 0 {
-        return (ProbabilityEstimate::deterministic(0.0), 0.0, 0.0);
+    if count == 0 || tot_mid <= 0.0 || tgt_count == 0 {
+        return (ProbabilityEstimate::deterministic(0.0), 0.0, 0.0, count);
     }
     let exp_val = val_w / tot_mid;
     let avg_hit = if tw_mid > 0.0 { hit_val_w / tw_mid } else { 0.5 };
-    if tgt_count == filtered.len() {
-        return (ProbabilityEstimate::deterministic(1.0), exp_val, avg_hit);
+    if tgt_count == count {
+        return (ProbabilityEstimate::deterministic(1.0), exp_val, avg_hit, count);
     }
 
     let p_mid = clamp_prob(tw_mid / tot_mid);
@@ -1550,7 +1700,16 @@ fn single_roll_stats_prepared(filtered: &[&PreparedMod<'_>]) -> (ProbabilityEsti
         let mut tot_lo = 0.0f64;
         let mut tw_hi = 0.0f64;
         let mut tot_hi = 0.0f64;
+        let mut all_single_tier = true;
         for pm in filtered {
+            if let Some(sf) = slot_filter
+                && pm.em.mod_entry.slot() != sf
+            {
+                continue;
+            }
+            if pm.em.total_tiers_for_base > 1 {
+                all_single_tier = false;
+            }
             tot_lo += pm.w_lo_sweep;
             tot_hi += pm.w_hi_sweep;
             if pm.is_target {
@@ -1560,7 +1719,6 @@ fn single_roll_stats_prepared(filtered: &[&PreparedMod<'_>]) -> (ProbabilityEsti
         }
         let p_lo = if tot_lo > 0.0 { clamp_prob(tw_lo / tot_lo) } else { 0.0 };
         let p_hi = if tot_hi > 0.0 { clamp_prob(tw_hi / tot_hi) } else { 0.0 };
-        let all_single_tier = filtered.iter().all(|pm| pm.em.total_tiers_for_base <= 1);
         ensure_unweighted_envelope(
             ProbabilityEstimate {
                 mid: p_mid,
@@ -1572,30 +1730,22 @@ fn single_roll_stats_prepared(filtered: &[&PreparedMod<'_>]) -> (ProbabilityEsti
         )
     };
 
-    (prob, exp_val, avg_hit)
+    (prob, exp_val, avg_hit, count)
 }
 
-/// Single-roll statistics honoring PoE 2's 50/50 Prefix/Suffix side selection whenever BOTH
-/// sides are open (`allowed_slots` contains both `Prefix` and `Suffix`) and non-empty.
+/// Zero-alloc single-roll statistics honoring PoE 2's 50/50 Prefix/Suffix side selection
+/// whenever BOTH sides are open (`allowed_slots` contains both `Prefix` and `Suffix`).
 fn single_roll_stats_mixed_slots(
     filtered: &[&PreparedMod<'_>],
     allowed_slots: &[AffixSlot],
 ) -> (ProbabilityEstimate, f64, f64) {
     if allowed_slots.contains(&AffixSlot::Prefix) && allowed_slots.contains(&AffixSlot::Suffix) {
-        let filt_p: Vec<&PreparedMod<'_>> = filtered
-            .iter()
-            .copied()
-            .filter(|pm| pm.em.mod_entry.slot() == AffixSlot::Prefix)
-            .collect();
-        let filt_s: Vec<&PreparedMod<'_>> = filtered
-            .iter()
-            .copied()
-            .filter(|pm| pm.em.mod_entry.slot() == AffixSlot::Suffix)
-            .collect();
-        return match (filt_p.is_empty(), filt_s.is_empty()) {
-            (false, false) => {
-                let (pp, ev_p, avg_p) = single_roll_stats_prepared(&filt_p);
-                let (ps, ev_s, avg_s) = single_roll_stats_prepared(&filt_s);
+        let (pp, ev_p, avg_p, cnt_p) =
+            single_roll_stats_prepared_side(filtered, Some(AffixSlot::Prefix));
+        let (ps, ev_s, avg_s, cnt_s) =
+            single_roll_stats_prepared_side(filtered, Some(AffixSlot::Suffix));
+        return match (cnt_p > 0, cnt_s > 0) {
+            (true, true) => {
                 let mid = clamp_prob(0.5 * pp.mid + 0.5 * ps.mid);
                 let low = clamp_prob(0.5 * pp.low + 0.5 * ps.low).min(mid);
                 let high = clamp_prob(0.5 * pp.high + 0.5 * ps.high).max(mid);
@@ -1617,16 +1767,18 @@ fn single_roll_stats_mixed_slots(
                     avg_hit,
                 )
             }
-            (false, true) => single_roll_stats_prepared(&filt_p),
-            (true, false) => single_roll_stats_prepared(&filt_s),
-            (true, true) => (ProbabilityEstimate::deterministic(0.0), 0.0, 0.0),
+            (true, false) => (pp, ev_p, avg_p),
+            (false, true) => (ps, ev_s, avg_s),
+            (false, false) => (ProbabilityEstimate::deterministic(0.0), 0.0, 0.0),
         };
     }
-    single_roll_stats_prepared(filtered)
+    let (prob, ev, avg_hit, _) = single_roll_stats_prepared_side(filtered, None);
+    (prob, ev, avg_hit)
 }
 
-/// Filters `PreparedMod` refs through legacy `filter_homogenising_pool`.
+/// Filters `PreparedMod` refs through legacy `filter_homogenising_pool_with_pool`.
 fn filter_prepared_homogenising<'a, 'b>(
+    pool: &CraftPool,
     filtered: &[&'b PreparedMod<'a>],
     existing_mod_tags: &HashSet<&str>,
 ) -> Vec<&'b PreparedMod<'a>> {
@@ -1634,7 +1786,7 @@ fn filter_prepared_homogenising<'a, 'b>(
         return filtered.to_vec();
     }
     let raw_cands: Vec<&'a CraftMod> = filtered.iter().map(|pm| pm.em.mod_entry).collect();
-    let kept = filter_homogenising_pool(&raw_cands, existing_mod_tags);
+    let kept = filter_homogenising_pool_with_pool(&raw_cands, existing_mod_tags, Some(pool));
     if kept.len() == raw_cands.len() {
         return filtered.to_vec();
     }
@@ -1647,6 +1799,7 @@ fn filter_prepared_homogenising<'a, 'b>(
 }
 
 fn greater_exalt_prob_prepared(
+    pool: &CraftPool,
     filtered: &[&PreparedMod<'_>],
     open_prefixes: u8,
     open_suffixes: u8,
@@ -1674,7 +1827,7 @@ fn greater_exalt_prob_prepared(
         if pm.is_target {
             tgt_cnt += 1;
         }
-        if !pm.em.mod_entry.added_tags.is_empty() {
+        if pool.mod_has_added_tags(pm.em.mod_entry) {
             any_added_tags = true;
         }
     }
@@ -1765,7 +1918,8 @@ fn greater_exalt_prob_prepared(
         is_target.push(pm.is_target);
         w_mid.push(pm.w_mid);
     }
-    let p_mid = greater_exaltation_hit_prob_at_alpha(
+    let p_mid = greater_exaltation_hit_prob_at_alpha_inner(
+        Some(pool),
         &pool_mods,
         &is_target,
         &w_mid,
@@ -1785,7 +1939,8 @@ fn greater_exalt_prob_prepared(
             .zip(is_target.iter())
             .map(|(&w, &t)| if t { w * 1.15 } else { w * 0.85 })
             .collect();
-        let p_low = greater_exaltation_hit_prob_at_alpha(
+        let p_low = greater_exaltation_hit_prob_at_alpha_inner(
+            Some(pool),
             &pool_mods,
             &is_target,
             &w_lo,
@@ -1794,7 +1949,8 @@ fn greater_exalt_prob_prepared(
             side,
             base_tags,
         );
-        let p_high = greater_exaltation_hit_prob_at_alpha(
+        let p_high = greater_exaltation_hit_prob_at_alpha_inner(
+            Some(pool),
             &pool_mods,
             &is_target,
             &w_hi,
@@ -1812,7 +1968,8 @@ fn greater_exalt_prob_prepared(
     } else {
         let w_lo: Vec<f64> = filtered.iter().map(|pm| pm.w_lo_sweep).collect();
         let w_hi: Vec<f64> = filtered.iter().map(|pm| pm.w_hi_sweep).collect();
-        let p_lo = greater_exaltation_hit_prob_at_alpha(
+        let p_lo = greater_exaltation_hit_prob_at_alpha_inner(
+            Some(pool),
             &pool_mods,
             &is_target,
             &w_lo,
@@ -1821,7 +1978,8 @@ fn greater_exalt_prob_prepared(
             side,
             base_tags,
         );
-        let p_hi = greater_exaltation_hit_prob_at_alpha(
+        let p_hi = greater_exaltation_hit_prob_at_alpha_inner(
+            Some(pool),
             &pool_mods,
             &is_target,
             &w_hi,
@@ -1843,7 +2001,119 @@ fn greater_exalt_prob_prepared(
     }
 }
 
-fn bone_unveil_prob_and_hit_val_prepared(filtered: &[&PreparedMod<'_>]) -> (ProbabilityEstimate, f64) {
+/// Reusable scratch buffers for Abyssal Bone unveil Plackett-Luce evaluation (eliminates ~550 KB
+/// of per-call HashMap/Vec churn across nested Bone × Necromancy × Lord × rem_idx loops!).
+struct BoneScratch<'a> {
+    by_group: HashMap<&'a str, ([f64; 5], [f64; 5])>,
+    gw: Vec<f64>,
+    gq: Vec<f64>,
+    active: Vec<(f64, f64)>,
+    target_indices: Vec<usize>,
+}
+
+impl<'a> BoneScratch<'a> {
+    fn new() -> Self {
+        Self {
+            by_group: HashMap::with_capacity(32),
+            gw: Vec::with_capacity(32),
+            gq: Vec::with_capacity(32),
+            active: Vec::with_capacity(32),
+            target_indices: Vec::with_capacity(16),
+        }
+    }
+}
+
+fn unveil_3_hit_prob_scratch(
+    group_weights: &[f64],
+    group_target_tier_probs: &[f64],
+    active: &mut Vec<(f64, f64)>,
+    target_indices: &mut Vec<usize>,
+) -> f64 {
+    let n = group_weights.len().min(group_target_tier_probs.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let all_binary = group_target_tier_probs[..n]
+        .iter()
+        .all(|&q| !q.is_finite() || q <= 1e-12 || q >= 1.0 - 1e-12);
+    if all_binary {
+        target_indices.clear();
+        for (i, &q) in group_target_tier_probs.iter().enumerate().take(n) {
+            if q.is_finite() && q >= 1.0 - 1e-12 {
+                target_indices.push(i);
+            }
+        }
+        return unveil_3_without_replacement_prob(&group_weights[..n], target_indices);
+    }
+
+    active.clear();
+    for i in 0..n {
+        let w = group_weights[i];
+        if w.is_finite() && w > 0.0 {
+            let q = clamp_prob(group_target_tier_probs[i]);
+            active.push((w, (1.0 - q).clamp(0.0, 1.0)));
+        }
+    }
+    let m = active.len();
+    if m == 0 {
+        return 0.0;
+    }
+    let total_w: f64 = active.iter().map(|(w, _)| *w).sum();
+    if !total_w.is_finite() || total_w <= 0.0 {
+        return 0.0;
+    }
+    let draws = 3usize.min(m);
+
+    let miss_prob = match draws {
+        0 => 1.0,
+        1 => active.iter().map(|(w, r)| (w / total_w) * r).sum(),
+        2 => {
+            let mut acc = 0.0;
+            let wr_sum: f64 = active.iter().map(|(w, r)| w * r).sum();
+            for &(wi, ri) in active.iter() {
+                let rem1 = total_w - wi;
+                if rem1 <= 0.0 || ri <= 0.0 {
+                    continue;
+                }
+                acc += (wi / total_w) * ri * ((wr_sum - wi * ri) / rem1);
+            }
+            acc
+        }
+        _ => {
+            let mut acc = 0.0;
+            let wr_sum: f64 = active.iter().map(|(w, r)| w * r).sum();
+            for (i, &(wi, ri)) in active.iter().enumerate() {
+                if ri <= 0.0 {
+                    continue;
+                }
+                let p1 = (wi / total_w) * ri;
+                let rem1 = total_w - wi;
+                if rem1 <= 0.0 {
+                    continue;
+                }
+                for (j, &(wj, rj)) in active.iter().enumerate() {
+                    if j == i || rj <= 0.0 {
+                        continue;
+                    }
+                    let rem2 = rem1 - wj;
+                    if rem2 <= 0.0 {
+                        continue;
+                    }
+                    let sum3 = (wr_sum - wi * ri - wj * rj).max(0.0);
+                    acc += p1 * (wj / rem1) * rj * (sum3 / rem2);
+                }
+            }
+            acc
+        }
+    };
+
+    clamp_prob(1.0 - miss_prob)
+}
+
+fn bone_unveil_prob_and_hit_val_prepared_scratch<'a>(
+    filtered: &[&PreparedMod<'a>],
+    scratch: &mut BoneScratch<'a>,
+) -> (ProbabilityEstimate, f64) {
     let n = filtered.len();
     if n == 0 {
         return (ProbabilityEstimate::deterministic(0.0), 0.0);
@@ -1887,8 +2157,7 @@ fn bone_unveil_prob_and_hit_val_prepared(filtered: &[&PreparedMod<'_>]) -> (Prob
     // mod is in the filtered unveil pool!
     let calibrated = !has_uncalibrated_special && tot > 0.0 && !any_tgt_uncal && (uncal / tot) < 0.25;
 
-    // Single HashMap pass aggregates `[mid, lo, hi, env_lo_half, env_hi_dbl]` at once!
-    let mut by_group: HashMap<&str, ([f64; 5], [f64; 5])> = HashMap::with_capacity(48);
+    scratch.by_group.clear();
     for pm in filtered {
         let key = if pm.em.mod_entry.group.is_empty() {
             pm.em.mod_entry.id.as_str()
@@ -1912,7 +2181,7 @@ fn bone_unveil_prob_and_hit_val_prepared(filtered: &[&PreparedMod<'_>]) -> (Prob
                 if pm.is_target { pm.w_mid * 2.0 } else { pm.w_mid },
             ]
         };
-        let entry = by_group.entry(key).or_insert(([0.0; 5], [0.0; 5]));
+        let entry = scratch.by_group.entry(key).or_insert(([0.0; 5], [0.0; 5]));
         for k in 0..5 {
             entry.0[k] += ws[k];
             if pm.is_target {
@@ -1921,21 +2190,23 @@ fn bone_unveil_prob_and_hit_val_prepared(filtered: &[&PreparedMod<'_>]) -> (Prob
         }
     }
 
-    let g_count = by_group.len();
-    let mut gw = Vec::with_capacity(g_count);
-    let mut gq = Vec::with_capacity(g_count);
     let mut ps = [0.0f64; 5];
     let eval_count = if calibrated { 3 } else { 5 };
     for k in 0..eval_count {
-        gw.clear();
-        gq.clear();
-        for (w, tw) in by_group.values() {
+        scratch.gw.clear();
+        scratch.gq.clear();
+        for (w, tw) in scratch.by_group.values() {
             if w[k] > 0.0 {
-                gw.push(w[k]);
-                gq.push(clamp_prob(tw[k] / w[k]));
+                scratch.gw.push(w[k]);
+                scratch.gq.push(clamp_prob(tw[k] / w[k]));
             }
         }
-        ps[k] = unveil_3_hit_prob(&gw, &gq);
+        ps[k] = unveil_3_hit_prob_scratch(
+            &scratch.gw,
+            &scratch.gq,
+            &mut scratch.active,
+            &mut scratch.target_indices,
+        );
     }
 
     let prob = if calibrated {
@@ -1998,9 +2269,9 @@ fn format_targets_note_prepared(filtered: &[&PreparedMod<'_>]) -> String {
         }
     }
     if names.is_empty() {
-        "Targets top build rolls".to_string()
+        "Targets: top build rolls".to_string()
     } else {
-        format!("Targets {}", names.join(", "))
+        format!("Targets: {}", names.join(", "))
     }
 }
 
@@ -2010,6 +2281,7 @@ fn format_targets_note_prepared(filtered: &[&PreparedMod<'_>]) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_rare_exalts(
+    pool: &CraftPool,
     item: &CraftItemState,
     prepared_item: &[&PreparedMod<'_>],
     existing_groups: &HashSet<&str>,
@@ -2081,7 +2353,7 @@ fn evaluate_rare_exalts(
 
             for &legacy_homog in homog_modes {
                 let filtered = if legacy_homog {
-                    let hf = filter_prepared_homogenising(&base_filtered, &homog_tags);
+                    let hf = filter_prepared_homogenising(pool, &base_filtered, &homog_tags);
                     if hf.len() == base_filtered.len() {
                         continue;
                     }
@@ -2095,7 +2367,7 @@ fn evaluate_rare_exalts(
                 if single_prob.mid <= 0.0 {
                     continue;
                 }
-                let gain_note = format_targets_note_prepared(&filtered);
+                let mut cached_gain_note: Option<String> = None;
 
                 // Evaluate without Greater Exaltation, and WITH Greater Exaltation ONLY when >= 2 open slots!
                 let ge_modes: &[bool] = if open_on_target >= 2 {
@@ -2118,28 +2390,51 @@ fn evaluate_rare_exalts(
                         continue;
                     }
 
-                    let mut mats = vec![(orb_mat.to_string(), 1u32)];
-                    let mut label_parts = vec![orb_label];
+                    let has_omen = side.is_some() || greater_ex || legacy_homog;
+                    let mut mats: [(&str, u32); 4] = [("", 0); 4];
+                    let mut mats_len = 0usize;
+                    mats[mats_len] = (orb_mat, 1);
+                    mats_len += 1;
+
+                    let mut label_parts: [&str; 4] = [""; 4];
+                    let mut lp_len = 0usize;
+                    label_parts[lp_len] = if has_omen && orb == CurrencyOrb::Exalted {
+                        "Exalt"
+                    } else {
+                        orb_label
+                    };
+                    lp_len += 1;
+
                     if let Some(s) = side {
-                        let omen_name = match s {
-                            SideOmen::Sinistral => "Omen of Sinistral Exaltation",
-                            SideOmen::Dextral => "Omen of Dextral Exaltation",
+                        let (omen_mat, omen_short) = match s {
+                            SideOmen::Sinistral => {
+                                ("Omen of Sinistral Exaltation", "Sinistral Exaltation")
+                            }
+                            SideOmen::Dextral => {
+                                ("Omen of Dextral Exaltation", "Dextral Exaltation")
+                            }
                         };
-                        mats.push((omen_name.to_string(), 1));
-                        label_parts.push(omen_name);
+                        mats[mats_len] = (omen_mat, 1);
+                        mats_len += 1;
+                        label_parts[lp_len] = omen_short;
+                        lp_len += 1;
                     }
                     if greater_ex {
-                        mats.push(("Omen of Greater Exaltation".to_string(), 1));
-                        label_parts.push("Omen of Greater Exaltation");
+                        mats[mats_len] = ("Omen of Greater Exaltation", 1);
+                        mats_len += 1;
+                        label_parts[lp_len] = "Greater Exaltation";
+                        lp_len += 1;
                     }
                     if legacy_homog {
-                        mats.push(("Omen of Homogenising Exaltation".to_string(), 1));
-                        label_parts.push("Omen of Homogenising Exaltation");
+                        mats[mats_len] = ("Omen of Homogenising Exaltation", 1);
+                        mats_len += 1;
+                        label_parts[lp_len] = "Homogenising Exaltation";
+                        lp_len += 1;
                     }
-                    let action_label = label_parts.join(" + ");
 
                     let (prob_est, exp_value) = if greater_ex {
                         let est = greater_exalt_prob_prepared(
+                            pool,
                             &filtered,
                             item.open_prefixes,
                             item.open_suffixes,
@@ -2152,6 +2447,7 @@ fn evaluate_rare_exalts(
                         (single_prob, single_ev)
                     };
 
+                    let action_label = label_parts[..lp_len].join(" + ");
                     let risk_note = if legacy_homog {
                         format!(
                             "Legacy Standard — matches existing tags on open {}",
@@ -2166,12 +2462,16 @@ fn evaluate_rare_exalts(
                         format!("Safe — adds to open {}", slot_list_label(&allowed_slots))
                     };
 
-                    if let Some(rec) = build_recommendation(
+                    let gain_note = cached_gain_note
+                        .get_or_insert_with(|| format_targets_note_prepared(&filtered))
+                        .clone();
+
+                    if let Some(rec) = build_recommendation_str(
                         action_label,
                         prob_est,
-                        &mats,
+                        &mats[..mats_len],
                         exp_value,
-                        gain_note.clone(),
+                        gain_note,
                         risk_note,
                         wallet,
                         economy,
@@ -2276,25 +2576,36 @@ fn evaluate_whittling_chaos(
         let mut prov = WeightProvenance::Deterministic;
         let mut gain_note = String::new();
 
+        let mut filt_buf: Vec<&PreparedMod<'_>> = Vec::with_capacity(prepared_item.len());
+        let mut post_groups_stack: [&str; 8] = [""; 8];
+
         for (step_idx, &(rem_idx, p_rem)) in rem_dist.iter().enumerate() {
             let rem_mod = &item.explicit_mods[rem_idx];
             let add_slots = chaos_add_possible_slots(item, rem_mod.slot);
             if add_slots.is_empty() {
                 continue;
             }
-            let post_groups: HashSet<&str> = item
-                .explicit_mods
-                .iter()
-                .enumerate()
-                .filter(|&(i, m)| i != rem_idx && !m.group.is_empty())
-                .map(|(_, m)| m.group.as_str())
-                .collect();
+            let mut pg_len = 0usize;
+            for (i, m) in item.explicit_mods.iter().enumerate() {
+                if i != rem_idx && !m.group.is_empty() && pg_len < post_groups_stack.len() {
+                    post_groups_stack[pg_len] = m.group.as_str();
+                    pg_len += 1;
+                }
+            }
+            let post_groups = &post_groups_stack[..pg_len];
 
             let (est, rep_ev, note_opt) = if rem_mod.added_tags.is_empty() {
-                let filt = filter_prepared_refs_for_roll(prepared_item, &post_groups, &add_slots, None, false);
-                let (e, ev, _) = single_roll_stats_mixed_slots(&filt, &add_slots);
+                filter_prepared_refs_excluding_slice_into(
+                    prepared_item,
+                    post_groups,
+                    &add_slots,
+                    None,
+                    false,
+                    &mut filt_buf,
+                );
+                let (e, ev, _) = single_roll_stats_mixed_slots(&filt_buf, &add_slots);
                 let note = if step_idx == 0 {
-                    Some(format_targets_note_prepared(&filt))
+                    Some(format_targets_note_prepared(&filt_buf))
                 } else {
                     None
                 };
@@ -2310,10 +2621,18 @@ fn evaluate_whittling_chaos(
                     !is_jewel,
                 );
                 let prep = prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
-                let filt = filter_prepared_for_roll(&prep, &post_groups, &add_slots, None);
-                let (e, ev, _) = single_roll_stats_mixed_slots(&filt, &add_slots);
+                let mut local_filt: Vec<&PreparedMod<'_>> = Vec::with_capacity(prep.len());
+                filter_prepared_slice_excluding_into(
+                    &prep,
+                    post_groups,
+                    &add_slots,
+                    None,
+                    false,
+                    &mut local_filt,
+                );
+                let (e, ev, _) = single_roll_stats_mixed_slots(&local_filt, &add_slots);
                 let note = if step_idx == 0 {
-                    Some(format_targets_note_prepared(&filt))
+                    Some(format_targets_note_prepared(&local_filt))
                 } else {
                     None
                 };
@@ -2341,16 +2660,15 @@ fn evaluate_whittling_chaos(
             continue;
         }
 
-        let mut mats = vec![
-            ("Chaos Orb".to_string(), 1u32),
-            ("Omen of Whittling".to_string(), 1u32),
-        ];
+        let mut mats: [(&str, u32); 3] = [("Chaos Orb", 1), ("Omen of Whittling", 1), ("", 0)];
+        let mut mats_len = 2usize;
         if let Some(side) = erasure {
             let e_name = match side {
                 SideOmen::Sinistral => "Omen of Sinistral Erasure",
                 SideOmen::Dextral => "Omen of Dextral Erasure",
             };
-            mats.push((e_name.to_string(), 1));
+            mats[mats_len] = (e_name, 1);
+            mats_len += 1;
         }
 
         let rem_mod = &item.explicit_mods[assess.target_indices[0]];
@@ -2373,10 +2691,10 @@ fn evaluate_whittling_chaos(
             continue;
         }
 
-        if let Some(rec) = build_recommendation(
+        if let Some(rec) = build_recommendation_str(
             label.to_string(),
             prob_est,
-            &mats,
+            &mats[..mats_len],
             net_val,
             gain_note,
             risk_note,
@@ -2432,11 +2750,11 @@ fn evaluate_magic_essences(
             continue;
         }
         let prob = ProbabilityEstimate::deterministic(det_prob);
-        let mats = vec![(ess.name.clone(), 1u32)];
+        let mats = [(ess.name.as_str(), 1u32)];
         let gain_note = format!("Guarantees {stat_summary}");
         let risk_note = "Safe — upgrades Magic to Rare (+1 guaranteed mod)".to_string();
 
-        if let Some(rec) = build_recommendation(
+        if let Some(rec) = build_recommendation_str(
             ess.name.clone(),
             prob,
             &mats,
@@ -2554,15 +2872,18 @@ fn evaluate_rare_perfect_essences(
                 continue;
             }
 
-            let mut mats = vec![(ess.name.clone(), 1u32)];
+            let mut mats: [(&str, u32); 2] = [(ess.name.as_str(), 1u32), ("", 0)];
+            let mut mats_len = 1usize;
             let action_label = match crystal {
                 None => ess.name.clone(),
                 Some(SideOmen::Sinistral) => {
-                    mats.push(("Omen of Sinistral Crystallisation".to_string(), 1));
+                    mats[mats_len] = ("Omen of Sinistral Crystallisation", 1);
+                    mats_len += 1;
                     format!("{} + Omen of Sinistral Crystallisation", ess.name)
                 }
                 Some(SideOmen::Dextral) => {
-                    mats.push(("Omen of Dextral Crystallisation".to_string(), 1));
+                    mats[mats_len] = ("Omen of Dextral Crystallisation", 1);
+                    mats_len += 1;
                     format!("{} + Omen of Dextral Crystallisation", ess.name)
                 }
             };
@@ -2584,10 +2905,10 @@ fn evaluate_rare_perfect_essences(
             let gain_note = format!("Guarantees {stat_summary}");
             let prob = ProbabilityEstimate::deterministic(p_clean);
 
-            if let Some(rec) = build_recommendation(
+            if let Some(rec) = build_recommendation_str(
                 action_label,
                 prob,
-                &mats,
+                &mats[..mats_len],
                 net_val,
                 gain_note,
                 risk_note,
@@ -2972,6 +3293,7 @@ fn evaluate_desecrate_unveil(
         _ => vec![AffixSlot::Prefix, AffixSlot::Suffix],
     };
 
+    let mut bone_scratch = BoneScratch::new();
     let (p3_est, echoes_est, avg_hit_val, gain_note) = if allowed_slots.len() == 2 {
         let filt_p = filter_prepared_refs_for_roll(
             prepared_bone,
@@ -2987,8 +3309,8 @@ fn evaluate_desecrate_unveil(
             None,
             true,
         );
-        let (p_p, val_p) = bone_unveil_prob_and_hit_val_prepared(&filt_p);
-        let (p_s, val_s) = bone_unveil_prob_and_hit_val_prepared(&filt_s);
+        let (p_p, val_p) = bone_unveil_prob_and_hit_val_prepared_scratch(&filt_p, &mut bone_scratch);
+        let (p_s, val_s) = bone_unveil_prob_and_hit_val_prepared_scratch(&filt_s, &mut bone_scratch);
         let prov = p_p.provenance.combine(p_s.provenance);
         let p3 = ProbabilityEstimate {
             mid: clamp_prob(0.5 * p_p.mid + 0.5 * p_s.mid),
@@ -3028,7 +3350,8 @@ fn evaluate_desecrate_unveil(
             None,
             true,
         );
-        let (p3, avg_val) = bone_unveil_prob_and_hit_val_prepared(&filtered);
+        let (p3, avg_val) =
+            bone_unveil_prob_and_hit_val_prepared_scratch(&filtered, &mut bone_scratch);
         let echoes = ProbabilityEstimate {
             mid: abyssal_echoes_single_target_prob(p3.mid),
             low: abyssal_echoes_single_target_prob(p3.low),
@@ -3055,26 +3378,26 @@ fn evaluate_desecrate_unveil(
         if !net_val.is_finite() || net_val <= 0.03 {
             continue;
         }
-        let (label, mats, risk_note) = if with_echoes {
+        let (label, mats, risk_note): (&str, &[(&str, u32)], &str) = if with_echoes {
             (
-                "Well of Souls Unveil + Omen of Abyssal Echoes".to_string(),
-                vec![("Omen of Abyssal Echoes".to_string(), 1u32)],
-                "Safe — 1-time reroll if first 3 unveil options miss".to_string(),
+                "Well of Souls Unveil + Omen of Abyssal Echoes",
+                &[("Omen of Abyssal Echoes", 1u32)],
+                "Safe — 1-time reroll if first 3 unveil options miss",
             )
         } else {
             (
-                "Well of Souls Unveil".to_string(),
-                Vec::new(),
-                "Safe — reveals unrevealed Desecrated mod (pick 1 of 3)".to_string(),
+                "Well of Souls Unveil",
+                &[],
+                "Safe — reveals unrevealed Desecrated mod (pick 1 of 3)",
             )
         };
-        if let Some(rec) = build_recommendation(
-            label,
+        if let Some(rec) = build_recommendation_str(
+            label.to_string(),
             prob_est,
-            &mats,
+            mats,
             net_val,
             gain_note.clone(),
-            risk_note,
+            risk_note.to_string(),
             wallet,
             economy,
             div_rate,
@@ -3136,14 +3459,53 @@ fn evaluate_abyssal_bones(
         AbyssalLordOmen::Sovereign,
         AbyssalLordOmen::Blackblooded,
     ] {
-        if prepared_bone
-            .iter()
-            .any(|pm| pm.is_target && mod_matches_abyssal_lord(pm.em.mod_entry, lord))
-        {
+        if prepared_bone.iter().any(|pm| {
+            pm.is_target && mod_matches_abyssal_lord_with_pool(pm.em.mod_entry, lord, Some(pool))
+        }) {
             lord_options.push(Some(lord));
         }
     }
 
+    // Hoist per-`rem_idx` post-removal prepared pool cache OUTSIDE the nested
+    // `bone_tier × necro × lord` loops! On elemental Wands/Staves with `added_tags`,
+    // this reduces up to 24 full `eligible_mods_for_item + prepare_mods` rebuilds to 1 per mod
+    // and keeps the cache strictly immutable inside the inner loops!
+    let post_removal_bone_mods: Vec<Option<Vec<PreparedMod<'_>>>> = if is_full {
+        item.explicit_mods
+            .iter()
+            .enumerate()
+            .map(|(rem_idx, m)| {
+                if m.is_fractured || m.added_tags.is_empty() {
+                    None
+                } else {
+                    let post_tags = effective_tags_without_mod(pool, item, rem_idx);
+                    let post_tag_refs: HashSet<&str> =
+                        post_tags.iter().map(String::as_str).collect();
+                    let elig = pool.eligible_mods_for_item(
+                        &post_tag_refs,
+                        ilvl,
+                        &[ModPoolKind::Item, ModPoolKind::Veiled],
+                        None,
+                        !is_jewel,
+                    );
+                    Some(prepare_mods(
+                        &elig,
+                        scorer,
+                        target_threshold,
+                        weights,
+                        base_bucket,
+                    ))
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut bone_scratch = BoneScratch::new();
+    let mut filt_buf: Vec<&PreparedMod<'_>> = Vec::with_capacity(prepared_bone.len());
+    let mut active_bone_pool: Vec<&PreparedMod<'_>> = Vec::with_capacity(prepared_bone.len());
+    let mut lord_post_refs: Vec<&PreparedMod<'_>> = Vec::with_capacity(64);
+    let mut post_groups_stack: [&str; 8] = [""; 8];
     let mut bone_candidates: Vec<(f64, NextMoveRecommendation)> = Vec::new();
 
     for (bone_tier, tier_word) in [
@@ -3167,15 +3529,16 @@ fn evaluate_abyssal_bones(
                 }
 
                 // Restrict pool to the Abyssal Lord's veiled mods when a Lord omen is active.
-                let active_bone_pool: Vec<&PreparedMod<'_>> = if let Some(l) = lord {
-                    prepared_bone
-                        .iter()
-                        .copied()
-                        .filter(|pm| mod_matches_abyssal_lord(pm.em.mod_entry, l))
-                        .collect()
+                active_bone_pool.clear();
+                if let Some(l) = lord {
+                    for &pm in prepared_bone {
+                        if mod_matches_abyssal_lord_with_pool(pm.em.mod_entry, l, Some(pool)) {
+                            active_bone_pool.push(pm);
+                        }
+                    }
                 } else {
-                    prepared_bone.to_vec()
-                };
+                    active_bone_pool.extend_from_slice(prepared_bone);
+                }
                 if active_bone_pool.is_empty() {
                     continue;
                 }
@@ -3184,17 +3547,21 @@ fn evaluate_abyssal_bones(
                 {
                     // Full-item Abyssal Bone: average unveil over EACH removable mod index with
                     // THAT removed mod's group and `added_tags` removed!
-                    let rem_indices: Vec<usize> = item
-                        .explicit_mods
-                        .iter()
-                        .filter(|m| !m.is_fractured)
-                        .filter(|m| necro.map(|s| m.slot == s.target_slot()).unwrap_or(true))
-                        .map(|m| m.index)
-                        .collect();
-                    if rem_indices.is_empty() {
+                    let mut rem_indices: [usize; 8] = [0; 8];
+                    let mut rem_len = 0usize;
+                    for m in &item.explicit_mods {
+                        if !m.is_fractured
+                            && necro.map(|s| m.slot == s.target_slot()).unwrap_or(true)
+                            && rem_len < rem_indices.len()
+                        {
+                            rem_indices[rem_len] = m.index;
+                            rem_len += 1;
+                        }
+                    }
+                    if rem_len == 0 {
                         continue;
                     }
-                    let p_rem = 1.0 / (rem_indices.len() as f64);
+                    let p_rem = 1.0 / (rem_len as f64);
                     let mut p3_mid = 0.0f64;
                     let mut p3_lo = 0.0f64;
                     let mut p3_hi = 0.0f64;
@@ -3207,16 +3574,20 @@ fn evaluate_abyssal_bones(
                     let mut sample_note = String::new();
                     let mut rem_val_sum = 0.0f64;
 
-                    for (step_idx, &rem_idx) in rem_indices.iter().enumerate() {
+                    for (step_idx, &rem_idx) in rem_indices[..rem_len].iter().enumerate() {
                         let rem_mod = &item.explicit_mods[rem_idx];
                         rem_val_sum += existing_values.get(rem_idx).copied().unwrap_or(0.0);
-                        let post_groups: HashSet<&str> = item
-                            .explicit_mods
-                            .iter()
-                            .enumerate()
-                            .filter(|&(i, m)| i != rem_idx && !m.group.is_empty())
-                            .map(|(_, m)| m.group.as_str())
-                            .collect();
+                        let mut pg_len = 0usize;
+                        for (i, m) in item.explicit_mods.iter().enumerate() {
+                            if i != rem_idx
+                                && !m.group.is_empty()
+                                && pg_len < post_groups_stack.len()
+                            {
+                                post_groups_stack[pg_len] = m.group.as_str();
+                                pg_len += 1;
+                            }
+                        }
+                        let post_groups = &post_groups_stack[..pg_len];
                         let unveil_slots = match rem_mod.slot {
                             AffixSlot::Prefix => [AffixSlot::Prefix],
                             AffixSlot::Suffix => [AffixSlot::Suffix],
@@ -3224,55 +3595,61 @@ fn evaluate_abyssal_bones(
                         };
 
                         let (p_i, val_i, note_i) = if rem_mod.added_tags.is_empty() {
-                            let filt = filter_prepared_refs_for_roll(
+                            filter_prepared_refs_excluding_slice_into(
                                 &active_bone_pool,
-                                &post_groups,
+                                post_groups,
                                 &unveil_slots,
                                 floor,
                                 true,
+                                &mut filt_buf,
                             );
-                            let (pi, vi) = bone_unveil_prob_and_hit_val_prepared(&filt);
+                            let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                                &filt_buf,
+                                &mut bone_scratch,
+                            );
                             let n = if step_idx == 0 {
-                                Some(format_targets_note_prepared(&filt))
+                                Some(format_targets_note_prepared(&filt_buf))
                             } else {
                                 None
                             };
                             (pi, vi, n)
                         } else {
-                            let post_tags = effective_tags_without_mod(pool, item, rem_idx);
-                            let post_tag_refs: HashSet<&str> =
-                                post_tags.iter().map(String::as_str).collect();
-                            let elig = pool.eligible_mods_for_item(
-                                &post_tag_refs,
-                                ilvl,
-                                &[ModPoolKind::Item, ModPoolKind::Veiled],
-                                None,
-                                !is_jewel,
-                            );
-                            let prep = prepare_mods(
-                                &elig,
-                                scorer,
-                                target_threshold,
-                                weights,
-                                base_bucket,
-                            );
-                            let prep_refs: Vec<&PreparedMod<'_>> = if let Some(l) = lord {
-                                prep.iter()
-                                    .filter(|pm| mod_matches_abyssal_lord(pm.em.mod_entry, l))
-                                    .collect()
+                            let prep = post_removal_bone_mods[rem_idx].as_deref().unwrap_or(&[]);
+                            if let Some(l) = lord {
+                                lord_post_refs.clear();
+                                for pm in prep.iter() {
+                                    if mod_matches_abyssal_lord_with_pool(
+                                        pm.em.mod_entry,
+                                        l,
+                                        Some(pool),
+                                    ) {
+                                        lord_post_refs.push(pm);
+                                    }
+                                }
+                                filter_prepared_refs_excluding_slice_into(
+                                    &lord_post_refs,
+                                    post_groups,
+                                    &unveil_slots,
+                                    floor,
+                                    true,
+                                    &mut filt_buf,
+                                );
                             } else {
-                                prep.iter().collect()
-                            };
-                            let filt = filter_prepared_refs_for_roll(
-                                &prep_refs,
-                                &post_groups,
-                                &unveil_slots,
-                                floor,
-                                true,
+                                filter_prepared_slice_excluding_into(
+                                    prep,
+                                    post_groups,
+                                    &unveil_slots,
+                                    floor,
+                                    true,
+                                    &mut filt_buf,
+                                );
+                            }
+                            let (pi, vi) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                                &filt_buf,
+                                &mut bone_scratch,
                             );
-                            let (pi, vi) = bone_unveil_prob_and_hit_val_prepared(&filt);
                             let n = if step_idx == 0 {
-                                Some(format_targets_note_prepared(&filt))
+                                Some(format_targets_note_prepared(&filt_buf))
                             } else {
                                 None
                             };
@@ -3295,7 +3672,7 @@ fn evaluate_abyssal_bones(
 
                     let p3_m = clamp_prob(p3_mid);
                     let ec_m = clamp_prob(ec_mid);
-                    let avg_rem_v = rem_val_sum / (rem_indices.len() as f64);
+                    let avg_rem_v = rem_val_sum / (rem_len as f64);
                     let avg_hit = if hit_prob_sum > 0.0 {
                         hit_val_weighted / hit_prob_sum
                     } else {
@@ -3332,9 +3709,6 @@ fn evaluate_abyssal_bones(
                         continue;
                     }
 
-                    // In PoE 2 1.0, an Abyssal Bone stamps EITHER a Desecrated Prefix OR a Desecrated
-                    // Suffix first (50/50 when both open), then Well of Souls unveils 3 choices
-                    // strictly within that stamped side!
                     let (p3_e, ec_e, avg_v, note) = if allowed_slots.len() == 2 {
                         let filt_p = filter_prepared_refs_for_roll(
                             &active_bone_pool,
@@ -3350,8 +3724,14 @@ fn evaluate_abyssal_bones(
                             floor,
                             true,
                         );
-                        let (p_p, val_p) = bone_unveil_prob_and_hit_val_prepared(&filt_p);
-                        let (p_s, val_s) = bone_unveil_prob_and_hit_val_prepared(&filt_s);
+                        let (p_p, val_p) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                            &filt_p,
+                            &mut bone_scratch,
+                        );
+                        let (p_s, val_s) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                            &filt_s,
+                            &mut bone_scratch,
+                        );
                         let (w_p, w_s) = match (filt_p.is_empty(), filt_s.is_empty()) {
                             (false, false) => (0.5, 0.5),
                             (false, true) => (1.0, 0.0),
@@ -3408,7 +3788,10 @@ fn evaluate_abyssal_bones(
                             floor,
                             true,
                         );
-                        let (p3_single, avg_val) = bone_unveil_prob_and_hit_val_prepared(&filtered);
+                        let (p3_single, avg_val) = bone_unveil_prob_and_hit_val_prepared_scratch(
+                            &filtered,
+                            &mut bone_scratch,
+                        );
                         let echoes_single = ProbabilityEstimate {
                             mid: abyssal_echoes_single_target_prob(p3_single.mid),
                             low: abyssal_echoes_single_target_prob(p3_single.low),
@@ -3445,30 +3828,38 @@ fn evaluate_abyssal_bones(
                         continue;
                     }
 
-                    let mut mats = vec![(bone_name.clone(), 1u32)];
-                    let mut label_parts = vec![bone_name.clone()];
+                    let mut mats: [(&str, u32); 4] = [(bone_name.as_str(), 1), ("", 0), ("", 0), ("", 0)];
+                    let mut mats_len = 1usize;
+                    let mut label_parts: [&str; 4] = [bone_name.as_str(), "", "", ""];
+                    let mut lp_len = 1usize;
                     if let Some(s) = necro {
                         let n_name = match s {
                             SideOmen::Sinistral => "Omen of Sinistral Necromancy",
                             SideOmen::Dextral => "Omen of Dextral Necromancy",
                         };
-                        mats.push((n_name.to_string(), 1));
-                        label_parts.push(n_name.to_string());
+                        mats[mats_len] = (n_name, 1);
+                        mats_len += 1;
+                        label_parts[lp_len] = n_name;
+                        lp_len += 1;
                     }
                     if let Some(l) = lord {
                         let l_name = abyssal_lord_omen_name(l);
-                        mats.push((l_name.to_string(), 1));
-                        label_parts.push(l_name.to_string());
+                        mats[mats_len] = (l_name, 1);
+                        mats_len += 1;
+                        label_parts[lp_len] = l_name;
+                        lp_len += 1;
                     }
                     if with_echoes {
-                        mats.push(("Omen of Abyssal Echoes".to_string(), 1));
-                        label_parts.push("Omen of Abyssal Echoes".to_string());
+                        mats[mats_len] = ("Omen of Abyssal Echoes", 1);
+                        mats_len += 1;
+                        label_parts[lp_len] = "Omen of Abyssal Echoes";
+                        lp_len += 1;
                     }
 
-                    if let Some(rec) = build_recommendation(
-                        label_parts.join(" + "),
+                    if let Some(rec) = build_recommendation_str(
+                        label_parts[..lp_len].join(" + "),
                         prob_est,
-                        &mats,
+                        &mats[..mats_len],
                         net_val,
                         gain_note.clone(),
                         risk_note.clone(),
@@ -3569,9 +3960,9 @@ fn evaluate_fracture_move(
     let net_val = display_prob * avg_valuable_val * trick_bonus;
 
     let prob = ProbabilityEstimate::deterministic(display_prob);
-    let mats = vec![("Fracturing Orb".to_string(), 1u32)];
+    let mats = [("Fracturing Orb", 1u32)];
 
-    if let Some(rec) = build_recommendation(
+    if let Some(rec) = build_recommendation_str(
         "Fracturing Orb".to_string(),
         prob,
         &mats,
@@ -3591,9 +3982,9 @@ fn evaluate_fracture_move(
 // ===========================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn score_single_roll_mixed_slots(
+fn score_single_roll_mixed_slots_str(
     action_label: &str,
-    mats: &[(String, u32)],
+    mats: &[(&str, u32)],
     filtered: &[&PreparedMod<'_>],
     allowed_slots: &[AffixSlot],
     wallet: &WalletState,
@@ -3610,7 +4001,7 @@ fn score_single_roll_mixed_slots(
     }
     let gain_note = format_targets_note_prepared(filtered);
 
-    build_recommendation(
+    build_recommendation_str(
         action_label.to_string(),
         prob,
         mats,
@@ -3635,37 +4026,150 @@ fn build_recommendation(
     economy: Option<&EconomySnapshot>,
     div_rate: f64,
 ) -> Option<NextMoveRecommendation> {
+    let mut borrowed: [(&str, u32); 8] = [("", 0); 8];
+    if mats.len() <= borrowed.len() {
+        for (i, (n, q)) in mats.iter().enumerate() {
+            borrowed[i] = (n.as_str(), *q);
+        }
+        return build_recommendation_str(
+            action_label,
+            prob,
+            &borrowed[..mats.len()],
+            net_build_value,
+            gain_note,
+            risk_note,
+            wallet,
+            economy,
+            div_rate,
+        );
+    }
+    let refs: Vec<(&str, u32)> = mats.iter().map(|(n, q)| (n.as_str(), *q)).collect();
+    build_recommendation_str(
+        action_label,
+        prob,
+        &refs,
+        net_build_value,
+        gain_note,
+        risk_note,
+        wallet,
+        economy,
+        div_rate,
+    )
+}
+
+/// Zero-alloc stack canonicalizer matching `wallet::canonicalize_currency_name`.
+#[inline]
+fn with_canon_currency_name<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let trimmed = name.trim();
+    if trimmed.is_ascii() && trimmed.len() <= 128 {
+        let mut buf = [0u8; 128];
+        let mut len = 0usize;
+        let mut prev_space = false;
+        for &b in trimmed.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if !prev_space && len > 0 {
+                    buf[len] = b' ';
+                    len += 1;
+                    prev_space = true;
+                }
+            } else {
+                prev_space = false;
+                buf[len] = b.to_ascii_lowercase();
+                len += 1;
+            }
+        }
+        if len > 0 && buf[len - 1] == b' ' {
+            len -= 1;
+        }
+        let s = std::str::from_utf8(&buf[..len]).unwrap_or(trimmed);
+        return f(s);
+    }
+    let owned = crate::craft::wallet::canonicalize_currency_name(name);
+    f(&owned)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_recommendation_str(
+    action_label: String,
+    prob: ProbabilityEstimate,
+    mats: &[(&str, u32)],
+    net_build_value: f64,
+    gain_note: String,
+    risk_note: String,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    div_rate: f64,
+) -> Option<NextMoveRecommendation> {
     let mid = clamp_prob(prob.mid);
     if mid <= 0.0 || !net_build_value.is_finite() || net_build_value <= 0.0 {
         return None;
     }
+
+    let mut owned_all = true;
+    let mut all_live = economy.is_some();
+    let mut effective_cost = 0.0f64;
+
+    for &(name, qty) in mats {
+        if qty == 0 {
+            continue;
+        }
+        let (unit_ex, is_live, have) = with_canon_currency_name(name, |canon| {
+            let (px, live) = price_canon_material_ex(canon, economy);
+            let stock = wallet.owned.get(canon).copied().unwrap_or(0);
+            (px, live, stock)
+        });
+        all_live &= is_live;
+        if have < qty {
+            owned_all = false;
+        }
+        if unit_ex.is_finite() && unit_ex > 0.0 {
+            let paid_units = match wallet.valuation {
+                WalletValuationMode::OpportunityCost => qty,
+                WalletValuationMode::OwnedFree => qty.saturating_sub(have.min(qty)),
+            };
+            effective_cost += (paid_units as f64) * unit_ex;
+        }
+    }
+
+    if !effective_cost.is_finite() || !wallet.permits_action(owned_all, effective_cost) {
+        return None;
+    }
+    let _ = BudgetMode::SsfOwnedOnly;
+
+    let cost_denom = effective_cost.max(0.25);
+    let ev_score = (net_build_value / cost_denom) * 100.0;
+    if !ev_score.is_finite() || ev_score <= 0.0 {
+        return None;
+    }
+
+    let mut missing_mats = Vec::new();
+    if !owned_all {
+        for &(name, qty) in mats {
+            if qty == 0 {
+                continue;
+            }
+            let have = with_canon_currency_name(name, |canon| {
+                wallet.owned.get(canon).copied().unwrap_or(0)
+            });
+            if have < qty {
+                let short = qty - have;
+                if short > 1 {
+                    missing_mats.push(format!("{short}x {name}"));
+                } else {
+                    missing_mats.push(name.to_string());
+                }
+            }
+        }
+        missing_mats.sort();
+    }
+
     let clean_prob = ProbabilityEstimate {
         mid,
         low: clamp_prob(prob.low).min(mid),
         high: clamp_prob(prob.high).max(mid),
         provenance: prob.provenance,
     };
-
-    let (owned_all, missing_mats) = wallet.check_materials(mats);
-    let mut priced_mats = Vec::with_capacity(mats.len());
-    let mut all_live = economy.is_some();
-    for (name, qty) in mats {
-        let (unit_ex, is_live) = price_material_ex(name, economy);
-        all_live &= is_live;
-        priced_mats.push((name.clone(), *qty, unit_ex));
-    }
-
-    let effective_cost = wallet.effective_cost_ex(&priced_mats);
-    if !effective_cost.is_finite() || !wallet.permits_action(owned_all, effective_cost) {
-        return None;
-    }
-
     let cost_label = format_cost_label(effective_cost, div_rate, owned_all, all_live);
-    let cost_denom = effective_cost.max(0.25);
-    let ev_score = (net_build_value / cost_denom) * 100.0;
-    if !ev_score.is_finite() || ev_score <= 0.0 {
-        return None;
-    }
 
     Some(NextMoveRecommendation {
         action_label,
@@ -3684,20 +4188,16 @@ fn build_recommendation(
     })
 }
 
-/// Looks up a currency/omen/essence/bone price in Exalts from live `EconomySnapshot`,
-/// falling back cleanly to realistic PoE 2 1.0 priors when offline.
-pub fn price_material_ex(display_name: &str, economy: Option<&EconomySnapshot>) -> (f64, bool) {
-    let canon = canonicalize_currency_name(display_name);
-
+#[inline]
+fn price_canon_material_ex(canon: &str, economy: Option<&EconomySnapshot>) -> (f64, bool) {
     if let Some(eco) = economy {
-        if let Some(entry) = eco.exchange_items.get(&canon)
+        if let Some(entry) = eco.exchange_items.get(canon)
             && entry.price_ex.is_finite()
             && entry.price_ex > 0.0
         {
             return (entry.price_ex, true);
         }
-        // Fallback into `rates_in_ex` aliases
-        if let Some(rate_key) = currency_rate_alias(&canon)
+        if let Some(rate_key) = currency_rate_alias(canon)
             && let Some(&px) = eco.rates_in_ex.get(rate_key)
             && px.is_finite()
             && px > 0.0
@@ -3705,8 +4205,13 @@ pub fn price_material_ex(display_name: &str, economy: Option<&EconomySnapshot>) 
             return (px, true);
         }
     }
+    (offline_default_price_ex(canon), false)
+}
 
-    (offline_default_price_ex(&canon), false)
+/// Looks up a currency/omen/essence/bone price in Exalts from live `EconomySnapshot`,
+/// falling back cleanly to realistic PoE 2 1.0 priors when offline.
+pub fn price_material_ex(display_name: &str, economy: Option<&EconomySnapshot>) -> (f64, bool) {
+    with_canon_currency_name(display_name, |canon| price_canon_material_ex(canon, economy))
 }
 
 fn currency_rate_alias(canon: &str) -> Option<&'static str> {
@@ -3802,14 +4307,16 @@ fn format_cost_label(cost_ex: f64, div_rate: f64, owned_all: bool, is_live: bool
         format!("{prefix}{:.1} Div", cost_ex / div_rate)
     } else if cost_ex >= 10.0 {
         format!("{prefix}{:.0} Ex", cost_ex.round())
-    } else if cost_ex >= 1.0 {
-        if (cost_ex - cost_ex.round()).abs() <= 0.05 {
+    } else if cost_ex >= 0.95 {
+        if (cost_ex - cost_ex.round()).abs() <= 0.050_001 {
             format!("{prefix}{:.0} Ex", cost_ex.round())
         } else {
             format!("{prefix}{cost_ex:.1} Ex")
         }
     } else {
-        format!("{prefix}{cost_ex:.2} Ex")
+        let s = format!("{cost_ex:.2}");
+        let trimmed = s.strip_suffix('0').unwrap_or(&s);
+        format!("{prefix}{trimmed} Ex")
     }
 }
 
@@ -3924,8 +4431,8 @@ fn effective_tags_without_mod(
 ) -> HashSet<String> {
     let mut tags: HashSet<String> = HashSet::new();
     if let Some(base) = pool.find_base(&item.base_name) {
-        for t in &base.tags {
-            tags.insert(t.clone());
+        for t in pool.base_tags_iter(base) {
+            tags.insert(t.to_string());
         }
     } else {
         tags = item.effective_tags.clone();
@@ -4068,17 +4575,86 @@ fn friendly_group_name(group: &str, primary_stat: &str) -> String {
     {
         return "+Projectiles".to_string();
     }
+    if low.contains("additionalphysicaldamagereduction")
+        || low == "physicaldamagereduction"
+        || low.contains("physicaldamagereductionpercent")
+    {
+        return "Phys DR".to_string();
+    }
+    if low.contains("blockchance") || low.contains("blockpercent") || low == "block" {
+        return "Block %".to_string();
+    }
+    if low.contains("stunthreshold") {
+        return "Stun Thresh".to_string();
+    }
+    if low.contains("ailmentthreshold") {
+        return "Ailment Thresh".to_string();
+    }
+    if low.contains("liferegeneration") {
+        return "Life Regen".to_string();
+    }
+    if low.contains("manaregeneration") {
+        return "Mana Regen".to_string();
+    }
+    if low.contains("itemfoundrarity") || low.contains("itemrarity") {
+        return "Rarity".to_string();
+    }
+    if low.contains("thorns") {
+        return "Thorns".to_string();
+    }
+    if low == "allattributes" || low.contains("allattributes") {
+        return "All Attr".to_string();
+    }
+    if low == "strength" || low == "additionalstrength" {
+        return "Str".to_string();
+    }
+    if low == "dexterity" || low == "additionaldexterity" {
+        return "Dex".to_string();
+    }
+    if low == "intelligence" || low == "additionalintelligence" {
+        return "Int".to_string();
+    }
     short_stat_line(primary_stat)
 }
 
 fn short_stat_line(stat: &str) -> String {
-    let clean = stat.trim();
-    if clean.chars().count() <= 34 {
-        clean.to_string()
-    } else {
-        let s: String = clean.chars().take(31).collect();
-        format!("{s}...")
+    let mut clean = stat.trim();
+    // Strip leading numeric roll/range tokens like `6% `, `+# `, `+#% `, `+(10-20)% ` so compact
+    // target notes show the stat name rather than a raw roll prefix.
+    if let Some((first_tok, rest)) = clean.split_once(char::is_whitespace) {
+        let is_leading_num_tok = !first_tok.is_empty()
+            && first_tok.bytes().any(|b| b.is_ascii_digit() || b == b'#')
+            && first_tok.bytes().all(|b| {
+                b.is_ascii_digit()
+                    || matches!(b, b'+' | b'-' | b'%' | b'.' | b'#' | b'(' | b')')
+            });
+        if is_leading_num_tok {
+            let trimmed_rest = rest.trim_start();
+            if !trimmed_rest.is_empty() {
+                clean = trimmed_rest;
+            }
+        }
     }
+    if clean.chars().count() <= 24 {
+        return clean.to_string();
+    }
+    // Truncate strictly on a word boundary (`<= 23` chars) with `…` (never mid-word `R...`).
+    let mut last_space_byte = None;
+    let mut cutoff_byte = clean.len();
+    for (ci, (byte_idx, ch)) in clean.char_indices().enumerate() {
+        if ci == 23 {
+            cutoff_byte = byte_idx;
+            break;
+        }
+        if ch.is_whitespace() && ci > 0 {
+            last_space_byte = Some(byte_idx);
+        }
+    }
+    let slice_end = last_space_byte
+        .filter(|&b| b >= 6)
+        .unwrap_or(cutoff_byte);
+    let prefix = clean[..slice_end].trim_end();
+    format!("{prefix}…")
 }
 
 fn canonical_sensitivity_key(raw: &str) -> Option<&'static str> {
@@ -5525,5 +6101,64 @@ mod tests {
         )
         .expect("Intelligence6 remains eligible");
         assert!((res.3 - 1.0).abs() < 1e-9, "with Str & Dex already on item, Int is 100%, got {}", res.3);
+    }
+
+    #[test]
+    fn gui_copy_polish_cost_labels_friendly_names_short_stat_and_compact_exalt() {
+        // 1. format_cost_label never formats "1.00 Ex"
+        assert_eq!(format_cost_label(0.996, 300.0, false, true), "1 Ex");
+        assert_eq!(format_cost_label(0.95, 300.0, false, true), "1 Ex");
+        assert_eq!(format_cost_label(0.50, 300.0, false, true), "0.5 Ex");
+        assert_eq!(format_cost_label(0.25, 300.0, false, true), "0.25 Ex");
+
+        // 2. Added friendly_group_name mappings
+        assert_eq!(friendly_group_name("AdditionalPhysicalDamageReduction", "5% additional Physical Damage Reduction"), "Phys DR");
+        assert_eq!(friendly_group_name("BlockPercent", "+8% to Block chance"), "Block %");
+        assert_eq!(friendly_group_name("StunThreshold", "+120 to Stun Threshold"), "Stun Thresh");
+        assert_eq!(friendly_group_name("LifeRegeneration", "Regenerate 15 Life per second"), "Life Regen");
+        assert_eq!(friendly_group_name("ItemFoundRarityIncrease", "20% increased Rarity of Items found"), "Rarity");
+        assert_eq!(friendly_group_name("Strength", "+30 to Strength"), "Str");
+
+        // 3. Word-boundary short_stat_line strips leading numeric ranges and never mid-word clips
+        let clipped = short_stat_line("+(20-30)% increased Elemental Damage with Attack Skills");
+        assert!(clipped.chars().count() <= 24, "clipped={clipped}");
+        assert!(!clipped.starts_with('('), "leading range stripped: {clipped}");
+        assert!(!clipped.ends_with(" R…"), "no awkward mid-word single-letter clip: {clipped}");
+
+        // 4. Real recommend_next_moves produces condensed "Exalt + ..." for omen combos,
+        //    keeps bare "Exalted Orb" intact, and prefixes gain notes with "Targets: ".
+        let pool = crate::craft::solver::tests::build_m3_test_pool();
+        let eco = sample_economy();
+        let weights = WeightTable::builtin_clean_room();
+        let wallet = WalletState::default();
+        let item = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"Vigorous\" (Tier: 1) }\n+150 to maximum Life\n",
+            Some(&pool),
+        );
+        let out = recommend_next_moves(
+            &pool,
+            &item,
+            &weights,
+            &wallet,
+            Some(&eco),
+            &[],
+            &["Life".to_string(), "FireRes".to_string()],
+            &RulesConfig::default(),
+        );
+        assert!(out.next_moves.iter().any(|m| m.action_label == "Exalted Orb"));
+        assert!(
+            out.next_moves
+                .iter()
+                .any(|m| m.action_label.starts_with("Exalt + ") && !m.action_label.contains("Omen of")),
+            "Exalt+Omen moves must condense 'Exalted Orb + Omen of ' -> 'Exalt + ', got {:?}",
+            out.next_moves.iter().map(|m| &m.action_label).collect::<Vec<_>>()
+        );
+        assert!(
+            out.next_moves
+                .iter()
+                .find(|m| m.action_label == "Exalted Orb")
+                .is_some_and(|m| m.gain_note.starts_with("Targets: ")),
+            "Exalt gain note must use 'Targets: ' prefix"
+        );
     }
 }

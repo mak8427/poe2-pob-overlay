@@ -33,6 +33,25 @@ pub enum ModPoolKind {
     Unknown,
 }
 
+impl ModPoolKind {
+    pub(crate) const COUNT: usize = 9;
+
+    #[inline]
+    pub(crate) fn as_index(self) -> usize {
+        match self {
+            Self::Item => 0,
+            Self::Veiled => 1,
+            Self::Bloodmarked => 2,
+            Self::Jewel => 3,
+            Self::Corrupted => 4,
+            Self::Flask => 5,
+            Self::Charm => 6,
+            Self::AssassinCoin => 7,
+            Self::Unknown => 8,
+        }
+    }
+}
+
 /// Modifier slot on an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AffixSlot {
@@ -286,6 +305,138 @@ pub struct EligibleMod<'a> {
     pub total_tiers_for_base: u8,
 }
 
+const TAG_POSITIVE_BIT: u16 = 0x8000;
+const TAG_ID_MASK: u16 = 0x7FFF;
+
+/// Compact per-mod interned metadata stored parallel to `CraftPool::mods`.
+#[derive(Debug, Clone, Copy)]
+struct ModCompactMeta {
+    slot: AffixSlot,
+    non_eq_veiled: bool,
+    has_positive_weight: bool,
+    group_id: u16,
+    weight_off: u32,
+    weight_len: u16,
+    mod_tags_off: u32,
+    mod_tags_len: u16,
+    added_tags_off: u32,
+    added_tags_len: u16,
+    stat_ranges_off: u32,
+    stat_ranges_len: u16,
+    stat_skels_off: u32,
+    stat_skels_len: u16,
+}
+
+/// Compact CSR bucket metadata for `mods_by_stat_skeleton`.
+#[derive(Debug, Clone, Copy)]
+struct SkelBucket {
+    skel_id: u32,
+    off: u32,
+    len: u16,
+    has_multiline: bool,
+}
+
+/// Zero-allocation iterator over interned or owned tag strings.
+#[derive(Debug, Clone)]
+pub enum TagIter<'a> {
+    Interned {
+        arena: &'a [u16],
+        strings: &'a [Box<str>],
+        idx: usize,
+    },
+    Owned {
+        slice: &'a [String],
+        idx: usize,
+    },
+}
+
+impl<'a> Iterator for TagIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Interned {
+                arena,
+                strings,
+                idx,
+            } => {
+                if *idx >= arena.len() {
+                    return None;
+                }
+                let tid = (arena[*idx] & TAG_ID_MASK) as usize;
+                *idx += 1;
+                Some(strings[tid].as_ref())
+            }
+            Self::Owned { slice, idx } => {
+                if *idx >= slice.len() {
+                    return None;
+                }
+                let s = slice[*idx].as_str();
+                *idx += 1;
+                Some(s)
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = match self {
+            Self::Interned { arena, idx, .. } => arena.len().saturating_sub(*idx),
+            Self::Owned { slice, idx } => slice.len().saturating_sub(*idx),
+        };
+        (rem, Some(rem))
+    }
+}
+
+/// Zero-allocation ordered iterator over `(weight_key, is_positive)` pairs.
+#[derive(Debug, Clone)]
+pub enum WeightRuleIter<'a> {
+    Interned {
+        arena: &'a [u16],
+        strings: &'a [Box<str>],
+        idx: usize,
+    },
+    Owned {
+        keys: &'a [String],
+        vals: &'a [u32],
+        idx: usize,
+    },
+}
+
+impl<'a> Iterator for WeightRuleIter<'a> {
+    type Item = (&'a str, bool);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Interned {
+                arena,
+                strings,
+                idx,
+            } => {
+                if *idx >= arena.len() {
+                    return None;
+                }
+                let entry = arena[*idx];
+                *idx += 1;
+                let tid = (entry & TAG_ID_MASK) as usize;
+                let pos = (entry & TAG_POSITIVE_BIT) != 0;
+                Some((strings[tid].as_ref(), pos))
+            }
+            Self::Owned { keys, vals, idx } => {
+                let n = keys.len().min(vals.len());
+                if *idx >= n {
+                    return None;
+                }
+                let item = (keys[*idx].as_str(), vals[*idx] > 0);
+                *idx += 1;
+                Some(item)
+            }
+        }
+    }
+}
+
 /// Indexed, memory-compact PoE 2 1.0 crafting database (`< 4 MB` resident RAM).
 #[derive(Debug, Clone)]
 pub struct CraftPool {
@@ -297,70 +448,401 @@ pub struct CraftPool {
     pub liquid_emotions: Vec<CraftLiquidEmotion>,
     pub runes: Vec<CraftRune>,
 
-    base_by_name_lower: HashMap<String, Vec<usize>>,
-    renamed_lower: HashMap<String, String>,
-    mod_by_id: HashMap<String, usize>,
-    mods_by_group: HashMap<String, Vec<usize>>,
-    mods_by_affix_lower: HashMap<String, Vec<usize>>,
-    mods_by_stat_skeleton: HashMap<String, Vec<usize>>,
+    // Compact interned tag arena shared across bases & mods.
+    tag_strings: Vec<Box<str>>,
+    tag_to_id: HashMap<Box<str>, u16>,
+    tag_arena: Vec<u16>,
+    base_tag_ranges: Vec<(u32, u16)>,
+    mod_meta: Vec<ModCompactMeta>,
+    stat_ranges_arena: Vec<(f32, f32)>,
+    stat_skels_arena: Vec<u32>,
+    pool_mod_indices: Vec<u32>,
+    pool_ranges: [(u32, u32); ModPoolKind::COUNT],
+    rune_multi_patterns: Vec<Vec<Box<str>>>,
+
+    // Compact CSR secondary indexes + sorted mod_by_id lookup.
+    base_idx_csr: Vec<u32>,
+    base_by_name_lower: HashMap<Box<str>, (u32, u16)>,
+    renamed_lower: HashMap<Box<str>, Box<str>>,
+    mod_by_id_sorted: Vec<u32>,
+    group_idx_csr: Vec<u32>,
+    mods_by_group: HashMap<Box<str>, (u32, u16)>,
+    affix_idx_csr: Vec<u32>,
+    mods_by_affix_lower: HashMap<Box<str>, (u32, u16)>,
+    skel_idx_csr: Vec<u32>,
+    mods_by_stat_skeleton: HashMap<Box<str>, SkelBucket>,
+}
+
+fn shrink_string(s: &mut String) {
+    s.shrink_to_fit();
 }
 
 impl CraftPool {
-    /// Parses the JSON output produced by `export_craft_pool`.
-    pub fn from_json(json_str: &str) -> Result<Self> {
-        let export: CraftPoolExport =
-            serde_json::from_str(json_str).context("failed to parse export_craft_pool JSON")?;
+    /// Parses the UTF-8 JSON bytes produced by `export_craft_pool` directly into a `CraftPool`,
+    /// bypassing any intermediate `serde_json::Value` DOM allocation.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let export: CraftPoolExport = serde_json::from_slice(bytes)
+            .context("failed to parse export_craft_pool JSON bytes")?;
         Ok(Self::from_export(export))
     }
 
-    /// Builds an indexed `CraftPool` from a `CraftPoolExport` (also used in unit tests).
-    pub fn from_export(export: CraftPoolExport) -> Self {
-        let mut base_by_name_lower: HashMap<String, Vec<usize>> = HashMap::new();
+    /// Parses the JSON output produced by `export_craft_pool`.
+    pub fn from_json(json_str: &str) -> Result<Self> {
+        Self::from_json_bytes(json_str.as_bytes())
+    }
+
+    /// Builds an indexed, memory-compact `CraftPool` from a `CraftPoolExport` (also used in unit tests).
+    pub fn from_export(mut export: CraftPoolExport) -> Self {
+        // 1. Build base name CSR index (non-hidden + higher req_level first).
+        let mut base_buckets: HashMap<Box<str>, Vec<u32>> =
+            HashMap::with_capacity(export.bases.len());
         for (idx, b) in export.bases.iter().enumerate() {
-            base_by_name_lower
-                .entry(b.name.to_ascii_lowercase())
-                .or_default()
-                .push(idx);
+            let key: Box<str> = b.name.to_ascii_lowercase().into_boxed_str();
+            base_buckets.entry(key).or_default().push(idx as u32);
         }
-        // Sort per-name bucket so non-hidden bases come first, preferring endgame (higher req_level)
-        // bases over Act/Normal duplicates.
-        for list in base_by_name_lower.values_mut() {
+        let mut base_idx_csr: Vec<u32> = Vec::with_capacity(export.bases.len());
+        let mut base_by_name_lower: HashMap<Box<str>, (u32, u16)> =
+            HashMap::with_capacity(base_buckets.len());
+        for (k, mut list) in base_buckets {
             list.sort_by_key(|&i| {
-                (
-                    export.bases[i].hidden,
-                    std::cmp::Reverse(export.bases[i].req_level),
-                )
+                let b = &export.bases[i as usize];
+                (b.hidden, std::cmp::Reverse(b.req_level))
             });
+            let off = base_idx_csr.len() as u32;
+            let len = list.len().min(u16::MAX as usize) as u16;
+            base_idx_csr.extend_from_slice(&list[..len as usize]);
+            base_by_name_lower.insert(k, (off, len));
         }
 
-        let mut renamed_lower = HashMap::with_capacity(export.renamed_bases.len());
-        for (old_name, new_name) in &export.renamed_bases {
-            renamed_lower.insert(old_name.to_ascii_lowercase(), new_name.clone());
+        // 2. Compact renamed_bases -> renamed_lower and drop redundant map.
+        let mut renamed_lower: HashMap<Box<str>, Box<str>> =
+            HashMap::with_capacity(export.renamed_bases.len());
+        for (old_name, new_name) in export.renamed_bases.drain() {
+            renamed_lower.insert(
+                old_name.to_ascii_lowercase().into_boxed_str(),
+                new_name.into_boxed_str(),
+            );
+        }
+        export.renamed_bases = HashMap::new();
+
+        // 3. Intern all tags across bases and mods into ONE flat Vec<u16> arena.
+        let mut tag_strings: Vec<Box<str>> = Vec::with_capacity(256);
+        let mut tag_to_id: HashMap<Box<str>, u16> = HashMap::with_capacity(256);
+        let mut intern_tag = |tag: &str| -> u16 {
+            if let Some(&id) = tag_to_id.get(tag) {
+                return id;
+            }
+            let id = tag_strings.len().min(TAG_ID_MASK as usize) as u16;
+            let boxed: Box<str> = tag.into();
+            tag_strings.push(boxed.clone());
+            tag_to_id.insert(boxed, id);
+            id
+        };
+
+        let mut tag_arena: Vec<u16> = Vec::with_capacity(export.bases.len() * 6 + export.mods.len() * 6);
+        let mut base_tag_ranges: Vec<(u32, u16)> = Vec::with_capacity(export.bases.len());
+        for b in &mut export.bases {
+            let off = tag_arena.len() as u32;
+            for t in &b.tags {
+                let tid = intern_tag(t);
+                tag_arena.push(tid);
+            }
+            let len = (tag_arena.len() as u32 - off).min(u16::MAX as u32) as u16;
+            base_tag_ranges.push((off, len));
+            // Drain redundant base.tags heap allocations into the arena.
+            b.tags = Vec::new();
+            shrink_string(&mut b.id);
+            shrink_string(&mut b.name);
+            shrink_string(&mut b.item_type);
+            shrink_string(&mut b.sub_type);
+            shrink_string(&mut b.implicit);
         }
 
-        let mut mod_by_id = HashMap::with_capacity(export.mods.len());
-        let mut mods_by_group: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut mods_by_affix_lower: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut mods_by_stat_skeleton: HashMap<String, Vec<usize>> = HashMap::new();
+        // 4. Build mod metadata, stat ranges/skeletons, pool partitions, and CSR indexes.
+        let mod_count = export.mods.len();
+        let mut mod_meta: Vec<ModCompactMeta> = Vec::with_capacity(mod_count);
+        let mut stat_ranges_arena: Vec<(f32, f32)> = Vec::with_capacity(mod_count * 2);
+        let mut stat_skels_arena: Vec<u32> = Vec::with_capacity(mod_count + 256);
 
-        for (idx, m) in export.mods.iter().enumerate() {
-            mod_by_id.insert(m.id.clone(), idx);
+        let mut group_to_id: HashMap<Box<str>, u16> = HashMap::with_capacity(1200);
+        let mut next_group_id: u16 = 1; // 0 reserved for empty group ""
+        let mut group_buckets: HashMap<Box<str>, Vec<u32>> = HashMap::with_capacity(1200);
+        let mut affix_buckets: HashMap<Box<str>, Vec<u32>> = HashMap::with_capacity(1600);
+        let mut skel_buckets: HashMap<Box<str>, (u32, bool, Vec<u32>)> =
+            HashMap::with_capacity(1200);
+        let mut next_skel_id: u32 = 1;
+        let mut pool_buckets: [Vec<u32>; ModPoolKind::COUNT] =
+            std::array::from_fn(|_| Vec::new());
+
+        for (idx, m) in export.mods.iter_mut().enumerate() {
+            let idx_u32 = idx as u32;
+            let slot = m.slot();
+            let non_eq_veiled = m.pool == ModPoolKind::Veiled && is_non_equipment_veiled_mod(m);
+            pool_buckets[m.pool.as_index()].push(idx_u32);
+
+            let group_id = if m.group.is_empty() {
+                0
+            } else if let Some(&gid) = group_to_id.get(m.group.as_str()) {
+                gid
+            } else {
+                let gid = next_group_id;
+                next_group_id = next_group_id.saturating_add(1);
+                let boxed: Box<str> = m.group.as_str().into();
+                group_to_id.insert(boxed, gid);
+                gid
+            };
+
             if !m.group.is_empty() {
-                mods_by_group.entry(m.group.clone()).or_default().push(idx);
-            }
-            if !m.name.is_empty() {
-                mods_by_affix_lower
-                    .entry(m.name.to_ascii_lowercase())
-                    .or_default()
-                    .push(idx);
-            }
-            for stat in &m.stats {
-                let skel = normalize_stat_skeleton(stat);
-                if !skel.is_empty() {
-                    mods_by_stat_skeleton.entry(skel).or_default().push(idx);
+                if let Some(vec) = group_buckets.get_mut(m.group.as_str()) {
+                    vec.push(idx_u32);
+                } else {
+                    group_buckets.insert(m.group.as_str().into(), vec![idx_u32]);
                 }
             }
+            if !m.name.is_empty() {
+                let key: Box<str> = m.name.to_ascii_lowercase().into_boxed_str();
+                affix_buckets.entry(key).or_default().push(idx_u32);
+            }
+
+            // Pack ordered weight rules into tag_arena.
+            let weight_off = tag_arena.len() as u32;
+            let wn = m.weight_keys.len().min(m.weight_vals.len());
+            let mut has_positive_weight = false;
+            for i in 0..wn {
+                let tid = intern_tag(&m.weight_keys[i]);
+                let pos = m.weight_vals[i] > 0;
+                if pos {
+                    has_positive_weight = true;
+                }
+                tag_arena.push(tid | if pos { TAG_POSITIVE_BIT } else { 0 });
+            }
+            let weight_len = (tag_arena.len() as u32 - weight_off).min(u16::MAX as u32) as u16;
+
+            // Pack mod_tags into tag_arena.
+            let mod_tags_off = tag_arena.len() as u32;
+            for t in &m.mod_tags {
+                let tid = intern_tag(t);
+                tag_arena.push(tid);
+            }
+            let mod_tags_len = (tag_arena.len() as u32 - mod_tags_off).min(u16::MAX as u32) as u16;
+
+            // Pack added_tags into tag_arena.
+            let added_tags_off = tag_arena.len() as u32;
+            for t in &m.added_tags {
+                let tid = intern_tag(t);
+                tag_arena.push(tid);
+            }
+            let added_tags_len =
+                (tag_arena.len() as u32 - added_tags_off).min(u16::MAX as u32) as u16;
+
+            // Pre-parse stat ranges & stat skeleton IDs into flat arenas.
+            let stat_ranges_off = stat_ranges_arena.len() as u32;
+            let stat_skels_off = stat_skels_arena.len() as u32;
+            let is_multiline = m.stats.len() >= 2;
+            for stat in &m.stats {
+                extract_template_ranges_f32(stat, &mut stat_ranges_arena);
+                let skel = normalize_stat_skeleton(stat);
+                if !skel.is_empty() {
+                    let skel_id = if let Some(entry) = skel_buckets.get_mut(skel.as_str()) {
+                        entry.1 |= is_multiline;
+                        if entry.2.last().copied() != Some(idx_u32) {
+                            entry.2.push(idx_u32);
+                        }
+                        entry.0
+                    } else {
+                        let sid = next_skel_id;
+                        next_skel_id = next_skel_id.saturating_add(1);
+                        skel_buckets.insert(skel.into_boxed_str(), (sid, is_multiline, vec![idx_u32]));
+                        sid
+                    };
+                    stat_skels_arena.push(skel_id);
+                } else {
+                    stat_skels_arena.push(0);
+                }
+            }
+            let stat_ranges_len =
+                (stat_ranges_arena.len() as u32 - stat_ranges_off).min(u16::MAX as u32) as u16;
+            let stat_skels_len =
+                (stat_skels_arena.len() as u32 - stat_skels_off).min(u16::MAX as u32) as u16;
+
+            mod_meta.push(ModCompactMeta {
+                slot,
+                non_eq_veiled,
+                has_positive_weight,
+                group_id,
+                weight_off,
+                weight_len,
+                mod_tags_off,
+                mod_tags_len,
+                added_tags_off,
+                added_tags_len,
+                stat_ranges_off,
+                stat_ranges_len,
+                stat_skels_off,
+                stat_skels_len,
+            });
+
+            // Retain ONLY positive non-"default" weight_keys for single-stat single-hash Item mods
+            // so external `trade_gen::resolve_stat_id` preferred_tag matching remains 100% intact.
+            if m.pool == ModPoolKind::Item && m.stats.len() == 1 && m.trade_hashes.len() == 1 {
+                let mut kept: Vec<String> = Vec::new();
+                for i in 0..wn {
+                    if m.weight_vals[i] > 0 && m.weight_keys[i] != "default" {
+                        let mut k = std::mem::take(&mut m.weight_keys[i]);
+                        k.shrink_to_fit();
+                        kept.push(k);
+                    }
+                }
+                kept.shrink_to_fit();
+                m.weight_keys = kept;
+            } else {
+                m.weight_keys = Vec::new();
+            }
+            m.weight_vals = Vec::new();
+            m.mod_tags = Vec::new();
+            m.added_tags = Vec::new();
+
+            shrink_string(&mut m.id);
+            shrink_string(&mut m.affix);
+            shrink_string(&mut m.name);
+            shrink_string(&mut m.group);
+            for st in &mut m.stats {
+                shrink_string(st);
+            }
+            m.stats.shrink_to_fit();
+            m.trade_hashes.shrink_to_fit();
         }
+
+        // 5. Flatten pool partitions.
+        let mut pool_mod_indices: Vec<u32> = Vec::with_capacity(mod_count);
+        let mut pool_ranges: [(u32, u32); ModPoolKind::COUNT] = [(0, 0); ModPoolKind::COUNT];
+        for (p_idx, bucket) in pool_buckets.into_iter().enumerate() {
+            let start = pool_mod_indices.len() as u32;
+            pool_mod_indices.extend(bucket);
+            let end = pool_mod_indices.len() as u32;
+            pool_ranges[p_idx] = (start, end);
+        }
+
+        // 6. Build sorted mod_by_id lookup (1 allocation; dedup keeps last index like HashMap::insert).
+        let mut mod_by_id_sorted: Vec<u32> = (0..mod_count as u32).collect();
+        mod_by_id_sorted.sort_by(|&a, &b| {
+            export.mods[a as usize]
+                .id
+                .cmp(&export.mods[b as usize].id)
+                .then_with(|| b.cmp(&a))
+        });
+        mod_by_id_sorted.dedup_by(|a, b| export.mods[*a as usize].id == export.mods[*b as usize].id);
+        mod_by_id_sorted.shrink_to_fit();
+
+        // 7. Flatten group / affix / skeleton CSR secondary indexes.
+        let mut group_idx_csr: Vec<u32> = Vec::with_capacity(mod_count);
+        let mut mods_by_group: HashMap<Box<str>, (u32, u16)> =
+            HashMap::with_capacity(group_buckets.len());
+        for (k, list) in group_buckets {
+            let off = group_idx_csr.len() as u32;
+            let len = list.len().min(u16::MAX as usize) as u16;
+            group_idx_csr.extend_from_slice(&list[..len as usize]);
+            mods_by_group.insert(k, (off, len));
+        }
+
+        let mut affix_idx_csr: Vec<u32> = Vec::with_capacity(mod_count);
+        let mut mods_by_affix_lower: HashMap<Box<str>, (u32, u16)> =
+            HashMap::with_capacity(affix_buckets.len());
+        for (k, list) in affix_buckets {
+            let off = affix_idx_csr.len() as u32;
+            let len = list.len().min(u16::MAX as usize) as u16;
+            affix_idx_csr.extend_from_slice(&list[..len as usize]);
+            mods_by_affix_lower.insert(k, (off, len));
+        }
+
+        let mut skel_idx_csr: Vec<u32> = Vec::with_capacity(mod_count + 512);
+        let mut mods_by_stat_skeleton: HashMap<Box<str>, SkelBucket> =
+            HashMap::with_capacity(skel_buckets.len());
+        for (k, (skel_id, has_multiline, list)) in skel_buckets {
+            let off = skel_idx_csr.len() as u32;
+            let len = list.len().min(u16::MAX as usize) as u16;
+            skel_idx_csr.extend_from_slice(&list[..len as usize]);
+            mods_by_stat_skeleton.insert(
+                k,
+                SkelBucket {
+                    skel_id,
+                    off,
+                    len,
+                    has_multiline,
+                },
+            );
+        }
+
+        // 8. Precompute distinct multi-line rune skeleton tuples (sorted longest-first) & drop slot payloads.
+        let mut rune_multi_patterns: Vec<Vec<Box<str>>> = Vec::new();
+        for r in &mut export.runes {
+            for slot in r.slots.values() {
+                if slot.stats.len() >= 2 {
+                    let pat: Vec<Box<str>> = slot
+                        .stats
+                        .iter()
+                        .map(|s| normalize_stat_skeleton(s))
+                        .filter(|s| !s.is_empty())
+                        .map(String::into_boxed_str)
+                        .collect();
+                    if pat.len() >= 2 && !rune_multi_patterns.contains(&pat) {
+                        rune_multi_patterns.push(pat);
+                    }
+                }
+            }
+            r.slots = HashMap::new();
+            shrink_string(&mut r.name);
+        }
+        rune_multi_patterns.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        rune_multi_patterns.shrink_to_fit();
+
+        // 9. Prune unused liquid_emotion.mods & shrink remaining payload capacities.
+        for emo in &mut export.liquid_emotions {
+            emo.mods = HashMap::new();
+            shrink_string(&mut emo.name);
+            shrink_string(&mut emo.notable);
+            shrink_string(&mut emo.kind);
+            for r in &mut emo.recipe {
+                shrink_string(r);
+            }
+            emo.recipe.shrink_to_fit();
+            for st in &mut emo.stats {
+                shrink_string(st);
+            }
+            emo.stats.shrink_to_fit();
+        }
+        for ess in &mut export.essences {
+            shrink_string(&mut ess.id);
+            shrink_string(&mut ess.name);
+            shrink_string(&mut ess.tier);
+            shrink_string(&mut ess.essence_type);
+            ess.mods.shrink_to_fit();
+        }
+
+        shrink_string(&mut export.pob_version);
+        export.bases.shrink_to_fit();
+        export.mods.shrink_to_fit();
+        export.essences.shrink_to_fit();
+        export.liquid_emotions.shrink_to_fit();
+        export.runes.shrink_to_fit();
+
+        tag_strings.shrink_to_fit();
+        tag_to_id.shrink_to_fit();
+        tag_arena.shrink_to_fit();
+        base_tag_ranges.shrink_to_fit();
+        mod_meta.shrink_to_fit();
+        stat_ranges_arena.shrink_to_fit();
+        stat_skels_arena.shrink_to_fit();
+        pool_mod_indices.shrink_to_fit();
+        base_idx_csr.shrink_to_fit();
+        base_by_name_lower.shrink_to_fit();
+        renamed_lower.shrink_to_fit();
+        group_idx_csr.shrink_to_fit();
+        mods_by_group.shrink_to_fit();
+        affix_idx_csr.shrink_to_fit();
+        mods_by_affix_lower.shrink_to_fit();
+        skel_idx_csr.shrink_to_fit();
+        mods_by_stat_skeleton.shrink_to_fit();
 
         Self {
             pob_version: export.pob_version,
@@ -370,12 +852,233 @@ impl CraftPool {
             essences: export.essences,
             liquid_emotions: export.liquid_emotions,
             runes: export.runes,
+            tag_strings,
+            tag_to_id,
+            tag_arena,
+            base_tag_ranges,
+            mod_meta,
+            stat_ranges_arena,
+            stat_skels_arena,
+            pool_mod_indices,
+            pool_ranges,
+            rune_multi_patterns,
+            base_idx_csr,
             base_by_name_lower,
             renamed_lower,
-            mod_by_id,
+            mod_by_id_sorted,
+            group_idx_csr,
             mods_by_group,
+            affix_idx_csr,
             mods_by_affix_lower,
+            skel_idx_csr,
             mods_by_stat_skeleton,
+        }
+    }
+
+    /// O(1) index recovery if `m` points into `self.mods` (100% safe Rust).
+    #[inline]
+    pub fn mod_index_of(&self, m: &CraftMod) -> Option<usize> {
+        let base = self.mods.as_ptr() as usize;
+        let ptr = (m as *const CraftMod) as usize;
+        let stride = std::mem::size_of::<CraftMod>();
+        if ptr >= base && stride > 0 {
+            let diff = ptr - base;
+            if diff.is_multiple_of(stride) {
+                let idx = diff / stride;
+                if idx < self.mods.len() {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// O(1) index recovery if `b` points into `self.bases` (100% safe Rust).
+    #[inline]
+    pub fn base_index_of(&self, b: &CraftBase) -> Option<usize> {
+        let base = self.bases.as_ptr() as usize;
+        let ptr = (b as *const CraftBase) as usize;
+        let stride = std::mem::size_of::<CraftBase>();
+        if ptr >= base && stride > 0 {
+            let diff = ptr - base;
+            if diff.is_multiple_of(stride) {
+                let idx = diff / stride;
+                if idx < self.bases.len() {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the affix slot of `m` using O(1) precomputed metadata when `m` belongs to `self`.
+    #[inline]
+    pub fn mod_slot(&self, m: &CraftMod) -> AffixSlot {
+        if let Some(idx) = self.mod_index_of(m) {
+            self.mod_meta[idx].slot
+        } else {
+            m.slot()
+        }
+    }
+
+    /// Zero-alloc iterator over `m`'s `mod_tags` (reading from the interned arena when in `self`).
+    #[inline]
+    pub fn mod_tags_iter<'a>(&'a self, m: &'a CraftMod) -> TagIter<'a> {
+        if let Some(idx) = self.mod_index_of(m) {
+            let meta = self.mod_meta[idx];
+            let s = meta.mod_tags_off as usize;
+            let e = s + meta.mod_tags_len as usize;
+            TagIter::Interned {
+                arena: &self.tag_arena[s..e],
+                strings: &self.tag_strings,
+                idx: 0,
+            }
+        } else {
+            TagIter::Owned {
+                slice: &m.mod_tags,
+                idx: 0,
+            }
+        }
+    }
+
+    /// Zero-alloc iterator over `m`'s dynamic `added_tags`.
+    #[inline]
+    pub fn mod_added_tags_iter<'a>(&'a self, m: &'a CraftMod) -> TagIter<'a> {
+        if let Some(idx) = self.mod_index_of(m) {
+            let meta = self.mod_meta[idx];
+            let s = meta.added_tags_off as usize;
+            let e = s + meta.added_tags_len as usize;
+            TagIter::Interned {
+                arena: &self.tag_arena[s..e],
+                strings: &self.tag_strings,
+                idx: 0,
+            }
+        } else {
+            TagIter::Owned {
+                slice: &m.added_tags,
+                idx: 0,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn mod_has_added_tags(&self, m: &CraftMod) -> bool {
+        if let Some(idx) = self.mod_index_of(m) {
+            self.mod_meta[idx].added_tags_len > 0
+        } else {
+            !m.added_tags.is_empty()
+        }
+    }
+
+    /// Zero-alloc ordered iterator over `(weight_key, is_positive)` pairs for `m`.
+    #[inline]
+    pub fn mod_weight_rules_iter<'a>(&'a self, m: &'a CraftMod) -> WeightRuleIter<'a> {
+        if let Some(idx) = self.mod_index_of(m) {
+            let meta = self.mod_meta[idx];
+            let s = meta.weight_off as usize;
+            let e = s + meta.weight_len as usize;
+            WeightRuleIter::Interned {
+                arena: &self.tag_arena[s..e],
+                strings: &self.tag_strings,
+                idx: 0,
+            }
+        } else {
+            WeightRuleIter::Owned {
+                keys: &m.weight_keys,
+                vals: &m.weight_vals,
+                idx: 0,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn mod_has_positive_weight(&self, m: &CraftMod) -> bool {
+        if let Some(idx) = self.mod_index_of(m) {
+            self.mod_meta[idx].has_positive_weight
+        } else {
+            m.weight_vals.iter().any(|&v| v > 0)
+        }
+    }
+
+    /// Ordered first-match `weightKey` check using the interned tag arena when `m` belongs to `self`.
+    #[inline]
+    pub fn is_mod_eligible(&self, m: &CraftMod, effective_tags: &HashSet<&str>) -> bool {
+        for (key, is_pos) in self.mod_weight_rules_iter(m) {
+            if effective_tags.contains(key) {
+                return is_pos;
+            }
+        }
+        false
+    }
+
+    /// Zero-alloc iterator over `b`'s base tags (interned arena when `b` belongs to `self`).
+    #[inline]
+    pub fn base_tags_iter<'a>(&'a self, b: &'a CraftBase) -> TagIter<'a> {
+        if let Some(idx) = self.base_index_of(b) {
+            let (off, len) = self.base_tag_ranges[idx];
+            let s = off as usize;
+            let e = s + len as usize;
+            TagIter::Interned {
+                arena: &self.tag_arena[s..e],
+                strings: &self.tag_strings,
+                idx: 0,
+            }
+        } else {
+            TagIter::Owned {
+                slice: &b.tags,
+                idx: 0,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn base_has_tag(&self, b: &CraftBase, tag: &str) -> bool {
+        self.base_tags_iter(b).any(|t| t == tag)
+    }
+
+    #[inline]
+    pub(crate) fn rune_multi_patterns(&self) -> &[Vec<Box<str>>] {
+        &self.rune_multi_patterns
+    }
+
+    #[inline]
+    pub(crate) fn stat_skeleton_lookup(&self, skel: &str) -> Option<(u32, &[u32], bool)> {
+        let bucket = self.mods_by_stat_skeleton.get(skel)?;
+        let s = bucket.off as usize;
+        let e = s + bucket.len as usize;
+        Some((bucket.skel_id, &self.skel_idx_csr[s..e], bucket.has_multiline))
+    }
+
+    #[inline]
+    pub(crate) fn stat_skeleton_id(&self, skel: &str) -> Option<u32> {
+        self.mods_by_stat_skeleton.get(skel).map(|b| b.skel_id)
+    }
+
+    #[inline]
+    pub(crate) fn mod_stat_ranges(&self, m: &CraftMod) -> Option<&[(f32, f32)]> {
+        let idx = self.mod_index_of(m)?;
+        let meta = self.mod_meta[idx];
+        let s = meta.stat_ranges_off as usize;
+        let e = s + meta.stat_ranges_len as usize;
+        Some(&self.stat_ranges_arena[s..e])
+    }
+
+    #[inline]
+    pub(crate) fn mod_stat_skel_ids(&self, m: &CraftMod) -> Option<&[u32]> {
+        let idx = self.mod_index_of(m)?;
+        let meta = self.mod_meta[idx];
+        let s = meta.stat_skels_off as usize;
+        let e = s + meta.stat_skels_len as usize;
+        Some(&self.stat_skels_arena[s..e])
+    }
+
+    #[inline]
+    pub(crate) fn mods_in_group_indices(&self, group: &str) -> &[u32] {
+        if let Some(&(off, len)) = self.mods_by_group.get(group) {
+            let s = off as usize;
+            &self.group_idx_csr[s..s + len as usize]
+        } else {
+            &[]
         }
     }
 
@@ -402,8 +1105,8 @@ impl CraftPool {
     pub fn normalize_base_name<'a>(&'a self, name: &'a str) -> &'a str {
         let trimmed = name.trim();
         let low = trimmed.to_ascii_lowercase();
-        if let Some(new_name) = self.renamed_lower.get(&low) {
-            return new_name.as_str();
+        if let Some(new_name) = self.renamed_lower.get(low.as_str()) {
+            return new_name.as_ref();
         }
         trimmed
     }
@@ -412,14 +1115,18 @@ impl CraftPool {
     pub fn find_base(&self, name: &str) -> Option<&CraftBase> {
         let canonical = self.normalize_base_name(name);
         let low = canonical.to_ascii_lowercase();
-        if let Some(indices) = self.base_by_name_lower.get(&low) {
-            return indices.first().map(|&i| &self.bases[i]);
+        if let Some(&(off, len)) = self.base_by_name_lower.get(low.as_str())
+            && len > 0
+        {
+            return Some(&self.bases[self.base_idx_csr[off as usize] as usize]);
         }
         // Fallback: strip parenthetical suffix like "Two-Stone Ring (Fire/Cold)" or "(Tier 5)".
         if let Some(stripped) = canonical.split(" (").next() {
             let slow = stripped.trim().to_ascii_lowercase();
-            if let Some(indices) = self.base_by_name_lower.get(&slow) {
-                return indices.first().map(|&i| &self.bases[i]);
+            if let Some(&(off, len)) = self.base_by_name_lower.get(slow.as_str())
+                && len > 0
+            {
+                return Some(&self.bases[self.base_idx_csr[off as usize] as usize]);
             }
         }
         None
@@ -452,29 +1159,43 @@ impl CraftPool {
     }
 
     pub fn find_mod(&self, id: &str) -> Option<&CraftMod> {
-        self.mod_by_id.get(id).map(|&i| &self.mods[i])
+        self.mod_by_id_sorted
+            .binary_search_by(|&idx| self.mods[idx as usize].id.as_str().cmp(id))
+            .ok()
+            .map(|pos| &self.mods[self.mod_by_id_sorted[pos] as usize])
     }
 
     pub fn mods_in_group(&self, group: &str) -> Vec<&CraftMod> {
-        self.mods_by_group
-            .get(group)
-            .map(|ids| ids.iter().map(|&i| &self.mods[i]).collect())
-            .unwrap_or_default()
+        self.mods_in_group_indices(group)
+            .iter()
+            .map(|&i| &self.mods[i as usize])
+            .collect()
     }
 
     pub fn find_mods_by_affix_name(&self, affix_name: &str) -> Vec<&CraftMod> {
-        self.mods_by_affix_lower
-            .get(&affix_name.trim().to_ascii_lowercase())
-            .map(|ids| ids.iter().map(|&i| &self.mods[i]).collect())
-            .unwrap_or_default()
+        let low = affix_name.trim().to_ascii_lowercase();
+        if let Some(&(off, len)) = self.mods_by_affix_lower.get(low.as_str()) {
+            let s = off as usize;
+            self.affix_idx_csr[s..s + len as usize]
+                .iter()
+                .map(|&i| &self.mods[i as usize])
+                .collect()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn find_mods_by_stat_line(&self, stat_line: &str) -> Vec<&CraftMod> {
         let skel = normalize_stat_skeleton(stat_line);
-        self.mods_by_stat_skeleton
-            .get(&skel)
-            .map(|ids| ids.iter().map(|&i| &self.mods[i]).collect())
-            .unwrap_or_default()
+        if let Some(bucket) = self.mods_by_stat_skeleton.get(skel.as_str()) {
+            let s = bucket.off as usize;
+            self.skel_idx_csr[s..s + bucket.len as usize]
+                .iter()
+                .map(|&i| &self.mods[i as usize])
+                .collect()
+        } else {
+            Vec::new()
+        }
     }
 
     /// Computes true `(max_prefixes, max_suffixes)` for an item, honoring non-3/3 bases
@@ -551,66 +1272,121 @@ impl CraftPool {
         slot_filter: Option<AffixSlot>,
         equipment_only_veiled: bool,
     ) -> Vec<EligibleMod<'_>> {
-        // First collect all structurally eligible mods on these tags (ignoring ilvl) so we can
-        // assign true `tier_rank` (T1 = highest ilvl tier on this base for that group).
-        // Partition strictly by `m.pool` so ModVeiled iLv 65 entries NEVER corrupt ModItem tier ranks!
-        let mut group_levels: HashMap<(ModPoolKind, &str, AffixSlot), Vec<u8>> = HashMap::new();
-        let mut eligible_raw: Vec<&CraftMod> = Vec::new();
-
-        for m in &self.mods {
-            if !pools.contains(&m.pool) {
-                continue;
-            }
-            if m.pool == ModPoolKind::Veiled && equipment_only_veiled && is_non_equipment_veiled_mod(m)
-            {
-                continue;
-            }
-            let slot = m.slot();
-            if let Some(want_slot) = slot_filter
-                && slot != want_slot
-            {
-                continue;
-            }
-            if !is_mod_eligible_ordered(m, effective_tags) {
-                continue;
-            }
-            group_levels
-                .entry((m.pool, m.group.as_str(), slot))
-                .or_default()
-                .push(m.level);
-            if m.level <= ilvl {
-                eligible_raw.push(m);
-            }
-        }
-
-        // Deduplicate & sort descending per group so index 0 is T1.
-        for levels in group_levels.values_mut() {
-            levels.sort_unstable_by(|a, b| b.cmp(a));
-            levels.dedup();
-        }
-
-        eligible_raw
-            .into_iter()
-            .map(|m| {
-                let key = (m.pool, m.group.as_str(), m.slot());
-                let (rank, total) = group_levels
-                    .get(&key)
-                    .map(|lvls| {
-                        let pos = lvls
-                            .iter()
-                            .position(|&l| l == m.level)
-                            .map(|p| (p + 1) as u8)
-                            .unwrap_or(1);
-                        (pos, lvls.len().min(u8::MAX as usize) as u8)
-                    })
-                    .unwrap_or((1, 1));
-                EligibleMod {
-                    mod_entry: m,
-                    tier_rank: rank,
-                    total_tiers_for_base: total,
+        // Convert effective_tags once into a stack `[u64; 4]` bitset (256 interned tags fit on stack;
+        // live PoE 2 pool has 167 unique tags!).
+        let use_stack = self.tag_strings.len() <= 256;
+        let mut stack_bits = [0u64; 4];
+        let mut heap_bits: Vec<u64> = if use_stack {
+            Vec::new()
+        } else {
+            vec![0u64; self.tag_strings.len().div_ceil(64)]
+        };
+        for &tag in effective_tags {
+            if let Some(&tid) = self.tag_to_id.get(tag) {
+                let idx = tid as usize;
+                if use_stack {
+                    stack_bits[idx >> 6] |= 1u64 << (idx & 63);
+                } else {
+                    heap_bits[idx >> 6] |= 1u64 << (idx & 63);
                 }
-            })
-            .collect()
+            }
+        }
+
+        // Partition strictly by `(pool, group_id, slot)` into a 256-bit `[u128; 2]` level mask
+        // (zero inner Vec allocations, zero sort/dedup!).
+        let mut group_masks: HashMap<u32, [u128; 2]> = HashMap::with_capacity(96);
+        let mut eligible_raw: Vec<(usize, u32)> = Vec::with_capacity(192);
+        let mut seen_pool_mask: u16 = 0;
+
+        for &pk in pools {
+            let p_idx = pk.as_index();
+            let p_bit = 1u16 << p_idx;
+            if (seen_pool_mask & p_bit) != 0 {
+                continue;
+            }
+            seen_pool_mask |= p_bit;
+            let (r_start, r_end) = self.pool_ranges[p_idx];
+            for &mod_idx_u32 in &self.pool_mod_indices[r_start as usize..r_end as usize] {
+                let mod_idx = mod_idx_u32 as usize;
+                let meta = self.mod_meta[mod_idx];
+                if pk == ModPoolKind::Veiled && equipment_only_veiled && meta.non_eq_veiled {
+                    continue;
+                }
+                if let Some(want_slot) = slot_filter
+                    && meta.slot != want_slot
+                {
+                    continue;
+                }
+
+                // Ordered first-match weight rule evaluation via 1-ns bit tests.
+                let ws = meta.weight_off as usize;
+                let we = ws + meta.weight_len as usize;
+                let mut is_elig = false;
+                for &entry in &self.tag_arena[ws..we] {
+                    let tid = (entry & TAG_ID_MASK) as usize;
+                    let present = if use_stack {
+                        (stack_bits[tid >> 6] & (1u64 << (tid & 63))) != 0
+                    } else {
+                        (heap_bits[tid >> 6] & (1u64 << (tid & 63))) != 0
+                    };
+                    if present {
+                        is_elig = (entry & TAG_POSITIVE_BIT) != 0;
+                        break;
+                    }
+                }
+                if !is_elig {
+                    continue;
+                }
+
+                let m = &self.mods[mod_idx];
+                let slot_u32 = match meta.slot {
+                    AffixSlot::Prefix => 0u32,
+                    AffixSlot::Suffix => 1u32,
+                    AffixSlot::Corrupted => 2u32,
+                    AffixSlot::Unknown => 3u32,
+                };
+                let gkey = ((p_idx as u32) << 24) | (slot_u32 << 16) | (meta.group_id as u32);
+                let mask = group_masks.entry(gkey).or_insert([0u128; 2]);
+                let lvl = m.level;
+                mask[(lvl >> 7) as usize] |= 1u128 << (lvl & 127);
+
+                if lvl <= ilvl {
+                    eligible_raw.push((mod_idx, gkey));
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(eligible_raw.len());
+        for (mod_idx, gkey) in eligible_raw {
+            let m = &self.mods[mod_idx];
+            let mask = group_masks.get(&gkey).copied().unwrap_or([0u128; 2]);
+            let total = (mask[0].count_ones() + mask[1].count_ones())
+                .max(1)
+                .min(u8::MAX as u32) as u8;
+            let lvl = m.level;
+            let higher = if lvl < 128 {
+                let hi0 = if lvl == 127 {
+                    0
+                } else {
+                    (mask[0] >> (lvl + 1)).count_ones()
+                };
+                hi0 + mask[1].count_ones()
+            } else {
+                let s = lvl - 128;
+                if s == 127 {
+                    0
+                } else {
+                    (mask[1] >> (s + 1)).count_ones()
+                }
+            };
+            let rank = (higher + 1).min(u8::MAX as u32) as u8;
+            out.push(EligibleMod {
+                mod_entry: m,
+                tier_rank: rank,
+                total_tiers_for_base: total,
+            });
+        }
+        out
     }
 }
 
@@ -805,9 +1581,52 @@ fn parse_signed_affix_cap_delta(lower_line: &str, needle: &str) -> Option<i16> {
     }
 }
 
+/// Extracts `(lo, hi)` numeric template ranges from a mod stat line directly into `out`.
+pub(crate) fn extract_template_ranges_f32(stat: &str, out: &mut Vec<(f32, f32)>) {
+    let bytes = stat.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(close_rel) = stat[i + 1..].find(')')
+        {
+            let inner = &stat[i + 1..i + 1 + close_rel];
+            let search_start = usize::from(inner.starts_with('-'));
+            if let Some(dash_rel) = inner[search_start..].find('-') {
+                let dash = search_start + dash_rel;
+                if let (Ok(a), Ok(b)) = (
+                    inner[..dash].parse::<f32>(),
+                    inner[dash + 1..].parse::<f32>(),
+                ) {
+                    out.push((a, b));
+                    i += close_rel + 2;
+                    continue;
+                }
+            }
+        }
+        if bytes[i].is_ascii_digit() {
+            let start = if i > 0
+                && bytes[i - 1] == b'-'
+                && (i == 1 || !bytes[i - 2].is_ascii_alphanumeric())
+            {
+                i - 1
+            } else {
+                i
+            };
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if let Ok(v) = stat[start..i].parse::<f32>() {
+                out.push((v, v));
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
 /// Normalizes a stat template or rolled stat line into a numeric-stripped skeleton
 /// for fast fuzzy mod matching (e.g. `"+(80-99) to maximum Life"` and `"+92 to maximum Life"`
-/// both normalize to `"+# to maximum life"`).
+/// both normalize to `"+# to maximum life"`). Single heap allocation!
 pub fn normalize_stat_skeleton(line: &str) -> String {
     let trimmed = line
         .trim()
@@ -821,6 +1640,7 @@ pub fn normalize_stat_skeleton(line: &str) -> String {
     let mut out = String::with_capacity(trimmed.len());
     let bytes = trimmed.as_bytes();
     let mut i = 0;
+    let mut pending_space = false;
     while i < bytes.len() {
         let b = bytes[i];
         // Handle parenthesized numeric ranges like `(80-99)` or `(-50-30)`
@@ -834,6 +1654,10 @@ pub fn normalize_stat_skeleton(line: &str) -> String {
                     .all(|c| c.is_ascii_digit() || c == b'-' || c == b'.' || c == b'+')
                 && inner.bytes().any(|c| c.is_ascii_digit())
             {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
                 if !out.ends_with('#') {
                     out.push('#');
                 }
@@ -861,20 +1685,49 @@ pub fn normalize_stat_skeleton(line: &str) -> String {
                     i += close_rel + 2;
                 }
             }
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
             if !out.ends_with('#') {
                 out.push('#');
             }
             continue;
         }
+        if b.is_ascii() {
+            if b.is_ascii_whitespace() {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+            } else {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(b.to_ascii_lowercase() as char);
+            }
+            i += 1;
+            continue;
+        }
         let Some(ch) = trimmed[i..].chars().next() else {
             break;
         };
-        for lc in ch.to_lowercase() {
-            out.push(lc);
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
         }
         i += ch.len_utf8();
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 /// Outcome of applying an Essence to a specific base item.
@@ -896,15 +1749,25 @@ pub struct EssenceResolver;
 impl EssenceResolver {
     /// Maps a `CraftBase` to the exact slot key used in PoB 2's `Data/Essence.lua`.
     pub fn essence_slot_key(base: &CraftBase) -> &'static str {
+        Self::essence_slot_key_with_pool(base, None)
+    }
+
+    pub(crate) fn essence_slot_key_with_pool(
+        base: &CraftBase,
+        pool: Option<&CraftPool>,
+    ) -> &'static str {
+        let has_tag = |tag: &str| -> bool {
+            pool.map_or_else(|| base.has_tag(tag), |p| p.base_has_tag(base, tag))
+        };
         match base.item_type.as_str() {
             "Shield" => {
-                if base.has_tag("str_shield") {
+                if has_tag("str_shield") {
                     "TowerShield"
-                } else if base.has_tag("dex_shield") {
+                } else if has_tag("dex_shield") {
                     "Buckler"
-                } else if base.has_tag("str_dex_shield") {
+                } else if has_tag("str_dex_shield") {
                     "Targe"
-                } else if base.has_tag("str_int_shield") || base.has_tag("dex_int_shield") {
+                } else if has_tag("str_int_shield") || has_tag("dex_int_shield") {
                     "CrestShield"
                 } else if base.name.to_ascii_lowercase().contains("buckler") {
                     "Buckler"
@@ -944,9 +1807,9 @@ impl EssenceResolver {
             "Flail" => "Flail",
             "Talisman" => "Talisman",
             _ => {
-                if base.has_tag("warstaff") {
+                if has_tag("warstaff") {
                     "Warstaff"
-                } else if base.has_tag("trap") {
+                } else if has_tag("trap") {
                     "TrapTool"
                 } else {
                     ""
@@ -987,7 +1850,7 @@ impl EssenceResolver {
             "EssenceDisplayDefences3" => Some(5u8),
             _ => None,
         } {
-            let resolved = resolve_defence_essence_mod_id(base, def_tier);
+            let resolved = resolve_defence_essence_mod_id_with_pool(base, def_tier, pool);
             return ResolvedEssenceOutcome::GuaranteedMod(resolved.to_string());
         }
 
@@ -1047,7 +1910,7 @@ impl EssenceResolver {
             return Some(ResolvedEssenceOutcome::MarkOfTheAbyssalLord);
         }
 
-        let slot_key = Self::essence_slot_key(base);
+        let slot_key = Self::essence_slot_key_with_pool(base, pool);
         if slot_key.is_empty() {
             return None;
         }
@@ -1077,9 +1940,12 @@ fn filter_attribute_choice_for_base(
     base: &CraftBase,
     pool: Option<&CraftPool>,
 ) -> ResolvedEssenceOutcome {
-    let base_tags: HashSet<&str> = base.tags.iter().map(String::as_str).collect();
+    let base_tags: HashSet<&str> = match pool {
+        Some(p) => p.base_tags_iter(base).collect(),
+        None => base.tags.iter().map(String::as_str).collect(),
+    };
 
-    // 1. Pool-backed exact eligibility via `is_mod_eligible_ordered` when pool mods carry
+    // 1. Pool-backed exact eligibility via interned ordered weight rules when pool mods carry
     //    real positive weight keys (Essence-exclusive `EssencePercent*` mods have all-zero
     //    spawn weights so they fall through to all 3 on Amulets).
     if let Some(p) = pool {
@@ -1087,9 +1953,9 @@ fn filter_attribute_choice_for_base(
         let mut saw_positive_weight_mod = false;
         for &mid in &triplet {
             if let Some(cm) = p.find_mod(mid) {
-                if cm.weight_vals.iter().any(|&v| v > 0) {
+                if p.mod_has_positive_weight(cm) {
                     saw_positive_weight_mod = true;
-                    if is_mod_eligible_ordered(cm, &base_tags) {
+                    if p.is_mod_eligible(cm, &base_tags) {
                         eligible.push(mid.to_string());
                     }
                 } else {
@@ -1190,30 +2056,37 @@ fn filter_attribute_choice_for_base(
     ResolvedEssenceOutcome::AttributeChoice(triplet.into_iter().map(str::to_string).collect())
 }
 
-fn resolve_defence_essence_mod_id(base: &CraftBase, mod_tier_num: u8) -> &'static str {
+fn resolve_defence_essence_mod_id_with_pool(
+    base: &CraftBase,
+    mod_tier_num: u8,
+    pool: Option<&CraftPool>,
+) -> &'static str {
+    let has_tag = |tag: &str| -> bool {
+        pool.map_or_else(|| base.has_tag(tag), |p| p.base_has_tag(base, tag))
+    };
     // Trust explicit armour/shield/focus tags BEFORE falling back to numeric defence fields
     // (avoids Runeforged bases with cross-stat secondary values resolving to the wrong defence mod).
-    let tag_str = base.has_tag("str_armour")
-        || base.has_tag("str_dex_armour")
-        || base.has_tag("str_int_armour")
-        || base.has_tag("str_dex_int_armour")
-        || base.has_tag("str_shield")
-        || base.has_tag("str_dex_shield")
-        || base.has_tag("str_int_shield");
-    let tag_dex = base.has_tag("dex_armour")
-        || base.has_tag("str_dex_armour")
-        || base.has_tag("dex_int_armour")
-        || base.has_tag("str_dex_int_armour")
-        || base.has_tag("dex_shield")
-        || base.has_tag("str_dex_shield")
-        || base.has_tag("dex_int_shield");
-    let tag_int = base.has_tag("int_armour")
-        || base.has_tag("str_int_armour")
-        || base.has_tag("dex_int_armour")
-        || base.has_tag("str_dex_int_armour")
-        || base.has_tag("str_int_shield")
-        || base.has_tag("dex_int_shield")
-        || base.has_tag("focus");
+    let tag_str = has_tag("str_armour")
+        || has_tag("str_dex_armour")
+        || has_tag("str_int_armour")
+        || has_tag("str_dex_int_armour")
+        || has_tag("str_shield")
+        || has_tag("str_dex_shield")
+        || has_tag("str_int_shield");
+    let tag_dex = has_tag("dex_armour")
+        || has_tag("str_dex_armour")
+        || has_tag("dex_int_armour")
+        || has_tag("str_dex_int_armour")
+        || has_tag("dex_shield")
+        || has_tag("str_dex_shield")
+        || has_tag("dex_int_shield");
+    let tag_int = has_tag("int_armour")
+        || has_tag("str_int_armour")
+        || has_tag("dex_int_armour")
+        || has_tag("str_dex_int_armour")
+        || has_tag("str_int_shield")
+        || has_tag("dex_int_shield")
+        || has_tag("focus");
 
     let (has_str, has_dex, has_int) = if tag_str || tag_dex || tag_int {
         (tag_str, tag_dex, tag_int)

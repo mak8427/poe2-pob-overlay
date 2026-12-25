@@ -358,6 +358,15 @@ pub fn filter_homogenising_pool<'a>(
     candidates: &[&'a CraftMod],
     existing_mod_tags: &HashSet<&str>,
 ) -> Vec<&'a CraftMod> {
+    filter_homogenising_pool_with_pool(candidates, existing_mod_tags, None)
+}
+
+/// Pool-aware version of `filter_homogenising_pool` that reads interned `mod_tags` from `pool`.
+pub fn filter_homogenising_pool_with_pool<'a>(
+    candidates: &[&'a CraftMod],
+    existing_mod_tags: &HashSet<&str>,
+    pool: Option<&CraftPool>,
+) -> Vec<&'a CraftMod> {
     if existing_mod_tags.is_empty() {
         return candidates.to_vec();
     }
@@ -365,11 +374,14 @@ pub fn filter_homogenising_pool<'a>(
         .iter()
         .copied()
         .filter(|m| {
-            m.mod_tags.iter().any(|t| {
-                let ts = t.as_str();
+            let mut has_match = |ts: &str| {
                 existing_mod_tags.contains(ts)
                     || existing_mod_tags.iter().any(|et| et.eq_ignore_ascii_case(ts))
-            })
+            };
+            match pool {
+                Some(p) => p.mod_tags_iter(m).any(&mut has_match),
+                None => m.mod_tags.iter().any(|t| has_match(t.as_str())),
+            }
         })
         .collect();
     if matched.is_empty() {
@@ -384,19 +396,36 @@ pub fn filter_homogenising_pool<'a>(
 /// (`"Amanamu"` / `"Ulaman"` / `"Kurgal"`). Never uses `is_mod_eligible_ordered` because
 /// PoB 2's `weightKey` order places `default = 0` before the lord faction tag!
 pub fn mod_matches_abyssal_lord(m: &CraftMod, lord: AbyssalLordOmen) -> bool {
+    mod_matches_abyssal_lord_with_pool(m, lord, None)
+}
+
+/// Pool-aware version of `mod_matches_abyssal_lord` reading interned `mod_tags` from `pool`.
+pub fn mod_matches_abyssal_lord_with_pool(
+    m: &CraftMod,
+    lord: AbyssalLordOmen,
+    pool: Option<&CraftPool>,
+) -> bool {
     if m.pool != ModPoolKind::Veiled {
         return false;
     }
     let req_tag = lord.required_tag();
-    if m.mod_tags.iter().any(|t| t.eq_ignore_ascii_case(req_tag)) {
+    let has_req = match pool {
+        Some(p) => p.mod_tags_iter(m).any(|t| t.eq_ignore_ascii_case(req_tag)),
+        None => m.mod_tags.iter().any(|t| t.eq_ignore_ascii_case(req_tag)),
+    };
+    if has_req {
         return true;
     }
     // If mod_tags explicitly names a DIFFERENT lord, trust mod_tags over id fallback.
-    let has_other_lord_tag = m.mod_tags.iter().any(|t| {
+    let is_any_lord = |t: &str| {
         t.eq_ignore_ascii_case("amanamu_mod")
             || t.eq_ignore_ascii_case("ulaman_mod")
             || t.eq_ignore_ascii_case("kurgal_mod")
-    });
+    };
+    let has_other_lord_tag = match pool {
+        Some(p) => p.mod_tags_iter(m).any(is_any_lord),
+        None => m.mod_tags.iter().any(|t| is_any_lord(t.as_str())),
+    };
     if has_other_lord_tag {
         return false;
     }
@@ -669,10 +698,15 @@ pub fn validate_action(
             }
             match omen {
                 Some(AnnulOmen::Light) => {
-                    if !state.has_desecrated() {
-                        return ActionLegality::illegal(
-                            "Omen of Light requires a Desecrated modifier on the item",
-                        );
+                    let has_removable_desecrated = state.explicit_mods.iter().any(|m| {
+                        (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured
+                    });
+                    if !has_removable_desecrated {
+                        return ActionLegality::illegal(if state.has_desecrated() {
+                            "Desecrated modifier is Fractured and cannot be removed with Omen of Light"
+                        } else {
+                            "Omen of Light requires a Desecrated modifier on the item"
+                        });
                     }
                     ActionLegality::ok()
                 }
@@ -933,7 +967,7 @@ pub fn annul_removal_distribution(
         Some(AnnulOmen::Light) => state
             .explicit_mods
             .iter()
-            .filter(|m| m.is_desecrated || m.is_unrevealed_desecrated)
+            .filter(|m| (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured)
             .map(|m| m.index)
             .collect(),
         Some(AnnulOmen::SinistralAnnulment) => state
@@ -1548,5 +1582,32 @@ Item Level: 82
         assert_eq!(abyssal_echoes_single_target_prob(f64::NAN), 0.0);
         let opt = abyssal_echoes_optimal_stopping(&[f64::NAN, 1.0, f64::INFINITY], &[10.0, 5.0, f64::NAN]);
         assert!((opt.ev_without_echoes - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn omen_of_light_rejects_fractured_desecrated_mod() {
+        let mut st = CraftItemState::parse(
+            "Item Class: Rings\nRarity: Rare\nLocked Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+150 to maximum Life (desecrated) (fractured)\n+40% to Fire Resistance\n",
+            None,
+        );
+        assert!(st.explicit_mods[0].is_desecrated && st.explicit_mods[0].is_fractured);
+        let action = CraftAction::Annul {
+            omen: Some(AnnulOmen::Light),
+        };
+        let leg = validate_action(&st, &action, RulesConfig::default());
+        assert!(
+            !leg.legal,
+            "Omen of Light must reject an item whose only Desecrated mod is fractured"
+        );
+        let dist = annul_removal_distribution(&st, Some(AnnulOmen::Light));
+        assert!(
+            dist.is_empty(),
+            "annul_removal_distribution must return empty for fractured Desecrated mod"
+        );
+
+        // Sanity: unfracturing the Desecrated mod makes Omen of Light legal again!
+        st.explicit_mods[0].is_fractured = false;
+        assert!(validate_action(&st, &action, RulesConfig::default()).legal);
+        assert_eq!(annul_removal_distribution(&st, Some(AnnulOmen::Light)), vec![(0, 1.0)]);
     }
 }

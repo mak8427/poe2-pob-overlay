@@ -166,8 +166,9 @@ pub fn resolve_chaos_exalt_rate(cfg: &AppConfig) -> f64 {
     }
 }
 
-fn resolve_live_or_config_rates(
-    cfg: &AppConfig,
+fn resolve_live_or_fallback_rates(
+    div_fallback: f64,
+    chaos_fallback: f64,
     price_svc: &PriceService,
     league: &str,
 ) -> (f64, f64) {
@@ -175,16 +176,16 @@ fn resolve_live_or_config_rates(
         let div_rate = if live_div.is_finite() && live_div > 0.0 {
             live_div
         } else {
-            resolve_divine_exalt_rate(cfg)
+            div_fallback
         };
         let chaos_rate = if live_chaos.is_finite() && live_chaos > 0.0 {
             live_chaos
         } else {
-            resolve_chaos_exalt_rate(cfg)
+            chaos_fallback
         };
         return (div_rate, chaos_rate);
     }
-    (resolve_divine_exalt_rate(cfg), resolve_chaos_exalt_rate(cfg))
+    (div_fallback, chaos_fallback)
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,6 +398,11 @@ pub fn spawn_trade_http_server(
     let addr = format!("127.0.0.1:{port}");
     let _ = thread::Builder::new()
         .name("trade-http-accept".to_string())
+        .stack_size(if cfg!(debug_assertions) {
+            512 * 1024
+        } else {
+            256 * 1024
+        })
         .spawn(move || {
             let listener = match TcpListener::bind(&addr) {
                 Ok(l) => l,
@@ -416,6 +422,7 @@ pub fn spawn_trade_http_server(
                         continue;
                     }
                 };
+                let _ = stream.set_nodelay(true);
                 let prev = ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CONNS {
                     ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
@@ -435,6 +442,7 @@ pub fn spawn_trade_http_server(
                 let pdisp = price_dispatcher.clone();
                 let spawned = thread::Builder::new()
                     .name("trade-http-req".to_string())
+                    .stack_size(512 * 1024)
                     .spawn(move || {
                         let _guard = ConnGuard;
                         handle_connection(stream, eng, psvc, pdisp, port);
@@ -520,6 +528,7 @@ fn handle_connection(
     port: u16,
 ) {
     let deadline = Instant::now() + Duration::from_secs(REQUEST_DEADLINE_SECS);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(REQUEST_DEADLINE_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
@@ -605,19 +614,26 @@ fn handle_connection(
 
     match (hdrs.method.as_str(), clean_path) {
         ("GET", "/") | ("GET", "/setup") => {
-            let (summary, cfg, league, pending_guide) = {
+            let (summary, div_fb, chaos_fb, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
                 reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let summary = eng.build_summary_for_trade();
                 let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
                 let pending = eng.pending_remote_guide_source();
-                (summary, eng.config.clone(), league, pending)
+                (
+                    summary,
+                    resolve_divine_exalt_rate(&eng.config),
+                    resolve_chaos_exalt_rate(&eng.config),
+                    league,
+                    pending,
+                )
             };
             if let Some(src) = pending_guide {
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
             let effective_league = price_svc.effective_league(&league);
-            let (div_rate, _) = resolve_live_or_config_rates(&cfg, &price_svc, &effective_league);
+            let (div_rate, _) =
+                resolve_live_or_fallback_rates(div_fb, chaos_fb, &price_svc, &effective_league);
             let html = render_setup_html(port, div_rate, &summary);
             write_http_response(
                 reader.get_mut(),
@@ -629,20 +645,26 @@ fn handle_connection(
             );
         }
         ("GET", "/status") => {
-            let (mut summary, cfg, league, pending_guide) = {
+            let (mut summary, div_fb, chaos_fb, league, pending_guide) = {
                 let mut eng = lock_engine(&engine);
                 reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
                 let summary = eng.build_summary_for_trade();
                 let league = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
                 let pending = eng.pending_remote_guide_source();
-                (summary, eng.config.clone(), league, pending)
+                (
+                    summary,
+                    resolve_divine_exalt_rate(&eng.config),
+                    resolve_chaos_exalt_rate(&eng.config),
+                    league,
+                    pending,
+                )
             };
             if let Some(src) = pending_guide {
                 spawn_background_guide_fetch(engine.clone(), src, false);
             }
             let effective_league = price_svc.effective_league(&league);
             let (div_rate, chaos_rate) =
-                resolve_live_or_config_rates(&cfg, &price_svc, &effective_league);
+                resolve_live_or_fallback_rates(div_fb, chaos_fb, &price_svc, &effective_league);
             if let Some(obj) = summary.as_object_mut() {
                 obj.insert("league".to_string(), json!(effective_league));
                 obj.insert("divine_exalt_rate".to_string(), json!(div_rate));
@@ -706,7 +728,12 @@ fn handle_connection(
                 }
             };
             let resp = handle_rank_batch(&engine, &price_svc, parsed);
-            let bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            let est_cap = match &resp {
+                RankResponse::Success(s) => 1024 + s.evaluated * 2048,
+                RankResponse::Cancelled { .. } => 128,
+            };
+            let mut bytes = Vec::with_capacity(est_cap);
+            let _ = serde_json::to_writer(&mut bytes, &resp);
             write_http_response(
                 reader.get_mut(),
                 200,
@@ -1115,18 +1142,20 @@ fn write_http_response_to<W: Write>(
     allowed_origin: Option<&str>,
     body: &[u8],
 ) {
-    let mut hdr = String::with_capacity(384);
-    let _ = write!(hdr, "HTTP/1.1 {status} {reason}\r\n");
+    use std::io::Write as _;
+    let include_body = status != 204 && !body.is_empty();
+    let mut buf = Vec::with_capacity(384 + if include_body { body.len() } else { 0 });
+    let _ = write!(buf, "HTTP/1.1 {status} {reason}\r\n");
     if status != 204 {
         let _ = write!(
-            hdr,
+            buf,
             "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
             body.len()
         );
     }
     if let Some(o) = allowed_origin {
         let _ = write!(
-            hdr,
+            buf,
             "Access-Control-Allow-Origin: {o}\r\n\
              Vary: Origin\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
@@ -1134,17 +1163,18 @@ fn write_http_response_to<W: Write>(
              Access-Control-Allow-Private-Network: true\r\n"
         );
     }
-    hdr.push_str(
-        "X-Content-Type-Options: nosniff\r\n\
+    buf.extend_from_slice(
+        b"X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
          Content-Security-Policy: frame-ancestors 'none'\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n",
     );
-    let _ = stream.write_all(hdr.as_bytes());
-    if status != 204 && !body.is_empty() {
-        let _ = stream.write_all(body);
+    if include_body {
+        buf.extend_from_slice(body);
     }
+    // Coalesce header + body into a single syscall so TCP Nagle + Delayed-ACK never stall 40 ms.
+    let _ = stream.write_all(&buf);
     let _ = stream.flush();
 }
 
@@ -1281,7 +1311,8 @@ fn handle_rank_batch(
     let mut comparisons: Vec<ComparisonResult> = Vec::with_capacity(raw_texts.len());
     struct CapturedBatchMeta {
         weights: ScoringWeights,
-        cfg: AppConfig,
+        div_fallback: f64,
+        chaos_fallback: f64,
         league: String,
         pending_guide: Option<String>,
         build_rev: String,
@@ -1313,7 +1344,8 @@ fn handle_rank_batch(
         let (fallback_char_class, fallback_char_level) = extract_char_meta_from_ping(&eng.ping());
         captured_meta = Some(CapturedBatchMeta {
             weights: eng.active_profile_weights(),
-            cfg: eng.config.clone(),
+            div_fallback: resolve_divine_exalt_rate(&eng.config),
+            chaos_fallback: resolve_chaos_exalt_rate(&eng.config),
             league,
             pending_guide: pending,
             build_rev,
@@ -1399,7 +1431,8 @@ fn handle_rank_batch(
                         };
                     captured_meta = Some(CapturedBatchMeta {
                         weights: eng.active_profile_weights(),
-                        cfg: eng.config.clone(),
+                        div_fallback: resolve_divine_exalt_rate(&eng.config),
+                        chaos_fallback: resolve_chaos_exalt_rate(&eng.config),
                         league,
                         pending_guide: None,
                         build_rev,
@@ -1437,7 +1470,8 @@ fn handle_rank_batch(
 
     let CapturedBatchMeta {
         weights,
-        cfg: cfg_snap,
+        div_fallback,
+        chaos_fallback,
         league,
         pending_guide: empty_pending,
         build_rev,
@@ -1449,7 +1483,7 @@ fn handle_rank_batch(
         spawn_background_guide_fetch(engine.clone(), src, false);
     }
     let (default_div_rate, chaos_rate) =
-        resolve_live_or_config_rates(&cfg_snap, price_svc, &league);
+        resolve_live_or_fallback_rates(div_fallback, chaos_fallback, price_svc, &league);
 
     let div_rate = req
         .divine_exalt_rate
@@ -1707,23 +1741,29 @@ fn slot_usable_for_focus(ev: &SlotEvaluation, focus_skill: Option<&str>) -> bool
     false
 }
 
-fn extract_focus_dps(ev: &SlotEvaluation, focus_skill: Option<&str>) -> (String, f64, f64, f64) {
+fn main_skill_label(ev: &SlotEvaluation) -> &str {
+    ev.skills
+        .iter()
+        .find(|s| s.is_main)
+        .map(|s| s.name.as_str())
+        .unwrap_or("Main")
+}
+
+fn extract_focus_dps_with_main<'a>(
+    ev: &'a SlotEvaluation,
+    focus_skill: Option<&str>,
+    main_name: &'a str,
+) -> (&'a str, f64, f64, f64) {
     if let Some(focus) = focus_skill {
         if focus.eq_ignore_ascii_case("combo") {
             return (
-                "Combo".to_string(),
+                "Combo",
                 ev.deltas.rotation_old_dps,
                 ev.deltas.rotation_dps_pct,
                 ev.deltas.rotation_new_dps,
             );
         }
         if focus.eq_ignore_ascii_case("ehp") {
-            let main_name = ev
-                .skills
-                .iter()
-                .find(|s| s.is_main)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "Main".to_string());
             return (
                 main_name,
                 ev.deltas.old_dps,
@@ -1741,21 +1781,21 @@ fn extract_focus_dps(ev: &SlotEvaluation, focus_skill: Option<&str>) -> (String,
                     .find(|s| contains_ascii_ci_any(&s.name, focus))
             })
         {
-            return (sk.name.clone(), sk.base_dps, sk.dps_pct, sk.new_dps);
+            return (sk.name.as_str(), sk.base_dps, sk.dps_pct, sk.new_dps);
         }
     }
-    let main_name = ev
-        .skills
-        .iter()
-        .find(|s| s.is_main)
-        .map(|s| s.name.clone())
-        .unwrap_or_else(|| "Main".to_string());
     (
         main_name,
         ev.deltas.old_dps,
         ev.deltas.dps_pct,
         ev.deltas.new_dps,
     )
+}
+
+fn extract_focus_dps(ev: &SlotEvaluation, focus_skill: Option<&str>) -> (String, f64, f64, f64) {
+    let main_name = main_skill_label(ev);
+    let (label, old_d, pct, new_d) = extract_focus_dps_with_main(ev, focus_skill, main_name);
+    (label.to_string(), old_d, pct, new_d)
 }
 
 struct ItemParsedSignals {
@@ -1792,13 +1832,11 @@ fn score_slot_candidate(
     ev: &SlotEvaluation,
     ctx: &RankContext<'_>,
 ) -> ScoredSlotCandidate {
-    let (focus_label, dps_old, dps_pct, dps_new) = extract_focus_dps(ev, ctx.focus_skill);
-    let main_label = ev
-        .skills
-        .iter()
-        .find(|s| s.is_main)
-        .map(|s| s.name.clone())
-        .unwrap_or_else(|| "Main".to_string());
+    let main_name = main_skill_label(ev);
+    let (focus_lbl_ref, dps_old, dps_pct, dps_new) =
+        extract_focus_dps_with_main(ev, ctx.focus_skill, main_name);
+    let focus_label = focus_lbl_ref.to_string();
+    let main_label = main_name.to_string();
     let d = &ev.deltas;
     let ehp_gained_inf = d.new_ehp_inf && !d.old_ehp_inf;
     let ehp_pct = if ehp_gained_inf {
@@ -2083,7 +2121,8 @@ fn score_trade_item(
     ctx: &RankContext<'_>,
 ) -> RankedTradeItem {
     let (has_mana_on_kill, has_mana_leech, has_life_sustain) = detect_sustain_mods(raw_text);
-    let has_armour_to_ele = contains_ascii_ci(raw_text, "applies to elemental damage");
+    let has_armour_to_ele = cmp.slots.iter().any(|ev| ev.deltas.old_armour > 500.0)
+        && contains_ascii_ci(raw_text, "applies to elemental damage");
     let (age_hours, freshness_str) = parse_age_hours_static(&item.age_text, &item.online_status);
     let fresh_bonus = freshness_bonus(freshness_str);
     let (price_exalt, price_raw_divines) =
@@ -3207,9 +3246,39 @@ fn html_escape(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
+struct CachedBookmarkletHref {
+    port: u16,
+    div_rate: String,
+    href_esc: Arc<String>,
+}
+
+fn cached_bookmarklet_href_escaped(port: u16, div_rate: f64) -> Arc<String> {
+    static HREF_CACHE: OnceLock<Mutex<Option<CachedBookmarkletHref>>> = OnceLock::new();
+    let div_str = format_div_rate(div_rate);
+    let cache = HREF_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard
+            && cached.port == port
+            && cached.div_rate == div_str
+        {
+            return Arc::clone(&cached.href_esc);
+        }
+    }
     let js = build_bookmarklet_js(port, div_rate);
     let href = percent_encode_bookmarklet(&js);
+    let href_esc = Arc::new(html_escape(&href).into_owned());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedBookmarkletHref {
+        port,
+        div_rate: div_str,
+        href_esc: Arc::clone(&href_esc),
+    });
+    href_esc
+}
+
+fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
+    let href_esc = cached_bookmarklet_href_escaped(port, div_rate);
     let build_name = summary
         .get("build_name")
         .and_then(|v| v.as_str())
@@ -3229,7 +3298,6 @@ fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
     let build_esc = html_escape(build_name);
     let level_str = level.to_string();
     let class_esc = html_escape(class_name);
-    let href_esc = html_escape(&href);
     let sync_esc = html_escape(sync_status);
     let ver_str = BOOKMARKLET_VER.to_string();
     let div_str = format_div_rate(div_rate);
@@ -3241,7 +3309,7 @@ fn render_setup_html(port: u16, div_rate: f64, summary: &Value) -> String {
             ("__BUILD__", &build_esc),
             ("__LEVEL__", &level_str),
             ("__CLASS__", &class_esc),
-            ("__HREF__", &href_esc),
+            ("__HREF__", href_esc.as_str()),
             ("__SYNC__", &sync_esc),
             ("__BOOKMARKLET_VER__", &ver_str),
             ("__DIV_RATE__", &div_str),
@@ -4147,5 +4215,51 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn http_response_coalesces_into_single_write_and_bookmarklet_href_is_cached() {
+        struct CountingWriter {
+            writes: usize,
+            buf: Vec<u8>,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut w = CountingWriter {
+            writes: 0,
+            buf: Vec::new(),
+        };
+        write_http_response_to(
+            &mut w,
+            200,
+            "OK",
+            "application/json",
+            Some("https://www.pathofexile.com"),
+            br#"{"ok":true}"#,
+        );
+        assert_eq!(
+            w.writes, 1,
+            "header + body must be coalesced into a single write to prevent Nagle delays"
+        );
+        let out = String::from_utf8(w.buf).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(out.ends_with(r#"{"ok":true}"#));
+
+        // Bookmarklet href cache returns identical Arc for same (port, div_rate) and updates on change
+        let h1 = cached_bookmarklet_href_escaped(47621, 150.0);
+        let h2 = cached_bookmarklet_href_escaped(47621, 150.0);
+        assert!(Arc::ptr_eq(&h1, &h2));
+        let h3 = cached_bookmarklet_href_escaped(47621, 200.0);
+        assert!(!Arc::ptr_eq(&h1, &h3));
+        assert!(h3.starts_with("javascript:"));
     }
 }

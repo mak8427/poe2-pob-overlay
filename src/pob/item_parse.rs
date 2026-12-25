@@ -286,7 +286,7 @@ pub(crate) fn parse_leading_f64(s: &str) -> Option<f64> {
     if end == 0 {
         return None;
     }
-    t[..end].parse::<f64>().ok()
+    t[..end].parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 pub(crate) fn is_two_hand_type(item_type: &str) -> bool {
@@ -665,14 +665,14 @@ fn estimate_used_rune_sockets_with_header(
                 parse_leading_f64(l).unwrap_or(0.0)
             };
             if val > cap {
-                ((val / cap).ceil() as i64).max(2)
+                ((val / cap).ceil() as i64).clamp(2, total_sockets.max(2))
             } else {
                 1
             }
         } else {
             1
         };
-        used += count;
+        used = used.saturating_add(count).min(total_sockets);
     }
     used.min(total_sockets)
 }
@@ -784,7 +784,7 @@ pub(crate) fn normalize_item_potential_with_runes(
             Some(_) => 20,
             None => 16,
         };
-        let bonus_pct = empty_sockets * iron_pct;
+        let bonus_pct = empty_sockets.saturating_mul(iron_pct);
 
         // If an Iron Rune line already exists, add bonus_pct into it in-place
         let existing_idx = lines.iter().position(|l| {
@@ -796,7 +796,11 @@ pub(crate) fn normalize_item_potential_with_runes(
 
         if let Some(idx) = existing_idx {
             let cur_val = parse_leading_f64(lines[idx].trim()).unwrap_or(0.0).round() as i64;
-            lines[idx] = Cow::Owned(format!("{}% {} (rune)", cur_val + bonus_pct, rune_stat_text));
+            lines[idx] = Cow::Owned(format!(
+                "{}% {} (rune)",
+                cur_val.saturating_add(bonus_pct),
+                rune_stat_text
+            ));
         } else {
             let new_rune_line = Cow::Owned(format!("{bonus_pct}% {rune_stat_text} (rune)"));
             if let Some(last_rune_idx) = lines.iter().rposition(|l| l.trim().ends_with("(rune)")) {
@@ -1290,5 +1294,41 @@ Item Level: 82
         assert_eq!(ex.item_level, 82);
         assert_eq!(ex.sockets, 2);
         assert!(!ex.corrupted);
+    }
+
+    #[test]
+    fn huge_numeric_inputs_never_overflow_or_accept_infinity() {
+        let huge_f = format!("{}.0", "9".repeat(400));
+        assert!(parse_leading_f64(&huge_f).is_none(), "non-finite f64 must return None");
+
+        let huge_runes = "\
+Item Class: Body Armours
+Rarity: Rare
+Test Plate
+Steel Plate
+--------
+Quality: +20%
+Sockets: S S
+--------
+99999999999999999999% increased Physical Damage (rune)
+99999999999999999999% increased Physical Damage (rune)";
+        assert_eq!(estimate_used_rune_sockets(huge_runes, 2), 2);
+        assert!(
+            normalize_item_potential_for_level(huge_runes, Some(80)).is_none(),
+            "full 2-socket Q20 item with huge rune values must not wrap negative and inject phantom runes"
+        );
+
+        let huge_existing = "\
+Item Class: Body Armours
+Rarity: Rare
+Test Plate
+Steel Plate
+--------
+Sockets: S S
+--------
+99999999999999999999% increased Armour, Evasion and Energy Shield (rune)";
+        let (norm, _) = normalize_item_potential_with_runes(huge_existing, Some(80), Some(1))
+            .expect("normalizing with 1 empty socket must saturate without overflow panic");
+        assert!(norm.contains("(rune)"));
     }
 }

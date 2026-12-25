@@ -753,7 +753,15 @@ pub fn spawn_client_log_watcher<F>(
 ) where
     F: FnMut(&str) + Send + 'static,
 {
-    thread::spawn(move || {
+    let stack_bytes = if cfg!(debug_assertions) {
+        512 * 1024
+    } else {
+        256 * 1024
+    };
+    let _ = thread::Builder::new()
+        .name("client-log-sync".to_string())
+        .stack_size(stack_bytes)
+        .spawn(move || {
         let mut last_sync: Option<Instant> = None;
         let mut pending_reason: Option<&'static str> = None;
         let mut pos: u64 = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
@@ -761,7 +769,7 @@ pub fn spawn_client_log_watcher<F>(
         let mut byte_buf: Vec<u8> = Vec::with_capacity(1024);
 
         loop {
-            thread::sleep(Duration::from_millis(800));
+            thread::sleep(Duration::from_millis(1500));
             if let Some(reason) =
                 drain_client_log_lines(&log_path, &mut pos, &mut open_reader, &mut byte_buf)
                 && pending_reason != Some("level up")

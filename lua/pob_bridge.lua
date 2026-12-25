@@ -62,6 +62,591 @@ local function writeFrame(obj)
 	end
 	io.stdout:write(encoded .. "\n")
 	io.stdout:flush()
+	return #encoded
+end
+
+local function rawLoadModule(fileName, ...)
+	if not fileName:match("%.lua") then
+		fileName = fileName .. ".lua"
+	end
+	local func, err = loadfile(fileName)
+	if func then
+		return func(...)
+	else
+		error("LoadModule() error loading '"..fileName.."': "..err)
+	end
+end
+
+local Craft = { }
+
+Craft.BASE_FILES = {
+	"axe", "bow", "claw", "coin", "crossbow", "dagger", "fishing", "flail",
+	"focus", "mace", "spear", "staff", "sceptre", "sword", "talisman", "wand",
+	"body", "gloves", "helmet", "boots", "shield", "quiver", "amulet", "ring",
+	"belt", "jewel", "flask", "incursionlimb", "traptool",
+}
+
+function Craft.computeVersionFingerprint()
+	local ver = (launch and launch.versionNumber) or nil
+	if not ver then
+		local mf = io.open("manifest.xml", "rb")
+		if mf then
+			local head = mf:read(1024) or ""
+			mf:close()
+			ver = head:match('<Version[^>]*number="([^"]+)"')
+		end
+	end
+	ver = ver or "unknown"
+	local bit = require("bit")
+	local h = 0x811c9dc5
+	local totalSize = 0
+	local function feedStr(s)
+		for i = 1, #s do
+			h = bit.bxor(h, string.byte(s, i))
+			h = bit.tobit(h * 0x01000193)
+		end
+	end
+	local files = {
+		"Data/ModItem.lua",
+		"Data/ModVeiled.lua",
+		"Data/ModBloodmarked.lua",
+		"Data/ModJewel.lua",
+		"Data/ModCorrupted.lua",
+		"Data/ModFlask.lua",
+		"Data/ModCharm.lua",
+		"Data/ModAssassinCoin.lua",
+		"Data/ModRunes.lua",
+		"Data/Essence.lua",
+		"Data/LiquidEmotions.lua",
+		"Data/RenamedBases_1_0.lua",
+		"Data/Bases/amulet.lua",
+		"Data/Bases/axe.lua",
+		"Data/Bases/belt.lua",
+		"Data/Bases/body.lua",
+		"Data/Bases/boots.lua",
+		"Data/Bases/bow.lua",
+		"Data/Bases/claw.lua",
+		"Data/Bases/coin.lua",
+		"Data/Bases/crossbow.lua",
+		"Data/Bases/dagger.lua",
+		"Data/Bases/fishing.lua",
+		"Data/Bases/flail.lua",
+		"Data/Bases/flask.lua",
+		"Data/Bases/focus.lua",
+		"Data/Bases/gloves.lua",
+		"Data/Bases/helmet.lua",
+		"Data/Bases/incursionlimb.lua",
+		"Data/Bases/jewel.lua",
+		"Data/Bases/mace.lua",
+		"Data/Bases/quiver.lua",
+		"Data/Bases/ring.lua",
+		"Data/Bases/sceptre.lua",
+		"Data/Bases/shield.lua",
+		"Data/Bases/spear.lua",
+		"Data/Bases/staff.lua",
+		"Data/Bases/sword.lua",
+		"Data/Bases/talisman.lua",
+		"Data/Bases/traptool.lua",
+		"Data/Bases/wand.lua",
+	}
+	local anyFound = false
+	for _, rel in ipairs(files) do
+		feedStr(rel)
+		local f = io.open(rel, "rb")
+		if f then
+			anyFound = true
+			local content = f:read("*a") or ""
+			f:close()
+			local size = #content
+			totalSize = totalSize + size
+			feedStr(":" .. tostring(size) .. ":")
+			-- Fast sampled + length fingerprint (stride 17 bytes keeps < 2 ms across all data files)
+			for i = 1, size, 17 do
+				h = bit.bxor(h, string.byte(content, i))
+				h = bit.tobit(h * 0x01000193)
+			end
+		else
+			feedStr(":missing")
+		end
+	end
+	if not anyFound then
+		return ver
+	end
+	return string.format("%s-%d-%08x", ver, totalSize, bit.tobit(h) < 0 and (bit.tobit(h) + 4294967296) or bit.tobit(h))
+end
+
+function Craft.parseBaseAffixCaps(baseType, implicitText)
+	local maxP, maxS = 3, 3
+	if baseType == "Jewel" then
+		maxP, maxS = 2, 2
+	elseif baseType == "Flask" or baseType == "Charm" then
+		maxP, maxS = 1, 1
+	end
+	if type(implicitText) == "string" and implicitText ~= "" then
+		for line in implicitText:gmatch("[^\r\n]+") do
+			local low = line:lower()
+			local dp = low:match("([+-]%d+)%s+prefix%s+modifiers?%s+allowed")
+			if dp then
+				maxP = maxP + (tonumber(dp) or 0)
+			end
+			local ds = low:match("([+-]%d+)%s+suffix%s+modifiers?%s+allowed")
+			if ds then
+				maxS = maxS + (tonumber(ds) or 0)
+			end
+		end
+	end
+	if maxP < 0 then maxP = 0 end
+	if maxS < 0 then maxS = 0 end
+	return maxP, maxS
+end
+
+function Craft.inferEssenceTier(id, name)
+	local s = (tostring(name or "") .. " " .. tostring(id or "")):lower()
+	if s:find("corruptedessence", 1, true)
+		or s:find("of hysteria", 1, true)
+		or s:find("of delirium", 1, true)
+		or s:find("of horror", 1, true)
+		or s:find("of insanity", 1, true)
+		or s:find("of the abyss", 1, true)
+		or s:find("of the breach", 1, true)
+	then
+		return "Corrupted"
+	elseif s:find("perfect ", 1, true) or s:find("perfectessence", 1, true) then
+		return "Perfect"
+	elseif s:find("greater ", 1, true) or s:find("greateressence", 1, true) then
+		return "Greater"
+	elseif s:find("lesser ", 1, true) or s:find("lesseressence", 1, true) then
+		return "Lesser"
+	end
+	return "Normal"
+end
+
+function Craft.exportModTable(poolName, tbl, outMods)
+	if type(tbl) ~= "table" then
+		return
+	end
+	local ids = { }
+	for id, entry in pairs(tbl) do
+		if type(id) == "string" and type(entry) == "table" then
+			ids[#ids + 1] = id
+		end
+	end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local e = tbl[id]
+		local stats = json.array({ })
+		for i = 1, #e do
+			if type(e[i]) == "string" then
+				stats[#stats + 1] = e[i]
+			end
+		end
+		-- Preserve EXACT weightKey / weightVal order for first-match tag evaluation!
+		local wKeys = json.array({ })
+		local wVals = json.array({ })
+		if type(e.weightKey) == "table" then
+			local wv = type(e.weightVal) == "table" and e.weightVal or { }
+			for i = 1, #e.weightKey do
+				wKeys[#wKeys + 1] = tostring(e.weightKey[i])
+				wVals[#wVals + 1] = tonumber(wv[i]) or 0
+			end
+		end
+		local modTags = json.array({ })
+		if type(e.modTags) == "table" then
+			for i = 1, #e.modTags do
+				modTags[#modTags + 1] = tostring(e.modTags[i])
+			end
+		end
+		local addedTags = json.array({ })
+		if type(e.tags) == "table" then
+			for i = 1, #e.tags do
+				addedTags[#addedTags + 1] = tostring(e.tags[i])
+			end
+		end
+		local hashes = json.array({ })
+		if type(e.tradeHashes) == "table" then
+			for h, _ in pairs(e.tradeHashes) do
+				local hn = tonumber(h)
+				if hn then
+					hashes[#hashes + 1] = hn
+				end
+			end
+			table.sort(hashes)
+		end
+		outMods[#outMods + 1] = {
+			id = id,
+			pool = poolName,
+			affix = type(e.type) == "string" and e.type or "",
+			name = type(e.affix) == "string" and e.affix or "",
+			group = type(e.group) == "string" and e.group or "",
+			level = tonumber(e.level) or 1,
+			stats = stats,
+			weightKeys = wKeys,
+			weightVals = wVals,
+			modTags = modTags,
+			addedTags = addedTags,
+			tradeHashes = hashes,
+		}
+	end
+end
+
+function Craft.buildCraftPoolPayload(itemBases, treeNodes)
+	local pobVersion = Craft.computeVersionFingerprint()
+
+	-- 1. Bases
+	local bases = json.array({ })
+	if type(itemBases) == "table" then
+		local baseIds = { }
+		for id, b in pairs(itemBases) do
+			if type(id) == "string" and type(b) == "table" and type(b.name) == "string" and b.name ~= "" then
+				baseIds[#baseIds + 1] = id
+			end
+		end
+		table.sort(baseIds)
+		for _, id in ipairs(baseIds) do
+			local b = itemBases[id]
+			local tags = json.array({ })
+			if type(b.tags) == "table" then
+				for tagName, enabled in pairs(b.tags) do
+					if enabled then
+						tags[#tags + 1] = tostring(tagName)
+					end
+				end
+				table.sort(tags)
+			end
+			local maxP, maxS = Craft.parseBaseAffixCaps(b.type, b.implicit)
+			local arm = type(b.armour) == "table" and b.armour or nil
+			local wep = type(b.weapon) == "table" and b.weapon or nil
+			local req = type(b.req) == "table" and b.req or nil
+			bases[#bases + 1] = {
+				id = id,
+				name = b.name,
+				type = type(b.type) == "string" and b.type or "",
+				subType = type(b.subType) == "string" and b.subType or "",
+				tags = tags,
+				implicit = type(b.implicit) == "string" and b.implicit or "",
+				maxPrefixes = maxP,
+				maxSuffixes = maxS,
+				armour = arm and (tonumber(arm.Armour) or 0) or 0,
+				evasion = arm and (tonumber(arm.Evasion) or 0) or 0,
+				energyShield = arm and (tonumber(arm.EnergyShield) or 0) or 0,
+				block = arm and (tonumber(arm.BlockChance) or 0) or 0,
+				physMin = wep and (tonumber(wep.PhysicalMin) or 0) or 0,
+				physMax = wep and (tonumber(wep.PhysicalMax) or 0) or 0,
+				aps = wep and (tonumber(wep.AttackRateBase) or 0) or 0,
+				crit = wep and (tonumber(wep.CritChanceBase) or 0) or 0,
+				reqLevel = req and (tonumber(req.level) or 0) or 0,
+				socketLimit = tonumber(b.socketLimit) or 0,
+				hidden = b.hidden == true,
+			}
+		end
+	end
+
+	-- 2. RenamedBases_1_0.lua
+	local renamedBases = { }
+	local okRen, renTbl = pcall(rawLoadModule, "Data/RenamedBases_1_0.lua")
+	if okRen and type(renTbl) == "table" then
+		for oldName, newName in pairs(renTbl) do
+			if type(oldName) == "string" and type(newName) == "string" then
+				renamedBases[oldName] = newName
+			end
+		end
+	elseif data and type(data.renamedBases) == "table" then
+		for oldName, newName in pairs(data.renamedBases) do
+			if type(oldName) == "string" and type(newName) == "string" then
+				renamedBases[oldName] = newName
+			end
+		end
+	end
+	renTbl = nil
+
+	-- Pre-scan LiquidEmotions mod IDs so we can nil each Data/Mod*.lua table immediately
+	-- after exporting it instead of holding all 8 raw mod tables in LuaJIT memory at once.
+	local okEmo, emoTbl = pcall(rawLoadModule, "Data/LiquidEmotions.lua")
+	local neededEmoModIds = { }
+	if okEmo and type(emoTbl) == "table" then
+		for _, e in pairs(emoTbl) do
+			if type(e) == "table" and type(e.mods) == "table" then
+				for _, affixMap in pairs(e.mods) do
+					if type(affixMap) == "table" then
+						for _, mid in pairs(affixMap) do
+							if type(mid) == "string" then
+								neededEmoModIds[mid] = true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	local emoJewelStat = { }
+	local emoItemStat = { }
+
+	-- 3. Mods (streamed one file at a time via rawLoadModule to preserve tradeHashes & tags)
+	local mods = json.array({ })
+	local modSources = {
+		{ "item", "Data/ModItem.lua", emoItemStat },
+		{ "veiled", "Data/ModVeiled.lua", nil },
+		{ "bloodmarked", "Data/ModBloodmarked.lua", nil },
+		{ "jewel", "Data/ModJewel.lua", emoJewelStat },
+		{ "corrupted", "Data/ModCorrupted.lua", nil },
+		{ "flask", "Data/ModFlask.lua", nil },
+		{ "charm", "Data/ModCharm.lua", nil },
+		{ "assassincoin", "Data/ModAssassinCoin.lua", nil },
+	}
+	for i = 1, #modSources do
+		local src = modSources[i]
+		local okM, modTbl = pcall(rawLoadModule, src[2])
+		if okM and type(modTbl) == "table" then
+			if src[3] then
+				local statCache = src[3]
+				for mid, _ in pairs(neededEmoModIds) do
+					local entry = modTbl[mid]
+					if type(entry) == "table" and type(entry[1]) == "string" then
+						statCache[mid] = entry[1]
+					end
+				end
+			end
+			Craft.exportModTable(src[1], modTbl, mods)
+		end
+		modTbl = nil
+	end
+
+	-- 4. Essences (Data/Essence.lua)
+	local essences = json.array({ })
+	local okEss, essTbl = pcall(rawLoadModule, "Data/Essence.lua")
+	if okEss and type(essTbl) == "table" then
+		local eIds = { }
+		for id, e in pairs(essTbl) do
+			if type(id) == "string" and type(e) == "table" then
+				eIds[#eIds + 1] = id
+			end
+		end
+		table.sort(eIds)
+		for _, id in ipairs(eIds) do
+			local e = essTbl[id]
+			local modMap = { }
+			if type(e.mods) == "table" then
+				for slotKey, modId in pairs(e.mods) do
+					if type(slotKey) == "string" and type(modId) == "string" then
+						modMap[slotKey] = modId
+					end
+				end
+			end
+			essences[#essences + 1] = {
+				id = id,
+				name = type(e.name) == "string" and e.name or id,
+				tier = Craft.inferEssenceTier(id, e.name),
+				tierLevel = tonumber(e.tierLevel) or 1,
+				essenceType = type(e.type) == "string" and e.type or "",
+				mods = modMap,
+			}
+		end
+	end
+	essTbl = nil
+
+	-- 5. Liquid Emotions (Data/LiquidEmotions.lua + Passive Tree Amulet Anoint recipes)
+	local liquidEmotions = json.array({ })
+	local shortToFullEmotion = { }
+	if okEmo and type(emoTbl) == "table" then
+		local emoIds = { }
+		for id, e in pairs(emoTbl) do
+			if type(id) == "string" and type(e) == "table" then
+				emoIds[#emoIds + 1] = id
+			end
+		end
+		table.sort(emoIds)
+		for _, id in ipairs(emoIds) do
+			local e = emoTbl[id]
+			local emoName = type(e.name) == "string" and e.name or id
+			if not e.radiusJewel then
+				local lastWord = emoName:match("(%a+)$")
+				if lastWord and not shortToFullEmotion[lastWord] then
+					shortToFullEmotion[lastWord] = emoName
+				end
+			end
+			local stats = json.array({ })
+			local modsOut = { }
+			if type(e.mods) == "table" then
+				for jewelBase, affixMap in pairs(e.mods) do
+					if type(affixMap) == "table" then
+						local slotOut = { }
+						for slotKind, mid in pairs(affixMap) do
+							if type(mid) == "string" then
+								slotOut[slotKind] = mid
+								local statText = emoJewelStat[mid] or emoItemStat[mid] or mid
+								stats[#stats + 1] = string.format("%s %s: %s", jewelBase, slotKind, statText)
+							end
+						end
+						modsOut[jewelBase] = slotOut
+					end
+				end
+			end
+			table.sort(stats)
+			liquidEmotions[#liquidEmotions + 1] = {
+				name = emoName,
+				notable = "",
+				recipe = json.array({ emoName }),
+				stats = stats,
+				kind = "jewel",
+				tierLevel = tonumber(e.tierLevel) or 1,
+				radiusJewel = e.radiusJewel == true,
+				mods = modsOut,
+			}
+		end
+	end
+	emoTbl = nil
+
+	if type(treeNodes) == "table" then
+		local seenNotables = { }
+		local notableList = { }
+		for _, node in pairs(treeNodes) do
+			if type(node) == "table" and type(node.recipe) == "table" and #node.recipe > 0 then
+				local nName = node.dn or node.name
+				if type(nName) == "string" and nName ~= "" and not seenNotables[nName] then
+					seenNotables[nName] = true
+					local rec = json.array({ })
+					for i = 1, #node.recipe do
+						local r = tostring(node.recipe[i]):gsub("Oil$", "")
+						rec[#rec + 1] = shortToFullEmotion[r] or r
+					end
+					local st = json.array({ })
+					local srcStats = node.sd or node.stats
+					if type(srcStats) == "table" then
+						for i = 1, #srcStats do
+							if type(srcStats[i]) == "string" then
+								st[#st + 1] = srcStats[i]
+							end
+						end
+					end
+					notableList[#notableList + 1] = {
+						name = nName,
+						notable = nName,
+						recipe = rec,
+						stats = st,
+						kind = "anoint",
+					}
+				end
+			end
+		end
+		table.sort(notableList, function(a, b) return a.notable < b.notable end)
+		for i = 1, #notableList do
+			liquidEmotions[#liquidEmotions + 1] = notableList[i]
+		end
+	end
+	treeNodes = nil
+
+	-- 6. Runes / Soul Cores / Idols (Data/ModRunes.lua)
+	local runes = json.array({ })
+	local okRunes, runeTbl = pcall(rawLoadModule, "Data/ModRunes.lua")
+	if okRunes and type(runeTbl) == "table" then
+		local rNames = { }
+		for rName, rSlots in pairs(runeTbl) do
+			if type(rName) == "string" and type(rSlots) == "table" then
+				rNames[#rNames + 1] = rName
+			end
+		end
+		table.sort(rNames)
+		for _, rName in ipairs(rNames) do
+			local rSlots = runeTbl[rName]
+			local slotsOut = { }
+			for slotKey, sData in pairs(rSlots) do
+				if type(slotKey) == "string" and type(sData) == "table" then
+					local st = json.array({ })
+					for i = 1, #sData do
+						if type(sData[i]) == "string" then
+							st[#st + 1] = sData[i]
+						end
+					end
+					local bonded = json.array({ })
+					if type(sData.bonded) == "table" then
+						for i = 1, #sData.bonded do
+							if type(sData.bonded[i]) == "string" then
+								bonded[#bonded + 1] = sData.bonded[i]
+							end
+						end
+					end
+					local hashes = json.array({ })
+					if type(sData.tradeHashes) == "table" then
+						for h, _ in pairs(sData.tradeHashes) do
+							local hn = tonumber(h)
+							if hn then
+								hashes[#hashes + 1] = hn
+							end
+						end
+						table.sort(hashes)
+					end
+					slotsOut[slotKey] = {
+						type = type(sData.type) == "string" and sData.type or "Rune",
+						stats = st,
+						bonded = bonded,
+						levelReq = tonumber(sData.levelReq) or 0,
+						limit = tonumber(sData.limit) or 0,
+						localMod = sData.localMod == true,
+						tradeHashes = hashes,
+					}
+				end
+			end
+			runes[#runes + 1] = {
+				name = rName,
+				slots = slotsOut,
+			}
+		end
+	end
+	runeTbl = nil
+
+	return {
+		ok = true,
+		pobVersion = pobVersion,
+		bases = bases,
+		renamedBases = renamedBases,
+		mods = mods,
+		essences = essences,
+		liquidEmotions = liquidEmotions,
+		runes = runes,
+	}
+end
+
+-- Ephemeral one-shot craft pool exporter (`luajit pob_bridge.lua --export-craft-pool`):
+-- reads PoB 2's pure data Lua files directly without booting Launch.lua / PassiveTree /
+-- Skills / ModCache, prints JSON to stdout, and exits immediately (~18 MiB peak, 0 MiB retained).
+if type(arg) == "table" then
+	for i = 1, #arg do
+		if arg[i] == "--export-craft-pool" then
+			local okRun, errRun = pcall(function()
+				local itemBases = { }
+				for _, btype in ipairs(Craft.BASE_FILES) do
+					local okB, loader = pcall(rawLoadModule, "Data/Bases/" .. btype .. ".lua")
+					if okB and type(loader) == "function" then
+						loader(itemBases)
+					end
+				end
+				local treeVer = "1_0"
+				local gvChunk = loadfile("GameVersions.lua")
+				if gvChunk then
+					local gvEnv = { }
+					setfenv(gvChunk, gvEnv)
+					if pcall(gvChunk) and type(gvEnv.latestTreeVersion) == "string" and gvEnv.latestTreeVersion ~= "" then
+						treeVer = gvEnv.latestTreeVersion
+					end
+				end
+				local okTree, rawTree = pcall(rawLoadModule, "TreeData/" .. treeVer .. "/tree.lua")
+				if (not okTree or type(rawTree) ~= "table") and treeVer ~= "1_0" then
+					okTree, rawTree = pcall(rawLoadModule, "TreeData/1_0/tree.lua")
+				end
+				local treeNodes = (okTree and type(rawTree) == "table" and type(rawTree.nodes) == "table") and rawTree.nodes or nil
+				local payload = Craft.buildCraftPoolPayload(itemBases, treeNodes)
+				itemBases, rawTree, treeNodes = nil, nil, nil
+				local encoded = json.encode(payload)
+				io.stdout:write(encoded .. "\n")
+				io.stdout:flush()
+			end)
+			if not okRun then
+				stderrPrint("[pob-mcp] --export-craft-pool failed: " .. tostring(errRun))
+				os.exit(1)
+			end
+			os.exit(0)
+		end
+	end
 end
 
 -- ===========================================================================
@@ -271,6 +856,24 @@ local B = {
 		["Data/ModAssassinCoin.lua"] = true,
 		["Data/ModIncursionLimb.lua"] = true,
 	},
+	skippedBootDataModules = {
+		["Data/ModItem.lua"] = true,
+		["Data/ModItemExclusive.lua"] = true,
+		["Data/ModVeiled.lua"] = true,
+		["Data/ModFlask.lua"] = true,
+		["Data/ModCharm.lua"] = true,
+		["Data/ModAssassinCoin.lua"] = true,
+		["Data/ModIncursionLimb.lua"] = true,
+		["Data/ModJewel.lua"] = true,
+		["Data/ModCorrupted.lua"] = true,
+		["Data/ModBloodmarked.lua"] = true,
+		["Data/Essence.lua"] = true,
+		["Data/LiquidEmotions.lua"] = true,
+		["Modules/CalcSections.lua"] = true,
+	},
+	evalModRemovalTplByWS = { },
+	evalModRemovalTplBuild = nil,
+	evalModRemovalTplRev = nil,
 	generatedUniqueTitles = {
 		["Against the Darkness"] = true,
 		["From Nothing"] = true,
@@ -282,18 +885,6 @@ local B = {
 		["Loreweave"] = true,
 	},
 }
-
-local function rawLoadModule(fileName, ...)
-	if not fileName:match("%.lua") then
-		fileName = fileName .. ".lua"
-	end
-	local func, err = loadfile(fileName)
-	if func then
-		return func(...)
-	else
-		error("LoadModule() error loading '"..fileName.."': "..err)
-	end
-end
 
 local function stripModTradeHashes(tbl)
 	if type(tbl) ~= "table" then
@@ -337,6 +928,13 @@ local function prunePassiveTreeGuiFields(tree)
 				node.angle = nil
 				node.out = nil
 				node["in"] = nil
+				if type(node.group) == "table" then
+					node.group.nodes = nil
+					node.group.n = nil
+					node.group.oo = nil
+					node.group.orbits = nil
+					node.group.background = nil
+				end
 			end
 		end
 	end
@@ -878,6 +1476,25 @@ local function ensureGeneratedUniquesRawLoaded()
 	ensureStaticUniquesRawLoaded()
 	local prevDefer = deferUniquesLoad
 	deferUniquesLoad = false
+	-- Temporarily materialize Exclusive/Jewel mods if stubbed at boot so Generated.lua
+	-- can construct Against the Darkness / From Nothing / Megalomaniac accurately, then drop them.
+	local loadedTempExcl, loadedTempJewel = false, false
+	if data and type(data.itemMods) == "table" then
+		if type(data.itemMods.Exclusive) == "table" and next(data.itemMods.Exclusive) == nil then
+			local okE, tblE = pcall(rawLoadModule, "Data/ModItemExclusive.lua")
+			if okE and type(tblE) == "table" then
+				data.itemMods.Exclusive = tblE
+				loadedTempExcl = true
+			end
+		end
+		if type(data.itemMods.Jewel) == "table" and next(data.itemMods.Jewel) == nil then
+			local okJ, tblJ = pcall(rawLoadModule, "Data/ModJewel.lua")
+			if okJ and type(tblJ) == "table" then
+				data.itemMods.Jewel = tblJ
+				loadedTempJewel = true
+			end
+		end
+	end
 	for _, entry in ipairs(deferredUniqueModules) do
 		if entry.kind == "generated" then
 			pcall(rawLoadModule, entry.file)
@@ -886,7 +1503,14 @@ local function ensureGeneratedUniquesRawLoaded()
 			end
 		end
 	end
+	if data and type(data.itemMods) == "table" then
+		if loadedTempExcl then data.itemMods.Exclusive = { } end
+		if loadedTempJewel then data.itemMods.Jewel = { } end
+	end
 	deferUniquesLoad = prevDefer
+	if loadedTempExcl or loadedTempJewel then
+		collectgarbage("collect")
+	end
 end
 
 local function ensureAllUniquesRawLoaded()
@@ -970,6 +1594,7 @@ function LoadModule(fileName, ...)
 		or fileName == "Data/Skills/SkillAssets.lua"
 		or fileName == "Data/ModMap.lua"
 		or fileName == "Classes/CompareBuySimilar.lua"
+		or (deferUniquesLoad and B.skippedBootDataModules[fileName])
 	then
 		return { }
 	end
@@ -1026,7 +1651,7 @@ function LoadModule(fileName, ...)
 		end
 	end
 	-- Reuse already-loaded Data/ModVeiled when Generated.lua is lazily loaded
-	if fileName == "Data/ModVeiled.lua" and data and data.itemMods and data.itemMods.Desecrated then
+	if fileName == "Data/ModVeiled.lua" and data and data.itemMods and type(data.itemMods.Desecrated) == "table" and next(data.itemMods.Desecrated) ~= nil then
 		return data.itemMods.Desecrated
 	end
 	-- Cache immutable module definitions across repeated Build:Init / load_build_xml calls
@@ -1421,6 +2046,12 @@ if data and data.skillStatMap then
 	end
 end
 
+-- Clear the boot-time ModCache parse table in-place (preserving the upvalue reference
+-- held by modLib.parseMod) to reclaim ~8.6 MiB of RSS after PassiveTree finishes loading.
+if modLib and type(modLib.parseModCache) == "table" then
+	tableClear(modLib.parseModCache)
+end
+
 -- Reclaim transient boot garbage before any build loads, then keep incremental GC
 -- brisk enough that steady-state compare bursts stay compact in RSS/HWM.
 collectgarbage("collect")
@@ -1499,7 +2130,44 @@ local function invalidateSkillBaseCache()
 	B.nodeModList = nil
 	tableClear(cachedTemplateEnvByWS)
 	tableClear(cachedMinionSnapsByWS)
+	tableClear(B.evalModRemovalTplByWS)
+	B.evalModRemovalTplBuild = nil
+	B.evalModRemovalTplRev = nil
 	wipeCalcGlobalCache()
+end
+
+function B.stampSyntheticBaseFlags(baseStats, modDB)
+	if type(baseStats) ~= "table" or not modDB or type(modDB.Flag) ~= "function" then
+		return
+	end
+	if modDB:Flag(nil, "IgnoreAttributeRequirements") then
+		baseStats.IgnoreAttributeRequirements = 1
+	end
+	if modDB:Flag(nil, "EnergyShieldProtectsMana") then
+		baseStats.EnergyShieldProtectsMana = 1
+	end
+	local hasBloodMagic = modDB:Flag(nil, "BloodMagic")
+		or modDB:Flag(nil, "CostLifeInsteadOfMana")
+		or (type(modDB.Sum) == "function" and (tonumber(modDB:Sum("BASE", nil, "HybridManaAndLifeCost_Life")) or 0) >= 100)
+	if hasBloodMagic then
+		baseStats.BloodMagic = 1
+	end
+end
+
+function B.resetBuildModeBeforeLoad()
+	mainObject.promptMsg = nil
+	local bmode = mainObject.main and mainObject.main.modes and mainObject.main.modes["BUILD"]
+	if bmode then
+		bmode.treeTab, bmode.skillsTab, bmode.itemsTab, bmode.calcsTab = nil, nil, nil, nil
+	end
+end
+
+function B.checkBuildLoadPromptError()
+	if mainObject.promptMsg then
+		local msg = tostring(mainObject.promptMsg)
+		B.resetBuildModeBeforeLoad()
+		error(msg, 0)
+	end
 end
 
 local function ensureRevMetaCache()
@@ -1906,9 +2574,12 @@ end
 
 methods.new_build = function(params)
 	invalidateSkillBaseCache()
+	B.resetBuildModeBeforeLoad()
 	mainObject.main:SetMode("BUILD", false, optStr(params and params.name) or "New Build")
 	runCallback("OnFrame")
+	B.checkBuildLoadPromptError()
 	build = mainObject.main.modes["BUILD"]
+	ensureBuildLoaded()
 	return { ok = true }
 end
 
@@ -1918,12 +2589,31 @@ methods.load_build_xml = function(params)
 		error("params.xml is required", 0)
 	end
 	invalidateSkillBaseCache()
+	B.resetBuildModeBeforeLoad()
+	-- Reclaim the outgoing BuildMode (~20 MiB) BEFORE allocating the incoming BuildMode so
+	-- LuaJIT's lj_alloc does not mmap a second 20+ MiB arena slab on build reloads/syncs.
+	collectgarbage("collect")
+	collectgarbage("collect")
+	tryMallocTrim()
 	collectgarbage("setpause", 110)
 	collectgarbage("setstepmul", 400)
 	mainObject.main:SetMode("BUILD", false, optStr(params and params.name) or "", xml)
 	runCallback("OnFrame")
+	if mainObject.promptMsg then
+		local msg = tostring(mainObject.promptMsg)
+		B.resetBuildModeBeforeLoad()
+		collectgarbage("setpause", 180)
+		collectgarbage("setstepmul", 200)
+		error(msg, 0)
+	end
 	build = mainObject.main.modes["BUILD"]
-	ensureBuildLoaded()
+	local okLoaded, loadedErr = pcall(ensureBuildLoaded)
+	if not okLoaded then
+		B.resetBuildModeBeforeLoad()
+		collectgarbage("setpause", 180)
+		collectgarbage("setstepmul", 200)
+		error(loadedErr, 0)
+	end
 	collectgarbage("collect")
 	tryMallocTrim()
 	collectgarbage("setpause", 180)
@@ -2999,6 +3689,7 @@ local function makeWeaponSetBaselineGetter(activeWeaponSet, calcFunc, calcs, out
 		local wsPreferMinion = isMinionDominant(wsOut)
 		local wsHasOffence = hasPrimaryOffence(wsOut)
 		local wsStats = extractStatsForFields(wsOut, fields, wsPreferMinion)
+		B.stampSyntheticBaseFlags(wsStats, wsEnv and wsEnv.player and wsEnv.player.modDB)
 		local wsSkills = computeSkillSnapshots(calcFunc, wsOut, { weaponSet = ws }, wsEnv, cp, ce, cm)
 		local entry = {
 			weaponSet = ws,
@@ -4120,7 +4811,7 @@ end
 -- 200-local chunk limit).
 -- ===========================================================================
 
-local Craft = { }
+-- Craft table declared at top of bridge for shared standalone/RPC helpers.
 
 function Craft.extractAnointNotable(eqItem)
 	if not eqItem then
@@ -4457,6 +5148,7 @@ local function compareSingleItem(itemText, explicitSlot, fields, calcFunc, calcs
 				end
 			end
 		end
+		B.stampSyntheticBaseFlags(newStats, reqModDB)
 		if ignoreAttrReqs then
 			newStats.IgnoreAttributeRequirements = 1
 		end
@@ -4639,6 +5331,8 @@ local function getCachedBaseStats(outputBase, fields)
 		return cachedBaseStatsResult
 	end
 	local bs = extractStatsForFields(outputBase, fields)
+	local mainEnv = build.calcsTab and build.calcsTab.mainEnv
+	B.stampSyntheticBaseFlags(bs, mainEnv and mainEnv.player and mainEnv.player.modDB)
 	cachedBaseStatsFieldsKey = fkey
 	cachedBaseStatsResult = bs
 	return bs
@@ -4855,13 +5549,62 @@ methods.import_character_json = function(params)
 			importTab:ImportPassiveTreeAndJewels(charData)
 		end
 		if charData.equipment or charData.skills then
-			importTab:ImportItemsAndSkills(charData)
+			local needsTempItemMods = false
+			if type(charData.equipment) == "table" and data and type(data.itemMods) == "table" and next(data.itemMods.Item) == nil then
+				for _, eq in ipairs(charData.equipment) do
+					if type(eq) == "table" and type(eq.mods) == "table" and next(eq.mods) ~= nil then
+						needsTempItemMods = true
+						break
+					end
+				end
+			end
+			local tempModKeys = {
+				{ "Item", "Data/ModItem.lua" },
+				{ "Exclusive", "Data/ModItemExclusive.lua" },
+				{ "Desecrated", "Data/ModVeiled.lua" },
+				{ "Jewel", "Data/ModJewel.lua" },
+				{ "Corruption", "Data/ModCorrupted.lua" },
+				{ "Flask", "Data/ModFlask.lua" },
+				{ "Charm", "Data/ModCharm.lua" },
+				{ "Prospero's Coin", "Data/ModAssassinCoin.lua" },
+				{ "IncursionLimb", "Data/ModIncursionLimb.lua" },
+				{ "Bloodmarked", "Data/ModBloodmarked.lua" },
+			}
+			if needsTempItemMods then
+				for _, entry in ipairs(tempModKeys) do
+					local okM, tblM = pcall(rawLoadModule, entry[2])
+					if okM and type(tblM) == "table" then
+						stripModTradeHashes(tblM)
+						data.itemMods[entry[1]] = tblM
+					end
+				end
+			end
+			local okImp, impErr = pcall(importTab.ImportItemsAndSkills, importTab, charData)
+			if needsTempItemMods then
+				for _, entry in ipairs(tempModKeys) do
+					data.itemMods[entry[1]] = { }
+				end
+				if build.itemsTab and type(build.itemsTab.items) == "table" then
+					for _, it in pairs(build.itemsTab.items) do
+						if type(it) == "table" then
+							it.affixes = data.itemMods.Item
+						end
+					end
+				end
+				collectgarbage("collect")
+				collectgarbage("collect")
+				tryMallocTrim()
+			end
+			if not okImp then
+				error(impErr, 0)
+			end
 		end
 
 		invalidateSkillBaseCache()
 		refreshBuild()
 		ensureCalcsOutputForSave()
 		collectgarbage("collect")
+		tryMallocTrim()
 
 		local xmlText = build:SaveDB("code")
 		if type(xmlText) ~= "string" or #xmlText == 0 then
@@ -6034,7 +6777,6 @@ B.computeStatSensitivities = function()
 			cachedPlayerDB = lvlCP,
 			cachedEnemyDB = ce,
 			cachedMinionDB = cm,
-			accelerate = { nodeAlloc = true, requirementsItems = true, requirementsGems = true },
 		})
 		if okLvl and lvlEnv then
 			lvlEnv.triggerSourceCache = { }
@@ -6108,6 +6850,17 @@ methods.get_build_snapshot = function(params)
 			end
 		end
 	end
+	local allocatedNotables = json.array({ })
+	local seenAllocatedNotables = { }
+	local function addAllocatedNotable(name)
+		if type(name) == "string" and name ~= "" then
+			local low = name:lower()
+			if not seenAllocatedNotables[low] then
+				seenAllocatedNotables[low] = true
+				allocatedNotables[#allocatedNotables + 1] = name
+			end
+		end
+	end
 	local tree = build.spec and build.spec.tree
 	local specAlloc = build.spec and build.spec.allocNodes
 	if specAlloc then
@@ -6120,6 +6873,12 @@ methods.get_build_snapshot = function(params)
 						or (n.type == "Notable" and type(n.ascendancyName) == "string" and n.ascendancyName ~= "")
 					then
 						addKeystoneToken(n.dn)
+					end
+					if n.type == "Notable"
+						or n.type == "Keystone"
+						or (type(n.ascendancyName) == "string" and n.ascendancyName ~= "")
+					then
+						addAllocatedNotable(n.dn)
 					end
 				end
 			end
@@ -6181,6 +6940,7 @@ methods.get_build_snapshot = function(params)
 	end
 	table.sort(allocIds)
 	table.sort(allocatedKeystones)
+	table.sort(allocatedNotables)
 
 	local skills = json.array({ })
 	local groups = (build.skillsTab and build.skillsTab.socketGroupList) or { }
@@ -6284,17 +7044,7 @@ methods.get_build_snapshot = function(params)
 		snapFields
 	)
 	local snapModDB = mainEnv and mainEnv.player and mainEnv.player.modDB
-	if snapModDB and type(snapModDB.Flag) == "function" then
-		if snapModDB:Flag(nil, "IgnoreAttributeRequirements") then
-			baseStats.IgnoreAttributeRequirements = 1
-		end
-		if snapModDB:Flag(nil, "EnergyShieldProtectsMana") then
-			baseStats.EnergyShieldProtectsMana = 1
-		end
-		if snapModDB:Flag(nil, "BloodMagic") then
-			baseStats.BloodMagic = 1
-		end
-	end
+	B.stampSyntheticBaseFlags(baseStats, snapModDB)
 	local liveSkills = B.extractLiveSkills()
 
 	return {
@@ -6303,6 +7053,7 @@ methods.get_build_snapshot = function(params)
 		allocatedNodeIds = allocIds,
 		passivePointsUsed = passivePointsUsed,
 		allocatedKeystones = allocatedKeystones,
+		allocatedNotables = allocatedNotables,
 		equippedAmuletAnoint = equippedAmuletAnoint,
 		grantedNotables = grantedNotables,
 		skills = skills,
@@ -6636,7 +7387,7 @@ methods.sanity_check = function()
 	if output.ChaosResist and output.ChaosResist < 0 then
 		warn("ChaosResist is %.0f%%, negative", output.ChaosResist)
 	end
-	if output.Life and (build.characterLevel or 1) >= 30 and output.Life < 500 then
+	if output.Life and (build.characterLevel or 1) >= 30 and output.Life < 500 and not output.ChaosInoculation then
 		warn("Life is %.0f, which looks very low for character level %d", output.Life, build.characterLevel or 0)
 	end
 	if output.EnergyShield and output.EnergyShield > 0 and output.Life and output.Life < 200 and not output.ChaosInoculation then
@@ -6648,209 +7399,6 @@ end
 -- ===========================================================================
 -- Craft M0 RPCs: export_craft_pool & eval_mod_removal
 -- ===========================================================================
-
-function Craft.computeVersionFingerprint()
-	local ver = (launch and launch.versionNumber) or nil
-	if not ver then
-		local mf = io.open("manifest.xml", "rb")
-		if mf then
-			local head = mf:read(1024) or ""
-			mf:close()
-			ver = head:match('<Version[^>]*number="([^"]+)"')
-		end
-	end
-	ver = ver or "unknown"
-	local bit = require("bit")
-	local h = 0x811c9dc5
-	local totalSize = 0
-	local function feedStr(s)
-		for i = 1, #s do
-			h = bit.bxor(h, string.byte(s, i))
-			h = bit.tobit(h * 0x01000193)
-		end
-	end
-	local files = {
-		"Data/ModItem.lua",
-		"Data/ModVeiled.lua",
-		"Data/ModBloodmarked.lua",
-		"Data/ModJewel.lua",
-		"Data/ModCorrupted.lua",
-		"Data/ModFlask.lua",
-		"Data/ModCharm.lua",
-		"Data/ModAssassinCoin.lua",
-		"Data/ModRunes.lua",
-		"Data/Essence.lua",
-		"Data/LiquidEmotions.lua",
-		"Data/RenamedBases_1_0.lua",
-		"Data/Bases/amulet.lua",
-		"Data/Bases/axe.lua",
-		"Data/Bases/belt.lua",
-		"Data/Bases/body.lua",
-		"Data/Bases/boots.lua",
-		"Data/Bases/bow.lua",
-		"Data/Bases/claw.lua",
-		"Data/Bases/coin.lua",
-		"Data/Bases/crossbow.lua",
-		"Data/Bases/dagger.lua",
-		"Data/Bases/fishing.lua",
-		"Data/Bases/flail.lua",
-		"Data/Bases/flask.lua",
-		"Data/Bases/focus.lua",
-		"Data/Bases/gloves.lua",
-		"Data/Bases/helmet.lua",
-		"Data/Bases/incursionlimb.lua",
-		"Data/Bases/jewel.lua",
-		"Data/Bases/mace.lua",
-		"Data/Bases/quiver.lua",
-		"Data/Bases/ring.lua",
-		"Data/Bases/sceptre.lua",
-		"Data/Bases/shield.lua",
-		"Data/Bases/spear.lua",
-		"Data/Bases/staff.lua",
-		"Data/Bases/sword.lua",
-		"Data/Bases/talisman.lua",
-		"Data/Bases/traptool.lua",
-		"Data/Bases/wand.lua",
-	}
-	local anyFound = false
-	for _, rel in ipairs(files) do
-		feedStr(rel)
-		local f = io.open(rel, "rb")
-		if f then
-			anyFound = true
-			local content = f:read("*a") or ""
-			f:close()
-			local size = #content
-			totalSize = totalSize + size
-			feedStr(":" .. tostring(size) .. ":")
-			-- Fast sampled + length fingerprint (stride 17 bytes keeps < 2 ms across all data files)
-			for i = 1, size, 17 do
-				h = bit.bxor(h, string.byte(content, i))
-				h = bit.tobit(h * 0x01000193)
-			end
-		else
-			feedStr(":missing")
-		end
-	end
-	if not anyFound then
-		return ver
-	end
-	return string.format("%s-%d-%08x", ver, totalSize, bit.tobit(h) < 0 and (bit.tobit(h) + 4294967296) or bit.tobit(h))
-end
-
-function Craft.parseBaseAffixCaps(baseType, implicitText)
-	local maxP, maxS = 3, 3
-	if baseType == "Jewel" then
-		maxP, maxS = 2, 2
-	elseif baseType == "Flask" or baseType == "Charm" then
-		maxP, maxS = 1, 1
-	end
-	if type(implicitText) == "string" and implicitText ~= "" then
-		for line in implicitText:gmatch("[^\r\n]+") do
-			local low = line:lower()
-			local dp = low:match("([+-]%d+)%s+prefix%s+modifiers?%s+allowed")
-			if dp then
-				maxP = maxP + (tonumber(dp) or 0)
-			end
-			local ds = low:match("([+-]%d+)%s+suffix%s+modifiers?%s+allowed")
-			if ds then
-				maxS = maxS + (tonumber(ds) or 0)
-			end
-		end
-	end
-	if maxP < 0 then maxP = 0 end
-	if maxS < 0 then maxS = 0 end
-	return maxP, maxS
-end
-
-function Craft.inferEssenceTier(id, name)
-	local s = (tostring(name or "") .. " " .. tostring(id or "")):lower()
-	if s:find("corruptedessence", 1, true)
-		or s:find("of hysteria", 1, true)
-		or s:find("of delirium", 1, true)
-		or s:find("of horror", 1, true)
-		or s:find("of insanity", 1, true)
-		or s:find("of the abyss", 1, true)
-		or s:find("of the breach", 1, true)
-	then
-		return "Corrupted"
-	elseif s:find("perfect ", 1, true) or s:find("perfectessence", 1, true) then
-		return "Perfect"
-	elseif s:find("greater ", 1, true) or s:find("greateressence", 1, true) then
-		return "Greater"
-	elseif s:find("lesser ", 1, true) or s:find("lesseressence", 1, true) then
-		return "Lesser"
-	end
-	return "Normal"
-end
-
-function Craft.exportModTable(poolName, tbl, outMods)
-	if type(tbl) ~= "table" then
-		return
-	end
-	local ids = { }
-	for id, entry in pairs(tbl) do
-		if type(id) == "string" and type(entry) == "table" then
-			ids[#ids + 1] = id
-		end
-	end
-	table.sort(ids)
-	for _, id in ipairs(ids) do
-		local e = tbl[id]
-		local stats = json.array({ })
-		for i = 1, #e do
-			if type(e[i]) == "string" then
-				stats[#stats + 1] = e[i]
-			end
-		end
-		-- Preserve EXACT weightKey / weightVal order for first-match tag evaluation!
-		local wKeys = json.array({ })
-		local wVals = json.array({ })
-		if type(e.weightKey) == "table" then
-			local wv = type(e.weightVal) == "table" and e.weightVal or { }
-			for i = 1, #e.weightKey do
-				wKeys[#wKeys + 1] = tostring(e.weightKey[i])
-				wVals[#wVals + 1] = tonumber(wv[i]) or 0
-			end
-		end
-		local modTags = json.array({ })
-		if type(e.modTags) == "table" then
-			for i = 1, #e.modTags do
-				modTags[#modTags + 1] = tostring(e.modTags[i])
-			end
-		end
-		local addedTags = json.array({ })
-		if type(e.tags) == "table" then
-			for i = 1, #e.tags do
-				addedTags[#addedTags + 1] = tostring(e.tags[i])
-			end
-		end
-		local hashes = json.array({ })
-		if type(e.tradeHashes) == "table" then
-			for h, _ in pairs(e.tradeHashes) do
-				local hn = tonumber(h)
-				if hn then
-					hashes[#hashes + 1] = hn
-				end
-			end
-			table.sort(hashes)
-		end
-		outMods[#outMods + 1] = {
-			id = id,
-			pool = poolName,
-			affix = type(e.type) == "string" and e.type or "",
-			name = type(e.affix) == "string" and e.affix or "",
-			group = type(e.group) == "string" and e.group or "",
-			level = tonumber(e.level) or 1,
-			stats = stats,
-			weightKeys = wKeys,
-			weightVals = wVals,
-			modTags = modTags,
-			addedTags = addedTags,
-			tradeHashes = hashes,
-		}
-	end
-end
 
 function Craft.findActiveTreeNodes()
 	if build and build.spec and build.spec.tree and type(build.spec.tree.nodes) == "table" then
@@ -6878,290 +7426,11 @@ function Craft.findActiveTreeNodes()
 end
 
 methods.export_craft_pool = function()
-	local pobVersion = Craft.computeVersionFingerprint()
-
-	-- 1. Bases (read-only over data.itemBases)
-	local bases = json.array({ })
-	if data and type(data.itemBases) == "table" then
-		local baseIds = { }
-		for id, b in pairs(data.itemBases) do
-			if type(id) == "string" and type(b) == "table" and type(b.name) == "string" and b.name ~= "" then
-				baseIds[#baseIds + 1] = id
-			end
-		end
-		table.sort(baseIds)
-		for _, id in ipairs(baseIds) do
-			local b = data.itemBases[id]
-			local tags = json.array({ })
-			if type(b.tags) == "table" then
-				for tagName, enabled in pairs(b.tags) do
-					if enabled then
-						tags[#tags + 1] = tostring(tagName)
-					end
-				end
-				table.sort(tags)
-			end
-			local maxP, maxS = Craft.parseBaseAffixCaps(b.type, b.implicit)
-			local arm = type(b.armour) == "table" and b.armour or nil
-			local wep = type(b.weapon) == "table" and b.weapon or nil
-			local req = type(b.req) == "table" and b.req or nil
-			bases[#bases + 1] = {
-				id = id,
-				name = b.name,
-				type = type(b.type) == "string" and b.type or "",
-				subType = type(b.subType) == "string" and b.subType or "",
-				tags = tags,
-				implicit = type(b.implicit) == "string" and b.implicit or "",
-				maxPrefixes = maxP,
-				maxSuffixes = maxS,
-				armour = arm and (tonumber(arm.Armour) or 0) or 0,
-				evasion = arm and (tonumber(arm.Evasion) or 0) or 0,
-				energyShield = arm and (tonumber(arm.EnergyShield) or 0) or 0,
-				block = arm and (tonumber(arm.BlockChance) or 0) or 0,
-				physMin = wep and (tonumber(wep.PhysicalMin) or 0) or 0,
-				physMax = wep and (tonumber(wep.PhysicalMax) or 0) or 0,
-				aps = wep and (tonumber(wep.AttackRateBase) or 0) or 0,
-				crit = wep and (tonumber(wep.CritChanceBase) or 0) or 0,
-				reqLevel = req and (tonumber(req.level) or 0) or 0,
-				socketLimit = tonumber(b.socketLimit) or 0,
-				hidden = b.hidden == true,
-			}
-		end
-	end
-
-	-- 2. RenamedBases_1_0.lua
-	local renamedBases = { }
-	local okRen, renTbl = pcall(rawLoadModule, "Data/RenamedBases_1_0.lua")
-	if okRen and type(renTbl) == "table" then
-		for oldName, newName in pairs(renTbl) do
-			if type(oldName) == "string" and type(newName) == "string" then
-				renamedBases[oldName] = newName
-			end
-		end
-	elseif data and type(data.renamedBases) == "table" then
-		for oldName, newName in pairs(data.renamedBases) do
-			if type(oldName) == "string" and type(newName) == "string" then
-				renamedBases[oldName] = newName
-			end
-		end
-	end
-
-	-- 3. Mods (loaded via rawLoadModule to preserve tradeHashes & tags without mutating data.itemMods)
-	local mods = json.array({ })
-	local okItem, modItem = pcall(rawLoadModule, "Data/ModItem.lua")
-	if okItem then Craft.exportModTable("item", modItem, mods) end
-	local okVeiled, modVeiled = pcall(rawLoadModule, "Data/ModVeiled.lua")
-	if okVeiled then Craft.exportModTable("veiled", modVeiled, mods) end
-	local okBlood, modBlood = pcall(rawLoadModule, "Data/ModBloodmarked.lua")
-	if okBlood then Craft.exportModTable("bloodmarked", modBlood, mods) end
-	local okJewel, modJewel = pcall(rawLoadModule, "Data/ModJewel.lua")
-	if okJewel then Craft.exportModTable("jewel", modJewel, mods) end
-	local okCorr, modCorr = pcall(rawLoadModule, "Data/ModCorrupted.lua")
-	if okCorr then Craft.exportModTable("corrupted", modCorr, mods) end
-	local okFlask, modFlask = pcall(rawLoadModule, "Data/ModFlask.lua")
-	if okFlask then Craft.exportModTable("flask", modFlask, mods) end
-	local okCharm, modCharm = pcall(rawLoadModule, "Data/ModCharm.lua")
-	if okCharm then Craft.exportModTable("charm", modCharm, mods) end
-	local okCoin, modCoin = pcall(rawLoadModule, "Data/ModAssassinCoin.lua")
-	if okCoin then Craft.exportModTable("assassincoin", modCoin, mods) end
-
-	-- 4. Essences (Data/Essence.lua)
-	local essences = json.array({ })
-	local okEss, essTbl = pcall(rawLoadModule, "Data/Essence.lua")
-	if okEss and type(essTbl) == "table" then
-		local eIds = { }
-		for id, e in pairs(essTbl) do
-			if type(id) == "string" and type(e) == "table" then
-				eIds[#eIds + 1] = id
-			end
-		end
-		table.sort(eIds)
-		for _, id in ipairs(eIds) do
-			local e = essTbl[id]
-			local modMap = { }
-			if type(e.mods) == "table" then
-				for slotKey, modId in pairs(e.mods) do
-					if type(slotKey) == "string" and type(modId) == "string" then
-						modMap[slotKey] = modId
-					end
-				end
-			end
-			essences[#essences + 1] = {
-				id = id,
-				name = type(e.name) == "string" and e.name or id,
-				tier = Craft.inferEssenceTier(id, e.name),
-				tierLevel = tonumber(e.tierLevel) or 1,
-				essenceType = type(e.type) == "string" and e.type or "",
-				mods = modMap,
-			}
-		end
-	end
-
-	-- 5. Liquid Emotions (Data/LiquidEmotions.lua + Passive Tree Amulet Anoint recipes)
-	local liquidEmotions = json.array({ })
-	local shortToFullEmotion = { }
-	local okEmo, emoTbl = pcall(rawLoadModule, "Data/LiquidEmotions.lua")
-	if okEmo and type(emoTbl) == "table" then
-		local emoIds = { }
-		for id, e in pairs(emoTbl) do
-			if type(id) == "string" and type(e) == "table" then
-				emoIds[#emoIds + 1] = id
-			end
-		end
-		table.sort(emoIds)
-		for _, id in ipairs(emoIds) do
-			local e = emoTbl[id]
-			local emoName = type(e.name) == "string" and e.name or id
-			if not e.radiusJewel then
-				local lastWord = emoName:match("(%a+)$")
-				if lastWord and not shortToFullEmotion[lastWord] then
-					shortToFullEmotion[lastWord] = emoName
-				end
-			end
-			local stats = json.array({ })
-			local modsOut = { }
-			if type(e.mods) == "table" then
-				for jewelBase, affixMap in pairs(e.mods) do
-					if type(affixMap) == "table" then
-						local slotOut = { }
-						for slotKind, mid in pairs(affixMap) do
-							if type(mid) == "string" then
-								slotOut[slotKind] = mid
-								local resolved = (okJewel and modJewel and modJewel[mid])
-									or (okItem and modItem and modItem[mid])
-								local statText = resolved and resolved[1] or mid
-								stats[#stats + 1] = string.format("%s %s: %s", jewelBase, slotKind, statText)
-							end
-						end
-						modsOut[jewelBase] = slotOut
-					end
-				end
-			end
-			table.sort(stats)
-			liquidEmotions[#liquidEmotions + 1] = {
-				name = emoName,
-				notable = "",
-				recipe = json.array({ emoName }),
-				stats = stats,
-				kind = "jewel",
-				tierLevel = tonumber(e.tierLevel) or 1,
-				radiusJewel = e.radiusJewel == true,
-				mods = modsOut,
-			}
-		end
-	end
-
 	local treeNodes = Craft.findActiveTreeNodes()
-	if type(treeNodes) == "table" then
-		local seenNotables = { }
-		local notableList = { }
-		for _, node in pairs(treeNodes) do
-			if type(node) == "table" and type(node.recipe) == "table" and #node.recipe > 0 then
-				local nName = node.dn or node.name
-				if type(nName) == "string" and nName ~= "" and not seenNotables[nName] then
-					seenNotables[nName] = true
-					local rec = json.array({ })
-					for i = 1, #node.recipe do
-						local r = tostring(node.recipe[i]):gsub("Oil$", "")
-						rec[#rec + 1] = shortToFullEmotion[r] or r
-					end
-					local st = json.array({ })
-					local srcStats = node.sd or node.stats
-					if type(srcStats) == "table" then
-						for i = 1, #srcStats do
-							if type(srcStats[i]) == "string" then
-								st[#st + 1] = srcStats[i]
-							end
-						end
-					end
-					notableList[#notableList + 1] = {
-						name = nName,
-						notable = nName,
-						recipe = rec,
-						stats = st,
-						kind = "anoint",
-					}
-				end
-			end
-		end
-		table.sort(notableList, function(a, b) return a.notable < b.notable end)
-		for i = 1, #notableList do
-			liquidEmotions[#liquidEmotions + 1] = notableList[i]
-		end
-	end
-
-	-- 6. Runes / Soul Cores / Idols (Data/ModRunes.lua)
-	local runes = json.array({ })
-	local okRunes, runeTbl = pcall(rawLoadModule, "Data/ModRunes.lua")
-	if okRunes and type(runeTbl) == "table" then
-		local rNames = { }
-		for rName, rSlots in pairs(runeTbl) do
-			if type(rName) == "string" and type(rSlots) == "table" then
-				rNames[#rNames + 1] = rName
-			end
-		end
-		table.sort(rNames)
-		for _, rName in ipairs(rNames) do
-			local rSlots = runeTbl[rName]
-			local slotsOut = { }
-			for slotKey, sData in pairs(rSlots) do
-				if type(slotKey) == "string" and type(sData) == "table" then
-					local st = json.array({ })
-					for i = 1, #sData do
-						if type(sData[i]) == "string" then
-							st[#st + 1] = sData[i]
-						end
-					end
-					local bonded = json.array({ })
-					if type(sData.bonded) == "table" then
-						for i = 1, #sData.bonded do
-							if type(sData.bonded[i]) == "string" then
-								bonded[#bonded + 1] = sData.bonded[i]
-							end
-						end
-					end
-					local hashes = json.array({ })
-					if type(sData.tradeHashes) == "table" then
-						for h, _ in pairs(sData.tradeHashes) do
-							local hn = tonumber(h)
-							if hn then
-								hashes[#hashes + 1] = hn
-							end
-						end
-						table.sort(hashes)
-					end
-					slotsOut[slotKey] = {
-						type = type(sData.type) == "string" and sData.type or "Rune",
-						stats = st,
-						bonded = bonded,
-						levelReq = tonumber(sData.levelReq) or 0,
-						limit = tonumber(sData.limit) or 0,
-						localMod = sData.localMod == true,
-						tradeHashes = hashes,
-					}
-				end
-			end
-			runes[#runes + 1] = {
-				name = rName,
-				slots = slotsOut,
-			}
-		end
-	end
-
-	-- Reclaim transient raw-loaded Lua tables so steady-state bridge RSS stays lean.
-	modItem, modVeiled, modBlood, modJewel, modCorr, modFlask, modCharm, modCoin, essTbl, emoTbl, runeTbl, treeNodes = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
+	local payload = Craft.buildCraftPoolPayload(data and data.itemBases, treeNodes)
+	treeNodes = nil
 	collectgarbage("collect")
-
-	return {
-		ok = true,
-		pobVersion = pobVersion,
-		bases = bases,
-		renamedBases = renamedBases,
-		mods = mods,
-		essences = essences,
-		liquidEmotions = liquidEmotions,
-		runes = runes,
-	}
+	return payload
 end
 
 function Craft.stripAdvancedRanges(line)
@@ -7418,13 +7687,14 @@ function Craft.evalIsolatedSnapshot(calcs, slotName, itemObj, ws, usedFullDPS, l
 	end
 	env.buildBreakdown = false
 	env.triggerSourceCache = { }
-	local okPerf = pcall(calcs.perform, env, false)
+	local okPerf = runPerformCapturingPreOffence(calcs, env, false)
 	if not okPerf or not env.player or not env.player.output then
 		return nil
 	end
 	local out = env.player.output
 	if usedFullDPS then
-		local fastCombined, fastDot = tryComputeFullDPSFast(calcs, env, out, itemObj, false, { }, { })
+		local directSafe = checkEnvSafeForDirectOffence(env, calcs, itemObj)
+		local fastCombined, fastDot = tryComputeFullDPSFast(calcs, env, out, itemObj, directSafe, { }, { })
 		if fastCombined ~= nil then
 			out.FullDPS = fastCombined
 			out.FullDotDPS = fastDot
@@ -7569,7 +7839,14 @@ methods.eval_mod_removal = function(params)
 	local mainOut = build.calcsTab and build.calcsTab.mainOutput
 	local usedFullDPS = (mainOut and mainOut.FullDPS ~= nil)
 
-	-- Allocate a private isolated template env for this call only (NEVER mutates cachedTemplateEnvByWS!)
+	-- Reuse a private per-weaponSet isolated template env (NEVER mutates cachedTemplateEnvByWS!)
+	-- invalidated automatically whenever build or outputRevision changes.
+	local rev = build.outputRevision or 0
+	if B.evalModRemovalTplBuild ~= build or B.evalModRemovalTplRev ~= rev then
+		tableClear(B.evalModRemovalTplByWS)
+		B.evalModRemovalTplBuild = build
+		B.evalModRemovalTplRev = rev
+	end
 	local eqItem = nil
 	if slotObj and slotObj.selItemId and slotObj.selItemId ~= 0 then
 		eqItem = build.itemsTab.items[slotObj.selItemId]
@@ -7580,7 +7857,15 @@ methods.eval_mod_removal = function(params)
 		and not A.itemAffectsSkillOrTreeSetup(fullItem)
 		and not A.itemAffectsSkillOrTreeSetup(eqItem)
 	then
-		isoTpl = Craft.buildIsolatedTemplate(calcs, ws)
+		local cachedTpl = B.evalModRemovalTplByWS[ws]
+		if cachedTpl == nil then
+			local builtTpl = Craft.buildIsolatedTemplate(calcs, ws)
+			B.evalModRemovalTplByWS[ws] = builtTpl or false
+			cachedTpl = builtTpl
+		end
+		if cachedTpl and cachedTpl.safe then
+			isoTpl = cachedTpl
+		end
 	end
 
 	local fullSnap = Craft.evalIsolatedSnapshot(calcs, slotName, fullItem, ws, usedFullDPS, nil, nil, isoTpl)
@@ -7633,7 +7918,6 @@ methods.eval_mod_removal = function(params)
 		}
 	end
 
-	isoTpl = nil
 	wipeCalcGlobalCache()
 	return {
 		ok = true,
@@ -7668,10 +7952,17 @@ while true do
 				writeFrame({ id = id, error = { message = "unknown method: " .. tostring(request.method) } })
 			else
 				local callOk, result = pcall(method, request.params)
+				local encodedLen = 0
 				if callOk then
-					writeFrame({ id = id, result = result })
+					encodedLen = writeFrame({ id = id, result = result }) or 0
 				else
 					writeFrame({ id = id, error = { message = tostring(result) } })
+				end
+				result = nil
+				if encodedLen > 262144 or request.method == "export_craft_pool" then
+					collectgarbage("collect")
+					collectgarbage("collect")
+					tryMallocTrim()
 				end
 			end
 		end

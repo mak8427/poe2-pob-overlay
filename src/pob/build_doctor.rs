@@ -8,6 +8,7 @@
 //! 2. Top 8 live-priced unallocated Liquid Emotion Amulet Anoints ranked by build relevance/Ex.
 //! 3. Ranked "Next Best Upgrade per Divine" ROI list with 1-click PoB Weighted-Sum Trade2 URLs.
 
+use crate::affix::lowercase_into;
 use crate::craft::{CraftLiquidEmotion, CraftPool};
 use crate::pob::archetypes::{BuildDetectionInput, StatSensitivity};
 use crate::pob::breakage::price_resist_socketable;
@@ -96,12 +97,8 @@ fn live_price(economy: Option<&EconomySnapshot>, key_lower: &str) -> Option<f64>
         .filter(|p| p.is_finite() && *p > 0.0)
 }
 
-/// Prices a single PoE 2 Liquid Emotion (or legacy Distilled Emotion name) live via
-/// `EconomySnapshot`, with realistic PoE 2 tier fallbacks when offline.
-pub(crate) fn price_liquid_emotion(name: &str, economy: Option<&EconomySnapshot>) -> f64 {
-    let trimmed = name.trim();
-    let low = trimmed.to_ascii_lowercase();
-    if let Some(p) = live_price(economy, &low) {
+fn price_liquid_emotion_lower(low: &str, economy: Option<&EconomySnapshot>) -> f64 {
+    if let Some(p) = live_price(economy, low) {
         return p;
     }
     // Never let `Ancient ...` Liquid Emotions collide with regular emotion suffix aliases.
@@ -134,6 +131,13 @@ pub(crate) fn price_liquid_emotion(name: &str, economy: Option<&EconomySnapshot>
         }
     }
     5.0
+}
+
+/// Prices a single PoE 2 Liquid Emotion (or legacy Distilled Emotion name) live via
+/// `EconomySnapshot`, with realistic PoE 2 tier fallbacks when offline.
+pub(crate) fn price_liquid_emotion(name: &str, economy: Option<&EconomySnapshot>) -> f64 {
+    let low = name.trim().to_ascii_lowercase();
+    price_liquid_emotion_lower(&low, economy)
 }
 
 fn price_anoint_recipe(recipe: &[String], economy: Option<&EconomySnapshot>) -> f64 {
@@ -234,10 +238,12 @@ pub fn build_doctor_report(input: &BuildDoctorInput<'_>) -> BuildDoctorReport {
     ];
     let has_es_threshold_notable = ES_THRESHOLD_NOTABLES.iter().any(|&n| has_notable(n));
     let has_stun_immune = has_notable("unwavering stance")
+        || stat(bs, "StunAvoidChance") >= 99.5
         || stat(bs, "StunImmune") > 0.5
         || stat(bs, "CannotBeStunned") > 0.5
         || stat(bs, "AvoidStun") >= 99.5;
-    let has_ailment_immune = stat(bs, "FreezeImmune") > 0.5
+    let has_ailment_immune = stat(bs, "FreezeAvoidChance") >= 99.5
+        || stat(bs, "FreezeImmune") > 0.5
         || stat(bs, "AilmentImmune") > 0.5
         || stat(bs, "AvoidFreeze") >= 99.5
         || input
@@ -829,52 +835,98 @@ fn run_diagnostic_checks(
     findings
 }
 
-fn score_anoint_notable(
-    emo: &CraftLiquidEmotion,
-    sens_map: &HashMap<&str, &StatSensitivity>,
-    base_stats: &HashMap<String, f64>,
+struct AnointScoringContext {
+    life_s: f64,
+    es_s: f64,
+    arm_s: f64,
+    eva_s: f64,
+    blk_s: f64,
+    block_chance: f64,
+    crit_s: f64,
+    cdmg_s: f64,
+    aspd_s: f64,
+    cspd_s: f64,
+    phys_s: f64,
+    ele_s: f64,
+    spell_s: f64,
+    minion_s: f64,
+    dot_s: f64,
+    ele_uncapped: bool,
+    chaos_low: bool,
     ci: bool,
     es_stun_trap: bool,
-) -> (f64, Vec<&'static str>) {
-    let val = |k: &str| -> f64 {
-        sens_map
-            .get(k)
-            .map(|s| s.dps_pct.max(0.0) * 1.15 + s.ehp_pct.max(0.0) * 0.90 + s.max_hit_pct.max(0.0) * 0.65)
-            .unwrap_or(0.0)
-    };
+}
 
-    let life_s = if ci { 0.0 } else { val("life").max(2.0) };
-    let es_s = val("es").max(if ci { 10.0 } else { 0.0 });
-    let arm_s = val("armour");
-    let eva_s = val("evasion");
-    let blk_s = val("block");
-    let crit_s = val("crit");
-    let cdmg_s = val("crit_dmg");
-    let aspd_s = val("atk_spd");
-    let cspd_s = val("cast_spd");
-    let phys_s = val("phys_dmg");
-    let ele_s = val("ele_dmg");
-    let spell_s = val("spell_dmg");
-    let minion_s = val("minion_dmg");
-    let dot_s = val("dot_dmg");
+impl AnointScoringContext {
+    fn new(
+        sens_map: &HashMap<&str, &StatSensitivity>,
+        base_stats: &HashMap<String, f64>,
+        ci: bool,
+        es_stun_trap: bool,
+    ) -> Self {
+        let val = |k: &str| -> f64 {
+            sens_map
+                .get(k)
+                .map(|s| {
+                    s.dps_pct.max(0.0) * 1.15
+                        + s.ehp_pct.max(0.0) * 0.90
+                        + s.max_hit_pct.max(0.0) * 0.65
+                })
+                .unwrap_or(0.0)
+        };
+        let ele_uncapped = ["FireResist", "ColdResist", "LightningResist"]
+            .iter()
+            .zip(["FireResistMax", "ColdResistMax", "LightningResistMax"])
+            .any(|(r, c)| {
+                base_stats.contains_key(*r)
+                    && stat(base_stats, r) < stat_cap(base_stats, c) - 0.5
+            });
+        let chaos_low = !ci
+            && base_stats.contains_key("ChaosResist")
+            && stat(base_stats, "ChaosResist") < 35.0;
+        Self {
+            life_s: if ci { 0.0 } else { val("life").max(2.0) },
+            es_s: val("es").max(if ci { 10.0 } else { 0.0 }),
+            arm_s: val("armour"),
+            eva_s: val("evasion"),
+            blk_s: val("block"),
+            block_chance: stat(base_stats, "BlockChance"),
+            crit_s: val("crit"),
+            cdmg_s: val("crit_dmg"),
+            aspd_s: val("atk_spd"),
+            cspd_s: val("cast_spd"),
+            phys_s: val("phys_dmg"),
+            ele_s: val("ele_dmg"),
+            spell_s: val("spell_dmg"),
+            minion_s: val("minion_dmg"),
+            dot_s: val("dot_dmg"),
+            ele_uncapped,
+            chaos_low,
+            ci,
+            es_stun_trap,
+        }
+    }
+}
 
-    let ele_uncapped = ["FireResist", "ColdResist", "LightningResist"]
-        .iter()
-        .zip(["FireResistMax", "ColdResistMax", "LightningResistMax"])
-        .any(|(r, c)| base_stats.contains_key(*r) && stat(base_stats, r) < stat_cap(base_stats, c) - 0.5);
-    let chaos_low = !ci && base_stats.contains_key("ChaosResist") && stat(base_stats, "ChaosResist") < 35.0;
-
+fn score_anoint_notable_fast(
+    emo: &CraftLiquidEmotion,
+    ctx: &AnointScoringContext,
+    low_buf: &mut String,
+) -> (f64, [&'static str; 3], usize) {
     let mut total = 0.0;
-    let mut tags: Vec<&'static str> = Vec::new();
+    let mut tags = [""; 3];
+    let mut tag_len = 0usize;
     let mut push_tag = |t: &'static str| {
-        if tags.len() < 3 && !tags.contains(&t) {
-            tags.push(t);
+        if tag_len < 3 && !tags[..tag_len].contains(&t) {
+            tags[tag_len] = t;
+            tag_len += 1;
         }
     };
 
     for line in &emo.stats {
-        let low = line.to_ascii_lowercase();
-        let mag = first_positive_number(&low);
+        lowercase_into(line, low_buf);
+        let low = low_buf.as_str();
+        let mag = first_positive_number(low);
 
         // Penalize downside lines slightly, but exempt beneficial defensive/cost/debuff reductions.
         let is_beneficial_reduction = low.contains("on you")
@@ -901,15 +953,15 @@ fn score_anoint_notable(
             || (low.contains("freeze threshold") && low.contains("energy shield"))
             || (low.contains("stun threshold") && low.contains("energy shield"))
             || (low.contains("ailment threshold") && low.contains("energy shield")))
-            && (es_stun_trap || es_s > 2.0)
+            && (ctx.es_stun_trap || ctx.es_s > 2.0)
         {
-            let mult = if es_stun_trap { 0.95 } else { 0.25 };
+            let mult = if ctx.es_stun_trap { 0.95 } else { 0.25 };
             total += sign * (mag.min(100.0) * mult);
             push_tag("ES Threshold");
             continue;
         }
         if (low.contains("stun threshold") || low.contains("freeze threshold") || low.contains("ailment threshold"))
-            && es_stun_trap
+            && ctx.es_stun_trap
         {
             total += sign * (mag.min(100.0) * 0.25);
             push_tag("Stun/Freeze");
@@ -917,8 +969,8 @@ fn score_anoint_notable(
 
         // Minion lines only count for minion builds
         if low.contains("minion") {
-            if minion_s > 0.5 {
-                total += sign * (mag.min(80.0) / 20.0) * minion_s;
+            if ctx.minion_s > 0.5 {
+                total += sign * (mag.min(80.0) / 20.0) * ctx.minion_s;
                 push_tag("Minions");
             }
             continue;
@@ -930,9 +982,9 @@ fn score_anoint_notable(
         let mut matched_def = false;
         if low.contains("maximum life") {
             matched_def = true;
-            if !ci && life_s > 0.5 {
+            if !ctx.ci && ctx.life_s > 0.5 {
                 let scale = if low.contains('%') { 4.0 } else { 40.0 };
-                total += sign * (mag.min(120.0) / scale) * life_s * 0.6;
+                total += sign * (mag.min(120.0) / scale) * ctx.life_s * 0.6;
                 push_tag("Life");
             }
         }
@@ -945,9 +997,9 @@ fn score_anoint_notable(
                 && !low.contains("faster start"))
         {
             matched_def = true;
-            if es_s > 0.5 {
+            if ctx.es_s > 0.5 {
                 let scale = if low.contains('%') { 18.0 } else { 60.0 };
-                total += sign * (mag.min(100.0) / scale) * es_s * 0.85;
+                total += sign * (mag.min(100.0) / scale) * ctx.es_s * 0.85;
                 push_tag("ES");
             }
         }
@@ -956,8 +1008,8 @@ fn score_anoint_notable(
             || (low.contains("increased ") && low.contains("armour") && !low.contains("break"))
         {
             matched_def = true;
-            if arm_s > 0.5 {
-                total += sign * (mag.min(80.0) / 25.0) * arm_s * 0.8;
+            if ctx.arm_s > 0.5 {
+                total += sign * (mag.min(80.0) / 25.0) * ctx.arm_s * 0.8;
                 push_tag("Armour");
             }
         }
@@ -965,15 +1017,15 @@ fn score_anoint_notable(
             || (low.contains("increased ") && low.contains("evasion"))
         {
             matched_def = true;
-            if eva_s > 0.5 {
-                total += sign * (mag.min(80.0) / 25.0) * eva_s * 0.8;
+            if ctx.eva_s > 0.5 {
+                total += sign * (mag.min(80.0) / 25.0) * ctx.eva_s * 0.8;
                 push_tag("Evasion");
             }
         }
         if low.contains("block chance") {
             matched_def = true;
-            if blk_s > 0.5 || stat(base_stats, "BlockChance") > 10.0 {
-                total += sign * (mag.min(30.0) / 8.0) * blk_s.max(3.0);
+            if ctx.blk_s > 0.5 || ctx.block_chance > 10.0 {
+                total += sign * (mag.min(30.0) / 8.0) * ctx.blk_s.max(3.0);
                 push_tag("Block");
             }
         }
@@ -982,12 +1034,12 @@ fn score_anoint_notable(
         }
 
         if low.contains("all elemental resistances") {
-            let w = if ele_uncapped { 1.1 } else { 0.35 };
+            let w = if ctx.ele_uncapped { 1.1 } else { 0.35 };
             total += sign * mag.min(25.0) * w;
             push_tag("All Res");
         } else if low.contains("chaos resistance") {
-            if !ci {
-                let w = if chaos_low { 0.85 } else { 0.25 };
+            if !ctx.ci {
+                let w = if ctx.chaos_low { 0.85 } else { 0.25 };
                 total += sign * mag.min(35.0) * w;
                 push_tag("Chaos Res");
             }
@@ -995,7 +1047,7 @@ fn score_anoint_notable(
             || low.contains("cold resistance")
             || low.contains("lightning resistance")
         {
-            if ele_uncapped {
+            if ctx.ele_uncapped {
                 total += sign * mag.min(35.0) * 0.45;
                 push_tag("Ele Res");
             }
@@ -1003,28 +1055,28 @@ fn score_anoint_notable(
             total += sign * mag.min(15.0) * 1.1;
             push_tag("Move Speed");
         } else if low.contains("critical damage bonus") || low.contains("critical strike multiplier") {
-            if cdmg_s > 0.5 {
-                total += sign * (mag.min(60.0) / 20.0) * cdmg_s;
+            if ctx.cdmg_s > 0.5 {
+                total += sign * (mag.min(60.0) / 20.0) * ctx.cdmg_s;
                 push_tag("Crit Dmg");
             }
         } else if low.contains("critical hit chance") || low.contains("critical strike chance") {
-            if crit_s > 0.5 {
-                total += sign * (mag.min(60.0) / 25.0) * crit_s;
+            if ctx.crit_s > 0.5 {
+                total += sign * (mag.min(60.0) / 25.0) * ctx.crit_s;
                 push_tag("Crit");
             }
         } else if low.contains("attack speed") {
-            if aspd_s > 0.5 {
-                total += sign * (mag.min(25.0) / 8.0) * aspd_s;
+            if ctx.aspd_s > 0.5 {
+                total += sign * (mag.min(25.0) / 8.0) * ctx.aspd_s;
                 push_tag("Atk Spd");
             }
         } else if low.contains("cast speed") {
-            if cspd_s > 0.5 {
-                total += sign * (mag.min(25.0) / 8.0) * cspd_s;
+            if ctx.cspd_s > 0.5 {
+                total += sign * (mag.min(25.0) / 8.0) * ctx.cspd_s;
                 push_tag("Cast Spd");
             }
         } else if low.contains("spell damage") {
-            if spell_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * spell_s;
+            if ctx.spell_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * ctx.spell_s;
                 push_tag("Spell Dmg");
             }
         } else if (low.contains("damage over time")
@@ -1037,13 +1089,13 @@ fn score_anoint_notable(
             && !low.contains("immune")
             && !low.contains("taken")
         {
-            if dot_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * dot_s;
+            if ctx.dot_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * ctx.dot_s;
                 push_tag("DoT");
             }
         } else if low.contains("physical damage") {
-            if phys_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * phys_s;
+            if ctx.phys_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * ctx.phys_s;
                 push_tag("Phys Dmg");
             }
         } else if low.contains("elemental damage")
@@ -1051,17 +1103,31 @@ fn score_anoint_notable(
             || low.contains("cold damage")
             || low.contains("lightning damage")
         {
-            if ele_s > 0.5 {
-                total += sign * (mag.min(60.0) / 22.0) * ele_s;
+            if ctx.ele_s > 0.5 {
+                total += sign * (mag.min(60.0) / 22.0) * ctx.ele_s;
                 push_tag("Ele Dmg");
             }
-        } else if low.contains("attack damage") && (phys_s > 0.5 || ele_s > 0.5 || aspd_s > 0.5) {
-            total += sign * (mag.min(60.0) / 24.0) * phys_s.max(ele_s).max(aspd_s);
+        } else if low.contains("attack damage") && (ctx.phys_s > 0.5 || ctx.ele_s > 0.5 || ctx.aspd_s > 0.5) {
+            total += sign * (mag.min(60.0) / 24.0) * ctx.phys_s.max(ctx.ele_s).max(ctx.aspd_s);
             push_tag("Attack Dmg");
         }
     }
 
-    (total.max(0.0), tags)
+    (total.max(0.0), tags, tag_len)
+}
+
+#[cfg(test)]
+fn score_anoint_notable(
+    emo: &CraftLiquidEmotion,
+    sens_map: &HashMap<&str, &StatSensitivity>,
+    base_stats: &HashMap<String, f64>,
+    ci: bool,
+    es_stun_trap: bool,
+) -> (f64, Vec<&'static str>) {
+    let ctx = AnointScoringContext::new(sens_map, base_stats, ci, es_stun_trap);
+    let mut buf = String::new();
+    let (score, tags, tag_len) = score_anoint_notable_fast(emo, &ctx, &mut buf);
+    (score, tags[..tag_len].to_vec())
 }
 
 fn rank_anoint_options(
@@ -1077,56 +1143,101 @@ fn rank_anoint_options(
         .iter()
         .map(|s| (s.key.as_str(), s))
         .collect();
+    let ctx = AnointScoringContext::new(&sens_map, input.base_stats, ci, es_stun_trap);
 
     let equipped_anoint_low = input
         .equipped_amulet_anoint
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let mut scored: Vec<(f64, f64, AnointOption)> = Vec::new();
-    for emo in &pool.liquid_emotions {
+    // Pre-price each distinct Liquid Emotion (~13 unique strings) once instead of 2,874 times,
+    // reuse a single lowercase scratch buffer, and materialize AnointOption strings only for top 8.
+    struct ScoredAnointCandidate {
+        value_per_ex: f64,
+        rel: f64,
+        cost_ex: f64,
+        idx: usize,
+        tags: [&'static str; 3],
+        tag_len: usize,
+    }
+    let mut emo_prices: HashMap<&str, f64> = HashMap::with_capacity(16);
+    let mut low_buf = String::with_capacity(128);
+    let mut scored: Vec<ScoredAnointCandidate> = Vec::with_capacity(128);
+
+    for (idx, emo) in pool.liquid_emotions.iter().enumerate() {
         if !emo.kind.eq_ignore_ascii_case("anoint")
             || emo.notable.trim().is_empty()
             || emo.recipe.is_empty()
         {
             continue;
         }
-        let notable_low = emo.notable.trim().to_ascii_lowercase();
-        let already_allocated = input.allocated_notable_names.contains(&notable_low)
-            || equipped_anoint_low.as_deref() == Some(notable_low.as_str());
+        lowercase_into(emo.notable.trim(), &mut low_buf);
+        let already_allocated = input.allocated_notable_names.contains(low_buf.as_str())
+            || equipped_anoint_low.as_deref() == Some(low_buf.as_str());
         // Skip notables already pathed on the passive tree, granted by gear, or currently anointed!
         if already_allocated {
             continue;
         }
-        let (rel, tags) = score_anoint_notable(emo, &sens_map, input.base_stats, ci, es_stun_trap);
+        let (rel, tags, tag_len) = score_anoint_notable_fast(emo, &ctx, &mut low_buf);
         if rel <= 0.5 {
             continue;
         }
-        let cost_ex = price_anoint_recipe(&emo.recipe, input.economy);
+        let mut recipe_sum = 0.0;
+        for ingredient in &emo.recipe {
+            let price = *emo_prices.entry(ingredient.as_str()).or_insert_with(|| {
+                lowercase_into(ingredient.trim(), &mut low_buf);
+                price_liquid_emotion_lower(&low_buf, input.economy)
+            });
+            recipe_sum += price;
+        }
+        let cost_ex = round1(recipe_sum.max(0.1));
         let value_per_ex = rel / (cost_ex + 3.0).powf(0.55);
-        let raw_stats = emo.stats.join(" · ");
-        let stats_summary = if raw_stats.len() > 140 {
-            let cut = raw_stats.floor_char_boundary(139);
-            format!("{}…", raw_stats[..cut].trim_end())
-        } else {
-            raw_stats
-        };
-        let why = if tags.is_empty() {
-            "Build synergy".to_string()
-        } else {
-            tags.join(" + ")
-        };
-        let note = if cost_ex <= 10.0 {
-            format!("Budget pick ({why}) · {cost_ex:.1} Ex")
-        } else if cost_ex <= 80.0 {
-            format!("Strong value ({why}) · {cost_ex:.1} Ex")
-        } else {
-            format!("Endgame BiS ({why}) · {cost_ex:.0} Ex")
-        };
-
-        scored.push((
+        scored.push(ScoredAnointCandidate {
             value_per_ex,
             rel,
+            cost_ex,
+            idx,
+            tags,
+            tag_len,
+        });
+    }
+
+    scored.sort_by(|a, b| {
+        b.value_per_ex
+            .total_cmp(&a.value_per_ex)
+            .then_with(|| b.rel.total_cmp(&a.rel))
+            .then_with(|| {
+                pool.liquid_emotions[a.idx]
+                    .notable
+                    .cmp(&pool.liquid_emotions[b.idx].notable)
+            })
+    });
+
+    scored
+        .into_iter()
+        .take(8)
+        .map(|cand| {
+            let emo = &pool.liquid_emotions[cand.idx];
+            let cost_ex = cand.cost_ex;
+            let raw_stats = emo.stats.join(" · ");
+            let stats_summary = if raw_stats.len() > 140 {
+                let cut = raw_stats.floor_char_boundary(139);
+                format!("{}…", raw_stats[..cut].trim_end())
+            } else {
+                raw_stats
+            };
+            let why = if cand.tag_len == 0 {
+                "Build synergy".to_string()
+            } else {
+                cand.tags[..cand.tag_len].join(" + ")
+            };
+            let note = if cost_ex <= 10.0 {
+                format!("Budget pick ({why}) · {cost_ex:.1} Ex")
+            } else if cost_ex <= 80.0 {
+                format!("Strong value ({why}) · {cost_ex:.1} Ex")
+            } else {
+                format!("Endgame BiS ({why}) · {cost_ex:.0} Ex")
+            };
             AnointOption {
                 notable: emo.notable.clone(),
                 recipe: emo.recipe.clone(),
@@ -1134,16 +1245,9 @@ fn rank_anoint_options(
                 stats_summary,
                 already_allocated: false,
                 note,
-            },
-        ));
-    }
-
-    scored.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| b.1.total_cmp(&a.1))
-            .then_with(|| a.2.notable.cmp(&b.2.notable))
-    });
-    scored.into_iter().take(8).map(|(_, _, opt)| opt).collect()
+            }
+        })
+        .collect()
 }
 
 fn is_two_hand_weapon_type(itype: &str) -> bool {
@@ -1175,12 +1279,24 @@ fn display_slot_target<'a>(target: &'a str, sub_type: Option<&str>) -> &'a str {
     target
 }
 
+fn lookup_equipped_slot<'a, T>(map: &'a HashMap<String, T>, slot: &str) -> Option<&'a T> {
+    map.get(slot).or_else(|| match slot {
+        "Weapon 1" => map
+            .get("Weapon 1 Swap")
+            .or_else(|| map.get("Weapon 1 Set 3")),
+        "Weapon 2" => map
+            .get("Weapon 2 Swap")
+            .or_else(|| map.get("Weapon 2 Set 3")),
+        _ => None,
+    })
+}
+
 fn resolve_slot_trade_target<'a>(
     slot: &'a str,
     equipped_items: &'a HashMap<String, (String, String)>,
 ) -> &'a str {
     if (slot == "Weapon 1" || slot == "Weapon 2")
-        && let Some((_, itype)) = equipped_items.get(slot)
+        && let Some((_, itype)) = lookup_equipped_slot(equipped_items, slot)
         && !itype.trim().is_empty()
     {
         return itype.as_str();
@@ -1202,14 +1318,10 @@ fn build_slot_trade_links(
         20.0
     };
 
-    let wep1_type = input
-        .equipped_items
-        .get("Weapon 1")
+    let wep1_type = lookup_equipped_slot(input.equipped_items, "Weapon 1")
         .map(|(_, t)| t.as_str())
         .unwrap_or("");
-    let wep2_empty = input
-        .equipped_items
-        .get("Weapon 2")
+    let wep2_empty = lookup_equipped_slot(input.equipped_items, "Weapon 2")
         .is_none_or(|(n, _)| n.trim().is_empty());
     let skip_wep2 = wep2_empty
         && is_two_hand_weapon_type(wep1_type)
@@ -1230,12 +1342,12 @@ fn build_slot_trade_links(
     let mut weapon_types = input.archetype_input.weapon_set1_types.clone();
     if weapon_types.is_empty() {
         for wslot in ["Weapon 1", "Weapon 2"] {
-            if let Some((_, wt)) = input.equipped_items.get(wslot)
+            if let Some((_, wt)) = lookup_equipped_slot(input.equipped_items, wslot)
                 && !wt.trim().is_empty()
             {
                 let st = input
                     .equipped_item_subtypes
-                    .and_then(|m| m.get(wslot))
+                    .and_then(|m| lookup_equipped_slot(m, wslot))
                     .map(String::as_str);
                 weapon_types.push(display_slot_target(wt, st).to_string());
             }
@@ -1263,7 +1375,7 @@ fn build_slot_trade_links(
         let target = resolve_slot_trade_target(slot, input.equipped_items);
         let sub_type = input
             .equipped_item_subtypes
-            .and_then(|m| m.get(slot))
+            .and_then(|m| lookup_equipped_slot(m, slot))
             .map(String::as_str);
         let mut link = build_weighted_sum_trade_url_with_context(
             target,
@@ -1409,22 +1521,29 @@ fn build_upgrade_roi(
     }
 
     // 4. Weakest gear slots from Leave-One-Out slot_leverage (lowest share = highest upgrade headroom!)
+    // Lua outputs `SlotLeverage` shares as fractions in `[0.05, 1.0]` (e.g. `0.47` = 47% share).
     let mut slot_rows: Vec<(&str, f64, f64, f64)> = Vec::new();
     for (slot, lev) in input.slot_leverage {
         if slot.contains("Flask") || slot.contains("Charm") || slot.contains("Jewel") {
             continue;
         }
-        let combined = lev.dps_share.max(0.0)
-            + lev.ehp_share.max(0.0) * 0.85
-            + lev.max_hit_share.max(0.0) * 0.65;
-        slot_rows.push((slot.as_str(), combined, lev.dps_share, lev.ehp_share));
+        let dps_pct = (lev.dps_share.max(0.0) * 100.0).min(100.0);
+        let ehp_pct = (lev.ehp_share.max(0.0) * 100.0).min(100.0);
+        let mh_pct = (lev.max_hit_share.max(0.0) * 100.0).min(100.0);
+        let combined = dps_pct + ehp_pct * 0.85 + mh_pct * 0.65;
+        slot_rows.push((slot.as_str(), combined, dps_pct, ehp_pct));
     }
     // Sort ascending by current contribution so weakest / easiest-to-upgrade slots appear first
     slot_rows.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
 
     let mut seen_norm_slot = HashSet::new();
-    for (slot, combined, dps_s, ehp_s) in slot_rows {
-        let lookup_slot = if slot == "Ring 2" { "Ring 1" } else { slot };
+    for (slot, combined, dps_pct, ehp_pct) in slot_rows {
+        let lookup_slot = match slot {
+            "Ring 2" | "Ring 3" => "Ring 1",
+            s if s.starts_with("Weapon 1") => "Weapon 1",
+            s if s.starts_with("Weapon 2") => "Weapon 2",
+            other => other,
+        };
         let Some(link) = trade_links.iter().find(|l| l.slot == lookup_slot) else {
             continue;
         };
@@ -1443,11 +1562,16 @@ fn build_upgrade_roi(
             .map(|(n, _)| n.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("(empty)");
+        let impact_label = if dps_pct <= 5.5 && ehp_pct <= 5.5 {
+            format!("Weak slot · target: {}", link.top_weights_summary)
+        } else {
+            format!("~{dps_pct:.0}% DPS · ~{ehp_pct:.0}% EHP")
+        };
         items.push(UpgradeRoiItem {
             rank: 0,
             category: "slot".to_string(),
             title: format!("Upgrade {slot}"),
-            impact_label: format!("Current share {dps_s:.1}% DPS / {ehp_s:.1}% EHP — high headroom"),
+            impact_label,
             est_cost_ex: round1(cost),
             roi_score: roi,
             detail: format!(
@@ -1706,19 +1830,19 @@ mod tests {
         lev.insert(
             "Ring 1".into(),
             SlotLeverage {
-                dps_share: 2.0,
-                ehp_share: 3.0,
-                max_hit_share: 2.0,
-                sustain_share: 0.0,
+                dps_share: 0.05,
+                ehp_share: 0.05,
+                max_hit_share: 0.05,
+                sustain_share: 0.05,
             },
         );
         lev.insert(
             "Weapon 1".into(),
             SlotLeverage {
-                dps_share: 58.0,
-                ehp_share: 0.0,
-                max_hit_share: 0.0,
-                sustain_share: 0.0,
+                dps_share: 0.58,
+                ehp_share: 0.05,
+                max_hit_share: 0.05,
+                sustain_share: 0.05,
             },
         );
         let mut equipped = HashMap::new();
@@ -2046,5 +2170,132 @@ mod tests {
         assert!(score > 50.0, "expected high score with ES instead of Life + Armour/ES, got {score}");
         assert!(tags.contains(&"ES Threshold"));
         assert!(!tags.contains(&"DoT"), "reduced Ignite Duration on you must never score as offensive DoT");
+    }
+
+    #[test]
+    fn slot_leverage_fraction_scaling_weapon_set_swap_ring3_and_stun_freeze_avoid() {
+        // 1. SlotLeverage fractions [0.05, 1.0] scale to 5..100%, differentiating weak Ring 3
+        //    vs carry Weapon 1 Swap, resolving Weapon Set II Quarterstaff & skipping bogus Weapon 2.
+        let mut bs = HashMap::new();
+        bs.insert("Life".into(), 1.0);
+        bs.insert("EnergyShield".into(), 7000.0);
+        bs.insert("StunThreshold".into(), 1.0);
+        bs.insert("AilmentThreshold".into(), 1.0);
+        bs.insert("StunAvoidChance".into(), 100.0);
+        bs.insert("FreezeAvoidChance".into(), 100.0);
+        bs.insert("FireResist".into(), 75.0);
+        bs.insert("ColdResist".into(), 75.0);
+        bs.insert("LightningResist".into(), 75.0);
+        bs.insert("ChaosResist".into(), 100.0);
+
+        let ch = CharacterInfo {
+            level: 88,
+            class_name: "Monk".into(),
+            ascend_class_name: Some("Invoker".into()),
+            ..Default::default()
+        };
+        let mut equipped = HashMap::new();
+        equipped.insert("Weapon 1 Swap".into(), ("Storm Pillar".into(), "Staff".into()));
+        equipped.insert("Ring 3".into(), ("Weak Band".into(), "Ring".into()));
+        let mut subtypes = HashMap::new();
+        subtypes.insert("Weapon 1 Swap".into(), "Warstaff".into());
+
+        let mut lev = HashMap::new();
+        lev.insert(
+            "Weapon 1 Swap".into(),
+            SlotLeverage {
+                dps_share: 0.62,
+                ehp_share: 0.05,
+                max_hit_share: 0.05,
+                sustain_share: 0.05,
+            },
+        );
+        lev.insert(
+            "Ring 3".into(),
+            SlotLeverage {
+                dps_share: 0.05,
+                ehp_share: 0.05,
+                max_hit_share: 0.05,
+                sustain_share: 0.05,
+            },
+        );
+        let sens = vec![
+            StatSensitivity { key: "es".into(), ehp_pct: 6.0, ..Default::default() },
+            StatSensitivity { key: "phys_dmg".into(), dps_pct: 8.0, ..Default::default() },
+        ];
+        let arch = BuildDetectionInput {
+            allocated_keystones: vec!["Chaos Inoculation".into()],
+            ..Default::default()
+        };
+        let alloc = HashSet::new();
+
+        let rep = build_doctor_report(&BuildDoctorInput {
+            build_name: "CI Quarterstaff",
+            character: &ch,
+            base_stats: &bs,
+            sensitivities: &sens,
+            slot_leverage: &lev,
+            equipped_items: &equipped,
+            equipped_item_subtypes: Some(&subtypes),
+            allocated_node_count: 110,
+            passive_points_used: Some(110),
+            allocated_notable_names: &alloc,
+            equipped_amulet_anoint: None,
+            archetype_input: &arch,
+            main_gem_name: Some("Ice Strike"),
+            main_gem_level: Some(20),
+            main_gem_quality: Some(20),
+            economy: None,
+            craft_pool: None,
+            league: "Standard",
+        });
+
+        // StunAvoidChance=100 & FreezeAvoidChance=100 must exempt CI Stun/Freeze trap!
+        assert!(
+            !rep.findings.iter().any(|f| f.category == "stun_freeze" && f.severity == "critical"),
+            "100% StunAvoidChance + FreezeAvoidChance must exempt CI Stun/Freeze trap: {:?}",
+            rep.findings
+        );
+        // Weapon 1 Swap Quarterstaff resolves to Quarterstaff / weapon.warstaff and skips Weapon 2
+        let wep1_link = rep
+            .weighted_trade_links
+            .iter()
+            .find(|l| l.slot == "Weapon 1")
+            .expect("Weapon 1 link present");
+        assert!(wep1_link.label.contains("Quarterstaff"), "got label: {}", wep1_link.label);
+        assert!(
+            wep1_link.trade_url.contains("weapon.warstaff"),
+            "Weapon 1 Swap Staff+Warstaff must route to weapon.warstaff"
+        );
+        assert!(
+            !rep.weighted_trade_links.iter().any(|l| l.slot == "Weapon 2"),
+            "2H Weapon 1 Swap with empty Weapon 2 Swap must omit bogus Weapon 2 link"
+        );
+        // Both Ring 3 and Weapon 1 Swap appear in Upgrade ROI (not dropped!), with Ring 3 outranking Weapon 1 Swap
+        let ring3_roi = rep
+            .upgrade_roi
+            .iter()
+            .find(|u| u.category == "slot" && u.title == "Upgrade Ring 3")
+            .expect("Ring 3 must appear in Upgrade ROI");
+        let wep_roi = rep
+            .upgrade_roi
+            .iter()
+            .find(|u| u.category == "slot" && u.title == "Upgrade Weapon 1 Swap")
+            .expect("Weapon 1 Swap must appear in Upgrade ROI");
+        assert!(
+            ring3_roi.roi_score > wep_roi.roi_score,
+            "weak 5%-share Ring 3 ({}) must have higher ROI than 62%-share Weapon 1 Swap ({})",
+            ring3_roi.roi_score,
+            wep_roi.roi_score
+        );
+        assert!(
+            ring3_roi.impact_label.starts_with("Weak slot · target:"),
+            "weak floor slot should show clean target label, got: {}",
+            ring3_roi.impact_label
+        );
+        assert_eq!(
+            wep_roi.impact_label, "~62% DPS · ~5% EHP",
+            "strong slot must format real percentage shares (not 0.6%)"
+        );
     }
 }

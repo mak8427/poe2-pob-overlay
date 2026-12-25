@@ -7,7 +7,7 @@ use crate::craft::data::{
     normalize_stat_skeleton, parse_base_affix_caps_detailed,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ItemRarity {
@@ -296,8 +296,11 @@ impl CraftItemState {
                     } else if let Some(rest) = line.strip_prefix("Sockets:") {
                         sockets = rest
                             .split(|c: char| c.is_whitespace() || c == '-')
-                            .filter(|tok| !tok.is_empty() && !tok.eq_ignore_ascii_case("J"))
-                            .count() as u8;
+                            .filter(|tok| {
+                                tok.eq_ignore_ascii_case("S") || tok.eq_ignore_ascii_case("A")
+                            })
+                            .count()
+                            .min(u8::MAX as usize) as u8;
                     } else if let Some(dt) = parse_drop_tier_line(line) {
                         drop_tier = Some(dt);
                     }
@@ -306,16 +309,26 @@ impl CraftItemState {
             }
 
             // Rune / Enchant / Implicit / Granted Skill sections
-            let all_runes = remaining.iter().all(|l| {
+            // Allow Alt+Ctrl+C parenthesized keyword reminder lines inside these sections,
+            // requiring at least one real matching line so pure reminder blocks aren't misclassified.
+            let is_reminder_line = |l: &&str| l.starts_with('(') && l.ends_with(')');
+            let is_rune_line = |l: &&str| {
                 l.ends_with("(rune)")
                     || l.starts_with("Bonded:")
                     || l.starts_with("{ Rune")
                     || l.starts_with("{ Soul Core")
                     || l.starts_with("{ Idol")
                     || l.starts_with("{ Augment")
-            });
+            };
+            let all_runes = remaining.iter().any(is_rune_line)
+                && remaining
+                    .iter()
+                    .all(|l| is_rune_line(l) || is_reminder_line(l));
             if all_runes {
                 for &l in &remaining {
+                    if is_reminder_line(&l) {
+                        continue;
+                    }
                     if l.starts_with("{ Rune")
                         || l.starts_with("{ Soul Core")
                         || l.starts_with("{ Idol")
@@ -329,12 +342,15 @@ impl CraftItemState {
                 continue;
             }
 
-            let all_enchants = remaining
-                .iter()
-                .all(|l| l.ends_with("(enchant)") || l.starts_with("{ Enchant"));
+            let is_enchant_line =
+                |l: &&str| l.ends_with("(enchant)") || l.starts_with("{ Enchant");
+            let all_enchants = remaining.iter().any(is_enchant_line)
+                && remaining
+                    .iter()
+                    .all(|l| is_enchant_line(l) || is_reminder_line(l));
             if all_enchants {
                 for &l in &remaining {
-                    if !l.starts_with('{') {
+                    if !l.starts_with('{') && !is_reminder_line(&l) {
                         let clean = l.trim_end_matches("(enchant)").trim().to_string();
                         if let Some(notable) = extract_allocates_notable(&clean) {
                             anoint = Some(notable);
@@ -345,12 +361,15 @@ impl CraftItemState {
                 continue;
             }
 
-            let all_implicits = remaining
-                .iter()
-                .all(|l| l.ends_with("(implicit)") || l.starts_with("{ Implicit"));
+            let is_implicit_line =
+                |l: &&str| l.ends_with("(implicit)") || l.starts_with("{ Implicit");
+            let all_implicits = remaining.iter().any(is_implicit_line)
+                && remaining
+                    .iter()
+                    .all(|l| is_implicit_line(l) || is_reminder_line(l));
             if all_implicits {
                 for &l in &remaining {
-                    if !l.starts_with('{') {
+                    if !l.starts_with('{') && !is_reminder_line(&l) {
                         let clean = l.trim_end_matches("(implicit)").trim().to_string();
                         if let Some(notable) = extract_allocates_notable(&clean) {
                             anoint = Some(notable);
@@ -386,13 +405,18 @@ impl CraftItemState {
                 continue;
             }
 
-            // Flavour / reminder / currency instruction sections
-            if is_flavour_or_reminder_section(&remaining, rarity) {
+            // Flavour / reminder / currency instruction sections (including Unique prose flavor blocks)
+            if is_flavour_or_reminder_section(
+                &remaining,
+                rarity,
+                !raw_explicit_sections.is_empty(),
+                unidentified,
+            ) {
                 continue;
             }
 
             // After Item Level (or any mod-bearing section containing explicit/fractured/desecrated lines)
-            if saw_item_level || is_advanced_copy || has_mod_like_lines(&remaining) {
+            if !unidentified && (saw_item_level || is_advanced_copy || has_mod_like_lines(&remaining)) {
                 raw_explicit_sections.push(remaining);
             }
         }
@@ -405,8 +429,14 @@ impl CraftItemState {
 
         let mut effective_tags: HashSet<String> = HashSet::new();
         if let Some(b) = base_meta {
-            for t in &b.tags {
-                effective_tags.insert(t.clone());
+            if let Some(p) = pool {
+                for t in p.base_tags_iter(b) {
+                    effective_tags.insert(t.to_string());
+                }
+            } else {
+                for t in &b.tags {
+                    effective_tags.insert(t.clone());
+                }
             }
             if implicit_lines.is_empty() && !b.implicit.is_empty() {
                 for il in b.implicit.lines() {
@@ -423,12 +453,32 @@ impl CraftItemState {
             }
         }
 
-        // 3. Parse explicit modifiers (Alt+Ctrl+C advanced blocks vs normal Ctrl+C lines)
-        let mut explicit_mods = if is_advanced_copy {
-            parse_advanced_explicit_mods(&raw_explicit_sections, pool, &effective_tags, ilvl)
-        } else {
-            parse_plain_explicit_mods(&raw_explicit_sections, pool, &effective_tags, ilvl)
-        };
+        // 3. Parse explicit modifiers per-section (sections with `{ ... Modifier ... }` headers use
+        //    advanced block parsing; headerless sections such as Alt+Ctrl+C Uniques fall back to
+        //    plain parsing with advanced roll-range stripping so explicit mods are never dropped!).
+        let mut explicit_mods = Vec::new();
+        let mut tier_cache: TierRankCache<'_> = HashMap::new();
+        for sec in &raw_explicit_sections {
+            let sec_has_adv_hdr = sec.iter().any(|l| parse_advanced_header(l).is_some());
+            if sec_has_adv_hdr {
+                explicit_mods.extend(parse_advanced_explicit_mods(
+                    std::slice::from_ref(sec),
+                    pool,
+                    &effective_tags,
+                    ilvl,
+                    &mut tier_cache,
+                ));
+            } else {
+                explicit_mods.extend(parse_plain_explicit_mods(
+                    std::slice::from_ref(sec),
+                    pool,
+                    &effective_tags,
+                    ilvl,
+                    is_advanced_copy,
+                    &mut tier_cache,
+                ));
+            }
+        }
 
         // Also inspect explicit lines for Allocates (rare/unique edge cases) & check Bloodmark skills.
         for m in &explicit_mods {
@@ -509,11 +559,13 @@ impl CraftItemState {
         let used_prefixes = explicit_mods
             .iter()
             .filter(|m| m.slot == AffixSlot::Prefix)
-            .count() as u8;
+            .count()
+            .min(u8::MAX as usize) as u8;
         let used_suffixes = explicit_mods
             .iter()
             .filter(|m| m.slot == AffixSlot::Suffix)
-            .count() as u8;
+            .count()
+            .min(u8::MAX as usize) as u8;
         let open_prefixes = max_prefixes.saturating_sub(used_prefixes);
         let open_suffixes = max_suffixes.saturating_sub(used_suffixes);
 
@@ -575,7 +627,8 @@ impl CraftItemState {
             .explicit_mods
             .iter()
             .filter(|m| m.slot == AffixSlot::Prefix)
-            .count() as u8;
+            .count()
+            .min(u8::MAX as usize) as u8;
         let cap = if self.rare_max_prefixes > 0 || self.rare_max_suffixes > 0 {
             self.rare_max_prefixes
         } else {
@@ -590,7 +643,8 @@ impl CraftItemState {
             .explicit_mods
             .iter()
             .filter(|m| m.slot == AffixSlot::Suffix)
-            .count() as u8;
+            .count()
+            .min(u8::MAX as usize) as u8;
         let cap = if self.rare_max_prefixes > 0 || self.rare_max_suffixes > 0 {
             self.rare_max_suffixes
         } else {
@@ -1020,32 +1074,48 @@ fn extract_allocates_notable(line: &str) -> Option<String> {
     None
 }
 
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 fn is_metadata_or_property_section(sec: &[&str]) -> bool {
     sec.iter().any(|&l| {
-        l.starts_with("Requirements:")
-            || l.starts_with("Level:")
-            || l.starts_with("Str:")
-            || l.starts_with("Dex:")
-            || l.starts_with("Int:")
-            || l.starts_with("Quality")
-            || l.starts_with("Sockets:")
-            || l.starts_with("Armour:")
-            || l.starts_with("Evasion Rating:")
-            || l.starts_with("Energy Shield:")
-            || l.starts_with("Block chance:")
-            || l.starts_with("Physical Damage:")
-            || l.starts_with("Elemental Damage:")
-            || l.starts_with("Chaos Damage:")
-            || l.starts_with("Critical Hit Chance:")
-            || l.starts_with("Attacks per Second:")
-            || l.starts_with("Weapon Range:")
-            || l.starts_with("Spirit:")
-            || l.starts_with("Stack Size:")
-            || l.starts_with("Charm Slots:")
+        starts_with_ascii_ci(l, "Requirements:")
+            || starts_with_ascii_ci(l, "Level:")
+            || starts_with_ascii_ci(l, "Str:")
+            || starts_with_ascii_ci(l, "Dex:")
+            || starts_with_ascii_ci(l, "Int:")
+            || starts_with_ascii_ci(l, "Quality")
+            || starts_with_ascii_ci(l, "Sockets:")
+            || starts_with_ascii_ci(l, "Armour:")
+            || starts_with_ascii_ci(l, "Evasion Rating:")
+            || starts_with_ascii_ci(l, "Evasion:")
+            || starts_with_ascii_ci(l, "Energy Shield:")
+            || starts_with_ascii_ci(l, "Block Chance:")
+            || starts_with_ascii_ci(l, "Chance to Block:")
+            || starts_with_ascii_ci(l, "Physical Damage:")
+            || starts_with_ascii_ci(l, "Elemental Damage:")
+            || starts_with_ascii_ci(l, "Chaos Damage:")
+            || starts_with_ascii_ci(l, "Critical Hit Chance:")
+            || starts_with_ascii_ci(l, "Attacks per Second:")
+            || starts_with_ascii_ci(l, "Weapon Range:")
+            || starts_with_ascii_ci(l, "Reload Time:")
+            || starts_with_ascii_ci(l, "Radius:")
+            || starts_with_ascii_ci(l, "Limited to:")
+            || starts_with_ascii_ci(l, "Spirit:")
+            || starts_with_ascii_ci(l, "Stack Size:")
+            || starts_with_ascii_ci(l, "Charm Slots:")
     })
 }
 
-fn is_flavour_or_reminder_section(sec: &[&str], rarity: ItemRarity) -> bool {
+fn is_flavour_or_reminder_section(
+    sec: &[&str],
+    rarity: ItemRarity,
+    saw_explicit_section: bool,
+    unidentified: bool,
+) -> bool {
     if sec.is_empty() {
         return true;
     }
@@ -1061,6 +1131,14 @@ fn is_flavour_or_reminder_section(sec: &[&str], rarity: ItemRarity) -> bool {
             || l.starts_with("Hold Alt")
             || l.starts_with("Note:")
     }) {
+        return true;
+    }
+    if rarity == ItemRarity::Unique
+        && (unidentified
+            || (saw_explicit_section
+                && !has_mod_like_lines(sec)
+                && !sec.iter().any(|l| l.bytes().any(|b| b.is_ascii_digit()))))
+    {
         return true;
     }
     false
@@ -1400,30 +1478,12 @@ fn count_distinct_socketed_runes(
     let Some(p) = pool else {
         return runes.len().min(u8::MAX as usize) as u8;
     };
-    if p.runes.is_empty() || runes.len() == 1 {
+    let multi_patterns = p.rune_multi_patterns();
+    if multi_patterns.is_empty() || runes.len() == 1 {
         return runes.len().min(u8::MAX as usize) as u8;
     }
 
     let line_skels: Vec<String> = runes.iter().map(|r| normalize_stat_skeleton(r)).collect();
-
-    // Collect distinct multi-line rune stat skeleton tuples sorted longest-first.
-    let mut multi_patterns: Vec<Vec<String>> = Vec::new();
-    for r in &p.runes {
-        for slot in r.slots.values() {
-            if slot.stats.len() >= 2 {
-                let pat: Vec<String> = slot
-                    .stats
-                    .iter()
-                    .map(|s| normalize_stat_skeleton(s))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if pat.len() >= 2 && !multi_patterns.contains(&pat) {
-                    multi_patterns.push(pat);
-                }
-            }
-        }
-    }
-    multi_patterns.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
     let mut used = vec![false; line_skels.len()];
     let mut count: usize = 0;
@@ -1434,10 +1494,10 @@ fn count_distinct_socketed_runes(
         }
         let mut matched_multi = false;
         // Prefer contiguous multi-line rune match starting at i.
-        for pat in &multi_patterns {
+        for pat in multi_patterns {
             let k = pat.len();
             if i + k <= line_skels.len()
-                && (0..k).all(|off| !used[i + off] && line_skels[i + off] == pat[off])
+                && (0..k).all(|off| !used[i + off] && line_skels[i + off] == pat[off].as_ref())
             {
                 used[i..i + k].fill(true);
                 count += 1;
@@ -1447,17 +1507,17 @@ fn count_distinct_socketed_runes(
         }
         if !matched_multi {
             // Also allow non-contiguous match if all pattern lines remain unmatched.
-            for pat in &multi_patterns {
-                if pat[0] != line_skels[i] {
+            for pat in multi_patterns {
+                if pat[0].as_ref() != line_skels[i] {
                     continue;
                 }
                 let mut indices = Vec::with_capacity(pat.len());
                 indices.push(i);
                 let mut ok = true;
                 for want in pat.iter().skip(1) {
-                    if let Some(pos) = (0..line_skels.len())
-                        .find(|&j| !used[j] && !indices.contains(&j) && line_skels[j] == *want)
-                    {
+                    if let Some(pos) = (0..line_skels.len()).find(|&j| {
+                        !used[j] && !indices.contains(&j) && line_skels[j] == want.as_ref()
+                    }) {
                         indices.push(pos);
                     } else {
                         ok = false;
@@ -1505,9 +1565,9 @@ fn parse_advanced_header(line: &str) -> Option<ParsedAdvancedHeader> {
     {
         return None;
     }
-    let slot = if low.contains("prefix modifier") {
+    let slot = if low.contains("prefix modifier") || low.contains("desecrated prefix") {
         AffixSlot::Prefix
-    } else if low.contains("suffix modifier") {
+    } else if low.contains("suffix modifier") || low.contains("desecrated suffix") {
         AffixSlot::Suffix
     } else {
         return None;
@@ -1554,11 +1614,33 @@ fn parse_advanced_header(line: &str) -> Option<ParsedAdvancedHeader> {
     })
 }
 
-fn parse_advanced_explicit_mods(
+type TierRankCache<'a> = HashMap<(ModPoolKind, &'a str, AffixSlot), [u128; 2]>;
+
+/// Strips trailing `(fractured)` / `(desecrated)` tags in any order.
+fn strip_trailing_mod_tags(raw: &str) -> (&str, bool, bool) {
+    let mut cur = raw.trim();
+    let mut is_fractured = false;
+    let mut is_desecrated = false;
+    loop {
+        if let Some(rest) = cur.strip_suffix("(fractured)") {
+            is_fractured = true;
+            cur = rest.trim_end();
+        } else if let Some(rest) = cur.strip_suffix("(desecrated)") {
+            is_desecrated = true;
+            cur = rest.trim_end();
+        } else {
+            break;
+        }
+    }
+    (cur, is_fractured, is_desecrated)
+}
+
+fn parse_advanced_explicit_mods<'a>(
     sections: &[Vec<&str>],
-    pool: Option<&CraftPool>,
+    pool: Option<&'a CraftPool>,
     effective_tags: &HashSet<String>,
     ilvl: u8,
+    tier_cache: &mut TierRankCache<'a>,
 ) -> Vec<ResolvedCraftMod> {
     let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
     let mut out = Vec::new();
@@ -1567,16 +1649,21 @@ fn parse_advanced_explicit_mods(
         let mut cur_hdr: Option<ParsedAdvancedHeader> = None;
         let mut cur_lines: Vec<String> = Vec::new();
 
-        let flush = |hdr: Option<ParsedAdvancedHeader>,
-                     lines: &mut Vec<String>,
-                     out: &mut Vec<ResolvedCraftMod>| {
+        let mut flush = |hdr: Option<ParsedAdvancedHeader>,
+                         lines: &mut Vec<String>,
+                         out: &mut Vec<ResolvedCraftMod>| {
             if let Some(h) = hdr {
                 let joined = lines.join("\n");
                 let clean_display = strip_advanced_value_ranges(&joined);
-                let is_unrev = is_unrevealed_desecrated_line(&clean_display);
-                let matched = pool.and_then(|p| {
-                    match_mod_for_advanced(p, &h, lines, &tag_refs, ilvl)
-                });
+                let is_unrev = is_unrevealed_desecrated_line(&clean_display)
+                    || (h.is_desecrated && clean_display.is_empty());
+                let matched = if is_unrev {
+                    None
+                } else {
+                    pool.and_then(|p| {
+                        match_mod_for_advanced(p, &h, lines, &tag_refs, ilvl, tier_cache)
+                    })
+                };
                 let clean_low = clean_display.to_ascii_lowercase();
                 let looks_trigger = line_looks_like_bloodmarked_trigger(&clean_low);
                 let is_bloodmarked = h.is_bloodmarked
@@ -1589,25 +1676,50 @@ fn parse_advanced_explicit_mods(
                         || (is_bloodmarked && (looks_trigger || clean_low.contains("trigger ")))
                 });
                 let (mod_id, group, tier_ilvl, mod_tags, added_tags) = if let Some(m) = matched {
+                    let pool_mod_tags: Vec<String> = match pool {
+                        Some(p) => p.mod_tags_iter(m).map(str::to_string).collect(),
+                        None => m.mod_tags.clone(),
+                    };
+                    let pool_added_tags: Vec<String> = match pool {
+                        Some(p) => p.mod_added_tags_iter(m).map(str::to_string).collect(),
+                        None => m.added_tags.clone(),
+                    };
                     (
                         Some(m.id.clone()),
                         m.group.clone(),
                         Some(m.level),
-                        if m.mod_tags.is_empty() {
+                        if pool_mod_tags.is_empty() {
                             h.header_tags.clone()
                         } else {
-                            m.mod_tags.clone()
+                            pool_mod_tags
                         },
-                        m.added_tags.clone(),
+                        pool_added_tags,
                     )
                 } else {
                     (
                         None,
-                        h.affix_name.clone().unwrap_or_default(),
+                        if is_unrev {
+                            "UnrevealedDesecrated".to_string()
+                        } else {
+                            h.affix_name.clone().unwrap_or_default()
+                        },
                         None,
-                        h.header_tags.clone(),
+                        if is_unrev && h.header_tags.is_empty() {
+                            vec!["unveiled_mod".to_string()]
+                        } else {
+                            h.header_tags.clone()
+                        },
                         Vec::new(),
                     )
+                };
+                let display_line = if clean_display.is_empty() && is_unrev {
+                    if h.slot == AffixSlot::Suffix {
+                        "Desecrated Suffix".to_string()
+                    } else {
+                        "Desecrated Prefix".to_string()
+                    }
+                } else {
+                    clean_display
                 };
                 out.push(ResolvedCraftMod {
                     index: out.len(),
@@ -1618,16 +1730,16 @@ fn parse_advanced_explicit_mods(
                     tier_rank: h.tier_rank,
                     tier_ilvl,
                     is_fractured: h.is_fractured
-                        || lines.iter().any(|l| l.ends_with("(fractured)")),
+                        || lines.iter().any(|l| strip_trailing_mod_tags(l).1),
                     is_desecrated: h.is_desecrated
-                        || lines.iter().any(|l| l.ends_with("(desecrated)"))
+                        || lines.iter().any(|l| strip_trailing_mod_tags(l).2)
                         || is_unrev,
                     is_unrevealed_desecrated: is_unrev,
                     is_bloodmarked,
                     grants_skill,
                     mod_tags,
                     added_tags,
-                    line: clean_display,
+                    line: display_line,
                 });
             }
             lines.clear();
@@ -1640,31 +1752,47 @@ fn parse_advanced_explicit_mods(
             } else if line.starts_with('{') && line.ends_with('}') {
                 // Non-explicit advanced header (e.g. Implicit/Enchant mixed in): close current block.
                 flush(cur_hdr.take(), &mut cur_lines, &mut out);
-            } else if is_unrevealed_desecrated_line(line) && cur_hdr.is_none() {
-                let slot = if line.to_ascii_lowercase().contains("prefix") {
-                    AffixSlot::Prefix
-                } else if line.to_ascii_lowercase().contains("suffix") {
-                    AffixSlot::Suffix
+            } else if line.starts_with('(') && line.ends_with(')') {
+                // Skip Alt+Ctrl+C parenthesized keyword reminder lines so they never pollute
+                // mod skeletons, rolled numbers, or advanced bounds.
+                continue;
+            } else if is_unrevealed_desecrated_line(line) {
+                if cur_hdr
+                    .as_ref()
+                    .is_some_and(|h| h.is_desecrated && cur_lines.is_empty())
+                {
+                    // Body line belonging to the immediately preceding `{ Desecrated ... }` header.
+                    cur_lines.push(line.to_string());
+                    flush(cur_hdr.take(), &mut cur_lines, &mut out);
                 } else {
-                    AffixSlot::Unknown
-                };
-                out.push(ResolvedCraftMod {
-                    index: out.len(),
-                    mod_id: None,
-                    group: "UnrevealedDesecrated".to_string(),
-                    slot,
-                    affix_name: None,
-                    tier_rank: None,
-                    tier_ilvl: None,
-                    is_fractured: false,
-                    is_desecrated: true,
-                    is_unrevealed_desecrated: true,
-                    is_bloodmarked: false,
-                    grants_skill: false,
-                    mod_tags: vec!["unveiled_mod".to_string()],
-                    added_tags: Vec::new(),
-                    line: line.to_string(),
-                });
+                    // Bare unrevealed line directly after a revealed mod (no header): flush previous
+                    // mod first, then push the unrevealed desecrated entry!
+                    flush(cur_hdr.take(), &mut cur_lines, &mut out);
+                    let slot = if line.to_ascii_lowercase().contains("prefix") {
+                        AffixSlot::Prefix
+                    } else if line.to_ascii_lowercase().contains("suffix") {
+                        AffixSlot::Suffix
+                    } else {
+                        AffixSlot::Unknown
+                    };
+                    out.push(ResolvedCraftMod {
+                        index: out.len(),
+                        mod_id: None,
+                        group: "UnrevealedDesecrated".to_string(),
+                        slot,
+                        affix_name: None,
+                        tier_rank: None,
+                        tier_ilvl: None,
+                        is_fractured: false,
+                        is_desecrated: true,
+                        is_unrevealed_desecrated: true,
+                        is_bloodmarked: false,
+                        grants_skill: false,
+                        mod_tags: vec!["unveiled_mod".to_string()],
+                        added_tags: Vec::new(),
+                        line: line.to_string(),
+                    });
+                }
             } else if cur_hdr.is_some() {
                 cur_lines.push(line.to_string());
             }
@@ -1709,14 +1837,15 @@ fn filter_candidates_for_header_pool<'a>(
 }
 
 fn candidate_matches_ranges(
+    pool: Option<&CraftPool>,
     m: &CraftMod,
     rolled_nums: &[f64],
     adv_bounds: &[(f64, f64)],
 ) -> bool {
-    if !adv_bounds.is_empty() && mod_stat_ranges_exact_match(m, adv_bounds) {
+    if !adv_bounds.is_empty() && mod_stat_ranges_exact_match(pool, m, adv_bounds) {
         return true;
     }
-    !rolled_nums.is_empty() && mod_stat_ranges_contain(m, rolled_nums)
+    !rolled_nums.is_empty() && mod_stat_ranges_contain(pool, m, rolled_nums)
 }
 
 fn match_mod_for_advanced<'a>(
@@ -1725,8 +1854,13 @@ fn match_mod_for_advanced<'a>(
     lines: &[String],
     tag_refs: &HashSet<&str>,
     ilvl: u8,
+    tier_cache: &mut TierRankCache<'a>,
 ) -> Option<&'a CraftMod> {
     let line_skels: Vec<String> = lines.iter().map(|l| normalize_stat_skeleton(l)).collect();
+    let line_skel_ids: Vec<Option<u32>> = line_skels
+        .iter()
+        .map(|s| pool.stat_skeleton_id(s))
+        .collect();
     let rolled_nums: Vec<f64> = lines
         .iter()
         .flat_map(|l| extract_rolled_numbers(l))
@@ -1747,18 +1881,20 @@ fn match_mod_for_advanced<'a>(
 
     if let Some(ref name) = hdr.affix_name {
         let mut raw_cands = pool.find_mods_by_affix_name(name);
-        raw_cands.retain(|m| m.slot() == hdr.slot);
+        raw_cands.retain(|m| pool.mod_slot(m) == hdr.slot);
         let pool_cands = filter_candidates_for_header_pool(&raw_cands, hdr);
         best_from_name = pick_best_mod_candidate_scored(
             Some(pool),
             &pool_cands,
             &line_skels,
+            Some(&line_skel_ids),
             &rolled_nums,
             &adv_bounds,
             tag_refs,
             ilvl,
             hdr.tier_rank,
             prefer_pool,
+            tier_cache,
         );
         // If desecrated mod unveiled a regular ModItem entry and Veiled subset missed range/match,
         // also check full `raw_cands`.
@@ -1766,19 +1902,22 @@ fn match_mod_for_advanced<'a>(
             && pool_cands.len() < raw_cands.len()
             && best_from_name
                 .map(|(m, _)| {
-                    !rolled_nums.is_empty() && !candidate_matches_ranges(m, &rolled_nums, &adv_bounds)
+                    !rolled_nums.is_empty()
+                        && !candidate_matches_ranges(Some(pool), m, &rolled_nums, &adv_bounds)
                 })
                 .unwrap_or(true)
             && let Some(full_best) = pick_best_mod_candidate_scored(
                 Some(pool),
                 &raw_cands,
                 &line_skels,
+                Some(&line_skel_ids),
                 &rolled_nums,
                 &adv_bounds,
                 tag_refs,
                 ilvl,
                 hdr.tier_rank,
                 prefer_pool,
+                tier_cache,
             )
             && best_from_name.map(|(_, s)| full_best.1 > s).unwrap_or(true)
         {
@@ -1788,7 +1927,8 @@ fn match_mod_for_advanced<'a>(
         // Fast return ONLY when affix-name match also passes range containment / exact bounds
         // (or has no numeric values to validate). Otherwise also check `find_mods_by_stat_line`!
         if let Some((m, _)) = best_from_name
-            && (rolled_nums.is_empty() || candidate_matches_ranges(m, &rolled_nums, &adv_bounds))
+            && (rolled_nums.is_empty()
+                || candidate_matches_ranges(Some(pool), m, &rolled_nums, &adv_bounds))
         {
             return Some(m);
         }
@@ -1796,38 +1936,48 @@ fn match_mod_for_advanced<'a>(
 
     // Stat-line lookup (also runs as fallback when affix-name candidate failed range validation!).
     let mut best_from_stat: Option<(&'a CraftMod, i32)> = None;
-    if let Some(first_line) = lines.first() {
-        let mut raw_cands = pool.find_mods_by_stat_line(first_line);
-        raw_cands.retain(|m| m.slot() == hdr.slot);
+    if let Some(first_skel) = line_skels.first()
+        && let Some((_, cand_indices, _)) = pool.stat_skeleton_lookup(first_skel)
+    {
+        let raw_cands: Vec<&'a CraftMod> = cand_indices
+            .iter()
+            .map(|&idx| &pool.mods[idx as usize])
+            .filter(|m| pool.mod_slot(m) == hdr.slot)
+            .collect();
         let pool_cands = filter_candidates_for_header_pool(&raw_cands, hdr);
         best_from_stat = pick_best_mod_candidate_scored(
             Some(pool),
             &pool_cands,
             &line_skels,
+            Some(&line_skel_ids),
             &rolled_nums,
             &adv_bounds,
             tag_refs,
             ilvl,
             hdr.tier_rank,
             prefer_pool,
+            tier_cache,
         );
         if hdr.is_desecrated
             && pool_cands.len() < raw_cands.len()
             && best_from_stat
                 .map(|(m, _)| {
-                    !rolled_nums.is_empty() && !candidate_matches_ranges(m, &rolled_nums, &adv_bounds)
+                    !rolled_nums.is_empty()
+                        && !candidate_matches_ranges(Some(pool), m, &rolled_nums, &adv_bounds)
                 })
                 .unwrap_or(true)
             && let Some(full_best) = pick_best_mod_candidate_scored(
                 Some(pool),
                 &raw_cands,
                 &line_skels,
+                Some(&line_skel_ids),
                 &rolled_nums,
                 &adv_bounds,
                 tag_refs,
                 ilvl,
                 hdr.tier_rank,
                 prefer_pool,
+                tier_cache,
             )
             && best_from_stat.map(|(_, s)| full_best.1 > s).unwrap_or(true)
         {
@@ -1837,8 +1987,8 @@ fn match_mod_for_advanced<'a>(
 
     match (best_from_name, best_from_stat) {
         (Some((mn, sn)), Some((ms, ss))) => {
-            let n_ok = candidate_matches_ranges(mn, &rolled_nums, &adv_bounds);
-            let s_ok = candidate_matches_ranges(ms, &rolled_nums, &adv_bounds);
+            let n_ok = candidate_matches_ranges(Some(pool), mn, &rolled_nums, &adv_bounds);
+            let s_ok = candidate_matches_ranges(Some(pool), ms, &rolled_nums, &adv_bounds);
             if s_ok && !n_ok {
                 Some(ms)
             } else if n_ok && !s_ok {
@@ -1855,14 +2005,18 @@ fn match_mod_for_advanced<'a>(
     }
 }
 
-fn parse_plain_explicit_mods(
+fn parse_plain_explicit_mods<'a>(
     sections: &[Vec<&str>],
-    pool: Option<&CraftPool>,
+    pool: Option<&'a CraftPool>,
     effective_tags: &HashSet<String>,
     ilvl: u8,
+    strip_adv_ranges: bool,
+    tier_cache: &mut TierRankCache<'a>,
 ) -> Vec<ResolvedCraftMod> {
     let tag_refs: HashSet<&str> = effective_tags.iter().map(String::as_str).collect();
     let mut out = Vec::new();
+    let mut cand_buf: Vec<&'a CraftMod> = Vec::new();
+    let mut multi_buf: Vec<&'a CraftMod> = Vec::new();
 
     for sec in sections {
         let lines: Vec<&str> = sec
@@ -1904,77 +2058,95 @@ fn parse_plain_explicit_mods(
                 continue;
             }
 
-            let is_fractured = raw.ends_with("(fractured)");
-            let is_desecrated = raw.ends_with("(desecrated)");
+            let (clean_first, is_fractured, is_desecrated) = strip_trailing_mod_tags(raw);
             let prefer_pool = if is_desecrated {
                 Some(ModPoolKind::Veiled)
             } else {
                 None
             };
 
-            // Greedily try merging adjacent raw lines (k = 3, then k = 2) that jointly match
-            // a multi-line `CraftMod.stats` tuple in `CraftPool` (e.g., hybrid Phys+Accuracy or
-            // 2-line Bloodmarked mods) before falling back to single-line matching.
-            let mut merged_match: Option<(usize, &CraftMod, String)> = None;
-            if let Some(p) = pool {
+            let first_skel = normalize_stat_skeleton(clean_first);
+            let first_lookup = pool.and_then(|p| p.stat_skeleton_lookup(&first_skel));
+
+            // Greedily try merging adjacent raw lines (k = 3, then k = 2) ONLY when the first
+            // line's skeleton bucket actually contains at least one multi-line `CraftMod`!
+            let mut merged_match: Option<(usize, &'a CraftMod, String)> = None;
+            if let (Some(p), Some((first_skel_id, first_cands_idx, true))) = (pool, first_lookup) {
                 let max_k = 3usize.min(lines.len() - i);
                 for k in (2..=max_k).rev() {
                     let slice = &lines[i..i + k];
                     if slice.iter().any(|l| {
+                        let (_, lf, ld) = strip_trailing_mod_tags(l);
                         is_unrevealed_desecrated_line(l)
-                            || l.ends_with("(fractured)") != is_fractured
-                            || l.ends_with("(desecrated)") != is_desecrated
+                            || lf != is_fractured
+                            || ld != is_desecrated
                     }) {
                         continue;
                     }
-                    let cleans: Vec<&str> = slice
-                        .iter()
-                        .map(|l| {
-                            l.trim_end_matches("(fractured)")
-                                .trim_end_matches("(desecrated)")
-                                .trim()
-                        })
-                        .collect();
-                    let skels: Vec<String> = cleans
-                        .iter()
-                        .map(|c| normalize_stat_skeleton(c))
-                        .collect();
+                    let cleans: Vec<&str> =
+                        slice.iter().map(|l| strip_trailing_mod_tags(l).0).collect();
+                    let mut skels: Vec<String> = Vec::with_capacity(k);
+                    let mut skel_ids: Vec<Option<u32>> = Vec::with_capacity(k);
+                    skels.push(first_skel.clone());
+                    skel_ids.push(Some(first_skel_id));
+                    for c in &cleans[1..] {
+                        let s = normalize_stat_skeleton(c);
+                        let sid = p.stat_skeleton_id(&s);
+                        skels.push(s);
+                        skel_ids.push(sid);
+                    }
                     let nums: Vec<f64> = cleans
                         .iter()
                         .flat_map(|c| extract_rolled_numbers(c))
                         .collect();
 
-                    let multi_cands: Vec<&CraftMod> = p
-                        .find_mods_by_stat_line(cleans[0])
-                        .into_iter()
-                        .filter(|m| {
-                            if m.stats.len() != k {
-                                return false;
+                    multi_buf.clear();
+                    for &midx in first_cands_idx {
+                        let m = &p.mods[midx as usize];
+                        if m.stats.len() != k {
+                            continue;
+                        }
+                        if let Some(m_sids) = p.mod_stat_skel_ids(m) {
+                            let skel_eq = m_sids.len() == k
+                                && m_sids
+                                    .iter()
+                                    .zip(skel_ids.iter())
+                                    .all(|(&msid, &lsid)| lsid == Some(msid));
+                            if !skel_eq {
+                                continue;
                             }
-                            let m_skels: Vec<String> =
-                                m.stats.iter().map(|s| normalize_stat_skeleton(s)).collect();
-                            if m_skels != skels {
-                                return false;
-                            }
-                            // Only merge numeric hybrids when the rolled values actually fit a single
-                            // multi-line tier (so merged standalone+hybrid like 208% Phys + 55 Acc
-                            // stays unmerged and triggers hybrid ambiguity!).
-                            nums.is_empty() || mod_stat_ranges_contain(m, &nums)
-                        })
-                        .collect();
+                        }
+                        // Only merge numeric hybrids when the rolled values actually fit a single
+                        // multi-line tier (so merged standalone+hybrid like 208% Phys + 55 Acc
+                        // stays unmerged and triggers hybrid ambiguity!).
+                        if nums.is_empty() || mod_stat_ranges_contain(Some(p), m, &nums) {
+                            multi_buf.push(m);
+                        }
+                    }
 
                     if let Some((best, _)) = pick_best_mod_candidate_scored(
                         Some(p),
-                        &multi_cands,
+                        &multi_buf,
                         &skels,
+                        Some(&skel_ids),
                         &nums,
                         &[],
                         &tag_refs,
                         ilvl,
                         None,
                         prefer_pool,
+                        tier_cache,
                     ) {
-                        merged_match = Some((k, best, cleans.join("\n")));
+                        let joined = if strip_adv_ranges {
+                            cleans
+                                .iter()
+                                .map(|c| strip_advanced_value_ranges(c))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        } else {
+                            cleans.join("\n")
+                        };
+                        merged_match = Some((k, best, joined));
                         break;
                     }
                 }
@@ -1983,28 +2155,42 @@ fn parse_plain_explicit_mods(
             let (consumed, clean_owned, matched) = if let Some((k, m, joined)) = merged_match {
                 (k, joined, Some(m))
             } else {
-                let clean = raw
-                    .trim_end_matches("(fractured)")
-                    .trim_end_matches("(desecrated)")
-                    .trim();
-                let single = pool.and_then(|p| {
-                    let cands = p.find_mods_by_stat_line(clean);
-                    let skels = vec![normalize_stat_skeleton(clean)];
-                    let nums = extract_rolled_numbers(clean);
+                let single = if let (Some(p), Some((first_skel_id, first_cands_idx, _))) =
+                    (pool, first_lookup)
+                {
+                    cand_buf.clear();
+                    cand_buf.extend(first_cands_idx.iter().map(|&idx| &p.mods[idx as usize]));
+                    let skels = std::slice::from_ref(&first_skel);
+                    let skel_ids = [Some(first_skel_id)];
+                    let nums = extract_rolled_numbers(clean_first);
+                    let adv_bounds = if strip_adv_ranges {
+                        extract_advanced_bounds(clean_first)
+                    } else {
+                        Vec::new()
+                    };
                     pick_best_mod_candidate_scored(
                         Some(p),
-                        &cands,
-                        &skels,
+                        &cand_buf,
+                        skels,
+                        Some(&skel_ids),
                         &nums,
-                        &[],
+                        &adv_bounds,
                         &tag_refs,
                         ilvl,
                         None,
                         prefer_pool,
+                        tier_cache,
                     )
                     .map(|(m, _)| m)
-                });
-                (1usize, clean.to_string(), single)
+                } else {
+                    None
+                };
+                let display = if strip_adv_ranges {
+                    strip_advanced_value_ranges(clean_first)
+                } else {
+                    clean_first.to_string()
+                };
+                (1usize, display, single)
             };
 
             let clean_low = clean_owned.to_ascii_lowercase();
@@ -2021,18 +2207,27 @@ fn parse_plain_explicit_mods(
 
             let (mod_id, group, slot, affix_name, tier_ilvl, mod_tags, added_tags) =
                 if let Some(m) = matched {
+                    let pool_mod_tags = match pool {
+                        Some(p) => p.mod_tags_iter(m).map(str::to_string).collect(),
+                        None => m.mod_tags.clone(),
+                    };
+                    let pool_added_tags = match pool {
+                        Some(p) => p.mod_added_tags_iter(m).map(str::to_string).collect(),
+                        None => m.added_tags.clone(),
+                    };
+                    let slot = pool.map_or_else(|| m.slot(), |p| p.mod_slot(m));
                     (
                         Some(m.id.clone()),
                         m.group.clone(),
-                        m.slot(),
+                        slot,
                         if m.name.is_empty() {
                             None
                         } else {
                             Some(m.name.clone())
                         },
                         Some(m.level),
-                        m.mod_tags.clone(),
-                        m.added_tags.clone(),
+                        pool_mod_tags,
+                        pool_added_tags,
                     )
                 } else {
                     (
@@ -2070,33 +2265,55 @@ fn parse_plain_explicit_mods(
     out
 }
 
-fn candidate_tier_rank_in_pool(
-    pool: &CraftPool,
-    m: &CraftMod,
+fn candidate_tier_rank_in_pool<'a>(
+    pool: &'a CraftPool,
+    m: &'a CraftMod,
     tag_refs: &HashSet<&str>,
+    tier_cache: &mut TierRankCache<'a>,
 ) -> Option<u8> {
     if m.group.is_empty() {
         return None;
     }
-    let mut levels: Vec<u8> = pool
-        .mods_in_group(&m.group)
-        .into_iter()
-        .filter(|other| {
-            other.pool == m.pool
-                && other.slot() == m.slot()
-                && is_mod_eligible_ordered(other, tag_refs)
-        })
-        .map(|other| other.level)
-        .collect();
-    if levels.is_empty() {
+    let m_slot = pool.mod_slot(m);
+    let key = (m.pool, m.group.as_str(), m_slot);
+    let mask = *tier_cache.entry(key).or_insert_with(|| {
+        let mut bits = [0u128; 2];
+        for &idx in pool.mods_in_group_indices(&m.group) {
+            let other = &pool.mods[idx as usize];
+            if other.pool == m.pool
+                && pool.mod_slot(other) == m_slot
+                && pool.is_mod_eligible(other, tag_refs)
+            {
+                let lvl = other.level;
+                bits[(lvl >> 7) as usize] |= 1u128 << (lvl & 127);
+            }
+        }
+        bits
+    });
+    if mask == [0, 0] {
         return None;
     }
-    levels.sort_unstable_by(|a, b| b.cmp(a));
-    levels.dedup();
-    levels
-        .iter()
-        .position(|&lvl| lvl == m.level)
-        .map(|p| (p + 1) as u8)
+    let lvl = m.level;
+    let present = (mask[(lvl >> 7) as usize] & (1u128 << (lvl & 127))) != 0;
+    if !present {
+        return None;
+    }
+    let higher = if lvl < 128 {
+        let hi0 = if lvl == 127 {
+            0
+        } else {
+            (mask[0] >> (lvl + 1)).count_ones()
+        };
+        hi0 + mask[1].count_ones()
+    } else {
+        let s = lvl - 128;
+        if s == 127 {
+            0
+        } else {
+            (mask[1] >> (s + 1)).count_ones()
+        }
+    };
+    Some((higher + 1).min(u8::MAX as u32) as u8)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2104,12 +2321,14 @@ fn pick_best_mod_candidate_scored<'a>(
     pool: Option<&'a CraftPool>,
     cands: &[&'a CraftMod],
     line_skels: &[String],
+    line_skel_ids: Option<&[Option<u32>]>,
     rolled_nums: &[f64],
     adv_bounds: &[(f64, f64)],
     tag_refs: &HashSet<&str>,
     ilvl: u8,
     want_tier_rank: Option<u8>,
     prefer_pool: Option<ModPoolKind>,
+    tier_cache: &mut TierRankCache<'a>,
 ) -> Option<(&'a CraftMod, i32)> {
     if cands.is_empty() {
         return None;
@@ -2117,41 +2336,70 @@ fn pick_best_mod_candidate_scored<'a>(
     let mut best: Option<(&'a CraftMod, i32)> = None;
     for &m in cands {
         let mut score: i32 = 0;
-        let mod_skels: Vec<String> = m
-            .stats
-            .iter()
-            .map(|s| normalize_stat_skeleton(s))
-            .collect();
-        let all_match = !line_skels.is_empty()
-            && line_skels.iter().all(|ls| mod_skels.iter().any(|ms| ms == ls));
+
+        let (all_match, any_match, same_len) = if let (Some(p), Some(lids)) = (pool, line_skel_ids)
+            && let Some(mids) = p.mod_stat_skel_ids(m)
+        {
+            let all = !lids.is_empty()
+                && lids
+                    .iter()
+                    .all(|&lid| lid.is_some_and(|id| mids.contains(&id)));
+            let any = if all {
+                true
+            } else {
+                lids.iter()
+                    .any(|&lid| lid.is_some_and(|id| mids.contains(&id)))
+            };
+            (all, any, mids.len() == lids.len())
+        } else {
+            let mod_skels: Vec<String> = m
+                .stats
+                .iter()
+                .map(|s| normalize_stat_skeleton(s))
+                .collect();
+            let all = !line_skels.is_empty()
+                && line_skels
+                    .iter()
+                    .all(|ls| mod_skels.iter().any(|ms| ms == ls));
+            let any = if all {
+                true
+            } else {
+                line_skels
+                    .iter()
+                    .any(|ls| mod_skels.iter().any(|ms| ms == ls))
+            };
+            (all, any, mod_skels.len() == line_skels.len())
+        };
+
         if all_match {
             score += 40;
-            if mod_skels.len() == line_skels.len() {
+            if same_len {
                 score += 15;
             }
-        } else if line_skels
-            .iter()
-            .any(|ls| mod_skels.iter().any(|ms| ms == ls))
-        {
+        } else if any_match {
             score += 15;
         } else {
             continue;
         }
 
-        if is_mod_eligible_ordered(m, tag_refs) {
+        let is_elig = match pool {
+            Some(p) => p.is_mod_eligible(m, tag_refs),
+            None => is_mod_eligible_ordered(m, tag_refs),
+        };
+        if is_elig {
             score += 30;
         }
         if ilvl == 0 || m.level <= ilvl {
             score += 10;
         }
-        if !adv_bounds.is_empty() && mod_stat_ranges_exact_match(m, adv_bounds) {
+        if !adv_bounds.is_empty() && mod_stat_ranges_exact_match(pool, m, adv_bounds) {
             score += 80;
         }
-        if !rolled_nums.is_empty() && mod_stat_ranges_contain(m, rolled_nums) {
+        if !rolled_nums.is_empty() && mod_stat_ranges_contain(pool, m, rolled_nums) {
             score += 50;
         }
         if let (Some(want_rank), Some(p)) = (want_tier_rank, pool)
-            && let Some(cand_rank) = candidate_tier_rank_in_pool(p, m, tag_refs)
+            && let Some(cand_rank) = candidate_tier_rank_in_pool(p, m, tag_refs, tier_cache)
         {
             if cand_rank == want_rank {
                 score += 12;
@@ -2184,7 +2432,24 @@ fn pick_best_mod_candidate_scored<'a>(
     best
 }
 
-fn mod_stat_ranges_exact_match(m: &CraftMod, adv_bounds: &[(f64, f64)]) -> bool {
+fn mod_stat_ranges_exact_match(
+    pool: Option<&CraftPool>,
+    m: &CraftMod,
+    adv_bounds: &[(f64, f64)],
+) -> bool {
+    if let Some(p) = pool
+        && let Some(ranges) = p.mod_stat_ranges(m)
+    {
+        if ranges.is_empty() || ranges.len() != adv_bounds.len() {
+            return false;
+        }
+        return ranges.iter().zip(adv_bounds.iter()).all(|(&(l1, h1), &(l2, h2))| {
+            let (l1, h1) = (f64::from(l1), f64::from(h1));
+            let (a1, b1) = if l1 <= h1 { (l1, h1) } else { (h1, l1) };
+            let (a2, b2) = if l2 <= h2 { (l2, h2) } else { (h2, l2) };
+            (a1 - a2).abs() <= 0.01 && (b1 - b2).abs() <= 0.01
+        });
+    }
     let ranges: Vec<(f64, f64)> = m
         .stats
         .iter()
@@ -2267,7 +2532,22 @@ fn is_leading_negative_sign(bytes: &[u8], digit_idx: usize) -> bool {
         && (digit_idx == 1 || !bytes[digit_idx - 2].is_ascii_alphanumeric())
 }
 
-fn mod_stat_ranges_contain(m: &CraftMod, rolled_nums: &[f64]) -> bool {
+fn mod_stat_ranges_contain(pool: Option<&CraftPool>, m: &CraftMod, rolled_nums: &[f64]) -> bool {
+    if let Some(p) = pool
+        && let Some(ranges) = p.mod_stat_ranges(m)
+    {
+        if ranges.is_empty() || ranges.len() != rolled_nums.len() {
+            return false;
+        }
+        return ranges
+            .iter()
+            .zip(rolled_nums.iter())
+            .all(|(&(lo, hi), &val)| {
+                let (lo, hi) = (f64::from(lo), f64::from(hi));
+                let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                val >= a - 0.01 && val <= b + 0.01
+            });
+    }
     let ranges: Vec<(f64, f64)> = m
         .stats
         .iter()
@@ -2382,10 +2662,8 @@ pub fn strip_advanced_value_ranges(text: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out.trim_end_matches("(fractured)")
-        .trim_end_matches("(desecrated)")
-        .trim()
-        .to_string()
+    let (clean, _, _) = strip_trailing_mod_tags(&out);
+    clean.to_string()
 }
 
 fn is_unrevealed_desecrated_line(line: &str) -> bool {
@@ -2438,16 +2716,26 @@ fn detect_hybrid_ambiguity(
             if nums.is_empty() {
                 continue;
             }
-            let cands: Vec<&CraftMod> = p
-                .find_mods_by_stat_line(&m.line)
-                .into_iter()
-                .filter(|c| {
-                    c.pool == ModPoolKind::Item
-                        && is_mod_eligible_ordered(c, &tag_refs)
-                        && (ilvl == 0 || c.level <= ilvl)
-                })
-                .collect();
-            if !cands.is_empty() && !cands.iter().any(|c| mod_stat_ranges_contain(c, &nums)) {
+            let skel = normalize_stat_skeleton(&m.line);
+            let Some((_, cand_idxs, _)) = p.stat_skeleton_lookup(&skel) else {
+                continue;
+            };
+            let mut saw_elig = false;
+            let mut any_contained = false;
+            for &idx in cand_idxs {
+                let c = &p.mods[idx as usize];
+                if c.pool == ModPoolKind::Item
+                    && p.is_mod_eligible(c, &tag_refs)
+                    && (ilvl == 0 || c.level <= ilvl)
+                {
+                    saw_elig = true;
+                    if mod_stat_ranges_contain(Some(p), c, &nums) {
+                        any_contained = true;
+                        break;
+                    }
+                }
+            }
+            if saw_elig && !any_contained {
                 return (true, Some(HYBRID_ALT_CTRL_C_MSG.to_string()));
             }
         }
@@ -2756,5 +3044,131 @@ Other Modifiers to Movement Speed except for Sprinting do not apply (rune)
         assert_eq!(st_3.max_sockets, 3);
         assert_eq!(st_3.filled_rune_sockets, 1, "2-line rune must count as 1 filled socket!");
         assert_eq!(st_3.empty_sockets, 1);
+    }
+
+    #[test]
+    fn parser_audit_regression_fixes_reminders_uniques_sockets_desecrated_and_dual_tags() {
+        let pool = crate::craft::solver::tests::build_m3_test_pool();
+
+        // 1. Alt+Ctrl+C `(reminder)` lines inside Enchants/Implicits/Runes/Explicits must NOT
+        //    drop Anoints/Enchants/Implicits or pollute explicit mod text, AND bare unrevealed
+        //    `Desecrated Prefix` directly after a revealed mod must NOT be swallowed!
+        let adv_raw = "\
+Item Class: Rings
+Rarity: Rare
+Test Loop
+Ruby Ring
+--------
+Sockets: S S (augmented)
+Block Chance: 26%
+Evasion: 185
+Radius: Large
+Limited to: 1
+--------
+Item Level: 82
+--------
+{ Enchant Modifier }
+Allocates Inspiring Ally (enchant)
+(Damage increases to Minions also affect you)
+--------
+{ Implicit Modifier }
++25(20-30)% to Fire Resistance (implicit)
+(Resists Fire Damage)
+--------
+{ Prefix Modifier \"Vigorous\" (Tier: 1) }
++145(140-159) to maximum Life
+(Life is restored by Flasks)
+Desecrated Suffix
+";
+        let st = CraftItemState::parse(adv_raw, Some(&pool));
+        assert_eq!(st.sockets, 2, "Sockets: S S (augmented) must count 2 sockets, not 3");
+        assert_eq!(st.anoint.as_deref(), Some("Inspiring Ally"), "Reminder line must not drop Anoint/Enchant");
+        assert_eq!(st.implicit_lines.len(), 1, "Reminder line must not drop Implicit");
+        assert_eq!(st.explicit_mods.len(), 2, "Bare Desecrated Suffix after revealed mod must NOT be swallowed");
+        assert_eq!(st.explicit_mods[0].line, "+145 to maximum Life");
+        assert!(st.explicit_mods[1].is_unrevealed_desecrated);
+        assert_eq!(st.explicit_mods[1].slot, AffixSlot::Suffix);
+
+        // 2. Bare `{ Desecrated Prefix }` header (without word "Modifier") accepted!
+        let bare_desec_hdr = "\
+Item Class: Rings
+Rarity: Rare
+Bare Loop
+Ruby Ring
+--------
+Item Level: 82
+--------
+{ Desecrated Prefix }
+";
+        let st_bare = CraftItemState::parse(bare_desec_hdr, Some(&pool));
+        assert_eq!(st_bare.explicit_mods.len(), 1);
+        assert!(st_bare.explicit_mods[0].is_unrevealed_desecrated);
+        assert_eq!(st_bare.explicit_mods[0].slot, AffixSlot::Prefix);
+
+        // 3. Alt+Ctrl+C Unique keeps explicit mods, AND plain Unique flavor text does NOT leak into explicits!
+        let uniq_adv = "\
+Item Class: Rings
+Rarity: Unique
+Dream Fragments
+Sapphire Ring
+--------
+Item Level: 82
+--------
+{ Implicit Modifier }
++25(20-30)% to Cold Resistance (implicit)
+--------
+{ Unique Modifier }
+20% increased maximum Mana
+Cannot be Chilled
+--------
+\"Sleep is a fragile kingdom.\"
+";
+        let st_ua = CraftItemState::parse(uniq_adv, Some(&pool));
+        assert_eq!(st_ua.rarity, ItemRarity::Unique);
+        assert!(
+            st_ua.explicit_mods.iter().any(|m| m.line.contains("maximum Mana")),
+            "Alt+Ctrl+C Unique must preserve explicit mods, got {:?}",
+            st_ua.explicit_mods
+        );
+        assert!(
+            !st_ua.explicit_mods.iter().any(|m| m.line.contains("fragile kingdom")),
+            "Unique flavor text must NOT leak into explicits"
+        );
+
+        let uniq_plain = "\
+Item Class: Rings
+Rarity: Unique
+Dream Fragments
+Sapphire Ring
+--------
+Item Level: 82
+--------
++25% to Cold Resistance (implicit)
+--------
+20% increased maximum Mana
+Cannot be Chilled
+--------
+Sleep is a fragile kingdom.
+All dreams fade at dawn.
+";
+        let st_up = CraftItemState::parse(uniq_plain, Some(&pool));
+        assert_eq!(st_up.explicit_mods.len(), 2, "Plain Unique flavor prose must not leak into explicits: {:?}", st_up.explicit_mods);
+
+        // 4. Dual `(desecrated) (fractured)` tags preserve BOTH flags cleanly!
+        let dual_raw = "\
+Item Class: Rings
+Rarity: Rare
+Dual Band
+Ruby Ring
+--------
+Item Level: 82
+--------
++150 to maximum Life (desecrated) (fractured)
+";
+        let st_dual = CraftItemState::parse(dual_raw, Some(&pool));
+        assert_eq!(st_dual.explicit_mods.len(), 1);
+        assert!(st_dual.explicit_mods[0].is_fractured);
+        assert!(st_dual.explicit_mods[0].is_desecrated);
+        assert_eq!(st_dual.explicit_mods[0].line, "+150 to maximum Life");
     }
 }

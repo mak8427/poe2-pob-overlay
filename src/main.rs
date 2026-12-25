@@ -488,6 +488,41 @@ pub(crate) fn spawn_background_guide_fetch(
     spawn_background_guide_fetch_with_item(engine, source, force, Vec::new(), String::new());
 }
 
+#[inline]
+fn worker_stack_small() -> usize {
+    if cfg!(debug_assertions) {
+        512 * 1024
+    } else {
+        256 * 1024
+    }
+}
+
+#[inline]
+fn worker_stack_medium() -> usize {
+    if cfg!(debug_assertions) {
+        1024 * 1024
+    } else {
+        512 * 1024
+    }
+}
+
+#[cfg(unix)]
+type WatchFileStamp = (Option<SystemTime>, u64, u64, u64);
+#[cfg(not(unix))]
+type WatchFileStamp = (Option<SystemTime>, u64);
+
+fn watch_file_stamp(path: &Path) -> Option<WatchFileStamp> {
+    let md = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        Some((md.modified().ok(), md.len(), md.ino(), md.dev()))
+    }
+    #[cfg(not(unix))]
+    {
+        Some((md.modified().ok(), md.len()))
+    }
+}
+
 fn spawn_background_guide_fetch_with_item(
     engine: Arc<Mutex<PobEngine>>,
     source: String,
@@ -536,6 +571,7 @@ fn spawn_background_guide_fetch_with_item(
     let trimmed_thread = trimmed.clone();
     let spawned = thread::Builder::new()
         .name("guide-fetch".to_string())
+        .stack_size(worker_stack_medium())
         .spawn(move || {
             let trimmed = trimmed_thread;
             let _guard = GuideFetchGuard { generation: my_gen };
@@ -554,7 +590,19 @@ fn spawn_background_guide_fetch_with_item(
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
                         let still_desired = desired.as_deref() == Some(trimmed.as_str());
-                        if !still_desired || GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                        if !still_desired {
+                            if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
+                                dispatch_ui(UiEvent::GuideStatus {
+                                    loading: false,
+                                    source: None,
+                                    status: None,
+                                    error: None,
+                                    stage_manual: None,
+                                });
+                            }
+                            return;
+                        }
+                        if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
                             return;
                         }
                         if !force
@@ -659,7 +707,19 @@ fn spawn_background_guide_fetch_with_item(
                             .map(str::trim)
                             == Some(trimmed.as_str())
                     };
-                    if !still_desired || GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
+                    if !still_desired {
+                        if GUIDE_FETCH_GEN.load(Ordering::Acquire) == my_gen {
+                            dispatch_ui(UiEvent::GuideStatus {
+                                loading: false,
+                                source: None,
+                                status: None,
+                                error: None,
+                                stage_manual: None,
+                            });
+                        }
+                        return;
+                    }
+                    if GUIDE_FETCH_GEN.load(Ordering::Acquire) != my_gen {
                         return;
                     }
                     let err_msg = e.to_string();
@@ -674,6 +734,7 @@ fn spawn_background_guide_fetch_with_item(
                     });
                 }
             }
+            trim_process_heap();
         });
     if let Err(e) = spawned {
         let mut st = guide_fetch_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -784,6 +845,30 @@ pub(crate) fn resolve_league_with_hint(price_cfg: &PriceConfig, char_league: &st
     String::new()
 }
 
+fn sync_shared_economy_into(eng: &mut PobEngine, price_svc: &PriceService, league: &str) {
+    let eff = price_svc.effective_league(league);
+    let eff = if eff.trim().is_empty() {
+        "Standard".to_string()
+    } else {
+        eff
+    };
+    if let Some(snap) = price_svc.cached_snapshot(&eff) {
+        eng.set_shared_economy(eff, snap);
+    }
+}
+
+pub(crate) fn resolve_active_league_cached(
+    eng: &mut PobEngine,
+    price_svc: Option<&PriceService>,
+) -> String {
+    reload_config_and_notify_ui(eng, price_svc);
+    let resolved = resolve_league_with_hint(&eng.config.price, eng.cached_character_league());
+    if let Some(psvc) = price_svc {
+        sync_shared_economy_into(eng, psvc, &resolved);
+    }
+    resolved
+}
+
 pub(crate) fn resolve_active_league(
     eng: &mut PobEngine,
     price_svc: Option<&PriceService>,
@@ -792,16 +877,29 @@ pub(crate) fn resolve_active_league(
     if let Some(ref l) = eng.config.price.league {
         let trimmed = l.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            let out = trimmed.to_string();
+            if let Some(psvc) = price_svc {
+                sync_shared_economy_into(eng, psvc, &out);
+            }
+            return out;
         }
     }
-    let ping = eng.ping();
-    let char_league = ping
-        .get("character")
-        .and_then(|c| c.get("lastLeague"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    resolve_league_with_hint(&eng.config.price, char_league)
+    let cached = eng.cached_character_league();
+    let out = if !cached.is_empty() {
+        resolve_league_with_hint(&eng.config.price, cached)
+    } else {
+        let ping = eng.ping();
+        let char_league = ping
+            .get("character")
+            .and_then(|c| c.get("lastLeague"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        resolve_league_with_hint(&eng.config.price, char_league)
+    };
+    if let Some(psvc) = price_svc {
+        sync_shared_economy_into(eng, psvc, &out);
+    }
+    out
 }
 
 pub(crate) fn attach_sell_policy(
@@ -2065,25 +2163,28 @@ fn spawn_price_worker(
     let state = Arc::new(Mutex::new(ActivePriceState::default()));
     let worker_state = state.clone();
 
-    thread::spawn(move || {
-        while let Ok(first_job) = rx.recv() {
-            let (job, drained) = drain_latest_price_job(first_job, &rx);
-            if !drained.is_empty() {
-                let active_raw = worker_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active_raw
-                    .clone();
-                for (dropped_raw, dropped_gen) in drained {
-                    if dropped_raw != job.candidate_raw
-                        && active_raw.as_deref() != Some(dropped_raw.as_str())
-                    {
-                        dispatch_ui(UiEvent::PriceCancelled {
-                            candidate_raw: dropped_raw,
-                            generation: dropped_gen,
-                        });
+    let _ = thread::Builder::new()
+        .name("price-worker".to_string())
+        .stack_size(worker_stack_small())
+        .spawn(move || {
+            while let Ok(first_job) = rx.recv() {
+                let (job, drained) = drain_latest_price_job(first_job, &rx);
+                if !drained.is_empty() {
+                    let active_raw = worker_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_raw
+                        .clone();
+                    for (dropped_raw, dropped_gen) in drained {
+                        if dropped_raw != job.candidate_raw
+                            && active_raw.as_deref() != Some(dropped_raw.as_str())
+                        {
+                            dispatch_ui(UiEvent::PriceCancelled {
+                                candidate_raw: dropped_raw,
+                                generation: dropped_gen,
+                            });
+                        }
                     }
-                }
             }
 
             if let Some(should_cancel) =
@@ -2186,6 +2287,10 @@ struct DaemonWallet {
 #[derive(Default)]
 struct DaemonMapSession {
     loaded_league: Option<String>,
+    /// Last explicit non-empty league passed by a foreground handler or config/character source.
+    /// `None` when operating in auto-detect mode so a temporary `"Standard"` fallback on tick 0
+    /// never pins the poller away from the live detected league.
+    explicit_league: Option<String>,
     tracker: crate::maps::SessionTracker,
     seeded_log_path: Option<PathBuf>,
     log_configured: bool,
@@ -2204,8 +2309,12 @@ fn ensure_map_session_loaded(
     price_svc: &PriceService,
     client_log: Option<&Path>,
 ) {
+    let trimmed_caller_league = league.trim();
+    if !trimmed_caller_league.is_empty() {
+        ms.explicit_league = Some(trimmed_caller_league.to_string());
+    }
     let eff_league = {
-        let resolved = price_svc.effective_league(league);
+        let resolved = price_svc.effective_league(trimmed_caller_league);
         if resolved.trim().is_empty() {
             "Standard".to_string()
         } else {
@@ -2370,10 +2479,14 @@ fn spawn_map_session_poller(
 ) {
     let _ = thread::Builder::new()
         .name("map-session-poller".to_string())
+        .stack_size(worker_stack_small())
         .spawn(move || {
             let mut league = initial_league;
             let mut client_log = initial_client_log;
             let mut ticks_since_log_probe: u32 = 0;
+            let cfg_path = config_path();
+            let mut last_cfg_stamp = watch_file_stamp(&cfg_path);
+            let mut economy_synced = false;
 
             // Initial load & broadcast
             let (mut last_state_key, mut last_broadcast_epoch) = {
@@ -2403,57 +2516,88 @@ fn spawn_map_session_poller(
                 }
 
                 ticks_since_log_probe = ticks_since_log_probe.wrapping_add(1);
-                let probed_engine = ticks_since_log_probe.is_multiple_of(15);
+                let cur_cfg_stamp = watch_file_stamp(&cfg_path);
+                let cfg_changed = cur_cfg_stamp != last_cfg_stamp;
+                if cfg_changed {
+                    last_cfg_stamp = cur_cfg_stamp;
+                }
+                let periodic_probe = ticks_since_log_probe.is_multiple_of(15);
+                let should_sync_econ =
+                    !economy_synced && price_svc.cached_snapshot(&price_svc.effective_league(&league)).is_some();
+                let probed_engine =
+                    cfg_changed || should_sync_econ || (periodic_probe && client_log.is_none());
                 if probed_engine {
                     let (found_log, fresh_league) = {
                         let mut eng = lock_engine(&engine);
-                        let lg = resolve_active_league(&mut eng, Some(price_svc.as_ref()));
-                        (eng.config.resolve_client_log(), lg)
+                        let lg = resolve_active_league_cached(&mut eng, Some(price_svc.as_ref()));
+                        let log_opt = if client_log.is_none() || cfg_changed {
+                            eng.config.resolve_client_log()
+                        } else {
+                            None
+                        };
+                        (log_opt, lg)
                     };
+                    if should_sync_econ {
+                        economy_synced = true;
+                    }
                     if found_log.is_some() {
                         client_log = found_log;
                     }
-                    if !fresh_league.is_empty() {
-                        league = fresh_league;
-                    }
+                    // Unconditionally adopt `fresh_league` (including empty "" when clearing
+                    // an explicit `[price] league` override back to auto-detect).
+                    league = fresh_league;
                 }
 
                 let now = now_epoch_secs();
                 let to_broadcast = {
                     let mut ms = map_session.lock().unwrap_or_else(|e| e.into_inner());
-                    // Between 30s engine probes, follow any league change already applied by
-                    // foreground handlers so the poller never ping-pongs back to an older league.
-                    if !probed_engine
-                        && let Some(ref loaded) = ms.loaded_league
-                        && !loaded.is_empty()
-                        && !loaded.eq_ignore_ascii_case(&league)
+                    if probed_engine {
+                        if league.trim().is_empty() {
+                            ms.explicit_league = None;
+                        }
+                    } else if let Some(ref exp) = ms.explicit_league
+                        && !exp.is_empty()
+                        && !exp.eq_ignore_ascii_case(&league)
                     {
-                        league = loaded.clone();
+                        // Follow explicit foreground league changes without ever pinning a
+                        // transient `"Standard"` auto-detect fallback.
+                        league = exp.clone();
                     }
                     ensure_map_session_loaded(&mut ms, &league, &price_svc, client_log.as_deref());
                     ms.log_configured = client_log.is_some();
                     let events = client_log
                         .as_deref()
                         .map_or(0, |p| ms.tracker.poll_client_log(p));
-                    ms.tracker.tick(now);
-                    if events > 0
+                    let ticked_changed = ms.tracker.tick(now);
+                    if (events > 0 || ticked_changed)
                         && let Err(e) = ms.tracker.save()
                     {
                         eprintln!("Warning: failed saving map session: {e}");
                     }
-                    let snap = ms.tracker.snapshot(now);
-                    let cur_key = (
-                        snap.in_map,
-                        snap.active_zone.clone(),
-                        snap.maps_completed,
-                        snap.deaths,
-                        snap.drops_logged,
-                    );
-                    let changed = last_state_key.as_ref() != Some(&cur_key);
+                    // Zero-alloc state key check BEFORE cloning full session history!
+                    let (in_map, active_zone, maps_completed, deaths, drops_logged) =
+                        ms.tracker.state_key(now);
+                    let changed = match last_state_key.as_ref() {
+                        Some((p_in, p_zone, p_maps, p_deaths, p_drops)) => {
+                            *p_in != in_map
+                                || p_zone.as_str() != active_zone
+                                || *p_maps != maps_completed
+                                || *p_deaths != deaths
+                                || *p_drops != drops_logged
+                        }
+                        None => true,
+                    };
                     let periodic_in_map =
-                        snap.in_map && now.saturating_sub(last_broadcast_epoch) >= 5;
+                        in_map && now.saturating_sub(last_broadcast_epoch) >= 5;
                     if changed || periodic_in_map {
-                        last_state_key = Some(cur_key);
+                        let snap = ms.tracker.snapshot(now);
+                        last_state_key = Some((
+                            snap.in_map,
+                            snap.active_zone.clone(),
+                            snap.maps_completed,
+                            snap.deaths,
+                            snap.drops_logged,
+                        ));
                         last_broadcast_epoch = now;
                         Some((snap, ms.log_configured))
                     } else {
@@ -2564,14 +2708,15 @@ fn ensure_craft_pool_loaded(
     {
         return;
     }
-    let exported = {
+    let exported_bytes = {
         let mut eng = lock_engine(engine);
-        eng.export_craft_pool_json()
+        eng.load_or_export_craft_pool_bytes()
     };
-    match exported {
-        Ok(val) if val.get("ok").and_then(|v| v.as_bool()) != Some(false) => {
-            match serde_json::from_value::<crate::craft::CraftPoolExport>(val) {
+    match exported_bytes {
+        Ok(bytes) => {
+            match serde_json::from_slice::<crate::craft::CraftPoolExport>(&bytes) {
                 Ok(export) => {
+                    drop(bytes);
                     craft_svc
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2581,13 +2726,7 @@ fn ensure_craft_pool_loaded(
                     eprintln!("Warning: failed to deserialize export_craft_pool JSON: {e}");
                 }
             }
-        }
-        Ok(val) => {
-            let err = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown export_craft_pool error");
-            eprintln!("Warning: export_craft_pool returned ok=false: {err}");
+            trim_process_heap();
         }
         Err(e) => {
             eprintln!("Warning: export_craft_pool failed: {e}");
@@ -2616,6 +2755,7 @@ fn copy_text_to_wayland_clipboard(text: &str) -> Result<(), String> {
     let child_bg = Arc::clone(&child_slot);
     let spawned = thread::Builder::new()
         .name("wl-copy-reaper".to_string())
+        .stack_size(worker_stack_small())
         .spawn(move || {
             let taken = child_bg.lock().ok().and_then(|mut g| g.take());
             if let Some(mut c) = taken {
@@ -3036,6 +3176,7 @@ fn spawn_doctor_worker(
     let (tx, rx) = mpsc::channel::<u64>();
     if let Err(e) = thread::Builder::new()
         .name("doctor-worker".to_string())
+        .stack_size(worker_stack_medium())
         .spawn(move || {
             while let Ok(mut generation) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
@@ -3188,7 +3329,7 @@ fn process_clipboard_text(
                     } else {
                         price_dispatcher.cancel_pending();
                         placeholder.loading = false;
-                        if !is_unidentified && placeholder.ok {
+                        if !is_unidentified && placeholder.ok && placeholder.ange_safety.is_none() {
                             placeholder.ange_safety =
                                 crate::price::compute_ange_safety(raw, &placeholder);
                         }
@@ -3390,7 +3531,10 @@ fn spawn_clipboard_watcher(
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
     price_dispatcher: PriceDispatcher,
 ) {
-    thread::spawn(move || {
+    let _ = thread::Builder::new()
+        .name("clipboard-watcher".to_string())
+        .stack_size(worker_stack_small())
+        .spawn(move || {
         let mut last_text = String::new();
         let mut last_time: Option<Instant> = None;
         let mut warned_spawn = false;
@@ -3535,7 +3679,10 @@ fn spawn_ui_action_worker(
     action_rx: mpsc::Receiver<UiAction>,
     price_dispatcher: PriceDispatcher,
 ) {
-    thread::spawn(move || {
+    let _ = thread::Builder::new()
+        .name("ui-action".to_string())
+        .stack_size(worker_stack_medium())
+        .spawn(move || {
         while let Ok(act) = action_rx.recv() {
             match act {
                 UiAction::Equip { item_text, slot } => {
@@ -4293,8 +4440,8 @@ fn spawn_ui_action_worker(
                         let events = client_log
                             .as_deref()
                             .map_or(0, |p| ms.tracker.poll_client_log(p));
-                        ms.tracker.tick(now);
-                        if events > 0
+                        let ticked_changed = ms.tracker.tick(now);
+                        if (events > 0 || ticked_changed)
                             && let Err(e) = ms.tracker.save()
                         {
                             eprintln!("Warning: failed saving map session: {e}");
@@ -4333,6 +4480,7 @@ fn open_safe_url_detached(url: &str) {
             let child_bg = Arc::clone(&child_slot);
             let spawned = thread::Builder::new()
                 .name("xdg-open-reaper".to_string())
+                .stack_size(worker_stack_small())
                 .spawn(move || {
                     if let Some(mut c) = child_bg.lock().ok().and_then(|mut g| g.take()) {
                         let _ = c.wait();
@@ -4867,7 +5015,10 @@ fn spawn_control_socket(
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
 ) {
     let sock_path = runtime_sock_path();
-    thread::spawn(move || {
+    let _ = thread::Builder::new()
+        .name("control-socket".to_string())
+        .stack_size(worker_stack_small())
+        .spawn(move || {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             return;
         }
@@ -4911,34 +5062,40 @@ fn spawn_control_socket(
             let psvc = price_svc.clone();
             let csvc = craft_svc.clone();
             let lbs = last_base_stats.clone();
-            thread::spawn(move || {
-                let _guard = SocketConnGuard;
-                handle_control_connection(stream, eng, psvc, csvc, lbs);
-            });
+            let _ = thread::Builder::new()
+                .name("socket-conn".to_string())
+                .stack_size(worker_stack_medium())
+                .spawn(move || {
+                    let _guard = SocketConnGuard;
+                    handle_control_connection(stream, eng, psvc, csvc, lbs);
+                });
         }
     });
 }
 
 fn spawn_config_watcher(engine: Arc<Mutex<PobEngine>>, price_svc: Arc<PriceService>) {
-    thread::spawn(move || {
-        let path = config_path();
-        let mut last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        loop {
-            thread::sleep(Duration::from_secs(2));
-            let cur_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            if cur_mtime != last_mtime {
-                last_mtime = cur_mtime;
-                let pending_guide = {
-                    let mut eng = lock_engine(&engine);
-                    reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
-                    eng.pending_remote_guide_source()
-                };
-                if let Some(src) = pending_guide {
-                    spawn_background_guide_fetch(engine.clone(), src, false);
+    let _ = thread::Builder::new()
+        .name("config-watcher".to_string())
+        .stack_size(worker_stack_small())
+        .spawn(move || {
+            let path = config_path();
+            let mut last_stamp = watch_file_stamp(&path);
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                let cur_stamp = watch_file_stamp(&path);
+                if cur_stamp != last_stamp {
+                    last_stamp = cur_stamp;
+                    let pending_guide = {
+                        let mut eng = lock_engine(&engine);
+                        reload_config_and_notify_ui(&mut eng, Some(price_svc.as_ref()));
+                        eng.pending_remote_guide_source()
+                    };
+                    if let Some(src) = pending_guide {
+                        spawn_background_guide_fetch(engine.clone(), src, false);
+                    }
                 }
             }
-        }
-    });
+        });
 }
 
 fn start_client_log_watcher(
@@ -4993,6 +5150,7 @@ fn start_client_log_watcher(
 
 fn cleanup_daemon_resources() {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    focus_watch::shutdown_focus_watcher();
     if let Some(slot) = CLIPBOARD_CHILD.get()
         && let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
     {
@@ -5090,6 +5248,31 @@ fn main() {
             dispatch_ui(UiEvent::FocusChanged(snap));
         });
 
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn g_unix_signal_add(
+                    signum: std::ffi::c_int,
+                    function: extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int,
+                    user_data: *mut std::ffi::c_void,
+                ) -> u32;
+            }
+            extern "C" fn on_unix_sigint(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+                dispatch_ui(UiEvent::Shutdown("SIGINT".to_string()));
+                0 // G_SOURCE_REMOVE
+            }
+            extern "C" fn on_unix_sigterm(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+                dispatch_ui(UiEvent::Shutdown("SIGTERM".to_string()));
+                0 // G_SOURCE_REMOVE
+            }
+            // SAFETY: libglib-2.0 is linked by gtk4; `g_unix_signal_add` dispatches callbacks
+            // on the GLib main loop thread (not in signal context) and returns G_SOURCE_REMOVE.
+            unsafe {
+                g_unix_signal_add(2, on_unix_sigint, std::ptr::null_mut());
+                g_unix_signal_add(15, on_unix_sigterm, std::ptr::null_mut());
+            }
+        }
+
         let exit_when_game_closes = !launch_opts.always_on && boot_cfg.sync.exit_when_game_closes;
         let follow_game = !launch_opts.always_on && launch_opts.follow_game && exit_when_game_closes;
         game_watch::start_game_lifecycle_watcher(follow_game, exit_when_game_closes, |reason| {
@@ -5172,24 +5355,30 @@ fn main() {
             if sync_cfg.auto_sync && sync_cfg.sync_on_startup {
                 let eng_boot = engine.clone();
                 let psvc_boot = price_svc.clone();
-                thread::spawn(move || match run_sync_unlocked(&eng_boot, Some(psvc_boot.as_ref()), "startup") {
-                    Ok(v) => {
-                        let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
-                        let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
-                        println!("Startup sync ok: {ch} Lv {lv}");
-                        let (gp, ar) = {
-                            let eng_g = lock_engine(&eng_boot);
-                            (eng_g.current_guide_progress(), eng_g.current_archetype_report())
-                        };
-                        dispatch_ui(UiEvent::SyncDone {
-                            ok: true,
-                            message: format!("✓ Synced {ch} (Lv {lv}) on startup"),
-                            guide_progress: gp,
-                            archetype_report: ar.map(Box::new),
-                        });
-                    }
-                    Err(e) => eprintln!("Startup sync skipped: {e}"),
-                });
+                let _ = thread::Builder::new()
+                    .name("startup-sync".to_string())
+                    .stack_size(worker_stack_medium())
+                    .spawn(move || {
+                        match run_sync_unlocked(&eng_boot, Some(psvc_boot.as_ref()), "startup") {
+                            Ok(v) => {
+                                let ch = v.get("character").and_then(|x| x.as_str()).unwrap_or("");
+                                let lv = v.get("level").and_then(|x| x.as_i64()).unwrap_or(0);
+                                println!("Startup sync ok: {ch} Lv {lv}");
+                                let (gp, ar) = {
+                                    let eng_g = lock_engine(&eng_boot);
+                                    (eng_g.current_guide_progress(), eng_g.current_archetype_report())
+                                };
+                                dispatch_ui(UiEvent::SyncDone {
+                                    ok: true,
+                                    message: format!("✓ Synced {ch} (Lv {lv}) on startup"),
+                                    guide_progress: gp,
+                                    archetype_report: ar.map(Box::new),
+                                });
+                            }
+                            Err(e) => eprintln!("Startup sync skipped: {e}"),
+                        }
+                        trim_process_heap();
+                    });
             }
 
             // Client.txt watcher for automatic zone-change & level-up sync
@@ -5208,7 +5397,10 @@ fn main() {
                     );
                     let eng_retry = engine.clone();
                     let psvc_retry = price_svc.clone();
-                    thread::spawn(move || loop {
+                    let _ = thread::Builder::new()
+                        .name("client-log-retry".to_string())
+                        .stack_size(worker_stack_small())
+                        .spawn(move || loop {
                         thread::sleep(Duration::from_secs(30));
                         let (found, pending) = {
                             let mut eng = lock_engine(&eng_retry);

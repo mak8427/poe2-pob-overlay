@@ -955,9 +955,11 @@ pub(crate) fn section_header_with_tip(txt: &str, tips: &TooltipManager) -> Label
 
 pub(crate) fn wrap_scroll_scaled(body: &GtkBox, inner: &GtkBox, max_h: i32) {
     let sc = ScrolledWindow::new();
-    sc.set_policy(PolicyType::Never, PolicyType::Automatic);
+    sc.set_policy(PolicyType::External, PolicyType::Automatic);
+    sc.set_propagate_natural_width(false);
     sc.set_max_content_height(max_h.max(160));
     sc.set_propagate_natural_height(true);
+    sc.set_overlay_scrolling(false);
     sc.set_child(Some(inner));
     body.append(&sc);
 }

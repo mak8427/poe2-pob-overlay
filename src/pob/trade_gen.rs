@@ -5,6 +5,7 @@
 //! instant-buyout (`securable`) Path of Exile 2 Trade2 `type: "weight"` JSON query, URL-encoded
 //! into `https://www.pathofexile.com/trade2/search/poe2/<league>?q=<json>` with zero HTTP calls.
 
+use crate::affix::contains_ascii_ci;
 use crate::craft::{CraftMod, CraftPool};
 use crate::pob::archetypes::StatSensitivity;
 use crate::price::economy::percent_encode_component;
@@ -203,7 +204,7 @@ fn resolve_stat_id(
                     continue;
                 }
                 let stat_ok = stat_needle_lower.is_empty()
-                    || m.stats[0].to_ascii_lowercase().contains(stat_needle_lower);
+                    || contains_ascii_ci(&m.stats[0], stat_needle_lower);
                 if !stat_ok {
                     continue;
                 }

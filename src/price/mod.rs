@@ -32,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime};
 use trade_api::{
     STATS_CACHE_TTL_SECS, TradeRateLimiter, TradeSearchContext, TradeStatsIndex,
     build_default_filters, build_trade_web_url, fetch_live_comps, fetch_or_load_trade_stats,
-    load_cached_trade_stats_with_age, sha256_hex, validate_live_trade_target,
+    load_cached_trade_stats_with_age, sha256_hex, trade_stats_cache_age, validate_live_trade_target,
 };
 
 const LIVE_CACHE_TTL_SECS: u64 = 10 * 60;
@@ -56,9 +56,15 @@ struct EconomyStore {
 }
 
 impl EconomyStore {
-    /// Inserts or replaces a league snapshot while bounding retained RAM across league switches
-    /// by pruning stale/excess league snapshots cleanly.
+    /// Inserts or replaces a league snapshot while enforcing monotonic `fetched_epoch`
+    /// (so a stale background fallback can never regress a fresher in-memory snapshot)
+    /// and bounding retained RAM across league switches.
     fn insert_snapshot(&mut self, key: String, snap: Arc<EconomySnapshot>) {
+        if let Some(cur) = self.snapshots.get(&key)
+            && cur.fetched_epoch > snap.fetched_epoch
+        {
+            return;
+        }
         if self.snapshots.len() >= ECONOMY_SNAPSHOT_CAP && !self.snapshots.contains_key(&key) {
             self.snapshots.retain(|_, s| s.is_fresh());
             if self.snapshots.len() >= ECONOMY_SNAPSHOT_CAP
@@ -194,24 +200,14 @@ pub struct PriceService {
     economy: Arc<Mutex<EconomyStore>>,
     trade_stats: Mutex<Option<CachedTradeStats>>,
     rate_limiter: Mutex<TradeRateLimiter>,
-    live_cache: Mutex<HashMap<String, LiveCacheEntry>>,
+    live_cache: Mutex<HashMap<String, Box<LiveCacheEntry>>>,
     wealth_cache: Mutex<HashMap<PathBuf, WealthCacheEntry>>,
 }
 
 impl PriceService {
     pub fn new(cfg: &PriceConfig) -> Self {
-        let now = Instant::now();
-        let ttl = Duration::from_secs(STATS_CACHE_TTL_SECS);
-        let initial_stats = load_cached_trade_stats_with_age().map(|(index, age_opt)| {
-            let remaining = age_opt
-                .and_then(|age| ttl.checked_sub(age))
-                .unwrap_or(Duration::ZERO);
-            let next_refresh_after = now.checked_add(remaining).unwrap_or(now);
-            CachedTradeStats {
-                index,
-                next_refresh_after,
-            }
-        });
+        // Lazy-initialize both `trade_stats` (987 KB JSON / ~693 KB resident) and `live_cache`
+        // (0 bytes until first live lookup instead of 168 KB eager empty hash table).
         Self {
             cfg: RwLock::new(cfg.clone()),
             economy: Arc::new(Mutex::new(EconomyStore {
@@ -222,9 +218,9 @@ impl PriceService {
                 detecting_league: false,
                 last_league_detect_attempt: None,
             })),
-            trade_stats: Mutex::new(initial_stats),
+            trade_stats: Mutex::new(None),
             rate_limiter: Mutex::new(TradeRateLimiter::default()),
-            live_cache: Mutex::new(HashMap::with_capacity(LIVE_CACHE_CAP)),
+            live_cache: Mutex::new(HashMap::new()),
             wealth_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -269,9 +265,11 @@ impl PriceService {
     pub fn warm_cache_async(svc: Arc<Self>, league: String) {
         let _ = thread::Builder::new()
             .name("price-cache-warm".to_string())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let effective_league = svc.resolve_league(&league, true);
                 let _ = svc.ensure_economy_snapshot(&effective_league);
+                crate::trim_process_heap();
             });
     }
 
@@ -623,6 +621,7 @@ impl PriceService {
     #[allow(clippy::too_many_arguments)]
     fn build_offline_estimate(
         raw_text: &str,
+        features: &ItemFeatures,
         league: String,
         hdr: ItemHeader,
         base_name: String,
@@ -670,7 +669,7 @@ impl PriceService {
         };
         // Compute Ange Safety even when `loading == true` whenever `est.ok && est.fair_ex > 0.0`
         // so rapid Dump Queue triage (`PriceCancelled`) never loses Safe Floor or Meta Sleeper alerts!
-        estimate.ange_safety = compute_ange_safety(raw_text, &estimate);
+        estimate.ange_safety = compute_ange_safety_with_features(raw_text, features, &estimate);
         estimate
     }
 
@@ -714,6 +713,7 @@ impl PriceService {
         if let Some(off) = Self::try_offline_model_estimate(raw_text, &hdr, &features, &rates) {
             return Self::build_offline_estimate(
                 raw_text,
+                &features,
                 effective_league,
                 hdr,
                 base_name,
@@ -944,7 +944,8 @@ impl PriceService {
                         reforge_ev: None,
                         ange_safety: None,
                     };
-                    estimate.ange_safety = compute_ange_safety(raw_text, &estimate);
+                    estimate.ange_safety =
+                        compute_ange_safety_with_features(raw_text, &target_features, &estimate);
                     self.put_live_cache(cache_key, estimate.clone());
                     estimate
                 } else if let Some(off) =
@@ -953,6 +954,7 @@ impl PriceService {
                     // Never cache degraded offline fallbacks in `live_cache` so Retry hits Trade2.
                     Self::build_offline_estimate(
                         raw_text,
+                        &target_features,
                         effective_league,
                         hdr,
                         base_name,
@@ -1018,6 +1020,7 @@ impl PriceService {
                     let trade_url = Some(build_trade_web_url(&effective_league, None));
                     Self::build_offline_estimate(
                         raw_text,
+                        &target_features,
                         effective_league,
                         hdr,
                         base_name,
@@ -1224,6 +1227,7 @@ impl PriceService {
         let eco_arc = Arc::clone(&self.economy);
         let spawned = thread::Builder::new()
             .name("price-league-detect".to_string())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let _guard = LeagueDetectGuard {
                     economy: Arc::clone(&eco_arc),
@@ -1232,17 +1236,28 @@ impl PriceService {
                     Ok(detected) if !detected.trim().is_empty() => {
                         let clean = detected.trim().to_string();
                         let key = clean.to_lowercase();
-                        let needs_snap = {
+                        let should_refresh = {
                             let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
                             store.detected_league = Some((clean.clone(), Instant::now(), true));
-                            warm_economy
-                                && store.snapshots.get(&key).is_none_or(|s| !s.is_fresh())
+                            let needs_snap = warm_economy
+                                && store.snapshots.get(&key).is_none_or(|s| !s.is_fresh());
+                            if needs_snap && store.refreshing.insert(key.clone()) {
+                                store.record_refresh_attempt(key.clone(), Instant::now());
+                                true
+                            } else {
+                                false
+                            }
                         };
-                        if needs_snap
-                            && let Ok(snap) = fetch_or_load_economy(&clean, false)
-                        {
-                            let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            store.insert_snapshot(key, Arc::new(snap));
+                        if should_refresh {
+                            let _refresh_guard = RefreshGuard {
+                                economy: Arc::clone(&eco_arc),
+                                key: key.clone(),
+                            };
+                            if let Ok(snap) = fetch_or_load_economy(&clean, false) {
+                                let mut store = eco_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                store.insert_snapshot(key, Arc::new(snap));
+                            }
+                            crate::trim_process_heap();
                         }
                     }
                     _ => {
@@ -1281,6 +1296,7 @@ impl PriceService {
         let key_owned = key.to_string();
         let spawned = thread::Builder::new()
             .name("price-econ-refresh".to_string())
+            .stack_size(512 * 1024)
             .spawn(move || {
                 let _guard = RefreshGuard {
                     economy: Arc::clone(&eco_arc),
@@ -1300,6 +1316,7 @@ impl PriceService {
                         store.record_refresh_attempt(key_owned, Instant::now());
                     }
                 }
+                crate::trim_process_heap();
             });
         if spawned.is_err() {
             let mut store = self.economy.lock().unwrap_or_else(|e| e.into_inner());
@@ -1437,13 +1454,42 @@ impl PriceService {
     }
 
     fn current_stats_index_nonblocking(&self) -> TradeStatsIndex {
-        let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|c| c.index.clone()).unwrap_or_else(|| {
-            static BUILTIN_STATS: OnceLock<TradeStatsIndex> = OnceLock::new();
-            BUILTIN_STATS
-                .get_or_init(TradeStatsIndex::builtin_fallback)
-                .clone()
-        })
+        {
+            let guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cached) = *guard {
+                return cached.index.clone();
+            }
+        }
+        // Lazy disk load on first rare Ctrl+C (zero network I/O, avoids ~2.65 MB boot peak).
+        let now = Instant::now();
+        let ttl = Duration::from_secs(STATS_CACHE_TTL_SECS);
+        let loaded = load_cached_trade_stats_with_age();
+        let (index, next_refresh_after) = match loaded {
+            Some((idx, age_opt)) => {
+                crate::trim_process_heap();
+                let remaining = age_opt
+                    .and_then(|age| ttl.checked_sub(age))
+                    .unwrap_or(Duration::ZERO);
+                (idx, now.checked_add(remaining).unwrap_or(now))
+            }
+            None => {
+                static BUILTIN_STATS: OnceLock<TradeStatsIndex> = OnceLock::new();
+                let idx = BUILTIN_STATS
+                    .get_or_init(TradeStatsIndex::builtin_fallback)
+                    .clone();
+                // Expired immediately so `ensure_trade_stats` still fetches live on first search.
+                (idx, now)
+            }
+        };
+        let mut guard = self.trade_stats.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *guard {
+            return existing.index.clone();
+        }
+        *guard = Some(CachedTradeStats {
+            index: index.clone(),
+            next_refresh_after,
+        });
+        index
     }
 
     fn ensure_trade_stats(&self) -> TradeStatsIndex {
@@ -1467,11 +1513,13 @@ impl PriceService {
             }
         }
         let fetched = fetch_fn();
+        if fetched.loaded_from_api {
+            crate::trim_process_heap();
+        }
         let refreshed_now = Instant::now().max(now);
         let ttl = if fetched.loaded_from_api {
-            // Check whether disk cache is actually fresh (live fetch wrote a brand-new file)
-            load_cached_trade_stats_with_age()
-                .and_then(|(_, age_opt)| age_opt)
+            // Check file mtime via `fs::metadata` alone (avoids re-parsing the 987 KB JSON!).
+            trade_stats_cache_age()
                 .and_then(|age| Duration::from_secs(STATS_CACHE_TTL_SECS).checked_sub(age))
                 .filter(|rem| !rem.is_zero())
                 .unwrap_or_else(|| Duration::from_secs(STATS_RETRY_BACKOFF_SECS))
@@ -1514,10 +1562,10 @@ impl PriceService {
         }
         cache.insert(
             key,
-            LiveCacheEntry {
+            Box::new(LiveCacheEntry {
                 inserted_at: Instant::now(),
                 estimate,
-            },
+            }),
         );
     }
 }
@@ -1718,8 +1766,31 @@ fn is_non_player_mod(low: &str) -> bool {
         || low.contains("taken ")
 }
 
-fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
-    let feat = ItemFeatures::from_clipboard(raw_text);
+#[inline]
+fn ascii_lowercase_into_stack<'a>(
+    s: &str,
+    stack: &'a mut [u8; 256],
+    heap: &'a mut String,
+) -> &'a str {
+    let bytes = s.as_bytes();
+    if bytes.len() <= stack.len() {
+        for (dst, &src) in stack[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        // SAFETY: `s` is valid UTF-8 and `to_ascii_lowercase` only modifies ASCII bytes `0x41..=0x5A`
+        // to `0x61..=0x7A`, preserving UTF-8 validity unconditionally.
+        std::str::from_utf8(&stack[..bytes.len()]).unwrap_or("")
+    } else {
+        heap.clear();
+        heap.reserve(s.len());
+        for ch in s.chars() {
+            heap.push(ch.to_ascii_lowercase());
+        }
+        heap.as_str()
+    }
+}
+
+fn scan_meta_sleepers_with_features(raw_text: &str, feat: &ItemFeatures) -> Vec<String> {
     let mut reasons: Vec<String> = Vec::new();
     let mut push_unique = |msg: String| {
         if !reasons.iter().any(|r| r == &msg) {
@@ -1734,6 +1805,8 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
     let mut inc_crit_chance = 0.0f64;
     let mut base_crit_chance = 0.0f64;
     let mut in_note = false;
+    let mut low_stack = [0u8; 256];
+    let mut low_heap = String::new();
 
     let has_dividers = raw_text.contains("--------");
     let mut sec_idx = 0usize;
@@ -1793,8 +1866,8 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
             if clean_trim.is_empty() {
                 continue;
             }
-            let low = clean_trim.to_ascii_lowercase();
-            if is_sleeper_downside(&low) {
+            let low = ascii_lowercase_into_stack(clean_trim, &mut low_stack, &mut low_heap);
+            if is_sleeper_downside(low) {
                 continue;
             }
 
@@ -1805,13 +1878,14 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
                 && (low.contains("skill") || low.contains("gem"))
                 && let Some(val) = parse_first_number_in_str(clean_trim)
             {
-                let raw_tail = clean_trim[pos + "to level of ".len()..].trim();
-                let tail_low = raw_tail.to_ascii_lowercase();
+                let tail_start = pos + "to level of ".len();
+                let raw_tail = clean_trim[tail_start..].trim();
+                let tail_low = low[tail_start..].trim();
                 let min_plus_skills = match feat.category.as_str() {
                     "armour.gloves" | "armour.helmet" => 2.0,
                     "accessory.amulet" => 3.0,
                     "weapon.wand" => {
-                        let tail_norm = tail_low.strip_prefix("all ").unwrap_or(&tail_low).trim();
+                        let tail_norm = tail_low.strip_prefix("all ").unwrap_or(tail_low).trim();
                         if matches!(
                             tail_norm,
                             "spell skills" | "spell skill gems" | "skills" | "skill gems"
@@ -1852,7 +1926,7 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
             if low.contains("to spirit")
                 && !low.contains("reservation")
                 && !low.contains("efficiency")
-                && !is_non_player_mod(&low)
+                && !is_non_player_mod(low)
                 && let Some(val) = parse_first_number_in_str(clean_trim)
                 && val > 0.0
             {
@@ -1860,7 +1934,7 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
             }
 
             // Track flat +Intelligence (for ES + Int meta sleeper check)
-            if !is_non_player_mod(&low)
+            if !is_non_player_mod(low)
                 && !low.contains("requirement")
                 && !low.contains("per ")
                 && (low.contains("to intelligence")
@@ -1873,7 +1947,7 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
             }
 
             // Track Crit Damage Bonus + meaningful Crit Chance combo
-            if low.contains("critical ") && !is_non_player_mod(&low) {
+            if low.contains("critical ") && !is_non_player_mod(low) {
                 if (low.contains("critical damage bonus")
                     || low.contains("critical spell damage bonus")
                     || low.contains("critical strike multiplier"))
@@ -2017,20 +2091,13 @@ fn scan_meta_sleepers(raw_text: &str) -> Vec<String> {
     reasons
 }
 
-/// Computes Anti-Snipe Safe Ange / Merchant Tab listing floors, cross-build Meta Sleeper alerts,
-/// and explicit price-fixer callouts for priced gear & Unique estimates (`est.ok && est.fair_ex > 0.0`),
-/// including immediate offline-model loading estimates so rapid Dump Queue triage (`PriceCancelled`)
-/// never loses safety alerts.
-///
-/// Returns `None` immediately for unpriced placeholders, invalid/zero estimates, currencies,
-/// stackables, empty/non-equipment categories (unless Unique), waystones, tablets, flasks, and gems.
-pub fn compute_ange_safety(raw_text: &str, est: &PriceEstimate) -> Option<AngeSafetyInfo> {
+fn ange_safety_precheck(raw_text: &str, est: &PriceEstimate) -> bool {
     if !est.ok
         || !est.fair_ex.is_finite()
         || est.fair_ex <= 0.0
         || est.stack_size.is_some()
     {
-        return None;
+        return false;
     }
 
     let (item_class, rarity, _name, _base) = parse_item_header_borrowed(raw_text);
@@ -2039,18 +2106,43 @@ pub fn compute_ange_safety(raw_text: &str, est: &PriceEstimate) -> Option<AngeSa
         || est.rarity.eq_ignore_ascii_case("currency")
         || est.rarity.eq_ignore_ascii_case("gem")
     {
-        return None;
+        return false;
     }
     let is_unique = rarity.eq_ignore_ascii_case("unique")
         || rarity.eq_ignore_ascii_case("relic")
         || est.rarity.eq_ignore_ascii_case("unique")
         || est.rarity.eq_ignore_ascii_case("relic");
     let cat = estimator::map_item_class_to_category(item_class);
-    if !is_unique && !estimator::is_offline_model_category(cat) {
+    is_unique || estimator::is_offline_model_category(cat)
+}
+
+/// Computes Anti-Snipe Safe Ange / Merchant Tab listing floors, cross-build Meta Sleeper alerts,
+/// and explicit price-fixer callouts for priced gear & Unique estimates (`est.ok && est.fair_ex > 0.0`),
+/// including immediate offline-model loading estimates so rapid Dump Queue triage (`PriceCancelled`)
+/// never loses safety alerts.
+///
+/// Returns `None` immediately for unpriced placeholders, invalid/zero estimates, currencies,
+/// stackables, empty/non-equipment categories (unless Unique), waystones, tablets, flasks, and gems.
+pub fn compute_ange_safety(raw_text: &str, est: &PriceEstimate) -> Option<AngeSafetyInfo> {
+    if !ange_safety_precheck(raw_text, est) {
+        return None;
+    }
+    let features = ItemFeatures::from_clipboard(raw_text);
+    compute_ange_safety_with_features(raw_text, &features, est)
+}
+
+/// Same as [`compute_ange_safety`], reusing already-extracted [`ItemFeatures`] to avoid
+/// re-parsing clipboard text on the hot `Ctrl+C` path.
+pub fn compute_ange_safety_with_features(
+    raw_text: &str,
+    features: &ItemFeatures,
+    est: &PriceEstimate,
+) -> Option<AngeSafetyInfo> {
+    if !ange_safety_precheck(raw_text, est) {
         return None;
     }
 
-    let sleeper_reasons = scan_meta_sleepers(raw_text);
+    let sleeper_reasons = scan_meta_sleepers_with_features(raw_text, features);
     let is_meta_sleeper = !sleeper_reasons.is_empty();
 
     let quick = if est.quick_sell_ex.is_finite() && est.quick_sell_ex > 0.0 {
@@ -3513,6 +3605,7 @@ Item Level: 80
         assert!(load_ange.safe_floor_ex > 0.0);
 
         let hdr = parse_item_header(ring);
+        let features = ItemFeatures::from_clipboard_with_header(ring, &hdr);
         let rates = CurrencyRates {
             divine_ex: 100.0,
             chaos_ex: 3.0,
@@ -3526,6 +3619,7 @@ Item Level: 80
         };
         let final_off = PriceService::build_offline_estimate(
             ring,
+            &features,
             "Standard".to_string(),
             hdr,
             "Amethyst Ring".to_string(),
@@ -3544,5 +3638,49 @@ Item Level: 80
             .expect("non-loading offline estimate must populate ange_safety");
         assert!(off_ange.is_meta_sleeper);
         assert!((off_ange.safe_floor_ex - 60.0).abs() < 1e-6);
+
+        // Wrapper `compute_ange_safety` and `compute_ange_safety_with_features` match identically
+        let via_wrapper = compute_ange_safety(ring, &final_off).expect("wrapper");
+        let via_feat =
+            compute_ange_safety_with_features(ring, &features, &final_off).expect("with_features");
+        assert!((via_wrapper.safe_floor_ex - via_feat.safe_floor_ex).abs() < 1e-9);
+        assert!((via_wrapper.patient_list_ex - via_feat.patient_list_ex).abs() < 1e-9);
+        assert_eq!(via_wrapper.is_meta_sleeper, via_feat.is_meta_sleeper);
+        assert_eq!(via_wrapper.sleeper_reasons, via_feat.sleeper_reasons);
+        assert_eq!(via_wrapper.fixer_callout, via_feat.fixer_callout);
+    }
+
+    #[test]
+    fn price_service_lazy_init_and_monotonic_snapshot_epoch() {
+        let svc = PriceService::new(&PriceConfig::default());
+        assert!(
+            svc.trade_stats.lock().unwrap().is_none(),
+            "TradeStatsIndex must be lazy-loaded, not eagerly parsed in PriceService::new"
+        );
+        assert_eq!(
+            svc.live_cache.lock().unwrap().capacity(),
+            0,
+            "live_cache must be lazily allocated (0 capacity at boot)"
+        );
+
+        let mut store = svc.economy.lock().unwrap();
+        let fresh = Arc::new(EconomySnapshot {
+            league: "Conquerors".into(),
+            fetched_epoch: 2000,
+            divine_ex_rate: 300.0,
+            ..Default::default()
+        });
+        let stale = Arc::new(EconomySnapshot {
+            league: "Conquerors".into(),
+            fetched_epoch: 1000,
+            divine_ex_rate: 200.0,
+            ..Default::default()
+        });
+        store.insert_snapshot("conquerors".into(), Arc::clone(&fresh));
+        store.insert_snapshot("conquerors".into(), stale);
+        assert_eq!(
+            store.snapshots["conquerors"].fetched_epoch, 2000,
+            "stale snapshot with older fetched_epoch must never overwrite fresher snapshot"
+        );
     }
 }

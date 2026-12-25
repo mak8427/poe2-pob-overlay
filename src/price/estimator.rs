@@ -482,6 +482,7 @@ impl ItemFeatures {
         let mut aps = 0.0f64;
         let mut explicit_mod_count = 0usize;
         let mut adv_block_count = 0usize;
+        let mut unrevealed_desecrated_lines = 0usize;
         let mut in_flavor_or_note = false;
         let mut unidentified = false;
 
@@ -529,12 +530,17 @@ impl ItemFeatures {
             }
 
             for line in raw_sec.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if in_flavor_or_note {
+                    continue;
+                }
                 let bytes = line.as_bytes();
                 let first_b = bytes[0];
                 let last_b = bytes[bytes.len() - 1];
                 if first_b == b'{' && last_b == b'}' {
                     if contains_ascii_ci(line, "prefix modifier")
                         || contains_ascii_ci(line, "suffix modifier")
+                        || contains_ascii_ci(line, "desecrated prefix")
+                        || contains_ascii_ci(line, "desecrated suffix")
                     {
                         adv_block_count += 1;
                     }
@@ -542,6 +548,14 @@ impl ItemFeatures {
                 }
                 if first_b == b'(' && last_b == b')' {
                     // Reminder text
+                    continue;
+                }
+                if line.eq_ignore_ascii_case("desecrated prefix")
+                    || line.eq_ignore_ascii_case("desecrated suffix")
+                    || line.eq_ignore_ascii_case("unrevealed desecrated prefix")
+                    || line.eq_ignore_ascii_case("unrevealed desecrated suffix")
+                {
+                    unrevealed_desecrated_lines += 1;
                     continue;
                 }
                 if line.eq_ignore_ascii_case("corrupted")
@@ -677,9 +691,9 @@ impl ItemFeatures {
         let affix_cap = affix_cap_for(hdr_rarity, &feat.category, &feat.base_type, raw);
         if affix_cap > 0 && !unidentified {
             let used = if adv_block_count > 0 {
-                adv_block_count
+                adv_block_count + unrevealed_desecrated_lines
             } else {
-                explicit_mod_count
+                explicit_mod_count + unrevealed_desecrated_lines
             };
             if used > 0 {
                 feat.open_affixes = affix_cap.saturating_sub(used) as f64;
@@ -953,27 +967,43 @@ impl ItemFeatures {
             .get("identified")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let cap_raw = if rarity_label.eq_ignore_ascii_case("rare")
+        let affix_cap = if rarity_label.eq_ignore_ascii_case("rare")
             || rarity_label.eq_ignore_ascii_case("magic")
         {
-            let mut buf = String::with_capacity(64 + cap_mod_lines.len() * 36);
-            if feat.category.starts_with("jewel") {
-                buf.push_str("Item Class: Jewels\n");
+            if cap_mod_lines.is_empty() {
+                // Zero-allocation fast path (>99% of Trade2 listings have no affix-cap modifier).
+                let is_jewel = feat.category.starts_with("jewel");
+                let is_magic = rarity_label.eq_ignore_ascii_case("magic");
+                let static_raw = match (is_jewel, is_magic, feat.corrupted) {
+                    (true, true, true) => "Item Class: Jewels\nRarity: Magic\n--------\nCorrupted\n",
+                    (true, true, false) => "Item Class: Jewels\nRarity: Magic\n",
+                    (true, false, true) => "Item Class: Jewels\nRarity: Rare\n--------\nCorrupted\n",
+                    (true, false, false) => "Item Class: Jewels\nRarity: Rare\n",
+                    (false, true, true) => "Rarity: Magic\n--------\nCorrupted\n",
+                    (false, true, false) => "Rarity: Magic\n",
+                    (false, false, true) => "Rarity: Rare\n--------\nCorrupted\n",
+                    (false, false, false) => "Rarity: Rare\n",
+                };
+                affix_cap_for(rarity_label, &feat.category, &feat.base_type, static_raw)
+            } else {
+                let mut buf = String::with_capacity(64 + cap_mod_lines.len() * 36);
+                if feat.category.starts_with("jewel") {
+                    buf.push_str("Item Class: Jewels\n");
+                }
+                let _ = writeln!(buf, "Rarity: {rarity_label}");
+                buf.push_str("--------\n");
+                for cl in &cap_mod_lines {
+                    buf.push_str(cl);
+                    buf.push('\n');
+                }
+                if feat.corrupted {
+                    buf.push_str("Corrupted\n");
+                }
+                affix_cap_for(rarity_label, &feat.category, &feat.base_type, &buf)
             }
-            let _ = writeln!(buf, "Rarity: {rarity_label}");
-            buf.push_str("--------\n");
-            for cl in &cap_mod_lines {
-                buf.push_str(cl);
-                buf.push('\n');
-            }
-            if feat.corrupted {
-                buf.push_str("Corrupted\n");
-            }
-            buf
         } else {
-            String::new()
+            0
         };
-        let affix_cap = affix_cap_for(rarity_label, &feat.category, &feat.base_type, &cap_raw);
         if affix_cap > 0 && identified && explicit_count > 0 {
             let ext_prefixes = ext_obj
                 .and_then(|e| e.get("prefixes"))
@@ -5102,6 +5132,102 @@ Desecrated Prefix
         assert_eq!(
             ItemFeatures::from_trade_json(&absent_json, "accessory.amulet").open_affixes,
             2.0
+        );
+    }
+
+    #[test]
+    fn post_note_properties_ignored_and_advanced_unrevealed_desecrated_counted() {
+        // 1. Post-Note: lines must NEVER set corrupted or overwrite Armour/Evasion/Life!
+        let note_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Iron Plate
+Steel Plate
+--------
+Armour: 420
+--------
+Item Level: 80
+--------
++90 to maximum Life
+--------
+Note: ~price 2 exalted
+Corrupted
+Armour: 9999
+";
+        let f_note = ItemFeatures::from_clipboard(note_clip);
+        assert!(
+            !f_note.corrupted,
+            "Corrupted after Note: must be ignored"
+        );
+        assert!(
+            (f_note.armour - 420.0).abs() < 1e-6,
+            "Armour after Note: must not overwrite real Armour: {}",
+            f_note.armour
+        );
+
+        // 2. Alt+Ctrl+C Rare with revealed `{ Prefix/Suffix Modifier ... }` blocks PLUS
+        //    unrevealed `Desecrated Prefix` and `{ Desecrated Suffix }` header must count all 4 used!
+        let adv_desec = "\
+Item Class: Rings
+Rarity: Rare
+Grim Band
+Ruby Ring
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Vigorous\" (Tier: 1) }
++95(90-109) to maximum Life
+{ Suffix Modifier \"of Tzteosh\" (Tier: 1) }
++44(41-45)% to Fire Resistance
+Desecrated Prefix
+{ Desecrated Suffix }
+";
+        let f_adv = ItemFeatures::from_clipboard(adv_desec);
+        assert_eq!(
+            f_adv.open_affixes, 2.0,
+            "2 revealed + 2 unrevealed desecrated on 6-cap ring must leave 2 open affixes"
+        );
+
+        // 3. Zero-alloc from_trade_json affix-cap fast path handles normal Rare, Magic, Jewel,
+        //    uncorrupted Absent Amulet (4 cap), and Corrupted Absent Amulet (6 cap) accurately.
+        let rare_ring = json!({
+            "baseType": "Ruby Ring",
+            "ilvl": 80,
+            "frameType": 2,
+            "identified": true,
+            "extended": { "category": "accessory", "subcategories": ["ring"] },
+            "explicitMods": ["+90 to maximum Life", "+40% to Fire Resistance"]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&rare_ring, "accessory.ring").open_affixes,
+            4.0
+        );
+
+        let absent_uncorrupted = json!({
+            "baseType": "Absent Amulet",
+            "ilvl": 80,
+            "frameType": 2,
+            "identified": true,
+            "extended": { "category": "accessory", "subcategories": ["amulet"] },
+            "explicitMods": ["+90 to maximum Life", "+40% to Fire Resistance"]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&absent_uncorrupted, "accessory.amulet").open_affixes,
+            2.0
+        );
+
+        let absent_corrupted = json!({
+            "baseType": "Absent Amulet",
+            "ilvl": 80,
+            "frameType": 2,
+            "identified": true,
+            "corrupted": true,
+            "extended": { "category": "accessory", "subcategories": ["amulet"] },
+            "explicitMods": ["+90 to maximum Life", "+40% to Fire Resistance"]
+        });
+        assert_eq!(
+            ItemFeatures::from_trade_json(&absent_corrupted, "accessory.amulet").open_affixes,
+            4.0
         );
     }
 }

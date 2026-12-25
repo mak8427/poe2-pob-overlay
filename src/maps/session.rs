@@ -36,8 +36,35 @@ pub const DROP_DEDUP_WINDOW_SECS: u64 = 180;
 pub const STALE_LIVE_TIMER_SECS: u64 = 1800;
 const MAX_DEDUP_ENTRIES: usize = 256;
 const MAX_READ_BYTES_PER_POLL: usize = 4 * 1024 * 1024;
+const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Reusable persistent `Client.txt` tail handle + line buffer (non-serialized, re-opened
+/// automatically on clone, rotation, truncation, or path switch).
+#[derive(Debug, Default)]
+struct TailReader {
+    path: PathBuf,
+    reader: Option<BufReader<File>>,
+    line_buf: Vec<u8>,
+}
+
+impl Clone for TailReader {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl TailReader {
+    fn reset(&mut self) {
+        self.reader = None;
+        self.path.clear();
+        self.line_buf.clear();
+        if self.line_buf.capacity() > 16 * 1024 {
+            self.line_buf.shrink_to(512);
+        }
+    }
+}
 
 /// High-level zone classification for PoE 2 map timing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +196,8 @@ pub struct SessionTracker {
     #[cfg(unix)]
     #[serde(skip)]
     log_ino_dev: Option<(u64, u64)>,
+    #[serde(skip)]
+    tail: TailReader,
 }
 
 impl Default for SessionTracker {
@@ -195,6 +224,7 @@ impl Default for SessionTracker {
             log_offset: 0,
             #[cfg(unix)]
             log_ino_dev: None,
+            tail: TailReader::default(),
         }
     }
 }
@@ -236,6 +266,7 @@ impl SessionTracker {
     /// Seeks the tail cursor to the current end of `log_path` so startup never replays
     /// historical `Client.txt` sessions. Safe if `log_path` does not exist yet.
     pub fn seek_to_end(&mut self, log_path: &Path) {
+        self.tail.reset();
         if let Ok(meta) = fs::metadata(log_path) {
             self.log_offset = meta.len();
             #[cfg(unix)]
@@ -257,33 +288,44 @@ impl SessionTracker {
     /// restarts or long AFK gaps from adding hours of idle time to `MAPS/HR`, `DIV/HR`,
     /// or `HO %`.
     pub fn clear_stale_live_timers(&mut self, now_epoch: u64) {
+        let _ = self.clear_stale_live_timers_changed(now_epoch);
+    }
+
+    fn clear_stale_live_timers_changed(&mut self, now_epoch: u64) -> bool {
         if self.last_event_epoch == 0
             || now_epoch.saturating_sub(self.last_event_epoch) <= STALE_LIVE_TIMER_SECS
         {
-            return;
+            return false;
         }
-        self.hideout_since_epoch = None;
-        if let Some(active) = self.active_map.take()
-            && active.accumulated_secs >= MIN_COMPLETED_MAP_SECS
-        {
-            self.push_completed_map(CompletedMapRun {
-                zone: active.zone,
-                started_epoch: active.started_epoch,
-                completed_epoch: active.resumed_epoch.max(self.last_event_epoch),
-                duration_secs: active.accumulated_secs,
-                deaths: active.deaths,
-                portal_trips: active.portal_trips,
-                loot_ex: active.loot_ex,
-                drops_count: active.drops_count,
-            });
+        let mut changed = false;
+        if self.hideout_since_epoch.take().is_some() {
+            changed = true;
+        }
+        if let Some(active) = self.active_map.take() {
+            changed = true;
+            if active.accumulated_secs >= MIN_COMPLETED_MAP_SECS {
+                self.push_completed_map(CompletedMapRun {
+                    zone: active.zone,
+                    started_epoch: active.started_epoch,
+                    completed_epoch: active.resumed_epoch.max(self.last_event_epoch),
+                    duration_secs: active.accumulated_secs,
+                    deaths: active.deaths,
+                    portal_trips: active.portal_trips,
+                    loot_ex: active.loot_ex,
+                    drops_count: active.drops_count,
+                });
+            }
         }
         if let Some(paused) = self.paused_map.take() {
+            changed = true;
             self.finalize_paused_map(paused);
         }
+        changed
     }
 
     /// Incrementally polls newly appended complete lines from `Client.txt` (`< 0.1 ms`
-    /// when idle), handling rotation, truncation, CRLF, and non-UTF8 bytes cleanly.
+    /// when idle), reusing a persistent `BufReader<File>` + line buffer across ticks while
+    /// handling rotation, truncation, CRLF, and non-UTF8 bytes cleanly.
     /// Returns the number of PoE 2 session events processed.
     pub fn poll_client_log(&mut self, log_path: &Path) -> usize {
         self.poll_client_log_with_cap(log_path, MAX_READ_BYTES_PER_POLL)
@@ -291,6 +333,7 @@ impl SessionTracker {
 
     fn poll_client_log_with_cap(&mut self, log_path: &Path, max_read_bytes: usize) -> usize {
         let Ok(meta) = fs::metadata(log_path) else {
+            self.tail.reset();
             return 0;
         };
         let file_len = meta.len();
@@ -306,26 +349,43 @@ impl SessionTracker {
         #[cfg(not(unix))]
         let rotated = false;
 
+        let path_changed = self.tail.path != log_path;
         if rotated || file_len < self.log_offset {
             self.log_offset = 0;
+            self.tail.reset();
+        } else if path_changed {
+            self.tail.reset();
         }
+
         if file_len <= self.log_offset {
             return 0;
         }
 
-        let Ok(mut file) = File::open(log_path) else {
-            return 0;
-        };
-        if file.seek(SeekFrom::Start(self.log_offset)).is_err() {
-            return 0;
+        if self.tail.reader.is_none() {
+            let Ok(mut file) = File::open(log_path) else {
+                return 0;
+            };
+            if file.seek(SeekFrom::Start(self.log_offset)).is_err() {
+                return 0;
+            }
+            self.tail.path.clear();
+            self.tail.path.push(log_path);
+            self.tail.reader = Some(BufReader::new(file));
         }
 
         let cap = max_read_bytes.max(1);
-        let mut reader = BufReader::new(file);
-        let mut line_buf = Vec::with_capacity(512);
         let mut bytes_read = 0usize;
         let mut events_processed = 0usize;
 
+        // Temporarily take `tail` fields out so we can invoke `self.apply_event(...)` cleanly
+        // without double-borrowing `self`, then always restore the persistent handle & buffer.
+        let mut reader = self.tail.reader.take().expect("tail reader initialized");
+        let mut line_buf = std::mem::take(&mut self.tail.line_buf);
+        if line_buf.capacity() < 512 {
+            line_buf.reserve(512 - line_buf.capacity());
+        }
+
+        let mut keep_reader = true;
         while bytes_read < cap {
             line_buf.clear();
             let remaining = (cap - bytes_read) as u64;
@@ -333,12 +393,14 @@ impl SessionTracker {
                 Ok(0) => break,
                 Ok(n) => {
                     if !line_buf.ends_with(b"\n") {
-                        // Incomplete mid-write line — leave `log_offset` before this line
-                        // so the next poll reads it once PoE 2 finishes flushing `\n`.
+                        // Incomplete mid-write line — rewind stream back to `log_offset` so the
+                        // next poll reads the full line once PoE 2 finishes flushing `\n`.
                         // If a single corrupted newline-free chunk fills the entire per-poll
                         // cap (`bytes_read == 0`), advance past it so we never livelock.
                         if (n as u64) >= remaining && bytes_read == 0 {
                             self.log_offset = self.log_offset.saturating_add(n as u64);
+                        } else if reader.seek(SeekFrom::Start(self.log_offset)).is_err() {
+                            keep_reader = false;
                         }
                         break;
                     }
@@ -356,8 +418,20 @@ impl SessionTracker {
                         events_processed += 1;
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    keep_reader = false;
+                    break;
+                }
             }
+        }
+
+        line_buf.clear();
+        if line_buf.capacity() > 16 * 1024 {
+            line_buf.shrink_to(512);
+        }
+        self.tail.line_buf = line_buf;
+        if keep_reader {
+            self.tail.reader = Some(reader);
         }
 
         events_processed
@@ -365,14 +439,35 @@ impl SessionTracker {
 
     /// Advances idle state (e.g., clearing stale overnight timers and finalizing a map
     /// that has been paused in Hideout for longer than [`PORTAL_RESUME_WINDOW_SECS`]).
-    pub fn tick(&mut self, now_epoch: u64) {
-        self.clear_stale_live_timers(now_epoch);
+    /// Returns `true` if any persisted session state changed.
+    pub fn tick(&mut self, now_epoch: u64) -> bool {
+        let mut changed = self.clear_stale_live_timers_changed(now_epoch);
         if let Some(paused) = self.paused_map.as_ref()
             && now_epoch.saturating_sub(paused.paused_at_epoch) > PORTAL_RESUME_WINDOW_SECS
             && let Some(finished) = self.paused_map.take()
         {
             self.finalize_paused_map(finished);
+            changed = true;
         }
+        changed
+    }
+
+    /// Zero-allocation change-detection key matching the HUD summary fields
+    /// `(in_map, active_zone, maps_completed, deaths, drops_logged)` so periodic pollers
+    /// can skip cloning full [`MapSessionSnapshot`] histories when state is unchanged.
+    #[allow(dead_code)]
+    pub fn state_key(&self, now_epoch: u64) -> (bool, &str, usize, u32, usize) {
+        let now = now_epoch.max(self.last_event_epoch);
+        let stale_gap = self.last_event_epoch > 0
+            && now.saturating_sub(self.last_event_epoch) > STALE_LIVE_TIMER_SECS;
+        let in_map = !stale_gap && self.active_map.is_some();
+        (
+            in_map,
+            self.active_zone.as_str(),
+            self.completed_maps_total,
+            self.total_deaths,
+            self.drops_logged,
+        )
     }
 
     /// Applies a single parsed [`ClientLogEvent`] to the map timer and session stats.
@@ -543,16 +638,28 @@ impl SessionTracker {
         value_ex: f64,
         now_epoch: u64,
     ) -> bool {
+        let clean_name = item_name.trim();
+        let clean_base = base_name.trim();
+        let qty = stack_size.max(1);
+        let fp = drop_fingerprint(clean_name, clean_base, mods_signature, qty);
+        self.record_copied_drop_with_fp(clean_name, clean_base, qty, fp, value_ex, now_epoch)
+    }
+
+    fn record_copied_drop_with_fp(
+        &mut self,
+        clean_name: &str,
+        clean_base: &str,
+        qty: u64,
+        fp: u64,
+        value_ex: f64,
+        now_epoch: u64,
+    ) -> bool {
         if !value_ex.is_finite() || value_ex <= 0.0 {
             return false;
         }
-        let clean_name = item_name.trim();
-        let clean_base = base_name.trim();
         if clean_name.is_empty() && clean_base.is_empty() {
             return false;
         }
-        let qty = stack_size.max(1);
-        let fp = drop_fingerprint(clean_name, clean_base, mods_signature, qty);
 
         // Evict stale dedup entries outside the sliding window
         let cutoff = now_epoch.saturating_sub(DROP_DEDUP_WINDOW_SECS);
@@ -619,7 +726,8 @@ impl SessionTracker {
     }
 
     /// Convenience wrapper that extracts name, base, stack size, and modifier signature
-    /// straight from PoE 2 `Ctrl+C` clipboard text.
+    /// straight from PoE 2 `Ctrl+C` clipboard text without allocating an intermediate
+    /// signature `String`.
     pub fn record_copied_drop_from_clipboard(
         &mut self,
         raw_text: &str,
@@ -627,23 +735,11 @@ impl SessionTracker {
         now_epoch: u64,
     ) -> bool {
         let hdr = parse_item_header(raw_text);
-        let stack = parse_stack_size(raw_text).unwrap_or(1);
-        let mut mods_sig = String::new();
-        let mut after_first_sep = false;
-        for line in raw_text.lines() {
-            let l = line.trim();
-            if l.starts_with("--------") {
-                after_first_sep = true;
-                continue;
-            }
-            if after_first_sep && !l.is_empty() {
-                if !mods_sig.is_empty() {
-                    mods_sig.push('\n');
-                }
-                mods_sig.push_str(l);
-            }
-        }
-        self.record_copied_drop(&hdr.name, &hdr.base, &mods_sig, stack, value_ex, now_epoch)
+        let stack = parse_stack_size(raw_text).unwrap_or(1).max(1);
+        let clean_name = hdr.name.trim();
+        let clean_base = hdr.base.trim();
+        let fp = drop_fingerprint_from_clipboard(clean_name, clean_base, raw_text, stack);
+        self.record_copied_drop_with_fp(clean_name, clean_base, stack, fp, value_ex, now_epoch)
     }
 
     /// Produces a finite, NaN-free [`MapSessionSnapshot`] at timestamp `now_epoch`.
@@ -799,11 +895,74 @@ impl SessionTracker {
         Ok(path)
     }
 
-    /// Loads a persisted session tracker from `path`, enforcing queue bounds on load.
+    /// Loads a persisted session tracker from `path`, enforcing queue & file-size bounds on load.
+    /// Corrupt UTF-8, oversized files, invalid JSON, or JSON missing a non-empty `"league"` field
+    /// are logged and renamed to `<path>.corrupt.<epoch>.bak` so subsequent saves never silently
+    /// destroy user history or overwrite `map_session_standard.json`.
     pub fn load_from_path(path: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(path).ok()?;
-        let mut parsed: Self = serde_json::from_str(&raw).ok()?;
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("Warning: failed opening map session {}: {e}", path.display());
+                return None;
+            }
+        };
+
+        let meta_len = file.metadata().ok().map(|m| m.len());
+        if meta_len.is_some_and(|len| len > MAX_SESSION_FILE_BYTES) {
+            backup_corrupt_session_file(path, "file exceeds 16 MiB size cap");
+            return None;
+        }
+
+        let cap = meta_len
+            .map(|len| (len as usize).min(MAX_SESSION_FILE_BYTES as usize).saturating_add(1))
+            .unwrap_or(0);
+        let mut raw_bytes = Vec::with_capacity(cap);
+        if let Err(e) = file
+            .take(MAX_SESSION_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
+        {
+            eprintln!("Warning: failed reading map session {}: {e}", path.display());
+            return None;
+        }
+        if (raw_bytes.len() as u64) > MAX_SESSION_FILE_BYTES {
+            backup_corrupt_session_file(path, "file exceeds 16 MiB size cap");
+            return None;
+        }
+
+        let raw = match String::from_utf8(raw_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                backup_corrupt_session_file(path, &format!("invalid UTF-8: {e}"));
+                return None;
+            }
+        };
+
+        #[derive(Deserialize)]
+        struct LeaguePresence {
+            league: Option<String>,
+        }
+        let has_valid_league = serde_json::from_str::<LeaguePresence>(&raw)
+            .ok()
+            .and_then(|p| p.league)
+            .is_some_and(|l| !l.trim().is_empty());
+        if !has_valid_league {
+            backup_corrupt_session_file(path, "missing or empty \"league\" field");
+            return None;
+        }
+
+        let mut parsed: Self = match serde_json::from_str(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                backup_corrupt_session_file(path, &format!("invalid JSON: {e}"));
+                return None;
+            }
+        };
         parsed.divine_exalt_rate = sanitize_div_rate(parsed.divine_exalt_rate);
+        if !parsed.session_loot_ex.is_finite() || parsed.session_loot_ex < 0.0 {
+            parsed.session_loot_ex = 0.0;
+        }
         while parsed.completed_maps.len() > MAX_COMPLETED_MAPS {
             parsed.completed_maps.pop_back();
         }
@@ -817,17 +976,41 @@ impl SessionTracker {
         Some(parsed)
     }
 
-    /// Loads the persisted session for `league`, or creates a fresh tracker.
+    /// Loads the persisted session for `league`, or creates a fresh tracker,
+    /// forcing `loaded.league` to match `league` so saves never target another league's file.
     pub fn load_or_default(league: &str, divine_exalt_rate: f64) -> Self {
         let path = Self::path_for_league(league);
         match Self::load_from_path(&path) {
             Some(mut loaded) => {
+                loaded.league = league.to_string();
                 loaded.set_divine_exalt_rate(divine_exalt_rate);
+                if !loaded.session_loot_ex.is_finite() || loaded.session_loot_ex < 0.0 {
+                    loaded.session_loot_ex = 0.0;
+                }
                 loaded.clear_stale_live_timers(now_epoch_secs());
                 loaded
             }
             None => Self::new(league, divine_exalt_rate),
         }
+    }
+}
+
+fn backup_corrupt_session_file(path: &Path, reason: &str) {
+    let epoch = now_epoch_secs();
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(format!(".corrupt.{epoch}.bak"));
+    let bak_path = PathBuf::from(bak_os);
+    eprintln!(
+        "Warning: corrupt map session at {} ({reason}); backing up to {}",
+        path.display(),
+        bak_path.display()
+    );
+    if let Err(rename_err) = fs::rename(path, &bak_path) {
+        eprintln!(
+            "Warning: failed backing up corrupt map session {} -> {}: {rename_err}",
+            path.display(),
+            bak_path.display()
+        );
     }
 }
 
@@ -897,12 +1080,12 @@ fn parse_client_log_line_with_tz(
     }
     .unwrap_or(fallback_epoch);
 
-    let payload = if let Some((_, after_bracket)) = line.split_once("] ") {
-        after_bracket.trim_start()
+    let (has_bracket, payload) = if let Some((_, after_bracket)) = line.split_once("] ") {
+        (true, after_bracket.trim_start())
     } else if let Some((_, after_bracket)) = line.split_once(']') {
-        after_bracket.trim_start()
+        (true, after_bracket.trim_start())
     } else {
-        line
+        (false, line)
     };
 
     // Reject whisper/global/trade/party/guild chat lines before stripping `: `.
@@ -911,7 +1094,13 @@ fn parse_client_log_line_with_tz(
         return None;
     }
 
-    let msg = payload.strip_prefix(": ").unwrap_or(payload).trim();
+    // PoE 2 system events in `[INFO Client N]` lines ALWAYS carry a leading `: ` prefix;
+    // local town/area chat lines omit `: ` (e.g. `SomeTroll: Bob is now level 100`).
+    let msg = if has_bracket {
+        payload.strip_prefix(": ")?.trim()
+    } else {
+        payload.strip_prefix(": ").unwrap_or(payload).trim()
+    };
     if msg.is_empty() {
         return None;
     }
@@ -951,7 +1140,9 @@ fn parse_client_log_line_with_tz(
     }
 
     // 3. Level up: "<Name> (<Class>) is now level <N>" or "<Name> is now level <N>"
-    if let Some((left, right)) = msg.split_once(" is now level ") {
+    if let Some((left, right)) = msg.split_once(" is now level ")
+        && !left.contains(':')
+    {
         let lvl_digits: String = right
             .trim()
             .chars()
@@ -1127,6 +1318,45 @@ fn drop_fingerprint(name: &str, base: &str, mods: &str, stack_size: u64) -> u64 
     for b in stack_size.to_le_bytes() {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Streaming zero-allocation equivalent of [`drop_fingerprint`] for raw PoE 2 clipboard text
+/// (feeds trimmed non-empty post-divider lines joined by `\n` directly into FNV-1a).
+fn drop_fingerprint_from_clipboard(name: &str, base: &str, raw_text: &str, stack_size: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed_byte = |b: u8| {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for s in [name, base] {
+        for b in s.trim().bytes() {
+            feed_byte(b.to_ascii_lowercase());
+        }
+        feed_byte(0xff);
+    }
+    let mut after_first_sep = false;
+    let mut any_mod_line = false;
+    for line in raw_text.lines() {
+        let l = line.trim();
+        if l.starts_with("--------") {
+            after_first_sep = true;
+            continue;
+        }
+        if after_first_sep && !l.is_empty() {
+            if any_mod_line {
+                feed_byte(b'\n');
+            }
+            for b in l.bytes() {
+                feed_byte(b.to_ascii_lowercase());
+            }
+            any_mod_line = true;
+        }
+    }
+    feed_byte(0xff);
+    for b in stack_size.to_le_bytes() {
+        feed_byte(b);
     }
     h
 }
@@ -1737,5 +1967,104 @@ mod tests {
         assert_eq!(tracker.total_deaths, 1);
 
         let _ = fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn blocks_local_chat_levelup_spoofing_and_backs_up_corrupt_or_league_less_sessions() {
+        // 1. Local town chat lines without `: ` or with `Sender:` MUST NEVER spoof LevelUp
+        let local_spoof =
+            "2026/04/12 19:48:05 123456 cff [INFO Client 1] SomeTroll: Bob is now level 100";
+        let colon_spoof =
+            "2026/04/12 19:48:05 123456 cff [INFO Client 1] : SomeTroll: Bob is now level 100";
+        let local_zone_spoof =
+            "2026/04/12 19:48:06 123456 cff [INFO Client 1] You have entered Blooming Field.";
+        assert_eq!(parse_client_log_line(local_spoof, 0), None);
+        assert_eq!(parse_client_log_line(colon_spoof, 0), None);
+        assert_eq!(parse_client_log_line(local_zone_spoof, 0), None);
+
+        // 2. Corrupt JSON, non-UTF-8 bytes, and missing `"league"` JSON are backed up to `.corrupt.<epoch>.bak`
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_session_corrupt_test_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let p_bad_json = dir.join("map_session_a.json");
+        fs::write(&p_bad_json, "{corrupt json").unwrap();
+        assert!(SessionTracker::load_from_path(&p_bad_json).is_none());
+        assert!(!p_bad_json.exists());
+
+        let p_bad_utf8 = dir.join("map_session_b.json");
+        fs::write(&p_bad_utf8, [0xffu8, 0xfe, 0x00, b'{']).unwrap();
+        assert!(SessionTracker::load_from_path(&p_bad_utf8).is_none());
+        assert!(!p_bad_utf8.exists());
+
+        let p_missing_league = dir.join("map_session_c.json");
+        fs::write(&p_missing_league, r#"{"total_deaths": 5}"#).unwrap();
+        assert!(SessionTracker::load_from_path(&p_missing_league).is_none());
+        assert!(
+            !p_missing_league.exists(),
+            "session file missing `league` must be backed up so it never overwrites map_session_standard.json"
+        );
+
+        let baks: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.contains(".corrupt.") && n.ends_with(".bak"))
+            .collect();
+        assert_eq!(baks.len(), 3, "expected 3 corrupt backup files, got: {baks:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_key_and_tick_return_bool_match_snapshot_without_allocating() {
+        let mut t = SessionTracker::new("Conquerors", 100.0);
+        assert!(!t.tick(100));
+
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 100,
+            zone: "Savannah".into(),
+            kind: ZoneKind::CombatMap,
+        });
+        let snap1 = t.snapshot(150);
+        assert_eq!(
+            t.state_key(150),
+            (
+                snap1.in_map,
+                snap1.active_zone.as_str(),
+                snap1.maps_completed,
+                snap1.deaths,
+                snap1.drops_logged,
+            )
+        );
+        assert!(t.state_key(150).0);
+
+        t.apply_event(ClientLogEvent::ZoneEntered {
+            epoch_secs: 200,
+            zone: "Limestone Hideout".into(),
+            kind: ZoneKind::HideoutOrTown,
+        });
+        // Within 90s resume window -> tick does not finalize yet
+        assert!(!t.tick(250));
+        // Past 90s resume window -> tick finalizes and returns true!
+        assert!(t.tick(300));
+        assert!(!t.tick(305));
+        assert_eq!(t.state_key(305).2, 1);
+
+        // Verify streaming clipboard drop fingerprint matches explicit drop_fingerprint identically
+        let clip = "Item Class: Rings\nRarity: Rare\nDoom Band\nRuby Ring\n--------\nItem Level: 82\n--------\n+90 to maximum Life\n+40% to Fire Resistance\n";
+        let fp_stream = drop_fingerprint_from_clipboard("Doom Band", "Ruby Ring", clip, 1);
+        let fp_ref = drop_fingerprint(
+            "Doom Band",
+            "Ruby Ring",
+            "Item Level: 82\n+90 to maximum Life\n+40% to Fire Resistance",
+            1,
+        );
+        assert_eq!(fp_stream, fp_ref);
     }
 }

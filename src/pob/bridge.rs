@@ -6,12 +6,38 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+pub(crate) type StdinWriteReq = (Vec<u8>, mpsc::SyncSender<std::io::Result<()>>);
+
+struct RecoveryGuard(Arc<AtomicBool>);
+
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn spawn_stdin_writer(mut stdin: ChildStdin) -> mpsc::Sender<StdinWriteReq> {
+    let (tx, rx) = mpsc::channel::<StdinWriteReq>();
+    thread::spawn(move || {
+        while let Ok((bytes, ack_tx)) = rx.recv() {
+            let res = stdin.write_all(&bytes).and_then(|_| stdin.flush());
+            let broken = res.is_err();
+            let _ = ack_tx.send(res);
+            if broken {
+                break;
+            }
+        }
+    });
+    tx
+}
 
 #[derive(Serialize)]
 struct RpcRequest<'a> {
@@ -38,6 +64,7 @@ pub(crate) const STAT_FIELDS: &[&str] = &[
     "HeavyStunBuildupAvg",
     "ManaCost",
     "ManaPerSecondCost",
+    "Cooldown",
     // Pools & Resources
     "TotalEHP",
     "Life",
@@ -45,6 +72,7 @@ pub(crate) const STAT_FIELDS: &[&str] = &[
     "Mana",
     "Spirit",
     "SpiritUnreserved",
+    "ChaosInoculation",
     // Max Hits
     "PhysicalMaximumHitTaken",
     "FireMaximumHitTaken",
@@ -90,6 +118,8 @@ pub(crate) const STAT_FIELDS: &[&str] = &[
     // Thresholds & Avoidance
     "StunThreshold",
     "AilmentThreshold",
+    "StunAvoidChance",
+    "FreezeAvoidChance",
     "CritExtraDamageReduction",
     // Attributes & Build Global Reqs (numeric!)
     "Str",
@@ -153,6 +183,10 @@ pub(crate) fn f64_map(val: &Value) -> HashMap<String, f64> {
             if n.is_finite() {
                 out.insert(k.clone(), n);
             }
+        } else if let Some(b) = v.as_bool() {
+            if b {
+                out.insert(k.clone(), 1.0);
+            }
         } else if let Some(s) = v.as_str() {
             let t = s.trim();
             if t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity") {
@@ -196,6 +230,8 @@ pub(crate) fn spawn_state_writer(state_dir: PathBuf) -> mpsc::Sender<Arc<Compari
 const STDERR_RING_CAP: usize = 30;
 const RPC_TIMEOUT_SECS: u64 = 30;
 const LOAD_BUILD_TIMEOUT_SECS: u64 = 45;
+const MAX_STDOUT_LINE_BYTES: usize = 64 * 1024 * 1024;
+const SHRINK_BUF_THRESHOLD: usize = 256 * 1024;
 
 fn is_no_build_method(method: &str) -> bool {
     matches!(
@@ -208,7 +244,7 @@ fn is_file_mutating_method(method: &str) -> bool {
     matches!(method, "equip_and_save" | "import_character_json")
 }
 
-fn resolve_abs_path(path: &Path) -> PathBuf {
+pub(crate) fn resolve_abs_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -241,7 +277,7 @@ impl PobEngine {
     }
 
     pub(crate) fn kill_bridge(&mut self) {
-        self.stdin = None;
+        self.stdin_tx = None;
         self.stdout_rx = None;
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
@@ -250,7 +286,7 @@ impl PobEngine {
         self.loaded_path = None;
         self.loaded_mtime = None;
         self.cache_stamp = None;
-        self.compare_cache.clear();
+        self.clear_compare_cache();
         self.clear_mod_removal_cache();
     }
 
@@ -306,13 +342,27 @@ impl PobEngine {
                 let mut raw_buf = Vec::with_capacity(16 * 1024);
                 loop {
                     raw_buf.clear();
-                    match reader.read_until(b'\n', &mut raw_buf) {
+                    let read_res = reader
+                        .by_ref()
+                        .take((MAX_STDOUT_LINE_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut raw_buf);
+                    match read_res {
                         Ok(0) => break,
-                        Ok(_) => {
+                        Ok(n) => {
+                            if n > MAX_STDOUT_LINE_BYTES && !raw_buf.ends_with(b"\n") {
+                                let _ = stdout_tx.send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "PoB 2 LuaJIT bridge stdout line exceeded 64 MiB limit",
+                                )));
+                                break;
+                            }
                             let line = match std::str::from_utf8(&raw_buf) {
                                 Ok(s) => s.to_owned(),
                                 Err(_) => String::from_utf8_lossy(&raw_buf).into_owned(),
                             };
+                            if raw_buf.capacity() > SHRINK_BUF_THRESHOLD {
+                                raw_buf = Vec::with_capacity(16 * 1024);
+                            }
                             if stdout_tx.send(Ok(line)).is_err() {
                                 break;
                             }
@@ -327,14 +377,50 @@ impl PobEngine {
         }
 
         self.stderr_ring = stderr_ring;
-        self.stdin = child.stdin.take();
+        self.stdin_tx = child.stdin.take().map(spawn_stdin_writer);
         self.stdout_rx = Some(stdout_rx);
         self.child = Some(child);
         Ok(())
     }
 
-    /// Low-level RPC over the LuaJIT bridge. Enforces a per-RPC timeout and cleans up
-    /// dead or hung bridge state on timeout/pipe/EOF errors.
+    fn write_rpc_payload_timed(
+        &self,
+        payload: Vec<u8>,
+        deadline: Instant,
+    ) -> std::result::Result<(), std::io::Error> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "stdin write timed out",
+            ));
+        }
+        let Some(tx) = self.stdin_tx.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "no stdin",
+            ));
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send((payload, ack_tx)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin writer closed")
+        })?;
+        match ack_rx.recv_timeout(remaining) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "stdin write timed out",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stdin writer exited",
+            )),
+        }
+    }
+
+    /// Low-level RPC over the LuaJIT bridge. Enforces a per-RPC timeout across both stdin
+    /// writes (preventing >64 KiB pipe deadlocks if LuaJIT hangs) and stdout reads, and cleans
+    /// up dead or hung bridge state on timeout/pipe/EOF errors.
     pub(crate) fn rpc_raw(&mut self, method: &str, params: &Value) -> Result<(Value, bool)> {
         let mut restarted = false;
         if self.child.is_none() {
@@ -349,30 +435,9 @@ impl PobEngine {
         self.rpc_write_buf.clear();
         serde_json::to_writer(&mut self.rpc_write_buf, &RpcRequest { id, method, params })?;
         self.rpc_write_buf.push(b'\n');
-
-        let write_ok = if let Some(stdin) = self.stdin.as_mut() {
-            stdin
-                .write_all(&self.rpc_write_buf)
-                .and_then(|_| stdin.flush())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "no stdin",
-            ))
-        };
-
-        if write_ok.is_err() {
-            // If caller needs a build loaded, kill the dead bridge and let rpc() boot + reload ONCE
-            // instead of booting LuaJIT twice.
-            if !is_no_build_method(method) {
-                self.kill_bridge();
-                return Err(anyhow!("__BRIDGE_RESTARTED__"));
-            }
-            self.start_bridge()?;
-            restarted = true;
-            let stdin = self.stdin.as_mut().context("bridge stdin missing")?;
-            stdin.write_all(&self.rpc_write_buf)?;
-            stdin.flush()?;
+        let payload = self.rpc_write_buf.clone();
+        if self.rpc_write_buf.capacity() > SHRINK_BUF_THRESHOLD {
+            self.rpc_write_buf = Vec::with_capacity(2048);
         }
 
         let timeout = if method == "load_build_xml" || method == "load_build_code" {
@@ -381,6 +446,35 @@ impl PobEngine {
             Duration::from_secs(RPC_TIMEOUT_SECS)
         };
         let deadline = Instant::now() + timeout;
+
+        let write_res = self.write_rpc_payload_timed(payload.clone(), deadline);
+
+        if let Err(we) = write_res {
+            if we.kind() == std::io::ErrorKind::TimedOut {
+                self.kill_bridge();
+                let detail = self.recent_stderr_summary();
+                return Err(anyhow!(
+                    "PoB 2 LuaJIT bridge timed out writing request after {}s on '{method}'{detail}",
+                    timeout.as_secs()
+                ));
+            }
+            // If caller needs a build loaded, kill the dead bridge and let rpc() boot + reload ONCE
+            // instead of booting LuaJIT twice.
+            if !is_no_build_method(method) {
+                self.kill_bridge();
+                return Err(anyhow!("__BRIDGE_RESTARTED__"));
+            }
+            self.start_bridge()?;
+            restarted = true;
+            let retry_deadline = Instant::now() + timeout;
+            if let Err(e2) = self.write_rpc_payload_timed(payload, retry_deadline) {
+                self.kill_bridge();
+                let detail = self.recent_stderr_summary();
+                return Err(anyhow!(
+                    "PoB 2 LuaJIT bridge write failed after restart on '{method}': {e2}{detail}"
+                ));
+            }
+        }
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -455,13 +549,13 @@ impl PobEngine {
                             "PoB 2 LuaJIT bridge exited during '{method}'; refusing to auto-retry file mutation — re-verify active build and retry{detail}"
                         ));
                     }
-                    if self.in_rpc_recovery {
+                    if self.in_rpc_recovery.swap(true, Ordering::AcqRel) {
                         let detail = self.recent_stderr_summary();
                         return Err(anyhow!(
                             "PoB 2 LuaJIT bridge exited repeatedly during recovery on '{method}'{detail}"
                         ));
                     }
-                    self.in_rpc_recovery = true;
+                    let _recovery_guard = RecoveryGuard(Arc::clone(&self.in_rpc_recovery));
                     let res = (|| -> Result<Value> {
                         if is_no_build_method(method) {
                             self.start_bridge()?;
@@ -472,7 +566,7 @@ impl PobEngine {
                         self.ensure_build_fresh()?;
                         self.rpc_raw(method, &params).map(|(v, _)| v)
                     })();
-                    self.in_rpc_recovery = false;
+                    drop(_recovery_guard);
                     return res.map_err(|e2| {
                         let s = e2.to_string();
                         if s.contains("[stderr:") {
@@ -510,5 +604,43 @@ mod tests {
         assert_eq!(lua_cpath, format!("{dir_str}/?.so;{dir_str}/?.dll;;"));
         assert!(!lua_path.starts_with("./"));
         assert!(!lua_cpath.starts_with("./"));
+    }
+
+    #[test]
+    fn stat_fields_boolean_f64_map_and_recovery_guard_unwind_safety() {
+        for req_field in [
+            "StunAvoidChance",
+            "FreezeAvoidChance",
+            "Cooldown",
+            "ChaosInoculation",
+        ] {
+            assert!(
+                STAT_FIELDS.contains(&req_field),
+                "STAT_FIELDS missing {req_field}"
+            );
+        }
+
+        let m = f64_map(&serde_json::json!({
+            "ChaosInoculation": true,
+            "SomeFalseFlag": false,
+            "StunAvoidChance": 100.0,
+            "ChaosMaximumHitTaken": "inf"
+        }));
+        assert_eq!(m.get("ChaosInoculation"), Some(&1.0));
+        assert!(!m.contains_key("SomeFalseFlag"));
+        assert_eq!(m.get("StunAvoidChance"), Some(&100.0));
+        assert_eq!(m.get("ChaosMaximumHitTaken"), Some(&1e15));
+
+        let flag = Arc::new(AtomicBool::new(true));
+        let flag_c = Arc::clone(&flag);
+        let res = std::panic::catch_unwind(move || {
+            let _g = RecoveryGuard(flag_c);
+            panic!("simulated ensure_build_fresh unwind");
+        });
+        assert!(res.is_err());
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "RecoveryGuard must clear in_rpc_recovery on unwind"
+        );
     }
 }
