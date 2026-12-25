@@ -5,6 +5,7 @@ mod craft_tab;
 pub(crate) mod format;
 mod maps_drawer;
 mod render;
+mod resize;
 mod scaling;
 mod tabs;
 #[cfg(test)]
@@ -34,8 +35,10 @@ use crate::ui::format::{
 };
 use crate::ui::maps_drawer::{MapsDrawerHandles, MapsDrawerUiState};
 use crate::ui::scaling::{
-    MonitorMetrics, clamp_window_pos, compute_monitor_auto_scale, effective_scale,
-    resolved_window_top_left, scale_from_resize_drag, scale_px, user_scale_bounds_for_auto,
+    LayerDragCoordModel, MonitorMetrics, ResizeCorner, anchored_origin_after_corner_resize,
+    clamp_window_pos, compute_corner_resize_preview, compute_monitor_auto_scale,
+    detect_layer_drag_coord_model, effective_scale, resolved_window_top_left, scale_px,
+    user_scale_bounds_for_auto,
 };
 use crate::ui::tabs::{GuideUiState, PriceDraft, PriceQueueUiState};
 use crate::ui::theme::{
@@ -249,7 +252,6 @@ struct UiState {
     chrome_rendered: bool,
     item_chrome_hidden: bool,
     footer_lbl: Label,
-    scale_badge: Button,
     resize_grip: GtkBox,
     resize_grip_icon: Image,
     mon_geom_watch: Option<(glib::WeakRef<gdk::Monitor>, glib::SignalHandlerId)>,
@@ -260,7 +262,8 @@ struct UiState {
     scale_apply_queued: bool,
     hovered: bool,
     dragging: bool,
-    resizing: bool,
+    resize_drag: Option<resize::Drag>,
+    resize_preview: resize::Preview,
     has_editable_entries: bool,
     pinned: bool,
     compact: bool,
@@ -294,6 +297,26 @@ struct UiState {
 }
 
 impl UiState {
+    fn allocated_origin(&self, size: (i32, i32), mon: MonitorMetrics) -> (i32, i32) {
+        // The compositor may have clamped a drawer or reflowed the card since
+        // the last config update. Use its allocated rectangle in logical pixels.
+        if gtk4_layer_shell::is_supported() && self.win.is_layer_window() {
+            let x = if self.win.is_anchor(Edge::Right) {
+                mon.width - size.0 - self.win.margin(Edge::Right)
+            } else {
+                self.win.margin(Edge::Left)
+            };
+            let y = if self.win.is_anchor(Edge::Bottom) {
+                mon.height - size.1 - self.win.margin(Edge::Bottom)
+            } else {
+                self.win.margin(Edge::Top)
+            };
+            clamp_window_pos(x, y, size.0, size.1, mon)
+        } else {
+            resolved_window_top_left(&self.ui_cfg, size.0, size.1, mon)
+        }
+    }
+
     fn tablet_relic_for(&self, res: &ComparisonResult) -> Option<TabletRelicReport> {
         if res.candidate_raw.is_empty() {
             return None;
@@ -336,6 +359,18 @@ impl UiState {
 #[derive(Clone)]
 pub struct OverlayUi {
     state: Rc<RefCell<UiState>>,
+}
+
+fn set_layer_anchor_if_changed(win: &ApplicationWindow, edge: Edge, want: bool) {
+    if win.is_anchor(edge) != want {
+        win.set_anchor(edge, want);
+    }
+}
+
+fn set_layer_margin_if_changed(win: &ApplicationWindow, edge: Edge, val: i32) {
+    if win.margin(edge) != val {
+        win.set_margin(edge, val);
+    }
 }
 
 impl OverlayUi {
@@ -411,6 +446,9 @@ impl OverlayUi {
         drag_grip.set_valign(Align::Center);
         drag_grip.set_cursor_from_name(Some("grab"));
         let drag_grip_icon = icon_widget(ICON_DRAG_GRIP, scale_px(13, eff_scale, 10));
+        drag_grip.set_hexpand(true);
+        drag_grip_icon.set_hexpand(true);
+        drag_grip_icon.set_halign(Align::Center);
         drag_grip.append(&drag_grip_icon);
         tips.attach(&drag_grip, explain_control("drag", None));
 
@@ -424,8 +462,6 @@ impl OverlayUi {
         hint_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         hint_lbl.set_max_width_chars(16);
         badge_lbl.set_valign(Align::Baseline);
-        let spacer = GtkBox::new(Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
 
         let hist_box = GtkBox::new(Orientation::Horizontal, 1);
         let hist_prev_btn = Button::with_label("‹");
@@ -513,10 +549,9 @@ impl OverlayUi {
         ctrl_box.append(&compact_btn);
         ctrl_box.append(&close_btn);
 
-        band.append(&drag_grip);
         band.append(&badge_lbl);
         band.append(&hint_lbl);
-        band.append(&spacer);
+        band.append(&drag_grip);
         band.append(&hist_box);
         band.append(&slot_lbl);
         band.append(&ctrl_box);
@@ -691,7 +726,7 @@ impl OverlayUi {
         let body_box = GtkBox::new(Orientation::Vertical, 3);
         card.append(&body_box);
 
-        // 8. Footer row: status text + live scale badge + bottom-right resize grip
+        // 8. Footer row: status text + bottom-right resize grip
         let footer_row = GtkBox::new(Orientation::Horizontal, 6);
         footer_row.add_css_class("hud-footer-row");
 
@@ -704,31 +739,28 @@ impl OverlayUi {
         footer_lbl.add_css_class("footer");
         footer_row.append(&footer_lbl);
 
-        let scale_badge = Button::with_label(&format!("{}%", (eff_scale * 100.0).round() as i32));
-        scale_badge.add_css_class("scale-badge");
-        if (cfg.scale - 1.0).abs() > 0.015 {
-            scale_badge.add_css_class("scale-custom");
-        }
-        scale_badge.set_valign(Align::Center);
-        footer_row.append(&scale_badge);
-
         let resize_grip = GtkBox::new(Orientation::Horizontal, 0);
         resize_grip.add_css_class("resize-grip");
         resize_grip.set_valign(Align::Center);
-        resize_grip.set_cursor_from_name(Some("nwse-resize"));
+        resize_grip.set_can_target(false);
         let resize_grip_icon = icon_widget(ICON_RESIZE_GRIP, scale_px(12, eff_scale, 10));
         resize_grip.append(&resize_grip_icon);
         footer_row.append(&resize_grip);
 
         card.append(&footer_row);
 
-        // Render `.hud-card` corner filigree via native in-process `GtkSvg` overlay widgets
-        // instead of CSS `url("file:///...svg")`, avoiding spawning external `bwrap`/`glycin-svg`.
+        // The handles stay mapped while the preview replaces the card.
+        let root_body = GtkBox::new(Orientation::Vertical, 0);
+        root_body.append(&card);
+        let resize_preview = resize::Preview::new();
+        root_body.append(&resize_preview.canvas);
+
+        let root_overlay = Overlay::new();
+        root_overlay.set_child(Some(&root_body));
+
         let corner_is_poe2 = is_poe2_theme(cfg);
         let corner_names = corner_asset_names(corner_is_poe2);
         let corner_icons = if assets::asset_uri(corner_names[0]).is_some() {
-            let root_overlay = Overlay::new();
-            root_overlay.set_child(Some(&card));
             let cpx = scale_px(14, eff_scale, 10);
             let specs = [
                 (corner_names[0], Align::Start, Align::Start, 2, 0, 1, 0),
@@ -745,15 +777,35 @@ impl OverlayUi {
                 img.set_margin_start(ms);
                 img.set_margin_end(me);
                 img.set_focusable(false);
+                img.set_can_target(false);
                 root_overlay.add_overlay(&img);
                 img
             });
-            win.set_child(Some(&root_overlay));
             Some(imgs)
         } else {
-            win.set_child(Some(&card));
             None
         };
+
+        let corner_handles = [
+            (ResizeCorner::TopLeft, Align::Start, Align::Start, false),
+            (ResizeCorner::TopRight, Align::End, Align::Start, false),
+            (ResizeCorner::BottomLeft, Align::Start, Align::End, false),
+            (ResizeCorner::BottomRight, Align::End, Align::End, true),
+        ]
+        .map(|(corner, ha, va, is_br)| {
+            let handle = GtkBox::new(Orientation::Horizontal, 0);
+            handle.add_css_class("corner-resize-handle");
+            if is_br {
+                handle.add_css_class("corner-br");
+            }
+            handle.set_halign(ha);
+            handle.set_valign(va);
+            handle.set_cursor_from_name(Some(corner.cursor_name()));
+            root_overlay.add_overlay(&handle);
+            (corner, handle)
+        });
+
+        win.set_child(Some(&root_overlay));
 
         let wiki_tx = action_tx.clone();
         let ui = Self {
@@ -823,7 +875,6 @@ impl OverlayUi {
                 chrome_rendered: false,
                 item_chrome_hidden: false,
                 footer_lbl: footer_lbl.clone(),
-                scale_badge: scale_badge.clone(),
                 resize_grip: resize_grip.clone(),
                 resize_grip_icon,
                 mon_geom_watch: None,
@@ -834,7 +885,8 @@ impl OverlayUi {
                 scale_apply_queued: false,
                 hovered: false,
                 dragging: false,
-                resizing: false,
+                resize_drag: None,
+                resize_preview,
                 has_editable_entries: false,
                 pinned: false,
                 compact: cfg.compact_default,
@@ -1085,17 +1137,20 @@ impl OverlayUi {
                 );
                 Some(explain_control("scale", Some(&detail)))
             };
-            tips.attach_dynamic(&scale_badge, scale_builder.clone());
-            tips.attach_dynamic(&resize_grip, scale_builder);
+            for (_, handle) in &corner_handles {
+                tips.attach_dynamic(handle, scale_builder.clone());
+            }
         }
 
         // ── Drag-to-move (grip + ornate header plate) with 2-tick Wayland gate & 3px threshold ──
+        let drag_model = detect_layer_drag_coord_model();
         let wire_drag_handle = |target: &GtkBox, ui_ref: OverlayUi| {
             let drag = GestureDrag::new();
             drag.set_button(1);
             let remaining_ticks = Rc::new(Cell::new(0_u8));
             let moved_any = Rc::new(Cell::new(false));
             let detached = Rc::new(Cell::new(false));
+            let start_origin = Rc::new(Cell::new((0, 0)));
             let start_xy = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
             let pre_drag_pos = Rc::new(Cell::new((None::<i32>, None::<i32>)));
 
@@ -1104,6 +1159,7 @@ impl OverlayUi {
                 let moved_b = Rc::clone(&moved_any);
                 let ticks_b = Rc::clone(&remaining_ticks);
                 let det_b = Rc::clone(&detached);
+                let origin_b = start_origin.clone();
                 let sxy_b = Rc::clone(&start_xy);
                 let pre_b = Rc::clone(&pre_drag_pos);
                 drag.connect_drag_begin(move |_, start_x, start_y| {
@@ -1120,25 +1176,9 @@ impl OverlayUi {
                         }
                         st.dragging = true;
                         pre_b.set((st.ui_cfg.pos_x, st.ui_cfg.pos_y));
-                        let is_layer_free = gtk4_layer_shell::is_supported()
-                            && st.win.is_layer_window()
-                            && st.ui_cfg.pos_x.is_some()
-                            && st.ui_cfg.pos_y.is_some()
-                            && st.win.is_anchor(Edge::Left)
-                            && st.win.is_anchor(Edge::Top);
-                        let pos = if is_layer_free {
-                            (st.win.margin(Edge::Left), st.win.margin(Edge::Top))
-                        } else {
-                            let cur_w = {
-                                let w = st.win.width();
-                                if w > 0 { w } else { 420 }
-                            };
-                            let cur_h = {
-                                let h = st.win.height();
-                                if h > 0 { h } else { 320 }
-                            };
-                            resolved_window_top_left(&st.ui_cfg, cur_w, cur_h, st.mon_metrics)
-                        };
+                        let size = (st.win.width(), st.win.height());
+                        let pos = st.allocated_origin(size, st.mon_metrics);
+                        origin_b.set(pos);
                         st.hud_origin.set(pos);
                         st.tips.clone()
                     };
@@ -1150,6 +1190,7 @@ impl OverlayUi {
                 let moved_u = Rc::clone(&moved_any);
                 let ticks_u = Rc::clone(&remaining_ticks);
                 let det_u = Rc::clone(&detached);
+                let origin_u = start_origin.clone();
                 let sxy_u = Rc::clone(&start_xy);
                 let target_w = target.downgrade();
                 drag.connect_drag_update(move |gesture, off_x, off_y| {
@@ -1195,8 +1236,6 @@ impl OverlayUi {
                             }
                             return;
                         }
-                        let dx = off_x.round() as i32;
-                        let dy = off_y.round() as i32;
                         let (cur_x, cur_y) = st.hud_origin.get();
                         let w = {
                             let ww = st.win.width();
@@ -1215,9 +1254,12 @@ impl OverlayUi {
                             let wh = st.win.height();
                             if wh > 0 { wh } else { 320 }
                         };
-                        let (nx, ny) = clamp_window_pos(cur_x + dx, cur_y + dy, w, h, st.mon_metrics);
+                        let (nx, ny) = scaling::compute_layer_drag_position(
+                            drag_model, origin_u.get(), (cur_x, cur_y), off_x, off_y,
+                            w, h, st.mon_metrics,
+                        );
                         let need_detach = !det_u.get();
-                        if !need_detach && (dx == 0 && dy == 0 || (nx, ny) == (cur_x, cur_y)) {
+                        if !need_detach && (nx, ny) == (cur_x, cur_y) {
                             return;
                         }
                         st.hud_origin.set((nx, ny));
@@ -1229,18 +1271,23 @@ impl OverlayUi {
                     if need_detach {
                         det_u.set(true);
                         grip.add_css_class("dragging");
-                        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-                            win.set_anchor(edge, false);
-                            win.set_margin(edge, 0);
-                        }
-                        win.set_anchor(Edge::Top, true);
-                        win.set_anchor(Edge::Left, true);
+                        set_layer_anchor_if_changed(&win, Edge::Bottom, false);
+                        set_layer_anchor_if_changed(&win, Edge::Right, false);
+                        set_layer_margin_if_changed(&win, Edge::Bottom, 0);
+                        set_layer_margin_if_changed(&win, Edge::Right, 0);
+                        set_layer_anchor_if_changed(&win, Edge::Top, true);
+                        set_layer_anchor_if_changed(&win, Edge::Left, true);
                     }
                     moved_u.set(true);
-                    ticks_u.set(2);
                     win.set_margin(Edge::Left, nx);
                     win.set_margin(Edge::Top, ny);
                     win.queue_draw();
+                    // Niri/Sway deliver absolute offsets from the grab. Never drop the
+                    // last motion while waiting for a surface commit on those compositors.
+                    if drag_model == LayerDragCoordModel::CumulativeFromGrabStart {
+                        return;
+                    }
+                    ticks_u.set(2);
                     let ticks_clear = Rc::clone(&ticks_u);
                     win.add_tick_callback(move |w, _| {
                         let rem = ticks_clear.get().saturating_sub(1);
@@ -1349,237 +1396,8 @@ impl OverlayUi {
             drag_grip.add_controller(dbl);
         }
 
-        // ── Bottom-right corner resize grip (screen-space invariant delta + 2-tick Wayland gate) ──
-        {
-            let rdrag = GestureDrag::new();
-            rdrag.set_button(1);
-            let start_scale = Rc::new(Cell::new(1.0_f64));
-            let start_w = Rc::new(Cell::new(510_i32));
-            let start_origin = Rc::new(Cell::new((0_i32, 0_i32)));
-            let start_grip_xy = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
-            let last_applied = Rc::new(Cell::new(1.0_f64));
-            let resized_any = Rc::new(Cell::new(false));
-            let rdrag_ticks = Rc::new(Cell::new(0_u8));
-
-            {
-                let ui_b = ui.clone();
-                let ss = Rc::clone(&start_scale);
-                let sw = Rc::clone(&start_w);
-                let so = Rc::clone(&start_origin);
-                let sg = Rc::clone(&start_grip_xy);
-                let la = Rc::clone(&last_applied);
-                let ra = Rc::clone(&resized_any);
-                let rt = Rc::clone(&rdrag_ticks);
-                rdrag.connect_drag_begin(move |_, _, _| {
-                    ra.set(false);
-                    rt.set(0);
-                    let (tips_c, grip) = {
-                        let Ok(mut st) = ui_b.state.try_borrow_mut() else {
-                            return;
-                        };
-                        if let Some(id) = st.hide_timer.take() {
-                            id.remove();
-                        }
-                        if let Some(id) = st.scale_persist_timer.take() {
-                            id.remove();
-                        }
-                        if let Some(id) = st.scale_rerender_timer.take() {
-                            id.remove();
-                        }
-                        st.resizing = true;
-                        ss.set(st.ui_cfg.scale);
-                        la.set(st.ui_cfg.scale);
-                        let cur_eff_w = effective_card_width(
-                            &st.ui_cfg,
-                            st.eff_scale,
-                            st.mon_metrics,
-                            st.is_any_drawer_expanded(),
-                        );
-                        sw.set(st.card.width().max(cur_eff_w));
-                        let cur_w = {
-                            let w = st.win.width();
-                            if w > 0 { w } else { cur_eff_w }
-                        };
-                        let cur_h = {
-                            let h = st.win.height();
-                            if h > 0 { h } else { 320 }
-                        };
-                        let live_origin =
-                            resolved_window_top_left(&st.ui_cfg, cur_w, cur_h, st.mon_metrics);
-                        st.hud_origin.set(live_origin);
-                        so.set(live_origin);
-                        let gxy = st
-                            .resize_grip
-                            .compute_bounds(&st.win)
-                            .map(|r| (r.x() as f64, r.y() as f64))
-                            .unwrap_or((0.0, 0.0));
-                        sg.set(gxy);
-                        (st.tips.clone(), st.resize_grip.clone())
-                    };
-                    tips_c.set_suppressed(true);
-                    grip.add_css_class("resizing");
-                });
-            }
-            {
-                let ui_u = ui.clone();
-                let ss = Rc::clone(&start_scale);
-                let sw = Rc::clone(&start_w);
-                let so = Rc::clone(&start_origin);
-                let sg = Rc::clone(&start_grip_xy);
-                let la = Rc::clone(&last_applied);
-                let ra = Rc::clone(&resized_any);
-                let rt = Rc::clone(&rdrag_ticks);
-                rdrag.connect_drag_update(move |_, dx, dy| {
-                    if rt.get() > 0 {
-                        return;
-                    }
-                    // Compute (cur_ox, cur_oy) from the ACTUAL allocated win.width()/height()
-                    // matching the same GTK layout pass as compute_bounds(&st.win), never from
-                    // speculative pre-layout st.hud_origin (prevents high-Hz & bottom-dock feedback).
-                    let (win, cur_ox, cur_oy, cur_gx, cur_gy, auto_scale) = {
-                        let Ok(st) = ui_u.state.try_borrow() else {
-                            return;
-                        };
-                        if !st.resizing {
-                            return;
-                        }
-                        let live_w = {
-                            let w = st.win.width();
-                            if w > 0 {
-                                w
-                            } else {
-                                effective_card_width(
-                                    &st.ui_cfg,
-                                    st.eff_scale,
-                                    st.mon_metrics,
-                                    st.is_any_drawer_expanded(),
-                                )
-                            }
-                        };
-                        let live_h = {
-                            let h = st.win.height();
-                            if h > 0 { h } else { 320 }
-                        };
-                        let (ox, oy) = resolved_window_top_left(
-                            &st.ui_cfg,
-                            live_w,
-                            live_h,
-                            st.mon_metrics,
-                        );
-                        let (gx, gy) = st
-                            .resize_grip
-                            .compute_bounds(&st.win)
-                            .map(|r| (r.x() as f64, r.y() as f64))
-                            .unwrap_or_else(|| sg.get());
-                        let auto = if st.ui_cfg.auto_scale {
-                            compute_monitor_auto_scale(st.mon_metrics)
-                        } else {
-                            1.0
-                        };
-                        (st.win.clone(), ox, oy, gx, gy, auto)
-                    };
-                    let (start_ox, start_oy) = so.get();
-                    let (start_gx, start_gy) = sg.get();
-                    let true_dx = (cur_ox - start_ox) as f64 + (cur_gx - start_gx) + dx;
-                    let true_dy = (cur_oy - start_oy) as f64 + (cur_gy - start_gy) + dy;
-                    let next =
-                        scale_from_resize_drag(ss.get(), sw.get(), true_dx, true_dy, auto_scale);
-                    if (next - la.get()).abs() >= 0.02 {
-                        la.set(next);
-                        ra.set(true);
-                        ui_u.apply_user_scale_live(next, false);
-                        // Wait 2 frame ticks so GTK layout + Wayland configure settle before next step.
-                        rt.set(2);
-                        let rt_tick = Rc::clone(&rt);
-                        win.add_tick_callback(move |w, _| {
-                            let rem = rt_tick.get();
-                            if rem <= 1 {
-                                rt_tick.set(0);
-                                glib::ControlFlow::Break
-                            } else {
-                                rt_tick.set(rem - 1);
-                                w.queue_draw();
-                                glib::ControlFlow::Continue
-                            }
-                        });
-                        win.queue_draw();
-                    }
-                });
-            }
-            {
-                let ui_e = ui.clone();
-                let la = Rc::clone(&last_applied);
-                let ra = Rc::clone(&resized_any);
-                let rt = Rc::clone(&rdrag_ticks);
-                rdrag.connect_drag_end(move |_, _, _| {
-                    rt.set(0);
-                    let (tips_c, grip, tx) = {
-                        let Ok(mut st) = ui_e.state.try_borrow_mut() else {
-                            return;
-                        };
-                        st.resizing = false;
-                        if let Some(id) = st.scale_persist_timer.take() {
-                            id.remove();
-                        }
-                        if let Some(id) = st.scale_rerender_timer.take() {
-                            id.remove();
-                        }
-                        (st.tips.clone(), st.resize_grip.clone(), st.action_tx.clone())
-                    };
-                    grip.remove_css_class("resizing");
-                    tips_c.set_suppressed(false);
-                    if ra.get() {
-                        let final_scale = la.get();
-                        ui_e.apply_user_scale_live(final_scale, true);
-                        let _ = tx.send(UiAction::SetScale(final_scale));
-                    }
-                    ui_e.reset_hide_timer();
-                });
-            }
-            {
-                let ui_c = ui.clone();
-                let ss = Rc::clone(&start_scale);
-                let ra = Rc::clone(&resized_any);
-                let rt = Rc::clone(&rdrag_ticks);
-                rdrag.connect_cancel(move |_, _| {
-                    rt.set(0);
-                    let was_resized = ra.replace(false);
-                    let (tips_c, grip) = {
-                        let Ok(mut st) = ui_c.state.try_borrow_mut() else {
-                            return;
-                        };
-                        st.resizing = false;
-                        (st.tips.clone(), st.resize_grip.clone())
-                    };
-                    grip.remove_css_class("resizing");
-                    tips_c.set_suppressed(false);
-                    if was_resized {
-                        ui_c.apply_user_scale_live(ss.get(), true);
-                    }
-                    ui_c.reset_hide_timer();
-                });
-            }
-            resize_grip.add_controller(rdrag);
-        }
-
-        // Clicking scale badge resets manual zoom to 100% (monitor auto-scale only).
-        {
-            let ui_s = ui.clone();
-            scale_badge.connect_clicked(move |_| {
-                let tx = {
-                    let mut st = ui_s.state.borrow_mut();
-                    if let Some(id) = st.scale_persist_timer.take() {
-                        id.remove();
-                    }
-                    if let Some(id) = st.scale_rerender_timer.take() {
-                        id.remove();
-                    }
-                    st.action_tx.clone()
-                };
-                ui_s.apply_user_scale_live(1.0, true);
-                let _ = tx.send(UiAction::SetScale(1.0));
-                ui_s.reset_hide_timer();
-            });
+        for (corner, handle) in &corner_handles {
+            resize::wire(handle, *corner, ui.clone(), drag_model);
         }
 
         // Ctrl + Mouse Scroll anywhere on the HUD zooms smoothly ±5% (Capture phase so child
@@ -1593,6 +1411,9 @@ impl OverlayUi {
                 let state = ctrl.current_event_state();
                 if !state.contains(gdk::ModifierType::CONTROL_MASK) || dy.abs() < 1e-6 {
                     return glib::Propagation::Proceed;
+                }
+                if ui_sc.state.borrow().resize_drag.is_some() {
+                    return glib::Propagation::Stop;
                 }
                 let step = if dy < 0.0 { 0.05 } else { -0.05 };
                 let (cur, auto) = {

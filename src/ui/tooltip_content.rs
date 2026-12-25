@@ -1371,7 +1371,7 @@ const GLOSSARY: &[GlossaryEntry] = &[
         key: "hud_move",
         label: "Move & Save HUD Position",
         category: "control",
-        summary: "Drag the top-left grip or item title plate anywhere on screen — your position saves automatically.",
+        summary: "Drag the center grip in the top bar or item title plate anywhere on screen — your position saves automatically.",
         in_practice: "Double-click the grip (or click Dock Flip ◧/◨) to snap back to a corner dock anytime.",
         note: Some("Clamps automatically inside screen bounds if you change monitors."),
         wiki: None,
@@ -1380,8 +1380,8 @@ const GLOSSARY: &[GlossaryEntry] = &[
         key: "hud_scale",
         label: "Adaptive & Manual HUD Scaling",
         category: "control",
-        summary: "Window size, icons, and fonts adapt to your monitor resolution automatically, and you can zoom manually with the bottom-right handle or Ctrl + Scroll.",
-        in_practice: "Drag the bottom-right corner grip to resize smoothly (65%–225%), or click the % badge to reset back to 100% auto.",
+        summary: "Window size, icons, and fonts adapt to your monitor resolution automatically, and you can zoom manually with any corner or Ctrl + Scroll.",
+        in_practice: "Drag any corner to resize smoothly (65%–225%).",
         note: Some("Your zoom saves automatically and re-adapts across 1080p, 1440p, and 4K displays."),
         wiki: None,
     },
@@ -2845,7 +2845,7 @@ pub(crate) fn explain_footer(res: &ComparisonResult) -> RichTooltip {
             "control",
             "Shows the active trade league and live [[divine_exalt_rate]] used for price conversions.",
         )
-        .note("Drag the top grip to move, drag the bottom-right corner (or Ctrl + Scroll) to zoom.")
+        .note("Drag the top grip to move, drag any corner (or Ctrl + Scroll) to zoom.")
         .keywords(&["divine_exalt_rate", "hud_move", "hud_scale"]);
     }
     let class_lbl = match res.character.ascend_class_name.as_deref() {

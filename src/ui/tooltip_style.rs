@@ -1,4 +1,4 @@
-//! EU5 / CK3–style nested hover tooltips and HUD window chrome (drag grip, scale badge,
+//! EU5 / CK3–style nested hover tooltips and HUD window chrome (drag grip,
 //! corner resize grip, hoverable property chips).
 //!
 //! Self-contained CSS layer: [`eu5_tooltip_and_chrome_css`] returns one stylesheet fragment
@@ -208,7 +208,7 @@ fn eu5_tooltip_and_chrome_css_for_renderer(
     css
 }
 
-/// Drag grip, footer row, scale badge, resize grip, property chips, hover affordance.
+/// Drag grip, footer row, resize grip, property chips, hover affordance.
 fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo: bool) {
     let Tokens {
         rim_rgb,
@@ -219,9 +219,8 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
         pill_radius,
         ..
     } = *t;
-    let (text, muted, accent, accent_bg, hair_soft) = (
+    let (text, accent, accent_bg, hair_soft) = (
         pal.text,
-        pal.muted,
         pal.accent,
         pal.accent_bg,
         pal.hair_soft,
@@ -239,7 +238,7 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
     let _ = write!(
         css,
         r#"
-/* ── HUD window chrome: free-drag grip · scale badge · corner resize grip ── */
+/* ── HUD window chrome: free-drag grip · corner resize grip ── */
 .drag-grip {{
     background: none;
     background-image: none;
@@ -249,7 +248,7 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
     min-width: 14px;
     min-height: 18px;
     padding: 0 2px;
-    margin: 0 4px 0 -4px;
+    margin: 0 4px;
     opacity: 0.62;
     transition: opacity 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out;
 }}
@@ -264,43 +263,21 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
     background-color: rgba({lock_rgb}, 0.16);
     box-shadow: {dragging_shadow};
 }}
+.corner-resize-handle {{
+    min-width: 18px;
+    min-height: 18px;
+    background-color: transparent;
+}}
+.corner-resize-handle.corner-br {{
+    min-width: 24px;
+    min-height: 22px;
+}}
 .hud-footer-row {{
     margin-top: 3px;
     padding: 0;
 }}
 .hud-footer-row .footer {{
     margin-top: 0;
-}}
-.scale-badge {{
-    background: none;
-    background-image: none;
-    box-shadow: none;
-    border: 1px solid {hair_soft};
-    border-radius: {pill_radius}px;
-    color: {muted};
-    font-size: 9.5px;
-    font-weight: 700;
-    font-feature-settings: "tnum";
-    letter-spacing: 0.3px;
-    min-height: 15px;
-    min-width: 0;
-    padding: 0 5px;
-    margin: 0 3px 0 6px;
-    transition: color 120ms ease-out, border-color 120ms ease-out;
-}}
-.scale-badge:hover {{
-    color: {text};
-    border-color: {accent};
-    background-color: {accent_bg};
-}}
-.scale-badge.scale-custom {{
-    color: {active_fg};
-    border-color: rgba({lock_rgb}, 0.70);
-    background-color: rgba({lock_rgb}, 0.12);
-}}
-.scale-badge.scale-custom:hover {{
-    border-color: {lock};
-    background-color: rgba({lock_rgb}, 0.20);
 }}
 .resize-grip {{
     background: none;
@@ -356,10 +333,6 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
 }}
 .drag-grip:active, .resize-grip:active {{
     background-color: {active_bg};
-}}
-.scale-badge:disabled {{
-    color: {muted};
-    opacity: 0.5;
 }}
 "#
     );
@@ -930,8 +903,6 @@ mod tests {
                 ".drag-grip:hover {",
                 ".drag-grip.dragging {",
                 ".hud-footer-row {",
-                ".scale-badge {",
-                ".scale-badge.scale-custom {",
                 ".resize-grip {",
                 ".resize-grip:hover {",
                 ".resize-grip.resizing {",
@@ -1000,7 +971,7 @@ mod tests {
                 css.contains("padding: 8px 11px 8px 11px;"),
                 "{theme} body pad"
             );
-            assert!(css.contains("font-size: 9.5px;"), "{theme} scale badge");
+            assert!(!css.contains(".scale-badge"), "{theme} obsolete zoom button");
             assert!(css.contains("font-size: 11.5px;"), "{theme} summary");
             assert!(css.contains("min-height: 3px;"), "{theme} lock bar");
         }

@@ -84,7 +84,7 @@ Hold the pointer for **450 ms** (or middle-click) to lock the card, hover any hi
 
 - **Waystone risk check (`<1 ms`)** — Press `Ctrl+C` on any Waystone to check its mods against your character's real weak spots (`SAFE TO RUN`, `CAUTION`, or `✕ BRICK / REROLL`).
 - **Three built-in themes** — Switch live between **`PoE 2 Gold`**, **`Obsidian`**, and **`Noctalia`** (`poe2-pob-overlay theme poe2`).
-- **Move, scale, and stay out of the way** — Drag the top-left grip to place the HUD anywhere (position is saved), drag the bottom-right resize grip or press `Ctrl+Scroll` to zoom (`Auto-scale` adapts to 1080p/1440p/4K automatically), and let focus tracking auto-hide the HUD the moment you alt-tab or switch workspaces.
+- **Move, scale, and stay out of the way** — Drag the center grip in the top bar to place the HUD anywhere (position is saved), drag any corner or press `Ctrl+Scroll` to zoom (`Auto-scale` adapts to 1080p/1440p/4K automatically), and let focus tracking auto-hide the HUD the moment you alt-tab or switch workspaces.
 
 <p align="center">
   <img src="docs/images/waystone-and-themes.png" alt="T15 Waystone brick scan in PoE 2 Gold alongside Obsidian and Noctalia HUD themes" width="880" />
@@ -177,8 +177,8 @@ Every listing gets an inline **`★ GOD / S / A / B / C / SKIP`** badge plus a f
 | Evaluate item / currency / Waystone | Hover item in PoE 2 → **`Ctrl+C`** |
 | Evaluate with exact mod tiers (`T1`–`T9`) & roll `%` | Hover item in PoE 2 → **`Alt+Ctrl+C`** |
 | Lock & drill into nested EU5 tooltips | Hover **450 ms** (or middle-click) → hover gold terms / chips |
-| Move the HUD | Drag the top-left **6-dot grip** (position saves automatically) |
-| Resize / zoom the HUD | Drag the bottom-right **resize grip**, or **`Ctrl + Mouse Wheel`** (`100%` badge resets) |
+| Move the HUD | Drag the **6-dot grip** in the middle of the top bar (position saves automatically) |
+| Resize / zoom the HUD | Drag any corner, or **`Ctrl + Mouse Wheel`** |
 | Compare two drops side-by-side | Click **`VS`** to pin Item A, then `Ctrl+C` Item B |
 | Pin HUD open / switch compact view | Click **`📌`** (pin) or **`⊟` / `⊞`** (compact) |
 | Equip upgrade into your PoB `.xml` | Click **`Equip <Slot>`** |

@@ -627,3 +627,76 @@ fn summary_price_signature_stable_for_non_sell_updates_and_changes_on_sell_flip(
     });
     assert_ne!(sig_loading, summary_price_signature(&res, 0));
 }
+
+// Called from the single GTK test so all GTK objects live on the same thread.
+pub(super) fn check_drag_and_focus(app: &gtk4::Application, settle: impl Fn()) {
+    use super::{FocusContext, OverlayUi, UiAction};
+    use crate::focus_watch::FocusSnapshot;
+    use gtk4::{GestureDrag, glib, prelude::*};
+    use gtk4_layer_shell::{Edge, LayerShell};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = UiConfig {
+        hide_on_focus_loss: true,
+        pos_x: Some(200),
+        pos_y: Some(150),
+        ..Default::default()
+    };
+    let ui = OverlayUi::build(app, &cfg, tx);
+    let (win, grip) = {
+        let st = ui.state.borrow();
+        (st.win.clone(), st.drag_grip.clone())
+    };
+    let focus = |app: &str| FocusSnapshot {
+        window: Some(FocusContext {
+            window_id: app.into(),
+            app_id: app.into(),
+            title: app.into(),
+            workspace_id: "1".into(),
+        }),
+        active_workspace_id: "1".into(),
+    };
+    let game = focus("steam_app_2694490");
+    ui.show_result(ComparisonResult::default(), None);
+    ui.state.borrow_mut().owner_focus = game.window.clone();
+    settle();
+    assert!(!ui.state.borrow().pinned);
+    assert!(grip.width() > 0);
+    if scaling::detect_layer_drag_coord_model()
+        == scaling::LayerDragCoordModel::CumulativeFromGrabStart
+    {
+        let drag = grip
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(|obj| obj.ok()?.downcast::<GestureDrag>().ok())
+            .next()
+            .unwrap();
+        let start = (win.margin(Edge::Left), win.margin(Edge::Top));
+        drag.emit_by_name::<()>("drag-begin", &[&0f64, &0f64]);
+        for dx in [5.0_f64, 8., 11., 0., -7.] {
+            drag.emit_by_name::<()>("drag-update", &[&dx, &0f64]);
+            assert_eq!(win.margin(Edge::Left), start.0 + dx as i32);
+        }
+        drag.emit_by_name::<()>("drag-end", &[&-7f64, &0f64]);
+        assert!(
+            rx.try_iter().any(
+                |a| matches!(a, UiAction::SetPosition { x, y } if (x,y) == (start.0-7, start.1))
+            )
+        );
+    }
+    for other in [focus("discord"), FocusSnapshot::default()] {
+        ui.handle_focus_change(other);
+        assert!(!win.is_visible());
+        ui.handle_focus_change(focus("firefox"));
+        assert!(!win.is_visible());
+        ui.handle_focus_change(game.clone());
+        settle();
+        assert!(win.is_visible());
+        assert!(ui.state.borrow().current_result.is_some());
+    }
+    ui.hide();
+    ui.handle_focus_change(focus("discord"));
+    ui.handle_focus_change(game);
+    assert!(!win.is_visible());
+    win.close();
+}

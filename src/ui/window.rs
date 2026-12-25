@@ -19,7 +19,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, ApplicationWindow, Box as GtkBox, Button, CssProvider, Image, Orientation, Picture,
+    Align, ApplicationWindow, Box as GtkBox, CssProvider, Image, Orientation, Picture,
     Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
@@ -447,6 +447,9 @@ impl OverlayUi {
             let Ok(st) = self.state.try_borrow() else {
                 return;
             };
+            if st.resize_drag.is_some() {
+                return;
+            }
             let (explicit_mon, _) = resolve_active_monitor(&st.win, &st.ui_cfg);
             (
                 st.win.clone(),
@@ -495,7 +498,7 @@ impl OverlayUi {
     }
 
     pub fn hide(&self) {
-        let (win, tips, drag_grip, resize_grip, collapsed) = {
+        let (win, tips, drag_grip, resize_grip, collapsed, interrupted) = {
             let mut st = self.state.borrow_mut();
             if let Some(id) = st.hide_timer.take() {
                 id.remove();
@@ -508,7 +511,13 @@ impl OverlayUi {
             }
             st.hovered = false;
             st.dragging = false;
-            st.resizing = false;
+            let interrupted = st.resize_drag.take().map(|_| {
+                (
+                    st.card.clone(),
+                    st.resize_preview.clone(),
+                    st.corner_icons.clone(),
+                )
+            });
             st.hidden_by_focus_loss = false;
             let collapsed = Self::collapse_all_drawers_in_state(&mut st);
             Self::clear_tab_panels(&mut st);
@@ -520,9 +529,17 @@ impl OverlayUi {
                 st.drag_grip.clone(),
                 st.resize_grip.clone(),
                 collapsed,
+                interrupted,
             )
         };
-        if collapsed {
+        if let Some((card, preview, icons)) = interrupted {
+            preview.clear();
+            card.set_visible(true);
+            for icon in icons.iter().flatten() {
+                icon.set_visible(true);
+            }
+            self.refresh_window_width_only();
+        } else if collapsed {
             self.refresh_window_width_only();
         }
         drag_grip.remove_css_class("dragging");
@@ -537,8 +554,8 @@ impl OverlayUi {
     }
 
     /// Re-evaluates monitor resolution, applies CSS/icon/layout scaling, and updates the
-    /// tooltip manager + scale badge without holding `RefCell` borrows across GTK mutations.
-    fn apply_scale_and_layout(&self, rerender: bool, defer_rerender: bool) {
+    /// tooltip manager without holding `RefCell` borrows across GTK mutations.
+    pub(super) fn apply_scale_and_layout(&self, rerender: bool, defer_rerender: bool) {
         struct ScaleSnapshot {
             css_provider: CssProvider,
             base_css: Rc<String>,
@@ -550,7 +567,6 @@ impl OverlayUi {
             explicit_mon: Option<gdk::Monitor>,
             hud_origin: Rc<Cell<(i32, i32)>>,
             tips: TooltipManager,
-            badge: Button,
             div_pic: Option<Picture>,
             corner_icons: Option<[Image; 4]>,
             corner_theme_changed: bool,
@@ -608,7 +624,6 @@ impl OverlayUi {
                 explicit_mon,
                 hud_origin: Rc::clone(&st.hud_origin),
                 tips: st.tips.clone(),
-                badge: st.scale_badge.clone(),
                 div_pic: st.divider_pic.clone(),
                 corner_icons: st.corner_icons.clone(),
                 corner_theme_changed,
@@ -629,7 +644,7 @@ impl OverlayUi {
                 maps_open: st.maps_state.borrow().open,
                 layout_scale_changed,
                 css_changed,
-                resizing: st.resizing,
+                resizing: st.resize_drag.is_some(),
                 craft_expanded: st.is_any_drawer_expanded(),
             }
         };
@@ -637,13 +652,6 @@ impl OverlayUi {
         if snap.css_changed {
             snap.css_provider
                 .load_from_data(&scale_cached_base_css(&snap.base_css, eff_scale));
-        }
-        snap.badge
-            .set_label(&format!("{}%", (eff_scale * 100.0).round() as i32));
-        if (snap.cfg.scale - 1.0).abs() > 0.015 {
-            snap.badge.add_css_class("scale-custom");
-        } else {
-            snap.badge.remove_css_class("scale-custom");
         }
         if let Some(pic) = snap.div_pic {
             pic.set_size_request(scale_px(260, eff_scale, 180), scale_px(9, eff_scale, 6));
@@ -703,7 +711,12 @@ impl OverlayUi {
         }
     }
 
-    pub(super) fn apply_user_scale_live(&self, new_scale: f64, rerender: bool) {
+    pub(super) fn apply_user_scale_and_pos_live(
+        &self,
+        new_scale: f64,
+        new_pos: Option<(i32, i32)>,
+        rerender: bool,
+    ) {
         {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return;
@@ -713,6 +726,11 @@ impl OverlayUi {
             st.ui_cfg.scale = (clamped * 100.0).round() / 100.0;
             if rerender && let Some(id) = st.scale_rerender_timer.take() {
                 id.remove();
+            }
+            if let Some((x, y)) = new_pos {
+                st.ui_cfg.pos_x = Some(x);
+                st.ui_cfg.pos_y = Some(y);
+                st.hud_origin.set((x, y));
             }
         }
         self.apply_scale_and_layout(rerender, !rerender);
@@ -795,6 +813,9 @@ impl OverlayUi {
             let Ok(st) = self.state.try_borrow() else {
                 return;
             };
+            if st.resize_drag.is_some() {
+                return;
+            }
             let (_, mon) = resolve_active_monitor(&st.win, &st.ui_cfg);
             let eff = effective_scale(&st.ui_cfg, mon);
             mon != st.mon_metrics || (eff - st.eff_scale).abs() >= 0.01
@@ -802,6 +823,20 @@ impl OverlayUi {
         if changed {
             self.apply_scale_and_layout(true, false);
         }
+    }
+
+    // Focus loss suspends the current comparison even when unpinned. An explicit
+    // close clears this flag, and a standalone drawer has no item to restore.
+    fn suspend_for_focus_loss(st: &mut UiState) -> (ApplicationWindow, TooltipManager) {
+        if let Some(id) = st.hide_timer.take() {
+            id.remove();
+        }
+        st.hovered = false;
+        st.hidden_by_focus_loss = st.current_result.is_some();
+        Self::collapse_all_drawers_in_state(st);
+        Self::clear_tab_panels(st);
+        Self::evict_craft_heavy_payloads(st, true);
+        (st.win.clone(), st.tips.clone())
     }
 
     /// Reacts to compositor window/workspace focus changes so the overlay disappears immediately
@@ -825,7 +860,7 @@ impl OverlayUi {
             if let Some(id) = st.focus_hide_timer.take() {
                 id.remove();
             }
-            if !st.ui_cfg.hide_on_focus_loss || st.dragging || st.resizing {
+            if !st.ui_cfg.hide_on_focus_loss || st.dragging || st.resize_drag.is_some() {
                 Action::None
             } else if st.win.is_visible() {
                 if st.owner_focus.is_none() {
@@ -847,45 +882,25 @@ impl OverlayUi {
                             // Defer 55 ms and re-verify `win.is_active()` + live snapshot before hiding.
                             Action::DeferSameWorkspaceNone
                         } else {
-                            if let Some(id) = st.hide_timer.take() {
-                                id.remove();
-                            }
-                            st.hovered = false;
-                            st.hidden_by_focus_loss = st.pinned && st.current_result.is_some();
-                            let _ = Self::collapse_all_drawers_in_state(&mut st);
-                            Self::clear_tab_panels(&mut st);
-                            Self::evict_craft_heavy_payloads(&mut st, true);
-                            Action::Hide {
-                                win: st.win.clone(),
-                                tips: st.tips.clone(),
-                            }
+                            let (win, tips) = Self::suspend_for_focus_loss(&mut st);
+                            Action::Hide { win, tips }
                         }
                     } else if !FocusContext::matches_owner(owner, snap.window.as_ref()) {
-                        if let Some(id) = st.hide_timer.take() {
-                            id.remove();
-                        }
-                        st.hovered = false;
-                        // Restore automatically when returning to PoE 2 ONLY if the user pinned
-                        // an active item HUD (never restore an empty window after Maps collapses).
-                        st.hidden_by_focus_loss = st.pinned && st.current_result.is_some();
-                        let _ = Self::collapse_all_drawers_in_state(&mut st);
-                        Self::clear_tab_panels(&mut st);
-                        Self::evict_craft_heavy_payloads(&mut st, true);
-                        Action::Hide {
-                            win: st.win.clone(),
-                            tips: st.tips.clone(),
-                        }
+                        let (win, tips) = Self::suspend_for_focus_loss(&mut st);
+                        Action::Hide { win, tips }
                     } else {
                         Action::None
                     }
                 } else {
                     Action::None
                 }
-            } else if st.hidden_by_focus_loss && st.pinned {
+            } else if st.hidden_by_focus_loss && st.current_result.is_some() {
                 let back_on_owner = st
                     .owner_focus
                     .as_ref()
-                    .is_some_and(|owner| FocusContext::matches_owner(owner, snap.window.as_ref()));
+                    .is_some_and(|owner| snap.window.as_ref().is_some_and(|cur| {
+                        !cur.is_self_overlay() && FocusContext::matches_owner(owner, Some(cur))
+                    }));
                 if back_on_owner {
                     st.hidden_by_focus_loss = false;
                     Action::Restore {
@@ -912,7 +927,7 @@ impl OverlayUi {
                             st.focus_hide_timer = None;
                             if !st.ui_cfg.hide_on_focus_loss
                                 || st.dragging
-                                || st.resizing
+                                || st.resize_drag.is_some()
                                 || !st.win.is_visible()
                                 || st.win.is_active()
                             {
@@ -924,16 +939,7 @@ impl OverlayUi {
                                         !FocusContext::matches_owner(owner, live.window.as_ref())
                                     });
                                 if still_off_owner {
-                                    if let Some(hid) = st.hide_timer.take() {
-                                        hid.remove();
-                                    }
-                                    st.hovered = false;
-                                    st.hidden_by_focus_loss =
-                                        st.pinned && st.current_result.is_some();
-                                    let _ = Self::collapse_all_drawers_in_state(&mut st);
-                                    Self::clear_tab_panels(&mut st);
-                                    Self::evict_craft_heavy_payloads(&mut st, true);
-                                    Some((st.win.clone(), st.tips.clone()))
+                                    Some(Self::suspend_for_focus_loss(&mut st))
                                 } else {
                                     None
                                 }
@@ -1000,6 +1006,7 @@ impl OverlayUi {
                 } else {
                     win.set_visible(true);
                 }
+                self.reset_hide_timer();
             }
         }
     }
@@ -1014,7 +1021,7 @@ impl OverlayUi {
                 id.remove();
             }
             st.auto_hide_ms = cfg.auto_hide_ms.max(4000);
-            if st.dragging || st.resizing {
+            if st.dragging || st.resize_drag.is_some() {
                 // Never overwrite live window geometry mid-drag/resize.
                 st.ui_cfg.hide_on_focus_loss = cfg.hide_on_focus_loss;
                 st.ui_cfg.auto_hide_ms = cfg.auto_hide_ms;
@@ -1145,7 +1152,7 @@ impl OverlayUi {
         if st.hovered
             || st.pinned
             || st.dragging
-            || st.resizing
+            || st.resize_drag.is_some()
             || st.tips.is_any_hovered()
             || !st.win.is_visible()
         {
@@ -1164,7 +1171,7 @@ impl OverlayUi {
                     if !st2.hovered
                         && !st2.pinned
                         && !st2.dragging
-                        && !st2.resizing
+                        && st2.resize_drag.is_none()
                         && !st2.tips.is_any_hovered()
                     {
                         st2.hovered = false;
