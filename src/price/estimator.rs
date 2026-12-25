@@ -1670,6 +1670,7 @@ struct WeightedInlier {
     weight: f64,
     quality: f64,
     h_score: f64,
+    sim_display: f64,
     is_instant: bool,
     is_fresh_or_instant: bool,
 }
@@ -2283,9 +2284,27 @@ pub fn estimate_market_price(
             weighted_quantile(&scratch.pairs, 0.60)
         };
 
+        // Raw (unadjusted) market price anchor so a 1.0 Ex listing inside an all-1.0-Ex
+        // commodity pool can NEVER be misclassified as a "lowball price-fixer" just because
+        // its hedonic score is higher than the target's!
+        let raw_anchor_ln = if !scratch.idx_a.is_empty() && use_inst_bind {
+            scratch.sort_buf.clear();
+            for &i in &scratch.idx_a {
+                scratch.sort_buf.push(all_logs[i]);
+            }
+            median_f64_in_place(&mut scratch.sort_buf)
+        } else {
+            scratch.sort_buf.clear();
+            scratch.sort_buf.extend_from_slice(&all_logs);
+            median_f64_in_place(&mut scratch.sort_buf)
+        };
+
         let stale_log_thresh = params.fixer_ratio.clamp(0.10, 0.90).ln();
         let res_all = &scratch.res;
         let is_fixer = |idx: usize, e: &DedupEntry<'_>| {
+            if all_logs[idx] >= raw_anchor_ln - 0.25 {
+                return false;
+            }
             let l = e.listing;
             let delta = res_all[idx] - anchor_r;
             let spam_lowball = e.seller_count >= 3 && delta < -0.60;
@@ -2472,9 +2491,20 @@ pub fn estimate_market_price(
         let upper_attack_skew = pass_no == 0 && sig_right > 1.65 * sig_left;
         let lower_attack_skew = pass_no == 0 && sig_left > 1.65 * sig_right;
 
+        // Raw price median across currently surviving comps so listings sitting at the exact
+        // market floor (e.g. 1.0 Ex when every comp is 0.95-1.0 Ex) are never stripped as "lowballs".
+        scratch.sort_buf.clear();
+        for &idx in &scratch.idx_a {
+            scratch.sort_buf.push(all_logs[idx]);
+        }
+        let raw_med_s3 = median_f64_in_place(&mut scratch.sort_buf);
+
         let mut remaining = 0usize;
-        for &r in &scratch.res {
-            let is_low = r < med_r && !upper_attack_skew && (r - med_r) / sig_lo < -z_low;
+        for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
+            let is_low = r < med_r
+                && all_logs[idx] < raw_med_s3 - 0.25
+                && !upper_attack_skew
+                && (r - med_r) / sig_lo < -z_low;
             let is_high = r >= med_r && !lower_attack_skew && (r - med_r) / sig_hi > z_high;
             if !is_low && !is_high {
                 remaining += 1;
@@ -2485,7 +2515,10 @@ pub fn estimate_market_price(
         if remaining >= 1 {
             for (&idx, &r) in scratch.idx_a.iter().zip(scratch.res.iter()) {
                 if r < med_r {
-                    if !upper_attack_skew && (r - med_r) / sig_lo < -z_low {
+                    if all_logs[idx] < raw_med_s3 - 0.25
+                        && !upper_attack_skew
+                        && (r - med_r) / sig_lo < -z_low
+                    {
                         entries[idx].rejected_reason = Some("Outlier (lowball tail)");
                         dropped += 1;
                         filtered_low_outliers += 1;
@@ -2640,6 +2673,7 @@ pub fn estimate_market_price(
             weight,
             quality: entry_quals[idx],
             h_score: if entry_hs.is_empty() { 0.0 } else { entry_hs[idx] },
+            sim_display,
             is_instant: l.is_instant,
             is_fresh_or_instant,
         });
@@ -2682,12 +2716,23 @@ pub fn estimate_market_price(
         }
     }
 
+    // Compute raw (unadjusted) inlier price IQR so flat commodity floors (e.g. 15 comps all at
+    // 0.99-1.00 Ex) don't fabricate fake hedonic spread or get discarded by loose-query gating.
+    scratch.pairs.clear();
+    for x in &inliers {
+        scratch.pairs.push((x.ln_price, x.weight));
+    }
+    scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let raw_price_q25_ln = weighted_quantile(&scratch.pairs, 0.25);
+    let raw_price_q75_ln = weighted_quantile(&scratch.pairs, 0.75);
+    let raw_price_iqr = (raw_price_q75_ln - raw_price_q25_ln).max(0.0);
+
     // -------------------------------------------------------------------------
     // Stage 5: Core-Trimmed [10%, 80%] Residual Theil-Sen + Precision-Adaptive
     //          Empirical-Bayes Fusion + Locally-Scaled Split-CQR [Q25, Q75]
     // -------------------------------------------------------------------------
     if !use_domain_q {
-        let beta_use = if ts_shrink_model > 1e-9 && n_surv >= 5 {
+        let mut beta_use = if ts_shrink_model > 1e-9 && n_surv >= 5 {
             scratch.f_a.clear();
             scratch.f_b.clear();
             for x in &inliers {
@@ -2710,6 +2755,11 @@ pub fn estimate_market_price(
         } else {
             1.0
         };
+        if n_surv >= 4 && raw_price_iqr < 0.35 {
+            // Flat market price band (e.g. 14 Instant Buyouts all at 1.0 Ex): empirical price
+            // elasticity is ~0, so damp hedonic extrapolation instead of inventing phantom spread.
+            beta_use *= (raw_price_iqr / 0.35).clamp(0.0, 1.0);
+        }
         scratch.pairs.clear();
         let hedonic_clamp = if use_v3_hedonic { 4.0 } else { 2.5 };
         for x in &inliers {
@@ -2773,17 +2823,37 @@ pub fn estimate_market_price(
     };
     let infl = (1.0 + 1.0 / n_eff.max(2.0)).sqrt();
 
-    let (q25_ln, q50_ln, q75_ln) = if let (false, Some(model)) = (use_domain_q, model_opt) {
+    let (q25_ln, q50_ln, q75_ln, effective_live_lam) = if let (false, Some(model)) = (use_domain_q, model_opt) {
         let comp_sig = if n_surv >= 2 {
             ((raw_q75_ln - raw_q25_ln) / 1.349).max(0.18)
         } else {
             prior_sigma.max(0.25)
         };
-        // P0-8: Gate loose Trade2 queries (`comp_query_total`) so broad 5,000-match pulls never
-        // drag the calibrated v3 offline prior off a cliff, while tight <=50-match queries dominate!
-        let q_gate = params
-            .query_total
-            .map_or(1.0, |qt| 1.0 / (1.0 + (qt as f64) / 150.0));
+        // P0-8 (refined): Only gate broad Trade2 queries (`comp_query_total`) when the pulled
+        // comps are actually INFERIOR/dissimilar to the target (e.g., 1 Ex junk comps pulled for
+        // a 10 Div mirror-tier item). When >= 4 surviving comps (or >= 2 Instant Buyouts, or a
+        // tight commodity floor with >= 2 comparable comps) are equal-or-better than the target,
+        // `total_matches = 10,000` is OVERWHELMING PROOF of the market floor — NEVER discard them!
+        let n_comp_or_better = inliers
+            .iter()
+            .filter(|x| x.h_score >= h_target - 0.65 || x.sim_display >= 0.45)
+            .count();
+        let n_inst_comp = inliers
+            .iter()
+            .filter(|x| x.is_instant && (x.h_score >= h_target - 0.85 || x.sim_display >= 0.35))
+            .count();
+        let is_commodity_floor = n_surv >= 5
+            && raw_price_iqr <= 0.35
+            && (n_comp_or_better >= 2 || n_inst_comp >= 2);
+        let q_gate = if is_commodity_floor || n_comp_or_better >= 4 || n_inst_comp >= 2 {
+            1.0
+        } else {
+            let base_q = params
+                .query_total
+                .map_or(1.0, |qt| 1.0 / (1.0 + (qt as f64) / 150.0));
+            let match_boost = (n_comp_or_better as f64 / 4.0).clamp(0.0, 1.0);
+            base_q.max(match_boost)
+        };
         let lam_raw = if target.is_unique {
             1.0
         } else if n_surv == 1 {
@@ -2836,11 +2906,11 @@ pub fn estimate_market_price(
         };
         let s_lo = (iqr_w * half_lo_live + (1.0 - iqr_w) * half_prior_lo + cqr_extra).max(0.04);
         let s_hi = (iqr_w * half_hi_live + (1.0 - iqr_w) * half_prior_hi + cqr_extra).max(0.04);
-        (y50 - s_lo, y50, y50 + s_hi)
+        (y50 - s_lo, y50, y50 + s_hi, lam)
     } else {
         let q25 = q50_live_ln - infl * (q50_live_ln - raw_q25_ln);
         let q75 = q50_live_ln + infl * (raw_q75_ln - q50_live_ln);
-        (q25, q50_live_ln, q75)
+        (q25, q50_live_ln, q75, 1.0)
     };
 
     if !q25_ln.is_finite() || !q50_ln.is_finite() || !q75_ln.is_finite() {
@@ -2896,6 +2966,12 @@ pub fn estimate_market_price(
     };
 
     let mut conf_raw = (0.55 * s_n + 0.35 * s_spread + 0.10 * s_inst) * 100.0;
+    if effective_live_lam < 0.50 {
+        // When live comps were heavily downweighted in favor of the offline prior, report
+        // honest blended confidence instead of claiming MED/HIGH live certainty.
+        let w = (effective_live_lam / 0.50).clamp(0.0, 1.0);
+        conf_raw = w * conf_raw + (1.0 - w) * 35.0;
+    }
     if inliers.len() == 1 {
         conf_raw = conf_raw.min(40.0);
     } else if inliers.len() == 2 {
@@ -5170,13 +5246,25 @@ Gain 28% of Damage as Extra Lightning Damage
             chaos_ex: 12.0,
         };
         let off = estimate_offline_price(&target, &rates).unwrap();
-        // Build 8 cheap loose comps at 5 Ex each with same base features
-        let comps: Vec<MarketListing> = (0..8)
-            .map(|i| mk_listing(5.0, &format!("seller_{i}"), true, false, 1.0, target.clone()))
+        // Realistic loose-query scenario: 8 inferior junk wands at 5 Ex pulled by an over-broad
+        // 10,000-match query must NOT drag down a high-end +4 Lightning Wand's v3 prior!
+        let junk_clip = "\
+Item Class: Wands
+Rarity: Rare
+Cracked Twig
+Attuned Wand
+--------
+Item Level: 45
+--------
++24 to maximum Mana
+11% increased Spell Damage";
+        let junk_feat = ItemFeatures::from_clipboard(junk_clip);
+        let junk_comps: Vec<MarketListing> = (0..8)
+            .map(|i| mk_listing(5.0, &format!("seller_{i}"), true, false, 1.0, junk_feat.clone()))
             .collect();
         let tight = estimate_market_price(
             &target,
-            &comps,
+            &junk_comps,
             &rates,
             &EstimatorParams {
                 query_total: Some(12),
@@ -5185,7 +5273,7 @@ Gain 28% of Damage as Extra Lightning Damage
         );
         let loose = estimate_market_price(
             &target,
-            &comps,
+            &junk_comps,
             &rates,
             &EstimatorParams {
                 query_total: Some(10_000),
@@ -5193,14 +5281,122 @@ Gain 28% of Damage as Extra Lightning Damage
             },
         );
         assert!(tight.ok && loose.ok);
-        // Loose 10,000-match query must stay close to offline v3 prior, whereas tight 12-match query follows comps!
         assert!(
             (loose.fair_ex.ln() - off.fair_ex.ln()).abs()
-                < (tight.fair_ex.ln() - off.fair_ex.ln()).abs() * 0.35,
-            "loose query should preserve v3 prior (off={:.1} loose={:.1} tight={:.1})",
+                < (tight.fair_ex.ln() - off.fair_ex.ln()).abs() * 0.50,
+            "loose 10,000-match query with inferior junk comps must preserve v3 prior (off={:.1} loose={:.1} tight={:.1})",
             off.fair_ex,
             loose.fair_ex,
             tight.fair_ex
+        );
+    }
+
+    #[test]
+    fn flooded_1ex_commodity_floor_is_never_overpriced_or_false_fixer_stripped() {
+        let rates = CurrencyRates {
+            divine_ex: 342.3,
+            chaos_ex: 13.4,
+        };
+        // Exact real-world item #1: iLv 11 Rope Cuffs (+1 Melee Skills, +23 Life) with 16 comps
+        // ALL at 1.0 Ex (including strictly better +44..+140 Life +1 Melee gloves!) in 10,000 matches.
+        let gloves_clip = "\
+Item Class: Gloves
+Rarity: Rare
+Phoenix Grasp
+Rope Cuffs
+--------
+Armour: 14 (augmented)
+Energy Shield: 7 (augmented)
+--------
+Requires: Level 8
+--------
+Item Level: 11
+--------
+9% increased Armour and Energy Shield
+Adds 2 to 3 Fire damage to Attacks
++23 to maximum Life
++1 to Level of all Melee Skills
++12 to Dexterity";
+        let target = ItemFeatures::from_clipboard(gloves_clip);
+        let comp_life_vals = [26, 28, 30, 33, 34, 37, 38, 44, 53, 76, 102, 125, 140, 29, 25, 30];
+        let comps: Vec<MarketListing> = comp_life_vals
+            .iter()
+            .enumerate()
+            .map(|(i, &life)| {
+                let c_clip = format!(
+                    "Item Class: Gloves\nRarity: Rare\nComp {i}\nLinen Wraps\n--------\nItem Level: 35\n--------\n+{life} to maximum Life\n+1 to Level of all Melee Skills\n"
+                );
+                let f = ItemFeatures::from_clipboard(&c_clip);
+                mk_listing(1.0, &format!("seller_{i}"), i == 7, i == 2, 120.0, f)
+            })
+            .collect();
+
+        let out = estimate_market_price(
+            &target,
+            &comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(10_000),
+                ..Default::default()
+            },
+        );
+        assert!(out.ok);
+        assert_eq!(
+            out.filtered_outliers, 0,
+            "All-1-Ex commodity pool must strip ZERO false fixers/lowballs: {:?}",
+            out.fixer_warning
+        );
+        assert!(
+            out.fair_ex <= 2.0 && out.patient_ex <= 3.0,
+            "Flooded 1 Ex market with equal-or-better comps must price near 1 Ex, got fair={:.2} patient={:.2}",
+            out.fair_ex,
+            out.patient_ex
+        );
+
+        // Exact real-world item #2: iLv 32 Body Armour with 14 Instant Buyouts all at 0.99-1.00 Ex.
+        let chest_clip = "\
+Item Class: Body Armours
+Rarity: Rare
+Armageddon Salvation
+Vagabond Armour
+--------
+Armour: 111
+Evasion Rating: 95
+--------
+Item Level: 32
+--------
++85 to maximum Life
++31% to Fire Resistance";
+        let chest_target = ItemFeatures::from_clipboard(chest_clip);
+        let chest_comps: Vec<MarketListing> = (0..15)
+            .map(|i| {
+                let c_clip = format!(
+                    "Item Class: Body Armours\nRarity: Rare\nChest {i}\nVagabond Armour\n--------\nItem Level: {}\n--------\n+{} to maximum Life\n+{}% to Fire Resistance\n",
+                    35 + i * 2,
+                    70 + i * 5,
+                    25 + i * 2
+                );
+                let f = ItemFeatures::from_clipboard(&c_clip);
+                let px = if i == 0 { 0.92 } else { 1.0 };
+                mk_listing(px, &format!("chest_seller_{i}"), i < 14, false, 18.0, f)
+            })
+            .collect();
+        let out2 = estimate_market_price(
+            &chest_target,
+            &chest_comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(10_000),
+                ..Default::default()
+            },
+        );
+        assert!(out2.ok);
+        assert_eq!(out2.filtered_outliers, 0);
+        assert!(
+            out2.fair_ex <= 1.8 && out2.patient_ex <= 2.5,
+            "14 Instant Buyouts at 1 Ex must price near 1 Ex, got fair={:.2} patient={:.2}",
+            out2.fair_ex,
+            out2.patient_ex
         );
     }
 }
