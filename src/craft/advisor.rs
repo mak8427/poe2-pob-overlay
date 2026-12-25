@@ -4189,7 +4189,7 @@ fn build_recommendation_str(
 }
 
 #[inline]
-fn price_canon_material_ex(canon: &str, economy: Option<&EconomySnapshot>) -> (f64, bool) {
+pub(crate) fn price_canon_material_ex(canon: &str, economy: Option<&EconomySnapshot>) -> (f64, bool) {
     if let Some(eco) = economy {
         if let Some(entry) = eco.exchange_items.get(canon)
             && entry.price_ex.is_finite()
@@ -4294,7 +4294,7 @@ fn offline_default_price_ex(canon: &str) -> f64 {
     }
 }
 
-fn format_cost_label(cost_ex: f64, div_rate: f64, owned_all: bool, is_live: bool) -> String {
+pub(crate) fn format_cost_label(cost_ex: f64, div_rate: f64, owned_all: bool, is_live: bool) -> String {
     if cost_ex <= 0.005 {
         return if owned_all {
             "0 Ex (Owned)".to_string()
@@ -4818,7 +4818,7 @@ fn mod_to_sensitivity_keys(group_low: &str, stat_low: &str) -> ([&'static str; 6
     (keys, len)
 }
 
-fn universal_mod_score(group_low: &str, stat_low: &str, item_type: &str, base_bucket: &str) -> f64 {
+pub(crate) fn universal_mod_score(group_low: &str, stat_low: &str, item_type: &str, base_bucket: &str) -> f64 {
     if group_low.contains("movementvelocity") || stat_low.contains("movement speed") {
         return if item_type.eq_ignore_ascii_case("Boots") {
             0.95

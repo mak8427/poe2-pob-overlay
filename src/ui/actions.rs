@@ -12,7 +12,9 @@ use crate::types::{
     BuildDoctorReport, ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimate,
     PriceQueryOptions,
 };
-use crate::ui::craft_tab::{self, CraftPoolFilter, CraftSubTab, compute_expanded_scroll_max_height};
+use crate::ui::craft_tab::{
+    self, CraftMoveGoal, CraftPoolFilter, CraftSubTab, compute_expanded_scroll_max_height,
+};
 use crate::ui::format::{DEEP_TAB_MAX_H, item_display_name, sell_decision_of};
 use crate::ui::maps_drawer::build_maps_drawer;
 use crate::ui::scaling::scaled_scroll_max_height;
@@ -959,6 +961,22 @@ impl OverlayUi {
         if has_current {
             self.render_body_only();
             self.reset_hide_timer();
+        }
+    }
+
+    pub(crate) fn set_craft_move_goal(&self, goal: CraftMoveGoal) {
+        let changed = {
+            let st = self.state.borrow();
+            let mut cs = st.craft_state.borrow_mut();
+            if cs.move_goal != goal {
+                cs.move_goal = goal;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.rerender_craft_panel();
         }
     }
 

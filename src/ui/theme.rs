@@ -2519,12 +2519,62 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     font-feature-settings: "tnum";
     color: #8ccf7e;
 }}
+.craft-move-hit.profit-pos {{
+    color: #8ccf7e;
+}}
+.craft-move-hit.profit-warn {{
+    color: #f0b43c;
+}}
+.craft-move-hit.profit-neg {{
+    color: #e27878;
+}}
 .craft-move-cost {{
     min-width: 46px;
     font-size: 10px;
     font-weight: 600;
     font-feature-settings: "tnum";
     color: {soft};
+}}
+.craft-goal-pill {{
+    background: none;
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid {hair_soft};
+    border-radius: 2px;
+    padding: 0px 6px;
+    min-height: 17px;
+    min-width: 0;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    color: {muted};
+}}
+.craft-goal-pill:hover {{
+    color: {text};
+    border-color: {accent_dim};
+}}
+.craft-goal-pill.active {{
+    color: {accent};
+    border-color: {accent_dim};
+    background-color: {accent_bg};
+}}
+.craft-worth-bar {{
+    border-left: 2px solid {hair_soft};
+    padding: 2px 5px 2px 7px;
+    margin: 2px 0 3px 0;
+    background-color: rgba(255, 255, 255, 0.02);
+}}
+.craft-worth-bar.worth-good {{
+    border-left-color: #8ccf7e;
+    background-color: rgba(140, 207, 126, 0.07);
+}}
+.craft-worth-bar.worth-warn {{
+    border-left-color: #f0b43c;
+    background-color: rgba(240, 180, 60, 0.08);
+}}
+.craft-worth-bar.worth-neg {{
+    border-left-color: #e27878;
+    background-color: rgba(226, 120, 120, 0.08);
 }}
 
 /* ── Wave 3: Unified Expanded Drawer Chrome (.drawer-*) & Endgame Mapping Suite (.maps-*) ── */

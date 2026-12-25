@@ -1661,6 +1661,24 @@ const GLOSSARY: &[GlossaryEntry] = &[
         note: Some("Always click Buy Similar before committing Divines to a common base — finished rares often trade below raw craft cost."),
         wiki: None,
     },
+    GlossaryEntry {
+        key: "craft_goal_build",
+        label: "Craft Goal: For My Build",
+        category: "mechanic",
+        summary: "Ranks legal crafting orbs by how much they upgrade THIS item for your own Path of Building 2 character per Exalt spent.",
+        in_practice: "Every rollable stat is scored from your live PoB 2 sensitivities (Combo DPS, EHP, and Max Hit) plus your attached guide's wanted stats. Destructive moves (like Perfect Essences or Whittling Chaos) subtract the value of the stat they might delete. This mode does NOT check whether the finished item sells for a profit — switch to [[craft_goal_profit|For Profit]] when crafting to flip.",
+        note: Some("Watch the Worth-It banner under the header: on low-iLv or big downgrade bases, buying a cheap Rare usually beats spending orbs."),
+        wiki: None,
+    },
+    GlossaryEntry {
+        key: "craft_goal_profit",
+        label: "Craft Goal: For Profit",
+        category: "pricing",
+        summary: "Ranks legal crafting orbs by expected resale profit: Expected Post-Craft Price minus Current Price minus Currency Cost.",
+        in_practice: "Uses the offline v3 pricing model and live Alva currency prices to simulate what the item is worth across the WHOLE trade market — including stats your own build does not use (like Spell Damage or Energy Shield on a Warrior). An orb is only marked +EV when expected profit beats both currency cost and pricing uncertainty; if every legal move loses Exalts, the banner tells you not to craft to sell.",
+        note: Some("Offline v3 prices carry ~25% uncertainty — treat Thin Margin moves cautiously and confirm live Trade2 comps before spending Divines."),
+        wiki: None,
+    },
 ];
 
 /// Resolves a glossary key (including common aliases) to its canonical static key.
@@ -4504,6 +4522,139 @@ pub(crate) fn explain_whittling_target(
     tip.section("How It Works", watch_out)
 }
 
+pub(crate) fn explain_whittling_requires_rare(rarity_label: &str) -> RichTooltip {
+    let rar = if rarity_label.trim().is_empty() {
+        "non-Rare"
+    } else {
+        rarity_label.trim()
+    };
+    RichTooltip::new(
+        "Omen of Whittling — Requires Rare Item",
+        "mechanic",
+        format!(
+            "[[whittling|Omen of Whittling]] only modifies a **Chaos Orb**, and Chaos Orbs can only be used on **Rare** (yellow) items. This item is currently **{rar}**."
+        ),
+    )
+    .badge("Needs Rare")
+    .section(
+        "How To Use Whittling Later",
+        "Upgrade the item to Rare first (using a Regal Orb, Essence, or Alchemy). Once Rare, an active Omen of Whittling makes your next Chaos Orb replace whichever unlocked stat has the **lowest hidden mod level (i##)** instead of a random stat.",
+    )
+    .wiki("https://www.poe2wiki.net/wiki/Omen_of_Whittling")
+    .keywords(&["whittling", "mod_tier", "fracturing_orb"])
+}
+
+pub(crate) fn explain_craft_move_goal(is_profit: bool) -> RichTooltip {
+    if is_profit {
+        RichTooltip::new(
+            "For Profit (Resale Value − Orb Cost)",
+            "pricing",
+            "Ranks legal next moves by expected **market profit** (`Expected Post-Craft Price − Current Price − Orb Cost`) using the offline v3 pricing model and live Alva currency rates.",
+        )
+        .badge("Market EV")
+        .section(
+            "How It Differs From My Build",
+            "Values stats that OTHER builds pay for (e.g., Spell Damage, Energy Shield, Crit, Resistances) even if they are useless on your current character. Clearly flags negative-EV traps when every legal orb loses Exalts on average.",
+        )
+        .note("Offline pricing has ~25% uncertainty — small positive margins are marked Thin rather than guaranteed profit.")
+        .keywords(&["craft_goal_profit", "craft_goal_build", "craft_wallet"])
+    } else {
+        RichTooltip::new(
+            "For My Build (Character Upgrade / Exalt)",
+            "mechanic",
+            "Ranks legal next moves by how much they improve THIS item for **your current Path of Building 2 build** per Exalt spent.",
+        )
+        .badge("Build Upgrade")
+        .section(
+            "How It Scores Orbs",
+            "Weights every rollable mod using your live PoB 2 DPS/EHP/Max-Hit sensitivities (75%), slot baseline (25%), and attached guide targets (+40%), then divides expected gain by orb cost. Does NOT check market resale profit.",
+        )
+        .note("Check the Worth-It banner above the list: on low-iLv downgrades, buying a cheap Rare or waiting for a higher-iLv base beats spending orbs.")
+        .keywords(&["craft_goal_build", "craft_goal_profit", "craft_weights_provenance"])
+    }
+}
+
+pub(crate) fn explain_craft_worth_banner(
+    title: &str,
+    detail: &str,
+    badge: &str,
+    is_profit_mode: bool,
+) -> RichTooltip {
+    let cat = if is_profit_mode { "pricing" } else { "mechanic" };
+    let mut tip = RichTooltip::new(title, cat, detail).badge(badge);
+    if is_profit_mode {
+        tip = tip
+            .section(
+                "When Is Crafting Profitable?",
+                "A move is marked **+EV** only when expected resale value gain exceeds the orb cost PLUS a noise buffer (`max(15% of current item value, 0.40 Ex, 25% of orb cost)`). Otherwise it is shown as **Thin Margin** or **Negative EV**.",
+            )
+            .keywords(&["craft_goal_profit", "craft_goal_build", "craft_wallet"]);
+    } else {
+        tip = tip
+            .section(
+                "When Is Crafting Worth It For Your Build?",
+                "High-iLv bases (iLv 75+ or hitting key tier breakpoints), near-upgrades, and items with T1–T2 keeper mods are worth rolling. Low-iLv leveling bases that are already big downgrades rarely beat buying a cheap Rare or waiting for a better base.",
+            )
+            .keywords(&["craft_goal_build", "craft_goal_profit", "ilvl_breakpoints"]);
+    }
+    tip
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn explain_profit_craft_move(
+    action: &str,
+    current_ex: f64,
+    current_q25_ex: f64,
+    current_q75_ex: f64,
+    post_ex: f64,
+    cost_ex: f64,
+    net_ex: f64,
+    profit_prob: f64,
+    upside_ex: f64,
+    verdict_badge: &str,
+    owned: bool,
+    summary_line: &str,
+    risk_note: &str,
+) -> RichTooltip {
+    let gain_ex = post_ex - current_ex;
+    let sign = if net_ex >= 0.0 { "+" } else { "-" };
+    let gain_sign = if gain_ex >= 0.0 { "+" } else { "-" };
+    let prob_pct = (profit_prob.clamp(0.0, 1.0) * 100.0).round() as u32;
+
+    let headline = format!(
+        "Expected net profit: **{sign}{}** (`{}%` chance this single click beats its currency cost).",
+        fmt_ex_plain(net_ex.abs()),
+        prob_pct,
+    );
+
+    let math_block = format!(
+        "Current item value: **~{}** (band {}–{})\nExpected after craft: **~{}** ({gain_sign}{} value change)\nCurrency cost: **−{}**{}\nHigh-roll upside (p90): **~{}**",
+        fmt_ex_plain(current_ex),
+        fmt_ex_plain(current_q25_ex),
+        fmt_ex_plain(current_q75_ex),
+        fmt_ex_plain(post_ex),
+        fmt_ex_plain(gain_ex.abs()),
+        fmt_ex_plain(cost_ex),
+        if owned { " (owned in stash)" } else { " (live Alva rate)" },
+        fmt_ex_plain(upside_ex),
+    );
+
+    let mut tip = RichTooltip::new(action, "pricing", headline)
+        .badge(verdict_badge)
+        .section("Expected Profit Math (v3 Offline Model)", math_block)
+        .keywords(&["craft_goal_profit", "craft_goal_build", "craft_wallet"]);
+
+    if !summary_line.trim().is_empty() {
+        tip = tip.section("What Drives This Move", summary_line.trim());
+    }
+    if !risk_note.trim().is_empty() {
+        tip = tip.section("Safety & Risk", risk_note.trim());
+    }
+    tip.note(
+        "Evaluated across market-wide PoE 2 demand (not just your own build). Always check live Trade2 listings before spending multiple Divines.",
+    )
+}
+
 pub(crate) fn explain_fracture_odds(
     eligible: bool,
     denom: usize,
@@ -5499,7 +5650,7 @@ pub(crate) fn explain_next_craft_move(
     };
 
     let summary = format!(
-        "Hit odds: **{clean_hit}** ({prov_short}). {cost_line} — check [[craft_weights_provenance]] before committing expensive orbs."
+        "Build-upgrade score ([[craft_goal_build|For My Build]]): hit odds **{clean_hit}** ({prov_short}). {cost_line} — switch to [[craft_goal_profit|For Profit]] if you want resale EV minus orb cost."
     );
 
     let mut tip = RichTooltip::new(clean_action, "mechanic", summary)

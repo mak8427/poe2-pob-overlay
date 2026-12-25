@@ -3791,7 +3791,7 @@ pub fn render_mod_stats_at_roll(stats: &[String], roll_pct: f64) -> String {
     rendered.join(" / ")
 }
 
-fn interpolate_stat_line(line: &str, pct: f64) -> String {
+pub(crate) fn interpolate_stat_line(line: &str, pct: f64) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut i = 0;

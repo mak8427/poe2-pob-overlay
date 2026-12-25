@@ -11,6 +11,7 @@ pub mod advisor;
 pub mod base_eval;
 pub mod data;
 pub mod item_state;
+pub mod profit;
 pub mod rules;
 pub mod sim;
 pub mod solver;
@@ -35,6 +36,10 @@ pub use data::{
 pub use item_state::{
     CraftItemState, ItemRarity, PreLockCheckItem, ResolvedCraftMod, SafetySeverity, SafetyWarning,
     WhittlingAssessment,
+};
+pub use profit::{
+    BuildCraftAssessment, BuildCraftWorth, ProfitCraftReport, ProfitCraftVerdict,
+    ProfitMoveRecommendation, assess_build_craft_worth,
 };
 pub use rules::{
     AbyssalBoneTier, AbyssalLordOmen, ActionLegality, AnnulOmen, ChaosOmens, CraftAction,
@@ -130,6 +135,9 @@ pub struct DeterministicCraftReport {
     /// Overall weight provenance tier across `next_moves` (never claims "Exact Weights").
     #[serde(default)]
     pub weight_provenance: WeightProvenance,
+    /// Offline `v3`-backed market resale profit evaluation (`For Profit` mode).
+    #[serde(default)]
+    pub profit_report: ProfitCraftReport,
 }
 
 /// Lazy facade owning the PoB 2 1.0 `CraftPool`, `WeightTable`, and `RulesConfig`.
@@ -245,8 +253,15 @@ impl CraftService {
         let safety_warnings = item.safety_warnings();
         let pre_lock_checklist = item.pre_lock_checklist();
 
-        let (base_hint, available_essences, prefix_pool, suffix_pool, bloodmarked_pool, advisor_out) =
-            if let Some(p) = pool_ref {
+        let (
+            base_hint,
+            available_essences,
+            prefix_pool,
+            suffix_pool,
+            bloodmarked_pool,
+            advisor_out,
+            profit_report,
+        ) = if let Some(p) = pool_ref {
                 // Single pool scan for `[Item/Jewel, Veiled]` at `ilvl = 100` shared across
                 // `base_eval`, `recommend_next_moves`, `prefix_pool`, and `suffix_pool`
                 // (replaces 4 redundant `eligible_mods_for_item` scans with 1!).
@@ -291,6 +306,16 @@ impl CraftService {
                     &self.rules_config,
                     Some(&main_at_ilvl),
                 );
+                let profit_rep = profit::recommend_profit_moves(
+                    raw_text,
+                    p,
+                    &item,
+                    wt,
+                    active_wallet,
+                    economy,
+                    &self.rules_config,
+                    &main_at_ilvl,
+                );
                 let (pre_views, suf_views) =
                     build_prefix_suffix_pool_views_from_slice(p, &item, &main_at_ilvl);
                 let blood_views =
@@ -302,6 +327,7 @@ impl CraftService {
                     suf_views,
                     blood_views,
                     adv,
+                    profit_rep,
                 )
             } else {
                 (
@@ -314,6 +340,7 @@ impl CraftService {
                         next_moves: Vec::new(),
                         weight_provenance: WeightProvenance::Deterministic,
                     },
+                    ProfitCraftReport::default(),
                 )
             };
 
@@ -335,6 +362,7 @@ impl CraftService {
             mod_removal_risks: Vec::new(),
             next_moves: advisor_out.next_moves,
             weight_provenance: advisor_out.weight_provenance,
+            profit_report,
         }
     }
 }

@@ -1391,7 +1391,7 @@ fn is_true_downside_mod(low: &str, val: Option<f64>) -> bool {
         .any(|p| low.contains(p))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct V3RawExtract {
     pub category: String,
     pub base_type: String,
@@ -2730,14 +2730,15 @@ pub(crate) fn evaluate_v3_raw(raw: &V3RawExtract) -> Option<V3Prediction> {
     Some(model.predict(&dense_static, &roll_dense, &tokens, &te_hashes))
 }
 
-/// Parses PoE 2 `Ctrl+C` / `Alt+Ctrl+C` clipboard text directly into `V3RawExtract` and evaluates `model_v3`.
-pub(crate) fn evaluate_v3_from_clipboard(
+/// Parses PoE 2 `Ctrl+C` / `Alt+Ctrl+C` clipboard text into a reusable `V3RawExtract`
+/// (shared by both offline pricing and profit-crafting simulation).
+pub(crate) fn extract_v3_from_clipboard(
     raw: &str,
     category: &str,
     rarity: &str,
     name: &str,
     base_type: &str,
-) -> Option<V3Prediction> {
+) -> Option<V3RawExtract> {
     let is_unique = rarity.eq_ignore_ascii_case("unique") || rarity.eq_ignore_ascii_case("relic");
     if is_unique || canonical_cat_id(category).0 < 0 {
         return None;
@@ -3058,6 +3059,18 @@ pub(crate) fn evaluate_v3_from_clipboard(
         }
     }
 
+    Some(ext)
+}
+
+/// Parses PoE 2 `Ctrl+C` / `Alt+Ctrl+C` clipboard text directly into `V3RawExtract` and evaluates `model_v3`.
+pub(crate) fn evaluate_v3_from_clipboard(
+    raw: &str,
+    category: &str,
+    rarity: &str,
+    name: &str,
+    base_type: &str,
+) -> Option<V3Prediction> {
+    let ext = extract_v3_from_clipboard(raw, category, rarity, name, base_type)?;
     evaluate_v3_raw(&ext)
 }
 
