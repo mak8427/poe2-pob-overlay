@@ -472,9 +472,10 @@ pub(crate) fn recommend_profit_moves(
                     .collect();
                 let bone_max_lvl = compute_group_max_levels(&bone_pool);
                 if let Some(ref st) = strata {
+                    let (pres_name, anc_name) = abyssal_bone_names_for_category(category);
                     for (tier, bone_name, floor) in [
-                        (AbyssalBoneTier::Preserved, "Preserved Jawbone", None),
-                        (AbyssalBoneTier::Ancient, "Ancient Jawbone", Some(40u8)),
+                        (AbyssalBoneTier::Preserved, pres_name, None),
+                        (AbyssalBoneTier::Ancient, anc_name, Some(40u8)),
                     ] {
                         let action = CraftAction::DesecrateApply {
                             bone: tier,
@@ -669,7 +670,7 @@ pub(crate) fn recommend_profit_moves(
             ProfitCraftVerdict::Profitable => (
                 ProfitCraftVerdict::Profitable,
                 format!(
-                    "+EV craft · Now ~{now_str} → best {} ({} avg net, {}% to profit)",
+                    "+EV · Now ~{now_str} → {} ({} avg, {}%)",
                     best.action_label,
                     format_signed_ex(best.net_profit_ex, live_div),
                     (best.profit_prob * 100.0).round() as u32
@@ -678,7 +679,7 @@ pub(crate) fn recommend_profit_moves(
             ProfitCraftVerdict::Marginal => (
                 ProfitCraftVerdict::Marginal,
                 format!(
-                    "Thin margin · Now ~{now_str} → best {} ({} avg — inside price uncertainty)",
+                    "Thin margin · Now ~{now_str} → {} ({} — in price noise)",
                     best.action_label,
                     format_signed_ex(best.net_profit_ex, live_div)
                 ),
@@ -686,7 +687,7 @@ pub(crate) fn recommend_profit_moves(
             ProfitCraftVerdict::NegativeEv => (
                 ProfitCraftVerdict::NegativeEv,
                 format!(
-                    "Don't craft to sell · Now ~{now_str} — every legal move loses Exalts (best: {})",
+                    "Don't craft to sell · Now ~{now_str} — all lose Ex (best {})",
                     format_signed_ex(best.net_profit_ex, live_div)
                 ),
             ),
@@ -1798,6 +1799,16 @@ fn weighted_quantile_price(dist: &[(f64, f64)], q: f64) -> f64 {
         }
     }
     sorted.last().map_or(0.0, |(_, px)| *px)
+}
+
+fn abyssal_bone_names_for_category(category: &str) -> (&'static str, &'static str) {
+    if category.starts_with("accessory.") {
+        ("Preserved Collarbone", "Ancient Collarbone")
+    } else if category.starts_with("armour.") {
+        ("Preserved Rib", "Ancient Rib")
+    } else {
+        ("Preserved Jawbone", "Ancient Jawbone")
+    }
 }
 
 fn short_mod_snippet(s: &str) -> String {

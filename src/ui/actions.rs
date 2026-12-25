@@ -573,8 +573,24 @@ impl OverlayUi {
                             cs.expanded = true;
                             if let Some(ref sub) = st_low {
                                 match sub.as_str() {
+                                    "compact" | "compact_build" => {
+                                        cs.expanded = false;
+                                        cs.move_goal = CraftMoveGoal::ForMyBuild;
+                                    }
+                                    "compact_profit" => {
+                                        cs.expanded = false;
+                                        cs.move_goal = CraftMoveGoal::ForProfit;
+                                    }
                                     "plan" | "plan_solve" | "audit" => {
                                         cs.sub_tab = CraftSubTab::PlanAndRisk;
+                                    }
+                                    "plan_build" => {
+                                        cs.sub_tab = CraftSubTab::PlanAndRisk;
+                                        cs.move_goal = CraftMoveGoal::ForMyBuild;
+                                    }
+                                    "plan_profit" => {
+                                        cs.sub_tab = CraftSubTab::PlanAndRisk;
+                                        cs.move_goal = CraftMoveGoal::ForProfit;
                                     }
                                     "bench" => cs.sub_tab = CraftSubTab::VirtualBench,
                                     "pool" => {
