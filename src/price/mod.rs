@@ -395,6 +395,16 @@ impl PriceService {
         }
     }
 
+    /// Returns the embedded offline pricing model's reference Divine-to-Exalt rate when no live
+    /// economy rate has been fetched/cached yet, preventing a 3–4× downward distortion from the
+    /// legacy `100.0` fallback during offline or cold-start assessments.
+    fn offline_model_ref_divine_ex() -> f64 {
+        crate::price::model_v3::model_v3()
+            .map(|m| m.ref_divine_ex as f64)
+            .filter(|&d| d.is_finite() && d > 1.0)
+            .unwrap_or(100.0)
+    }
+
     fn live_rates_resolved(&self, effective_league: &str) -> (f64, f64) {
         if let Some(snap) = self.get_cached_snapshot(effective_league) {
             let div = if snap.divine_ex_rate.is_finite() && snap.divine_ex_rate > 0.0 {
@@ -784,7 +794,12 @@ impl PriceService {
         let features = cached_features
             .unwrap_or_else(|| Arc::new(ItemFeatures::from_clipboard_with_header(raw_text, &hdr)));
         let effective_league = self.resolve_league(league, false);
-        let (divine_ex_rate, chaos_ex_rate) = self.live_rates_resolved(&effective_league);
+        let (divine_ex_rate, chaos_ex_rate) = self
+            .try_live_rates(&effective_league)
+            .unwrap_or_else(|| {
+                let (_, fallback_chaos) = self.live_rates_resolved(&effective_league);
+                (Self::offline_model_ref_divine_ex(), fallback_chaos)
+            });
         let rates = CurrencyRates {
             divine_ex: divine_ex_rate,
             chaos_ex: chaos_ex_rate,
@@ -1011,6 +1026,14 @@ impl PriceService {
             divine_ex: snap.divine_ex_rate,
             chaos_ex: snap.chaos_ex_rate,
         };
+        let offline_rates = if snap.currency_rates_live {
+            rates.clone()
+        } else {
+            CurrencyRates {
+                divine_ex: Self::offline_model_ref_divine_ex(),
+                chaos_ex: rates.chaos_ex,
+            }
+        };
         // Reuse cached `(sha256, Arc<ItemFeatures>)` from `build_loading_placeholder` to skip
         // duplicate 8-booster v3 inference & default filter construction on every `Ctrl+C`.
         let raw_hash = sha256_digest(raw_text.as_bytes());
@@ -1129,9 +1152,12 @@ impl PriceService {
                         self.put_live_cache(cache_key, estimate.clone());
                     }
                     estimate
-                } else if let Some(off) =
-                    Self::try_offline_model_estimate(raw_text, &hdr, &target_features, &rates)
-                {
+                } else if let Some(off) = Self::try_offline_model_estimate(
+                    raw_text,
+                    &hdr,
+                    &target_features,
+                    &offline_rates,
+                ) {
                     // Never cache degraded offline fallbacks in `live_cache` so Retry hits Trade2.
                     Self::build_offline_estimate(
                         raw_text,
@@ -1139,7 +1165,7 @@ impl PriceService {
                         effective_league,
                         hdr,
                         base_name,
-                        &rates,
+                        &offline_rates,
                         off,
                         false,
                         Some(live.trade_url),
@@ -1197,9 +1223,12 @@ impl PriceService {
                         build_default_filters(raw_text, &hdr, &target_features, &stats_idx, &opts)
                     }),
                 };
-                if let Some(off) =
-                    Self::try_offline_model_estimate(raw_text, &hdr, &target_features, &rates)
-                {
+                if let Some(off) = Self::try_offline_model_estimate(
+                    raw_text,
+                    &hdr,
+                    &target_features,
+                    &offline_rates,
+                ) {
                     let trade_url = Some(build_trade_web_url(&effective_league, None));
                     Self::build_offline_estimate(
                         raw_text,
@@ -1207,7 +1236,7 @@ impl PriceService {
                         effective_league,
                         hdr,
                         base_name,
-                        &rates,
+                        &offline_rates,
                         off,
                         false,
                         trade_url,
@@ -4211,5 +4240,38 @@ Spirit: 250 ~price 1 divine";
         assert_eq!(live_est.item_name, "Divine Orb");
         assert_eq!(live_est.rarity, "Currency");
         assert!((live_est.fair_ex - 300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn offline_placeholder_uses_model_ref_divine_rate_when_economy_uncached() {
+        let svc = PriceService::new(&PriceConfig::default());
+        let expected_div = crate::price::model_v3::model_v3()
+            .expect("embedded model")
+            .ref_divine_ex as f64;
+        let rare = "\
+Item Class: Boots
+Rarity: Rare
+Storm Stride
+Silk Slippers
+--------
+Energy Shield: 145
+--------
+Item Level: 82
+--------
+30% increased Movement Speed
++92 to maximum Life
++42% to Fire Resistance";
+        let est = svc.build_loading_placeholder(
+            rare,
+            "__uncached_offline_test_league__",
+            &PriceQueryOptions::default(),
+        );
+        assert!(est.ok && est.loading);
+        assert_eq!(est.source, SOURCE_OFFLINE_MODEL);
+        assert!(
+            (est.divine_ex_rate - expected_div).abs() < 1e-3,
+            "uncached offline estimate should use model ref_divine_ex ({expected_div}), got {}",
+            est.divine_ex_rate
+        );
     }
 }

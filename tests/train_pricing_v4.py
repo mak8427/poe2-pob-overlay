@@ -237,12 +237,15 @@ def is_plain_rmt_outlier(it: Dict[str, Any], ref_div: float) -> bool:
     if cat == "jewel":
         return False
     if (
-        bool(it.get("forgemarked"))
+        bool(it.get("is_forgemarked"))
+        or bool(it.get("forgemarked"))
         or bool(it.get("fractured"))
         or bool(it.get("double_corrupted"))
         or bool(it.get("sanctified"))
         or bool(it.get("desecrated"))
+        or bool(it.get("fractured_mods"))
         or bool(it.get("fracturedMods"))
+        or bool(it.get("desecrated_mods"))
         or bool(it.get("desecratedMods"))
     ):
         return False
@@ -288,6 +291,8 @@ def compute_propensity_survival_weights(
             ws = 0.55 * float(ipw[b_idx[i]])
         elif st in ("pure_unfiltered_natural", "ilvl_stratified_natural"):
             ws = 1.65 * float(ipw[b_idx[i]])
+        elif st == "counterfactual_cluster":
+            ws = 1.35 * float(ipw[b_idx[i]])
         elif "pocket" in st or "band" in st:
             ws = 0.60 * float(ipw[b_idx[i]])
         else:
@@ -304,6 +309,10 @@ def compute_propensity_survival_weights(
             w_liq = 1.35 if age_f <= 48.0 else (1.05 if age_f <= 168.0 else 0.75)
         else:
             w_liq = 0.90 if age_f <= 24.0 else (0.65 if age_f <= 120.0 else 0.35)
+        if it.get("longitudinal_gone_20h") is True:
+            w_liq *= 1.45
+        elif it.get("longitudinal_gone_20h") is False:
+            w_liq *= 0.80
         w[i] = float(np.clip(ws * w_liq, 0.08, 6.0))
     w /= float(np.mean(w))
     return w
@@ -448,11 +457,11 @@ class TabMTrunk(nn.Module):
 
 
 class TabMHlCoralNet(nn.Module):
-    def __init__(self, d_num: int, n_hl: int = 64, n_coral: int = 36, k_ens: int = 8):
+    def __init__(self, d_num: int, n_hl: int = 64, n_coral: int = 36, k_ens: int = 8, h1: int = 320, h2: int = 192):
         super().__init__()
-        self.trunk = TabMTrunk(d_num, k=k_ens, h1=256, h2=160, dropout=0.16)
-        self.hl_head = BatchEnsembleLinear(160, n_hl, k_ens)
-        self.coral_w = BatchEnsembleLinear(160, 1, k_ens)
+        self.trunk = TabMTrunk(d_num, k=k_ens, h1=h1, h2=h2, dropout=0.16)
+        self.hl_head = BatchEnsembleLinear(h2, n_hl, k_ens)
+        self.coral_w = BatchEnsembleLinear(h2, 1, k_ens)
         self.coral_b = nn.Parameter(torch.linspace(3.5, -4.5, n_coral).unsqueeze(0).repeat(k_ens, 1))
 
     def forward(self, xn: torch.Tensor, cid: torch.Tensor):
@@ -461,17 +470,17 @@ class TabMHlCoralNet(nn.Module):
 
 
 class TabMAutoMoENet(nn.Module):
-    def __init__(self, d_num: int, n_experts: int = 12, k_ens: int = 8, init_centers: np.ndarray | None = None):
+    def __init__(self, d_num: int, n_experts: int = 12, k_ens: int = 8, init_centers: np.ndarray | None = None, h1: int = 320, h2: int = 192):
         super().__init__()
         self.k = k_ens
         self.e = n_experts
-        self.trunk = TabMTrunk(d_num, k=k_ens, h1=256, h2=160, dropout=0.16)
-        self.gate = BatchEnsembleLinear(160, n_experts, k_ens)
+        self.trunk = TabMTrunk(d_num, k=k_ens, h1=h1, h2=h2, dropout=0.16)
+        self.gate = BatchEnsembleLinear(h2, n_experts, k_ens)
         if init_centers is None:
             init_centers = np.linspace(0.0, 9.5, n_experts, dtype=np.float32)
         self.anchors = nn.Parameter(torch.tensor(init_centers, dtype=torch.float32)[None, :].repeat(k_ens, 1))
-        self.exp_mu = BatchEnsembleLinear(160, n_experts, k_ens)
-        self.exp_b = BatchEnsembleLinear(160, n_experts, k_ens)
+        self.exp_mu = BatchEnsembleLinear(h2, n_experts, k_ens)
+        self.exp_b = BatchEnsembleLinear(h2, n_experts, k_ens)
         nn.init.normal_(self.exp_mu.linear.weight, std=0.02)
         nn.init.normal_(self.exp_b.linear.weight, std=0.02)
         self.exp_b_bias = nn.Parameter(torch.full((k_ens, n_experts), -0.15))
@@ -486,14 +495,14 @@ class TabMAutoMoENet(nn.Module):
 
 def fit_tabm_hl_coral(
     Xn_tr, c_tr, y_tr, sw_tr, Xn_ca, c_ca, y_ca, edges: np.ndarray,
-    mu: np.ndarray, inv_sd: np.ndarray, k_ens: int = 8, seed: int = 42, epochs: int = 46,
+    mu: np.ndarray, inv_sd: np.ndarray, k_ens: int = 8, h1: int = 320, h2: int = 192, seed: int = 42, epochs: int = 46,
 ) -> Tuple[Dict[str, Any], np.ndarray]:
     torch.manual_seed(seed); np.random.seed(seed)
     n_hl = len(edges) - 1
     y_soft = hl_gauss_soft_targets_adaptive(y_tr, edges, sigma_scale=0.75)
     y_ord = (y_tr[:, None] > CORAL36_LN[None, :]).astype(np.float32)
     dev = torch.device(DEVICE)
-    m = TabMHlCoralNet(Xn_tr.shape[1], n_hl=n_hl, n_coral=len(CORAL36_LN), k_ens=k_ens).to(dev)
+    m = TabMHlCoralNet(Xn_tr.shape[1], n_hl=n_hl, n_coral=len(CORAL36_LN), k_ens=k_ens, h1=h1, h2=h2).to(dev)
     opt = torch.optim.AdamW(m.parameters(), lr=2.0e-3, weight_decay=4e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-5)
 
@@ -552,7 +561,7 @@ def fit_tabm_hl_coral(
     pack = {
         "kind": KIND_TABM_HL_CORAL,
         "d_num": int(Xn_tr.shape[1]), "k_ens": k_ens, "n_cats": 28, "cat_dim": 12,
-        "h1": 256, "h2": 160, "n_hl": n_hl, "n_coral": len(CORAL36_LN), "hl_weight": 0.65,
+        "h1": h1, "h2": h2, "n_hl": n_hl, "n_coral": len(CORAL36_LN), "hl_weight": 0.65,
         "mu": mu.astype(np.float32), "inv_sd": inv_sd.astype(np.float32),
         "edges": edges.astype(np.float32), "coral_thresh": CORAL36_LN.astype(np.float32),
         "sd": {k: v.numpy().astype(np.float32) for k, v in avg_sd.items()},
@@ -562,12 +571,12 @@ def fit_tabm_hl_coral(
 
 def fit_tabm_auto_moe(
     Xn_tr, c_tr, y_tr, sw_tr, Xn_ca, c_ca, y_ca,
-    mu: np.ndarray, inv_sd: np.ndarray, n_experts: int = 12, k_ens: int = 8, seed: int = 42, epochs: int = 48,
+    mu: np.ndarray, inv_sd: np.ndarray, n_experts: int = 12, k_ens: int = 8, h1: int = 320, h2: int = 192, seed: int = 42, epochs: int = 48,
 ) -> Tuple[Dict[str, Any], np.ndarray]:
     torch.manual_seed(seed); np.random.seed(seed)
     init_c = np.quantile(y_tr, np.linspace(0.03, 0.97, n_experts)).astype(np.float32)
     dev = torch.device(DEVICE)
-    m = TabMAutoMoENet(Xn_tr.shape[1], n_experts=n_experts, k_ens=k_ens, init_centers=init_c).to(dev)
+    m = TabMAutoMoENet(Xn_tr.shape[1], n_experts=n_experts, k_ens=k_ens, init_centers=init_c, h1=h1, h2=h2).to(dev)
     opt = torch.optim.AdamW(m.parameters(), lr=2.0e-3, weight_decay=4e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-5)
 
@@ -653,7 +662,7 @@ def fit_tabm_auto_moe(
     pack = {
         "kind": KIND_TABM_AUTOMOE,
         "d_num": int(Xn_tr.shape[1]), "k_ens": k_ens, "n_cats": 28, "cat_dim": 12,
-        "h1": 256, "h2": 160, "n_exp": n_experts,
+        "h1": h1, "h2": h2, "n_exp": n_experts,
         "mu": mu.astype(np.float32), "inv_sd": inv_sd.astype(np.float32),
         "sd": {k: v.numpy().astype(np.float32) for k, v in avg_sd.items()},
     }
@@ -735,12 +744,18 @@ def fit_ordinal_lgbm24_compact(
 
 
 def fit_ordinal_xgboost24(
-    X_fit, y_fit, sw_unif, X_es, y_es, X_eval_all,
-    max_iter: int = 300, max_depth: int = 6, seed_base: int = 800,
+    X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_eval_all,
+    mode: str = "unif", max_iter: int = 340, max_depth: int = 6, seed_base: int = 800,
 ) -> Tuple[Dict[str, Any], np.ndarray]:
     models = []
     s_all = np.zeros((len(X_eval_all), len(ORD24_LN)), dtype=np.float32)
     for j, th in enumerate(ORD24_LN):
+        if mode == "decoupled":
+            alpha = 1.0 / (1.0 + math.exp((float(th) - math.log(45.0)) / 1.15))
+            sw_j = ((sw_prop ** alpha) * (sw_unif ** (1.0 - alpha))).astype(np.float32)
+            sw_j /= float(sw_j.mean())
+        else:
+            sw_j = sw_unif
         yt = (y_fit > th).astype(np.int32)
         ye = (y_es > th).astype(np.int32)
         clf = xgb.XGBClassifier(
@@ -759,7 +774,7 @@ def fit_ordinal_xgboost24(
             eval_metric="logloss",
             random_state=seed_base + j,
         )
-        clf.fit(X_fit, yt, sample_weight=sw_unif, eval_set=[(X_es, ye)], verbose=False)
+        clf.fit(X_fit, yt, sample_weight=sw_j, eval_set=[(X_es, ye)], verbose=False)
         s_all[:, j] = clf.predict_proba(X_eval_all)[:, 1].astype(np.float32)
         models.append(clf)
     return {"kind": KIND_ORD_LGBM, "source": "xgb", "thresh_ln": ORD24_LN, "models": models}, survival_pava_to_grid_cdf(s_all, ORD24_LN)
@@ -1720,18 +1735,23 @@ def train_v4_ensemble(
     edges64 = make_adaptive_hl_bins(y_fit, n_bins=64)
 
     def _eval_tabm_on_cal(pack_t: Dict[str, Any]) -> np.ndarray:
-        # Pack tiny single-model temporary blob in memory or run torch directly on Xn_cal:
         dev = torch.device(DEVICE)
         sd_t = {k: torch.tensor(v, device=dev) for k, v in pack_t["sd"].items()}
         if pack_t["kind"] == KIND_TABM_HL_CORAL:
-            net = TabMHlCoralNet(pack_t["d_num"], n_hl=pack_t["n_hl"], n_coral=pack_t["n_coral"], k_ens=pack_t["k_ens"]).to(dev)
+            net = TabMHlCoralNet(
+                pack_t["d_num"], n_hl=pack_t["n_hl"], n_coral=pack_t["n_coral"],
+                k_ens=pack_t["k_ens"], h1=pack_t["h1"], h2=pack_t["h2"],
+            ).to(dev)
             net.load_state_dict(sd_t); net.eval()
             with torch.no_grad():
                 hl_c, ord_c = net(torch.tensor(Xn_cal, device=dev), torch.tensor(c_cal, dtype=torch.long, device=dev))
                 p_hl = F.softmax(hl_c, dim=-1).mean(dim=1).cpu().numpy()
                 s_co = torch.sigmoid(ord_c).mean(dim=1).cpu().numpy()
             return (0.65 * interp_edges_cdf_to_grid(edges64, p_hl) + 0.35 * survival_pava_to_grid_cdf(s_co, CORAL36_LN)).astype(np.float32)
-        net = TabMAutoMoENet(pack_t["d_num"], n_experts=pack_t["n_exp"], k_ens=pack_t["k_ens"]).to(dev)
+        net = TabMAutoMoENet(
+            pack_t["d_num"], n_experts=pack_t["n_exp"], k_ens=pack_t["k_ens"],
+            h1=pack_t["h1"], h2=pack_t["h2"],
+        ).to(dev)
         net.load_state_dict(sd_t); net.eval()
         full_grid = torch.tensor(GRID, device=dev)
         out = []
@@ -1746,34 +1766,38 @@ def train_v4_ensemble(
                 out.append(((pi / float(K)).reshape(B, K * E, 1) * ck).sum(dim=1).clamp(0.0, 1.0).cpu().numpy())
         return np.vstack(out).astype(np.float32)
 
-    print("  [1/9] Training M0: TabM-8 HL64+CORAL36 (Unif)...", flush=True)
-    p0, _ = fit_tabm_hl_coral(Xn_fit, c_fit, y_fit, sw_unif, Xn_es, c_es, y_es, edges64, mu, inv_sd, seed=seed)
+    print("  [1/10] Training M0: TabM-8 HL64+CORAL36 (Unif, 320/192)...", flush=True)
+    p0, _ = fit_tabm_hl_coral(Xn_fit, c_fit, y_fit, sw_unif, Xn_es, c_es, y_es, edges64, mu, inv_sd, h1=320, h2=192, seed=seed)
     c0 = _eval_tabm_on_cal(p0)
-    print("  [2/9] Training M1: TabM-8 HL64+CORAL36 (Mild)...", flush=True)
-    p1, _ = fit_tabm_hl_coral(Xn_fit, c_fit, y_fit, sw_mild, Xn_es, c_es, y_es, edges64, mu, inv_sd, seed=seed + 1)
+    print("  [2/10] Training M1: TabM-8 HL64+CORAL36 (Mild, 320/192)...", flush=True)
+    p1, _ = fit_tabm_hl_coral(Xn_fit, c_fit, y_fit, sw_mild, Xn_es, c_es, y_es, edges64, mu, inv_sd, h1=320, h2=192, seed=seed + 1)
     c1 = _eval_tabm_on_cal(p1)
-    print("  [3/9] Training M2: TabM-8 AutoMoE-12 (Unif)...", flush=True)
-    p2, _ = fit_tabm_auto_moe(Xn_fit, c_fit, y_fit, sw_unif, Xn_es, c_es, y_es, mu, inv_sd, seed=seed + 2)
+    print("  [3/10] Training M2: TabM-8 AutoMoE-12 (Unif, 320/192)...", flush=True)
+    p2, _ = fit_tabm_auto_moe(Xn_fit, c_fit, y_fit, sw_unif, Xn_es, c_es, y_es, mu, inv_sd, h1=320, h2=192, seed=seed + 2)
     c2 = _eval_tabm_on_cal(p2)
-    print("  [4/9] Training M3: TabM-8 AutoMoE-12 (Mild)...", flush=True)
-    p3, _ = fit_tabm_auto_moe(Xn_fit, c_fit, y_fit, sw_mild, Xn_es, c_es, y_es, mu, inv_sd, seed=seed + 3)
+    print("  [4/10] Training M3: TabM-8 AutoMoE-12 (Mild, 320/192)...", flush=True)
+    p3, _ = fit_tabm_auto_moe(Xn_fit, c_fit, y_fit, sw_mild, Xn_es, c_es, y_es, mu, inv_sd, h1=320, h2=192, seed=seed + 3)
     c3 = _eval_tabm_on_cal(p3)
-    print("  [5/9] Training M4: Ord-CatBoost-24 (Unif, d7)...", flush=True)
-    p4, c4 = fit_ordinal_catboost24(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="unif", depth=7, max_iter=560, seed_base=600)
-    print("  [6/9] Training M5: Ord-CatBoost-24 (Decoupled, d7)...", flush=True)
-    p5, c5 = fit_ordinal_catboost24(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="decoupled", depth=7, max_iter=560, seed_base=700)
-    print("  [7/9] Training M6: Ord-LGBM-24-ET (Unif, nl=43)...", flush=True)
-    p6, c6 = fit_ordinal_lgbm24_compact(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="unif", max_iter=300, num_leaves=43, seed_base=400)
-    print("  [8/9] Training M7: Ord-LGBM-24-ET (Decoupled, nl=43)...", flush=True)
-    p7, c7 = fit_ordinal_lgbm24_compact(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="decoupled", max_iter=300, num_leaves=43, seed_base=450)
-    print("  [9/9] Training M8: Ord-XGBoost-24 (Unif, d6)...", flush=True)
-    p8, c8 = fit_ordinal_xgboost24(X_fit, y_fit, sw_unif, X_es, y_es, X_cal, max_iter=300, max_depth=6, seed_base=800)
+    if DEVICE == "cuda":
+        torch.cuda.empty_cache()
+    print("  [5/10] Training M4: Ord-CatBoost-24 (Unif, d7)...", flush=True)
+    p4, c4 = fit_ordinal_catboost24(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="unif", depth=7, max_iter=650, seed_base=600)
+    print("  [6/10] Training M5: Ord-CatBoost-24 (Decoupled, d7)...", flush=True)
+    p5, c5 = fit_ordinal_catboost24(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="decoupled", depth=7, max_iter=650, seed_base=700)
+    print("  [7/10] Training M6: Ord-LGBM-24-ET (Unif, nl=55)...", flush=True)
+    p6, c6 = fit_ordinal_lgbm24_compact(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="unif", max_iter=340, num_leaves=55, seed_base=400)
+    print("  [8/10] Training M7: Ord-LGBM-24-ET (Decoupled, nl=55)...", flush=True)
+    p7, c7 = fit_ordinal_lgbm24_compact(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="decoupled", max_iter=340, num_leaves=55, seed_base=450)
+    print("  [9/10] Training M8: Ord-XGBoost-24 (Unif, d6)...", flush=True)
+    p8, c8 = fit_ordinal_xgboost24(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="unif", max_iter=340, max_depth=6, seed_base=800)
+    print("  [10/10] Training M9: Ord-XGBoost-24 (Decoupled, d6)...", flush=True)
+    p9, c9 = fit_ordinal_xgboost24(X_fit, y_fit, sw_prop, sw_unif, X_es, y_es, X_cal, mode="decoupled", max_iter=340, max_depth=6, seed_base=850)
 
-    all_cdfs_cal = [c0, c1, c2, c3, c4, c5, c6, c7, c8]
-    all_packs = [p0, p1, p2, p3, p4, p5, p6, p7, p8]
+    all_cdfs_cal = [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9]
+    all_packs = [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9]
     all_names = [
         "TabM-HL64u", "TabM-HL64m", "TabM-MoE12u", "TabM-MoE12m",
-        "OrdCB24u-d7", "OrdCB24d-d7", "OrdLGB24u", "OrdLGB24d", "OrdXGB24u",
+        "OrdCB24u-d7", "OrdCB24d-d7", "OrdLGB24u", "OrdLGB24d", "OrdXGB24u", "OrdXGB24d",
     ]
 
     cdfs_es = [c[es_m] for c in all_cdfs_cal]
@@ -1827,20 +1851,26 @@ def main():
     ap.add_argument("--skip-fold0", action="store_true", help="Skip Fold-0 benchmark and run full production fit directly")
     args = ap.parse_args()
     t0 = time.time()
-    print(f"=== Production PoE 2 v4.1 (POE2M4 Zero-Copy 5-Family 0..1 CDF, RMT-Cleaned) | Device={DEVICE} ===", flush=True)
+    w8_dev_path = DATA_DIR / "market_benchmark_wave8_dev_merged.json"
+    w8_ext_path = DATA_DIR / "wave8_extra_clean_train_only.json"
+    use_wave8 = w8_dev_path.exists() and w8_ext_path.exists()
+    tag = "v4.2 (Wave-8 70k)" if use_wave8 else "v4.1 (Wave-7 51k)"
+    print(f"=== Production PoE 2 {tag} (POE2M4 Zero-Copy 5-Family 10-Model 0..1 CDF, RMT-Cleaned) | Device={DEVICE} ===", flush=True)
 
     base_db = v3.load_pob2_full_base_db()
     sorted_base_names = sorted(base_db.keys(), key=lambda s: (-len(s), s))
     mod_meta = v3.load_pob2_mod_affix_meta_per_slot()
 
-    dev_obj = json.loads((DATA_DIR / "market_benchmark_wave7_dev_merged.json").read_text())
-    ref_div = float(dev_obj.get("divine_ex") or dev_obj.get("ref_divine_ex") or 314.8)
+    dev_path = w8_dev_path if use_wave8 else (DATA_DIR / "market_benchmark_wave7_dev_merged.json")
+    ext_path = w8_ext_path if use_wave8 else (DATA_DIR / "wave7_extra_clean_train_only.json")
+    dev_obj = json.loads(dev_path.read_text())
+    ref_div = float(dev_obj.get("divine_ex") or dev_obj.get("ref_divine_ex") or 352.4)
     canon_items = [it for it in dev_obj["items"] if float(it.get("price_ex") or 0) > 0 and pc._norm_cat(it.get("category") or "") in v3.CAT_TO_ID]
-    extra_obj = json.loads((DATA_DIR / "wave7_extra_clean_train_only.json").read_text())
+    extra_obj = json.loads(ext_path.read_text())
     extra_items = [it for it in extra_obj["items"] if float(it.get("price_ex") or 0) > 0 and pc._norm_cat(it.get("category") or "") in v3.CAT_TO_ID]
     all_items = canon_items + extra_items
     n_canon = len(canon_items)
-    print(f"Loaded N={len(all_items)} items (canon={n_canon}, extra={len(extra_items)}, ref_div={ref_div:.1f} Ex)", flush=True)
+    print(f"Loaded N={len(all_items)} items from {dev_path.name} (canon={n_canon}, extra={len(extra_items)}, ref_div={ref_div:.1f} Ex)", flush=True)
 
     y_all = np.array([math.log(max(0.05, float(it["price_ex"]))) for it in all_items], dtype=np.float32)
     sellers_all = [str(it.get("acct") or it.get("seller_hash") or f"anon_{i}").lower()[:12] for i, it in enumerate(all_items)]
@@ -1930,8 +1960,8 @@ def main():
         report["fold0_raw"] = f0_raw
         report["fold0_nat"] = f0_nat
 
-    # --- 2. Full Production Fit on ALL N=51,261 Items (RMT-cleaned fit_idx) & Export `assets/pricing/price_model_v4.bin` ---
-    print("\n=== [Step 2] Full Production Fit (N=51,261) & POE2M4 Export ===", flush=True)
+    # --- 2. Full Production Fit on ALL Items (RMT-cleaned fit_idx) & Export `assets/pricing/price_model_v4.bin` ---
+    print(f"\n=== [Step 2] Full Production Fit (N={len(all_items):,}) & POE2M4 Export ===", flush=True)
     all_idx = np.arange(len(all_items), dtype=np.int64)
     prod_folds = v3.assign_seller_folds(sellers_all, n_folds=10, seed=909)
     fit_raw = all_idx[prod_folds != 9]
@@ -2000,10 +2030,13 @@ def main():
         return {k: v + div_shift for k, v in pb.items()}
 
     sealed_rep = {}
-    for sname, fname in [
+    sealed_list = [
         ("W6_Sealed_439", "poe2_dataset_marathon16h_B_prospective_sealed.json"),
         ("W7_Sealed_845", "poe2_dataset_wave7_B_prospective_sealed.json"),
-    ]:
+    ]
+    if (DATA_DIR / "poe2_dataset_wave8_B_prospective_sealed.json").exists():
+        sealed_list.append(("W8_Sealed_843", "poe2_dataset_wave8_B_prospective_sealed.json"))
+    for sname, fname in sealed_list:
         sd = json.loads((DATA_DIR / fname).read_text())
         s_div = float(sd.get("ref_divine_ex") or sd.get("divine_ex_rate") or sd.get("divine_ex") or ref_div)
         s_items = [it for it in sd["items"] if float(it.get("price_ex") or 0) > 0 and pc._norm_cat(it.get("category") or "") in v3.CAT_TO_ID]
@@ -2015,8 +2048,8 @@ def main():
         entry = {
             "n_total": int(len(s_items)),
             "n_seller_disjoint": int(disj_m.sum()),
-            "raw_head": v3.eval_slice_metrics(f"{sname} (v4.1 Raw)", ys, q50, s_items, s_div, q25, q75, q10, q90),
-            "nat_head": v3.eval_slice_metrics(f"{sname} (v4.1 Nat)", ys, nat, s_items, s_div),
+            "raw_head": v3.eval_slice_metrics(f"{sname} (v4.2 Raw)", ys, q50, s_items, s_div, q25, q75, q10, q90),
+            "nat_head": v3.eval_slice_metrics(f"{sname} (v4.2 Nat)", ys, nat, s_items, s_div),
         }
         if int(disj_m.sum()) < len(s_items) and int(disj_m.sum()) > 0:
             di = [s_items[i] for i in range(len(s_items)) if disj_m[i]]
