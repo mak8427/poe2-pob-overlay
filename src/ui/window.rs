@@ -498,7 +498,7 @@ impl OverlayUi {
     }
 
     pub fn hide(&self) {
-        let (win, tips, drag_grip, resize_grip, collapsed, interrupted) = {
+        let (win, tips, drag_grip, resize_grip, collapsed, interrupted, had_pin, pin_persist) = {
             let mut st = self.state.borrow_mut();
             if let Some(id) = st.hide_timer.take() {
                 id.remove();
@@ -509,6 +509,12 @@ impl OverlayUi {
             if let Some(id) = st.scale_rerender_timer.take() {
                 id.remove();
             }
+            let had_pin = super::resize::cancel_pending_resize_pin(&mut st);
+            let pin_persist = if had_pin && st.ui_cfg.pos_x.is_some() && st.ui_cfg.pos_y.is_some() {
+                Some((st.hud_origin.get(), st.action_tx.clone()))
+            } else {
+                None
+            };
             st.hovered = false;
             st.dragging = false;
             let interrupted = st.resize_drag.take().map(|_| {
@@ -530,6 +536,8 @@ impl OverlayUi {
                 st.resize_grip.clone(),
                 collapsed,
                 interrupted,
+                had_pin,
+                pin_persist,
             )
         };
         if let Some((card, preview, icons)) = interrupted {
@@ -539,8 +547,11 @@ impl OverlayUi {
                 icon.set_visible(true);
             }
             self.refresh_window_width_only();
-        } else if collapsed {
+        } else if collapsed || had_pin {
             self.refresh_window_width_only();
+        }
+        if let Some(((x, y), tx)) = pin_persist {
+            let _ = tx.send(UiAction::SetPosition { x, y });
         }
         drag_grip.remove_css_class("dragging");
         resize_grip.remove_css_class("resizing");
@@ -831,6 +842,13 @@ impl OverlayUi {
         if let Some(id) = st.hide_timer.take() {
             id.remove();
         }
+        if super::resize::cancel_pending_resize_pin(st)
+            && st.ui_cfg.pos_x.is_some()
+            && st.ui_cfg.pos_y.is_some()
+        {
+            let (x, y) = st.hud_origin.get();
+            let _ = st.action_tx.send(UiAction::SetPosition { x, y });
+        }
         st.hovered = false;
         st.hidden_by_focus_loss = st.current_result.is_some();
         Self::collapse_all_drawers_in_state(st);
@@ -972,29 +990,36 @@ impl OverlayUi {
                 crate::trim_process_heap();
             }
             Action::Restore { win } => {
-                let (has_current, need_full, need_body) = self
+                let (has_current, need_full, need_body, on_craft) = self
                     .state
                     .try_borrow()
                     .map(|st| {
                         let has_cur = st.current_result.is_some();
-                        let need_full =
-                            has_cur && (!st.chrome_rendered || !st.title_row.is_visible());
-                        let panel_idx = if st
+                        let price_only = st
                             .current_result
                             .as_ref()
-                            .is_some_and(|r| r.price_only)
-                        {
+                            .is_some_and(|r| r.price_only);
+                        let need_full =
+                            has_cur && (!st.chrome_rendered || !st.title_row.is_visible());
+                        let panel_idx = if price_only {
                             4
                         } else {
                             tab_index(st.active_tab)
                         };
                         let need_body =
                             has_cur && !need_full && st.tab_panels[panel_idx].is_none();
-                        (has_cur, need_full, need_body)
+                        let on_craft = has_cur
+                            && !price_only
+                            && st.active_tab == ActiveTab::Craft
+                            && !st.maps_state.borrow().open;
+                        (has_cur, need_full, need_body, on_craft)
                     })
-                    .unwrap_or((false, false, false));
+                    .unwrap_or((false, false, false, false));
                 if !has_current {
                     return;
+                }
+                if on_craft {
+                    self.ensure_craft_report_requested();
                 }
                 if need_full {
                     self.render_selected();
@@ -1027,6 +1052,7 @@ impl OverlayUi {
                 st.ui_cfg.auto_hide_ms = cfg.auto_hide_ms;
                 (false, false)
             } else {
+                super::resize::cancel_pending_resize_pin(&mut st);
                 let scale_changed = (st.ui_cfg.scale - cfg.scale).abs() >= 0.005
                     || st.ui_cfg.auto_scale != cfg.auto_scale
                     || st.ui_cfg.theme != cfg.theme
@@ -1044,6 +1070,7 @@ impl OverlayUi {
     pub(super) fn reset_to_dock(&self) {
         let (win, tips, drag_grip, tx, anchor) = {
             let mut st = self.state.borrow_mut();
+            super::resize::cancel_pending_resize_pin(&mut st);
             st.ui_cfg.pos_x = None;
             st.ui_cfg.pos_y = None;
             st.dragging = false;
@@ -1075,6 +1102,7 @@ impl OverlayUi {
     pub fn flip_dock(&self) {
         let (win, tips, tx, new_anchor) = {
             let mut st = self.state.borrow_mut();
+            super::resize::cancel_pending_resize_pin(&mut st);
             let next = flip_anchor_horizontal(&st.ui_cfg.anchor).to_string();
             st.ui_cfg.anchor = next.clone();
             st.ui_cfg.pos_x = None;

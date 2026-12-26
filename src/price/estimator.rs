@@ -125,8 +125,8 @@ pub fn estimate_offline_price(
         100.0
     };
 
-    // Fast path: full zero-copy Wave-7 v3 `POE2M3` 4-framework ensemble (LGBM+XGB+CatBoost+ResMLP)
-    // with exact finite-sample disjoint Split-CQR `[Q25, Q75]`.
+    // Fast path: full zero-copy Wave-7/8 `POE2M4` 0..1 CDF ensemble with exact finite-sample
+    // disjoint Split-CQR `[Q25, Q75]`.
     if let Some(v3) = target.v3_pred {
         let shift = (live_div / v3.ref_divine_ex).ln();
         let q50_ln = (v3.q50_ln + shift).clamp(-10.0, 20.0);
@@ -454,7 +454,7 @@ pub struct ItemFeatures {
     /// as a 0-mod blank rare.
     #[serde(default)]
     pub unidentified: bool,
-    /// Precomputed Wave-7 v3 `POE2M3` offline prediction (populated from clipboard or Trade2 JSON).
+    /// Precomputed offline `POE2M4` prediction (populated from clipboard or Trade2 JSON).
     #[serde(skip)]
     pub v3_pred: Option<crate::price::model_v3::V3Prediction>,
 }
@@ -490,7 +490,7 @@ impl ItemFeatures {
     }
 
     /// Extracts normalized features from raw PoE 2 clipboard item text WITHOUT evaluating the
-    /// 8-booster `model_v3` ensemble (for callers like Ange safety and build-wealth estimation
+    /// offline `POE2M4` pricing ensemble (for callers like Ange safety and build-wealth estimation
     /// that never consume `v3_pred`).
     pub fn from_clipboard_light(raw: &str) -> Self {
         let (item_class, rarity, name, base) = parse_item_header_slices(raw);
@@ -1971,6 +1971,7 @@ struct WeightedInlier {
     sim_display: f64,
     is_instant: bool,
     is_fresh_or_instant: bool,
+    is_uncraftable: bool,
 }
 
 /// Reusable scratch buffers shared across Stages 2–5 of `estimate_market_price` to eliminate
@@ -3012,6 +3013,7 @@ pub fn estimate_market_price(
             sim_display,
             is_instant: l.is_instant,
             is_fresh_or_instant,
+            is_uncraftable: l.features.is_uncraftable(),
         });
         comps_inlier.push(comp);
     }
@@ -3093,23 +3095,57 @@ pub fn estimate_market_price(
         } else {
             1.0
         };
+        let floor_prior_ok = h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln();
+        let target_uncraftable = target.is_uncraftable();
         if n_surv >= 4
             && raw_price_iqr < 0.35
             && raw_price_q50_ln <= 2.5_f64.ln()
             && raw_price_q50_ln <= h_prior_target + 0.25
         {
-            // Only damp hedonic extrapolation on a genuine low-price flat floor
-            // (`raw_med <= 2.5 Ex` AND `raw_med <= h_prior + 0.25`) when comps have real hedonic
-            // spread (`h_iqr >= 0.40`) — NOT on round-price non-floor pools (e.g. 5 comps at 1 Div)!
+            // Only damp hedonic extrapolation on a genuine low-price flat floor:
+            // - Always allow when ML itself confirms equal-or-better comps (`>= h_target - 0.65`)
+            //   sit at the `<= 2.5 Ex` floor, OR
+            // - When `floor_prior_ok` (`<= 25 Ex`), also allow domain-verified equal-or-better comps.
+            // Never damp on round-price non-floor pools (e.g. 5 comps at 1 Div) or on high-value
+            // items facing weak junk comps!
             scratch.pairs.clear();
+            let mut n_ml_floor = 0usize;
+            let mut n_ml_inst_floor = 0usize;
+            let mut n_dom_floor = 0usize;
+            let mut n_dom_inst_floor = 0usize;
             for x in &inliers {
                 scratch.pairs.push((x.h_score, x.weight));
+                if x.ln_price <= raw_price_q50_ln + 0.35 {
+                    let dom_eq_better = floor_prior_ok
+                        && target_q >= 0.25
+                        && (!x.is_uncraftable || target_uncraftable)
+                        && x.quality >= target_q - 0.05
+                        && x.h_score >= h_target - 1.50;
+                    if x.h_score >= h_target - 0.65 {
+                        n_ml_floor += 1;
+                    }
+                    if x.h_score >= h_target - 0.65 || dom_eq_better {
+                        n_dom_floor += 1;
+                    }
+                    if x.is_instant && x.h_score >= h_target - 0.85 {
+                        n_ml_inst_floor += 1;
+                    }
+                    if x.is_instant && (x.h_score >= h_target - 0.85 || dom_eq_better) {
+                        n_dom_inst_floor += 1;
+                    }
+                }
             }
             scratch.pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
             let h_iqr =
                 (weighted_quantile(&scratch.pairs, 0.75) - weighted_quantile(&scratch.pairs, 0.25))
                     .max(0.0);
-            if h_iqr >= 0.40 {
+            let ml_confirmed_floor = n_ml_floor >= 3 || n_ml_inst_floor >= 2;
+            let dom_confirmed_floor =
+                floor_prior_ok && (n_dom_floor >= 3 || n_dom_inst_floor >= 2);
+            let is_tight_1ex_floor = raw_price_q50_ln <= 1.5_f64.ln()
+                && raw_price_iqr <= 0.10
+                && (ml_confirmed_floor || dom_confirmed_floor);
+            if ((floor_prior_ok || ml_confirmed_floor) && h_iqr >= 0.40) || is_tight_1ex_floor {
                 beta_use *= (raw_price_iqr / 0.35).clamp(0.0, 1.0);
             }
         }
@@ -3187,27 +3223,45 @@ pub fn estimate_market_price(
         // pool is equal-or-better / closely comparable to the target — never letting 2 matching
         // comps unlock 10 inferior junk comps.
         let sum_w_safe = sum_w.max(1e-9);
+        let floor_prior_ok = h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln();
+        let target_uncraftable = target.is_uncraftable();
         let mut n_comp_or_better = 0usize;
         let mut w_comp_or_better = 0.0f64;
+        let mut n_ml_at_floor = 0usize;
         let mut n_comp_at_floor = 0usize;
         let mut n_inst_comp = 0usize;
         let mut w_inst_comp = 0.0f64;
+        let mut n_ml_inst_at_floor = 0usize;
         let mut n_inst_comp_at_floor = 0usize;
         for x in &inliers {
             let at_floor = x.ln_price <= raw_price_q50_ln + 0.35;
+            // Strictly restricted to low-value commodity floors with real domain coverage so
+            // 0-domain-coverage items (e.g. Time-Lost Jewels, caster wands) or corrupted junk
+            // can never crush a multi-Div item via `dom_equal_or_better`.
+            let dom_equal_or_better = floor_prior_ok
+                && target_q >= 0.25
+                && (!x.is_uncraftable || target_uncraftable)
+                && x.quality >= target_q - 0.05
+                && x.h_score >= h_target - 1.50;
             if x.h_score >= h_target - 0.65 || x.sim_display >= 0.45 {
                 n_comp_or_better += 1;
                 w_comp_or_better += x.weight;
-                if at_floor && x.h_score >= h_target - 0.65 {
-                    n_comp_at_floor += 1;
-                }
+            }
+            if at_floor && x.h_score >= h_target - 0.65 {
+                n_ml_at_floor += 1;
+            }
+            if at_floor && (x.h_score >= h_target - 0.65 || dom_equal_or_better) {
+                n_comp_at_floor += 1;
             }
             if x.is_instant && (x.h_score >= h_target - 0.85 || x.sim_display >= 0.35) {
                 n_inst_comp += 1;
                 w_inst_comp += x.weight;
-                if at_floor && x.h_score >= h_target - 0.85 {
-                    n_inst_comp_at_floor += 1;
-                }
+            }
+            if x.is_instant && at_floor && x.h_score >= h_target - 0.85 {
+                n_ml_inst_at_floor += 1;
+            }
+            if x.is_instant && at_floor && (x.h_score >= h_target - 0.85 || dom_equal_or_better) {
+                n_inst_comp_at_floor += 1;
             }
         }
         let comp_weight_share = (w_comp_or_better / sum_w_safe).clamp(0.0, 1.0);
@@ -3216,7 +3270,8 @@ pub fn estimate_market_price(
             && raw_price_iqr <= 0.35
             && raw_price_q50_ln <= 2.5_f64.ln()
             && raw_price_q50_ln <= h_prior_target + 0.25
-            && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2);
+            && ((n_ml_at_floor >= 3 || n_ml_inst_at_floor >= 2)
+                || (floor_prior_ok && (n_comp_at_floor >= 3 || n_inst_comp_at_floor >= 2)));
         let q_gate = if is_commodity_floor
             || (n_comp_or_better >= 4 && comp_weight_share >= 0.50)
             || (n_inst_comp >= 2 && inst_comp_weight_share >= 0.50)
@@ -5848,9 +5903,13 @@ Adds 2 to 3 Fire damage to Attacks
         );
         assert!(
             out.fair_ex <= 2.0 && out.patient_ex <= 3.0,
-            "Flooded 1 Ex market with equal-or-better comps must price near 1 Ex, got fair={:.2} patient={:.2}",
+            "Flooded 1 Ex market with equal-or-better comps must price near 1 Ex, got fair={:.2} patient={:.2} live_w={:.3} target_v3={:?} comp0_v3={:?} comp12_v3={:?}",
             out.fair_ex,
-            out.patient_ex
+            out.patient_ex,
+            out.live_weight,
+            target.v3_pred.map(|p| (p.q50_ln, p.nat_q50_ln)),
+            comps[0].features.v3_pred.map(|p| (p.q50_ln, p.nat_q50_ln)),
+            comps[12].features.v3_pred.map(|p| (p.q50_ln, p.nat_q50_ln)),
         );
 
         // Exact real-world item #2: iLv 32 Body Armour with 14 Instant Buyouts all at 0.99-1.00 Ex.
@@ -6270,6 +6329,102 @@ Gain 30% of Damage as Extra Lightning Damage
             out_floor.fair_ex <= 2.5,
             "1 Ex flat commodity floor must stay damped near 1 Ex, got fair={:.2}",
             out_floor.fair_ex
+        );
+    }
+
+    #[test]
+    fn high_value_zero_domain_item_never_crushed_by_1ex_junk() {
+        let rates = CurrencyRates {
+            divine_ex: 300.0,
+            ..Default::default()
+        };
+        // A high-value Time-Lost / endgame jewel with 0 domain quality_score() coverage,
+        // priced >80 Ex by the offline prior, facing 6 junk corrupted 1-Ex comps in a broad query.
+        let mut jewel_target = ItemFeatures::from_clipboard(
+            "Item Class: Jewels\nRarity: Rare\nMiracle Shard\nTime-Lost Sapphire\n--------\nRadius: Large\n--------\nItem Level: 82\n--------\nSmall Passive Skills in Radius also grant 12% increased Spell Damage\nNotable Passive Skills in Radius also grant 15% increased Elemental Damage\nUpgraded Radius: Medium",
+        );
+        // Force a realistic high-value prior (~120 Ex) with zero domain quality coverage.
+        assert!(
+            jewel_target.quality_score() < 0.25,
+            "test target must exercise low domain coverage, got q={}",
+            jewel_target.quality_score()
+        );
+        if let Some(ref mut p) = jewel_target.v3_pred {
+            p.q50_ln = 120.0_f64.ln();
+            p.nat_q50_ln = 120.0_f64.ln();
+            p.q25_ln = 70.0_f64.ln();
+            p.q75_ln = 200.0_f64.ln();
+            p.ref_divine_ex = 300.0;
+        }
+
+        let junk_comps: Vec<MarketListing> = (0..6)
+            .map(|i| {
+                let mut f = ItemFeatures::from_clipboard(
+                    "Item Class: Jewels\nRarity: Rare\nTrash\nSapphire\n--------\nItem Level: 60\n--------\n6% increased Light Radius\nCorrupted",
+                );
+                if let Some(ref mut p) = f.v3_pred {
+                    // Within 1.75 log (~5.75x worse) — previously triggered `dom_equal_or_better`!
+                    p.q50_ln = 25.0_f64.ln();
+                    p.nat_q50_ln = 25.0_f64.ln();
+                    p.ref_divine_ex = 300.0;
+                }
+                mk_listing(1.0, &format!("junk_1ex_{i}"), true, false, 1.0, f)
+            })
+            .collect();
+
+        let out = estimate_market_price(
+            &jewel_target,
+            &junk_comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(2000),
+                ..Default::default()
+            },
+        );
+        assert!(out.ok);
+        assert!(
+            out.fair_ex >= 50.0,
+            "High-value zero-domain item must NEVER be crushed by 1-Ex junk comps! got fair={:.2}",
+            out.fair_ex
+        );
+
+        // Tight homogeneous 1-Ex floor (`h_iqr < 0.40`) must stay damped <= 2.0 Ex (not extrapolated to ~5.75 Ex).
+        let mut low_target = ItemFeatures::from_clipboard(
+            "Item Class: Boots\nRarity: Rare\nPlain Step\nWrapped Sandals\n--------\nItem Level: 62\n--------\n15% increased Movement Speed\n+45 to maximum Life\n+22% to Fire Resistance",
+        );
+        if let Some(ref mut p) = low_target.v3_pred {
+            p.q50_ln = 6.0_f64.ln();
+            p.nat_q50_ln = 6.0_f64.ln();
+            p.ref_divine_ex = 300.0;
+        }
+        let tight_comps: Vec<MarketListing> = (0..6)
+            .map(|i| {
+                let mut f = ItemFeatures::from_clipboard(
+                    "Item Class: Boots\nRarity: Rare\nFloor Step\nWrapped Sandals\n--------\nItem Level: 62\n--------\n15% increased Movement Speed\n+45 to maximum Life\n+22% to Fire Resistance",
+                );
+                if let Some(ref mut p) = f.v3_pred {
+                    // Homogeneous h_score (h_iqr == 0.0 < 0.40) slightly below target's h_score
+                    p.q50_ln = 2.0_f64.ln();
+                    p.nat_q50_ln = 2.0_f64.ln();
+                    p.ref_divine_ex = 300.0;
+                }
+                mk_listing(1.0, &format!("tight_1ex_{i}"), true, false, 1.0, f)
+            })
+            .collect();
+        let out_tight = estimate_market_price(
+            &low_target,
+            &tight_comps,
+            &rates,
+            &EstimatorParams {
+                query_total: Some(500),
+                ..Default::default()
+            },
+        );
+        assert!(out_tight.ok);
+        assert!(
+            out_tight.fair_ex <= 2.0,
+            "Homogeneous 1-Ex floor with h_iqr < 0.40 must damp beta_use near 1 Ex, got fair={:.2}",
+            out_tight.fair_ex
         );
     }
 }

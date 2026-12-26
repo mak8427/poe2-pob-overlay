@@ -263,6 +263,7 @@ struct UiState {
     hovered: bool,
     dragging: bool,
     resize_drag: Option<resize::Drag>,
+    pending_resize_pin: Option<(glib::WeakRef<gdk::FrameClock>, glib::SignalHandlerId)>,
     resize_preview: resize::Preview,
     has_editable_entries: bool,
     pinned: bool,
@@ -886,6 +887,7 @@ impl OverlayUi {
                 hovered: false,
                 dragging: false,
                 resize_drag: None,
+                pending_resize_pin: None,
                 resize_preview,
                 has_editable_entries: false,
                 pinned: false,
@@ -1174,6 +1176,7 @@ impl OverlayUi {
                         if let Some(id) = st.hide_timer.take() {
                             id.remove();
                         }
+                        resize::cancel_pending_resize_pin(&mut st);
                         st.dragging = true;
                         pre_b.set((st.ui_cfg.pos_x, st.ui_cfg.pos_y));
                         let size = (st.win.width(), st.win.height());

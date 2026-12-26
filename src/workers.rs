@@ -214,7 +214,7 @@ pub(crate) fn spawn_price_worker(
 
     let _ = thread::Builder::new()
         .name("price-worker".to_string())
-        .stack_size(worker_stack_small())
+        .stack_size(worker_stack_medium())
         .spawn(move || {
             while let Ok(first_job) = rx.recv() {
                 let (job, drained) = drain_latest_price_job(first_job, &rx);

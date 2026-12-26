@@ -162,9 +162,14 @@ impl OverlayUi {
 
     pub fn show_result(&self, res: ComparisonResult, price_gen: Option<u64>) {
         let active_ctx = focus_watch::current_focus();
-        let win = {
+        let (win, collapsed, had_pin, on_craft, doctor_req, keep_maps_open) = {
             let mut st = self.state.borrow_mut();
             let st = &mut *st;
+            let had_pin = super::resize::cancel_pending_resize_pin(st);
+            if had_pin && st.ui_cfg.pos_x.is_some() && st.ui_cfg.pos_y.is_some() {
+                let (x, y) = st.hud_origin.get();
+                let _ = st.action_tx.send(UiAction::SetPosition { x, y });
+            }
             Self::prepare_for_present(st, active_ctx);
             let rc = Rc::new(res);
             if let Some(p) = &rc.price
@@ -335,9 +340,15 @@ impl OverlayUi {
             let on_craft = !keep_maps_open && st.active_tab == ActiveTab::Craft;
             st.current_result = Some(rc);
             prune_price_generations(&mut st.price_generations, &st.history, &st.current_result);
-            (st.win.clone(), collapsed, on_craft, doctor_req, keep_maps_open)
+            (
+                st.win.clone(),
+                collapsed,
+                had_pin,
+                on_craft,
+                doctor_req,
+                keep_maps_open,
+            )
         };
-        let (win, collapsed, on_craft, doctor_req, keep_maps_open) = win;
         if let Some((tx, generation)) = doctor_req {
             let _ = tx.send(UiAction::RequestBuildDoctor { generation });
         }
@@ -351,7 +362,7 @@ impl OverlayUi {
             // `render_selected()` calls `tips.hide_all()` once before rebuilding chrome/body.
             self.render_selected();
         }
-        if collapsed {
+        if collapsed || had_pin {
             self.refresh_window_width_only();
         }
         if win.is_layer_window() {
@@ -675,6 +686,15 @@ impl OverlayUi {
     /// updates the persistent tab button `.active` classes and switches to the cached tab panel
     /// in O(1) when already built for the current item, building lazily only on first visit or
     /// after targeted invalidation (e.g. `PriceUpdate`).
+    pub(super) fn rerender_price_tab_only(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            Self::invalidate_tab_panel(&mut st, 4);
+        }
+        self.render_body_only();
+        self.reset_hide_timer();
+    }
+
     pub(super) fn render_body_only(&self) {
         let (tips_pre_hide, need_full) = {
             let Ok(st) = self.state.try_borrow() else {

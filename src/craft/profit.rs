@@ -257,7 +257,7 @@ pub(crate) fn recommend_profit_moves(
                 let magic_strata = build_side_strata(
                     &base_ext,
                     None,
-                    None,
+                    (open_magic.len() == 1).then_some(open_magic[0]),
                     &item_pool_mods,
                     false,
                     live_div,
@@ -304,7 +304,7 @@ pub(crate) fn recommend_profit_moves(
                 let rare_strata = build_side_strata(
                     &base_ext,
                     Some("Rare"),
-                    None,
+                    (open_rare.len() == 1).then_some(open_rare[0]),
                     &item_pool_mods,
                     false,
                     live_div,
@@ -365,7 +365,7 @@ pub(crate) fn recommend_profit_moves(
                 Some(build_side_strata(
                     &base_ext,
                     None,
-                    None,
+                    (open_rare.len() == 1).then_some(open_rare[0]),
                     &item_pool_mods,
                     false,
                     live_div,
@@ -1084,7 +1084,7 @@ fn build_side_strata(
             }
             let sim_ext =
                 apply_mod_to_v3_extract(base_ext, new_rarity, rep.em.mod_entry, as_desecrated);
-            if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::PointOnly) {
+            if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::RawPointOnly) {
                 let (fair, _, _) = v3_pred_to_ex(pred, live_div);
                 if fair.is_finite() && fair > 0.0 {
                     prices[side_off + stratum] = Some(fair.min(price_cap));
@@ -1442,7 +1442,7 @@ fn evaluate_alchemy_profit(
     // Normal -> Rare rarity transition is applied ONCE instead of once per mod!
     let mut rare_base_ext = base_ext.clone();
     rare_base_ext.rarity = "Rare".to_string();
-    let rare_base_price = evaluate_v3_raw_mode(&rare_base_ext, V3EvalMode::PointOnly)
+    let rare_base_price = evaluate_v3_raw_mode(&rare_base_ext, V3EvalMode::RawPointOnly)
         .map(|p| v3_pred_to_ex(p, live_div).0)
         .filter(|&x| x.is_finite() && x > 0.0)
         .unwrap_or(current_price_ex)
@@ -2031,7 +2031,7 @@ fn evaluate_perfect_essences_profit(
         for s_ext in &applicable_exts {
             for cm in &cand_mods {
                 let sim = apply_mod_to_v3_extract(s_ext, None, cm, false);
-                if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::PointOnly) {
+                if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
                     let (fair, _, _) = v3_pred_to_ex(pred, live_div);
                     if fair.is_finite() && fair > 0.0 {
                         outcomes.push((p_each, fair.min(price_cap)));

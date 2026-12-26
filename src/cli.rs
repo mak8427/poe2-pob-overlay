@@ -716,6 +716,25 @@ Usage:\n  \
             let chk = |ok: bool, label: &str, detail: String| {
                 println!("[{}] {label}: {detail}", if ok { "OK  " } else { "WARN" });
             };
+            let env_overlay_gsk = env::var("POE2_OVERLAY_GSK_RENDERER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let env_gsk = env::var("GSK_RENDERER")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let renderer_detail = match env_overlay_gsk {
+                Some(ref r) => format!("{r} (via POE2_OVERLAY_GSK_RENDERER; config={})", cfg.ui.normalized_renderer()),
+                None => match cfg.ui.gsk_renderer_override() {
+                    Some(r) => format!("{r} (config [ui] renderer)"),
+                    None => match env_gsk {
+                        Some(ref g) => format!("auto -> ambient GSK_RENDERER={g}"),
+                        None => "auto (GTK4 hardware GPU default)".to_string(),
+                    },
+                },
+            };
+            chk(true, "UI renderer", renderer_detail);
             let pob_dir = cfg.resolve_pob_dir();
             chk(pob_dir.exists(), "PoB 2 dir", pob_dir.display().to_string());
             let builds_dir = cfg.resolve_builds_dir();

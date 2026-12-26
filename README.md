@@ -235,6 +235,9 @@ hide_on_focus_loss = true   # Auto-hide HUD on alt-tab or virtual desktop switch
 auto_hide_ms = 14000
 compact_default = false
 opacity = 0.96
+# GSK renderer: "auto" (default, hardware GPU Vulkan/GL), "vulkan", "gl", "ngl", or "cairo" (low-RAM CPU).
+# Requires daemon restart to take effect; POE2_OVERLAY_GSK_RENDERER env var overrides everything.
+renderer = "auto"
 # Optional Wayland output name (`niri msg outputs`, `hyprctl monitors`, `wlr-randr`):
 # monitor = "DP-1"
 
@@ -369,6 +372,7 @@ src/
 └── ui/                # GTK4 layer-shell HUD, EU5 nested tooltips, Wiki glossary & themes
 assets/
 ├── poe2/              # Bundled MIT-licensed SVG ornaments & icons
+├── pricing/           # Embedded zero-copy POE2M4 offline pricing model binary
 ├── builds/            # 35 PoE 2 build archetypes & skill combo matrices
 ├── trade_ranker.js    # In-page PoE 2 Trade Tier List drawer & badge stamper
 └── trade_setup.html   # Local 1-click bookmarklet installer page
@@ -376,6 +380,7 @@ lua/
 ├── pob_bridge.lua     # Standalone headless Path of Building 2 LuaJIT RPC bridge
 └── json.lua           # Bundled LuaJIT 5.1 JSON encoder/decoder
 scripts/
+├── check.sh           # Single-command clippy, tests, syntax & release parity gate
 ├── setup-pob2.sh      # Multi-distro fast PoB 2 installer (AUR / Flathub / Nix / Headless)
 └── setup-windows.ps1  # Windows PoB 2 installer & WSL2 bridge configurator
 packaging/

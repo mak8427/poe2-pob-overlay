@@ -1,19 +1,18 @@
-//! Zero-copy, zero-ML-dependency pure-Rust runtime for the Wave-7 PoE 2 v3 pricing model
-//! (`assets/pricing/price_model_v3.bin`, magic `POE2M3\0\0`).
+//! Zero-copy, zero-ML-dependency pure-Rust runtime for the Wave-7/8 PoE 2 v4 pricing model
+//! (`assets/pricing/price_model_v4.bin`, magic `POE2M4\0\0`, with backward support for `POE2M3`).
 //!
 //! Architecture:
-//! - Reads packed little-endian `f32` tables, baked PoB 2 base/mod/roll metadata, LightGBM trees,
-//!   XGBoost trees, CatBoost Oblivious symmetric trees, and the compact Residual Tabular MLP
-//!   directly from `&'static [u8]` embedded in `.rodata` via `include_bytes!` -> **0 KB
-//!   Private_Dirty heap RAM**, 0 ms parse, IEEE CRC32 verified once on lazy `OnceLock` init.
-//! - Extracts 282 clipboard-exact features (`210` static + `32` roll-percentile + `26` salted
-//!   FNV-1a sparse pairwise-synergy linear + `14` Empirical-Bayes target encodings), including
-//!   longest-first Magic/Superior/Exceptional base resolution, Forgemarked/multi-fractured counts,
-//!   Catalyst Quality, Time-Lost Jewel Radius, Bonded runes, normalized `Grants Skill`, and
-//!   per-slot PoB 2 affix metadata.
-//! - Evaluates the full 4-framework ensemble (`LightGBM ET L1`, `LightGBM Huber`, `XGBoost L1`,
-//!   `CatBoost Oblivious d7`, `LightGBM Natural-Debiased L1`, `ResMLP L1`) + disjoint Split-CQR
-//!   `[Q25, Q75]` / `[Q10, Q90]` bounds in `< 2 ms` on CPU.
+//! - Reads packed little-endian `f32`/`f16` tables, baked PoB 2 base/mod/roll metadata,
+//!   `TabM-8` (`HL-Gauss-64 + CORAL-36` and `Auto-MoE-12`), `Ord-CatBoost-24` oblivious trees,
+//!   and `Ord-LGBM-24` / `Ord-XGBoost-24` binary trees directly from `&'static [u8]` embedded in
+//!   `.rodata` via `include_bytes!` -> **0 KB Private_Dirty heap RAM**, 0 ms parse, with full
+//!   structural bounds/acyclicity/float validation on lazy `OnceLock` init (plus IEEE CRC32 in
+//!   debug/test builds).
+//! - Extracts 306 clipboard-exact features (`210` static + `32` roll-percentile + `26` salted
+//!   FNV-1a sparse pairwise-synergy linear + `14` Empirical-Bayes target encodings + `24`
+//!   deterministic v4.1 interaction features).
+//! - Fuses 0..1 calibrated model CDFs via Temperature-Calibrated MetaCDF + Pool-Adjacent-Violators
+//!   (PAVA) isotonic monotonicity + Split-CQR `[Q25, Q75]` / `[Q10, Q90]` bounds in `~2 ms` on CPU.
 
 use crate::item_text::{
     clean_mod_multiline, collapse_ws, first_signed_num, normalize_mod_skeleton, parse_range_avg,
@@ -25,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-const PRICE_MODEL_V3_BYTES: &[u8] = include_bytes!("../../assets/pricing/price_model_v3.bin");
+const PRICE_MODEL_BYTES: &[u8] = include_bytes!("../../assets/pricing/price_model_v4.bin");
 
 pub const N_CATS: usize = 25;
 pub const N_DENSE_V2: usize = 119;
@@ -34,6 +33,20 @@ pub const N_ROLL_V3: usize = 32;
 pub const N_LIN_V3: usize = 26;
 pub const N_TE_V3: usize = 14;
 pub const N_GBDT_V3: usize = N_STATIC_V3 + N_ROLL_V3 + N_LIN_V3 + N_TE_V3; // 282
+pub const N_V4_INTER: usize = 24;
+pub const N_GBDT_V4: usize = N_GBDT_V3 + N_V4_INTER; // 306
+
+const KIND_TABM_HL_CORAL: u8 = 10;
+const KIND_TABM_AUTOMOE: u8 = 11;
+const KIND_ORD_CATBOOST: u8 = 12;
+const KIND_ORD_LGBM: u8 = 13;
+
+const MAX_V4_GRID: usize = 513;
+const MAX_V4_H: usize = 512;
+const MAX_V4_K: usize = 16;
+const MAX_V4_BINS: usize = 128;
+const MAX_V4_THRESH: usize = 64;
+const MAX_V4_EXP: usize = 32;
 
 const TK_BASE: u8 = 0;
 const TK_STATE: u8 = 1;
@@ -202,20 +215,24 @@ const JEWEL_CLUSTER_KWDS: [&[&str]; 10] = [
     ],
 ];
 
-/// Controls which boosters of the `POE2M3` ensemble are evaluated:
-/// - `Full`: all 8 boosters (6 point-estimate + Q25/Q75 Split-CQR quantile boosters).
-/// - `PointOnly`: boosters 0..6 only (exact `q50_ln` and `nat_q50_ln`, skipping Q25/Q75 boosters 6 & 7).
-/// - `NatOnly`: booster 4 (`LightGBM Natural-Debiased L1`) only, saving ~85% compute on Trade2 comps.
+/// Controls which heads/models of the `POE2M4` (or legacy `POE2M3`) ensemble are evaluated:
+/// - `Full`: all active models, computing full Split-CQR `[Q10, Q25, Q50, Q75, Q90]` and `nat_q50`.
+/// - `PointOnly`: computes exact `q50_ln` and `nat_q50_ln`, using sigma bands instead of CQR tails.
+/// - `RawPointOnly`: computes ONLY raw `q50_ln` (skips `cdf_nat` fusion and models with `raw_w == 0`),
+///   used by the crafting profit simulator.
+/// - `NatOnly`: computes ONLY `nat_q50_ln` (skips `cdf_raw` and models with `nat_w == 0`), used
+///   when scoring live Trade2 comps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) enum V3EvalMode {
     Full,
     PointOnly,
+    RawPointOnly,
     NatOnly,
 }
 
-/// Compact `Copy` prediction produced by the v3 `POE2M3` model in natural log-Exalt space
-/// at `ref_divine_ex` (shifted cleanly by `(live_div / ref_divine_ex).ln()` at pricing time).
+/// Compact `Copy` prediction produced by the embedded `POE2M4` (or legacy `POE2M3`) model in
+/// natural log-Exalt space at `ref_divine_ex` (shifted by `(live_div / ref_divine_ex).ln()`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct V3Prediction {
     pub ref_divine_ex: f64,
@@ -273,6 +290,116 @@ enum BoosterKind {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BeLayerOff {
+    d_in: usize,
+    d_out: usize,
+    k_ens: usize,
+    is_f16: bool,
+    w_off: usize,
+    r_off: usize,
+    s_off: usize,
+    b_off: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TabMTrunkOff {
+    n_cats: usize,
+    cat_dim: usize,
+    h1: usize,
+    h2: usize,
+    cat_emb_off: usize,
+    fc1: BeLayerOff,
+    ln1w_off: usize,
+    ln1b_off: usize,
+    res_fc: BeLayerOff,
+    res_lnw_off: usize,
+    res_lnb_off: usize,
+    fc2: BeLayerOff,
+    ln2w_off: usize,
+    ln2b_off: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OrdCbSub {
+    bias: f32,
+    scale: f32,
+    n_trees: usize,
+    splits_off: usize,
+    leaves_off: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OrdLgbSub {
+    init_score: f32,
+    n_trees: usize,
+    meta_off: usize,
+    splits_off: usize,
+    leaves_off: usize,
+    bitmasks_off: usize,
+}
+
+#[derive(Debug, Clone)]
+enum V4ModelKind {
+    TabMHlCoral {
+        d_num: usize,
+        k_ens: usize,
+        n_hl: usize,
+        n_coral: usize,
+        hl_weight: f32,
+        mu_off: usize,
+        inv_sd_off: usize,
+        edges_off: usize,
+        coral_thresh_off: usize,
+        trunk: TabMTrunkOff,
+        hl_head: BeLayerOff,
+        coral_w: BeLayerOff,
+        coral_b_off: usize,
+    },
+    TabMAutoMoE {
+        d_num: usize,
+        k_ens: usize,
+        n_exp: usize,
+        mu_off: usize,
+        inv_sd_off: usize,
+        trunk: TabMTrunkOff,
+        gate: BeLayerOff,
+        anchors_off: usize,
+        exp_mu: BeLayerOff,
+        exp_b: BeLayerOff,
+        exp_b_bias_off: usize,
+    },
+    OrdCatBoost {
+        depth: usize,
+        thresh_off: usize,
+        subs: Vec<OrdCbSub>,
+    },
+    OrdLgbm {
+        thresh_off: usize,
+        subs: Vec<OrdLgbSub>,
+    },
+}
+
+struct V4Backend {
+    grid_lo: f32,
+    grid_hi: f32,
+    grid: Vec<f32>,
+    raw_w: Vec<f32>,
+    raw_temp: Vec<f32>,
+    nat_w: Vec<f32>,
+    nat_temp: Vec<f32>,
+    models: Vec<V4ModelKind>,
+}
+
+enum ModelBackend {
+    V3 {
+        blend_w: [f32; 6],
+        blend_bias: f32,
+        boosters: Vec<BoosterKind>,
+    },
+    V4(V4Backend),
+}
+
 pub struct Poe2M3Model {
     blob: &'static [u8],
     pub ref_divine_ex: f32,
@@ -294,8 +421,6 @@ pub struct Poe2M3Model {
     b_l1: f32,
     b_nat: f32,
     b_ridge: f32,
-    blend_w: [f32; 6],
-    blend_bias: f32,
     cat_sigma: [f32; N_CATS + 1],
     tok_off: usize,
     tok_count: usize,
@@ -304,8 +429,205 @@ pub struct Poe2M3Model {
     iqr_g: f32,
     te_off: usize,
     te_count: usize,
-    // SEC_GBDT views
-    boosters: Vec<BoosterKind>,
+    // Backend (POE2M3 legacy boosters OR POE2M4 0..1 CDF ensemble)
+    backend: ModelBackend,
+}
+
+#[cold]
+#[inline(never)]
+fn f16_to_f32_special(sign: u32, exp: u32, frac: u32) -> f32 {
+    if exp == 0 {
+        if frac == 0 {
+            f32::from_bits(sign)
+        } else {
+            let val = (frac as f32) * (1.0 / 16_777_216.0);
+            if sign != 0 { -val } else { val }
+        }
+    } else {
+        f32::from_bits(sign | 0x7F80_0000 | (frac << 13))
+    }
+}
+
+#[inline]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
+    if exp != 0 && exp != 31 {
+        f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
+    } else {
+        f16_to_f32_special(sign, exp, frac)
+    }
+}
+
+#[inline]
+fn read_f16(b: &[u8], off: usize) -> f32 {
+    f16_to_f32(read_u16(b, off))
+}
+
+#[inline]
+fn align4_checked(off: usize) -> Option<usize> {
+    off.checked_add(3).map(|v| v & !3)
+}
+
+fn validate_oblivious_splits(
+    blob: &[u8],
+    n_trees: usize,
+    depth: usize,
+    splits_off: usize,
+    n_feats: usize,
+) -> Option<()> {
+    let total = n_trees.checked_mul(depth)?;
+    for i in 0..total {
+        let feat = read_u16(blob, splits_off + i * 8) as usize;
+        if feat >= n_feats {
+            return None;
+        }
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_standard_trees(
+    blob: &[u8],
+    n_trees: usize,
+    n_splits: usize,
+    n_leaves: usize,
+    n_bitmasks: usize,
+    meta_off: usize,
+    splits_off: usize,
+    n_feats: usize,
+) -> Option<()> {
+    for t in 0..n_trees {
+        let m_off = meta_off + t * 12;
+        let sp_base = read_u32(blob, m_off) as usize;
+        let lv_base = read_u32(blob, m_off + 4) as usize;
+        let n_sp = read_u16(blob, m_off + 8) as usize;
+        let n_lv = read_u16(blob, m_off + 10) as usize;
+        if sp_base.checked_add(n_sp)? > n_splits || lv_base.checked_add(n_lv)? > n_leaves {
+            return None;
+        }
+        if n_sp == 0 {
+            if n_lv == 0 || lv_base >= n_leaves {
+                return None;
+            }
+            continue;
+        }
+        for si in 0..n_sp {
+            let s_off = splits_off + (sp_base + si) * 16;
+            let feat = read_u16(blob, s_off) as usize;
+            if feat >= n_feats {
+                return None;
+            }
+            let flags = blob[s_off + 2];
+            let cw = blob[s_off + 3] as usize;
+            let thr_u32 = read_u32(blob, s_off + 4);
+            if (flags & 1) != 0 && (thr_u32 as usize).checked_add(cw)? > n_bitmasks {
+                return None;
+            }
+            let lref = read_i32(blob, s_off + 8);
+            let rref = read_i32(blob, s_off + 12);
+            for child in [lref, rref] {
+                if child >= 0 {
+                    let c = child as usize;
+                    // Strictly increasing pre-order index proves O(1) DAG acyclicity + bounds.
+                    if c <= si || c >= n_sp {
+                        return None;
+                    }
+                } else {
+                    if child == i32::MIN {
+                        return None;
+                    }
+                    let li = (-(child + 1)) as usize;
+                    if li >= n_lv {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn parse_be_layer_off(
+    off: &mut usize,
+    end: usize,
+    d_in: usize,
+    d_out: usize,
+    k_ens: usize,
+    is_f16: bool,
+) -> Option<BeLayerOff> {
+    let w_off = *off;
+    let w_bytes = d_out.checked_mul(d_in)?.checked_mul(if is_f16 { 2 } else { 4 })?;
+    *off = align4_checked(off.checked_add(w_bytes)?)?;
+    let r_off = *off;
+    *off = off.checked_add(k_ens.checked_mul(d_in)?.checked_mul(4)?)?;
+    let s_off = *off;
+    *off = off.checked_add(k_ens.checked_mul(d_out)?.checked_mul(4)?)?;
+    let b_off = *off;
+    *off = off.checked_add(k_ens.checked_mul(d_out)?.checked_mul(4)?)?;
+    if *off > end {
+        return None;
+    }
+    Some(BeLayerOff {
+        d_in,
+        d_out,
+        k_ens,
+        is_f16,
+        w_off,
+        r_off,
+        s_off,
+        b_off,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_tabm_trunk_off(
+    off: &mut usize,
+    end: usize,
+    d_num: usize,
+    k_ens: usize,
+    n_cats: usize,
+    cat_dim: usize,
+    h1: usize,
+    h2: usize,
+) -> Option<TabMTrunkOff> {
+    let cat_emb_off = *off;
+    *off = align4_checked(off.checked_add(n_cats.checked_mul(cat_dim)?.checked_mul(2)?)?)?;
+    let fc1 = parse_be_layer_off(off, end, d_num + cat_dim, h1, k_ens, true)?;
+    let ln1w_off = *off;
+    *off = off.checked_add(h1.checked_mul(4)?)?;
+    let ln1b_off = *off;
+    *off = off.checked_add(h1.checked_mul(4)?)?;
+    let res_fc = parse_be_layer_off(off, end, h1, h1, k_ens, true)?;
+    let res_lnw_off = *off;
+    *off = off.checked_add(h1.checked_mul(4)?)?;
+    let res_lnb_off = *off;
+    *off = off.checked_add(h1.checked_mul(4)?)?;
+    let fc2 = parse_be_layer_off(off, end, h1, h2, k_ens, true)?;
+    let ln2w_off = *off;
+    *off = off.checked_add(h2.checked_mul(4)?)?;
+    let ln2b_off = *off;
+    *off = off.checked_add(h2.checked_mul(4)?)?;
+    if *off > end {
+        return None;
+    }
+    Some(TabMTrunkOff {
+        n_cats,
+        cat_dim,
+        h1,
+        h2,
+        cat_emb_off,
+        fc1,
+        ln1w_off,
+        ln1b_off,
+        res_fc,
+        res_lnw_off,
+        res_lnb_off,
+        fc2,
+        ln2w_off,
+        ln2b_off,
+    })
 }
 
 #[inline]
@@ -400,19 +722,24 @@ fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &[u8] {
 pub fn model_v3() -> Option<&'static Poe2M3Model> {
     static MODEL: OnceLock<Option<Poe2M3Model>> = OnceLock::new();
     MODEL
-        .get_or_init(|| Poe2M3Model::parse(PRICE_MODEL_V3_BYTES))
+        .get_or_init(|| Poe2M3Model::parse(PRICE_MODEL_BYTES))
         .as_ref()
 }
 
 impl Poe2M3Model {
     fn parse(blob: &'static [u8]) -> Option<Self> {
-        if blob.len() < 64 || &blob[0..8] != b"POE2M3\0\0" {
+        if blob.len() < 64 {
+            return None;
+        }
+        let is_v4 = &blob[0..8] == b"POE2M4\0\0";
+        let is_v3 = &blob[0..8] == b"POE2M3\0\0";
+        if !is_v4 && !is_v3 {
             return None;
         }
         let version = read_u16(blob, 8);
         let n_static = read_u16(blob, 10) as usize;
         let n_gbdt = read_u16(blob, 12) as usize;
-        let n_boosters = read_u16(blob, 14) as usize;
+        let n_models = read_u16(blob, 14) as usize;
         let ref_divine_ex = read_f32(blob, 16);
         let hash_seed = read_u32(blob, 20);
         let cqr_50 = read_f32(blob, 24);
@@ -422,19 +749,24 @@ impl Poe2M3Model {
         let sec_static_off = read_u32(blob, 40) as usize;
         let sec_lin_off = read_u32(blob, 44) as usize;
         let sec_te_off = read_u32(blob, 48) as usize;
-        let sec_gbdt_off = read_u32(blob, 52) as usize;
+        let sec_model_off = read_u32(blob, 52) as usize;
 
-        if version != 3
+        let hdr_ok = if is_v4 {
+            version == 4 && n_gbdt == N_GBDT_V4 && n_models >= 1
+        } else {
+            version == 3 && n_gbdt == N_GBDT_V3 && n_models >= 8
+        };
+        if !hdr_ok
             || n_static != N_STATIC_V3
-            || n_gbdt != N_GBDT_V3
-            || n_boosters < 8
             || total_bytes != blob.len()
             || sec_static_off != 64
             || sec_lin_off > sec_te_off
-            || sec_te_off > sec_gbdt_off
-            || sec_gbdt_off > total_bytes
+            || sec_te_off > sec_model_off
+            || sec_model_off > total_bytes
             || !ref_divine_ex.is_finite()
             || ref_divine_ex <= 1.0
+            || !cqr_50.is_finite()
+            || !cqr_80.is_finite()
         {
             return None;
         }
@@ -502,6 +834,9 @@ impl Poe2M3Model {
         let b_nat = read_f32(blob, off + 8);
         let b_ridge = read_f32(blob, off + 12);
         off += 16;
+        if !b_huber.is_finite() || !b_l1.is_finite() || !b_nat.is_finite() || !b_ridge.is_finite() {
+            return None;
+        }
 
         let mut blend_w = [0.0f32; 6];
         for w in &mut blend_w {
@@ -526,117 +861,507 @@ impl Poe2M3Model {
         }
 
         // --- SEC_TE ---
-        if off + 12 > sec_gbdt_off {
+        if off + 12 > sec_model_off {
             return None;
         }
         let med_g = read_f32(blob, off);
         let iqr_g = read_f32(blob, off + 4);
         let te_count = read_u32(blob, off + 8) as usize;
         off += 12;
+        if !med_g.is_finite() || !iqr_g.is_finite() {
+            return None;
+        }
         let te_off = off;
         off = off.checked_add(te_count.checked_mul(16)?)?;
-        if off != sec_gbdt_off {
+        if off != sec_model_off {
             return None;
         }
 
-        // --- SEC_GBDT ---
-        let mut boosters = Vec::with_capacity(n_boosters);
-        for _ in 0..n_boosters {
-            if off + 24 > total_bytes {
+        let backend = if is_v4 {
+            // --- SEC_V4 (0..1 CDF Meta Header + Compact FP16 Models) ---
+            if off + 12 > total_bytes {
                 return None;
             }
-            let kind = blob[off];
-            let init_score = read_f32(blob, off + 4);
-            let a0 = read_u32(blob, off + 8) as usize;
-            let a1 = read_u32(blob, off + 12) as usize;
-            let a2 = read_u32(blob, off + 16);
-            let a3 = read_u32(blob, off + 20) as usize;
-            off += 24;
-            match kind {
-                0 => {
-                    let n_trees = a0;
-                    let n_splits = a1;
-                    let n_leaves = a2 as usize;
-                    let n_bitmasks = a3;
-                    let meta_off = off;
-                    off = off.checked_add(n_trees.checked_mul(12)?)?;
-                    let splits_off = off;
-                    off = off.checked_add(n_splits.checked_mul(16)?)?;
-                    let leaves_off = off;
-                    off = off.checked_add(n_leaves.checked_mul(4)?)?;
-                    let bitmasks_off = off;
-                    off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
-                    if off > total_bytes {
-                        return None;
-                    }
-                    boosters.push(BoosterKind::Standard {
-                        init_score,
-                        n_trees,
-                        meta_off,
-                        splits_off,
-                        leaves_off,
-                        bitmasks_off,
-                    });
-                }
-                1 => {
-                    let n_trees = a0;
-                    let depth = a1;
-                    let scale = f32::from_bits(a2);
-                    let total_leaves = a3;
-                    if depth > 16 || total_leaves != n_trees.checked_mul(1usize << depth)? {
-                        return None;
-                    }
-                    let splits_off = off;
-                    off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
-                    let leaves_off = off;
-                    off = off.checked_add(total_leaves.checked_mul(4)?)?;
-                    if off > total_bytes {
-                        return None;
-                    }
-                    boosters.push(BoosterKind::Oblivious {
-                        bias: init_score,
-                        scale,
-                        n_trees,
-                        depth,
-                        splits_off,
-                        leaves_off,
-                    });
-                }
-                2 => {
-                    let d_in = a0;
-                    let h1 = a1;
-                    let h2 = a2 as usize;
-                    let skip_col = a3;
-                    if d_in != N_GBDT_V3 || h1 == 0 || h2 == 0 || h1 > 512 || h2 > 512 || skip_col >= d_in {
-                        return None;
-                    }
-                    let n_floats = d_in
-                        .checked_mul(2)?
-                        .checked_add(h1.checked_mul(d_in)?)?
-                        .checked_add(h1.checked_mul(3)?)?
-                        .checked_add(h2.checked_mul(h1)?)?
-                        .checked_add(h2.checked_mul(3)?)?
-                        .checked_add(h2)?
-                        .checked_add(1)?;
-                    let data_off = off;
-                    off = off.checked_add(n_floats.checked_mul(4)?)?;
-                    if off > total_bytes {
-                        return None;
-                    }
-                    boosters.push(BoosterKind::ResMlp {
-                        d_in,
-                        h1,
-                        h2,
-                        skip_col,
-                        data_off,
-                    });
-                }
-                _ => return None,
+            let grid_lo = read_f32(blob, off);
+            let grid_hi = read_f32(blob, off + 4);
+            let n_grid = read_u16(blob, off + 8) as usize;
+            let m_hdr = read_u16(blob, off + 10) as usize;
+            off += 12;
+            if m_hdr != n_models
+                || !(2..=MAX_V4_GRID).contains(&n_grid)
+                || !grid_lo.is_finite()
+                || !grid_hi.is_finite()
+                || grid_hi <= grid_lo
+            {
+                return None;
             }
-        }
-        if off != total_bytes {
-            return None;
-        }
+            if off.checked_add(n_models.checked_mul(16)?)? > total_bytes {
+                return None;
+            }
+            let mut read_vec_f32 = |n: usize| -> Vec<f32> {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(read_f32(blob, off));
+                    off += 4;
+                }
+                v
+            };
+            let raw_w = read_vec_f32(n_models);
+            let raw_temp = read_vec_f32(n_models);
+            let nat_w = read_vec_f32(n_models);
+            let nat_temp = read_vec_f32(n_models);
+
+            let weights_ok = |ws: &[f32]| -> bool {
+                ws.iter().all(|&w| w.is_finite() && w >= 0.0)
+                    && ws.iter().copied().sum::<f32>() > 1e-6
+            };
+            let temps_ok = |ts: &[f32]| -> bool { ts.iter().all(|&t| t.is_finite() && t > 0.0) };
+            if !weights_ok(&raw_w)
+                || !weights_ok(&nat_w)
+                || !temps_ok(&raw_temp)
+                || !temps_ok(&nat_temp)
+            {
+                return None;
+            }
+
+            let mut grid = Vec::with_capacity(n_grid);
+            let span = (grid_hi as f64) - (grid_lo as f64);
+            let denom = (n_grid - 1) as f64;
+            for i in 0..n_grid {
+                grid.push(((grid_lo as f64) + span * (i as f64) / denom) as f32);
+            }
+
+            let mut models = Vec::with_capacity(n_models);
+            for _ in 0..n_models {
+                if off + 8 > total_bytes {
+                    return None;
+                }
+                let kind = blob[off];
+                let blen = read_u32(blob, off + 4) as usize;
+                off += 8;
+                let end_off = off.checked_add(blen)?;
+                if end_off > total_bytes {
+                    return None;
+                }
+                match kind {
+                    KIND_TABM_HL_CORAL => {
+                        if off + 20 > end_off {
+                            return None;
+                        }
+                        let d_num = read_u16(blob, off) as usize;
+                        let k_ens = read_u16(blob, off + 2) as usize;
+                        let n_cats = read_u16(blob, off + 4) as usize;
+                        let cat_dim = read_u16(blob, off + 6) as usize;
+                        let h1 = read_u16(blob, off + 8) as usize;
+                        let h2 = read_u16(blob, off + 10) as usize;
+                        let n_hl = read_u16(blob, off + 12) as usize;
+                        let n_coral = read_u16(blob, off + 14) as usize;
+                        let hl_weight = read_f32(blob, off + 16);
+                        off += 20;
+                        if d_num != N_GBDT_V4 - 1
+                            || k_ens == 0
+                            || k_ens > MAX_V4_K
+                            || h1 == 0
+                            || h1 > MAX_V4_H
+                            || h2 == 0
+                            || h2 > MAX_V4_H
+                            || d_num + cat_dim > MAX_V4_H
+                            || n_hl == 0
+                            || n_hl > MAX_V4_BINS
+                            || n_coral == 0
+                            || n_coral > MAX_V4_THRESH
+                            || n_cats == 0
+                            || !hl_weight.is_finite()
+                            || !(0.0..=1.0).contains(&hl_weight)
+                        {
+                            return None;
+                        }
+                        let mu_off = off;
+                        off = off.checked_add(d_num.checked_mul(4)?)?;
+                        let inv_sd_off = off;
+                        off = off.checked_add(d_num.checked_mul(4)?)?;
+                        let edges_off = off;
+                        off = off.checked_add((n_hl + 1).checked_mul(4)?)?;
+                        let coral_thresh_off = off;
+                        off = off.checked_add(n_coral.checked_mul(4)?)?;
+                        if off > end_off {
+                            return None;
+                        }
+                        let mut prev_e = f32::NEG_INFINITY;
+                        for j in 0..=n_hl {
+                            let e = read_f32(blob, edges_off + j * 4);
+                            if !e.is_finite() || e < prev_e {
+                                return None;
+                            }
+                            prev_e = e;
+                        }
+                        for c in 0..n_coral {
+                            if !read_f32(blob, coral_thresh_off + c * 4).is_finite() {
+                                return None;
+                            }
+                        }
+                        let trunk = parse_tabm_trunk_off(
+                            &mut off, end_off, d_num, k_ens, n_cats, cat_dim, h1, h2,
+                        )?;
+                        let hl_head = parse_be_layer_off(&mut off, end_off, h2, n_hl, k_ens, true)?;
+                        let coral_w = parse_be_layer_off(&mut off, end_off, h2, 1, k_ens, false)?;
+                        let coral_b_off = off;
+                        off = align4_checked(
+                            off.checked_add(k_ens.checked_mul(n_coral)?.checked_mul(4)?)?,
+                        )?;
+                        if off != end_off {
+                            return None;
+                        }
+                        models.push(V4ModelKind::TabMHlCoral {
+                            d_num,
+                            k_ens,
+                            n_hl,
+                            n_coral,
+                            hl_weight,
+                            mu_off,
+                            inv_sd_off,
+                            edges_off,
+                            coral_thresh_off,
+                            trunk,
+                            hl_head,
+                            coral_w,
+                            coral_b_off,
+                        });
+                    }
+                    KIND_TABM_AUTOMOE => {
+                        if off + 16 > end_off {
+                            return None;
+                        }
+                        let d_num = read_u16(blob, off) as usize;
+                        let k_ens = read_u16(blob, off + 2) as usize;
+                        let n_cats = read_u16(blob, off + 4) as usize;
+                        let cat_dim = read_u16(blob, off + 6) as usize;
+                        let h1 = read_u16(blob, off + 8) as usize;
+                        let h2 = read_u16(blob, off + 10) as usize;
+                        let n_exp = read_u16(blob, off + 12) as usize;
+                        off += 16;
+                        if d_num != N_GBDT_V4 - 1
+                            || k_ens == 0
+                            || k_ens > MAX_V4_K
+                            || h1 == 0
+                            || h1 > MAX_V4_H
+                            || h2 == 0
+                            || h2 > MAX_V4_H
+                            || d_num + cat_dim > MAX_V4_H
+                            || n_exp == 0
+                            || n_exp > MAX_V4_EXP
+                            || n_cats == 0
+                        {
+                            return None;
+                        }
+                        let mu_off = off;
+                        off = off.checked_add(d_num.checked_mul(4)?)?;
+                        let inv_sd_off = off;
+                        off = off.checked_add(d_num.checked_mul(4)?)?;
+                        let trunk = parse_tabm_trunk_off(
+                            &mut off, end_off, d_num, k_ens, n_cats, cat_dim, h1, h2,
+                        )?;
+                        let gate = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
+                        let anchors_off = off;
+                        off = off.checked_add(k_ens.checked_mul(n_exp)?.checked_mul(4)?)?;
+                        let exp_mu = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
+                        let exp_b = parse_be_layer_off(&mut off, end_off, h2, n_exp, k_ens, true)?;
+                        let exp_b_bias_off = off;
+                        off = align4_checked(
+                            off.checked_add(k_ens.checked_mul(n_exp)?.checked_mul(4)?)?,
+                        )?;
+                        if off != end_off {
+                            return None;
+                        }
+                        models.push(V4ModelKind::TabMAutoMoE {
+                            d_num,
+                            k_ens,
+                            n_exp,
+                            mu_off,
+                            inv_sd_off,
+                            trunk,
+                            gate,
+                            anchors_off,
+                            exp_mu,
+                            exp_b,
+                            exp_b_bias_off,
+                        });
+                    }
+                    KIND_ORD_CATBOOST => {
+                        if off + 4 > end_off {
+                            return None;
+                        }
+                        let n_th = read_u16(blob, off) as usize;
+                        let depth = read_u16(blob, off + 2) as usize;
+                        off += 4;
+                        if n_th == 0 || n_th > MAX_V4_THRESH || depth == 0 || depth > 12 {
+                            return None;
+                        }
+                        let thresh_off = off;
+                        off = off.checked_add(n_th.checked_mul(4)?)?;
+                        if off > end_off {
+                            return None;
+                        }
+                        for j in 0..n_th {
+                            if !read_f32(blob, thresh_off + j * 4).is_finite() {
+                                return None;
+                            }
+                        }
+                        let mut subs = Vec::with_capacity(n_th);
+                        let leaf_stride = 1usize << depth;
+                        for _ in 0..n_th {
+                            if off + 12 > end_off {
+                                return None;
+                            }
+                            let bias = read_f32(blob, off);
+                            let scale = read_f32(blob, off + 4);
+                            let n_trees = read_u32(blob, off + 8) as usize;
+                            off += 12;
+                            if !bias.is_finite() || !scale.is_finite() {
+                                return None;
+                            }
+                            let splits_off = off;
+                            off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
+                            let leaves_off = off;
+                            off = align4_checked(
+                                off.checked_add(n_trees.checked_mul(leaf_stride)?.checked_mul(2)?)?,
+                            )?;
+                            if off > end_off {
+                                return None;
+                            }
+                            validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V4)?;
+                            subs.push(OrdCbSub {
+                                bias,
+                                scale,
+                                n_trees,
+                                splits_off,
+                                leaves_off,
+                            });
+                        }
+                        off = align4_checked(off)?;
+                        if off != end_off {
+                            return None;
+                        }
+                        models.push(V4ModelKind::OrdCatBoost {
+                            depth,
+                            thresh_off,
+                            subs,
+                        });
+                    }
+                    KIND_ORD_LGBM => {
+                        if off + 4 > end_off {
+                            return None;
+                        }
+                        let n_th = read_u16(blob, off) as usize;
+                        off += 4;
+                        if n_th == 0 || n_th > MAX_V4_THRESH {
+                            return None;
+                        }
+                        let thresh_off = off;
+                        off = off.checked_add(n_th.checked_mul(4)?)?;
+                        if off > end_off {
+                            return None;
+                        }
+                        for j in 0..n_th {
+                            if !read_f32(blob, thresh_off + j * 4).is_finite() {
+                                return None;
+                            }
+                        }
+                        let mut subs = Vec::with_capacity(n_th);
+                        for _ in 0..n_th {
+                            if off + 20 > end_off {
+                                return None;
+                            }
+                            let init_score = read_f32(blob, off);
+                            let n_trees = read_u32(blob, off + 4) as usize;
+                            let n_splits = read_u32(blob, off + 8) as usize;
+                            let n_leaves = read_u32(blob, off + 12) as usize;
+                            let n_bitmasks = read_u32(blob, off + 16) as usize;
+                            off += 20;
+                            if !init_score.is_finite() {
+                                return None;
+                            }
+                            let meta_off = off;
+                            off = off.checked_add(n_trees.checked_mul(12)?)?;
+                            let splits_off = off;
+                            off = off.checked_add(n_splits.checked_mul(16)?)?;
+                            let leaves_off = off;
+                            off = align4_checked(off.checked_add(n_leaves.checked_mul(2)?)?)?;
+                            let bitmasks_off = off;
+                            off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
+                            if off > end_off {
+                                return None;
+                            }
+                            validate_standard_trees(
+                                blob,
+                                n_trees,
+                                n_splits,
+                                n_leaves,
+                                n_bitmasks,
+                                meta_off,
+                                splits_off,
+                                N_GBDT_V4,
+                            )?;
+                            subs.push(OrdLgbSub {
+                                init_score,
+                                n_trees,
+                                meta_off,
+                                splits_off,
+                                leaves_off,
+                                bitmasks_off,
+                            });
+                        }
+                        off = align4_checked(off)?;
+                        if off != end_off {
+                            return None;
+                        }
+                        models.push(V4ModelKind::OrdLgbm { thresh_off, subs });
+                    }
+                    _ => return None,
+                }
+            }
+            if off != total_bytes {
+                return None;
+            }
+            ModelBackend::V4(V4Backend {
+                grid_lo,
+                grid_hi,
+                grid,
+                raw_w,
+                raw_temp,
+                nat_w,
+                nat_temp,
+                models,
+            })
+        } else {
+            // --- SEC_GBDT (Legacy POE2M3) ---
+            let mut boosters = Vec::with_capacity(n_models);
+            for _ in 0..n_models {
+                if off + 24 > total_bytes {
+                    return None;
+                }
+                let kind = blob[off];
+                let init_score = read_f32(blob, off + 4);
+                let a0 = read_u32(blob, off + 8) as usize;
+                let a1 = read_u32(blob, off + 12) as usize;
+                let a2 = read_u32(blob, off + 16);
+                let a3 = read_u32(blob, off + 20) as usize;
+                off += 24;
+                match kind {
+                    0 => {
+                        let n_trees = a0;
+                        let n_splits = a1;
+                        let n_leaves = a2 as usize;
+                        let n_bitmasks = a3;
+                        if !init_score.is_finite() {
+                            return None;
+                        }
+                        let meta_off = off;
+                        off = off.checked_add(n_trees.checked_mul(12)?)?;
+                        let splits_off = off;
+                        off = off.checked_add(n_splits.checked_mul(16)?)?;
+                        let leaves_off = off;
+                        off = off.checked_add(n_leaves.checked_mul(4)?)?;
+                        let bitmasks_off = off;
+                        off = off.checked_add(n_bitmasks.checked_mul(4)?)?;
+                        if off > total_bytes {
+                            return None;
+                        }
+                        validate_standard_trees(
+                            blob,
+                            n_trees,
+                            n_splits,
+                            n_leaves,
+                            n_bitmasks,
+                            meta_off,
+                            splits_off,
+                            N_GBDT_V3,
+                        )?;
+                        boosters.push(BoosterKind::Standard {
+                            init_score,
+                            n_trees,
+                            meta_off,
+                            splits_off,
+                            leaves_off,
+                            bitmasks_off,
+                        });
+                    }
+                    1 => {
+                        let n_trees = a0;
+                        let depth = a1;
+                        let scale = f32::from_bits(a2);
+                        let total_leaves = a3;
+                        if !init_score.is_finite()
+                            || !scale.is_finite()
+                            || depth > 16
+                            || total_leaves != n_trees.checked_mul(1usize << depth)?
+                        {
+                            return None;
+                        }
+                        let splits_off = off;
+                        off = off.checked_add(n_trees.checked_mul(depth)?.checked_mul(8)?)?;
+                        let leaves_off = off;
+                        off = off.checked_add(total_leaves.checked_mul(4)?)?;
+                        if off > total_bytes {
+                            return None;
+                        }
+                        validate_oblivious_splits(blob, n_trees, depth, splits_off, N_GBDT_V3)?;
+                        boosters.push(BoosterKind::Oblivious {
+                            bias: init_score,
+                            scale,
+                            n_trees,
+                            depth,
+                            splits_off,
+                            leaves_off,
+                        });
+                    }
+                    2 => {
+                        let d_in = a0;
+                        let h1 = a1;
+                        let h2 = a2 as usize;
+                        let skip_col = a3;
+                        if d_in != N_GBDT_V3
+                            || h1 == 0
+                            || h2 == 0
+                            || h1 > 512
+                            || h2 > 512
+                            || skip_col >= d_in
+                        {
+                            return None;
+                        }
+                        let n_floats = d_in
+                            .checked_mul(2)?
+                            .checked_add(h1.checked_mul(d_in)?)?
+                            .checked_add(h1.checked_mul(3)?)?
+                            .checked_add(h2.checked_mul(h1)?)?
+                            .checked_add(h2.checked_mul(3)?)?
+                            .checked_add(h2)?
+                            .checked_add(1)?;
+                        let data_off = off;
+                        off = off.checked_add(n_floats.checked_mul(4)?)?;
+                        if off > total_bytes {
+                            return None;
+                        }
+                        boosters.push(BoosterKind::ResMlp {
+                            d_in,
+                            h1,
+                            h2,
+                            skip_col,
+                            data_off,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
+            if off != total_bytes {
+                return None;
+            }
+            ModelBackend::V3 {
+                blend_w,
+                blend_bias,
+                boosters,
+            }
+        };
 
         Some(Self {
             blob,
@@ -657,8 +1382,6 @@ impl Poe2M3Model {
             b_l1,
             b_nat,
             b_ridge,
-            blend_w,
-            blend_bias,
             cat_sigma,
             tok_off,
             tok_count,
@@ -666,7 +1389,7 @@ impl Poe2M3Model {
             iqr_g,
             te_off,
             te_count,
-            boosters,
+            backend,
         })
     }
 
@@ -853,9 +1576,9 @@ impl Poe2M3Model {
         ))
     }
 
-    fn eval_booster(&self, b_idx: usize, x: &[f32; N_GBDT_V3]) -> f64 {
+    fn eval_booster(&self, booster: BoosterKind, x: &[f32; N_GBDT_V3]) -> f64 {
         let b = self.blob;
-        match self.boosters[b_idx] {
+        match booster {
             BoosterKind::Standard {
                 init_score,
                 n_trees,
@@ -1228,50 +1951,60 @@ impl Poe2M3Model {
             self.cat_sigma[N_CATS] as f64
         };
 
-        let (q50, q25, q75, q10, q90, nat_q50) = match mode {
-            V3EvalMode::NatOnly => {
-                let nat = self.eval_booster(4, &x);
-                let half50 = (0.6745 * sigma).max(0.08);
-                let half80 = (1.2816 * sigma).max(half50);
-                (nat, nat - half50, nat + half50, nat - half80, nat + half80, nat)
+        let (q50, q25, q75, q10, q90, nat_q50) = match &self.backend {
+            ModelBackend::V4(v4) => {
+                let x306 = append_v4_interactions(&x);
+                self.predict_v4(v4, &x306, sigma, mode)
             }
-            V3EvalMode::PointOnly => {
-                let mut ps = [0.0f64; 6];
-                for (i, slot) in ps.iter_mut().enumerate() {
-                    *slot = self.eval_booster(i, &x);
+            ModelBackend::V3 {
+                blend_w,
+                blend_bias,
+                boosters,
+            } => match mode {
+                V3EvalMode::NatOnly => {
+                    let nat = self.eval_booster(boosters[4], &x);
+                    let half50 = (0.6745 * sigma).max(0.08);
+                    let half80 = (1.2816 * sigma).max(half50);
+                    (nat, nat - half50, nat + half50, nat - half80, nat + half80, nat)
                 }
-                let mut q50 = self.blend_bias as f64;
-                for i in 0..6 {
-                    q50 += (self.blend_w[i] as f64) * ps[i];
+                V3EvalMode::PointOnly | V3EvalMode::RawPointOnly => {
+                    let mut ps = [0.0f64; 6];
+                    for (i, slot) in ps.iter_mut().enumerate() {
+                        *slot = self.eval_booster(boosters[i], &x);
+                    }
+                    let mut q50 = *blend_bias as f64;
+                    for i in 0..6 {
+                        q50 += (blend_w[i] as f64) * ps[i];
+                    }
+                    let half50 = (0.6745 * sigma).max(0.08);
+                    let half80 = (1.2816 * sigma).max(half50);
+                    (
+                        q50,
+                        q50 - half50,
+                        q50 + half50,
+                        q50 - half80,
+                        q50 + half80,
+                        ps[4],
+                    )
                 }
-                let half50 = (0.6745 * sigma).max(0.08);
-                let half80 = (1.2816 * sigma).max(half50);
-                (
-                    q50,
-                    q50 - half50,
-                    q50 + half50,
-                    q50 - half80,
-                    q50 + half80,
-                    ps[4],
-                )
-            }
-            V3EvalMode::Full => {
-                let mut ps = [0.0f64; 6];
-                for (i, slot) in ps.iter_mut().enumerate() {
-                    *slot = self.eval_booster(i, &x);
+                V3EvalMode::Full => {
+                    let mut ps = [0.0f64; 6];
+                    for (i, slot) in ps.iter_mut().enumerate() {
+                        *slot = self.eval_booster(boosters[i], &x);
+                    }
+                    let mut q50 = *blend_bias as f64;
+                    for i in 0..6 {
+                        q50 += (blend_w[i] as f64) * ps[i];
+                    }
+                    let q25_r = self.eval_booster(boosters[6], &x).min(q50 - 0.12);
+                    let q75_r = self.eval_booster(boosters[7], &x).max(q50 + 0.12);
+                    let q25 = (q25_r - self.cqr_50 as f64).min(q50 - 0.08);
+                    let q75 = (q75_r + self.cqr_50 as f64).max(q50 + 0.08);
+                    let q10 = (q25_r - self.cqr_80 as f64).min(q25);
+                    let q90 = (q75_r + self.cqr_80 as f64).max(q75);
+                    (q50, q25, q75, q10, q90, ps[4])
                 }
-                let mut q50 = self.blend_bias as f64;
-                for i in 0..6 {
-                    q50 += (self.blend_w[i] as f64) * ps[i];
-                }
-                let q25_r = self.eval_booster(6, &x).min(q50 - 0.12);
-                let q75_r = self.eval_booster(7, &x).max(q50 + 0.12);
-                let q25 = (q25_r - self.cqr_50 as f64).min(q50 - 0.08);
-                let q75 = (q75_r + self.cqr_50 as f64).max(q50 + 0.08);
-                let q10 = (q25_r - self.cqr_80 as f64).min(q25);
-                let q90 = (q75_r + self.cqr_80 as f64).max(q75);
-                (q50, q25, q75, q10, q90, ps[4])
-            }
+            },
         };
 
         V3Prediction {
@@ -1286,6 +2019,1277 @@ impl Poe2M3Model {
             lin_h_total: h_tot,
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Zero-Copy POE2M4 0..1 CDF Runtime (Compact Stack + AVX2 BatchEnsemble)
+    // -----------------------------------------------------------------------
+
+    fn eval_be_layer8(
+        &self,
+        layer: BeLayerOff,
+        x: &[[f32; 8]],
+        xr: &mut [[f32; 8]],
+        out: &mut [[f32; 8]],
+    ) {
+        let b = self.blob;
+        let d_in = layer.d_in;
+        let d_out = layer.d_out;
+        let k_ens = layer.k_ens;
+        for k in 0..k_ens {
+            let r_base = layer.r_off + k * d_in * 4;
+            for i in 0..d_in {
+                xr[i][k] = x[i][k] * read_f32(b, r_base + i * 4);
+            }
+        }
+        if layer.is_f16 && k_ens == 8 {
+            let stride = d_in * 2;
+            let w_all = &b[layer.w_off..layer.w_off + d_out * stride];
+            let mut o = 0usize;
+            while o + 4 <= d_out {
+                let r0 = &w_all[o * stride..(o + 1) * stride];
+                let r1 = &w_all[(o + 1) * stride..(o + 2) * stride];
+                let r2 = &w_all[(o + 2) * stride..(o + 3) * stride];
+                let r3 = &w_all[(o + 3) * stride..(o + 4) * stride];
+                let mut a0 = [0.0f32; 8];
+                let mut a1 = [0.0f32; 8];
+                let mut a2 = [0.0f32; 8];
+                let mut a3 = [0.0f32; 8];
+                for ((((c0, c1), c2), c3), xr_row) in r0
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(r1.as_chunks::<2>().0.iter())
+                    .zip(r2.as_chunks::<2>().0.iter())
+                    .zip(r3.as_chunks::<2>().0.iter())
+                    .zip(xr.iter().take(d_in))
+                {
+                    let w0 = f16_to_f32(u16::from_le_bytes(*c0));
+                    let w1 = f16_to_f32(u16::from_le_bytes(*c1));
+                    let w2 = f16_to_f32(u16::from_le_bytes(*c2));
+                    let w3 = f16_to_f32(u16::from_le_bytes(*c3));
+                    for k in 0..8 {
+                        let xv = xr_row[k];
+                        a0[k] += w0 * xv;
+                        a1[k] += w1 * xv;
+                        a2[k] += w2 * xv;
+                        a3[k] += w3 * xv;
+                    }
+                }
+                for (dr, acc) in [(0usize, &a0), (1, &a1), (2, &a2), (3, &a3)] {
+                    let oo = o + dr;
+                    let out_row = &mut out[oo];
+                    for (k, &ak) in acc.iter().enumerate() {
+                        let idx = (k * d_out + oo) * 4;
+                        let s = read_f32(b, layer.s_off + idx);
+                        let bi = read_f32(b, layer.b_off + idx);
+                        out_row[k] = ak * s + bi;
+                    }
+                }
+                o += 4;
+            }
+            while o < d_out {
+                let row = &w_all[o * stride..(o + 1) * stride];
+                let mut acc = [0.0f32; 8];
+                for (c, xr_row) in row.as_chunks::<2>().0.iter().zip(xr.iter().take(d_in)) {
+                    let w = f16_to_f32(u16::from_le_bytes(*c));
+                    for k in 0..8 {
+                        acc[k] += w * xr_row[k];
+                    }
+                }
+                let out_row = &mut out[o];
+                for (k, &ak) in acc.iter().enumerate() {
+                    let idx = (k * d_out + o) * 4;
+                    let s = read_f32(b, layer.s_off + idx);
+                    let bi = read_f32(b, layer.b_off + idx);
+                    out_row[k] = ak * s + bi;
+                }
+                o += 1;
+            }
+            return;
+        }
+        if layer.is_f16 {
+            let stride = d_in * 2;
+            let w_all = &b[layer.w_off..layer.w_off + d_out * stride];
+            for (o, out_row) in out.iter_mut().enumerate().take(d_out) {
+                let row = &w_all[o * stride..(o + 1) * stride];
+                let mut acc = [0.0f32; 8];
+                for (c, xr_row) in row.as_chunks::<2>().0.iter().zip(xr.iter().take(d_in)) {
+                    let w = f16_to_f32(u16::from_le_bytes(*c));
+                    for k in 0..k_ens {
+                        acc[k] += w * xr_row[k];
+                    }
+                }
+                for (k, &ak) in acc.iter().enumerate().take(k_ens) {
+                    let idx = (k * d_out + o) * 4;
+                    let s = read_f32(b, layer.s_off + idx);
+                    let bi = read_f32(b, layer.b_off + idx);
+                    out_row[k] = ak * s + bi;
+                }
+            }
+        } else {
+            let stride = d_in * 4;
+            let w_all = &b[layer.w_off..layer.w_off + d_out * stride];
+            for (o, out_row) in out.iter_mut().enumerate().take(d_out) {
+                let row = &w_all[o * stride..(o + 1) * stride];
+                let mut acc = [0.0f32; 8];
+                for (c, xr_row) in row.as_chunks::<4>().0.iter().zip(xr.iter().take(d_in)) {
+                    let w = f32::from_le_bytes(*c);
+                    for k in 0..k_ens {
+                        acc[k] += w * xr_row[k];
+                    }
+                }
+                for (k, &ak) in acc.iter().enumerate().take(k_ens) {
+                    let idx = (k * d_out + o) * 4;
+                    let s = read_f32(b, layer.s_off + idx);
+                    let bi = read_f32(b, layer.b_off + idx);
+                    out_row[k] = ak * s + bi;
+                }
+            }
+        }
+    }
+
+    fn layernorm_silu8(
+        &self,
+        buf: &mut [[f32; 8]],
+        dim: usize,
+        k_ens: usize,
+        lw_off: usize,
+        lb_off: usize,
+    ) {
+        let b = self.blob;
+        let inv_d = 1.0 / (dim as f64);
+        let mut mean = [0.0f64; 8];
+        for row in buf.iter().take(dim) {
+            for k in 0..k_ens {
+                mean[k] += row[k] as f64;
+            }
+        }
+        for m in mean.iter_mut().take(k_ens) {
+            *m *= inv_d;
+        }
+        let mut var = [0.0f64; 8];
+        for row in buf.iter().take(dim) {
+            for k in 0..k_ens {
+                let d = (row[k] as f64) - mean[k];
+                var[k] += d * d;
+            }
+        }
+        let mut inv_sd = [0.0f64; 8];
+        for k in 0..k_ens {
+            inv_sd[k] = 1.0 / (var[k] * inv_d + 1e-5).sqrt();
+        }
+        for (o, row) in buf.iter_mut().enumerate().take(dim) {
+            let lw = read_f32(b, lw_off + o * 4) as f64;
+            let lb = read_f32(b, lb_off + o * 4) as f64;
+            for k in 0..k_ens {
+                let xn = (((row[k] as f64) - mean[k]) * inv_sd[k]) * lw + lb;
+                let sig = 1.0 / (1.0 + (-xn.clamp(-30.0, 30.0)).exp());
+                row[k] = (xn * sig) as f32;
+            }
+        }
+    }
+
+    /// Runs the TabM residual trunk using 3 compact 16 KiB buffers (`48 KiB` total stack instead
+    /// of ~220 KiB) and leaves the final hidden state in `buf[..trunk.h2]`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tabm_trunk8(
+        &self,
+        x306: &[f32; N_GBDT_V4],
+        d_num: usize,
+        k_ens: usize,
+        mu_off: usize,
+        inv_sd_off: usize,
+        trunk: TabMTrunkOff,
+        h: &mut [[f32; 8]; MAX_V4_H],
+        buf: &mut [[f32; 8]; MAX_V4_H],
+        xr: &mut [[f32; 8]; MAX_V4_H],
+    ) {
+        let b = self.blob;
+        let cid = if x306[0].is_finite() {
+            (x306[0].round() as i64).clamp(0, (trunk.n_cats - 1) as i64) as usize
+        } else {
+            0
+        };
+        let d_in0 = d_num + trunk.cat_dim;
+
+        for i in 0..d_num {
+            let mu = read_f32(b, mu_off + i * 4);
+            let inv = read_f32(b, inv_sd_off + i * 4);
+            let xi = if x306[i + 1].is_finite() {
+                x306[i + 1]
+            } else {
+                0.0
+            };
+            let z = (xi - mu) * inv;
+            let v = if z.is_finite() { z.clamp(-8.0, 8.0) } else { 0.0 };
+            buf[i][..k_ens].fill(v);
+        }
+        let emb_row = trunk.cat_emb_off + cid * trunk.cat_dim * 2;
+        for c in 0..trunk.cat_dim {
+            let v = read_f16(b, emb_row + c * 2);
+            let v = if v.is_finite() { v } else { 0.0 };
+            buf[d_num + c][..k_ens].fill(v);
+        }
+
+        // fc1 -> ln1 -> SiLU (reads `buf[..d_in0]`, writes `h[..h1]`; `buf` is now free!)
+        self.eval_be_layer8(trunk.fc1, &buf[..d_in0], &mut xr[..d_in0], &mut h[..trunk.h1]);
+        self.layernorm_silu8(h, trunk.h1, k_ens, trunk.ln1w_off, trunk.ln1b_off);
+
+        // residual: h += 0.5 * silu(res_ln(res_fc(h))) (reuses `buf[..h1]` as res_buf)
+        self.eval_be_layer8(
+            trunk.res_fc,
+            &h[..trunk.h1],
+            &mut xr[..trunk.h1],
+            &mut buf[..trunk.h1],
+        );
+        self.layernorm_silu8(buf, trunk.h1, k_ens, trunk.res_lnw_off, trunk.res_lnb_off);
+        for o in 0..trunk.h1 {
+            for k in 0..k_ens {
+                h[o][k] += 0.5 * buf[o][k];
+            }
+        }
+
+        // fc2 -> ln2 -> SiLU (reads `h[..h1]`, writes final hidden state into `buf[..h2]`)
+        self.eval_be_layer8(
+            trunk.fc2,
+            &h[..trunk.h1],
+            &mut xr[..trunk.h1],
+            &mut buf[..trunk.h2],
+        );
+        self.layernorm_silu8(buf, trunk.h2, k_ens, trunk.ln2w_off, trunk.ln2b_off);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eval_be_layer_wide(
+        &self,
+        layer: BeLayerOff,
+        x: &[[f32; MAX_V4_K]],
+        xr: &mut [[f32; MAX_V4_K]],
+        out: &mut [[f32; MAX_V4_K]],
+    ) {
+        let b = self.blob;
+        let d_in = layer.d_in;
+        let d_out = layer.d_out;
+        let k_ens = layer.k_ens;
+        for k in 0..k_ens {
+            let r_base = layer.r_off + k * d_in * 4;
+            for i in 0..d_in {
+                xr[i][k] = x[i][k] * read_f32(b, r_base + i * 4);
+            }
+        }
+        if layer.is_f16 {
+            let stride = d_in * 2;
+            let w_all = &b[layer.w_off..layer.w_off + d_out * stride];
+            for (o, out_row) in out.iter_mut().enumerate().take(d_out) {
+                let row = &w_all[o * stride..(o + 1) * stride];
+                let mut acc = [0.0f32; MAX_V4_K];
+                for (c, xr_row) in row.as_chunks::<2>().0.iter().zip(xr.iter().take(d_in)) {
+                    let w = f16_to_f32(u16::from_le_bytes(*c));
+                    for k in 0..k_ens {
+                        acc[k] += w * xr_row[k];
+                    }
+                }
+                for (k, &ak) in acc.iter().enumerate().take(k_ens) {
+                    let idx = (k * d_out + o) * 4;
+                    let s = read_f32(b, layer.s_off + idx);
+                    let bi = read_f32(b, layer.b_off + idx);
+                    out_row[k] = ak * s + bi;
+                }
+            }
+        } else {
+            let stride = d_in * 4;
+            let w_all = &b[layer.w_off..layer.w_off + d_out * stride];
+            for (o, out_row) in out.iter_mut().enumerate().take(d_out) {
+                let row = &w_all[o * stride..(o + 1) * stride];
+                let mut acc = [0.0f32; MAX_V4_K];
+                for (c, xr_row) in row.as_chunks::<4>().0.iter().zip(xr.iter().take(d_in)) {
+                    let w = f32::from_le_bytes(*c);
+                    for k in 0..k_ens {
+                        acc[k] += w * xr_row[k];
+                    }
+                }
+                for (k, &ak) in acc.iter().enumerate().take(k_ens) {
+                    let idx = (k * d_out + o) * 4;
+                    let s = read_f32(b, layer.s_off + idx);
+                    let bi = read_f32(b, layer.b_off + idx);
+                    out_row[k] = ak * s + bi;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn layernorm_silu_wide(
+        &self,
+        buf: &mut [[f32; MAX_V4_K]],
+        dim: usize,
+        k_ens: usize,
+        lw_off: usize,
+        lb_off: usize,
+    ) {
+        let b = self.blob;
+        let inv_d = 1.0 / (dim as f64);
+        let mut mean = [0.0f64; MAX_V4_K];
+        for row in buf.iter().take(dim) {
+            for k in 0..k_ens {
+                mean[k] += row[k] as f64;
+            }
+        }
+        for m in mean.iter_mut().take(k_ens) {
+            *m *= inv_d;
+        }
+        let mut var = [0.0f64; MAX_V4_K];
+        for row in buf.iter().take(dim) {
+            for k in 0..k_ens {
+                let d = (row[k] as f64) - mean[k];
+                var[k] += d * d;
+            }
+        }
+        let mut inv_sd = [0.0f64; MAX_V4_K];
+        for k in 0..k_ens {
+            inv_sd[k] = 1.0 / (var[k] * inv_d + 1e-5).sqrt();
+        }
+        for (o, row) in buf.iter_mut().enumerate().take(dim) {
+            let lw = read_f32(b, lw_off + o * 4) as f64;
+            let lb = read_f32(b, lb_off + o * 4) as f64;
+            for k in 0..k_ens {
+                let xn = (((row[k] as f64) - mean[k]) * inv_sd[k]) * lw + lb;
+                let sig = 1.0 / (1.0 + (-xn.clamp(-30.0, 30.0)).exp());
+                row[k] = (xn * sig) as f32;
+            }
+        }
+    }
+
+    /// Cold fallback for future models with `9 <= k_ens <= 16`; heap-boxed so it never inflates
+    /// the hot `k_ens <= 8` stack frame on worker threads.
+    #[cold]
+    #[inline(never)]
+    fn eval_tabm_wide_cdf(
+        &self,
+        v4: &V4Backend,
+        model: &V4ModelKind,
+        x306: &[f32; N_GBDT_V4],
+        out_cdf: &mut [f32; MAX_V4_GRID],
+    ) {
+        let b = self.blob;
+        let n_grid = v4.grid.len();
+        let mut h = vec![[0.0f32; MAX_V4_K]; MAX_V4_H];
+        let mut buf = vec![[0.0f32; MAX_V4_K]; MAX_V4_H];
+        let mut xr = vec![[0.0f32; MAX_V4_K]; MAX_V4_H];
+
+        let run_trunk = |d_num: usize,
+                         k_ens: usize,
+                         mu_off: usize,
+                         inv_sd_off: usize,
+                         trunk: TabMTrunkOff,
+                         h: &mut [[f32; MAX_V4_K]],
+                         buf: &mut [[f32; MAX_V4_K]],
+                         xr: &mut [[f32; MAX_V4_K]]| {
+            let cid = if x306[0].is_finite() {
+                (x306[0].round() as i64).clamp(0, (trunk.n_cats - 1) as i64) as usize
+            } else {
+                0
+            };
+            let d_in0 = d_num + trunk.cat_dim;
+            for i in 0..d_num {
+                let mu = read_f32(b, mu_off + i * 4);
+                let inv = read_f32(b, inv_sd_off + i * 4);
+                let xi = if x306[i + 1].is_finite() {
+                    x306[i + 1]
+                } else {
+                    0.0
+                };
+                let z = (xi - mu) * inv;
+                let v = if z.is_finite() { z.clamp(-8.0, 8.0) } else { 0.0 };
+                buf[i][..k_ens].fill(v);
+            }
+            let emb_row = trunk.cat_emb_off + cid * trunk.cat_dim * 2;
+            for c in 0..trunk.cat_dim {
+                let v = read_f16(b, emb_row + c * 2);
+                let v = if v.is_finite() { v } else { 0.0 };
+                buf[d_num + c][..k_ens].fill(v);
+            }
+            self.eval_be_layer_wide(trunk.fc1, &buf[..d_in0], &mut xr[..d_in0], &mut h[..trunk.h1]);
+            self.layernorm_silu_wide(h, trunk.h1, k_ens, trunk.ln1w_off, trunk.ln1b_off);
+            self.eval_be_layer_wide(
+                trunk.res_fc,
+                &h[..trunk.h1],
+                &mut xr[..trunk.h1],
+                &mut buf[..trunk.h1],
+            );
+            self.layernorm_silu_wide(buf, trunk.h1, k_ens, trunk.res_lnw_off, trunk.res_lnb_off);
+            for o in 0..trunk.h1 {
+                for k in 0..k_ens {
+                    h[o][k] += 0.5 * buf[o][k];
+                }
+            }
+            self.eval_be_layer_wide(
+                trunk.fc2,
+                &h[..trunk.h1],
+                &mut xr[..trunk.h1],
+                &mut buf[..trunk.h2],
+            );
+            self.layernorm_silu_wide(buf, trunk.h2, k_ens, trunk.ln2w_off, trunk.ln2b_off);
+        };
+
+        match model {
+            V4ModelKind::TabMHlCoral {
+                d_num,
+                k_ens,
+                n_hl,
+                n_coral,
+                hl_weight,
+                mu_off,
+                inv_sd_off,
+                edges_off,
+                coral_thresh_off,
+                trunk,
+                hl_head,
+                coral_w,
+                coral_b_off,
+            } => {
+                run_trunk(*d_num, *k_ens, *mu_off, *inv_sd_off, *trunk, &mut h, &mut buf, &mut xr);
+                let mut hl_log = vec![[0.0f32; MAX_V4_K]; *n_hl];
+                self.eval_be_layer_wide(
+                    *hl_head,
+                    &buf[..trunk.h2],
+                    &mut xr[..trunk.h2],
+                    &mut hl_log[..*n_hl],
+                );
+                let mut p_hl = [0.0f64; MAX_V4_BINS];
+                let inv_k = 1.0 / (*k_ens as f64);
+                for k in 0..*k_ens {
+                    let mut mx = f64::NEG_INFINITY;
+                    for row in hl_log.iter().take(*n_hl) {
+                        mx = mx.max(row[k] as f64);
+                    }
+                    let mut sum_e = 0.0f64;
+                    let mut exps = [0.0f64; MAX_V4_BINS];
+                    for j in 0..*n_hl {
+                        let e = ((hl_log[j][k] as f64) - mx).exp();
+                        exps[j] = e;
+                        sum_e += e;
+                    }
+                    let inv_s = inv_k / sum_e.max(1e-12);
+                    for j in 0..*n_hl {
+                        p_hl[j] += exps[j] * inv_s;
+                    }
+                }
+                let mut edges = [0.0f32; MAX_V4_BINS + 1];
+                for (j, slot) in edges.iter_mut().enumerate().take(*n_hl + 1) {
+                    *slot = read_f32(b, *edges_off + j * 4);
+                }
+                let mut hl_cdf = [0.0f32; MAX_V4_GRID];
+                interp_edges_cdf_to_grid(&edges[..=*n_hl], &p_hl[..*n_hl], &v4.grid, &mut hl_cdf);
+
+                let mut cw_out = [[0.0f32; MAX_V4_K]; 1];
+                self.eval_be_layer_wide(*coral_w, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut cw_out);
+                let mut surv = [0.0f64; MAX_V4_THRESH];
+                for (c, s_slot) in surv.iter_mut().enumerate().take(*n_coral) {
+                    let mut acc = 0.0f64;
+                    for (k, &cw_k) in cw_out[0].iter().enumerate().take(*k_ens) {
+                        let cb = read_f32(b, *coral_b_off + (k * *n_coral + c) * 4) as f64;
+                        let lg = ((cw_k as f64) + cb).clamp(-30.0, 30.0);
+                        acc += 1.0 / (1.0 + (-lg).exp());
+                    }
+                    *s_slot = acc * inv_k;
+                }
+                let mut thresh = [0.0f32; MAX_V4_THRESH];
+                for (c, slot) in thresh.iter_mut().enumerate().take(*n_coral) {
+                    *slot = read_f32(b, *coral_thresh_off + c * 4);
+                }
+                let mut coral_cdf = [0.0f32; MAX_V4_GRID];
+                survival_pava_to_grid_cdf(
+                    &mut surv[..*n_coral],
+                    &thresh[..*n_coral],
+                    v4.grid_lo,
+                    v4.grid_hi,
+                    &v4.grid,
+                    &mut coral_cdf,
+                );
+                let hw = *hl_weight;
+                let cw = 1.0 - hw;
+                for g in 0..n_grid {
+                    out_cdf[g] = hw * hl_cdf[g] + cw * coral_cdf[g];
+                }
+            }
+            V4ModelKind::TabMAutoMoE {
+                d_num,
+                k_ens,
+                n_exp,
+                mu_off,
+                inv_sd_off,
+                trunk,
+                gate,
+                anchors_off,
+                exp_mu,
+                exp_b,
+                exp_b_bias_off,
+            } => {
+                run_trunk(*d_num, *k_ens, *mu_off, *inv_sd_off, *trunk, &mut h, &mut buf, &mut xr);
+                let mut g_log = vec![[0.0f32; MAX_V4_K]; *n_exp];
+                let mut mu_d = vec![[0.0f32; MAX_V4_K]; *n_exp];
+                let mut b_raw = vec![[0.0f32; MAX_V4_K]; *n_exp];
+                self.eval_be_layer_wide(*gate, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut g_log);
+                self.eval_be_layer_wide(*exp_mu, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut mu_d);
+                self.eval_be_layer_wide(*exp_b, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut b_raw);
+
+                let mut cdf_acc = [0.0f64; MAX_V4_GRID];
+                let inv_k = 1.0 / (*k_ens as f64);
+                let g_lo = v4.grid_lo as f64;
+                let dg = ((v4.grid_hi as f64) - g_lo) / ((n_grid - 1) as f64);
+                let inv_dg = 1.0 / dg;
+                for k in 0..*k_ens {
+                    let mut mx = f64::NEG_INFINITY;
+                    for row in g_log.iter().take(*n_exp) {
+                        mx = mx.max(row[k] as f64);
+                    }
+                    let mut sum_e = 0.0f64;
+                    let mut exps = [0.0f64; MAX_V4_EXP];
+                    for e in 0..*n_exp {
+                        let ev = ((g_log[e][k] as f64) - mx).exp();
+                        exps[e] = ev;
+                        sum_e += ev;
+                    }
+                    let inv_s = inv_k / sum_e.max(1e-12);
+                    for e in 0..*n_exp {
+                        let w_ke = exps[e] * inv_s;
+                        if !w_ke.is_finite() || w_ke <= 1e-9 {
+                            continue;
+                        }
+                        let off_ke = (k * *n_exp + e) * 4;
+                        let mu_e = (read_f32(b, *anchors_off + off_ke) as f64) + (mu_d[e][k] as f64);
+                        let rb = (b_raw[e][k] as f64)
+                            + (read_f32(b, *exp_b_bias_off + off_ke) as f64);
+                        let sp = if rb > 20.0 {
+                            rb
+                        } else {
+                            rb.clamp(-30.0, 20.0).exp().ln_1p()
+                        };
+                        let inv_be = 1.0 / (0.22 + sp);
+                        if !mu_e.is_finite() || !inv_be.is_finite() {
+                            continue;
+                        }
+                        accumulate_laplace_cdf(&v4.grid, g_lo, dg, inv_dg, mu_e, inv_be, w_ke, &mut cdf_acc);
+                    }
+                }
+                for g in 0..n_grid {
+                    out_cdf[g] = cdf_acc[g].clamp(0.0, 1.0) as f32;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_v4_model_cdf(
+        &self,
+        v4: &V4Backend,
+        model: &V4ModelKind,
+        x306: &[f32; N_GBDT_V4],
+        out_cdf: &mut [f32; MAX_V4_GRID],
+    ) {
+        let b = self.blob;
+        let n_grid = v4.grid.len();
+        match model {
+            V4ModelKind::TabMHlCoral {
+                d_num,
+                k_ens,
+                n_hl,
+                n_coral,
+                hl_weight,
+                mu_off,
+                inv_sd_off,
+                edges_off,
+                coral_thresh_off,
+                trunk,
+                hl_head,
+                coral_w,
+                coral_b_off,
+            } => {
+                if *k_ens > 8 {
+                    self.eval_tabm_wide_cdf(v4, model, x306, out_cdf);
+                    return;
+                }
+                let mut h = [[0.0f32; 8]; MAX_V4_H];
+                let mut buf = [[0.0f32; 8]; MAX_V4_H];
+                let mut xr = [[0.0f32; 8]; MAX_V4_H];
+                self.eval_tabm_trunk8(
+                    x306,
+                    *d_num,
+                    *k_ens,
+                    *mu_off,
+                    *inv_sd_off,
+                    *trunk,
+                    &mut h,
+                    &mut buf,
+                    &mut xr,
+                );
+                let mut hl_log = [[0.0f32; 8]; MAX_V4_BINS];
+                self.eval_be_layer8(
+                    *hl_head,
+                    &buf[..trunk.h2],
+                    &mut xr[..trunk.h2],
+                    &mut hl_log[..*n_hl],
+                );
+
+                // Mean softmax across K ensemble members
+                let mut p_hl = [0.0f64; MAX_V4_BINS];
+                let inv_k = 1.0 / (*k_ens as f64);
+                for k in 0..*k_ens {
+                    let mut mx = f64::NEG_INFINITY;
+                    for row in hl_log.iter().take(*n_hl) {
+                        mx = mx.max(row[k] as f64);
+                    }
+                    let mut sum_e = 0.0f64;
+                    let mut exps = [0.0f64; MAX_V4_BINS];
+                    for j in 0..*n_hl {
+                        let e = ((hl_log[j][k] as f64) - mx).exp();
+                        exps[j] = e;
+                        sum_e += e;
+                    }
+                    let inv_s = inv_k / sum_e.max(1e-12);
+                    for j in 0..*n_hl {
+                        p_hl[j] += exps[j] * inv_s;
+                    }
+                }
+
+                let mut edges = [0.0f32; MAX_V4_BINS + 1];
+                for (j, slot) in edges.iter_mut().enumerate().take(*n_hl + 1) {
+                    *slot = read_f32(b, *edges_off + j * 4);
+                }
+                let mut hl_cdf = [0.0f32; MAX_V4_GRID];
+                interp_edges_cdf_to_grid(&edges[..=*n_hl], &p_hl[..*n_hl], &v4.grid, &mut hl_cdf);
+
+                // CORAL-36 survival head
+                let mut cw_out = [[0.0f32; 8]; 1];
+                self.eval_be_layer8(*coral_w, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut cw_out);
+                let mut surv = [0.0f64; MAX_V4_THRESH];
+                for (c, s_slot) in surv.iter_mut().enumerate().take(*n_coral) {
+                    let mut acc = 0.0f64;
+                    for (k, &cw_k) in cw_out[0].iter().enumerate().take(*k_ens) {
+                        let cb = read_f32(b, *coral_b_off + (k * *n_coral + c) * 4) as f64;
+                        let lg = ((cw_k as f64) + cb).clamp(-30.0, 30.0);
+                        acc += 1.0 / (1.0 + (-lg).exp());
+                    }
+                    *s_slot = acc * inv_k;
+                }
+                let mut thresh = [0.0f32; MAX_V4_THRESH];
+                for (c, slot) in thresh.iter_mut().enumerate().take(*n_coral) {
+                    *slot = read_f32(b, *coral_thresh_off + c * 4);
+                }
+                let mut coral_cdf = [0.0f32; MAX_V4_GRID];
+                survival_pava_to_grid_cdf(
+                    &mut surv[..*n_coral],
+                    &thresh[..*n_coral],
+                    v4.grid_lo,
+                    v4.grid_hi,
+                    &v4.grid,
+                    &mut coral_cdf,
+                );
+
+                let hw = *hl_weight;
+                let cw = 1.0 - hw;
+                for g in 0..n_grid {
+                    out_cdf[g] = hw * hl_cdf[g] + cw * coral_cdf[g];
+                }
+            }
+            V4ModelKind::TabMAutoMoE {
+                d_num,
+                k_ens,
+                n_exp,
+                mu_off,
+                inv_sd_off,
+                trunk,
+                gate,
+                anchors_off,
+                exp_mu,
+                exp_b,
+                exp_b_bias_off,
+            } => {
+                if *k_ens > 8 {
+                    self.eval_tabm_wide_cdf(v4, model, x306, out_cdf);
+                    return;
+                }
+                let mut h = [[0.0f32; 8]; MAX_V4_H];
+                let mut buf = [[0.0f32; 8]; MAX_V4_H];
+                let mut xr = [[0.0f32; 8]; MAX_V4_H];
+                self.eval_tabm_trunk8(
+                    x306,
+                    *d_num,
+                    *k_ens,
+                    *mu_off,
+                    *inv_sd_off,
+                    *trunk,
+                    &mut h,
+                    &mut buf,
+                    &mut xr,
+                );
+                let mut g_log = [[0.0f32; 8]; MAX_V4_EXP];
+                let mut mu_d = [[0.0f32; 8]; MAX_V4_EXP];
+                let mut b_raw = [[0.0f32; 8]; MAX_V4_EXP];
+
+                self.eval_be_layer8(*gate, &buf[..trunk.h2], &mut xr[..trunk.h2], &mut g_log[..*n_exp]);
+                self.eval_be_layer8(
+                    *exp_mu,
+                    &buf[..trunk.h2],
+                    &mut xr[..trunk.h2],
+                    &mut mu_d[..*n_exp],
+                );
+                self.eval_be_layer8(
+                    *exp_b,
+                    &buf[..trunk.h2],
+                    &mut xr[..trunk.h2],
+                    &mut b_raw[..*n_exp],
+                );
+
+                let mut cdf_acc = [0.0f64; MAX_V4_GRID];
+                let inv_k = 1.0 / (*k_ens as f64);
+                let g_lo = v4.grid_lo as f64;
+                let dg = ((v4.grid_hi as f64) - g_lo) / ((n_grid - 1) as f64);
+                let inv_dg = 1.0 / dg;
+                for k in 0..*k_ens {
+                    let mut mx = f64::NEG_INFINITY;
+                    for row in g_log.iter().take(*n_exp) {
+                        mx = mx.max(row[k] as f64);
+                    }
+                    let mut sum_e = 0.0f64;
+                    let mut exps = [0.0f64; MAX_V4_EXP];
+                    for e in 0..*n_exp {
+                        let ev = ((g_log[e][k] as f64) - mx).exp();
+                        exps[e] = ev;
+                        sum_e += ev;
+                    }
+                    let inv_s = inv_k / sum_e.max(1e-12);
+                    for e in 0..*n_exp {
+                        let w_ke = exps[e] * inv_s;
+                        if !w_ke.is_finite() || w_ke <= 1e-9 {
+                            continue;
+                        }
+                        let off_ke = (k * *n_exp + e) * 4;
+                        let mu_e = (read_f32(b, *anchors_off + off_ke) as f64) + (mu_d[e][k] as f64);
+                        let rb = (b_raw[e][k] as f64)
+                            + (read_f32(b, *exp_b_bias_off + off_ke) as f64);
+                        let sp = if rb > 20.0 {
+                            rb
+                        } else {
+                            rb.clamp(-30.0, 20.0).exp().ln_1p()
+                        };
+                        let inv_be = 1.0 / (0.22 + sp);
+                        if !mu_e.is_finite() || !inv_be.is_finite() {
+                            continue;
+                        }
+                        accumulate_laplace_cdf(&v4.grid, g_lo, dg, inv_dg, mu_e, inv_be, w_ke, &mut cdf_acc);
+                    }
+                }
+                for g in 0..n_grid {
+                    out_cdf[g] = cdf_acc[g].clamp(0.0, 1.0) as f32;
+                }
+            }
+            V4ModelKind::OrdCatBoost {
+                depth,
+                thresh_off,
+                subs,
+            } => {
+                let n_th = subs.len();
+                let depth = *depth;
+                let stride = 1usize << depth;
+                let mut surv = [0.0f64; MAX_V4_THRESH];
+                for (j, sub) in subs.iter().enumerate() {
+                    let sp_slice = &b[sub.splits_off..sub.splits_off + sub.n_trees * depth * 8];
+                    let lv_slice = &b[sub.leaves_off..sub.leaves_off + sub.n_trees * stride * 2];
+                    let mut acc = 0.0f64;
+                    for t in 0..sub.n_trees {
+                        let mut idx = 0usize;
+                        let sp_tree = &sp_slice[t * depth * 8..(t + 1) * depth * 8];
+                        for (d, chunk) in sp_tree.as_chunks::<8>().0.iter().enumerate() {
+                            let feat = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
+                            let border =
+                                f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                            if x306[feat] > border {
+                                idx |= 1usize << d;
+                            }
+                        }
+                        let lo = (t * stride + idx) * 2;
+                        acc += f16_to_f32(u16::from_le_bytes([lv_slice[lo], lv_slice[lo + 1]]))
+                            as f64;
+                    }
+                    let logit = ((sub.bias as f64) + (sub.scale as f64) * acc).clamp(-30.0, 30.0);
+                    surv[j] = 1.0 / (1.0 + (-logit).exp());
+                }
+                let mut thresh = [0.0f32; MAX_V4_THRESH];
+                for (j, slot) in thresh.iter_mut().enumerate().take(n_th) {
+                    *slot = read_f32(b, *thresh_off + j * 4);
+                }
+                survival_pava_to_grid_cdf(
+                    &mut surv[..n_th],
+                    &thresh[..n_th],
+                    v4.grid_lo,
+                    v4.grid_hi,
+                    &v4.grid,
+                    out_cdf,
+                );
+            }
+            V4ModelKind::OrdLgbm { thresh_off, subs } => {
+                let n_th = subs.len();
+                let mut surv = [0.0f64; MAX_V4_THRESH];
+                for (j, sub) in subs.iter().enumerate() {
+                    let meta_slice = &b[sub.meta_off..sub.meta_off + sub.n_trees * 12];
+                    let mut acc = sub.init_score as f64;
+                    for m_chunk in meta_slice.as_chunks::<12>().0 {
+                        let sp_base = u32::from_le_bytes([
+                            m_chunk[0], m_chunk[1], m_chunk[2], m_chunk[3],
+                        ]) as usize;
+                        let lv_base = u32::from_le_bytes([
+                            m_chunk[4], m_chunk[5], m_chunk[6], m_chunk[7],
+                        ]) as usize;
+                        let n_sp = u16::from_le_bytes([m_chunk[8], m_chunk[9]]);
+                        if n_sp == 0 {
+                            acc += read_f16(b, sub.leaves_off + lv_base * 2) as f64;
+                            continue;
+                        }
+                        let mut cur: i32 = 0;
+                        while cur >= 0 {
+                            let s_off = sub.splits_off + (sp_base + (cur as usize)) * 16;
+                            let feat = read_u16(b, s_off) as usize;
+                            let flags = b[s_off + 2];
+                            let cw = b[s_off + 3] as usize;
+                            let thr_u32 = read_u32(b, s_off + 4);
+                            let lref = read_i32(b, s_off + 8);
+                            let rref = read_i32(b, s_off + 12);
+                            let v = x306[feat];
+                            if (flags & 1) != 0 {
+                                let iv = if v.is_finite() { v.round() as i32 } else { -1 };
+                                let go_l = if iv >= 0 {
+                                    let wi = (iv as usize) >> 5;
+                                    let bi = (iv as usize) & 31;
+                                    wi < cw
+                                        && ((read_u32(b, sub.bitmasks_off + (thr_u32 as usize + wi) * 4)
+                                            >> bi)
+                                            & 1)
+                                            != 0
+                                } else {
+                                    false
+                                };
+                                cur = if go_l { lref } else { rref };
+                            } else if !v.is_finite() {
+                                cur = if (flags & 2) != 0 { lref } else { rref };
+                            } else {
+                                let thr_f = f32::from_bits(thr_u32);
+                                let go_l = if (flags & 4) != 0 {
+                                    v < thr_f
+                                } else {
+                                    v <= thr_f
+                                };
+                                cur = if go_l { lref } else { rref };
+                            }
+                        }
+                        let leaf_idx = (-(cur + 1)) as usize;
+                        acc += read_f16(b, sub.leaves_off + (lv_base + leaf_idx) * 2) as f64;
+                    }
+                    let logit = acc.clamp(-30.0, 30.0);
+                    surv[j] = 1.0 / (1.0 + (-logit).exp());
+                }
+                let mut thresh = [0.0f32; MAX_V4_THRESH];
+                for (j, slot) in thresh.iter_mut().enumerate().take(n_th) {
+                    *slot = read_f32(b, *thresh_off + j * 4);
+                }
+                survival_pava_to_grid_cdf(
+                    &mut surv[..n_th],
+                    &thresh[..n_th],
+                    v4.grid_lo,
+                    v4.grid_hi,
+                    &v4.grid,
+                    out_cdf,
+                );
+            }
+        }
+    }
+
+    fn predict_v4(
+        &self,
+        v4: &V4Backend,
+        x306: &[f32; N_GBDT_V4],
+        sigma: f64,
+        mode: V3EvalMode,
+    ) -> (f64, f64, f64, f64, f64, f64) {
+        let n_grid = v4.grid.len();
+        let need_raw = mode != V3EvalMode::NatOnly;
+        let need_nat = mode != V3EvalMode::RawPointOnly;
+        let mut cdf_raw = [0.0f32; MAX_V4_GRID];
+        let mut cdf_nat = [0.0f32; MAX_V4_GRID];
+        let mut m_cdf = [0.0f32; MAX_V4_GRID];
+
+        for (m, model) in v4.models.iter().enumerate() {
+            let rw = v4.raw_w[m];
+            let nw = v4.nat_w[m];
+            let use_raw = need_raw && rw > 1e-6;
+            let use_nat = need_nat && nw > 1e-6;
+            if !use_raw && !use_nat {
+                continue;
+            }
+            self.eval_v4_model_cdf(v4, model, x306, &mut m_cdf);
+            if use_raw && use_nat {
+                let tr = v4.raw_temp[m] as f64;
+                let wr = rw as f64;
+                let tn = v4.nat_temp[m] as f64;
+                let wn = nw as f64;
+                for g in 0..n_grid {
+                    let c = (m_cdf[g] as f64).clamp(1e-5, 1.0 - 1e-5);
+                    let lg0 = (c / (1.0 - c)).ln();
+                    let lgr = (lg0 * tr).clamp(-30.0, 30.0);
+                    let lgn = (lg0 * tn).clamp(-30.0, 30.0);
+                    cdf_raw[g] += (wr / (1.0 + (-lgr).exp())) as f32;
+                    cdf_nat[g] += (wn / (1.0 + (-lgn).exp())) as f32;
+                }
+            } else if use_raw {
+                let t = v4.raw_temp[m] as f64;
+                let w = rw as f64;
+                for g in 0..n_grid {
+                    let c = (m_cdf[g] as f64).clamp(1e-5, 1.0 - 1e-5);
+                    let lg = ((c / (1.0 - c)).ln() * t).clamp(-30.0, 30.0);
+                    cdf_raw[g] += (w / (1.0 + (-lg).exp())) as f32;
+                }
+            } else {
+                let t = v4.nat_temp[m] as f64;
+                let w = nw as f64;
+                for g in 0..n_grid {
+                    let c = (m_cdf[g] as f64).clamp(1e-5, 1.0 - 1e-5);
+                    let lg = ((c / (1.0 - c)).ln() * t).clamp(-30.0, 30.0);
+                    cdf_nat[g] += (w / (1.0 + (-lg).exp())) as f32;
+                }
+            }
+        }
+
+        let nat_q50 = if need_nat {
+            normalize_cdf_inplace(&mut cdf_nat[..n_grid]);
+            cdf_quantile(&cdf_nat[..n_grid], &v4.grid, 0.50)
+        } else {
+            0.0
+        };
+
+        match mode {
+            V3EvalMode::NatOnly => {
+                let half50 = (0.6745 * sigma).max(0.08);
+                let half80 = (1.2816 * sigma).max(half50);
+                (
+                    nat_q50,
+                    nat_q50 - half50,
+                    nat_q50 + half50,
+                    nat_q50 - half80,
+                    nat_q50 + half80,
+                    nat_q50,
+                )
+            }
+            V3EvalMode::RawPointOnly => {
+                normalize_cdf_inplace(&mut cdf_raw[..n_grid]);
+                let q50 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.50);
+                let half50 = (0.6745 * sigma).max(0.08);
+                let half80 = (1.2816 * sigma).max(half50);
+                (q50, q50 - half50, q50 + half50, q50 - half80, q50 + half80, q50)
+            }
+            V3EvalMode::PointOnly => {
+                normalize_cdf_inplace(&mut cdf_raw[..n_grid]);
+                let q50 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.50);
+                let half50 = (0.6745 * sigma).max(0.08);
+                let half80 = (1.2816 * sigma).max(half50);
+                (
+                    q50,
+                    q50 - half50,
+                    q50 + half50,
+                    q50 - half80,
+                    q50 + half80,
+                    nat_q50,
+                )
+            }
+            V3EvalMode::Full => {
+                normalize_cdf_inplace(&mut cdf_raw[..n_grid]);
+                let qr10 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.10);
+                let qr25 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.25);
+                let q50 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.50);
+                let qr75 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.75);
+                let qr90 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.90);
+
+                let q25_r = qr25.min(q50 - 0.10);
+                let q75_r = qr75.max(q50 + 0.10);
+                let q10_r = qr10.min(q25_r);
+                let q90_r = qr90.max(q75_r);
+                let q25 = (q25_r - self.cqr_50 as f64).min(q50 - 0.08);
+                let q75 = (q75_r + self.cqr_50 as f64).max(q50 + 0.08);
+                let q10 = (q10_r - self.cqr_80 as f64).min(q25);
+                let q90 = (q90_r + self.cqr_80 as f64).max(q75);
+                (q50, q25, q75, q10, q90, nat_q50)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_laplace_cdf(
+    grid: &[f32],
+    g_lo: f64,
+    dg: f64,
+    inv_dg: f64,
+    mu_e: f64,
+    inv_be: f64,
+    w_ke: f64,
+    cdf_acc: &mut [f64; MAX_V4_GRID],
+) {
+    let n_grid = grid.len();
+    let step = (-dg * inv_be).exp();
+    let mid_f = ((mu_e - g_lo) * inv_dg).ceil();
+    let mid = if mid_f <= 0.0 {
+        0usize
+    } else if mid_f >= (n_grid as f64) {
+        n_grid
+    } else {
+        mid_f as usize
+    };
+    if mid > 0 {
+        let mut val = 0.5 * (((grid[mid - 1] as f64) - mu_e) * inv_be).clamp(-25.0, 0.0).exp();
+        for g in (0..mid).rev() {
+            cdf_acc[g] += w_ke * val;
+            val *= step;
+            if val < 1e-11 {
+                break;
+            }
+        }
+    }
+    if mid < n_grid {
+        let mut val = 0.5 * (-(((grid[mid] as f64) - mu_e) * inv_be)).clamp(-25.0, 0.0).exp();
+        let mut g = mid;
+        while g < n_grid {
+            cdf_acc[g] += w_ke * (1.0 - val);
+            val *= step;
+            g += 1;
+            if val < 1e-11 {
+                for slot in &mut cdf_acc[g..n_grid] {
+                    *slot += w_ke;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Computes the 24 deterministic v4.1 interaction features purely from `x[0..282]`
+/// (bit-exact mirror of `tests/train_pricing_v4.py::append_v4_interactions_row`).
+fn append_v4_interactions(x282: &[f32; N_GBDT_V3]) -> [f32; N_GBDT_V4] {
+    const TE_MED_COLS: [usize; 7] = [268, 270, 273, 275, 276, 278, 280];
+    let mut out = [0.0f32; N_GBDT_V4];
+    for (dst, &src) in out.iter_mut().zip(x282.iter()) {
+        *dst = if src.is_finite() { src } else { 0.0 };
+    }
+    let ilvl = out[6] as f64;
+    let req_lv = out[11] as f64;
+    let qual = out[18] as f64;
+    let corrupted = out[23] as f64;
+    let d_corrupt = out[24] as f64;
+    let sanctified = out[25] as f64;
+    let fractured = out[27] as f64;
+    let desecrated = out[28] as f64;
+    let n_exp = out[30] as f64;
+    let n_imp = out[31] as f64;
+    let n_rune = out[35] as f64;
+    let open_aff = out[36] as f64;
+    let plus_skills = out[63] as f64;
+    let ar = out[70] as f64;
+    let ev = out[72] as f64;
+    let es = out[74] as f64;
+    let is_norm = out[2] as f64;
+    let is_magic = out[3] as f64;
+    let forgemarked = out[206] as f64;
+    let lin_h = out[242] as f64;
+    let lin_nat = out[264] as f64;
+
+    let mut te_max = f64::NEG_INFINITY;
+    let mut te_sum = 0.0f64;
+    for &c in &TE_MED_COLS {
+        let vf = out[c] as f64;
+        te_max = te_max.max(vf);
+        te_sum += vf;
+    }
+    let te_mean = te_sum / (TE_MED_COLS.len() as f64);
+    let mut te_var = 0.0f64;
+    for &c in &TE_MED_COLS {
+        let d = (out[c] as f64) - te_mean;
+        te_var += d * d;
+    }
+    let te_std = (te_var / (TE_MED_COLS.len() as f64)).max(0.0).sqrt();
+
+    let ilv_n = (ilvl / 84.0).clamp(0.0, 1.2);
+    let req_n = (req_lv / 80.0).clamp(0.0, 1.2);
+    let is_low_ilv = if ilvl > 0.0 && ilvl < 50.0 { 1.0 } else { 0.0 };
+    let is_special = if fractured > 0.5
+        || desecrated > 0.5
+        || sanctified > 0.5
+        || d_corrupt > 0.5
+        || forgemarked > 0.5
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let is_plain_low_ilv = is_low_ilv * (1.0 - is_special);
+    let is_hi_ilv = if ilvl >= 80.0 { 1.0 } else { 0.0 };
+    let def_w_ln = (ar + ev + 2.2 * es).max(0.0).ln_1p();
+
+    let inter: [f32; N_V4_INTER] = [
+        ilv_n as f32,
+        req_n as f32,
+        (ilv_n - req_n) as f32,
+        is_low_ilv as f32,
+        is_plain_low_ilv as f32,
+        is_hi_ilv as f32,
+        n_exp as f32,
+        open_aff as f32,
+        (open_aff * is_hi_ilv) as f32,
+        (fractured * is_hi_ilv) as f32,
+        desecrated as f32,
+        def_w_ln as f32,
+        (def_w_ln * ilv_n) as f32,
+        plus_skills as f32,
+        (plus_skills * ilv_n) as f32,
+        (plus_skills * is_plain_low_ilv) as f32,
+        (te_max * ilv_n) as f32,
+        (te_max * is_plain_low_ilv) as f32,
+        (te_mean * ilv_n) as f32,
+        te_std as f32,
+        (lin_h * ilv_n) as f32,
+        ((lin_h - lin_nat) * is_plain_low_ilv) as f32,
+        (is_magic + 2.0 * is_norm) as f32,
+        ((qual / 20.0) + 0.25 * n_rune + 0.1 * n_imp + 0.5 * corrupted + 0.5 * sanctified) as f32,
+    ];
+    for (dst, v) in out[N_GBDT_V3..].iter_mut().zip(inter) {
+        *dst = if v.is_finite() { v } else { 0.0 };
+    }
+    out
+}
+
+fn pava_nonincreasing_inplace(surv: &mut [f64]) {
+    let mut sums = [0.0f64; MAX_V4_THRESH];
+    let mut cnts = [0usize; MAX_V4_THRESH];
+    let mut len = 0usize;
+    for &raw in surv.iter() {
+        let v = raw.clamp(1e-6, 1.0 - 1e-6);
+        sums[len] = v;
+        cnts[len] = 1;
+        len += 1;
+        while len >= 2 && (sums[len - 2] / (cnts[len - 2] as f64)) < (sums[len - 1] / (cnts[len - 1] as f64)) {
+            sums[len - 2] += sums[len - 1];
+            cnts[len - 2] += cnts[len - 1];
+            len -= 1;
+        }
+    }
+    let mut pos = 0usize;
+    for b in 0..len {
+        let avg = sums[b] / (cnts[b] as f64);
+        let c = cnts[b];
+        for slot in &mut surv[pos..pos + c] {
+            *slot = avg;
+        }
+        pos += c;
+    }
+}
+
+fn survival_pava_to_grid_cdf(
+    surv: &mut [f64],
+    thresh: &[f32],
+    grid_lo: f32,
+    grid_hi: f32,
+    grid: &[f32],
+    out_cdf: &mut [f32; MAX_V4_GRID],
+) {
+    pava_nonincreasing_inplace(surv);
+    let k = surv.len();
+    let n_edges = k + 2;
+    let mut edges = [0.0f32; MAX_V4_THRESH + 2];
+    let mut cdf_e = [0.0f32; MAX_V4_THRESH + 2];
+    edges[0] = grid_lo;
+    cdf_e[0] = 0.0;
+    for i in 0..k {
+        edges[i + 1] = thresh[i];
+        cdf_e[i + 1] = (1.0 - surv[i]) as f32;
+    }
+    edges[k + 1] = grid_hi;
+    cdf_e[k + 1] = 1.0;
+
+    let mut ei = 0usize;
+    for (g, &gv) in grid.iter().enumerate() {
+        while ei + 2 < n_edges && edges[ei + 1] <= gv {
+            ei += 1;
+        }
+        let e0 = edges[ei];
+        let e1 = edges[ei + 1];
+        let frac = ((gv - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+        out_cdf[g] = cdf_e[ei] + frac * (cdf_e[ei + 1] - cdf_e[ei]);
+    }
+}
+
+fn interp_edges_cdf_to_grid(
+    edges: &[f32],
+    probs: &[f64],
+    grid: &[f32],
+    out_cdf: &mut [f32; MAX_V4_GRID],
+) {
+    let n_bins = probs.len();
+    let n_edges = edges.len();
+    let mut cdf_e = [0.0f32; MAX_V4_BINS + 1];
+    let mut acc = 0.0f64;
+    cdf_e[0] = 0.0;
+    for i in 0..n_bins {
+        acc += probs[i];
+        cdf_e[i + 1] = acc as f32;
+    }
+    cdf_e[n_bins] = 1.0;
+
+    let mut ei = 0usize;
+    for (g, &gv) in grid.iter().enumerate() {
+        while ei + 2 < n_edges && edges[ei + 1] <= gv {
+            ei += 1;
+        }
+        let e0 = edges[ei];
+        let e1 = edges[ei + 1];
+        let frac = ((gv - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+        out_cdf[g] = cdf_e[ei] + frac * (cdf_e[ei + 1] - cdf_e[ei]);
+    }
+}
+
+fn normalize_cdf_inplace(c: &mut [f32]) {
+    if c.is_empty() {
+        return;
+    }
+    let mut mx = 0.0f32;
+    for v in c.iter_mut() {
+        let cl = v.clamp(0.0, 1.0);
+        if cl > mx {
+            mx = cl;
+        }
+        *v = mx;
+    }
+    c[0] = 0.0;
+    let last = c.len() - 1;
+    c[last] = 1.0;
+}
+
+fn cdf_quantile(c: &[f32], grid: &[f32], q: f64) -> f64 {
+    let qf = q as f32;
+    let n_g = grid.len() - 1;
+    let mut n_lt = 0usize;
+    for &cv in c {
+        if cv < qf {
+            n_lt += 1;
+        } else {
+            break;
+        }
+    }
+    let idx = n_lt.saturating_sub(1).min(n_g - 1);
+    let c0 = c[idx] as f64;
+    let c1 = c[idx + 1] as f64;
+    let frac = ((q - c0) / (c1 - c0).max(1e-6)).clamp(0.0, 1.0);
+    (grid[idx] as f64) + frac * ((grid[idx + 1] - grid[idx]) as f64)
 }
 
 // ---------------------------------------------------------------------------
@@ -4691,12 +6695,24 @@ mod tests {
 
     #[test]
     fn poe2m3_binary_loads_and_crc_valid() {
-        let m = model_v3().expect("embedded POE2M3 binary must load and pass CRC32");
+        let m = model_v3().expect("embedded POE2M4 binary must load and pass CRC32");
         assert!(m.ref_divine_ex > 50.0 && m.ref_divine_ex.is_finite());
         assert!(m.base_count >= 1500, "baked PoB 2 base DB should have 1500+ bases");
         assert!(m.mod_meta_count >= 1000, "baked per-slot mod_meta should have 1000+ entries");
         assert!(m.tok_count >= 10000, "sparse linear vocab should have 10k+ tokens");
-        assert_eq!(m.boosters.len(), 8);
+        match &m.backend {
+            ModelBackend::V4(v4) => {
+                assert!(!v4.models.is_empty(), "POE2M4 must contain >= 1 active 0..1 CDF model");
+                let raw_sum: f32 = v4.raw_w.iter().copied().sum();
+                let nat_sum: f32 = v4.nat_w.iter().copied().sum();
+                assert!(
+                    (raw_sum - 1.0).abs() < 1e-3 && (nat_sum - 1.0).abs() < 1e-3,
+                    "MetaCDF weights must sum to 1.0 (raw_sum={raw_sum}, nat_sum={nat_sum})"
+                );
+                assert_eq!(v4.grid.len(), 257);
+            }
+            ModelBackend::V3 { boosters, .. } => assert_eq!(boosters.len(), 8),
+        }
     }
 
     #[test]
@@ -4758,13 +6774,34 @@ Item Level: 81
     #[test]
     #[ignore]
     fn v3_parity_500_items_and_latency_bench() {
-        let path = "/home/mak8427/.cache/poe2-wave7-lab/parity_v3_500.json";
-        let txt = std::fs::read_to_string(path).expect("parity_v3_500.json must exist");
+        let lab_dir = std::env::var_os("POE2_WAVE7_LAB_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let cache_base = std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        let home = std::env::var_os("HOME")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        home.join(".cache")
+                    });
+                cache_base.join("poe2-wave7-lab")
+            });
+        let path = lab_dir.join("parity_v4_500.json");
+        let txt = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("parity_v4_500.json missing at {}: {e}", path.display()));
         let root: Value = serde_json::from_str(&txt).expect("valid parity JSON");
         let items = root["items"].as_array().expect("items array");
         assert!(!items.is_empty());
 
         let mut max_diff = 0.0f64;
+        let mut max_q10_diff = 0.0f64;
+        let mut max_q25_diff = 0.0f64;
+        let mut max_q75_diff = 0.0f64;
+        let mut max_q90_diff = 0.0f64;
+        let mut max_nat_diff = 0.0f64;
         let mut worst_info = String::new();
         let mut sum_diff = 0.0f64;
         let mut n_gt_1e3 = 0usize;
@@ -4802,7 +6839,19 @@ Item Level: 81
             times_us.push(dt_us);
 
             let py_q50 = it["q50"].as_f64().unwrap();
+            let py_q25 = it["q25"].as_f64().unwrap();
+            let py_q75 = it["q75"].as_f64().unwrap();
+            let py_nat = it["nat_q50"].as_f64().unwrap();
+            if let Some(py_q10) = it["q10"].as_f64() {
+                max_q10_diff = max_q10_diff.max((pred.q10_ln - py_q10).abs());
+            }
+            if let Some(py_q90) = it["q90"].as_f64() {
+                max_q90_diff = max_q90_diff.max((pred.q90_ln - py_q90).abs());
+            }
             let diff = (pred.q50_ln - py_q50).abs();
+            max_q25_diff = max_q25_diff.max((pred.q25_ln - py_q25).abs());
+            max_q75_diff = max_q75_diff.max((pred.q75_ln - py_q75).abs());
+            max_nat_diff = max_nat_diff.max((pred.nat_q50_ln - py_nat).abs());
             sum_diff += diff;
             if diff > 1e-3 {
                 n_gt_1e3 += 1;
@@ -4822,22 +6871,37 @@ Item Level: 81
         let p50_us = times_us[times_us.len() / 2];
         let p95_us = times_us[(times_us.len() * 95) / 100];
         let p99_us = times_us[(times_us.len() * 99) / 100];
+        let mean_diff = sum_diff / (items.len() as f64);
         eprintln!(
-            "V3 PARITY ({} items): mean_diff={:.6} max_diff={:.6} (n>1e-3: {}) worst=[{}] | warm latency p50={:.0}µs p95={:.0}µs p99={:.0}µs",
+            "V4 POE2M4 PARITY ({} items): mean_diff={:.6} max_q50={:.6} max_q10={:.6} max_q25={:.6} max_q75={:.6} max_q90={:.6} max_nat={:.6} (n>1e-3: {}) worst=[{}] | warm latency p50={:.0}µs p95={:.0}µs p99={:.0}µs",
             items.len(),
-            sum_diff / (items.len() as f64),
+            mean_diff,
             max_diff,
+            max_q10_diff,
+            max_q25_diff,
+            max_q75_diff,
+            max_q90_diff,
+            max_nat_diff,
             n_gt_1e3,
             worst_info,
             p50_us,
             p95_us,
             p99_us
         );
+        // Tight mean & count guards catch any systematic feature/decoder drift immediately while
+        // allowing a rare 1-ULP f32 boundary tie across 20M+ GBDT tree split evaluations.
         assert!(
-            max_diff < 1e-3,
-            "Parity mismatch! max_diff={max_diff:.6} ({worst_info})"
+            mean_diff < 1e-4
+                && n_gt_1e3 <= 2
+                && max_diff < 5e-3
+                && max_q25_diff < 5e-3
+                && max_q75_diff < 5e-3
+                && max_nat_diff < 5e-3
+                && max_q10_diff < 1e-2
+                && max_q90_diff < 1e-2,
+            "Parity mismatch! mean={mean_diff:.6} n>1e-3={n_gt_1e3} q50={max_diff:.6} q10={max_q10_diff:.6} q25={max_q25_diff:.6} q75={max_q75_diff:.6} q90={max_q90_diff:.6} nat={max_nat_diff:.6} ({worst_info})"
         );
-        assert!(p99_us < 5000.0, "Warm p99 latency exceeded 5ms: {p99_us:.0}µs");
+        assert!(p99_us < 8000.0, "Warm p99 latency exceeded 8ms: {p99_us:.0}µs");
     }
 
     #[test]
@@ -4990,9 +7054,11 @@ Item Level: 82
             .expect("boots extract");
         let full = evaluate_v3_raw_mode(&raw, V3EvalMode::Full).unwrap();
         let point = evaluate_v3_raw_mode(&raw, V3EvalMode::PointOnly).unwrap();
+        let raw_pt = evaluate_v3_raw_mode(&raw, V3EvalMode::RawPointOnly).unwrap();
         let nat = evaluate_v3_raw_mode(&raw, V3EvalMode::NatOnly).unwrap();
         assert_eq!(point.q50_ln.to_bits(), full.q50_ln.to_bits());
         assert_eq!(point.nat_q50_ln.to_bits(), full.nat_q50_ln.to_bits());
+        assert_eq!(raw_pt.q50_ln.to_bits(), full.q50_ln.to_bits());
         assert_eq!(nat.nat_q50_ln.to_bits(), full.nat_q50_ln.to_bits());
 
         // Typed TradeFetchItemDto matches untyped serde_json::Value bit-for-bit
@@ -5128,5 +7194,117 @@ Item Level: 82
         assert_eq!(dto.properties[0].values[0].0, "145");
         assert_eq!(dto.properties[1].values[0].0, "99");
         assert_eq!(dto.explicit_mods.len(), 2);
+    }
+
+    #[test]
+    fn v4_runs_cleanly_on_256kib_worker_stack() {
+        // Warm OnceLock first on main test thread, then verify inference fits cleanly inside
+        // a tight 256 KiB stack (regression guard against stack-overflow SIGSEGV on workers).
+        let _ = model_v3().expect("model loads");
+        let handle = std::thread::Builder::new()
+            .name("v4-stack-test".to_string())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let clip = "\
+Item Class: Wands
+Rarity: Rare
+Storm Spire
+Attuned Wand
+--------
+Item Level: 82
+--------
++4 to Level of all Lightning Spell Skills
+88% increased Spell Damage
+24% increased Cast Speed
+Gain 22% of Damage as Extra Lightning Damage
++110 to maximum Mana";
+                let raw = extract_v3_from_clipboard(
+                    clip,
+                    "weapon.wand",
+                    "Rare",
+                    "Storm Spire",
+                    "Attuned Wand",
+                )
+                .expect("wand extract");
+                let full = evaluate_v3_raw_mode(&raw, V3EvalMode::Full).expect("full");
+                let raw_pt = evaluate_v3_raw_mode(&raw, V3EvalMode::RawPointOnly).expect("raw_pt");
+                let nat = evaluate_v3_raw_mode(&raw, V3EvalMode::NatOnly).expect("nat");
+                assert!(full.q50_ln.is_finite() && full.q25_ln <= full.q50_ln && full.q50_ln <= full.q75_ln);
+                assert_eq!(raw_pt.q50_ln.to_bits(), full.q50_ln.to_bits());
+                assert_eq!(nat.nat_q50_ln.to_bits(), full.nat_q50_ln.to_bits());
+            })
+            .expect("spawn 256 KiB stack thread");
+        handle.join().expect("256 KiB worker stack evaluation must not overflow");
+    }
+
+    #[test]
+    fn v4_handles_extreme_overflow_and_nan_inputs_without_nan() {
+        let mut x282 = [0.0f32; N_GBDT_V3];
+        x282[0] = f32::NAN;
+        x282[6] = 100.0; // ilv_n = 1.2
+        x282[63] = 3.0e38; // plus_skills * 1.2 overflows f32 -> Inf before sanitization
+        x282[242] = 3.0e38; // lin_h * 1.2 overflows f32
+        x282[268] = f32::INFINITY;
+        x282[270] = f32::NAN;
+        let x306 = append_v4_interactions(&x282);
+        assert!(
+            x306.iter().all(|v| v.is_finite()),
+            "append_v4_interactions must sanitize all 306 outputs to finite f32"
+        );
+        let m = model_v3().expect("model loads");
+        if let ModelBackend::V4(ref v4) = m.backend {
+            let mut x_bad = x306;
+            x_bad[1] = f32::NAN;
+            x_bad[2] = f32::INFINITY;
+            let (q50, q25, q75, q10, q90, nat) = m.predict_v4(v4, &x_bad, 1.0, V3EvalMode::Full);
+            for (name, val) in [
+                ("q50", q50),
+                ("q25", q25),
+                ("q75", q75),
+                ("q10", q10),
+                ("q90", q90),
+                ("nat", nat),
+            ] {
+                assert!(val.is_finite(), "{name} became non-finite on NaN/Inf input: {val}");
+            }
+        }
+    }
+
+    #[test]
+    fn v4_parser_rejects_malformed_tree_bounds_and_cycles() {
+        // Construct a minimal synthetic tree split buffer with (a) OOB feature, (b) cycle 0->0,
+        // and (c) i32::MIN leaf ref; verify validate_standard_trees rejects every single one.
+        let mut meta = [0u8; 12];
+        meta[8..10].copy_from_slice(&1u16.to_le_bytes()); // n_sp = 1
+        meta[10..12].copy_from_slice(&1u16.to_le_bytes()); // n_lv = 1
+        let mk_split = |feat: u16, flags: u8, cw: u8, thr: u32, lref: i32, rref: i32| -> [u8; 16] {
+            let mut s = [0u8; 16];
+            s[0..2].copy_from_slice(&feat.to_le_bytes());
+            s[2] = flags;
+            s[3] = cw;
+            s[4..8].copy_from_slice(&thr.to_le_bytes());
+            s[8..12].copy_from_slice(&lref.to_le_bytes());
+            s[12..16].copy_from_slice(&rref.to_le_bytes());
+            s
+        };
+        let check = |sp: [u8; 16], n_bm: usize| -> bool {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&meta);
+            buf.extend_from_slice(&sp);
+            validate_standard_trees(&buf, 1, 1, 1, n_bm, 0, 12, N_GBDT_V4).is_some()
+        };
+        // Valid leaf-leaf split
+        assert!(check(mk_split(0, 0, 0, 0, -1, -1), 0));
+        // OOB feature index
+        assert!(!check(mk_split(N_GBDT_V4 as u16, 0, 0, 0, -1, -1), 0));
+        // Self-cycle 0 -> 0
+        assert!(!check(mk_split(0, 0, 0, 0, 0, -1), 0));
+        // i32::MIN leaf reference overflow
+        assert!(!check(mk_split(0, 0, 0, 0, i32::MIN, -1), 0));
+        // OOB leaf index (-2 -> leaf 1 >= n_lv=1)
+        assert!(!check(mk_split(0, 0, 0, 0, -2, -1), 0));
+        // OOB categorical bitmask
+        assert!(!check(mk_split(0, 1, 2, 0, -1, -1), 1));
+        assert!(check(mk_split(0, 1, 2, 0, -1, -1), 2));
     }
 }

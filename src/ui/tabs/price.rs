@@ -1133,7 +1133,7 @@ pub(crate) fn build_price_body(
         }
     } else if p.comp_count > 0 {
         let mut s = format!(
-            "{} unique comps: {}⚡ Instant · {} In-Person",
+            "{} unique comps: {}⚡\u{FE0E} Instant · {} In-Person",
             p.comp_count, p.instant_count, p.in_person_count
         );
         if p.total_matches > p.comp_count as u64 {
@@ -1285,7 +1285,7 @@ pub(crate) fn build_price_body(
             row.append(&bar);
 
             let cnt_txt = if bucket.instant_count > 0 {
-                format!("{} ({}⚡)", bucket.count, bucket.instant_count)
+                format!("{} ({}⚡\u{FE0E})", bucket.count, bucket.instant_count)
             } else {
                 format!("{}", bucket.count)
             };
@@ -1328,9 +1328,6 @@ pub(crate) fn build_price_body(
         sh.set_hexpand(true);
         crit_hdr.append(&sh);
 
-        type FilterRowList = Rc<RefCell<Vec<(usize, glib::WeakRef<GtkBox>)>>>;
-        let all_rows: FilterRowList =
-            Rc::new(RefCell::new(Vec::with_capacity(draft_snap.filters.len())));
         let total_filters = draft_snap.filters.len();
         let mut exp_btn_weak: Option<glib::WeakRef<Button>> = None;
         if total_filters > 2 {
@@ -1373,35 +1370,21 @@ pub(crate) fn build_price_body(
             {
                 let draft_c = Rc::clone(&draft_store);
                 let raw_c = res.candidate_raw.clone();
-                let rows_c = Rc::clone(&all_rows);
                 let ui_c = ui.clone();
-                exp_btn.connect_clicked(move |btn| {
-                    let toggle_state = {
+                exp_btn.connect_clicked(move |_| {
+                    let toggled = {
                         let mut guard = draft_c.borrow_mut();
                         if let Some((stored_raw, d)) = guard.as_mut()
                             && *stored_raw == raw_c
                         {
                             d.filters_expanded = !d.filters_expanded;
-                            let vis = visible_filter_indices(&d.filters, d.filters_expanded);
-                            let active_cnt = d.filters.iter().filter(|f| f.enabled).count();
-                            Some((d.filters_expanded, active_cnt, d.filters.len(), vis))
+                            true
                         } else {
-                            None
+                            false
                         }
                     };
-                    if let Some((now_exp, active_cnt, total_cnt, vis)) = toggle_state {
-                        btn.set_label(&format_expand_filters_label(now_exp, active_cnt, total_cnt));
-                        if now_exp {
-                            btn.add_css_class("active");
-                        } else {
-                            btn.remove_css_class("active");
-                        }
-                        for (idx, w_row) in rows_c.borrow().iter() {
-                            if let Some(r) = w_row.upgrade() {
-                                r.set_visible(vis.contains(idx));
-                            }
-                        }
-                        ui_c.reset_hide_timer();
+                    if toggled {
+                        ui_c.rerender_price_tab_only();
                     }
                 });
             }
@@ -1413,13 +1396,16 @@ pub(crate) fn build_price_body(
         let syncing_entries = Rc::new(Cell::new(false));
         let visible_indices =
             visible_filter_indices(&draft_snap.filters, draft_snap.filters_expanded);
-        let mut filter_entries: Vec<(usize, Entry)> = Vec::with_capacity(draft_snap.filters.len());
+        let mut filter_entries: Vec<(usize, Entry)> = Vec::with_capacity(visible_indices.len());
         if !draft_snap.filters.is_empty() {
             let filter_list = GtkBox::new(Orientation::Vertical, 2);
             filter_list.add_css_class("filter-scroll");
             filter_list.add_css_class("filter-list");
 
             for (i, spec) in draft_snap.filters.iter().enumerate() {
+                if !visible_indices.contains(&i) {
+                    continue;
+                }
                 let row = GtkBox::new(Orientation::Horizontal, 5);
                 row.add_css_class("filter-row");
                 row.add_css_class(if spec.enabled {
@@ -1427,7 +1413,6 @@ pub(crate) fn build_price_body(
                 } else {
                     "filter-row-off"
                 });
-                row.set_visible(visible_indices.contains(&i));
 
                 let toggle_btn = Button::with_label(if spec.enabled { "✓" } else { "○" });
                 toggle_btn.add_css_class("filter-toggle");
@@ -1627,7 +1612,6 @@ pub(crate) fn build_price_body(
                     });
                 }
 
-                all_rows.borrow_mut().push((i, row.downgrade()));
                 all_entries.borrow_mut().push(min_entry.downgrade());
                 filter_list.append(&row);
                 filter_entries.push((i, min_entry));

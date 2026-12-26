@@ -440,44 +440,30 @@ fn parse_daemon_args_handles_follow_game_always_on_and_subcommands() {
 
 #[test]
 fn resolve_effective_gsk_renderer_honors_overlay_env_config_and_ambient_fallback() {
+    // Default `[ui] renderer = "auto"` defers to ambient `GSK_RENDERER` / GTK4 GPU auto-selection
     let def_ui = UiConfig::default();
-    assert_eq!(
-        resolve_effective_gsk_renderer(None, None, &def_ui).as_deref(),
-        Some("cairo")
-    );
-    assert_eq!(
-        resolve_effective_gsk_renderer(Some("   "), Some("vulkan"), &def_ui).as_deref(),
-        Some("cairo")
-    );
-    // Explicit `[ui] renderer = "cairo"` overrides ambient session `GSK_RENDERER` (saves ~83MB RSS)
-    assert_eq!(
-        resolve_effective_gsk_renderer(None, Some("vulkan"), &def_ui).as_deref(),
-        Some("cairo")
-    );
-    assert_eq!(
-        resolve_effective_gsk_renderer(None, Some("ngl"), &def_ui).as_deref(),
-        Some("cairo")
-    );
+    assert_eq!(resolve_effective_gsk_renderer(None, &def_ui), None);
+    assert_eq!(resolve_effective_gsk_renderer(Some("   "), &def_ui), None);
     // Dedicated `POE2_OVERLAY_GSK_RENDERER` wins over both config.toml and ambient `GSK_RENDERER`
     assert_eq!(
-        resolve_effective_gsk_renderer(Some("vulkan"), Some("ngl"), &def_ui).as_deref(),
+        resolve_effective_gsk_renderer(Some("vulkan"), &def_ui).as_deref(),
         Some("vulkan")
     );
     assert_eq!(
-        resolve_effective_gsk_renderer(Some("auto"), Some("vulkan"), &def_ui).as_deref(),
-        None
+        resolve_effective_gsk_renderer(Some("cairo"), &def_ui).as_deref(),
+        Some("cairo")
     );
 
-    // Config "auto" defers to ambient `GSK_RENDERER` / GTK4 auto-selection
-    let auto_ui = UiConfig {
-        renderer: "auto".to_string(),
+    // Explicit `[ui] renderer = "cairo"` overrides ambient session `GSK_RENDERER` (opt-in low-RAM)
+    let cairo_ui = UiConfig {
+        renderer: "cairo".to_string(),
         ..UiConfig::default()
     };
-    assert_eq!(resolve_effective_gsk_renderer(None, None, &auto_ui), None);
     assert_eq!(
-        resolve_effective_gsk_renderer(None, Some("vulkan"), &auto_ui),
-        None
+        resolve_effective_gsk_renderer(None, &cairo_ui).as_deref(),
+        Some("cairo")
     );
+    assert_eq!(resolve_effective_gsk_renderer(Some("auto"), &cairo_ui), None);
 
     // Config explicit GPU renderer overrides ambient `GSK_RENDERER`, while overlay env overrides config
     let vk_ui = UiConfig {
@@ -485,15 +471,11 @@ fn resolve_effective_gsk_renderer_honors_overlay_env_config_and_ambient_fallback
         ..UiConfig::default()
     };
     assert_eq!(
-        resolve_effective_gsk_renderer(None, None, &vk_ui).as_deref(),
+        resolve_effective_gsk_renderer(None, &vk_ui).as_deref(),
         Some("vulkan")
     );
     assert_eq!(
-        resolve_effective_gsk_renderer(None, Some("cairo"), &vk_ui).as_deref(),
-        Some("vulkan")
-    );
-    assert_eq!(
-        resolve_effective_gsk_renderer(Some("gl"), Some("cairo"), &vk_ui).as_deref(),
+        resolve_effective_gsk_renderer(Some("gl"), &vk_ui).as_deref(),
         Some("gl")
     );
 }

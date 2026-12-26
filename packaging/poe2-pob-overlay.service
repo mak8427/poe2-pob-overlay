@@ -7,10 +7,9 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 
-# Clear ambient desktop GSK_RENDERER (e.g. GSK_RENDERER=gl) so [ui] renderer = "cairo"
-# in config.toml avoids ~83 MB extra GPU/GL RSS. Set [ui] renderer = "vulkan"|"ngl"|"gl"
-# in config.toml (or reset UnsetEnvironment= in a drop-in) to opt into a GPU renderer.
-UnsetEnvironment=GSK_RENDERER
+# Uses hardware GPU rendering by default ([ui] renderer = "auto" respects ambient
+# GSK_RENDERER or GTK4 Vulkan/GL for 165 Hz responsiveness). Set [ui] renderer = "cairo"
+# in ~/.config/poe2-pob-overlay/config.toml to opt into low-RAM CPU software rendering.
 
 # Auto-detected by poe2-pob-overlay on Arch, Fedora, Ubuntu/Debian, openSUSE, NixOS, and Flatpak
 # (checks ~/.local/share/poe2-pob-overlay/lua/pob_bridge.lua, executable-relative share/, and

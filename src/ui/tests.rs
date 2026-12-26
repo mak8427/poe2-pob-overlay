@@ -700,3 +700,319 @@ pub(super) fn check_drag_and_focus(app: &gtk4::Application, settle: impl Fn()) {
     assert!(!win.is_visible());
     win.close();
 }
+
+/// Live GTK4 performance benchmark measuring frame time, sustained FPS, tab-switch latency,
+/// corner-resize drag FPS, and real RSS/Private_Dirty under the active `GSK_RENDERER`.
+///
+/// Run with:
+/// `GSK_RENDERER=ngl cargo test --release -- --ignored gui_perf_benchmark --nocapture`
+#[test]
+#[ignore = "requires a GTK display"]
+fn gui_perf_benchmark() {
+    use super::OverlayUi;
+    use crate::types::{
+        AngeSafetyInfo, ItemHeader, ItemMeta, PriceBucket, PriceFilterSpec, StatDeltas,
+    };
+    use gtk4::{GestureDrag, glib, prelude::*};
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    gtk4::init().unwrap();
+    let app = gtk4::Application::builder()
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let cfg = UiConfig {
+        theme: "poe2".into(),
+        width: 470,
+        scale: 1.52,
+        auto_scale: true,
+        pos_x: Some(171),
+        pos_y: Some(96),
+        opacity: 0.96,
+        ..Default::default()
+    };
+
+    let t_build = Instant::now();
+    let ui = OverlayUi::build(&app, &cfg, tx);
+    let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+    let res = ComparisonResult {
+        ok: true,
+        build_file: "The_Wall.xml".into(),
+        candidate_raw: "\
+Item Class: Body Armours
+Rarity: Rare
+Armageddon Salvation
+Vagabond Armour
+--------
+Armour: 280 (augmented)
+Evasion Rating: 245 (augmented)
+Quality: +20% (augmented)
+--------
+Requires: Level 72, 85 Str, 85 Dex
+--------
+Item Level: 82
+--------
++112 to maximum Life
++42% to Fire Resistance
++39% to Cold Resistance
++36% to Lightning Resistance
+88% increased Armour and Evasion
++24 to Spirit"
+            .into(),
+        item_header: ItemHeader {
+            item_class: "Body Armours".into(),
+            rarity: "Rare".into(),
+            name: "Armageddon Salvation".into(),
+            base: "Vagabond Armour".into(),
+        },
+        item_meta: ItemMeta {
+            item_name: "Armageddon Salvation".into(),
+            base_name: "Vagabond Armour".into(),
+            rarity: "Rare".into(),
+            req_level: 72,
+            ..Default::default()
+        },
+        slots: vec![SlotEvaluation {
+            slot: "Body Armour".into(),
+            equipped_name: "Grim Shell, Vagabond Armour".into(),
+            decision: "good".into(),
+            verdict: "UPGRADE".into(),
+            badge: "▲ UPGRADE".into(),
+            score: 84.5,
+            deltas: StatDeltas {
+                old_ehp: 42_000.0,
+                new_ehp: 47_208.0,
+                ehp: 5_208.0,
+                ehp_pct: 12.4,
+                old_life: 2_800.0,
+                new_life: 3_012.0,
+                life: 212.0,
+                old_fire_res: 65.0,
+                new_fire_res: 75.0,
+                fire_res: 10.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        price: Some(PriceEstimate {
+            ok: true,
+            fair_ex: 185.0,
+            quick_sell_ex: 140.0,
+            patient_ex: 240.0,
+            divine_ex_rate: 342.0,
+            confidence: "HIGH".into(),
+            confidence_pct: 88,
+            source: "trade2-comps".into(),
+            comp_count: 18,
+            instant_count: 14,
+            in_person_count: 4,
+            total_matches: 142,
+            ange_safety: Some(AngeSafetyInfo {
+                safe_floor_ex: 155.0,
+                patient_list_ex: 240.0,
+                ..Default::default()
+            }),
+            histogram: vec![
+                PriceBucket {
+                    label: "120–160 Ex".into(),
+                    min_ex: 120.0,
+                    max_ex: 160.0,
+                    count: 5,
+                    instant_count: 4,
+                },
+                PriceBucket {
+                    label: "160–200 Ex".into(),
+                    min_ex: 160.0,
+                    max_ex: 200.0,
+                    count: 8,
+                    instant_count: 6,
+                },
+                PriceBucket {
+                    label: "200–260 Ex".into(),
+                    min_ex: 200.0,
+                    max_ex: 260.0,
+                    count: 5,
+                    instant_count: 4,
+                },
+            ],
+            active_filters: vec![
+                PriceFilterSpec {
+                    id: "pseudo.life".into(),
+                    label: "Total Maximum Life".into(),
+                    item_value: 112.0,
+                    min_value: Some(90.0),
+                    enabled: true,
+                    is_anchor: true,
+                },
+                PriceFilterSpec {
+                    id: "pseudo.ele_res".into(),
+                    label: "Total Elemental Resistance".into(),
+                    item_value: 117.0,
+                    min_value: Some(95.0),
+                    enabled: true,
+                    is_anchor: false,
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let t_show = Instant::now();
+    ui.show_result(res, None);
+    let show_ms = t_show.elapsed().as_secs_f64() * 1000.0;
+
+    let settle = |ms: u64| {
+        let lp = glib::MainLoop::new(None, false);
+        let stop = lp.clone();
+        glib::timeout_add_local_once(Duration::from_millis(ms), move || stop.quit());
+        lp.run();
+    };
+    settle(180);
+
+    let (win, renderer_name, nav_btns) = {
+        let st = ui.state.borrow();
+        let rname = st
+            .win
+            .renderer()
+            .map(|r| r.type_().name().to_string())
+            .unwrap_or_else(|| "none".into());
+        (st.win.clone(), rname, st.nav_tab_btns.clone())
+    };
+    let (win_w, win_h, sf) = (win.width(), win.height(), win.scale_factor());
+
+    // 1. Sustained 60-frame repaint loop (exact compositor-paced FPS & frame interval)
+    let measure_frames = |n_frames: usize, per_frame: Box<dyn Fn(usize)>| -> Vec<f64> {
+        let lp = glib::MainLoop::new(None, false);
+        let stop = lp.clone();
+        let dts = Rc::new(RefCell::new(Vec::<f64>::with_capacity(n_frames)));
+        let dts_c = Rc::clone(&dts);
+        let prev = Rc::new(RefCell::new(None::<Instant>));
+        let idx = Rc::new(Cell::new(0usize));
+        win.queue_draw();
+        win.add_tick_callback(move |w, _| {
+            let now = Instant::now();
+            let i = idx.get();
+            if let Some(p) = prev.borrow_mut().replace(now) {
+                dts_c.borrow_mut().push(now.duration_since(p).as_secs_f64() * 1000.0);
+            }
+            if i >= n_frames {
+                stop.quit();
+                return glib::ControlFlow::Break;
+            }
+            per_frame(i);
+            idx.set(i + 1);
+            w.queue_draw();
+            glib::ControlFlow::Continue
+        });
+        lp.run();
+        let mut v = dts.borrow().clone();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v
+    };
+
+    let repaint_dts = measure_frames(60, Box::new(|_| {}));
+    let sum_dt: f64 = repaint_dts.iter().sum();
+    let repaint_fps = (repaint_dts.len() as f64) / (sum_dt / 1000.0).max(1e-6);
+    let p50 = repaint_dts[repaint_dts.len() / 2];
+    let p95 = repaint_dts[(repaint_dts.len() * 95) / 100];
+    let p99 = repaint_dts[(repaint_dts.len() * 99) / 100];
+
+    // 2. Tab switching latency across Summary -> Breakdown -> PoB -> Price -> Craft -> Summary
+    let tab_order = [1usize, 2, 4, 5, 0];
+    let mut tab_ms = Vec::new();
+    for _ in 0..3 {
+        for &ti in &tab_order {
+            let t0 = Instant::now();
+            nav_btns[ti].emit_clicked();
+            // Drain pending main-context events so GTK actually lays out the tab
+            while glib::MainContext::default().iteration(false) {}
+            tab_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    tab_ms.sort_by(|a, b| a.total_cmp(b));
+    let tab_p50 = tab_ms[tab_ms.len() / 2];
+    let tab_max = *tab_ms.last().unwrap_or(&0.0);
+
+    // 3. PR #3 Corner Resize Texture Preview Drag (40 frames)
+    settle(80);
+    let br_x = (win.width() - 4).max(1) as f64;
+    let br_y = (win.height() - 4).max(1) as f64;
+    let mut resize_fps = 0.0;
+    let mut resize_p50 = 0.0;
+    let mut resize_p95 = 0.0;
+    if let Some(handle) = win.pick(br_x, br_y, gtk4::PickFlags::DEFAULT)
+        && let Some(gesture) = handle
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(|o| o.ok()?.downcast::<GestureDrag>().ok())
+            .next()
+    {
+        gesture.emit_by_name::<()>("drag-begin", &[&0f64, &0f64]);
+        let g_c = gesture.clone();
+        let r_dts = measure_frames(
+            40,
+            Box::new(move |i| {
+                let d = if i < 20 {
+                    (i as f64 + 1.0) * 6.0
+                } else {
+                    (40.0 - i as f64) * 6.0
+                };
+                g_c.emit_by_name::<()>("drag-update", &[&d, &(d * 0.7)]);
+            }),
+        );
+        gesture.emit_by_name::<()>("drag-end", &[&0f64, &0f64]);
+        settle(120);
+        if !r_dts.is_empty() {
+            let r_sum: f64 = r_dts.iter().sum();
+            resize_fps = (r_dts.len() as f64) / (r_sum / 1000.0).max(1e-6);
+            resize_p50 = r_dts[r_dts.len() / 2];
+            resize_p95 = r_dts[(r_dts.len() * 95) / 100];
+        }
+    }
+
+    // 4. Read exact RSS and Private_Dirty from /proc/self/smaps_rollup
+    let smaps = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let parse_kb = |key: &str| -> f64 {
+        smaps
+            .lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            / 1024.0
+    };
+    let rss_mb = parse_kb("Rss:");
+    let pss_mb = parse_kb("Pss:");
+    let priv_dirty_mb = parse_kb("Private_Dirty:");
+
+    eprintln!(
+        "GUI_BENCH | env_GSK={:?} | actual_renderer={} | win={}x{}@sf={} | build={:.1}ms show={:.1}ms | repaint_fps={:.1} (p50={:.2}ms p95={:.2}ms p99={:.2}ms) | tab_switch p50={:.2}ms max={:.2}ms | resize_fps={:.1} (p50={:.2}ms p95={:.2}ms) | RSS={:.1}MB PSS={:.1}MB PrivDirty={:.1}MB",
+        std::env::var("GSK_RENDERER").ok().as_deref().unwrap_or("<unset>"),
+        renderer_name,
+        win_w,
+        win_h,
+        sf,
+        build_ms,
+        show_ms,
+        repaint_fps,
+        p50,
+        p95,
+        p99,
+        tab_p50,
+        tab_max,
+        resize_fps,
+        resize_p50,
+        resize_p95,
+        rss_mb,
+        pss_mb,
+        priv_dirty_mb,
+    );
+
+    ui.hide();
+    win.close();
+}

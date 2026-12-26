@@ -2,7 +2,7 @@
 # Single-command validation gate for poe2-pob-overlay.
 # Usage:
 #   ./scripts/check.sh            # Fast dev gate (clippy -D warnings, all unit+golden tests, Lua/bash/Python syntax)
-#   ./scripts/check.sh --release  # Full release gate (+ --release build, 500-item v3 parity, validate_pricing.py)
+#   ./scripts/check.sh --release  # Full release gate (+ --release build, 500-item POE2M4 parity, validate_pricing.py)
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,30 +23,37 @@ for arg in "$@"; do
     esac
 done
 
-echo "[1/5] Clippy (--all-targets -D warnings)..."
+echo "[1/6] Clippy (--all-targets -D warnings)..."
 cargo clippy --all-targets -- -D warnings
 
-echo "[2/5] Unit & Golden Invariant tests..."
+echo "[2/6] Unit & Golden Invariant tests..."
 cargo test --quiet
 
-echo "[3/5] LuaJIT bytecode syntax check..."
+echo "[3/6] LuaJIT bytecode syntax check..."
 if command -v luajit >/dev/null 2>&1; then
     luajit -bl lua/pob_bridge.lua >/dev/null
 else
     echo "  (skipped: luajit not found in PATH)"
 fi
 
-echo "[4/5] Shell script syntax check..."
-bash -n install.sh scripts/setup-pob2.sh scripts/check.sh
+echo "[4/6] Shell script syntax check..."
+bash -n install.sh uninstall.sh packaging/poe2-pob-launch scripts/setup-pob2.sh scripts/check.sh
 
-echo "[5/5] Python syntax check..."
+echo "[5/6] Python syntax check..."
 python3 -m py_compile tests/*.py
+
+echo "[6/6] JavaScript syntax check..."
+if command -v node >/dev/null 2>&1; then
+    node --check assets/trade_ranker.js
+else
+    echo "  (skipped: node not found in PATH)"
+fi
 
 if [[ "$RUN_RELEASE" -eq 1 ]]; then
     echo "[release 1/3] Building release binary..."
     cargo build --release
 
-    echo "[release 2/3] 500-item ML v3 parity & latency benchmark..."
+    echo "[release 2/3] 500-item ML v4 (POE2M4) parity & latency benchmark..."
     cargo test --release -- --ignored --nocapture v3_parity_500_items_and_latency_bench
 
     echo "[release 3/3] Pricing estimator acceptance gate..."

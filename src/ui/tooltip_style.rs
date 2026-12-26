@@ -264,8 +264,8 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
     box-shadow: {dragging_shadow};
 }}
 .corner-resize-handle {{
-    min-width: 18px;
-    min-height: 18px;
+    min-width: 14px;
+    min-height: 14px;
     background-color: transparent;
 }}
 .corner-resize-handle.corner-br {{
@@ -445,6 +445,9 @@ progressbar.eu5-lock-bar trough {{
 }}
 progressbar.eu5-lock-bar trough > progress {{
     min-height: 3px;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
     background-color: {bar_from};
     background-image: linear-gradient(to right, {bar_from}, {bar_to});
     border: none;

@@ -264,9 +264,10 @@ pub struct UiConfig {
     /// Optional Wayland output connector name (e.g. "DP-1") to pin overlay to
     #[serde(default)]
     pub monitor: Option<String>,
-    /// GTK4 GSK renderer: `"cairo"` (default, saves 60–180 MB RAM & keeps GPU VRAM free for PoE 2),
-    /// `"auto"` (defer to ambient `GSK_RENDERER` / GTK4 default), `"vulkan"`, `"ngl"`, or `"gl"`.
-    /// `POE2_OVERLAY_GSK_RENDERER` env var overrides everything; explicit `[ui] renderer` overrides ambient `GSK_RENDERER`.
+    /// GTK4 GSK renderer: `"auto"` (default, hardware GPU accelerated via GTK4 Vulkan/GL or
+    /// ambient `GSK_RENDERER` for 165 Hz smoothness), `"vulkan"`, `"gl"`, `"ngl"`, or `"cairo"`
+    /// (opt-in low-RAM CPU software rendering). `POE2_OVERLAY_GSK_RENDERER` env var overrides
+    /// everything; explicit `[ui] renderer` overrides ambient `GSK_RENDERER`.
     #[serde(default = "default_ui_renderer")]
     pub renderer: String,
 }
@@ -284,7 +285,7 @@ fn default_hide_on_focus_loss() -> bool {
 }
 
 fn default_ui_renderer() -> String {
-    "cairo".to_string()
+    "auto".to_string()
 }
 
 impl Default for UiConfig {
@@ -318,20 +319,20 @@ impl UiConfig {
         }
     }
 
-    /// Normalizes `[ui] renderer` into one of `"cairo"`, `"auto"`, `"vulkan"`, `"ngl"`, or `"gl"`.
-    /// Unknown or empty values safely default to `"cairo"`.
+    /// Normalizes `[ui] renderer` into one of `"auto"`, `"vulkan"`, `"ngl"`, `"gl"`, or `"cairo"`.
+    /// Unknown or empty values safely default to `"auto"`.
     pub fn normalized_renderer(&self) -> &'static str {
         let trimmed = self.renderer.trim();
-        if trimmed.eq_ignore_ascii_case("auto") {
-            "auto"
+        if trimmed.eq_ignore_ascii_case("cairo") {
+            "cairo"
         } else if trimmed.eq_ignore_ascii_case("vulkan") {
             "vulkan"
         } else if trimmed.eq_ignore_ascii_case("ngl") {
             "ngl"
-        } else if trimmed.eq_ignore_ascii_case("gl") {
+        } else if trimmed.eq_ignore_ascii_case("gl") || trimmed.eq_ignore_ascii_case("opengl") {
             "gl"
         } else {
-            "cairo"
+            "auto"
         }
     }
 
@@ -531,9 +532,20 @@ impl PriceConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+fn default_legacy_config_version() -> u32 {
+    0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Schema migration marker (`0` = pre-migration legacy file; `1` = current).
+    /// Used once to migrate legacy auto-persisted `renderer = "cairo"` defaults to `"auto"`
+    /// while permanently honoring any explicit `renderer = "cairo"` opt-in once at version `>= 1`.
+    #[serde(default = "default_legacy_config_version")]
+    pub config_version: u32,
     pub ui: UiConfig,
     pub sync: SyncConfig,
     pub paths: PathsConfig,
@@ -546,6 +558,22 @@ pub struct AppConfig {
     pub default_profile: BuildProfile,
     #[serde(default)]
     pub profiles: Vec<BuildProfile>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            config_version: CURRENT_CONFIG_VERSION,
+            ui: UiConfig::default(),
+            sync: SyncConfig::default(),
+            paths: PathsConfig::default(),
+            trade: TradeConfig::default(),
+            waystone: WaystoneConfig::default(),
+            price: PriceConfig::default(),
+            default_profile: BuildProfile::default(),
+            profiles: Vec::new(),
+        }
+    }
 }
 
 pub fn home_dir() -> PathBuf {
@@ -586,8 +614,22 @@ impl AppConfig {
         f()
     }
 
-    /// Strict loader that never overwrites an existing config file on read/parse error.
-    pub fn try_load() -> Result<(Self, Option<SystemTime>)> {
+    /// Applies one-time legacy schema migrations in place and returns `true` when modified.
+    /// Legacy (`config_version == 0`) configs previously auto-saved `renderer = "cairo"` as the
+    /// default; migrate those once to `"auto"` GPU acceleration while preserving any explicit
+    /// `renderer = "cairo"` opt-in once `config_version >= 1`.
+    pub fn migrate_legacy(&mut self) -> bool {
+        if self.config_version >= CURRENT_CONFIG_VERSION {
+            return false;
+        }
+        if self.ui.renderer.trim().eq_ignore_ascii_case("cairo") {
+            self.ui.renderer = default_ui_renderer();
+        }
+        self.config_version = CURRENT_CONFIG_VERSION;
+        true
+    }
+
+    fn try_load_raw() -> Result<(Self, Option<SystemTime>)> {
         let path = config_path();
         let mut file = fs::File::open(&path)?;
         let meta = file.metadata().ok();
@@ -599,9 +641,31 @@ impl AppConfig {
         Ok((cfg, mt))
     }
 
+    /// Strict loader that never overwrites an existing config file on read/parse error.
+    pub fn try_load() -> Result<(Self, Option<SystemTime>)> {
+        let (mut cfg, mt) = Self::try_load_raw()?;
+        cfg.migrate_legacy();
+        Ok((cfg, mt))
+    }
+
     pub fn load_or_create() -> (Self, Option<SystemTime>) {
-        match Self::try_load() {
-            Ok(res) => res,
+        match Self::try_load_raw() {
+            Ok((mut cfg, mt)) => {
+                if cfg.migrate_legacy() {
+                    let saved_mt = Self::with_file_lock(|| {
+                        if let Ok((mut latest, _)) = Self::try_load_raw()
+                            && latest.migrate_legacy()
+                            && latest.save().is_ok()
+                        {
+                            cfg = latest;
+                            return fs::metadata(config_path()).and_then(|m| m.modified()).ok();
+                        }
+                        None
+                    });
+                    return (cfg, saved_mt.or(mt));
+                }
+                (cfg, mt)
+            }
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
@@ -641,7 +705,7 @@ impl AppConfig {
 #   - Local Path of Building 2 .xml reference file path\n\
 # Presets: \"balanced\", \"tank\", \"dps\", \"speed\"\n\
 # Themes:  \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\
-# Renderer: [ui] renderer = \"cairo\" (default, low-RAM 2D; or \"auto\" / \"vulkan\" / \"ngl\" / \"gl\")\n\
+# Renderer: [ui] renderer = \"auto\" (default, GPU-accelerated; or \"vulkan\" / \"gl\" / \"cairo\" for low-RAM CPU)\n\
 # Lifecycle: [sync] exit_when_game_closes = true (auto-stops when PoE 2 closes; pass --always-on to stay running)\n\n";
         let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
@@ -2148,28 +2212,28 @@ exit_when_game_closes = false
     }
 
     #[test]
-    fn ui_renderer_defaults_to_cairo_backcompat_and_normalizes_cleanly() {
+    fn ui_renderer_defaults_to_auto_backcompat_and_normalizes_cleanly() {
         let def = UiConfig::default();
-        assert_eq!(def.renderer, "cairo");
-        assert_eq!(def.normalized_renderer(), "cairo");
-        assert_eq!(def.gsk_renderer_override(), Some("cairo"));
+        assert_eq!(def.renderer, "auto");
+        assert_eq!(def.normalized_renderer(), "auto");
+        assert_eq!(def.gsk_renderer_override(), None);
 
-        // Older config.toml without `renderer` must deserialize cleanly to `"cairo"`.
+        // Older config.toml without `renderer` must deserialize cleanly to `"auto"`.
         let legacy: AppConfig = toml::from_str("[ui]\ntheme = \"poe2\"\n").unwrap();
-        assert_eq!(legacy.ui.renderer, "cairo");
-        assert_eq!(legacy.ui.gsk_renderer_override(), Some("cairo"));
+        assert_eq!(legacy.ui.renderer, "auto");
+        assert_eq!(legacy.ui.gsk_renderer_override(), None);
 
         for (raw, norm, ov) in [
-            ("cairo", "cairo", Some("cairo")),
-            ("  CAIRO  ", "cairo", Some("cairo")),
             ("auto", "auto", None),
             (" AUTO ", "auto", None),
+            ("cairo", "cairo", Some("cairo")),
+            ("  CAIRO  ", "cairo", Some("cairo")),
             ("vulkan", "vulkan", Some("vulkan")),
             ("Vulkan", "vulkan", Some("vulkan")),
             ("ngl", "ngl", Some("ngl")),
             ("gl", "gl", Some("gl")),
-            ("", "cairo", Some("cairo")),
-            ("bogus", "cairo", Some("cairo")),
+            ("", "auto", None),
+            ("bogus", "auto", None),
         ] {
             let cfg = UiConfig {
                 renderer: raw.to_string(),
@@ -2367,5 +2431,57 @@ exit_when_game_closes = false
         // With explicit directory (not a file), MUST return None.
         cfg.sync.client_log_path = Some(root.to_string_lossy().into());
         assert_eq!(cfg.resolve_client_log(), None);
+    }
+
+    #[test]
+    fn legacy_cairo_renderer_migrates_once_while_v1_opt_in_persists() {
+        let _lock = test_env_lock();
+        let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = env::temp_dir().join(format!(
+            "poe2_overlay_renderer_mig_{}_{}.toml",
+            std::process::id(),
+            seq
+        ));
+        struct RemoveFileGuard(PathBuf);
+        impl Drop for RemoveFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+                let mut lock_name = self.0.file_name().unwrap_or_default().to_os_string();
+                lock_name.push(".lock");
+                let _ = fs::remove_file(self.0.with_file_name(lock_name));
+            }
+        }
+        let _rm = RemoveFileGuard(tmp.clone());
+        let _g_cfg = EnvVarGuard::set("POE2_OVERLAY_CONFIG", &tmp);
+
+        // 1. Pre-migration file (no `config_version`, auto-saved `renderer = "cairo"`) migrates to `"auto"`
+        fs::write(&tmp, "[ui]\ntheme = \"poe2\"\nrenderer = \"cairo\"\n").unwrap();
+        let (cfg, _) = AppConfig::load_or_create();
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(cfg.ui.renderer, "auto");
+        assert_eq!(cfg.ui.gsk_renderer_override(), None);
+        // Verify migrated version was persisted to disk.
+        let disk = fs::read_to_string(&tmp).unwrap();
+        assert!(disk.contains("config_version = 1"));
+        assert!(disk.contains("renderer = \"auto\""));
+
+        // 2. Explicit user opt-in to `renderer = "cairo"` with `config_version = 1` is preserved forever!
+        fs::write(
+            &tmp,
+            "config_version = 1\n[ui]\ntheme = \"poe2\"\nrenderer = \"cairo\"\n",
+        )
+        .unwrap();
+        let (cfg_opt_in, _) = AppConfig::load_or_create();
+        assert_eq!(cfg_opt_in.config_version, 1);
+        assert_eq!(cfg_opt_in.ui.renderer, "cairo");
+        assert_eq!(cfg_opt_in.ui.gsk_renderer_override(), Some("cairo"));
+
+        // 3. `opengl` alias normalizes to `gl`.
+        let ui_gl = UiConfig {
+            renderer: "OpenGL".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(ui_gl.normalized_renderer(), "gl");
+        assert_eq!(ui_gl.gsk_renderer_override(), Some("gl"));
     }
 }

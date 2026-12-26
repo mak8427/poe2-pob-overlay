@@ -126,12 +126,12 @@ pub(crate) fn trim_process_heap() {
 /// Resolves the `GSK_RENDERER` value to set before GTK4 initializes.
 /// Precedence:
 /// 1. Explicit non-empty `POE2_OVERLAY_GSK_RENDERER` (`"auto"` defers to ambient `GSK_RENDERER` / GTK4).
-/// 2. Explicit `[ui] renderer` (`"cairo"`, `"gl"`, `"ngl"`, `"vulkan"` — anything other than `"auto"`),
-///    overriding any ambient session-wide `GSK_RENDERER` so the overlay stays low-RSS on Cairo by default.
-/// 3. When `[ui] renderer == "auto"`, returns `None` to defer to ambient `GSK_RENDERER` / GTK4 auto-selection.
+/// 2. Explicit `[ui] renderer` (`"vulkan"`, `"gl"`, `"ngl"`, `"cairo"` — anything other than `"auto"`),
+///    overriding any ambient session-wide `GSK_RENDERER`.
+/// 3. Default `[ui] renderer == "auto"` returns `None` to use hardware GPU rendering via ambient
+///    `GSK_RENDERER` or GTK4's own Vulkan/GL auto-selection.
 fn resolve_effective_gsk_renderer(
     env_overlay_gsk_renderer: Option<&str>,
-    env_gsk_renderer: Option<&str>,
     ui_cfg: &UiConfig,
 ) -> Option<Cow<'static, str>> {
     if let Some(raw) = env_overlay_gsk_renderer
@@ -146,7 +146,6 @@ fn resolve_effective_gsk_renderer(
     if let Some(cfg_rend) = ui_cfg.gsk_renderer_override() {
         return Some(Cow::Borrowed(cfg_rend));
     }
-    let _ = env_gsk_renderer;
     None
 }
 
@@ -524,17 +523,14 @@ fn main() {
         .flatten()
         .unwrap_or_default();
 
-    // Configure glibc malloc arenas & default 2D GSK renderer BEFORE GTK4 initializes or any
+    // Configure glibc malloc arenas & GSK renderer BEFORE GTK4 initializes or any
     // threads spawn (strictly single-threaded here -> sound to call `mallopt` / `env::set_var`).
     glibc_mem::configure_arenas();
     let (boot_cfg, _) = AppConfig::load_or_create();
     let env_overlay_gsk = env::var("POE2_OVERLAY_GSK_RENDERER").ok();
-    let env_gsk = env::var("GSK_RENDERER").ok();
-    if let Some(rend) = resolve_effective_gsk_renderer(
-        env_overlay_gsk.as_deref(),
-        env_gsk.as_deref(),
-        &boot_cfg.ui,
-    ) {
+    if let Some(rend) =
+        resolve_effective_gsk_renderer(env_overlay_gsk.as_deref(), &boot_cfg.ui)
+    {
         // SAFETY: called strictly single-threaded at process startup before GTK init or thread spawns.
         unsafe {
             env::set_var("GSK_RENDERER", rend.as_ref());

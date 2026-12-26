@@ -45,16 +45,31 @@ impl Preview {
     }
 
     fn place(&self, d: &Drag, size: (i32, i32)) {
-        let (x, y) = d.origin_for(size);
-        let left = x - d.canvas_origin.0;
-        let top = y - d.canvas_origin.1;
-        let right = d.canvas_size.0 - left - size.0;
-        let bottom = d.canvas_size.1 - top - size.1;
+        let (left, top) = if d.layer {
+            let (x, y) = d.origin_for(size);
+            (x - d.canvas_origin.0, y - d.canvas_origin.1)
+        } else {
+            (0, 0)
+        };
+        let right = (d.canvas_size.0 - left - size.0).max(0);
+        let bottom = (d.canvas_size.1 - top - size.1).max(0);
         self.picture.set_margin_start(left);
         self.picture.set_margin_top(top);
         self.picture.set_margin_end(right);
         self.picture.set_margin_bottom(bottom);
     }
+}
+
+/// Disconnects any in-flight `after_paint` resize-pin handler stored on `UiState`.
+/// Returns `true` if a pending pin was active and cancelled.
+pub(super) fn cancel_pending_resize_pin(st: &mut UiState) -> bool {
+    let Some((weak_clock, id)) = st.pending_resize_pin.take() else {
+        return false;
+    };
+    if let Some(clock) = weak_clock.upgrade() {
+        clock.disconnect(id);
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +86,9 @@ pub(super) struct Drag {
     pending: Option<(f64, f64)>,
     last_motion: Option<(f64, f64)>,
     active: bool,
+    layer: bool,
     move_origin: bool,
+    relocate_ticks: u8,
 }
 
 impl Drag {
@@ -105,7 +122,7 @@ impl Drag {
         else {
             return fallback;
         };
-        if self.active && model == LayerDragCoordModel::IncrementalLiveSurface {
+        if self.active && self.layer && model == LayerDragCoordModel::IncrementalLiveSurface {
             (
                 x - sx + (self.canvas_origin.0 - self.origin.0) as f64,
                 y - sy + (self.canvas_origin.1 - self.origin.1) as f64,
@@ -134,6 +151,7 @@ pub(super) fn wire(
             if let Some(id) = st.hide_timer.take() {
                 id.remove();
             }
+            cancel_pending_resize_pin(&mut st);
             let size = (st.win.width(), st.win.height());
             let (_, mon) = resolve_active_monitor(&st.win, &st.ui_cfg);
             let layer = gtk4_layer_shell::is_supported() && st.win.is_layer_window();
@@ -155,11 +173,13 @@ pub(super) fn wire(
                 pending: None,
                 last_motion: None,
                 active: false,
+                layer,
                 move_origin: layer
                     && (corner.anchors_right_edge()
                         || corner.anchors_bottom_edge()
                         || !st.win.is_anchor(Edge::Top)
                         || !st.win.is_anchor(Edge::Left)),
+                relocate_ticks: 0,
             };
             // Reserve only the largest reachable rectangle, not the whole display.
             let (_, w, h) = d.geometry((
@@ -167,7 +187,11 @@ pub(super) fn wire(
                 0.,
             ));
             d.canvas_size = (w.max(size.0), h.max(size.1));
-            d.canvas_origin = d.origin_for(d.canvas_size);
+            d.canvas_origin = if layer {
+                d.origin_for(d.canvas_size)
+            } else {
+                origin
+            };
             st.resize_drag = Some(d);
             (st.tips.clone(), st.resize_grip.clone())
         };
@@ -181,6 +205,12 @@ pub(super) fn wire(
             let Some(d) = st.resize_drag.as_mut().filter(|d| d.corner == corner) else {
                 return;
             };
+            // On compositors with IncrementalLiveSurface (Hyprland), drop motion events during
+            // the 2 frame-clock ticks while the relocated canvas buffer is committed & configured
+            // so pre-relocation pointer coords are never shifted by `(canvas_origin - origin)`.
+            if d.relocate_ticks > 0 {
+                return;
+            }
             let delta = d.delta(gesture, model, (dx, dy));
             if !d.active && delta.0.hypot(delta.1) < 2. && d.pending.is_none() {
                 return;
@@ -193,7 +223,7 @@ pub(super) fn wire(
         };
         let frame = update.clone();
         win.add_tick_callback(move |win, _| {
-            draw_frame(&frame, win, corner);
+            draw_frame(&frame, win, corner, model);
             glib::ControlFlow::Break
         });
     });
@@ -205,7 +235,12 @@ pub(super) fn wire(
     handle.add_controller(drag);
 }
 
-fn draw_frame(ui: &OverlayUi, win: &ApplicationWindow, corner: ResizeCorner) {
+fn draw_frame(
+    ui: &OverlayUi,
+    win: &ApplicationWindow,
+    corner: ResizeCorner,
+    model: LayerDragCoordModel,
+) {
     let (d, delta, preview, card, icons) = {
         let mut st = ui.state.borrow_mut();
         let Some(d) = st.resize_drag.as_mut().filter(|d| d.corner == corner) else {
@@ -227,8 +262,35 @@ fn draw_frame(ui: &OverlayUi, win: &ApplicationWindow, corner: ResizeCorner) {
         if preview.capture(win, &card).is_none() {
             return;
         }
+        let need_relocate_gate = d.layer
+            && model == LayerDragCoordModel::IncrementalLiveSurface
+            && d.canvas_origin != d.origin;
         if let Some(current) = ui.state.borrow_mut().resize_drag.as_mut() {
             current.active = true;
+            if need_relocate_gate {
+                current.relocate_ticks = 2;
+            }
+        }
+        if need_relocate_gate {
+            let weak_state = Rc::downgrade(&ui.state);
+            win.add_tick_callback(move |_, _| {
+                let Some(state) = weak_state.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let Ok(mut st) = state.try_borrow_mut() else {
+                    return glib::ControlFlow::Continue;
+                };
+                let Some(cur) = st.resize_drag.as_mut().filter(|d| d.corner == corner) else {
+                    return glib::ControlFlow::Break;
+                };
+                if cur.relocate_ticks > 1 {
+                    cur.relocate_ticks -= 1;
+                    glib::ControlFlow::Continue
+                } else {
+                    cur.relocate_ticks = 0;
+                    glib::ControlFlow::Break
+                }
+            });
         }
         if let Some(icons) = icons {
             for icon in icons {
@@ -294,16 +356,29 @@ fn finish(
     grip.remove_css_class("resizing");
     tips.set_suppressed(false);
     // The release can arrive before the last scheduled frame, even on a short drag.
+    let (lo, hi) = user_scale_bounds_for_auto(d.auto);
+    let start_scale = (UiConfig::clamp_scale(d.scale).clamp(lo, hi) * 100.).round() / 100.;
     if let Some(delta) = delta.filter(|(x, y)| d.active || x.hypot(*y) >= 2.) {
-        if let Some(id) = ui.state.borrow_mut().scale_persist_timer.take() {
-            id.remove();
-        }
         let (scale, w, h) = d.geometry(delta);
         let scale = (scale * 100.).round() / 100.;
-        ui.apply_user_scale_and_pos_live(scale, d.move_origin.then(|| d.origin_for((w, h))), true);
-        let _ = tx.send(UiAction::SetScale(scale));
-        if d.move_origin {
-            pin_until_allocated(ui, &win, d, (w, h));
+        if (scale - start_scale).abs() < 0.005 {
+            // Drag returned to starting scale (or pushed against clamp): keep dock intact.
+            if d.active {
+                ui.apply_scale_and_layout(false, false);
+            }
+        } else {
+            if let Some(id) = ui.state.borrow_mut().scale_persist_timer.take() {
+                id.remove();
+            }
+            ui.apply_user_scale_and_pos_live(
+                scale,
+                d.move_origin.then(|| d.origin_for((w, h))),
+                true,
+            );
+            let _ = tx.send(UiAction::SetScale(scale));
+            if d.move_origin {
+                pin_until_allocated(ui, &win, d, (w, h));
+            }
         }
     } else if d.active {
         ui.apply_scale_and_layout(false, false);
@@ -315,10 +390,16 @@ fn finish(
 // fonts and wrapped text. The natural requisition can be much wider than
 // the actual window. Convert back to saved top-left coordinates after paint.
 fn pin_until_allocated(ui: &OverlayUi, win: &ApplicationWindow, d: Drag, preview: (i32, i32)) {
+    cancel_pending_resize_pin(&mut ui.state.borrow_mut());
+    let (x, y) = d.origin_for(preview);
     let Some(clock) = win.frame_clock() else {
+        let _ = ui
+            .state
+            .borrow()
+            .action_tx
+            .send(UiAction::SetPosition { x, y });
         return;
     };
-    let (x, y) = d.origin_for(preview);
     let right = d.corner.anchors_right_edge();
     let bottom = d.corner.anchors_bottom_edge();
     set_layer_anchor_if_changed(win, Edge::Left, !right);
@@ -347,15 +428,11 @@ fn pin_until_allocated(ui: &OverlayUi, win: &ApplicationWindow, d: Drag, preview
     );
 
     let weak = Rc::downgrade(&ui.state);
-    let handler = Rc::new(Cell::new(None));
-    let once = handler.clone();
-    handler.set(Some(clock.connect_after_paint(move |clock| {
-        if let Some(id) = once.take() {
-            clock.disconnect(id);
-        }
+    let id = clock.connect_after_paint(move |_clock| {
         let Some(state) = weak.upgrade() else { return };
         let (win, tx, x, y) = {
             let mut st = state.borrow_mut();
+            cancel_pending_resize_pin(&mut st);
             if st.resize_drag.is_some() || st.dragging || !st.win.is_mapped() {
                 return;
             }
@@ -374,7 +451,8 @@ fn pin_until_allocated(ui: &OverlayUi, win: &ApplicationWindow, d: Drag, preview
         set_layer_margin_if_changed(&win, Edge::Left, x);
         set_layer_margin_if_changed(&win, Edge::Top, y);
         let _ = tx.send(UiAction::SetPosition { x, y });
-    })));
+    });
+    ui.state.borrow_mut().pending_resize_pin = Some((clock.downgrade(), id));
     win.queue_draw();
 }
 
@@ -444,7 +522,9 @@ mod tests {
             pending: None,
             last_motion: None,
             active: true,
+            layer: true,
             move_origin: false,
+            relocate_ticks: 0,
         };
         preview.canvas.set_size_request(640, 360);
         card.set_visible(false);

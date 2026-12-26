@@ -38,6 +38,7 @@ jobs:
           bash -n uninstall.sh
           bash -n packaging/poe2-pob-launch
           bash -n scripts/setup-pob2.sh
+          bash -n scripts/check.sh
 
       - name: Python syntax check (py_compile)
         run: python3 -m py_compile tests/*.py

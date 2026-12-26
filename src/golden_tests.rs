@@ -1,6 +1,6 @@
 //! Compact Golden Invariant Test Suite — high-signal player-contract regression guards.
 //!
-//! Each test locks down an end-to-end invariant across subsystems (Pricing, ML v3 parsing,
+//! Each test locks down an end-to-end invariant across subsystems (Pricing, ML v4/POE2M4 parsing,
 //! Affix/Item parsing, Craft Whittling & Advisor, Maps/Tablets/Session, and GTK4 UI helpers)
 //! so future changes cannot silently reintroduce real player-facing regressions.
 
@@ -134,9 +134,9 @@ Adds 2 to 3 Fire damage to Attacks
     );
 }
 
-/// Golden Contract 2 (ML v3 Clipboard Parity):
+/// Golden Contract 2 (Offline ML Clipboard Parity):
 /// Plain Ctrl+C, Alt+Ctrl+C (with headers + roll ranges + tags), UTF-8 BOM, and colon-less
-/// `Requires Level ...` must all produce consistent v3 feature extracts and finite positive prices.
+/// `Requires Level ...` must all produce consistent feature extracts and finite positive prices.
 #[test]
 fn golden_v3_clipboard_bom_alt_ctrl_c_and_colonless_requires() {
     let plain = "\
@@ -697,16 +697,16 @@ Item Level: 80
     );
 }
 
-/// Golden Contract 7 (UI Formatting, Cairo CSS Flattening & Tooltip Prose Hygiene):
+/// Golden Contract 7 (UI Formatting, Renderer Defaults, Cairo CSS Flattening & Tooltip Prose Hygiene):
 /// - `fmt_signed(-0.001)` never renders `"-0%"`.
-/// - Default Cairo renderer strips blurred `box-shadow` and hover transitions.
+/// - Default renderer is `"auto"` (GPU-accelerated), while opt-in Cairo strips blurred `box-shadow` and transitions.
 /// - Core glossary tooltips contain ZERO raw markdown backticks.
 #[test]
 fn golden_ui_formatting_cairo_css_and_tooltip_prose() {
     assert_eq!(fmt_signed(-0.001, 1, 0.05, "%"), "0.0%");
     assert_eq!(fmt_signed(12.34, 1, 0.05, "%"), "+12.3%");
 
-    assert_eq!(UiConfig::default().renderer, "cairo");
+    assert_eq!(UiConfig::default().renderer, "auto");
     let cairo_cfg = UiConfig {
         renderer: "cairo".to_string(),
         ..UiConfig::default()
