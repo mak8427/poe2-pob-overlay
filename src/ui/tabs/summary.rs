@@ -1,12 +1,15 @@
 use super::price_queue::build_breakage_strip;
 use super::{
-    append_affix_rows, build_base_hint_strip, build_meta_demand_strip,
-    should_show_base_craft_hint, should_show_meta_demand,
+    append_affix_rows, build_meta_demand_strip, build_summary_craft_callout,
+    should_show_meta_demand,
 };
+use crate::craft::BuildCraftWorth;
 use crate::maps::{TabletRelicKind, TabletRelicReport};
 use crate::pob::archetypes::ItemDemandReport;
 use crate::pob::tiering;
-use crate::types::{BaseCraftHint, PriceEstimate, SlotEvaluation, WaystoneReport};
+use crate::types::{
+    BaseCraftHint, PriceEstimate, SlotEvaluation, SummaryProfitSignal, WaystoneReport,
+};
 use crate::ui::OverlayUi;
 use crate::ui::assets::{
     ICON_FIXER_WARN, ICON_PRICE, currency_orb_widget, icon_button, icon_widget,
@@ -323,8 +326,12 @@ pub(crate) fn build_tablet_relic_body(
 pub(crate) fn build_summary_body(
     body: &GtkBox,
     eval: &SlotEvaluation,
+    char_level: i64,
+    raw_decision: &str,
     item_demand: Option<&ItemDemandReport>,
     base_craft_hint: Option<&BaseCraftHint>,
+    summary_profit: Option<&SummaryProfitSignal>,
+    cached_craft_worth: Option<BuildCraftWorth>,
     tablet_relic: Option<&TabletRelicReport>,
     sell_decision: Option<&str>,
     price: Option<&PriceEstimate>,
@@ -546,10 +553,12 @@ pub(crate) fn build_summary_body(
         .tier_report
         .as_ref()
         .is_none_or(|t| !t.label.starts_with('🔒'));
+    let mut sell_callout_shown = false;
     if not_locked
         && let Some(p) = price
         && is_sell_callout_threshold(false, sell_decision, p, sell_threshold_ex)
     {
+        sell_callout_shown = true;
         let fair = format_price_ex(p.fair_ex, p.divine_ex_rate);
         let alt = format_price_alt(p.fair_ex, p.divine_ex_rate);
         let val_str = if alt.is_empty() {
@@ -620,7 +629,8 @@ pub(crate) fn build_summary_body(
             )
             .keywords(&["hud_pin", "fair_value"]),
         );
-        inspect_btn.connect_clicked(move |_| ui.open_price_tab_pinned());
+        let ui_price = ui.clone();
+        inspect_btn.connect_clicked(move |_| ui_price.open_price_tab_pinned());
         sbox.append(&inspect_btn);
 
         body.append(&sbox);
@@ -644,10 +654,19 @@ pub(crate) fn build_summary_body(
         body.append(&al);
     }
 
-    // 2d. Instant Base & iLv Breakpoint Craft Hint Strip
-    if let Some(hint) = base_craft_hint.filter(|h| should_show_base_craft_hint(h)) {
-        build_base_hint_strip(body, hint, tips);
-    }
+    // 2d. Unified Build & Profit Craft Notification Strip (or Base iLv Hint fallback)
+    build_summary_craft_callout(
+        body,
+        eval,
+        base_craft_hint,
+        char_level,
+        raw_decision,
+        sell_callout_shown,
+        summary_profit,
+        cached_craft_worth,
+        ui.clone(),
+        tips,
+    );
 
     if compact {
         return;

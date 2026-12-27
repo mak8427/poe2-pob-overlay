@@ -1677,8 +1677,8 @@ const GLOSSARY: &[GlossaryEntry] = &[
         label: "Craft Goal: For Profit",
         category: "pricing",
         summary: "Ranks legal crafting orbs by expected resale profit: Expected Post-Craft Price minus Current Price minus Currency Cost.",
-        in_practice: "Uses the offline v3 pricing model and live Alva currency prices to simulate what the item is worth across the WHOLE trade market — including stats your own build does not use (like Spell Damage or Energy Shield on a Warrior). An orb is only marked +EV when expected profit beats both currency cost and pricing uncertainty; if every legal move loses Exalts, the banner tells you not to craft to sell.",
-        note: Some("Offline v3 prices carry ~25% uncertainty — treat Thin Margin moves cautiously and confirm live Trade2 comps before spending Divines."),
+        in_practice: "Uses the offline market pricing model and live Alva currency prices to simulate what the item is worth across the WHOLE trade market — including stats your own build does not use (like Spell Damage or Energy Shield on a Warrior). An orb is only marked +EV when expected profit beats both currency cost and pricing uncertainty; if every legal move loses Exalts, the banner tells you not to craft to sell.",
+        note: Some("Offline market estimates carry price uncertainty — treat Thin Margin moves cautiously and check live Trade2 listings before spending Divines."),
         wiki: None,
     },
 ];
@@ -4682,7 +4682,7 @@ pub(crate) fn explain_craft_move_goal(is_profit: bool) -> RichTooltip {
         RichTooltip::new(
             "For Profit (Resale Value − Orb Cost)",
             "pricing",
-            "Ranks legal next moves by expected **market profit** (Expected Post-Craft Price − Current Price − Orb Cost) using the offline v3 pricing model and live Alva currency rates.",
+            "Ranks legal next moves by expected **market profit** (Expected Post-Craft Price − Current Price − Orb Cost) using the offline pricing model and live Alva currency rates.",
         )
         .badge("Market EV")
         .section(
@@ -4766,10 +4766,10 @@ pub(crate) fn explain_profit_craft_move(
     let base_tag = if current_is_live {
         "live Trade2"
     } else {
-        "v4 offline"
+        "offline estimate"
     };
     let math_block = format!(
-        "Current item value ({base_tag}): **~{}** (band {}–{})\nExpected after craft: **~{}** ({gain_sign}{} value change)\nCurrency cost: **−{}**{}\nHigh-roll upside (p90): **~{}**\nVerification: **{}**",
+        "Current item value ({base_tag}): **~{}** (typical range {}–{})\nExpected after craft: **~{}** ({gain_sign}{} value change)\nCurrency cost: **−{}**{}\nHigh-roll upside (p90): **~{}**\nMarket check: **{}**",
         fmt_ex_plain(current_ex),
         fmt_ex_plain(current_q25_ex),
         fmt_ex_plain(current_q75_ex),
@@ -4789,7 +4789,7 @@ pub(crate) fn explain_profit_craft_move(
     if let Some(ood) = ood_note
         && !ood.trim().is_empty()
     {
-        tip = tip.section("OOD & Trade2 Grounding", ood.trim());
+        tip = tip.section("Live Market Check", ood.trim());
     }
     if !summary_line.trim().is_empty() {
         tip = tip.section("What Drives This Move", summary_line.trim());
@@ -4798,7 +4798,7 @@ pub(crate) fn explain_profit_craft_move(
         tip = tip.section("Safety & Risk", risk_note.trim());
     }
     tip.note(
-        "Evaluated across market-wide PoE 2 demand and grounded against live Trade2 listings when positive EV or out-of-distribution spikes are detected.",
+        "Estimates resale value across PoE 2 builds and cross-checks live Trade2 listings whenever a craft looks profitable or unusually high.",
     )
 }
 
@@ -5448,6 +5448,106 @@ pub(crate) fn explain_base_craft_hint(hint: &crate::types::BaseCraftHint) -> Ric
         "Check [[ilvl_breakpoints]] and [[craft_base_caps]] before sinking expensive orbs into this base."
     };
     tip.note(note)
+}
+
+pub(crate) fn explain_summary_craft_callout(
+    build_reason: Option<&str>,
+    profit: Option<&crate::types::SummaryProfitSignal>,
+    hint: Option<&crate::types::BaseCraftHint>,
+) -> RichTooltip {
+    let (title, cat, badge, summary) = match (build_reason, profit) {
+        (Some(b), Some(p)) => (
+            "Worth Crafting — Build & Market Profit".to_string(),
+            "mechanic",
+            if p.verified {
+                "Build + Trade2 ✓"
+            } else {
+                "Build + Profit"
+            },
+            format!(
+                "Fits your build ({b}) AND clears the market-profit craft floor ({}). Click Build → or Profit → to inspect exact moves.",
+                p.summary_line
+            ),
+        ),
+        (Some(b), None) => (
+            "Worth Crafting for Your Build".to_string(),
+            "build",
+            "Build Craft",
+            format!(
+                "{b}. Open Craft → My Build to see guaranteed Essences, [[exalted_orb|Exalt]] / [[abyssal_bones|Abyssal Bone]] odds, and safe [[whittling|Whittling]] targets."
+            ),
+        ),
+        (None, Some(p)) => (
+            format!("Profitable Craft — {}", p.best_move_name),
+            "pricing",
+            if p.verified {
+                "Trade2 Verified"
+            } else {
+                "Profit Est."
+            },
+            format!(
+                "{}. Open Craft → Profit to inspect the full post-craft distribution and live Trade2 comps before clicking currency.",
+                p.summary_line
+            ),
+        ),
+        (None, None) => {
+            if let Some(h) = hint {
+                return explain_base_craft_hint(h);
+            }
+            return RichTooltip::new(
+                "Crafting Callout",
+                "mechanic",
+                "Open the Craft tab to inspect legal mods, Essences, and expected value on this item.",
+            );
+        }
+    };
+
+    let mut tip = RichTooltip::new(title, cat, summary)
+        .badge(badge)
+        .keywords(&[
+            "craft_goal_build",
+            "craft_goal_profit",
+            "ilvl_breakpoints",
+            "fracturing_orb",
+            "whittling",
+        ]);
+
+    if let Some(p) = profit {
+        let ver_note = if p.verified {
+            "Verified against live Trade2 substitution listings."
+        } else {
+            "Estimated from offline pricing model — check live Trade2 before spending Divines."
+        };
+        tip = tip.section(
+            "Market Profit Math",
+            format!("{}\n{}\n{ver_note}", p.summary_line, p.detail),
+        );
+    }
+    if let Some(h) = hint {
+        let mut base_lines = Vec::new();
+        if h.ilvl > 0 {
+            let slots = if h.rarity == "Normal" {
+                "Normal white base".to_string()
+            } else if h.rarity == "Magic" {
+                format!("Magic · {}P / {}S open", h.open_prefixes, h.open_suffixes)
+            } else {
+                format!("{}P / {}S open", h.open_prefixes, h.open_suffixes)
+            };
+            base_lines.push(format!("iLv {} · {slots}", h.ilvl));
+        }
+        if !h.badge.trim().is_empty() && !h.headline.trim().is_empty() {
+            base_lines.push(format!("{} — {}", h.badge.trim(), h.headline.trim()));
+        }
+        for hl in h.unlocked_highlights.iter().take(2) {
+            if !hl.trim().is_empty() {
+                base_lines.push(format!("• {}", hl.trim()));
+            }
+        }
+        if !base_lines.is_empty() {
+            tip = tip.section("Base & Open Slots", base_lines.join("\n"));
+        }
+    }
+    tip
 }
 
 pub(crate) fn explain_copied_anoint(notable: &str) -> RichTooltip {
@@ -7610,6 +7710,7 @@ mod tests {
                     drop_tier_note: Some(
                         "Drop Tier (Tier 5) only affects initial ID roll.".to_string(),
                     ),
+                    ..Default::default()
                 }),
             ),
             (
@@ -7622,6 +7723,7 @@ mod tests {
                     unlocked_highlights: vec![],
                     missed_breakpoints: vec!["35% Move Speed requires iLv 82".to_string()],
                     drop_tier_note: None,
+                    ..Default::default()
                 }),
             ),
             ("copied_anoint_named", explain_copied_anoint("Pure Power")),

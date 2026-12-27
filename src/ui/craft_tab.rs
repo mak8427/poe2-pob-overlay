@@ -2569,19 +2569,35 @@ fn build_next_moves_section(
                 p.set_valign(Align::Center);
                 tips.attach(&p, explain_craft_move_goal(true));
                 hdr_row.append(&p);
-            } else if has_verifiable_profit_candidates(prep) {
-                let vbtn = Button::with_label("Verify");
+            } else if has_verifiable_profit_candidates(prep)
+                || prep.moves.iter().any(|m| {
+                    m.verify_probe.is_some()
+                        && matches!(
+                            m.verification,
+                            ProfitVerificationState::RateLimited
+                                | ProfitVerificationState::TradeInconclusive
+                        )
+                })
+            {
+                let is_retry = prep.moves.iter().any(|m| {
+                    matches!(
+                        m.verification,
+                        ProfitVerificationState::RateLimited
+                            | ProfitVerificationState::TradeInconclusive
+                    )
+                });
+                let vbtn = Button::with_label(if is_retry { "Retry" } else { "Verify" });
                 vbtn.add_css_class("craft-goal-pill");
                 vbtn.set_valign(Align::Center);
                 tips.attach(
                     &vbtn,
                     RichTooltip::new(
-                        "Verify Profit on Live Trade2",
+                        "Check Profit on Live Trade2",
                         "pricing",
-                        "Queries live Trade2 listings for the top candidate post-craft item(s) to confirm or disprove offline v4 profit estimates.",
+                        "Queries live PoE 2 Trade listings for the top post-craft outcomes to confirm or disprove offline profit estimates.",
                     )
-                    .badge("Trade2 Oracle")
-                    .note("Capped at 3 probes and reserves rate-limit headroom for the Price tab."),
+                    .badge("Live Trade Check")
+                    .note("Paced to stay within GGG Trade API limits and keep headroom for the Price tab."),
                 );
                 let ui_c = ui.clone();
                 vbtn.connect_clicked(move |_| ui_c.maybe_request_profit_verification(true));
@@ -2590,7 +2606,7 @@ fn build_next_moves_section(
                 let (lbl, cls) = if prep.probes_completed > 0 {
                     ("Trade2", "det")
                 } else {
-                    ("v4", "cal")
+                    ("Est.", "cal")
                 };
                 let pill = Label::new(Some(lbl));
                 pill.add_css_class("prov-pill");
@@ -2762,20 +2778,34 @@ fn build_next_moves_section(
 
         CraftMoveGoal::ForProfit => {
             let prep = &report.profit_report;
-            let (w_cls, w_prefix, w_badge, lbl_cls) = match prep.verdict {
-                ProfitCraftVerdict::Profitable => ("worth-good", "★ ", "+EV Craft", "diff-pos"),
-                ProfitCraftVerdict::NeedsVerify => {
-                    ("worth-warn", "⚠ ", "Verify on Trade2", "diff-warn")
+            let top_rate_limited = prep
+                .moves
+                .first()
+                .is_some_and(|m| m.verification == ProfitVerificationState::RateLimited);
+            let (w_cls, w_prefix, w_badge, lbl_cls) = if top_rate_limited {
+                ("worth-warn", "⏳ ", "Rate-Limited", "diff-warn")
+            } else {
+                match prep.verdict {
+                    ProfitCraftVerdict::Profitable => ("worth-good", "★ ", "+EV Craft", "diff-pos"),
+                    ProfitCraftVerdict::NeedsVerify => {
+                        ("worth-warn", "⚠ ", "Needs Trade Check", "diff-warn")
+                    }
+                    ProfitCraftVerdict::Marginal => ("worth-warn", "~ ", "Thin Margin", "diff-warn"),
+                    ProfitCraftVerdict::NegativeEv => ("worth-neg", "✕ ", "Negative EV", "diff-neg"),
+                    ProfitCraftVerdict::Unavailable => ("worth-warn", "ℹ ", "Unavailable", "subtitle"),
                 }
-                ProfitCraftVerdict::Marginal => ("worth-warn", "~ ", "Thin Margin", "diff-warn"),
-                ProfitCraftVerdict::NegativeEv => ("worth-neg", "✕ ", "Negative EV", "diff-neg"),
-                ProfitCraftVerdict::Unavailable => ("worth-warn", "ℹ ", "Unavailable", "subtitle"),
             };
             let wbar = GtkBox::new(Orientation::Horizontal, 4);
             wbar.add_css_class("craft-worth-bar");
             wbar.add_css_class(w_cls);
-            let summary_txt = if prep.verdict_summary.is_empty() {
-                "Offline v4 profit estimate unavailable for this item.".to_string()
+            let summary_txt = if top_rate_limited {
+                if let Some(ref note) = prep.verification_note {
+                    format!("{w_prefix}{note}")
+                } else {
+                    format!("{w_prefix}{}", prep.verdict_summary)
+                }
+            } else if prep.verdict_summary.is_empty() {
+                "Offline profit estimate unavailable for this item.".to_string()
             } else {
                 format!("{w_prefix}{}", prep.verdict_summary)
             };
@@ -2790,11 +2820,11 @@ fn build_next_moves_section(
             let baseline_src = if prep.current_price_live {
                 "live Trade2"
             } else {
-                "v4 offline model"
+                "offline estimate"
             };
             let detail_tip = if prep.current_price_ex > 0.0 {
                 let mut txt = format!(
-                    "{}\n\nBaseline resale value ({baseline_src}): ~{} (Q25–Q75 band {}–{}).",
+                    "{}\n\nBaseline resale value ({baseline_src}): ~{} (typical range {}–{}).",
                     prep.verdict_summary,
                     format_ex_compact(prep.current_price_ex, div_rate),
                     format_ex_compact(prep.current_q25_ex, div_rate),
@@ -2855,6 +2885,7 @@ fn build_next_moves_section(
                     ProfitVerificationState::SuspiciousOod => Some(("⚠", "profit-warn")),
                     ProfitVerificationState::Verifying => Some(("…", "subtitle")),
                     ProfitVerificationState::TradeInconclusive => Some(("?", "profit-warn")),
+                    ProfitVerificationState::RateLimited => Some(("⏳", "profit-warn")),
                     ProfitVerificationState::MlEstimate => None,
                 };
                 if let Some((glyph, g_cls)) = v_glyph {
@@ -2918,7 +2949,8 @@ fn build_next_moves_section(
                     (ProfitCraftVerdict::NeedsVerify, ProfitVerificationState::Verifying) => {
                         "Checking Trade2…"
                     }
-                    (ProfitCraftVerdict::NeedsVerify, _) => "⚠ Verify OOD",
+                    (_, ProfitVerificationState::RateLimited) => "⏳ Rate-Limited",
+                    (ProfitCraftVerdict::NeedsVerify, _) => "⚠ Needs Trade Check",
                     (_, ProfitVerificationState::TradeDisproved) => "✗ Trade2 Disproved",
                     (ProfitCraftVerdict::Marginal, _) => "Thin Margin",
                     (ProfitCraftVerdict::NegativeEv, _) => "Negative EV",
@@ -2931,34 +2963,39 @@ fn build_next_moves_section(
                 let ver_label = match mv.verification {
                     ProfitVerificationState::TradeVerified => {
                         format!(
-                            "Trade2 Verified ({} comps, {} total listings)",
+                            "Live Trade2 Verified ({} comps, {} total listings)",
                             mv.verified_comp_count.unwrap_or(0),
                             mv.verified_total_matches.unwrap_or(0),
                         )
                     }
                     ProfitVerificationState::TradeDisproved => {
                         format!(
-                            "Trade2 Disproved ({} comps, {} total listings; offline ML was ~{})",
+                            "Disproved by live Trade2 ({} comps, {} listed; offline estimate was ~{})",
                             mv.verified_comp_count.unwrap_or(0),
                             mv.verified_total_matches.unwrap_or(0),
                             format_ex_compact(ml_post_ex, div_rate),
                         )
                     }
                     ProfitVerificationState::SuspiciousOod => {
-                        "Flagged OOD / No-Arbitrage — awaiting live Trade2 verification".to_string()
+                        "Unusually high offline estimate — click Verify to check live Trade2"
+                            .to_string()
                     }
                     ProfitVerificationState::Verifying => {
-                        "Querying live Trade2 comps right now…".to_string()
+                        "Checking live Trade2 listings right now…".to_string()
                     }
                     ProfitVerificationState::TradeInconclusive => {
-                        "Live Trade2 returned too few comps — keeping unverified caution"
+                        "Too few matching items on live Trade2 to confirm this estimate"
+                            .to_string()
+                    }
+                    ProfitVerificationState::RateLimited => {
+                        "Skipped — GGG Trade API is rate-limited (wait briefly or use Open on Trade)"
                             .to_string()
                     }
                     ProfitVerificationState::MlEstimate => {
                         if cur_live {
-                            "Offline v4 model (anchored to live Trade2 baseline)".to_string()
+                            "Offline estimate (anchored to live Trade2 price)".to_string()
                         } else {
-                            "Offline v4 model estimate".to_string()
+                            "Offline price estimate (not checked on live Trade2 yet)".to_string()
                         }
                     }
                 };
@@ -6059,11 +6096,19 @@ impl PoolRowSlot {
             dt.set_visible(entry.pool == ModPoolKind::Veiled);
         }
         if let Some(pb) = self.plan_btn.upgrade() {
-            let lbl = if in_plan { "✓ Plan" } else { "+Plan" };
+            let is_bloodmarked = entry.pool == ModPoolKind::Bloodmarked;
+            let lbl = if is_bloodmarked {
+                "Blood"
+            } else if in_plan {
+                "✓ Plan"
+            } else {
+                "+Plan"
+            };
             if pb.label().as_deref() != Some(lbl) {
                 pb.set_label(lbl);
             }
-            if in_plan {
+            pb.set_sensitive(!is_bloodmarked);
+            if in_plan && !is_bloodmarked {
                 pb.add_css_class("active");
             } else {
                 pb.remove_css_class("active");
@@ -7237,6 +7282,7 @@ mod tests {
             mirrored: false,
             sanctified: false,
             runeforged: false,
+            is_exceptional: false,
             is_advanced_copy: true,
             implicit_lines: Vec::new(),
             enchant_lines: Vec::new(),

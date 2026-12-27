@@ -68,6 +68,8 @@ fn remove_css_class_cstr(w: &impl IsA<Widget>, cls: &CStr) {
 pub(crate) const MAX_DEPTH: usize = 4;
 /// Initial hover delay before opening a depth-0 tooltip on a HUD widget.
 pub(crate) const SHOW_DELAY_MS: u64 = 170;
+/// Crisp switch delay when moving to a sibling widget while an unlocked depth-0 tooltip is open.
+pub(crate) const UNLOCKED_SWITCH_DELAY_MS: u64 = 85;
 /// Crisp hover delay when inspecting a nested keyword inside an open tooltip.
 pub(crate) const NESTED_DELAY_MS: u64 = 120;
 /// Signature EU5 hover-lock fill duration (driven via `add_tick_callback`).
@@ -396,10 +398,13 @@ pub(crate) fn compute_close_grace_hide_start(
 }
 
 /// Hover delay before replacing depth 0 when entering a different root trigger: longer while
-/// slot 0 is already locked so briefly grazing another widget en route to the tooltip won't hijack it.
+/// slot 0 is already locked so briefly grazing another widget en route to the tooltip won't hijack it,
+/// and snappier when already browsing unlocked tooltips.
 pub(crate) fn root_enter_delay_ms(slot0_visible: bool, slot0_locked: bool) -> u64 {
     if slot0_visible && slot0_locked {
         LOCKED_REPLACE_DELAY_MS
+    } else if slot0_visible {
+        UNLOCKED_SWITCH_DELAY_MS
     } else {
         SHOW_DELAY_MS
     }
@@ -2783,7 +2788,20 @@ fn attach_inline_keyword_hover(
         let last_kw_c = last_kw.clone();
         let last_tid_c = last_tid.clone();
         let mgr_w_c = mgr_w.clone();
+        let last_probe = Cell::new((Instant::now() - Duration::from_secs(1), -1000.0f64, -1000.0f64));
         motion.connect_motion(move |ctrl, x, y| {
+            // Coalesce 1000 Hz gaming-mouse motion floods to <= 60 Hz / >= 2px delta so Pango
+            // `xy_to_index` layout hit-testing never stalls fast cursor sweeps.
+            let now = Instant::now();
+            let (prev_t, prev_x, prev_y) = last_probe.get();
+            if now.duration_since(prev_t) < Duration::from_millis(16)
+                && (x - prev_x).abs() < 2.0
+                && (y - prev_y).abs() < 2.0
+            {
+                return;
+            }
+            last_probe.set((now, x, y));
+
             let Some(lbl) = ctrl.widget().and_downcast::<Label>() else {
                 return;
             };
@@ -3080,9 +3098,9 @@ mod tests {
         assert_eq!(LOCKED_TRANSIT_GRACE_MS, 750);
         assert_eq!(LOCKED_REPLACE_DELAY_MS, 450);
 
-        // Unlocked depth-0 uses standard SHOW_DELAY_MS and CLOSE_GRACE_MS.
+        // Unlocked depth-0 uses SHOW_DELAY_MS initially, crisp UNLOCKED_SWITCH_DELAY_MS when already open.
         assert_eq!(root_enter_delay_ms(false, false), SHOW_DELAY_MS);
-        assert_eq!(root_enter_delay_ms(true, false), SHOW_DELAY_MS);
+        assert_eq!(root_enter_delay_ms(true, false), UNLOCKED_SWITCH_DELAY_MS);
         assert_eq!(trigger_leave_grace_ms(0, true, false), CLOSE_GRACE_MS);
 
         // Locked depth-0 gets extended transit grace and anti-hijack replace delay!

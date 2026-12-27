@@ -796,6 +796,9 @@ window {{
 .tab-btn.tab-price-sell {{
     color: #9bf2a9;
 }}
+.tab-btn.tab-craft-worthy {{
+    color: #e6cc80;
+}}
 .equip-btn {{
     background: none;
     background-image: none;
@@ -2241,6 +2244,73 @@ progressbar.hist-bar.hist-bar-fair trough > progress {{
     color: #f0b43c;
     border-color: rgba(240, 180, 60, 0.58);
     background-color: rgba(240, 180, 60, 0.13);
+}}
+.craft-callout-strip {{
+    padding: 3px 7px;
+    margin-top: 3px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    border-left: 2px solid {accent};
+    background-color: {accent_bg};
+}}
+.craft-callout-strip.build {{
+    border-color: rgba(200, 168, 107, 0.34);
+    border-left-color: #e6cc80;
+    background-color: rgba(200, 168, 107, 0.10);
+}}
+.craft-callout-strip.profit {{
+    border-color: rgba(122, 211, 107, 0.34);
+    border-left-color: #7ad36b;
+    background-color: rgba(122, 211, 107, 0.10);
+}}
+.craft-callout-strip.both {{
+    border-color: rgba(200, 168, 107, 0.42);
+    border-left-color: #9bf2a9;
+    background-image: linear-gradient(to right, rgba(122, 211, 107, 0.12), rgba(200, 168, 107, 0.10));
+}}
+.craft-callout-badge {{
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+    font-feature-settings: "tnum";
+    padding: 0 5px;
+    border-radius: 2px;
+    border: 1px solid {hair_soft};
+    color: #e6cc80;
+    background-color: rgba(0, 0, 0, 0.26);
+}}
+.craft-callout-badge.build {{
+    color: #e6cc80;
+    border-color: rgba(200, 168, 107, 0.70);
+    background-color: rgba(200, 168, 107, 0.16);
+}}
+.craft-callout-badge.profit {{
+    color: #a6f2b2;
+    border-color: rgba(122, 211, 107, 0.68);
+    background-color: rgba(122, 211, 107, 0.16);
+}}
+.craft-callout-badge.both {{
+    color: #d6f7b5;
+    border-color: rgba(168, 224, 128, 0.72);
+    background-color: rgba(122, 211, 107, 0.18);
+}}
+.craft-callout-text {{
+    font-size: 10px;
+    color: {text};
+}}
+.craft-callout-btn {{
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    min-height: 18px;
+}}
+.craft-callout-btn.build {{
+    border-color: rgba(200, 168, 107, 0.55);
+    color: #e6cc80;
+}}
+.craft-callout-btn.profit {{
+    border-color: rgba(122, 211, 107, 0.55);
+    color: #a6f2b2;
 }}
 .anoint-carry-note {{
     font-size: 9.5px;

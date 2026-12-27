@@ -8,6 +8,16 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# Auto-select a fast parallel linker (mold > lld) when installed and supported by cc.
+if [[ "${RUSTFLAGS:-}" != *"-fuse-ld="* ]] && command -v cc >/dev/null 2>&1; then
+    for _ld in mold lld; do
+        if cc -fuse-ld="$_ld" -Wl,--version >/dev/null 2>&1; then
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=$_ld"
+            break
+        fi
+    done
+fi
+
 RUN_RELEASE=0
 for arg in "$@"; do
     case "$arg" in
@@ -54,7 +64,7 @@ if [[ "$RUN_RELEASE" -eq 1 ]]; then
     cargo build --release
 
     echo "[release 2/3] 500-item ML v4 (POE2M4) parity & latency benchmark..."
-    cargo test --release -- --ignored --nocapture v3_parity_500_items_and_latency_bench
+    target/release/poe2-pob-overlay validate-v4-parity
 
     echo "[release 3/3] Pricing estimator acceptance gate..."
     python3 tests/validate_pricing.py --rust-bin target/release/poe2-pob-overlay

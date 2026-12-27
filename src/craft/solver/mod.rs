@@ -901,14 +901,46 @@ pub fn diff_craft_progress(
 
     let restarted_fresh = prev_item.rarity != ItemRarity::Normal && curr_item.rarity == ItemRarity::Normal;
 
+    let fractured_junk_blocks_goal = fractured_junk && {
+        // Only bricked if fracturing this junk mod leaves fewer slots on its side than
+        // remaining targets targeting that side (mirrors `dp.rs` infeasibility check!).
+        let mut need_p = 0u8;
+        let mut need_s = 0u8;
+        for (i, t) in active_targets.iter().enumerate() {
+            if (curr_abs.target_mask & (1u8 << i)) == 0 {
+                match t.affix_type {
+                    AffixSlot::Prefix => need_p += 1,
+                    AffixSlot::Suffix => need_s += 1,
+                    _ => {}
+                }
+            }
+        }
+        let hit_p = (0..k)
+            .filter(|&i| {
+                (curr_abs.target_mask & (1u8 << i)) != 0
+                    && active_targets[i].affix_type == AffixSlot::Prefix
+            })
+            .count() as u8;
+        let hit_s = (0..k)
+            .filter(|&i| {
+                (curr_abs.target_mask & (1u8 << i)) != 0
+                    && active_targets[i].affix_type == AffixSlot::Suffix
+            })
+            .count() as u8;
+        let frac_p = u8::from(curr_abs.frac_slot == (k as u8) + 1);
+        let frac_s = u8::from(curr_abs.frac_slot == (k as u8) + 2);
+        hit_p + need_p + frac_p > curr_item.rare_max_prefixes
+            || hit_s + need_s + frac_s > curr_item.rare_max_suffixes
+    };
+
     let hit_all_targets = k > 0 && curr_abs.is_goal(k);
     let outcome = if unchanged {
         CraftProgressOutcome::Unchanged
     } else if hit_all_targets {
         CraftProgressOutcome::Hit
-    } else if became_locked || fractured_junk {
+    } else if became_locked || fractured_junk_blocks_goal {
         CraftProgressOutcome::Bricked
-    } else if restarted_fresh {
+    } else if restarted_fresh || fractured_junk {
         CraftProgressOutcome::Miss
     } else if gained_target
         || fractured_target

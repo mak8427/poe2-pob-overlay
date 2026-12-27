@@ -866,6 +866,7 @@ impl OverlayUi {
             } else {
                 "endgame suite"
             });
+            st.hint_lbl.set_visible(true);
 
             // Hide any mounted item tab panels and rebuild Maps panel cleanly.
             for p in st.tab_panels.iter().flatten() {
@@ -1082,14 +1083,29 @@ impl OverlayUi {
             let Some(rep_rc) = cs.report_for(&res.candidate_raw, &slot) else {
                 return;
             };
-            if !crate::craft::has_verifiable_profit_candidates(&rep_rc.profit_report) {
-                return;
-            }
             let key = (res.candidate_raw.clone(), slot.clone());
             if !force && cs.profit_verified_for.as_ref() == Some(&key) {
                 return;
             }
             let mut prep = rep_rc.profit_report.clone();
+            // Do not auto-spend GGG Trade API tokens on < iLv 60 campaign leveling gear;
+            // the player can still click Verify manually (`force = true`) anytime.
+            if !force && prep.item_ilvl > 0 && prep.item_ilvl < 60 {
+                return;
+            }
+            // Manual Verify click (`force = true`) resets previously RateLimited or
+            // TradeInconclusive moves so retrying after a cooldown actually queries Trade2!
+            if force {
+                for mv in &mut prep.moves {
+                    if matches!(
+                        mv.verification,
+                        crate::craft::ProfitVerificationState::RateLimited
+                            | crate::craft::ProfitVerificationState::TradeInconclusive
+                    ) {
+                        mv.verification = crate::craft::ProfitVerificationState::SuspiciousOod;
+                    }
+                }
+            }
             // Anchor to the latest live Price tab estimate if available on `res.price`.
             if let Some(ref p) = res.price
                 && p.is_live_market_price()
@@ -1127,7 +1143,7 @@ impl OverlayUi {
                 slot,
                 generation,
                 profit_report: Box::new(profit_report),
-                max_probes: 3,
+                max_probes: if force { 3 } else { 2 },
             });
         }
     }
@@ -1155,11 +1171,30 @@ impl OverlayUi {
                 && let Some((ref stored_raw, ref mut rep_rc)) = cs.report
                 && *stored_raw == candidate_raw
             {
-                Rc::make_mut(rep_rc).profit_report = profit_report;
+                Rc::make_mut(rep_rc).profit_report = profit_report.clone();
                 let viewing_wallet = st.active_tab == ActiveTab::Craft
                     && cs.expanded
                     && cs.sub_tab == CraftSubTab::Wallet;
                 drop(cs);
+                // Keep Summary Profit Craft notification synchronized with live Trade2 verification.
+                if let Some(cur_res) = st.current_result.as_ref().cloned() {
+                    let min_profit_ex =
+                        (0.20 * cur_res.sell_threshold_ex.unwrap_or(30.0)).clamp(3.0, 25.0);
+                    let div = st.effective_divine_rate(&cur_res);
+                    let next_sig = crate::craft::summary_profit_signal_from_report(
+                        &profit_report,
+                        min_profit_ex,
+                        div,
+                        false,
+                    );
+                    let changed = st.summary_profit_screen.as_ref()
+                        != Some(&(candidate_raw.clone(), next_sig.clone()));
+                    st.summary_profit_screen = Some((candidate_raw, next_sig));
+                    if changed {
+                        Self::invalidate_tab_panel(&mut st, 0);
+                        Self::update_craft_tab_worthy_class(&st, &cur_res);
+                    }
+                }
                 if viewing_wallet {
                     false
                 } else {
@@ -1479,13 +1514,32 @@ impl OverlayUi {
                         );
                     }
                     cs.update_pinned_plan_diff(&candidate_raw, &report);
-                    cs.report = Some((candidate_raw, Rc::new(report)));
+                    let profit_rep_clone = report.profit_report.clone();
+                    cs.report = Some((candidate_raw.clone(), Rc::new(report)));
                     cs.report_slot = Some(slot);
                     cs.profit_verified_for = None;
                     let viewing_wallet = st.active_tab == ActiveTab::Craft
                         && cs.expanded
                         && cs.sub_tab == CraftSubTab::Wallet;
                     drop(cs);
+                    if let Some(cur_res) = st.current_result.as_ref().cloned() {
+                        let min_profit_ex =
+                            (0.20 * cur_res.sell_threshold_ex.unwrap_or(30.0)).clamp(3.0, 25.0);
+                        let div = st.effective_divine_rate(&cur_res);
+                        let next_sig = crate::craft::summary_profit_signal_from_report(
+                            &profit_rep_clone,
+                            min_profit_ex,
+                            div,
+                            true,
+                        );
+                        let changed = st.summary_profit_screen.as_ref()
+                            != Some(&(candidate_raw.clone(), next_sig.clone()));
+                        st.summary_profit_screen = Some((candidate_raw, next_sig));
+                        if changed {
+                            Self::invalidate_tab_panel(&mut st, 0);
+                            Self::update_craft_tab_worthy_class(&st, &cur_res);
+                        }
+                    }
                     if viewing_wallet {
                         // Keep the active Wallet sub-tab panel intact so background craft
                         // refreshes never snap the Wallet scroll position back to the top;
@@ -1923,6 +1977,174 @@ impl OverlayUi {
         }
     }
 
+    pub(crate) fn open_craft_tab_pinned(&self, goal: CraftMoveGoal) {
+        let (should_rerender, collapsed, was_maps) = {
+            let mut st = self.state.borrow_mut();
+            let was_maps = st.maps_state.borrow().open;
+            st.pinned = true;
+            st.pin_btn.add_css_class("active");
+            if let Some(id) = st.hide_timer.take() {
+                id.remove();
+            }
+            let collapsed = Self::collapse_all_drawers_in_state(&mut st);
+            st.active_tab = ActiveTab::Craft;
+            st.craft_state.borrow_mut().move_goal = goal;
+            Self::invalidate_tab_panel(&mut st, 5);
+            (st.current_result.is_some(), collapsed, was_maps)
+        };
+        self.ensure_craft_report_requested();
+        if goal == CraftMoveGoal::ForProfit {
+            self.maybe_request_profit_verification(false);
+        }
+        if should_rerender {
+            if was_maps {
+                self.render_selected();
+            } else {
+                self.render_body_only();
+            }
+        }
+        if collapsed {
+            self.refresh_window_width_only();
+        }
+    }
+
+    /// Schedules an async background Profit Craft screen for the Summary tab (0 ms `Ctrl+C` impact).
+    /// Skips low-iLv items (`ilvl < 65`), non-craftable items, waystones, and price-only lookups.
+    pub(crate) fn maybe_schedule_summary_profit_screen(&self, delay_ms: u32) {
+        if delay_ms == 0 {
+            self.dispatch_summary_profit_screen_now();
+            return;
+        }
+        let should_arm = {
+            let mut st = self.state.borrow_mut();
+            if let Some(id) = st.summary_profit_timer.take() {
+                id.remove();
+            }
+            let Some(res) = st.current_result.as_ref() else {
+                return;
+            };
+            if res.price_only
+                || res.waystone.is_some()
+                || res.candidate_raw.is_empty()
+                || !res.ok
+                || res.slots.is_empty()
+            {
+                return;
+            }
+            let eligible = res
+                .base_craft_hint
+                .as_ref()
+                .is_some_and(|h| h.is_craftable && h.ilvl >= 65);
+            // Wait for live PriceUpdate if price is currently loading; otherwise arm short timer.
+            let price_loading = res.price.as_ref().is_some_and(|p| p.loading);
+            eligible && !price_loading
+        };
+        if !should_arm {
+            return;
+        }
+        let ui_c = self.clone();
+        let id = gtk4::glib::timeout_add_local_once(
+            std::time::Duration::from_millis(delay_ms as u64),
+            move || {
+                if let Ok(mut st) = ui_c.state.try_borrow_mut() {
+                    st.summary_profit_timer = None;
+                }
+                ui_c.dispatch_summary_profit_screen_now();
+            },
+        );
+        self.state.borrow_mut().summary_profit_timer = Some(id);
+    }
+
+    fn dispatch_summary_profit_screen_now(&self) {
+        let req = {
+            let mut st = self.state.borrow_mut();
+            if let Some(id) = st.summary_profit_timer.take() {
+                id.remove();
+            }
+            let Some(res) = st.current_result.as_ref().cloned() else {
+                return;
+            };
+            if res.price_only
+                || res.waystone.is_some()
+                || res.candidate_raw.is_empty()
+                || !res.ok
+                || res.slots.is_empty()
+            {
+                return;
+            }
+            let eligible = res
+                .base_craft_hint
+                .as_ref()
+                .is_some_and(|h| h.is_craftable && h.ilvl >= 65);
+            if !eligible {
+                return;
+            }
+            let live_price = res
+                .price
+                .as_ref()
+                .filter(|p| p.is_live_market_price())
+                .map(|p| (p.fair_ex, p.quick_sell_ex, p.patient_ex));
+            let price_sig = live_price
+                .map(|(f, _, _)| (f * 10.0).round() as u64)
+                .unwrap_or(0);
+            let screen_key = (res.candidate_raw.clone(), price_sig);
+            if st.summary_profit_screened_key.as_ref() == Some(&screen_key) {
+                return;
+            }
+            st.summary_profit_screened_key = Some(screen_key);
+            let generation = crate::next_summary_profit_generation();
+            st.summary_profit_gen = generation;
+            Some((
+                st.action_tx.clone(),
+                res.candidate_raw.clone(),
+                live_price,
+                res.sell_threshold_ex.unwrap_or(30.0),
+                generation,
+            ))
+        };
+        if let Some((tx, candidate_raw, live_price, sell_threshold_ex, generation)) = req {
+            let _ = tx.send(UiAction::ScreenCraftProfit {
+                candidate_raw,
+                live_price,
+                sell_threshold_ex,
+                generation,
+            });
+        }
+    }
+
+    pub fn show_summary_profit_screened(
+        &self,
+        candidate_raw: String,
+        generation: u64,
+        signal: Option<crate::types::SummaryProfitSignal>,
+    ) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            if generation != st.summary_profit_gen {
+                return;
+            }
+            let Some(cur_res) = st.current_result.as_ref().cloned() else {
+                return;
+            };
+            if cur_res.candidate_raw != candidate_raw {
+                return;
+            }
+            let changed =
+                st.summary_profit_screen.as_ref() != Some(&(candidate_raw.clone(), signal.clone()));
+            st.summary_profit_screen = Some((candidate_raw, signal));
+            if !changed {
+                false
+            } else {
+                Self::update_craft_tab_worthy_class(&st, &cur_res);
+                Self::invalidate_tab_panel(&mut st, 0);
+                !st.maps_state.borrow().open && st.active_tab == ActiveTab::Summary
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
+        }
+    }
+
     pub(crate) fn request_price_item(
         &self,
         candidate_raw: String,
@@ -2223,6 +2445,7 @@ impl OverlayUi {
             PriceRerender::Full => self.render_selected(),
         }
         self.maybe_request_profit_verification(false);
+        self.maybe_schedule_summary_profit_screen(0);
     }
 
     pub fn cancel_price_loading(&self, candidate_raw: &str, generation: u64) {

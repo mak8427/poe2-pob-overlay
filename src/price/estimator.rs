@@ -3095,7 +3095,15 @@ pub fn estimate_market_price(
         } else {
             1.0
         };
-        let floor_prior_ok = h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln();
+        let low_ilvl_ood_floor = target.ilvl > 0
+            && target.ilvl < 55
+            && !target.is_unique
+            && target.plus_skills < 3.0
+            && target.move_speed < 30.0
+            && raw_price_iqr <= 0.15
+            && raw_price_q50_ln <= 2.5_f64.ln();
+        let floor_prior_ok =
+            (h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln()) || low_ilvl_ood_floor;
         let target_uncraftable = target.is_uncraftable();
         if n_surv >= 4
             && raw_price_iqr < 0.35
@@ -3105,7 +3113,8 @@ pub fn estimate_market_price(
             // Only damp hedonic extrapolation on a genuine low-price flat floor:
             // - Always allow when ML itself confirms equal-or-better comps (`>= h_target - 0.65`)
             //   sit at the `<= 2.5 Ex` floor, OR
-            // - When `floor_prior_ok` (`<= 25 Ex`), also allow domain-verified equal-or-better comps.
+            // - When `floor_prior_ok` (`<= 25 Ex` or low-iLv < 55 leveling gear with OOD ML prior),
+            //   also allow domain-verified equal-or-better comps.
             // Never damp on round-price non-floor pools (e.g. 5 comps at 1 Div) or on high-value
             // items facing weak junk comps!
             scratch.pairs.clear();
@@ -3120,7 +3129,7 @@ pub fn estimate_market_price(
                         && target_q >= 0.25
                         && (!x.is_uncraftable || target_uncraftable)
                         && x.quality >= target_q - 0.05
-                        && x.h_score >= h_target - 1.50;
+                        && (low_ilvl_ood_floor || x.h_score >= h_target - 1.50);
                     if x.h_score >= h_target - 0.65 {
                         n_ml_floor += 1;
                     }
@@ -3223,7 +3232,15 @@ pub fn estimate_market_price(
         // pool is equal-or-better / closely comparable to the target — never letting 2 matching
         // comps unlock 10 inferior junk comps.
         let sum_w_safe = sum_w.max(1e-9);
-        let floor_prior_ok = h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln();
+        let low_ilvl_ood_floor = target.ilvl > 0
+            && target.ilvl < 55
+            && !target.is_unique
+            && target.plus_skills < 3.0
+            && target.move_speed < 30.0
+            && raw_price_iqr <= 0.15
+            && raw_price_q50_ln <= 2.5_f64.ln();
+        let floor_prior_ok =
+            (h_prior_target <= 25.0_f64.ln() && h_target <= 25.0_f64.ln()) || low_ilvl_ood_floor;
         let target_uncraftable = target.is_uncraftable();
         let mut n_comp_or_better = 0usize;
         let mut w_comp_or_better = 0.0f64;
@@ -3242,7 +3259,7 @@ pub fn estimate_market_price(
                 && target_q >= 0.25
                 && (!x.is_uncraftable || target_uncraftable)
                 && x.quality >= target_q - 0.05
-                && x.h_score >= h_target - 1.50;
+                && (low_ilvl_ood_floor || x.h_score >= h_target - 1.50);
             if x.h_score >= h_target - 0.65 || x.sim_display >= 0.45 {
                 n_comp_or_better += 1;
                 w_comp_or_better += x.weight;

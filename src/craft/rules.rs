@@ -877,6 +877,39 @@ pub fn validate_action(
                     "Gnawed Abyssal Bones cannot be used on items above iLv 64 (use Preserved or Ancient)",
                 );
             }
+            if omens.lord.is_some() {
+                let lord_allowed = matches!(
+                    state.item_type.as_str(),
+                    "Ring"
+                        | "Amulet"
+                        | "Belt"
+                        | "Bow"
+                        | "Crossbow"
+                        | "Wand"
+                        | "Staff"
+                        | "Quarterstaff"
+                        | "Sceptre"
+                        | "One Hand Mace"
+                        | "Two Hand Mace"
+                        | "One Hand Sword"
+                        | "Two Hand Sword"
+                        | "One Hand Axe"
+                        | "Two Hand Axe"
+                        | "Spear"
+                        | "Dagger"
+                        | "Claw"
+                        | "Flail"
+                        | "Talisman"
+                ) || state.effective_tags.contains("weapon")
+                    || state.effective_tags.contains("ring")
+                    || state.effective_tags.contains("amulet")
+                    || state.effective_tags.contains("belt");
+                if !lord_allowed {
+                    return ActionLegality::illegal(
+                        "Abyssal Lord Omens (Liege / Sovereign / Blackblooded) only apply to Weapons and Jewellery",
+                    );
+                }
+            }
             let is_full = state.open_prefixes == 0 && state.open_suffixes == 0;
             if is_full {
                 let removable = match omens.necromancy {

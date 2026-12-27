@@ -52,6 +52,8 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         None
     };
 
+    let rarity_str = state.rarity.as_str().to_string();
+
     // Never call out Unique / Currency / Corrupted / Mirrored / Sanctified items as craft bases,
     // and return `drop_tier_note: None` when corrupted / mirrored / sanctified.
     if state.corrupted
@@ -74,6 +76,10 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
             } else {
                 drop_tier_note
             },
+            open_prefixes: state.open_prefixes,
+            open_suffixes: state.open_suffixes,
+            is_craftable: false,
+            rarity: rarity_str,
         };
     }
 
@@ -88,25 +94,100 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         is_ilvl_80_class,
     );
 
-    // Check Magic Canvas (1–2 mod high-tier Magic starter ready for Greater Essence / Regal)
+    // 1. Exceptional / Over-Cap Quality (>20%) / Extra-Socket drop (valuable even at iLv 65-80!)
+    let has_overcap_quality = state.max_quality > 0 && state.quality > state.max_quality;
+    let has_extra_sockets = state.max_sockets > 0 && state.sockets > state.max_sockets;
+    let is_exceptional_base = (state.is_exceptional && state.ilvl >= 50)
+        || ((has_overcap_quality || has_extra_sockets) && state.ilvl >= 65);
+
+    // 2. Already-Fractured T1 / High-Tier Base (ready to Chaos / Essence / Annul craft!)
+    let fractured_jackpot_line: Option<String> = if state.rarity == ItemRarity::Rare
+        && state.has_fractured()
+        && state.ilvl >= 70
+    {
+        state
+            .explicit_mods
+            .iter()
+            .find(|m| {
+                m.is_fractured
+                    && !m.is_unrevealed_desecrated
+                    && is_jackpot_mod(m, state, precomputed_ilvl100)
+            })
+            .map(|m| compact_mod_highlight(&m.line))
+    } else {
+        None
+    };
+
+    // 3. Magic Canvas (1-2 mod high-tier Magic starter ready for Greater Essence / Regal)
     let is_magic_canvas = state.rarity == ItemRarity::Magic
         && (1..=2).contains(&state.explicit_mods.len())
         && has_high_tier_jackpot_mod_with_eligible(state, precomputed_ilvl100)
         && state.ilvl >= 75;
 
-    // Check Fracture Bait (Rare with 4+ mods or 3 + unrevealed Desecrated and a jackpot mod)
+    // 4. Fracture Bait (Rare with 4+ mods, 3+unrevealed Desecrated, hybrid-ambiguous 3+, or 3-mod stage)
     let frac = evaluate_fracturing_orb(state);
+    let frac_min_ilvl: u8 = if matches!(state.item_type.as_str(), "Wand" | "Amulet") {
+        75
+    } else {
+        78
+    };
+    let has_jackpot = has_high_tier_jackpot_mod_with_eligible(state, precomputed_ilvl100);
     let is_fracture_bait = state.rarity == ItemRarity::Rare
+        && !state.has_fractured()
         && frac.eligible
-        && has_high_tier_jackpot_mod_with_eligible(state, precomputed_ilvl100)
-        && state.ilvl >= 78;
+        && has_jackpot
+        && state.ilvl >= frac_min_ilvl;
+    let is_hybrid_fracture_bait = !is_fracture_bait
+        && state.rarity == ItemRarity::Rare
+        && !state.has_fractured()
+        && state.hybrid_ambiguous
+        && state.explicit_mods.len() >= 3
+        && has_jackpot
+        && state.ilvl >= frac_min_ilvl;
+    let is_three_mod_fracture_setup = !is_fracture_bait
+        && !is_hybrid_fracture_bait
+        && state.rarity == ItemRarity::Rare
+        && !state.has_fractured()
+        && !state.has_desecrated()
+        && !state.item_type.eq_ignore_ascii_case("Jewel")
+        && state.explicit_mods.len() == 3
+        && state.ilvl >= frac_min_ilvl
+        && has_ultra_fracture_target(state);
 
-    let is_endgame_base = state.ilvl >= 81
-        || (state.ilvl >= 80 && is_ilvl_80_class)
-        || special_base_note.is_some();
+    // 5. Generic Endgame Craft Base — exclude full 6-mod Rares (no Orb of Scouring in PoE 2!)
+    //    and low-tier Act 1 bases (when CraftPool provides `req_level > 0 && req_level < 48`).
+    let is_full_bricked_rare = state.rarity == ItemRarity::Rare
+        && !state.unidentified
+        && state.open_prefixes == 0
+        && state.open_suffixes == 0;
+    let is_low_tier_base = special_base_note.is_none()
+        && !matches!(
+            state.item_type.as_str(),
+            "Ring" | "Amulet" | "Belt" | "Quiver" | "Jewel"
+        )
+        && pool
+            .and_then(|p| p.find_base(&state.base_name))
+            .is_some_and(|b| b.req_level > 0 && b.req_level < 48);
+    let is_ilvl_78_caster_or_sceptre = state.ilvl >= 78
+        && ((state.item_type == "Staff" && !is_warstaff) || state.item_type == "Sceptre");
+    let is_endgame_base = !is_full_bricked_rare
+        && !is_low_tier_base
+        && (state.ilvl >= 81
+            || (state.ilvl >= 80 && is_ilvl_80_class)
+            || is_ilvl_78_caster_or_sceptre
+            || special_base_note.is_some());
 
     // Suppress noisy badges on low-iLvl vendor junk!
-    if !is_magic_canvas && !is_fracture_bait && !is_endgame_base && missed.is_empty() && drop_tier_note.is_none() {
+    if !is_exceptional_base
+        && fractured_jackpot_line.is_none()
+        && !is_magic_canvas
+        && !is_fracture_bait
+        && !is_hybrid_fracture_bait
+        && !is_three_mod_fracture_setup
+        && !is_endgame_base
+        && missed.is_empty()
+        && drop_tier_note.is_none()
+    {
         return BaseCraftHint {
             badge: String::new(),
             headline: String::new(),
@@ -115,6 +196,10 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
             unlocked_highlights: Vec::new(),
             missed_breakpoints: Vec::new(),
             drop_tier_note: None,
+            open_prefixes: state.open_prefixes,
+            open_suffixes: state.open_suffixes,
+            is_craftable: true,
+            rarity: rarity_str,
         };
     }
 
@@ -126,7 +211,37 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
     dedup_preserve_order(&mut unlocked);
     dedup_preserve_order(&mut missed);
 
-    let (badge, headline, worth_crafting) = if is_magic_canvas {
+    let (badge, headline, worth_crafting) = if let Some(ref frac_mod) = fractured_jackpot_line {
+        (
+            "FRACTURED BASE".to_string(),
+            format!(
+                "iLv {} {} — Fractured {frac_mod} (ready to Chaos / Essence craft)",
+                state.ilvl, state.base_name
+            ),
+            true,
+        )
+    } else if is_exceptional_base {
+        let mut perks: Vec<String> = Vec::new();
+        if has_overcap_quality {
+            perks.push(format!("{}% Quality", state.quality));
+        }
+        if has_extra_sockets {
+            perks.push(format!("{} sockets", state.sockets));
+        }
+        let perk_str = if perks.is_empty() {
+            "Exceptional base drop".to_string()
+        } else {
+            perks.join(" · ")
+        };
+        (
+            "EXCEPTIONAL BASE".to_string(),
+            format!(
+                "iLv {} {} — {perk_str} (over-cap crafting base)",
+                state.ilvl, state.base_name
+            ),
+            true,
+        )
+    } else if is_magic_canvas {
         (
             "MAGIC CANVAS".to_string(),
             format!(
@@ -149,6 +264,24 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
             ),
             true,
         )
+    } else if is_hybrid_fracture_bait {
+        (
+            "FRACTURE BAIT".to_string(),
+            format!(
+                "iLv {} {} — top-tier roll (press Alt+Ctrl+C to confirm Fracture odds)",
+                state.ilvl, state.base_name
+            ),
+            true,
+        )
+    } else if is_three_mod_fracture_setup {
+        (
+            "FRACTURE BAIT".to_string(),
+            format!(
+                "iLv {} {} — 3-mod T1 keeper (add unrevealed Bone → 1/3 Fracture)",
+                state.ilvl, state.base_name
+            ),
+            true,
+        )
     } else if !unlocked.is_empty() && is_endgame_base {
         let top = unlocked.first().cloned().unwrap_or_default();
         (
@@ -158,17 +291,9 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         )
     } else if !missed.is_empty() {
         let miss = missed[0].clone();
-        (
-            String::new(),
-            miss,
-            false,
-        )
+        (String::new(), miss, false)
     } else if let Some(ref dt_note) = drop_tier_note {
-        (
-            String::new(),
-            dt_note.clone(),
-            state.ilvl >= 79,
-        )
+        (String::new(), dt_note.clone(), state.ilvl >= 79)
     } else {
         (String::new(), String::new(), false)
     };
@@ -181,6 +306,10 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         unlocked_highlights: unlocked,
         missed_breakpoints: missed,
         drop_tier_note,
+        open_prefixes: state.open_prefixes,
+        open_suffixes: state.open_suffixes,
+        is_craftable: true,
+        rarity: rarity_str,
     }
 }
 
@@ -439,17 +568,17 @@ fn curated_breakpoints_for_state(
         "Focus" => &[
             BreakpointDef {
                 ilvl: 82,
-                label: "T1 41–45% Ele Res",
+                label: "T1 41–45% Ele Res & T1 ES",
             },
             BreakpointDef {
                 ilvl: 81,
-                label: "T1 Chaos Res & ES Recharge",
+                label: "+2/+3 Spell Skills & T1 Chaos Res",
             },
         ],
         "Amulet" => &[
             BreakpointDef {
                 ilvl: 82,
-                label: "T1 41–45% Res, T1 All Attr & T1 Mana",
+                label: "+3 All Skills, T1 +50 Spirit & T1 Res",
             },
             BreakpointDef {
                 ilvl: 81,
@@ -479,11 +608,11 @@ fn curated_breakpoints_for_state(
         "Quiver" => &[
             BreakpointDef {
                 ilvl: 82,
-                label: "T1 Projectile Speed",
+                label: "+2 Proj Skills & T1 Proj Speed",
             },
             BreakpointDef {
                 ilvl: 81,
-                label: "T1 Bow Damage",
+                label: "T1 Bow Damage, Flat Ele & Crit",
             },
         ],
         _ => &[],
@@ -516,11 +645,21 @@ fn special_high_demand_base_note(state: &CraftItemState) -> Option<&'static str>
         "breach ring" => Some("40% Max Quality Catalyst base"),
         "refined breach ring" => Some("45% Max Quality Catalyst base"),
         "amethyst ring" => Some("Chaos Resistance implicit base"),
+        "prismatic ring" => Some("All Elemental Resistance implicit Ring base"),
+        "gold ring" => Some("Item Rarity implicit Ring base"),
         "solar amulet" => Some("Spirit implicit Amulet base"),
         "biostatic ring" => Some("+1% All Max Resistance implicit base"),
+        "utility belt" => Some("Instant-Recovery Utility Belt base"),
         "primordial wand" | "dueling wand" | "withered wand" | "attuned wand"
         | "siphoning wand" => Some("Top caster Wand base"),
+        "omen sceptre" | "rattling sceptre" | "shrine sceptre" => Some("Top endgame Sceptre base"),
+        "gelid staff" | "voltaic staff" | "chiming staff" => Some("Top caster Staff base"),
         "dualstring bow" | "gemini bow" => Some("Additional-Arrow crafting Bow base"),
+        "warmonger bow" | "obliterator bow" => Some("Top high-pDPS Bow base"),
+        "vile robe" | "falconer's jacket" | "ancestral mail" | "vaalian cuirass" => {
+            Some("Top endgame Body Armour defence base")
+        }
+        _ if base_low.contains("time-lost") => Some("Time-Lost radius Jewel base"),
         _ => None,
     }
 }
@@ -560,62 +699,209 @@ fn has_high_tier_jackpot_mod_with_eligible(
     state: &CraftItemState,
     precomputed_ilvl100: Option<&[EligibleMod<'_>]>,
 ) -> bool {
-    let is_jewel = state.item_type.eq_ignore_ascii_case("Jewel");
-    let is_caster_staff = state.item_type == "Staff" && !is_warstaff_state(state);
-    let spell_dmg_threshold = if is_caster_staff { 105.0 } else { 47.0 };
-    let base_bucket = crate::craft::weights::normalize_base_bucket(&state.item_type);
+    state.explicit_mods.iter().any(|m| {
+        !m.is_unrevealed_desecrated && is_jackpot_mod(m, state, precomputed_ilvl100)
+    })
+}
 
-    for m in &state.explicit_mods {
+/// Ultra-high-value Fracture targets (worth staging an unrevealed Bone on a 3-mod Rare for 1/3 odds).
+fn has_ultra_fracture_target(state: &CraftItemState) -> bool {
+    state.explicit_mods.iter().any(|m| {
         if m.is_unrevealed_desecrated {
-            continue;
+            return false;
         }
-        let group_low = m.group.to_ascii_lowercase();
         let low = m.line.to_ascii_lowercase();
-        if !is_jewel
-            && (m.tier_rank == Some(1) || m.tier_ilvl.is_some_and(|lvl| lvl >= 80))
-            && !is_dead_or_junk_jackpot_mod(&group_low, &low)
-        {
-            let univ = crate::craft::advisor::universal_mod_score(
-                &group_low,
-                &low,
-                &state.item_type,
-                base_bucket,
-            );
-            let is_single_tier = precomputed_ilvl100.is_some_and(|elig| {
-                m.mod_id.as_deref().is_some_and(|mid| {
-                    elig.iter()
-                        .find(|em| em.mod_entry.id == mid)
-                        .is_some_and(|em| em.total_tiers_for_base <= 1)
-                })
-            });
-            if univ >= 0.70 && (!is_single_tier || univ >= 0.88) {
-                return true;
-            }
-        }
-        if low.contains("35% increased movement speed")
+        low.contains("35% increased movement speed")
             || low.contains("+5 to level of all")
             || low.contains("+4 to level of all")
-            || low.contains("+3 to level of all spell")
-            || low.contains("+3 to level of all melee")
-            || low.contains("+3 to level of all minion")
-            || low.contains("+3 to level of all projectile")
+            || low.contains("+3 to level of all")
             || (low.contains("+3% to maximum ") && low.contains("resistance"))
             || low.contains("loads 2 additional bolts")
             || low.contains("additional arrow")
             || low.contains("surpassing chance to fire an additional projectile")
-            || (low.contains("% increased physical damage") && first_number(&low).unwrap_or(0.0) >= 155.0)
-            || ((low.contains("% more spell damage") || low.contains("% increased spell damage"))
-                && first_number(&low).unwrap_or(0.0) >= spell_dmg_threshold)
-            || (low.contains("to maximum life") && first_number(&low).unwrap_or(0.0) >= 160.0)
-            || (low.contains("to fire resistance") && first_number(&low).unwrap_or(0.0) >= 41.0)
-            || (low.contains("to cold resistance") && first_number(&low).unwrap_or(0.0) >= 41.0)
-            || (low.contains("to lightning resistance") && first_number(&low).unwrap_or(0.0) >= 41.0)
-            || (low.contains("to chaos resistance") && first_number(&low).unwrap_or(0.0) >= 24.0)
-        {
+            || (low.contains("to spirit")
+                && !low.contains("reservation")
+                && first_number(&low).unwrap_or(0.0) >= 48.0)
+            || (low.contains("% increased physical damage")
+                && first_number(&low).unwrap_or(0.0) >= 165.0)
+    })
+}
+
+fn is_jackpot_mod(
+    m: &crate::craft::item_state::ResolvedCraftMod,
+    state: &CraftItemState,
+    precomputed_ilvl100: Option<&[EligibleMod<'_>]>,
+) -> bool {
+    let is_jewel = state.item_type.eq_ignore_ascii_case("Jewel");
+    let is_boots = state.item_type.eq_ignore_ascii_case("Boots");
+    let is_weapon = matches!(
+        state.item_type.as_str(),
+        "Bow"
+            | "Crossbow"
+            | "Wand"
+            | "Staff"
+            | "Quarterstaff"
+            | "Sceptre"
+            | "One Hand Mace"
+            | "Two Hand Mace"
+            | "One Hand Sword"
+            | "Two Hand Sword"
+            | "One Hand Axe"
+            | "Two Hand Axe"
+            | "Spear"
+            | "Dagger"
+            | "Claw"
+            | "Flail"
+            | "Talisman"
+    );
+    let is_two_hand = matches!(
+        state.item_type.as_str(),
+        "Bow"
+            | "Crossbow"
+            | "Staff"
+            | "Quarterstaff"
+            | "Two Hand Mace"
+            | "Two Hand Sword"
+            | "Two Hand Axe"
+            | "Talisman"
+    );
+    let is_caster_staff = state.item_type == "Staff" && !is_warstaff_state(state);
+    let spell_dmg_threshold = if is_caster_staff { 105.0 } else { 47.0 };
+    let base_bucket = crate::craft::weights::normalize_base_bucket(&state.item_type);
+
+    let group_low = m.group.to_ascii_lowercase();
+    let low = m.line.to_ascii_lowercase();
+    let is_single_ele_res = (low.contains("to fire resistance")
+        || low.contains("to cold resistance")
+        || low.contains("to lightning resistance"))
+        && !low.contains("maximum")
+        && !low.contains("all elemental");
+
+    if !is_jewel
+        && (m.tier_rank == Some(1) || m.tier_ilvl.is_some_and(|lvl| lvl >= 80))
+        && !is_dead_or_junk_jackpot_mod(&group_low, &low)
+        && !(is_single_ele_res && (is_boots || is_weapon))
+    {
+        let univ = crate::craft::advisor::universal_mod_score(
+            &group_low,
+            &low,
+            &state.item_type,
+            base_bucket,
+        );
+        let is_single_tier = precomputed_ilvl100.is_some_and(|elig| {
+            m.mod_id.as_deref().is_some_and(|mid| {
+                elig.iter()
+                    .find(|em| em.mod_entry.id == mid)
+                    .is_some_and(|em| em.total_tiers_for_base <= 1)
+            })
+        });
+        if univ >= 0.70 && (!is_single_tier || univ >= 0.88) {
             return true;
         }
     }
+
+    // Skill gem levels: +5, +4, +3 all / elemental / attack / melee / minion / projectile, Focus +2 Spell
+    if low.contains("35% increased movement speed")
+        || low.contains("+5 to level of all")
+        || low.contains("+4 to level of all")
+        || low.contains("+3 to level of all")
+        || (state.item_type.eq_ignore_ascii_case("Focus")
+            && low.contains("+2 to level of all")
+            && low.contains("spell"))
+        || (low.contains("+3% to maximum ") && low.contains("resistance"))
+        || low.contains("loads 2 additional bolts")
+        || low.contains("additional arrow")
+        || low.contains("surpassing chance to fire an additional projectile")
+    {
+        return true;
+    }
+
+    // Spirit (Amulets / Body Armours flat >= 46; Sceptres % increased >= 45%)
+    if (low.contains("to spirit")
+        && !low.contains("reservation")
+        && first_number(&low).unwrap_or(0.0) >= 46.0)
+        || (low.contains("% increased spirit") && first_number(&low).unwrap_or(0.0) >= 45.0)
+    {
+        return true;
+    }
+
+    // Weapon Physical, Hybrid Physical + Accuracy, Flat Physical / Elemental
+    if (low.contains("% increased physical damage")
+        && first_number(&low).unwrap_or(0.0) >= 155.0)
+        || (low.contains("% increased physical damage")
+            && low.contains("accuracy")
+            && first_number(&low).unwrap_or(0.0) >= 70.0)
+        || (is_weapon
+            && low.contains("adds ")
+            && low.contains("physical damage")
+            && range_avg(&low).unwrap_or(0.0) >= if is_two_hand { 78.0 } else { 46.0 })
+        || (is_weapon
+            && low.contains("adds ")
+            && (low.contains("fire damage")
+                || low.contains("cold damage")
+                || low.contains("lightning damage"))
+            && range_avg(&low).unwrap_or(0.0) >= if is_two_hand { 115.0 } else { 68.0 })
+    {
+        return true;
+    }
+
+    // Spell Damage, Defence %, Life, Chaos/All Res, Speed, Crit, Armour-to-Ele
+    if ((low.contains("% more spell damage") || low.contains("% increased spell damage"))
+        && first_number(&low).unwrap_or(0.0) >= spell_dmg_threshold)
+        || ((low.contains("% increased energy shield")
+            || low.contains("% increased armour")
+            || low.contains("% increased evasion"))
+            && !low.contains("recharge")
+            && first_number(&low).unwrap_or(0.0) >= 100.0)
+        || (low.contains("to maximum life") && first_number(&low).unwrap_or(0.0) >= 160.0)
+        || (low.contains("to chaos resistance") && first_number(&low).unwrap_or(0.0) >= 24.0)
+        || (low.contains("to all elemental resistances")
+            && first_number(&low).unwrap_or(0.0) >= 16.0)
+        || (low.contains("of armour also applies to elemental damage")
+            && first_number(&low).unwrap_or(0.0) >= 30.0)
+        || ((low.contains("% increased attack speed") || low.contains("% increased cast speed"))
+            && first_number(&low).unwrap_or(0.0) >= 22.0)
+        || (low.contains("to critical damage bonus") && first_number(&low).unwrap_or(0.0) >= 30.0)
+        || (is_weapon
+            && low.contains("to critical hit chance")
+            && !low.contains("spell")
+            && first_number(&low).unwrap_or(0.0) >= 4.0)
+        || (!is_boots
+            && !is_weapon
+            && is_single_ele_res
+            && first_number(&low).unwrap_or(0.0) >= 41.0)
+    {
+        return true;
+    }
+
     false
+}
+
+fn range_avg(s: &str) -> Option<f64> {
+    let mut nums = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let st = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if let Ok(v) = s[st..i].parse::<f64>() {
+                nums.push(v);
+                if nums.len() == 2 {
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match nums.as_slice() {
+        [a, b] => Some((a + b) * 0.5),
+        [a] => Some(*a),
+        _ => None,
+    }
 }
 
 fn first_number(s: &str) -> Option<f64> {
@@ -821,5 +1107,47 @@ mod tests {
             None,
         );
         assert!(has_high_tier_jackpot_mod(&max_res));
+    }
+
+    #[test]
+    fn fractured_exceptional_spirit_all_skills_and_no_bricked_6mod_craft_base() {
+        // 1. Already-fractured T1 base -> FRACTURED BASE (even at iLv 78)
+        let frac = evaluate_base_craft_hint_raw(
+            "Item Class: Amulets\nRarity: Rare\nSpirit Torc\nSolar Amulet\n--------\nItem Level: 78\n--------\n+50 to Spirit (fractured)\n+12 to Dexterity\n",
+            None,
+        );
+        assert!(frac.worth_crafting);
+        assert_eq!(frac.badge, "FRACTURED BASE");
+
+        // 2. Exceptional over-cap quality / extra-socket drop -> EXCEPTIONAL BASE
+        let exc = evaluate_base_craft_hint_raw(
+            "Item Class: Body Armours\nRarity: Normal\nExceptional Vile Robe\n--------\nQuality: +26% (augmented)\nSockets: S S S\n--------\nItem Level: 76\n",
+            None,
+        );
+        assert!(exc.worth_crafting);
+        assert_eq!(exc.badge, "EXCEPTIONAL BASE");
+
+        // 3. +3 to Level of all Skills & +3 Fire Spell Skills recognized without pool
+        let all_sk = evaluate_base_craft_hint_raw(
+            "Item Class: Amulets\nRarity: Magic\nLunar Amulet\n--------\nItem Level: 78\n--------\n+3 to Level of all Skills\n",
+            None,
+        );
+        assert_eq!(all_sk.badge, "MAGIC CANVAS");
+
+        let fire_wand = evaluate_base_craft_hint_raw(
+            "Item Class: Wands\nRarity: Magic\nAttuned Wand\n--------\nItem Level: 76\n--------\n+3 to Level of all Fire Spell Skills\n",
+            None,
+        );
+        assert_eq!(fire_wand.badge, "MAGIC CANVAS");
+
+        // 4. Full 6-mod bricked Rare (no fracture, no jackpot) must NOT flash CRAFT BASE!
+        let bricked = evaluate_base_craft_hint_raw(
+            "Item Class: Boots\nRarity: Rare\nBrick Walk\nSatin Slippers\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"A\" }\n+10 to maximum Life\n{ Prefix Modifier \"B\" }\n+10 to maximum Mana\n{ Prefix Modifier \"C\" }\n+10 to Evasion Rating\n{ Suffix Modifier \"D\" }\n+10% to Fire Resistance\n{ Suffix Modifier \"E\" }\n+10% to Cold Resistance\n{ Suffix Modifier \"F\" }\n+10% to Lightning Resistance\n",
+            None,
+        );
+        assert!(!bricked.worth_crafting);
+        assert_eq!(bricked.open_prefixes, 0);
+        assert_eq!(bricked.open_suffixes, 0);
+        assert!(bricked.is_craftable);
     }
 }

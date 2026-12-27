@@ -15,15 +15,18 @@ pub(crate) use summary::{
     build_waystone_body, build_waystone_kpis,
 };
 
+use crate::craft::BuildCraftWorth;
 use crate::pob::archetypes::{ItemDemandReport, human_affix_label};
-use crate::types::{BaseCraftHint, RankedAffix};
+use crate::types::{BaseCraftHint, RankedAffix, SlotEvaluation, SummaryProfitSignal};
+use crate::ui::OverlayUi;
+use crate::ui::craft_tab::CraftMoveGoal;
 use crate::ui::tooltip::TooltipManager;
 use crate::ui::tooltip_content::{
-    explain_affix, explain_base_craft_hint, explain_meta_demand, explain_skill_row,
-    explain_stat_metric,
+    RichTooltip, explain_affix, explain_base_craft_hint, explain_meta_demand, explain_skill_row,
+    explain_stat_metric, explain_summary_craft_callout,
 };
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Label, Orientation};
+use gtk4::{Align, Box as GtkBox, Button, Label, Orientation};
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -303,6 +306,319 @@ pub(crate) fn build_meta_demand_strip(
     }
 
     body.append(&box_w);
+}
+
+/// Instant (`< 0.1 ms`) Summary-tab build-craft worthiness signal synthesized from the already
+/// computed PoB `SlotEvaluation` and `BaseCraftHint` (no `CraftPool` or `PobEngine` lock needed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SummaryBuildCraftSignal {
+    pub short_reason: String,
+    pub detail_reason: String,
+}
+
+pub(crate) fn evaluate_summary_build_craft(
+    eval: &SlotEvaluation,
+    hint: Option<&BaseCraftHint>,
+    char_level: i64,
+    raw_decision: &str,
+    cached_worth: Option<BuildCraftWorth>,
+) -> Option<SummaryBuildCraftSignal> {
+    let hint = hint?;
+    if !hint.is_craftable || eval.simulated_socket {
+        return None;
+    }
+    if matches!(
+        cached_worth,
+        Some(BuildCraftWorth::Skip | BuildCraftWorth::CautionLowBase)
+    ) {
+        return None;
+    }
+
+    let open = hint.open_prefixes.saturating_add(hint.open_suffixes);
+    let open_tag = if hint.rarity == "Normal" {
+        "blank base".to_string()
+    } else if hint.rarity == "Magic" {
+        "Magic canvas".to_string()
+    } else {
+        format!("{}P/{}S open", hint.open_prefixes, hint.open_suffixes)
+    };
+    let no_hard_blockers = eval.blockers.is_empty();
+    let is_upgrade_or_sidegrade = matches!(raw_decision, "good" | "analyze");
+
+    // 1. Direct Upgrade / Sidegrade with crafting headroom (scales cleanly from campaign to T15+)
+    let min_ilvl = if raw_decision == "good" {
+        (char_level - 18).clamp(25, 70)
+    } else {
+        (char_level - 10).clamp(45, 75)
+    };
+    if is_upgrade_or_sidegrade
+        && no_hard_blockers
+        && hint.ilvl >= min_ilvl
+        && (open > 0 || hint.rarity == "Magic" || hint.rarity == "Normal")
+    {
+        let (short, detail) = if hint.rarity == "Magic" {
+            (
+                format!("Magic {} — Greater Essence / Regal for your build", eval.slot),
+                format!(
+                    "{} with Magic headroom (iLv {}) — upgrade to Rare with a guaranteed Greater Essence or Regal",
+                    eval.slot, hint.ilvl
+                ),
+            )
+        } else if raw_decision == "good" {
+            (
+                format!("Upgrade w/ {open_tag} — finish with Exalt / Bone"),
+                format!(
+                    "Already an upgrade for {} with {open_tag} (iLv {}) — safe craft upside",
+                    eval.slot, hint.ilvl
+                ),
+            )
+        } else {
+            (
+                format!("Sidegrade w/ {open_tag} — strong craft upside"),
+                format!(
+                    "Competitive {} sidegrade with {open_tag} (iLv {}) — one good hit makes it an upgrade",
+                    eval.slot, hint.ilvl
+                ),
+            )
+        };
+        return Some(SummaryBuildCraftSignal {
+            short_reason: short,
+            detail_reason: detail,
+        });
+    }
+
+    // 2. Build-aligned project Rare (even if currently worse than a finished 6-mod equipped item)
+    let proj_min_ilvl = (char_level - 8).clamp(68, 78);
+    let guide_fit = eval.guide_match.as_ref().map(|g| g.match_pct).unwrap_or(0);
+    let good_affixes = eval
+        .ranked_affixes
+        .iter()
+        .filter(|a| matches!(a.tier.as_str(), "great" | "good"))
+        .count();
+    if hint.rarity == "Rare"
+        && open >= 1
+        && no_hard_blockers
+        && hint.ilvl >= proj_min_ilvl
+        && (guide_fit >= 60 || good_affixes >= 2 || cached_worth == Some(BuildCraftWorth::WorthCrafting))
+    {
+        let why = if guide_fit >= 60 {
+            format!("{guide_fit}% build fit")
+        } else if good_affixes >= 2 {
+            format!("{good_affixes} key build mods")
+        } else {
+            "high craft upside".to_string()
+        };
+        return Some(SummaryBuildCraftSignal {
+            short_reason: format!("{why} · {open_tag} — craftable {} project", eval.slot),
+            detail_reason: format!(
+                "Matches your {} priorities ({why}) with {open_tag} at iLv {} — finish with Essence / Exalt / Bone",
+                eval.slot, hint.ilvl
+            ),
+        });
+    }
+
+    // 3. Endgame base / Fractured / Exceptional / Magic Canvas matching a usable build slot
+    let usable_for_build = raw_decision != "unusable" && no_hard_blockers;
+    if usable_for_build
+        && hint.worth_crafting
+        && (guide_fit >= 50
+            || matches!(
+                hint.badge.as_str(),
+                "FRACTURED BASE" | "EXCEPTIONAL BASE" | "MAGIC CANVAS"
+            )
+            || (hint.badge == "CRAFT BASE!" && matches!(hint.rarity.as_str(), "Normal" | "Magic")))
+    {
+        let tag = if hint.badge.trim().is_empty() {
+            "Endgame base"
+        } else {
+            hint.badge.trim()
+        };
+        return Some(SummaryBuildCraftSignal {
+            short_reason: format!("{tag} (iLv {}) — usable {} craft base", hint.ilvl, eval.slot),
+            detail_reason: format!(
+                "{tag} at iLv {} fits your {} slot — open Craft → My Build to plan target mods",
+                hint.ilvl, eval.slot
+            ),
+        });
+    }
+
+    None
+}
+
+pub(crate) fn summary_has_craft_callout(
+    eval: &SlotEvaluation,
+    hint: Option<&BaseCraftHint>,
+    char_level: i64,
+    raw_decision: &str,
+    profit: Option<&SummaryProfitSignal>,
+    cached_worth: Option<BuildCraftWorth>,
+) -> bool {
+    profit.is_some()
+        || evaluate_summary_build_craft(eval, hint, char_level, raw_decision, cached_worth).is_some()
+        || hint.is_some_and(|h| h.worth_crafting)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_summary_craft_callout(
+    body: &GtkBox,
+    eval: &SlotEvaluation,
+    hint: Option<&BaseCraftHint>,
+    char_level: i64,
+    raw_decision: &str,
+    sell_callout_shown: bool,
+    profit: Option<&SummaryProfitSignal>,
+    cached_worth: Option<BuildCraftWorth>,
+    ui: OverlayUi,
+    tips: &TooltipManager,
+) {
+    let build_sig = evaluate_summary_build_craft(eval, hint, char_level, raw_decision, cached_worth);
+
+    // If neither Build Craft nor Profit Craft fired, fall back cleanly to the Base Hint strip
+    // (suppressing redundant generic `CRAFT BASE!` when the `SELL!` banner is already visible).
+    if build_sig.is_none() && profit.is_none() {
+        if let Some(h) = hint.filter(|h| should_show_base_craft_hint(h)) {
+            if sell_callout_shown && h.badge == "CRAFT BASE!" {
+                return;
+            }
+            if h.worth_crafting {
+                let strip = GtkBox::new(Orientation::Horizontal, 6);
+                strip.add_css_class("base-hint-strip");
+
+                let left = GtkBox::new(Orientation::Horizontal, 6);
+                left.set_hexpand(true);
+                let badge_txt = if !h.badge.trim().is_empty() {
+                    h.badge.trim().to_string()
+                } else {
+                    format!("iLv {}", h.ilvl)
+                };
+                let badge = Label::new(Some(&badge_txt));
+                badge.add_css_class("base-hint-badge");
+                badge.add_css_class("good");
+                badge.set_valign(Align::Center);
+                left.append(&badge);
+
+                let headline = if !h.headline.trim().is_empty() {
+                    h.headline.trim()
+                } else {
+                    h.drop_tier_note.as_deref().unwrap_or("")
+                };
+                let hl = Label::new(Some(headline));
+                hl.set_xalign(0.0);
+                hl.set_hexpand(true);
+                hl.set_wrap(true);
+                hl.set_max_width_chars(44);
+                hl.add_css_class("advice-text");
+                left.append(&hl);
+                tips.attach(&left, explain_base_craft_hint(h));
+                strip.append(&left);
+
+                let btn = Button::with_label("Craft →");
+                btn.add_css_class("hdr-btn");
+                btn.add_css_class("craft-callout-btn");
+                btn.set_valign(Align::Center);
+                tips.attach(
+                    &btn,
+                    RichTooltip::new(
+                        "Inspect Base in Craft Tab",
+                        "control",
+                        "Pins the HUD and opens the Craft tab so you can inspect legal T1 rolls, Essences, and profit moves on this base.",
+                    )
+                    .keywords(&["craft_goal_profit", "ilvl_breakpoints"]),
+                );
+                let ui_c = ui.clone();
+                btn.connect_clicked(move |_| ui_c.open_craft_tab_pinned(CraftMoveGoal::ForProfit));
+                strip.append(&btn);
+                body.append(&strip);
+            } else {
+                build_base_hint_strip(body, h, tips);
+            }
+        }
+        return;
+    }
+
+    let strip = GtkBox::new(Orientation::Horizontal, 6);
+    strip.add_css_class("craft-callout-strip");
+    let (tone_cls, badge_txt, headline_txt) = match (&build_sig, profit) {
+        (Some(b), Some(p)) => (
+            "both",
+            "⚒ BUILD + PROFIT",
+            format!("{} · {}", b.short_reason, p.summary_line),
+        ),
+        (Some(b), None) => ("build", "⚒ BUILD CRAFT", b.short_reason.clone()),
+        (None, Some(p)) => ("profit", "⚒ PROFIT CRAFT", p.summary_line.clone()),
+        (None, None) => unreachable!(),
+    };
+    strip.add_css_class(tone_cls);
+
+    // Attach EU5 tooltip strictly to the left text+badge sibling (never the outer strip
+    // containing CTA buttons) so moving onto `[Build →]` / `[Profit →]` never drops hover!
+    let left = GtkBox::new(Orientation::Horizontal, 6);
+    left.set_hexpand(true);
+
+    let badge = Label::new(Some(badge_txt));
+    badge.add_css_class("craft-callout-badge");
+    badge.add_css_class(tone_cls);
+    badge.set_valign(Align::Center);
+    left.append(&badge);
+
+    let hl = Label::new(Some(&headline_txt));
+    hl.set_xalign(0.0);
+    hl.set_hexpand(true);
+    hl.set_wrap(true);
+    hl.set_max_width_chars(44);
+    hl.add_css_class("craft-callout-text");
+    left.append(&hl);
+
+    tips.attach(
+        &left,
+        explain_summary_craft_callout(
+            build_sig.as_ref().map(|b| b.detail_reason.as_str()),
+            profit,
+            hint,
+        ),
+    );
+    strip.append(&left);
+
+    let actions = GtkBox::new(Orientation::Horizontal, 4);
+    actions.set_valign(Align::Center);
+    if build_sig.is_some() {
+        let b_btn = Button::with_label("Build →");
+        b_btn.add_css_class("hdr-btn");
+        b_btn.add_css_class("craft-callout-btn");
+        b_btn.add_css_class("build");
+        tips.attach(
+            &b_btn,
+            RichTooltip::new(
+                "Open Craft → For My Build",
+                "control",
+                "Pins the HUD and jumps straight to Craft → My Build to see PoB-weighted Essences, Exalts, Bones, and safe Whittling targets.",
+            )
+            .keywords(&["craft_goal_build", "hud_pin"]),
+        );
+        let ui_b = ui.clone();
+        b_btn.connect_clicked(move |_| ui_b.open_craft_tab_pinned(CraftMoveGoal::ForMyBuild));
+        actions.append(&b_btn);
+    }
+    if profit.is_some() {
+        let p_btn = Button::with_label("Profit →");
+        p_btn.add_css_class("hdr-btn");
+        p_btn.add_css_class("craft-callout-btn");
+        p_btn.add_css_class("profit");
+        tips.attach(
+            &p_btn,
+            RichTooltip::new(
+                "Open Craft → For Profit",
+                "control",
+                "Pins the HUD and jumps straight to Craft → Profit to inspect market EV, currency costs, and live Trade2 verification.",
+            )
+            .keywords(&["craft_goal_profit", "hud_pin"]),
+        );
+        let ui_p = ui.clone();
+        p_btn.connect_clicked(move |_| ui_p.open_craft_tab_pinned(CraftMoveGoal::ForProfit));
+        actions.append(&p_btn);
+    }
+    strip.append(&actions);
+    body.append(&strip);
 }
 
 pub(crate) fn should_show_base_craft_hint(hint: &BaseCraftHint) -> bool {

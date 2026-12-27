@@ -18,7 +18,13 @@ anyhow = "1.0"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = true
+
+# Optional maximum-optimization profile for official distribution tarballs.
+[profile.release-dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

@@ -42,9 +42,10 @@ pub use profit::{
     ProfitMoveRecommendation, ProfitVerificationState, ProfitVerifyProbe, assess_build_craft_worth,
 };
 pub(crate) use profit::{
-    TradeProbeOutcome, apply_trade_probe_result, has_verifiable_profit_candidates,
-    reanchor_profit_report_to_live_price, select_next_verify_probe_index,
-    sort_and_summarize_profit_report,
+    TradeProbeOutcome, apply_trade_probe_result, format_wait_short,
+    has_verifiable_profit_candidates, reanchor_profit_report_to_live_price,
+    recommend_profit_moves_with_live_price, select_next_verify_probe_index,
+    sort_and_summarize_profit_report, summary_profit_signal_from_report,
 };
 pub use rules::{
     AbyssalBoneTier, AbyssalLordOmen, ActionLegality, AnnulOmen, ChaosOmens, CraftAction,

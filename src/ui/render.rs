@@ -21,6 +21,7 @@ use crate::ui::tabs::{
     build_hero_kpis, build_meta_demand_strip, build_price_body, build_price_kpis,
     build_summary_body, build_tablet_relic_body, build_tablet_relic_kpis, build_waystone_body,
     build_waystone_kpis, should_show_base_craft_hint, should_show_meta_demand,
+    summary_has_craft_callout,
 };
 use crate::ui::tooltip_content::{RichTooltip, explain_prop_chip};
 use gtk4::prelude::*;
@@ -185,6 +186,12 @@ impl OverlayUi {
                 .is_some_and(|prev| prev.candidate_raw != rc.candidate_raw);
             if item_changed {
                 st.craft_state.borrow_mut().reset_pool_search();
+                if let Some(id) = st.summary_profit_timer.take() {
+                    id.remove();
+                }
+                st.summary_profit_screen = None;
+                st.summary_profit_screened_key = None;
+                st.summary_profit_gen = crate::next_summary_profit_generation();
             }
             let build_changed = rc.reloaded_build
                 || st.current_result.as_ref().is_some_and(|prev| {
@@ -370,6 +377,9 @@ impl OverlayUi {
         } else {
             win.set_visible(true);
         }
+        if !on_craft && !keep_maps_open {
+            self.maybe_schedule_summary_profit_screen(350);
+        }
         self.reset_hide_timer();
     }
 
@@ -506,6 +516,51 @@ impl OverlayUi {
         }
     }
 
+    pub(super) fn update_craft_tab_worthy_class(st: &UiState, res: &ComparisonResult) {
+        let btn = &st.nav_tab_btns[5];
+        let worthy = if res.price_only || res.waystone.is_some() || !res.ok || res.slots.is_empty()
+        {
+            false
+        } else {
+            let idx = st.selected_slot.min(res.slots.len() - 1);
+            let raw_eval = &res.slots[idx];
+            let raw_decision = canonical_decision(raw_eval);
+            let profit_sig = st
+                .summary_profit_screen
+                .as_ref()
+                .filter(|(raw, _)| raw == &res.candidate_raw)
+                .and_then(|(_, sig)| sig.as_ref());
+            let cached_worth = st
+                .craft_state
+                .borrow()
+                .report_for(&res.candidate_raw, &raw_eval.slot)
+                .map(|rep| {
+                    crate::craft::assess_build_craft_worth(
+                        &rep.item,
+                        &rep.base_hint,
+                        rep.craftable,
+                        Some(raw_decision),
+                        Some(raw_eval.deltas.dps_pct),
+                        Some(raw_eval.deltas.ehp_pct),
+                    )
+                    .worth
+                });
+            summary_has_craft_callout(
+                raw_eval,
+                res.base_craft_hint.as_ref(),
+                res.character.level,
+                raw_decision,
+                profit_sig,
+                cached_worth,
+            )
+        };
+        if worthy {
+            btn.add_css_class("tab-craft-worthy");
+        } else {
+            btn.remove_css_class("tab-craft-worthy");
+        }
+    }
+
     fn set_nav_active_idx(st: &UiState, active_idx: usize) {
         for (i, b) in st.nav_tab_btns.iter().enumerate() {
             if i == active_idx {
@@ -539,6 +594,7 @@ impl OverlayUi {
             b.set_visible(false);
         }
         st.nav_tab_btns[4].remove_css_class("tab-price-sell");
+        st.nav_tab_btns[5].remove_css_class("tab-craft-worthy");
         st.nav_spacer.set_visible(false);
         st.nav_equip_btn.set_visible(false);
         Self::set_nav_active_idx(st, 0);
@@ -554,6 +610,7 @@ impl OverlayUi {
         st.nav_tab_btns[4].set_visible(true);
         st.nav_tab_btns[4].remove_css_class("tab-price-sell");
         st.nav_tab_btns[5].set_visible(false);
+        st.nav_tab_btns[5].remove_css_class("tab-craft-worthy");
         st.nav_spacer.set_visible(false);
         st.nav_equip_btn.set_visible(false);
         Self::set_nav_active_classes(st, active_tab, true);
@@ -602,6 +659,7 @@ impl OverlayUi {
         st.nav_tab_btns[4].set_visible(true);
         st.nav_tab_btns[4].remove_css_class("tab-price-sell");
         st.nav_tab_btns[5].set_visible(false);
+        st.nav_tab_btns[5].remove_css_class("tab-craft-worthy");
         st.nav_spacer.set_visible(false);
         st.nav_equip_btn.set_visible(false);
         Self::set_nav_active_classes(st, ActiveTab::Price, false);
@@ -941,15 +999,39 @@ impl OverlayUi {
                         Cow::Borrowed(raw_eval)
                     };
                 let eval = effective_eval.as_ref();
+                let raw_decision = canonical_decision(raw_eval);
                 let raw_sell_decision = sell_decision_of(raw_eval);
+                let summary_profit = st
+                    .summary_profit_screen
+                    .as_ref()
+                    .filter(|(raw, _)| raw == &res.candidate_raw)
+                    .and_then(|(_, sig)| sig.clone());
+                let cached_craft_worth = craft_state
+                    .borrow()
+                    .report_for(&res.candidate_raw, &raw_eval.slot)
+                    .map(|rep| {
+                        crate::craft::assess_build_craft_worth(
+                            &rep.item,
+                            &rep.base_hint,
+                            rep.craftable,
+                            Some(raw_decision),
+                            Some(raw_eval.deltas.dps_pct),
+                            Some(raw_eval.deltas.ehp_pct),
+                        )
+                        .worth
+                    });
 
                 match active_tab {
                     ActiveTab::Summary => {
                         build_summary_body(
                             &panel,
                             eval,
+                            res.character.level,
+                            raw_decision,
                             res.item_demand.as_ref(),
                             res.base_craft_hint.as_ref(),
+                            summary_profit.as_ref(),
+                            cached_craft_worth,
                             tr_opt.as_ref(),
                             raw_sell_decision,
                             res.price.as_ref(),
@@ -1279,11 +1361,13 @@ impl OverlayUi {
                 _ => "✕ BRICK / REROLL".to_string(),
             };
             st.badge_lbl.set_text(&ws_badge);
-            st.hint_lbl.set_text(match ws_dec {
+            let ws_hint = match ws_dec {
                 "good" => "safe map",
                 "analyze" => "check mods",
                 _ => "reroll",
-            });
+            };
+            st.hint_lbl.set_text(ws_hint);
+            st.hint_lbl.set_visible(true);
             st.slot_lbl.set_visible(true);
             st.slot_lbl.set_text(&format!("T{} WAYSTONE", ws.tier));
             st.vs_btn.set_visible(baseline_a.is_some());
@@ -1370,6 +1454,7 @@ impl OverlayUi {
             Self::set_decision_class(&mut st, Some(tr_dec));
             st.badge_lbl.set_text(&format!("{}-TIER · {}", tr.tier, tr.verdict));
             st.hint_lbl.set_text(&format!("score {}/100", tr.juice_score));
+            st.hint_lbl.set_visible(true);
             st.slot_lbl.set_visible(true);
             st.slot_lbl.set_text(match tr.kind {
                 TabletRelicKind::PrecursorTablet => "PRECURSOR TABLET",
@@ -1477,6 +1562,7 @@ impl OverlayUi {
                 None => "market",
             };
             st.hint_lbl.set_text(hint_txt);
+            st.hint_lbl.set_visible(!hint_txt.is_empty());
 
             let cat = if !res.item_header.item_class.trim().is_empty() {
                 res.item_header.item_class.trim().to_uppercase()
@@ -1618,6 +1704,7 @@ impl OverlayUi {
             Self::update_price_pill(&mut st, &res, None);
             st.badge_lbl.set_text("PoB 2 ERROR");
             st.hint_lbl.set_text("");
+            st.hint_lbl.set_visible(false);
             st.slot_lbl.set_visible(false);
             st.vs_btn.set_visible(baseline_a.is_some());
             Self::set_title_lines(&mut st, "Could not compare item", None);
@@ -1758,38 +1845,31 @@ impl OverlayUi {
             let vs_dec = decision_of(eval);
             Self::set_decision_class(&mut st, Some(vs_dec));
             st.badge_lbl.set_text(&eval.badge);
-            st.hint_lbl.set_text(match vs_dec {
+            let vs_hint = match vs_dec {
                 "good" => "B beats A",
                 "analyze" => "close vs A",
                 "bad" => "keep A",
-                _ => "skip",
-            });
+                _ => "",
+            };
+            st.hint_lbl.set_text(vs_hint);
+            st.hint_lbl.set_visible(!vs_hint.is_empty());
         } else if let Some(tr) = &eval.tier_report {
             let vis_dec = visual_decision(eval);
             Self::set_decision_class(&mut st, Some(vis_dec));
             st.badge_lbl.set_text(&tr.label);
-            if let Some(note) = tr.tradeoff_note.as_deref().filter(|s| !s.is_empty()) {
-                st.hint_lbl.set_text(note);
-            } else if tr.label.starts_with('🔒') {
-                st.hint_lbl.set_text("stash for later");
+            let note_txt = if tr.label.starts_with('🔒') {
+                "stash for later"
             } else {
-                st.hint_lbl.set_text(match tr.tier_code.as_str() {
-                    "U4" | "U3" | "U2" => "equip now",
-                    "U1" | "SIDE" => "worth a look",
-                    "D1" | "D2" | "D3" => "vendor",
-                    _ => "skip",
-                });
-            }
+                ""
+            };
+            st.hint_lbl.set_text(note_txt);
+            st.hint_lbl.set_visible(!note_txt.is_empty());
         } else {
             let dec = decision_of(eval);
             Self::set_decision_class(&mut st, Some(dec));
             st.badge_lbl.set_text(&eval.badge);
-            st.hint_lbl.set_text(match dec {
-                "good" => "equip now",
-                "analyze" => "worth a look",
-                "bad" => "vendor",
-                _ => "skip",
-            });
+            st.hint_lbl.set_text("");
+            st.hint_lbl.set_visible(false);
         }
         // Drop duplicate slot badge from verdict-band on equipment cards (Equip <Slot> right below states the slot)
         let hide_doctor_chrome =
@@ -2046,6 +2126,27 @@ impl OverlayUi {
             eq_sensitive,
             eq_class,
         );
+        Self::update_craft_tab_worthy_class(&st, &res);
+
+        let summary_profit = st
+            .summary_profit_screen
+            .as_ref()
+            .filter(|(raw, _)| raw == &res.candidate_raw)
+            .and_then(|(_, sig)| sig.clone());
+        let cached_craft_worth = craft_state
+            .borrow()
+            .report_for(&res.candidate_raw, &raw_eval.slot)
+            .map(|rep| {
+                crate::craft::assess_build_craft_worth(
+                    &rep.item,
+                    &rep.base_hint,
+                    rep.craftable,
+                    Some(raw_decision),
+                    Some(raw_eval.deltas.dps_pct),
+                    Some(raw_eval.deltas.ehp_pct),
+                )
+                .worth
+            });
 
         // ── 7. Body ──
         Self::clear_tab_panels(&mut st);
@@ -2055,8 +2156,12 @@ impl OverlayUi {
                 build_summary_body(
                     &panel,
                     eval,
+                    res.character.level,
+                    raw_decision,
                     res.item_demand.as_ref(),
                     res.base_craft_hint.as_ref(),
+                    summary_profit.as_ref(),
+                    cached_craft_worth,
                     tr_opt.as_ref(),
                     raw_sell_decision,
                     res.price.as_ref(),

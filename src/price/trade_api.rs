@@ -2911,7 +2911,19 @@ pub fn build_trade_query(
     let mut and_stats: Vec<Value> = Vec::new();
     let mut count_stats: Vec<Value> = Vec::new();
 
+    let mut stat_max_caps: HashMap<String, f64> = HashMap::new();
     for spec in filters.iter().filter(|f| f.enabled) {
+        if let Some(base_id) = spec.id.strip_suffix("#max")
+            && let Some(cap_v) = spec.min_value
+        {
+            stat_max_caps.insert(base_id.to_string(), cap_v);
+        }
+    }
+
+    for spec in filters.iter().filter(|f| f.enabled) {
+        if spec.id.ends_with("#max") {
+            continue;
+        }
         if let Some(equip_key) = spec.id.strip_prefix("equip.") {
             let mut val_obj = Map::new();
             if let Some(min_v) = spec.min_value {
@@ -2921,15 +2933,32 @@ pub fn build_trade_query(
             equip_f.insert(equip_key.to_string(), Value::Object(val_obj));
             continue;
         }
+        // Optional upper-bound Item Level cap (`type.ilvl_max`) used by Craft Profit probes so
+        // leveling gear (e.g. iLv 15–29) never compares against iLv 82 endgame crafts.
+        if spec.id == "type.ilvl_max" {
+            if let Some(max_v) = spec.min_value {
+                let adj = max_v.round().max(1.0) as i64;
+                let entry = type_f
+                    .entry("ilvl".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("max".to_string(), json!(adj));
+                }
+            }
+            continue;
+        }
         // Official GGG `/api/trade2/data/filters` places `ilvl` inside `type_filters.filters.ilvl`
         // (support both canonical `"type.ilvl"` and legacy `"misc.ilvl"`).
         if spec.id == "type.ilvl" || spec.id == "misc.ilvl" {
-            let mut val_obj = Map::new();
             if let Some(min_v) = spec.min_value {
                 let adj = (min_v * relax_mult).floor().max(1.0) as i64;
-                val_obj.insert("min".to_string(), json!(adj));
+                let entry = type_f
+                    .entry("ilvl".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("min".to_string(), json!(adj));
+                }
             }
-            type_f.insert("ilvl".to_string(), Value::Object(val_obj));
             continue;
         }
         if let Some(type_key) = spec.id.strip_prefix("type.") {
@@ -2942,6 +2971,13 @@ pub fn build_trade_query(
             continue;
         }
         if let Some(misc_key) = spec.id.strip_prefix("misc.") {
+            if misc_key == "fractured_item" {
+                misc_f.insert(
+                    "fractured_item".to_string(),
+                    json!({ "option": "true" }),
+                );
+                continue;
+            }
             let mut val_obj = Map::new();
             if let Some(min_v) = spec.min_value {
                 let adj = (min_v * relax_mult).floor().max(1.0) as i64;
@@ -2951,7 +2987,7 @@ pub fn build_trade_query(
             continue;
         }
 
-        let mut stat_val = Map::with_capacity(1);
+        let mut stat_val = Map::with_capacity(2);
         if let Some(min_v) = spec.min_value {
             let adj = if relax_step == 1 {
                 if contains_ascii_ci(&spec.label, "level of all") {
@@ -2965,6 +3001,9 @@ pub fn build_trade_query(
                 min_v
             };
             stat_val.insert("min".to_string(), json!(adj));
+        }
+        if let Some(&max_v) = stat_max_caps.get(&spec.id) {
+            stat_val.insert("max".to_string(), json!(max_v));
         }
 
         let mut entry_map = Map::with_capacity(2);
@@ -3486,11 +3525,14 @@ impl TradeRateLimiter {
                     } else {
                         let safe_limit = max_hits.saturating_sub(2).max(1);
                         if cur_hits >= safe_limit {
-                            // Clamp computed cooldown wait duration at 3600s without colliding window keys
+                            // Proactive non-429 pacing when near a bucket ceiling (no server
+                            // penalty yet): keep short/60s windows strictly respected while
+                            // capping long multi-minute windows (e.g. 1200s) so a 200 OK never
+                            // self-locks the overlay for 10+ minutes.
                             let cool = if cur_hits >= max_hits {
-                                period_secs.clamp(2, 3600)
+                                period_secs.clamp(2, 60)
                             } else {
-                                (period_secs / 2).clamp(2, 3600)
+                                (period_secs / 2).clamp(2, 45)
                             };
                             max_cooldown = max_cooldown.max(Duration::from_secs(cool));
                         }
@@ -3527,8 +3569,26 @@ impl TradeRateLimiter {
                     // belonging to concurrent in-flight requests.
                     let min_floor = target_hits.saturating_add(st.in_flight).min(hit_cap);
                     if target_hits > win.hits.len() {
-                        for _ in 0..(target_hits - win.hits.len()) {
-                            win.hits.push_back(now);
+                        let missing = target_hits - win.hits.len();
+                        if period_secs >= 120 && missing > 1 {
+                            // Spread unknown external hits smoothly across the past half-window
+                            // so long multi-minute windows decay gradually instead of freezing
+                            // at `period_secs` all at once.
+                            let span_ms = (period_secs.saturating_mul(500)).max(1);
+                            for idx_m in 0..missing {
+                                let back_ms = span_ms
+                                    .saturating_mul((missing - idx_m) as u64)
+                                    / (missing as u64 + 1);
+                                let ts = now
+                                    .checked_sub(Duration::from_millis(back_ms))
+                                    .unwrap_or(now);
+                                win.hits.push_back(ts);
+                            }
+                            win.hits.make_contiguous().sort();
+                        } else {
+                            for _ in 0..missing {
+                                win.hits.push_back(now);
+                            }
                         }
                     } else if min_floor < win.hits.len() {
                         let recent_guard = Duration::from_secs(2);

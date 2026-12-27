@@ -1135,7 +1135,21 @@ main() {
     ok "Verified prebuilt binary & matching assets (${tag})."
   elif [[ "$SKIP_BUILD" -eq 0 ]]; then
     info "Building release binary (cargo build --release)..."
-    (cd "$SCRIPT_DIR" && cargo build --release)
+    local fast_rustflags="${RUSTFLAGS:-}"
+    if [[ "$fast_rustflags" != *"-fuse-ld="* ]] && command -v cc >/dev/null 2>&1; then
+      local _ld
+      for _ld in mold lld; do
+        if cc -fuse-ld="$_ld" -Wl,--version >/dev/null 2>&1; then
+          fast_rustflags="${fast_rustflags:+$fast_rustflags }-C link-arg=-fuse-ld=$_ld"
+          break
+        fi
+      done
+    fi
+    if [[ -n "$fast_rustflags" ]]; then
+      (cd "$SCRIPT_DIR" && RUSTFLAGS="$fast_rustflags" cargo build --release)
+    else
+      (cd "$SCRIPT_DIR" && cargo build --release)
+    fi
     ok "Release build succeeded."
   else
     info "Skipping cargo build (--skip-build)."

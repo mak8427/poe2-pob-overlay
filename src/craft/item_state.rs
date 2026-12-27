@@ -139,6 +139,9 @@ pub struct CraftItemState {
     pub mirrored: bool,
     pub sanctified: bool,
     pub runeforged: bool,
+    /// True when the item dropped with PoE 2's `"Exceptional "` prefix (over-cap quality or extra socket).
+    #[serde(default)]
+    pub is_exceptional: bool,
     pub is_advanced_copy: bool,
     pub implicit_lines: Vec<String>,
     pub enchant_lines: Vec<String>,
@@ -189,6 +192,7 @@ impl CraftItemState {
         let mut corrupted = false;
         let mut mirrored = false;
         let mut sanctified = false;
+        let mut is_exceptional = false;
         let mut implicit_lines: Vec<String> = Vec::new();
         let mut enchant_lines: Vec<String> = Vec::new();
 
@@ -230,6 +234,7 @@ impl CraftItemState {
                 1 => {
                     let (clean, dt) = strip_drop_tier_suffix(title_lines[0]);
                     drop_tier = dt;
+                    is_exceptional = starts_with_ascii_ci(&clean, "Exceptional ");
                     item_name = clean.clone();
                     if rarity == ItemRarity::Magic {
                         if let Some(p) = pool {
@@ -250,6 +255,8 @@ impl CraftItemState {
                     let (clean_first, dt1) = strip_drop_tier_suffix(title_lines[0]);
                     let (clean_second, dt2) = strip_drop_tier_suffix(title_lines[1]);
                     drop_tier = dt1.or(dt2);
+                    is_exceptional = starts_with_ascii_ci(&clean_second, "Exceptional ")
+                        || starts_with_ascii_ci(&clean_first, "Exceptional ");
                     item_name = clean_first;
                     let (stripped, _) = CraftPool::strip_leading_qualifiers(&clean_second);
                     base_name = stripped.to_string();
@@ -732,6 +739,7 @@ impl CraftItemState {
             mirrored,
             sanctified,
             runeforged,
+            is_exceptional,
             is_advanced_copy,
             implicit_lines,
             enchant_lines,

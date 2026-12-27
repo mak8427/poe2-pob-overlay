@@ -125,6 +125,12 @@ pub enum UiAction {
         profit_report: Box<crate::craft::ProfitCraftReport>,
         max_probes: usize,
     },
+    ScreenCraftProfit {
+        candidate_raw: String,
+        live_price: Option<(f64, f64, f64)>,
+        sell_threshold_ex: f64,
+        generation: u64,
+    },
     SolveCraftPlan {
         candidate_raw: String,
         slot: String,
@@ -301,6 +307,10 @@ struct UiState {
     pending_wallet_ops: Cell<usize>,
     last_divine_ex_rate: f64,
     price_generations: HashMap<String, u64>,
+    summary_profit_screen: Option<(String, Option<crate::types::SummaryProfitSignal>)>,
+    summary_profit_screened_key: Option<(String, u64)>,
+    summary_profit_gen: u64,
+    summary_profit_timer: Option<glib::SourceId>,
     action_tx: mpsc::Sender<UiAction>,
 }
 
@@ -454,21 +464,19 @@ impl OverlayUi {
         drag_grip.set_valign(Align::Center);
         drag_grip.set_cursor_from_name(Some("grab"));
         let drag_grip_icon = icon_widget(ICON_DRAG_GRIP, scale_px(13, eff_scale, 10));
-        drag_grip.set_hexpand(true);
-        drag_grip_icon.set_hexpand(true);
         drag_grip_icon.set_halign(Align::Center);
         drag_grip.append(&drag_grip_icon);
         tips.attach(&drag_grip, explain_control("drag", None));
 
         let badge_lbl = Label::new(Some("PoB 2"));
         badge_lbl.add_css_class("verdict");
-        badge_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        badge_lbl.set_max_width_chars(18);
+        badge_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::None);
         let hint_lbl = Label::new(Some(""));
         hint_lbl.add_css_class("verdict-hint");
         hint_lbl.set_valign(Align::Baseline);
         hint_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        hint_lbl.set_max_width_chars(16);
+        hint_lbl.set_max_width_chars(14);
+        hint_lbl.set_visible(false);
         badge_lbl.set_valign(Align::Baseline);
 
         let hist_box = GtkBox::new(Orientation::Horizontal, 1);
@@ -557,9 +565,13 @@ impl OverlayUi {
         ctrl_box.append(&compact_btn);
         ctrl_box.append(&close_btn);
 
+        let band_spacer = GtkBox::new(Orientation::Horizontal, 0);
+        band_spacer.set_hexpand(true);
+
+        band.append(&drag_grip);
         band.append(&badge_lbl);
         band.append(&hint_lbl);
-        band.append(&drag_grip);
+        band.append(&band_spacer);
         band.append(&hist_box);
         band.append(&slot_lbl);
         band.append(&ctrl_box);
@@ -925,6 +937,10 @@ impl OverlayUi {
                 pending_wallet_ops: Cell::new(0),
                 last_divine_ex_rate: 100.0,
                 price_generations: HashMap::new(),
+                summary_profit_screen: None,
+                summary_profit_screened_key: None,
+                summary_profit_gen: 0,
+                summary_profit_timer: None,
                 action_tx,
             })),
         };

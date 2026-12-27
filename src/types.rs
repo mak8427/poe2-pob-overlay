@@ -644,6 +644,30 @@ pub struct BaseCraftHint {
     pub missed_breakpoints: Vec<String>,
     #[serde(default)]
     pub drop_tier_note: Option<String>,
+    /// Open prefix slots parsed from the item (0 for Normal/unidentified/full).
+    #[serde(default)]
+    pub open_prefixes: u8,
+    /// Open suffix slots parsed from the item (0 for Normal/unidentified/full).
+    #[serde(default)]
+    pub open_suffixes: u8,
+    /// True when the item is modifiable (Normal/Magic/Rare and not Corrupted/Mirrored/Sanctified).
+    #[serde(default)]
+    pub is_craftable: bool,
+    /// Parsed rarity name (`"Normal"`, `"Magic"`, `"Rare"`, `"Unique"`, etc.).
+    #[serde(default)]
+    pub rarity: String,
+}
+
+/// Verified / high-confidence market-profit craft signal surfaced on the Summary tab.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SummaryProfitSignal {
+    pub best_move_name: String,
+    pub net_profit_ex: f64,
+    pub profit_prob: f64,
+    pub verified: bool,
+    pub summary_line: String,
+    pub detail: String,
+    pub div_rate: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

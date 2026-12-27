@@ -69,6 +69,7 @@ pub(crate) static ACTIVE_SOCKET_CONNS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PRICE_GEN: AtomicU64 = AtomicU64::new(1);
 pub(crate) static CRAFT_REQ_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PROFIT_VERIFY_GEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUMMARY_PROFIT_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CRAFT_PLAN_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BENCH_POB_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DOCTOR_REQ_GEN: AtomicU64 = AtomicU64::new(0);
@@ -163,6 +164,10 @@ pub(crate) fn next_profit_verify_generation() -> u64 {
     PROFIT_VERIFY_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
+pub(crate) fn next_summary_profit_generation() -> u64 {
+    SUMMARY_PROFIT_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
 pub(crate) fn next_craft_plan_generation() -> u64 {
     CRAFT_PLAN_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
@@ -248,6 +253,11 @@ pub(crate) enum UiEvent {
         slot: String,
         generation: u64,
         profit_report: Box<crate::craft::ProfitCraftReport>,
+    },
+    SummaryProfitScreened {
+        candidate_raw: String,
+        generation: u64,
+        signal: Option<crate::types::SummaryProfitSignal>,
     },
     CraftPlanReady {
         candidate_raw: String,
@@ -426,6 +436,11 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                 generation,
                 profit_report,
             } => ui.show_profit_verification_update(candidate_raw, slot, generation, *profit_report),
+            UiEvent::SummaryProfitScreened {
+                candidate_raw,
+                generation,
+                signal,
+            } => ui.show_summary_profit_screened(candidate_raw, generation, signal),
             UiEvent::CraftPlanReady {
                 candidate_raw,
                 generation,
@@ -752,14 +767,15 @@ fn main() {
 
             let craft_svc = Arc::new(Mutex::new(crate::craft::CraftService::new()));
             let wallet = Arc::new(Mutex::new(DaemonWallet::default()));
+            let profit_verify_tx =
+                spawn_profit_verify_worker(engine.clone(), price_svc.clone());
             let craft_tx = spawn_craft_worker(
                 engine.clone(),
                 price_svc.clone(),
                 craft_svc.clone(),
                 wallet.clone(),
+                profit_verify_tx.clone(),
             );
-            let profit_verify_tx =
-                spawn_profit_verify_worker(engine.clone(), price_svc.clone());
             let doctor_tx =
                 spawn_doctor_worker(engine.clone(), price_svc.clone(), craft_svc.clone());
 

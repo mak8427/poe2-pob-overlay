@@ -1130,6 +1130,16 @@ Usage:\n  \
                 }
             }
         }
+        "validate-v4-parity" => {
+            let path_opt = args.get(2).map(Path::new);
+            match crate::price::model_v3::run_v4_parity_500_bench(path_opt) {
+                Ok(()) => Some(0),
+                Err(e) => {
+                    eprintln!("{e}");
+                    Some(1)
+                }
+            }
+        }
         other => {
             eprintln!("Unknown command '{other}'. Run `poe2-pob-overlay --help`.");
             Some(2)

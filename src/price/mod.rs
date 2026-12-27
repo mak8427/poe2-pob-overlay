@@ -711,11 +711,18 @@ impl PriceService {
 
     /// Returns true if the shared GGG Trade2 rate limiter has safe burst headroom for `needed`
     /// background profit-verification probes without starving the primary `Price` tab.
+    /// Reserves 2 extra search tokens and 2 extra fetch tokens so live Price checks stay snappy.
     pub fn has_profit_verify_headroom(&self, needed: usize) -> bool {
         let now = Instant::now();
         let mut lim = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
-        lim.has_burst_headroom_at("search", needed, now)
-            && lim.has_burst_headroom_at("fetch", needed, now)
+        lim.has_burst_headroom_at("search", needed.saturating_add(2), now)
+            && lim.has_burst_headroom_at("fetch", needed.saturating_mul(2).saturating_add(2), now)
+    }
+
+    pub(crate) fn remaining_search_cooldown_secs(&self) -> Option<u64> {
+        let now = Instant::now();
+        let lim = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        lim.remaining_cooldown_secs_at("search", now)
     }
 
     /// Runs a single rate-limit-safe live Trade2 verification probe for a synthesized post-craft
@@ -743,10 +750,17 @@ impl PriceService {
         }
 
         let stats_idx = self.ensure_trade_stats();
+        let is_fractured_probe = raw_text.contains("(fractured)")
+            || raw_text.contains("Fractured Item");
+        let is_high_craftable = probe.ilvl >= 75
+            || matches!(hdr.rarity.as_str(), "Magic" | "Normal")
+            || is_fractured_probe;
         let base_opts = PriceQueryOptions {
             same_base: false,
             instant_only: false,
-            match_corrupted: false,
+            // Prevent uncorrupted Magic / Normal / Fractured / iLv 75+ craftable probes from
+            // being anchored down against bricked Corrupted listings.
+            match_corrupted: !target_features.corrupted && is_high_craftable,
             min_roll_ratio: 0.80,
             custom_filters: None,
         };
@@ -771,7 +785,17 @@ impl PriceService {
             if forced_ids.iter().any(|id| id == &stat_id) {
                 continue;
             }
-            let rolled = crate::item_text::first_signed_num(&clean);
+            // Use range midpoint (`parse_range_avg`) for `Adds X to Y` lines instead of `X`.
+            let rolled = if clean.to_ascii_lowercase().contains(" to ") {
+                let avg = crate::item_text::parse_range_avg(&clean);
+                if avg > 0.0 {
+                    Some(avg)
+                } else {
+                    crate::item_text::first_signed_num(&clean)
+                }
+            } else {
+                crate::item_text::first_signed_num(&clean)
+            };
             let min_val = rolled.and_then(|v| {
                 if v > 0.0 {
                     let scaled = (v * 0.80).floor();
@@ -802,30 +826,104 @@ impl PriceService {
             }
         }
 
+        // Preserve fractured_item status when probing a Fractured base/outcome!
+        if is_fractured_probe && !filters.iter().any(|f| f.id == "misc.fractured_item") {
+            filters.push(PriceFilterSpec {
+                id: "misc.fractured_item".to_string(),
+                label: "Fractured Item".to_string(),
+                item_value: 1.0,
+                min_value: Some(1.0),
+                enabled: true,
+                is_anchor: true,
+            });
+            forced_ids.push("misc.fractured_item".to_string());
+        }
+
+        // On high-iLv craftables (>= 75), ensure canonical `type.ilvl` min is present so endgame
+        // bases aren't priced against low-iLv drops; on leveling items (< 68), add an upper-bound
+        // `type.ilvl_max` cap so iLv 15–29 gear never pulls iLv 82 endgame listings as fake comps!
+        if probe.ilvl >= 75 && !filters.iter().any(|f| f.id == "type.ilvl" || f.id == "misc.ilvl")
+        {
+            let min_ilvl = probe.ilvl.saturating_sub(2) as f64;
+            filters.push(PriceFilterSpec {
+                id: "type.ilvl".to_string(),
+                label: "Item Level".to_string(),
+                item_value: probe.ilvl as f64,
+                min_value: Some(min_ilvl),
+                enabled: true,
+                is_anchor: false,
+            });
+        } else if probe.ilvl > 0 && probe.ilvl < 68 {
+            let max_ilvl = (probe.ilvl.saturating_add(22)).min(68) as f64;
+            filters.push(PriceFilterSpec {
+                id: "type.ilvl_max".to_string(),
+                label: "Max Item Level".to_string(),
+                item_value: probe.ilvl as f64,
+                min_value: Some(max_ilvl),
+                enabled: true,
+                is_anchor: true,
+            });
+            forced_ids.push("type.ilvl_max".to_string());
+        }
+
+        // Prevent `+1/+2 to Level of all ... Skills` probes from matching `+3/+4/+5` endgame items!
+        let skill_caps: Vec<PriceFilterSpec> = filters
+            .iter()
+            .filter(|f| {
+                f.enabled
+                    && f.item_value >= 1.0
+                    && f.item_value <= 4.0
+                    && f.label.to_ascii_lowercase().contains("level of all")
+                    && !f.id.ends_with("#max")
+            })
+            .map(|f| PriceFilterSpec {
+                id: format!("{}#max", f.id),
+                label: format!("{} (max)", f.label),
+                item_value: f.item_value,
+                min_value: Some(f.item_value),
+                enabled: true,
+                is_anchor: true,
+            })
+            .collect();
+        for cap in skill_caps {
+            forced_ids.push(cap.id.clone());
+            filters.push(cap);
+        }
+
+        let mut had_extra_filters = false;
         if !forced_ids.is_empty() {
-            // Keep all forced crafted mod filters + at most 2 highest-priority existing filters
-            // (max 3 total enabled filters) to prevent 0-match over-filtering.
-            let max_extra = 3usize.saturating_sub(forced_ids.len()).max(1);
+            // Keep all forced crafted mod filters + remaining budget up to 3 total stat filters
+            // (never forcing a 4th strict filter when forced_ids already has >= 3!).
+            let forced_stat_cnt = forced_ids
+                .iter()
+                .filter(|id| {
+                    !id.starts_with("misc.") && !id.starts_with("type.") && !id.ends_with("#max")
+                })
+                .count();
+            let max_extra = 3usize.saturating_sub(forced_stat_cnt);
             let mut extra_kept = 0usize;
             for f in &mut filters {
                 if forced_ids.iter().any(|id| id == &f.id) {
                     f.enabled = true;
                     f.is_anchor = true;
+                } else if f.id == "type.ilvl" || f.id == "misc.ilvl" {
+                    f.enabled = probe.ilvl >= 75;
+                    if f.enabled {
+                        f.min_value = Some(probe.ilvl.saturating_sub(2) as f64);
+                    }
                 } else if f.enabled {
-                    // Drop low-iLv / weak defense anchors when checking a crafted mod ceiling
-                    // so cheaper high-defense market substitutes are always visible!
-                    let is_low_ilvl_misc = f.id == "misc.ilvl" && probe.ilvl < 75;
-                    if is_low_ilvl_misc || extra_kept >= max_extra {
+                    if extra_kept >= max_extra {
                         f.enabled = false;
                     } else {
                         extra_kept += 1;
+                        had_extra_filters = true;
                     }
                 }
             }
         }
 
         let opts = PriceQueryOptions {
-            custom_filters: Some(filters),
+            custom_filters: Some(filters.clone()),
             ..base_opts
         };
 
@@ -848,7 +946,17 @@ impl PriceService {
         }
 
         if !self.has_profit_verify_headroom(1) {
-            return crate::craft::TradeProbeOutcome::RateLimited;
+            let wait_secs = self.remaining_search_cooldown_secs();
+            let note = if let Some(s) = wait_secs {
+                format!(
+                    "GGG Trade API is rate-limited — retry in {} (or use Open on Trade).",
+                    crate::craft::format_wait_short(s)
+                )
+            } else {
+                "Paused to save GGG Trade API headroom for the Price tab — click Verify in a moment."
+                    .to_string()
+            };
+            return crate::craft::TradeProbeOutcome::RateLimited { wait_secs, note };
         }
 
         let snap = self.ensure_economy_snapshot(&effective_league);
@@ -868,23 +976,59 @@ impl PriceService {
             limiter: &self.rate_limiter,
         };
 
-        match fetch_live_comps_with_prefilters(
+        let mut used_opts = opts;
+        let mut live_res = fetch_live_comps_with_prefilters(
             raw_text,
             &hdr,
             &target_features,
-            &opts,
+            &used_opts,
             &search_ctx,
             None,
-        ) {
+        );
+
+        // 1-step fallback when strict custom AND filters returned < 2 listings: drop optional
+        // extra filters and query only the forced crafted mod(s) (+ type.ilvl if >= 75) so
+        // endgame multi-mod probes don't falsely fail as TradeInconclusive!
+        if let Ok(ref live) = live_res
+            && live.listings.len() < 2
+            && had_extra_filters
+            && !forced_ids.is_empty()
+            && self.has_profit_verify_headroom(1)
+        {
+            let mut relaxed_filters = filters;
+            for f in &mut relaxed_filters {
+                let keep = forced_ids.iter().any(|id| id == &f.id)
+                    || ((f.id == "type.ilvl" || f.id == "misc.ilvl") && probe.ilvl >= 75);
+                f.enabled = keep;
+            }
+            let relaxed_opts = PriceQueryOptions {
+                custom_filters: Some(relaxed_filters),
+                ..base_opts
+            };
+            if let Ok(relaxed_live) = fetch_live_comps_with_prefilters(
+                raw_text,
+                &hdr,
+                &target_features,
+                &relaxed_opts,
+                &search_ctx,
+                None,
+            ) && relaxed_live.listings.len() > live.listings.len()
+            {
+                used_opts = relaxed_opts;
+                live_res = Ok(relaxed_live);
+            }
+        }
+
+        match live_res {
             Ok(live) => {
                 let est_params = EstimatorParams {
                     query_total: Some(live.total_matches),
                     ..EstimatorParams::default()
                 };
                 let est = estimate_market_price(&target_features, &live.listings, &rates, &est_params);
-                // Break circular OOD self-confirmation: when `estimator.rs` lowered `live_weight`
-                // because the offline ML prior was far higher than the real surviving Trade2 comps,
-                // use the pure anti-fixer inlier quantiles directly as the competitive ceiling!
+                // Break circular OOD self-confirmation: whenever `estimator.rs` retains significant
+                // offline ML prior (`live_weight < 0.65`) because ML was far higher than the real
+                // surviving Trade2 inliers, cap `eff_fair` by the pure empirical inlier ceiling!
                 let mut inlier_prices: Vec<f64> = est
                     .comps
                     .iter()
@@ -903,22 +1047,27 @@ impl PriceService {
                     let idx = ((inlier_prices.len() - 1) as f64 * p).round() as usize;
                     inlier_prices[idx.min(inlier_prices.len() - 1)]
                 };
+                let emp_med = emp_q(0.50);
+                // Layer-3 Ground-Truth Invariant: NEVER allow `estimator.rs`'s `POE2M4` hedonic
+                // adjustment (`x.ln_price + beta * (h_target - x.h_score)`) to inflate a Craft
+                // Profit verification probe above the raw anti-fixer Trade2 listing median!
+                // When 3+ verified non-fixer listings match the forced crafted mod(s), their raw
+                // listing median IS the true competitive substitution ceiling (zero ML circularity).
                 let use_empirical_ceiling = est.ok
-                    && est.live_weight < 0.15
                     && inlier_prices.len() >= 3
-                    && live.total_matches >= 10
-                    && emp_q(0.50) > 0.0
-                    && emp_q(0.50) < probe.ml_probe_price_ex * 0.75;
+                    && emp_med > 0.0
+                    && ((est.live_weight < 0.15 && live.total_matches >= 10)
+                        || est.fair_ex > emp_med * 1.15);
 
                 if est.ok && ((est.live_weight >= 0.15 && est.comp_count >= 2) || use_empirical_ceiling)
                 {
                     let (eff_fair, eff_q25, eff_q75, eff_w, eff_comps) = if use_empirical_ceiling {
                         (
-                            emp_q(0.50),
-                            emp_q(0.25),
-                            emp_q(0.75),
-                            0.75,
-                            inlier_prices.len(),
+                            est.fair_ex.min(emp_med),
+                            est.quick_sell_ex.min(emp_q(0.25).max(0.05)),
+                            est.patient_ex.min(emp_q(0.75).max(emp_med)),
+                            est.live_weight.max(0.75),
+                            inlier_prices.len().max(est.comp_count),
                         )
                     } else {
                         (
@@ -929,6 +1078,74 @@ impl PriceService {
                             est.comp_count,
                         )
                     };
+
+                    // Post-Query Selection-Bias Guard: reject false Trade2 verification when
+                    // the returned listings are far stronger endgame items (higher iLv, DPS,
+                    // +Skills, or Defence) than our probed craft (survivorship bias from people
+                    // only putting Perfect Essences on endgame bases!).
+                    if eff_fair > 2.5 && !live.listings.is_empty() {
+                        let median_f64 = |mut v: Vec<f64>| -> f64 {
+                            if v.is_empty() {
+                                return 0.0;
+                            }
+                            v.sort_by(|a, b| a.total_cmp(b));
+                            v[v.len() / 2]
+                        };
+                        let med_ilvl = median_f64(
+                            live.listings
+                                .iter()
+                                .filter(|l| l.features.ilvl > 0)
+                                .map(|l| l.features.ilvl as f64)
+                                .collect(),
+                        );
+                        let med_dps = median_f64(
+                            live.listings
+                                .iter()
+                                .map(|l| l.features.pdps + l.features.edps)
+                                .collect(),
+                        );
+                        let med_skills = median_f64(
+                            live.listings
+                                .iter()
+                                .map(|l| l.features.plus_skills)
+                                .collect(),
+                        );
+                        let med_def = median_f64(
+                            live.listings
+                                .iter()
+                                .map(|l| {
+                                    l.features.armour
+                                        + l.features.evasion
+                                        + 2.5 * l.features.es
+                                })
+                                .collect(),
+                        );
+                        let target_dps = target_features.pdps + target_features.edps;
+                        let target_def = target_features.armour
+                            + target_features.evasion
+                            + 2.5 * target_features.es;
+
+                        let ilvl_bias = target_features.ilvl > 0
+                            && target_features.ilvl < 65
+                            && med_ilvl >= (target_features.ilvl as f64) + 25.0;
+                        let dps_bias = target_features.category.starts_with("weapon.")
+                            && target_dps > 0.0
+                            && med_dps >= target_dps * 2.5 + 80.0;
+                        let skill_bias = target_features.plus_skills >= 1.0
+                            && med_skills >= target_features.plus_skills + 1.5;
+                        let def_bias = target_features.category.starts_with("armour.")
+                            && target_def > 0.0
+                            && med_def >= target_def * 3.0 + 150.0;
+
+                        if ilvl_bias || dps_bias || skill_bias || def_bias {
+                            return crate::craft::TradeProbeOutcome::Inconclusive {
+                                note: format!(
+                                    "Trade2 selection bias: matched listings are much stronger items (med iLv {:.0}, DPS {:.0}, +Skills {:.0}) than this iLv {} base — will not sell for endgame prices.",
+                                    med_ilvl, med_dps, med_skills, probe.ilvl
+                                ),
+                            };
+                        }
+                    }
                     let cached_est = PriceEstimate {
                         ok: true,
                         loading: false,
@@ -953,7 +1170,7 @@ impl PriceService {
                         trade_url: Some(live.trade_url.clone()),
                         relaxation_note: live.relaxation_note,
                         active_filters: live.active_filters,
-                        options: opts,
+                        options: used_opts,
                         ..Default::default()
                     };
                     if snap.currency_rates_live {
@@ -978,14 +1195,25 @@ impl PriceService {
                 }
             }
             Err(err) => {
-                if err.to_ascii_lowercase().contains("rate limit")
+                let err_l = err.to_ascii_lowercase();
+                if err_l.contains("rate-limit")
+                    || err_l.contains("rate limit")
                     || err.contains("429")
-                    || err.to_ascii_lowercase().contains("cooldown")
+                    || err_l.contains("cooldown")
                 {
-                    crate::craft::TradeProbeOutcome::RateLimited
+                    let wait_secs = self.remaining_search_cooldown_secs();
+                    let note = if let Some(s) = wait_secs {
+                        format!(
+                            "GGG Trade API is rate-limited — retry in {} (or use Open on Trade).",
+                            crate::craft::format_wait_short(s)
+                        )
+                    } else {
+                        err
+                    };
+                    crate::craft::TradeProbeOutcome::RateLimited { wait_secs, note }
                 } else {
                     crate::craft::TradeProbeOutcome::Inconclusive {
-                        note: format!("Trade2 check skipped: {err}"),
+                        note: format!("Live Trade check skipped: {err}"),
                     }
                 }
             }
@@ -1012,9 +1240,22 @@ impl PriceService {
         report.verification_in_progress = true;
         let effective_league = self.effective_league(league);
 
-        for _ in 0..max_probes {
+        for probe_idx in 0..max_probes {
             if should_cancel() {
                 break;
+            }
+            // Pace consecutive background probes (~2s apart, cancellable every 100ms) so we
+            // never burst GGG's short 5-per-10s search window!
+            if probe_idx > 0 {
+                for _ in 0..20 {
+                    if should_cancel() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if should_cancel() {
+                    break;
+                }
             }
             let Some(idx) = crate::craft::select_next_verify_probe_index(report) else {
                 break;
@@ -1040,7 +1281,8 @@ impl PriceService {
             if should_cancel() {
                 break;
             }
-            let is_rate_limited = matches!(outcome, crate::craft::TradeProbeOutcome::RateLimited);
+            let is_rate_limited =
+                matches!(outcome, crate::craft::TradeProbeOutcome::RateLimited { .. });
             let outcome_meta = match &outcome {
                 crate::craft::TradeProbeOutcome::Verified {
                     q25_ex,
@@ -1078,6 +1320,16 @@ impl PriceService {
         }
 
         report.verification_in_progress = false;
+        // Restore any move left in `Verifying` state if cancelled mid-probe.
+        for mv in &mut report.moves {
+            if mv.verification == crate::craft::ProfitVerificationState::Verifying {
+                mv.verification = if mv.ood_reason.is_some() {
+                    crate::craft::ProfitVerificationState::SuspiciousOod
+                } else {
+                    crate::craft::ProfitVerificationState::MlEstimate
+                };
+            }
+        }
         crate::craft::sort_and_summarize_profit_report(report, false);
         on_progress(report);
     }

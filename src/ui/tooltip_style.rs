@@ -248,9 +248,8 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
     min-width: 14px;
     min-height: 18px;
     padding: 0 2px;
-    margin: 0 4px;
-    opacity: 0.62;
-    transition: opacity 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out;
+    margin: 0 2px 0 0;
+    opacity: 0.68;
 }}
 .drag-grip:hover {{
     opacity: 1.0;
@@ -290,7 +289,6 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
     padding: 0;
     margin: 0 -6px -3px 0;
     opacity: 0.50;
-    transition: opacity 120ms ease-out, background-color 120ms ease-out;
 }}
 .resize-grip:hover {{
     opacity: 1.0;
@@ -307,7 +305,6 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
     padding: 0 1px;
     border-bottom: 1px dotted rgba({rim_rgb}, 0.28);
     border-radius: 0;
-    transition: color 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out;
 }}
 .prop-chip:hover {{
     color: {text};
@@ -320,15 +317,14 @@ fn write_chrome_css(css: &mut String, pal: &Palette, t: &Tokens, software_cairo:
 }}
 
 /* ── Gentle affordance for inspectable rows / KPIs (controls excluded in tooltip.rs) ── */
+/* Zero CSS transitions and zero hover box-shadow so fast pointer sweeps stay 165 FPS crisp. */
 .eu5-hoverable {{
-    transition: background-color 140ms ease-out, box-shadow 140ms ease-out;
 }}
 .eu5-hoverable:hover {{
-    background-color: rgba({lock_rgb}, 0.05);
-    box-shadow: inset 0 0 0 1px rgba({rim_rgb}, 0.30);
+    background-color: rgba({lock_rgb}, 0.08);
 }}
 .eu5-hoverable.eu5-kw-active {{
-    background-color: rgba({lock_rgb}, 0.09);
+    background-color: rgba({lock_rgb}, 0.12);
     box-shadow: inset 0 0 0 1px rgba({lock_rgb}, 0.45);
 }}
 .drag-grip:active, .resize-grip:active {{
@@ -541,20 +537,10 @@ fn write_content_css(
     } else {
         format!("0 0 4px rgba({lock_rgb}, 0.40)")
     };
-    let kw_hover_shadow = if software_cairo {
-        "none".to_string()
-    } else {
-        format!("0 0 5px rgba({lock_rgb}, 0.38)")
-    };
     let kw_active_shadow = if software_cairo {
         format!("inset 0 0 0 1px rgba({lock_rgb}, 0.45)")
     } else {
         format!("inset 0 0 0 1px rgba({lock_rgb}, 0.30), 0 0 6px rgba({lock_rgb}, 0.50)")
-    };
-    let wiki_hover_shadow = if software_cairo {
-        "none".to_string()
-    } else {
-        format!("0 0 5px rgba({lock_rgb}, 0.40)")
     };
     let _ = write!(
         css,
@@ -703,13 +689,11 @@ fn write_content_css(
     min-width: 0;
     padding: 0 6px;
     margin: 2px 4px 2px 0;
-    transition: color 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out, box-shadow 120ms ease-out;
 }}
 .eu5-kw-chip:hover {{
     color: {active_fg};
     background-color: rgba({lock_rgb}, 0.14);
     border-color: {accent};
-    box-shadow: {kw_hover_shadow};
 }}
 .eu5-kw-chip.eu5-kw-active {{
     color: {active_fg};
@@ -747,13 +731,11 @@ fn write_content_css(
     min-width: 0;
     padding: 0 6px;
     margin-left: 6px;
-    transition: color 120ms ease-out, border-color 120ms ease-out, background-color 120ms ease-out, box-shadow 120ms ease-out;
 }}
 .eu5-wiki-btn:hover {{
     color: {active_fg};
     background-color: rgba({lock_rgb}, 0.18);
     border-color: {lock};
-    box-shadow: {wiki_hover_shadow};
 }}
 .eu5-wiki-btn:active {{
     background-color: {active_bg};

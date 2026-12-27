@@ -24,16 +24,21 @@
 //!   model-noise fluctuations are honestly labeled `Marginal` rather than fake profit, and keeps
 //!   negative-EV moves visible so the player sees *why* crafting a low-iLv base loses Exalts.
 
-use crate::craft::advisor::{format_cost_label, price_canon_material_ex, universal_mod_score};
+use crate::craft::advisor::{
+    catalyst_matching_tags, format_cost_label, price_canon_material_ex, universal_mod_score,
+};
 use crate::craft::data::{
     AffixSlot, CraftMod, CraftPool, EligibleMod, EssenceResolver, EssenceTier, ModPoolKind,
     ResolvedEssenceOutcome,
 };
 use crate::craft::item_state::{CraftItemState, ItemRarity, ResolvedCraftMod};
 use crate::craft::rules::{
-    AbyssalBoneTier, ChaosOmens, CraftAction, CurrencyOrb, DesecrateApplyOmens, EssenceOmens,
-    ExaltOmens, RegalOmens, RulesConfig, SideOmen, alchemy_affix_splits, chaos_add_possible_slots,
-    orb_level_floor, validate_action,
+    AbyssalBoneTier, AbyssalLordOmen, AnnulOmen, ChaosOmens, CraftAction, CurrencyOrb,
+    DesecrateApplyOmens, DesecrateUnveilOmens, EssenceOmens, ExaltOmens, RegalOmens, RulesConfig,
+    SideOmen, abyssal_echoes_optimal_stopping, alchemy_affix_splits, annul_removal_distribution,
+    chaos_add_possible_slots, chaos_removal_distribution, collect_item_homogenising_tags,
+    evaluate_fracturing_orb, filter_homogenising_pool_with_pool,
+    mod_matches_abyssal_lord_with_pool, orb_level_floor, validate_action,
 };
 use crate::craft::sim::interpolate_stat_line;
 use crate::craft::wallet::{WalletState, WalletValuationMode, canonicalize_currency_name};
@@ -79,8 +84,21 @@ pub enum ProfitVerificationState {
     TradeVerified,
     /// Live Trade2 listings disproved the offline ML profit estimate.
     TradeDisproved,
-    /// Live Trade2 returned too few comps or was skipped to preserve rate-limit headroom.
+    /// Live Trade2 returned too few comparable listings to confirm or disprove the estimate.
     TradeInconclusive,
+    /// Live Trade2 check was paused or blocked by GGG Trade API rate-limiting.
+    RateLimited,
+}
+
+/// Human-friendly short countdown formatter (`45s`, `1m 30s`, `10m`).
+pub(crate) fn format_wait_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
 }
 
 /// Concrete synthesized post-craft probe sent to Trade2 to ground-truth an offline ML profit move.
@@ -289,7 +307,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
         return ProfitCraftReport {
             verdict: ProfitCraftVerdict::Unavailable,
             verdict_summary:
-                "Offline v3 market pricing is not available for this item class.".to_string(),
+                "Offline market pricing is not available for this item class.".to_string(),
             ..Default::default()
         };
     }
@@ -304,7 +322,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
         return ProfitCraftReport {
             verdict: ProfitCraftVerdict::Unavailable,
             verdict_summary:
-                "Offline v3 market pricing is only available for non-Unique equipment & jewels."
+                "Offline market pricing is only available for non-Unique equipment & jewels."
                     .to_string(),
             ..Default::default()
         };
@@ -322,7 +340,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
     let Some(base_pred) = evaluate_v3_raw(&base_ext) else {
         return ProfitCraftReport {
             verdict: ProfitCraftVerdict::Unavailable,
-            verdict_summary: "Offline v4 pricing model could not price this base.".to_string(),
+            verdict_summary: "Offline market pricing could not price this base.".to_string(),
             ..Default::default()
         };
     };
@@ -357,7 +375,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
         };
     let item_ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
 
-    let price_cap = (current_price_ex * 25.0 + 500.0).min(25_000.0);
+    let price_cap = (live_div * 1500.0).max(current_price_ex * 25.0 + 500.0);
     let base_bucket = normalize_base_bucket(&item.item_type);
     let existing_groups: HashSet<&str> = item
         .explicit_mods
@@ -601,46 +619,183 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                         }
                     }
 
-                    // Exalt + Omen of Greater Exaltation (adds 2 mods when >=2 open slots)
-                    if item.open_prefixes + item.open_suffixes >= 2 {
+                    // Exalt + Omen of Greater Exaltation (plain + Sinistral/Dextral when >=2 open slots on side!)
+                    for ge_side in [None, Some(SideOmen::Sinistral), Some(SideOmen::Dextral)] {
+                        let (ge_p, ge_s) = match ge_side {
+                            None => (item.open_prefixes, item.open_suffixes),
+                            Some(SideOmen::Sinistral) => {
+                                if open_rare.len() < 2 {
+                                    continue;
+                                }
+                                (item.open_prefixes, 0)
+                            }
+                            Some(SideOmen::Dextral) => {
+                                if open_rare.len() < 2 {
+                                    continue;
+                                }
+                                (0, item.open_suffixes)
+                            }
+                        };
+                        if ge_p.saturating_add(ge_s) < 2 {
+                            continue;
+                        }
                         let action = CraftAction::Exalt {
                             orb,
                             omens: ExaltOmens {
-                                side: None,
+                                side: ge_side,
                                 greater_exaltation: true,
                                 catalysing: false,
                                 legacy_homogenising: false,
                             },
                         };
-                        if validate_action(item, &action, *rules_cfg).legal
-                            && let Some(rec) = evaluate_stratified_double_roll(
-                                &format!("{base_lbl} + Greater Exaltation"),
-                                &[(orb_name, 1), ("Omen of Greater Exaltation", 1)],
-                                &item_pool_mods,
-                                &group_max_lvl,
-                                st,
-                                item.open_prefixes,
-                                item.open_suffixes,
-                                floor,
-                                current_price_ex,
-                                price_cap,
-                                wallet,
-                                economy,
-                                live_div,
-                            )
-                        {
+                        if !validate_action(item, &action, *rules_cfg).legal {
+                            continue;
+                        }
+                        let (lbl, mats): (String, Vec<(&str, u32)>) = match ge_side {
+                            None => (
+                                format!("{base_lbl} + Greater Exaltation"),
+                                vec![(orb_name, 1), ("Omen of Greater Exaltation", 1)],
+                            ),
+                            Some(SideOmen::Sinistral) => (
+                                format!("{base_lbl} + Sinistral + Greater Exaltation"),
+                                vec![
+                                    (orb_name, 1),
+                                    ("Omen of Sinistral Exaltation", 1),
+                                    ("Omen of Greater Exaltation", 1),
+                                ],
+                            ),
+                            Some(SideOmen::Dextral) => (
+                                format!("{base_lbl} + Dextral + Greater Exaltation"),
+                                vec![
+                                    (orb_name, 1),
+                                    ("Omen of Dextral Exaltation", 1),
+                                    ("Omen of Greater Exaltation", 1),
+                                ],
+                            ),
+                        };
+                        if let Some(rec) = evaluate_stratified_double_roll(
+                            &lbl,
+                            &mats,
+                            &item_pool_mods,
+                            &group_max_lvl,
+                            st,
+                            ge_p,
+                            ge_s,
+                            floor,
+                            current_price_ex,
+                            price_cap,
+                            wallet,
+                            economy,
+                            live_div,
+                        ) {
                             moves.push(rec);
+                        }
+                    }
+
+                    // Exalt + Omen of Catalysing Exaltation (when Catalysts are applied)
+                    if item.quality > 0
+                        && let Some(cat_kind) = item.catalyst_kind.as_deref()
+                    {
+                        let cat_action = CraftAction::Exalt {
+                            orb,
+                            omens: ExaltOmens {
+                                side: None,
+                                greater_exaltation: false,
+                                catalysing: true,
+                                legacy_homogenising: false,
+                            },
+                        };
+                        let want_tags = catalyst_matching_tags(cat_kind);
+                        if !want_tags.is_empty()
+                            && validate_action(item, &cat_action, *rules_cfg).legal
+                        {
+                            let cat_mods: Vec<MarketMod<'_>> = item_pool_mods
+                                .iter()
+                                .filter(|mm| {
+                                    pool.mod_tags_iter(mm.em.mod_entry).any(|mt| {
+                                        want_tags.iter().any(|w| mt.eq_ignore_ascii_case(w))
+                                    })
+                                })
+                                .cloned()
+                                .collect();
+                            if !cat_mods.is_empty() && cat_mods.len() < item_pool_mods.len() {
+                                let cat_max_lvl = compute_group_max_levels(&cat_mods);
+                                if let Some(rec) = evaluate_stratified_single_roll(
+                                    &format!("{base_lbl} + Catalysing Exaltation"),
+                                    &[(orb_name, 1), ("Omen of Catalysing Exaltation", 1)],
+                                    &cat_mods,
+                                    &cat_max_lvl,
+                                    st,
+                                    &open_rare,
+                                    floor,
+                                    current_price_ex,
+                                    wallet,
+                                    economy,
+                                    live_div,
+                                    &format!("Consumes {}% {cat_kind} Catalyst quality to target matching mods", item.quality),
+                                ) {
+                                    moves.push(rec);
+                                }
+                            }
+                        }
+                    }
+
+                    // Legacy Standard Homogenising Exaltation (when explicitly enabled in RulesConfig)
+                    if rules_cfg.allow_legacy_standard_omens {
+                        let homog_tags = collect_item_homogenising_tags(item);
+                        let homog_action = CraftAction::Exalt {
+                            orb,
+                            omens: ExaltOmens {
+                                side: None,
+                                greater_exaltation: false,
+                                catalysing: false,
+                                legacy_homogenising: true,
+                            },
+                        };
+                        if !homog_tags.is_empty()
+                            && validate_action(item, &homog_action, *rules_cfg).legal
+                        {
+                            let raw_cands: Vec<&CraftMod> =
+                                item_pool_mods.iter().map(|m| m.em.mod_entry).collect();
+                            let kept = filter_homogenising_pool_with_pool(
+                                &raw_cands,
+                                &homog_tags,
+                                Some(pool),
+                            );
+                            if !kept.is_empty() && kept.len() < raw_cands.len() {
+                                let kept_ids: HashSet<&str> =
+                                    kept.into_iter().map(|m| m.id.as_str()).collect();
+                                let homog_mods: Vec<MarketMod<'_>> = item_pool_mods
+                                    .iter()
+                                    .filter(|m| kept_ids.contains(m.em.mod_entry.id.as_str()))
+                                    .cloned()
+                                    .collect();
+                                let homog_max = compute_group_max_levels(&homog_mods);
+                                if let Some(rec) = evaluate_stratified_single_roll(
+                                    &format!("{base_lbl} + Homogenising Exaltation"),
+                                    &[(orb_name, 1), ("Omen of Homogenising Exaltation", 1)],
+                                    &homog_mods,
+                                    &homog_max,
+                                    st,
+                                    &open_rare,
+                                    floor,
+                                    current_price_ex,
+                                    wallet,
+                                    economy,
+                                    live_div,
+                                    "Legacy Standard — restricts Exalt to matching mod tags",
+                                ) {
+                                    moves.push(rec);
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Abyssal Bone (Preserved / Ancient) when item has an open slot and no Desecrated mod yet
-            if !open_rare.is_empty()
-                && !item.has_desecrated()
-                && !item.item_type.eq_ignore_ascii_case("Jewel")
-            {
-                // Reuse already-built `item_pool_mods` and only score `ModPoolKind::Veiled` mods!
+            // 2. Abyssal Bones (Preserved / Ancient × Necromancy × Abyssal Lord Omens on open OR full 6-mod Rares)
+            //    OR Well of Souls Unveil (+ Omen of Abyssal Echoes optimal stopping!) when unrevealed Desecrated exists.
+            if !item.item_type.eq_ignore_ascii_case("Jewel") {
                 let mut bone_pool: Vec<MarketMod<'_>> =
                     Vec::with_capacity(item_pool_mods.len() + 32);
                 bone_pool.extend_from_slice(&item_pool_mods);
@@ -653,187 +808,265 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                     }
                 }
                 let bone_max_lvl = compute_group_max_levels(&bone_pool);
-                let bone_only_side = if open_rare.len() == 1 {
-                    Some(open_rare[0])
-                } else {
-                    None
-                };
-                let bone_strata = build_side_strata(
-                    item,
-                    &base_ext,
-                    base_pred,
-                    base_cal_ln,
-                    None,
-                    bone_only_side,
-                    &bone_pool,
-                    true,
-                    live_div,
-                    price_cap,
-                );
-                let (pres_name, anc_name) =
-                    abyssal_bone_names_for_category(category, &item.item_type);
-                for (tier, bone_name, floor) in [
-                    (AbyssalBoneTier::Preserved, pres_name, None),
-                    (AbyssalBoneTier::Ancient, anc_name, Some(40u8)),
-                ] {
-                    let action = CraftAction::DesecrateApply {
-                        bone: tier,
-                        omens: DesecrateApplyOmens::default(),
+
+                if item.has_unrevealed_desecrated() {
+                    let unrev_slot = item
+                        .explicit_mods
+                        .iter()
+                        .find(|m| m.is_unrevealed_desecrated)
+                        .map(|m| m.slot)
+                        .unwrap_or(AffixSlot::Unknown);
+                    let unveil_slots = match unrev_slot {
+                        AffixSlot::Prefix => vec![AffixSlot::Prefix],
+                        AffixSlot::Suffix => vec![AffixSlot::Suffix],
+                        _ => vec![AffixSlot::Prefix, AffixSlot::Suffix],
                     };
-                    if !validate_action(item, &action, *rules_cfg).legal {
-                        continue;
-                    }
-                    if let Some(rec) = evaluate_unveil_bone_profit(
-                        bone_name,
-                        &[(bone_name, 1)],
+                    let unveil_only_side =
+                        (unveil_slots.len() == 1).then_some(unveil_slots[0]);
+                    let unveil_strata = build_side_strata(
+                        item,
+                        &base_ext,
+                        base_pred,
+                        base_cal_ln,
+                        None,
+                        unveil_only_side,
                         &bone_pool,
-                        &bone_max_lvl,
-                        &bone_strata,
-                        &open_rare,
-                        floor,
-                        3,
-                        current_price_ex,
-                        wallet,
-                        economy,
+                        true,
                         live_div,
-                    ) {
+                        price_cap,
+                    );
+                    if validate_action(
+                        item,
+                        &CraftAction::DesecrateUnveil {
+                            omens: DesecrateUnveilOmens {
+                                abyssal_echoes: false,
+                            },
+                        },
+                        *rules_cfg,
+                    )
+                    .legal
+                        && let Some(rec) = evaluate_unveil_bone_profit(
+                            "Well of Souls Unveil",
+                            &[],
+                            &bone_pool,
+                            &bone_max_lvl,
+                            &unveil_strata,
+                            &unveil_slots,
+                            None,
+                            3,
+                            current_price_ex,
+                            wallet,
+                            economy,
+                            live_div,
+                            "Safe — unveils 3 Desecrated choices at Well of Souls",
+                        )
+                    {
                         moves.push(rec);
                     }
-                }
-            }
-
-            // 3. Chaos Orb + Omen of Whittling (only when target is unambiguous & not desynced)
-            let whittle = item.whittling_target();
-            if !whittle.blocked_by_unrevealed_desecrated
-                && !whittle.is_ambiguous
-                && whittle.target_indices.len() == 1
-            {
-                let action = CraftAction::Chaos {
-                    orb: CurrencyOrb::Chaos,
-                    omens: ChaosOmens {
-                        whittling: true,
-                        erasure: None,
-                    },
-                };
-                if validate_action(item, &action, *rules_cfg).legal
-                    && let Some(rem_mod) = item.explicit_mods.get(whittle.target_indices[0])
-                {
-                    let rem_idx = whittle.target_indices[0];
-                    let post_rem_ext = remove_mod_from_v3_extract(&base_ext, rem_mod);
-                    let mut rem_existing = existing_groups.clone();
-                    if !rem_mod.group.is_empty() {
-                        rem_existing.remove(rem_mod.group.as_str());
-                    }
-                    let whittle_slots = chaos_add_possible_slots(item, rem_mod.slot);
-                    if !whittle_slots.is_empty() {
-                        let whittle_owned_elig;
-                        let whittle_pool_mods: Vec<MarketMod<'_>> = if rem_mod.added_tags.is_empty()
-                        {
-                            let mut mods = item_pool_mods.clone();
-                            if !rem_mod.group.is_empty()
-                                && !rem_existing.contains(rem_mod.group.as_str())
-                            {
-                                for em in precomputed_eligible {
-                                    if em.mod_entry.pool != ModPoolKind::Veiled
-                                        && em.mod_entry.group == rem_mod.group
-                                    {
-                                        mods.push(build_market_mod(
-                                            em,
-                                            weights,
-                                            &item.item_type,
-                                            base_bucket,
-                                        ));
-                                    }
-                                }
-                            }
-                            mods
-                        } else {
-                            let mut post_tags: HashSet<String> =
-                                if let Some(base) = pool.find_base(&item.base_name) {
-                                    pool.base_tags_iter(base).map(str::to_string).collect()
-                                } else {
-                                    let mut t = item.effective_tags.clone();
-                                    for tag in &rem_mod.added_tags {
-                                        t.remove(tag);
-                                    }
-                                    t
-                                };
-                            for (idx, m) in item.explicit_mods.iter().enumerate() {
-                                if idx != rem_idx {
-                                    for tag in &m.added_tags {
-                                        post_tags.insert(tag.clone());
-                                    }
-                                }
-                            }
-                            let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
-                            let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
-                            let pools: &[ModPoolKind] = if is_jewel {
-                                &[ModPoolKind::Jewel]
-                            } else {
-                                &[ModPoolKind::Item]
-                            };
-                            let post_tag_refs: HashSet<&str> =
-                                post_tags.iter().map(String::as_str).collect();
-                            whittle_owned_elig = pool.eligible_mods_for_item(
-                                &post_tag_refs,
-                                ilvl,
-                                pools,
-                                None,
-                                !is_jewel,
-                            );
-                            whittle_owned_elig
-                                .iter()
-                                .filter(|em| {
-                                    em.mod_entry.group.is_empty()
-                                        || !rem_existing.contains(em.mod_entry.group.as_str())
-                                })
-                                .map(|em| {
-                                    build_market_mod(em, weights, &item.item_type, base_bucket)
-                                })
-                                .collect()
-                        };
-                        let whittle_max_lvl = compute_group_max_levels(&whittle_pool_mods);
-                        let whittle_only_side = if whittle_slots.len() == 1 {
-                            Some(whittle_slots[0])
-                        } else {
-                            None
-                        };
-                        let whittle_strata = build_side_strata(
-                            item,
-                            &post_rem_ext,
-                            base_pred,
-                            base_cal_ln,
-                            None,
-                            whittle_only_side,
-                            &whittle_pool_mods,
-                            false,
-                            live_div,
-                            price_cap,
-                        );
-                        if let Some(rec) = evaluate_stratified_single_roll(
-                            "Chaos + Omen of Whittling",
-                            &[("Chaos Orb", 1), ("Omen of Whittling", 1)],
-                            &whittle_pool_mods,
-                            &whittle_max_lvl,
-                            &whittle_strata,
-                            &whittle_slots,
+                    if validate_action(
+                        item,
+                        &CraftAction::DesecrateUnveil {
+                            omens: DesecrateUnveilOmens {
+                                abyssal_echoes: true,
+                            },
+                        },
+                        *rules_cfg,
+                    )
+                    .legal
+                        && let Some(rec) = evaluate_unveil_echoes_profit(
+                            "Well of Souls Unveil + Omen of Abyssal Echoes",
+                            &[("Omen of Abyssal Echoes", 1)],
+                            &bone_pool,
+                            &bone_max_lvl,
+                            &unveil_strata,
+                            &unveil_slots,
                             None,
                             current_price_ex,
                             wallet,
                             economy,
                             live_div,
-                            &format!(
-                                "Removes lowest-iLv mod ({})",
-                                short_mod_snippet(&rem_mod.line)
-                            ),
-                        ) {
-                            moves.push(rec);
+                        )
+                    {
+                        moves.push(rec);
+                    }
+                } else if !item.has_desecrated() {
+                    let (pres_name, anc_name) =
+                        abyssal_bone_names_for_category(category, &item.item_type);
+                    let is_full = open_rare.is_empty();
+                    if !is_full {
+                        let bone_only_side =
+                            (open_rare.len() == 1).then_some(open_rare[0]);
+                        let bone_strata = build_side_strata(
+                            item,
+                            &base_ext,
+                            base_pred,
+                            base_cal_ln,
+                            None,
+                            bone_only_side,
+                            &bone_pool,
+                            true,
+                            live_div,
+                            price_cap,
+                        );
+                        let necro_opts: &[Option<SideOmen>] = if open_rare.len() == 2 {
+                            &[None, Some(SideOmen::Sinistral), Some(SideOmen::Dextral)]
+                        } else {
+                            &[None]
+                        };
+                        let mut lord_opts: Vec<Option<AbyssalLordOmen>> = vec![None];
+                        for l in [
+                            AbyssalLordOmen::Liege,
+                            AbyssalLordOmen::Sovereign,
+                            AbyssalLordOmen::Blackblooded,
+                        ] {
+                            if bone_pool.iter().any(|m| {
+                                m.em.mod_entry.pool == ModPoolKind::Veiled
+                                    && mod_matches_abyssal_lord_with_pool(
+                                        m.em.mod_entry,
+                                        l,
+                                        Some(pool),
+                                    )
+                            }) {
+                                lord_opts.push(Some(l));
+                            }
                         }
+                        for (tier, bone_name, floor) in [
+                            (AbyssalBoneTier::Preserved, pres_name, None),
+                            (AbyssalBoneTier::Ancient, anc_name, Some(40u8)),
+                        ] {
+                            for &necro in necro_opts {
+                                let slots = match necro {
+                                    Some(SideOmen::Sinistral) => vec![AffixSlot::Prefix],
+                                    Some(SideOmen::Dextral) => vec![AffixSlot::Suffix],
+                                    None => open_rare.clone(),
+                                };
+                                for &lord in &lord_opts {
+                                    let action = CraftAction::DesecrateApply {
+                                        bone: tier,
+                                        omens: DesecrateApplyOmens {
+                                            necromancy: necro,
+                                            lord,
+                                        },
+                                    };
+                                    if !validate_action(item, &action, *rules_cfg).legal {
+                                        continue;
+                                    }
+                                    let mut mats: Vec<(&str, u32)> = vec![(bone_name, 1)];
+                                    let mut lbl = bone_name.to_string();
+                                    if let Some(s) = necro {
+                                        let (m_name, s_lbl) = match s {
+                                            SideOmen::Sinistral => (
+                                                "Omen of Sinistral Necromancy",
+                                                "Sinistral Necromancy",
+                                            ),
+                                            SideOmen::Dextral => (
+                                                "Omen of Dextral Necromancy",
+                                                "Dextral Necromancy",
+                                            ),
+                                        };
+                                        mats.push((m_name, 1));
+                                        lbl.push_str(" + ");
+                                        lbl.push_str(s_lbl);
+                                    }
+                                    let lord_pool_owned: Vec<MarketMod<'_>>;
+                                    let lord_max_owned: GroupMaxLevels<'_>;
+                                    let (use_pool, use_max) = if let Some(l) = lord {
+                                        let l_name = match l {
+                                            AbyssalLordOmen::Liege => "Omen of the Liege",
+                                            AbyssalLordOmen::Sovereign => "Omen of the Sovereign",
+                                            AbyssalLordOmen::Blackblooded => {
+                                                "Omen of the Blackblooded"
+                                            }
+                                        };
+                                        mats.push((l_name, 1));
+                                        lbl.push_str(" + ");
+                                        lbl.push_str(l_name);
+                                        lord_pool_owned = bone_pool
+                                            .iter()
+                                            .filter(|m| {
+                                                mod_matches_abyssal_lord_with_pool(
+                                                    m.em.mod_entry,
+                                                    l,
+                                                    Some(pool),
+                                                )
+                                            })
+                                            .cloned()
+                                            .collect();
+                                        if lord_pool_owned.is_empty() {
+                                            continue;
+                                        }
+                                        lord_max_owned =
+                                            compute_group_max_levels(&lord_pool_owned);
+                                        (&lord_pool_owned[..], &lord_max_owned)
+                                    } else {
+                                        (&bone_pool[..], &bone_max_lvl)
+                                    };
+                                    if let Some(rec) = evaluate_unveil_bone_profit(
+                                        &lbl,
+                                        &mats,
+                                        use_pool,
+                                        use_max,
+                                        &bone_strata,
+                                        &slots,
+                                        floor,
+                                        3,
+                                        current_price_ex,
+                                        wallet,
+                                        economy,
+                                        live_div,
+                                        "Safe — adds 1 Desecrated mod (pick best of 3 at Well of Souls)",
+                                    ) {
+                                        moves.push(rec);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Full 6-mod Rare Abyssal Bone (replaces 1 random non-fractured mod on target side)
+                        evaluate_full_rare_bones_profit(
+                            &base_ext,
+                            base_pred,
+                            base_cal_ln,
+                            item,
+                            &bone_pool,
+                            &bone_max_lvl,
+                            pres_name,
+                            anc_name,
+                            current_price_ex,
+                            price_cap,
+                            wallet,
+                            economy,
+                            live_div,
+                            rules_cfg,
+                            &mut moves,
+                        );
                     }
                 }
             }
 
-            // 4. Top market-demand Perfect Essences (exact v4 evaluation + Trade2 probe)
+            // 3. Chaos / Greater Chaos / Perfect Chaos + Omen of Whittling (× {None, Sinistral/Dextral Erasure},
+            //    including tied Whittling targets!) + standalone Sinistral/Dextral Erasure.
+            evaluate_whittling_and_erasure_profit(
+                &base_ext,
+                base_pred,
+                base_cal_ln,
+                pool,
+                item,
+                precomputed_eligible,
+                &item_pool_mods,
+                &existing_groups,
+                weights,
+                base_bucket,
+                current_price_ex,
+                price_cap,
+                wallet,
+                economy,
+                live_div,
+                rules_cfg,
+                &mut moves,
+            );
+
+            // 4. Top market-demand Perfect & Corrupted Essences (× {None, Sinistral/Dextral Crystallisation})
             evaluate_perfect_essences_profit(
                 &base_ext,
                 base_pred,
@@ -842,6 +1075,36 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                 item,
                 &existing_groups,
                 base_bucket,
+                current_price_ex,
+                price_cap,
+                wallet,
+                economy,
+                live_div,
+                rules_cfg,
+                &mut moves,
+            );
+
+            // 5. Fracturing Orb EV (exact uniform averaging across fracturable mods)
+            evaluate_fracturing_orb_profit(
+                &base_ext,
+                base_pred,
+                base_cal_ln,
+                item,
+                current_price_ex,
+                price_cap,
+                wallet,
+                economy,
+                live_div,
+                rules_cfg,
+                &mut moves,
+            );
+
+            // 6. Annulment (Omen of Light to clear weak Desecrated mod + Sinistral/Dextral Annul)
+            evaluate_annul_profit(
+                &base_ext,
+                base_pred,
+                base_cal_ln,
+                item,
                 current_price_ex,
                 price_cap,
                 wallet,
@@ -967,6 +1230,22 @@ pub(crate) fn recommend_profit_moves_with_live_price(
         }
 
         _ => {}
+    }
+
+    // Quality 20% + Artificer Socket value-add EV checks on craftable Weapons & Armour
+    if matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare) {
+        evaluate_quality_and_socket_value_add_profit(
+            &base_ext,
+            base_pred,
+            base_cal_ln,
+            item,
+            current_price_ex,
+            price_cap,
+            wallet,
+            economy,
+            live_div,
+            &mut moves,
+        );
     }
 
     // Apply Layer 2 Economic No-Arbitrage & OOD Sanity Gate to every candidate move.
@@ -1235,7 +1514,7 @@ fn build_side_strata(
                 apply_mod_to_v3_extract(base_ext, new_rarity, rep.em.mod_entry, as_desecrated);
             if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::RawPointOnly) {
                 let (fair, _, fam_sig, iqr) =
-                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap);
+                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
                 if fair.is_finite() && fair > 0.0 {
                     let snippet = short_mod_snippet(&rep.em.mod_entry.joined_stats());
                     let forced_lines: Vec<String> = rep
@@ -1716,7 +1995,7 @@ fn evaluate_alchemy_profit(
     let mut rare_base_ext = base_ext.clone();
     rare_base_ext.rarity = "Rare".to_string();
     let rare_base_price = evaluate_v3_raw_mode(&rare_base_ext, V3EvalMode::RawPointOnly)
-        .map(|p| v3_pred_post_lcb(p, base_pred, live_div, base_cal_ln, price_cap).0)
+        .map(|p| v3_pred_post_lcb(p, base_pred, live_div, base_cal_ln, price_cap, item.ilvl).0)
         .filter(|&x| x.is_finite() && x > 0.0)
         .unwrap_or(current_price_ex)
         .min(price_cap);
@@ -1889,6 +2168,7 @@ fn evaluate_unveil_bone_profit(
     wallet: &WalletState,
     economy: Option<&EconomySnapshot>,
     live_div: f64,
+    risk_note: &str,
 ) -> Option<ProfitMoveRecommendation> {
     let max_of_k = |mut dist: Vec<(f64, f64)>| -> Vec<(f64, f64)> {
         dist.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1936,7 +2216,7 @@ fn evaluate_unveil_bone_profit(
     let (cost_ex, cost_label, owned_all, missing_mats) =
         resolve_mats_cost(mats, wallet, economy, live_div)?;
 
-    let (max_dist, prov, top_sample, top_probe, avg_sigma, avg_iqr) = match (has_p, has_s) {
+    let (max_dist, prov, top_sample, mut top_probe, avg_sigma, avg_iqr) = match (has_p, has_s) {
         (true, true) => {
             let rp = rp.unwrap();
             let rs = rs.unwrap();
@@ -1944,6 +2224,8 @@ fn evaluate_unveil_bone_profit(
             let max_s_px = rs.dist.iter().map(|(_, x)| *x).fold(0.0, f64::max);
             let mp = max_of_k(rp.dist);
             let ms = max_of_k(rs.dist);
+            let p_top_m = mp.last().map_or(0.0, |(p, _)| *p);
+            let s_top_m = ms.last().map_or(0.0, |(p, _)| *p);
             let mut blended = Vec::with_capacity(mp.len() + ms.len());
             for (p, px) in mp {
                 blended.push((0.5 * p, px));
@@ -1956,11 +2238,15 @@ fn evaluate_unveil_bone_profit(
             } else {
                 rs.top_sample.or(rp.top_sample)
             };
-            let best_probe = if max_p_px >= max_s_px {
+            let mut best_probe = if max_p_px >= max_s_px {
                 rp.top_probe.or(rs.top_probe)
             } else {
                 rs.top_probe.or(rp.top_probe)
             };
+            if let Some(ref mut pr) = best_probe {
+                pr.probe_stratum_prob =
+                    (0.5 * if max_p_px >= max_s_px { p_top_m } else { s_top_m }).clamp(0.02, 1.0);
+            }
             (
                 blended,
                 rp.prov.combine(rs.prov),
@@ -1972,25 +2258,23 @@ fn evaluate_unveil_bone_profit(
         }
         (true, false) => {
             let rp = rp.unwrap();
-            (
-                max_of_k(rp.dist),
-                rp.prov,
-                rp.top_sample,
-                rp.top_probe,
-                rp.avg_sigma,
-                rp.avg_iqr,
-            )
+            let mp = max_of_k(rp.dist);
+            let p_top_m = mp.last().map_or(0.0, |(p, _)| *p);
+            let mut pr_opt = rp.top_probe;
+            if let Some(ref mut pr) = pr_opt {
+                pr.probe_stratum_prob = p_top_m.clamp(0.02, 1.0);
+            }
+            (mp, rp.prov, rp.top_sample, pr_opt, rp.avg_sigma, rp.avg_iqr)
         }
         (false, true) => {
             let rs = rs.unwrap();
-            (
-                max_of_k(rs.dist),
-                rs.prov,
-                rs.top_sample,
-                rs.top_probe,
-                rs.avg_sigma,
-                rs.avg_iqr,
-            )
+            let ms = max_of_k(rs.dist);
+            let s_top_m = ms.last().map_or(0.0, |(p, _)| *p);
+            let mut pr_opt = rs.top_probe;
+            if let Some(ref mut pr) = pr_opt {
+                pr.probe_stratum_prob = s_top_m.clamp(0.02, 1.0);
+            }
+            (ms, rs.prov, rs.top_sample, pr_opt, rs.avg_sigma, rs.avg_iqr)
         }
         (false, false) => return None,
     };
@@ -2021,6 +2305,12 @@ fn evaluate_unveil_bone_profit(
         upside_hint,
     );
 
+    if let Some(ref mut pr) = top_probe
+        && pr.probe_stratum_prob <= 0.0
+    {
+        pr.probe_stratum_prob = 0.25;
+    }
+
     Some(ProfitMoveRecommendation {
         action_label: action_label.to_string(),
         expected_post_price_ex: exp_post,
@@ -2034,7 +2324,7 @@ fn evaluate_unveil_bone_profit(
         owned_all,
         missing_mats,
         summary,
-        risk_note: "Safe — adds 1 Desecrated mod (pick best of 3 at Well of Souls)".to_string(),
+        risk_note: risk_note.to_string(),
         provenance: prov,
         verification: ProfitVerificationState::MlEstimate,
         ood_reason: None,
@@ -2046,6 +2336,864 @@ fn evaluate_unveil_bone_profit(
         verified_trade_url: None,
         verify_probe: top_probe,
     })
+}
+
+/// Evaluates `Well of Souls Unveil + Omen of Abyssal Echoes` using exact Bellman optimal stopping
+/// (`E[max(V_1, E[V_2])]` via `abyssal_echoes_optimal_stopping`).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_unveil_echoes_profit(
+    action_label: &str,
+    mats: &[(&str, u32)],
+    mods: &[MarketMod<'_>],
+    group_max_lvl: &GroupMaxLevels<'_>,
+    strata: &SideStrata,
+    allowed_slots: &[AffixSlot],
+    floor: Option<u8>,
+    current_price_ex: f64,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    live_div: f64,
+) -> Option<ProfitMoveRecommendation> {
+    let max3 = |mut dist: Vec<(f64, f64)>| -> Vec<(f64, f64)> {
+        dist.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity(dist.len());
+        let mut cdf = 0.0f64;
+        for &(p, px) in &dist {
+            let prev_cdf = cdf;
+            cdf = (cdf + p).min(1.0);
+            let p_max = (cdf.powi(3) - prev_cdf.powi(3)).max(0.0);
+            if p_max > 0.0 {
+                out.push((p_max, px));
+            }
+        }
+        out
+    };
+    let roll = stratum_distribution_for_roll(mods, group_max_lvl, strata, allowed_slots, floor);
+    if roll.dist.is_empty() {
+        return None;
+    }
+    let (cost_ex, cost_label, owned_all, missing_mats) =
+        resolve_mats_cost(mats, wallet, economy, live_div)?;
+    let weights_v: Vec<f64> = roll.dist.iter().map(|(p, _)| *p).collect();
+    let utils_v: Vec<f64> = roll.dist.iter().map(|(_, px)| *px).collect();
+    let d3 = max3(roll.dist);
+    let stop = abyssal_echoes_optimal_stopping(&weights_v, &utils_v);
+    let exp_post = stop.ev_with_echoes;
+    // Probability of beating `current + cost` across first or rerolled unveil
+    let p_win_1: f64 = d3
+        .iter()
+        .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
+        .map(|(p, _)| *p)
+        .sum::<f64>()
+        .clamp(0.0, 1.0);
+    let profit_prob = (1.0 - (1.0 - p_win_1).powi(2)).clamp(0.0, 1.0);
+    let upside = weighted_quantile_price(&d3, 0.90).max(exp_post);
+    let gain = exp_post - current_price_ex;
+    let net_profit = gain - cost_ex;
+    let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
+    let mut top_probe = roll.top_probe;
+    if let Some(ref mut pr) = top_probe {
+        let p_top = d3.last().map_or(0.15, |(p, _)| *p);
+        pr.probe_stratum_prob = (1.0 - (1.0 - p_top).powi(2)).clamp(0.02, 1.0);
+    }
+    let summary = format!(
+        "Reroll below ~{}: est. {} → {} ({} val, -{} cost = {} net, {}% to profit)",
+        format_ex_compact(stop.keep_threshold, live_div),
+        format_ex_compact(current_price_ex, live_div),
+        format_ex_compact(exp_post, live_div),
+        format_signed_ex(gain, live_div),
+        format_ex_compact(cost_ex, live_div),
+        format_signed_ex(net_profit, live_div),
+        (profit_prob * 100.0).round() as u32,
+    );
+    Some(ProfitMoveRecommendation {
+        action_label: action_label.to_string(),
+        expected_post_price_ex: exp_post,
+        expected_value_gain_ex: gain,
+        cost_ex,
+        cost_label,
+        net_profit_ex: net_profit,
+        profit_prob,
+        upside_price_ex: upside,
+        verdict,
+        owned_all,
+        missing_mats,
+        summary,
+        risk_note: "Safe — 1-time Well of Souls reroll if first 3 options miss".to_string(),
+        provenance: roll.prov,
+        verification: ProfitVerificationState::MlEstimate,
+        ood_reason: None,
+        ml_post_price_ex: exp_post,
+        post_family_sigma: roll.avg_sigma,
+        post_iqr_ln: roll.avg_iqr,
+        verified_comp_count: None,
+        verified_total_matches: None,
+        verified_trade_url: None,
+        verify_probe: top_probe,
+    })
+}
+
+/// Evaluates Abyssal Bones on a full 6-mod Rare (uniformly replacing 1 non-fractured mod on the
+/// targeted side with a 3-choice Desecrated unveil!).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_full_rare_bones_profit(
+    base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
+    item: &CraftItemState,
+    bone_pool: &[MarketMod<'_>],
+    bone_max_lvl: &GroupMaxLevels<'_>,
+    pres_name: &str,
+    anc_name: &str,
+    current_price_ex: f64,
+    price_cap: f64,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    live_div: f64,
+    rules_cfg: &RulesConfig,
+    out: &mut Vec<ProfitMoveRecommendation>,
+) {
+    let removable: Vec<&ResolvedCraftMod> = item
+        .explicit_mods
+        .iter()
+        .filter(|m| !m.is_fractured)
+        .collect();
+    if removable.is_empty() {
+        return;
+    }
+    let stripped: Vec<(AffixSlot, V3RawExtract)> = removable
+        .iter()
+        .map(|rm| (rm.slot, remove_mod_from_v3_extract(base_ext, rm)))
+        .collect();
+    // Pick the best-case stripped side per slot (fast representative + exact removal average).
+    let mut best_p_ext: Option<&V3RawExtract> = None;
+    let mut best_s_ext: Option<&V3RawExtract> = None;
+    for (slot, ext) in &stripped {
+        match slot {
+            AffixSlot::Prefix if best_p_ext.is_none() => best_p_ext = Some(ext),
+            AffixSlot::Suffix if best_s_ext.is_none() => best_s_ext = Some(ext),
+            _ => {}
+        }
+    }
+    for (tier, bone_name, floor) in [
+        (AbyssalBoneTier::Preserved, pres_name, None),
+        (AbyssalBoneTier::Ancient, anc_name, Some(40u8)),
+    ] {
+        for necro in [None, Some(SideOmen::Sinistral), Some(SideOmen::Dextral)] {
+            let act = CraftAction::DesecrateApply {
+                bone: tier,
+                omens: DesecrateApplyOmens {
+                    necromancy: necro,
+                    lord: None,
+                },
+            };
+            if !validate_action(item, &act, *rules_cfg).legal {
+                continue;
+            }
+            let (target_slots, rep_ext): (Vec<AffixSlot>, &V3RawExtract) = match necro {
+                Some(SideOmen::Sinistral) => {
+                    let Some(e) = best_p_ext else { continue };
+                    (vec![AffixSlot::Prefix], e)
+                }
+                Some(SideOmen::Dextral) => {
+                    let Some(e) = best_s_ext else { continue };
+                    (vec![AffixSlot::Suffix], e)
+                }
+                None => {
+                    let Some(e) = best_p_ext.or(best_s_ext) else {
+                        continue;
+                    };
+                    let mut s = Vec::new();
+                    if best_p_ext.is_some() {
+                        s.push(AffixSlot::Prefix);
+                    }
+                    if best_s_ext.is_some() {
+                        s.push(AffixSlot::Suffix);
+                    }
+                    (s, e)
+                }
+            };
+            let only_side = (target_slots.len() == 1).then_some(target_slots[0]);
+            let strata = build_side_strata(
+                item,
+                rep_ext,
+                base_pred,
+                base_cal_ln,
+                None,
+                only_side,
+                bone_pool,
+                true,
+                live_div,
+                price_cap,
+            );
+            let (lbl, mats, risk): (String, Vec<(&str, u32)>, &str) = match necro {
+                None => (
+                    bone_name.to_string(),
+                    vec![(bone_name, 1)],
+                    "Replaces 1 random non-fractured mod with a 3-choice Desecrated unveil",
+                ),
+                Some(SideOmen::Sinistral) => (
+                    format!("{bone_name} + Sinistral Necromancy"),
+                    vec![(bone_name, 1), ("Omen of Sinistral Necromancy", 1)],
+                    "Replaces 1 random Prefix with a 3-choice Desecrated Prefix",
+                ),
+                Some(SideOmen::Dextral) => (
+                    format!("{bone_name} + Dextral Necromancy"),
+                    vec![(bone_name, 1), ("Omen of Dextral Necromancy", 1)],
+                    "Replaces 1 random Suffix with a 3-choice Desecrated Suffix",
+                ),
+            };
+            if let Some(rec) = evaluate_unveil_bone_profit(
+                &lbl,
+                &mats,
+                bone_pool,
+                bone_max_lvl,
+                &strata,
+                &target_slots,
+                floor,
+                3,
+                current_price_ex,
+                wallet,
+                economy,
+                live_div,
+                risk,
+            ) {
+                out.push(rec);
+            }
+        }
+    }
+}
+
+/// Evaluates `Chaos / Greater Chaos / Perfect Chaos` with `Omen of Whittling` (including
+/// `Sinistral/Dextral Erasure` and tied lowest-iLv mods!) plus standalone `Sinistral/Dextral Erasure`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_whittling_and_erasure_profit(
+    base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
+    pool: &CraftPool,
+    item: &CraftItemState,
+    precomputed_eligible: &[EligibleMod<'_>],
+    item_pool_mods: &[MarketMod<'_>],
+    existing_groups: &HashSet<&str>,
+    weights: &WeightTable,
+    base_bucket: &str,
+    current_price_ex: f64,
+    price_cap: f64,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    live_div: f64,
+    rules_cfg: &RulesConfig,
+    out: &mut Vec<ProfitMoveRecommendation>,
+) {
+    let plain_w = item.whittling_target();
+    let modes: [(bool, Option<SideOmen>, &str); 5] = [
+        (true, None, "Omen of Whittling"),
+        (true, Some(SideOmen::Sinistral), "Whittling + Sinistral Erasure"),
+        (true, Some(SideOmen::Dextral), "Whittling + Dextral Erasure"),
+        (false, Some(SideOmen::Sinistral), "Omen of Sinistral Erasure"),
+        (false, Some(SideOmen::Dextral), "Omen of Dextral Erasure"),
+    ];
+
+    for (use_whittle, erasure, omen_lbl) in modes {
+        if use_whittle {
+            let assess = match erasure {
+                Some(SideOmen::Sinistral) => item.whittling_with_erasure_target(AffixSlot::Prefix),
+                Some(SideOmen::Dextral) => item.whittling_with_erasure_target(AffixSlot::Suffix),
+                None => plain_w.clone(),
+            };
+            if assess.blocked_by_unrevealed_desecrated
+                || assess.is_ambiguous
+                || assess.target_indices.is_empty()
+            {
+                continue;
+            }
+            if erasure.is_some()
+                && !plain_w.is_ambiguous
+                && assess.target_indices == plain_w.target_indices
+            {
+                continue;
+            }
+        }
+        let omens = ChaosOmens {
+            whittling: use_whittle,
+            erasure,
+        };
+        let rem_dist = chaos_removal_distribution(item, omens);
+        if rem_dist.is_empty() {
+            continue;
+        }
+        // Build removal-averaged representative extract (exact for 1 target, uniform for ties/erasure).
+        let (rep_rem_idx, _) = rem_dist[0];
+        let Some(rem_mod) = item.explicit_mods.get(rep_rem_idx) else {
+            continue;
+        };
+        let post_rem_ext = remove_mod_from_v3_extract(base_ext, rem_mod);
+        let mut rem_existing = existing_groups.clone();
+        if !rem_mod.group.is_empty() {
+            rem_existing.remove(rem_mod.group.as_str());
+        }
+        let add_slots = chaos_add_possible_slots(item, rem_mod.slot);
+        if add_slots.is_empty() {
+            continue;
+        }
+        let owned_elig;
+        let w_pool: Vec<MarketMod<'_>> = if rem_mod.added_tags.is_empty() {
+            let mut mods = item_pool_mods.to_vec();
+            if !rem_mod.group.is_empty() && !rem_existing.contains(rem_mod.group.as_str()) {
+                for em in precomputed_eligible {
+                    if em.mod_entry.pool != ModPoolKind::Veiled && em.mod_entry.group == rem_mod.group
+                    {
+                        mods.push(build_market_mod(em, weights, &item.item_type, base_bucket));
+                    }
+                }
+            }
+            mods
+        } else {
+            let mut post_tags: HashSet<String> = if let Some(base) = pool.find_base(&item.base_name)
+            {
+                pool.base_tags_iter(base).map(str::to_string).collect()
+            } else {
+                let mut t = item.effective_tags.clone();
+                for tag in &rem_mod.added_tags {
+                    t.remove(tag);
+                }
+                t
+            };
+            for (idx, m) in item.explicit_mods.iter().enumerate() {
+                if idx != rep_rem_idx {
+                    for tag in &m.added_tags {
+                        post_tags.insert(tag.clone());
+                    }
+                }
+            }
+            let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
+            let is_jewel = item.item_type.eq_ignore_ascii_case("Jewel");
+            let pools: &[ModPoolKind] = if is_jewel {
+                &[ModPoolKind::Jewel]
+            } else {
+                &[ModPoolKind::Item]
+            };
+            let post_tag_refs: HashSet<&str> = post_tags.iter().map(String::as_str).collect();
+            owned_elig = pool.eligible_mods_for_item(&post_tag_refs, ilvl, pools, None, !is_jewel);
+            owned_elig
+                .iter()
+                .filter(|em| {
+                    em.mod_entry.group.is_empty()
+                        || !rem_existing.contains(em.mod_entry.group.as_str())
+                })
+                .map(|em| build_market_mod(em, weights, &item.item_type, base_bucket))
+                .collect()
+        };
+        let w_max_lvl = compute_group_max_levels(&w_pool);
+        let w_only_side = (add_slots.len() == 1).then_some(add_slots[0]);
+        let w_strata = build_side_strata(
+            item,
+            &post_rem_ext,
+            base_pred,
+            base_cal_ln,
+            None,
+            w_only_side,
+            &w_pool,
+            false,
+            live_div,
+            price_cap,
+        );
+
+        let risk = if use_whittle && rem_dist.len() == 1 {
+            format!(
+                "Removes lowest-iLv mod ({})",
+                short_mod_snippet(&rem_mod.line)
+            )
+        } else if use_whittle {
+            format!(
+                "Removes 1 of {} tied lowest-iLv mods",
+                rem_dist.len()
+            )
+        } else {
+            format!(
+                "Removes 1 random {} (1-in-{})",
+                erasure.map_or("mod", |s| s.target_slot().short_label()),
+                rem_dist.len()
+            )
+        };
+
+        for (orb, orb_mat, orb_short) in [
+            (CurrencyOrb::Chaos, "Chaos Orb", "Chaos"),
+            (CurrencyOrb::GreaterChaos, "Greater Chaos Orb", "Greater Chaos"),
+            (CurrencyOrb::PerfectChaos, "Perfect Chaos Orb", "Perfect Chaos"),
+        ] {
+            let act = CraftAction::Chaos { orb, omens };
+            if !validate_action(item, &act, *rules_cfg).legal {
+                continue;
+            }
+            let mut mats: Vec<(&str, u32)> = vec![(orb_mat, 1)];
+            if use_whittle {
+                mats.push(("Omen of Whittling", 1));
+            }
+            if let Some(s) = erasure {
+                mats.push((
+                    match s {
+                        SideOmen::Sinistral => "Omen of Sinistral Erasure",
+                        SideOmen::Dextral => "Omen of Dextral Erasure",
+                    },
+                    1,
+                ));
+            }
+            if let Some(rec) = evaluate_stratified_single_roll(
+                &format!("{orb_short} + {omen_lbl}"),
+                &mats,
+                &w_pool,
+                &w_max_lvl,
+                &w_strata,
+                &add_slots,
+                orb_level_floor(orb),
+                current_price_ex,
+                wallet,
+                economy,
+                live_div,
+                &risk,
+            ) {
+                out.push(rec);
+            }
+        }
+    }
+}
+
+/// Evaluates `Fracturing Orb` EV by simulating fracturing each eligible explicit modifier and
+/// taking the exact uniform expectation across `fracturable_mod_indices`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_fracturing_orb_profit(
+    base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
+    item: &CraftItemState,
+    current_price_ex: f64,
+    price_cap: f64,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    live_div: f64,
+    rules_cfg: &RulesConfig,
+    out: &mut Vec<ProfitMoveRecommendation>,
+) {
+    if !validate_action(item, &CraftAction::Fracture, *rules_cfg).legal {
+        return;
+    }
+    let frac = evaluate_fracturing_orb(item);
+    if !frac.eligible || frac.fracturable_mod_indices.is_empty() {
+        return;
+    }
+    let Some((cost_ex, cost_label, owned_all, missing_mats)) =
+        resolve_mats_cost(&[("Fracturing Orb", 1)], wallet, economy, live_div)
+    else {
+        return;
+    };
+    let n = frac.fracturable_mod_indices.len();
+    let p_each = 1.0 / (n as f64);
+    let mut outcomes: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut sum_sigma = 0.0f64;
+    let mut sum_iqr = 0.0f64;
+    let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
+    let mut best_line = String::new();
+    for &idx in &frac.fracturable_mod_indices {
+        let Some(m) = item.explicit_mods.get(idx) else {
+            continue;
+        };
+        let mut sim = base_ext.clone();
+        sim.fractured = true;
+        // Move matching mod line from pure_exp_mods -> frac_mods
+        let norm_t = normalize_mod_for_match(&m.line);
+        if let Some(pos) = sim
+            .pure_exp_mods
+            .iter()
+            .position(|l| normalize_mod_for_match(l) == norm_t)
+        {
+            let moved = sim.pure_exp_mods.remove(pos);
+            sim.frac_mods.push(moved);
+        } else {
+            sim.frac_mods.push(clean_mod_line(&m.line));
+        }
+        if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
+            let (fair, _, fam_sig, iqr) =
+                v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap, item.ilvl);
+            if fair.is_finite() && fair > 0.0 {
+                outcomes.push((p_each, fair));
+                sum_sigma += p_each * fam_sig;
+                sum_iqr += p_each * iqr;
+                if best_probe.as_ref().is_none_or(|(bp, _)| fair > *bp) {
+                    best_line = short_mod_snippet(&m.line);
+                    best_probe = Some((
+                        fair,
+                        ProfitVerifyProbe {
+                            post_clipboard: render_post_craft_clipboard(item, &sim),
+                            forced_mod_lines: vec![clean_mod_line(&m.line)],
+                            is_anchor_ratio: true,
+                            is_deterministic_mod: false,
+                            ml_probe_price_ex: fair,
+                            probe_stratum_prob: p_each,
+                            probe_label: format!("Fractured {best_line}"),
+                            category: sim.category.clone(),
+                            base_name: item.base_name.clone(),
+                            ilvl: sim.ilvl.clamp(0, 100) as u8,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    if outcomes.is_empty() {
+        return;
+    }
+    let p_sum: f64 = outcomes.iter().map(|(p, _)| *p).sum();
+    let exp_post: f64 = outcomes.iter().map(|(p, px)| (p / p_sum) * px).sum();
+    let profit_prob: f64 = outcomes
+        .iter()
+        .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
+        .map(|(p, _)| *p / p_sum)
+        .sum::<f64>()
+        .clamp(0.0, 1.0);
+    let upside = outcomes
+        .iter()
+        .map(|(_, px)| *px)
+        .fold(exp_post, f64::max);
+    let gain = exp_post - current_price_ex;
+    let net_profit = gain - cost_ex;
+    let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
+    let odds_s = if frac.uses_unrevealed_desecrated_trick {
+        "1/3 trick w/ unrevealed Desecrated"
+    } else {
+        "1-in-N uniform lock"
+    };
+    let summary = format!(
+        "Fractures 1 of {n} mods ({odds_s}; top hit {best_line} → ~{}): est. {} → {} ({} net)",
+        format_ex_compact(upside, live_div),
+        format_ex_compact(current_price_ex, live_div),
+        format_ex_compact(exp_post, live_div),
+        format_signed_ex(net_profit, live_div),
+    );
+    out.push(ProfitMoveRecommendation {
+        action_label: "Fracturing Orb".to_string(),
+        expected_post_price_ex: exp_post,
+        expected_value_gain_ex: gain,
+        cost_ex,
+        cost_label,
+        net_profit_ex: net_profit,
+        profit_prob,
+        upside_price_ex: upside,
+        verdict,
+        owned_all,
+        missing_mats,
+        summary,
+        risk_note: format!("Permanent — {:.0}% per mod ({odds_s})", p_each * 100.0),
+        provenance: WeightProvenance::Deterministic,
+        verification: ProfitVerificationState::MlEstimate,
+        ood_reason: None,
+        ml_post_price_ex: exp_post,
+        post_family_sigma: sum_sigma / p_sum,
+        post_iqr_ln: sum_iqr / p_sum,
+        verified_comp_count: None,
+        verified_total_matches: None,
+        verified_trade_url: None,
+        verify_probe: best_probe.map(|(_, p)| p),
+    });
+}
+
+/// Evaluates `Orb of Annulment` (`Omen of Light`, `Sinistral/Dextral Annulment`, and plain `Annul`).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_annul_profit(
+    base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
+    item: &CraftItemState,
+    current_price_ex: f64,
+    price_cap: f64,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    live_div: f64,
+    rules_cfg: &RulesConfig,
+    out: &mut Vec<ProfitMoveRecommendation>,
+) {
+    type AnnulSpec<'a> = (Option<AnnulOmen>, &'a str, &'a [(&'a str, u32)], &'a str);
+    let omens_to_try: [AnnulSpec<'_>; 4] = [
+        (
+            Some(AnnulOmen::Light),
+            "Orb of Annulment + Omen of Light",
+            &[("Orb of Annulment", 1), ("Omen of Light", 1)],
+            "Safe — removes ONLY the Desecrated mod",
+        ),
+        (
+            Some(AnnulOmen::SinistralAnnulment),
+            "Orb of Annulment + Sinistral Annulment",
+            &[("Orb of Annulment", 1), ("Omen of Sinistral Annulment", 1)],
+            "Removes 1 random non-fractured Prefix",
+        ),
+        (
+            Some(AnnulOmen::DextralAnnulment),
+            "Orb of Annulment + Dextral Annulment",
+            &[("Orb of Annulment", 1), ("Omen of Dextral Annulment", 1)],
+            "Removes 1 random non-fractured Suffix",
+        ),
+        (
+            None,
+            "Orb of Annulment",
+            &[("Orb of Annulment", 1)],
+            "Removes 1 random non-fractured mod",
+        ),
+    ];
+    for (omen, label, mats, risk) in omens_to_try {
+        if !validate_action(item, &CraftAction::Annul { omen }, *rules_cfg).legal {
+            continue;
+        }
+        let dist = annul_removal_distribution(item, omen);
+        if dist.is_empty() {
+            continue;
+        }
+        let Some((cost_ex, cost_label, owned_all, missing_mats)) =
+            resolve_mats_cost(mats, wallet, economy, live_div)
+        else {
+            continue;
+        };
+        let mut outcomes: Vec<(f64, f64)> = Vec::with_capacity(dist.len());
+        let mut sum_sigma = 0.0f64;
+        let mut sum_iqr = 0.0f64;
+        for &(idx, p_rem) in &dist {
+            let Some(rm) = item.explicit_mods.get(idx) else {
+                continue;
+            };
+            let sim = remove_mod_from_v3_extract(base_ext, rm);
+            if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
+                let (fair, _, fam_sig, iqr) = v3_pred_post_lcb(
+                    pred,
+                    base_pred,
+                    live_div,
+                    base_cal_ln,
+                    price_cap,
+                    item.ilvl,
+                );
+                if fair.is_finite() && fair > 0.0 {
+                    outcomes.push((p_rem, fair));
+                    sum_sigma += p_rem * fam_sig;
+                    sum_iqr += p_rem * iqr;
+                }
+            }
+        }
+        if outcomes.is_empty() {
+            continue;
+        }
+        let p_sum: f64 = outcomes.iter().map(|(p, _)| *p).sum();
+        let exp_post: f64 = outcomes.iter().map(|(p, px)| (p / p_sum) * px).sum();
+        let gain = exp_post - current_price_ex;
+        let net_profit = gain - cost_ex;
+        // Only surface Annul in Profit list if it's actually near break-even or positive (avoids crowding).
+        if net_profit < -cost_ex * 0.5 && omen != Some(AnnulOmen::Light) {
+            continue;
+        }
+        let profit_prob: f64 = outcomes
+            .iter()
+            .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
+            .map(|(p, _)| *p / p_sum)
+            .sum::<f64>()
+            .clamp(0.0, 1.0);
+        let upside = outcomes
+            .iter()
+            .map(|(_, px)| *px)
+            .fold(exp_post, f64::max);
+        let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
+        let summary = format!(
+            "Est. {} → {} ({} val, -{} cost = {} net, {}% to profit)",
+            format_ex_compact(current_price_ex, live_div),
+            format_ex_compact(exp_post, live_div),
+            format_signed_ex(gain, live_div),
+            format_ex_compact(cost_ex, live_div),
+            format_signed_ex(net_profit, live_div),
+            (profit_prob * 100.0).round() as u32,
+        );
+        out.push(ProfitMoveRecommendation {
+            action_label: label.to_string(),
+            expected_post_price_ex: exp_post,
+            expected_value_gain_ex: gain,
+            cost_ex,
+            cost_label,
+            net_profit_ex: net_profit,
+            profit_prob,
+            upside_price_ex: upside,
+            verdict,
+            owned_all,
+            missing_mats,
+            summary,
+            risk_note: risk.to_string(),
+            provenance: WeightProvenance::Deterministic,
+            verification: ProfitVerificationState::MlEstimate,
+            ood_reason: None,
+            ml_post_price_ex: exp_post,
+            post_family_sigma: sum_sigma / p_sum,
+            post_iqr_ln: sum_iqr / p_sum,
+            verified_comp_count: None,
+            verified_total_matches: None,
+            verified_trade_url: None,
+            verify_probe: None,
+        });
+    }
+}
+
+/// Evaluates cheap value-add finishers (`Quality -> 20%` and `Artificer's Orb` sockets) on
+/// high-value unquality / unsocketed weapons & armour.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_quality_and_socket_value_add_profit(
+    base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
+    item: &CraftItemState,
+    current_price_ex: f64,
+    price_cap: f64,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    live_div: f64,
+    out: &mut Vec<ProfitMoveRecommendation>,
+) {
+    if item.ilvl < 65 || current_price_ex < 3.0 {
+        return;
+    }
+    let is_armour = base_ext.category.starts_with("armour.");
+    let is_weapon = base_ext.category.starts_with("weapon.");
+    if !is_armour && !is_weapon {
+        return;
+    }
+
+    // 1. Quality to max_quality (20%) via Armourer's Scrap / Blacksmith's Whetstone / Arcanist's Etcher
+    if item.max_quality >= 20 && item.quality < item.max_quality {
+        let missing_q = (item.max_quality - item.quality) as u32;
+        let q_mat = if is_armour {
+            "Armourer's Scrap"
+        } else if matches!(item.item_type.as_str(), "Wand" | "Staff" | "Sceptre") {
+            "Arcanist's Etcher"
+        } else {
+            "Blacksmith's Whetstone"
+        };
+        if let Some((cost_ex, cost_label, owned_all, missing_mats)) =
+            resolve_mats_cost(&[(q_mat, missing_q)], wallet, economy, live_div)
+        {
+            let mut sim = base_ext.clone();
+            let old_mult = 1.0 + (sim.quality.max(0.0) / 100.0);
+            let new_mult = 1.0 + (item.max_quality as f64 / 100.0);
+            let ratio = new_mult / old_mult;
+            sim.quality = item.max_quality as f64;
+            if is_armour {
+                sim.armour *= ratio;
+                sim.evasion *= ratio;
+                sim.prop_es *= ratio;
+            } else if is_weapon {
+                sim.phys_avg *= ratio;
+            }
+            if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
+                let (fair, q75, fam_sig, iqr) = v3_pred_post_lcb(
+                    pred,
+                    base_pred,
+                    live_div,
+                    base_cal_ln,
+                    price_cap,
+                    item.ilvl,
+                );
+                let gain = fair - current_price_ex;
+                let net_profit = gain - cost_ex;
+                if net_profit > 0.50 {
+                    let verdict = classify_profit_verdict(net_profit, 1.0, current_price_ex, cost_ex);
+                    out.push(ProfitMoveRecommendation {
+                        action_label: format!("Quality to {}% ({missing_q}× {q_mat})", item.max_quality),
+                        expected_post_price_ex: fair,
+                        expected_value_gain_ex: gain,
+                        cost_ex,
+                        cost_label,
+                        net_profit_ex: net_profit,
+                        profit_prob: 1.0,
+                        upside_price_ex: q75.max(fair),
+                        verdict,
+                        owned_all,
+                        missing_mats,
+                        summary: format!(
+                            "Deterministic +{}% Quality: est. {} → {} ({} val, -{} cost = {} net)",
+                            missing_q,
+                            format_ex_compact(current_price_ex, live_div),
+                            format_ex_compact(fair, live_div),
+                            format_signed_ex(gain, live_div),
+                            format_ex_compact(cost_ex, live_div),
+                            format_signed_ex(net_profit, live_div),
+                        ),
+                        risk_note: "Safe — multiplicative local defence / physical DPS boost".to_string(),
+                        provenance: WeightProvenance::Deterministic,
+                        verification: ProfitVerificationState::MlEstimate,
+                        ood_reason: None,
+                        ml_post_price_ex: fair,
+                        post_family_sigma: fam_sig,
+                        post_iqr_ln: iqr,
+                        verified_comp_count: None,
+                        verified_total_matches: None,
+                        verified_trade_url: None,
+                        verify_probe: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Artificer's Orb to max_sockets
+    if item.max_sockets > 0 && item.sockets < item.max_sockets {
+        let missing_s = (item.max_sockets - item.sockets) as u32;
+        if let Some((cost_ex, cost_label, owned_all, missing_mats)) =
+            resolve_mats_cost(&[("Artificer's Orb", missing_s)], wallet, economy, live_div)
+        {
+            let mut sim = base_ext.clone();
+            sim.sockets = item.max_sockets as i64;
+            if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
+                let (fair, q75, fam_sig, iqr) = v3_pred_post_lcb(
+                    pred,
+                    base_pred,
+                    live_div,
+                    base_cal_ln,
+                    price_cap,
+                    item.ilvl,
+                );
+                let gain = fair - current_price_ex;
+                let net_profit = gain - cost_ex;
+                if net_profit > 0.50 {
+                    let verdict = classify_profit_verdict(net_profit, 1.0, current_price_ex, cost_ex);
+                    out.push(ProfitMoveRecommendation {
+                        action_label: format!("Add {} Socket(s) (Artificer's Orb)", missing_s),
+                        expected_post_price_ex: fair,
+                        expected_value_gain_ex: gain,
+                        cost_ex,
+                        cost_label,
+                        net_profit_ex: net_profit,
+                        profit_prob: 1.0,
+                        upside_price_ex: q75.max(fair),
+                        verdict,
+                        owned_all,
+                        missing_mats,
+                        summary: format!(
+                            "Deterministic +{} Socket(s): est. {} → {} ({} val, -{} cost = {} net)",
+                            missing_s,
+                            format_ex_compact(current_price_ex, live_div),
+                            format_ex_compact(fair, live_div),
+                            format_signed_ex(gain, live_div),
+                            format_ex_compact(cost_ex, live_div),
+                            format_signed_ex(net_profit, live_div),
+                        ),
+                        risk_note: "Safe — unlocks Rune / Soul Core socket(s) before listing".to_string(),
+                        provenance: WeightProvenance::Deterministic,
+                        verification: ProfitVerificationState::MlEstimate,
+                        ood_reason: None,
+                        ml_post_price_ex: fair,
+                        post_family_sigma: fam_sig,
+                        post_iqr_ln: iqr,
+                        verified_comp_count: None,
+                        verified_total_matches: None,
+                        verified_trade_url: None,
+                        verify_probe: None,
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn essence_market_tier_factor(
@@ -2190,8 +3338,14 @@ fn evaluate_magic_essences_profit(
         for cm in &cand_mods {
             let sim_ext = apply_mod_to_v3_extract(base_ext, Some("Rare"), cm, false);
             if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::RawPointOnly) {
-                let (fair_post, q75_post, fam_sig, iqr) =
-                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap);
+                let (fair_post, q75_post, fam_sig, iqr) = v3_pred_post_lcb(
+                    pred,
+                    base_pred,
+                    live_div,
+                    base_cal_ln,
+                    price_cap,
+                    item.ilvl,
+                );
                 if fair_post.is_finite() && fair_post > 0.0 {
                     let px = fair_post;
                     let up = q75_post.max(px);
@@ -2327,8 +3481,11 @@ fn evaluate_perfect_essences_profit(
         return;
     }
 
+    // Union shortlist: top 5 by raw market demand UNION top 5 by demand/cost so expensive
+    // top-demand Perfect & Corrupted Essences (Haste, Battle, Sorcery, Horror, Hysteria, Delirium)
+    // are NEVER evicted by 0.5 Ex filler essences before v4 evaluates them!
     #[allow(clippy::type_complexity)]
-    let mut shortlist: Vec<(f64, &crate::craft::data::CraftEssence, Vec<&CraftMod>, AffixSlot)> =
+    let mut all_cands: Vec<(f64, f64, &crate::craft::data::CraftEssence, Vec<&CraftMod>, AffixSlot)> =
         Vec::new();
     for ess in &pool.essences {
         let tier = ess.tier_enum();
@@ -2359,15 +3516,6 @@ fn evaluate_perfect_essences_profit(
             ResolvedEssenceOutcome::MarkOfTheAbyssalLord => continue,
         };
         let slot = cand_mods[0].slot();
-        let action = CraftAction::Essence {
-            tier,
-            essence_name: ess.name.clone(),
-            target_slot: slot,
-            omens: EssenceOmens::default(),
-        };
-        if !validate_action(item, &action, *rules_cfg).legal {
-            continue;
-        }
         let avg_mkt: f64 = cand_mods
             .iter()
             .map(|cm| {
@@ -2379,175 +3527,232 @@ fn evaluate_perfect_essences_profit(
             / (cand_mods.len() as f64);
         let (unit_ex, _) =
             price_canon_material_ex(&canonicalize_currency_name(&ess.name), economy);
-        shortlist.push((avg_mkt / unit_ex.max(1.0), ess, cand_mods, slot));
+        all_cands.push((avg_mkt, avg_mkt / unit_ex.max(1.0), ess, cand_mods, slot));
     }
 
-    shortlist.sort_by(|a, b| b.0.total_cmp(&a.0));
-    shortlist.truncate(3);
+    let mut by_mkt_idx: Vec<usize> = (0..all_cands.len()).collect();
+    by_mkt_idx.sort_by(|&a, &b| all_cands[b].0.total_cmp(&all_cands[a].0));
+    let mut by_roi_idx: Vec<usize> = (0..all_cands.len()).collect();
+    by_roi_idx.sort_by(|&a, &b| all_cands[b].1.total_cmp(&all_cands[a].1));
+    let mut picked: Vec<usize> = Vec::with_capacity(8);
+    for idx in by_mkt_idx.into_iter().take(5).chain(by_roi_idx.into_iter().take(5)) {
+        if !picked.contains(&idx) {
+            picked.push(idx);
+        }
+    }
 
     // Precompute `base_ext` with each removable mod stripped (<= 6 items), preserving slot for
-    // exact full-side removal filtering!
+    // exact full-side and Crystallisation removal filtering!
     let stripped_exts: Vec<(AffixSlot, V3RawExtract)> = removable
         .iter()
         .map(|rm| (rm.slot, remove_mod_from_v3_extract(base_ext, rm)))
         .collect();
 
     let mut recs: Vec<ProfitMoveRecommendation> = Vec::new();
-    for (_, ess, cand_mods, target_slot) in shortlist {
+    for idx in picked {
+        let (_, _, ess, ref cand_mods, target_slot) = all_cands[idx];
+        let tier = ess.tier_enum();
         let target_full = match target_slot {
             AffixSlot::Prefix => item.open_prefixes == 0,
             AffixSlot::Suffix => item.open_suffixes == 0,
             _ => false,
         };
-        let applicable_exts: Vec<&V3RawExtract> = stripped_exts
-            .iter()
-            .filter(|(rm_slot, _)| !target_full || *rm_slot == target_slot)
-            .map(|(_, ext)| ext)
-            .collect();
-        if applicable_exts.is_empty() {
-            continue;
-        }
 
-        let Some((cost_ex, cost_label, owned_all, missing_mats)) =
-            resolve_mats_cost(&[(ess.name.as_str(), 1)], wallet, economy, live_div)
-        else {
-            continue;
-        };
+        for crystal in [None, Some(SideOmen::Sinistral), Some(SideOmen::Dextral)] {
+            // Skip redundant Crystallisation if target side is already full and forces that same side.
+            if target_full && crystal.map(SideOmen::target_slot) == Some(target_slot) {
+                continue;
+            }
+            let action = CraftAction::Essence {
+                tier,
+                essence_name: ess.name.clone(),
+                target_slot,
+                omens: EssenceOmens {
+                    crystallisation: crystal,
+                },
+            };
+            if !validate_action(item, &action, *rules_cfg).legal {
+                continue;
+            }
+            let forced_rem_slot = crystal
+                .map(SideOmen::target_slot)
+                .or_else(|| target_full.then_some(target_slot));
+            let applicable_exts: Vec<&V3RawExtract> = stripped_exts
+                .iter()
+                .filter(|(rm_slot, _)| forced_rem_slot.is_none_or(|req| *rm_slot == req))
+                .map(|(_, ext)| ext)
+                .collect();
+            if applicable_exts.is_empty() {
+                continue;
+            }
+            // Skip Crystallisation if it doesn't narrow the removal set at all.
+            if crystal.is_some() && applicable_exts.len() == stripped_exts.len() {
+                continue;
+            }
 
-        let n_total = applicable_exts.len() * cand_mods.len();
-        let mut outcomes: Vec<(f64, f64)> = Vec::with_capacity(n_total);
-        let mut sum_sigma = 0.0f64;
-        let mut sum_iqr = 0.0f64;
-        let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
-        let p_each = 1.0 / (n_total as f64);
-        for s_ext in &applicable_exts {
-            for cm in &cand_mods {
-                let sim = apply_mod_to_v3_extract(s_ext, None, cm, false);
-                if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
-                    let (fair, _, fam_sig, iqr) =
-                        v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap);
-                    if fair.is_finite() && fair > 0.0 {
-                        outcomes.push((p_each, fair));
-                        sum_sigma += p_each * fam_sig;
-                        sum_iqr += p_each * iqr;
-                        // Probe the best-case removal outcome: if even the best removal sells cheap
-                        // on Trade2, the uniform average across all removals is strictly <= that!
-                        if best_probe.as_ref().is_none_or(|(bp, _)| fair > *bp) {
-                            let forced_lines: Vec<String> = cm
-                                .stats
-                                .iter()
-                                .map(|s| interpolate_stat_line(s, 0.5))
-                                .filter(|s| !s.trim().is_empty())
-                                .collect();
-                            best_probe = Some((
-                                fair,
-                                ProfitVerifyProbe {
-                                    post_clipboard: render_post_craft_clipboard(item, &sim),
-                                    forced_mod_lines: forced_lines,
-                                    is_anchor_ratio: n_total > 1,
-                                    is_deterministic_mod: true,
-                                    ml_probe_price_ex: fair,
-                                    probe_stratum_prob: 1.0,
-                                    probe_label: short_mod_snippet(&cm.joined_stats()),
-                                    category: sim.category.clone(),
-                                    base_name: item.base_name.clone(),
-                                    ilvl: sim.ilvl.clamp(0, 100) as u8,
-                                },
-                            ));
+            let (action_label, mats): (String, Vec<(&str, u32)>) = match crystal {
+                None => (ess.name.clone(), vec![(ess.name.as_str(), 1)]),
+                Some(SideOmen::Sinistral) => (
+                    format!("{} + Sinistral Crystallisation", ess.name),
+                    vec![
+                        (ess.name.as_str(), 1),
+                        ("Omen of Sinistral Crystallisation", 1),
+                    ],
+                ),
+                Some(SideOmen::Dextral) => (
+                    format!("{} + Dextral Crystallisation", ess.name),
+                    vec![
+                        (ess.name.as_str(), 1),
+                        ("Omen of Dextral Crystallisation", 1),
+                    ],
+                ),
+            };
+            let Some((cost_ex, cost_label, owned_all, missing_mats)) =
+                resolve_mats_cost(&mats, wallet, economy, live_div)
+            else {
+                continue;
+            };
+
+            let n_total = applicable_exts.len() * cand_mods.len();
+            let mut outcomes: Vec<(f64, f64)> = Vec::with_capacity(n_total);
+            let mut sum_sigma = 0.0f64;
+            let mut sum_iqr = 0.0f64;
+            let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
+            let p_each = 1.0 / (n_total as f64);
+            for s_ext in &applicable_exts {
+                for cm in cand_mods {
+                    let sim = apply_mod_to_v3_extract(s_ext, None, cm, false);
+                    if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
+                        let (fair, _, fam_sig, iqr) = v3_pred_post_lcb(
+                            pred,
+                            base_pred,
+                            live_div,
+                            base_cal_ln,
+                            price_cap,
+                            item.ilvl,
+                        );
+                        if fair.is_finite() && fair > 0.0 {
+                            outcomes.push((p_each, fair));
+                            sum_sigma += p_each * fam_sig;
+                            sum_iqr += p_each * iqr;
+                            if best_probe.as_ref().is_none_or(|(bp, _)| fair > *bp) {
+                                let forced_lines: Vec<String> = cm
+                                    .stats
+                                    .iter()
+                                    .map(|s| interpolate_stat_line(s, 0.5))
+                                    .filter(|s| !s.trim().is_empty())
+                                    .collect();
+                                best_probe = Some((
+                                    fair,
+                                    ProfitVerifyProbe {
+                                        post_clipboard: render_post_craft_clipboard(item, &sim),
+                                        forced_mod_lines: forced_lines,
+                                        is_anchor_ratio: n_total > 1,
+                                        is_deterministic_mod: true,
+                                        ml_probe_price_ex: fair,
+                                        probe_stratum_prob: 1.0,
+                                        probe_label: short_mod_snippet(&cm.joined_stats()),
+                                        category: sim.category.clone(),
+                                        base_name: item.base_name.clone(),
+                                        ilvl: sim.ilvl.clamp(0, 100) as u8,
+                                    },
+                                ));
+                            }
                         }
                     }
                 }
             }
-        }
-        if outcomes.is_empty() {
-            continue;
-        }
-        let p_sum: f64 = outcomes.iter().map(|(p, _)| *p).sum();
-        let exp_post: f64 = outcomes.iter().map(|(p, px)| (p / p_sum) * px).sum();
-        let avg_sigma = sum_sigma / p_sum;
-        let avg_iqr = sum_iqr / p_sum;
-        let profit_prob: f64 = outcomes
-            .iter()
-            .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
-            .map(|(p, _)| *p / p_sum)
-            .sum::<f64>()
-            .clamp(0.0, 1.0);
-        let upside = outcomes
-            .iter()
-            .map(|(_, px)| *px)
-            .fold(exp_post, f64::max);
+            if outcomes.is_empty() {
+                continue;
+            }
+            let p_sum: f64 = outcomes.iter().map(|(p, _)| *p).sum();
+            let exp_post: f64 = outcomes.iter().map(|(p, px)| (p / p_sum) * px).sum();
+            let avg_sigma = sum_sigma / p_sum;
+            let avg_iqr = sum_iqr / p_sum;
+            let profit_prob: f64 = outcomes
+                .iter()
+                .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
+                .map(|(p, _)| *p / p_sum)
+                .sum::<f64>()
+                .clamp(0.0, 1.0);
+            let upside = outcomes
+                .iter()
+                .map(|(_, px)| *px)
+                .fold(exp_post, f64::max);
 
-        let gain = exp_post - current_price_ex;
-        let net_profit = gain - cost_ex;
-        let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
-        let stat_line = if cand_mods.len() == 1 {
-            short_mod_snippet(&cand_mods[0].joined_stats())
-        } else {
-            format!(
-                "{} (1 of {} attrs)",
-                short_mod_snippet(
-                    &cand_mods[0]
-                        .joined_stats()
-                        .replace("Strength", "Str/Dex/Int")
-                ),
-                cand_mods.len()
-            )
-        };
-        let rem_desc = if target_full {
-            format!("removes 1 random {}", target_slot.short_label())
-        } else {
-            "removes 1 random mod".to_string()
-        };
-        let summary = format!(
-            "Guarantees {stat_line} ({rem_desc}): est. {} → {} ({} val, -{} cost = {} net)",
-            format_ex_compact(current_price_ex, live_div),
-            format_ex_compact(exp_post, live_div),
-            format_signed_ex(gain, live_div),
-            format_ex_compact(cost_ex, live_div),
-            format_signed_ex(net_profit, live_div),
-        );
-        let risk_note = if target_full {
-            format!(
-                "Risky — removes 1 random non-fractured {} (1-in-{})",
-                target_slot.short_label(),
-                applicable_exts.len()
-            )
-        } else {
-            format!(
-                "Risky — removes 1 random non-fractured mod (1-in-{})",
-                applicable_exts.len()
-            )
-        };
+            let gain = exp_post - current_price_ex;
+            let net_profit = gain - cost_ex;
+            let verdict =
+                classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
+            let stat_line = if cand_mods.len() == 1 {
+                short_mod_snippet(&cand_mods[0].joined_stats())
+            } else {
+                format!(
+                    "{} (1 of {} attrs)",
+                    short_mod_snippet(
+                        &cand_mods[0]
+                            .joined_stats()
+                            .replace("Strength", "Str/Dex/Int")
+                    ),
+                    cand_mods.len()
+                )
+            };
+            let rem_desc = if let Some(req) = forced_rem_slot {
+                format!("removes 1 random {}", req.short_label())
+            } else {
+                "removes 1 random mod".to_string()
+            };
+            let summary = format!(
+                "Guarantees {stat_line} ({rem_desc}): est. {} → {} ({} val, -{} cost = {} net)",
+                format_ex_compact(current_price_ex, live_div),
+                format_ex_compact(exp_post, live_div),
+                format_signed_ex(gain, live_div),
+                format_ex_compact(cost_ex, live_div),
+                format_signed_ex(net_profit, live_div),
+            );
+            let risk_note = if let Some(req) = forced_rem_slot {
+                format!(
+                    "Removes 1 random non-fractured {} (1-in-{})",
+                    req.short_label(),
+                    applicable_exts.len()
+                )
+            } else {
+                format!(
+                    "Risky — removes 1 random non-fractured mod (1-in-{})",
+                    applicable_exts.len()
+                )
+            };
 
-        recs.push(ProfitMoveRecommendation {
-            action_label: ess.name.clone(),
-            expected_post_price_ex: exp_post,
-            expected_value_gain_ex: gain,
-            cost_ex,
-            cost_label,
-            net_profit_ex: net_profit,
-            profit_prob,
-            upside_price_ex: upside,
-            verdict,
-            owned_all,
-            missing_mats,
-            summary,
-            risk_note,
-            provenance: WeightProvenance::Deterministic,
-            verification: ProfitVerificationState::MlEstimate,
-            ood_reason: None,
-            ml_post_price_ex: exp_post,
-            post_family_sigma: avg_sigma,
-            post_iqr_ln: avg_iqr,
-            verified_comp_count: None,
-            verified_total_matches: None,
-            verified_trade_url: None,
-            verify_probe: best_probe.map(|(_, p)| p),
-        });
+            recs.push(ProfitMoveRecommendation {
+                action_label,
+                expected_post_price_ex: exp_post,
+                expected_value_gain_ex: gain,
+                cost_ex,
+                cost_label,
+                net_profit_ex: net_profit,
+                profit_prob,
+                upside_price_ex: upside,
+                verdict,
+                owned_all,
+                missing_mats,
+                summary,
+                risk_note,
+                provenance: WeightProvenance::Deterministic,
+                verification: ProfitVerificationState::MlEstimate,
+                ood_reason: None,
+                ml_post_price_ex: exp_post,
+                post_family_sigma: avg_sigma,
+                post_iqr_ln: avg_iqr,
+                verified_comp_count: None,
+                verified_total_matches: None,
+                verified_trade_url: None,
+                verify_probe: best_probe.map(|(_, p)| p),
+            });
+        }
     }
 
     recs.sort_by(|a, b| b.net_profit_ex.total_cmp(&a.net_profit_ex));
-    out.extend(recs.into_iter().take(2));
+    out.extend(recs.into_iter().take(4));
 }
 
 // ---------------------------------------------------------------------------
@@ -2565,15 +3770,16 @@ fn v3_pred_to_ex(pred: V3Prediction, live_div: f64) -> (f64, f64, f64) {
 /// Converts a simulated post-craft `V3Prediction` into a live-anchored, Layer-1 epistemic LCB
 /// Exalt estimate `(lcb_post_ex, lcb_q75_ex, family_sigma, iqr_ln)`.
 ///
-/// Well-supported crafts with tight cross-family agreement (`family_sigma <= 0.55`, `iqr <= 1.65`)
-/// receive **zero** penalty; OOD splices where model families disagree or the CDF blows up have
-/// their positive hallucinated jump conservatively shrunk toward the baseline.
+/// Well-supported endgame crafts with tight cross-family agreement (`family_sigma <= 0.55`,
+/// `iqr <= 1.65`) receive **zero** penalty; OOD splices or low-iLv leveling gear (`ilvl < 60`,
+/// where `POE2M4` has sparse training support) have hallucinated positive jumps shrunk cleanly.
 fn v3_pred_post_lcb(
     pred: V3Prediction,
     base_pred: V3Prediction,
     live_div: f64,
     base_cal_ln: f64,
     price_cap: f64,
+    item_ilvl: u8,
 ) -> (f64, f64, f64, f64) {
     let shift = (live_div / pred.ref_divine_ex).ln() + base_cal_ln;
     let raw_jump_ln = (pred.q50_ln - base_pred.q50_ln).max(0.0);
@@ -2592,8 +3798,23 @@ fn v3_pred_post_lcb(
 
     let excess_sigma = (fam_sig - 0.55).max(0.0) + 0.50 * sigma_jump;
     let excess_iqr = (iqr_ln - 1.65).max(0.0);
+    // Low-iLv campaign/leveling bases (< iLv 60) have sparse training support and suffer from
+    // endgame feature leakage (e.g. Desecrated flag jumping iLv 11 gloves to endgame value).
+    // Shrink >90% of unverified positive lift on early campaign bases and cap single-step gain.
+    let low_ilvl_pen = if item_ilvl > 0 && item_ilvl < 60 && raw_jump_ln > 0.0 {
+        let shrink = if item_ilvl <= 25 {
+            0.94
+        } else if item_ilvl <= 45 {
+            0.94 - ((item_ilvl - 25) as f64 / 20.0) * 0.12
+        } else {
+            0.82 - ((item_ilvl - 45) as f64 / 15.0) * 0.30
+        };
+        shrink * raw_jump_ln
+    } else {
+        0.0
+    };
     let lcb_pen_ln = if raw_jump_ln > 0.0 {
-        (0.85 * excess_sigma + 0.25 * excess_iqr).min(raw_jump_ln)
+        (0.85 * excess_sigma + 0.25 * excess_iqr + low_ilvl_pen).min(raw_jump_ln)
     } else {
         0.0
     };
@@ -2602,11 +3823,22 @@ fn v3_pred_post_lcb(
     // Relative lift from the base state is bounded independently of any absolute base offset so
     // an identity/filler craft (`pred.q50_ln == base_pred.q50_ln`) ALWAYS equals `current_price_ex`!
     let base_anchored_ln = (base_pred.q50_ln + shift).clamp(-10.0, 20.0);
-    let clamped_rel = (q50_ln - base_anchored_ln).clamp(-6.0, 5.0);
+    let max_rel_up = if item_ilvl > 0 && item_ilvl <= 35 {
+        0.08
+    } else if item_ilvl > 0 && item_ilvl < 60 {
+        0.22
+    } else {
+        5.0
+    };
+    let clamped_rel = (q50_ln - base_anchored_ln).clamp(-6.0, max_rel_up);
     let eff_q50_ln = (base_anchored_ln + clamped_rel).clamp(-10.0, 20.0);
-    let q75_ln = (pred.q75_ln + shift - 0.5 * lcb_pen_ln)
-        .max(eff_q50_ln)
-        .clamp(-10.0, 20.0);
+    let q75_ln = if item_ilvl > 0 && item_ilvl < 60 {
+        (eff_q50_ln + (pred.q75_ln - pred.q50_ln).clamp(0.0, 0.35)).clamp(-10.0, 20.0)
+    } else {
+        (pred.q75_ln + shift - 0.5 * lcb_pen_ln)
+            .max(eff_q50_ln)
+            .clamp(-10.0, 20.0)
+    };
     (
         eff_q50_ln.exp().min(price_cap),
         q75_ln.exp().min(price_cap),
@@ -2645,7 +3877,14 @@ fn render_post_craft_clipboard(item: &CraftItemState, ext: &V3RawExtract) -> Str
 
     let mut props: Vec<String> = Vec::new();
     if ext.quality > 0.5 {
-        props.push(format!("Quality: +{}% (augmented)", ext.quality.round() as u32));
+        if let Some(cat) = item.catalyst_kind.as_deref().filter(|s| !s.trim().is_empty()) {
+            props.push(format!(
+                "Quality ({cat}): +{}% (augmented)",
+                ext.quality.round() as u32
+            ));
+        } else {
+            props.push(format!("Quality: +{}% (augmented)", ext.quality.round() as u32));
+        }
     }
     if ext.armour > 0.5 {
         props.push(format!("Armour: {}", ext.armour.round() as u32));
@@ -2798,22 +4037,23 @@ fn apply_ood_and_no_arbitrage_gate(
     let mut reason: Option<String> = None;
     if mv.expected_value_gain_ex > arb_limit_ex {
         reason = Some(format!(
-            "No-arbitrage check: offline model claims +{:.1} Ex from a {:.2} Ex click on a ~{:.1} Ex base — verifying on Trade2.",
+            "Unusually large value jump (+{:.1} Ex from a {:.2} Ex craft on a ~{:.1} Ex item) — needs a live Trade check before spending currency.",
             mv.expected_value_gain_ex, mv.cost_ex, current_price_ex,
         ));
     } else if item_ilvl > 0
         && item_ilvl < 60
-        && (is_perfect_ess || mv.expected_post_price_ex > current_price_ex * 4.5 + 4.0)
-        && mv.net_profit_ex >= 2.0
+        && (is_perfect_ess
+            || mv.net_profit_ex >= 0.35
+            || mv.expected_post_price_ex > current_price_ex * 3.0 + 2.5)
     {
         reason = Some(format!(
-            "Out-of-distribution check: endgame craft on an iLv {item_ilvl} base has sparse training support — verifying on Trade2.",
+            "Leveling gear (iLv {item_ilvl}) rarely sells above crafting cost — check live Trade before crafting to sell, or switch to My Build.",
         ));
     } else if mv.post_family_sigma >= 1.05 || mv.post_iqr_ln >= 2.85 {
-        reason = Some(format!(
-            "High model uncertainty (family spread {:.2}, CDF width {:.2}) — needs live Trade2 confirmation.",
-            mv.post_family_sigma, mv.post_iqr_ln,
-        ));
+        reason = Some(
+            "Wide market price uncertainty for this mod combo — check live Trade to confirm before spending currency."
+                .to_string(),
+        );
     }
 
     if let Some(msg) = reason {
@@ -2880,16 +4120,18 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                 let status = if report.verification_in_progress
                     || best.verification == ProfitVerificationState::Verifying
                 {
-                    "Checking Trade2…"
+                    "Checking live Trade…"
+                } else if best.verification == ProfitVerificationState::RateLimited {
+                    "Trade rate-limited"
                 } else if best.verification == ProfitVerificationState::TradeInconclusive {
-                    "Unverified OOD (few comps)"
+                    "Few live Trade matches"
                 } else {
-                    "Needs Trade2 check"
+                    "Needs live Trade check"
                 };
                 (
                     ProfitCraftVerdict::NeedsVerify,
                     format!(
-                        "{status} · {now_prefix}{now_str} → {} ({} ML est.)",
+                        "{status} · {now_prefix}{now_str} → {} ({} est.)",
                         best.action_label,
                         format_signed_ex(best.net_profit_ex, live_div),
                     ),
@@ -2916,13 +4158,24 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                 } else {
                     ""
                 };
-                (
-                    ProfitCraftVerdict::NegativeEv,
-                    format!(
-                        "Don't craft to sell{suffix} · {now_prefix}{now_str} — all lose Ex (best {})",
-                        format_signed_ex(best.net_profit_ex, live_div)
-                    ),
-                )
+                if report.item_ilvl > 0 && report.item_ilvl < 60 {
+                    (
+                        ProfitCraftVerdict::NegativeEv,
+                        format!(
+                            "Leveling base (iLv {}){suffix} · don't craft to sell (best {}) — use My Build",
+                            report.item_ilvl,
+                            format_signed_ex(best.net_profit_ex, live_div)
+                        ),
+                    )
+                } else {
+                    (
+                        ProfitCraftVerdict::NegativeEv,
+                        format!(
+                            "Don't craft to sell{suffix} · {now_prefix}{now_str} — all lose Ex (best {})",
+                            format_signed_ex(best.net_profit_ex, live_div)
+                        ),
+                    )
+                }
             }
             ProfitCraftVerdict::Unavailable => (
                 ProfitCraftVerdict::Unavailable,
@@ -2960,7 +4213,7 @@ pub(crate) fn reanchor_profit_report_to_live_price(
     }
 
     let old_cur = report.current_price_ex.max(0.05);
-    let scale = (live_fair_ex / old_cur).clamp(1e-4, 20.0);
+    let scale = (live_fair_ex / old_cur).clamp(1e-4, 200.0);
     report.current_price_ex = live_fair_ex;
     report.current_q25_ex = if live_q25_ex.is_finite() && live_q25_ex > 0.0 {
         live_q25_ex.min(live_fair_ex)
@@ -3044,7 +4297,10 @@ pub(crate) enum TradeProbeOutcome {
     Inconclusive {
         note: String,
     },
-    RateLimited,
+    RateLimited {
+        wait_secs: Option<u64>,
+        note: String,
+    },
 }
 
 /// Returns true if the report has any positive-EV or OOD-flagged candidate eligible for live
@@ -3131,14 +4387,15 @@ pub(crate) fn apply_trade_probe_result(
                 .filter(|&p| p.is_finite() && p > 0.0 && p <= 1.0)
                 .unwrap_or(if is_det_mod { 1.0 } else { 0.12 });
             let ratio = (fair_ex / ml_probe_ex.max(0.05)).clamp(0.01, 4.0);
+            let at_base_floor = fair_ex <= current_ex * 1.25 + 0.50;
             let new_post = if !is_anchor_ratio {
                 fair_ex.max(0.05)
             } else if is_det_mod {
                 // Multi-removal Perfect Essence: probe was the best-case removal, so cap by `fair_ex`.
                 (old_ml_post * ratio).min(fair_ex * 1.10).max(0.05)
-            } else if fair_ex <= current_ex * 1.15 + 0.50 {
+            } else if at_base_floor {
                 // Even the jackpot stochastic hit is trapped at the base price floor!
-                (current_ex + (old_ml_post - current_ex).max(0.0) * ratio.min(0.20))
+                (current_ex + (old_ml_post - current_ex).max(0.0) * ratio.min(0.15))
                     .min(fair_ex.max(current_ex))
                     .max(0.05)
             } else if fair_ex < ml_probe_ex {
@@ -3147,13 +4404,27 @@ pub(crate) fn apply_trade_probe_result(
             } else {
                 // Trade2 confirmed the jackpot at/above ML: ONLY credit the probed stratum's true
                 // hit probability `probe_prob` so filler strata are never falsely multiplied!
-                let extra_ev = probe_prob * (fair_ex - ml_probe_ex).min(ml_probe_ex * 2.5);
-                (old_ml_post + extra_ev).max(0.05)
+                // On low-iLv items (< 65), also bound unverified filler strata to `current_ex` so
+                // a single jackpot hit never hides hallucinated 4x filler rolls!
+                let non_probe_p = (1.0 - probe_prob).max(0.05);
+                let mut filler_ex =
+                    ((old_ml_post - probe_prob * ml_probe_ex) / non_probe_p).max(0.0);
+                if report.item_ilvl > 0
+                    && report.item_ilvl < 65
+                    && filler_ex > current_ex * 1.35 + 0.50
+                {
+                    filler_ex = current_ex;
+                    mv.profit_prob = mv.profit_prob.min(probe_prob);
+                }
+                let capped_jackpot = fair_ex.min(ml_probe_ex * 3.5);
+                (non_probe_p * filler_ex + probe_prob * capped_jackpot).max(0.05)
             };
 
             let new_gain = new_post - current_ex;
             let new_net = new_gain - mv.cost_ex;
-            if is_det_mod && new_post <= current_ex + mv.cost_ex {
+            if at_base_floor && new_post <= current_ex + mv.cost_ex {
+                mv.profit_prob = 0.0;
+            } else if is_det_mod && new_post <= current_ex + mv.cost_ex {
                 mv.profit_prob = if fair_ex <= current_ex + mv.cost_ex {
                     0.0
                 } else {
@@ -3177,10 +4448,26 @@ pub(crate) fn apply_trade_probe_result(
             mv.ood_reason = None;
 
             mv.verdict = classify_profit_verdict(new_net, mv.profit_prob, current_ex, mv.cost_ex);
+            // Economic No-Arbitrage Hard Law on leveling bases (< iLv 60): a cheap deterministic
+            // Essence click on a low-iLv base cannot print 3x+ free money on a liquid market —
+            // high Trade2 comps come from survivorship bias (players only craft Perfect Essences
+            // onto endgame gear!). Never stamp green `TradeVerified` on impossible leveling arb!
+            let leveling_arb_bias = report.item_ilvl > 0
+                && report.item_ilvl < 60
+                && is_det_mod
+                && new_net > (current_ex * 2.0 + mv.cost_ex * 2.5 + 3.0);
             let gap = (ml_probe_ex / fair_ex.max(0.05)).max(fair_ex / ml_probe_ex.max(0.05));
             let was_disproved = mv.verdict == ProfitCraftVerdict::NegativeEv
                 || (old_ml_post > new_post * 1.8 && mv.verdict != ProfitCraftVerdict::Profitable);
-            if was_disproved {
+            if leveling_arb_bias {
+                mv.verification = ProfitVerificationState::TradeInconclusive;
+                mv.verdict = ProfitCraftVerdict::NeedsVerify;
+                mv.ood_reason = Some(format!(
+                    "Selection-bias guard: Trade2 listings with this Essence mod are stronger crafts — an iLv {} leveling base will not reliably sell for ~{}.",
+                    report.item_ilvl,
+                    format_ex_compact(new_post, live_div),
+                ));
+            } else if was_disproved {
                 mv.verification = ProfitVerificationState::TradeDisproved;
                 report.probes_disproved = report.probes_disproved.saturating_add(1);
             } else {
@@ -3191,7 +4478,9 @@ pub(crate) fn apply_trade_probe_result(
                 .as_ref()
                 .map(|p| p.probe_label.as_str())
                 .unwrap_or("post-craft");
-            let tag = if was_disproved {
+            let tag = if leveling_arb_bias {
+                "Unverified (selection bias)"
+            } else if was_disproved {
                 "Trade2 disproved"
             } else {
                 "Trade2 verified"
@@ -3204,7 +4493,8 @@ pub(crate) fn apply_trade_probe_result(
                 format_ex_compact(mv.cost_ex, live_div),
                 format_signed_ex(new_net, live_div),
             );
-            if let Some(q25) = (q25_ex.is_finite() && q25_ex > 0.0).then_some(q25_ex)
+            if !leveling_arb_bias
+                && let Some(q25) = (q25_ex.is_finite() && q25_ex > 0.0).then_some(q25_ex)
                 && was_disproved
             {
                 mv.ood_reason = Some(format!(
@@ -3237,18 +4527,22 @@ pub(crate) fn apply_trade_probe_result(
                 mv.verdict = ProfitCraftVerdict::NeedsVerify;
             }
         }
-        TradeProbeOutcome::RateLimited => {
-            if report.moves[idx].verification == ProfitVerificationState::Verifying {
-                report.moves[idx].verification = if report.moves[idx].ood_reason.is_some() {
-                    ProfitVerificationState::SuspiciousOod
-                } else {
-                    ProfitVerificationState::MlEstimate
-                };
+        TradeProbeOutcome::RateLimited { wait_secs, note } => {
+            let mv = &mut report.moves[idx];
+            mv.verification = ProfitVerificationState::RateLimited;
+            mv.ood_reason = Some(note.clone());
+            if mv.verdict == ProfitCraftVerdict::Profitable {
+                mv.verdict = ProfitCraftVerdict::NeedsVerify;
             }
-            report.verification_note = Some(
-                "Trade2 rate-limit headroom reserved for Price tab — click Verify to retry."
-                    .to_string(),
-            );
+            let banner_note = if let Some(s) = wait_secs {
+                format!(
+                    "GGG Trade API rate-limited — retry in {} (or use Open on Trade).",
+                    format_wait_short(s)
+                )
+            } else {
+                note
+            };
+            report.verification_note = Some(banner_note);
         }
     }
 
@@ -3270,11 +4564,23 @@ pub(crate) fn apply_trade_probe_result(
                 mv.expected_post_price_ex = damped_post;
                 mv.expected_value_gain_ex = damped_post - current_ex;
                 mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
+                if mv.net_profit_ex <= 0.0 {
+                    mv.profit_prob = (mv.profit_prob * damp_ratio).clamp(0.0, 0.25);
+                }
                 mv.verdict = classify_profit_verdict(
                     mv.net_profit_ex,
                     mv.profit_prob,
                     current_ex,
                     mv.cost_ex,
+                );
+                mv.summary = format!(
+                    "Dampened by ~{} Trade2 base floor: est. {} → {} ({} val, -{} cost = {} net)",
+                    format_ex_compact(floor_ex, live_div),
+                    format_ex_compact(current_ex, live_div),
+                    format_ex_compact(damped_post, live_div),
+                    format_signed_ex(mv.expected_value_gain_ex, live_div),
+                    format_ex_compact(mv.cost_ex, live_div),
+                    format_signed_ex(mv.net_profit_ex, live_div),
                 );
                 if mv.verdict == ProfitCraftVerdict::Profitable {
                     mv.verdict = ProfitCraftVerdict::NeedsVerify;
@@ -3291,7 +4597,7 @@ pub(crate) fn apply_trade_probe_result(
     if report.probes_completed > 0 && report.verification_note.is_none() {
         report.verification_note = Some(if report.probes_disproved > 0 {
             format!(
-                "Trade2 checked {} move(s), disproved {} OOD estimate(s).",
+                "Trade2 checked {} move(s), disproved {} inflated offline estimate(s).",
                 report.probes_completed, report.probes_disproved
             )
         } else {
@@ -3509,6 +4815,8 @@ fn apply_mod_to_v3_extract(
         0.0
     };
 
+    let qual_mult = 1.0 + (ext.quality.max(0.0) / 100.0);
+
     for stat in &cm.stats {
         let line = interpolate_stat_line(stat, 0.5);
         let low = line.to_ascii_lowercase();
@@ -3518,12 +4826,12 @@ fn apply_mod_to_v3_extract(
                     && v > 0.0
                 {
                     if low.contains("to armour") && !low.contains("increased") {
-                        ext.armour += v * (1.0 + existing_local_ar_pct / 100.0);
+                        ext.armour += v * (1.0 + existing_local_ar_pct / 100.0) * qual_mult;
                     } else if low.contains("to evasion") && !low.contains("increased") {
-                        ext.evasion += v * (1.0 + existing_local_ev_pct / 100.0);
+                        ext.evasion += v * (1.0 + existing_local_ev_pct / 100.0) * qual_mult;
                     } else if low.contains("to maximum energy shield") && !low.contains("increased")
                     {
-                        ext.prop_es += v * (1.0 + existing_local_es_pct / 100.0);
+                        ext.prop_es += v * (1.0 + existing_local_es_pct / 100.0) * qual_mult;
                     } else if is_shield
                         && (low.contains("to block chance") || low.contains("to chance to block"))
                         && !low.contains("increased")
@@ -3560,7 +4868,8 @@ fn apply_mod_to_v3_extract(
                 }
             } else if is_weapon {
                 if low.starts_with("adds ") && low.contains("physical damage") {
-                    ext.phys_avg += parse_range_avg(&line) * (1.0 + existing_local_phys_pct / 100.0);
+                    ext.phys_avg +=
+                        parse_range_avg(&line) * (1.0 + existing_local_phys_pct / 100.0) * qual_mult;
                 } else if low.starts_with("adds ")
                     && (low.contains("fire damage")
                         || low.contains("cold damage")
@@ -3586,7 +4895,8 @@ fn apply_mod_to_v3_extract(
                         && !low.contains("increased")
                         && !low.contains("for spells")
                     {
-                        ext.crit_base += v * (1.0 + existing_local_crit_pct / 100.0);
+                        // PoE 2 local `+X% to Critical Hit Chance` adds directly to base weapon crit.
+                        ext.crit_base += v;
                     } else if line_matches_local_pct(&low, LocalPctKind::CritChance) {
                         let ratio = (1.0 + (existing_local_crit_pct + v) / 100.0)
                             / (1.0 + existing_local_crit_pct / 100.0);
@@ -3609,11 +4919,105 @@ fn apply_mod_to_v3_extract(
         if as_desecrated {
             ext.desec_mods.push(line);
         } else {
-            ext.pure_exp_mods.push(line);
+            merge_or_push_mod_line(&mut ext.pure_exp_mods, line);
         }
     }
 
     ext
+}
+
+fn mod_line_skeleton(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_num = false;
+    for ch in normalize_mod_for_match(line).chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            if !in_num {
+                out.push('#');
+                in_num = true;
+            }
+        } else {
+            in_num = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn add_mod_line_values(existing: &str, added: &str, sign: f64) -> Option<String> {
+    let mut nums_a = Vec::new();
+    let mut nums_b = Vec::new();
+    let extract_nums = |s: &str, out: &mut Vec<f64>| {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let st = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if let Ok(v) = s[st..i].parse::<f64>() {
+                    out.push(v);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    };
+    extract_nums(existing, &mut nums_a);
+    extract_nums(added, &mut nums_b);
+    if nums_a.is_empty() || nums_a.len() != nums_b.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(existing.len());
+    let bytes = existing.as_bytes();
+    let mut i = 0;
+    let mut k = 0;
+    let mut any_pos = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let st = i;
+            let mut has_dot = false;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                if bytes[i] == b'.' {
+                    has_dot = true;
+                }
+                i += 1;
+            }
+            let val = (nums_a[k] + sign * nums_b[k]).max(0.0);
+            if val > 0.05 {
+                any_pos = true;
+            }
+            if has_dot {
+                out.push_str(&format!("{val:.1}"));
+            } else {
+                out.push_str(&format!("{}", val.round() as i64));
+            }
+            k += 1;
+            let _ = st;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    if sign < 0.0 && !any_pos {
+        return Some(String::new());
+    }
+    Some(out)
+}
+
+fn merge_or_push_mod_line(mods: &mut Vec<String>, new_line: String) {
+    let skel = mod_line_skeleton(&new_line);
+    if !skel.contains('#') {
+        mods.push(new_line);
+        return;
+    }
+    if let Some(pos) = mods.iter().position(|m| mod_line_skeleton(m) == skel)
+        && let Some(merged) = add_mod_line_values(&mods[pos], &new_line, 1.0)
+    {
+        mods[pos] = merged;
+        return;
+    }
+    mods.push(new_line);
 }
 
 fn normalize_mod_for_match(raw: &str) -> String {
@@ -3709,6 +5113,24 @@ fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &ResolvedCraftMod) -
             .position(|m| normalize_mod_for_match(m) == *t)
         {
             found_line = Some(ext.desec_mods.remove(pos));
+        } else {
+            // Merged same-skeleton fallback (e.g. plain Ctrl+C merged Hybrid + Standalone Life/Phys):
+            // subtract the removed mod's values from the merged line instead of leaving it intact!
+            let t_skel = mod_line_skeleton(t);
+            if t_skel.contains('#')
+                && let Some(pos) = ext
+                    .pure_exp_mods
+                    .iter()
+                    .position(|m| mod_line_skeleton(m) == t_skel)
+                && let Some(sub) = add_mod_line_values(&ext.pure_exp_mods[pos], t, -1.0)
+            {
+                if sub.is_empty() {
+                    ext.pure_exp_mods.remove(pos);
+                } else {
+                    ext.pure_exp_mods[pos] = sub;
+                }
+                found_line = Some(t.clone());
+            }
         }
         if let Some(raw_line) = found_line {
             removed_cleaned.push(clean_mod_line(&raw_line));
@@ -3771,6 +5193,7 @@ fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &ResolvedCraftMod) -
         }
     }
 
+    let qual_mult = 1.0 + (ext.quality.max(0.0) / 100.0);
     for line in &removed_cleaned {
         let low = line.to_ascii_lowercase();
         if is_non_local_mod_line(&low) {
@@ -3781,11 +5204,14 @@ fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &ResolvedCraftMod) -
                 && v > 0.0
             {
                 if low.contains("to armour") && !low.contains("increased") {
-                    ext.armour = (ext.armour - v * (1.0 + cur_ar_pct / 100.0)).max(0.0);
+                    ext.armour =
+                        (ext.armour - v * (1.0 + cur_ar_pct / 100.0) * qual_mult).max(0.0);
                 } else if low.contains("to evasion") && !low.contains("increased") {
-                    ext.evasion = (ext.evasion - v * (1.0 + cur_ev_pct / 100.0)).max(0.0);
+                    ext.evasion =
+                        (ext.evasion - v * (1.0 + cur_ev_pct / 100.0) * qual_mult).max(0.0);
                 } else if low.contains("to maximum energy shield") && !low.contains("increased") {
-                    ext.prop_es = (ext.prop_es - v * (1.0 + cur_es_pct / 100.0)).max(0.0);
+                    ext.prop_es =
+                        (ext.prop_es - v * (1.0 + cur_es_pct / 100.0) * qual_mult).max(0.0);
                 } else if is_shield
                     && (low.contains("to block chance") || low.contains("to chance to block"))
                     && !low.contains("increased")
@@ -3796,7 +5222,7 @@ fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &ResolvedCraftMod) -
         } else if is_weapon {
             if low.starts_with("adds ") && low.contains("physical damage") {
                 ext.phys_avg = (ext.phys_avg
-                    - parse_range_avg(line) * (1.0 + cur_phys_pct / 100.0))
+                    - parse_range_avg(line) * (1.0 + cur_phys_pct / 100.0) * qual_mult)
                 .max(0.0);
             } else if low.starts_with("adds ")
                 && (low.contains("fire damage")
@@ -3813,8 +5239,7 @@ fn remove_mod_from_v3_extract(base_ext: &V3RawExtract, rem: &ResolvedCraftMod) -
                     && !low.contains("increased")
                     && !low.contains("for spells")
                 {
-                    ext.crit_base =
-                        (ext.crit_base - v * (1.0 + cur_crit_pct / 100.0)).max(0.0);
+                    ext.crit_base = (ext.crit_base - v).max(0.0);
                 } else if is_sceptre
                     && low.contains("to spirit")
                     && !low.contains("increased")
@@ -3883,6 +5308,72 @@ fn weighted_quantile_price(dist: &[(f64, f64)], q: f64) -> f64 {
         }
     }
     sorted.last().map_or(0.0, |(_, px)| *px)
+}
+
+/// Evaluates whether a `ProfitCraftReport` clears the wealth-calibrated materiality floor and
+/// OOD / verification guards to warrant a `⚒ PROFIT CRAFT` callout on the Summary tab.
+///
+/// When `allow_offline` is `false`, only `TradeVerified` candidates pass (ensuring `NeedsVerify`
+/// candidates never flash unverified numbers on Summary before Layer-3 Trade2 grounding).
+pub(crate) fn summary_profit_signal_from_report(
+    report: &ProfitCraftReport,
+    min_profit_ex: f64,
+    div_rate: f64,
+    allow_offline: bool,
+) -> Option<crate::types::SummaryProfitSignal> {
+    if report.verdict != ProfitCraftVerdict::Profitable || report.verification_in_progress {
+        return None;
+    }
+    let mv = report.moves.first()?;
+    if !mv.net_profit_ex.is_finite()
+        || mv.net_profit_ex < min_profit_ex
+        || mv.profit_prob < 0.45
+        || mv.ood_reason.is_some()
+    {
+        return None;
+    }
+    if matches!(
+        mv.verification,
+        ProfitVerificationState::SuspiciousOod
+            | ProfitVerificationState::TradeDisproved
+            | ProfitVerificationState::Verifying
+    ) {
+        return None;
+    }
+    let verified = mv.verification == ProfitVerificationState::TradeVerified;
+    if !verified && !allow_offline {
+        return None;
+    }
+    let div = if div_rate.is_finite() && div_rate > 1.0 {
+        div_rate
+    } else {
+        100.0
+    };
+    let net_s = format_signed_ex(mv.net_profit_ex, div);
+    let win_pct = (mv.profit_prob * 100.0).round() as i64;
+    let summary_line = if verified {
+        format!(
+            "{net_s} avg ({win_pct}% win) via {} · Trade2 ✓",
+            mv.action_label
+        )
+    } else {
+        format!("{net_s} est. ({win_pct}% win) via {}", mv.action_label)
+    };
+    let detail = format!(
+        "Cost {} · Value {} → {}",
+        format_ex_compact(mv.cost_ex, div),
+        format_ex_compact(report.current_price_ex, div),
+        format_ex_compact(mv.expected_post_price_ex, div),
+    );
+    Some(crate::types::SummaryProfitSignal {
+        best_move_name: mv.action_label.clone(),
+        net_profit_ex: mv.net_profit_ex,
+        profit_prob: mv.profit_prob,
+        verified,
+        summary_line,
+        detail,
+        div_rate: div,
+    })
 }
 
 fn abyssal_bone_names_for_category(category: &str, item_type: &str) -> (&'static str, &'static str) {
@@ -4912,5 +6403,102 @@ Item Level: 82
                 }
             }
         }
+    }
+
+    #[test]
+    fn phoenix_grasp_ilvl11_ood_gate_and_trade2_floor_disproof() {
+        // Exact scenario from live playtest: iLv 11 Rope Cuffs (1 Ex live) with 0P/1S open.
+        // 1. Low-iLv < 60 positive ML claim MUST be flagged SuspiciousOod (NeedsVerify), never
+        //    silently stamped green +EV.
+        let mut mv = ProfitMoveRecommendation {
+            action_label: "Exalted Orb".to_string(),
+            expected_post_price_ex: 4.5,
+            expected_value_gain_ex: 3.5,
+            cost_ex: 1.0,
+            cost_label: "1 Ex".to_string(),
+            net_profit_ex: 2.5,
+            profit_prob: 1.0,
+            upside_price_ex: 12.0,
+            verdict: ProfitCraftVerdict::Profitable,
+            owned_all: true,
+            missing_mats: Vec::new(),
+            summary: String::new(),
+            risk_note: "Safe".to_string(),
+            provenance: WeightProvenance::Deterministic,
+            verification: ProfitVerificationState::MlEstimate,
+            ood_reason: None,
+            ml_post_price_ex: 4.5,
+            post_family_sigma: 0.4,
+            post_iqr_ln: 1.2,
+            verified_comp_count: None,
+            verified_total_matches: None,
+            verified_trade_url: None,
+            verify_probe: Some(ProfitVerifyProbe {
+                post_clipboard: "Item Class: Gloves\nRarity: Rare\nPhoenix Grasp\nRope Cuffs\n--------\nItem Level: 11\n--------\n+1 to Level of all Melee Skills\n".to_string(),
+                forced_mod_lines: vec!["+16% of Armour also applies to Elemental Damage".to_string()],
+                is_anchor_ratio: true,
+                is_deterministic_mod: false,
+                ml_probe_price_ex: 10.0,
+                probe_stratum_prob: 0.08,
+                probe_label: "Armour applies to Elemental".to_string(),
+                category: "armour.gloves".to_string(),
+                base_name: "Rope Cuffs".to_string(),
+                ilvl: 11,
+            }),
+        };
+        apply_ood_and_no_arbitrage_gate(&mut mv, 1.0, 11);
+        assert_eq!(mv.verification, ProfitVerificationState::SuspiciousOod);
+        assert_eq!(mv.verdict, ProfitCraftVerdict::NeedsVerify);
+
+        // 2. When Trade2 returns raw 1 Ex comps (3082 listings at the 1 Ex commodity floor),
+        //    apply_trade_probe_result MUST disprove it (net <= 0, profit_prob == 0.0) and damp
+        //    remaining unverified moves (like Preserved Rib) too!
+        let mut rep = ProfitCraftReport {
+            current_price_ex: 1.0,
+            current_q25_ex: 0.9,
+            current_q75_ex: 1.1,
+            verdict: ProfitCraftVerdict::NeedsVerify,
+            verdict_summary: String::new(),
+            moves: vec![
+                mv.clone(),
+                ProfitMoveRecommendation {
+                    action_label: "Preserved Rib".to_string(),
+                    expected_post_price_ex: 11.9,
+                    expected_value_gain_ex: 10.9,
+                    cost_ex: 5.0,
+                    net_profit_ex: 5.9,
+                    profit_prob: 0.9,
+                    verdict: ProfitCraftVerdict::NeedsVerify,
+                    verification: ProfitVerificationState::SuspiciousOod,
+                    ..mv
+                },
+            ],
+            current_price_live: true,
+            ml_current_price_ex: 1.0,
+            live_divine_ex: 342.0,
+            item_ilvl: 11,
+            ..Default::default()
+        };
+        apply_trade_probe_result(
+            &mut rep,
+            0,
+            TradeProbeOutcome::Verified {
+                fair_ex: 1.0,
+                q25_ex: 1.0,
+                q75_ex: 1.0,
+                comp_count: 18,
+                total_matches: 3082,
+                trade_url: None,
+                live_weight: 0.85,
+            },
+        );
+        let ex_mv = rep.moves.iter().find(|m| m.action_label == "Exalted Orb").unwrap();
+        assert_eq!(ex_mv.verification, ProfitVerificationState::TradeDisproved);
+        assert_eq!(ex_mv.verdict, ProfitCraftVerdict::NegativeEv);
+        assert_eq!(ex_mv.profit_prob, 0.0);
+        assert!(ex_mv.net_profit_ex < 0.0);
+        let rib_mv = rep.moves.iter().find(|m| m.action_label == "Preserved Rib").unwrap();
+        assert!(rib_mv.summary.contains("Dampened"), "damped move must refresh summary: {}", rib_mv.summary);
+        assert!(summary_profit_signal_from_report(&rep, 3.0, 342.0, true).is_none());
     }
 }

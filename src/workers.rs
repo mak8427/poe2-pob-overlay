@@ -15,7 +15,7 @@ use crate::types::{ComparisonResult, PriceEstimate, PriceQueryOptions};
 use crate::ui::UiAction;
 use crate::{
     BENCH_POB_GEN, CRAFT_PLAN_GEN, CRAFT_REQ_GEN, DOCTOR_REQ_GEN, PROFIT_VERIFY_GEN,
-    SHUTDOWN_REQUESTED, UiEvent,
+    SHUTDOWN_REQUESTED, SUMMARY_PROFIT_GEN, UiEvent,
     dispatch_ui, lock_engine, next_price_generation, trim_process_heap, watch_file_stamp,
     worker_stack_medium, worker_stack_small,
 };
@@ -366,17 +366,14 @@ pub(crate) fn attach_base_craft_hint(
         return;
     }
     // NEVER block regular Ctrl+C on a locked CraftService: use try_lock() and fall back to
-    // pool=None (which still evaluates curated PoE 2 1.0 iLvl 81/82 & Drop-Tier hints in <0.1 ms).
+    // pool=None (which still evaluates curated PoE 2 1.0 iLvl 81/82, open slots & craftability
+    // in <0.1 ms). Always attach the parsed metadata so Summary Build/Profit callouts can inspect
+    // open affix slots & craftability with zero re-parsing!
     let hint = match craft_svc.try_lock() {
         Ok(svc) => svc.evaluate_base(raw),
         Err(_) => crate::craft::evaluate_base_craft_hint_raw(raw, None),
     };
-    if hint.worth_crafting
-        || !hint.missed_breakpoints.is_empty()
-        || hint.drop_tier_note.is_some()
-    {
-        res.base_craft_hint = Some(hint);
-    }
+    res.base_craft_hint = Some(hint);
 }
 
 #[derive(Default)]
@@ -872,6 +869,12 @@ pub(crate) enum CraftJob {
         candidate_raw: String,
         slot: String,
     },
+    ProfitScreen {
+        generation: u64,
+        candidate_raw: String,
+        live_price: Option<(f64, f64, f64)>,
+        sell_threshold_ex: f64,
+    },
     SolvePlan {
         generation: u64,
         candidate_raw: String,
@@ -892,6 +895,7 @@ pub(crate) fn spawn_craft_worker(
     price_svc: Arc<PriceService>,
     craft_svc: Arc<Mutex<crate::craft::CraftService>>,
     wallet: Arc<Mutex<DaemonWallet>>,
+    profit_verify_tx: mpsc::Sender<ProfitVerifyJob>,
 ) -> mpsc::Sender<CraftJob> {
     let (tx, rx) = mpsc::channel::<CraftJob>();
     if let Err(e) = thread::Builder::new()
@@ -909,7 +913,9 @@ pub(crate) fn spawn_craft_worker(
                     crate::craft::solver::SolveMode,
                     Option<f64>,
                 );
+                type PendingScreenJob = (u64, String, Option<(f64, f64, f64)>, f64);
                 let mut latest_report: Option<(u64, String, String)> = None;
+                let mut latest_screen: Option<PendingScreenJob> = None;
                 let mut latest_plan: Option<PendingPlanJob> = None;
                 let mut latest_bench: Option<(u64, String, String)> = None;
 
@@ -921,6 +927,17 @@ pub(crate) fn spawn_craft_worker(
                     } => {
                         if latest_report.as_ref().is_none_or(|(g, _, _)| generation >= *g) {
                             latest_report = Some((generation, candidate_raw, slot));
+                        }
+                    }
+                    CraftJob::ProfitScreen {
+                        generation,
+                        candidate_raw,
+                        live_price,
+                        sell_threshold_ex,
+                    } => {
+                        if latest_screen.as_ref().is_none_or(|(g, ..)| generation >= *g) {
+                            latest_screen =
+                                Some((generation, candidate_raw, live_price, sell_threshold_ex));
                         }
                     }
                     CraftJob::SolvePlan {
@@ -1107,6 +1124,120 @@ pub(crate) fn spawn_craft_worker(
                     trim_process_heap();
                 }
 
+                // ── 1b. Async Background Profit Craft Screen for Summary Tab (0 ms Ctrl+C) ──
+                if let Some((screen_gen, candidate_raw, live_price, sell_threshold_ex)) =
+                    latest_screen
+                    && SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen
+                {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ensure_craft_pool_loaded(&engine, &craft_svc);
+                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen {
+                            return;
+                        }
+                        let (pool_opt, weights_arc, rules_cfg) = {
+                            let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
+                            let wt = svc.ensure_weights_arc();
+                            (svc.pool_arc(), wt, svc.rules_config())
+                        };
+                        let Some(pool) = pool_opt else {
+                            return;
+                        };
+                        let item =
+                            crate::craft::CraftItemState::parse(&candidate_raw, Some(&pool));
+                        if !item.is_craftable() || item.ilvl < 65 || item.unidentified {
+                            return;
+                        }
+                        let eff_league = price_svc.effective_league("");
+                        let economy_opt = price_svc.cached_snapshot(&eff_league);
+                        let div_rate = economy_opt
+                            .as_deref()
+                            .map(|e| e.divine_ex_rate)
+                            .filter(|&r| r.is_finite() && r > 1.0)
+                            .unwrap_or(100.0);
+                        let live_anchor = live_price.or_else(|| {
+                            price_svc
+                                .try_cached_live_price_default(&candidate_raw, &eff_league)
+                                .map(|est| (est.fair_ex, est.quick_sell_ex, est.patient_ex))
+                        });
+                        let wallet_snap = {
+                            let w = wallet.lock().unwrap_or_else(|e| e.into_inner());
+                            w.state.clone()
+                        };
+                        let tag_refs = item.effective_tag_refs();
+                        let elig = pool.eligible_mods_for_item(
+                            &tag_refs,
+                            item.ilvl,
+                            &[
+                                crate::craft::ModPoolKind::Item,
+                                crate::craft::ModPoolKind::Veiled,
+                            ],
+                            None,
+                            false,
+                        );
+                        let profit_rep = crate::craft::recommend_profit_moves_with_live_price(
+                            &candidate_raw,
+                            &pool,
+                            &item,
+                            &weights_arc,
+                            &wallet_snap,
+                            economy_opt.as_deref(),
+                            &rules_cfg,
+                            &elig,
+                            live_anchor,
+                        );
+                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen {
+                            return;
+                        }
+                        let min_profit_ex = (0.20 * sell_threshold_ex).clamp(3.0, 25.0);
+                        // If any top candidate is flagged SuspiciousOod OR is a large unverified
+                        // endgame claim (iLv >= 75) with safe Trade2 headroom, verify on Trade2
+                        // BEFORE flashing Summary!
+                        let needs_trade_verify = profit_rep.moves.iter().take(2).any(|m| {
+                            m.verify_probe.is_some()
+                                && (m.verification == crate::craft::ProfitVerificationState::SuspiciousOod
+                                    || (m.verification == crate::craft::ProfitVerificationState::MlEstimate
+                                        && m.net_profit_ex >= min_profit_ex
+                                        && m.profit_prob >= 0.45))
+                        });
+                        if needs_trade_verify
+                            && item.ilvl >= 75
+                            && crate::craft::has_verifiable_profit_candidates(&profit_rep)
+                            && price_svc.has_profit_verify_headroom(2)
+                        {
+                            let _ = profit_verify_tx.send(ProfitVerifyJob {
+                                mode: ProfitVerifyMode::SummaryScreen {
+                                    generation: screen_gen,
+                                    min_profit_ex,
+                                    div_rate,
+                                },
+                                candidate_raw,
+                                profit_report: profit_rep,
+                                max_probes: 2,
+                            });
+                            return;
+                        }
+                        let signal = crate::craft::summary_profit_signal_from_report(
+                            &profit_rep,
+                            min_profit_ex,
+                            div_rate,
+                            true,
+                        );
+                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen {
+                            dispatch_ui(UiEvent::SummaryProfitScreened {
+                                candidate_raw,
+                                generation: screen_gen,
+                                signal,
+                            });
+                        }
+                    }));
+                    if let Err(payload) = run {
+                        let msg = panic_payload_message(payload.as_ref());
+                        eprintln!(
+                            "Error: craft-worker panicked on ProfitScreen gen {screen_gen}: {msg}"
+                        );
+                    }
+                }
+
                 // ── 2. Craft M3 Dual MDP Solver + 10k Concrete MC Verification ──
                 if let Some((plan_gen, candidate_raw, _slot, targets, mode, budget_ex)) =
                     latest_plan
@@ -1161,9 +1292,28 @@ pub(crate) fn spawn_craft_worker(
 
                         let item =
                             crate::craft::CraftItemState::parse(&candidate_raw, Some(&pool));
+                        // Estimate realistic starting-base replacement cost so the MDP never
+                        // recommends throwing away an expensive or already-Fractured base for 5 Ex!
+                        let cached_base_ex = price_svc
+                            .try_cached_live_price_default(&candidate_raw, &eff_league)
+                            .map(|est| est.fair_ex)
+                            .filter(|&v| v.is_finite() && v > 0.0);
+                        let est_base_cost = if item.has_fractured() {
+                            cached_base_ex.unwrap_or(250.0).max(250.0)
+                        } else if let Some(px) = cached_base_ex {
+                            px.clamp(3.0, 5_000.0)
+                        } else if item.ilvl >= 82 {
+                            20.0
+                        } else if item.ilvl >= 78 {
+                            8.0
+                        } else {
+                            5.0
+                        };
                         let cfg = crate::craft::CraftSolverConfig {
                             mode,
                             rules_config,
+                            base_cost_ex: est_base_cost,
+                            base_stock_ssf: if item.has_fractured() { 0 } else { 3 },
                             ..Default::default()
                         };
                         let seed = 0xC4AF_7133_9001u64 ^ (targets.len() as u64);
@@ -1351,11 +1501,21 @@ pub(crate) fn spawn_doctor_worker(
     tx
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) enum ProfitVerifyMode {
+    CraftTab {
+        generation: u64,
+        slot: String,
+    },
+    SummaryScreen {
+        generation: u64,
+        min_profit_ex: f64,
+        div_rate: f64,
+    },
+}
+
 pub(crate) struct ProfitVerifyJob {
-    pub(crate) generation: u64,
+    pub(crate) mode: ProfitVerifyMode,
     pub(crate) candidate_raw: String,
-    pub(crate) slot: String,
     pub(crate) profit_report: crate::craft::ProfitCraftReport,
     pub(crate) max_probes: usize,
 }
@@ -1372,50 +1532,124 @@ pub(crate) fn spawn_profit_verify_worker(
         .stack_size(worker_stack_medium())
         .spawn(move || {
             while let Ok(first_job) = rx.recv() {
-                let mut latest = first_job;
-                while let Ok(more) = rx.try_recv() {
-                    if more.generation >= latest.generation {
-                        latest = more;
+                let mut latest_craft: Option<ProfitVerifyJob> = None;
+                let mut latest_summary: Option<ProfitVerifyJob> = None;
+                let mut enqueue = |job: ProfitVerifyJob| match job.mode {
+                    ProfitVerifyMode::CraftTab { generation, .. } => {
+                        if latest_craft.as_ref().is_none_or(|cur| match cur.mode {
+                            ProfitVerifyMode::CraftTab { generation: g, .. } => generation >= g,
+                            _ => true,
+                        }) {
+                            latest_craft = Some(job);
+                        }
                     }
-                }
-                let job_gen = latest.generation;
-                if PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen {
-                    continue;
-                }
-                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let league = {
-                        let mut eng = lock_engine(&engine);
-                        resolve_active_league(&mut eng, Some(price_svc.as_ref()))
-                    };
-                    if PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen {
-                        return;
-                    }
-                    let mut rep = latest.profit_report;
-                    let raw = latest.candidate_raw;
-                    let slot = latest.slot;
-                    price_svc.verify_profit_report_iterative(
-                        &mut rep,
-                        &league,
-                        latest.max_probes.min(3),
-                        || {
-                            PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen
-                                || SHUTDOWN_REQUESTED.load(Ordering::Acquire)
-                        },
-                        |updated| {
-                            if PROFIT_VERIFY_GEN.load(Ordering::Acquire) == job_gen {
-                                dispatch_ui(UiEvent::ProfitVerificationUpdate {
-                                    candidate_raw: raw.clone(),
-                                    slot: slot.clone(),
-                                    generation: job_gen,
-                                    profit_report: Box::new(updated.clone()),
-                                });
+                    ProfitVerifyMode::SummaryScreen { generation, .. } => {
+                        if latest_summary.as_ref().is_none_or(|cur| match cur.mode {
+                            ProfitVerifyMode::SummaryScreen { generation: g, .. } => {
+                                generation >= g
                             }
-                        },
-                    );
-                }));
-                if let Err(payload) = run {
-                    let msg = panic_payload_message(payload.as_ref());
-                    eprintln!("Error: profit-verify worker panicked on gen {job_gen}: {msg}");
+                            _ => true,
+                        }) {
+                            latest_summary = Some(job);
+                        }
+                    }
+                };
+                enqueue(first_job);
+                while let Ok(more) = rx.try_recv() {
+                    enqueue(more);
+                }
+
+                // 1. Prioritize interactive Craft tab verification.
+                if let Some(job) = latest_craft
+                    && let ProfitVerifyMode::CraftTab {
+                        generation: job_gen,
+                        slot,
+                    } = job.mode
+                    && PROFIT_VERIFY_GEN.load(Ordering::Acquire) == job_gen
+                {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let league = {
+                            let mut eng = lock_engine(&engine);
+                            resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                        };
+                        if PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen {
+                            return;
+                        }
+                        let mut rep = job.profit_report;
+                        let raw = job.candidate_raw;
+                        price_svc.verify_profit_report_iterative(
+                            &mut rep,
+                            &league,
+                            job.max_probes.min(3),
+                            || {
+                                PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen
+                                    || SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                            },
+                            |updated| {
+                                if PROFIT_VERIFY_GEN.load(Ordering::Acquire) == job_gen {
+                                    dispatch_ui(UiEvent::ProfitVerificationUpdate {
+                                        candidate_raw: raw.clone(),
+                                        slot: slot.clone(),
+                                        generation: job_gen,
+                                        profit_report: Box::new(updated.clone()),
+                                    });
+                                }
+                            },
+                        );
+                    }));
+                    if let Err(payload) = run {
+                        let msg = panic_payload_message(payload.as_ref());
+                        eprintln!("Error: profit-verify worker panicked on gen {job_gen}: {msg}");
+                    }
+                }
+
+                // 2. Background Summary Profit Craft screening (only notifies Summary after
+                //    Trade2 confirms +EV >= materiality floor).
+                if let Some(job) = latest_summary
+                    && let ProfitVerifyMode::SummaryScreen {
+                        generation: screen_gen,
+                        min_profit_ex,
+                        div_rate,
+                    } = job.mode
+                    && SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen
+                {
+                    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let league = price_svc.effective_league("");
+                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen {
+                            return;
+                        }
+                        let mut rep = job.profit_report;
+                        let raw = job.candidate_raw;
+                        price_svc.verify_profit_report_iterative(
+                            &mut rep,
+                            &league,
+                            job.max_probes.min(2),
+                            || {
+                                SUMMARY_PROFIT_GEN.load(Ordering::Acquire) != screen_gen
+                                    || SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                            },
+                            |_| {},
+                        );
+                        if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == screen_gen {
+                            let signal = crate::craft::summary_profit_signal_from_report(
+                                &rep,
+                                min_profit_ex,
+                                div_rate,
+                                false,
+                            );
+                            dispatch_ui(UiEvent::SummaryProfitScreened {
+                                candidate_raw: raw,
+                                generation: screen_gen,
+                                signal,
+                            });
+                        }
+                    }));
+                    if let Err(payload) = run {
+                        let msg = panic_payload_message(payload.as_ref());
+                        eprintln!(
+                            "Error: profit-verify summary screen panicked on gen {screen_gen}: {msg}"
+                        );
+                    }
                 }
             }
         })
@@ -2044,14 +2278,30 @@ pub(crate) fn spawn_ui_action_worker(
                 } => {
                     if PROFIT_VERIFY_GEN.load(Ordering::Acquire) == generation
                         && let Err(e) = profit_verify_tx.send(ProfitVerifyJob {
-                            generation,
+                            mode: ProfitVerifyMode::CraftTab { generation, slot },
                             candidate_raw,
-                            slot,
                             profit_report: *profit_report,
                             max_probes,
                         })
                     {
                         eprintln!("Error: profit-verify channel closed: {e}");
+                    }
+                }
+                UiAction::ScreenCraftProfit {
+                    candidate_raw,
+                    live_price,
+                    sell_threshold_ex,
+                    generation,
+                } => {
+                    if SUMMARY_PROFIT_GEN.load(Ordering::Acquire) == generation
+                        && let Err(e) = craft_tx.send(CraftJob::ProfitScreen {
+                            generation,
+                            candidate_raw,
+                            live_price,
+                            sell_threshold_ex,
+                        })
+                    {
+                        eprintln!("Error: craft-worker channel closed on ScreenCraftProfit: {e}");
                     }
                 }
                 UiAction::SolveCraftPlan {

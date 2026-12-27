@@ -14,13 +14,13 @@ use crate::craft::data::{
 };
 use crate::craft::item_state::{CraftItemState, ItemRarity, ResolvedCraftMod};
 use crate::craft::rules::{
-    AbyssalBoneTier, AbyssalLordOmen, ChaosOmens, CraftAction, CurrencyOrb, DesecrateApplyOmens,
-    DesecrateUnveilOmens, EssenceOmens, ExaltOmens, RegalOmens, RulesConfig, SideOmen,
-    abyssal_echoes_single_target_prob, alchemy_affix_splits, chaos_add_possible_slots,
-    chaos_removal_distribution, collect_item_homogenising_tags, evaluate_fracturing_orb,
-    filter_homogenising_pool_with_pool, filter_mods_with_floor_and_retention,
-    mod_matches_abyssal_lord_with_pool, orb_level_floor, unveil_3_without_replacement_prob,
-    validate_action,
+    AbyssalBoneTier, AbyssalLordOmen, AnnulOmen, ChaosOmens, CraftAction, CurrencyOrb,
+    DesecrateApplyOmens, DesecrateUnveilOmens, EssenceOmens, ExaltOmens, RegalOmens, RulesConfig,
+    SideOmen, abyssal_echoes_single_target_prob, alchemy_affix_splits, annul_removal_distribution,
+    chaos_add_possible_slots, chaos_removal_distribution, collect_item_homogenising_tags,
+    evaluate_fracturing_orb, filter_homogenising_pool_with_pool,
+    filter_mods_with_floor_and_retention, mod_matches_abyssal_lord_with_pool, orb_level_floor,
+    unveil_3_without_replacement_prob, validate_action,
 };
 use crate::craft::wallet::{BudgetMode, WalletState, WalletValuationMode};
 use crate::craft::weights::{
@@ -509,10 +509,21 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 rules_cfg,
                 &mut recs,
             );
+
+            // 4. Magic 2-mod Annul (isolate a single high-tier keeper from a dead 2nd mod)
+            evaluate_annul_moves(
+                item,
+                &existing_values,
+                wallet,
+                economy,
+                div_rate,
+                rules_cfg,
+                &mut recs,
+            );
         }
 
         ItemRarity::Rare => {
-            // 1. Exalted / Greater Exalted / Perfect Exalted × {None, Sinistral, Dextral} × {None, Greater Exaltation}
+            // 1. Exalted / Greater Exalted / Perfect Exalted × {None, Sinistral, Dextral} × {None, Greater Exaltation, Catalysing}
             evaluate_rare_exalts(
                 pool,
                 item,
@@ -525,7 +536,8 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 &mut recs,
             );
 
-            // 2. Chaos Orb + Omen of Whittling (× {None, Sinistral Erasure, Dextral Erasure})
+            // 2. Chaos / Greater / Perfect Chaos + Omen of Whittling (× {None, Sinistral/Dextral Erasure})
+            //    + Plain/Greater/Perfect Chaos & standalone Erasure on Fractured / full-junk Rares
             evaluate_whittling_chaos(
                 pool,
                 item,
@@ -544,8 +556,26 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 rules_cfg,
                 &mut recs,
             );
+            evaluate_plain_and_erasure_chaos(
+                pool,
+                item,
+                &prepared_item_refs,
+                &existing_values,
+                ilvl,
+                is_non_equip,
+                item_pools,
+                &scorer,
+                target_threshold,
+                weights,
+                base_bucket,
+                wallet,
+                economy,
+                div_rate,
+                rules_cfg,
+                &mut recs,
+            );
 
-            // 3. Top applicable Perfect Essences × {None, Sinistral/Dextral Crystallisation}
+            // 3. Top applicable Perfect & Corrupted Essences × {None, Sinistral/Dextral Crystallisation}
             evaluate_rare_perfect_essences(
                 pool,
                 item,
@@ -561,7 +591,18 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 &mut recs,
             );
 
-            // 4. Preserved / Ancient Abyssal Bone × {None, Sinistral/Dextral Necromancy} × {None, AbyssalLordOmen} × {None, Abyssal Echoes}
+            // 4. Annulment (Omen of Light to clear bricked Desecrated mod + Sinistral/Dextral/Plain Annul)
+            evaluate_annul_moves(
+                item,
+                &existing_values,
+                wallet,
+                economy,
+                div_rate,
+                rules_cfg,
+                &mut recs,
+            );
+
+            // 5. Gnawed / Preserved / Ancient Abyssal Bone × {None, Sinistral/Dextral Necromancy} × {None, AbyssalLordOmen} × {None, Abyssal Echoes}
             //    OR Well of Souls Unveil (+ optional Omen of Abyssal Echoes) when an unrevealed Desecrated mod is present!
             if include_veiled {
                 if item.has_unrevealed_desecrated() {
@@ -597,7 +638,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                 }
             }
 
-            // 5. Fracturing Orb (highlighting 33.3% unrevealed-desecrated bonus!)
+            // 6. Fracturing Orb (highlighting 33.3% unrevealed-desecrated bonus & 3-mod stage setup!)
             evaluate_fracture_move(
                 item,
                 &existing_values,
@@ -2559,7 +2600,8 @@ fn evaluate_rare_exalts(
                             side,
                             &base_tags,
                         );
-                        let ev = (est.mid * avg_hit_val).max(single_ev * 1.75);
+                        // 2-draw additive expectation (`ev1 + ev2` adjusted slightly for group exclusion).
+                        let ev = (single_ev * 1.92).max(est.mid * avg_hit_val);
                         (est, ev)
                     } else {
                         (single_prob, single_ev)
@@ -2598,9 +2640,121 @@ fn evaluate_rare_exalts(
                         recs.push(rec);
                     }
                 }
+
+                // Omen of Catalysing Exaltation (when item already has Catalyst quality on Ring/Amulet/Grasping Mail)
+                if !legacy_homog
+                    && item.quality > 0
+                    && let Some(cat_kind) = item.catalyst_kind.as_deref()
+                {
+                    let cat_action = CraftAction::Exalt {
+                        orb,
+                        omens: ExaltOmens {
+                            side,
+                            greater_exaltation: false,
+                            catalysing: true,
+                            legacy_homogenising: false,
+                        },
+                    };
+                    if validate_action(item, &cat_action, *rules_cfg).legal {
+                        let cat_filtered =
+                            filter_prepared_by_catalyst_kind(pool, &filtered, cat_kind);
+                        if !cat_filtered.is_empty() && cat_filtered.len() < filtered.len() {
+                            let (c_prob, c_ev, _) =
+                                single_roll_stats_mixed_slots(&cat_filtered, &allowed_slots);
+                            if c_prob.mid > single_prob.mid + 0.02 {
+                                let mut c_mats: [(&str, u32); 3] = [
+                                    (orb_mat, 1),
+                                    ("Omen of Catalysing Exaltation", 1),
+                                    ("", 0),
+                                ];
+                                let mut c_len = 2usize;
+                                let c_label = match side {
+                                    None => format!("{orb_label} + Catalysing Exaltation"),
+                                    Some(SideOmen::Sinistral) => {
+                                        c_mats[c_len] = ("Omen of Sinistral Exaltation", 1);
+                                        c_len += 1;
+                                        format!("{orb_label} + Sinistral + Catalysing Exaltation")
+                                    }
+                                    Some(SideOmen::Dextral) => {
+                                        c_mats[c_len] = ("Omen of Dextral Exaltation", 1);
+                                        c_len += 1;
+                                        format!("{orb_label} + Dextral + Catalysing Exaltation")
+                                    }
+                                };
+                                let note = format_targets_note_prepared(&cat_filtered);
+                                if let Some(rec) = build_recommendation_str(
+                                    c_label,
+                                    c_prob,
+                                    &c_mats[..c_len],
+                                    c_ev,
+                                    note,
+                                    format!(
+                                        "Consumes {}% {cat_kind} Catalyst quality to target matching tags",
+                                        item.quality
+                                    ),
+                                    wallet,
+                                    economy,
+                                    div_rate,
+                                ) {
+                                    recs.push(rec);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+pub(crate) fn catalyst_matching_tags(catalyst_kind: &str) -> &'static [&'static str] {
+    let low = catalyst_kind.trim().to_ascii_lowercase();
+    if low.contains("flesh") || low.contains("life") {
+        &["life"]
+    } else if low.contains("neural") || low.contains("mana") {
+        &["mana"]
+    } else if low.contains("carapace") || low.contains("defen") {
+        &["defences"]
+    } else if low.contains("uul") || low.contains("phys") {
+        &["physical"]
+    } else if low.contains("xoph") || low.contains("fire") {
+        &["fire"]
+    } else if low.contains("tul") || low.contains("cold") {
+        &["cold"]
+    } else if low.contains("esh") || low.contains("light") {
+        &["lightning"]
+    } else if low.contains("chayula") || low.contains("chaos") {
+        &["chaos"]
+    } else if low.contains("adaptive") || low.contains("attr") {
+        &["attribute"]
+    } else if low.contains("reaver") || low.contains("attack") {
+        &["attack"]
+    } else if low.contains("sibilant") || low.contains("caster") {
+        &["caster"]
+    } else if low.contains("skitter") || low.contains("speed") {
+        &["speed"]
+    } else {
+        &[]
+    }
+}
+
+fn filter_prepared_by_catalyst_kind<'a, 'b>(
+    pool: &CraftPool,
+    prepared: &[&'b PreparedMod<'a>],
+    catalyst_kind: &str,
+) -> Vec<&'b PreparedMod<'a>> {
+    let want_tags = catalyst_matching_tags(catalyst_kind);
+    if want_tags.is_empty() || prepared.is_empty() {
+        return Vec::new();
+    }
+    prepared
+        .iter()
+        .copied()
+        .filter(|pm| {
+            pool.mod_tags_iter(pm.em.mod_entry)
+                .any(|mt| want_tags.iter().any(|w| mt.eq_ignore_ascii_case(w)))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2677,153 +2831,505 @@ fn evaluate_whittling_chaos(
             whittling: true,
             erasure,
         };
-        let action = CraftAction::Chaos {
-            orb: CurrencyOrb::Chaos,
-            omens,
-        };
-        if !validate_action(item, &action, *rules_cfg).legal {
-            continue;
-        }
-
         let rem_dist = chaos_removal_distribution(item, omens);
         if rem_dist.is_empty() {
             continue;
         }
 
-        let mut mid_acc = 0.0f64;
-        let mut low_acc = 0.0f64;
-        let mut high_acc = 0.0f64;
-        let mut exp_val_acc = 0.0f64;
-        let mut prov = WeightProvenance::Deterministic;
-        let mut gain_note = String::new();
-
         let mut filt_buf: Vec<&PreparedMod<'_>> = Vec::with_capacity(prepared_item.len());
         let mut post_groups_stack: [&str; 8] = [""; 8];
 
-        for (step_idx, &(rem_idx, p_rem)) in rem_dist.iter().enumerate() {
-            let rem_mod = &item.explicit_mods[rem_idx];
-            let add_slots = chaos_add_possible_slots(item, rem_mod.slot);
-            if add_slots.is_empty() {
+        // Evaluate Chaos, Greater Chaos (iLv 35+), and Perfect Chaos (iLv 50+) with Whittling!
+        let chaos_orbs: [(CurrencyOrb, &str, &str); 3] = [
+            (CurrencyOrb::Chaos, "Chaos Orb", ""),
+            (CurrencyOrb::GreaterChaos, "Greater Chaos Orb", "Greater "),
+            (CurrencyOrb::PerfectChaos, "Perfect Chaos Orb", "Perfect "),
+        ];
+
+        for (orb, orb_mat, orb_prefix) in chaos_orbs {
+            let action = CraftAction::Chaos { orb, omens };
+            if !validate_action(item, &action, *rules_cfg).legal {
                 continue;
             }
-            let mut pg_len = 0usize;
-            for (i, m) in item.explicit_mods.iter().enumerate() {
-                if i != rem_idx && !m.group.is_empty() && pg_len < post_groups_stack.len() {
-                    post_groups_stack[pg_len] = m.group.as_str();
-                    pg_len += 1;
+            let floor = orb_level_floor(orb);
+
+            let mut mid_acc = 0.0f64;
+            let mut low_acc = 0.0f64;
+            let mut high_acc = 0.0f64;
+            let mut exp_val_acc = 0.0f64;
+            let mut prov = WeightProvenance::Deterministic;
+            let mut gain_note = String::new();
+
+            for (step_idx, &(rem_idx, p_rem)) in rem_dist.iter().enumerate() {
+                let rem_mod = &item.explicit_mods[rem_idx];
+                let add_slots = chaos_add_possible_slots(item, rem_mod.slot);
+                if add_slots.is_empty() {
+                    continue;
+                }
+                let mut pg_len = 0usize;
+                for (i, m) in item.explicit_mods.iter().enumerate() {
+                    if i != rem_idx && !m.group.is_empty() && pg_len < post_groups_stack.len() {
+                        post_groups_stack[pg_len] = m.group.as_str();
+                        pg_len += 1;
+                    }
+                }
+                let post_groups = &post_groups_stack[..pg_len];
+
+                let (est, rep_ev, note_opt) = if rem_mod.added_tags.is_empty() {
+                    filter_prepared_refs_excluding_slice_into(
+                        prepared_item,
+                        post_groups,
+                        &add_slots,
+                        floor,
+                        false,
+                        &mut filt_buf,
+                    );
+                    let (e, ev, _) = single_roll_stats_mixed_slots(&filt_buf, &add_slots);
+                    let note = if step_idx == 0 {
+                        Some(format_targets_note_prepared(&filt_buf))
+                    } else {
+                        None
+                    };
+                    (e, ev, note)
+                } else {
+                    let post_tags = effective_tags_without_mod(pool, item, rem_idx);
+                    let post_tag_refs: HashSet<&str> =
+                        post_tags.iter().map(String::as_str).collect();
+                    let elig = pool.eligible_mods_for_item(
+                        &post_tag_refs,
+                        ilvl,
+                        item_pools,
+                        None,
+                        !is_jewel,
+                    );
+                    let prep = prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
+                    let mut local_filt: Vec<&PreparedMod<'_>> = Vec::with_capacity(prep.len());
+                    filter_prepared_slice_excluding_into(
+                        &prep,
+                        post_groups,
+                        &add_slots,
+                        floor,
+                        false,
+                        &mut local_filt,
+                    );
+                    let (e, ev, _) = single_roll_stats_mixed_slots(&local_filt, &add_slots);
+                    let note = if step_idx == 0 {
+                        Some(format_targets_note_prepared(&local_filt))
+                    } else {
+                        None
+                    };
+                    (e, ev, note)
+                };
+
+                mid_acc += p_rem * est.mid;
+                low_acc += p_rem * est.low;
+                high_acc += p_rem * est.high;
+                exp_val_acc += p_rem * rep_ev;
+                prov = prov.combine(est.provenance);
+                if let Some(n) = note_opt {
+                    gain_note = n;
                 }
             }
-            let post_groups = &post_groups_stack[..pg_len];
 
-            let (est, rep_ev, note_opt) = if rem_mod.added_tags.is_empty() {
-                filter_prepared_refs_excluding_slice_into(
-                    prepared_item,
-                    post_groups,
-                    &add_slots,
-                    None,
-                    false,
-                    &mut filt_buf,
-                );
-                let (e, ev, _) = single_roll_stats_mixed_slots(&filt_buf, &add_slots);
-                let note = if step_idx == 0 {
-                    Some(format_targets_note_prepared(&filt_buf))
-                } else {
-                    None
+            let mid = clamp_prob(mid_acc);
+            let prob_est = ProbabilityEstimate {
+                mid,
+                low: clamp_prob(low_acc).min(mid),
+                high: clamp_prob(high_acc).max(mid),
+                provenance: prov,
+            };
+            if prob_est.mid <= 0.0 {
+                continue;
+            }
+
+            let mut mats: [(&str, u32); 3] = [(orb_mat, 1), ("Omen of Whittling", 1), ("", 0)];
+            let mut mats_len = 2usize;
+            if let Some(side) = erasure {
+                let e_name = match side {
+                    SideOmen::Sinistral => "Omen of Sinistral Erasure",
+                    SideOmen::Dextral => "Omen of Dextral Erasure",
                 };
-                (e, ev, note)
+                mats[mats_len] = (e_name, 1);
+                mats_len += 1;
+            }
+
+            let rem_mod = &item.explicit_mods[assess.target_indices[0]];
+            let risk_note = if assess.is_tie {
+                format!(
+                    "Removes 1 of {} tied iLv {} mods",
+                    assess.target_indices.len(),
+                    assess.target_ilvl.unwrap_or(0)
+                )
             } else {
-                let post_tags = effective_tags_without_mod(pool, item, rem_idx);
-                let post_tag_refs: HashSet<&str> = post_tags.iter().map(String::as_str).collect();
-                let elig = pool.eligible_mods_for_item(
-                    &post_tag_refs,
-                    ilvl,
-                    item_pools,
-                    None,
-                    !is_jewel,
-                );
-                let prep = prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
-                let mut local_filt: Vec<&PreparedMod<'_>> = Vec::with_capacity(prep.len());
-                filter_prepared_slice_excluding_into(
-                    &prep,
-                    post_groups,
-                    &add_slots,
-                    None,
-                    false,
-                    &mut local_filt,
-                );
-                let (e, ev, _) = single_roll_stats_mixed_slots(&local_filt, &add_slots);
-                let note = if step_idx == 0 {
-                    Some(format_targets_note_prepared(&local_filt))
-                } else {
-                    None
-                };
-                (e, ev, note)
+                format!(
+                    "Removes {} (iLv {})",
+                    short_stat_line(&rem_mod.line),
+                    assess.target_ilvl.unwrap_or(0)
+                )
             };
 
-            mid_acc += p_rem * est.mid;
-            low_acc += p_rem * est.low;
-            high_acc += p_rem * est.high;
-            exp_val_acc += p_rem * rep_ev;
-            prov = prov.combine(est.provenance);
-            if let Some(n) = note_opt {
-                gain_note = n;
+            let net_val = exp_val_acc - avg_removed_val;
+            if !net_val.is_finite() || net_val <= 0.0 {
+                continue;
+            }
+
+            let eff_label = if orb_prefix.is_empty() {
+                label.to_string()
+            } else {
+                format!("{orb_prefix}{label}")
+            };
+
+            if let Some(rec) = build_recommendation_str(
+                eff_label,
+                prob_est,
+                &mats[..mats_len],
+                net_val,
+                gain_note,
+                risk_note,
+                wallet,
+                economy,
+                div_rate,
+            ) {
+                recs.push(rec);
             }
         }
+    }
+}
 
-        let mid = clamp_prob(mid_acc);
-        let prob_est = ProbabilityEstimate {
-            mid,
-            low: clamp_prob(low_acc).min(mid),
-            high: clamp_prob(high_acc).max(mid),
-            provenance: prov,
+/// Evaluates Plain / Greater / Perfect Chaos Orb (without Whittling) and standalone
+/// `Sinistral/Dextral Erasure` on Rare items — essential for Fractured T1 bases and budget
+/// rerolling on full 6-mod Rares when 1,200 Ex Whittling is overkill.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_plain_and_erasure_chaos(
+    pool: &CraftPool,
+    item: &CraftItemState,
+    prepared_item: &[&PreparedMod<'_>],
+    existing_values: &[f64],
+    ilvl: u8,
+    is_jewel: bool,
+    item_pools: &[ModPoolKind],
+    scorer: &BuildModScorer,
+    target_threshold: f64,
+    weights: &WeightTable,
+    base_bucket: &str,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    div_rate: f64,
+    rules_cfg: &RulesConfig,
+    recs: &mut Vec<NextMoveRecommendation>,
+) {
+    let is_full = item.open_prefixes == 0 && item.open_suffixes == 0;
+    let has_fractured = item.has_fractured();
+    if !has_fractured && !is_full && item.explicit_mods.len() < 4 {
+        return;
+    }
+
+    let mut filt_buf: Vec<&PreparedMod<'_>> = Vec::with_capacity(prepared_item.len());
+    let mut post_groups_stack: [&str; 8] = [""; 8];
+    let mut best_plain: Option<(f64, NextMoveRecommendation)> = None;
+
+    for erasure in [None, Some(SideOmen::Sinistral), Some(SideOmen::Dextral)] {
+        let omens = ChaosOmens {
+            whittling: false,
+            erasure,
         };
-        if prob_est.mid <= 0.0 {
+        let rem_dist = chaos_removal_distribution(item, omens);
+        if rem_dist.is_empty() {
+            continue;
+        }
+        let avg_rem: f64 = rem_dist
+            .iter()
+            .map(|&(idx, p)| p * existing_values.get(idx).copied().unwrap_or(0.0))
+            .sum();
+        let vital_risk: f64 = rem_dist
+            .iter()
+            .filter(|&&(idx, _)| existing_values.get(idx).copied().unwrap_or(0.0) >= 0.65)
+            .map(|&(_, p)| p)
+            .sum();
+        // Only recommend blind/side Chaos if expected removed value is modest and vital risk is acceptable.
+        if avg_rem >= 0.52 || vital_risk > 0.50 {
+            continue;
+        }
+        // Skip standalone Erasure unless it meaningfully reduces vital-mod risk vs plain Chaos.
+        if erasure.is_some() && vital_risk > 0.25 {
             continue;
         }
 
-        let mut mats: [(&str, u32); 3] = [("Chaos Orb", 1), ("Omen of Whittling", 1), ("", 0)];
-        let mut mats_len = 2usize;
-        if let Some(side) = erasure {
-            let e_name = match side {
-                SideOmen::Sinistral => "Omen of Sinistral Erasure",
-                SideOmen::Dextral => "Omen of Dextral Erasure",
+        for (orb, orb_mat, orb_short) in [
+            (CurrencyOrb::Chaos, "Chaos Orb", "Chaos Orb"),
+            (CurrencyOrb::GreaterChaos, "Greater Chaos Orb", "Greater Chaos"),
+            (CurrencyOrb::PerfectChaos, "Perfect Chaos Orb", "Perfect Chaos"),
+        ] {
+            let action = CraftAction::Chaos { orb, omens };
+            if !validate_action(item, &action, *rules_cfg).legal {
+                continue;
+            }
+            let floor = orb_level_floor(orb);
+
+            let mut mid_acc = 0.0f64;
+            let mut low_acc = 0.0f64;
+            let mut high_acc = 0.0f64;
+            let mut exp_val_acc = 0.0f64;
+            let mut prov = WeightProvenance::Deterministic;
+            let mut gain_note = String::new();
+
+            for (step_idx, &(rem_idx, p_rem)) in rem_dist.iter().enumerate() {
+                let rem_mod = &item.explicit_mods[rem_idx];
+                let add_slots = chaos_add_possible_slots(item, rem_mod.slot);
+                if add_slots.is_empty() {
+                    continue;
+                }
+                let mut pg_len = 0usize;
+                for (i, m) in item.explicit_mods.iter().enumerate() {
+                    if i != rem_idx && !m.group.is_empty() && pg_len < post_groups_stack.len() {
+                        post_groups_stack[pg_len] = m.group.as_str();
+                        pg_len += 1;
+                    }
+                }
+                let post_groups = &post_groups_stack[..pg_len];
+                let (est, rep_ev, note_opt) = if rem_mod.added_tags.is_empty() {
+                    filter_prepared_refs_excluding_slice_into(
+                        prepared_item,
+                        post_groups,
+                        &add_slots,
+                        floor,
+                        false,
+                        &mut filt_buf,
+                    );
+                    let (e, ev, _) = single_roll_stats_mixed_slots(&filt_buf, &add_slots);
+                    (e, ev, (step_idx == 0).then(|| format_targets_note_prepared(&filt_buf)))
+                } else {
+                    let post_tags = effective_tags_without_mod(pool, item, rem_idx);
+                    let post_tag_refs: HashSet<&str> =
+                        post_tags.iter().map(String::as_str).collect();
+                    let elig = pool.eligible_mods_for_item(
+                        &post_tag_refs,
+                        ilvl,
+                        item_pools,
+                        None,
+                        !is_jewel,
+                    );
+                    let prep = prepare_mods(&elig, scorer, target_threshold, weights, base_bucket);
+                    let mut local_filt: Vec<&PreparedMod<'_>> = Vec::with_capacity(prep.len());
+                    filter_prepared_slice_excluding_into(
+                        &prep,
+                        post_groups,
+                        &add_slots,
+                        floor,
+                        false,
+                        &mut local_filt,
+                    );
+                    let (e, ev, _) = single_roll_stats_mixed_slots(&local_filt, &add_slots);
+                    (e, ev, (step_idx == 0).then(|| format_targets_note_prepared(&local_filt)))
+                };
+                mid_acc += p_rem * est.mid;
+                low_acc += p_rem * est.low;
+                high_acc += p_rem * est.high;
+                exp_val_acc += p_rem * rep_ev;
+                prov = prov.combine(est.provenance);
+                if let Some(n) = note_opt {
+                    gain_note = n;
+                }
+            }
+
+            let net_val = exp_val_acc - avg_rem;
+            if !net_val.is_finite() || net_val <= 0.08 {
+                continue;
+            }
+            let mid = clamp_prob(mid_acc);
+            let prob_est = ProbabilityEstimate {
+                mid,
+                low: clamp_prob(low_acc).min(mid),
+                high: clamp_prob(high_acc).max(mid),
+                provenance: prov,
             };
-            mats[mats_len] = (e_name, 1);
-            mats_len += 1;
+            let (label, mats, risk_note): (String, Vec<(&str, u32)>, String) = match erasure {
+                None => (
+                    orb_short.to_string(),
+                    vec![(orb_mat, 1)],
+                    if has_fractured {
+                        "Fractured mod is protected — swaps 1 random non-fractured mod".to_string()
+                    } else {
+                        format!(
+                            "Swaps 1 random mod ({:.0}% risk to hit a keeper)",
+                            vital_risk * 100.0
+                        )
+                    },
+                ),
+                Some(SideOmen::Sinistral) => (
+                    format!("{orb_short} + Omen of Sinistral Erasure"),
+                    vec![(orb_mat, 1), ("Omen of Sinistral Erasure", 1)],
+                    "Removes a random Prefix (protects all Suffixes)".to_string(),
+                ),
+                Some(SideOmen::Dextral) => (
+                    format!("{orb_short} + Omen of Dextral Erasure"),
+                    vec![(orb_mat, 1), ("Omen of Dextral Erasure", 1)],
+                    "Removes a random Suffix (protects all Prefixes)".to_string(),
+                ),
+            };
+            if let Some(rec) = build_recommendation_str(
+                label,
+                prob_est,
+                &mats,
+                net_val,
+                gain_note,
+                risk_note,
+                wallet,
+                economy,
+                div_rate,
+            ) {
+                if erasure.is_some() {
+                    recs.push(rec);
+                } else if best_plain.as_ref().is_none_or(|(ev, _)| rec.ev_score > *ev) {
+                    best_plain = Some((rec.ev_score, rec));
+                }
+            }
         }
+    }
+    if let Some((_, rec)) = best_plain {
+        recs.push(rec);
+    }
+}
 
-        let rem_mod = &item.explicit_mods[assess.target_indices[0]];
-        let risk_note = if assess.is_tie {
-            format!(
-                "Removes 1 of {} tied iLv {} mods",
-                assess.target_indices.len(),
-                assess.target_ilvl.unwrap_or(0)
-            )
-        } else {
-            format!(
-                "Removes {} (iLv {})",
-                short_stat_line(&rem_mod.line),
-                assess.target_ilvl.unwrap_or(0)
-            )
-        };
-
-        let net_val = exp_val_acc - avg_removed_val;
-        if !net_val.is_finite() || net_val <= 0.0 {
-            continue;
+/// Evaluates `Orb of Annulment` (+ `Omen of Light` to clear bricked Desecrated mods, plus
+/// `Sinistral/Dextral Annulment` and Magic 2-mod isolation).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_annul_moves(
+    item: &CraftItemState,
+    existing_values: &[f64],
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    div_rate: f64,
+    rules_cfg: &RulesConfig,
+    recs: &mut Vec<NextMoveRecommendation>,
+) {
+    // 1. Omen of Light + Orb of Annulment (100% deterministic removal of a weak Desecrated mod!)
+    let light_action = CraftAction::Annul {
+        omen: Some(AnnulOmen::Light),
+    };
+    if validate_action(item, &light_action, *rules_cfg).legal
+        && let Some(desec_mod) = item
+            .explicit_mods
+            .iter()
+            .find(|m| (m.is_desecrated || m.is_unrevealed_desecrated) && !m.is_fractured)
+    {
+        let desec_val = existing_values.get(desec_mod.index).copied().unwrap_or(0.0);
+        if !desec_mod.is_unrevealed_desecrated && desec_val < 0.55 {
+            let net_val = (0.75 - desec_val).clamp(0.15, 0.70);
+            if let Some(rec) = build_recommendation_str(
+                "Orb of Annulment + Omen of Light".to_string(),
+                ProbabilityEstimate::deterministic(1.0),
+                &[("Orb of Annulment", 1), ("Omen of Light", 1)],
+                net_val,
+                format!(
+                    "Cleanly strips weak Desecrated mod ({}) so you can re-Desecrate",
+                    short_stat_line(&desec_mod.line)
+                ),
+                "Safe — removes ONLY the Desecrated modifier".to_string(),
+                wallet,
+                economy,
+                div_rate,
+            ) {
+                recs.push(rec);
+            }
         }
+    }
 
-        if let Some(rec) = build_recommendation_str(
-            label.to_string(),
-            prob_est,
-            &mats[..mats_len],
-            net_val,
-            gain_note,
-            risk_note,
-            wallet,
-            economy,
-            div_rate,
-        ) {
+    // 2. Magic 2-mod Annul (isolate a single T1 keeper when the 2nd mod is dead)
+    if item.rarity == ItemRarity::Magic && item.explicit_mods.len() == 2 {
+        let v0 = existing_values.first().copied().unwrap_or(0.0);
+        let v1 = existing_values.get(1).copied().unwrap_or(0.0);
+        let (hi, lo, lo_idx) = if v0 >= v1 { (v0, v1, 1) } else { (v1, v0, 0) };
+        if hi >= 0.72
+            && lo < 0.25
+            && validate_action(item, &CraftAction::Annul { omen: None }, *rules_cfg).legal
+            && let Some(rec) = build_recommendation_str(
+                "Orb of Annulment".to_string(),
+                ProbabilityEstimate::deterministic(0.5),
+                &[("Orb of Annulment", 1)],
+                0.22,
+                format!(
+                    "50% chance to isolate keeper by removing {}",
+                    short_stat_line(&item.explicit_mods[lo_idx].line)
+                ),
+                "50% risk of deleting your keeper mod".to_string(),
+                wallet,
+                economy,
+                div_rate,
+            )
+        {
             recs.push(rec);
+        }
+        return;
+    }
+
+    // 3. Rare Sinistral / Dextral Annulment to free a full side when all mods on that side are weak
+    if item.rarity == ItemRarity::Rare {
+        for (omen, omen_mat, slot, side_name) in [
+            (
+                AnnulOmen::SinistralAnnulment,
+                "Omen of Sinistral Annulment",
+                AffixSlot::Prefix,
+                "Prefix",
+            ),
+            (
+                AnnulOmen::DextralAnnulment,
+                "Omen of Dextral Annulment",
+                AffixSlot::Suffix,
+                "Suffix",
+            ),
+        ] {
+            let side_full = match slot {
+                AffixSlot::Prefix => item.open_prefixes == 0,
+                AffixSlot::Suffix => item.open_suffixes == 0,
+                _ => false,
+            };
+            if !side_full {
+                continue;
+            }
+            let act = CraftAction::Annul { omen: Some(omen) };
+            if !validate_action(item, &act, *rules_cfg).legal {
+                continue;
+            }
+            let dist = annul_removal_distribution(item, Some(omen));
+            if dist.is_empty() {
+                continue;
+            }
+            let junk_prob: f64 = dist
+                .iter()
+                .filter(|&&(idx, _)| existing_values.get(idx).copied().unwrap_or(0.0) < 0.35)
+                .map(|&(_, p)| p)
+                .sum();
+            let vital_prob: f64 = dist
+                .iter()
+                .filter(|&&(idx, _)| existing_values.get(idx).copied().unwrap_or(0.0) >= 0.65)
+                .map(|&(_, p)| p)
+                .sum();
+            if junk_prob >= 0.50 && vital_prob <= 0.34 {
+                let net_val = (junk_prob * 0.48 - vital_prob * 0.55).max(0.0);
+                if net_val > 0.08
+                    && let Some(rec) = build_recommendation_str(
+                        format!("Orb of Annulment + {omen_mat}"),
+                        ProbabilityEstimate::deterministic(junk_prob),
+                        &[("Orb of Annulment", 1), (omen_mat, 1)],
+                        net_val,
+                        format!("Frees a full {side_name} slot for Exalt / Bone / Essence"),
+                        if vital_prob <= 0.01 {
+                            format!("Safe — only weak {side_name} mods can be removed")
+                        } else {
+                            format!(
+                                "{:.0}% risk to hit a keeper {side_name}",
+                                vital_prob * 100.0
+                            )
+                        },
+                        wallet,
+                        economy,
+                        div_rate,
+                    )
+                {
+                    recs.push(rec);
+                }
+            }
         }
     }
 }
@@ -2967,7 +3473,7 @@ fn evaluate_rare_perfect_essences(
 
     for ess in &pool.essences {
         let tier = ess.tier_enum();
-        if tier != EssenceTier::Perfect {
+        if !tier.is_rare_only() {
             continue;
         }
         let Some(outcome) = EssenceResolver::resolve_with_pool(ess, base, pool) else {
@@ -3648,10 +4154,13 @@ fn evaluate_abyssal_bones(
         }
     }
 
+    let gnawed_bone_name = format!("Gnawed {bone_noun}");
     let pres_bone_name = format!("Preserved {bone_noun}");
     let anc_bone_name = format!("Ancient {bone_noun}");
     if !mats_permitted_by_wallet(&[(pres_bone_name.as_str(), 1)], wallet, economy)
         && !mats_permitted_by_wallet(&[(anc_bone_name.as_str(), 1)], wallet, economy)
+        && !(item.ilvl <= 64
+            && mats_permitted_by_wallet(&[(gnawed_bone_name.as_str(), 1)], wallet, economy))
     {
         return;
     }
@@ -3699,6 +4208,7 @@ fn evaluate_abyssal_bones(
     let mut bone_candidates: Vec<(f64, NextMoveRecommendation)> = Vec::new();
 
     for (bone_tier, bone_name) in [
+        (AbyssalBoneTier::Gnawed, gnawed_bone_name.as_str()),
         (AbyssalBoneTier::Preserved, pres_bone_name.as_str()),
         (AbyssalBoneTier::Ancient, anc_bone_name.as_str()),
     ] {
@@ -4100,6 +4610,48 @@ fn evaluate_fracture_move(
     rules_cfg: &RulesConfig,
     recs: &mut Vec<NextMoveRecommendation>,
 ) {
+    // 3-mod Rare Fracture setup: recommend staging an unrevealed Preserved Bone (leave unrevealed!)
+    // so the next step gets 1/3 (33.3%) Fracture odds instead of 1/4 (25%).
+    if item.rarity == ItemRarity::Rare
+        && !item.has_fractured()
+        && !item.has_desecrated()
+        && !item.item_type.eq_ignore_ascii_case("Jewel")
+        && item.explicit_mods.len() == 3
+        && let Some(bone_noun) = abyssal_bone_noun_for_type(&item.item_type)
+        && validate_action(
+            item,
+            &CraftAction::DesecrateApply {
+                bone: AbyssalBoneTier::Preserved,
+                omens: DesecrateApplyOmens::default(),
+            },
+            *rules_cfg,
+        )
+        .legal
+        && let Some((best_idx, &best_val)) = existing_values
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+        && best_val >= 0.72
+    {
+        let bone_name = format!("Preserved {bone_noun}");
+        let best_line = short_stat_line(&item.explicit_mods[best_idx].line);
+        if let Some(rec) = build_recommendation_str(
+            format!("{bone_name} (Unrevealed) → Fracturing Orb Setup"),
+            ProbabilityEstimate::deterministic(1.0 / 3.0),
+            &[(bone_name.as_str(), 1), ("Fracturing Orb", 1)],
+            (best_val / 3.0) * 1.20,
+            format!(
+                "Stage unrevealed Bone then Fracture {best_line} at 33.3% odds (vs 25%)"
+            ),
+            "66.7% chance Fracture locks one of the other 2 mods".to_string(),
+            wallet,
+            economy,
+            div_rate,
+        ) {
+            recs.push(rec);
+        }
+    }
+
     if !validate_action(item, &CraftAction::Fracture, *rules_cfg).legal {
         return;
     }
@@ -4506,6 +5058,9 @@ fn offline_default_price_ex(canon: &str) -> f64 {
         "omen of dextral exaltation" => 10.0,
         "omen of greater exaltation" => 5.0,
         "omen of catalysing exaltation" => 22.0,
+        "omen of light" => 120.0,
+        "omen of sinistral annulment" => 45.0,
+        "omen of dextral annulment" => 45.0,
         "omen of whittling" => 1200.0,
         "omen of sinistral erasure" => 1800.0,
         "omen of dextral erasure" => 1400.0,
@@ -4522,12 +5077,23 @@ fn offline_default_price_ex(canon: &str) -> f64 {
         "preserved jawbone" => 3.0,
         "preserved rib" => 8.0,
         "preserved collarbone" => 55.0,
+        "preserved cranium" => 18.0,
         "ancient jawbone" => 1800.0,
         "ancient rib" => 650.0,
         "ancient collarbone" => 740.0,
         "gnawed jawbone" => 6.0,
         "gnawed rib" => 5.5,
         "gnawed collarbone" => 11.0,
+        "armourer's scrap" => 0.08,
+        "blacksmith's whetstone" => 0.08,
+        "arcanist's etcher" => 0.15,
+        "artificer's orb" => 0.20,
+        "essence of horror"
+        | "essence of hysteria"
+        | "essence of insanity"
+        | "essence of delirium"
+        | "essence of the abyss"
+        | "essence of breach" => 220.0,
         other if other.starts_with("perfect essence of ") => 60.0,
         other if other.starts_with("greater essence of ") => 10.0,
         other if other.starts_with("lesser essence of ") => 1.0,
@@ -5161,14 +5727,24 @@ pub(crate) fn universal_mod_score(group_low: &str, stat_low: &str, item_type: &s
     {
         return if base_bucket == "weapon" { 0.86 } else { 0.45 };
     }
-    if group_low.contains("spelldamage") || group_low.ends_with("damageweaponprefix") {
-        return if base_bucket == "caster" { 0.84 } else { 0.40 };
+    if group_low.contains("spelldamage")
+        || group_low.ends_with("damageweaponprefix")
+        || stat_low.contains("gain ") && stat_low.contains("as extra ")
+    {
+        return if base_bucket == "caster" || stat_low.contains("as extra ") {
+            0.86
+        } else {
+            0.40
+        };
+    }
+    if stat_low.contains("effect of socketed") || stat_low.contains("increased global defences") {
+        return 0.88;
     }
     if group_low == "increasedlife" {
         return 0.82;
     }
     if group_low.contains("spirit") {
-        return 0.78;
+        return 0.84;
     }
     if group_low.contains("resistanceandmax") {
         return 0.80;
@@ -5182,8 +5758,10 @@ pub(crate) fn universal_mod_score(group_low: &str, stat_low: &str, item_type: &s
     if group_low.contains("armourappliestoelemental") {
         return 0.76;
     }
-    if group_low.contains("localenergyshield")
-        || group_low.contains("localphysicaldamagereductionrating")
+    if group_low.contains("localenergyshield") {
+        return 0.80;
+    }
+    if group_low.contains("localphysicaldamagereductionrating")
         || group_low.contains("localevasion")
         || group_low.contains("localarmour")
     {
@@ -5191,10 +5769,12 @@ pub(crate) fn universal_mod_score(group_low: &str, stat_low: &str, item_type: &s
     }
     if group_low.contains("attackspeed")
         || group_low.contains("castspeed")
+        || stat_low.contains("skill speed")
         || group_low.contains("criticalstrike")
         || group_low.contains("basecriticalhit")
+        || stat_low.contains("critical damage bonus")
     {
-        return 0.74;
+        return 0.80;
     }
     if group_low.contains("localfire")
         || group_low.contains("localcold")
