@@ -425,190 +425,194 @@ fn write_t3_css(css: &mut String) {
     let _ = write!(
         css,
         r#"
-/* ── T3 Code Dark Monochrome Skin ── */
+/* ── T3 Code Low-Fatigue Dark Skin with Semantic Glance Accents ── */
 .card {{
     font-family: {sans};
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-top: 2px solid rgba(255, 255, 255, 0.24);
+    border: 1px solid rgba(226, 228, 233, 0.13);
+    border-top: 2px solid rgba(226, 228, 233, 0.22);
     border-radius: 8px;
     padding: 10px 13px 9px 13px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.78), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
-    color: #ffffff;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.68), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+    color: #dcdde2;
 }}
-.card.d-massive {{ border-top-color: #ffffff; }}
-.card.d-good {{ border-top-color: #4ade80; }}
-.card.d-analyze {{ border-top-color: rgba(255, 255, 255, 0.30); }}
-.card.d-bad {{ border-top-color: #f87171; }}
-.card.d-unusable {{ border-top-color: #fb7185; }}
+.card.d-massive {{ border-top-color: #d4b86a; }}
+.card.d-good {{ border-top-color: #62b876; }}
+.card.d-analyze {{ border-top-color: #d49a47; }}
+.card.d-bad {{ border-top-color: #cf6b6b; }}
+.card.d-unusable {{ border-top-color: #d96472; }}
 
 .verdict-band {{
     padding: 4px 6px 4px 8px;
     border-radius: 6px;
-    background-color: rgba(255, 255, 255, 0.035);
+    background-color: rgba(226, 228, 233, 0.04);
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(226, 228, 233, 0.08);
 }}
 .verdict-band.d-massive {{
-    background-color: rgba(255, 255, 255, 0.08);
-    background-image: none;
-    border-color: rgba(255, 255, 255, 0.22);
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(212, 184, 106, 0.17), rgba(212, 184, 106, 0.02));
+    border-color: rgba(212, 184, 106, 0.30);
 }}
 .verdict-band.d-good {{
-    background-color: rgba(74, 222, 128, 0.08);
-    background-image: none;
-    border-color: rgba(74, 222, 128, 0.24);
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(98, 184, 118, 0.17), rgba(98, 184, 118, 0.02));
+    border-color: rgba(122, 199, 139, 0.30);
 }}
 .verdict-band.d-analyze {{
-    background-color: rgba(255, 255, 255, 0.04);
-    background-image: none;
-    border-color: rgba(255, 255, 255, 0.09);
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(212, 154, 71, 0.16), rgba(212, 154, 71, 0.02));
+    border-color: rgba(220, 167, 88, 0.28);
 }}
 .verdict-band.d-bad {{
-    background-color: rgba(248, 113, 113, 0.07);
-    background-image: none;
-    border-color: rgba(248, 113, 113, 0.20);
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(207, 107, 107, 0.15), rgba(207, 107, 107, 0.02));
+    border-color: rgba(217, 117, 117, 0.26);
 }}
 .verdict-band.d-unusable {{
-    background-color: rgba(251, 113, 133, 0.10);
-    background-image: none;
-    border-color: rgba(251, 113, 133, 0.28);
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(217, 100, 114, 0.20), rgba(217, 100, 114, 0.03));
+    border-color: rgba(217, 100, 114, 0.34);
 }}
 .verdict {{
     font-family: {sans};
     font-size: 12px;
     font-weight: 700;
     letter-spacing: 0.4px;
-    color: #ffffff;
+    color: #dcdde2;
 }}
-.verdict.d-massive {{ color: #ffffff; }}
-.verdict.d-good {{ color: #4ade80; }}
-.verdict.d-analyze {{ color: #e4e4e7; }}
-.verdict.d-bad {{ color: #f87171; }}
-.verdict.d-unusable {{ color: #fb7185; }}
+.verdict.d-massive {{ color: #e2cb85; }}
+.verdict.d-good {{ color: #7ac78b; }}
+.verdict.d-analyze {{ color: #dca758; }}
+.verdict.d-bad {{ color: #d97575; }}
+.verdict.d-unusable {{ color: #e07683; }}
 .verdict-hint {{
     font-size: 10.5px;
-    color: #a1a1aa;
+    color: #9397a3;
 }}
 
-/* Clean T3 Code item header card (no medieval endcaps or bronze gradients) */
+/* Sleek PoE 2 centered item plate inside the T3 Code dark frame (soft low-glare rarity plate + endcaps) */
 .header-plate {{
-    background-color: #111113;
+    background-color: #18191d;
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-left: 2px solid rgba(255, 255, 255, 0.42);
+    border: 1px solid rgba(226, 228, 233, 0.15);
     border-radius: 6px;
-    padding: 5px 10px;
-    box-shadow: none;
+    padding: 2px 2px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
 }}
 .header-plate.plate-two-line {{
-    padding: 5px 10px;
+    padding: 3px 2px;
 }}
 .header-plate.plate-rare {{
-    background-image: none;
-    border-left-color: #fde047;
+    background-image: linear-gradient(to bottom, rgba(44, 38, 19, 0.90), rgba(30, 27, 16, 0.92) 50%, rgba(22, 20, 14, 0.95));
+    border-color: rgba(212, 184, 106, 0.42);
+    box-shadow: inset 0 0 0 1px rgba(10, 10, 12, 0.65), 0 1px 3px rgba(0, 0, 0, 0.45);
 }}
 .header-plate.plate-unique {{
-    background-image: none;
-    border-left-color: #fb923c;
+    background-image: linear-gradient(to bottom, rgba(50, 29, 17, 0.90), rgba(34, 21, 14, 0.92) 50%, rgba(24, 16, 12, 0.95));
+    border-color: rgba(217, 138, 84, 0.48);
+    box-shadow: inset 0 0 0 1px rgba(10, 10, 12, 0.65), 0 1px 3px rgba(0, 0, 0, 0.45);
 }}
 .header-plate.plate-magic {{
-    background-image: none;
-    border-left-color: #60a5fa;
+    background-image: linear-gradient(to bottom, rgba(22, 31, 52, 0.90), rgba(18, 24, 39, 0.92) 50%, rgba(15, 19, 29, 0.95));
+    border-color: rgba(136, 172, 224, 0.44);
+    box-shadow: inset 0 0 0 1px rgba(10, 10, 12, 0.65), 0 1px 3px rgba(0, 0, 0, 0.45);
 }}
 .header-plate.plate-currency {{
-    background-image: none;
-    border-left-color: #a1a1aa;
+    background-image: linear-gradient(to bottom, rgba(31, 32, 37, 0.92), rgba(24, 25, 29, 0.94) 50%, rgba(19, 20, 24, 0.96));
+    border-color: rgba(226, 228, 233, 0.22);
+    box-shadow: inset 0 0 0 1px rgba(10, 10, 12, 0.65), 0 1px 3px rgba(0, 0, 0, 0.45);
 }}
 .header-plate.plate-waystone {{
-    background-image: none;
-    border-left-color: #f87171;
+    background-image: linear-gradient(to bottom, rgba(48, 21, 24, 0.90), rgba(34, 17, 19, 0.92) 50%, rgba(24, 14, 16, 0.95));
+    border-color: rgba(207, 107, 107, 0.46);
+    box-shadow: inset 0 0 0 1px rgba(10, 10, 12, 0.65), 0 1px 3px rgba(0, 0, 0, 0.45);
 }}
-.plate-endcap {{ opacity: 0.0; }}
-.plate-title-col {{ padding: 0; }}
+.plate-endcap {{ opacity: 0.85; margin: 0 -1px; }}
+.plate-title-col {{ padding: 1px 2px; }}
 .item-title {{
     font-family: {sans};
     font-variant-caps: normal;
-    font-size: 15px;
+    font-size: 15.5px;
     font-weight: 700;
-    letter-spacing: -0.1px;
-    color: #ffffff;
-    text-shadow: none;
-    margin: 0;
+    letter-spacing: 0.2px;
+    color: #dcdde2;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
+    margin: 0 2px;
 }}
-.item-title.rare,
-.item-title.unique,
-.item-title.magic,
-.item-title.currency,
-.item-title.gem {{
-    color: #ffffff;
-}}
+.item-title.rare {{ color: #e2cb85; }}
+.item-title.item-base.rare {{ color: #cfc093; }}
+.item-title.unique {{ color: #df9560; }}
+.item-title.item-base.unique {{ color: #cea07e; }}
+.item-title.magic {{ color: #96b7e8; }}
+.item-title.item-base.magic {{ color: #aec3e3; }}
+.item-title.currency, .item-title.item-base.currency {{ color: #d4d6dc; }}
+.item-title.gem, .item-title.item-base.gem {{ color: #5ec2b7; }}
 .header-plate .item-base {{
-    font-size: 11.5px;
-    font-weight: 500;
-    color: #a1a1aa;
-    opacity: 1.0;
+    font-size: 13px;
+    font-weight: 600;
+    opacity: 0.90;
 }}
 .item-props {{
     font-size: 10.5px;
-    color: #a1a1aa;
+    color: #9397a3;
 }}
 .subtitle {{
     font-size: 10.5px;
-    color: #8e8e98;
+    color: #7e828f;
 }}
 .subtitle.vs-diff {{
-    color: #ffffff;
+    color: #7cb4dc;
     font-weight: 700;
 }}
 
-/* Header price pill (clean monochrome surface) */
+/* Header price pill (soft charcoal live, sage SELL!, dashed warm-amber offline) */
 .price-pill {{
-    background-color: #111113;
+    background-color: #18191d;
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.15);
+    border: 1px solid rgba(226, 228, 233, 0.16);
     border-radius: 6px;
-    color: #ffffff;
+    color: #dcdde2;
     font-size: 11px;
     font-weight: 700;
     padding: 3px 9px;
 }}
 .price-pill:hover {{
-    background-color: #1c1c21;
-    border-color: rgba(255, 255, 255, 0.36);
-    color: #ffffff;
+    background-color: #22242a;
+    border-color: rgba(226, 228, 233, 0.34);
+    color: #eceef2;
 }}
 .price-pill.price-sell {{
-    background-color: rgba(74, 222, 128, 0.12);
+    background-color: rgba(98, 184, 118, 0.16);
     background-image: none;
-    border-color: rgba(74, 222, 128, 0.50);
-    color: #86efac;
+    border-color: rgba(122, 199, 139, 0.50);
+    color: #96d6a4;
 }}
 .price-pill.price-sell:hover {{
-    background-color: rgba(74, 222, 128, 0.20);
+    background-color: rgba(98, 184, 118, 0.24);
     background-image: none;
-    border-color: #4ade80;
-    color: #ffffff;
+    border-color: #7ac78b;
+    color: #e6f5ea;
 }}
 .price-pill.price-offline {{
-    background-color: #111113;
+    background-color: rgba(212, 154, 71, 0.09);
     border-style: dashed;
-    border-color: rgba(255, 255, 255, 0.26);
-    color: #d4d4d8;
+    border-color: rgba(220, 167, 88, 0.42);
+    color: #d9b882;
 }}
 .price-pill.price-offline:hover {{
-    background-color: #1c1c21;
-    border-color: rgba(255, 255, 255, 0.48);
-    color: #ffffff;
+    background-color: rgba(212, 154, 71, 0.15);
+    border-color: #dca758;
+    color: #eceef2;
 }}
 .price-pill.price-loading {{
-    background-color: #111113;
-    border-color: rgba(255, 255, 255, 0.12);
-    color: #a1a1aa;
+    background-color: #18191d;
+    border-color: rgba(226, 228, 233, 0.13);
+    color: #9397a3;
 }}
 
 /* KPI strip (crisp top hairline replaces ornate scroll divider) */
 .kpi-strip {{
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-top: 1px solid rgba(226, 228, 233, 0.08);
     margin-top: 4px;
     padding-top: 6px;
     padding-bottom: 4px;
@@ -619,22 +623,22 @@ fn write_t3_css(css: &mut String) {
     font-size: 9px;
     font-weight: 600;
     letter-spacing: 0.7px;
-    color: #8e8e98;
+    color: #7e828f;
 }}
 .kpi-val {{
     font-size: 15px;
     font-weight: 700;
-    color: #ffffff;
+    color: #dcdde2;
 }}
-.kpi-val.pos {{ color: #4ade80; }}
-.kpi-val.neg {{ color: #f87171; }}
-.kpi-val.warn {{ color: #fbbf24; }}
-.kpi-val.price-fair-val {{ color: #ffffff; }}
-.kpi-sub {{ color: #8e8e98; }}
+.kpi-val.pos {{ color: #7ac78b; }}
+.kpi-val.neg {{ color: #d97575; }}
+.kpi-val.warn {{ color: #dca758; }}
+.kpi-val.price-fair-val {{ color: #e2e4e9; }}
+.kpi-sub {{ color: #7e828f; }}
 
-/* Navigation tabs & buttons (clean T3 Code monochrome) */
+/* Navigation tabs & soft dark controls */
 .nav-row {{
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    border-bottom: 1px solid rgba(226, 228, 233, 0.10);
     margin-top: 3px;
 }}
 .tab-btn {{
@@ -642,16 +646,16 @@ fn write_t3_css(css: &mut String) {
     font-variant-caps: normal;
     font-size: 11px;
     font-weight: 600;
-    color: #8e8e98;
+    color: #7e828f;
     padding: 3px 6px;
 }}
-.tab-btn:hover {{ color: #e4e4e7; }}
+.tab-btn:hover {{ color: #c8cbd4; }}
 .tab-btn.active {{
-    color: #ffffff;
-    border-bottom-color: #ffffff;
+    color: #e4e6eb;
+    border-bottom-color: #c9ccd4;
 }}
-.tab-btn.tab-price-sell {{ color: #4ade80; }}
-.tab-btn.tab-craft-worthy {{ color: #ffffff; }}
+.tab-btn.tab-price-sell {{ color: #7ac78b; }}
+.tab-btn.tab-craft-worthy {{ color: #dcc27a; }}
 
 .hdr-btn, .hist-btn, .slot-tab, .filter-pill, .craft-goal-pill,
 .craft-expand-btn, .drawer-collapse-btn, .drawer-subtab, .drawer-act-btn,
@@ -660,9 +664,9 @@ fn write_t3_css(css: &mut String) {
     font-family: {sans};
     font-variant-caps: normal;
     border-radius: 5px;
-    background-color: #111113;
-    border-color: rgba(255, 255, 255, 0.12);
-    color: #d4d4d8;
+    background-color: #18191d;
+    border-color: rgba(226, 228, 233, 0.11);
+    color: #b6b9c4;
 }}
 .hdr-btn:hover, .hist-btn:hover, .slot-tab:hover, .filter-pill:hover,
 .craft-goal-pill:hover, .craft-expand-btn:hover, .drawer-collapse-btn:hover,
@@ -670,90 +674,95 @@ fn write_t3_css(css: &mut String) {
 .craft-omen-toggle:hover, .craft-target-chip:hover, .craft-mini-btn:hover,
 .wallet-pill:hover, .sell-strict-btn:hover, .trade-shop-btn:hover,
 .copy-price-btn:hover, .maps-chip:hover {{
-    background-color: #1c1c21;
-    border-color: rgba(255, 255, 255, 0.30);
-    color: #ffffff;
+    background-color: #22242a;
+    border-color: rgba(226, 228, 233, 0.26);
+    color: #e4e6eb;
 }}
-.hdr-btn.active, .hdr-btn.vs-active, .slot-tab.active, .filter-pill-on,
+.hdr-btn.active, .slot-tab.active, .filter-pill-on,
 .craft-goal-pill.active, .drawer-subtab.active, .craft-filter-pill.active,
 .craft-omen-toggle.active, .craft-target-chip.active, .craft-mini-btn.active,
 .wallet-pill.active {{
-    background-color: rgba(255, 255, 255, 0.14);
-    border-color: rgba(255, 255, 255, 0.36);
-    color: #ffffff;
+    background-color: rgba(226, 228, 233, 0.13);
+    border-color: rgba(226, 228, 233, 0.30);
+    color: #e4e6eb;
+}}
+.hdr-btn.vs-active {{
+    background-color: rgba(124, 180, 220, 0.15);
+    border-color: rgba(124, 180, 220, 0.44);
+    color: #9dc8e6;
 }}
 .filter-pill-on:hover, .craft-filter-pill.active:hover, .wallet-pill.active:hover {{
-    background-color: rgba(255, 255, 255, 0.20);
-    border-color: rgba(255, 255, 255, 0.50);
-    color: #ffffff;
+    background-color: rgba(226, 228, 233, 0.18);
+    border-color: rgba(226, 228, 233, 0.42);
+    color: #eceef2;
 }}
 .close-btn {{
     border-radius: 5px;
-    color: #8e8e98;
+    color: #7e828f;
 }}
 .close-btn:hover {{
-    background-color: rgba(248, 113, 113, 0.20);
-    color: #ffffff;
+    background-color: rgba(207, 107, 107, 0.22);
+    color: #eceef2;
 }}
 
-/* Equip & primary action buttons (T3 Code high-contrast white CTA) */
+/* Equip & primary action buttons (calm forest-green Upgrade CTA, soft off-white Re-price/Copy CTA) */
 .equip-btn {{
     font-family: {sans};
     font-variant-caps: normal;
     border-radius: 5px;
-    background-color: #141417;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    color: #ffffff;
+    background-color: #1c1d22;
+    border: 1px solid rgba(226, 228, 233, 0.15);
+    color: #dcdde2;
     font-weight: 600;
 }}
 .equip-btn:hover {{
-    background-color: #202026;
-    border-color: rgba(255, 255, 255, 0.36);
-    color: #ffffff;
+    background-color: #262830;
+    border-color: rgba(226, 228, 233, 0.32);
+    color: #eceef2;
 }}
 .equip-btn.primary {{
-    background-color: #fafafa;
-    border-color: #fafafa;
-    color: #09090b;
+    background-color: #247840;
+    border-color: #399959;
+    color: #eef7f0;
     font-weight: 700;
 }}
 .equip-btn.primary:hover {{
-    background-color: #e4e4e7;
-    border-color: #e4e4e7;
-    color: #09090b;
+    background-color: #2c8f4d;
+    border-color: #52b573;
+    color: #ffffff;
 }}
 .equip-btn.done {{
-    background-color: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.16);
-    color: #a1a1aa;
+    background-color: rgba(98, 184, 118, 0.10);
+    border-color: rgba(122, 199, 139, 0.25);
+    color: #8cc99a;
 }}
 .price-action-btn, .maps-copy-btn {{
-    background-color: #fafafa;
+    background-color: #d4d6dc;
     background-image: none;
-    border-color: #fafafa;
+    border-color: #d4d6dc;
     border-radius: 5px;
-    color: #09090b;
+    color: #111214;
     font-weight: 700;
 }}
 .price-action-btn:hover, .maps-copy-btn:hover {{
-    background-color: #e4e4e7;
-    border-color: #e4e4e7;
-    color: #09090b;
+    background-color: #e4e6eb;
+    border-color: #e4e6eb;
+    color: #111214;
 }}
 .price-trade-btn {{
-    background-color: #141417;
-    border-color: rgba(255, 255, 255, 0.16);
-    color: #ffffff;
+    background-color: #1c1d22;
+    border-color: rgba(226, 228, 233, 0.15);
+    color: #dcdde2;
 }}
 .price-trade-btn:hover {{
-    background-color: #202026;
-    border-color: rgba(255, 255, 255, 0.36);
-    color: #ffffff;
+    background-color: #262830;
+    border-color: rgba(226, 228, 233, 0.32);
+    color: #eceef2;
 }}
 .maps-copy-btn.copied {{
-    background-color: #16a34a;
-    border-color: #22c55e;
-    color: #ffffff;
+    background-color: #247840;
+    border-color: #399959;
+    color: #eef7f0;
 }}
 
 /* Section headers & body text */
@@ -763,64 +772,82 @@ fn write_t3_css(css: &mut String) {
     font-size: 9.5px;
     font-weight: 700;
     letter-spacing: 0.8px;
-    color: #8e8e98;
+    color: #7e828f;
 }}
-.takeaway {{ color: #ffffff; }}
-.advice-text, .tbl-name, .chg-name, .comp-summary {{ color: #e4e4e7; }}
-.tbl-new, .meta-summary, .arch-title, .combo-name {{ color: #ffffff; }}
-.tbl-num, .tbl-hdr, .comp-age, .hist-count {{ color: #8e8e98; }}
-.diff-pos, .chg-val.pos, .craft-move-hit, .craft-move-hit.profit-pos {{ color: #4ade80; }}
-.diff-neg, .chg-val.neg, .craft-move-hit.profit-neg {{ color: #f87171; }}
-.diff-warn, .chg-val.warn, .craft-move-hit.profit-warn {{ color: #fbbf24; }}
+.takeaway {{ color: #dcdde2; }}
+.advice-text, .tbl-name, .chg-name, .comp-summary {{ color: #c4c7d0; }}
+.tbl-new, .meta-summary, .arch-title, .combo-name {{ color: #e2e4e9; }}
+.tbl-num, .tbl-hdr, .comp-age, .hist-count {{ color: #7e828f; }}
+.diff-pos, .chg-val.pos, .axis-chip.axis-up, .craft-move-hit, .craft-move-hit.profit-pos {{ color: #7ac78b; }}
+.diff-neg, .chg-val.neg, .axis-chip.axis-down, .craft-move-hit.profit-neg {{ color: #d97575; }}
+.diff-warn, .chg-val.warn, .craft-move-hit.profit-warn {{ color: #dca758; }}
 
-/* Clean monochrome inputs & panels */
+/* Clean dark inputs & panels */
 .filter-scroll, .maps-regex-box {{
-    background-color: #111113;
-    border-color: rgba(255, 255, 255, 0.10);
+    background-color: #18191d;
+    border-color: rgba(226, 228, 233, 0.10);
     border-radius: 6px;
 }}
 .filter-min-entry {{
-    background-color: #09090b;
-    border: 1px solid rgba(255, 255, 255, 0.16);
+    background-color: #111214;
+    border: 1px solid rgba(226, 228, 233, 0.15);
     border-radius: 4px;
-    color: #ffffff;
+    color: #dcdde2;
 }}
 .filter-min-entry:focus {{
-    border-color: #ffffff;
-    background-color: #09090b;
+    border-color: #c9ccd4;
+    background-color: #111214;
 }}
 .filter-min-entry.filter-entry-invalid:focus {{
-    border-color: #f87171;
-    color: #fca5a5;
+    border-color: #d97575;
+    color: #e6a3a3;
 }}
 .filter-toggle {{
     border-radius: 4px;
-    border-color: rgba(255, 255, 255, 0.16);
-    color: #a1a1aa;
+    border-color: rgba(226, 228, 233, 0.16);
+    color: #9397a3;
 }}
 .filter-toggle.filter-toggle-on {{
-    background-color: #fafafa;
-    border-color: #fafafa;
-    color: #09090b;
+    background-color: #d4d6dc;
+    border-color: #d4d6dc;
+    color: #111214;
 }}
 
-/* Neutralize residual PoE-gold washes into crisp T3 Code monochrome */
-.potential-box, .anoint-carry-note, .price-loading-box, .base-hint-strip,
-.craft-callout-strip.build, .craft-ess-row, .craft-pool-row.fractured,
-.craft-risk-row.risk-locked, .drawer-card.gold, .drawer-card.scanner, .craft-strip.gold {{
-    background-color: rgba(255, 255, 255, 0.04);
+/* Semantic opportunity & status banners (low-glare gold / sage / sky) */
+.potential-box, .base-hint-strip, .craft-callout-strip.build,
+.craft-ess-row, .craft-pool-row.fractured, .craft-risk-row.risk-locked,
+.drawer-card.gold, .drawer-card.scanner, .craft-strip.gold {{
+    background-color: rgba(212, 184, 106, 0.08);
     background-image: none;
-    border-color: rgba(255, 255, 255, 0.10);
-    border-left-color: rgba(255, 255, 255, 0.55);
+    border-color: rgba(212, 184, 106, 0.20);
+    border-left-color: #d4b86a;
     border-radius: 5px;
 }}
-.potential-text, .price-loading-text, .price-stack-lbl, .comp-price,
-.craft-pool-tier, .craft-risk-flag.locked, .opt-tip-title.opt-tip-med,
-.node-notable, .roi-rank, .axis-focus {{
-    color: #ffffff;
+.potential-text, .price-stack-lbl, .craft-pool-tier, .craft-risk-flag.locked,
+.node-notable, .roi-rank {{
+    color: #dcc27a;
+}}
+.node-keystone {{ color: #d98a54; }}
+.anoint-carry-note, .price-loading-box {{
+    background-color: rgba(124, 180, 220, 0.08);
+    background-image: none;
+    border-color: rgba(124, 180, 220, 0.20);
+    border-left-color: #7cb4dc;
+    border-radius: 5px;
+    color: #9dc8e6;
+}}
+.price-loading-text, .axis-focus {{
+    color: #9dc8e6;
+}}
+.comp-price {{
+    color: #e2e4e9;
+}}
+.opt-tip-title.opt-tip-med {{
+    color: #d9b882;
 }}
 .price-kpi-fair {{
-    background-color: rgba(255, 255, 255, 0.045);
+    background-color: rgba(226, 228, 233, 0.05);
+    border: 1px solid rgba(226, 228, 233, 0.11);
     border-radius: 5px;
 }}
 .price-conf-badge, .prov-pill, .craft-risk-tag, .base-hint-badge,
@@ -828,102 +855,169 @@ fn write_t3_css(css: &mut String) {
 .scanner-verdict-badge, .craft-lock-pill {{
     border-radius: 4px;
 }}
-.price-conf-badge.conf-offline, .prov-pill.cal, .craft-risk-tag.locked,
-.base-hint-badge.good, .craft-callout-badge, .craft-callout-badge.build {{
-    color: #e4e4e7;
-    border-color: rgba(255, 255, 255, 0.24);
-    background-color: rgba(255, 255, 255, 0.08);
+.price-conf-badge.conf-high, .prov-pill.det, .craft-risk-tag.safe, .craft-lock-pill.done {{
+    color: #7ac78b;
+    border-color: rgba(122, 199, 139, 0.36);
+    background-color: rgba(98, 184, 118, 0.11);
+}}
+.price-conf-badge.conf-med, .price-conf-badge.conf-offline, .prov-pill.cal, .prov-pill.est,
+.craft-risk-tag.warn, .craft-lock-pill.todo {{
+    color: #dca758;
+    border-color: rgba(220, 167, 88, 0.38);
+    background-color: rgba(212, 154, 71, 0.11);
+}}
+.price-conf-badge.conf-low, .craft-risk-tag.protect {{
+    color: #d97575;
+    border-color: rgba(217, 117, 117, 0.40);
+    background-color: rgba(207, 107, 107, 0.12);
+}}
+.craft-risk-tag.locked, .base-hint-badge.good, .craft-callout-badge, .craft-callout-badge.build {{
+    color: #dcc27a;
+    border-color: rgba(212, 184, 106, 0.42);
+    background-color: rgba(212, 184, 106, 0.12);
 }}
 .craft-callout-btn.build {{
-    border-color: rgba(255, 255, 255, 0.28);
-    color: #ffffff;
+    border-color: rgba(212, 184, 106, 0.38);
+    color: #dcc27a;
 }}
-.price-sell-box, .reforge-ev-strip, .craft-callout-strip.profit, .craft-callout-strip.both {{
-    background-color: rgba(74, 222, 128, 0.08);
+.price-sell-box, .reforge-ev-strip, .craft-callout-strip.profit {{
+    background-color: rgba(98, 184, 118, 0.11);
     background-image: none;
-    border-color: rgba(74, 222, 128, 0.24);
-    border-left-color: #4ade80;
+    border-color: rgba(122, 199, 139, 0.26);
+    border-left-color: #62b876;
+    border-radius: 5px;
+}}
+.craft-callout-strip.both {{
+    background-color: transparent;
+    background-image: linear-gradient(to right, rgba(98, 184, 118, 0.13), rgba(212, 184, 106, 0.10));
+    border-color: rgba(122, 199, 139, 0.30);
+    border-left-color: #7ac78b;
     border-radius: 5px;
 }}
 .price-sell-text, .price-sell-btn, .craft-callout-badge.profit,
 .craft-callout-badge.both, .craft-callout-btn.profit, .reforge-ev-badge {{
-    color: #86efac;
-    border-color: rgba(74, 222, 128, 0.42);
+    color: #96d6a4;
+    border-color: rgba(122, 199, 139, 0.42);
 }}
 .hist-bar-fill, progressbar.hist-bar trough > progress {{
-    background-color: rgba(255, 255, 255, 0.42);
+    background-color: rgba(226, 228, 233, 0.30);
     background-image: none;
 }}
 .hist-bar-fill.hist-bar-fair, progressbar.hist-bar.hist-bar-fair trough > progress {{
-    background-color: #ffffff;
+    background-color: #62b876;
     background-image: none;
 }}
+.comp-row.comp-instant {{
+    border-left-color: #62b876;
+    background-color: rgba(98, 184, 118, 0.08);
+}}
+.comp-badge.comp-instant, .comp-badge.comp-online {{
+    background-color: #247840;
+    color: #eef7f0;
+    border-radius: 4px;
+    padding: 0 5px;
+}}
+.comp-badge.comp-afk {{ color: #dca758; }}
 
-/* Crisp white-on-black affix rows with clean subtle importance bars */
-.affix-row.tier-unique {{ border-left-color: #fb923c; background-color: rgba(251, 146, 60, 0.06); }}
-.affix-row.tier-rare {{ border-left-color: rgba(255, 255, 255, 0.55); background-color: rgba(255, 255, 255, 0.03); }}
-.affix-row.tier-magic {{ border-left-color: #60a5fa; }}
-.affix-row.tier-normal {{ border-left-color: rgba(255, 255, 255, 0.14); }}
-.affix-text.tier-unique {{ color: #ffffff; font-weight: 700; }}
-.affix-text.tier-rare {{ color: #f4f4f5; font-weight: 600; }}
-.affix-text.tier-magic {{ color: #d4d4d8; font-weight: 500; }}
-.affix-text.tier-normal {{ color: #8e8e98; }}
-.affix-tier.tier-unique {{ color: #fb923c; }}
-.affix-tier.tier-rare {{ color: #ffffff; }}
-.affix-tier.tier-magic {{ color: #93c5fd; }}
-.affix-tag.tier-unique {{ color: #fdba74; }}
-.affix-tag.tier-rare {{ color: #a1a1aa; }}
-.affix-tag.tier-magic {{ color: #93c5fd; }}
+/* Semantic importance-graded affix rows (low-glare readable contrast) */
+.affix-row.tier-unique {{ border-left-color: #d98a54; background-color: rgba(217, 138, 84, 0.09); }}
+.affix-row.tier-rare {{ border-left-color: #d4b86a; background-color: rgba(212, 184, 106, 0.055); }}
+.affix-row.tier-magic {{ border-left-color: #78a2d8; background-color: rgba(120, 162, 216, 0.045); }}
+.affix-row.tier-normal {{ border-left-color: rgba(226, 228, 233, 0.12); }}
+.affix-kind.affix-pre, .affix-tier.affix-pre {{ color: #cf7272; }}
+.affix-kind.affix-suf, .affix-tier.affix-suf {{ color: #78a2d8; }}
+.affix-text.tier-unique {{ color: #df9560; font-weight: 700; }}
+.affix-text.tier-rare {{ color: #dcc27a; font-weight: 600; }}
+.affix-text.tier-magic {{ color: #96b7e8; font-weight: 500; }}
+.affix-text.tier-normal {{ color: #7e828f; }}
+.affix-tier.tier-unique {{ color: #df9560; }}
+.affix-tier.tier-rare {{ color: #dcc27a; }}
+.affix-tier.tier-magic {{ color: #96b7e8; }}
+.affix-tag.tier-unique {{ color: #c78b62; }}
+.affix-tag.tier-rare {{ color: #bfb080; }}
+.affix-tag.tier-magic {{ color: #83a0cc; }}
 
-/* Craft rows, worth bar & virtual bench orbs */
+/* Craft rows, worth bar, risk ladder & virtual bench orbs */
+.craft-move-row.rank-top {{
+    border-left-color: #62b876;
+    background-color: rgba(98, 184, 118, 0.08);
+}}
 .craft-worth-bar {{
     border-radius: 5px;
-    background-color: #111113;
+    background-color: #18191d;
 }}
 .craft-worth-bar.worth-good {{
-    border-left-color: #4ade80;
-    background-color: rgba(74, 222, 128, 0.07);
+    border-left-color: #62b876;
+    background-color: rgba(98, 184, 118, 0.12);
 }}
 .craft-worth-bar.worth-warn {{
-    border-left-color: #fbbf24;
-    background-color: rgba(251, 191, 36, 0.07);
+    border-left-color: #d49a47;
+    background-color: rgba(212, 154, 71, 0.12);
 }}
 .craft-worth-bar.worth-neg {{
-    border-left-color: #f87171;
-    background-color: rgba(248, 113, 113, 0.07);
+    border-left-color: #cf6b6b;
+    background-color: rgba(207, 107, 107, 0.12);
 }}
+.craft-risk-row.risk-safe {{ border-left-color: #62b876; }}
+.craft-risk-row.risk-caution {{ border-left-color: #d49a47; }}
+.craft-risk-row.risk-whittle {{
+    border-left-color: #d98a54;
+    background-color: rgba(217, 138, 84, 0.09);
+}}
+.craft-risk-row.risk-protect {{
+    border-left-color: #cf6b6b;
+    background-color: rgba(207, 107, 107, 0.10);
+}}
+.craft-risk-ilv.whittle-min {{ color: #dca758; font-weight: 800; }}
+.craft-risk-flag.safe {{ color: #7ac78b; }}
+.craft-risk-flag.caution {{ color: #dca758; }}
+.craft-risk-flag.whittle {{ color: #df9560; }}
+.craft-risk-flag.keep {{ color: #d97575; }}
 .craft-bench-orb {{
     font-family: {sans};
     font-variant-caps: normal;
     border-radius: 5px;
-    background-color: #111113;
-    border-color: rgba(255, 255, 255, 0.12);
-    color: #ffffff;
+    background-color: #18191d;
+    border-color: rgba(226, 228, 233, 0.12);
+    color: #dcdde2;
 }}
 .craft-bench-orb:hover {{
-    background-color: #1c1c21;
-    border-color: rgba(255, 255, 255, 0.34);
+    background-color: #22242a;
+    border-color: rgba(226, 228, 233, 0.28);
 }}
 .craft-subtab {{
     font-family: {sans};
     font-variant-caps: normal;
-    color: #8e8e98;
+    color: #7e828f;
 }}
 .craft-subtab.active {{
-    color: #ffffff;
-    border-bottom-color: #ffffff;
+    color: #e4e6eb;
+    border-bottom-color: #c9ccd4;
 }}
-.scanner-tier-badge.tier-s, .scanner-verdict-badge.juice {{
-    color: #ffffff;
-    border-color: rgba(255, 255, 255, 0.45);
-    background-color: rgba(255, 255, 255, 0.12);
+.scanner-tier-badge.tier-s, .scanner-verdict-badge.juice,
+.meta-pill.meta-pill-enabler, .ange-badge.sleeper {{
+    color: #dcc27a;
+    border-color: rgba(212, 184, 106, 0.44);
+    background-color: rgba(212, 184, 106, 0.13);
+}}
+.breakage-strip.hard, .doctor-finding.critical, .ws-row.sev-brick {{
+    background-color: rgba(207, 107, 107, 0.13);
+    border-left-color: #cf6b6b;
+}}
+.breakage-strip.soft, .doctor-finding.warn, .ws-row.sev-warn {{
+    background-color: rgba(212, 154, 71, 0.12);
+    border-left-color: #d49a47;
+}}
+.doctor-finding.good {{
+    background-color: rgba(98, 184, 118, 0.10);
+    border-left-color: #62b876;
 }}
 .rule {{
     background-image: none;
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(226, 228, 233, 0.08);
 }}
 .footer {{
-    color: #71717a;
+    color: #737784;
 }}
 "#,
         sans = T3_SANS_FONT
@@ -1012,19 +1106,19 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
         0.94
     };
     match theme_kind(&cfg.theme) {
-        // T3 Code dark monochrome: pure black background, crisp white text, razor-thin hairlines
+        // T3 Code low-fatigue dark charcoal: soft off-white text, calm hairlines, zero harsh halation
         ThemeKind::T3 => Palette {
-            bg: format!("rgba(9, 9, 11, {op:.2})"),
-            hair: "rgba(255, 255, 255, 0.14)",
-            hair_soft: "rgba(255, 255, 255, 0.08)",
-            accent: "#ffffff",
-            accent_dim: "#a1a1aa",
-            accent_bg: "rgba(255, 255, 255, 0.07)",
-            accent_hover_bg: "rgba(255, 255, 255, 0.14)",
-            border_accent: "rgba(255, 255, 255, 0.28)",
-            text: "#ffffff",
-            soft: "#e4e4e7",
-            muted: "#8e8e98",
+            bg: format!("rgba(17, 18, 20, {op:.2})"),
+            hair: "rgba(226, 228, 233, 0.13)",
+            hair_soft: "rgba(226, 228, 233, 0.08)",
+            accent: "#d4d6dc",
+            accent_dim: "#9397a3",
+            accent_bg: "rgba(226, 228, 233, 0.06)",
+            accent_hover_bg: "rgba(226, 228, 233, 0.12)",
+            border_accent: "rgba(226, 228, 233, 0.24)",
+            text: "#dcdde2",
+            soft: "#c4c7d0",
+            muted: "#7e828f",
             title_font: T3_SANS_FONT,
             title_caps: "normal",
             title_size: "15px",
@@ -4329,9 +4423,12 @@ mod tests {
             }
         }
         let t3 = build_css(&cfg("t3"));
-        assert!(t3.contains("rgba(9, 9, 11,"));
-        assert!(t3.contains("color: #ffffff;"));
-        assert!(t3.contains("/* ── T3 Code Dark Monochrome Skin ── */"));
+        assert!(t3.contains("rgba(17, 18, 20,"));
+        assert!(t3.contains("color: #dcdde2;"));
+        assert!(t3.contains("/* ── T3 Code Low-Fatigue Dark Skin with Semantic Glance Accents ── */"));
+        assert!(t3.contains(".verdict.d-analyze { color: #dca758; }"));
+        assert!(t3.contains(".item-title.rare { color: #e2cb85; }"));
+        assert!(t3.contains(".plate-endcap { opacity: 0.85;"));
         assert!(is_t3_theme(&cfg("t3")));
         assert!(is_t3_theme(&cfg("T3-Code")));
         assert!(!is_t3_theme(&cfg("poe2")));

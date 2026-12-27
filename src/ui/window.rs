@@ -19,8 +19,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, ApplicationWindow, Box as GtkBox, CssProvider, Image, Label, Orientation, Picture,
-    Widget,
+    Align, ApplicationWindow, Box as GtkBox, CssProvider, Image, Orientation, Picture, Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
 use std::cell::Cell;
@@ -588,8 +587,6 @@ impl OverlayUi {
             two_line: bool,
             endcap_l: Image,
             endcap_r: Image,
-            title_lbl: Label,
-            base_lbl: Label,
             drag_grip_icon: Image,
             vs_icon: Image,
             maps_icon: Image,
@@ -651,8 +648,6 @@ impl OverlayUi {
                 two_line: st.base_lbl.is_visible(),
                 endcap_l: st.endcap_l.clone(),
                 endcap_r: st.endcap_r.clone(),
-                title_lbl: st.title_lbl.clone(),
-                base_lbl: st.base_lbl.clone(),
                 drag_grip_icon: st.drag_grip_icon.clone(),
                 vs_icon: st.vs_icon.clone(),
                 maps_icon: st.maps_icon.clone(),
@@ -700,20 +695,8 @@ impl OverlayUi {
             eff_scale,
             22,
         );
-        snap.endcap_l.set_visible(!snap.is_t3);
-        snap.endcap_r.set_visible(!snap.is_t3);
         snap.endcap_l.set_pixel_size(cap_px);
         snap.endcap_r.set_pixel_size(cap_px);
-        let align = if snap.is_t3 { 0.0 } else { 0.5 };
-        let just = if snap.is_t3 {
-            gtk4::Justification::Left
-        } else {
-            gtk4::Justification::Center
-        };
-        snap.title_lbl.set_xalign(align);
-        snap.title_lbl.set_justify(just);
-        snap.base_lbl.set_xalign(align);
-        snap.base_lbl.set_justify(just);
         snap.drag_grip_icon
             .set_pixel_size(scale_px(13, eff_scale, 10));
         snap.vs_icon.set_pixel_size(scale_px(13, eff_scale, 10));
