@@ -444,7 +444,7 @@ pub(crate) fn build_price_kpis(
             &price_alt_or_fallback(
                 p.fair_ex,
                 rate,
-                if offline_est { "local model" } else { "Q50" },
+                if offline_est { "no live comps" } else { "Q50" },
             ),
             "price-fair-val",
             false,
@@ -484,7 +484,7 @@ pub(crate) fn build_price_kpis(
                 p.fair_ex,
                 rate,
                 if offline_est {
-                    "local model"
+                    "no live comps"
                 } else {
                     "market median"
                 },
@@ -763,7 +763,7 @@ pub(crate) fn build_price_body(
     let Some(p) = &res.price else {
         let box_w = GtkBox::new(Orientation::Vertical, 6);
         box_w.add_css_class("advice-box");
-        let l = Label::new(Some("No market valuation loaded for this item yet."));
+        let l = Label::new(Some("No market price loaded for this item yet."));
         l.set_xalign(0.0);
         l.set_wrap(true);
         l.add_css_class("advice-text");
@@ -836,7 +836,7 @@ pub(crate) fn build_price_body(
         let fair_kpi = make_kpi(
             q50_hdr,
             &format!("~{}", format_price_ex(p.fair_ex, rate)),
-            &price_alt_or_fallback(p.fair_ex, rate, if offline_est { "local model" } else { "median" }),
+            &price_alt_or_fallback(p.fair_ex, rate, if offline_est { "no live comps" } else { "median" }),
             "price-fair-val",
             false,
         );
@@ -928,7 +928,7 @@ pub(crate) fn build_price_body(
             rbox.append(&badge);
 
             let txt = Label::new(Some(&format!(
-                "→ {output}: +{profit:.1} Ex (+{roi:.0}%)"
+                "to {output}: +{profit:.1} Ex (+{roi:.0}%)"
             )));
             txt.set_xalign(0.0);
             txt.set_hexpand(true);
@@ -939,7 +939,7 @@ pub(crate) fn build_price_body(
         } else {
             rbox.add_css_class("craft-strip");
             let txt = Label::new(Some(&format!(
-                "Reforge 3:1 → {output}: {profit:+.1} Ex (sell as-is)"
+                "Reforge 3:1 to {output}: {profit:+.1} Ex (sell as-is)"
             )));
             txt.set_xalign(0.0);
             txt.set_hexpand(true);
@@ -969,7 +969,7 @@ pub(crate) fn build_price_body(
         let lbox = GtkBox::new(Orientation::Vertical, 2);
         lbox.add_css_class("price-loading-box");
         let headline = if offline_est {
-            "⏳ Offline assessment ready — checking live PoE 2 Trade listings…"
+            "⏳ Offline estimate ready. Checking live PoE 2 Trade listings…"
         } else if p.ok {
             "⏳ Updating live PoE 2 Trade comparables…"
         } else if res.price_only {
@@ -1108,7 +1108,7 @@ pub(crate) fn build_price_body(
     let meta_row = GtkBox::new(Orientation::Horizontal, 6);
     meta_row.add_css_class("price-meta-row");
     if offline_est {
-        let conf_lbl = Label::new(Some(&format!("LOCAL MODEL · {}%", p.confidence_pct)));
+        let conf_lbl = Label::new(Some(&format!("OFFLINE EST. · {}%", p.confidence_pct)));
         conf_lbl.add_css_class("price-conf-badge");
         conf_lbl.add_css_class("conf-offline");
         conf_lbl.set_valign(Align::Center);
@@ -1127,9 +1127,9 @@ pub(crate) fn build_price_body(
 
     let source_summary = if offline_est {
         if !p.league.is_empty() {
-            format!("Local model estimate (0 live comps) · {}", p.league)
+            format!("Offline estimate (0 live comps) · {}", p.league)
         } else {
-            "Local model estimate (0 live comps)".to_string()
+            "Offline estimate (0 live comps)".to_string()
         }
     } else if p.comp_count > 0 {
         let mut s = format!(
@@ -1182,9 +1182,14 @@ pub(crate) fn build_price_body(
             RichTooltip::new(
                 "Automatic Filter Relaxation",
                 "pricing",
-                "Your exact strict search had too few live comps, so the engine automatically widened the query slightly to recover comparable listings.",
+                "Widened your search slightly because strict filters returned too few live listings.",
             )
-            .section("Applied Relaxation", note)
+            .section(
+                "Applied Change",
+                format!(
+                    "◈ {note}\n• Edit any [[roll_floor|Roll Floor]] or filter below to lock a strict exact search.\n⚠ Fewer strict matches can lower [[confidence]]."
+                ),
+            )
             .keywords(&["roll_floor", "confidence"]),
         );
         inner.append(&nl);
@@ -1355,15 +1360,23 @@ pub(crate) fn build_price_body(
                         .unwrap_or(expanded);
                     Some(
                         RichTooltip::new(
-                            "Expand / Collapse Modifier Filters",
+                            if is_exp {
+                                "Collapse Modifier Filters"
+                            } else {
+                                "Edit All Modifier Filters"
+                            },
                             "control",
                             if is_exp {
-                                "Collapse back to the top 2 active search modifiers."
+                                "Hide extra rows and show only the top 2 active search modifiers."
                             } else {
-                                "Expand all item modifiers in full view so you can comfortably check, uncheck, and tune every ≥ min roll threshold."
+                                "Show every item modifier so you can toggle filters and tune [[roll_floor|minimum rolls]]."
                             },
                         )
-                        .keywords(&["roll_floor"]),
+                        .section(
+                            "In Practice",
+                            "✓ Check high-value mods and uncheck weak filler to tighten [[fair_value|Fair Value]] accuracy.\n◈ Typing a custom number locks a strict search on Re-price.",
+                        )
+                        .keywords(&["roll_floor", "fair_value"]),
                     )
                 });
             }
@@ -1478,9 +1491,13 @@ pub(crate) fn build_price_body(
                         RichTooltip::new(
                             "Minimum Roll Threshold",
                             "control",
-                            "Type a custom minimum value for this modifier (leave blank for any roll) and press **Enter** to re-query Trade immediately.",
+                            "Set the lowest [[roll_floor|roll value]] a comparable listing must match on Trade.",
                         )
-                        .keywords(&["roll_floor"]),
+                        .section(
+                            "Controls",
+                            "• Type a number and press **Enter** to re-price immediately.\n• Leave blank to match any roll on this modifier.\n⚠ Setting minimums too close to max can leave zero live listings.",
+                        )
+                        .keywords(&["roll_floor", "fair_value"]),
                     )
                 });
                 row.append(&min_entry);

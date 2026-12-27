@@ -912,7 +912,7 @@ pub(crate) fn diff_eval_vs_baseline(
         "unusable" if a_unusable => {
             format!("Neither B nor A ({a_label}) can be equipped")
         }
-        "unusable" => format!("B cannot be used — keep {a_label}"),
+        "unusable" => format!("B cannot be equipped: keep {a_label}"),
         "good" if a_unusable => {
             if parts.is_empty() {
                 format!("B beats A ({a_label} is unusable)")
@@ -936,7 +936,7 @@ pub(crate) fn diff_eval_vs_baseline(
         }
         _ => {
             if parts.is_empty() {
-                format!("Even with {a_label} — minimal stat difference")
+                format!("Even with {a_label} (minimal stat change)")
             } else {
                 format!("Close vs {a_label}: {}", parts.join(", "))
             }

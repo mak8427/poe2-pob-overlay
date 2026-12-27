@@ -38,7 +38,18 @@ pub(crate) fn build_breakdown_body(
         let abox = GtkBox::new(Orientation::Vertical, 2);
         abox.add_css_class("advice-box");
         for tip in &eval.advice {
-            let l = Label::new(Some(&format!("•  {tip}")));
+            let has_sym = tip.starts_with(['✓', '⚠', '✕', '⚔', '🛡', '✦', '⚒', '★', '◈', '•']);
+            let row_txt = if has_sym {
+                tip.clone()
+            } else {
+                format!("•  {tip}")
+            };
+            let detail_txt = if has_sym {
+                tip.clone()
+            } else {
+                format!("• {tip}")
+            };
+            let l = Label::new(Some(&row_txt));
             l.set_xalign(0.0);
             l.set_wrap(true);
             l.set_max_width_chars(64);
@@ -48,9 +59,10 @@ pub(crate) fn build_breakdown_body(
                 RichTooltip::new(
                     "PoB 2 Evaluation Note",
                     "build",
-                    "Takeaway generated from simulating this item swap against your active Path of Building 2 character.",
+                    "Takeaway from simulating this swap on your active character.",
                 )
-                .section("Note", tip)
+                .section("Details", detail_txt)
+                .note("Factoring in [[verdict_tiers|Verdict Tier]], [[combo_dps|DPS]], [[ehp|EHP]], and [[max_hit|Max Hit]].")
                 .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
             );
             abox.append(&l);

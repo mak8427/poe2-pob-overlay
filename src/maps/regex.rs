@@ -258,7 +258,7 @@ const RULES: &[RegexRule] = &[
         pattern: "mum pl",
         exclude: true,
         priority: 100,
-        plain_tip: "Blocks '-X% maximum Player Resistances'. Overcap cannot save you — taking 75% to 63% res makes elemental hits 48% bigger.",
+        plain_tip: "Blocks '-X% maximum Player Resistances'. Overcap cannot save you: dropping 75% to 63% res makes elemental hits 48% bigger.",
     },
     RegexRule {
         id: "ws_ele_pen",
@@ -338,7 +338,7 @@ const RULES: &[RegexRule] = &[
         pattern: "less max.*ener|ld rech",
         exclude: true,
         priority: 91,
-        plain_tip: "Blocks 'less Maximum Energy Shield' and reduced ES Recharge Rate — deadly for CI and ES builds.",
+        plain_tip: "Blocks 'less Maximum Energy Shield' and reduced ES Recharge Rate. Deadly for CI and ES builds.",
     },
     RegexRule {
         id: "ws_ele_weakness",
@@ -501,7 +501,7 @@ const RULES: &[RegexRule] = &[
         pattern: "pack size",
         exclude: false,
         priority: 61,
-        plain_tip: "Highlights Waystones with increased Monster Pack Size — more monsters means more loot, XP, and Breach/Delirium progress.",
+        plain_tip: "Highlights Waystones with increased Monster Pack Size. More monsters means more loot, XP, and Breach/Delirium progress.",
     },
     RegexRule {
         id: "ws_juice_rarity",
@@ -531,7 +531,7 @@ const RULES: &[RegexRule] = &[
         pattern: "rare mon",
         exclude: false,
         priority: 58,
-        plain_tip: "Highlights Waystones with extra Rare Monsters — top multiplier for currency and high-tier gear drops.",
+        plain_tip: "Highlights Waystones with extra Rare Monsters, a top multiplier for currency and high-tier gear drops.",
     },
     RegexRule {
         id: "ws_juice_delirious",
@@ -574,7 +574,7 @@ const RULES: &[RegexRule] = &[
         pattern: "quantity",
         exclude: false,
         priority: 96,
-        plain_tip: "Highlights Precursor Tablets with '% increased Quantity of Items found in your Maps' — #1 S-tier Tower mod.",
+        plain_tip: "Highlights Precursor Tablets with '% increased Quantity of Items found in your Maps' (#1 S-tier Tower mod).",
     },
     RegexRule {
         id: "tab_rarity",
@@ -604,7 +604,7 @@ const RULES: &[RegexRule] = &[
         pattern: "rare mon",
         exclude: false,
         priority: 88,
-        plain_tip: "Highlights Tablets adding Rare Monsters — stacks multiplicatively with Quantity and Rarity.",
+        plain_tip: "Highlights Tablets adding Rare Monsters, which stacks multiplicatively with Quantity and Rarity.",
     },
     RegexRule {
         id: "tab_breach",
@@ -727,7 +727,7 @@ const RULES: &[RegexRule] = &[
         pattern: "honour resi",
         exclude: false,
         priority: 98,
-        plain_tip: "Highlights Relics with '+X% to Honour Resistance' — capping at 75% is mandatory for smooth Floor 4 runs.",
+        plain_tip: "Highlights Relics with '+X% to Honour Resistance'. Reaching the 75% cap is essential for smooth Floor 4 runs.",
     },
     RegexRule {
         id: "rel_merchant",
@@ -757,7 +757,7 @@ const RULES: &[RegexRule] = &[
         pattern: "of relics",
         exclude: false,
         priority: 94,
-        plain_tip: "Highlights Relics with '% increased Quantity of Relics dropped' — top farming stat for Desperate Alliance / Last Flame.",
+        plain_tip: "Highlights Relics with '% increased Quantity of Relics dropped', the top stat for farming Desperate Alliance and Last Flame.",
     },
     RegexRule {
         id: "rel_max_honour",
@@ -777,7 +777,7 @@ const RULES: &[RegexRule] = &[
         pattern: "movement sp",
         exclude: false,
         priority: 90,
-        plain_tip: "Highlights Relics with Movement Speed — huge for Gauntlet traps, Hourglass trials, and faster runs.",
+        plain_tip: "Highlights Relics with Movement Speed, ideal for Gauntlet traps, Hourglass trials, and faster clears.",
     },
     RegexRule {
         id: "rel_sacred_water",

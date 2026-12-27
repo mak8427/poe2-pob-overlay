@@ -664,7 +664,7 @@ fn classify_decision(
             .find(|s| s.is_main)
             .map(|s| s.name.as_str())
             .unwrap_or("main skill");
-        hard.push(format!("!Disables {main} (DPS → 0)"));
+        hard.push(format!("!Disables {main} (0 DPS)"));
     }
     let too_low = item_meta.req_level > character.level && character.level > 0;
     if too_low {
@@ -707,7 +707,7 @@ fn classify_decision(
     }
     if d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0 {
         soft.push(format!(
-            "Spirit overflows ({:.0}) — a persistent buff turns off",
+            "Spirit overflows ({:.0}): a persistent buff turns off",
             d.new_spirit_unreserved
         ));
     }
@@ -793,7 +793,7 @@ fn build_advice(
 
     if d.old_dps > 0.0 && d.new_dps == 0.0 {
         tips.push(format!(
-            "Skip: equipping this {} disables {} (DPS drops to 0).",
+            "Skip: {} disables {} (0 DPS).",
             if item_meta.item_type.is_empty() {
                 "item"
             } else {
@@ -805,13 +805,13 @@ fn build_advice(
 
     if let Some(oh) = unequips_offhand {
         tips.push(format!(
-            "2H swap: equipping this also unequips {oh} (already factored into PoB stats)."
+            "2H swap unequips {oh} (already factored into PoB stats)."
         ));
     }
 
     if item_meta.req_level > character.level && character.level > 0 {
         tips.push(format!(
-            "Requires Lv {} (you are Lv {} — {} lvls away).",
+            "Needs Lv {} (you are Lv {}, {} lvls away).",
             item_meta.req_level,
             character.level,
             item_meta.req_level - character.level
@@ -849,7 +849,7 @@ fn build_advice(
     }
     if !missing.is_empty() {
         tips.push(format!(
-            "Breaks attribute reqs after swap: short {}.",
+            "Breaks attribute reqs: short {}.",
             missing.join(", ")
         ));
     }
@@ -857,12 +857,12 @@ fn build_advice(
     // Spirit reservation check (critical in PoE 2!)
     if d.old_spirit_unreserved >= 0.0 && d.new_spirit_unreserved < 0.0 {
         tips.push(format!(
-            "Caution: drops unreserved Spirit below 0 ({:.0}) — a persistent buff will turn off!",
+            "Spirit drops to {:.0}: a persistent buff turns off.",
             d.new_spirit_unreserved
         ));
     } else if d.spirit >= 10.0 {
         tips.push(format!(
-            "+{:.0} Spirit opens room for extra persistent buffs/supports.",
+            "+{:.0} Spirit: room for another persistent buff or support.",
             d.spirit
         ));
     }
@@ -899,12 +899,12 @@ fn build_advice(
         if ov >= old_cap && nv < ov && nv < new_cap {
             uncapped.push(format!("{lbl} ({nv:.0}%/{new_cap:.0}%)"));
         } else if ov < 0.0 && dv >= 10.0 {
-            fixed_neg.push(format!("{lbl} ({ov:.0}%→{nv:.0}%)"));
+            fixed_neg.push(format!("{lbl} ({ov:.0}% to {nv:.0}%)"));
         }
     }
     if !uncapped.is_empty() {
         tips.push(format!(
-            "Drops {} below cap — cover it elsewhere first.",
+            "Uncaps {}: cover it elsewhere before swapping.",
             uncapped.join(", ")
         ));
     } else if !fixed_neg.is_empty() {
@@ -936,7 +936,7 @@ fn build_advice(
                 }
                 if d.new_hit_chance - d.old_hit_chance >= 3.0 {
                     reasons.push(format!(
-                        "Hit {:.0}%→{:.0}%",
+                        "Hit {:.0}% to {:.0}%",
                         d.old_hit_chance, d.new_hit_chance
                     ));
                 }
@@ -950,22 +950,32 @@ fn build_advice(
                 } else {
                     format!("over {equipped_name}")
                 };
-                tips.insert(0, format!("Equip {target}: clear upgrade ({why})."));
+                tips.insert(0, format!("Equip {target}: {why}."));
             }
             "MIXED_UP" => {
-                tips.insert(
-                    0,
+                let headline = if d.dps_pct > 0.5 && d.ehp_pct < -0.5 {
                     format!(
-                        "Trade-off upgrade for {slot}: DPS {:+.1}%, EHP {:+.1}%.",
+                        "DPS trade-off ({slot}): {:+.1}% DPS · {:+.1}% EHP.",
                         d.dps_pct, d.ehp_pct
-                    ),
-                );
+                    )
+                } else if d.ehp_pct > 0.5 && d.dps_pct < -0.5 {
+                    format!(
+                        "Defense trade-off ({slot}): {:+.1}% EHP · {:+.1}% DPS.",
+                        d.ehp_pct, d.dps_pct
+                    )
+                } else {
+                    format!(
+                        "Trade-off upgrade ({slot}): {:+.1}% DPS · {:+.1}% EHP.",
+                        d.dps_pct, d.ehp_pct
+                    )
+                };
+                tips.insert(0, headline);
             }
             "SIDEGRADE" => {
                 tips.insert(
                     0,
                     format!(
-                        "Sidegrade for {slot} — swap only for resists/utility/guide affixes."
+                        "Sidegrade ({slot}): swap only for resists, utility, or guide affixes."
                     ),
                 );
             }
@@ -973,7 +983,7 @@ fn build_advice(
                 tips.insert(
                     0,
                     format!(
-                        "Keep {equipped_name}: swapping changes DPS {:+.1}%, EHP {:+.1}%.",
+                        "Keep {equipped_name}: {:+.1}% DPS · {:+.1}% EHP.",
                         d.dps_pct, d.ehp_pct
                     ),
                 );
@@ -1015,7 +1025,7 @@ fn build_advice(
 
     if d.move_speed_pct <= -5.0 {
         tips.push(format!(
-            "Loses {:.0}% Move Speed — will feel slower.",
+            "Loses {:.0}% Move Speed (slower clear).",
             d.move_speed_pct.abs()
         ));
     }
@@ -1034,7 +1044,7 @@ fn build_advice(
             "high Armour shield"
         };
         tips.push(format!(
-            "Shield has {:.0} base Armour & {:.0}% Block ({note}).",
+            "{:.0} base Armour · {:.0}% Block ({note}).",
             item_meta.props.armour, item_meta.props.block_chance
         ));
     }
@@ -1048,7 +1058,7 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
         let mut md = String::with_capacity(256 + ws.mods.len() * 64);
         let _ = write!(
             md,
-            "# {} — {}\n\n_{:.1} ms · Tier {} (Area {}) · Rarity +{}% · Pack +{}% · Waystone +{}%_\n\n{}\n\n## Mod Risks\n",
+            "# {} · {}\n\n_{:.1} ms · Tier {} (Area {}) · Rarity +{}% · Pack +{}% · Waystone +{}%_\n\n{}\n\n## Mod Risks\n",
             ws.verdict,
             ws.name,
             res.elapsed_ms,
@@ -1068,7 +1078,7 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
             if m.reason.is_empty() {
                 let _ = writeln!(md, "- {tag} {}", m.text);
             } else {
-                let _ = writeln!(md, "- {tag} {} — {}", m.text, m.reason);
+                let _ = writeln!(md, "- {tag} {}: {}", m.text, m.reason);
             }
         }
         return md;
@@ -1087,7 +1097,7 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
     );
     let _ = write!(
         md,
-        "# {} [{}] — {}\n\n_{:.1} ms · {} (Lv {} {}) vs {} · Preset: {}_\n\n",
+        "# {} [{}] · {}\n\n_{:.1} ms · {} (Lv {} {}) vs {} · Preset: {}_\n\n",
         headline_badge,
         best.slot,
         if res.item_header.name.is_empty() {
@@ -1110,7 +1120,7 @@ pub fn render_markdown(res: &ComparisonResult) -> String {
         );
         let _ = write!(
             md,
-            "- **Mapping:** {} {} ({:+.1}) — {}\n- **Bossing:** {} {} ({:+.1}) — {}\n- **Tankiness:** {} {} ({:+.1}) — {}\n",
+            "- **Mapping:** {} {} ({:+.1}) · {}\n- **Bossing:** {} {} ({:+.1}) · {}\n- **Tankiness:** {} {} ({:+.1}) · {}\n",
             tr.mapping.symbol,
             tr.mapping.grade,
             tr.mapping.score,

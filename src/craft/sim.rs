@@ -127,7 +127,7 @@ pub fn evaluate_mc_gap_warning(mean_ex: f64, abstract_ev_ex: f64) -> (f64, Optio
     let pct = ratio * 100.0;
     let warn = if ratio > 0.10 {
         Some(format!(
-            "Concrete 10k simulation mean ({mean_ex:.1} Ex) differs from abstract MDP EV ({abstract_ev_ex:.1} Ex) by {pct:.1}% (>10%) — trust the concrete MC percentiles above."
+            "10k trial mean ({mean_ex:.1} Ex) differs from plan EV ({abstract_ev_ex:.1} Ex) by {pct:.1}% (>10%). Trust the 10k trial percentiles above."
         ))
     } else {
         None

@@ -159,7 +159,7 @@ const HYBRID_ALT_CTRL_C_MSG: &str =
     "Press Alt+Ctrl+C so Whittling checks the exact mod level instead of guessing merged hybrid lines.";
 
 const BLOODMARK_RUNEFORGE_MSG: &str =
-    "Do NOT Runeforge this item — Runeforging silently deletes Bloodmark-granted skills!";
+    "Do NOT Runeforge this item: Runeforging silently deletes Bloodmark-granted skills.";
 
 impl CraftItemState {
     /// Parses PoE 2 `Ctrl+C` or `Alt+Ctrl+C` clipboard text into a structured `CraftItemState`.
@@ -801,15 +801,15 @@ impl CraftItemState {
 
     pub fn lock_reason(&self) -> Option<&'static str> {
         if self.corrupted {
-            Some("Corrupted — permanently locked")
+            Some("Corrupted (permanently locked)")
         } else if self.sanctified {
-            Some("Sanctified — permanently locked")
+            Some("Sanctified (permanently locked)")
         } else if self.mirrored {
-            Some("Mirrored — cannot be modified")
+            Some("Mirrored (cannot be modified)")
         } else if self.unidentified {
-            Some("Unidentified — identify with a Scroll of Wisdom first")
+            Some("Unidentified (identify with Scroll of Wisdom first)")
         } else if self.rarity == ItemRarity::Unique {
-            Some("Unique item — regular crafting orbs do not apply")
+            Some("Unique item (standard orbs do not apply)")
         } else {
             None
         }
@@ -869,7 +869,7 @@ impl CraftItemState {
                 blocked_by_unrevealed_desecrated: true,
                 is_ambiguous: true,
                 warning: Some(
-                    "Unrevealed Desecrated mod present! Reveal it at the Well of Souls before Whittling — unrevealed mods desync the Whittling preview and cause unpredictable removals."
+                    "Unrevealed Desecrated mod present. Reveal it at the Well of Souls before Whittling, because unrevealed mods desync the preview and cause unpredictable removals."
                         .to_string(),
                 ),
                 summary: format!("{label}: Blocked by unrevealed Desecrated mod"),
@@ -953,12 +953,12 @@ impl CraftItemState {
             self.hybrid_warning.clone()
         } else if any_unknown_ilvl {
             Some(
-                "One or more mods did not resolve an exact level — press Alt+Ctrl+C for 100% certainty."
+                "One or more mods did not resolve an exact level. Press Alt+Ctrl+C for 100% certainty."
                     .to_string(),
             )
         } else if is_tie {
             Some(format!(
-                "Tied at iLv {min_lvl} — {label} picks randomly among {} mods.",
+                "Tied at iLv {min_lvl}: {label} picks randomly among {} mods.",
                 target_indices.len()
             ))
         } else {
@@ -967,7 +967,7 @@ impl CraftItemState {
 
         let summary = if is_ambiguous {
             format!(
-                "{label}: Ambiguous (tentative iLv {min_lvl} — press Alt+Ctrl+C to verify exact mod levels)"
+                "{label}: Ambiguous (tentative iLv {min_lvl}; press Alt+Ctrl+C to verify exact mod levels)"
             )
         } else if is_tie {
             format!(
@@ -1013,7 +1013,7 @@ impl CraftItemState {
                 severity: SafetySeverity::Critical,
                 code: "UNREVEALED_DESECRATED_WHITTLE".to_string(),
                 title: "Unrevealed Desecrated Mod".to_string(),
-                detail: "Reveal this Desecrated mod at the Well of Souls before Whittling — unrevealed mods desync the Whittling highlight. (Keeping it unrevealed IS safe for the 1/3 Fracturing Orb trick!)".to_string(),
+                detail: "Reveal this Desecrated mod at the Well of Souls before Whittling, as unrevealed mods desync the preview highlight. Keeping it unrevealed is still safe for the 1-in-3 Fracturing Orb trick.".to_string(),
             });
         }
 
@@ -1030,7 +1030,7 @@ impl CraftItemState {
             warnings.push(SafetyWarning {
                 severity: SafetySeverity::Warn,
                 code: "HYBRID_AMBIGUITY".to_string(),
-                title: "Merged Hybrid Mod — Use Alt+Ctrl+C".to_string(),
+                title: "Merged Hybrid Mod (Press Alt+Ctrl+C)".to_string(),
                 detail: hw.clone(),
             });
         }
@@ -1064,7 +1064,7 @@ impl CraftItemState {
                 format!("Quality is {}%/{}%", self.quality, self.max_quality)
             } else {
                 format!(
-                    "Quality is only {}%/{}% — max quality before locking",
+                    "Quality is {}%/{}%: max quality before locking",
                     self.quality, self.max_quality
                 )
             },
@@ -1083,7 +1083,7 @@ impl CraftItemState {
                 format!("Has {}/{} Artificer sockets", self.sockets, self.max_sockets)
             } else {
                 format!(
-                    "Only {}/{} sockets — use Artificer's Orb before locking",
+                    "Only {}/{} sockets: use Artificer's Orb before locking",
                     self.sockets, self.max_sockets
                 )
             },
@@ -1102,7 +1102,7 @@ impl CraftItemState {
             } else if let Some(ref notable) = self.anoint {
                 format!("Instilled: Allocates {notable}")
             } else {
-                "Missing Anoint — instill with Liquid Emotions before locking".to_string()
+                "Missing Anoint: instill with Liquid Emotions before locking".to_string()
             },
         });
 
@@ -1121,7 +1121,7 @@ impl CraftItemState {
                 format!("All {}/{} sockets filled", self.filled_rune_sockets, self.sockets)
             } else if self.empty_sockets > 0 {
                 format!(
-                    "{} empty socket(s) — socket Runes or Soul Cores before Sanctifying/Vaaling",
+                    "{} empty socket(s): fill with Runes or Soul Cores before locking",
                     self.empty_sockets
                 )
             } else {

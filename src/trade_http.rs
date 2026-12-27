@@ -1971,7 +1971,7 @@ fn score_slot_candidate(
     }
     if d.old_armour > 500.0 && signals.has_armour_to_ele {
         qol_bonus += 6.0;
-        highlights.push("Armour->Ele".to_string());
+        highlights.push("Armour to Ele".to_string());
     }
     // Only credit empty sockets (filled rune sockets are already included in PoB DPS/EHP)
     if cmp.item_meta.props.empty_sockets > 0 {

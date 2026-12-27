@@ -785,10 +785,10 @@ fn build_tradeoff_note(
 
     if is_upgrade {
         if spirit_overflow {
-            return Some("Upgrade, but overflows Spirit".to_string());
+            return Some("Upgrade · overflows Spirit".to_string());
         }
         if !broken_caps.is_empty() {
-            let mut s = String::from("Upgrade, but uncaps ");
+            let mut s = String::from("Upgrade · uncaps ");
             for (i, (n, _, _)) in broken_caps.iter().enumerate() {
                 if i > 0 {
                     s.push('/');
@@ -799,11 +799,11 @@ fn build_tradeoff_note(
             return Some(s);
         }
         if mana_warning {
-            return Some("Upgrade, but breaks mana loop".to_string());
+            return Some("Upgrade · breaks mana sustain".to_string());
         }
         if move_speed_pct <= -5.0 {
             return Some(format!(
-                "Upgrade, but loses {:.0}% MS",
+                "Upgrade · -{:.0}% Move Speed",
                 move_speed_pct.abs()
             ));
         }
@@ -991,13 +991,13 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         push_note(
             &mut map_notes,
             &mut map_n,
-            Cow::Owned(format!("Mana loop ({:+.0}/s)", mana_diag.new_net)),
+            Cow::Owned(format!("⚠ Mana deficit ({:+.0}/s)", mana_diag.new_net)),
         );
     } else if mana_diag.fixed_loop {
-        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("Fixes mana loop"));
+        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("✓ Fixes mana sustain"));
     }
     if crossed_one_shot {
-        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("1-shot breakpoint"));
+        push_note(&mut map_notes, &mut map_n, Cow::Borrowed("✦ 1-shot breakpoint"));
     }
     if d.move_speed_pct.abs() >= 4.0 {
         push_note(
@@ -1034,7 +1034,7 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         }
     }
     let map_summary = match map_n {
-        0 => "Minimal clear delta".to_string(),
+        0 => "Minimal clear change".to_string(),
         1 => map_notes[0].clone().into_owned(),
         _ => format!("{}, {}", map_notes[0], map_notes[1]),
     };
@@ -1171,7 +1171,7 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         );
     }
     let boss_summary = match boss_n {
-        0 => "Minimal boss delta".to_string(),
+        0 => "Minimal boss change".to_string(),
         1 => boss_notes[0].clone().into_owned(),
         _ => format!("{}, {}", boss_notes[0], boss_notes[1]),
     };
@@ -1254,7 +1254,7 @@ pub(crate) fn evaluate_upgrade_tier_with_stats(
         tank_notes[tank_n] = Cow::Borrowed(weakest_vector.as_str());
         tank_n += 1;
     } else if spirit_overflow {
-        tank_notes[tank_n] = Cow::Borrowed("Spirit overflow");
+        tank_notes[tank_n] = Cow::Borrowed("⚠ Spirit overflow");
         tank_n += 1;
     }
     if tank_n < 2 && worst_log.abs() >= 3.0 {

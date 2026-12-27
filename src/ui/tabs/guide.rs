@@ -332,7 +332,7 @@ pub(crate) fn build_guide_body(
     let Some(gp) = &res.guide_progress else {
         if !state_snap.loading && state_snap.error.is_none() {
             let hint = Label::new(Some(
-                "No build guide linked yet — copy any Maxroll, pobb.in, poe.ninja link or PoB code and click Paste & Load above.",
+                "No build guide linked yet. Copy a Maxroll, pobb.in, poe.ninja URL or PoB code, then click Paste & Load.",
             ));
             hint.set_xalign(0.0);
             hint.set_wrap(true);
@@ -414,9 +414,12 @@ pub(crate) fn build_guide_body(
                 RichTooltip::new(
                     format!("Guide Stage: {sname}"),
                     "build",
-                    "Click to pin your [[build_guide|Linked Build Guide]]'s target affixes, next passive nodes, and gem checklist to this progression stage (saved across restarts).",
+                    "Pins your [[build_guide]] target affixes, next passives, and gem checklist to this stage.",
                 )
-                .note("Click Auto to return to automatic character-level stage selection.")
+                .section(
+                    "Behavior",
+                    "✓ Saved across restarts until changed.\n• Click **Auto** to follow your character level automatically.",
+                )
                 .keywords(&["build_guide"]),
             );
             let ui_c = ui.clone();
@@ -579,7 +582,7 @@ pub(crate) fn build_guide_body(
             let line = if sup_str.is_empty() {
                 format!("{mark} {}", grp.active_name)
             } else {
-                format!("{mark} {}  —  {sup_str}", grp.active_name)
+                format!("{mark} {}: {sup_str}", grp.active_name)
             };
             let l = Label::new(Some(&line));
             l.set_xalign(0.0);

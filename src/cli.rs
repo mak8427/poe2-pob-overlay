@@ -150,8 +150,26 @@ pub(crate) fn is_safe_wiki_url(url: &str) -> bool {
         .all(|seg| validate_and_decode_rfc3986_component(seg, true).is_some())
 }
 
+pub(crate) fn is_safe_forum_url(url: &str) -> bool {
+    const PREFIXES: [&str; 2] = [
+        "https://www.pathofexile.com/forum/view-forum/",
+        "https://www.pathofexile.com/forum/view-thread/",
+    ];
+    let Some(rest) = PREFIXES.iter().find_map(|p| url.strip_prefix(p)) else {
+        return false;
+    };
+    if rest.is_empty() || url.len() > MAX_WIKI_URL_LEN {
+        return false;
+    }
+    rest.split('/')
+        .all(|seg| validate_and_decode_rfc3986_component(seg, true).is_some())
+}
+
 pub(crate) fn is_safe_open_url(url: &str) -> bool {
-    is_safe_trade_url(url) || is_safe_weighted_trade_url(url) || is_safe_wiki_url(url)
+    is_safe_trade_url(url)
+        || is_safe_weighted_trade_url(url)
+        || is_safe_wiki_url(url)
+        || is_safe_forum_url(url)
 }
 
 pub(crate) fn run_sync_unlocked(

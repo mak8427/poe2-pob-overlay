@@ -610,7 +610,7 @@ impl PobEngine {
 
         if !is_valid_craft_pool_bytes(&bytes) {
             return Err(anyhow!(
-                "export_craft_pool returned invalid or empty bases/mods payload"
+                "craft pool export returned invalid or empty base/mod data"
             ));
         }
         let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
@@ -632,11 +632,11 @@ impl PobEngine {
         let cache_path = cache_root.join(format!("craft_pool_{pob_hash}.json"));
         let val = self
             .rpc("export_craft_pool", json!({}))
-            .context("craft pool RPC export failed")?;
+            .context("craft pool export from PoB 2 failed")?;
         let bytes = serde_json::to_vec(&val)?;
         if !is_valid_craft_pool_bytes(&bytes) {
             return Err(anyhow!(
-                "export_craft_pool returned invalid or empty bases/mods payload"
+                "craft pool export returned invalid or empty base/mod data"
             ));
         }
         let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
@@ -1957,7 +1957,7 @@ impl PobEngine {
             if prev_sim {
                 updated.blockers.insert(
                     0,
-                    "No Jewel socket allocated on passive tree yet — simulated for 1 socket"
+                    "No Jewel socket allocated on your tree yet: simulated in 1 open socket"
                         .to_string(),
                 );
             }
@@ -2283,7 +2283,7 @@ impl PobEngine {
             if is_unidentified_item(raw) {
                 results[idx] = Some(self.make_error_result(
                     raw,
-                    "Unidentified item — identify it in-game before comparing".to_string(),
+                    "Unidentified item: identify it in-game before comparing".to_string(),
                 ));
                 continue;
             }
@@ -2539,7 +2539,7 @@ impl PobEngine {
         // never report "SAFE TO RUN".
         if is_unidentified_item(item_text) {
             return Err(anyhow!(
-                "Unidentified item — identify it in-game before comparing"
+                "Unidentified item: identify it in-game before comparing"
             ));
         }
 
@@ -2930,7 +2930,7 @@ impl PobEngine {
             if simulated_socket {
                 eval.blockers.insert(
                     0,
-                    "No Jewel socket allocated on passive tree yet — simulated for 1 socket"
+                    "No Jewel socket allocated on your tree yet: simulated in 1 open socket"
                         .to_string(),
                 );
             }
@@ -3391,7 +3391,7 @@ impl PobEngine {
             if simulated_socket {
                 eval.blockers.insert(
                     0,
-                    "No Jewel socket allocated on passive tree yet — simulated for 1 socket"
+                    "No Jewel socket allocated on your tree yet: simulated in 1 open socket"
                         .to_string(),
                 );
             }
@@ -3549,7 +3549,7 @@ impl CraftPoolExportSpec {
         let bytes = self.run_oneshot_export()?;
         if !is_valid_craft_pool_bytes(&bytes) {
             return Err(anyhow!(
-                "export_craft_pool returned invalid or empty bases/mods payload"
+                "craft pool export returned invalid or empty base/mod data"
             ));
         }
         let _ = atomic_write_craft_cache_bytes(&cache_path, &bytes);
@@ -3561,7 +3561,7 @@ impl CraftPoolExportSpec {
         let abs_bridge_lua = resolve_abs_path(&self.bridge_lua);
         if !abs_bridge_lua.is_file() || !abs_pob_dir.is_dir() {
             return Err(anyhow!(
-                "PoB 2 install or bridge lua missing for one-shot export"
+                "PoB 2 install or export script missing for craft data"
             ));
         }
 
@@ -3637,7 +3637,7 @@ impl CraftPoolExportSpec {
         }
         if !is_valid_craft_pool_bytes(&bytes) {
             return Err(anyhow!(
-                "one-shot --export-craft-pool produced invalid or empty craft pool payload"
+                "one-shot craft pool export produced invalid or empty data"
             ));
         }
         Ok(bytes)
@@ -4969,7 +4969,7 @@ Item Level: 27
         assert_eq!(sim_eval.slot, "Jewel Socket (Preview)");
         assert_eq!(
             sim_eval.blockers.first().map(String::as_str),
-            Some("No Jewel socket allocated on passive tree yet — simulated for 1 socket")
+            Some("No Jewel socket allocated on your tree yet: simulated in 1 open socket")
         );
         assert!(
             !sim_eval.blockers[0].starts_with('!'),

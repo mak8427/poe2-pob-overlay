@@ -709,7 +709,7 @@ impl PobEngine {
                         self.kill_bridge();
                         let detail = self.recent_stderr_summary();
                         return Err(anyhow!(
-                            "PoB 2 LuaJIT bridge exited during '{method}'; refusing to auto-retry file mutation — re-verify active build and retry{detail}"
+                            "PoB 2 LuaJIT bridge exited during '{method}'; skipping auto-retry on file mutation. Re-verify active build and retry{detail}"
                         ));
                     }
                     if self.in_rpc_recovery.swap(true, Ordering::AcqRel) {

@@ -358,25 +358,25 @@ pub(crate) fn evaluate_summary_build_craft(
     {
         let (short, detail) = if hint.rarity == "Magic" {
             (
-                format!("Magic {} — Greater Essence / Regal for your build", eval.slot),
+                format!("Magic {} · Greater Essence or Regal", eval.slot),
                 format!(
-                    "{} with Magic headroom (iLv {}) — upgrade to Rare with a guaranteed Greater Essence or Regal",
+                    "Magic {} (iLv {}) with room to upgrade via Greater Essence or Regal",
                     eval.slot, hint.ilvl
                 ),
             )
         } else if raw_decision == "good" {
             (
-                format!("Upgrade w/ {open_tag} — finish with Exalt / Bone"),
+                format!("Upgrade ({open_tag}) · finish with Exalt or Bone"),
                 format!(
-                    "Already an upgrade for {} with {open_tag} (iLv {}) — safe craft upside",
+                    "Already an upgrade for {} with {open_tag} (iLv {}) and safe craft upside",
                     eval.slot, hint.ilvl
                 ),
             )
         } else {
             (
-                format!("Sidegrade w/ {open_tag} — strong craft upside"),
+                format!("Sidegrade ({open_tag}) · strong craft upside"),
                 format!(
-                    "Competitive {} sidegrade with {open_tag} (iLv {}) — one good hit makes it an upgrade",
+                    "Close {} sidegrade with {open_tag} (iLv {}) that can beat equipped gear with 1 hit",
                     eval.slot, hint.ilvl
                 ),
             )
@@ -409,9 +409,9 @@ pub(crate) fn evaluate_summary_build_craft(
             "high craft upside".to_string()
         };
         return Some(SummaryBuildCraftSignal {
-            short_reason: format!("{why} · {open_tag} — craftable {} project", eval.slot),
+            short_reason: format!("{why} · {open_tag} · {} project", eval.slot),
             detail_reason: format!(
-                "Matches your {} priorities ({why}) with {open_tag} at iLv {} — finish with Essence / Exalt / Bone",
+                "Matches {} priorities ({why}) with {open_tag} at iLv {}",
                 eval.slot, hint.ilvl
             ),
         });
@@ -434,9 +434,9 @@ pub(crate) fn evaluate_summary_build_craft(
             hint.badge.trim()
         };
         return Some(SummaryBuildCraftSignal {
-            short_reason: format!("{tag} (iLv {}) — usable {} craft base", hint.ilvl, eval.slot),
+            short_reason: format!("{tag} (iLv {}) · {} craft base", hint.ilvl, eval.slot),
             detail_reason: format!(
-                "{tag} at iLv {} fits your {} slot — open Craft → My Build to plan target mods",
+                "{tag} at iLv {} fits your {} slot with room to craft target mods",
                 hint.ilvl, eval.slot
             ),
         });
@@ -512,7 +512,7 @@ pub(crate) fn build_summary_craft_callout(
                 tips.attach(&left, explain_base_craft_hint(h));
                 strip.append(&left);
 
-                let btn = Button::with_label("Craft →");
+                let btn = Button::with_label("⚒ Craft");
                 btn.add_css_class("hdr-btn");
                 btn.add_css_class("craft-callout-btn");
                 btn.set_valign(Align::Center);
@@ -521,9 +521,9 @@ pub(crate) fn build_summary_craft_callout(
                     RichTooltip::new(
                         "Inspect Base in Craft Tab",
                         "control",
-                        "Pins the HUD and opens the Craft tab so you can inspect legal T1 rolls, Essences, and profit moves on this base.",
+                        "Opens the Craft tab ([[hud_pin|pinned]]) to view top [[ilvl_breakpoints|iLv rolls]], Essences, and [[craft_goal_profit|profit moves]].",
                     )
-                    .keywords(&["craft_goal_profit", "ilvl_breakpoints"]),
+                    .keywords(&["craft_goal_profit", "ilvl_breakpoints", "hud_pin"]),
                 );
                 let ui_c = ui.clone();
                 btn.connect_clicked(move |_| ui_c.open_craft_tab_pinned(CraftMoveGoal::ForProfit));
@@ -582,36 +582,44 @@ pub(crate) fn build_summary_craft_callout(
     let actions = GtkBox::new(Orientation::Horizontal, 4);
     actions.set_valign(Align::Center);
     if build_sig.is_some() {
-        let b_btn = Button::with_label("Build →");
+        let b_btn = Button::with_label("⚒ Build");
         b_btn.add_css_class("hdr-btn");
         b_btn.add_css_class("craft-callout-btn");
         b_btn.add_css_class("build");
         tips.attach(
             &b_btn,
             RichTooltip::new(
-                "Open Craft → For My Build",
+                "Craft For My Build",
                 "control",
-                "Pins the HUD and jumps straight to Craft → My Build to see PoB-weighted Essences, Exalts, Bones, and safe Whittling targets.",
+                "Opens [[craft_goal_build|My Build]] crafting ([[hud_pin|pinned]]) with PoB-ranked Essences, [[desecrated_mods|Bones]], and [[whittling|Whittling]] targets.",
             )
-            .keywords(&["craft_goal_build", "hud_pin"]),
+            .section(
+                "What You Get",
+                "⚔ Ranks safe orbs by real DPS and EHP gain on your character.\n⚒ Protects keeper mods before risky slams.",
+            )
+            .keywords(&["craft_goal_build", "desecrated_mods", "whittling", "hud_pin"]),
         );
         let ui_b = ui.clone();
         b_btn.connect_clicked(move |_| ui_b.open_craft_tab_pinned(CraftMoveGoal::ForMyBuild));
         actions.append(&b_btn);
     }
     if profit.is_some() {
-        let p_btn = Button::with_label("Profit →");
+        let p_btn = Button::with_label("◈ Profit");
         p_btn.add_css_class("hdr-btn");
         p_btn.add_css_class("craft-callout-btn");
         p_btn.add_css_class("profit");
         tips.attach(
             &p_btn,
             RichTooltip::new(
-                "Open Craft → For Profit",
+                "Craft For Profit",
                 "control",
-                "Pins the HUD and jumps straight to Craft → Profit to inspect market EV, currency costs, and live Trade2 verification.",
+                "Opens [[craft_goal_profit|Profit Crafting]] ([[hud_pin|pinned]]) with expected value, orb costs, and live Trade checks.",
             )
-            .keywords(&["craft_goal_profit", "hud_pin"]),
+            .section(
+                "What You Get",
+                "◈ Compares current [[fair_value]] against expected post-craft sale price.\n✓ Checks live Trade2 comps before spending currency.",
+            )
+            .keywords(&["craft_goal_profit", "fair_value", "hud_pin"]),
         );
         let ui_p = ui.clone();
         p_btn.connect_clicked(move |_| ui_p.open_craft_tab_pinned(CraftMoveGoal::ForProfit));

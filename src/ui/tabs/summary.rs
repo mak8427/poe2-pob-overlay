@@ -267,7 +267,7 @@ pub(crate) fn build_tablet_relic_kpis(
             "TOWER REACH",
             tr.maps_in_range
                 .map(|m| format!("{m} maps"))
-                .unwrap_or_else(|| "—".to_string()),
+                .unwrap_or_else(|| "?".to_string()),
             "maps affected",
         ),
         TabletRelicKind::SekhemaRelic => (
@@ -352,6 +352,20 @@ pub(crate) fn build_summary_body(
     }
     // 1. One-line takeaway (the headline advice)
     if let Some(first) = eval.advice.first() {
+        let tone = if eval.tier_report.is_some() {
+            raw_decision
+        } else {
+            eval.decision.as_str()
+        };
+        let why_txt = if first.starts_with(['✓', '⚠', '✕', '⚔', '🛡', '✦', '⚒', '★', '◈', '•']) {
+            first.to_string()
+        } else if matches!(tone, "bad" | "unusable") {
+            format!("✕ {first}")
+        } else if tone == "analyze" {
+            format!("✦ {first}")
+        } else {
+            format!("★ {first}")
+        };
         let l = Label::new(Some(&format!("›  {first}")));
         l.set_xalign(0.0);
         l.set_wrap(true);
@@ -362,9 +376,10 @@ pub(crate) fn build_summary_body(
             RichTooltip::new(
                 "PoB 2 Takeaway",
                 "build",
-                "Headline recommendation synthesized from simulating this exact swap on your active character.",
+                "One-line verdict from simulating this exact swap on your active character.",
             )
-            .section("Summary", first)
+            .section("Why", why_txt)
+            .note("Combines [[verdict_tiers|Verdict Tier]], [[combo_dps|DPS]], [[ehp|EHP]], and [[max_hit|Max Hit]].")
             .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
         );
         body.append(&l);
@@ -428,30 +443,33 @@ pub(crate) fn build_summary_body(
             ml.add_css_class("axis-meta");
             ml.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             ml.set_max_width_chars(30);
-            let tip_body = if wv.is_empty() {
+            let mut prof_tip = RichTooltip::new(
+                if wv.is_empty() {
+                    "Build Profile"
+                } else {
+                    "Build Profile & Weakest Vector"
+                },
+                "defense",
                 format!(
-                    "Evaluating as a **{arch}** build (this slot carries {:.0}% weight).",
+                    "Scored for a **{arch}** build where this slot carries **{:.0}%** weight.",
                     tr.slot_leverage_pct
-                )
-            } else {
-                format!(
-                    "Evaluating as a **{arch}** build (this slot carries {:.0}% weight). Your current [[weakest_vector]] is **{wv}**.",
-                    tr.slot_leverage_pct
-                )
-            };
-            tips.attach(
-                &ml,
-                RichTooltip::new(
-                    if wv.is_empty() {
-                        "Build Profile"
-                    } else {
-                        "Build Profile & Weakest Vector"
-                    },
-                    "defense",
-                    tip_body,
-                )
-                .keywords(&["weakest_vector", "max_hit", "verdict_tiers"]),
-            );
+                ),
+            )
+            .keywords(&["weakest_vector", "max_hit", "verdict_tiers"]);
+            if !wv.is_empty() {
+                let wv_tip = if wv.contains("Cap Broken") {
+                    "• Cap this resist first before scaling other defenses."
+                } else if wv.contains("Spirit") {
+                    "• Free or add [[spirit]] so persistent buffs stay active."
+                } else {
+                    "• Raising this [[max_hit|Max Hit]] improves survival most."
+                };
+                prof_tip = prof_tip.section(
+                    "Weakest Defense",
+                    format!("🛡 Your [[weakest_vector]] is **{wv}**.\n{wv_tip}"),
+                );
+            }
+            tips.attach(&ml, prof_tip);
             arow.append(&ml);
         }
         astrip.append(&arow);
@@ -468,7 +486,9 @@ pub(crate) fn build_summary_body(
                 .upgrade_focus
                 .as_ref()
                 .map(|f| f.summary.as_str())
-                .unwrap_or("Highlights the primary axis where this upgrade moves the needle most.");
+                .unwrap_or(
+                    "Shows which goal ([[mapping_axis|Mapping]], [[bossing_axis|Bossing]], or [[tankiness_axis|Tankiness]]) this swap improves most.",
+                );
             tips.attach(
                 &fl,
                 RichTooltip::new("Upgrade Focus", "build", focus_summary)
@@ -478,7 +498,7 @@ pub(crate) fn build_summary_body(
         }
 
         if tr.mana_warning {
-            let mw = Label::new(Some("⚠ Mana loop deficit: skill mana cost exceeds regen+leech"));
+            let mw = Label::new(Some("⚠ Mana deficit: skill cost exceeds regen + leech"));
             mw.add_css_class("axis-mana-warn");
             mw.set_xalign(0.0);
             if let Some(t) = glossary_tooltip("mana_loop") {
@@ -538,10 +558,13 @@ pub(crate) fn build_summary_body(
             RichTooltip::new(
                 format!("Crafted Potential ({})", pot.label),
                 "mechanic",
-                "Simulated character power AFTER adding [[quality|20% Quality]] and slotting [[sockets_runes|Iron Runes]] into empty sockets ([[item_potential]]).",
+                "Projected [[item_potential|power]] after adding [[quality|20% Quality]] and [[sockets_runes|Iron Runes]] to empty sockets.",
             )
             .badge(parts.join(" · "))
-            .note("Prevents vendoring a raw Q0 drop that actually beats your already-upgraded equipped item!")
+            .section(
+                "Why It Matters",
+                "✦ Compares a raw Q0 drop on equal footing against your upgraded equipped gear.\n✓ Prevents vendoring a drop that wins once socketed and qualitied.",
+            )
             .keywords(&["item_potential", "quality", "sockets_runes"]),
         );
         body.append(&pbox);
@@ -577,14 +600,14 @@ pub(crate) fn build_summary_body(
         let mut sell_tip = RichTooltip::new(
             format!("SELL! Callout ({val_str})"),
             "pricing",
-            "This item is NOT an upgrade for your character, but its [[fair_value]] beats your wealth-calibrated [[sell_callout|SELL! threshold]] — list it on Trade instead of vendoring!",
+            "Not an upgrade for you, but its [[fair_value]] clears your [[sell_callout|SELL! threshold]]. List on Trade instead of vendoring.",
         )
         .keywords(&["sell_callout", "sell_strictness", "fair_value", "meta_demand"]);
         if let Some(h) = sell_hint.filter(|s| !s.is_empty()) {
-            sell_tip = sell_tip.section("Your Wealth Calibration", h);
+            sell_tip = sell_tip.section("Your Sell Floor", format!("◈ {h}"));
         }
         if has_warn {
-            sell_tip = sell_tip.note("⚠ Suspected [[price_fixer]] bait was stripped from the floor when computing this estimate.");
+            sell_tip = sell_tip.note("⚠ Suspected [[price_fixer]] listings were excluded from this floor.");
         }
 
         // Attach SELL! tooltip to left orb+label box (sibling of inspect_btn) so moving off
@@ -603,9 +626,9 @@ pub(crate) fn build_summary_body(
         }
 
         let sl_txt = if is_offline_estimate(p) {
-            format!("SELL! Est. {val_str} (offline est — verify on Trade)")
+            format!("SELL! Est. {val_str} (offline est · check Trade)")
         } else {
-            format!("SELL! Worth {val_str} — don't vendor")
+            format!("SELL! Worth {val_str} · list on Trade")
         };
         let sl = Label::new(Some(&sl_txt));
         sl.set_xalign(0.0);
@@ -616,7 +639,7 @@ pub(crate) fn build_summary_body(
         sell_left.append(&sl);
         sbox.append(&sell_left);
 
-        let inspect_btn = icon_button(ICON_PRICE, scale_px(12, scale, 10), "Price →");
+        let inspect_btn = icon_button(ICON_PRICE, scale_px(12, scale, 10), "Price");
         inspect_btn.add_css_class("hdr-btn");
         inspect_btn.add_css_class("price-sell-btn");
         inspect_btn.set_valign(Align::Center);
@@ -625,9 +648,9 @@ pub(crate) fn build_summary_body(
             RichTooltip::new(
                 "Inspect Market Comps",
                 "control",
-                "Pins the HUD open and switches straight to the Price tab so you can inspect the [[histogram]], filters, and live listings.",
+                "Opens the Price tab ([[hud_pin|pinned]]) to check the [[histogram]], active filters, and live listings.",
             )
-            .keywords(&["hud_pin", "fair_value"]),
+            .keywords(&["hud_pin", "fair_value", "histogram"]),
         );
         let ui_price = ui.clone();
         inspect_btn.connect_clicked(move |_| ui_price.open_price_tab_pinned());
@@ -711,10 +734,11 @@ pub(crate) fn build_summary_body(
             tips.attach(
                 &ml,
                 RichTooltip::new(
-                    "Additional Lower-Priority Mods",
+                    "More Item Mods",
                     "modifier",
-                    "Lower-priority mods are hidden from the Summary card to keep loot decisions fast. Open Breakdown or Full PoB to inspect every modifier on this item.",
+                    "Extra lower-priority [[prefix|prefixes]] and [[suffix|suffixes]] are hidden here to keep Summary fast.",
                 )
+                .note("Open the Breakdown tab to view every modifier and [[mod_tier|tier]] on this item.")
                 .keywords(&["prefix", "suffix", "mod_tier"]),
             );
             abox.append(&ml);

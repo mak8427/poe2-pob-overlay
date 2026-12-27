@@ -1368,7 +1368,7 @@ impl BuildArchetypeAtlas {
                             let t_name = matched_trigs[0].0;
                             let p_name = matched_payoff[0].clone();
                             trigger_unlinked_msg = Some(format!(
-                                "{t_name} and {p_name} are in different socket groups — link them in the same group!"
+                                "{t_name} and {p_name} are in different socket groups: link both in the same group."
                             ));
                             matched_payoff.clear();
                             missing_payoff.push(format!("Link {p_name} inside {t_name}"));
@@ -1384,11 +1384,13 @@ impl BuildArchetypeAtlas {
                     ComboState::Missing
                 };
 
+                let display_name = clean_display_arrows(&chain.name);
+
                 // Emit targeted gap tip into the exact axis!
                 let mechanics = if let Some(ref unlinked) = trigger_unlinked_msg {
                     unlinked.clone()
                 } else {
-                    chain.mechanics.clone()
+                    clean_display_arrows(&chain.mechanics)
                 };
                 if state != ComboState::Active {
                     let mut missing_all: Vec<&str> = Vec::new();
@@ -1405,9 +1407,9 @@ impl BuildArchetypeAtlas {
                             "medium"
                         };
                         let title = if trigger_unlinked_msg.is_some() {
-                            format!("Unlinked trigger in {}: {}", chain.name, missing_all.join(" + "))
+                            format!("Unlinked trigger in {display_name}: {}", missing_all.join(" + "))
                         } else {
-                            format!("Missing {} combo piece: {}", chain.name, missing_all.join(" + "))
+                            format!("Missing {display_name} combo piece: {}", missing_all.join(" + "))
                         };
                         let tip = OptimizationTip {
                             kind: "combo_gap".to_string(),
@@ -1425,7 +1427,7 @@ impl BuildArchetypeAtlas {
                 }
 
                 combos.push(ComboStatus {
-                    name: chain.name.clone(),
+                    name: display_name,
                     role: chain.role.clone(),
                     state,
                     matched_setup,
@@ -1445,11 +1447,11 @@ impl BuildArchetypeAtlas {
                     .iter()
                     .any(|g| g.enabled && g.weapon_set == Some(2));
                 let swap_configured = has_set2_wep || has_set2_skill;
+                let swap_mechanic_clean = clean_display_arrows(&wsr.swap_mechanic);
                 let tip = if !swap_configured {
                     let msg = format!(
-                        "Configure Weapon Set 2 ({}) — {}",
+                        "Set up Weapon Set 2 ({}): {swap_mechanic_clean}",
                         wsr.set2_weapons.join("/"),
-                        wsr.swap_mechanic
                     );
                     single_target_tips.push(OptimizationTip {
                         kind: "weapon_swap".to_string(),
@@ -1464,7 +1466,7 @@ impl BuildArchetypeAtlas {
                 weapon_set_audit = Some(WeaponSetAudit {
                     set1_role: wsr.set1_role.clone(),
                     set2_role: wsr.set2_role.clone(),
-                    swap_mechanic: wsr.swap_mechanic.clone(),
+                    swap_mechanic: swap_mechanic_clean,
                     swap_configured,
                     tip,
                 });
@@ -1477,7 +1479,7 @@ impl BuildArchetypeAtlas {
                     kind: "scaling".to_string(),
                     severity: "info".to_string(),
                     title: format!("Clear Priority: {}", human_affix_label(pr.key())),
-                    detail: pr.reason().to_string(),
+                    detail: clean_display_arrows(pr.reason()),
                 });
             }
 
@@ -1488,7 +1490,7 @@ impl BuildArchetypeAtlas {
                     kind: "scaling".to_string(),
                     severity: "info".to_string(),
                     title: format!("Boss Priority: {}", human_affix_label(pr.key())),
-                    detail: pr.reason().to_string(),
+                    detail: clean_display_arrows(pr.reason()),
                 });
             }
 
@@ -1614,23 +1616,23 @@ impl BuildArchetypeAtlas {
 
         let summary = match primary_axis {
             "Clear / AoE" => format!(
-                "Scales Mapping Clear ({})",
+                "Boosts mapping clear speed via {}.",
                 if matched_clear.is_empty() {
-                    "MS/AoE/Clear speed".to_string()
+                    "Move Speed and AoE".to_string()
                 } else {
                     matched_clear.join(", ")
                 }
             ),
             "Boss / Single-Target" => format!(
-                "Scales Single-Target Boss DPS ({})",
+                "Boosts single-target boss DPS via {}.",
                 if matched_boss.is_empty() {
-                    "direct DPS scaling".to_string()
+                    "direct damage scaling".to_string()
                 } else {
                     matched_boss.join(", ")
                 }
             ),
-            "Defense / EHP" => "Strengthens Defense / Max-Hit / Sustain".to_string(),
-            _ => "Balanced upgrade across Clear, Bossing & Defense".to_string(),
+            "Defense / EHP" => "Strengthens defense, Max Hit, and sustain.".to_string(),
+            _ => "Balanced upgrade across clear speed, boss DPS, and defense.".to_string(),
         };
 
         UpgradeAxisFocus {
@@ -2964,7 +2966,7 @@ fn discover_live_combos(
         if !warcry_shatterers.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "{} -> {}",
+                    "{} · {}",
                     join_short(&setup_names, 2),
                     join_short(&warcry_shatterers, 2)
                 ),
@@ -2985,7 +2987,7 @@ fn discover_live_combos(
         if !slam_or_det_shatterers.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "{} -> {}",
+                    "{} · {}",
                     join_short(&setup_names, 2),
                     join_short(&slam_or_det_shatterers, 2)
                 ),
@@ -3005,11 +3007,11 @@ fn discover_live_combos(
         }
         if warcry_shatterers.is_empty() && slam_or_det_shatterers.is_empty() {
             let mech = format!(
-                "{} creates destructible segments — pair with a Warcry, Slam, or Detonator skill to shatter them on demand.",
+                "{} creates destructible segments. Pair with a Warcry, Slam, or Detonator skill to shatter them on demand.",
                 join_short(&setup_names, 2)
             );
             combos.push(ComboStatus {
-                name: format!("{} -> Shatter Payoff", join_short(&setup_names, 2)),
+                name: format!("{} · Shatter Payoff", join_short(&setup_names, 2)),
                 role: "boss".to_string(),
                 state: ComboState::Partial,
                 matched_setup: setup_names,
@@ -3060,7 +3062,7 @@ fn discover_live_combos(
         if !detonators.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Hazard / Fissure -> {}",
+                    "Hazard / Fissure · {}",
                     join_short(&detonators, 2)
                 ),
                 role: "clear".to_string(),
@@ -3070,7 +3072,7 @@ fn discover_live_combos(
                 matched_payoff: detonators.clone(),
                 missing_payoff: Vec::new(),
                 mechanics: format!(
-                    "{} triggers/detonates {} for chained area bursts.",
+                    "{} triggers or detonates {} for chained area bursts.",
                     join_short(&detonators, 2),
                     join_short(&setup_names, 2)
                 ),
@@ -3102,7 +3104,7 @@ fn discover_live_combos(
         if !slams_or_atks.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Warcry Empower: {} -> {}",
+                    "Warcry Empower: {} · {}",
                     join_short(&wc_names, 2),
                     join_short(&slams_or_atks, 2)
                 ),
@@ -3143,7 +3145,7 @@ fn discover_live_combos(
         if !targets.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Empower: {} -> {}",
+                    "Empower: {} · {}",
                     join_short(&emp_names, 2),
                     join_short(&targets, 2)
                 ),
@@ -3154,7 +3156,7 @@ fn discover_live_combos(
                 matched_payoff: targets.clone(),
                 missing_payoff: Vec::new(),
                 mechanics: format!(
-                    "{} empowers the next cast/attack of {} for burst windows.",
+                    "{} empowers the next cast or attack of {} for burst windows.",
                     join_short(&emp_names, 2),
                     join_short(&targets, 2)
                 ),
@@ -3199,7 +3201,7 @@ fn discover_live_combos(
         if !prod_names.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Armour Break -> {}",
+                    "Armour Break · {}",
                     join_short(&cons_names, 2)
                 ),
                 role: "boss".to_string(),
@@ -3209,7 +3211,7 @@ fn discover_live_combos(
                 matched_payoff: cons_names.clone(),
                 missing_payoff: Vec::new(),
                 mechanics: format!(
-                    "{} breaks enemy armour for {} to consume for massive amplified damage.",
+                    "{} breaks enemy armour for {} to consume for heavy burst damage.",
                     join_short(&prod_names, 2),
                     join_short(&cons_names, 2)
                 ),
@@ -3217,11 +3219,11 @@ fn discover_live_combos(
             });
         } else {
             let mech = format!(
-                "{} consumes Fully Broken Armour, but no equipped skill/support breaks Armour — add Armour Breaker, Splinter/Corrosion support, or Anvil's Weight.",
+                "{} consumes Fully Broken Armour, but nothing breaks Armour yet. Add Armour Breaker, Splinter or Corrosion support, or Anvil's Weight.",
                 join_short(&cons_names, 2)
             );
             combos.push(ComboStatus {
-                name: format!("Armour Break -> {}", join_short(&cons_names, 2)),
+                name: format!("Armour Break · {}", join_short(&cons_names, 2)),
                 role: "boss".to_string(),
                 state: ComboState::Partial,
                 matched_setup: Vec::new(),
@@ -3289,7 +3291,7 @@ fn discover_live_combos(
             };
             combos.push(ComboStatus {
                 name: format!(
-                    "Charge Loop: {} -> {}",
+                    "Charge Loop: {} · {}",
                     join_short(&setup_list, 2),
                     join_short(&spend_names, 2)
                 ),
@@ -3300,7 +3302,7 @@ fn discover_live_combos(
                 matched_payoff: spend_names.clone(),
                 missing_payoff: Vec::new(),
                 mechanics: format!(
-                    "{} generates charges consumed by {} for empowered scaling.",
+                    "{} generates Charges spent by {} for amplified scaling.",
                     join_short(&setup_list, 2),
                     join_short(&spend_names, 2)
                 ),
@@ -3314,15 +3316,15 @@ fn discover_live_combos(
                     .map(|s| s.name.clone()),
             );
             let mech = format!(
-                "{} requires charges to cast/trigger, but no charge generator is equipped — add a GeneratesCharges skill (e.g. Combat Frenzy, Siphoning Strike, Profane Ritual) or charge-generating support.",
+                "{} requires Charges, but no charge generator is equipped. Add Combat Frenzy, Siphoning Strike, Profane Ritual, or a charge-generating support.",
                 join_short(&req_names, 2)
             );
             combos.push(ComboStatus {
-                name: format!("Charge Loop -> {}", join_short(&req_names, 2)),
+                name: format!("Charge Loop · {}", join_short(&req_names, 2)),
                 role: "boss".to_string(),
                 state: ComboState::Partial,
                 matched_setup: Vec::new(),
-                missing_setup: vec!["Charge generator (GeneratesCharges skill/support)".to_string()],
+                missing_setup: vec!["Charge-generating skill or support".to_string()],
                 matched_payoff: req_names.clone(),
                 missing_payoff: Vec::new(),
                 mechanics: mech.clone(),
@@ -3331,7 +3333,7 @@ fn discover_live_combos(
             push_live_combo_gap(
                 "boss",
                 "high",
-                format!("{} requires charges — no generator equipped", join_short(&req_names, 2)),
+                format!("{} requires charges (no generator equipped)", join_short(&req_names, 2)),
                 mech,
                 aoe_clear_tips,
                 single_target_tips,
@@ -3429,7 +3431,7 @@ fn discover_live_combos(
             let inf_names = dedup_names(inflictors.iter().map(|s| s.name.clone()));
             combos.push(ComboStatus {
                 name: format!(
-                    "{}: {} -> {}",
+                    "{}: {} · {}",
                     ail.label,
                     join_short(&inf_names, 2),
                     join_short(&cons_names, 2)
@@ -3441,7 +3443,7 @@ fn discover_live_combos(
                 matched_payoff: cons_names.clone(),
                 missing_payoff: Vec::new(),
                 mechanics: format!(
-                    "{} applies {} to fuel {} explosions/payoffs.",
+                    "{} applies {} to trigger {} payoffs.",
                     join_short(&inf_names, 2),
                     ail.label,
                     join_short(&cons_names, 2)
@@ -3450,13 +3452,13 @@ fn discover_live_combos(
             });
         } else {
             let mech = format!(
-                "{} relies on {}, but no active skill reliably inflicts {} — check damage conversion or ailment chance.",
+                "{} relies on {}, but no active skill reliably inflicts {}. Check damage conversion or ailment chance.",
                 join_short(&cons_names, 2),
                 ail.label,
                 ail.label
             );
             combos.push(ComboStatus {
-                name: format!("{} -> {}", ail.label, join_short(&cons_names, 2)),
+                name: format!("{} · {}", ail.label, join_short(&cons_names, 2)),
                 role: role.to_string(),
                 state: ComboState::Partial,
                 matched_setup: Vec::new(),
@@ -3519,7 +3521,7 @@ fn discover_live_combos(
                 setup.push(eg.clone());
             }
             combos.push(ComboStatus {
-                name: format!("Trigger: {} -> {}", meta.name, join_short(&p_names, 2)),
+                name: format!("Trigger: {} · {}", meta.name, join_short(&p_names, 2)),
                 role: if meta.has_type("IsBlasphemy") {
                     "defense".to_string()
                 } else {
@@ -3554,7 +3556,7 @@ fn discover_live_combos(
                 .map(|s| format!(" (e.g. move {} into group #{})", s.name, meta.socket_group_index))
                 .unwrap_or_default();
             let mech = format!(
-                "{} (socket group #{}) has NO linked triggered skill in the same socket group{} — link the payoff gem directly inside {}!",
+                "{} (group #{}) has NO linked triggered skill in the same socket group{}. Socket the payoff gem directly inside {}.",
                 meta.name, meta.socket_group_index, unlinked_hint, meta.name
             );
             combos.push(ComboStatus {
@@ -3599,7 +3601,7 @@ fn discover_live_combos(
         if !enter_names.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Readied Stance: {} -> {}",
+                    "Readied Stance: {} · {}",
                     join_short(&enter_names, 2),
                     join_short(&ready_names, 2)
                 ),
@@ -3618,15 +3620,15 @@ fn discover_live_combos(
             });
         } else if readied_skills.iter().any(|s| s.has_type("RequiresReadiedStance")) {
             let mech = format!(
-                "{} requires Readied Stance, but no Readied Stance enabler skill is equipped.",
+                "{} requires Readied Stance, but no Readied Stance skill is equipped.",
                 join_short(&ready_names, 2)
             );
             combos.push(ComboStatus {
-                name: format!("Readied Stance -> {}", join_short(&ready_names, 2)),
+                name: format!("Readied Stance · {}", join_short(&ready_names, 2)),
                 role: "boss".to_string(),
                 state: ComboState::Partial,
                 matched_setup: Vec::new(),
-                missing_setup: vec!["EntersReadiedStance skill".to_string()],
+                missing_setup: vec!["Readied Stance skill".to_string()],
                 matched_payoff: ready_names,
                 missing_payoff: Vec::new(),
                 mechanics: mech.clone(),
@@ -3671,7 +3673,7 @@ fn discover_live_combos(
                         .dominant()
                         .map(|(d, p)| {
                             format!(
-                                "{} deals {:.0}% {} — consider {} instead.",
+                                "{} deals {:.0}% {}: swap to {} instead.",
                                 target_name,
                                 p * 100.0,
                                 d,
@@ -3689,7 +3691,7 @@ fn discover_live_combos(
                         dom_hint
                     );
                     combos.push(ComboStatus {
-                        name: format!("Mismatched Curse: {} -> {}", cm.name, target_name),
+                        name: format!("Mismatched Curse: {} vs {}", cm.name, target_name),
                         role: "boss".to_string(),
                         state: ComboState::Partial,
                         matched_setup: Vec::new(),
@@ -3715,7 +3717,7 @@ fn discover_live_combos(
                         String::new()
                     };
                     combos.push(ComboStatus {
-                        name: format!("Boss Debuff: {} -> {}", cm.name, target_name),
+                        name: format!("Boss Debuff: {} · {}", cm.name, target_name),
                         role: "boss".to_string(),
                         state: ComboState::Active,
                         matched_setup: vec![cm.name.clone()],
@@ -3734,7 +3736,7 @@ fn discover_live_combos(
                 let role = if cm.has_type("Mark") { "boss" } else { "defense" };
                 combos.push(ComboStatus {
                     name: format!(
-                        "{}: {} -> {}",
+                        "{}: {} · {}",
                         if cm.has_type("Mark") { "Mark" } else { "Curse" },
                         cm.name,
                         target_name
@@ -3764,7 +3766,7 @@ fn discover_live_combos(
             "medium",
             format!("No Boss Curse / Exposure at Lv {}", input.level),
             format!(
-                "{} ({}) has no Curse, Mark, Exposure, or Wither — adding {} gives a huge single-target multiplier.",
+                "{} ({}) has no Curse, Mark, Exposure, or Wither. Add {} for a major boss DPS multiplier.",
                 prim.name, elem_txt, rec
             ),
             aoe_clear_tips,
@@ -3802,7 +3804,7 @@ fn discover_live_combos(
         if !min_names.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Minion Loop: {} -> {}",
+                    "Minion Loop: {} · {}",
                     join_short(&buf_names, 2),
                     join_short(&min_names, 2)
                 ),
@@ -3813,7 +3815,7 @@ fn discover_live_combos(
                 matched_payoff: min_names.clone(),
                 missing_payoff: Vec::new(),
                 mechanics: format!(
-                    "{} buffs/commands {} for sustained boss & clear DPS.",
+                    "{} buffs and commands {} for sustained boss and clear DPS.",
                     join_short(&buf_names, 2),
                     join_short(&min_names, 2)
                 ),
@@ -3868,7 +3870,7 @@ fn discover_live_combos(
             };
             combos.push(ComboStatus {
                 name: format!(
-                    "Banner: {} -> {}",
+                    "Banner: {} · {}",
                     join_short(&ban_names, 2),
                     join_short(&targets, 2)
                 ),
@@ -3907,7 +3909,7 @@ fn discover_live_combos(
         if !g_names.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Infusion: {} -> {}",
+                    "Infusion: {} · {}",
                     join_short(&g_names, 2),
                     join_short(&c_names, 2)
                 ),
@@ -3917,20 +3919,20 @@ fn discover_live_combos(
                 missing_setup: Vec::new(),
                 matched_payoff: c_names,
                 missing_payoff: Vec::new(),
-                mechanics: "Generates elemental Infusions consumed for empowered skill variants.".to_string(),
+                mechanics: "Generates elemental Infusions spent for upgraded skill variants.".to_string(),
                 scaling_keys: vec!["all_lvls".into(), "ele_dmg".into()],
             });
         } else {
             let mech = format!(
-                "{} consumes Infusions, but no GeneratesInfusion skill is equipped.",
+                "{} consumes Infusions, but no Infusion generator is equipped.",
                 join_short(&c_names, 2)
             );
             combos.push(ComboStatus {
-                name: format!("Infusion -> {}", join_short(&c_names, 2)),
+                name: format!("Infusion · {}", join_short(&c_names, 2)),
                 role: "boss".to_string(),
                 state: ComboState::Partial,
                 matched_setup: Vec::new(),
-                missing_setup: vec!["GeneratesInfusion skill".to_string()],
+                missing_setup: vec!["Infusion-generating skill".to_string()],
                 matched_payoff: c_names,
                 missing_payoff: Vec::new(),
                 mechanics: mech.clone(),
@@ -3967,7 +3969,7 @@ fn discover_live_combos(
         if !p_names.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Ground Synergy: {} -> {}",
+                    "Ground Synergy: {} · {}",
                     join_short(&p_names, 2),
                     join_short(&c_names, 2)
                 ),
@@ -3977,12 +3979,12 @@ fn discover_live_combos(
                 missing_setup: Vec::new(),
                 matched_payoff: c_names,
                 missing_payoff: Vec::new(),
-                mechanics: "Elemental ground surfaces empower and spread payoff skills.".to_string(),
+                mechanics: "Elemental ground surfaces boost and spread payoff skills.".to_string(),
                 scaling_keys: vec!["aoe".into(), "dur".into()],
             });
         } else {
             combos.push(ComboStatus {
-                name: format!("Elemental Ground -> {}", join_short(&c_names, 2)),
+                name: format!("Elemental Ground · {}", join_short(&c_names, 2)),
                 role: "clear".to_string(),
                 state: ComboState::Partial,
                 matched_setup: Vec::new(),
@@ -4022,7 +4024,7 @@ fn discover_live_combos(
         if !b_names.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Combo Stack: {} -> {}",
+                    "Combo Stack: {} · {}",
                     join_short(&b_names, 2),
                     join_short(&p_names, 2)
                 ),
@@ -4032,7 +4034,7 @@ fn discover_live_combos(
                 missing_setup: Vec::new(),
                 matched_payoff: p_names,
                 missing_payoff: Vec::new(),
-                mechanics: "Fast melee strikes stack Combo and ring/detonate the finisher on bosses.".to_string(),
+                mechanics: "Fast melee strikes stack Combo and detonate the finisher on bosses.".to_string(),
                 scaling_keys: vec!["atk_spd".into(), "all_lvls".into()],
             });
         }
@@ -4088,7 +4090,7 @@ fn discover_live_combos(
         if !rage_gens.is_empty() {
             combos.push(ComboStatus {
                 name: format!(
-                    "Rage Loop: {} -> {}",
+                    "Rage Loop: {} · {}",
                     join_short(&rage_gens, 2),
                     join_short(&rs_names, 2)
                 ),
@@ -4114,11 +4116,11 @@ fn discover_live_combos(
         let c = dedup_names(coat_cons.iter().map(|s| s.name.clone()));
         let active = !g.is_empty();
         combos.push(ComboStatus {
-            name: format!("Coating -> {}", join_short(&c, 2)),
+            name: format!("Coating · {}", join_short(&c, 2)),
             role: "boss".to_string(),
             state: if active { ComboState::Active } else { ComboState::Partial },
             matched_setup: g,
-            missing_setup: if active { Vec::new() } else { vec!["AppliesCoating skill".to_string()] },
+            missing_setup: if active { Vec::new() } else { vec!["Weapon Coating skill".to_string()] },
             matched_payoff: c,
             missing_payoff: Vec::new(),
             mechanics: "Consumes weapon Coating stacks for bonus damage.".to_string(),
@@ -4142,7 +4144,7 @@ fn discover_live_combos(
                 .chain(input.weapon_set2_types.iter())
                 .any(|w| contains_ascii_ci(w, "buckler"));
         combos.push(ComboStatus {
-            name: format!("Parry Payoff -> {}", join_short(&c, 2)),
+            name: format!("Parry Payoff · {}", join_short(&c, 2)),
             role: "boss".to_string(),
             state: if active { ComboState::Active } else { ComboState::Partial },
             matched_setup: if active && parry_gens.is_empty() {
@@ -4150,7 +4152,7 @@ fn discover_live_combos(
             } else {
                 parry_gens
             },
-            missing_setup: if active { Vec::new() } else { vec!["Buckler / AppliesParried skill".to_string()] },
+            missing_setup: if active { Vec::new() } else { vec!["Buckler or Parry skill".to_string()] },
             matched_payoff: c,
             missing_payoff: Vec::new(),
             mechanics: "Consumes Parried debuff for guaranteed burst payoff.".to_string(),
@@ -4182,9 +4184,9 @@ fn discover_live_combos(
             matched_payoff: c,
             missing_payoff: Vec::new(),
             mechanics: if has_boss_corpses {
-                "Consumes corpses/minions reliably in both clear and boss arenas.".to_string()
+                "Consumes corpses or minions reliably in both maps and boss arenas.".to_string()
             } else {
-                "Explodes enemy corpses on clear; consider Sacrifice/Unearth for single-target boss arenas.".to_string()
+                "Explodes enemy corpses while mapping. Add Sacrifice or Unearth to keep corpses up in boss arenas.".to_string()
             },
             scaling_keys: vec!["aoe".into(), "all_lvls".into()],
         });
@@ -4265,7 +4267,7 @@ fn build_live_weapon_set_audit(
         );
         if !swap_candidates.is_empty() {
             let msg = format!(
-                "Bind {} to Weapon Set 2 with specialized Weapon Set passive points (Curse/Warcry/Duration/AoE) for free boss scaling.",
+                "Bind {} to Weapon Set 2 and invest Weapon Set passives (Curse, Warcry, Duration, or AoE) for free boss DPS.",
                 join_short(&swap_candidates, 3)
             );
             single_target_tips.push(OptimizationTip {
@@ -4348,7 +4350,7 @@ fn derive_live_scaling_priorities(
 
     for s in off_ranked.iter().take(4) {
         let key = sensitivity_to_affix_key(&s.key, primary);
-        let reason = format!("{} yields {:+.1}% DPS (live PoB probe)", s.unit, s.dps_pct);
+        let reason = format!("{} adds {:+.1}% DPS (measured in PoB).", s.unit, s.dps_pct);
         if !boss_prios.iter().any(|p| p.key() == key) {
             boss_prios.push(ScalingPriority(key.to_string(), reason.clone()));
         }
@@ -4414,7 +4416,7 @@ fn derive_live_scaling_priorities(
         .filter(|s| matches!(s.key.as_str(), "atk_spd" | "cast_spd") && s.dps_pct >= 0.8)
         .max_by(|a, b| a.dps_pct.total_cmp(&b.dps_pct));
     if let Some(sp) = speed_sens {
-        let reason = format!("{} gives {:+.1}% faster clear cadence (live PoB)", sp.unit, sp.dps_pct);
+        let reason = format!("{} adds {:+.1}% faster clear speed (measured in PoB).", sp.unit, sp.dps_pct);
         clear_prios.push(ScalingPriority(sp.key.clone(), reason.clone()));
         aoe_clear_tips.push(OptimizationTip {
             kind: "scaling".to_string(),
@@ -4509,7 +4511,7 @@ fn collect_live_defense_diagnostics(
                 kind: "defense".to_string(),
                 severity: "medium".to_string(),
                 title: format!("Negative Chaos Resistance ({ch:.0}%)"),
-                detail: "Endgame rituals & delirium spike Chaos damage — target 35%+.".to_string(),
+                detail: "Ritual and Delirium spike Chaos damage hard. Aim for 35%+ Chaos Res.".to_string(),
             });
         }
         if let Some(&unres) = s.get("SpiritUnreserved") {
@@ -4518,7 +4520,7 @@ fn collect_live_defense_diagnostics(
                     kind: "defense".to_string(),
                     severity: "high".to_string(),
                     title: format!("Spirit overflow ({unres:.0})"),
-                    detail: "A persistent buff/herald/trigger is disabled — add Spirit on Body/Amulet/Sceptre.".to_string(),
+                    detail: "A persistent buff, Herald, or trigger is turned off. Add Spirit on Body Armour, Amulet, or Sceptre.".to_string(),
                 });
             } else if unres >= 30.0 {
                 tips.push(OptimizationTip {
@@ -4553,7 +4555,7 @@ fn collect_live_defense_diagnostics(
             kind: "defense".to_string(),
             severity: "info".to_string(),
             title: format!("Top Defense Scaler: {} ({metric})", p.label),
-            detail: format!("{} measured directly on your PoB 2 build.", p.unit),
+            detail: format!("{} measured directly on your active PoB 2 build.", p.unit),
         });
     }
 }
@@ -4911,7 +4913,7 @@ fn collect_defense_diagnostics(
                 kind: "defense".to_string(),
                 severity: "medium".to_string(),
                 title: format!("Negative Chaos Resistance ({ch:.0}%)"),
-                detail: "Endgame T12+ rituals & delirium spike Chaos damage — target 35%+.".to_string(),
+                detail: "T12+ Ritual and Delirium spike Chaos damage hard. Aim for 35%+ Chaos Res.".to_string(),
             });
         }
         if let Some(&unres) = s.get("SpiritUnreserved") {
@@ -4920,14 +4922,14 @@ fn collect_defense_diagnostics(
                     kind: "defense".to_string(),
                     severity: "high".to_string(),
                     title: format!("Spirit overflow ({unres:.0})"),
-                    detail: "A persistent buff/herald/trigger is disabled — add Spirit on Body/Amulet/Sceptre.".to_string(),
+                    detail: "A persistent buff, Herald, or trigger is turned off. Add Spirit on Body Armour, Amulet, or Sceptre.".to_string(),
                 });
             } else if unres >= 40.0 {
                 tips.push(OptimizationTip {
                     kind: "defense".to_string(),
                     severity: "info".to_string(),
                     title: format!("{unres:.0} unreserved Spirit unused"),
-                    detail: "Slot a defensive reservation (Wind Dancer, Ghost Dance, Scavenged Plating, Grim Feast) or Herald.".to_string(),
+                    detail: "Slot a defensive buff (Wind Dancer, Ghost Dance, Scavenged Plating, Grim Feast) or Herald.".to_string(),
                 });
             }
         }
@@ -4937,11 +4939,11 @@ fn collect_defense_diagnostics(
     for expected in &arch.defense_layer {
         if !detected.is_empty() && !detected.iter().any(|d| d == expected) {
             let msg = match expected.as_str() {
-                "block" => Some("Archetype relies on Block (Tower Shield/Buckler) for multi-hit survival."),
+                "block" => Some("Archetype relies on Block (Tower Shield or Buckler) for multi-hit survival."),
                 "ci" => Some("Endgame version transitions to Chaos Inoculation (CI) + high ES."),
-                "mom" => Some("Consider Mind Over Matter + high Mana Regen for double DPS/EHP scaling."),
-                "armour" => Some("Stack Armour + '% of Armour applies to Elemental' to prevent boss slams."),
-                "evasion" => Some("Pair Evasion with Wind Dancer / Ghost Dance for deflection mitigation."),
+                "mom" => Some("Pair Mind Over Matter with high Mana Regen to scale both DPS and EHP."),
+                "armour" => Some("Stack Armour + '% of Armour applies to Elemental' to survive boss slams."),
+                "evasion" => Some("Pair Evasion with Wind Dancer or Ghost Dance for deflection mitigation."),
                 _ => None,
             };
             if let Some(detail) = msg {
@@ -4954,6 +4956,16 @@ fn collect_defense_diagnostics(
             }
         }
     }
+}
+
+/// Replaces raw ASCII arrows from embedded atlas JSON with crisp middot separators for display.
+fn clean_display_arrows(s: &str) -> String {
+    let sep = concat!("-", ">");
+    if !s.contains(sep) {
+        return s.to_string();
+    }
+    let spaced = concat!(" -", "> ");
+    s.replace(spaced, " · ").replace(sep, " · ")
 }
 
 fn stat_f(m: &HashMap<String, f64>, k: &str) -> f64 {

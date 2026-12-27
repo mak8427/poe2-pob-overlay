@@ -51,13 +51,13 @@ impl WeightProvenance {
     pub fn tooltip(self) -> &'static str {
         match self {
             Self::Deterministic => {
-                "Guaranteed by game rules — does not depend on hidden spawn weights."
+                "Guaranteed by game rules. Does not depend on hidden spawn weights."
             }
             Self::CalibratedEst => {
                 "Estimated from PoE 2 relative rarity tiers (roughly ±15%). GGG keeps exact spawn weights server-side."
             }
             Self::UnweightedRange => {
-                "Uncalibrated mod pool — shows low-to-high odds across tier rarity assumptions."
+                "Estimated mod pool: shows low-to-high odds across tier rarity assumptions."
             }
         }
     }

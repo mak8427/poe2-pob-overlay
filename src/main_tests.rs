@@ -1,7 +1,7 @@
 use super::resolve_effective_gsk_renderer;
 use crate::cli::{
-    DaemonLaunchOpts, MAX_TRADE_PATH_URL_LEN, MAX_WIKI_URL_LEN, is_safe_open_url,
-    is_safe_trade_url, is_safe_weighted_trade_url, is_safe_wiki_url,
+    DaemonLaunchOpts, MAX_TRADE_PATH_URL_LEN, MAX_WIKI_URL_LEN, is_safe_forum_url,
+    is_safe_open_url, is_safe_trade_url, is_safe_weighted_trade_url, is_safe_wiki_url,
     normalize_pasted_guide_source, parse_daemon_args, resolve_cli_price_league,
 };
 use crate::clipboard::{MAX_CLIPBOARD_COPY_BYTES, copy_text_to_wayland_clipboard};
@@ -93,7 +93,25 @@ fn safe_wiki_and_open_url_allowlist_validates_strictly() {
     assert!(is_safe_wiki_url(
         "https://www.poe2wiki.net/wiki/Energy_Shield"
     ));
+    assert!(is_safe_forum_url(
+        "https://www.pathofexile.com/forum/view-forum/2216"
+    ));
+    assert!(is_safe_forum_url(
+        "https://www.pathofexile.com/forum/view-forum/2215"
+    ));
+    assert!(is_safe_forum_url(
+        "https://www.pathofexile.com/forum/view-forum/2217"
+    ));
     assert!(is_safe_open_url("https://www.poe2wiki.net/wiki/Armour"));
+    assert!(is_safe_open_url(
+        "https://www.pathofexile.com/forum/view-forum/2216"
+    ));
+    assert!(!is_safe_forum_url(
+        "https://www.pathofexile.com/forum/view-forum/../evil"
+    ));
+    assert!(!is_safe_forum_url(
+        "https://www.pathofexile.com/forum/view-forum/2216?evil=1"
+    ));
     assert!(is_safe_open_url(
         "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123"
     ));

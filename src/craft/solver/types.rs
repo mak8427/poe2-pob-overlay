@@ -1110,7 +1110,7 @@ impl CraftPlanAction {
                 "Requires 4+ explicit mods; an unrevealed Desecrated mod gives 33.3% (1/3) instead of 25% (1/4)."
             }
             Self::RestartFreshBase => {
-                "PoE 2 has no Orb of Scouring — starting fresh uses a new Normal base."
+                "PoE 2 has no Orb of Scouring. Starting fresh uses a new Normal base."
             }
             Self::Alchemy => "Upgrades a Normal base directly to a 4-mod Rare.",
             Self::ExaltSinistral => "Forces Exalted Orb to roll a Prefix.",

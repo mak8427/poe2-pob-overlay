@@ -737,7 +737,7 @@ impl PriceService {
         let raw_text = probe.post_clipboard.as_str();
         if !Self::is_priceable_clipboard(raw_text) {
             return crate::craft::TradeProbeOutcome::Inconclusive {
-                note: "Synthesized post-craft item could not be queried on Trade2.".to_string(),
+                note: "Could not build a live Trade search for this craft result.".to_string(),
             };
         }
         let effective_league = self.resolve_league(league, true);
@@ -745,7 +745,7 @@ impl PriceService {
         let target_features = ItemFeatures::from_clipboard_with_header(raw_text, &hdr);
         if validate_live_trade_target(&hdr, &target_features).is_err() {
             return crate::craft::TradeProbeOutcome::Inconclusive {
-                note: "Item category is not supported for live Trade2 comp probes.".to_string(),
+                note: "This item type cannot be checked with live Trade comparables.".to_string(),
             };
         }
 
@@ -941,7 +941,7 @@ impl PriceService {
                 };
             }
             return crate::craft::TradeProbeOutcome::Inconclusive {
-                note: "Cached Trade2 probe had too few comparable listings.".to_string(),
+                note: "Recent Trade check found too few comparable listings.".to_string(),
             };
         }
 
@@ -949,11 +949,11 @@ impl PriceService {
             let wait_secs = self.remaining_search_cooldown_secs();
             let note = if let Some(s) = wait_secs {
                 format!(
-                    "GGG Trade API is rate-limited — retry in {} (or use Open on Trade).",
+                    "GGG Trade rate-limited (retry in {}, or use Open on Trade).",
                     crate::craft::format_wait_short(s)
                 )
             } else {
-                "Paused to save GGG Trade API headroom for the Price tab — click Verify in a moment."
+                "Paused to save GGG Trade headroom for the Price tab. Click Verify in a moment."
                     .to_string()
             };
             return crate::craft::TradeProbeOutcome::RateLimited { wait_secs, note };
@@ -1140,7 +1140,7 @@ impl PriceService {
                         if ilvl_bias || dps_bias || skill_bias || def_bias {
                             return crate::craft::TradeProbeOutcome::Inconclusive {
                                 note: format!(
-                                    "Trade2 selection bias: matched listings are much stronger items (med iLv {:.0}, DPS {:.0}, +Skills {:.0}) than this iLv {} base — will not sell for endgame prices.",
+                                    "Matched Trade listings are much stronger (median iLv {:.0}, {:.0} DPS, +{:.0} Skills) than this iLv {} base and will not reflect its resale price.",
                                     med_ilvl, med_dps, med_skills, probe.ilvl
                                 ),
                             };
@@ -1188,8 +1188,8 @@ impl PriceService {
                 } else {
                     crate::craft::TradeProbeOutcome::Inconclusive {
                         note: format!(
-                            "Trade2 found only {} comp(s) ({} total matches, live_w={:.2}) — keeping unverified caution.",
-                            est.comp_count, live.total_matches, est.live_weight
+                            "Live Trade found only {} comparable listing(s) ({} total matches). Keeping estimate unverified.",
+                            est.comp_count, live.total_matches
                         ),
                     }
                 }
@@ -1204,7 +1204,7 @@ impl PriceService {
                     let wait_secs = self.remaining_search_cooldown_secs();
                     let note = if let Some(s) = wait_secs {
                         format!(
-                            "GGG Trade API is rate-limited — retry in {} (or use Open on Trade).",
+                            "GGG Trade rate-limited (retry in {}, or use Open on Trade).",
                             crate::craft::format_wait_short(s)
                         )
                     } else {
@@ -1811,7 +1811,7 @@ impl PriceService {
                         Some(live.trade_url),
                         live.relaxation_note,
                         Some(
-                            "No live Trade2 listings matched these filters — showing offline estimate (relax filters or Open on Trade)"
+                            "No live Trade listings matched these filters. Showing offline estimate (relax filters or use Open on Trade)."
                                 .to_string(),
                         ),
                         live.active_filters,
@@ -1844,7 +1844,7 @@ impl PriceService {
                         trade_url: Some(live.trade_url),
                         relaxation_note: live.relaxation_note,
                         error: Some(
-                            "No comparable listings matched these filters — try relaxing filters or Open on Trade"
+                            "No comparable listings matched these filters. Relax filters or use Open on Trade."
                                 .to_string(),
                         ),
                         histogram: est.histogram,
@@ -1881,7 +1881,10 @@ impl PriceService {
                         false,
                         trade_url,
                         None,
-                        Some(format!("{err_msg} — showing offline estimate")),
+                        Some(format!(
+                            "{} · Showing offline estimate",
+                            err_msg.trim_end_matches('.')
+                        )),
                         active_filters,
                         opts,
                     )
@@ -3190,15 +3193,15 @@ pub fn compute_ange_safety_with_features(
         let floor_lbl = estimator::format_price_ex(floor_ex, div_rate);
         if lowball_stripped == 1 {
             Some(format!(
-                "1 fake/lowball listing stripped — {floor_kind}: {floor_lbl}"
+                "1 fake/lowball listing stripped · {floor_kind}: {floor_lbl}"
             ))
         } else if lowball_stripped > 1 {
             Some(format!(
-                "{lowball_stripped} fake/lowball listings stripped — {floor_kind}: {floor_lbl}"
+                "{lowball_stripped} fake/lowball listings stripped · {floor_kind}: {floor_lbl}"
             ))
         } else {
             Some(format!(
-                "Price-fixer bait detected below market — {floor_kind}: {floor_lbl}"
+                "Price-fixer bait detected below market · {floor_kind}: {floor_lbl}"
             ))
         }
     } else {
@@ -4564,7 +4567,7 @@ Item Level: 80
         assert!(info.is_meta_sleeper, "Chaos + Ele Res + Life sleeper expected");
         assert_eq!(
             info.fixer_callout.as_deref(),
-            Some("2 fake/lowball listings stripped — real Instant floor: 1.4 Div")
+            Some("2 fake/lowball listings stripped · real Instant floor: 1.4 Div")
         );
 
         // When instant_count == 0, callout uses "est. safe floor" instead of "real Instant floor"
@@ -4573,7 +4576,7 @@ Item Level: 80
         let info_no_inst = compute_ange_safety(ring, &est_no_instant).expect("no-instant safety");
         assert_eq!(
             info_no_inst.fixer_callout.as_deref(),
-            Some("2 fake/lowball listings stripped — est. safe floor: 1.5 Div")
+            Some("2 fake/lowball listings stripped · est. safe floor: 1.5 Div")
         );
 
         // Extreme high listing ONLY (no lowball/price-fixer) MUST produce fixer_callout == None

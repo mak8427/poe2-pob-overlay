@@ -1741,7 +1741,7 @@ mod tests {
             "Item Class: Wands\nRarity: Normal\nBone Wand\n--------\nItem Level: 79\n",
             Some(&pool),
         );
-        assert!(w79.missed_breakpoints.iter().any(|m| m.contains("iLv 79 — 1 short of T1 Spell")));
+        assert!(w79.missed_breakpoints.iter().any(|m| m.contains("iLv 79: 1 short of T1 Spell")));
     }
 
     #[test]
@@ -1773,7 +1773,7 @@ mod tests {
         let note = unid.drop_tier_note.expect("must emit drop_tier_note");
         assert!(note.contains("Tier 5"));
         assert!(note.contains("iLv 81"));
-        assert!(note.contains("future crafting always uses Item Level"));
+        assert!(note.contains("Future crafting always uses Item Level"));
     }
 
     #[test]
@@ -1874,7 +1874,7 @@ mod tests {
             Some(&pool),
         );
         assert_eq!(frac_bait.badge, "FRACTURE BAIT");
-        assert!(frac_bait.headline.contains("1/3"));
+        assert!(frac_bait.headline.contains("1-in-3"));
 
         let boots81 = evaluate_base_craft_hint_raw(
             "Item Class: Boots\nRarity: Normal\nSatin Slippers\n--------\nItem Level: 81\n",

@@ -1606,7 +1606,7 @@ impl OverlayUi {
                 st.vs_btn.add_css_class("vs-active");
                 st.vs_lbl.set_text("VS ★");
                 st.status_override = Some((
-                    format!("Baseline A locked: {name} — Ctrl+C another item to compare"),
+                    format!("Baseline A locked: {name}. Ctrl+C another item to compare."),
                     false,
                 ));
                 true

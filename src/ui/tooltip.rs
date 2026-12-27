@@ -91,11 +91,9 @@ const CASCADE_Y_OFFSET_PX: i32 = 14;
 const MAX_KEYWORD_CHIPS: usize = 6;
 const MAX_LABEL_WIDTH_CHARS: i32 = 42;
 
-const FOOTER_UNLOCKED: &str =
-    "Keep hovering or Middle-Click to lock · Hover gold terms to drill down";
-const FOOTER_LOCKED: &str =
-    "Locked · Hover any gold term or chip for nested details · Move away to close";
-const FOOTER_MAX_DEPTH: &str = "Max depth reached · Move away to close";
+const FOOTER_UNLOCKED: &str = "Hold or Middle-Click to lock · Hover gold terms";
+const FOOTER_LOCKED: &str = "Locked · Hover terms or chips · Move off";
+const FOOTER_MAX_DEPTH: &str = "Max depth · Move off to close";
 
 static NEXT_TRIGGER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -804,7 +802,7 @@ impl TooltipManager {
         }
     }
 
-    /// Registers a callback invoked when the user clicks the `↗ PoE 2 Wiki` button inside a tooltip.
+    /// Registers a callback invoked when the user clicks the `↗ PoE 2 Wiki`, `↗ Wiki`, or `↗ Forum` button inside a tooltip.
     pub(crate) fn set_open_url_callback(&self, cb: Rc<dyn Fn(String)>) {
         if let Ok(mut st) = self.inner.try_borrow_mut() {
             st.open_url_cb = Some(cb);
@@ -1989,7 +1987,7 @@ impl TooltipManager {
                 let kw_wrap = GtkBox::new(Orientation::Vertical, 3);
                 add_css_class_cstr(&kw_wrap, c"eu5-kw-wrap");
 
-                let kw_lbl = Label::new(Some("NESTED CONCEPTS · HOVER TO INSPECT"));
+                let kw_lbl = Label::new(Some("RELATED TERMS · HOVER TO INSPECT"));
                 add_css_class_cstr(&kw_lbl, c"eu5-kw-lbl");
                 kw_lbl.set_xalign(0.0);
                 kw_wrap.append(&kw_lbl);
@@ -2072,9 +2070,18 @@ impl TooltipManager {
             }
         }
 
-        // Footer row: hint + optional clickable PoE 2 Wiki reference button
+        // Footer row: hint + optional clickable PoE 2 Wiki / Forum reference buttons
         let footer_row = GtkBox::new(Orientation::Horizontal, 6);
         add_css_class_cstr(&footer_row, c"eu5-tip-footer-row");
+
+        let wiki_url = tip
+            .resolved_wiki_url()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let forum_url = tip
+            .resolved_forum_url()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let footer_text = if !allow_nested {
             FOOTER_MAX_DEPTH
@@ -2090,27 +2097,51 @@ impl TooltipManager {
         footer_lbl.set_valign(Align::Center);
         footer_lbl.set_wrap(true);
         footer_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-        footer_lbl.set_max_width_chars(32);
+        footer_lbl.set_max_width_chars(if wiki_url.is_some() && forum_url.is_some() {
+            24
+        } else {
+            32
+        });
         footer_row.append(&footer_lbl);
 
-        if let Some(url) = tip.wiki_url.map(str::trim).filter(|s| !s.is_empty()) {
-            let wiki_btn = Button::with_label("↗ PoE 2 Wiki");
-            add_css_class_cstr(&wiki_btn, c"eu5-wiki-btn");
-            wiki_btn.set_focusable(false);
-            wiki_btn.set_focus_on_click(false);
-            wiki_btn.set_cursor_from_name(Some("pointer"));
-            wiki_btn.set_halign(Align::End);
-            wiki_btn.set_valign(Align::Center);
-            let mgr_w = Rc::downgrade(&self.inner);
-            let url_owned = url.to_string();
-            wiki_btn.connect_clicked(move |_| {
-                let cb = TooltipManager::from_weak(&mgr_w)
-                    .and_then(|mgr| mgr.inner.try_borrow().ok().and_then(|st| st.open_url_cb.clone()));
-                if let Some(cb) = cb {
-                    cb(url_owned.clone());
-                }
-            });
-            footer_row.append(&wiki_btn);
+        if wiki_url.is_some() || forum_url.is_some() {
+            let link_box = GtkBox::new(Orientation::Horizontal, 0);
+            link_box.set_halign(Align::End);
+            link_box.set_valign(Align::Center);
+            let append_ref_btn = |label: &str, url: &str| {
+                let btn = Button::with_label(label);
+                add_css_class_cstr(&btn, c"eu5-wiki-btn");
+                btn.set_focusable(false);
+                btn.set_focus_on_click(false);
+                btn.set_cursor_from_name(Some("pointer"));
+                btn.set_valign(Align::Center);
+                let mgr_w = Rc::downgrade(&self.inner);
+                let url_owned = url.to_string();
+                btn.connect_clicked(move |_| {
+                    let cb = TooltipManager::from_weak(&mgr_w).and_then(|mgr| {
+                        mgr.inner
+                            .try_borrow()
+                            .ok()
+                            .and_then(|st| st.open_url_cb.clone())
+                    });
+                    if let Some(cb) = cb {
+                        cb(url_owned.clone());
+                    }
+                });
+                link_box.append(&btn);
+            };
+            if let Some(url) = wiki_url {
+                let lbl = if forum_url.is_some() {
+                    "↗ Wiki"
+                } else {
+                    "↗ PoE 2 Wiki"
+                };
+                append_ref_btn(lbl, url);
+            }
+            if let Some(url) = forum_url {
+                append_ref_btn("↗ Forum", url);
+            }
+            footer_row.append(&link_box);
         }
         body.append(&footer_row);
 

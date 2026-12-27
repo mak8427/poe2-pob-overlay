@@ -464,7 +464,7 @@ impl CraftUiState {
         }
         if self.selected_targets.len() >= crate::craft::MAX_TARGETS {
             return Err(format!(
-                "Maximum {} target mods per plan — remove one first.",
+                "Maximum {} target mods per plan. Remove one first.",
                 crate::craft::MAX_TARGETS
             ));
         }
@@ -777,13 +777,13 @@ pub(crate) fn rank_mod_risks(report: &DeterministicCraftReport) -> Vec<RankedMod
         } else if !r.res_uncapped.is_empty() {
             // Delta column already displays "Uncaps Fire/Cold/Light", so NEVER duplicate "Uncaps Res"!
             if r.is_whittle_target {
-                ("! Whittle", "keep", "risk-protect")
+                ("⚠ Whittle", "keep", "risk-protect")
             } else {
                 ("★ Keep", "keep", "risk-protect")
             }
         } else if r.is_whittle_target {
             if high_loss {
-                ("! Whittle", "keep", "risk-protect")
+                ("⚠ Whittle", "keep", "risk-protect")
             } else {
                 ("Whittle", "whittle", "risk-whittle")
             }
@@ -1538,7 +1538,7 @@ fn format_compact_delta(r: &RankedModRisk) -> (String, &'static str) {
         return if r.is_unrevealed_desecrated {
             ("Unrevealed".to_string(), "diff-warn")
         } else {
-            ("—".to_string(), "diff-zero")
+            ("–".to_string(), "diff-zero")
         };
     }
     if !r.res_uncapped.is_empty() {
@@ -1718,9 +1718,15 @@ fn compact_hit_column(mv: &NextMoveRecommendation) -> String {
 
 fn short_risk_cue(risk_note: &str) -> Option<&'static str> {
     let low = risk_note.to_ascii_lowercase();
-    if low.contains("adds 2") {
+    if low.contains("upgrades normal") && low.contains("to rare") {
+        Some("Normal to Rare")
+    } else if low.contains("upgrades normal") && low.contains("to magic") {
+        Some("Normal to Magic")
+    } else if low.contains("upgrades magic") {
+        Some("Magic to Rare")
+    } else if low.contains("adds 2") {
         Some("Safe (+2)")
-    } else if low.starts_with("safe") {
+    } else if low.starts_with("safe") || low.starts_with("✓ safe") {
         Some("Safe")
     } else if low.contains("removes lowest") || low.contains("whittl") {
         Some("Whittles low iLv")
@@ -1728,10 +1734,6 @@ fn short_risk_cue(risk_note: &str) -> Option<&'static str> {
         Some("Tie remove")
     } else if low.contains("removes 1 random") {
         Some("Swaps 1 mod")
-    } else if low.contains("upgrades normal") {
-        Some("Normal→Rare")
-    } else if low.contains("upgrades magic") {
-        Some("Magic→Rare")
     } else {
         None
     }
@@ -1850,7 +1852,7 @@ pub(crate) fn build_craft_body(
         let msg = if is_loading {
             "Inspecting PoE 2 1.0 mod pool & exact PoB mod risk…"
         } else {
-            "Craft inspection did not finish — switch tabs or Ctrl+C this item again to retry."
+            "Craft inspection did not finish. Switch tabs or press Ctrl+C on this item to retry."
         };
         let lbl = Label::new(Some(msg));
         lbl.set_xalign(0.0);
@@ -1868,7 +1870,11 @@ pub(crate) fn build_craft_body(
                     "Craft Inspector Standby"
                 },
                 "mechanic",
-                "Loading PoB 2's PoE 2 1.0 modifier/Essence tables and simulating leave-one-mod-out PoB 2 removal impact for this item.",
+                "Prepares PoE 2 1.0 mod pools and exact PoB 2 removal risk for this item.",
+            )
+            .section(
+                "What Loads",
+                "⚒ Legal [[prefix|Prefixes]], [[suffix|Suffixes]], and Essences at this [[ilvl_breakpoints|iLvl]]\n🛡 PoB 2 mod removal risk, [[whittling]] targets, and [[fracturing_orb]] odds",
             )
             .keywords(&["whittling", "fracturing_orb", "ilvl_breakpoints"]),
         );
@@ -1939,8 +1945,8 @@ fn build_safety_warnings(container: &GtkBox, warnings: &[SafetyWarning], tips: &
 
         let icon = match w.severity {
             SafetySeverity::Critical => "✕",
-            SafetySeverity::Warn => "!",
-            SafetySeverity::Info => "ℹ",
+            SafetySeverity::Warn => "⚠",
+            SafetySeverity::Info => "✦",
         };
         let title_l = Label::new(Some(&format!("{icon} {}", w.title)));
         title_l.set_xalign(0.0);
@@ -2002,15 +2008,19 @@ fn build_compact_diag_strip(
             tips.attach(
                 &left,
                 RichTooltip::new(
-                    "Omen of Whittling — Item Locked",
+                    "Omen of Whittling (Item Locked)",
                     "mechanic",
                     format!(
-                        "This item is **{}** and cannot be modified with Chaos Orbs or [[whittling|Omen of Whittling]].",
+                        "This item is **{}** and cannot use Chaos Orbs or [[whittling|Omen of Whittling]].",
                         report.status_label
                     ),
                 )
                 .badge("Locked")
-                .keywords(&["whittling", "corrupted", "sanctification"]),
+                .section(
+                    "Why Blocked",
+                    "✕ [[corrupted|Corrupted]], [[sanctified|Sanctified]], and Mirrored items permanently lock crafting currency.",
+                )
+                .keywords(&["whittling", "corrupted", "sanctified"]),
             );
         } else {
             let w_val = Label::new(Some("Requires Rare item"));
@@ -2086,7 +2096,7 @@ fn build_compact_diag_strip(
             tip_detail.push('\n');
             tip_detail.push_str(warn);
         }
-        let tip_title = format!("{w_hdr_txt} — {}", w.summary);
+        let tip_title = format!("{w_hdr_txt}: {}", w.summary);
         let is_ambig = w.is_ambiguous;
         let is_desec = w.blocked_by_unrevealed_desecrated;
         tips.attach_dynamic(&left, move || {
@@ -2209,7 +2219,7 @@ fn build_whittling_strip(
     body_l.add_css_class("advice-text");
     strip.append(&body_l);
 
-    let tip_title = format!("{label} — {}", assess.summary);
+    let tip_title = format!("{label}: {}", assess.summary);
     let mut tip_detail = assess.summary.clone();
     if let Some(w) = &assess.warning {
         tip_detail.push('\n');
@@ -2271,7 +2281,7 @@ fn build_fracture_strip(container: &GtkBox, report: &DeterministicCraftReport, t
     container.append(&strip);
 }
 
-/// Clean Fixed-Column `MOD RISK LADDER · SAFEST → COSTLIEST TO LOSE`.
+/// Clean Fixed-Column `MOD RISK LADDER · SAFEST TO COSTLIEST`.
 fn build_mod_risk_ladder(
     container: &GtkBox,
     report: &DeterministicCraftReport,
@@ -2279,13 +2289,17 @@ fn build_mod_risk_ladder(
     tips: &TooltipManager,
 ) {
     container.append(&craft_section_header(
-        "MOD RISK LADDER · SAFEST → COSTLIEST TO LOSE",
+        "MOD RISK LADDER · SAFEST TO COSTLIEST",
         RichTooltip::new(
-            "Exact PoB 2 Mod Removal Risk Ladder",
+            "PoB 2 Mod Removal Risk Ladder",
             "mechanic",
-            "Modifiers ordered from safest to lose (top) to costliest to lose (bottom), using exact leave-one-mod-out Path of Building 2 simulation.",
+            "Ranks every explicit mod from safest to lose (top) to costliest to lose (bottom).",
         )
-        .note("Use this before spending an Annulment, Chaos, Whittling Omen, or Perfect Essence.")
+        .section(
+            "How To Read",
+            "✓ Top rows are safest to remove with Annul, Chaos, [[whittling]], or [[crystallisation]]\n★ Bottom rows protect your biggest DPS, EHP, or [[resistance_cap]] breakpoints\n⚒ Gold **i##** marks the lowest mod level hit first by Omen of Whittling",
+        )
+        .note("Press **Alt+Ctrl+C** in game if merged hybrid mods need exact level splits.")
         .keywords(&["whittling", "fracturing_orb", "crystallisation", "resistance_cap"]),
         tips,
     ));
@@ -2293,7 +2307,7 @@ fn build_mod_risk_ladder(
     let ranked = rank_mod_risks(report);
     if ranked.is_empty() {
         let msg = if report.item.unidentified {
-            "Unidentified item — identify first to inspect modifiers and PoB removal risk."
+            "Unidentified item: identify first to inspect modifiers and PoB removal risk."
         } else {
             "No explicit modifiers on this base yet."
         };
@@ -2327,7 +2341,7 @@ fn build_mod_risk_ladder(
         let tier_txt = r
             .tier_rank
             .map(|t| format!("T{t}"))
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| "–".to_string());
         let tier_l = Label::new(Some(&tier_txt));
         tier_l.add_css_class("affix-tier");
         if let Some(c) = side_cls {
@@ -2340,7 +2354,7 @@ fn build_mod_risk_ladder(
         let ilv_txt = r
             .tier_ilvl
             .map(|l| format!("i{l}"))
-            .unwrap_or_else(|| "—".to_string());
+            .unwrap_or_else(|| "–".to_string());
         let ilv_l = Label::new(Some(&ilv_txt));
         ilv_l.add_css_class("craft-risk-ilv");
         if r.is_whittle_target {
@@ -2447,7 +2461,11 @@ fn build_pre_lock_guard(
         RichTooltip::new(
             "Pre-Lock 4-Point Guard",
             "mechanic",
-            "Checks Quality, Artificer Sockets, Amulet Anoint, and socketed Runes before you permanently lock the item with a Vaal Orb or [[sanctification|Omen of Sanctification]].",
+            "Checks 4 permanent steps before locking this item with a Vaal Orb or [[sanctification|Omen of Sanctification]].",
+        )
+        .section(
+            "Checklist",
+            "⚒ Max [[quality|Quality]] and Artificer [[sockets_runes|Sockets]]\n✦ [[amulet_anoint|Amulet Anoint]] (Amulets) and socketed Runes or Soul Cores\n✕ Once [[corrupted|Corrupted]] or [[sanctified|Sanctified]], missed steps cannot be fixed",
         )
         .keywords(&["sanctification", "corrupted", "quality", "sockets_runes", "amulet_anoint"]),
         tips,
@@ -2496,6 +2514,20 @@ fn provenance_ui_meta(prov: WeightProvenance) -> (&'static str, &'static str, &'
         WeightProvenance::Deterministic => ("Det", "det", "det"),
         WeightProvenance::CalibratedEst => ("Cal Est.", "cal", "cal"),
         WeightProvenance::UnweightedRange => ("Range Est.", "est", "est"),
+    }
+}
+
+fn provenance_tip_summary(prov: WeightProvenance) -> &'static str {
+    match prov {
+        WeightProvenance::Deterministic => {
+            "Guaranteed by PoE 2 rules with no hidden spawn-weight uncertainty."
+        }
+        WeightProvenance::CalibratedEst => {
+            "Estimated from PoE 2 rarity tiers (roughly ±15%), since GGG keeps exact weights server-side."
+        }
+        WeightProvenance::UnweightedRange => {
+            "Shows a low-to-high odds range across rarity assumptions for this mod pool."
+        }
     }
 }
 
@@ -2594,10 +2626,14 @@ fn build_next_moves_section(
                     RichTooltip::new(
                         "Check Profit on Live Trade2",
                         "pricing",
-                        "Queries live PoE 2 Trade listings for the top post-craft outcomes to confirm or disprove offline profit estimates.",
+                        "Checks live PoE 2 Trade listings to confirm or disprove [[offline_estimate|offline profit estimates]].",
                     )
                     .badge("Live Trade Check")
-                    .note("Paced to stay within GGG Trade API limits and keep headroom for the Price tab."),
+                    .section(
+                        "How It Works",
+                        "◈ Compares top post-craft outcomes against live [[instant_buyout|Instant Buyout]] listings\n⏳ Paced safely within GGG Trade limits so the Price tab stays responsive",
+                    )
+                    .keywords(&["offline_estimate", "instant_buyout", "fair_value"]),
                 );
                 let ui_c = ui.clone();
                 vbtn.connect_clicked(move |_| ui_c.maybe_request_profit_verification(true));
@@ -2625,13 +2661,17 @@ fn build_next_moves_section(
                 &prov_pill,
                 RichTooltip::new(
                     format!(
-                        "Weight Provenance: {}",
+                        "Odds Source: {}",
                         report.weight_provenance.badge_label()
                     ),
                     "mechanic",
-                    report.weight_provenance.tooltip(),
+                    provenance_tip_summary(report.weight_provenance),
                 )
                 .badge(prov_lbl)
+                .section(
+                    "Reading The Badge",
+                    "✦ **Det**: guaranteed outcome or exact rule\n◈ **Cal Est. / Range Est.**: weighted odds from [[craft_weights_provenance|mod weight data]]",
+                )
                 .keywords(&["craft_weights_provenance"]),
             );
             hdr_row.append(&prov_pill);
@@ -2790,9 +2830,9 @@ fn build_next_moves_section(
                     ProfitCraftVerdict::NeedsVerify => {
                         ("worth-warn", "⚠ ", "Needs Trade Check", "diff-warn")
                     }
-                    ProfitCraftVerdict::Marginal => ("worth-warn", "~ ", "Thin Margin", "diff-warn"),
+                    ProfitCraftVerdict::Marginal => ("worth-warn", "◈ ", "Thin Margin", "diff-warn"),
                     ProfitCraftVerdict::NegativeEv => ("worth-neg", "✕ ", "Negative EV", "diff-neg"),
-                    ProfitCraftVerdict::Unavailable => ("worth-warn", "ℹ ", "Unavailable", "subtitle"),
+                    ProfitCraftVerdict::Unavailable => ("worth-warn", "◈ ", "Unavailable", "subtitle"),
                 }
             };
             let wbar = GtkBox::new(Orientation::Horizontal, 4);
@@ -2806,6 +2846,11 @@ fn build_next_moves_section(
                 }
             } else if prep.verdict_summary.is_empty() {
                 "Offline profit estimate unavailable for this item.".to_string()
+            } else if prep
+                .verdict_summary
+                .starts_with(['✓', '◈', '⚠', '✕', '★', '⏳'])
+            {
+                prep.verdict_summary.clone()
             } else {
                 format!("{w_prefix}{}", prep.verdict_summary)
             };
@@ -2823,17 +2868,17 @@ fn build_next_moves_section(
                 "offline estimate"
             };
             let detail_tip = if prep.current_price_ex > 0.0 {
-                let mut txt = format!(
-                    "{}\n\nBaseline resale value ({baseline_src}): ~{} (typical range {}–{}).",
-                    prep.verdict_summary,
+                let check_tail = prep
+                    .verification_note
+                    .as_deref()
+                    .map(|n| format!(" {n}"))
+                    .unwrap_or_default();
+                format!(
+                    "Baseline resale ({baseline_src}): **~{}** (typical range {}–{}).{check_tail}",
                     format_ex_compact(prep.current_price_ex, div_rate),
                     format_ex_compact(prep.current_q25_ex, div_rate),
                     format_ex_compact(prep.current_q75_ex, div_rate),
-                );
-                if let Some(ref note) = prep.verification_note {
-                    txt.push_str(&format!("\n{note}"));
-                }
-                txt
+                )
             } else {
                 prep.verdict_summary.clone()
             };
@@ -2881,7 +2926,7 @@ fn build_next_moves_section(
 
                 let v_glyph = match mv.verification {
                     ProfitVerificationState::TradeVerified => Some(("✓", "profit-pos")),
-                    ProfitVerificationState::TradeDisproved => Some(("✗", "profit-neg")),
+                    ProfitVerificationState::TradeDisproved => Some(("✕", "profit-neg")),
                     ProfitVerificationState::SuspiciousOod => Some(("⚠", "profit-warn")),
                     ProfitVerificationState::Verifying => Some(("…", "subtitle")),
                     ProfitVerificationState::TradeInconclusive => Some(("?", "profit-warn")),
@@ -2951,7 +2996,7 @@ fn build_next_moves_section(
                     }
                     (_, ProfitVerificationState::RateLimited) => "⏳ Rate-Limited",
                     (ProfitCraftVerdict::NeedsVerify, _) => "⚠ Needs Trade Check",
-                    (_, ProfitVerificationState::TradeDisproved) => "✗ Trade2 Disproved",
+                    (_, ProfitVerificationState::TradeDisproved) => "✕ Trade2 Disproved",
                     (ProfitCraftVerdict::Marginal, _) => "Thin Margin",
                     (ProfitCraftVerdict::NegativeEv, _) => "Negative EV",
                     (ProfitCraftVerdict::Unavailable, _) => "Unavailable",
@@ -2977,25 +3022,25 @@ fn build_next_moves_section(
                         )
                     }
                     ProfitVerificationState::SuspiciousOod => {
-                        "Unusually high offline estimate — click Verify to check live Trade2"
+                        "Unusually high offline estimate: click Verify above to check live Trade"
                             .to_string()
                     }
                     ProfitVerificationState::Verifying => {
-                        "Checking live Trade2 listings right now…".to_string()
+                        "Checking live Trade2 listings…".to_string()
                     }
                     ProfitVerificationState::TradeInconclusive => {
-                        "Too few matching items on live Trade2 to confirm this estimate"
+                        "Too few live Trade2 matches to confirm this estimate"
                             .to_string()
                     }
                     ProfitVerificationState::RateLimited => {
-                        "Skipped — GGG Trade API is rate-limited (wait briefly or use Open on Trade)"
+                        "Skipped: GGG Trade cooling down (wait briefly or check live listings on the Price tab)"
                             .to_string()
                     }
                     ProfitVerificationState::MlEstimate => {
                         if cur_live {
-                            "Offline estimate (anchored to live Trade2 price)".to_string()
+                            "Offline estimate (matched to live Trade2 price)".to_string()
                         } else {
-                            "Offline price estimate (not checked on live Trade2 yet)".to_string()
+                            "Offline estimate (not checked on live Trade2 yet)".to_string()
                         }
                     }
                 };
@@ -3065,7 +3110,7 @@ fn build_compact_plan_tracker(
     if let Some(ref diff) = pinned.last_diff {
         let (badge_txt, badge_cls) = match diff.outcome {
             CraftProgressOutcome::Hit => ("✓ Hit!", Some("diff-pos")),
-            CraftProgressOutcome::Miss => ("✗ Miss", Some("diff-warn")),
+            CraftProgressOutcome::Miss => ("⚠ Miss", Some("diff-warn")),
             CraftProgressOutcome::Bricked => ("✕ Bricked", Some("diff-neg")),
             CraftProgressOutcome::Unchanged => ("", None),
         };
@@ -3144,16 +3189,25 @@ fn build_compact_craft_view(
             format!("Craft Status: {}", report.status_label),
             "mechanic",
             format!(
-                "{} (iLv {}) · Affix cap {}P / {}S ({}P / {}S open).",
+                "**{}** (iLv {}) with **{}P / {}S** open slots.",
                 report.item.base_name,
                 report.item.ilvl,
-                report.item.max_prefixes,
-                report.item.max_suffixes,
                 report.item.open_prefixes,
                 report.item.open_suffixes,
             ),
         )
-        .keywords(&["craft_base_caps", "ilvl_breakpoints"]),
+        .section(
+            "Base Caps",
+            format!(
+                "⚒ Total [[craft_base_caps|affix cap]]: **{}P / {}S** ({}P / {}S [[open_affix|open]])\n✦ Tier unlocks follow [[ilvl_breakpoints|Item Level {}]]",
+                report.item.max_prefixes,
+                report.item.max_suffixes,
+                report.item.open_prefixes,
+                report.item.open_suffixes,
+                report.item.ilvl,
+            ),
+        )
+        .keywords(&["craft_base_caps", "ilvl_breakpoints", "open_affix"]),
     );
     status_bar.append(&status_l);
 
@@ -3217,7 +3271,11 @@ fn build_compact_craft_view(
                 RichTooltip::new(
                     "Pre-Vaal / Pre-Sanctify Check",
                     "mechanic",
-                    "Finish Quality, Artificer Sockets, Amulet Anoint, and Runes before permanently locking this item.",
+                    "Finish Quality, Sockets, Anoint, and Runes before permanently locking this item.",
+                )
+                .section(
+                    "Before You Lock",
+                    "⚒ Max [[quality|Quality]], punch [[sockets_runes|Sockets]], instill [[amulet_anoint|Anoint]], and socket Runes\n✕ [[corrupted|Corruption]] and [[sanctification|Sanctification]] permanently block these upgrades",
                 )
                 .keywords(&["sanctification", "quality", "sockets_runes", "amulet_anoint"]),
             );
@@ -3275,31 +3333,51 @@ fn build_expanded_craft_bench(
     top_bar.append(&title_l);
 
     let owned_count = wallet.owned.values().filter(|&&q| q > 0).count();
-    let subtab_specs = [
+    type SubTabSpec = (
+        CraftSubTab,
+        String,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+    );
+    let subtab_specs: [SubTabSpec; 4] = [
         (
             CraftSubTab::PlanAndRisk,
             "Plan & Risk".to_string(),
-            "Multi-step MDP craft planner, 10,000-trial concrete MC cost spread, Craft-vs-Buy Trade2 check, and full PoB 2 mod risk audit.",
+            "Plans multi-step crafting paths with cost spreads, Craft-vs-Buy checks, and PoB 2 risk audits.",
+            "Included",
+            "⚒ Optimal [[craft_mdp_plan|branching recipe]] and 10,000-trial [[mc_percentiles|cost spread]]\n🛡 Full PoB 2 risk ladder, [[whittling]] targets, and [[fracturing_orb]] odds",
+            &["craft_mdp_plan", "mc_percentiles", "whittling", "fracturing_orb"],
         ),
         (
             CraftSubTab::VirtualBench,
             "Virtual Bench".to_string(),
-            "Risk-free PoE 2 1.0 orb & Omen crafting simulator with What-If roll editor, 50-step Undo/Reset, and live PoB 2 DPS/EHP diff.",
+            "Risk-free PoE 2 crafting simulator with 50-step Undo and live PoB 2 DPS/EHP diffs.",
+            "Included",
+            "⚒ Test orbs, Omens, and roll edits in the [[virtual_craft_bench|Virtual Bench]]\n⚔ Check live [[combo_dps|DPS]], [[ehp|EHP]], and [[max_hit|Max Hit]] before spending currency",
+            &["virtual_craft_bench", "combo_dps", "ehp", "max_hit"],
         ),
         (
             CraftSubTab::PoolAndEssences,
             format!("Pool & Essences ({})", counts.all),
-            "Browse every legal modifier group and guaranteed Essence at this base's iLvl with 1-click [+Plan] and [+Sim] actions.",
+            "Browse every legal modifier group and guaranteed Essence for this base and iLvl.",
+            "Quick Actions",
+            "⚒ Click **[+Plan]** to add targets to the [[craft_mdp_plan|Craft Planner]]\n✦ Click **[+Sim]** to test any mod in the [[virtual_craft_bench|Virtual Bench]]",
+            &["ilvl_breakpoints", "mod_tier", "craft_mdp_plan", "virtual_craft_bench"],
         ),
         (
             CraftSubTab::Wallet,
             format!("Wallet ({owned_count})"),
-            "Configure Trade Liquid budget vs SSF Owned-Only mode, Opportunity Cost vs Owned=Free valuation, and manage stash currency stacks.",
+            "Set Trade budget or SSF stock limits and track your stash currency stacks.",
+            "Modes",
+            "◈ Switch between Trade budget, [[craft_wallet|SSF Owned-Only]], and Owned=Free valuation\n✓ Press **Ctrl+C** on stash stacks to sync quantities automatically",
+            &["craft_wallet", "budget_survival_dp"],
         ),
     ];
 
     let mut wallet_tab_btn_weak: Option<glib::WeakRef<Button>> = None;
-    for (tab_id, lbl, tip_body) in subtab_specs {
+    for (tab_id, lbl, tip_body, sec_hdr, sec_body, kws) in subtab_specs {
         let btn = Button::with_label(&lbl);
         btn.add_css_class("craft-subtab");
         if sub_tab == tab_id {
@@ -3310,12 +3388,9 @@ fn build_expanded_craft_bench(
         }
         tips.attach(
             &btn,
-            RichTooltip::new(lbl.clone(), "control", tip_body).keywords(&[
-                "craft_mdp_plan",
-                "virtual_craft_bench",
-                "whittling",
-                "craft_wallet",
-            ]),
+            RichTooltip::new(lbl.clone(), "control", tip_body)
+                .section(sec_hdr, sec_body)
+                .keywords(kws),
         );
         let st_c = Rc::clone(&craft_state);
         let ui_c = ui.clone();
@@ -3627,7 +3702,11 @@ fn populate_plan_left_column(
         RichTooltip::new(
             "Crafting Target Modifiers",
             "mechanic",
-            "Select 1 to 4 target modifiers for the [[craft_mdp_plan|Multi-Step Craft Planner]]. Click any target's tier tag to cycle **T1 / T2+ / T3+**, or pick more mods from Pool & Essences.",
+            "Pick 1 to 4 target mods for the [[craft_mdp_plan|Craft Planner]] to solve.",
+        )
+        .section(
+            "Controls",
+            "✦ Click a target's tier chip to cycle **T1 / T2+ / T3+** ([[mod_tier]])\n⚒ Add more mods from **Pool & Essences** at this base's [[ilvl_breakpoints|iLvl]]",
         )
         .keywords(&["craft_mdp_plan", "mod_tier", "ilvl_breakpoints"]),
         tips,
@@ -3643,7 +3722,11 @@ fn populate_plan_left_column(
         RichTooltip::new(
             "Pick Target Mods from Pool",
             "control",
-            "Opens Pool & Essences so you can search any legal modifier and click [+Plan] to add it here.",
+            "Opens Pool & Essences to search legal mods and add them with [+Plan].",
+        )
+        .section(
+            "Tip",
+            "⚒ Select up to **4 targets** for the [[craft_mdp_plan|Craft Planner]] to optimize together.",
         )
         .keywords(&["craft_mdp_plan"]),
     );
@@ -3869,9 +3952,13 @@ fn populate_plan_left_column(
     tips.attach(
         &solve_btn,
         RichTooltip::new(
-            "Solve Multi-Step Craft Plan + 10k MC",
+            "Solve Multi-Step Craft Plan",
             "control",
-            "Computes the optimal PoE 2 1.0 crafting sequence on a background worker and verifies it across 10,000 concrete pool simulations.",
+            "Finds the best crafting path and verifies real cost odds across 10,000 simulated crafts.",
+        )
+        .section(
+            "What You Get",
+            "⚒ Optimal [[craft_mdp_plan|branching recipe]] with Hit and Miss recovery steps\n◈ 10,000-trial [[mc_percentiles|cost percentiles]] (p10 / p50 / p90) and [[budget_survival_dp|budget odds]]",
         )
         .keywords(&["craft_mdp_plan", "mc_percentiles", "budget_survival_dp"]),
     );
@@ -3907,9 +3994,13 @@ fn populate_plan_left_column(
     tips.attach(
         &prov_pill,
         RichTooltip::new(
-            format!("Weight Provenance: {}", active_prov.badge_label()),
+            format!("Odds Source: {}", active_prov.badge_label()),
             "mechanic",
-            active_prov.tooltip(),
+            provenance_tip_summary(active_prov),
+        )
+        .section(
+            "Reading The Badge",
+            "✦ **Det**: guaranteed step or exact rule\n◈ **Cal Est. / Range Est.**: weighted pool odds ([[craft_weights_provenance|mod weight data]])",
         )
         .keywords(&["craft_weights_provenance"]),
     );
@@ -3956,7 +4047,7 @@ fn populate_plan_left_column(
             let ws = GtkBox::new(Orientation::Horizontal, 5);
             ws.add_css_class("craft-strip");
             ws.add_css_class("warn");
-            let wl = Label::new(Some(&format!("! {w}")));
+            let wl = Label::new(Some(&format!("⚠ {w}")));
             wl.set_xalign(0.0);
             wl.set_wrap(true);
             wl.add_css_class("advice-text");
@@ -3969,7 +4060,11 @@ fn populate_plan_left_column(
             RichTooltip::new(
                 "Optimal Branching Recipe",
                 "mechanic",
-                "Step-by-step legal PoE 2 1.0 crafting path with Hit / Miss branches, live Alva costs, and stash ownership.",
+                "Step-by-step legal PoE 2 crafting path with Hit and Miss branches and live costs.",
+            )
+            .section(
+                "How To Follow",
+                "⚒ Follow **Step 1** first; hover any row for full odds and [[mc_percentiles|cost math]]\n✓ Green checks mark orbs already owned in your [[craft_wallet|Crafting Wallet]]",
             )
             .keywords(&["craft_mdp_plan", "mc_percentiles", "craft_wallet"]),
             tips,
@@ -3998,9 +4093,13 @@ fn populate_plan_left_column(
             RichTooltip::new(
                 "Test Plan in Virtual Bench",
                 "control",
-                "Loads this item into the risk-free [[virtual_craft_bench|Virtual Crafting Bench]] so you can simulate these exact orbs and check PoB 2 DPS/EHP diffs.",
+                "Loads this item into the risk-free [[virtual_craft_bench|Virtual Bench]] to practice these orbs.",
             )
-            .keywords(&["virtual_craft_bench"]),
+            .section(
+                "Why Test First",
+                "⚒ Roll real PoE 2 mod pools with **50-step Undo** and zero currency spent\n⚔ Run **PoB Diff** to check live [[combo_dps|DPS]] and [[ehp|EHP]] changes",
+            )
+            .keywords(&["virtual_craft_bench", "combo_dps", "ehp"]),
         );
         {
             let st_c = Rc::clone(&craft_state);
@@ -4029,7 +4128,11 @@ fn populate_plan_left_column(
             RichTooltip::new(
                 "Pin Plan to Compact Craft",
                 "control",
-                "Shows a 1-line plan tracker in Compact Craft and automatically diffs added/removed mods whenever you Ctrl+C this item mid-craft.",
+                "Pins a 1-line tracker in Compact Craft that auto-checks your progress on Ctrl+C.",
+            )
+            .section(
+                "Mid-Craft Tracking",
+                "✓ Detects added or removed mods each time you copy this item\n⚒ Shows **Hit**, **Miss**, or **Bricked** and your next [[craft_mdp_plan|plan step]]",
             )
             .keywords(&["craft_mdp_plan"]),
         );
@@ -4074,7 +4177,7 @@ fn populate_plan_left_column(
             tips,
         );
         let hint_l = Label::new(Some(
-            "Adjust target mods above and click Solve Plan for 10,000-trial MC percentiles & branching recipe.",
+            "Adjust target mods above and click Solve Plan for 10,000-trial cost odds and branching recipe.",
         ));
         hint_l.set_xalign(0.0);
         hint_l.set_wrap(true);
@@ -4139,7 +4242,11 @@ fn build_plan_and_risk_subtab(
         RichTooltip::new(
             "Whittling & Fracturing Mechanics",
             "mechanic",
-            "100% deterministic PoE 2 1.0 targeting rules for [[whittling|Omen of Whittling]] (All / Sinistral / Dextral) and [[fracturing_orb|Fracturing Orb]].",
+            "Exact PoE 2 1.0 targeting rules for [[whittling|Omen of Whittling]] and [[fracturing_orb|Fracturing Orb]].",
+        )
+        .section(
+            "Rules Checked",
+            "⚒ **Whittling**: removes the lowest non-fractured mod level (**All**, **Sinistral**, **Dextral**)\n✦ **Fracture**: exact lock odds, including the **1-in-3** unrevealed [[desecrated_mods|Desecrated]] trick",
         )
         .keywords(&["whittling", "fracturing_orb", "desecrated_mods"]),
         tips,
@@ -4153,7 +4260,7 @@ fn build_plan_and_risk_subtab(
         strip.append(&hdr);
         if !report.craftable && report.item.rarity == ItemRarity::Rare {
             let msg = format!(
-                "Item is locked ({}) — Omen of Whittling cannot be applied.",
+                "Item is locked ({}): Omen of Whittling cannot be applied.",
                 report.status_label
             );
             let body_l = Label::new(Some(&msg));
@@ -4165,19 +4272,23 @@ fn build_plan_and_risk_subtab(
             tips.attach(
                 &strip,
                 RichTooltip::new(
-                    "Omen of Whittling — Item Locked",
+                    "Omen of Whittling (Item Locked)",
                     "mechanic",
                     format!(
-                        "This item is **{}** and cannot be modified with Chaos Orbs or [[whittling|Omen of Whittling]].",
+                        "This item is **{}** and cannot use Chaos Orbs or [[whittling|Omen of Whittling]].",
                         report.status_label
                     ),
                 )
                 .badge("Locked")
-                .keywords(&["whittling", "corrupted", "sanctification"]),
+                .section(
+                    "Why Blocked",
+                    "✕ [[corrupted|Corrupted]], [[sanctified|Sanctified]], and Mirrored items permanently lock crafting currency.",
+                )
+                .keywords(&["whittling", "corrupted", "sanctified"]),
             );
         } else {
             let body_l = Label::new(Some(
-                "Requires a Rare item — Chaos Orbs cannot be used on Magic or Normal items.",
+                "Requires a Rare item: Chaos Orbs cannot be used on Magic or Normal items.",
             ));
             body_l.set_xalign(0.0);
             body_l.set_wrap(true);
@@ -4250,7 +4361,7 @@ fn build_plan_and_risk_subtab(
         base_box.append(&l);
     }
     for m in &report.base_hint.missed_breakpoints {
-        let l = Label::new(Some(&format!("! {m}")));
+        let l = Label::new(Some(&format!("✕ {m}")));
         l.set_xalign(0.0);
         l.set_wrap(true);
         l.add_css_class("diff-warn");
@@ -4297,11 +4408,18 @@ fn build_craft_vs_buy_strip(
             ..
         } => (
             Some("buy-instead"),
-            format!(
-                "BUY INSTEAD · Market {} beats Craft Est {}",
-                format_price_ex(*market_buy_ex, div_rate),
-                format_price_ex(*expected_craft_ex, div_rate),
-            ),
+            if !expected_craft_ex.is_finite() || *expected_craft_ex <= 0.0 {
+                format!(
+                    "BUY INSTEAD · Market {} (craft not feasible on this base)",
+                    format_price_ex(*market_buy_ex, div_rate),
+                )
+            } else {
+                format!(
+                    "BUY INSTEAD · Market {} beats Craft Est {}",
+                    format_price_ex(*market_buy_ex, div_rate),
+                    format_price_ex(*expected_craft_ex, div_rate),
+                )
+            },
         ),
         CraftVsBuyVerdict::CloseCall {
             expected_craft_ex,
@@ -4354,9 +4472,13 @@ fn build_craft_vs_buy_strip(
         RichTooltip::new(
             "Open Trade2 Buy-Similar Search",
             "control",
-            "Opens PoE 2 Trade2 instant-buyout listings matching your active target modifiers' official stat hashes and item category.",
+            "Opens live PoE 2 Trade [[instant_buyout|Instant Buyout]] listings matching your target modifiers and base.",
         )
-        .keywords(&["craft_vs_buy_trade"]),
+        .section(
+            "Before You Craft",
+            "◈ Compare [[craft_vs_buy_trade|Craft vs Buy]] market prices before spending orbs\n✦ Filters automatically by item category, iLvl, and mapped target stats",
+        )
+        .keywords(&["craft_vs_buy_trade", "instant_buyout"]),
     );
     {
         let itype = item.item_type.clone();
@@ -4407,7 +4529,7 @@ fn build_mc_distribution_section(
     tips: &TooltipManager,
 ) {
     let hdr = craft_section_header(
-        &format!("10,000-TRIAL CONCRETE MC ({:.1} ms)", mc.elapsed_ms),
+        &format!("10,000-TRIAL COST SIMULATION ({:.1} ms)", mc.elapsed_ms),
         explain_craft_mc_bar(mc, budget_ex, div_rate),
         tips,
     );
@@ -4438,7 +4560,7 @@ fn build_mc_distribution_section(
         let gw = GtkBox::new(Orientation::Horizontal, 4);
         gw.add_css_class("craft-strip");
         gw.add_css_class("warn");
-        let gl = Label::new(Some(&format!("! {gap_warn}")));
+        let gl = Label::new(Some(&format!("⚠ {gap_warn}")));
         gl.set_xalign(0.0);
         gl.set_wrap(true);
         gl.add_css_class("subtitle");
@@ -4498,7 +4620,7 @@ fn build_recipe_step_row(
     }
     row.append(&top);
 
-    let branch = format!("Hit → {}  ·  Miss → {}", step.on_hit_summary, step.on_miss_summary);
+    let branch = format!("Hit: {}  ·  Miss: {}", step.on_hit_summary, step.on_miss_summary);
     let br_l = Label::new(Some(&branch));
     br_l.set_xalign(0.0);
     br_l.set_ellipsize(EllipsizeMode::End);
@@ -4746,7 +4868,7 @@ fn apply_bench_orb_with_omens(
     let suffix = if has_second_slot {
         " (no 2nd eligible mod)"
     } else {
-        " (only 1 open slot — 2nd mod skipped)"
+        " (only 1 open slot; 2nd mod skipped)"
     };
     let summary = format!("{}{suffix}", res1.summary);
     if let Some(entry) = bench.step_log.last_mut() {
@@ -4815,7 +4937,7 @@ fn format_bench_live_footer(item: &CraftItemState, sim_whittle: &WhittlingAssess
         sim_whittle
             .target_ilvl
             .map(|l| format!("iLv {l}"))
-            .unwrap_or_else(|| "—".to_string())
+            .unwrap_or_else(|| "–".to_string())
     };
     let sim_frac = evaluate_fracturing_orb(item);
     let fr_short = if sim_frac.eligible && !sim_frac.fracturable_mod_indices.is_empty() {
@@ -5099,7 +5221,7 @@ fn refresh_virtual_bench_in_place(
         handles.tips.hide_all();
         clear_box(&sim_mods_box);
         if bench_item.explicit_mods.is_empty() {
-            let empty = Label::new(Some("Normal base — click Transmute, Alchemy, or + Add Mod."));
+            let empty = Label::new(Some("Normal base: click Transmute, Alchemy, or + Add Mod."));
             empty.set_xalign(0.0);
             empty.add_css_class("subtitle");
             sim_mods_box.append(&empty);
@@ -5129,7 +5251,7 @@ fn refresh_virtual_bench_in_place(
                 let ilv_txt = m
                     .tier_ilvl
                     .map(|l| format!("i{l}"))
-                    .unwrap_or_else(|| "—".to_string());
+                    .unwrap_or_else(|| "–".to_string());
                 let il = Label::new(Some(&ilv_txt));
                 il.add_css_class("craft-risk-ilv");
                 if is_wh {
@@ -5403,7 +5525,11 @@ fn build_virtual_bench_subtab(
         RichTooltip::new(
             "Evaluate Virtual Item in PoB 2",
             "control",
-            "Computes live Combo DPS, EHP, and Worst Max Hit deltas for your simulated item against your loaded PoB 2 build without replacing your real HUD item.",
+            "Simulates live [[combo_dps|DPS]], [[ehp|EHP]], and [[max_hit|Max Hit]] deltas against your loaded PoB 2 build.",
+        )
+        .section(
+            "Safe Preview",
+            "✓ Runs on your [[virtual_craft_bench|Virtual Bench]] item without replacing your real HUD item\n⚔ Shows exact stat gain or loss before you spend real currency",
         )
         .keywords(&["virtual_craft_bench", "combo_dps", "ehp", "max_hit"]),
     );
@@ -5437,11 +5563,15 @@ fn build_virtual_bench_subtab(
     let mods_hdr = craft_section_header(
         "SIMULATED MODS (0)",
         RichTooltip::new(
-            "Virtual Item Modifiers & What-If Editor",
+            "Virtual Item Modifiers",
             "mechanic",
-            "Click **50%** or **100%** to adjust a modifier's numeric roll, **×** to strip it, or **+ Add Mod** to test adding a specific modifier from this base's legal pool.",
+            "Edit simulated rolls, remove stats, or add any legal mod from this base's pool.",
         )
-        .keywords(&["virtual_craft_bench"]),
+        .section(
+            "Controls",
+            "✦ **50%** / **100%**: set numeric roll within the mod's tier range\n⚒ **×**: strip a mod · **+ Add Mod**: inject any legal mod on the [[virtual_craft_bench|Virtual Bench]]",
+        )
+        .keywords(&["virtual_craft_bench", "mod_tier"]),
         tips,
     );
     mods_hdr.set_hexpand(true);
@@ -5476,7 +5606,11 @@ fn build_virtual_bench_subtab(
         RichTooltip::new(
             "Virtual Bench Active Omens",
             "control",
-            "Toggle Omens before clicking Exalt, Chaos, Annul, or Abyssal Bone below.",
+            "Toggle active Omens before clicking Exalt, Chaos, Annul, or Abyssal Bone below.",
+        )
+        .section(
+            "Omen Pairing",
+            "⚒ **Whittling / Sinistral / Dextral**: steer [[whittling|Whittling]], Exalt, Annul, or Bone targets\n✦ **Crystallise / Echoes**: protect sides on [[crystallisation|Perfect Essences]] or reroll [[abyssal_echoes|Unveils]]",
         )
         .keywords(&["virtual_craft_bench", "whittling", "crystallisation", "abyssal_echoes"]),
         tips,
@@ -5581,7 +5715,11 @@ fn build_virtual_bench_subtab(
         RichTooltip::new(
             "Simulated Currency Orbs",
             "control",
-            "Click any orb to simulate it immediately against the real PoE 2 1.0 mod pool with live Exalt pricing.",
+            "Click any orb to simulate it against the real PoE 2 1.0 modifier pool.",
+        )
+        .section(
+            "Live Tracking",
+            "◈ Tracks simulated currency spent using live Alva rates\n✓ Every click supports **50-step Undo** and Reset on the [[virtual_craft_bench|Virtual Bench]]",
         )
         .keywords(&["virtual_craft_bench"]),
         tips,
@@ -5680,7 +5818,11 @@ fn build_virtual_bench_subtab(
         RichTooltip::new(
             "Virtual Craft Step Log",
             "mechanic",
-            "Newest-first ledger of every simulated orb, Omen, and mod change in this Virtual Bench session.",
+            "Newest-first log of every simulated orb, Omen, and mod change in this session.",
+        )
+        .section(
+            "How To Use",
+            "⚒ Review exact roll history and currency spent across your [[virtual_craft_bench|Virtual Bench]] session.",
         )
         .keywords(&["virtual_craft_bench"]),
         tips,
@@ -6174,16 +6316,20 @@ fn build_pool_and_essences_subtab(
             btn.add_css_class("empty");
         }
         let tip_summary = match fid {
-            CraftPoolFilter::All => "Show all legal Prefix, Suffix, Desecrated, and Bloodmarked modifier groups for this base and iLvl.",
-            CraftPoolFilter::Prefix => "Filter to rollable Prefix modifier groups.",
-            CraftPoolFilter::Suffix => "Filter to rollable Suffix modifier groups.",
-            CraftPoolFilter::Bloodmarked => "Filter to PoE 2 1.0 [[bloodmarked|Bloodmarked]] suffix modifiers.",
-            CraftPoolFilter::Desecrated => "Filter to [[desecrated_mods|Desecrated / Abyssal]] Well of Souls unveil modifiers.",
-            CraftPoolFilter::Essences => "View guaranteed Essences for this base split into Usable Now vs Other Rarity.",
+            CraftPoolFilter::All => "Shows all legal [[prefix|Prefix]], [[suffix|Suffix]], [[desecrated_mods|Desecrated]], and [[bloodmarked|Bloodmarked]] mod groups.",
+            CraftPoolFilter::Prefix => "Filters the mod pool to rollable [[prefix|Prefix]] groups on this base.",
+            CraftPoolFilter::Suffix => "Filters the mod pool to rollable [[suffix|Suffix]] groups on this base.",
+            CraftPoolFilter::Bloodmarked => "Filters to PoE 2 1.0 [[bloodmarked|Bloodmarked]] suffix modifiers.",
+            CraftPoolFilter::Desecrated => "Filters to [[desecrated_mods|Desecrated]] Well of Souls unveil modifiers.",
+            CraftPoolFilter::Essences => "Lists guaranteed Essences for this base split by usable rarity.",
         };
         tips.attach(
             &btn,
             RichTooltip::new(flbl, "control", tip_summary)
+                .section(
+                    "Pool Actions",
+                    "⚒ Click **[+Plan]** to target a mod, or **[+Sim]** to add it to the [[virtual_craft_bench|Virtual Bench]].",
+                )
                 .keywords(&["ilvl_breakpoints", "bloodmarked", "desecrated_mods", "crystallisation"]),
         );
         controls.append(&btn);
@@ -6204,7 +6350,11 @@ fn build_pool_and_essences_subtab(
         RichTooltip::new(
             "Filter Legal Mod Pool & Essences",
             "control",
-            "Type space-separated keywords (e.g. **life**, **fire res**, **speed**, **chaos**, **prefix**) to filter legal mod groups and Essences live.",
+            "Type space-separated keywords to filter legal modifier groups and guaranteed Essences live.",
+        )
+        .section(
+            "Examples",
+            "• **life**, **fire res**, **speed**, **chaos**, **prefix**, **suffix**\n✦ Checks [[ilvl_breakpoints|iLvl unlocks]] and [[mod_tier|tier ranges]] for this exact base",
         )
         .keywords(&["ilvl_breakpoints", "mod_tier"]),
     );
@@ -6525,7 +6675,7 @@ fn populate_essences_rows(
 ) {
     // Quiet 1-line `.subtitle` explainer (NO heavy gold box!)
     count_lbl.set_text(
-        "Magic→Rare (Lesser/Normal/Greater): +1 guaranteed mod, 0 random. Rare Only (Perfect/Corrupted): swaps 1 mod (pair w/ Crystallisation).",
+        "Magic to Rare (Lesser/Normal/Greater): +1 guaranteed mod, 0 random. Rare Only (Perfect/Corrupted): swaps 1 mod (pair with Crystallisation).",
     );
 
     let filtered: Vec<&EssenceGuaranteeView> = report
@@ -6565,7 +6715,11 @@ fn populate_essences_rows(
             RichTooltip::new(
                 heading,
                 "mechanic",
-                "Guaranteed Essence outcomes resolved directly from PoB 2's PoE 2 1.0 Essence tables for this base.",
+                "Guaranteed Essence outcomes for this exact base from PoE 2 1.0 tables.",
+            )
+            .section(
+                "Rarity Rules",
+                "⚒ **Lesser / Normal / Greater**: upgrade [[magic_item|Magic]] to Rare (+1 guaranteed mod)\n⚠ **Perfect / Corrupted**: swap 1 mod on [[rare_item|Rare]] (pair with [[crystallisation|Crystallisation]])",
             )
             .keywords(&["crystallisation", "magic_item", "rare_item"]),
             tips,
@@ -7143,8 +7297,12 @@ fn build_wallet_stack_row(
                 RichTooltip::new(
                     format!("{disp_owned} (×{cur_q})"),
                     "mechanic",
+                    "Tracked in your [[craft_wallet|Crafting Wallet]] for budget and SSF craft planning.",
+                )
+                .section(
+                    "Quick Sync",
                     format!(
-                        "Tracked in your [[craft_wallet|Crafting Wallet]] for this league. Press Ctrl+C on your **{disp_owned}** stack in stash to refresh automatically, or use −1 / +1 mid-craft."
+                        "✓ Press **Ctrl+C** on your **{disp_owned}** stack in stash to auto-refresh\n⚒ Use **−1 / +1** buttons to update stock mid-craft"
                     ),
                 )
                 .keywords(&["craft_wallet"]),
@@ -7740,9 +7898,8 @@ mod tests {
         assert!(ranked[0].loss_score.is_finite());
         assert_eq!(ranked[1].mod_index, 0);
         assert!(ranked[1].is_whittle_target);
-        assert_eq!(ranked[1].role_label, "! Whittle");
+        assert_eq!(ranked[1].role_label, "⚠ Whittle");
         assert_eq!(ranked[1].row_risk_css, "risk-protect");
-        assert!(!ranked[1].role_label.contains('⚠'));
     }
 
     #[test]

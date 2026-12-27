@@ -379,7 +379,7 @@ fn run_diagnostic_checks(
                 fix_sockets += cnt;
             }
             let cap_note = if fix_sockets > 6 {
-                " — exceeds 6 max armour sockets (cover with gear suffixes too)"
+                " (exceeds 6 max armour sockets; cover with gear suffixes too)"
             } else {
                 ""
             };
@@ -400,11 +400,11 @@ fn run_diagnostic_checks(
                 category: "resists".to_string(),
                 title: format!("Uncapped Elemental Resistances ({})", summary_parts.join(", ")),
                 detail: format!(
-                    "At {:.0}% vs {:.0}% cap you take {:.0}% more {} hit damage than a capped character.",
-                    worst.1,
-                    worst.2,
+                    "Taking {:.0}% more {} hit damage ({:.0}% vs {:.0}% cap).",
                     extra_dmg_pct.max(0.0),
-                    worst.0
+                    worst.0,
+                    worst.1,
+                    worst.2
                 ),
                 cheapest_fix: Some(format!("{}{cap_note}", fix_parts.join(" + "))),
                 fix_cost_ex: Some(round1(fix_cost)),
@@ -432,7 +432,7 @@ fn run_diagnostic_checks(
                     category: "resists".to_string(),
                     title: format!("Low Elemental Overcap ({low_elem} +{min_oc:.0}% / 15%+ target)"),
                     detail: format!(
-                        "Overcaps: Fire +{f_oc:.0}%, Cold +{c_oc:.0}%, Light +{l_oc:.0}%. Exposure and Elemental Weakness strip 15–20% resist in T15 maps."
+                        "Exposure and Elemental Weakness strip 15–20% resist in T15 maps. Overcaps: Fire +{f_oc:.0}% · Cold +{c_oc:.0}% · Light +{l_oc:.0}%."
                     ),
                     cheapest_fix: Some(format!("{cnt}× {rname} (+{grant}% {low_elem}) or swap 1 ring suffix")),
                     fix_cost_ex: Some(round1(cost)),
@@ -443,9 +443,9 @@ fn run_diagnostic_checks(
                     category: "resists".to_string(),
                     title: "Elemental Resistances Capped".to_string(),
                     detail: if has_overcap {
-                        format!("Fire {fire_r:.0}% (+{f_oc:.0}%), Cold {cold_r:.0}% (+{c_oc:.0}%), Light {light_r:.0}% (+{l_oc:.0}%).")
+                        format!("Fire {fire_r:.0}% (+{f_oc:.0}%) · Cold {cold_r:.0}% (+{c_oc:.0}%) · Light {light_r:.0}% (+{l_oc:.0}%).")
                     } else {
-                        format!("Fire {fire_r:.0}%, Cold {cold_r:.0}%, Light {light_r:.0}%.")
+                        format!("Fire {fire_r:.0}% · Cold {cold_r:.0}% · Light {light_r:.0}%.")
                     },
                     cheapest_fix: None,
                     fix_cost_ex: None,
@@ -460,7 +460,7 @@ fn run_diagnostic_checks(
             severity: "good".to_string(),
             category: "resists".to_string(),
             title: "Chaos Immune (Chaos Inoculation)".to_string(),
-            detail: "Chaos Inoculation grants full immunity to Chaos hits and poisons.".to_string(),
+            detail: "Full immunity to Chaos hits and Poison via Chaos Inoculation.".to_string(),
             cheapest_fix: None,
             fix_cost_ex: None,
         });
@@ -473,7 +473,7 @@ fn run_diagnostic_checks(
                 severity: "critical".to_string(),
                 category: "resists".to_string(),
                 title: format!("Negative Chaos Resistance ({chaos_r:.0}%)"),
-                detail: "Endgame Ritual, Delirium, and Volatile Plant explosions deal heavy Chaos bursts — negative Chaos Res causes instant deaths.".to_string(),
+                detail: "Instant-death risk: Ritual, Delirium, and Volatile Plants hit with heavy Chaos bursts.".to_string(),
                 cheapest_fix: Some(format!(
                     "Amethyst Ring base (+13% Chaos) or {cnt}× {cname} (+{grant}% Chaos)"
                 )),
@@ -486,7 +486,7 @@ fn run_diagnostic_checks(
                 severity: "warn".to_string(),
                 category: "resists".to_string(),
                 title: format!("Low Chaos Resistance ({chaos_r:.0}% / 35%+ target)"),
-                detail: "T15 maps and Pinnacle encounters regularly mix Chaos damage into ground effects and projectiles.".to_string(),
+                detail: "T15 maps and Pinnacle bosses mix Chaos into ground pools and projectiles.".to_string(),
                 cheapest_fix: Some(format!("Add Chaos Res suffix on Ring/Belt or {cnt}× {cname} (+{grant}% Chaos)")),
                 fix_cost_ex: Some(round1(cost)),
             });
@@ -495,7 +495,7 @@ fn run_diagnostic_checks(
                 severity: "good".to_string(),
                 category: "resists".to_string(),
                 title: format!("Solid Chaos Resistance ({chaos_r:.0}%)"),
-                detail: "Above the 35% T15 baseline for surviving Chaos volatiles and ground pools.".to_string(),
+                detail: "Above the 35% T15 floor for Chaos volatiles and ground pools.".to_string(),
                 cheapest_fix: None,
                 fix_cost_ex: None,
             });
@@ -560,7 +560,7 @@ fn run_diagnostic_checks(
             category: "stun_freeze".to_string(),
             title: title.to_string(),
             detail: format!(
-                "Stun and Freeze thresholds default to Max Life — CI / heavy-ES builds get micro-stunned and frozen by white mobs unless you convert ES to Threshold (e.g. Abasement for Stun, Icebreaker for Freeze, Hallowed/Eldritch Will for both) or run Stone + Thawing Charms. (Stun {stun_th:.0}, Ailment {ail_th:.0} vs {es:.0} ES)"
+                "Micro-stun and Freeze lock risk: Stun ({stun_th:.0}) and Ailment ({ail_th:.0}) thresholds scale off Life, not your {es:.0} ES. Convert ES via Abasement, Icebreaker, Hallowed, or Eldritch Will, or run Stone + Thawing Charms."
             ),
             cheapest_fix: Some(fix_txt),
             fix_cost_ex: fix_cost,
@@ -570,7 +570,7 @@ fn run_diagnostic_checks(
             severity: "good".to_string(),
             category: "stun_freeze".to_string(),
             title: "ES Stun & Ailment Thresholds Covered".to_string(),
-            detail: format!("Stun Threshold {stun_th:.0} / Ailment Threshold {ail_th:.0} scales cleanly with {es:.0} ES."),
+            detail: format!("Stun {stun_th:.0} · Ailment {ail_th:.0} scales cleanly with {es:.0} ES."),
             cheapest_fix: None,
             fix_cost_ex: None,
         });
@@ -613,7 +613,7 @@ fn run_diagnostic_checks(
                 },
                 category: "defense".to_string(),
                 title: format!("Low Physical Max Hit ({phys_max:.0})"),
-                detail: "Armour loses effectiveness against large boss slams. Stack flat Life/ES, Physical Damage taken as Elemental, or Block to survive T15 slams.".to_string(),
+                detail: format!("Boss slam one-shot risk ({phys_max:.0} Phys Max Hit): Armour falls off against giant hits. Stack Life/ES, Block, or Phys taken as Ele."),
                 cheapest_fix: Some("Upgrade Body Armour / Shield base or stack flat Life/ES + Phys-taken-as-Ele".to_string()),
                 fix_cost_ex: Some(30.0),
             });
@@ -641,10 +641,12 @@ fn run_diagnostic_checks(
                         min_h.0, min_h.1, max_h.1, max_h.0
                     ),
                     detail: format!(
-                        "Your {} Max Hit is only {:.0}% of your {} Max Hit — single hits of this type are your most likely death vector.",
+                        "Biggest one-shot risk: {} Max Hit ({:.0}) is only {:.0}% of your {} Max Hit ({:.0}).",
                         min_h.0,
+                        min_h.1,
                         (min_h.1 / max_h.1) * 100.0,
-                        max_h.0
+                        max_h.0,
+                        max_h.1
                     ),
                     cheapest_fix: Some("Add +Max Elemental Res or Armour-applies-to-Elemental rolls".to_string()),
                     fix_cost_ex: None,
@@ -665,7 +667,7 @@ fn run_diagnostic_checks(
                 category: "defense".to_string(),
                 title: format!("Physical Max Hit Lags Behind ({phys_max:.0} vs {min_ele:.0} Ele)"),
                 detail: format!(
-                    "Your Physical Max Hit is only {:.0}% of your Elemental Max Hit — large Physical boss slams are your most likely death vector.",
+                    "Biggest one-shot risk: Physical Max Hit ({phys_max:.0}) is only {:.0}% of your Elemental Max Hit ({min_ele:.0}).",
                     (phys_max / min_ele) * 100.0
                 ),
                 cheapest_fix: Some("Add flat Life/ES, Armour, Block, or Phys-taken-as-Ele".to_string()),
@@ -677,7 +679,7 @@ fn run_diagnostic_checks(
                 severity: "good".to_string(),
                 category: "defense".to_string(),
                 title: format!("Balanced Endgame Max Hits (Phys {phys_max:.0}, Ele {min_ele:.0})"),
-                detail: "Both Physical and Elemental hit mitigation are well balanced for T15 content.".to_string(),
+                detail: format!("Phys ({phys_max:.0}) and Elemental ({min_ele:.0}) Max Hits are well balanced for T15 maps."),
                 cheapest_fix: None,
                 fix_cost_ex: None,
             });
@@ -694,8 +696,8 @@ fn run_diagnostic_checks(
                 severity: "critical".to_string(),
                 category: "spirit".to_string(),
                 title: format!("Spirit Deficit ({spirit_unres:.0} Unreserved)"),
-                detail: "Reserved buffs exceed total Spirit — at least one persistent aura/Herald is inactive in-game.".to_string(),
-                cheapest_fix: Some("Add +Spirit on Amulet / Body Armour or disable lowest-priority reservation".to_string()),
+                detail: format!("Persistent aura or Herald turned off: reservations exceed total Spirit by {:.0}.", spirit_unres.abs()),
+                cheapest_fix: Some("Add +Spirit on Amulet / Body Armour or turn off lowest-priority buff".to_string()),
                 fix_cost_ex: Some(15.0),
             });
         } else if spirit_unres >= 30.0 {
@@ -703,7 +705,7 @@ fn run_diagnostic_checks(
                 severity: "warn".to_string(),
                 category: "spirit".to_string(),
                 title: format!("{spirit_unres:.0} Unused Spirit"),
-                detail: "30+ unused Spirit — add a reservation like Herald, Wind Dancer, Ghost Dance, or Scavenged Plating.".to_string(),
+                detail: format!("{spirit_unres:.0} free Spirit sitting idle. Add a Herald, Wind Dancer, Ghost Dance, or Scavenged Plating."),
                 cheapest_fix: Some("Socket a 30-Spirit buff gem or Vitality / Clarity support".to_string()),
                 fix_cost_ex: Some(1.0),
             });
@@ -716,7 +718,7 @@ fn run_diagnostic_checks(
                     (spirit_total - spirit_unres).max(0.0),
                     spirit_total
                 ),
-                detail: "No Spirit overflow and less than 30 unused Spirit left on the table.".to_string(),
+                detail: "No Spirit overflow and under 30 unused Spirit.".to_string(),
                 cheapest_fix: None,
                 fix_cost_ex: None,
             });
@@ -730,13 +732,11 @@ fn run_diagnostic_checks(
             findings.push(DoctorFinding {
                 severity: "warn".to_string(),
                 category: "campaign".to_string(),
-                title: format!(
-                    "Check if Missed: Campaign Spirit ({spirit_total:.0}/{expected_spirit:.0} base)"
-                ),
+                title: format!("Missed Spirit? ({spirit_total:.0}/{expected_spirit:.0})"),
                 detail: if level >= 65 {
-                    "Check if missed — PoE 2's 6-act campaign grants 100 permanent base Spirit across campaign boss encounters (including Act 1 King in the Mists +30, Act 3 Ignagduk in Azak Bog +30, and Acts 4–6 Spirit bosses for +40). (Gear or uniques can alter total Spirit.)".to_string()
+                    "Campaign bosses grant 100 base Spirit: Act 1 King in the Mists (+30), Act 3 Ignagduk in Azak Bog (+30), and Acts 4–6 Spirit bosses (+40). Gear or uniques can shift this total.".to_string()
                 } else {
-                    "Check if missed — PoE 2's 6-act campaign grants 60 permanent base Spirit through Act 3 (Act 1 King in the Mists +30, Act 3 Ignagduk +30; +40 more across Acts 4–6 for 100 total).".to_string()
+                    "Campaign bosses grant 60 base Spirit through Act 3: Act 1 King in the Mists (+30) and Act 3 Ignagduk (+30), plus +40 in Acts 4–6.".to_string()
                 },
                 cheapest_fix: Some("Check World Map skull icons across Acts 1–6 for campaign Spirit bosses (0 Ex)".to_string()),
                 fix_cost_ex: Some(0.0),
@@ -756,10 +756,8 @@ fn run_diagnostic_checks(
                 findings.push(DoctorFinding {
                     severity: "warn".to_string(),
                     category: "campaign".to_string(),
-                    title: format!(
-                        "Check if Missed: Passive Points ({points_used} allocated vs ~{expected_passives} expected)"
-                    ),
-                    detail: "Check if missed — PoE 2 has no /passives command. Check Acts 1–6 World Map skull icons for uncompleted Book of Specialisation bosses.".to_string(),
+                    title: format!("Missed Passives? ({points_used}/~{expected_passives})"),
+                    detail: "PoE 2 has no /passives command. Check Acts 1–6 World Map skull icons for missed Book of Specialisation bosses (+2 Passives each).".to_string(),
                     cheapest_fix: Some("Complete remaining skull boss quests for +2 Passive books (0 Ex)".to_string()),
                     fix_cost_ex: Some(0.0),
                 });
@@ -810,7 +808,7 @@ fn run_diagnostic_checks(
                 },
                 category: "sockets".to_string(),
                 title: format!("Low Attack Hit Chance ({hit_chance:.1}%)"),
-                detail: "Missing attacks cuts DPS, leech, and ailment buildup directly. Aim for 95–100% Hit Chance.".to_string(),
+                detail: format!("Missing attacks cuts DPS, leech, and ailment buildup ({hit_chance:.1}% vs 95–100% target)."),
                 cheapest_fix: Some("Add flat Accuracy on Gloves/Ring/Helmet or socket Precision support".to_string()),
                 fix_cost_ex: Some(5.0),
             });
@@ -819,7 +817,7 @@ fn run_diagnostic_checks(
                 severity: "good".to_string(),
                 category: "sockets".to_string(),
                 title: format!("Accuracy Solid ({hit_chance:.1}% Hit)"),
-                detail: "Main attack hit chance is at or near cap.".to_string(),
+                detail: format!("Main attack Hit Chance is at or near cap ({hit_chance:.1}%)."),
                 cheapest_fix: None,
                 fix_cost_ex: None,
             });
@@ -868,9 +866,9 @@ fn run_diagnostic_checks(
                     "Mana Sustain Deficit ({mana_cost_ps:.0}/s cost vs {mana_recovery:.0}/s recovery)"
                 ),
                 detail: if spell_only {
-                    "Continuous casting empties your Mana pool in under 4 seconds without flask spam.".to_string()
+                    format!("Continuous casting empties your Mana pool in under 4s ({mana_cost_ps:.0}/s spent vs {mana_recovery:.0}/s recovered).")
                 } else {
-                    "Continuous attacking empties your Mana pool in under 4 seconds without flask spam.".to_string()
+                    format!("Continuous attacking empties your Mana pool in under 4s ({mana_cost_ps:.0}/s spent vs {mana_recovery:.0}/s recovered).")
                 },
                 cheapest_fix: Some(if spell_only {
                     "Add % Mana Regeneration / Mana on Kill on Rings/Amulet or link Inspiration / Clarity support".to_string()
@@ -1637,27 +1635,34 @@ fn build_upgrade_roi(
             .equipped_amulet_anoint
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let (base_power, title) = if let Some(cur) = cur_anoint {
+        let (base_power, detail) = if let Some(cur) = cur_anoint {
             (
                 10.0,
-                format!("Swap Amulet Anoint: {} (replaces {cur})", top_anoint.notable),
+                format!(
+                    "Replaces {cur} · Recipe: {} · {}",
+                    top_anoint.recipe.join(" + "),
+                    top_anoint.stats_summary
+                ),
             )
         } else {
-            (28.0, format!("Anoint Amulet: {}", top_anoint.notable))
+            (
+                28.0,
+                format!(
+                    "Recipe: {} · {}",
+                    top_anoint.recipe.join(" + "),
+                    top_anoint.stats_summary
+                ),
+            )
         };
         let roi = round2(base_power / (cost / eff_div + 0.12));
         items.push(UpgradeRoiItem {
             rank: 0,
             category: "anoint".to_string(),
-            title,
+            title: format!("Anoint: {}", top_anoint.notable),
             impact_label: top_anoint.note.clone(),
             est_cost_ex: round1(cost),
             roi_score: roi,
-            detail: format!(
-                "Recipe: {} — {}",
-                top_anoint.recipe.join(" + "),
-                top_anoint.stats_summary
-            ),
+            detail,
             trade_url: None,
         });
     }
@@ -1705,22 +1710,18 @@ fn build_upgrade_roi(
             };
             let est_cost = (q_cost + lvl_cost).max(2.0);
             let roi = round2(24.0 / (est_cost / eff_div + 0.15));
+            let missing_lvls = (target_gem_lvl - gem_lvl).max(0);
             items.push(UpgradeRoiItem {
                 rank: 0,
                 category: "gem".to_string(),
-                title: format!(
-                    "Upgrade {gem_name} Gem (Lv {gem_lvl} / {gem_qual}% Q → Lv {target_gem_lvl} / 20% Q)"
-                ),
+                title: format!("{gem_name} (Lv {gem_lvl}→{target_gem_lvl}, {gem_qual}%Q)"),
                 impact_label: "Guaranteed skill scaling".to_string(),
                 est_cost_ex: round1(est_cost),
                 roi_score: roi,
                 detail: format!(
-                    "Missing {} gem level(s) and {}% quality ({} GCP{}, ~{:.0} Ex total).",
-                    (target_gem_lvl - gem_lvl).max(0),
-                    missing_q,
-                    gcps_needed,
+                    "Missing {missing_lvls} gem {} and {missing_q}% quality ({gcps_needed} GCP{}, ~{est_cost:.0} Ex total).",
+                    if missing_lvls == 1 { "level" } else { "levels" },
                     if gcps_needed == 1 { "" } else { "s" },
-                    est_cost
                 ),
                 trade_url: None,
             });
@@ -1770,7 +1771,7 @@ fn build_upgrade_roi(
             .filter(|s| !s.is_empty())
             .unwrap_or("(empty)");
         let impact_label = if dps_pct <= 5.5 && ehp_pct <= 5.5 {
-            format!("Weak slot · target: {}", link.top_weights_summary)
+            format!("Weak slot · {}", link.top_weights_summary)
         } else {
             format!("~{dps_pct:.0}% DPS · ~{ehp_pct:.0}% EHP")
         };
@@ -2084,8 +2085,8 @@ mod tests {
 
         assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "critical" && f.title.contains("Cold 57%")));
         assert!(rep.findings.iter().any(|f| f.category == "resists" && f.severity == "critical" && f.title.contains("Negative Chaos")));
-        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Campaign Spirit")));
-        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Passive Points")));
+        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Missed Spirit?")));
+        assert!(rep.findings.iter().any(|f| f.category == "campaign" && f.title.contains("Missed Passives?")));
         assert!(rep.findings.iter().any(|f| f.category == "spirit" && f.title.contains("Unused Spirit")));
         assert!(rep.findings.iter().any(|f| f.category == "defense" && f.title.contains("Physical Max Hit")));
         assert!(rep.findings.iter().any(|f| f.category == "sockets" && f.title.contains("Hit Chance")));
@@ -2312,7 +2313,7 @@ mod tests {
             league: "Standard",
         });
         // Lv 50 with 60 Spirit must NOT trigger Campaign Spirit warning (tier is 60 for Lv 45..64)
-        assert!(!rep50.findings.iter().any(|f| f.title.contains("Campaign Spirit")));
+        assert!(!rep50.findings.iter().any(|f| f.title.contains("Missed Spirit?")));
         // Absent AilmentThreshold must NOT escalate non-CI StunThreshold=900 to critical
         let stun_f = rep50.findings.iter().find(|f| f.category == "stun_freeze").unwrap();
         assert_eq!(stun_f.severity, "warn");
@@ -2350,7 +2351,7 @@ mod tests {
             "0% overcap needs 15% -> 2× Desert Rune, got {:?}",
             oc_f.cheapest_fix
         );
-        assert!(rep80.findings.iter().any(|f| f.title.contains("Passive Points (90 allocated")));
+        assert!(rep80.findings.iter().any(|f| f.title.contains("Missed Passives? (90/")));
 
         // Ancient Liquid Emotion does not collide with Isolation's 2200 Ex fallback
         assert_eq!(price_liquid_emotion("Ancient Liquid Isolation", None), 5.0);
@@ -2496,7 +2497,7 @@ mod tests {
             wep_roi.roi_score
         );
         assert!(
-            ring3_roi.impact_label.starts_with("Weak slot · target:"),
+            ring3_roi.impact_label.starts_with("Weak slot · "),
             "weak floor slot should show clean target label, got: {}",
             ring3_roi.impact_label
         );
@@ -2601,7 +2602,11 @@ mod tests {
         assert!(!rep.findings.iter().any(|f| f.title.contains("Mana Sustain")));
         // Lv 80 target_gem_lvl = 18; 0% -> 20% Q costs 4 GCPs (4 * 3 = 12 Ex), NOT 20 GCPs (60 Ex)!
         let gem_roi = rep.upgrade_roi.iter().find(|u| u.category == "gem").expect("gem quality roi");
-        assert!(gem_roi.title.contains("Lv 18 / 20% Q"), "got {}", gem_roi.title);
+        assert!(
+            gem_roi.title.contains("Lv 18→18") && gem_roi.title.contains("0%Q"),
+            "got {}",
+            gem_roi.title
+        );
         assert_eq!(gem_roi.est_cost_ex, 12.0);
 
         // Bow with empty offhand routes Weapon 2 to Quiver!

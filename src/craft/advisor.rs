@@ -415,7 +415,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                     wallet,
                     economy,
                     div_rate,
-                    format!("Safe — adds to open Magic {}", slot_list_label(&open_slots)),
+                    format!("✓ Safe: adds to open Magic {}", slot_list_label(&open_slots)),
                 ) {
                     recs.push(rec);
                 }
@@ -457,7 +457,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                         economy,
                         div_rate,
                         format!(
-                            "Safe — upgrades Magic to Rare (+1 {})",
+                            "✓ Safe: upgrades Magic to Rare (+1 {})",
                             slot_list_label(&rare_slots)
                         ),
                     ) {
@@ -484,7 +484,7 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                                     wallet,
                                     economy,
                                     div_rate,
-                                    "Legacy Standard — matches existing mod tags on Regal"
+                                    "Legacy Standard: matches existing mod tags on Regal"
                                         .to_string(),
                                 )
                             {
@@ -694,19 +694,19 @@ pub(crate) fn recommend_next_moves_with_precomputed(
                         CurrencyOrb::Transmutation,
                         "Orb of Transmutation",
                         "Transmute",
-                        "Safe — upgrades Normal base to Magic (+1 affix)",
+                        "✓ Safe: upgrades Normal base to Magic (+1 affix)",
                     ),
                     (
                         CurrencyOrb::GreaterTransmutation,
                         "Greater Orb of Transmutation",
                         "Greater Transmute",
-                        "Safe — starts Magic canvas with high tier floor",
+                        "✓ Safe: starts Magic canvas with iLv 44 tier floor",
                     ),
                     (
                         CurrencyOrb::PerfectTransmutation,
                         "Perfect Orb of Transmutation",
                         "Perfect Transmute",
-                        "Safe — starts Magic canvas with high tier floor",
+                        "✓ Safe: starts Magic canvas with iLv 70 tier floor",
                     ),
                 ] {
                     let action = CraftAction::Transmute(orb);
@@ -2610,16 +2610,16 @@ fn evaluate_rare_exalts(
                     let action_label = label_parts[..lp_len].join(" + ");
                     let risk_note = if legacy_homog {
                         format!(
-                            "Legacy Standard — matches existing tags on open {}",
+                            "Legacy Standard: matches existing tags on open {}",
                             slot_list_label(&allowed_slots)
                         )
                     } else if greater_ex {
                         format!(
-                            "Safe — adds 2 mods to open {} slots",
+                            "✓ Safe: adds 2 mods to open {} slots",
                             slot_list_label(&allowed_slots)
                         )
                     } else {
-                        format!("Safe — adds to open {}", slot_list_label(&allowed_slots))
+                        format!("✓ Safe: adds to open {}", slot_list_label(&allowed_slots))
                     };
 
                     let gain_note = cached_gain_note
@@ -2956,13 +2956,13 @@ fn evaluate_whittling_chaos(
             let rem_mod = &item.explicit_mods[assess.target_indices[0]];
             let risk_note = if assess.is_tie {
                 format!(
-                    "Removes 1 of {} tied iLv {} mods",
+                    "⚠ Removes 1 of {} tied iLv {} mods",
                     assess.target_indices.len(),
                     assess.target_ilvl.unwrap_or(0)
                 )
             } else {
                 format!(
-                    "Removes {} (iLv {})",
+                    "⚒ Removes {} (iLv {})",
                     short_stat_line(&rem_mod.line),
                     assess.target_ilvl.unwrap_or(0)
                 )
@@ -3148,10 +3148,10 @@ fn evaluate_plain_and_erasure_chaos(
                     orb_short.to_string(),
                     vec![(orb_mat, 1)],
                     if has_fractured {
-                        "Fractured mod is protected — swaps 1 random non-fractured mod".to_string()
+                        "✓ Fractured mod protected · swaps 1 random non-fractured mod".to_string()
                     } else {
                         format!(
-                            "Swaps 1 random mod ({:.0}% risk to hit a keeper)",
+                            "⚠ Swaps 1 random mod ({:.0}% risk to hit a keeper)",
                             vital_risk * 100.0
                         )
                     },
@@ -3159,12 +3159,12 @@ fn evaluate_plain_and_erasure_chaos(
                 Some(SideOmen::Sinistral) => (
                     format!("{orb_short} + Omen of Sinistral Erasure"),
                     vec![(orb_mat, 1), ("Omen of Sinistral Erasure", 1)],
-                    "Removes a random Prefix (protects all Suffixes)".to_string(),
+                    "⚠ Removes a random Prefix (protects all Suffixes)".to_string(),
                 ),
                 Some(SideOmen::Dextral) => (
                     format!("{orb_short} + Omen of Dextral Erasure"),
                     vec![(orb_mat, 1), ("Omen of Dextral Erasure", 1)],
-                    "Removes a random Suffix (protects all Prefixes)".to_string(),
+                    "⚠ Removes a random Suffix (protects all Prefixes)".to_string(),
                 ),
             };
             if let Some(rec) = build_recommendation_str(
@@ -3225,7 +3225,7 @@ fn evaluate_annul_moves(
                     "Cleanly strips weak Desecrated mod ({}) so you can re-Desecrate",
                     short_stat_line(&desec_mod.line)
                 ),
-                "Safe — removes ONLY the Desecrated modifier".to_string(),
+                "✓ Safe: removes ONLY the Desecrated modifier".to_string(),
                 wallet,
                 economy,
                 div_rate,
@@ -3252,7 +3252,7 @@ fn evaluate_annul_moves(
                     "50% chance to isolate keeper by removing {}",
                     short_stat_line(&item.explicit_mods[lo_idx].line)
                 ),
-                "50% risk of deleting your keeper mod".to_string(),
+                "⚠ 50% risk of deleting your keeper mod".to_string(),
                 wallet,
                 economy,
                 div_rate,
@@ -3315,10 +3315,10 @@ fn evaluate_annul_moves(
                         net_val,
                         format!("Frees a full {side_name} slot for Exalt / Bone / Essence"),
                         if vital_prob <= 0.01 {
-                            format!("Safe — only weak {side_name} mods can be removed")
+                            format!("✓ Safe: only weak {side_name} mods can be removed")
                         } else {
                             format!(
-                                "{:.0}% risk to hit a keeper {side_name}",
+                                "⚠ {:.0}% risk to hit a keeper {side_name}",
                                 vital_prob * 100.0
                             )
                         },
@@ -3391,7 +3391,7 @@ fn evaluate_magic_essences(
         let prob = ProbabilityEstimate::deterministic(det_prob);
         let mats = [(ess.name.as_str(), 1u32)];
         let gain_note = format!("Guarantees {stat_summary}");
-        let risk_note = "Safe — upgrades Magic to Rare (+1 guaranteed mod)".to_string();
+        let risk_note = "✓ Safe: upgrades Magic to Rare (+1 guaranteed mod)".to_string();
 
         if let Some(rec) = build_recommendation_str(
             ess.name.clone(),
@@ -3578,14 +3578,14 @@ fn evaluate_rare_perfect_essences(
 
             let risk_note = if vital_indices.is_empty() {
                 match crystal {
-                    Some(SideOmen::Sinistral) => "Safe — removes junk Prefix only".to_string(),
-                    Some(SideOmen::Dextral) => "Safe — removes junk Suffix only".to_string(),
-                    None => "Safe — removes random non-vital mod".to_string(),
+                    Some(SideOmen::Sinistral) => "✓ Safe: removes junk Prefix only".to_string(),
+                    Some(SideOmen::Dextral) => "✓ Safe: removes junk Suffix only".to_string(),
+                    None => "✓ Safe: removes random non-vital mod".to_string(),
                 }
             } else {
                 let sample_vital = short_stat_line(&item.explicit_mods[vital_indices[0]].line);
                 format!(
-                    "{:.0}% risk of removing {sample_vital}",
+                    "⚠ {:.0}% risk of removing {sample_vital}",
                     p_remove_vital * 100.0
                 )
             };
@@ -4070,13 +4070,13 @@ fn evaluate_desecrate_unveil(
             (
                 "Well of Souls Unveil + Omen of Abyssal Echoes",
                 &[("Omen of Abyssal Echoes", 1u32)],
-                "Safe — 1-time reroll if first 3 unveil options miss",
+                "✓ Safe: 1-time reroll if first 3 unveil choices miss",
             )
         } else {
             (
                 "Well of Souls Unveil",
                 &[],
-                "Safe — reveals unrevealed Desecrated mod (pick 1 of 3)",
+                "✓ Safe: reveals Desecrated mod (pick 1 of 3)",
             )
         };
         if let Some(rec) = build_recommendation_str(
@@ -4417,7 +4417,7 @@ fn evaluate_abyssal_bones(
                         sample_note,
                         avg_rem_v * 0.75,
                         format!(
-                            "Full item — removes 1 random {}",
+                            "⚠ Full item: removes 1 random {}",
                             necro.map_or("mod", |s| s.target_slot().short_label())
                         ),
                     )
@@ -4534,7 +4534,7 @@ fn evaluate_abyssal_bones(
                         note,
                         0.0,
                         format!(
-                            "Safe — unveils 3 choices on open {}",
+                            "✓ Safe: unveils 3 choices on open {}",
                             slot_list_label(&allowed_slots)
                         ),
                     )
@@ -4636,14 +4636,14 @@ fn evaluate_fracture_move(
         let bone_name = format!("Preserved {bone_noun}");
         let best_line = short_stat_line(&item.explicit_mods[best_idx].line);
         if let Some(rec) = build_recommendation_str(
-            format!("{bone_name} (Unrevealed) → Fracturing Orb Setup"),
+            format!("{bone_name} (Unrevealed) + Fracturing Orb Setup"),
             ProbabilityEstimate::deterministic(1.0 / 3.0),
             &[(bone_name.as_str(), 1), ("Fracturing Orb", 1)],
             (best_val / 3.0) * 1.20,
             format!(
                 "Stage unrevealed Bone then Fracture {best_line} at 33.3% odds (vs 25%)"
             ),
-            "66.7% chance Fracture locks one of the other 2 mods".to_string(),
+            "⚠ 66.7% chance Fracture locks one of the other 2 mods".to_string(),
             wallet,
             economy,
             div_rate,
@@ -4712,7 +4712,7 @@ fn evaluate_fracture_move(
         )
     };
     let risk_note = format!(
-        "{:.0}% chance to lock a weaker mod permanently",
+        "⚠ {:.0}% chance to lock a weaker mod permanently",
         (1.0 - display_prob) * 100.0
     );
 

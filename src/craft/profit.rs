@@ -454,7 +454,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                         wallet,
                         economy,
                         live_div,
-                        "Safe — adds 1 Magic mod",
+                        "✓ Safe: adds 1 Magic mod",
                     ) {
                         moves.push(rec);
                     }
@@ -500,7 +500,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                         wallet,
                         economy,
                         live_div,
-                        "Safe — upgrades Magic to Rare (+1 random mod)",
+                        "✓ Safe: upgrades Magic to Rare (+1 random mod)",
                     ) {
                         moves.push(rec);
                     }
@@ -588,17 +588,17 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                             None => (
                                 base_lbl.to_string(),
                                 vec![(orb_name, 1)],
-                                "Safe — adds 1 mod to an open slot",
+                                "✓ Safe: adds 1 mod to an open slot",
                             ),
                             Some(SideOmen::Sinistral) => (
                                 format!("{base_lbl} + Sinistral Exalt"),
                                 vec![(orb_name, 1), ("Omen of Sinistral Exaltation", 1)],
-                                "Safe — locks new mod to Prefix",
+                                "✓ Safe: locks new mod to Prefix",
                             ),
                             Some(SideOmen::Dextral) => (
                                 format!("{base_lbl} + Dextral Exalt"),
                                 vec![(orb_name, 1), ("Omen of Dextral Exaltation", 1)],
-                                "Safe — locks new mod to Suffix",
+                                "✓ Safe: locks new mod to Suffix",
                             ),
                         };
                         if let Some(rec) = evaluate_stratified_single_roll(
@@ -783,7 +783,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                                     wallet,
                                     economy,
                                     live_div,
-                                    "Legacy Standard — restricts Exalt to matching mod tags",
+                                    "Legacy Standard: restricts Exalt to matching mod tags",
                                 ) {
                                     moves.push(rec);
                                 }
@@ -858,7 +858,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                             wallet,
                             economy,
                             live_div,
-                            "Safe — unveils 3 Desecrated choices at Well of Souls",
+                            "✓ Safe: unveils 3 Desecrated choices at Well of Souls",
                         )
                     {
                         moves.push(rec);
@@ -1014,7 +1014,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                                         wallet,
                                         economy,
                                         live_div,
-                                        "Safe — adds 1 Desecrated mod (pick best of 3 at Well of Souls)",
+                                        "✓ Safe: adds 1 Desecrated mod (pick best of 3 at Well of Souls)",
                                     ) {
                                         moves.push(rec);
                                     }
@@ -1190,7 +1190,7 @@ pub(crate) fn recommend_profit_moves_with_live_price(
                         wallet,
                         economy,
                         live_div,
-                        "Safe — upgrades Normal to Magic (+1 mod)",
+                        "✓ Safe: upgrades Normal to Magic (+1 mod)",
                     ) {
                         moves.push(rec);
                     }
@@ -1329,8 +1329,8 @@ pub fn assess_build_craft_worth(
         };
         return BuildCraftAssessment {
             worth: BuildCraftWorth::CautionLowBase,
-            headline: format!("Low-iLv base (iLv {ilvl}){delta_note} — skip or spare orbs only"),
-            detail: "Low-level bases cannot roll endgame tiers and get replaced quickly. The moves below only show the least wasteful option if you still want to slam spare leveling orbs — buying a cheap Rare or waiting for a higher-iLv base is usually much better."
+            headline: format!("Low-iLv base (iLv {ilvl}){delta_note}: skip or spare orbs only"),
+            detail: "Low-level bases cannot roll endgame tiers and get replaced quickly. Buying a cheap Rare or waiting for a higher-iLv base almost always beats spending orbs here."
                 .to_string(),
         };
     }
@@ -1338,8 +1338,8 @@ pub fn assess_build_craft_worth(
     if is_downgrade && big_loss && !has_high_tier_keeper && !base_hint.worth_crafting {
         return BuildCraftAssessment {
             worth: BuildCraftWorth::CautionLowBase,
-            headline: format!("Large downgrade (iLv {ilvl}) — check before spending orbs"),
-            detail: "This item starts far behind your equipped piece with no standout T1–T2 keepers. Only invest orbs if the base itself is valuable; otherwise save currency for a stronger starting piece."
+            headline: format!("Large downgrade (iLv {ilvl}): check before spending orbs"),
+            detail: "Starts far behind your equipped piece with no standout T1–T2 keepers. Only invest orbs if the base itself is valuable; otherwise save currency for a stronger starter."
                 .to_string(),
         };
     }
@@ -1349,11 +1349,11 @@ pub fn assess_build_craft_worth(
         let headline = if base_hint.worth_crafting {
             format!("Good craft base (iLv {ilvl}) for your build")
         } else if is_upgrade_or_side {
-            format!("Already close to equipped — iLv {ilvl} craft candidate")
+            format!("Close to equipped · iLv {ilvl} craft candidate")
         } else {
-            format!("iLv {ilvl} candidate — ranked by build gain per Exalt")
+            format!("iLv {ilvl} candidate · ranked by build gain per Exalt")
         };
-        let detail = "Ranked by expected PoB 2 DPS/EHP/Max-Hit gain per Exalt spent on this item. Switch to For Profit to check resale EV instead.".to_string();
+        let detail = "Ranked by expected PoB 2 DPS, EHP, and Max-Hit gain per Exalt spent. Switch to For Profit to check resale value instead.".to_string();
         return BuildCraftAssessment {
             worth: BuildCraftWorth::WorthCrafting,
             headline,
@@ -1363,8 +1363,8 @@ pub fn assess_build_craft_worth(
 
     BuildCraftAssessment {
         worth: BuildCraftWorth::WorthCrafting,
-        headline: format!("iLv {ilvl} — best build gain per Exalt"),
-        detail: "Ranked by expected PoB 2 stat value per Exalt spent. Switch to For Profit if you want to check market resale value minus orb cost."
+        headline: format!("iLv {ilvl} · best build gain per Exalt"),
+        detail: "Ranked by expected PoB 2 stat gain per Exalt spent. Switch to For Profit to check resale value minus orb cost."
             .to_string(),
     }
 }
@@ -1709,10 +1709,10 @@ fn evaluate_stratified_single_roll(
 
     let upside_hint = roll
         .top_sample
-        .map(|s| format!("; top roll e.g. {s} → ~{}", format_ex_compact(upside, live_div)))
+        .map(|s| format!(" · top hit {s} (~{})", format_ex_compact(upside, live_div)))
         .unwrap_or_default();
     let summary = format!(
-        "Est. {} → {} ({} val, -{} cost = {} net, {}% to profit{})",
+        "Now {} · After {} ({} val, -{} cost, {} net, {}% win{})",
         format_ex_compact(current_price_ex, live_div),
         format_ex_compact(exp_post, live_div),
         format_signed_ex(gain, live_div),
@@ -1909,10 +1909,10 @@ fn evaluate_stratified_double_roll(
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
 
     let upside_hint = top_sample
-        .map(|s| format!("; strong hit e.g. {s} → ~{}", format_ex_compact(upside, live_div)))
+        .map(|s| format!(" · strong hit {s} (~{})", format_ex_compact(upside, live_div)))
         .unwrap_or_default();
     let summary = format!(
-        "Est. {} → {} ({} val, -{} cost = {} net, {}% to profit{})",
+        "Now {} · After {} ({} val, -{} cost, {} net, {}% win{})",
         format_ex_compact(current_price_ex, live_div),
         format_ex_compact(exp_post, live_div),
         format_signed_ex(gain, live_div),
@@ -1935,7 +1935,7 @@ fn evaluate_stratified_double_roll(
         owned_all,
         missing_mats,
         summary,
-        risk_note: "Safe — adds 2 mods (fills 2 open slots)".to_string(),
+        risk_note: "✓ Safe: adds 2 mods (fills 2 open slots)".to_string(),
         provenance: prov,
         verification: ProfitVerificationState::MlEstimate,
         ood_reason: None,
@@ -2111,10 +2111,10 @@ fn evaluate_alchemy_profit(
     let total_mods = 4u8.min(rare_p.saturating_add(rare_s));
 
     let upside_hint = top_sample
-        .map(|s| format!("; strong hit e.g. {s} → ~{}", format_ex_compact(upside, live_div)))
+        .map(|s| format!(" · strong hit {s} (~{})", format_ex_compact(upside, live_div)))
         .unwrap_or_default();
     let summary = format!(
-        "Est. {} → {} ({} val, -{} cost = {} net, {}% to profit{})",
+        "Now {} · After {} ({} val, -{} cost, {} net, {}% win{})",
         format_ex_compact(current_price_ex, live_div),
         format_ex_compact(exp_post, live_div),
         format_signed_ex(gain, live_div),
@@ -2137,7 +2137,7 @@ fn evaluate_alchemy_profit(
         owned_all,
         missing_mats,
         summary,
-        risk_note: format!("Upgrades Normal base to {total_mods}-mod Rare"),
+        risk_note: format!("✓ Safe: upgrades Normal base to {total_mods}-mod Rare"),
         provenance: prov,
         verification: ProfitVerificationState::MlEstimate,
         ood_reason: None,
@@ -2292,10 +2292,10 @@ fn evaluate_unveil_bone_profit(
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
 
     let upside_hint = top_sample
-        .map(|s| format!("; pick best of {choices} (e.g. {s} → ~{})", format_ex_compact(upside, live_div)))
+        .map(|s| format!(" · best of {choices} (e.g. {s} ~{})", format_ex_compact(upside, live_div)))
         .unwrap_or_default();
     let summary = format!(
-        "Est. {} → {} ({} val, -{} cost = {} net, {}% to profit{})",
+        "Now {} · After {} ({} val, -{} cost, {} net, {}% win{})",
         format_ex_compact(current_price_ex, live_div),
         format_ex_compact(exp_post, live_div),
         format_signed_ex(gain, live_div),
@@ -2397,7 +2397,7 @@ fn evaluate_unveil_echoes_profit(
         pr.probe_stratum_prob = (1.0 - (1.0 - p_top).powi(2)).clamp(0.02, 1.0);
     }
     let summary = format!(
-        "Reroll below ~{}: est. {} → {} ({} val, -{} cost = {} net, {}% to profit)",
+        "Reroll below ~{} · Now {} · After {} ({} val, -{} cost, {} net, {}% win)",
         format_ex_compact(stop.keep_threshold, live_div),
         format_ex_compact(current_price_ex, live_div),
         format_ex_compact(exp_post, live_div),
@@ -2419,7 +2419,7 @@ fn evaluate_unveil_echoes_profit(
         owned_all,
         missing_mats,
         summary,
-        risk_note: "Safe — 1-time Well of Souls reroll if first 3 options miss".to_string(),
+        risk_note: "✓ Safe: 1-time Well of Souls reroll if first 3 choices miss".to_string(),
         provenance: roll.prov,
         verification: ProfitVerificationState::MlEstimate,
         ood_reason: None,
@@ -2702,17 +2702,17 @@ fn evaluate_whittling_and_erasure_profit(
 
         let risk = if use_whittle && rem_dist.len() == 1 {
             format!(
-                "Removes lowest-iLv mod ({})",
+                "⚒ Removes lowest-iLv mod ({})",
                 short_mod_snippet(&rem_mod.line)
             )
         } else if use_whittle {
             format!(
-                "Removes 1 of {} tied lowest-iLv mods",
+                "⚠ Removes 1 of {} tied lowest-iLv mods",
                 rem_dist.len()
             )
         } else {
             format!(
-                "Removes 1 random {} (1-in-{})",
+                "⚠ Removes 1 random {} (1-in-{})",
                 erasure.map_or("mod", |s| s.target_slot().short_label()),
                 rem_dist.len()
             )
@@ -2860,12 +2860,12 @@ fn evaluate_fracturing_orb_profit(
     let net_profit = gain - cost_ex;
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
     let odds_s = if frac.uses_unrevealed_desecrated_trick {
-        "1/3 trick w/ unrevealed Desecrated"
+        "1-in-3 unrevealed Desecrated trick"
     } else {
-        "1-in-N uniform lock"
+        "uniform lock"
     };
     let summary = format!(
-        "Fractures 1 of {n} mods ({odds_s}; top hit {best_line} → ~{}): est. {} → {} ({} net)",
+        "Fractures 1 of {n} mods ({odds_s}; top hit {best_line} ~{}) · Now {} · After {} ({} net)",
         format_ex_compact(upside, live_div),
         format_ex_compact(current_price_ex, live_div),
         format_ex_compact(exp_post, live_div),
@@ -2884,7 +2884,7 @@ fn evaluate_fracturing_orb_profit(
         owned_all,
         missing_mats,
         summary,
-        risk_note: format!("Permanent — {:.0}% per mod ({odds_s})", p_each * 100.0),
+        risk_note: format!("⚠ Permanent: {:.0}% per mod ({odds_s})", p_each * 100.0),
         provenance: WeightProvenance::Deterministic,
         verification: ProfitVerificationState::MlEstimate,
         ood_reason: None,
@@ -2919,25 +2919,25 @@ fn evaluate_annul_profit(
             Some(AnnulOmen::Light),
             "Orb of Annulment + Omen of Light",
             &[("Orb of Annulment", 1), ("Omen of Light", 1)],
-            "Safe — removes ONLY the Desecrated mod",
+            "✓ Safe: removes ONLY the Desecrated mod",
         ),
         (
             Some(AnnulOmen::SinistralAnnulment),
             "Orb of Annulment + Sinistral Annulment",
             &[("Orb of Annulment", 1), ("Omen of Sinistral Annulment", 1)],
-            "Removes 1 random non-fractured Prefix",
+            "⚠ Removes 1 random non-fractured Prefix",
         ),
         (
             Some(AnnulOmen::DextralAnnulment),
             "Orb of Annulment + Dextral Annulment",
             &[("Orb of Annulment", 1), ("Omen of Dextral Annulment", 1)],
-            "Removes 1 random non-fractured Suffix",
+            "⚠ Removes 1 random non-fractured Suffix",
         ),
         (
             None,
             "Orb of Annulment",
             &[("Orb of Annulment", 1)],
-            "Removes 1 random non-fractured mod",
+            "⚠ Removes 1 random non-fractured mod",
         ),
     ];
     for (omen, label, mats, risk) in omens_to_try {
@@ -3000,7 +3000,7 @@ fn evaluate_annul_profit(
             .fold(exp_post, f64::max);
         let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
         let summary = format!(
-            "Est. {} → {} ({} val, -{} cost = {} net, {}% to profit)",
+            "Now {} · After {} ({} val, -{} cost, {} net, {}% win)",
             format_ex_compact(current_price_ex, live_div),
             format_ex_compact(exp_post, live_div),
             format_signed_ex(gain, live_div),
@@ -3111,7 +3111,7 @@ fn evaluate_quality_and_socket_value_add_profit(
                         owned_all,
                         missing_mats,
                         summary: format!(
-                            "Deterministic +{}% Quality: est. {} → {} ({} val, -{} cost = {} net)",
+                            "Guaranteed +{}% Quality · Now {} · After {} ({} val, -{} cost, {} net)",
                             missing_q,
                             format_ex_compact(current_price_ex, live_div),
                             format_ex_compact(fair, live_div),
@@ -3119,7 +3119,7 @@ fn evaluate_quality_and_socket_value_add_profit(
                             format_ex_compact(cost_ex, live_div),
                             format_signed_ex(net_profit, live_div),
                         ),
-                        risk_note: "Safe — multiplicative local defence / physical DPS boost".to_string(),
+                        risk_note: "✓ Safe: multiplicative local defence or physical DPS boost".to_string(),
                         provenance: WeightProvenance::Deterministic,
                         verification: ProfitVerificationState::MlEstimate,
                         ood_reason: None,
@@ -3170,7 +3170,7 @@ fn evaluate_quality_and_socket_value_add_profit(
                         owned_all,
                         missing_mats,
                         summary: format!(
-                            "Deterministic +{} Socket(s): est. {} → {} ({} val, -{} cost = {} net)",
+                            "Guaranteed +{} Socket(s) · Now {} · After {} ({} val, -{} cost, {} net)",
                             missing_s,
                             format_ex_compact(current_price_ex, live_div),
                             format_ex_compact(fair, live_div),
@@ -3178,7 +3178,7 @@ fn evaluate_quality_and_socket_value_add_profit(
                             format_ex_compact(cost_ex, live_div),
                             format_signed_ex(net_profit, live_div),
                         ),
-                        risk_note: "Safe — unlocks Rune / Soul Core socket(s) before listing".to_string(),
+                        risk_note: "✓ Safe: unlocks Rune or Soul Core socket(s) before listing".to_string(),
                         provenance: WeightProvenance::Deterministic,
                         verification: ProfitVerificationState::MlEstimate,
                         ood_reason: None,
@@ -3412,7 +3412,7 @@ fn evaluate_magic_essences_profit(
             )
         };
         let summary = format!(
-            "Guarantees {stat_line}: est. {} → {} ({} val, -{} cost = {} net)",
+            "Guarantees {stat_line} · Now {} · After {} ({} val, -{} cost, {} net)",
             format_ex_compact(current_price_ex, live_div),
             format_ex_compact(post_ex, live_div),
             format_signed_ex(gain, live_div),
@@ -3433,7 +3433,7 @@ fn evaluate_magic_essences_profit(
             owned_all,
             missing_mats,
             summary,
-            risk_note: "Safe — upgrades Magic to Rare (+1 guaranteed mod)".to_string(),
+            risk_note: "✓ Safe: upgrades Magic to Rare (+1 guaranteed mod)".to_string(),
             provenance: WeightProvenance::Deterministic,
             verification: ProfitVerificationState::MlEstimate,
             ood_reason: None,
@@ -3703,7 +3703,7 @@ fn evaluate_perfect_essences_profit(
                 "removes 1 random mod".to_string()
             };
             let summary = format!(
-                "Guarantees {stat_line} ({rem_desc}): est. {} → {} ({} val, -{} cost = {} net)",
+                "Guarantees {stat_line} ({rem_desc}) · Now {} · After {} ({} val, -{} cost, {} net)",
                 format_ex_compact(current_price_ex, live_div),
                 format_ex_compact(exp_post, live_div),
                 format_signed_ex(gain, live_div),
@@ -3712,13 +3712,13 @@ fn evaluate_perfect_essences_profit(
             );
             let risk_note = if let Some(req) = forced_rem_slot {
                 format!(
-                    "Removes 1 random non-fractured {} (1-in-{})",
+                    "⚠ Removes 1 random non-fractured {} (1-in-{})",
                     req.short_label(),
                     applicable_exts.len()
                 )
             } else {
                 format!(
-                    "Risky — removes 1 random non-fractured mod (1-in-{})",
+                    "⚠ Removes 1 random non-fractured mod (1-in-{})",
                     applicable_exts.len()
                 )
             };
@@ -4037,7 +4037,7 @@ fn apply_ood_and_no_arbitrage_gate(
     let mut reason: Option<String> = None;
     if mv.expected_value_gain_ex > arb_limit_ex {
         reason = Some(format!(
-            "Unusually large value jump (+{:.1} Ex from a {:.2} Ex craft on a ~{:.1} Ex item) — needs a live Trade check before spending currency.",
+            "Unusually large jump (+{:.1} Ex from a {:.2} Ex craft on a ~{:.1} Ex item). Run a live Trade2 check before spending currency.",
             mv.expected_value_gain_ex, mv.cost_ex, current_price_ex,
         ));
     } else if item_ilvl > 0
@@ -4047,11 +4047,11 @@ fn apply_ood_and_no_arbitrage_gate(
             || mv.expected_post_price_ex > current_price_ex * 3.0 + 2.5)
     {
         reason = Some(format!(
-            "Leveling gear (iLv {item_ilvl}) rarely sells above crafting cost — check live Trade before crafting to sell, or switch to My Build.",
+            "Leveling gear (iLv {item_ilvl}) rarely sells above orb cost. Check live Trade2 first, or switch to My Build.",
         ));
     } else if mv.post_family_sigma >= 1.05 || mv.post_iqr_ln >= 2.85 {
         reason = Some(
-            "Wide market price uncertainty for this mod combo — check live Trade to confirm before spending currency."
+            "Wide market price spread for this mod combo. Run a live Trade2 check before spending currency."
                 .to_string(),
         );
     }
@@ -4104,12 +4104,12 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                 let tag = if best.verification == ProfitVerificationState::TradeVerified {
                     "✓ Trade2 +EV"
                 } else {
-                    "+EV (est.)"
+                    "◈ +EV (est.)"
                 };
                 (
                     ProfitCraftVerdict::Profitable,
                     format!(
-                        "{tag} · {now_prefix}{now_str} → {} ({} avg, {}%)",
+                        "{tag} · {} ({} avg, {}%) · {now_prefix}{now_str}",
                         best.action_label,
                         format_signed_ex(best.net_profit_ex, live_div),
                         (best.profit_prob * 100.0).round() as u32
@@ -4122,7 +4122,7 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                 {
                     "Checking live Trade…"
                 } else if best.verification == ProfitVerificationState::RateLimited {
-                    "Trade rate-limited"
+                    "Trade cooling down"
                 } else if best.verification == ProfitVerificationState::TradeInconclusive {
                     "Few live Trade matches"
                 } else {
@@ -4131,7 +4131,7 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                 (
                     ProfitCraftVerdict::NeedsVerify,
                     format!(
-                        "{status} · {now_prefix}{now_str} → {} ({} est.)",
+                        "{status} · {} ({} est.) · {now_prefix}{now_str}",
                         best.action_label,
                         format_signed_ex(best.net_profit_ex, live_div),
                     ),
@@ -4146,7 +4146,7 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                 (
                     ProfitCraftVerdict::Marginal,
                     format!(
-                        "{tag} · {now_prefix}{now_str} → {} ({} — in price noise)",
+                        "{tag} · {} ({} est., within price noise) · {now_prefix}{now_str}",
                         best.action_label,
                         format_signed_ex(best.net_profit_ex, live_div)
                     ),
@@ -4162,7 +4162,7 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                     (
                         ProfitCraftVerdict::NegativeEv,
                         format!(
-                            "Leveling base (iLv {}){suffix} · don't craft to sell (best {}) — use My Build",
+                            "Leveling base (iLv {}){suffix} · Don't craft to sell (best {}) · Use My Build",
                             report.item_ilvl,
                             format_signed_ex(best.net_profit_ex, live_div)
                         ),
@@ -4171,7 +4171,7 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                     (
                         ProfitCraftVerdict::NegativeEv,
                         format!(
-                            "Don't craft to sell{suffix} · {now_prefix}{now_str} — all lose Ex (best {})",
+                            "Don't craft to sell{suffix} · All moves lose Ex (best {}) · {now_prefix}{now_str}",
                             format_signed_ex(best.net_profit_ex, live_div)
                         ),
                     )
@@ -4267,8 +4267,7 @@ pub(crate) fn reanchor_profit_report_to_live_price(
             mv.cost_ex,
         );
         mv.summary = format!(
-            "Anchored to live {}: est. {} → {} ({} val, -{} cost = {} net)",
-            format_ex_compact(live_fair_ex, eff_div),
+            "Live baseline {} · After {} ({} val, -{} cost, {} net)",
             format_ex_compact(live_fair_ex, eff_div),
             format_ex_compact(mv.expected_post_price_ex, eff_div),
             format_signed_ex(mv.expected_value_gain_ex, eff_div),
@@ -4463,7 +4462,7 @@ pub(crate) fn apply_trade_probe_result(
                 mv.verification = ProfitVerificationState::TradeInconclusive;
                 mv.verdict = ProfitCraftVerdict::NeedsVerify;
                 mv.ood_reason = Some(format!(
-                    "Selection-bias guard: Trade2 listings with this Essence mod are stronger crafts — an iLv {} leveling base will not reliably sell for ~{}.",
+                    "Low-iLv filter: Trade2 listings with this Essence are stronger endgame crafts, so an iLv {} leveling base will not reliably sell for ~{}.",
                     report.item_ilvl,
                     format_ex_compact(new_post, live_div),
                 ));
@@ -4479,14 +4478,14 @@ pub(crate) fn apply_trade_probe_result(
                 .map(|p| p.probe_label.as_str())
                 .unwrap_or("post-craft");
             let tag = if leveling_arb_bias {
-                "Unverified (selection bias)"
+                "Unverified (low-iLv filter)"
             } else if was_disproved {
                 "Trade2 disproved"
             } else {
                 "Trade2 verified"
             };
             mv.summary = format!(
-                "{tag} ({comp_count} comps, {total_matches} listings for {probe_lbl}): ML ~{} → Trade2 ~{} ({} val, -{} cost = {} net)",
+                "{tag} ({comp_count} comps, {total_matches} listings for {probe_lbl}) · Est. ~{}, Trade2 ~{} ({} val, -{} cost, {} net)",
                 format_ex_compact(old_ml_post, live_div),
                 format_ex_compact(new_post, live_div),
                 format_signed_ex(new_gain, live_div),
@@ -4498,7 +4497,7 @@ pub(crate) fn apply_trade_probe_result(
                 && was_disproved
             {
                 mv.ood_reason = Some(format!(
-                    "Offline ML predicted ~{} (anchor ~{}), but live Trade2 shows ~{} (band {}–{}, {} comps).",
+                    "Offline estimate was ~{} (checked outcome ~{}), while live Trade2 shows ~{} (range {}–{}, {} comps).",
                     format_ex_compact(old_ml_post, live_div),
                     format_ex_compact(ml_probe_ex, live_div),
                     format_ex_compact(fair_ex, live_div),
@@ -4536,7 +4535,7 @@ pub(crate) fn apply_trade_probe_result(
             }
             let banner_note = if let Some(s) = wait_secs {
                 format!(
-                    "GGG Trade API rate-limited — retry in {} (or use Open on Trade).",
+                    "GGG Trade cooling down: retry in {} (or check live listings on the Price tab).",
                     format_wait_short(s)
                 )
             } else {
@@ -4574,7 +4573,7 @@ pub(crate) fn apply_trade_probe_result(
                     mv.cost_ex,
                 );
                 mv.summary = format!(
-                    "Dampened by ~{} Trade2 base floor: est. {} → {} ({} val, -{} cost = {} net)",
+                    "Dampened by ~{} Trade2 base floor · Now {} · After {} ({} val, -{} cost, {} net)",
                     format_ex_compact(floor_ex, live_div),
                     format_ex_compact(current_ex, live_div),
                     format_ex_compact(damped_post, live_div),
@@ -4586,7 +4585,7 @@ pub(crate) fn apply_trade_probe_result(
                     mv.verdict = ProfitCraftVerdict::NeedsVerify;
                     mv.verification = ProfitVerificationState::SuspiciousOod;
                     mv.ood_reason = Some(format!(
-                        "Dampened after Trade2 confirmed this base sits in a ~{} commodity floor.",
+                        "Dampened after Trade2 confirmed this base sits near a ~{} commodity floor.",
                         format_ex_compact(floor_ex, live_div),
                     ));
                 }
@@ -4597,11 +4596,11 @@ pub(crate) fn apply_trade_probe_result(
     if report.probes_completed > 0 && report.verification_note.is_none() {
         report.verification_note = Some(if report.probes_disproved > 0 {
             format!(
-                "Trade2 checked {} move(s), disproved {} inflated offline estimate(s).",
+                "Trade2 checked {} move(s) and disproved {} inflated offline estimate(s).",
                 report.probes_completed, report.probes_disproved
             )
         } else {
-            format!("Trade2 verified ({} probe(s)).", report.probes_completed)
+            format!("Trade2 verified ({} check(s)).", report.probes_completed)
         });
     }
 
@@ -5353,14 +5352,14 @@ pub(crate) fn summary_profit_signal_from_report(
     let win_pct = (mv.profit_prob * 100.0).round() as i64;
     let summary_line = if verified {
         format!(
-            "{net_s} avg ({win_pct}% win) via {} · Trade2 ✓",
+            "{net_s} avg ({win_pct}% win) via {} · ✓ Trade2",
             mv.action_label
         )
     } else {
         format!("{net_s} est. ({win_pct}% win) via {}", mv.action_label)
     };
     let detail = format!(
-        "Cost {} · Value {} → {}",
+        "Cost {} · Now {} · After {}",
         format_ex_compact(mv.cost_ex, div),
         format_ex_compact(report.current_price_ex, div),
         format_ex_compact(mv.expected_post_price_ex, div),

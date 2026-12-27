@@ -1112,7 +1112,7 @@ pub(crate) fn validate_live_trade_target(
     if is_unique_rarity(&hdr.rarity) {
         if hdr.name.trim().is_empty() && features.base_type.trim().is_empty() {
             return Err(
-                "Cannot run live Trade search without an item name or base type — use Open on Trade"
+                "Cannot run live Trade search without an item name or base type. Use Open on Trade."
                     .to_string(),
             );
         }
@@ -1131,7 +1131,7 @@ pub(crate) fn validate_live_trade_target(
         "this item"
     };
     Err(format!(
-        "Live Trade comp search is not supported for \"{label}\" (non-equipment item missing from poe.ninja) — use Open on Trade"
+        "Live Trade comp search is not supported for \"{label}\" (not listed on poe.ninja). Use Open on Trade."
     ))
 }
 
@@ -3157,10 +3157,10 @@ fn build_step2_filters(
             // Never narrow a Step-1 COUNT(min: 1) OR-group down to a single mandatory flex mod:
             // drop flex mods down to core anchor(s) only!
             let keep: HashSet<usize> = enabled_anchors.into_iter().collect();
-            (keep, "Auto-relaxed to core anchor(s)".to_string())
+            (keep, "Auto-relaxed to core item stats".to_string())
         } else if enabled_anchors.len() >= 2 && enabled_flex.is_empty() {
             let keep = HashSet::from([enabled_anchors[0]]);
-            (keep, "Auto-relaxed to primary anchor".to_string())
+            (keep, "Auto-relaxed to top item stat".to_string())
         } else if enabled_anchors.is_empty()
             && enabled_stat_flex_count == 0
             && enabled_flex.len() >= 2
@@ -3334,7 +3334,7 @@ impl TradeRateLimiter {
             if until > now {
                 let wait = until.saturating_duration_since(now).as_secs().max(1);
                 return Err(format!(
-                    "GGG Trade rate-limited — retry in {wait}s (use Open on Trade)"
+                    "GGG Trade rate-limited (retry in {wait}s, or use Open on Trade)"
                 ));
             }
             st.cooldown_until = None;
@@ -3365,7 +3365,7 @@ impl TradeRateLimiter {
             }
             let wait = wait_dur.as_secs().max(1);
             return Err(format!(
-                "GGG Trade rate-limited — retry in {wait}s (use Open on Trade)"
+                "GGG Trade rate-limited (retry in {wait}s, or use Open on Trade)"
             ));
         }
 
@@ -3765,7 +3765,7 @@ fn trade_http_request(
 
     if let Some(retry) = cooldown_429_secs {
         return Err(format!(
-            "GGG Trade rate-limited — retry in {retry}s (use Open on Trade)"
+            "GGG Trade rate-limited (retry in {retry}s, or use Open on Trade)"
         ));
     }
 
@@ -3932,7 +3932,7 @@ fn parse_trade_search_response(val: &Value) -> (String, Vec<String>, u64) {
 fn validate_trade_search_query_id(total_matches: u64, query_id: &str) -> Result<(), String> {
     if total_matches > 0 && query_id.is_empty() {
         return Err(
-            "GGG Trade returned an unrecognized search query ID — try Open on Trade".to_string(),
+            "GGG Trade returned an unrecognized search query ID. Try Open on Trade.".to_string(),
         );
     }
     Ok(())
@@ -3975,7 +3975,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
 
     let payload_0 = build_trade_query(hdr, target_features, &active_filters, opts, 0);
     let payload_0_str = serde_json::to_string(&payload_0)
-        .map_err(|e| format!("Failed to serialize Trade2 query: {e}"))?;
+        .map_err(|e| format!("Failed to build GGG Trade query: {e}"))?;
 
     let resp_0 = trade_http_request(
         ctx.limiter,
@@ -3986,13 +3986,13 @@ pub(crate) fn fetch_live_comps_with_prefilters(
     )?;
     if resp_0.status != 200 {
         return Err(format!(
-            "GGG Trade search failed (HTTP {}) — try Open on Trade",
+            "GGG Trade search failed (HTTP {}). Try Open on Trade.",
             resp_0.status
         ));
     }
 
     let (mut query_id, mut ids, mut total_matches) = parse_trade_search_body(&resp_0.body)
-        .map_err(|e| format!("Invalid JSON from GGG Trade search: {e}"))?;
+        .map_err(|e| format!("Unexpected response from GGG Trade search: {e}"))?;
     let mut relaxation_note: Option<String> = None;
 
     // Step 1 Automatic Relaxation when < 5 matches and user didn't lock custom filters:
@@ -4021,7 +4021,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
             query_id = qid_1;
             total_matches = total_1;
             relaxation_note = Some(format!(
-                "Auto-relaxed filters ({initial_count} -> {} matches)",
+                "Auto-relaxed filters ({initial_count} to {} matches)",
                 ids_1.len()
             ));
             active_filters = relaxed_filter_specs(&base_filters);
@@ -4056,7 +4056,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
             query_id = qid_2;
             total_matches = total_2;
             relaxation_note = Some(format!(
-                "{step2_label} ({prev_count} -> {} matches)",
+                "{step2_label} ({prev_count} to {} matches)",
                 ids_2.len()
             ));
             active_filters = step2_filters;
@@ -4105,7 +4105,7 @@ pub(crate) fn fetch_live_comps_with_prefilters(
             let r0 = trade_http_request(lim, "fetch", "GET", url0, None);
             let r1 = h1
                 .join()
-                .unwrap_or_else(|_| Err("GGG Trade fetch worker panicked".to_string()));
+                .unwrap_or_else(|_| Err("GGG Trade fetch interrupted unexpectedly".to_string()));
             vec![r0, r1]
         })
     } else {
@@ -5441,7 +5441,7 @@ Item Level: 82
             "endgame boots must auto-enable concise top 3 filters"
         );
         let (eb_step2, eb_note) = build_step2_filters(&eb_filters, &eb_feat);
-        assert!(eb_note.contains("core anchor"), "eb_note={eb_note}");
+        assert!(eb_note.contains("core item stats"), "eb_note={eb_note}");
         let eb_s2_enabled: Vec<&PriceFilterSpec> =
             eb_step2.iter().filter(|f| f.enabled).collect();
         assert_eq!(

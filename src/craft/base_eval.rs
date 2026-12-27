@@ -39,12 +39,12 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         state.drop_tier.map(|tier| {
             if state.ilvl > 0 {
                 format!(
-                    "Drop Tier (Tier {tier}) only improves the starting mods on ID — future crafting always uses Item Level (iLv {}).",
+                    "Drop Tier (Tier {tier}) only boosts starting mods on ID. Future crafting always uses Item Level (iLv {}).",
                     state.ilvl
                 )
             } else {
                 format!(
-                    "Drop Tier (Tier {tier}) only improves the starting mods on ID — future crafting always uses Item Level."
+                    "Drop Tier (Tier {tier}) only boosts starting mods on ID. Future crafting always uses Item Level."
                 )
             }
         })
@@ -215,7 +215,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         (
             "FRACTURED BASE".to_string(),
             format!(
-                "iLv {} {} — Fractured {frac_mod} (ready to Chaos / Essence craft)",
+                "iLv {} {} · Fractured {frac_mod} (ready for Chaos or Essence craft)",
                 state.ilvl, state.base_name
             ),
             true,
@@ -236,7 +236,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         (
             "EXCEPTIONAL BASE".to_string(),
             format!(
-                "iLv {} {} — {perk_str} (over-cap crafting base)",
+                "iLv {} {} · {perk_str} (over-cap crafting base)",
                 state.ilvl, state.base_name
             ),
             true,
@@ -245,21 +245,21 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         (
             "MAGIC CANVAS".to_string(),
             format!(
-                "iLv {} {} — strong Magic starter (ready for Greater Essence / Regal)",
+                "iLv {} {} · Strong Magic starter (ready for Greater Essence or Regal)",
                 state.ilvl, state.base_name
             ),
             true,
         )
     } else if is_fracture_bait {
         let odds = if frac.uses_unrevealed_desecrated_trick {
-            "1/3 odds w/ unrevealed Desecrated"
+            "1-in-3 odds with unrevealed Desecrated"
         } else {
             "Fracturing Orb candidate"
         };
         (
             "FRACTURE BAIT".to_string(),
             format!(
-                "iLv {} {} — top-tier roll ({odds})",
+                "iLv {} {} · Top-tier roll ({odds})",
                 state.ilvl, state.base_name
             ),
             true,
@@ -268,7 +268,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         (
             "FRACTURE BAIT".to_string(),
             format!(
-                "iLv {} {} — top-tier roll (press Alt+Ctrl+C to confirm Fracture odds)",
+                "iLv {} {} · Top-tier roll (press Alt+Ctrl+C to confirm Fracture odds)",
                 state.ilvl, state.base_name
             ),
             true,
@@ -277,7 +277,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         (
             "FRACTURE BAIT".to_string(),
             format!(
-                "iLv {} {} — 3-mod T1 keeper (add unrevealed Bone → 1/3 Fracture)",
+                "iLv {} {} · 3-mod T1 keeper (stage unrevealed Bone for 1-in-3 Fracture)",
                 state.ilvl, state.base_name
             ),
             true,
@@ -286,7 +286,7 @@ pub(crate) fn evaluate_base_craft_hint_with_eligible(
         let top = unlocked.first().cloned().unwrap_or_default();
         (
             "CRAFT BASE!".to_string(),
-            format!("iLv {} {} — unlocks {top}", state.ilvl, state.base_name),
+            format!("iLv {} {} · Unlocks {top}", state.ilvl, state.base_name),
             true,
         )
     } else if !missed.is_empty() {
@@ -377,7 +377,7 @@ fn evaluate_ilvl_breakpoints(
         } else if state.ilvl + 2 >= bp.ilvl && state.ilvl >= min_miss_ilvl {
             let diff = bp.ilvl - state.ilvl;
             missed.push(format!(
-                "iLv {} — {diff} short of {} (iLv {})",
+                "iLv {}: {diff} short of {} (needs iLv {})",
                 state.ilvl, bp.label, bp.ilvl
             ));
         }
@@ -423,7 +423,7 @@ fn evaluate_ilvl_breakpoints(
             } else if state.ilvl + 2 >= req_lvl && state.ilvl >= min_miss_ilvl && missed.len() < 3 {
                 let diff = req_lvl - state.ilvl;
                 missed.push(format!(
-                    "iLv {} — {diff} short of {label} (iLv {req_lvl})",
+                    "iLv {}: {diff} short of {label} (needs iLv {req_lvl})",
                     state.ilvl
                 ));
             }

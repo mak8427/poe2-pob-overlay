@@ -2263,7 +2263,7 @@ pub(crate) fn spawn_ui_action_worker(
                         if CRAFT_REQ_GEN.load(Ordering::Acquire) == generation {
                             dispatch_ui(UiEvent::CraftReportError {
                                 generation,
-                                message: "Craft worker unavailable — please restart overlay"
+                                message: "Craft worker unavailable. Restart overlay."
                                     .to_string(),
                             });
                         }
@@ -2326,7 +2326,7 @@ pub(crate) fn spawn_ui_action_worker(
                         if CRAFT_PLAN_GEN.load(Ordering::Acquire) == generation {
                             dispatch_ui(UiEvent::CraftPlanError {
                                 generation,
-                                message: "Craft planner unavailable — please restart overlay"
+                                message: "Craft planner unavailable. Restart overlay."
                                     .to_string(),
                             });
                         }
@@ -2460,7 +2460,7 @@ pub(crate) fn spawn_ui_action_worker(
                         if DOCTOR_REQ_GEN.load(Ordering::Acquire) == generation {
                             dispatch_ui(UiEvent::BuildDoctorError {
                                 generation,
-                                message: "Build Doctor worker unavailable — please restart overlay"
+                                message: "Build Doctor worker unavailable. Restart overlay."
                                     .to_string(),
                             });
                         }

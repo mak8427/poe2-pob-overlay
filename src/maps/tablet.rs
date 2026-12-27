@@ -369,7 +369,7 @@ pub fn evaluate_tablet_or_relic(
             verdict: "SOLID".to_string(),
             juice_score: 50,
             synergies: Vec::new(),
-            plain_summary: "Unidentified — identify this before running or 3:1 reforging."
+            plain_summary: "Unidentified · Identify before running or 3:1 reforging."
                 .to_string(),
             mods: Vec::new(),
             economy_price_ex,
@@ -383,14 +383,14 @@ pub fn evaluate_tablet_or_relic(
                     .map(|n| format!(" ({n} maps)"))
                     .unwrap_or_default();
                 format!(
-                    "Uncrafted Normal {} Tablet{reach} — Orb of Transmutation + Augmentation before running or 3:1 reforging.",
+                    "Uncrafted Normal {} Tablet{reach}. Use Transmutation + Augmentation before running or 3:1 reforging.",
                     mechanic.label()
                 )
             }
             TabletRelicKind::SekhemaRelic => {
                 let fp = relic_shape.map(RelicShape::footprint).unwrap_or("?");
                 format!(
-                    "Uncrafted Normal {fp} Sekhema Relic — Orb of Transmutation + Augmentation to roll Honour Resistance or Merchant mods before 3:1 reforging."
+                    "Uncrafted Normal {fp} Sekhema Relic. Use Transmutation + Augmentation to roll Honour Resistance or Merchant mods first."
                 )
             }
         };
@@ -590,7 +590,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             tier: "S".to_string(),
             rolled_value: val,
             points: pts,
-            note: "Top Tower multiplier — directly scales raw currency and splinter drops."
+            note: "Top Tower multiplier that directly scales raw currency and splinter drops."
                 .to_string(),
         };
     }
@@ -619,7 +619,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
             tier: "A".to_string(),
             rolled_value: val,
             points: pts,
-            note: "More monsters per map — scales loot, XP, and Breach/Delirium density."
+            note: "Adds more monsters per map, scaling loot, XP, and Breach/Delirium density."
                 .to_string(),
         };
     }
@@ -692,7 +692,7 @@ fn score_tablet_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         tier: "C".to_string(),
         rolled_value: val,
         points: 8,
-        note: "Low-impact tablet modifier — consider 3:1 reforging.".to_string(),
+        note: "Low-impact Tower modifier with minimal loot or density scaling.".to_string(),
     }
 }
 
@@ -765,23 +765,23 @@ fn finalize_tablet_score(
 
     let plain_summary = if is_unique {
         format!(
-            "Unique {} Tablet ({tier}-tier · {final_score}/100) — never 3:1 reforge uniques.",
+            "Unique {} Tablet ({tier}-tier · {final_score}/100) · Never 3:1 reforge uniques.",
             mechanic.label()
         )
     } else if !synergies.is_empty() {
         format!(
-            "{} Tablet ({tier}-tier · {final_score}/100) — {}.",
+            "{} Tablet ({tier}-tier · {final_score}/100) · {}.",
             mechanic.label(),
             synergies[0]
         )
     } else if tier == "C" {
         format!(
-            "Low-value {} Tablet ({final_score}/100) — toss into the Reforging Bench 3:1 for fresh rolls.",
+            "Low-value {} Tablet ({final_score}/100) · {verdict}.",
             mechanic.label()
         )
     } else {
         format!(
-            "{} Tablet ({tier}-tier · {final_score}/100){map_suffix} — {}.",
+            "{} Tablet ({tier}-tier · {final_score}/100){map_suffix} · {}.",
             mechanic.label(),
             verdict
         )
@@ -1009,7 +1009,7 @@ fn score_relic_mod(line: &str, low_buf: &mut String) -> TabletRelicModScore {
         tier: "C".to_string(),
         rolled_value: val,
         points: 7,
-        note: "Low-demand Sekhema relic mod — good candidate for 3:1 reforging.".to_string(),
+        note: "Low-demand Trial modifier with minimal combat or Merchant value.".to_string(),
     }
 }
 
@@ -1062,23 +1062,23 @@ fn finalize_relic_score(
 
     let plain_summary = if is_unique {
         format!(
-            "Unique {} Sekhema Relic ({tier}-tier · {final_score}/100) — check trade price before running.",
+            "Unique {} Sekhema Relic ({tier}-tier · {final_score}/100) · Check Trade price before running.",
             shape.footprint()
         )
     } else if !synergies.is_empty() {
         format!(
-            "{} Sekhema Relic ({tier}-tier · {final_score}/100) — {}.",
+            "{} Sekhema Relic ({tier}-tier · {final_score}/100) · {}.",
             shape.footprint(),
             synergies[0]
         )
     } else if tier == "C" {
         format!(
-            "Low-value {} Sekhema Relic ({final_score}/100) — reforge 3:1 at the Bench.",
+            "Low-value {} Sekhema Relic ({final_score}/100) · {verdict}.",
             shape.footprint()
         )
     } else {
         format!(
-            "{} Sekhema Relic ({tier}-tier · {final_score}/100) — {}.",
+            "{} Sekhema Relic ({tier}-tier · {final_score}/100) · {}.",
             shape.footprint(),
             verdict
         )

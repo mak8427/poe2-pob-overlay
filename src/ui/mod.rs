@@ -1002,10 +1002,10 @@ impl OverlayUi {
                     let hint_txt = st.hint_lbl.text().to_string();
                     let diff_eval = diff_eval_vs_baseline(raw_eval, matched_a, &a_name);
                     let mut tip = RichTooltip::new(
-                        format!("Baseline Comparison: {badge_txt}"),
+                        format!("VS Compare: {badge_txt}"),
                         "build",
                         format!(
-                            "Direct side-by-side PoB 2 comparison of this item (B) against your pinned Baseline A ({a_name}) — showing how B changes DPS, EHP, and survival relative to A ([[baseline_vs]])."
+                            "Compares this item (B) directly against your pinned [[baseline_vs|Baseline A]] ({a_name})."
                         ),
                     )
                     .badge(if hint_txt.trim().is_empty() {
@@ -1014,8 +1014,8 @@ impl OverlayUi {
                         hint_txt
                     })
                     .section(
-                        "How To Read",
-                        "Green (+%) means this item (B) beats Baseline A; red (-%) means Baseline A is stronger. Click VS ★ in the top bar to exit comparison mode and return to equipped-gear verdicts.",
+                        "Reading The Diff",
+                        "✓ **Green (+%)**: this item (B) beats A on [[combo_dps|DPS]], [[ehp|EHP]], or [[max_hit|Max Hit]].\n✕ **Red (-%)**: Baseline A is stronger.\n• Click **VS ★** in the top bar to return to equipped-gear verdicts.",
                     )
                     .keywords(&["baseline_vs", "combo_dps", "ehp", "max_hit"]);
                     if let Some(first_adv) = diff_eval.advice.first().filter(|s| !s.trim().is_empty()) {
@@ -1049,7 +1049,7 @@ impl OverlayUi {
                     RichTooltip::new(
                         format!("Item History ({pos}/{total})"),
                         "control",
-                        "Click ‹ or › to jump back to earlier items you compared without re-copying them in PoE 2.",
+                        "Step back through your recent comparisons with ‹ and › without re-copying in-game.",
                     )
                     .badge(format!("Keeps last {HISTORY_CAP} items")),
                 )
@@ -1592,11 +1592,14 @@ impl OverlayUi {
                     !r.price_only && r.waystone.is_none() && (!r.ok || r.slots.is_empty())
                 });
                 if is_err {
-                    Some(RichTooltip::new(
-                        "Comparison Error Details",
-                        "control",
-                        "Shows why PoB 2 could not compare this item (for example an unsupported item type or temporary Lua error).",
-                    ))
+                    Some(
+                        RichTooltip::new(
+                            "Comparison Error",
+                            "control",
+                            "Explains why this item could not be equipped or simulated on your active build.",
+                        )
+                        .note("You can still check market value or crafting odds on the Price and Craft tabs when available."),
+                    )
                 } else {
                     Some(explain_control("tab_summary", None))
                 }
@@ -1614,11 +1617,16 @@ impl OverlayUi {
                 if sim_sock {
                     Some(
                         RichTooltip::new(
-                            "Simulated Jewel Socket Preview",
+                            "Simulated Jewel Socket",
                             "control",
-                            "Your character does not have an allocated Jewel Socket on the passive tree yet. The DPS and defense numbers above simulate socketing this jewel once you allocate one.",
+                            "Previews this jewel as if socketed, because your passive tree has no open Jewel Socket yet.",
                         )
-                        .badge("Allocate a Jewel Socket first"),
+                        .badge("No Socket Allocated")
+                        .section(
+                            "How To Equip",
+                            "• Allocate a Jewel Socket on your passive tree in PoE 2.\n• Click [[hud_sync|Sync]] so the overlay sees the new slot.",
+                        )
+                        .keywords(&["hud_sync", "combo_dps", "ehp"]),
                     )
                 } else {
                     Some(explain_control("equip", None))

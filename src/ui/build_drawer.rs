@@ -88,17 +88,21 @@ pub(crate) fn explain_build_doctor_toggle(expanded: bool) -> RichTooltip {
         RichTooltip::new(
             "Collapse Build Doctor",
             "control",
-            "Shrinks the HUD back to compact HUD width and frees expanded widgets.",
+            "Returns the overlay to the compact Guide view.",
         )
         .keywords(&["build_guide", "max_hit"])
     } else {
         RichTooltip::new(
-            "Expand In-HUD Build Doctor",
+            "Open Build Doctor",
             "control",
-            "Opens the 2-column T15 survivability audit, ranked Upgrade ROI per Divine, live Liquid Emotion Amulet Anoints, and 1-click PoB Weighted-Sum Trade2 slot searches right inside the HUD.",
+            "Audits T15 survival gaps, cheapest upgrade value per Divine, [[amulet_anoint|Anoints]], and [[weighted_sum_trade|Trade2 searches]] in-game.",
         )
         .badge("In-Game · Zero Alt-Tab")
-        .note("Auto-pins the overlay while expanded; click ⤡ Compact Guide or switch tabs to collapse back to compact HUD width.")
+        .section(
+            "Includes",
+            "🛡 T15 survivability, [[max_hit|Max Hit]], and [[ci_stun_freeze|CI Stun/Freeze]] checks.\n◈ Ranked upgrade ROI and live Liquid Emotion anoint costs.\n★ 1-click PoB-weighted Trade2 slot links.",
+        )
+        .note("Auto-pins while open. Click ⤡ Compact Guide, switch tabs, or press Esc to collapse.")
         .keywords(&[
             "ci_stun_freeze",
             "weighted_sum_trade",
@@ -407,9 +411,9 @@ pub(crate) fn build_doctor_drawer(
     tips.attach(
         &refresh_btn,
         RichTooltip::new(
-            "Refresh Build Doctor Audit",
+            "Refresh Build Doctor",
             "control",
-            "Re-runs the live PoB 2 T15 survivability audit, Upgrade ROI rankings, Liquid Emotion anoint prices, and weighted Trade2 slot links.",
+            "Re-runs T15 survival checks, upgrade ROI, live [[amulet_anoint|anoint]] prices, and [[weighted_sum_trade|Trade2 links]].",
         )
         .keywords(&["max_hit", "amulet_anoint", "weighted_sum_trade"]),
     );
@@ -436,9 +440,9 @@ pub(crate) fn build_doctor_drawer(
         strip.add_css_class("drawer-card");
         strip.add_css_class("gold");
         let msg = if loading {
-            "⏳ Auditing T15 survivability, Upgrade ROI, Liquid Emotion anoints & PoB Trade2 weights…"
+            "⏳ Auditing T15 survival, Upgrade ROI, anoint prices & Trade2 weights…"
         } else {
-            "Press Sync or compare an item to run the Build Doctor audit."
+            "Click Sync or compare an item to run Build Doctor."
         };
         let lbl = Label::new(Some(msg));
         lbl.set_xalign(0.0);
@@ -454,10 +458,11 @@ pub(crate) fn build_doctor_drawer(
             tips.attach(
                 &retry_btn,
                 RichTooltip::new(
-                    "Retry Build Doctor Audit",
+                    "Retry Build Doctor",
                     "control",
-                    "Runs the Build Doctor survivability and Upgrade ROI audit against your active Path of Building 2 character.",
-                ),
+                    "Re-runs the T15 survival and upgrade ROI audit on your active PoB 2 character.",
+                )
+                .keywords(&["max_hit", "weighted_sum_trade"]),
             );
             let ui_c = ui.clone();
             retry_btn.connect_clicked(move |_| ui_c.request_refresh_build_doctor());
@@ -467,12 +472,16 @@ pub(crate) fn build_doctor_drawer(
             &lbl,
             RichTooltip::new(
                 if loading {
-                    "Running Build Doctor Audit"
+                    "Running Build Doctor"
                 } else {
                     "Build Doctor Standby"
                 },
                 "build",
-                "Audits your active Path of Building 2 character for T15 survivability gaps, cheapest Upgrade ROI levers, Liquid Emotion Amulet Anoints, and weighted Trade2 slot links.",
+                "Audits your active character for T15 survival gaps, high-ROI upgrades, [[amulet_anoint|anoints]], and [[weighted_sum_trade|Trade2 searches]].",
+            )
+            .section(
+                "What It Checks",
+                "🛡 [[max_hit|Max Hits]], resists, [[ci_stun_freeze|CI Stun/Freeze]], and campaign bonuses.\n◈ Best DPS/EHP gain per Divine spent.",
             )
             .keywords(&[
                 "max_hit",
@@ -526,31 +535,41 @@ pub(crate) fn build_doctor_drawer(
     tips.attach(
         &char_strip,
         RichTooltip::new(
-            "Active Character Audit Snapshot",
+            "Character Audit Snapshot",
             "build",
             format!(
-                "Snapshot for **{}** priced at live **{}** Alva exchange rates (1 Div ≈ {:.0} Ex) across {} T15 survivability checks.",
+                "Live audit for **{}** using **{}** market rates.",
                 rep.character_summary,
                 if rep.league.is_empty() {
                     "Standard"
                 } else {
                     rep.league.as_str()
                 },
+            ),
+        )
+        .section(
+            "Details",
+            format!(
+                "◈ Rate: **1 Div ≈ {:.0} Ex** ([[divine_exalt_rate|Alva rate]])\n🛡 Checks run: **{}** T15 survivability rules",
                 div_rate.round(),
                 rep.findings.len(),
             ),
         )
-        .note("Click Sync in the header after changing gear or passives in PoE 2 to refresh this audit.")
-        .keywords(&["build_guide", "divine_exalt_rate", "max_hit"]),
+        .note("Click [[hud_sync|Sync]] in the top bar after swapping gear or passives in PoE 2.")
+        .keywords(&["build_guide", "divine_exalt_rate", "max_hit", "hud_sync"]),
     );
     left.append(&char_strip);
 
     left.append(&doctor_section_header(
         "T15 SURVIVABILITY & CAMPAIGN AUDIT",
         RichTooltip::new(
-            "T15 Survivability & Campaign Audit",
+            "T15 Survival & Campaign Audit",
             "defense",
-            "Live PoB 2 check across Elemental/Chaos resists, CI 1-Life stun/freeze protection, Spirit headroom, Hit Chance, Mana sustain, and campaign permanent bonuses.",
+            "Flags fatal T15 defense gaps, resource deficits, and missed campaign bonuses on your active build.",
+        )
+        .section(
+            "Checks Covered",
+            "🛡 [[resistance_cap|Elemental & Chaos Res]], [[max_hit|Max Hits]], and [[ci_stun_freeze|CI Stun/Freeze]].\n⚔ [[hit_chance|Hit Chance]], [[spirit|Spirit]] headroom, and [[mana_loop|Mana]] sustain.",
         )
         .keywords(&[
             "max_hit",
@@ -562,7 +581,7 @@ pub(crate) fn build_doctor_drawer(
     ));
 
     if rep.findings.is_empty() {
-        let ok_l = Label::new(Some("✓ No critical survivability gaps detected."));
+        let ok_l = Label::new(Some("✓ No T15 survival gaps found."));
         ok_l.set_xalign(0.0);
         ok_l.set_wrap(true);
         ok_l.add_css_class("diff-pos");
@@ -579,9 +598,13 @@ pub(crate) fn build_doctor_drawer(
         left.append(&doctor_section_header(
             "QUICK WEIGHTED-SUM SLOT SHOP",
             RichTooltip::new(
-                "Quick Weighted-Sum Slot Shop",
+                "Weighted-Sum Slot Shop",
                 "pricing",
-                "Opens instant-buyout PoE 2 Trade2 searches pre-weighted by your character's live PoB 2 DPS, EHP, and resistance deficits.",
+                "Opens [[instant_buyout]] Trade2 searches using [[weighted_sum_trade|PoB-weighted stats]] for each gear slot.",
+            )
+            .section(
+                "How Weights Work",
+                "⚔ Ranks listings by your live DPS, EHP, and missing resists.\n✓ Skips whisper-only listings so you can buy fast.",
             )
             .keywords(&["weighted_sum_trade", "instant_buyout", "build_breakage"]),
             tips,
@@ -598,14 +621,18 @@ pub(crate) fn build_doctor_drawer(
         RichTooltip::new(
             "Next Best Upgrade per Divine",
             "build",
-            "Ranks your cheapest high-impact upgrade levers across Runes, Amulet Anoints, Skill Gems, Jewels, and weakest gear slots using live PoB 2 stat sensitivities.",
+            "Ranks your highest-value upgrades by DPS and survival gain per Exalt or Divine spent.",
         )
-        .keywords(&["weighted_sum_trade", "amulet_anoint", "fair_value"]),
+        .section(
+            "Sources Checked",
+            "⚒ [[sockets_runes|Runes]], [[amulet_anoint|Amulet Anoints]], gems, jewels, and weakest gear slots.\n◈ Priced against live [[fair_value|market rates]].",
+        )
+        .keywords(&["weighted_sum_trade", "amulet_anoint", "fair_value", "sockets_runes"]),
         tips,
     ));
 
     if rep.upgrade_roi.is_empty() {
-        let empty = Label::new(Some("No upgrade levers computed yet."));
+        let empty = Label::new(Some("No upgrade picks ready yet."));
         empty.set_xalign(0.0);
         empty.set_wrap(true);
         empty.add_css_class("subtitle");
@@ -624,7 +651,11 @@ pub(crate) fn build_doctor_drawer(
         RichTooltip::new(
             "Liquid Emotion Amulet Anoints",
             "build",
-            "Top unallocated passive Notables ranked by live PoB 2 stat value per Exalt using current Liquid Emotion market rates.",
+            "Ranks unallocated [[notable|Notables]] by PoB power per Exalt using live [[amulet_anoint|Liquid Emotion]] prices.",
+        )
+        .section(
+            "Tip",
+            "★ Instill your best-value Notable on an uncorrupted amulet (blocked on [[corrupted|Corrupted]] or [[sanctification|Sanctified]] amulets).",
         )
         .wiki("https://www.poe2wiki.net/wiki/Liquid_Emotion")
         .keywords(&["amulet_anoint", "notable", "sanctification"]),
@@ -633,7 +664,7 @@ pub(crate) fn build_doctor_drawer(
 
     if top_anoints.is_empty() {
         let empty = Label::new(Some(
-            "No unallocated Liquid Emotion anoint recipes loaded yet.",
+            "No unallocated anoint recipes available yet.",
         ));
         empty.set_xalign(0.0);
         empty.set_wrap(true);

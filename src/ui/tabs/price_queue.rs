@@ -668,21 +668,33 @@ pub(super) fn build_price_queue_view(
             DumpQueueSort::SafePrice => RichTooltip::new(
                 "Sort by Safe Ange Price",
                 "control",
-                "Orders queued items from highest [[ange_safe_floor|Safe Ange Floor]] to lowest so multi-Divine rares and [[meta_sleeper|Meta Sleepers]] stay at the top.",
+                "Sort queued items highest-first by [[ange_safe_floor|Safe Ange Floor]] price.",
+            )
+            .section(
+                "Best For",
+                "◈ Surfaces multi-Divine rares and [[meta_sleeper|Meta Sleepers]] at the top of your dump tab.\n★ Ties keep flagged sleepers above standard rares.",
             )
             .keywords(&["ange_safe_floor", "meta_sleeper"]),
             DumpQueueSort::Upgrade => RichTooltip::new(
                 "Sort by PoB 2 Upgrade Score",
                 "control",
-                "Orders queued items by their Path of Building 2 upgrade score so equippable gear improvements rise to the top.",
+                "Sort queued items by your Path of Building 2 [[verdict_tiers|upgrade score]].",
+            )
+            .section(
+                "Best For",
+                "⚔ Pulls equippable character upgrades to the top before you price the rest.\n• Unscored market items sort to the bottom.",
             )
             .keywords(&["verdict_tiers"]),
             DumpQueueSort::CraftBase => RichTooltip::new(
                 "Sort by Craftable Base Value",
                 "control",
-                "Puts high-[[ilvl_breakpoints|iLvl]] crafting bases and [[meta_sleeper|Meta Sleepers]] first so you do not vendor valuable bases.",
+                "Sort high-[[ilvl_breakpoints|iLvl]] crafting bases and [[meta_sleeper|Meta Sleepers]] to the top.",
             )
-            .keywords(&["ilvl_breakpoints", "meta_sleeper"]),
+            .section(
+                "Best For",
+                "⚒ Protects iLv 81–82+ bases from accidental vendoring during fast dump-tab clears.\n★ Keeps flagged Meta Sleepers right behind craftable bases.",
+            )
+            .keywords(&["ilvl_breakpoints", "craft_base_caps", "meta_sleeper"]),
         };
         tips.attach(&btn, sort_tip);
         let ui_c = ui.clone();
@@ -703,8 +715,13 @@ pub(super) fn build_price_queue_view(
         RichTooltip::new(
             "Clear Session Dump Queue",
             "control",
-            "Empties the current session triage list without affecting your item comparison history or PoB 2 build.",
-        ),
+            "Empty this session's triage list so you can start fresh.",
+        )
+        .section(
+            "Safe Reset",
+            "✓ Does not touch your PoB 2 build, item history, or stash.\n• New Ctrl+C checks begin filling the queue again right away.",
+        )
+        .keywords(&["ange_safe_floor"]),
     );
     {
         let ui_c = ui.clone();
@@ -720,7 +737,11 @@ pub(super) fn build_price_queue_view(
         RichTooltip::new(
             "Collapse Dump Queue",
             "control",
-            "Returns the Price tab to compact HUD width with live Trade comps, histogram, and modifier filters.",
+            "Return to the compact Price view with comps, histogram, and mod filters.",
+        )
+        .section(
+            "In Practice",
+            "◈ Your queued items stay saved for this session when you collapse.\n• Re-open Dump Queue anytime from the Price action bar.",
         )
         .keywords(&["fair_value", "ange_safe_floor"]),
     );
@@ -736,7 +757,7 @@ pub(super) fn build_price_queue_view(
         let empty_box = GtkBox::new(Orientation::Vertical, 2);
         empty_box.add_css_class("drawer-card");
         let el = Label::new(Some(
-            "No items queued yet this session. Press Ctrl+C on rares in your dump tab to log their Safe Ange prices, Meta Sleepers, and Craft Bases here.",
+            "No items queued yet. Press Ctrl+C on rares in your dump tab to log Safe Ange prices, Meta Sleepers, and Craft Bases.",
         ));
         el.set_xalign(0.0);
         el.set_wrap(true);
@@ -835,21 +856,26 @@ pub(super) fn build_price_queue_view(
             let sub_c = sub_txt;
             let vb_c = entry.verdict_badge.clone();
             tips.attach_dynamic(&id_col, move || {
-                let body_txt = match (sub_c.is_empty(), vb_c.is_empty()) {
-                    (true, true) => {
-                        "Logged from your clipboard this session for Merchant Tab triage."
-                            .to_string()
-                    }
-                    (true, false) => format!(
-                        "Logged from your clipboard this session · Verdict: {vb_c}."
-                    ),
-                    (false, true) => format!("{sub_c} — logged from your clipboard this session."),
-                    (false, false) => format!("{sub_c} · Verdict: {vb_c}."),
+                let summary = if sub_c.is_empty() {
+                    "Logged from your clipboard this session for Merchant Tab triage.".to_string()
+                } else {
+                    format!("{sub_c} logged this session for Merchant Tab triage.")
                 };
-                Some(
-                    RichTooltip::new(nm.clone(), "pricing", body_txt)
-                        .keywords(&["ange_safe_floor", "meta_sleeper"]),
-                )
+                let mut tip = RichTooltip::new(nm.clone(), "pricing", summary);
+                if !vb_c.is_empty() {
+                    tip = tip.section(
+                        "Triage Status",
+                        format!(
+                            "✦ Build verdict: **{vb_c}**\n◈ Copy its [[ange_safe_floor|Safe Ange Floor]] on the right before listing."
+                        ),
+                    );
+                } else {
+                    tip = tip.section(
+                        "Triage Status",
+                        "◈ Copy its [[ange_safe_floor|Safe Ange Floor]] on the right before listing.",
+                    );
+                }
+                Some(tip.keywords(&["ange_safe_floor", "meta_sleeper"]))
             });
         }
         row.append(&id_col);
@@ -879,13 +905,28 @@ pub(super) fn build_price_queue_view(
             sb.add_css_class("sleeper");
             let sleeper_tag = entry.sleeper_tag.clone();
             tips.attach_dynamic(&sb, move || {
-                let detail = sleeper_tag.as_deref().unwrap_or(
-                    "Cross-build high-value mod combination flagged as a [[meta_sleeper|Meta Sleeper]] — double-check pricing before listing.",
-                );
+                let hit_line = sleeper_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("★ Flagged roll: **{s}**"))
+                    .unwrap_or_else(|| {
+                        "★ Flagged roll: Cross-build high-demand modifier combination.".to_string()
+                    });
                 Some(
-                    RichTooltip::new("Meta Sleeper Signal", "pricing", detail)
-                        .badge("★ Sleeper")
-                        .keywords(&["meta_sleeper", "ange_safe_floor"]),
+                    RichTooltip::new(
+                        "Meta Sleeper Signal",
+                        "pricing",
+                        "Valuable to other PoE 2 builds even if your character cannot use it.",
+                    )
+                    .badge("★ Sleeper")
+                    .section(
+                        "Why It Matters",
+                        format!(
+                            "{hit_line}\n⚠ Check live comps before listing in an [[instant_buyout|Instant Buyout]] tab so snipers cannot scoop it cheap."
+                        ),
+                    )
+                    .keywords(&["meta_sleeper", "ange_safe_floor", "instant_buyout"]),
                 )
             });
             sig_box.append(&sb);
@@ -900,9 +941,13 @@ pub(super) fn build_price_queue_view(
                     RichTooltip::new(
                         format!("Craft Base: {cb_owned}"),
                         "mechanic",
-                        "Base meets key PoE 2 [[ilvl_breakpoints|iLvl breakpoints]] for top-tier crafting mods.",
+                        "Base clears key PoE 2 [[ilvl_breakpoints|iLvl breakpoints]] for top-tier crafting rolls.",
                     )
-                    .keywords(&["ilvl_breakpoints", "craft_base_caps"]),
+                    .section(
+                        "Why Keep It",
+                        "⚒ High-iLvl bases unlock top [[mod_tier|T1 mod tiers]] and sell well to crafters.\n⚠ Inspect [[craft_base_caps|base slot caps]] before vendoring.",
+                    )
+                    .keywords(&["ilvl_breakpoints", "mod_tier", "craft_base_caps"]),
                 )
             });
             sig_box.append(&cl);
@@ -939,16 +984,24 @@ pub(super) fn build_price_queue_view(
                     RichTooltip::new(
                         format!("Safe Ange Floor: {p_txt}"),
                         "pricing",
+                        "Do-not-undercut [[ange_safe_floor|Safe Ange]] floor for Merchant Tab instant buyouts.",
+                    )
+                    .section(
+                        "Pricing Guide",
                         format!(
-                            "Do-not-undercut [[ange_safe_floor|Safe Ange]] floor for instant Merchant Tab listing ([[fair_value|Fair Value]]: **{fair_str}**)."
+                            "◈ Safe Floor: **{p_txt}**\n◈ [[fair_value|Fair Value]]: **{fair_str}**\n⚠ Instant buyouts sell with zero whisper check, so start above this floor."
                         ),
                     )
-                    .keywords(&["ange_safe_floor", "fair_value"])
+                    .keywords(&["ange_safe_floor", "fair_value", "instant_buyout"])
                 } else {
                     RichTooltip::new(
                         "Waiting on Market Price",
                         "pricing",
-                        "No confirmed Exalt/Divine valuation yet for this queued item. Re-check on the compact Price tab once Trade finishes.",
+                        "No confirmed Exalt or Divine price has loaded for this item yet.",
+                    )
+                    .section(
+                        "Next Step",
+                        "⏳ Switch back to Compact Price and click Retry once Trade finishes.",
                     )
                     .keywords(&["fair_value"])
                 })
@@ -971,8 +1024,12 @@ pub(super) fn build_price_queue_view(
                         format!("Copy {dl_tip}"),
                         "control",
                         format!(
-                            "Copies **{cn_tip}** to your Wayland clipboard for instant paste into an Ange Merchant Tab buyout box."
+                            "Copies **{cn_tip}** to your clipboard for fast Merchant Tab pricing."
                         ),
+                    )
+                    .section(
+                        "Anti-Snipe Rounding",
+                        "✓ Rounds **up** so pasted prices never undercut your [[ange_safe_floor|Safe Ange Floor]].\n◈ Paste directly into an [[instant_buyout|Ange buyout]] box.",
                     )
                     .keywords(&["ange_safe_floor", "instant_buyout"]),
                 )
@@ -988,7 +1045,11 @@ pub(super) fn build_price_queue_view(
                     RichTooltip::new(
                         "Copy Unavailable",
                         "control",
-                        "Waiting for a valid Safe Ange price before this listing value can be copied to your clipboard.",
+                        "Needs a confirmed [[ange_safe_floor|Safe Ange]] price before copying to your clipboard.",
+                    )
+                    .section(
+                        "Next Step",
+                        "⏳ Wait for live Trade pricing or re-check the item on the compact Price tab.",
                     )
                     .keywords(&["ange_safe_floor"]),
                 )

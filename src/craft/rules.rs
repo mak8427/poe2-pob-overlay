@@ -568,11 +568,12 @@ pub fn validate_action(
     }
 
     if !state.is_craftable() {
-        return ActionLegality::illegal(
+        return ActionLegality::illegal(format!(
+            "Blocked: {}",
             state
                 .lock_reason()
-                .unwrap_or("Item cannot be crafted in its current state"),
-        );
+                .unwrap_or("item cannot be crafted in its current state")
+        ));
     }
 
     match action {
@@ -588,7 +589,7 @@ pub fn validate_action(
                 return ActionLegality::illegal("Expected an Orb of Transmutation");
             }
             if state.rarity != ItemRarity::Normal {
-                return ActionLegality::illegal("Orb of Transmutation only works on Normal items");
+                return ActionLegality::illegal("Requires a Normal item");
             }
             ActionLegality::ok()
         }
@@ -603,30 +604,30 @@ pub fn validate_action(
                 return ActionLegality::illegal("Expected an Orb of Augmentation");
             }
             if state.rarity != ItemRarity::Magic {
-                return ActionLegality::illegal("Orb of Augmentation only works on Magic items");
+                return ActionLegality::illegal("Requires a Magic item");
             }
             if state.open_prefixes == 0 && state.open_suffixes == 0 {
-                return ActionLegality::illegal("Magic item already has both Prefix and Suffix");
+                return ActionLegality::illegal("Blocked: Magic item already has both Prefix and Suffix");
             }
             ActionLegality::ok()
         }
 
         CraftAction::Alchemy => {
             if is_flask_or_charm(state) {
-                return ActionLegality::illegal("Orb of Alchemy cannot be used on Flasks or Charms");
+                return ActionLegality::illegal("Blocked: Alchemy cannot be used on Flasks or Charms");
             }
             if state.rarity != ItemRarity::Normal {
-                return ActionLegality::illegal("Orb of Alchemy only works on Normal items");
+                return ActionLegality::illegal("Requires a Normal item");
             }
             if state.max_prefixes == 0 && state.max_suffixes == 0 {
-                return ActionLegality::illegal("Base cannot hold explicit modifiers");
+                return ActionLegality::illegal("Blocked: base cannot hold explicit modifiers");
             }
             ActionLegality::ok()
         }
 
         CraftAction::Regal { orb, omens } => {
             if is_flask_or_charm(state) {
-                return ActionLegality::illegal("Regal Orb cannot be used on Flasks or Charms");
+                return ActionLegality::illegal("Blocked: Regal cannot be used on Flasks or Charms");
             }
             if !matches!(
                 orb,
@@ -635,16 +636,16 @@ pub fn validate_action(
                 return ActionLegality::illegal("Expected a Regal Orb");
             }
             if state.rarity != ItemRarity::Magic {
-                return ActionLegality::illegal("Regal Orb only works on Magic items");
+                return ActionLegality::illegal("Requires a Magic item");
             }
             if state.rare_open_prefixes() == 0 && state.rare_open_suffixes() == 0 {
                 return ActionLegality::illegal(
-                    "No open Rare affix slots available after upgrading from Magic",
+                    "Blocked: no open Rare affix slots after upgrade",
                 );
             }
             if omens.legacy_homogenising_coronation && !config.allow_legacy_standard_omens {
                 return ActionLegality::illegal(
-                    "Omen of Homogenising Coronation is disabled in PoE 2 1.0 league (Standard opt-in only)",
+                    "Blocked: Homogenising Coronation is Standard-only (enable Legacy Omens)",
                 );
             }
             ActionLegality::ok()
@@ -658,11 +659,11 @@ pub fn validate_action(
                 return ActionLegality::illegal("Expected an Exalted Orb");
             }
             if state.rarity != ItemRarity::Rare {
-                return ActionLegality::illegal("Exalted Orb only works on Rare items");
+                return ActionLegality::illegal("Requires a Rare item");
             }
             if omens.legacy_homogenising && !config.allow_legacy_standard_omens {
                 return ActionLegality::illegal(
-                    "Omen of Homogenising Exaltation is disabled in PoE 2 1.0 league (Standard opt-in only)",
+                    "Blocked: Homogenising Exaltation is Standard-only (enable Legacy Omens)",
                 );
             }
             let open_on_target = match omens.side {
@@ -672,9 +673,9 @@ pub fn validate_action(
             };
             if open_on_target == 0 {
                 return ActionLegality::illegal(match omens.side {
-                    Some(SideOmen::Sinistral) => "No open Prefix slot for Sinistral Exaltation",
-                    Some(SideOmen::Dextral) => "No open Suffix slot for Dextral Exaltation",
-                    None => "Item has no open affix slots",
+                    Some(SideOmen::Sinistral) => "Blocked: no open Prefix slot for Sinistral Exaltation",
+                    Some(SideOmen::Dextral) => "Blocked: no open Suffix slot for Dextral Exaltation",
+                    None => "Blocked: no open affix slots",
                 });
             }
             if omens.catalysing {
@@ -688,18 +689,18 @@ pub fn validate_action(
                         .any(|l| l.to_ascii_lowercase().contains("catalysts can be applied"));
                 if !accepts_catalysts {
                     return ActionLegality::illegal(
-                        "Omen of Catalysing Exaltation only applies to Rings, Amulets, and Grasping Mail",
+                        "Blocked: Catalysing Exaltation only works on Rings, Amulets, or Grasping Mail",
                     );
                 }
                 if state.quality == 0 {
                     return ActionLegality::illegal(
-                        "Apply Catalysts to this item before using Catalysing Exaltation",
+                        "Requires Catalyst Quality before using Catalysing Exaltation",
                     );
                 }
             }
             if omens.greater_exaltation && open_on_target < 2 {
                 return ActionLegality::ok_with_note(
-                    "Only 1 open slot on the targeted side — Omen of Greater Exaltation needs 2+ open slots for full value.",
+                    "Only 1 open slot on the targeted side. Omen of Greater Exaltation needs 2+ open slots for full value.",
                 );
             }
             ActionLegality::ok()
@@ -713,7 +714,7 @@ pub fn validate_action(
                 return ActionLegality::illegal("Expected a Chaos Orb");
             }
             if state.rarity != ItemRarity::Rare {
-                return ActionLegality::illegal("Chaos Orb only works on Rare items");
+                return ActionLegality::illegal("Requires a Rare item");
             }
             let removable = match omens.erasure {
                 Some(SideOmen::Sinistral) => state.non_fractured_count(Some(AffixSlot::Prefix)),
@@ -721,11 +722,11 @@ pub fn validate_action(
                 None => state.non_fractured_count(None),
             };
             if removable == 0 {
-                return ActionLegality::illegal("No removable non-fractured modifier on the targeted side");
+                return ActionLegality::illegal("Blocked: no removable non-fractured mod on that side");
             }
             if omens.whittling && state.has_unrevealed_desecrated() {
                 return ActionLegality::illegal(
-                    "Unrevealed Desecrated mod causes Whittling UI desync — reveal it at the Well of Souls before Whittling",
+                    "Blocked: unrevealed Desecrated mod desyncs Whittling. Reveal it at the Well of Souls first.",
                 );
             }
             if omens.whittling {
@@ -735,7 +736,7 @@ pub fn validate_action(
                 };
                 if assess.is_ambiguous {
                     return ActionLegality::ok_with_note(
-                        "Ambiguous Whittling target — press Alt+Ctrl+C to verify exact mod levels",
+                        "Ambiguous Whittling target: press Alt+Ctrl+C to verify exact mod levels.",
                     );
                 }
             }
@@ -744,7 +745,7 @@ pub fn validate_action(
 
         CraftAction::Annul { omen } => {
             if !matches!(state.rarity, ItemRarity::Magic | ItemRarity::Rare) {
-                return ActionLegality::illegal("Orb of Annulment requires a Magic or Rare item");
+                return ActionLegality::illegal("Requires a Magic or Rare item");
             }
             match omen {
                 Some(AnnulOmen::Light) => {
@@ -753,9 +754,9 @@ pub fn validate_action(
                     });
                     if !has_removable_desecrated {
                         return ActionLegality::illegal(if state.has_desecrated() {
-                            "Desecrated modifier is Fractured and cannot be removed with Omen of Light"
+                            "Blocked: Desecrated mod is Fractured and cannot be removed"
                         } else {
-                            "Omen of Light requires a Desecrated modifier on the item"
+                            "Requires a Desecrated mod on the item"
                         });
                     }
                     ActionLegality::ok()
@@ -763,7 +764,7 @@ pub fn validate_action(
                 Some(AnnulOmen::SinistralAnnulment) => {
                     if state.non_fractured_count(Some(AffixSlot::Prefix)) == 0 {
                         return ActionLegality::illegal(
-                            "No non-fractured Prefix to remove with Sinistral Annulment",
+                            "Blocked: no removable Prefix for Sinistral Annulment",
                         );
                     }
                     ActionLegality::ok()
@@ -771,14 +772,14 @@ pub fn validate_action(
                 Some(AnnulOmen::DextralAnnulment) => {
                     if state.non_fractured_count(Some(AffixSlot::Suffix)) == 0 {
                         return ActionLegality::illegal(
-                            "No non-fractured Suffix to remove with Dextral Annulment",
+                            "Blocked: no removable Suffix for Dextral Annulment",
                         );
                     }
                     ActionLegality::ok()
                 }
                 None => {
                     if state.non_fractured_count(None) == 0 {
-                        return ActionLegality::illegal("No non-fractured modifier to annul");
+                        return ActionLegality::illegal("Blocked: no removable non-fractured mod");
                     }
                     ActionLegality::ok()
                 }
@@ -793,18 +794,18 @@ pub fn validate_action(
         } => {
             if is_flask_or_charm(state) || is_jewel(state) {
                 return ActionLegality::illegal(
-                    "Essences cannot be used on Flasks, Charms, or Jewels",
+                    "Blocked: Essences do not work on Flasks, Charms, or Jewels",
                 );
             }
             if tier.is_magic_only() {
                 if state.rarity != ItemRarity::Magic {
                     return ActionLegality::illegal(
-                        "Lesser, Normal, and Greater Essences only apply to Magic items in PoE 2 1.0",
+                        "Requires a Magic item (Lesser, Normal, and Greater Essences)",
                     );
                 }
                 if omens.crystallisation.is_some() {
                     return ActionLegality::illegal(
-                        "Sinistral/Dextral Crystallisation only works with Perfect or Corrupted Essences on Rare items",
+                        "Blocked: Crystallisation requires a Perfect or Corrupted Essence on a Rare item",
                     );
                 }
                 let has_rare_room = match target_slot {
@@ -814,7 +815,7 @@ pub fn validate_action(
                 };
                 if !has_rare_room {
                     return ActionLegality::illegal(
-                        "No open Rare affix slot on the target side for this Essence",
+                        "Blocked: no open Rare slot on that side for this Essence",
                     );
                 }
                 return ActionLegality::ok();
@@ -822,7 +823,7 @@ pub fn validate_action(
             // Perfect / Corrupted Essence = Rare-only!
             if state.rarity != ItemRarity::Rare {
                 return ActionLegality::illegal(
-                    "Perfect and Corrupted Essences only apply to Rare items in PoE 2 1.0",
+                    "Requires a Rare item (Perfect and Corrupted Essences)",
                 );
             }
             let has_open_target = match target_slot {
@@ -839,9 +840,9 @@ pub fn validate_action(
             };
             if removable == 0 {
                 return ActionLegality::illegal(if omens.crystallisation.is_some() {
-                    "No removable non-fractured modifier on the Crystallisation side"
+                    "Blocked: no removable mod on the Crystallisation side"
                 } else {
-                    "Target side is full and has no removable non-fractured modifier"
+                    "Blocked: target side is full with no removable mod"
                 });
             }
             // Check whether removing from the crystallisation side leaves room for target_slot.
@@ -851,7 +852,7 @@ pub fn validate_action(
                 let frees_target = side.target_slot() == *target_slot;
                 if !frees_target && !has_open_target {
                     return ActionLegality::illegal(
-                        "Target side is full and Crystallisation removes from the opposite side",
+                        "Blocked: target side is full; Crystallisation removes from the opposite side",
                     );
                 }
             }
@@ -861,20 +862,20 @@ pub fn validate_action(
         CraftAction::DesecrateApply { bone, omens } => {
             if is_flask_or_charm(state) || is_jewel(state) {
                 return ActionLegality::illegal(
-                    "Abyssal Bones cannot be used on Flasks, Charms, or Jewels",
+                    "Blocked: Abyssal Bones do not work on Flasks, Charms, or Jewels",
                 );
             }
             if state.rarity != ItemRarity::Rare {
-                return ActionLegality::illegal("Abyssal Bones require a Rare item");
+                return ActionLegality::illegal("Requires a Rare item");
             }
             if state.has_desecrated() {
                 return ActionLegality::illegal(
-                    "Item already has a Desecrated modifier (max 1 — clear it with Omen of Light + Annul first)",
+                    "Blocked: item already has a Desecrated mod (max 1; clear it with Omen of Light + Annul first).",
                 );
             }
             if *bone == AbyssalBoneTier::Gnawed && state.ilvl > 64 {
                 return ActionLegality::illegal(
-                    "Gnawed Abyssal Bones cannot be used on items above iLv 64 (use Preserved or Ancient)",
+                    "Blocked: Gnawed Bones cap at iLv 64 (use Preserved or Ancient)",
                 );
             }
             if omens.lord.is_some() {
@@ -906,7 +907,7 @@ pub fn validate_action(
                     || state.effective_tags.contains("belt");
                 if !lord_allowed {
                     return ActionLegality::illegal(
-                        "Abyssal Lord Omens (Liege / Sovereign / Blackblooded) only apply to Weapons and Jewellery",
+                        "Blocked: Abyssal Lord Omens only work on Weapons and Jewellery",
                     );
                 }
             }
@@ -918,7 +919,7 @@ pub fn validate_action(
                 };
                 if removable == 0 {
                     return ActionLegality::illegal(
-                        "Full Rare has no non-fractured mod to replace on the targeted side",
+                        "Blocked: full Rare has no removable mod on that side",
                     );
                 }
             } else if let Some(side) = omens.necromancy {
@@ -928,7 +929,7 @@ pub fn validate_action(
                 };
                 if !has_open {
                     return ActionLegality::illegal(
-                        "Targeted Necromancy side has no open affix slot",
+                        "Blocked: no open slot on the targeted Necromancy side",
                     );
                 }
             }
@@ -937,7 +938,7 @@ pub fn validate_action(
 
         CraftAction::DesecrateUnveil { .. } => {
             if !state.has_unrevealed_desecrated() {
-                return ActionLegality::illegal("Item has no unrevealed Desecrated modifier");
+                return ActionLegality::illegal("Requires an unrevealed Desecrated mod");
             }
             ActionLegality::ok()
         }
@@ -975,7 +976,7 @@ pub fn validate_action(
                 ActionLegality::ok()
             } else {
                 ActionLegality::ok_with_note(format!(
-                    "Pre-lock warning — finish before locking: {}",
+                    "Pre-lock check: finish before locking ({})",
                     missing.join(", ")
                 ))
             }
@@ -1148,14 +1149,14 @@ pub fn evaluate_fracturing_orb(state: &CraftItemState) -> FractureOutcome {
         return FractureOutcome {
             eligible: false,
             ineligible_reason: Some(
-                "Merged hybrid mod detected on plain Ctrl+C — press Alt+Ctrl+C to confirm exact mod count and Fracture odds"
+                "Merged hybrid mod on plain Ctrl+C: press Alt+Ctrl+C to confirm exact mod count and Fracture odds."
                     .to_string(),
             ),
             total_explicit_mods: total,
             fracturable_mod_indices: Vec::new(),
             per_mod_probability: 0.0,
             uses_unrevealed_desecrated_trick: false,
-            summary: "Ambiguous mod count (merged hybrid) — press Alt+Ctrl+C to confirm Fracture odds"
+            summary: "Ambiguous mod count (merged hybrid): press Alt+Ctrl+C to confirm Fracture odds."
                 .to_string(),
         };
     }
@@ -1194,10 +1195,10 @@ pub fn evaluate_fracturing_orb(state: &CraftItemState) -> FractureOutcome {
     let prob = 1.0 / (fracturable.len() as f64);
     let trick = state.has_unrevealed_desecrated() && fracturable.len() == 3 && total == 4;
     let summary = if trick {
-        "Fracture ready: 1 in 3 (33.3%) per normal mod (unrevealed Desecrated counts for 4-mod minimum and cannot be fractured!)".to_string()
+        "Fracture ready: 1-in-3 (33.3%) per normal mod (unrevealed Desecrated counts toward 4-mod minimum and cannot fracture)".to_string()
     } else {
         format!(
-            "Fracture ready: 1 in {} ({:.1}%) per eligible mod",
+            "Fracture ready: 1-in-{} ({:.1}%) per eligible mod",
             fracturable.len(),
             prob * 100.0
         )

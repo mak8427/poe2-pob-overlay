@@ -754,7 +754,7 @@ fn populate_session_lists(
         warn_card.add_css_class("drawer-card");
         warn_card.add_css_class("warn");
         let wl = Label::new(Some(
-            "Client.txt not detected — set [sync] client_log_path for live map timers (Ctrl+C drop logging still works).",
+            "Client.txt not detected. Set client_log_path in config.toml for live map timers (Ctrl+C drop logging still works).",
         ));
         wl.set_xalign(0.0);
         wl.set_wrap(true);
@@ -766,7 +766,11 @@ fn populate_session_lists(
                 RichTooltip::new(
                     "Configure PoE 2 Client.txt",
                     "waystone",
-                    "Point [sync] client_log_path in config.toml to your Path of Exile 2 logs/Client.txt to enable live map timers, zone detection, and death tracking.",
+                    "Link your PoE 2 Client.txt log to enable live [[map_session|map timers and pace]].",
+                )
+                .section(
+                    "Setup",
+                    "• Set **client_log_path** under **[sync]** in config.toml to your game's logs/Client.txt.\n✓ Unlocks zone detection, clear times, Maps/hr, and death tracking.\n◈ Ctrl+C drop logging works even without Client.txt.",
                 )
                 .keywords(&["map_session"]),
             )
@@ -1032,7 +1036,11 @@ pub(crate) fn build_maps_drawer(
         RichTooltip::new(
             "Maps & Session Suite",
             "waystone",
-            "Build-aware 250-char [[stash_regex|Stash & Vendor Regex]] builder paired with live [[map_session|Client.txt Pace & Div/hr]] tracking.",
+            "Build 250-char [[stash_regex|Stash & Vendor Regexes]] and track live [[map_session|Map Pace & Div/hr]].",
+        )
+        .section(
+            "Included Tools",
+            "• Left: Click-only regex builder for [[waystone|Waystones]], [[precursor_tablet|Tablets]], [[sekhema_relic|Relics]], and Vendors.\n◈ Right: Live clear timers, Div/hr loot log, and Tablet/Relic scanner.",
         )
         .keywords(&["stash_regex", "map_session", "precursor_tablet", "sekhema_relic"]),
     );
@@ -1064,12 +1072,20 @@ pub(crate) fn build_maps_drawer(
                     },
                     "waystone",
                     if in_map {
-                        "Timing your current map run from Client.txt. Returning to Hideout for under 90s to dump loot pauses and resumes the same map."
+                        "Tracking your active [[map_session|map run]] live from Client.txt."
                     } else {
-                        "Idle in Hideout or Town. Enter any Waystone map in PoE 2 to start the live clear timer automatically."
+                        "Waiting in Hideout or Town for your next [[waystone|Waystone]] map."
                     },
                 )
-                .keywords(&["map_session"]),
+                .section(
+                    "Timer Rules",
+                    if in_map {
+                        "✓ Quick hideout dumps under **90s** pause and resume this same map.\n• Clear time and deaths log automatically when you finish."
+                    } else {
+                        "• Enter any Waystone map in PoE 2 to start the clear timer automatically.\n◈ Press Ctrl+C on drops worth **1+ Ex** to log session loot."
+                    },
+                )
+                .keywords(&["map_session", "waystone"]),
             )
         });
     }
@@ -1083,7 +1099,11 @@ pub(crate) fn build_maps_drawer(
         RichTooltip::new(
             "Reset Map Session",
             "control",
-            "Clears completed maps, timers, deaths, and logged drops for a fresh farming session without changing your regex filters.",
+            "Start a fresh [[map_session|farming session]] with zeroed timers, maps, and loot.",
+        )
+        .section(
+            "What Resets",
+            "• Clears completed maps, clear times, deaths, and Ctrl+C drops.\n✓ Keeps all your Stash Regex chips and build settings intact.",
         )
         .keywords(&["map_session"]),
     );
@@ -1101,8 +1121,13 @@ pub(crate) fn build_maps_drawer(
         RichTooltip::new(
             "Close Maps Drawer",
             "control",
-            "Collapses the Maps & Session drawer back to the compact item overlay.",
-        ),
+            "Collapse the Maps & Session drawer back to compact overlay width.",
+        )
+        .section(
+            "In Practice",
+            "✓ Your [[map_session|session timer]] and [[stash_regex|regex chips]] keep running in the background.",
+        )
+        .keywords(&["map_session", "stash_regex"]),
     );
     {
         let ui_c = ui.clone();
@@ -1158,9 +1183,13 @@ pub(crate) fn build_maps_drawer(
         tips.attach(
             &rb,
             RichTooltip::new(
-                "Reset Chips To Active PoB 2 Build",
+                "Reset Chips to Active Build",
                 "control",
-                "Re-seeds this mode's chips directly from your active Path of Building 2 defenses, archetype, and config danger_mods.",
+                "Rebuild this mode's [[stash_regex|search chips]] from your active PoB 2 character.",
+            )
+            .section(
+                "Auto-Detected Rules",
+                "🛡 Reads your PoB 2 defenses, [[waystone|Waystone]] danger list, and build archetype.\n✓ Replaces manual edits in this tab only.",
             )
             .keywords(&["stash_regex", "waystone"]),
         );
@@ -1342,7 +1371,10 @@ pub(crate) fn build_maps_drawer(
             Some(
                 RichTooltip::new("Compiled PoE 2 Search Query", "waystone", &comp.plain_summary)
                     .badge(format!("{} / {} ch", comp.byte_len, comp.max_len))
-                    .note("Click Copy Regex below, then press Ctrl+F and Ctrl+V inside your Stash Tab or Vendor window.")
+                    .section(
+                        "How to Use",
+                        "✓ Click **Copy Regex** below, then press **Ctrl+F** and **Ctrl+V** in your Stash or Vendor.\n• Exclusions (!) dim bricks; includes highlight matching items in your [[stash_regex|search box]].",
+                    )
                     .keywords(&["stash_regex"]),
             )
         });
@@ -1358,9 +1390,13 @@ pub(crate) fn build_maps_drawer(
     tips.attach(
         &copy_btn,
         RichTooltip::new(
-            "Copy Regex To Clipboard",
+            "Copy Regex to Clipboard",
             "control",
-            "Copies this compiled search query straight to your Wayland clipboard for Ctrl+F paste in PoE 2.",
+            "Copy this [[stash_regex|compiled search query]] straight to your clipboard.",
+        )
+        .section(
+            "In PoE 2",
+            "• Open any Stash Tab or Town Vendor window.\n✓ Press **Ctrl+F** then **Ctrl+V** to highlight matches instantly.",
         )
         .keywords(&["stash_regex"]),
     );
@@ -1402,7 +1438,11 @@ pub(crate) fn build_maps_drawer(
         RichTooltip::new(
             "Clear Active Mode Chips",
             "control",
-            "Unchecks all chips in the current mode so you can start from a blank search.",
+            "Uncheck every [[stash_regex|regex chip]] in this tab to start blank.",
+        )
+        .section(
+            "Scope",
+            "• Clears only the active mode tab (Waystones, Tablets, Relics, or Vendors).\n✓ Click **Reset to Build** anytime to restore your build defaults.",
         )
         .keywords(&["stash_regex"]),
     );

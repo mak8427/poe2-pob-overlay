@@ -1631,7 +1631,7 @@ impl OverlayUi {
 
             st.sub_lbl.remove_css_class("vs-diff");
             let sub_txt = match &res.price {
-                Some(p) if p.loading => "Checking live PoE 2 Market rates…".to_string(),
+                Some(p) if p.loading => "Checking live PoE 2 market rates…".to_string(),
                 Some(p) if p.ok => {
                     let mut sp = Vec::new();
                     if !p.source.is_empty() {
@@ -1650,8 +1650,8 @@ impl OverlayUi {
                 Some(p) => p
                     .error
                     .clone()
-                    .unwrap_or_else(|| "No direct market quote found".to_string()),
-                None => "Price-only market item".to_string(),
+                    .unwrap_or_else(|| "No market listings found".to_string()),
+                None => "Market item".to_string(),
             };
             st.sub_lbl.set_visible(!sub_txt.is_empty());
             st.sub_lbl.set_text(&sub_txt);
@@ -1712,7 +1712,7 @@ impl OverlayUi {
             st.sub_lbl.remove_css_class("vs-diff");
             st.sub_lbl.set_visible(true);
             st.sub_lbl
-                .set_text(res.error.as_deref().unwrap_or("Unknown error"));
+                .set_text(res.error.as_deref().unwrap_or("Unable to evaluate this item"));
             clear_box(&st.kpi_box);
             let has_craft = error_has_craft_tab(&res);
             Self::configure_nav_error(&st, res.price.is_some(), has_craft, active_tab);
@@ -1937,12 +1937,12 @@ impl OverlayUi {
 
         let eq_disp = || {
             if eval.simulated_socket {
-                return "simulated for 1 Jewel socket (none allocated on tree yet)".to_string();
+                return "simulated Jewel socket (none allocated yet)".to_string();
             }
             match (eval.unequips_offhand.as_deref(), eval.equipped_name.as_str()) {
                 (Some(off), "" | "(empty)") => format!("replaces {off} (offhand)"),
                 (Some(off), eq) => format!("replaces {eq} + {off}"),
-                (None, "" | "(empty)") => "replaces nothing — empty slot".to_string(),
+                (None, "" | "(empty)") => "fills empty slot".to_string(),
                 (None, eq) => format!("replaces {eq}"),
             }
         };
@@ -1950,12 +1950,12 @@ impl OverlayUi {
             VsMode::Active { a_name, .. } => {
                 st.sub_lbl.add_css_class("vs-diff");
                 st.sub_lbl
-                    .set_text(&format!("vs Baseline A: {a_name} (B − A diff)"));
+                    .set_text(&format!("vs Baseline A: {a_name} (B − A)"));
             }
             VsMode::Incompatible { a_slot, a_family } => {
                 st.sub_lbl.remove_css_class("vs-diff");
                 st.sub_lbl.set_text(&format!(
-                    "{} · Pinned A ({a_slot}) — copy another {a_family} to compare",
+                    "{} · Pinned A ({a_slot}): copy another {a_family} to compare",
                     eq_disp()
                 ));
             }
@@ -2009,7 +2009,7 @@ impl OverlayUi {
                     RichTooltip::new(
                         format!("Compare In {}", s.slot),
                         "control",
-                        format!("Click to simulate equipping this item in **{}** instead (★ marks the highest-scoring slot).", s.slot),
+                        format!("Equip preview for **{}**. ★ marks the strongest slot for your build.", s.slot),
                     ),
                 );
                 let ui_c = self.clone();
@@ -2058,16 +2058,21 @@ impl OverlayUi {
                 tips.attach(
                     &l,
                     RichTooltip::new(
-                        if hard { "Hard Requirement Blocker" } else { "Build Warning" },
+                        if hard { "Equip Blocker" } else { "Build Warning" },
                         "defense",
                         if hard {
-                            "Your character CANNOT equip or use this item right now because a mandatory requirement (Level, Attributes, Weapon Type, or Spirit) is broken."
+                            "Cannot equip or use this item yet due to a missing level, [[attributes]], weapon, or [[spirit]] requirement."
                         } else {
-                            "This swap introduces a meaningful defensive or resource warning (such as uncapping a resistance or draining Spirit/Mana)."
+                            "Equipping this item triggers a defense or resource warning, such as dropping below [[resistance_cap|Resistance Cap]] or overflowing [[spirit]]."
                         },
                     )
-                    .section("Details", &txt)
-                    .keywords(&["attributes", "resistance_cap", "spirit"]),
+                    .section(if hard { "Blocked By" } else { "Warning" }, &txt)
+                    .note(if hard {
+                        "Fix the requirement via passive travel nodes, runes, or gear before equipping."
+                    } else {
+                        "Check [[build_breakage|Breakage Fixes]] or runes to cover the gap safely."
+                    })
+                    .keywords(&["attributes", "resistance_cap", "spirit", "build_breakage"]),
                 );
                 st.blockers_box.append(&l);
             }

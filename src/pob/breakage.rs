@@ -318,12 +318,12 @@ fn analyze_slot_breakage_inner(
                     attr_shortfalls.push((attr, shortfall));
                     let detail = if direct_item_block && item_req >= build_new_req {
                         format!(
-                            "Item requires {item_req:.0} {attr} (you have {:.0}) — cannot equip",
+                            "Needs {item_req:.0} {attr} (you have {:.0}): cannot equip",
                             new_have.max(0.0)
                         )
                     } else {
                         format!(
-                            "Drops {attr} to {:.0}/{new_req:.0} — gems or gear turn red",
+                            "Drops {attr} to {:.0}/{new_req:.0}: equipped gems or gear disable",
                             new_have.max(0.0)
                         )
                     };
@@ -353,7 +353,7 @@ fn analyze_slot_breakage_inner(
                     kind: "skill".to_string(),
                     severity: "hard".to_string(),
                     label: format!("Disables {nm}"),
-                    detail: format!("{nm} DPS drops from {:.0} to 0", sk.base_dps),
+                    detail: format!("Disables {nm} (DPS drops from {:.0} to 0)", sk.base_dps),
                 });
             }
         }
@@ -364,7 +364,7 @@ fn analyze_slot_breakage_inner(
             kind: "skill".to_string(),
             severity: "hard".to_string(),
             label: "Disables Main Skill".to_string(),
-            detail: format!("Main skill DPS drops from {:.0} to 0", d.old_dps),
+            detail: format!("Disables Main Skill (DPS drops from {:.0} to 0)", d.old_dps),
         });
     }
 
@@ -382,7 +382,7 @@ fn analyze_slot_breakage_inner(
             severity: "hard".to_string(),
             label: format!("-{miss} Spirit"),
             detail: format!(
-                "Unreserved Spirit drops from {old_spirit_unres:.0} to {new_spirit_unres:.0} — a persistent buff disables"
+                "Persistent buff turns off: free Spirit drops from {old_spirit_unres:.0} to {new_spirit_unres:.0}"
             ),
         });
         miss
@@ -443,13 +443,14 @@ fn analyze_slot_breakage_inner(
             };
             if missing > 0 {
                 let short_elem = if elem == "Lightning" { "Light" } else { elem };
+                let verb = if uncapped_from_cap { "Uncaps" } else { "Cuts" };
                 resist_deficits.push((elem, missing));
                 issues.push(BreakageIssue {
                     kind: "resist".to_string(),
                     severity: "soft".to_string(),
                     label: format!("-{missing}% {short_elem} Res"),
                     detail: format!(
-                        "Drops {elem} Res from {old_res:.0}% to {new_res:.0}% (cap {new_cap:.0}%)"
+                        "{verb} {elem} Res: {old_res:.0}% to {new_res:.0}% (cap {new_cap:.0}%)"
                     ),
                 });
             }
@@ -475,7 +476,9 @@ fn analyze_slot_breakage_inner(
                     kind: "resist".to_string(),
                     severity: "soft".to_string(),
                     label: format!("-{missing}% Chaos Res"),
-                    detail: format!("Drops Chaos Res from {old_chaos:.0}% to {new_chaos:.0}%"),
+                    detail: format!(
+                        "Cuts Chaos Res: {old_chaos:.0}% to {new_chaos:.0}% (endgame bursts hit harder)"
+                    ),
                 });
             }
         }
@@ -506,7 +509,7 @@ fn analyze_slot_breakage_inner(
 
 fn socket_cap_note(sockets: i64) -> &'static str {
     if sockets > MAX_ARMOUR_SOCKETS {
-        " — exceeds 6 max armour sockets (needs gear/tree changes too)"
+        " (exceeds 6 max armour sockets; also needs gear or tree changes)"
     } else {
         ""
     }
@@ -651,7 +654,7 @@ fn solve_cheapest_fixes(
     } else if has_attr {
         // Option 1 (cheapest Exalt cost): Respec +5 attribute travel nodes (Gold only) + any resist runes
         let mut opt1_label = format!(
-            "Swap travel nodes → {} (gold only)",
+            "Respec travel nodes to {} (gold only)",
             node_parts.join(", ")
         );
         if has_res {
@@ -662,10 +665,13 @@ fn solve_cheapest_fixes(
             res_cost_ex,
             res_sockets,
             format!(
-                "Respec {total_nodes} travel passive{} at Hooded One (0 Ex, gold only){}{}",
+                "Respec {total_nodes} travel node{} at the Hooded One (0 Ex, gold only){}{}",
                 if total_nodes == 1 { "" } else { "s" },
                 if has_res {
-                    format!(" + {res_sockets} resist socket(s)")
+                    format!(
+                        " + {res_sockets} resist {}",
+                        if res_sockets == 1 { "socket" } else { "sockets" }
+                    )
                 } else {
                     String::new()
                 },
@@ -700,7 +706,7 @@ fn solve_cheapest_fixes(
             let hybrid_cost = r_cost + res_cost_ex;
             let hybrid_sockets = cnt + res_sockets;
             let mut h_label = format!(
-                "Swap 2× travel nodes → {attr} (+10 {attr}, gold) + {cnt}× {rune_name} (+{total_grant} {attr})"
+                "Respec 2× travel nodes to {attr} (+10 {attr}, gold) + {cnt}× {rune_name} (+{total_grant} {attr})"
             );
             if has_res {
                 h_label = format!("{h_label} + {}", res_parts.join(" + "));
@@ -725,12 +731,12 @@ fn solve_cheapest_fixes(
             let fits_sockets = *pkg_sockets <= MAX_ARMOUR_SOCKETS;
             fixes.push(AutoFixOption {
                 label: format!(
-                    "{pkg_label} + Disable 1 reservation (≥{spirit_missing} Spirit)"
+                    "{pkg_label} + Turn off 1 buff (frees ≥{spirit_missing} Spirit)"
                 ),
                 estimated_ex: round1(*pkg_cost),
                 solves_all: !blocks_full_solve && fits_sockets,
                 detail: format!(
-                    "{pkg_detail}; also toggle off a secondary Spirit reservation (frees ≥{spirit_missing} Spirit)"
+                    "{pkg_detail}; also turn off a secondary Spirit buff (frees ≥{spirit_missing} Spirit)"
                 ),
             });
         }
@@ -762,10 +768,10 @@ fn solve_cheapest_fixes(
         if has_spirit_break {
             let solves_all = !blocks_full_solve;
             fixes.push(AutoFixOption {
-                label: format!("Disable lowest-priority reservation (frees ≥{spirit_missing} Spirit)"),
+                label: format!("Turn off 1 secondary Spirit buff (frees ≥{spirit_missing} Spirit)"),
                 estimated_ex: 0.0,
                 solves_all,
-                detail: "Toggle off a secondary Spirit buff or support gem, or roll +Spirit on Amulet / Body Armour".to_string(),
+                detail: "Turn off a secondary Spirit buff or support, or roll +Spirit on Amulet or Body Armour".to_string(),
             });
             if fixes.len() < 3 {
                 fixes.push(AutoFixOption {
@@ -784,15 +790,15 @@ fn solve_cheapest_fixes(
         let skill_list = disabled_skills.join(", ");
         let (label, detail) = if is_weapon_slot {
             let detail = if has_attr || has_spirit_break {
-                format!("Fixing the Spirit/attribute shortage may re-enable {skill_list}; otherwise this weapon/offhand class cannot use it")
+                format!("Fixing the Spirit or attribute shortage may re-enable {skill_list}; otherwise this weapon/offhand class cannot use it")
             } else {
-                format!("Equipped weapon/offhand type cannot use {skill_list} — requires a compatible base or skill swap")
+                format!("This weapon or offhand type cannot use {skill_list}: equip a compatible base or swap skills")
             };
             (format!("Check weapon compatibility for {skill_list}"), detail)
         } else {
             (
                 format!("Check skill grant/source for {skill_list}"),
-                format!("Replacing this item removes {skill_list} — check item-granted skills or skill requirements"),
+                format!("Replacing this item removes {skill_list}: check item-granted skills or gem requirements"),
             )
         };
         fixes.push(AutoFixOption {

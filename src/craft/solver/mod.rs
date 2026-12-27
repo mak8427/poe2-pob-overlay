@@ -312,7 +312,7 @@ pub fn solve_craft_policy(
             Some("One or more target mods cannot roll on this base or item level.".to_string())
         }
     } else if ssf_mode && !ssf_within_stock {
-        Some("Expected SSF currency usage exceeds current stash stock — farm more currency or relax a target tier.".to_string())
+        Some("Expected SSF currency exceeds stash stock. Farm more currency or relax a target tier.".to_string())
     } else {
         None
     };
@@ -404,7 +404,7 @@ pub fn evaluate_craft_vs_buy(
     let Some(buy_ex) = market_buy_ex.filter(|v| v.is_finite() && *v > 0.0) else {
         return CraftVsBuyVerdict::UnpricedCheckTrade2 {
             expected_craft_ex,
-            reason: "Unpriced mod combo — click Check Live Trade2 before committing currency."
+            reason: "Unpriced mod combo: click Buy Similar to check live Trade2 before spending currency."
                 .to_string(),
         };
     };
@@ -425,7 +425,7 @@ pub fn evaluate_craft_vs_buy(
             market_buy_ex: buy_ex,
             savings_ex: savings,
             summary: format!(
-                "Craft wins — gross EV {:.0} Ex vs ~{:.0} Ex buy (~{:.0} Ex saved)",
+                "Craft wins: est. {:.0} Ex vs ~{:.0} Ex market (save ~{:.0} Ex)",
                 expected_craft_ex, buy_ex, savings
             ),
         }
@@ -436,7 +436,7 @@ pub fn evaluate_craft_vs_buy(
             market_buy_ex: buy_ex,
             extra_cost_ex: extra,
             summary: format!(
-                "Buy instead — gross EV {:.0} Ex exceeds ~{:.0} Ex market price (+{:.0} Ex)",
+                "Buy instead: est. {:.0} Ex exceeds ~{:.0} Ex market (+{:.0} Ex)",
                 expected_craft_ex, buy_ex, extra
             ),
         }
@@ -445,7 +445,7 @@ pub fn evaluate_craft_vs_buy(
             expected_craft_ex,
             market_buy_ex: buy_ex,
             summary: format!(
-                "Close call — gross EV {:.0} Ex is near ~{:.0} Ex market price",
+                "Close call: est. {:.0} Ex is near ~{:.0} Ex market price",
                 expected_craft_ex, buy_ex
             ),
         }
@@ -576,7 +576,7 @@ pub fn extract_plan_report(
 
             let on_hit_summary = match next_hit_sid {
                 Some(to) if policy.graph.is_goal[to] => {
-                    "All target mods hit — craft finished!".to_string()
+                    "All target mods hit. Craft finished!".to_string()
                 }
                 Some(to) => {
                     let ns = policy.graph.states[to];
@@ -590,24 +590,24 @@ pub fn extract_plan_report(
                         .map(|(_, t)| t.label.as_str())
                         .collect();
                     if !newly_hit.is_empty() {
-                        format!("Hits {} -> continue to Step {}", newly_hit.join(" + "), step_idx + 1)
+                        format!("Hits {}: next Step {}", newly_hit.join(" + "), step_idx + 1)
                     } else if !st.has_fractured()
                         && ns.frac_slot >= 1
                         && ns.frac_slot <= (policy.targets.len() as u8)
                     {
                         let ti = (ns.frac_slot - 1) as usize;
                         format!(
-                            "Fractures {} permanently -> continue to Step {}",
+                            "Fractures {} permanently: next Step {}",
                             policy.targets[ti].label,
                             step_idx + 1
                         )
                     } else if matches!(act, CraftPlanAction::DesecrateStageUnrevealed { .. }) {
                         format!(
-                            "Unrevealed Desecrated staged (4 mods) -> Fracture at Step {}",
+                            "Stages unrevealed Desecrated (4 mods): Fracture at Step {}",
                             step_idx + 1
                         )
                     } else {
-                        format!("Advances item state -> continue to Step {}", step_idx + 1)
+                        format!("Advances item state: next Step {}", step_idx + 1)
                     }
                 }
                 None => "Continue".to_string(),
@@ -623,11 +623,11 @@ pub fn extract_plan_report(
                     (policy.config.mode == SolveMode::MaxBudgetSurvival).then_some(rem_budget),
                 ) {
                     format!(
-                        "On miss -> {}",
+                        "Recover with {}",
                         rec_act.display_label(&policy.model.item_type, Some(pool))
                     )
                 } else {
-                    "On miss -> out of budget / stop".to_string()
+                    "Out of budget (stop)".to_string()
                 }
             } else {
                 "Deterministic step (0% miss)".to_string()
@@ -673,7 +673,7 @@ pub fn extract_plan_report(
                 market_buy_ex: buy_ex,
                 extra_cost_ex: 0.0,
                 summary: format!(
-                    "Buy instead (~{:.0} Ex) — craft is not feasible with current base/constraints",
+                    "Buy instead (~{:.0} Ex): craft is not feasible on this base or budget",
                     buy_ex
                 ),
             }
@@ -790,7 +790,7 @@ fn build_compact_tracker_line(policy: &SolvedCraftPolicy, steps: &[CraftRecipeSt
             .unwrap_or_else(|| "No craft plan available for this item.".to_string());
     }
     if policy.graph.is_goal.first().copied().unwrap_or(false) {
-        return "Craft complete — all target mods already on item!".to_string();
+        return "Craft complete: all target mods already on item!".to_string();
     }
     let Some(first) = steps.first() else {
         return "No next step available.".to_string();
@@ -807,7 +807,7 @@ fn build_compact_tracker_line(policy: &SolvedCraftPolicy, steps: &[CraftRecipeSt
     };
     let pct_txt = format!("{:.0}%", (first.hit_prob * 100.0).clamp(0.0, 100.0));
     format!(
-        "Step 1/{total}: {} ({cost_txt}) -> {pct_txt}",
+        "Step 1/{total}: {} ({cost_txt}, {pct_txt})",
         first.action_label
     )
 }
@@ -960,15 +960,15 @@ pub fn diff_craft_progress(
     };
 
     let next_step_line = if hit_all_targets {
-        "Craft complete — all target mods hit!".to_string()
+        "Craft complete: all target mods hit!".to_string()
     } else if outcome == CraftProgressOutcome::Bricked {
-        "Item bricked — restart on a fresh base.".to_string()
+        "Item bricked: restart on a fresh base.".to_string()
     } else if outcome == CraftProgressOutcome::Unchanged {
         plan.compact_tracker_line.clone()
     } else if outcome == CraftProgressOutcome::Hit {
         if let Some(step2) = plan.steps.get(1) {
             format!(
-                "Step {}/{}: {} ({:.0} Ex) -> {:.0}%",
+                "Step {}/{}: {} ({:.0} Ex, {:.0}%)",
                 step2.step_num,
                 plan.steps.len(),
                 step2.action_label,
@@ -985,7 +985,7 @@ pub fn diff_craft_progress(
         plan.steps
             .first()
             .map(|s| s.on_miss_summary.clone())
-            .unwrap_or_else(|| "Missed target — re-evaluate next move.".to_string())
+            .unwrap_or_else(|| "Missed target: re-evaluate next move.".to_string())
     };
 
     CraftProgressDiff {
@@ -1217,13 +1217,13 @@ pub fn build_craft_target_trade_query(
 
     if !unmapped_targets.is_empty() {
         return Err(format!(
-            "Target modifier(s) [{}] have zero mapped Trade2 stat hashes — cannot build an accurate live Trade2 query.",
+            "Target modifier(s) [{}] have no mapped Trade2 stat filters, so a live buy search cannot be built.",
             unmapped_targets.join(", ")
         ));
     }
     if stat_filters.is_empty() {
         return Err(
-            "Target modifiers have zero mapped Trade2 stat hashes — cannot build live Trade2 query."
+            "Target modifiers have no mapped Trade2 stat filters, so a live buy search cannot be built."
                 .to_string(),
         );
     }

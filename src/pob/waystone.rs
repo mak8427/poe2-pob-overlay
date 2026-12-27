@@ -878,7 +878,7 @@ pub fn evaluate_waystone(
         (
             "analyze".to_string(),
             "UNIDENTIFIED".to_string(),
-            "Unidentified waystone — identify before running (mods hidden)".to_string(),
+            "Unidentified waystone: identify before running (mods hidden).".to_string(),
         )
     } else if brick_count > 0 {
         (
@@ -888,9 +888,9 @@ pub fn evaluate_waystone(
                 "{brick_count} brick mod{}{}",
                 if brick_count == 1 { "" } else { "s" },
                 if warn_count > 0 {
-                    format!(" · {warn_count} caution — reroll or skip")
+                    format!(" · {warn_count} caution (reroll or skip)")
                 } else {
-                    " — reroll or skip".to_string()
+                    " (reroll or skip)".to_string()
                 }
             ),
         )
@@ -899,7 +899,7 @@ pub fn evaluate_waystone(
             "analyze".to_string(),
             "CAUTION".to_string(),
             format!(
-                "{warn_count} caution mod{} — runnable with care",
+                "{warn_count} caution mod{} (runnable with care)",
                 if warn_count == 1 { "" } else { "s" }
             ),
         )

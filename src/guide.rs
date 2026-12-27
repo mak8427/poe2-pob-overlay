@@ -1013,7 +1013,7 @@ fn resolve_pob_site_raw_url(url: &str) -> Option<(String, String)> {
     resolve_pob_site_raw_url_parsed(&parsed)
 }
 
-const MOBALYTICS_BLOCKED_ERR: &str = "Mobalytics blocked direct fetch — export your build as PoB/pobb.in or download the .build folder and paste the link/path here.";
+const MOBALYTICS_BLOCKED_ERR: &str = "Mobalytics blocked direct fetch. Export your build as PoB/pobb.in or download the .build folder and paste the link/path here.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PoeNinjaCharacterRef {
