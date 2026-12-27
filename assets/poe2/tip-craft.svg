@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Crafting tooltip block icon: forged hammer in warm champagne-gold -->
+  <defs>
+    <linearGradient id="cf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ecda9f"/>
+      <stop offset="0.55" stop-color="#d4b86a"/>
+      <stop offset="1" stop-color="#8a7239"/>
+    </linearGradient>
+  </defs>
+  <path d="M5.6 3.1 L9.9 2.3 L12.3 4.7 L10.4 6.6 L8.9 5.1 L7.7 6.3 L5.2 3.8 Z" fill="url(#cf)" stroke="#111214" stroke-width="0.75" stroke-linejoin="round"/>
+  <path d="M8.6 6.2 L3.4 11.4 C2.9 11.9 2.9 12.6 3.4 13.0 C3.8 13.4 4.5 13.4 5.0 12.9 L10.1 7.7 Z" fill="#b89d58" stroke="#111214" stroke-width="0.75" stroke-linejoin="round"/>
+  <circle cx="12.6" cy="2.6" r="0.8" fill="#ecda9f"/>
+</svg>

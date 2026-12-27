@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Craft tab icon: forged anvil and small spark in soft silver-gold -->
+  <defs>
+    <linearGradient id="anv" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e4e6eb"/>
+      <stop offset="0.55" stop-color="#b6b9c4"/>
+      <stop offset="1" stop-color="#6e7380"/>
+    </linearGradient>
+  </defs>
+  <path d="M2.2 6.8 L13.8 6.8 L12.8 9.2 C11.4 9.5 10.6 10.1 10.3 11.4 L12.0 13.4 L4.0 13.4 L5.7 11.4 C5.4 10.1 4.4 9.3 2.8 8.7 Z" fill="url(#anv)" stroke="#111214" stroke-width="0.85" stroke-linejoin="round"/>
+  <path d="M8 1.8 L8.7 3.8 L10.7 4.5 L8.7 5.2 L8 7.0 L7.3 5.2 L5.3 4.5 L7.3 3.8 Z" fill="#dcc27a" stroke="#111214" stroke-width="0.5" stroke-linejoin="round"/>
+</svg>

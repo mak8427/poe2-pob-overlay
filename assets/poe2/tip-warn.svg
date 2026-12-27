@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Warning/caveat tooltip block icon: warm amber alert prism -->
+  <defs>
+    <linearGradient id="wn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ebc27a"/>
+      <stop offset="1" stop-color="#c48a3b"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 2.0 L14.1 13.0 C14.3 13.4 14.0 13.9 13.5 13.9 L2.5 13.9 C2.0 13.9 1.7 13.4 1.9 13.0 Z" fill="#2e2414" stroke="url(#wn)" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M8 5.8 L8 9.6" stroke="#ebc27a" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="8" cy="11.7" r="0.95" fill="#ebc27a"/>
+</svg>

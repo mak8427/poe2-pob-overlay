@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Price/metric tooltip block icon: faceted currency gem in calm sky-teal -->
+  <defs>
+    <linearGradient id="vl" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a8d3f0"/>
+      <stop offset="0.55" stop-color="#76aed6"/>
+      <stop offset="1" stop-color="#457194"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 1.6 L13.8 8 L8 14.4 L2.2 8 Z" fill="url(#vl)" stroke="#111214" stroke-width="0.85" stroke-linejoin="round"/>
+  <path d="M8 4.2 L11.3 8 L8 11.8 L4.7 8 Z" fill="#182734" opacity="0.38"/>
+  <path d="M8 1.9 L8 14.1 M2.6 8 L13.4 8" stroke="#cde6f7" stroke-width="0.5" opacity="0.45"/>
+</svg>

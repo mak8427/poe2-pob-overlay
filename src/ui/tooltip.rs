@@ -17,9 +17,9 @@ use crate::ui::assets;
 use crate::ui::scaling::{MonitorMetrics, resolved_window_top_left, scale_px};
 use crate::ui::theme::is_software_cairo_renderer;
 use crate::ui::tooltip_content::{
-    RichTooltip, canonical_glossary_key, glossary_tooltip, parse_rich_text_filtered,
+    RichTooltip, canonical_glossary_key, glossary_tooltip, parse_rich_text_styled,
 };
-use crate::ui::tooltip_style::eu5_keyword_markup_colors;
+use crate::ui::tooltip_style::{eu5_bold_markup_color, eu5_keyword_markup_colors};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::glib::translate::ToGlibPtr;
@@ -89,7 +89,7 @@ const CASCADE_Y_OFFSET_PX: i32 = 14;
 const MAX_LABEL_WIDTH_CHARS: i32 = 42;
 
 const FOOTER_UNLOCKED: &str = "Hold or Middle-Click to lock";
-const FOOTER_LOCKED: &str = "Hover gold terms to inspect";
+const FOOTER_LOCKED: &str = "Hover underlined terms to inspect";
 const FOOTER_MAX_DEPTH: &str = "Max depth";
 
 static NEXT_TRIGGER_ID: AtomicU64 = AtomicU64::new(1);
@@ -152,8 +152,8 @@ fn push_escaped_pango(s: &str, out: &mut String) {
 
 /// Fast single-pass Pango markup renderer for bold-only text (`**...**` with no `[[key]]` links),
 /// avoiding `plain_text` allocation, intermediate `escape_pango` Strings, and `links` Vec.
-fn render_bold_only_markup(seg: &str) -> String {
-    let mut markup = String::with_capacity(seg.len() + 32);
+fn render_bold_only_markup(seg: &str, bold_fg_hex: Option<&str>) -> String {
+    let mut markup = String::with_capacity(seg.len() + 48);
     let mut rest = seg;
     while let Some(open) = rest.find("**") {
         let before = &rest[..open];
@@ -162,9 +162,17 @@ fn render_bold_only_markup(seg: &str) -> String {
         let after = &rest[open + 2..];
         if let Some(close) = after.find("**") {
             let bold_txt = &after[..close];
-            markup.push_str("<b>");
-            push_escaped_pango(bold_txt, &mut markup);
-            markup.push_str("</b>");
+            if let Some(fg) = bold_fg_hex {
+                markup.push_str("<span foreground=\"");
+                markup.push_str(fg);
+                markup.push_str("\" weight=\"bold\">");
+                push_escaped_pango(bold_txt, &mut markup);
+                markup.push_str("</span>");
+            } else {
+                markup.push_str("<b>");
+                push_escaped_pango(bold_txt, &mut markup);
+                markup.push_str("</b>");
+            }
             rest = &after[close + 2..];
         } else {
             markup.push_str("**");
@@ -177,14 +185,15 @@ fn render_bold_only_markup(seg: &str) -> String {
     markup
 }
 
-/// Renders tooltip body text with two fast paths before invoking `parse_rich_text_filtered`:
+/// Renders tooltip body text with two fast paths before invoking `parse_rich_text_styled`:
 /// - Neither `[[` nor `**` -> `Plain` (`Label::set_text`, zero allocations, skips GMarkup XML).
 /// - Bold-only (`**` without `[[`) -> single-pass `render_bold_only_markup` (no `links` / `plain`).
-/// - Contains `[[` -> delegates to `parse_rich_text_filtered` for inline keyword hit-testing.
+/// - Contains `[[` -> delegates to `parse_rich_text_styled` for inline keyword hit-testing.
 fn render_tooltip_text<F: FnMut(&str) -> bool>(
     text: &str,
     kw_fg_hex: &str,
     kw_underline_hex: &str,
+    bold_fg_hex: Option<&str>,
     is_interactive: F,
 ) -> RenderedTooltipText {
     let has_links = text.contains("[[");
@@ -193,14 +202,79 @@ fn render_tooltip_text<F: FnMut(&str) -> bool>(
             return RenderedTooltipText::Plain;
         }
         return RenderedTooltipText::Markup {
-            markup: render_bold_only_markup(text),
+            markup: render_bold_only_markup(text, bold_fg_hex),
             links: Vec::new(),
         };
     }
-    let parsed = parse_rich_text_filtered(text, kw_fg_hex, kw_underline_hex, is_interactive);
+    let parsed = parse_rich_text_styled(
+        text,
+        kw_fg_hex,
+        kw_underline_hex,
+        bold_fg_hex,
+        is_interactive,
+    );
     RenderedTooltipText::Markup {
         markup: parsed.markup,
         links: parsed.links,
+    }
+}
+
+/// Parsed single phrase line inside a tooltip section: optional custom SVG icon, semantic row
+/// CSS class (`.row-*`), and trimmed body text stripped of its leading Unicode symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TooltipPhrase<'a> {
+    icon: Option<&'static str>,
+    tone_class: &'static CStr,
+    body: &'a str,
+}
+
+fn parse_tooltip_phrase_line(raw: &str) -> TooltipPhrase<'_> {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return TooltipPhrase {
+            icon: None,
+            tone_class: c"row-neutral",
+            body: "",
+        };
+    };
+    let mapped: Option<(&'static str, &'static CStr)> = match first {
+        '✓' => Some((assets::TIP_CHECK, c"row-pos")),
+        '⚠' => Some((assets::TIP_WARN, c"row-warn")),
+        '⏳' => Some((assets::TIP_CLOCK, c"row-warn")),
+        '✕' | '×' | '✗' => Some((assets::TIP_CROSS, c"row-neg")),
+        '🛡' => Some((assets::TIP_SHIELD, c"row-def")),
+        '⚔' => Some((assets::TIP_SWORD, c"row-off")),
+        '⚒' => Some((assets::TIP_CRAFT, c"row-craft")),
+        '✦' | '★' | '✧' => Some((assets::TIP_SPARK, c"row-craft")),
+        '◈' | '⚖' => Some((assets::TIP_VALUE, c"row-price")),
+        '•' | '·' => Some((assets::TIP_BULLET, c"row-neutral")),
+        _ => None,
+    };
+    let Some((icon, tone_class)) = mapped else {
+        return TooltipPhrase {
+            icon: None,
+            tone_class: c"row-neutral",
+            body: trimmed,
+        };
+    };
+    let mut rest = &trimmed[first.len_utf8()..];
+    // Strip optional Unicode emoji variation selector (U+FE0F) after glyphs like 🛡 / ⚔ / ⚠ / ⚒.
+    if let Some(after_vs) = rest.strip_prefix('\u{fe0f}') {
+        rest = after_vs;
+    }
+    let body = rest.trim_start();
+    if body.is_empty() {
+        TooltipPhrase {
+            icon: None,
+            tone_class: c"row-neutral",
+            body: trimmed,
+        }
+    } else {
+        TooltipPhrase {
+            icon: Some(icon),
+            tone_class,
+            body,
+        }
     }
 }
 
@@ -1775,6 +1849,7 @@ impl TooltipManager {
         breadcrumb: &str,
     ) -> BuiltCard {
         let (kw_fg, kw_ul) = eu5_keyword_markup_colors(cfg);
+        let bold_fg = eu5_bold_markup_color(cfg);
         let ancestor_end = (depth + 1).min(active_keys.len());
         let ancestors = &active_keys[..ancestor_end];
         let allow_nested = depth + 1 < MAX_DEPTH;
@@ -1811,10 +1886,19 @@ impl TooltipManager {
             body.append(&bc_lbl);
         }
 
-        // Compact meta row: [CAT] [spacer] [Badge] [Lock pill] above full-width Title so both
-        // Wayland Layer-Shell and X11 GtkPopover stay strictly within clamp_tooltip_width.
+        // Header row: bespoke 32px PoE 2 medallion emblem beside [CAT / Badge / Lock] + Title.
+        let hdr_row = GtkBox::new(Orientation::Horizontal, 9);
+        add_css_class_cstr(&hdr_row, c"eu5-tip-hdr-row");
+
+        let emblem_name = assets::tooltip_emblem_for(tip.category, &tip.title);
+        let emblem = assets::emblem_widget(emblem_name, scale_px(32, scale, 26));
+        emblem.set_valign(Align::Center);
+        hdr_row.append(&emblem);
+
         let hdr = GtkBox::new(Orientation::Vertical, 3);
         add_css_class_cstr(&hdr, c"eu5-tip-hdr");
+        hdr.set_hexpand(true);
+        hdr.set_valign(Align::Center);
 
         let meta_row = GtkBox::new(Orientation::Horizontal, 5);
         let cat_lbl = Label::new(Some(&category_short_label(tip.category)));
@@ -1859,12 +1943,14 @@ impl TooltipManager {
         add_css_class_cstr(&title_lbl, c"eu5-tip-title");
         title_lbl.set_wrap(true);
         title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-        title_lbl.set_max_width_chars(32);
+        title_lbl.set_max_width_chars(28);
         title_lbl.set_hexpand(true);
         title_lbl.set_xalign(0.0);
         title_lbl.set_valign(Align::Center);
         hdr.append(&title_lbl);
-        body.append(&hdr);
+
+        hdr_row.append(&hdr);
+        body.append(&hdr_row);
 
         // Divider
         let divider = GtkBox::new(Orientation::Horizontal, 0);
@@ -1876,7 +1962,7 @@ impl TooltipManager {
         if !tip.summary.trim().is_empty() {
             let sum_lbl = Label::new(None);
             add_css_class_cstr(&sum_lbl, c"eu5-tip-summary");
-            match render_tooltip_text(&tip.summary, kw_fg, kw_ul, |key| {
+            match render_tooltip_text(&tip.summary, kw_fg, kw_ul, Some(bold_fg), |key| {
                 allow_nested && !ancestors.contains(&Some(key))
             }) {
                 RenderedTooltipText::Plain => sum_lbl.set_text(&tip.summary),
@@ -1894,12 +1980,14 @@ impl TooltipManager {
             body.append(&sum_lbl);
         }
 
-        // Structured sections
+        // Structured sections: split each line into a spacious semantic phrase block with its own
+        // custom vector icon and low-fatigue left rail so dense text is effortlessly scannable.
+        let phrase_icon_px = scale_px(13, scale, 11);
         for sec in &tip.sections {
             if sec.body.trim().is_empty() {
                 continue;
             }
-            let sec_box = GtkBox::new(Orientation::Vertical, 2);
+            let sec_box = GtkBox::new(Orientation::Vertical, 4);
             add_css_class_cstr(&sec_box, c"eu5-tip-section");
             if !sec.heading.trim().is_empty() {
                 let sec_hdr_txt: Cow<'_, str> = if sec
@@ -1919,32 +2007,59 @@ impl TooltipManager {
                 sec_hdr.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
                 sec_box.append(&sec_hdr);
             }
-            let sec_body = Label::new(None);
-            add_css_class_cstr(&sec_body, c"eu5-tip-sec-body");
-            match render_tooltip_text(&sec.body, kw_fg, kw_ul, |key| {
-                allow_nested && !ancestors.contains(&Some(key))
-            }) {
-                RenderedTooltipText::Plain => sec_body.set_text(&sec.body),
-                RenderedTooltipText::Markup { markup, links } => {
-                    sec_body.set_markup(&markup);
-                    if !links.is_empty() && allow_nested {
-                        attach_inline_keyword_hover(&sec_body, links, depth, self.clone());
+            let rows_box = GtkBox::new(Orientation::Vertical, 5);
+            add_css_class_cstr(&rows_box, c"eu5-tip-rows");
+            for line in sec.body.lines() {
+                let phrase = parse_tooltip_phrase_line(line);
+                if phrase.body.is_empty() {
+                    continue;
+                }
+                let row = GtkBox::new(Orientation::Horizontal, 7);
+                add_css_class_cstr(&row, c"eu5-tip-row");
+                add_css_class_cstr(&row, phrase.tone_class);
+                if let Some(ico_name) = phrase.icon {
+                    let ico = assets::icon_widget(ico_name, phrase_icon_px);
+                    add_css_class_cstr(&ico, c"eu5-tip-row-ico");
+                    ico.set_valign(Align::Start);
+                    row.append(&ico);
+                }
+                let row_lbl = Label::new(None);
+                add_css_class_cstr(&row_lbl, c"eu5-tip-row-lbl");
+                match render_tooltip_text(phrase.body, kw_fg, kw_ul, Some(bold_fg), |key| {
+                    allow_nested && !ancestors.contains(&Some(key))
+                }) {
+                    RenderedTooltipText::Plain => row_lbl.set_text(phrase.body),
+                    RenderedTooltipText::Markup { markup, links } => {
+                        row_lbl.set_markup(&markup);
+                        if !links.is_empty() && allow_nested {
+                            attach_inline_keyword_hover(&row_lbl, links, depth, self.clone());
+                        }
                     }
                 }
+                row_lbl.set_wrap(true);
+                row_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+                row_lbl.set_max_width_chars(if phrase.icon.is_some() { 37 } else { 40 });
+                row_lbl.set_hexpand(true);
+                row_lbl.set_xalign(0.0);
+                row.append(&row_lbl);
+                rows_box.append(&row);
             }
-            sec_body.set_wrap(true);
-            sec_body.set_wrap_mode(pango::WrapMode::WordChar);
-            sec_body.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
-            sec_body.set_xalign(0.0);
-            sec_box.append(&sec_body);
+            sec_box.append(&rows_box);
             body.append(&sec_box);
         }
 
-        // Optional actionable note
+        // Optional actionable takeaway callout with crisp lantern icon
         if let Some(note) = tip.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let note_wrap = GtkBox::new(Orientation::Horizontal, 7);
+            add_css_class_cstr(&note_wrap, c"eu5-tip-note-wrap");
+            let note_ico = assets::icon_widget(assets::TIP_TIP, scale_px(14, scale, 11));
+            add_css_class_cstr(&note_ico, c"eu5-tip-note-ico");
+            note_ico.set_valign(Align::Start);
+            note_wrap.append(&note_ico);
+
             let note_lbl = Label::new(None);
-            add_css_class_cstr(&note_lbl, c"eu5-tip-note");
-            match render_tooltip_text(note, kw_fg, kw_ul, |key| {
+            add_css_class_cstr(&note_lbl, c"eu5-tip-note-lbl");
+            match render_tooltip_text(note, kw_fg, kw_ul, Some(bold_fg), |key| {
                 allow_nested && !ancestors.contains(&Some(key))
             }) {
                 RenderedTooltipText::Plain => note_lbl.set_text(note),
@@ -1957,9 +2072,11 @@ impl TooltipManager {
             }
             note_lbl.set_wrap(true);
             note_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-            note_lbl.set_max_width_chars(MAX_LABEL_WIDTH_CHARS);
+            note_lbl.set_max_width_chars(37);
+            note_lbl.set_hexpand(true);
             note_lbl.set_xalign(0.0);
-            body.append(&note_lbl);
+            note_wrap.append(&note_lbl);
+            body.append(&note_wrap);
         }
 
         // Inline `[[keyword]]` hover links in the tooltip body provide nested inspection cleanly
@@ -2004,8 +2121,11 @@ impl TooltipManager {
             let link_box = GtkBox::new(Orientation::Horizontal, 0);
             link_box.set_halign(Align::End);
             link_box.set_valign(Align::Center);
-            let append_ref_btn = |label: &str, url: &str| {
-                let btn = Button::with_label(label);
+            let ref_icon_px = scale_px(11, scale, 9);
+            let append_ref_btn = |icon_name: &str, label: &str, url: &str| {
+                let btn = Button::new();
+                let (btn_row, _) = assets::icon_label(icon_name, ref_icon_px, label);
+                btn.set_child(Some(&btn_row));
                 add_css_class_cstr(&btn, c"eu5-wiki-btn");
                 btn.set_focusable(false);
                 btn.set_focus_on_click(false);
@@ -2028,14 +2148,14 @@ impl TooltipManager {
             };
             if let Some(url) = wiki_url {
                 let lbl = if forum_url.is_some() {
-                    "↗ Wiki"
+                    "Wiki"
                 } else {
-                    "↗ PoE 2 Wiki"
+                    "PoE 2 Wiki"
                 };
-                append_ref_btn(lbl, url);
+                append_ref_btn(assets::ICON_WIKI, lbl, url);
             }
             if let Some(url) = forum_url {
-                append_ref_btn("↗ Forum", url);
+                append_ref_btn(assets::ICON_FORUM, "Forum", url);
             }
             footer_row.append(&link_box);
         }
@@ -2814,7 +2934,7 @@ fn attach_inline_keyword_hover(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::tooltip_content::parse_rich_text;
+    use crate::ui::tooltip_content::{parse_rich_text, parse_rich_text_filtered};
 
     #[test]
     fn depth0_opens_left_when_hud_in_right_half_and_right_when_hud_in_left_half() {
@@ -3069,22 +3189,25 @@ mod tests {
         ];
         for text in samples {
             for allow_armour in [true, false] {
-                let reference = parse_rich_text_filtered(text, "#e6cc80", "#8c682b", |k| {
-                    allow_armour || k != "armour"
-                });
-                match render_tooltip_text(text, "#e6cc80", "#8c682b", |k| {
-                    allow_armour || k != "armour"
-                }) {
-                    RenderedTooltipText::Plain => {
-                        assert!(
-                            reference.links.is_empty(),
-                            "plain fast-path missed links for {text}"
-                        );
-                        assert!(!text.contains("[[") && !text.contains("**"));
-                    }
-                    RenderedTooltipText::Markup { markup, links } => {
-                        assert_eq!(markup, reference.markup, "markup mismatch for {text}");
-                        assert_eq!(links, reference.links, "links mismatch for {text}");
+                for bold_fg in [None, Some("#e3cfa0")] {
+                    let reference =
+                        parse_rich_text_styled(text, "#88b4e6", "#4a6b94", bold_fg, |k| {
+                            allow_armour || k != "armour"
+                        });
+                    match render_tooltip_text(text, "#88b4e6", "#4a6b94", bold_fg, |k| {
+                        allow_armour || k != "armour"
+                    }) {
+                        RenderedTooltipText::Plain => {
+                            assert!(
+                                reference.links.is_empty(),
+                                "plain fast-path missed links for {text}"
+                            );
+                            assert!(!text.contains("[[") && !text.contains("**"));
+                        }
+                        RenderedTooltipText::Markup { markup, links } => {
+                            assert_eq!(markup, reference.markup, "markup mismatch for {text}");
+                            assert_eq!(links, reference.links, "links mismatch for {text}");
+                        }
                     }
                 }
             }
@@ -3109,17 +3232,51 @@ mod tests {
                 .chain(tip.sections.iter().map(|s| s.body.as_str()))
                 .chain(tip.note.as_deref())
             {
-                let ref_parsed =
-                    parse_rich_text_filtered(field, "#e6cc80", "#8c682b", |k| k != "armour");
-                if let RenderedTooltipText::Markup { markup, links } =
-                    render_tooltip_text(field, "#e6cc80", "#8c682b", |k| k != "armour")
-                {
+                let ref_parsed = parse_rich_text_styled(
+                    field,
+                    "#88b4e6",
+                    "#4a6b94",
+                    Some("#e3cfa0"),
+                    |k| k != "armour",
+                );
+                if let RenderedTooltipText::Markup { markup, links } = render_tooltip_text(
+                    field,
+                    "#88b4e6",
+                    "#4a6b94",
+                    Some("#e3cfa0"),
+                    |k| k != "armour",
+                ) {
                     assert_eq!(markup, ref_parsed.markup, "{key} field mismatch");
                     assert_eq!(links, ref_parsed.links, "{key} links mismatch");
                 } else {
                     assert!(ref_parsed.links.is_empty(), "{key} missed links");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tooltip_phrase_line_parser_extracts_icons_tones_and_variation_selectors() {
+        let cases = [
+            ("🛡\u{fe0f} Uses entropy.", Some(assets::TIP_SHIELD), c"row-def", "Uses entropy."),
+            ("🛡 Offsets bleed.", Some(assets::TIP_SHIELD), c"row-def", "Offsets bleed."),
+            ("⚔\u{fe0f} Hits harder.", Some(assets::TIP_SWORD), c"row-off", "Hits harder."),
+            ("✓ Dodges spells.", Some(assets::TIP_CHECK), c"row-pos", "Dodges spells."),
+            ("⚠\u{fe0f} Zero max hit.", Some(assets::TIP_WARN), c"row-warn", "Zero max hit."),
+            ("⏳ Trade rate limited.", Some(assets::TIP_CLOCK), c"row-warn", "Trade rate limited."),
+            ("✕ Cannot whittle.", Some(assets::TIP_CROSS), c"row-neg", "Cannot whittle."),
+            ("⚒\u{fe0f} Rerolls lowest mod.", Some(assets::TIP_CRAFT), c"row-craft", "Rerolls lowest mod."),
+            ("✦ Scales from flat.", Some(assets::TIP_SPARK), c"row-craft", "Scales from flat."),
+            ("★ High value mod.", Some(assets::TIP_SPARK), c"row-craft", "High value mod."),
+            ("◈ Now: ~3.8 Ex.", Some(assets::TIP_VALUE), c"row-price", "Now: ~3.8 Ex."),
+            ("• Plain bullet.", Some(assets::TIP_BULLET), c"row-neutral", "Plain bullet."),
+            ("Plain text paragraph.", None, c"row-neutral", "Plain text paragraph."),
+        ];
+        for (raw, want_ico, want_cls, want_body) in cases {
+            let parsed = parse_tooltip_phrase_line(raw);
+            assert_eq!(parsed.icon, want_ico, "icon mismatch for {raw}");
+            assert_eq!(parsed.tone_class, want_cls, "tone mismatch for {raw}");
+            assert_eq!(parsed.body, want_body, "body mismatch for {raw}");
         }
     }
 

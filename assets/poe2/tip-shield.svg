@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Defense tooltip block icon: forged heater shield in calm periwinkle-steel -->
+  <defs>
+    <linearGradient id="sh" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#afc8eb"/>
+      <stop offset="0.55" stop-color="#7fa4d6"/>
+      <stop offset="1" stop-color="#4e6f9c"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 1.5 L13.4 3.5 L13.1 8.1 C12.9 11.1 10.7 13.3 8 14.6 C5.3 13.3 3.1 11.1 2.9 8.1 L2.6 3.5 Z" fill="url(#sh)" stroke="#111214" stroke-width="0.9" stroke-linejoin="round"/>
+  <path d="M8 3.1 L11.8 4.5 L11.5 8.0 C11.3 10.2 9.8 11.8 8 12.8 Z" fill="#182334" opacity="0.42"/>
+  <path d="M8 3.0 L8 13.0" stroke="#d4e3f7" stroke-width="0.65" opacity="0.55"/>
+</svg>

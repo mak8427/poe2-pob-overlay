@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Neutral bullet tooltip block icon: crisp beveled slate lozenge -->
+  <defs>
+    <linearGradient id="bl" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#c4c7d0"/>
+      <stop offset="1" stop-color="#6e7380"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 4.0 L11.8 8 L8 12.0 L4.2 8 Z" fill="url(#bl)" stroke="#111214" stroke-width="0.8" stroke-linejoin="round"/>
+  <circle cx="8" cy="8" r="1.2" fill="#e4e6eb" opacity="0.55"/>
+</svg>

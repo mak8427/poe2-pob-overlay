@@ -17,6 +17,7 @@
 //! present and fall back instantly to the embedded SVG orbs otherwise (offline, first launch,
 //! opt-out via `POE2_OVERLAY_NO_CDN_ICONS=1`).
 
+use gtk4::glib;
 use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Image, Label, Orientation, Picture, Widget, gdk, gio};
@@ -131,6 +132,22 @@ pub(crate) const ASSETS: &[(&str, &[u8])] = &[
     svg!("icon-resize-grip.svg"),
     svg!("icon-lock.svg"),
     svg!("icon-maps.svg"),
+    // Custom HUD tab & tooltip reference icons
+    svg!("icon-craft-tab.svg"),
+    svg!("icon-wiki.svg"),
+    svg!("icon-forum.svg"),
+    // Semantic tooltip phrase-block vector icons
+    svg!("tip-shield.svg"),
+    svg!("tip-sword.svg"),
+    svg!("tip-check.svg"),
+    svg!("tip-warn.svg"),
+    svg!("tip-cross.svg"),
+    svg!("tip-craft.svg"),
+    svg!("tip-spark.svg"),
+    svg!("tip-value.svg"),
+    svg!("tip-clock.svg"),
+    svg!("tip-tip.svg"),
+    svg!("tip-bullet.svg"),
 ];
 
 pub(crate) const ICON_PIN: &str = "icon-pin.svg";
@@ -144,6 +161,20 @@ pub(crate) const ICON_DRAG_GRIP: &str = "icon-drag-grip.svg";
 pub(crate) const ICON_RESIZE_GRIP: &str = "icon-resize-grip.svg";
 pub(crate) const ICON_LOCK: &str = "icon-lock.svg";
 pub(crate) const ICON_MAPS: &str = "icon-maps.svg";
+pub(crate) const ICON_CRAFT_TAB: &str = "icon-craft-tab.svg";
+pub(crate) const ICON_WIKI: &str = "icon-wiki.svg";
+pub(crate) const ICON_FORUM: &str = "icon-forum.svg";
+pub(crate) const TIP_SHIELD: &str = "tip-shield.svg";
+pub(crate) const TIP_SWORD: &str = "tip-sword.svg";
+pub(crate) const TIP_CHECK: &str = "tip-check.svg";
+pub(crate) const TIP_WARN: &str = "tip-warn.svg";
+pub(crate) const TIP_CROSS: &str = "tip-cross.svg";
+pub(crate) const TIP_CRAFT: &str = "tip-craft.svg";
+pub(crate) const TIP_SPARK: &str = "tip-spark.svg";
+pub(crate) const TIP_VALUE: &str = "tip-value.svg";
+pub(crate) const TIP_CLOCK: &str = "tip-clock.svg";
+pub(crate) const TIP_TIP: &str = "tip-tip.svg";
+pub(crate) const TIP_BULLET: &str = "tip-bullet.svg";
 pub(crate) const ORB_DIVINE: &str = "orb-divine.svg";
 pub(crate) const ORB_EXALTED: &str = "orb-exalted.svg";
 pub(crate) const ORB_CHAOS: &str = "orb-chaos.svg";
@@ -185,7 +216,190 @@ fn asset_index(name: &str) -> Option<usize> {
         "icon-resize-grip.svg" => Some(30),
         "icon-lock.svg" => Some(31),
         "icon-maps.svg" => Some(32),
+        "icon-craft-tab.svg" => Some(33),
+        "icon-wiki.svg" => Some(34),
+        "icon-forum.svg" => Some(35),
+        "tip-shield.svg" => Some(36),
+        "tip-sword.svg" => Some(37),
+        "tip-check.svg" => Some(38),
+        "tip-warn.svg" => Some(39),
+        "tip-cross.svg" => Some(40),
+        "tip-craft.svg" => Some(41),
+        "tip-spark.svg" => Some(42),
+        "tip-value.svg" => Some(43),
+        "tip-clock.svg" => Some(44),
+        "tip-tip.svg" => Some(45),
+        "tip-bullet.svg" => Some(46),
         _ => None,
+    }
+}
+
+macro_rules! emblem_png {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("../../assets/poe2/emblems/", $name)) as &[u8],
+        )
+    };
+}
+
+/// Embedded bespoke 96×96 rounded PNG medallions for tooltip headers (decoded in-memory via
+/// `gdk::Texture::from_bytes`, zero disk writes, crisp on 1×–3× HiDPI).
+pub(crate) const EMBLEMS: &[(&str, &[u8])] = &[
+    // 9 category medallions
+    emblem_png!("emblem-defense.png"),
+    emblem_png!("emblem-offense.png"),
+    emblem_png!("emblem-pricing.png"),
+    emblem_png!("emblem-mechanic.png"),
+    emblem_png!("emblem-modifier.png"),
+    emblem_png!("emblem-stat.png"),
+    emblem_png!("emblem-build.png"),
+    emblem_png!("emblem-waystone.png"),
+    emblem_png!("emblem-control.png"),
+    // 8 specialized PoE 2 / Wiki-inspired mechanic medallions
+    emblem_png!("emblem-whittling.png"),
+    emblem_png!("emblem-vitality.png"),
+    emblem_png!("emblem-resist.png"),
+    emblem_png!("emblem-fracture.png"),
+    emblem_png!("emblem-spirit.png"),
+    emblem_png!("emblem-corrupt.png"),
+    emblem_png!("emblem-desecrate.png"),
+    emblem_png!("emblem-anoint.png"),
+];
+
+pub(crate) const EMBLEM_DEFENSE: &str = "emblem-defense.png";
+pub(crate) const EMBLEM_OFFENSE: &str = "emblem-offense.png";
+pub(crate) const EMBLEM_PRICING: &str = "emblem-pricing.png";
+pub(crate) const EMBLEM_MECHANIC: &str = "emblem-mechanic.png";
+pub(crate) const EMBLEM_MODIFIER: &str = "emblem-modifier.png";
+pub(crate) const EMBLEM_STAT: &str = "emblem-stat.png";
+pub(crate) const EMBLEM_BUILD: &str = "emblem-build.png";
+pub(crate) const EMBLEM_WAYSTONE: &str = "emblem-waystone.png";
+pub(crate) const EMBLEM_CONTROL: &str = "emblem-control.png";
+pub(crate) const EMBLEM_WHITTLING: &str = "emblem-whittling.png";
+pub(crate) const EMBLEM_VITALITY: &str = "emblem-vitality.png";
+pub(crate) const EMBLEM_RESIST: &str = "emblem-resist.png";
+pub(crate) const EMBLEM_FRACTURE: &str = "emblem-fracture.png";
+pub(crate) const EMBLEM_SPIRIT: &str = "emblem-spirit.png";
+pub(crate) const EMBLEM_CORRUPT: &str = "emblem-corrupt.png";
+pub(crate) const EMBLEM_DESECRATE: &str = "emblem-desecrate.png";
+pub(crate) const EMBLEM_ANOINT: &str = "emblem-anoint.png";
+
+fn emblem_index(name: &str) -> Option<usize> {
+    match name {
+        "emblem-defense.png" => Some(0),
+        "emblem-offense.png" => Some(1),
+        "emblem-pricing.png" => Some(2),
+        "emblem-mechanic.png" => Some(3),
+        "emblem-modifier.png" => Some(4),
+        "emblem-stat.png" => Some(5),
+        "emblem-build.png" => Some(6),
+        "emblem-waystone.png" => Some(7),
+        "emblem-control.png" => Some(8),
+        "emblem-whittling.png" => Some(9),
+        "emblem-vitality.png" => Some(10),
+        "emblem-resist.png" => Some(11),
+        "emblem-fracture.png" => Some(12),
+        "emblem-spirit.png" => Some(13),
+        "emblem-corrupt.png" => Some(14),
+        "emblem-desecrate.png" => Some(15),
+        "emblem-anoint.png" => Some(16),
+        _ => None,
+    }
+}
+
+/// Selects the most iconic PoE 2 medallion emblem for a tooltip header: specialized mechanic
+/// artwork when the title matches an iconic PoE 2 system (Whittling, Fracture, Spirit, Vaal
+/// Corruption, Abyssal Desecration, Liquid Emotion Anoint, Elemental Ward, Life/ES Vitality),
+/// otherwise the matching category emblem.
+pub(crate) fn tooltip_emblem_for(category: &str, title: &str) -> &'static str {
+    let low = title.to_ascii_lowercase();
+    if low.contains("whittl")
+        || low.contains("erasure")
+        || low.contains("sinistral")
+        || low.contains("dextral")
+    {
+        return EMBLEM_WHITTLING;
+    }
+    if low.contains("fractur") {
+        return EMBLEM_FRACTURE;
+    }
+    if low.contains("spirit") {
+        return EMBLEM_SPIRIT;
+    }
+    if low.contains("corrupt")
+        || low.contains("vaal")
+        || low.contains("sanctif")
+        || low.contains("bloodmark")
+    {
+        return EMBLEM_CORRUPT;
+    }
+    if low.contains("desecrat")
+        || low.contains("abyss")
+        || low.contains("well of souls")
+        || low.contains("preserved ")
+        || low.contains("jawbone")
+        || low.contains("collarbone")
+        || low.contains("vertebra")
+        || low.contains("cranium")
+    {
+        return EMBLEM_DESECRATE;
+    }
+    if low.contains("anoint")
+        || low.contains("instill")
+        || low.contains("emotion")
+        || low.contains("distilled")
+        || low.contains("liquid ")
+    {
+        return EMBLEM_ANOINT;
+    }
+    if low.contains("resist")
+        || low.contains("overcap")
+        || low.contains("penetration")
+        || low.contains("exposure")
+        || low.contains("ailment")
+        || low.contains("freeze")
+        || low.contains("ignite")
+        || low.contains("shock")
+        || low.contains("electrocute")
+        || low.contains("chill")
+        || low.contains("chaos")
+    {
+        return EMBLEM_RESIST;
+    }
+    if low.contains("life")
+        || low.contains("energy shield")
+        || low.contains("ehp")
+        || low.contains("effective hp")
+        || low.contains("regen")
+        || low.contains("leech")
+        || low.contains("recoup")
+        || low.contains("mana")
+        || low.contains("vitality")
+        || low.contains("max hit")
+    {
+        return EMBLEM_VITALITY;
+    }
+
+    let cat = category.trim();
+    if cat.eq_ignore_ascii_case("defense") {
+        EMBLEM_DEFENSE
+    } else if cat.eq_ignore_ascii_case("offense") {
+        EMBLEM_OFFENSE
+    } else if cat.eq_ignore_ascii_case("pricing") {
+        EMBLEM_PRICING
+    } else if cat.eq_ignore_ascii_case("mechanic") {
+        EMBLEM_MECHANIC
+    } else if cat.eq_ignore_ascii_case("modifier") {
+        EMBLEM_MODIFIER
+    } else if cat.eq_ignore_ascii_case("build") {
+        EMBLEM_BUILD
+    } else if cat.eq_ignore_ascii_case("waystone") {
+        EMBLEM_WAYSTONE
+    } else if cat.eq_ignore_ascii_case("control") {
+        EMBLEM_CONTROL
+    } else {
+        EMBLEM_STAT
     }
 }
 
@@ -325,6 +539,35 @@ thread_local! {
     /// zero hashing, zero allocations, and a hard bound of `ASSETS.len()` entries.
     static SVG_PAINTABLES: RefCell<[Option<Option<gdk::Paintable>>; ASSETS.len()]> =
         const { RefCell::new([const { None }; ASSETS.len()]) };
+    /// Fixed-size cache of in-memory decoded PNG medallion paintables (`gdk::Texture`), zero disk
+    /// writes and O(1) lookup by [`emblem_index`].
+    static EMBLEM_PAINTABLES: RefCell<[Option<Option<gdk::Paintable>>; EMBLEMS.len()]> =
+        const { RefCell::new([const { None }; EMBLEMS.len()]) };
+}
+
+fn emblem_paintable(name: &str) -> Option<gdk::Paintable> {
+    let idx = emblem_index(name)?;
+    if let Some(cached) = EMBLEM_PAINTABLES.with(|c| c.borrow()[idx].clone()) {
+        return cached;
+    }
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(EMBLEMS[idx].1));
+    let paintable = gtk4::gdk_pixbuf::Pixbuf::from_stream(&stream, gio::Cancellable::NONE)
+        .ok()
+        .map(|pb| gdk::Texture::for_pixbuf(&pb).upcast());
+    EMBLEM_PAINTABLES.with(|c| c.borrow_mut()[idx] = Some(paintable.clone()));
+    paintable
+}
+
+/// Crisp 96×96 bespoke painted medallion rendered at `size_px` logical pixels (HiDPI crisp).
+pub(crate) fn emblem_widget(name: &str, size_px: i32) -> Image {
+    let img = match emblem_paintable(name) {
+        Some(p) => Image::from_paintable(Some(&p)),
+        None => Image::new(),
+    };
+    img.set_pixel_size(size_px);
+    add_css_class_cstr(&img, c"eu5-tip-emblem");
+    img.set_can_target(false);
+    img
 }
 
 fn svg_paintable(name: &str) -> Option<gdk::Paintable> {
@@ -782,7 +1025,7 @@ mod tests {
 
     #[test]
     fn every_embedded_asset_is_non_empty_valid_svg() {
-        assert_eq!(ASSETS.len(), 33);
+        assert_eq!(ASSETS.len(), 47);
         for (name, bytes) in ASSETS {
             assert!(name.ends_with(".svg"), "{name}");
             assert!(bytes.len() > 200, "{name} suspiciously small");
@@ -842,6 +1085,20 @@ mod tests {
             ICON_RESIZE_GRIP,
             ICON_LOCK,
             ICON_MAPS,
+            ICON_CRAFT_TAB,
+            ICON_WIKI,
+            ICON_FORUM,
+            TIP_SHIELD,
+            TIP_SWORD,
+            TIP_CHECK,
+            TIP_WARN,
+            TIP_CROSS,
+            TIP_CRAFT,
+            TIP_SPARK,
+            TIP_VALUE,
+            TIP_CLOCK,
+            TIP_TIP,
+            TIP_BULLET,
             ORB_DIVINE,
             ORB_EXALTED,
             ORB_CHAOS,
@@ -1051,5 +1308,48 @@ mod tests {
             assert!(embedded(svg_fallback_for(k)).is_some(), "{k}");
             assert!(crate::price::economy::known_currency_icon_url(k).is_some(), "{k}");
         }
+    }
+
+    #[test]
+    fn embedded_emblems_are_valid_pngs_and_route_diversely() {
+        assert_eq!(EMBLEMS.len(), 17);
+        let mut names: Vec<&str> = EMBLEMS.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), EMBLEMS.len());
+        for (i, (name, bytes)) in EMBLEMS.iter().enumerate() {
+            assert!(name.ends_with(".png"), "{name}");
+            assert_eq!(emblem_index(name), Some(i), "emblem_index mismatch for {name}");
+            assert!(
+                bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+                "{name} invalid PNG header"
+            );
+            assert!(
+                bytes.len() > 1000 && bytes.len() < 24_576,
+                "{name} unexpected size {}",
+                bytes.len()
+            );
+        }
+        assert_eq!(emblem_index("nope.png"), None);
+
+        // Specialized PoE 2 mechanic routing
+        assert_eq!(tooltip_emblem_for("defense", "Life Regeneration"), EMBLEM_VITALITY);
+        assert_eq!(tooltip_emblem_for("defense", "Evasion"), EMBLEM_DEFENSE);
+        assert_eq!(tooltip_emblem_for("defense", "Fire Resistance"), EMBLEM_RESIST);
+        assert_eq!(tooltip_emblem_for("mechanic", "Omen of Whittling"), EMBLEM_WHITTLING);
+        assert_eq!(tooltip_emblem_for("mechanic", "Fracturing Orb"), EMBLEM_FRACTURE);
+        assert_eq!(tooltip_emblem_for("stat", "Spirit"), EMBLEM_SPIRIT);
+        assert_eq!(tooltip_emblem_for("mechanic", "Vaal Orb Corruption"), EMBLEM_CORRUPT);
+        assert_eq!(tooltip_emblem_for("pricing", "Preserved Rib"), EMBLEM_DESECRATE);
+        assert_eq!(tooltip_emblem_for("mechanic", "Amulet Anointing"), EMBLEM_ANOINT);
+        // Category fallbacks
+        assert_eq!(tooltip_emblem_for("offense", "Combo DPS"), EMBLEM_OFFENSE);
+        assert_eq!(tooltip_emblem_for("pricing", "Exalted Orb"), EMBLEM_PRICING);
+        assert_eq!(tooltip_emblem_for("build", "Build Archetype"), EMBLEM_BUILD);
+        assert_eq!(tooltip_emblem_for("waystone", "Waystone Tier"), EMBLEM_WAYSTONE);
+        assert_eq!(tooltip_emblem_for("modifier", "Prefix"), EMBLEM_MODIFIER);
+        assert_eq!(tooltip_emblem_for("control", "Pin Overlay"), EMBLEM_CONTROL);
+        assert_eq!(tooltip_emblem_for("mechanic", "Quality"), EMBLEM_MECHANIC);
+        assert_eq!(tooltip_emblem_for("stat", "Item Level"), EMBLEM_STAT);
     }
 }

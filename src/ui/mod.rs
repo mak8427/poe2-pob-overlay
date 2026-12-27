@@ -24,8 +24,8 @@ use crate::focus_watch::FocusContext;
 use crate::maps::TabletRelicReport;
 use crate::types::{ComparisonResult, PriceQueryOptions};
 use crate::ui::assets::{
-    ICON_DRAG_GRIP, ICON_FIXER_WARN, ICON_MAPS, ICON_PIN, ICON_PRICE, ICON_RESIZE_GRIP, ICON_SYNC,
-    ICON_VS, header_endcaps, icon_label, icon_widget,
+    ICON_CRAFT_TAB, ICON_DRAG_GRIP, ICON_FIXER_WARN, ICON_MAPS, ICON_PIN, ICON_PRICE,
+    ICON_RESIZE_GRIP, ICON_SYNC, ICON_VS, header_endcaps, icon_label, icon_widget,
 };
 use crate::ui::build_drawer::BuildDoctorUiState;
 use crate::ui::craft_tab::CraftUiState;
@@ -255,6 +255,7 @@ struct UiState {
     nav_row: GtkBox,
     nav_tab_btns: [Button; 6],
     nav_price_icon: Image,
+    nav_craft_icon: Image,
     nav_spacer: GtkBox,
     nav_equip_btn: Button,
     body_box: GtkBox,
@@ -715,7 +716,13 @@ impl OverlayUi {
             .and_downcast::<Image>()
             .expect("icon_label image");
         nav_price_btn.set_child(Some(&price_tab_row));
-        let nav_craft_btn = Button::with_label("⚒ Craft");
+        let nav_craft_btn = Button::new();
+        let (craft_tab_row, _) = icon_label(ICON_CRAFT_TAB, tab_icon_px, "Craft");
+        let nav_craft_icon = craft_tab_row
+            .first_child()
+            .and_downcast::<Image>()
+            .expect("icon_label image");
+        nav_craft_btn.set_child(Some(&craft_tab_row));
         let nav_tab_btns = [
             nav_summary_btn,
             nav_breakdown_btn,
@@ -888,6 +895,7 @@ impl OverlayUi {
                 nav_row,
                 nav_tab_btns: nav_tab_btns.clone(),
                 nav_price_icon,
+                nav_craft_icon,
                 nav_spacer,
                 nav_equip_btn: nav_equip_btn.clone(),
                 body_box,

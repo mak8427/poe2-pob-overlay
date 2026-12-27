@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Danger/blocked tooltip block icon: soft coral-red X badge -->
+  <defs>
+    <linearGradient id="cr" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e89494"/>
+      <stop offset="1" stop-color="#b85454"/>
+    </linearGradient>
+  </defs>
+  <circle cx="8" cy="8" r="6.3" fill="#2e1819" stroke="url(#cr)" stroke-width="1.35"/>
+  <path d="M5.5 5.5 L10.5 10.5 M10.5 5.5 L5.5 10.5" fill="none" stroke="#e89494" stroke-width="1.65" stroke-linecap="round"/>
+</svg>

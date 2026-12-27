@@ -593,6 +593,7 @@ impl OverlayUi {
             pin_icon: Image,
             sync_icon: Image,
             nav_price_icon: Image,
+            nav_craft_icon: Image,
             price_pill_icon: Image,
             price_pill_warn: Image,
             resize_grip_icon: Image,
@@ -654,6 +655,7 @@ impl OverlayUi {
                 pin_icon: st.pin_icon.clone(),
                 sync_icon: st.sync_icon.clone(),
                 nav_price_icon: st.nav_price_icon.clone(),
+                nav_craft_icon: st.nav_craft_icon.clone(),
                 price_pill_icon: st.price_pill_icon.clone(),
                 price_pill_warn: st.price_pill_warn.clone(),
                 resize_grip_icon: st.resize_grip_icon.clone(),
@@ -704,6 +706,8 @@ impl OverlayUi {
         snap.pin_icon.set_pixel_size(scale_px(12, eff_scale, 10));
         snap.sync_icon.set_pixel_size(scale_px(13, eff_scale, 10));
         snap.nav_price_icon
+            .set_pixel_size(scale_px(12, eff_scale, 10));
+        snap.nav_craft_icon
             .set_pixel_size(scale_px(12, eff_scale, 10));
         snap.price_pill_icon
             .set_pixel_size(scale_px(14, eff_scale, 11));

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- Cooldown/waiting tooltip block icon: sleek hourglass in warm amber -->
+  <defs>
+    <linearGradient id="cl" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8c37e"/>
+      <stop offset="1" stop-color="#b58038"/>
+    </linearGradient>
+  </defs>
+  <path d="M4.0 2.2 L12.0 2.2 M4.0 13.8 L12.0 13.8" stroke="url(#cl)" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M4.8 2.6 L11.2 2.6 L9.0 7.6 L11.2 13.4 L4.8 13.4 L7.0 7.6 Z" fill="#292116" stroke="url(#cl)" stroke-width="1.1" stroke-linejoin="round"/>
+  <path d="M6.3 12.1 L9.7 12.1 L8.0 9.6 Z" fill="#e8c37e" opacity="0.85"/>
+</svg>

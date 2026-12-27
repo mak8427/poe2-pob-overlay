@@ -60,10 +60,21 @@ const CATEGORIES: [(&str, &str, &str); 9] = [
 /// inside tooltip body text (`<span foreground="…" underline="low" underline_color="…">`).
 pub(crate) fn eu5_keyword_markup_colors(cfg: &UiConfig) -> (&'static str, &'static str) {
     match family(cfg) {
-        Family::T3 => ("#dcdde2", "#6e7380"),
+        Family::T3 => ("#88b4e6", "#4a6b94"),
         Family::Poe2 => ("#e6cc80", "#8c682b"),
         Family::Obsidian => ("#7dd3fc", "#2b7da3"),
         Family::Noctalia => ("#dfe4f5", "#8d95ad"),
+    }
+}
+
+/// Inline Pango markup foreground color for `**bold**` key numbers and mechanics inside tooltips.
+/// Contrasts softly against both calm body prose and underlined interactive `[[keyword]]` links.
+pub(crate) fn eu5_bold_markup_color(cfg: &UiConfig) -> &'static str {
+    match family(cfg) {
+        Family::T3 => "#e3cfa0",
+        Family::Poe2 => "#f5dfa4",
+        Family::Obsidian => "#e0f4fe",
+        Family::Noctalia => "#f0f3fb",
     }
 }
 
@@ -234,7 +245,7 @@ fn eu5_tooltip_and_chrome_css_for_renderer(
 
     write_chrome_css(&mut css, pal, &t, software_cairo);
     write_card_css(&mut css, fam, pal, &t, software_cairo);
-    write_content_css(&mut css, pal, &t, kw_fg, kw_ul, software_cairo);
+    write_content_css(&mut css, fam, pal, &t, kw_fg, kw_ul, software_cairo);
     for (cat, fg, rgb) in CATEGORIES {
         let _ = write!(
             css,
@@ -534,9 +545,10 @@ progressbar.eu5-lock-bar.eu5-locked trough > progress {{
     );
 }
 
-/// Breadcrumb, header, title, badges, divider, body sections, note, keyword chips, footer.
+/// Breadcrumb, header, title, badges, divider, body sections, phrase blocks, note, footer.
 fn write_content_css(
     css: &mut String,
+    fam: Family,
     pal: &Palette,
     t: &Tokens,
     kw_fg: &str,
@@ -568,6 +580,26 @@ fn write_content_css(
         pal.accent_dim,
         pal.hair_soft,
     );
+    let (note_border, note_bg_from, note_bg_to) = match fam {
+        Family::T3 => (
+            "#88b4e6",
+            "rgba(136, 180, 230, 0.085)",
+            "rgba(136, 180, 230, 0.025)",
+        ),
+        _ => (
+            lock,
+            "rgba(0, 0, 0, 0.0)",
+            "rgba(0, 0, 0, 0.0)",
+        ),
+    };
+    let note_bg_css = match fam {
+        Family::T3 => format!(
+            "background-color: rgba(136, 180, 230, 0.06);\n    background-image: linear-gradient(to right, {note_bg_from}, {note_bg_to});"
+        ),
+        _ => format!(
+            "background-color: rgba({lock_rgb}, 0.07);\n    background-image: linear-gradient(to right, rgba({lock_rgb}, 0.10), rgba({lock_rgb}, 0.02));"
+        ),
+    };
     let lock_pill_shadow = if software_cairo {
         "none".to_string()
     } else {
@@ -587,6 +619,12 @@ fn write_content_css(
     color: {accent_dim};
     opacity: 0.9;
     margin-bottom: 3px;
+}}
+.eu5-tip-hdr-row {{
+    margin-bottom: 2px;
+}}
+.eu5-tip-emblem {{
+    margin: 1px 0 0 0;
 }}
 .eu5-tip-hdr {{
     margin-bottom: 1px;
@@ -650,7 +688,7 @@ fn write_content_css(
 }}
 .eu5-tip-divider {{
     min-height: 1px;
-    margin: 5px 0 5px 0;
+    margin: 5px 0 6px 0;
     border: none;
     background-color: transparent;
     background-image: linear-gradient(to right, rgba({rim_rgb}, 0.0), rgba({rim_rgb}, 0.75) 22%, rgba({lock_rgb}, 0.85) 50%, rgba({rim_rgb}, 0.75) 78%, rgba({rim_rgb}, 0.0));
@@ -658,10 +696,10 @@ fn write_content_css(
 .eu5-tip-summary {{
     font-size: 11.5px;
     color: {text};
-    margin: 1px 0 2px 0;
+    margin: 2px 0 4px 0;
 }}
 .eu5-tip-section {{
-    margin-top: 7px;
+    margin-top: 9px;
 }}
 .eu5-tip-sec-hdr {{
     font-family: {caps_font};
@@ -670,7 +708,7 @@ fn write_content_css(
     font-weight: 700;
     letter-spacing: 1.1px;
     color: {accent_dim};
-    margin-bottom: 2px;
+    margin-bottom: 3px;
 }}
 .eu5-tip-sec-body {{
     font-size: 10.5px;
@@ -678,12 +716,74 @@ fn write_content_css(
     border-left: 2px solid rgba({lock_rgb}, 0.32);
     padding: 0 0 0 7px;
 }}
+.eu5-tip-rows {{
+    margin: 0;
+    padding: 0;
+}}
+.eu5-tip-row {{
+    background-color: rgba({rim_rgb}, 0.032);
+    border-left: 2px solid rgba({lock_rgb}, 0.30);
+    border-radius: 0 {pill_radius}px {pill_radius}px 0;
+    padding: 5px 8px 5px 8px;
+}}
+.eu5-tip-row.row-pos {{
+    border-left-color: #7ac78b;
+    background-color: rgba(122, 199, 139, 0.06);
+}}
+.eu5-tip-row.row-warn {{
+    border-left-color: #dca758;
+    background-color: rgba(220, 167, 88, 0.07);
+}}
+.eu5-tip-row.row-neg {{
+    border-left-color: #d97575;
+    background-color: rgba(217, 117, 117, 0.075);
+}}
+.eu5-tip-row.row-def {{
+    border-left-color: #88ace0;
+    background-color: rgba(136, 172, 224, 0.06);
+}}
+.eu5-tip-row.row-off {{
+    border-left-color: #df9560;
+    background-color: rgba(223, 149, 96, 0.06);
+}}
+.eu5-tip-row.row-craft {{
+    border-left-color: #dcc27a;
+    background-color: rgba(220, 194, 122, 0.06);
+}}
+.eu5-tip-row.row-price {{
+    border-left-color: #7cb4dc;
+    background-color: rgba(124, 180, 220, 0.06);
+}}
+.eu5-tip-row.row-neutral {{
+    border-left-color: rgba({rim_rgb}, 0.24);
+    background-color: rgba({rim_rgb}, 0.03);
+}}
+.eu5-tip-row-ico {{
+    margin-top: 2px;
+}}
+.eu5-tip-row-lbl {{
+    font-size: 10.5px;
+    color: {soft};
+}}
+.eu5-tip-note-wrap {{
+    {note_bg_css}
+    border-left: 2px solid {note_border};
+    border-radius: 0 {radius}px {radius}px 0;
+    padding: 6px 9px 6px 8px;
+    margin-top: 9px;
+}}
+.eu5-tip-note-ico {{
+    margin-top: 1px;
+}}
+.eu5-tip-note-lbl {{
+    font-size: 10.5px;
+    color: {text};
+}}
 .eu5-tip-note {{
     font-size: 10.5px;
     color: {text};
-    background-color: rgba({lock_rgb}, 0.07);
-    background-image: linear-gradient(to right, rgba({lock_rgb}, 0.10), rgba({lock_rgb}, 0.02));
-    border-left: 2px solid {lock};
+    {note_bg_css}
+    border-left: 2px solid {note_border};
     border-radius: 0 {radius}px {radius}px 0;
     padding: 5px 8px 5px 8px;
     margin-top: 8px;
@@ -742,8 +842,8 @@ fn write_content_css(
     border-bottom: 1px solid {kw_ul};
 }}
 .eu5-tip-footer-row {{
-    margin-top: 7px;
-    padding-top: 4px;
+    margin-top: 8px;
+    padding-top: 5px;
     border-top: 1px solid rgba({rim_rgb}, 0.14);
 }}
 .eu5-tip-footer {{
@@ -763,9 +863,9 @@ fn write_content_css(
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 0.25px;
-    min-height: 16px;
+    min-height: 18px;
     min-width: 0;
-    padding: 0 6px;
+    padding: 1px 7px;
     margin-left: 6px;
 }}
 .eu5-wiki-btn:hover {{
@@ -941,6 +1041,8 @@ mod tests {
                 "progressbar.eu5-lock-bar trough > progress {",
                 "progressbar.eu5-lock-bar.eu5-locked trough > progress {",
                 ".eu5-breadcrumb {",
+                ".eu5-tip-hdr-row {",
+                ".eu5-tip-emblem {",
                 ".eu5-tip-hdr {",
                 ".eu5-tip-cat {",
                 ".eu5-tip-title {",
@@ -953,6 +1055,21 @@ mod tests {
                 ".eu5-tip-section {",
                 ".eu5-tip-sec-hdr {",
                 ".eu5-tip-sec-body {",
+                ".eu5-tip-rows {",
+                ".eu5-tip-row {",
+                ".eu5-tip-row.row-pos {",
+                ".eu5-tip-row.row-warn {",
+                ".eu5-tip-row.row-neg {",
+                ".eu5-tip-row.row-def {",
+                ".eu5-tip-row.row-off {",
+                ".eu5-tip-row.row-craft {",
+                ".eu5-tip-row.row-price {",
+                ".eu5-tip-row.row-neutral {",
+                ".eu5-tip-row-ico {",
+                ".eu5-tip-row-lbl {",
+                ".eu5-tip-note-wrap {",
+                ".eu5-tip-note-ico {",
+                ".eu5-tip-note-lbl {",
                 ".eu5-tip-note {",
                 ".eu5-kw-wrap {",
                 ".eu5-kw-lbl {",
@@ -1057,6 +1174,15 @@ mod tests {
             eu5_keyword_markup_colors(&cfg("poe2")),
             ("#e6cc80", "#8c682b")
         );
+        for theme in THEMES {
+            let bold_fg = eu5_bold_markup_color(&cfg(theme));
+            assert!(is_hex(bold_fg), "{theme} bold_fg {bold_fg}");
+            let (kw_fg, _) = eu5_keyword_markup_colors(&cfg(theme));
+            assert_ne!(
+                bold_fg, kw_fg,
+                "{theme}: bold highlight should contrast with interactive keyword color"
+            );
+        }
     }
 
     #[test]

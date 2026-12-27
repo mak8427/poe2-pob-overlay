@@ -266,9 +266,15 @@ impl PlainTracker {
     }
 }
 
-/// Appends plain text with `**bold**` markers converted into Pango `<b>...</b>` while advancing
-/// `plain` free of raw asterisks so Pango layout byte indices match `links` exactly.
-fn push_text_with_bold(seg: &str, plain: &mut PlainTracker, markup: &mut String) {
+/// Appends plain text with `**bold**` markers converted into Pango bold markup (`<b>...</b>` or
+/// `<span foreground="…" weight="bold">...</span>`) while advancing `plain` free of raw asterisks
+/// so Pango layout byte indices match `links` exactly.
+fn push_text_with_bold(
+    seg: &str,
+    plain: &mut PlainTracker,
+    markup: &mut String,
+    bold_fg_hex: Option<&str>,
+) {
     if seg.is_empty() {
         return;
     }
@@ -289,9 +295,17 @@ fn push_text_with_bold(seg: &str, plain: &mut PlainTracker, markup: &mut String)
         if let Some(close) = after.find("**") {
             let bold_txt = &after[..close];
             plain.push_str(bold_txt);
-            markup.push_str("<b>");
-            push_escaped_pango(bold_txt, markup);
-            markup.push_str("</b>");
+            if let Some(fg) = bold_fg_hex {
+                markup.push_str("<span foreground=\"");
+                markup.push_str(fg);
+                markup.push_str("\" weight=\"bold\">");
+                push_escaped_pango(bold_txt, markup);
+                markup.push_str("</span>");
+            } else {
+                markup.push_str("<b>");
+                push_escaped_pango(bold_txt, markup);
+                markup.push_str("</b>");
+            }
             rest = &after[close + 2..];
         } else {
             // Unclosed `**`: emit literally.
@@ -306,16 +320,18 @@ fn push_text_with_bold(seg: &str, plain: &mut PlainTracker, markup: &mut String)
     }
 }
 
-/// Parses `[[key]]` / `[[key|Display]]` links and `**bold**` emphasis into Pango markup plus
-/// exact plain-text UTF-8 byte ranges for inline hover hit-testing.
+/// Parses `[[key]]` / `[[key|Display]]` links and `**bold**` emphasis (optionally tinted with
+/// `bold_fg_hex`) into Pango markup plus exact plain-text UTF-8 byte ranges for inline hover
+/// hit-testing.
 ///
 /// Links for which `is_interactive(canonical_key)` returns `false` (for example ancestor keys
 /// already open in the stack, or any key at `MAX_DEPTH`) render as plain escaped text with no
-/// gold underline span and are omitted from `links`.
-pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
+/// underline span and are omitted from `links`.
+pub(crate) fn parse_rich_text_styled<F: FnMut(&str) -> bool>(
     text: &str,
     kw_fg_hex: &str,
     kw_underline_hex: &str,
+    bold_fg_hex: Option<&str>,
     mut is_interactive: F,
 ) -> ParsedRichText {
     let mut plain = PlainTracker::new(text.len());
@@ -325,11 +341,11 @@ pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
     let mut rest = text;
     while let Some(open) = rest.find("[[") {
         let prefix = &rest[..open];
-        push_text_with_bold(prefix, &mut plain, &mut markup);
+        push_text_with_bold(prefix, &mut plain, &mut markup, bold_fg_hex);
 
         let after = &rest[open + 2..];
         let Some(close) = after.find("]]") else {
-            push_text_with_bold(&rest[open..], &mut plain, &mut markup);
+            push_text_with_bold(&rest[open..], &mut plain, &mut markup, bold_fg_hex);
             rest = "";
             break;
         };
@@ -365,7 +381,7 @@ pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
         rest = &after[close + 2..];
     }
     if !rest.is_empty() {
-        push_text_with_bold(rest, &mut plain, &mut markup);
+        push_text_with_bold(rest, &mut plain, &mut markup, bold_fg_hex);
     }
 
     ParsedRichText {
@@ -373,6 +389,17 @@ pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
         markup,
         links,
     }
+}
+
+/// Parses `[[key]]` / `[[key|Display]]` links and plain `<b>` bold emphasis into Pango markup.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_rich_text_filtered<F: FnMut(&str) -> bool>(
+    text: &str,
+    kw_fg_hex: &str,
+    kw_underline_hex: &str,
+    is_interactive: F,
+) -> ParsedRichText {
+    parse_rich_text_styled(text, kw_fg_hex, kw_underline_hex, None, is_interactive)
 }
 
 /// Parses `[[key]]` / `[[key|Display]]` links and `**bold**` emphasis into Pango markup plus
