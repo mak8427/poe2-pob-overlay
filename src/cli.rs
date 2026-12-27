@@ -377,7 +377,7 @@ fn is_valid_preset(s: &str) -> bool {
 fn is_valid_theme(s: &str) -> bool {
     matches!(
         s.to_lowercase().as_str(),
-        "poe2" | "poe-gold" | "poe" | "noctalia" | "obsidian"
+        "t3" | "t3-code" | "mono" | "minimal" | "poe2" | "poe-gold" | "poe" | "noctalia" | "obsidian"
     )
 }
 
@@ -704,7 +704,7 @@ Usage:\n  \
   poe2-pob-overlay set-guide <url|path> [build_match]  Attach Maxroll / pobb.in / poe.ninja / .build / .xml guide\n  \
   poe2-pob-overlay clear-guide [build_match]           Remove linked build guide from active/target profile\n  \
   poe2-pob-overlay preset <balanced|tank|dps|speed> [build_match]  Change scoring preset\n  \
-  poe2-pob-overlay theme <poe2|noctalia|obsidian>  Change overlay visual theme (live hot-reload)\n  \
+  poe2-pob-overlay theme <t3|poe2|noctalia|obsidian>  Change overlay visual theme (live hot-reload)\n  \
   poe2-pob-overlay anchor <top-right|top-left|bottom-right|bottom-left>  Change HUD corner (live hot-reload)\n  \
   poe2-pob-overlay toggle-pin|toggle-compact|next-tab|prev-tab|hist-prev|hist-next|hide|reload-ui  Control running HUD\n  \
   poe2-pob-overlay trade-setup              Open 1-click Firefox Trade Ranker bookmarklet page\n  \
@@ -1019,11 +1019,11 @@ Usage:\n  \
         }
         "theme" => {
             let Some(theme) = args.get(2) else {
-                eprintln!("Usage: poe2-pob-overlay theme <poe2|noctalia|obsidian>");
+                eprintln!("Usage: poe2-pob-overlay theme <t3|poe2|noctalia|obsidian>");
                 return Some(2);
             };
             if !is_valid_theme(theme) {
-                eprintln!("Invalid theme '{theme}'. Valid themes: poe2 (poe-gold), noctalia, obsidian.");
+                eprintln!("Invalid theme '{theme}'. Valid themes: t3 (t3-code), poe2 (poe-gold), noctalia, obsidian.");
                 return Some(2);
             }
             let norm_theme = theme.to_lowercase();

@@ -23,7 +23,8 @@ use crate::craft::{
     CraftPlanReport, CraftPool, CraftProgressDiff, CraftProgressOutcome, CraftRecipeStep,
     CraftTargetSpec, CraftVsBuyVerdict, DeterministicCraftReport, EssenceGuaranteeView,
     EssenceTier, ItemRarity, McVerificationReport, ModPoolKind, NextMoveRecommendation,
-    PoolEntryView, PreLockCheckItem, ProfitCraftVerdict, ProfitMoveRecommendation,
+    PoolEntryView, PreLockCheckItem, ProfitCraftReport, ProfitCraftVerdict,
+    ProfitMoveRecommendation,
     ProfitVerificationState, ResolvedCraftMod, SafetySeverity, SafetyWarning, SolveMode,
     VirtualBenchLogEntry, VirtualBenchState, WalletState, WalletValuationMode, WeightProvenance,
     WeightTable, WhittlingAssessment, assess_build_craft_worth, canonicalize_currency_name,
@@ -1075,6 +1076,7 @@ impl CachedPoolIndex {
     }
 }
 
+#[cfg(test)]
 fn count_unique_pool_groups<'a>(
     entries: impl IntoIterator<Item = &'a PoolEntryView>,
 ) -> (usize, usize) {
@@ -1111,6 +1113,7 @@ fn count_unique_pool_groups<'a>(
 }
 
 /// Computes grouped counts for every Pool & Essences filter pill (zero String clones).
+#[cfg(test)]
 pub(crate) fn compute_pool_counts(report: &DeterministicCraftReport) -> PoolFilterCounts {
     let (pre_len, pre_desec) = count_unique_pool_groups(report.prefix_pool.iter());
     let (suf_len, suf_desec) = count_unique_pool_groups(report.suffix_pool.iter());
@@ -1974,10 +1977,43 @@ fn build_safety_warnings(container: &GtkBox, warnings: &[SafetyWarning], tips: &
     }
 }
 
+/// Returns `true` only when the compact Craft view has a non-default status worth dedicating a row
+/// to (locked/Corrupted/Sanctified/Unique or asymmetric affix cap like `4P/2S Dusk`).
+pub(crate) fn compact_craft_needs_status_bar(report: &DeterministicCraftReport) -> bool {
+    if !report.craftable {
+        return true;
+    }
+    let rp = if report.item.rare_max_prefixes > 0 || report.item.rare_max_suffixes > 0 {
+        report.item.rare_max_prefixes
+    } else {
+        report.item.max_prefixes
+    };
+    let rs = if report.item.rare_max_prefixes > 0 || report.item.rare_max_suffixes > 0 {
+        report.item.rare_max_suffixes
+    } else {
+        report.item.max_suffixes
+    };
+    rp != 3 || rs != 3
+}
+
+/// Returns `true` when the `Est.` provenance pill should be shown next to `Profit`.
+/// Hidden on `NegativeEv` / `Unavailable` where every move already loses Exalts and no Trade2
+/// check is needed (so users are not misled into thinking live pricing failed).
+pub(crate) fn profit_header_shows_est_pill(prep: &ProfitCraftReport) -> bool {
+    prep.probes_completed == 0
+        && !matches!(
+            prep.verdict,
+            ProfitCraftVerdict::NegativeEv | ProfitCraftVerdict::Unavailable
+        )
+}
+
 /// Combined 2-Column `Whittling | Fracture` Hairline Strip for Compact Craft (`~38px`).
+/// When `inline_bench_ui` is `Some`, docks the `⤢ Bench` expand button on the right edge so normal
+/// craftable 3P/3S items reclaim the entire redundant `Craftable` status row.
 fn build_compact_diag_strip(
     container: &GtkBox,
     report: &DeterministicCraftReport,
+    inline_bench_ui: Option<OverlayUi>,
     tips: &TooltipManager,
 ) {
     let strip = GtkBox::new(Orientation::Horizontal, 0);
@@ -2154,6 +2190,16 @@ fn build_compact_diag_strip(
     });
     strip.append(&right);
 
+    if let Some(ui_c) = inline_bench_ui {
+        let bench_btn = Button::with_label("⤢ Bench");
+        bench_btn.add_css_class("drawer-collapse-btn");
+        bench_btn.set_valign(Align::Center);
+        bench_btn.set_margin_start(6);
+        tips.attach(&bench_btn, explain_craft_expand_button(false));
+        bench_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
+        strip.append(&bench_btn);
+    }
+
     container.append(&strip);
 }
 
@@ -2281,7 +2327,7 @@ fn build_fracture_strip(container: &GtkBox, report: &DeterministicCraftReport, t
     container.append(&strip);
 }
 
-/// Clean Fixed-Column `MOD RISK LADDER · SAFEST TO COSTLIEST`.
+/// Clean Fixed-Column `MOD RISK LADDER`.
 fn build_mod_risk_ladder(
     container: &GtkBox,
     report: &DeterministicCraftReport,
@@ -2289,7 +2335,7 @@ fn build_mod_risk_ladder(
     tips: &TooltipManager,
 ) {
     container.append(&craft_section_header(
-        "MOD RISK LADDER · SAFEST TO COSTLIEST",
+        "MOD RISK LADDER",
         RichTooltip::new(
             "PoB 2 Mod Removal Risk Ladder",
             "mechanic",
@@ -2638,15 +2684,17 @@ fn build_next_moves_section(
                 let ui_c = ui.clone();
                 vbtn.connect_clicked(move |_| ui_c.maybe_request_profit_verification(true));
                 hdr_row.append(&vbtn);
-            } else {
-                let (lbl, cls) = if prep.probes_completed > 0 {
-                    ("Trade2", "det")
-                } else {
-                    ("Est.", "cal")
-                };
-                let pill = Label::new(Some(lbl));
+            } else if prep.probes_completed > 0 {
+                let pill = Label::new(Some("Trade2"));
                 pill.add_css_class("prov-pill");
-                pill.add_css_class(cls);
+                pill.add_css_class("det");
+                pill.set_valign(Align::Center);
+                tips.attach(&pill, explain_craft_move_goal(true));
+                hdr_row.append(&pill);
+            } else if profit_header_shows_est_pill(prep) {
+                let pill = Label::new(Some("Est."));
+                pill.add_css_class("prov-pill");
+                pill.add_css_class("cal");
                 pill.set_valign(Align::Center);
                 tips.attach(&pill, explain_craft_move_goal(true));
                 hdr_row.append(&pill);
@@ -3171,56 +3219,61 @@ fn build_compact_craft_view(
 ) {
     let inner = GtkBox::new(Orientation::Vertical, 3);
 
-    // 1. Quiet 1-Row Status & Expand Bar (NO 4-sided box!)
-    let status_bar = GtkBox::new(Orientation::Horizontal, 6);
-    status_bar.add_css_class("craft-status-bar");
+    // 1. Conditional 1-Row Status Bar ONLY when non-default (locked/Corrupted/Unique or asymmetric
+    //    caps like 4P/2S Dusk). On normal 3P/3S craftable items, `⤢ Bench` docks cleanly inline
+    //    inside the Whittling | Fracture strip to reclaim a full vertical row!
+    let show_status_bar = compact_craft_needs_status_bar(report);
+    if show_status_bar {
+        let status_bar = GtkBox::new(Orientation::Horizontal, 6);
+        status_bar.add_css_class("craft-status-bar");
 
-    let (status_txt, status_cls) = format_compact_craft_status(report);
-    let status_l = Label::new(Some(&status_txt));
-    status_l.set_xalign(0.0);
-    status_l.set_hexpand(true);
-    status_l.set_ellipsize(EllipsizeMode::End);
-    status_l.add_css_class("craft-status-txt");
-    status_l.add_css_class(status_cls);
-    status_l.set_valign(Align::Center);
-    tips.attach(
-        &status_l,
-        RichTooltip::new(
-            format!("Craft Status: {}", report.status_label),
-            "mechanic",
-            format!(
-                "**{}** (iLv {}) with **{}P / {}S** open slots.",
-                report.item.base_name,
-                report.item.ilvl,
-                report.item.open_prefixes,
-                report.item.open_suffixes,
-            ),
-        )
-        .section(
-            "Base Caps",
-            format!(
-                "⚒ Total [[craft_base_caps|affix cap]]: **{}P / {}S** ({}P / {}S [[open_affix|open]])\n✦ Tier unlocks follow [[ilvl_breakpoints|Item Level {}]]",
-                report.item.max_prefixes,
-                report.item.max_suffixes,
-                report.item.open_prefixes,
-                report.item.open_suffixes,
-                report.item.ilvl,
-            ),
-        )
-        .keywords(&["craft_base_caps", "ilvl_breakpoints", "open_affix"]),
-    );
-    status_bar.append(&status_l);
+        let (status_txt, status_cls) = format_compact_craft_status(report);
+        let status_l = Label::new(Some(&status_txt));
+        status_l.set_xalign(0.0);
+        status_l.set_hexpand(true);
+        status_l.set_ellipsize(EllipsizeMode::End);
+        status_l.add_css_class("craft-status-txt");
+        status_l.add_css_class(status_cls);
+        status_l.set_valign(Align::Center);
+        tips.attach(
+            &status_l,
+            RichTooltip::new(
+                format!("Craft Status: {}", report.status_label),
+                "mechanic",
+                format!(
+                    "**{}** (iLv {}) with **{}P / {}S** open slots.",
+                    report.item.base_name,
+                    report.item.ilvl,
+                    report.item.open_prefixes,
+                    report.item.open_suffixes,
+                ),
+            )
+            .section(
+                "Base Caps",
+                format!(
+                    "⚒ Total [[craft_base_caps|affix cap]]: **{}P / {}S** ({}P / {}S [[open_affix|open]])\n✦ Tier unlocks follow [[ilvl_breakpoints|Item Level {}]]",
+                    report.item.max_prefixes,
+                    report.item.max_suffixes,
+                    report.item.open_prefixes,
+                    report.item.open_suffixes,
+                    report.item.ilvl,
+                ),
+            )
+            .keywords(&["craft_base_caps", "ilvl_breakpoints", "open_affix"]),
+        );
+        status_bar.append(&status_l);
 
-    let expand_btn = Button::with_label("⤢ Craft Bench");
-    expand_btn.add_css_class("drawer-collapse-btn");
-    expand_btn.set_valign(Align::Center);
-    tips.attach(&expand_btn, explain_craft_expand_button(false));
-    {
-        let ui_c = ui.clone();
-        expand_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
+        let expand_btn = Button::with_label("⤢ Craft Bench");
+        expand_btn.add_css_class("drawer-collapse-btn");
+        expand_btn.set_valign(Align::Center);
+        tips.attach(&expand_btn, explain_craft_expand_button(false));
+        {
+            let ui_c = ui.clone();
+            expand_btn.connect_clicked(move |_| ui_c.toggle_craft_expand());
+        }
+        status_bar.append(&expand_btn);
+        inner.append(&status_bar);
     }
-    status_bar.append(&expand_btn);
-    inner.append(&status_bar);
 
     // 2. Conditional Safety Warnings (0px when clean)
     if !report.safety_warnings.is_empty() {
@@ -3233,7 +3286,12 @@ fn build_compact_craft_view(
     }
 
     // 4. Combined 2-Column Whittling | Fracture Hairline Strip (~38px)
-    build_compact_diag_strip(&inner, report, tips);
+    build_compact_diag_strip(
+        &inner,
+        report,
+        (!show_status_bar).then(|| ui.clone()),
+        tips,
+    );
 
     // 5. Dual-goal TOP NEXT MOVES (`My Build` vs `Profit`, Top 3, with Worth-It banner)
     build_next_moves_section(
@@ -3281,20 +3339,6 @@ fn build_compact_craft_view(
             );
             inner.append(&warn_line);
         }
-    }
-
-    // 8. Quiet 1-line footer caption (replaces old 3-row Essences preview & duplicate CTA!)
-    let counts = compute_pool_counts(report);
-    if counts.all > 0 || !report.available_essences.is_empty() {
-        let foot = Label::new(Some(&format!(
-            "{} mod groups · {} essences in Craft Bench",
-            counts.all,
-            report.available_essences.len()
-        )));
-        foot.set_xalign(0.0);
-        foot.add_css_class("subtitle");
-        foot.set_margin_top(2);
-        inner.append(&foot);
     }
 
     wrap_craft_scroll_scaled(body, &inner, scroll_max_h);
@@ -7774,6 +7818,7 @@ mod tests {
     fn compact_status_drops_duplicate_3p3s_but_highlights_asymmetric_dusk_base() {
         let mut rep = mk_report(Vec::new(), Vec::new());
         assert_eq!(format_compact_craft_status(&rep), ("Craftable".to_string(), "ok"));
+        assert!(!compact_craft_needs_status_bar(&rep));
 
         rep.item.base_name = "Dusk Ring".to_string();
         rep.item.rare_max_prefixes = 4;
@@ -7782,6 +7827,7 @@ mod tests {
             format_compact_craft_status(&rep),
             ("Craftable · 4P/2S Dusk".to_string(), "ok")
         );
+        assert!(compact_craft_needs_status_bar(&rep));
 
         rep.craftable = false;
         rep.status_label = "Corrupted".to_string();
@@ -7789,6 +7835,19 @@ mod tests {
             format_compact_craft_status(&rep),
             ("Corrupted".to_string(), "locked")
         );
+        assert!(compact_craft_needs_status_bar(&rep));
+
+        let mut prep = ProfitCraftReport {
+            verdict: ProfitCraftVerdict::NegativeEv,
+            ..Default::default()
+        };
+        assert!(!profit_header_shows_est_pill(&prep));
+        prep.verdict = ProfitCraftVerdict::Unavailable;
+        assert!(!profit_header_shows_est_pill(&prep));
+        prep.verdict = ProfitCraftVerdict::Marginal;
+        assert!(profit_header_shows_est_pill(&prep));
+        prep.probes_completed = 1;
+        assert!(!profit_header_shows_est_pill(&prep));
     }
 
     #[test]

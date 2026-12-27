@@ -2159,7 +2159,7 @@ impl PobEngine {
             .get("level")
             .and_then(|v| v.as_i64())
             .unwrap_or(self.character.level);
-        self.last_sync_status = format!("Synced {} (Lv {lvl}) via {reason}", fetched.char_name);
+        self.last_sync_status = format!("Synced {} (Lv {lvl})", fetched.char_name);
         Ok(json!({
             "ok": true,
             "character": fetched.char_name,

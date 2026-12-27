@@ -10,12 +10,13 @@
 //! `display`, `position` or `--custom` properties); a unit test enforces an allowlist.
 
 use crate::config::UiConfig;
-use crate::ui::theme::{POE2_TITLE_FONT, Palette, is_software_cairo_renderer};
+use crate::ui::theme::{POE2_TITLE_FONT, Palette, T3_SANS_FONT, is_software_cairo_renderer};
 use std::fmt::Write as _;
 
 /// Theme family for this layer (mirrors `theme.rs` matching rules).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Family {
+    T3,
     Poe2,
     Noctalia,
     Obsidian,
@@ -23,7 +24,13 @@ enum Family {
 
 fn family(cfg: &UiConfig) -> Family {
     let t = cfg.theme.trim();
-    if t.eq_ignore_ascii_case("poe2")
+    if t.eq_ignore_ascii_case("t3")
+        || t.eq_ignore_ascii_case("t3-code")
+        || t.eq_ignore_ascii_case("mono")
+        || t.eq_ignore_ascii_case("minimal")
+    {
+        Family::T3
+    } else if t.eq_ignore_ascii_case("poe2")
         || t.eq_ignore_ascii_case("poe-gold")
         || t.eq_ignore_ascii_case("poe")
     {
@@ -53,6 +60,7 @@ const CATEGORIES: [(&str, &str, &str); 9] = [
 /// inside tooltip body text (`<span foreground="…" underline="low" underline_color="…">`).
 pub(crate) fn eu5_keyword_markup_colors(cfg: &UiConfig) -> (&'static str, &'static str) {
     match family(cfg) {
+        Family::T3 => ("#ffffff", "#71717a"),
         Family::Poe2 => ("#e6cc80", "#8c682b"),
         Family::Obsidian => ("#7dd3fc", "#2b7da3"),
         Family::Noctalia => ("#dfe4f5", "#8d95ad"),
@@ -96,6 +104,34 @@ struct Tokens {
 
 fn tokens(fam: Family, pal: &Palette) -> Tokens {
     match fam {
+        Family::T3 => Tokens {
+            rim_rgb: "255, 255, 255",
+            lock: "#ffffff",
+            lock_rgb: "255, 255, 255",
+            active_bg: "rgba(255, 255, 255, 0.16)",
+            active_fg: "#ffffff",
+            card_bg: "rgba(9, 9, 11, 0.98)",
+            card_top: "rgba(18, 18, 22, 0.98)",
+            card_bot: "rgba(9, 9, 11, 0.98)",
+            bar_from: "#71717a",
+            bar_to: "#ffffff",
+            bar_done: "#ffffff",
+            depth_rims: [
+                "rgba(255, 255, 255, 0.22)",
+                "rgba(255, 255, 255, 0.34)",
+                "rgba(255, 255, 255, 0.46)",
+                "rgba(255, 255, 255, 0.62)",
+            ],
+            title_font: T3_SANS_FONT,
+            title_caps: "normal",
+            title_size: "12.5px",
+            title_color: "#ffffff",
+            title_shadow: "none",
+            caps_font: T3_SANS_FONT,
+            caps_variant: "normal",
+            radius: 8,
+            pill_radius: 5,
+        },
         Family::Poe2 => Tokens {
             rim_rgb: "110, 91, 52",
             lock: "#c8a86b",
@@ -750,7 +786,7 @@ mod tests {
     use super::*;
     use crate::ui::theme::palette;
 
-    const THEMES: [&str; 3] = ["poe2", "noctalia", "obsidian"];
+    const THEMES: [&str; 4] = ["t3", "poe2", "noctalia", "obsidian"];
 
     /// Every property GTK4's CSS engine accepts that this module is allowed to use.
     const GTK4_ALLOWED: &[&str] = &[

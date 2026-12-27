@@ -62,7 +62,6 @@ pub(crate) fn build_breakdown_body(
                     "Takeaway from simulating this swap on your active character.",
                 )
                 .section("Details", detail_txt)
-                .note("Factoring in [[verdict_tiers|Verdict Tier]], [[combo_dps|DPS]], [[ehp|EHP]], and [[max_hit|Max Hit]].")
                 .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
             );
             abox.append(&l);

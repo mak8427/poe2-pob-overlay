@@ -1105,13 +1105,15 @@ pub(crate) fn make_kpi(label: &str, value: &str, sub: &str, tone: &str, first: b
     if !tone.is_empty() {
         v.add_css_class(tone);
     }
-    let s = Label::new(Some(sub));
-    s.set_xalign(0.0);
-    s.set_ellipsize(EllipsizeMode::End);
-    s.add_css_class("kpi-sub");
     k.append(&l);
     k.append(&v);
-    k.append(&s);
+    if !sub.is_empty() {
+        let s = Label::new(Some(sub));
+        s.set_xalign(0.0);
+        s.set_ellipsize(EllipsizeMode::End);
+        s.add_css_class("kpi-sub");
+        k.append(&s);
+    }
     k
 }
 

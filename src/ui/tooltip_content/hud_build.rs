@@ -309,6 +309,13 @@ pub(crate) fn explain_prop_chip(chip_text: &str) -> RichTooltip {
         .keywords(&["item_level", "mod_tier", "ilvl_breakpoints"])
     } else if t.eq_ignore_ascii_case("Corrupted") {
         glossary_tooltip("corrupted").unwrap()
+    } else if t.eq_ignore_ascii_case("Equipped") {
+        RichTooltip::new(
+            "Currently Equipped",
+            "build",
+            "This item is already equipped in this slot on your active Path of Building 2 character.",
+        )
+        .keywords(&["hud_sync"])
     } else if t.starts_with("Stack:") {
         RichTooltip::new(
             format!("Stack Size ({t})"),

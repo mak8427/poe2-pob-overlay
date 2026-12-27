@@ -431,7 +431,7 @@ pub(crate) fn build_price_kpis(
         let q25_b = make_kpi(
             q25_hdr,
             &format_price_ex(q25, rate),
-            &price_alt_or_fallback(q25, rate, "Q25"),
+            &price_alt_or_fallback(q25, rate, ""),
             "",
             true,
         );
@@ -444,7 +444,7 @@ pub(crate) fn build_price_kpis(
             &price_alt_or_fallback(
                 p.fair_ex,
                 rate,
-                if offline_est { "no live comps" } else { "Q50" },
+                if offline_est { "no live comps" } else { "" },
             ),
             "price-fair-val",
             false,
@@ -458,7 +458,7 @@ pub(crate) fn build_price_kpis(
         let q75_b = make_kpi(
             q75_hdr,
             &format_price_ex(q75, rate),
-            &price_alt_or_fallback(q75, rate, "Q75"),
+            &price_alt_or_fallback(q75, rate, ""),
             "",
             false,
         );
@@ -504,7 +504,7 @@ pub(crate) fn build_price_kpis(
             let st_b = make_kpi(
                 &format!("STACK ({stack}×)"),
                 &format!("≈ {}", format_price_ex(total_ex, rate)),
-                &price_alt_or_fallback(total_ex, rate, "stack total"),
+                &price_alt_or_fallback(total_ex, rate, ""),
                 "pos",
                 false,
             );
@@ -523,13 +523,7 @@ pub(crate) fn build_price_kpis(
         } else {
             ""
         };
-        let tr_b = make_kpi(
-            "7D TREND",
-            &fmt_pct(trend),
-            "7-day change",
-            t_tone,
-            false,
-        );
+        let tr_b = make_kpi("7D TREND", &fmt_pct(trend), "", t_tone, false);
         tips.attach(&tr_b, explain_price_kpi("7D TREND", p));
         container.append(&tr_b);
     }
@@ -575,7 +569,7 @@ pub(crate) fn build_price_kpis(
             let st_b = make_kpi(
                 &format!("STACK ({stack}×)"),
                 &format!("≈ {}", format_price_ex(total_ex, rate)),
-                &price_alt_or_fallback(total_ex, rate, "stack total"),
+                &price_alt_or_fallback(total_ex, rate, ""),
                 "pos",
                 false,
             );
@@ -816,7 +810,7 @@ pub(crate) fn build_price_body(
         let (q25_hdr, q50_hdr, q75_hdr) = if offline_est {
             ("EST. QUICK-SELL", "OFFLINE EST.", "EST. PATIENT")
         } else {
-            ("QUICK-SELL (Q25)", "FAIR VALUE (Q50)", "PATIENT (Q75)")
+            ("QUICK-SELL", "FAIR VALUE", "PATIENT")
         };
 
         let kpi_row = GtkBox::new(Orientation::Horizontal, 0);
@@ -826,7 +820,7 @@ pub(crate) fn build_price_body(
         let q25_k = make_kpi(
             q25_hdr,
             &format_price_ex(q25, rate),
-            &price_alt_or_fallback(q25, rate, "25th pct"),
+            &price_alt_or_fallback(q25, rate, ""),
             "",
             true,
         );
@@ -836,7 +830,11 @@ pub(crate) fn build_price_body(
         let fair_kpi = make_kpi(
             q50_hdr,
             &format!("~{}", format_price_ex(p.fair_ex, rate)),
-            &price_alt_or_fallback(p.fair_ex, rate, if offline_est { "no live comps" } else { "median" }),
+            &price_alt_or_fallback(
+                p.fair_ex,
+                rate,
+                if offline_est { "no live comps" } else { "" },
+            ),
             "price-fair-val",
             false,
         );
@@ -849,7 +847,7 @@ pub(crate) fn build_price_body(
         let q75_k = make_kpi(
             q75_hdr,
             &format_price_ex(q75, rate),
-            &price_alt_or_fallback(q75, rate, "75th pct"),
+            &price_alt_or_fallback(q75, rate, ""),
             "",
             false,
         );
@@ -969,13 +967,13 @@ pub(crate) fn build_price_body(
         let lbox = GtkBox::new(Orientation::Vertical, 2);
         lbox.add_css_class("price-loading-box");
         let headline = if offline_est {
-            "⏳ Offline estimate ready. Checking live PoE 2 Trade listings…"
+            "⏳ Offline estimate · checking live Trade2…"
         } else if p.ok {
-            "⏳ Updating live PoE 2 Trade comparables…"
+            "⏳ Updating live Trade2 comparables…"
         } else if res.price_only {
             "⏳ Checking PoE 2 Market prices…"
         } else {
-            "⏳ Searching PoE 2 Trade comparables…"
+            "⏳ Searching Trade2 comparables…"
         };
         let ll = Label::new(Some(headline));
         ll.add_css_class("price-loading-text");
@@ -983,21 +981,6 @@ pub(crate) fn build_price_body(
         ll.set_wrap(true);
         ll.set_max_width_chars(60);
         lbox.append(&ll);
-
-        let sub_txt = match (offline_est, p.league.is_empty()) {
-            (true, false) => format!("Auto-updates when live comps load · League: {}", p.league),
-            (true, true) => "Auto-updates when live comps load".to_string(),
-            (false, false) => format!("League: {}", p.league),
-            (false, true) => String::new(),
-        };
-        if !sub_txt.is_empty() {
-            let lg = Label::new(Some(&sub_txt));
-            lg.add_css_class("subtitle");
-            lg.set_xalign(0.0);
-            lg.set_wrap(true);
-            lg.set_max_width_chars(60);
-            lbox.append(&lg);
-        }
         if offline_est && let Some(t) = glossary_tooltip("offline_estimate") {
             tips.attach(&lbox, t);
         }
@@ -1127,13 +1110,13 @@ pub(crate) fn build_price_body(
 
     let source_summary = if offline_est {
         if !p.league.is_empty() {
-            format!("Offline estimate (0 live comps) · {}", p.league)
+            format!("0 live comps · {}", p.league)
         } else {
-            "Offline estimate (0 live comps)".to_string()
+            "0 live comps".to_string()
         }
     } else if p.comp_count > 0 {
         let mut s = format!(
-            "{} unique comps: {}⚡\u{FE0E} Instant · {} In-Person",
+            "{} comps · {}⚡\u{FE0E} Instant · {} In-Person",
             p.comp_count, p.instant_count, p.in_person_count
         );
         if p.total_matches > p.comp_count as u64 {

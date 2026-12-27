@@ -1160,6 +1160,56 @@ impl OverlayUi {
         }
     }
 
+/// Detects when the hovered item is already equipped in `eval.slot` (matching item name and zero
+/// combat/stat delta) so we show `✓ EQUIPPED` instead of `⇄ SIDEGRADE` + `replaces <same item>`.
+fn is_already_equipped_item(res: &ComparisonResult, eval: &SlotEvaluation) -> bool {
+    if eval.simulated_socket || eval.unequips_offhand.is_some() {
+        return false;
+    }
+    let eq = eval.equipped_name.trim();
+    if eq.is_empty() || eq == "(empty)" {
+        return false;
+    }
+    let d = &eval.deltas;
+    if d.dps_delta.abs() >= 0.05
+        || d.ehp.abs() >= 0.5
+        || d.life.abs() >= 0.5
+        || d.es.abs() >= 0.5
+        || d.armour.abs() >= 0.5
+        || d.evasion.abs() >= 0.5
+        || d.fire_res.abs() >= 0.5
+        || d.cold_res.abs() >= 0.5
+        || d.light_res.abs() >= 0.5
+        || d.chaos_res.abs() >= 0.5
+        || d.spirit.abs() >= 0.5
+        || d.str_delta.abs() >= 0.5
+        || d.dex_delta.abs() >= 0.5
+        || d.int_delta.abs() >= 0.5
+        || d.move_speed_pct.abs() >= 0.5
+        || (d.new_rarity_pct - d.old_rarity_pct).abs() >= 0.5
+    {
+        return false;
+    }
+    let (name, base) = item_title_lines(res);
+    let expected = match base {
+        Some(ref b) => format!("{name}, {b}"),
+        None => name.clone(),
+    };
+    eq.eq_ignore_ascii_case(&expected) || eq.eq_ignore_ascii_case(&name)
+}
+
+/// Only surface sync status in the compact bottom footer when it carries actionable info
+/// (errors, un-synced warning, or a recent Equip action), avoiding permanent duplicate character
+/// telemetry like `Synced The_Wall____ (Lv 29) via rpc`.
+fn actionable_footer_sync(raw_status: &str) -> Option<&str> {
+    let s = raw_status.trim();
+    if s.is_empty() || s.starts_with("Synced ") || s == "Synced" {
+        None
+    } else {
+        Some(s)
+    }
+}
+
     fn render_footer(
         st: &mut UiState,
         res: &ComparisonResult,
@@ -1172,7 +1222,7 @@ impl OverlayUi {
                 .add_css_class(if is_err { "err" } else { "ok" });
             st.footer_lbl.set_text(&msg);
         } else if res.price_only {
-            let mut parts: Vec<String> = vec!["Market Check".to_string()];
+            let mut parts: Vec<String> = Vec::new();
             if let Some(p) = &res.price {
                 if !p.league.is_empty() {
                     parts.push(p.league.clone());
@@ -1181,31 +1231,28 @@ impl OverlayUi {
                     parts.push(format!("1 Div ≈ {:.0} Ex", p.divine_ex_rate.round()));
                 }
             }
-            parts.push("Hover to pause · × to close".to_string());
+            if parts.is_empty() {
+                parts.push("Market".to_string());
+            }
             st.footer_lbl.set_text(&parts.join(" · "));
         } else if res.build_name.is_empty() && res.character.level == 0 {
-            let sync_txt = if res.sync_info.last_sync_status.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", res.sync_info.last_sync_status)
-            };
-            st.footer_lbl.set_text(&format!(
-                "Ctrl+C any item to retry · {:.0} ms{sync_txt}",
-                res.elapsed_ms
-            ));
+            let sync_txt = Self::actionable_footer_sync(&res.sync_info.last_sync_status)
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            st.footer_lbl
+                .set_text(&format!("Ctrl+C any item to retry{sync_txt}"));
         } else {
             let class_lbl = match res.character.ascend_class_name.as_deref() {
                 Some(a) if !a.is_empty() && a != "None" => a,
                 _ => &res.character.class_name,
             };
-            let sync_txt = if res.sync_info.last_sync_status.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", res.sync_info.last_sync_status)
-            };
+            let preset_lbl = crate::ui::tabs::format_preset_display_name(&res.preset_name);
+            let sync_txt = Self::actionable_footer_sync(&res.sync_info.last_sync_status)
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
             st.footer_lbl.set_text(&format!(
-                "{} · Lv {} {class_lbl} · {} · {:.0} ms{sync_txt}",
-                res.build_name, res.character.level, res.preset_name, res.elapsed_ms
+                "{} · Lv {} {class_lbl} · {preset_lbl}{sync_txt}",
+                res.build_name, res.character.level
             ));
         }
     }
@@ -1285,7 +1332,8 @@ impl OverlayUi {
         // Restore item chrome whenever leaving Maps / Build Doctor drawer view
         st.item_chrome_hidden = false;
         st.title_row.set_visible(true);
-        st.divider_widget.set_visible(true);
+        st.divider_widget
+            .set_visible(!crate::ui::theme::is_t3_theme(&st.ui_cfg));
         st.kpi_box.set_visible(true);
         Self::clear_maps_panel(&mut st);
 
@@ -1390,9 +1438,7 @@ impl OverlayUi {
             Self::set_prop_chips(&st, &ws_props);
 
             st.sub_lbl.remove_css_class("vs-diff");
-            st.sub_lbl.set_visible(true);
-            st.sub_lbl
-                .set_text(&format!("Waystone Risk Scan · {} mods", ws.mods.len()));
+            st.sub_lbl.set_visible(false);
 
             clear_flow_box(&st.slot_tabs_box);
             st.slot_tabs_wrap.set_visible(false);
@@ -1495,8 +1541,7 @@ impl OverlayUi {
             Self::set_prop_chips(&st, &tr_props);
 
             st.sub_lbl.remove_css_class("vs-diff");
-            st.sub_lbl.set_visible(true);
-            st.sub_lbl.set_text(&tr.plain_summary);
+            st.sub_lbl.set_visible(false);
 
             clear_flow_box(&st.slot_tabs_box);
             st.slot_tabs_wrap.set_visible(false);
@@ -1632,26 +1677,12 @@ impl OverlayUi {
             st.sub_lbl.remove_css_class("vs-diff");
             let sub_txt = match &res.price {
                 Some(p) if p.loading => "Checking live PoE 2 market rates…".to_string(),
-                Some(p) if p.ok => {
-                    let mut sp = Vec::new();
-                    if !p.source.is_empty() {
-                        sp.push(format!("Source: {}", p.source));
-                    }
-                    if let Some(trend) = p.trend_7d_pct
-                        && trend.is_finite()
-                    {
-                        sp.push(format!("7d {}", fmt_pct(trend)));
-                    }
-                    if p.divine_ex_rate.is_finite() && p.divine_ex_rate > 0.0 {
-                        sp.push(format!("1 Div ≈ {:.0} Ex", p.divine_ex_rate.round()));
-                    }
-                    sp.join(" · ")
-                }
+                Some(p) if p.ok => String::new(),
                 Some(p) => p
                     .error
                     .clone()
                     .unwrap_or_else(|| "No market listings found".to_string()),
-                None => "Market item".to_string(),
+                None => String::new(),
             };
             st.sub_lbl.set_visible(!sub_txt.is_empty());
             st.sub_lbl.set_text(&sub_txt);
@@ -1840,6 +1871,9 @@ impl OverlayUi {
         let raw_decision = canonical_decision(raw_eval);
         let raw_sell_decision = sell_decision_of(raw_eval);
 
+        let already_equipped =
+            matches!(vs_mode, VsMode::None) && Self::is_already_equipped_item(&res, eval);
+
         // ── 1. Verdict band (PoB-Mechanics Multi-Axis Tiering when available) ──
         if matches!(vs_mode, VsMode::Active { .. }) {
             let vs_dec = decision_of(eval);
@@ -1853,6 +1887,11 @@ impl OverlayUi {
             };
             st.hint_lbl.set_text(vs_hint);
             st.hint_lbl.set_visible(!vs_hint.is_empty());
+        } else if already_equipped {
+            Self::set_decision_class(&mut st, None);
+            st.badge_lbl.set_text("✓ EQUIPPED");
+            st.hint_lbl.set_text("");
+            st.hint_lbl.set_visible(false);
         } else if let Some(tr) = &eval.tier_report {
             let vis_dec = visual_decision(eval);
             Self::set_decision_class(&mut st, Some(vis_dec));
@@ -1933,35 +1972,42 @@ impl OverlayUi {
         if p.corrupted {
             prop_parts.push("Corrupted".to_string());
         }
+        if already_equipped {
+            prop_parts.push("Equipped".to_string());
+        }
         Self::set_prop_chips(&st, &prop_parts);
 
-        let eq_disp = || {
-            if eval.simulated_socket {
-                return "simulated Jewel socket (none allocated yet)".to_string();
-            }
-            match (eval.unequips_offhand.as_deref(), eval.equipped_name.as_str()) {
-                (Some(off), "" | "(empty)") => format!("replaces {off} (offhand)"),
-                (Some(off), eq) => format!("replaces {eq} + {off}"),
-                (None, "" | "(empty)") => "fills empty slot".to_string(),
-                (None, eq) => format!("replaces {eq}"),
-            }
+        let extra_sub: Option<String> = if eval.simulated_socket {
+            Some("Simulated Jewel socket (none allocated yet)".to_string())
+        } else if let Some(off) = eval.unequips_offhand.as_deref() {
+            Some(format!("Unequips offhand: {off}"))
+        } else if matches!(eval.equipped_name.as_str(), "" | "(empty)") {
+            Some("Empty slot".to_string())
+        } else {
+            None
         };
         match &vs_mode {
             VsMode::Active { a_name, .. } => {
                 st.sub_lbl.add_css_class("vs-diff");
-                st.sub_lbl
-                    .set_text(&format!("vs Baseline A: {a_name} (B − A)"));
+                st.sub_lbl.set_text(&format!("vs {a_name} (B − A)"));
+                st.sub_lbl.set_visible(true);
             }
             VsMode::Incompatible { a_slot, a_family } => {
                 st.sub_lbl.remove_css_class("vs-diff");
                 st.sub_lbl.set_text(&format!(
-                    "{} · Pinned A ({a_slot}): copy another {a_family} to compare",
-                    eq_disp()
+                    "Pinned A ({a_slot}): copy another {a_family} to compare"
                 ));
+                st.sub_lbl.set_visible(true);
             }
             VsMode::None => {
                 st.sub_lbl.remove_css_class("vs-diff");
-                st.sub_lbl.set_text(&eq_disp());
+                if let Some(txt) = extra_sub {
+                    st.sub_lbl.set_text(&txt);
+                    st.sub_lbl.set_visible(true);
+                } else {
+                    st.sub_lbl.set_text("");
+                    st.sub_lbl.set_visible(false);
+                }
             }
         }
 
@@ -2101,8 +2147,8 @@ impl OverlayUi {
         } else {
             "Guide"
         };
-        let is_equipped_here =
-            !eval.simulated_socket && equipped_slot.as_deref() == Some(eval.slot.as_str());
+        let is_equipped_here = already_equipped
+            || (!eval.simulated_socket && equipped_slot.as_deref() == Some(eval.slot.as_str()));
         let eq_label = if eval.simulated_socket {
             "No Socket Yet".to_string()
         } else if equipping {

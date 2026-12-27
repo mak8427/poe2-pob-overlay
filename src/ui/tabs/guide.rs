@@ -332,7 +332,7 @@ pub(crate) fn build_guide_body(
     let Some(gp) = &res.guide_progress else {
         if !state_snap.loading && state_snap.error.is_none() {
             let hint = Label::new(Some(
-                "No build guide linked yet. Copy a Maxroll, pobb.in, poe.ninja URL or PoB code, then click Paste & Load.",
+                "Paste a guide URL or PoB code above to track passives, gems, and slot affixes.",
             ));
             hint.set_xalign(0.0);
             hint.set_wrap(true);

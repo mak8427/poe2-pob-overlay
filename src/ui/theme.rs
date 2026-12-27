@@ -14,6 +14,7 @@ const PLATE_ACCENTS: [(&str, &str, &str); 5] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThemeKind {
+    T3,
     Poe2,
     Obsidian,
     Noctalia,
@@ -22,7 +23,13 @@ enum ThemeKind {
 #[inline]
 fn theme_kind(theme: &str) -> ThemeKind {
     let t = theme.trim();
-    if t.eq_ignore_ascii_case("poe2")
+    if t.eq_ignore_ascii_case("t3")
+        || t.eq_ignore_ascii_case("t3-code")
+        || t.eq_ignore_ascii_case("mono")
+        || t.eq_ignore_ascii_case("minimal")
+    {
+        ThemeKind::T3
+    } else if t.eq_ignore_ascii_case("poe2")
         || t.eq_ignore_ascii_case("poe-gold")
         || t.eq_ignore_ascii_case("poe")
     {
@@ -37,6 +44,14 @@ fn theme_kind(theme: &str) -> ThemeKind {
 pub(crate) fn is_poe2_theme(cfg: &UiConfig) -> bool {
     theme_kind(&cfg.theme) == ThemeKind::Poe2
 }
+
+pub(crate) fn is_t3_theme(cfg: &UiConfig) -> bool {
+    theme_kind(&cfg.theme) == ThemeKind::T3
+}
+
+/// Modern geometric sans-serif typography for the T3 Code dark monochrome theme.
+pub(crate) const T3_SANS_FONT: &str =
+    "\"Inter\", \"Geist\", \"Cantarell\", \"Segoe UI\", sans-serif";
 
 /// PoE 2 Trade typography: Fontin (if installed) with crisp small-caps serif fallbacks.
 pub(crate) const POE2_TITLE_FONT: &str =
@@ -403,6 +418,518 @@ fn write_poe2_trade_css(css: &mut String) {
     }
 }
 
+/// T3 Code-inspired modern dark monochrome skin: deep pure-black canvas, razor-thin white
+/// hairlines, crisp pure-white text, clean geometric sans-serif, zero medieval filigree, and
+/// restrained semantic emerald/amber/rose accents strictly for numeric deltas and warnings.
+fn write_t3_css(css: &mut String) {
+    let _ = write!(
+        css,
+        r#"
+/* ── T3 Code Dark Monochrome Skin ── */
+.card {{
+    font-family: {sans};
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-top: 2px solid rgba(255, 255, 255, 0.24);
+    border-radius: 8px;
+    padding: 10px 13px 9px 13px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.78), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+    color: #ffffff;
+}}
+.card.d-massive {{ border-top-color: #ffffff; }}
+.card.d-good {{ border-top-color: #4ade80; }}
+.card.d-analyze {{ border-top-color: rgba(255, 255, 255, 0.30); }}
+.card.d-bad {{ border-top-color: #f87171; }}
+.card.d-unusable {{ border-top-color: #fb7185; }}
+
+.verdict-band {{
+    padding: 4px 6px 4px 8px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.035);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}}
+.verdict-band.d-massive {{
+    background-color: rgba(255, 255, 255, 0.08);
+    background-image: none;
+    border-color: rgba(255, 255, 255, 0.22);
+}}
+.verdict-band.d-good {{
+    background-color: rgba(74, 222, 128, 0.08);
+    background-image: none;
+    border-color: rgba(74, 222, 128, 0.24);
+}}
+.verdict-band.d-analyze {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    border-color: rgba(255, 255, 255, 0.09);
+}}
+.verdict-band.d-bad {{
+    background-color: rgba(248, 113, 113, 0.07);
+    background-image: none;
+    border-color: rgba(248, 113, 113, 0.20);
+}}
+.verdict-band.d-unusable {{
+    background-color: rgba(251, 113, 133, 0.10);
+    background-image: none;
+    border-color: rgba(251, 113, 133, 0.28);
+}}
+.verdict {{
+    font-family: {sans};
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    color: #ffffff;
+}}
+.verdict.d-massive {{ color: #ffffff; }}
+.verdict.d-good {{ color: #4ade80; }}
+.verdict.d-analyze {{ color: #e4e4e7; }}
+.verdict.d-bad {{ color: #f87171; }}
+.verdict.d-unusable {{ color: #fb7185; }}
+.verdict-hint {{
+    font-size: 10.5px;
+    color: #a1a1aa;
+}}
+
+/* Clean T3 Code item header card (no medieval endcaps or bronze gradients) */
+.header-plate {{
+    background-color: #111113;
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-left: 2px solid rgba(255, 255, 255, 0.42);
+    border-radius: 6px;
+    padding: 5px 10px;
+    box-shadow: none;
+}}
+.header-plate.plate-two-line {{
+    padding: 5px 10px;
+}}
+.header-plate.plate-rare {{
+    background-image: none;
+    border-left-color: #fde047;
+}}
+.header-plate.plate-unique {{
+    background-image: none;
+    border-left-color: #fb923c;
+}}
+.header-plate.plate-magic {{
+    background-image: none;
+    border-left-color: #60a5fa;
+}}
+.header-plate.plate-currency {{
+    background-image: none;
+    border-left-color: #a1a1aa;
+}}
+.header-plate.plate-waystone {{
+    background-image: none;
+    border-left-color: #f87171;
+}}
+.plate-endcap {{ opacity: 0.0; }}
+.plate-title-col {{ padding: 0; }}
+.item-title {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.1px;
+    color: #ffffff;
+    text-shadow: none;
+    margin: 0;
+}}
+.item-title.rare,
+.item-title.unique,
+.item-title.magic,
+.item-title.currency,
+.item-title.gem {{
+    color: #ffffff;
+}}
+.header-plate .item-base {{
+    font-size: 11.5px;
+    font-weight: 500;
+    color: #a1a1aa;
+    opacity: 1.0;
+}}
+.item-props {{
+    font-size: 10.5px;
+    color: #a1a1aa;
+}}
+.subtitle {{
+    font-size: 10.5px;
+    color: #8e8e98;
+}}
+.subtitle.vs-diff {{
+    color: #ffffff;
+    font-weight: 700;
+}}
+
+/* Header price pill (clean monochrome surface) */
+.price-pill {{
+    background-color: #111113;
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 6px;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 9px;
+}}
+.price-pill:hover {{
+    background-color: #1c1c21;
+    border-color: rgba(255, 255, 255, 0.36);
+    color: #ffffff;
+}}
+.price-pill.price-sell {{
+    background-color: rgba(74, 222, 128, 0.12);
+    background-image: none;
+    border-color: rgba(74, 222, 128, 0.50);
+    color: #86efac;
+}}
+.price-pill.price-sell:hover {{
+    background-color: rgba(74, 222, 128, 0.20);
+    background-image: none;
+    border-color: #4ade80;
+    color: #ffffff;
+}}
+.price-pill.price-offline {{
+    background-color: #111113;
+    border-style: dashed;
+    border-color: rgba(255, 255, 255, 0.26);
+    color: #d4d4d8;
+}}
+.price-pill.price-offline:hover {{
+    background-color: #1c1c21;
+    border-color: rgba(255, 255, 255, 0.48);
+    color: #ffffff;
+}}
+.price-pill.price-loading {{
+    background-color: #111113;
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #a1a1aa;
+}}
+
+/* KPI strip (crisp top hairline replaces ornate scroll divider) */
+.kpi-strip {{
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    margin-top: 4px;
+    padding-top: 6px;
+    padding-bottom: 4px;
+}}
+.kpi-label {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.7px;
+    color: #8e8e98;
+}}
+.kpi-val {{
+    font-size: 15px;
+    font-weight: 700;
+    color: #ffffff;
+}}
+.kpi-val.pos {{ color: #4ade80; }}
+.kpi-val.neg {{ color: #f87171; }}
+.kpi-val.warn {{ color: #fbbf24; }}
+.kpi-val.price-fair-val {{ color: #ffffff; }}
+.kpi-sub {{ color: #8e8e98; }}
+
+/* Navigation tabs & buttons (clean T3 Code monochrome) */
+.nav-row {{
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    margin-top: 3px;
+}}
+.tab-btn {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    font-size: 11px;
+    font-weight: 600;
+    color: #8e8e98;
+    padding: 3px 6px;
+}}
+.tab-btn:hover {{ color: #e4e4e7; }}
+.tab-btn.active {{
+    color: #ffffff;
+    border-bottom-color: #ffffff;
+}}
+.tab-btn.tab-price-sell {{ color: #4ade80; }}
+.tab-btn.tab-craft-worthy {{ color: #ffffff; }}
+
+.hdr-btn, .hist-btn, .slot-tab, .filter-pill, .craft-goal-pill,
+.craft-expand-btn, .drawer-collapse-btn, .drawer-subtab, .drawer-act-btn,
+.craft-filter-pill, .craft-omen-toggle, .craft-target-chip, .craft-mini-btn,
+.wallet-pill, .sell-strict-btn, .trade-shop-btn, .copy-price-btn, .maps-chip {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    border-radius: 5px;
+    background-color: #111113;
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #d4d4d8;
+}}
+.hdr-btn:hover, .hist-btn:hover, .slot-tab:hover, .filter-pill:hover,
+.craft-goal-pill:hover, .craft-expand-btn:hover, .drawer-collapse-btn:hover,
+.drawer-subtab:hover, .drawer-act-btn:hover, .craft-filter-pill:hover,
+.craft-omen-toggle:hover, .craft-target-chip:hover, .craft-mini-btn:hover,
+.wallet-pill:hover, .sell-strict-btn:hover, .trade-shop-btn:hover,
+.copy-price-btn:hover, .maps-chip:hover {{
+    background-color: #1c1c21;
+    border-color: rgba(255, 255, 255, 0.30);
+    color: #ffffff;
+}}
+.hdr-btn.active, .hdr-btn.vs-active, .slot-tab.active, .filter-pill-on,
+.craft-goal-pill.active, .drawer-subtab.active, .craft-filter-pill.active,
+.craft-omen-toggle.active, .craft-target-chip.active, .craft-mini-btn.active,
+.wallet-pill.active {{
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.36);
+    color: #ffffff;
+}}
+.filter-pill-on:hover, .craft-filter-pill.active:hover, .wallet-pill.active:hover {{
+    background-color: rgba(255, 255, 255, 0.20);
+    border-color: rgba(255, 255, 255, 0.50);
+    color: #ffffff;
+}}
+.close-btn {{
+    border-radius: 5px;
+    color: #8e8e98;
+}}
+.close-btn:hover {{
+    background-color: rgba(248, 113, 113, 0.20);
+    color: #ffffff;
+}}
+
+/* Equip & primary action buttons (T3 Code high-contrast white CTA) */
+.equip-btn {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    border-radius: 5px;
+    background-color: #141417;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-weight: 600;
+}}
+.equip-btn:hover {{
+    background-color: #202026;
+    border-color: rgba(255, 255, 255, 0.36);
+    color: #ffffff;
+}}
+.equip-btn.primary {{
+    background-color: #fafafa;
+    border-color: #fafafa;
+    color: #09090b;
+    font-weight: 700;
+}}
+.equip-btn.primary:hover {{
+    background-color: #e4e4e7;
+    border-color: #e4e4e7;
+    color: #09090b;
+}}
+.equip-btn.done {{
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: #a1a1aa;
+}}
+.price-action-btn, .maps-copy-btn {{
+    background-color: #fafafa;
+    background-image: none;
+    border-color: #fafafa;
+    border-radius: 5px;
+    color: #09090b;
+    font-weight: 700;
+}}
+.price-action-btn:hover, .maps-copy-btn:hover {{
+    background-color: #e4e4e7;
+    border-color: #e4e4e7;
+    color: #09090b;
+}}
+.price-trade-btn {{
+    background-color: #141417;
+    border-color: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+}}
+.price-trade-btn:hover {{
+    background-color: #202026;
+    border-color: rgba(255, 255, 255, 0.36);
+    color: #ffffff;
+}}
+.maps-copy-btn.copied {{
+    background-color: #16a34a;
+    border-color: #22c55e;
+    color: #ffffff;
+}}
+
+/* Section headers & body text */
+.section-header, .drawer-title {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    color: #8e8e98;
+}}
+.takeaway {{ color: #ffffff; }}
+.advice-text, .tbl-name, .chg-name, .comp-summary {{ color: #e4e4e7; }}
+.tbl-new, .meta-summary, .arch-title, .combo-name {{ color: #ffffff; }}
+.tbl-num, .tbl-hdr, .comp-age, .hist-count {{ color: #8e8e98; }}
+.diff-pos, .chg-val.pos, .craft-move-hit, .craft-move-hit.profit-pos {{ color: #4ade80; }}
+.diff-neg, .chg-val.neg, .craft-move-hit.profit-neg {{ color: #f87171; }}
+.diff-warn, .chg-val.warn, .craft-move-hit.profit-warn {{ color: #fbbf24; }}
+
+/* Clean monochrome inputs & panels */
+.filter-scroll, .maps-regex-box {{
+    background-color: #111113;
+    border-color: rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+}}
+.filter-min-entry {{
+    background-color: #09090b;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 4px;
+    color: #ffffff;
+}}
+.filter-min-entry:focus {{
+    border-color: #ffffff;
+    background-color: #09090b;
+}}
+.filter-min-entry.filter-entry-invalid:focus {{
+    border-color: #f87171;
+    color: #fca5a5;
+}}
+.filter-toggle {{
+    border-radius: 4px;
+    border-color: rgba(255, 255, 255, 0.16);
+    color: #a1a1aa;
+}}
+.filter-toggle.filter-toggle-on {{
+    background-color: #fafafa;
+    border-color: #fafafa;
+    color: #09090b;
+}}
+
+/* Neutralize residual PoE-gold washes into crisp T3 Code monochrome */
+.potential-box, .anoint-carry-note, .price-loading-box, .base-hint-strip,
+.craft-callout-strip.build, .craft-ess-row, .craft-pool-row.fractured,
+.craft-risk-row.risk-locked, .drawer-card.gold, .drawer-card.scanner, .craft-strip.gold {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    border-color: rgba(255, 255, 255, 0.10);
+    border-left-color: rgba(255, 255, 255, 0.55);
+    border-radius: 5px;
+}}
+.potential-text, .price-loading-text, .price-stack-lbl, .comp-price,
+.craft-pool-tier, .craft-risk-flag.locked, .opt-tip-title.opt-tip-med,
+.node-notable, .roi-rank, .axis-focus {{
+    color: #ffffff;
+}}
+.price-kpi-fair {{
+    background-color: rgba(255, 255, 255, 0.045);
+    border-radius: 5px;
+}}
+.price-conf-badge, .prov-pill, .craft-risk-tag, .base-hint-badge,
+.craft-callout-badge, .meta-pill, .ange-badge, .scanner-tier-badge,
+.scanner-verdict-badge, .craft-lock-pill {{
+    border-radius: 4px;
+}}
+.price-conf-badge.conf-offline, .prov-pill.cal, .craft-risk-tag.locked,
+.base-hint-badge.good, .craft-callout-badge, .craft-callout-badge.build {{
+    color: #e4e4e7;
+    border-color: rgba(255, 255, 255, 0.24);
+    background-color: rgba(255, 255, 255, 0.08);
+}}
+.craft-callout-btn.build {{
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #ffffff;
+}}
+.price-sell-box, .reforge-ev-strip, .craft-callout-strip.profit, .craft-callout-strip.both {{
+    background-color: rgba(74, 222, 128, 0.08);
+    background-image: none;
+    border-color: rgba(74, 222, 128, 0.24);
+    border-left-color: #4ade80;
+    border-radius: 5px;
+}}
+.price-sell-text, .price-sell-btn, .craft-callout-badge.profit,
+.craft-callout-badge.both, .craft-callout-btn.profit, .reforge-ev-badge {{
+    color: #86efac;
+    border-color: rgba(74, 222, 128, 0.42);
+}}
+.hist-bar-fill, progressbar.hist-bar trough > progress {{
+    background-color: rgba(255, 255, 255, 0.42);
+    background-image: none;
+}}
+.hist-bar-fill.hist-bar-fair, progressbar.hist-bar.hist-bar-fair trough > progress {{
+    background-color: #ffffff;
+    background-image: none;
+}}
+
+/* Crisp white-on-black affix rows with clean subtle importance bars */
+.affix-row.tier-unique {{ border-left-color: #fb923c; background-color: rgba(251, 146, 60, 0.06); }}
+.affix-row.tier-rare {{ border-left-color: rgba(255, 255, 255, 0.55); background-color: rgba(255, 255, 255, 0.03); }}
+.affix-row.tier-magic {{ border-left-color: #60a5fa; }}
+.affix-row.tier-normal {{ border-left-color: rgba(255, 255, 255, 0.14); }}
+.affix-text.tier-unique {{ color: #ffffff; font-weight: 700; }}
+.affix-text.tier-rare {{ color: #f4f4f5; font-weight: 600; }}
+.affix-text.tier-magic {{ color: #d4d4d8; font-weight: 500; }}
+.affix-text.tier-normal {{ color: #8e8e98; }}
+.affix-tier.tier-unique {{ color: #fb923c; }}
+.affix-tier.tier-rare {{ color: #ffffff; }}
+.affix-tier.tier-magic {{ color: #93c5fd; }}
+.affix-tag.tier-unique {{ color: #fdba74; }}
+.affix-tag.tier-rare {{ color: #a1a1aa; }}
+.affix-tag.tier-magic {{ color: #93c5fd; }}
+
+/* Craft rows, worth bar & virtual bench orbs */
+.craft-worth-bar {{
+    border-radius: 5px;
+    background-color: #111113;
+}}
+.craft-worth-bar.worth-good {{
+    border-left-color: #4ade80;
+    background-color: rgba(74, 222, 128, 0.07);
+}}
+.craft-worth-bar.worth-warn {{
+    border-left-color: #fbbf24;
+    background-color: rgba(251, 191, 36, 0.07);
+}}
+.craft-worth-bar.worth-neg {{
+    border-left-color: #f87171;
+    background-color: rgba(248, 113, 113, 0.07);
+}}
+.craft-bench-orb {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    border-radius: 5px;
+    background-color: #111113;
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+}}
+.craft-bench-orb:hover {{
+    background-color: #1c1c21;
+    border-color: rgba(255, 255, 255, 0.34);
+}}
+.craft-subtab {{
+    font-family: {sans};
+    font-variant-caps: normal;
+    color: #8e8e98;
+}}
+.craft-subtab.active {{
+    color: #ffffff;
+    border-bottom-color: #ffffff;
+}}
+.scanner-tier-badge.tier-s, .scanner-verdict-badge.juice {{
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.45);
+    background-color: rgba(255, 255, 255, 0.12);
+}}
+.rule {{
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+}}
+.footer {{
+    color: #71717a;
+}}
+"#,
+        sans = T3_SANS_FONT
+    );
+}
+
 /// PoE 2 ornament layer: rarity-tinted header plates and engraved divider tuning.
 /// Note: `.hud-card` corner filigree SVGs are rendered in-process via native `GtkSvg` widgets
 /// inside `OverlayUi` rather than CSS `url("file:///...svg")`, avoiding spawning an external
@@ -485,6 +1012,24 @@ pub(crate) fn palette(cfg: &UiConfig) -> Palette {
         0.94
     };
     match theme_kind(&cfg.theme) {
+        // T3 Code dark monochrome: pure black background, crisp white text, razor-thin hairlines
+        ThemeKind::T3 => Palette {
+            bg: format!("rgba(9, 9, 11, {op:.2})"),
+            hair: "rgba(255, 255, 255, 0.14)",
+            hair_soft: "rgba(255, 255, 255, 0.08)",
+            accent: "#ffffff",
+            accent_dim: "#a1a1aa",
+            accent_bg: "rgba(255, 255, 255, 0.07)",
+            accent_hover_bg: "rgba(255, 255, 255, 0.14)",
+            border_accent: "rgba(255, 255, 255, 0.28)",
+            text: "#ffffff",
+            soft: "#e4e4e7",
+            muted: "#8e8e98",
+            title_font: T3_SANS_FONT,
+            title_caps: "normal",
+            title_size: "15px",
+            radius: 8,
+        },
         // Native Path of Exile 2 Trade look: true obsidian, wrought bronze framing, Fontin small caps
         ThemeKind::Poe2 => Palette {
             bg: format!("rgba(6, 6, 8, {op:.2})"),
@@ -3026,6 +3571,8 @@ scrollbar slider {{
     write_ornament_css(cfg, &mut css);
     if is_poe2_theme(cfg) {
         write_poe2_trade_css(&mut css);
+    } else if is_t3_theme(cfg) {
+        write_t3_css(&mut css);
     }
     css.push_str(&eu5_tooltip_and_chrome_css(cfg, &pal));
     css
@@ -3225,7 +3772,7 @@ mod tests {
 
     #[test]
     fn ornament_css_covers_every_plate_and_theme() {
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             assert_eq!(
                 css.matches('{').count(),
@@ -3333,7 +3880,7 @@ mod tests {
 
     #[test]
     fn modifier_filter_editor_and_dock_btn_styled_across_all_themes() {
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             assert_eq!(
                 css.matches('{').count(),
@@ -3369,7 +3916,7 @@ mod tests {
 
     #[test]
     fn archetype_and_meta_demand_classes_styled_across_all_themes() {
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             assert_eq!(
                 css.matches('{').count(),
@@ -3432,7 +3979,7 @@ mod tests {
             ".reforge-ev-strip {",
             ".reforge-ev-badge {",
         ];
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             assert_eq!(
                 css.matches('{').count(),
@@ -3514,7 +4061,7 @@ mod tests {
             "min-width: 58px;",
             "min-width: 52px;",
         ];
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             for cls in m3_required {
                 assert!(css.contains(cls), "{theme}: missing M3 CSS {cls}");
@@ -3559,7 +4106,7 @@ mod tests {
             ".prov-pill.est {",
             ".craft-move-row {",
         ];
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             assert_eq!(
                 css.matches('{').count(),
@@ -3644,7 +4191,7 @@ mod tests {
             ".scanner-tier-badge.tier-s {",
             ".scanner-verdict-badge.juice {",
         ];
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             assert_eq!(
                 css.matches('{').count(),
@@ -3697,7 +4244,7 @@ mod tests {
 
     #[test]
     fn reforge_ev_strip_green_rail_and_disabled_buttons_styled_correctly() {
-        for theme in ["poe2", "noctalia", "obsidian"] {
+        for theme in ["t3", "poe2", "noctalia", "obsidian"] {
             let css = build_css(&cfg(theme));
             assert_eq!(
                 css.matches('{').count(),
@@ -3767,7 +4314,7 @@ mod tests {
             ".craft-mini-btn.active {",
             ".wallet-pill.active {",
         ];
-        for theme in ["obsidian", "noctalia"] {
+        for theme in ["t3", "obsidian", "noctalia"] {
             let css = build_css(&cfg(theme));
             for sel in tokenized_selectors {
                 let start = css.find(sel).unwrap_or_else(|| panic!("{theme}: missing {sel}"));
@@ -3781,6 +4328,13 @@ mod tests {
                 );
             }
         }
+        let t3 = build_css(&cfg("t3"));
+        assert!(t3.contains("rgba(9, 9, 11,"));
+        assert!(t3.contains("color: #ffffff;"));
+        assert!(t3.contains("/* ── T3 Code Dark Monochrome Skin ── */"));
+        assert!(is_t3_theme(&cfg("t3")));
+        assert!(is_t3_theme(&cfg("T3-Code")));
+        assert!(!is_t3_theme(&cfg("poe2")));
 
         // Verify software Cairo transition stripper removes `transition:` lines while keeping braces balanced.
         let stripped = strip_css_transitions(&poe2);

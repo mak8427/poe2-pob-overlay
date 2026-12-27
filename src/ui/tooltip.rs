@@ -17,8 +17,7 @@ use crate::ui::assets;
 use crate::ui::scaling::{MonitorMetrics, resolved_window_top_left, scale_px};
 use crate::ui::theme::is_software_cairo_renderer;
 use crate::ui::tooltip_content::{
-    RichTooltip, canonical_glossary_key, glossary_short_label, glossary_tooltip,
-    parse_rich_text_filtered,
+    RichTooltip, canonical_glossary_key, glossary_tooltip, parse_rich_text_filtered,
 };
 use crate::ui::tooltip_style::eu5_keyword_markup_colors;
 use gtk4::gdk;
@@ -28,8 +27,7 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerMotion,
-    FlowBox, GestureClick, Label, Orientation, Popover, PositionType, ProgressBar, SelectionMode,
-    Widget,
+    GestureClick, Label, Orientation, Popover, PositionType, ProgressBar, Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::borrow::Cow;
@@ -88,12 +86,11 @@ const LOCK_CAIRO_STEP_MS: f64 = 65.0;
 const TOOLTIP_GAP_PX: i32 = 6;
 const MONITOR_PAD_PX: i32 = 8;
 const CASCADE_Y_OFFSET_PX: i32 = 14;
-const MAX_KEYWORD_CHIPS: usize = 6;
 const MAX_LABEL_WIDTH_CHARS: i32 = 42;
 
-const FOOTER_UNLOCKED: &str = "Hold or Middle-Click to lock · Hover gold terms";
-const FOOTER_LOCKED: &str = "Locked · Hover terms or chips · Move off";
-const FOOTER_MAX_DEPTH: &str = "Max depth · Move off to close";
+const FOOTER_UNLOCKED: &str = "Hold or Middle-Click to lock";
+const FOOTER_LOCKED: &str = "Hover gold terms to inspect";
+const FOOTER_MAX_DEPTH: &str = "Max depth";
 
 static NEXT_TRIGGER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -205,13 +202,6 @@ fn render_tooltip_text<F: FnMut(&str) -> bool>(
         markup: parsed.markup,
         links: parsed.links,
     }
-}
-
-/// Returns `true` if any text field of `tip` contains an inline `[[...]]` marker.
-fn tooltip_has_inline_links(tip: &RichTooltip) -> bool {
-    tip.summary.contains("[[")
-        || tip.sections.iter().any(|s| s.body.contains("[["))
-        || tip.note.as_deref().is_some_and(|n| n.contains("[["))
 }
 
 /// Pure-Rust positioning calculator for Wayland layer-shell tooltip windows.
@@ -433,6 +423,7 @@ fn should_add_hoverable_class(w: &Widget) -> bool {
 
 /// Filters `candidates` to unique keywords not already open in `active_keys[..=depth]`,
 /// preventing infinite recursive tooltip cycles (e.g. Armour -> PDR -> Armour).
+#[cfg(test)]
 pub(crate) fn filter_unvisited_keywords(
     candidates: &[&'static str],
     active_keys: &[Option<&'static str>],
@@ -1844,8 +1835,12 @@ impl TooltipManager {
         {
             let badge_lbl = Label::new(Some(badge));
             add_css_class_cstr(&badge_lbl, c"eu5-tip-badge");
-            badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
-            badge_lbl.set_max_width_chars(20);
+            // Only ellipsize genuinely long badges; GTK4 Pango + CSS letter-spacing otherwise
+            // rounds 1px short and truncates 11-char pills like "Negative EV" to "Negative ...".
+            if badge.chars().count() > 24 {
+                badge_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                badge_lbl.set_max_width_chars(24);
+            }
             badge_lbl.set_hexpand(false);
             badge_lbl.set_xalign(1.0);
             badge_lbl.set_valign(Align::Center);
@@ -1967,108 +1962,9 @@ impl TooltipManager {
             body.append(&note_lbl);
         }
 
-        // Interactive nested concepts chip bar
-        let mut chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)> = Vec::new();
-        if allow_nested {
-            let unvisited = if tooltip_has_inline_links(tip) {
-                let all_kws = tip.all_keyword_keys();
-                filter_unvisited_keywords(&all_kws, active_keys, depth)
-            } else if tip.keywords.is_empty() {
-                Vec::new()
-            } else {
-                let canonical: Vec<&'static str> = tip
-                    .keywords
-                    .iter()
-                    .filter_map(|k| canonical_glossary_key(k))
-                    .collect();
-                filter_unvisited_keywords(&canonical, active_keys, depth)
-            };
-            if !unvisited.is_empty() {
-                let kw_wrap = GtkBox::new(Orientation::Vertical, 3);
-                add_css_class_cstr(&kw_wrap, c"eu5-kw-wrap");
-
-                let kw_lbl = Label::new(Some("RELATED TERMS · HOVER TO INSPECT"));
-                add_css_class_cstr(&kw_lbl, c"eu5-kw-lbl");
-                kw_lbl.set_xalign(0.0);
-                kw_wrap.append(&kw_lbl);
-
-                let kw_flow = FlowBox::new();
-                add_css_class_cstr(&kw_flow, c"eu5-kw-flow");
-                kw_flow.set_selection_mode(SelectionMode::None);
-                kw_flow.set_row_spacing(3);
-                kw_flow.set_column_spacing(4);
-                kw_flow.set_homogeneous(false);
-                kw_flow.set_max_children_per_line(2);
-
-                let child_depth = depth + 1;
-                let chip_count = unvisited.len().min(MAX_KEYWORD_CHIPS);
-                chip_buttons.reserve(chip_count);
-                for kw in unvisited.into_iter().take(MAX_KEYWORD_CHIPS) {
-                    let chip_lbl = Label::new(Some(glossary_short_label(kw)));
-                    chip_lbl.set_ellipsize(pango::EllipsizeMode::End);
-                    chip_lbl.set_max_width_chars(18);
-                    let chip = Button::new();
-                    chip.set_child(Some(&chip_lbl));
-                    add_css_class_cstr(&chip, c"eu5-kw-chip");
-                    chip.set_focus_on_click(false);
-                    chip.set_cursor_from_name(Some("pointer"));
-
-                    let chip_tid = next_trigger_id();
-                    let motion = EventControllerMotion::new();
-                    {
-                        let mgr_w = Rc::downgrade(&self.inner);
-                        motion.connect_enter(move |ctrl, _, _| {
-                            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
-                                return;
-                            };
-                            if let Some(c) = ctrl.widget() {
-                                mgr.schedule_nested_keyword(
-                                    child_depth,
-                                    chip_tid,
-                                    kw,
-                                    c,
-                                    false,
-                                );
-                            }
-                        });
-                    }
-                    {
-                        let mgr_w = Rc::downgrade(&self.inner);
-                        motion.connect_leave(move |_| {
-                            if let Some(mgr) = TooltipManager::from_weak(&mgr_w) {
-                                mgr.on_trigger_leave(child_depth, chip_tid);
-                            }
-                        });
-                    }
-                    chip.add_controller(motion);
-
-                    {
-                        let mgr_w = Rc::downgrade(&self.inner);
-                        chip.connect_clicked(move |btn| {
-                            let Some(mgr) = TooltipManager::from_weak(&mgr_w) else {
-                                return;
-                            };
-                            mgr.open_nested_keyword_now(
-                                child_depth,
-                                chip_tid,
-                                kw,
-                                btn.clone().upcast(),
-                                true,
-                            );
-                        });
-                    }
-
-                    kw_flow.insert(&chip, -1);
-                    if let Some(flow_child) = chip.parent() {
-                        flow_child.set_focusable(false);
-                    }
-                    chip_buttons.push((kw, chip.downgrade()));
-                }
-
-                kw_wrap.append(&kw_flow);
-                body.append(&kw_wrap);
-            }
-        }
+        // Inline `[[keyword]]` hover links in the tooltip body provide nested inspection cleanly
+        // without cluttering the bottom of every card with a Related Terms button table.
+        let chip_buttons: Vec<(&'static str, glib::WeakRef<Button>)> = Vec::new();
 
         // Footer row: hint + optional clickable PoE 2 Wiki / Forum reference buttons
         let footer_row = GtkBox::new(Orientation::Horizontal, 6);

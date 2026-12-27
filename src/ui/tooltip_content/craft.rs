@@ -188,6 +188,43 @@ pub(crate) fn explain_craft_worth_banner(
     tip
 }
 
+/// Extracts only the non-redundant driver from a profit-move `summary_line`, stripping the
+/// repeated `Now X · After Y (... val, -... cost, ... net, ...% win)` math already displayed in
+/// `Expected Profit Math` right above it.
+pub(crate) fn extract_profit_move_driver(summary_line: &str) -> Option<String> {
+    let s = summary_line.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(idx) = s.find("top hit ") {
+        let mut tail = s[idx + "top hit ".len()..].trim();
+        // Strip only unmatched outer ')' from `(... · top hit Mod (~3.8 Ex))`
+        let open_n = tail.bytes().filter(|&b| b == b'(').count();
+        let close_n = tail.bytes().filter(|&b| b == b')').count();
+        for _ in 0..close_n.saturating_sub(open_n) {
+            if let Some(stripped) = tail.strip_suffix(')') {
+                tail = stripped.trim_end();
+            }
+        }
+        if !tail.is_empty() {
+            return Some(format!("✦ Top hit: {tail}"));
+        }
+    }
+    if let Some(idx) = s.find(" · Now ") {
+        let head = s[..idx].trim();
+        if !head.is_empty() {
+            return Some(head.to_string());
+        }
+    }
+    if s.starts_with("Now ")
+        || s.starts_with("Live baseline ")
+        || s.starts_with("Cost ")
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn explain_profit_craft_move(
     action: &str,
@@ -266,8 +303,10 @@ pub(crate) fn explain_profit_craft_move(
         || ver_low.contains("skipped")
     {
         "⏳"
-    } else {
+    } else if ver_low.contains("unusually") || ver_low.contains("too few") {
         "⚠"
+    } else {
+        "◈"
     };
     let math_block = format!(
         "◈ Now ({base_tag}): **~{}** (range {}–{})\n⚒ Expected after craft: **~{}** (**{gain_sign}{}** value change)\n◈ Orb cost: **-{}**{}\n✦ High-roll upside (top 10%): **~{}**\n{ver_icon} Market check: **{}**",
@@ -301,15 +340,13 @@ pub(crate) fn explain_profit_craft_move(
     {
         tip = tip.section("Live Market Check", ood.trim());
     }
-    if !summary_line.trim().is_empty() {
-        tip = tip.section("What Drives This Move", summary_line.trim());
+    if let Some(driver) = extract_profit_move_driver(summary_line) {
+        tip = tip.section("What Drives This Move", driver);
     }
     if !risk_note.trim().is_empty() {
         tip = tip.section("Safety & Risk", risk_note.trim());
     }
-    tip.note(
-        "Compares resale value across PoE 2 builds via [[craft_goal_profit|For Profit]] and cross-checks live Trade2 listings on high-value or profitable moves.",
-    )
+    tip
 }
 
 pub(crate) fn explain_fracture_odds(

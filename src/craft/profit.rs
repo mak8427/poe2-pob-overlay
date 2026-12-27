@@ -4162,17 +4162,15 @@ pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, t
                     (
                         ProfitCraftVerdict::NegativeEv,
                         format!(
-                            "Leveling base (iLv {}){suffix} · Don't craft to sell (best {}) · Use My Build",
+                            "Leveling base (iLv {}){suffix} · Don't craft to sell · Use My Build",
                             report.item_ilvl,
-                            format_signed_ex(best.net_profit_ex, live_div)
                         ),
                     )
                 } else {
                     (
                         ProfitCraftVerdict::NegativeEv,
                         format!(
-                            "Don't craft to sell{suffix} · All moves lose Ex (best {}) · {now_prefix}{now_str}",
-                            format_signed_ex(best.net_profit_ex, live_div)
+                            "Don't craft to sell{suffix} · All moves lose Ex · {now_prefix}{now_str}",
                         ),
                     )
                 }

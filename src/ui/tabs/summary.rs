@@ -202,7 +202,7 @@ pub(crate) fn build_waystone_kpis(container: &GtkBox, ws: &WaystoneReport, tips:
     let pack_b = make_kpi(
         "PACK SIZE",
         &format!("+{}%", ws.pack_size_pct),
-        "monster packs",
+        "",
         if ws.pack_size_pct >= 25 { "pos" } else { "" },
         false,
     );
@@ -268,14 +268,14 @@ pub(crate) fn build_tablet_relic_kpis(
             tr.maps_in_range
                 .map(|m| format!("{m} maps"))
                 .unwrap_or_else(|| "?".to_string()),
-            "maps affected",
+            "",
         ),
         TabletRelicKind::SekhemaRelic => (
             "FOOTPRINT",
             tr.relic_shape
                 .map(|s| s.footprint().to_string())
                 .unwrap_or_else(|| "?".to_string()),
-            "altar tiles",
+            "",
         ),
     };
     let reach_k = make_kpi(third_lbl, &third_val, third_sub, "", false);
@@ -376,10 +376,9 @@ pub(crate) fn build_summary_body(
             RichTooltip::new(
                 "PoB 2 Takeaway",
                 "build",
-                "One-line verdict from simulating this exact swap on your active character.",
+                "Simulated swap verdict on your active character.",
             )
             .section("Why", why_txt)
-            .note("Combines [[verdict_tiers|Verdict Tier]], [[combo_dps|DPS]], [[ehp|EHP]], and [[max_hit|Max Hit]].")
             .keywords(&["verdict_tiers", "combo_dps", "ehp", "max_hit"]),
         );
         body.append(&l);
@@ -728,7 +727,7 @@ pub(crate) fn build_summary_body(
         append_affix_rows(&abox, &eval.ranked_affixes, Some(9), Some(&eval.slot), tips);
         if eval.ranked_affixes.len() > 9 {
             let more = eval.ranked_affixes.len() - 9;
-            let ml = Label::new(Some(&format!("+{more} more affixes in Breakdown")));
+            let ml = Label::new(Some(&format!("+{more} more in Breakdown")));
             ml.set_xalign(0.0);
             ml.add_css_class("affix-more");
             tips.attach(

@@ -1037,6 +1037,7 @@ mod tests {
             "Q20",
             "iLv 82",
             "Corrupted",
+            "Equipped",
             "Stack: 10×",
             "Area Lv 79",
             "Rarity +80%",
@@ -1072,6 +1073,24 @@ mod tests {
         assert_eq!(
             explain_section_header("GUIDE NOTES (4)").title,
             "Build Guide Notes"
+        );
+        assert_eq!(
+            craft::extract_profit_move_driver(
+                "Now 3.83 Ex · After 3.55 Ex (-0.28 Ex val, -1.00 Ex cost, -1.28 Ex net, 0% win · top hit +1 to Level of all Projectile Skills (~3.83 Ex))"
+            ),
+            Some("✦ Top hit: +1 to Level of all Projectile Skills (~3.83 Ex)".to_string())
+        );
+        assert_eq!(
+            craft::extract_profit_move_driver(
+                "Now 3.83 Ex · After 3.55 Ex (-0.28 Ex val, -1.00 Ex cost, -1.28 Ex net, 0% win)"
+            ),
+            None
+        );
+        assert_eq!(
+            craft::extract_profit_move_driver(
+                "Guarantees +20% Fire Res · Now 5 Ex · After 12 Ex (+6 Ex net)"
+            ),
+            Some("Guarantees +20% Fire Res".to_string())
         );
     }
 

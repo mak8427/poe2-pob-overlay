@@ -12,14 +12,14 @@ use crate::ui::scaling::{
     user_scale_bounds,
 };
 use crate::ui::theme::{
-    base_css_cache_key, build_unscaled_base_css, is_poe2_theme, scale_cached_base_css,
+    base_css_cache_key, build_unscaled_base_css, is_poe2_theme, is_t3_theme, scale_cached_base_css,
 };
 use crate::ui::tooltip::TooltipManager;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, ApplicationWindow, Box as GtkBox, CssProvider, Image, Orientation, Picture,
+    Align, ApplicationWindow, Box as GtkBox, CssProvider, Image, Label, Orientation, Picture,
     Widget,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
@@ -578,13 +578,18 @@ impl OverlayUi {
             explicit_mon: Option<gdk::Monitor>,
             hud_origin: Rc<Cell<(i32, i32)>>,
             tips: TooltipManager,
+            div_widget: Widget,
             div_pic: Option<Picture>,
             corner_icons: Option<[Image; 4]>,
             corner_theme_changed: bool,
             corner_is_poe2: bool,
+            is_t3: bool,
+            item_chrome_hidden: bool,
             two_line: bool,
             endcap_l: Image,
             endcap_r: Image,
+            title_lbl: Label,
+            base_lbl: Label,
             drag_grip_icon: Image,
             vs_icon: Image,
             maps_icon: Image,
@@ -606,6 +611,7 @@ impl OverlayUi {
             let (explicit_mon, mon) = resolve_active_monitor(&st.win, &st.ui_cfg);
             let eff = effective_scale(&st.ui_cfg, mon);
             let want_poe2 = is_poe2_theme(&st.ui_cfg);
+            let is_t3 = is_t3_theme(&st.ui_cfg);
             let corner_theme_changed = want_poe2 != st.corner_is_poe2;
             let layout_scale_changed = mon != st.mon_metrics
                 || (eff - st.eff_scale).abs() >= 0.01
@@ -635,13 +641,18 @@ impl OverlayUi {
                 explicit_mon,
                 hud_origin: Rc::clone(&st.hud_origin),
                 tips: st.tips.clone(),
+                div_widget: st.divider_widget.clone(),
                 div_pic: st.divider_pic.clone(),
                 corner_icons: st.corner_icons.clone(),
                 corner_theme_changed,
                 corner_is_poe2: want_poe2,
+                is_t3,
+                item_chrome_hidden: st.item_chrome_hidden,
                 two_line: st.base_lbl.is_visible(),
                 endcap_l: st.endcap_l.clone(),
                 endcap_r: st.endcap_r.clone(),
+                title_lbl: st.title_lbl.clone(),
+                base_lbl: st.base_lbl.clone(),
                 drag_grip_icon: st.drag_grip_icon.clone(),
                 vs_icon: st.vs_icon.clone(),
                 maps_icon: st.maps_icon.clone(),
@@ -664,6 +675,8 @@ impl OverlayUi {
             snap.css_provider
                 .load_from_data(&scale_cached_base_css(&snap.base_css, eff_scale));
         }
+        snap.div_widget
+            .set_visible(!snap.is_t3 && !snap.item_chrome_hidden);
         if let Some(pic) = snap.div_pic {
             pic.set_size_request(scale_px(260, eff_scale, 180), scale_px(9, eff_scale, 6));
         }
@@ -671,6 +684,7 @@ impl OverlayUi {
             let cpx = scale_px(14, eff_scale, 10);
             let names = corner_asset_names(snap.corner_is_poe2);
             for (img, name) in corners.iter().zip(names.iter()) {
+                img.set_visible(!snap.is_t3);
                 img.set_pixel_size(cpx);
                 if snap.corner_theme_changed {
                     set_icon(img, name);
@@ -686,8 +700,20 @@ impl OverlayUi {
             eff_scale,
             22,
         );
+        snap.endcap_l.set_visible(!snap.is_t3);
+        snap.endcap_r.set_visible(!snap.is_t3);
         snap.endcap_l.set_pixel_size(cap_px);
         snap.endcap_r.set_pixel_size(cap_px);
+        let align = if snap.is_t3 { 0.0 } else { 0.5 };
+        let just = if snap.is_t3 {
+            gtk4::Justification::Left
+        } else {
+            gtk4::Justification::Center
+        };
+        snap.title_lbl.set_xalign(align);
+        snap.title_lbl.set_justify(just);
+        snap.base_lbl.set_xalign(align);
+        snap.base_lbl.set_justify(just);
         snap.drag_grip_icon
             .set_pixel_size(scale_px(13, eff_scale, 10));
         snap.vs_icon.set_pixel_size(scale_px(13, eff_scale, 10));

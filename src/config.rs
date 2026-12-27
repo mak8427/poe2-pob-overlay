@@ -233,7 +233,7 @@ impl ScoringWeights {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
-    /// "poe2" (alias "poe-gold"), "noctalia", "obsidian"
+    /// "t3" (aliases "t3-code", "mono", "minimal"), "poe2" (alias "poe-gold"), "noctalia", "obsidian"
     pub theme: String,
     /// "top-right", "top-left", "bottom-right", "bottom-left"
     pub anchor: String,
@@ -291,7 +291,7 @@ fn default_ui_renderer() -> String {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            theme: "noctalia".to_string(),
+            theme: "t3".to_string(),
             anchor: "top-right".to_string(),
             margin_x: 18,
             margin_y: 42,
@@ -704,7 +704,7 @@ impl AppConfig {
 #   - Mobalytics / PoE 2 exported .build JSON file path\n\
 #   - Local Path of Building 2 .xml reference file path\n\
 # Presets: \"balanced\", \"tank\", \"dps\", \"speed\"\n\
-# Themes:  \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\
+# Themes:  \"t3\" (T3 Code black/white), \"poe2\" (alias \"poe-gold\"), \"noctalia\", \"obsidian\"\n\
 # Renderer: [ui] renderer = \"auto\" (default, GPU-accelerated; or \"vulkan\" / \"gl\" / \"cairo\" for low-RAM CPU)\n\
 # Lifecycle: [sync] exit_when_game_closes = true (auto-stops when PoE 2 closes; pass --always-on to stay running)\n\n";
         let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1517,7 +1517,7 @@ mod tests {
         fs::write(&tmp, bad).unwrap();
         let _env = ConfigEnvGuard::new(tmp.clone());
         let (cfg, _) = AppConfig::load_or_create();
-        assert_eq!(cfg.ui.theme, "noctalia");
+        assert_eq!(cfg.ui.theme, "t3");
         let after = fs::read_to_string(&tmp).unwrap();
         assert_eq!(after, bad, "corrupt config.toml must not be overwritten");
     }

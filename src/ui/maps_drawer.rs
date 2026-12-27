@@ -754,7 +754,7 @@ fn populate_session_lists(
         warn_card.add_css_class("drawer-card");
         warn_card.add_css_class("warn");
         let wl = Label::new(Some(
-            "Client.txt not detected. Set client_log_path in config.toml for live map timers (Ctrl+C drop logging still works).",
+            "Set client_log_path in config.toml for live map timers (Ctrl+C loot tracking still works).",
         ));
         wl.set_xalign(0.0);
         wl.set_wrap(true);
@@ -785,9 +785,7 @@ fn populate_session_lists(
     container.append(&maps_hdr);
 
     if !sess.in_map && sess.recent_maps.is_empty() {
-        let empty = Label::new(Some(
-            "Enter a Waystone map in PoE 2 to track clear times & pace automatically.",
-        ));
+        let empty = Label::new(Some("Enter a map to track clear times & pace."));
         empty.set_xalign(0.0);
         empty.set_wrap(true);
         empty.set_max_width_chars(48);
@@ -894,9 +892,7 @@ fn populate_session_lists(
     container.append(&drops_hdr_row);
 
     if sess.notable_drops.is_empty() {
-        let empty = Label::new(Some(
-            "Press Ctrl+C on valuable drops (≥ 1 Ex) to log session loot automatically.",
-        ));
+        let empty = Label::new(Some("Ctrl+C drops (≥ 1 Ex) to log session loot."));
         empty.set_xalign(0.0);
         empty.set_wrap(true);
         empty.set_max_width_chars(48);

@@ -396,7 +396,7 @@ pub(crate) fn build_doctor_drawer(
     let top_bar = GtkBox::new(Orientation::Horizontal, 6);
     top_bar.add_css_class("drawer-topbar");
 
-    let hdr_lbl = Label::new(Some("BUILD DOCTOR · UPGRADE ROI & SHOPPING"));
+    let hdr_lbl = Label::new(Some("BUILD DOCTOR"));
     hdr_lbl.add_css_class("drawer-title");
     hdr_lbl.set_xalign(0.0);
     hdr_lbl.set_hexpand(true);
@@ -518,14 +518,13 @@ pub(crate) fn build_doctor_drawer(
     char_strip.append(&char_l);
 
     let meta_sub = format!(
-        "{} · 1 Div ≈ {:.0} Ex · {} checks",
+        "{} · 1 Div ≈ {:.0} Ex",
         if rep.league.is_empty() {
             "Standard"
         } else {
             rep.league.as_str()
         },
         div_rate.round(),
-        rep.findings.len()
     );
     let sub_l = Label::new(Some(&meta_sub));
     sub_l.set_xalign(0.0);

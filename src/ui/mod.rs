@@ -585,29 +585,40 @@ impl OverlayUi {
         plate.add_css_class("plate-currency");
         plate.set_hexpand(true);
         plate.set_cursor_from_name(Some("grab"));
+        let is_t3 = theme::is_t3_theme(cfg);
         let (cap_l, cap_r) = header_endcaps("currency");
         let endcap_l = icon_widget(cap_l, scale_px(ENDCAP_PX_ONE_LINE, eff_scale, 22));
         endcap_l.add_css_class("plate-endcap");
         endcap_l.set_valign(Align::Center);
+        endcap_l.set_visible(!is_t3);
         let endcap_r = icon_widget(cap_r, scale_px(ENDCAP_PX_ONE_LINE, eff_scale, 22));
         endcap_r.add_css_class("plate-endcap");
         endcap_r.set_valign(Align::Center);
+        endcap_r.set_visible(!is_t3);
 
         let title_col = GtkBox::new(Orientation::Vertical, 0);
         title_col.add_css_class("plate-title-col");
         title_col.set_hexpand(true);
         title_col.set_valign(Align::Center);
         let title_lbl = Label::new(None);
-        title_lbl.set_xalign(0.5);
-        title_lbl.set_justify(gtk4::Justification::Center);
+        title_lbl.set_xalign(if is_t3 { 0.0 } else { 0.5 });
+        title_lbl.set_justify(if is_t3 {
+            gtk4::Justification::Left
+        } else {
+            gtk4::Justification::Center
+        });
         title_lbl.set_hexpand(true);
         title_lbl.set_wrap(true);
         title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         title_lbl.set_max_width_chars(34);
         title_lbl.add_css_class("item-title");
         let base_lbl = Label::new(None);
-        base_lbl.set_xalign(0.5);
-        base_lbl.set_justify(gtk4::Justification::Center);
+        base_lbl.set_xalign(if is_t3 { 0.0 } else { 0.5 });
+        base_lbl.set_justify(if is_t3 {
+            gtk4::Justification::Left
+        } else {
+            gtk4::Justification::Center
+        });
         base_lbl.set_hexpand(true);
         base_lbl.set_wrap(true);
         base_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -690,6 +701,7 @@ impl OverlayUi {
         card.append(&blockers_box);
 
         let (div_widget, divider_pic) = ornate_divider(eff_scale);
+        div_widget.set_visible(!is_t3);
         card.append(&div_widget);
 
         // 5. KPI strip (always visible)
@@ -750,7 +762,7 @@ impl OverlayUi {
         let footer_row = GtkBox::new(Orientation::Horizontal, 6);
         footer_row.add_css_class("hud-footer-row");
 
-        let footer_lbl = Label::new(Some("Hover to pause · Drag top to move · Ctrl+Scroll to zoom"));
+        let footer_lbl = Label::new(Some("Ctrl+C any item to inspect"));
         footer_lbl.set_xalign(0.0);
         footer_lbl.set_hexpand(true);
         footer_lbl.set_wrap(true);
@@ -798,6 +810,7 @@ impl OverlayUi {
                 img.set_margin_end(me);
                 img.set_focusable(false);
                 img.set_can_target(false);
+                img.set_visible(!is_t3);
                 root_overlay.add_overlay(&img);
                 img
             });
