@@ -14,7 +14,8 @@ use crate::price::{PriceService, SellStrictness};
 use crate::types::{ComparisonResult, PriceEstimate, PriceQueryOptions};
 use crate::ui::UiAction;
 use crate::{
-    BENCH_POB_GEN, CRAFT_PLAN_GEN, CRAFT_REQ_GEN, DOCTOR_REQ_GEN, SHUTDOWN_REQUESTED, UiEvent,
+    BENCH_POB_GEN, CRAFT_PLAN_GEN, CRAFT_REQ_GEN, DOCTOR_REQ_GEN, PROFIT_VERIFY_GEN,
+    SHUTDOWN_REQUESTED, UiEvent,
     dispatch_ui, lock_engine, next_price_generation, trim_process_heap, watch_file_stamp,
     worker_stack_medium, worker_stack_small,
 };
@@ -1018,12 +1019,15 @@ pub(crate) fn spawn_craft_worker(
                             return;
                         }
 
+                        let live_current_price = price_svc
+                            .try_cached_live_price_default(&candidate_raw, &eff_league)
+                            .map(|est| (est.fair_ex, est.quick_sell_ex, est.patient_ex));
                         let (pool_arc, weights_arc, rules_cfg) = {
                             let mut svc = craft_svc.lock().unwrap_or_else(|e| e.into_inner());
                             let wt = svc.ensure_weights_arc();
                             (svc.pool_arc(), wt, svc.rules_config())
                         };
-                        let mut report = crate::craft::analyze_item_with_pool_arc(
+                        let mut report = crate::craft::analyze_item_with_pool_arc_and_live_price(
                             pool_arc.as_deref(),
                             Some(weights_arc.as_ref()),
                             &rules_cfg,
@@ -1032,6 +1036,7 @@ pub(crate) fn spawn_craft_worker(
                             economy_opt.as_deref(),
                             &sensitivities,
                             &guide_targets,
+                            live_current_price,
                         );
                         let weights_arc = Some(weights_arc);
                         if CRAFT_REQ_GEN.load(Ordering::Acquire) != job_gen {
@@ -1347,6 +1352,80 @@ pub(crate) fn spawn_doctor_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) struct ProfitVerifyJob {
+    pub(crate) generation: u64,
+    pub(crate) candidate_raw: String,
+    pub(crate) slot: String,
+    pub(crate) profit_report: crate::craft::ProfitCraftReport,
+    pub(crate) max_probes: usize,
+}
+
+/// Dedicated background worker for Layer-3 iterative Trade2 profit verification so network probes
+/// never block `<10 ms` local `craft-worker` reports or Virtual Bench PoB evaluations.
+pub(crate) fn spawn_profit_verify_worker(
+    engine: Arc<Mutex<PobEngine>>,
+    price_svc: Arc<PriceService>,
+) -> mpsc::Sender<ProfitVerifyJob> {
+    let (tx, rx) = mpsc::channel::<ProfitVerifyJob>();
+    if let Err(e) = thread::Builder::new()
+        .name("profit-verify".to_string())
+        .stack_size(worker_stack_medium())
+        .spawn(move || {
+            while let Ok(first_job) = rx.recv() {
+                let mut latest = first_job;
+                while let Ok(more) = rx.try_recv() {
+                    if more.generation >= latest.generation {
+                        latest = more;
+                    }
+                }
+                let job_gen = latest.generation;
+                if PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen {
+                    continue;
+                }
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let league = {
+                        let mut eng = lock_engine(&engine);
+                        resolve_active_league(&mut eng, Some(price_svc.as_ref()))
+                    };
+                    if PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen {
+                        return;
+                    }
+                    let mut rep = latest.profit_report;
+                    let raw = latest.candidate_raw;
+                    let slot = latest.slot;
+                    price_svc.verify_profit_report_iterative(
+                        &mut rep,
+                        &league,
+                        latest.max_probes.min(3),
+                        || {
+                            PROFIT_VERIFY_GEN.load(Ordering::Acquire) != job_gen
+                                || SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+                        },
+                        |updated| {
+                            if PROFIT_VERIFY_GEN.load(Ordering::Acquire) == job_gen {
+                                dispatch_ui(UiEvent::ProfitVerificationUpdate {
+                                    candidate_raw: raw.clone(),
+                                    slot: slot.clone(),
+                                    generation: job_gen,
+                                    profit_report: Box::new(updated.clone()),
+                                });
+                            }
+                        },
+                    );
+                }));
+                if let Err(payload) = run {
+                    let msg = panic_payload_message(payload.as_ref());
+                    eprintln!("Error: profit-verify worker panicked on gen {job_gen}: {msg}");
+                }
+            }
+        })
+    {
+        eprintln!("Warning: failed to spawn profit-verify worker: {e}");
+    }
+    tx
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_ui_action_worker(
     engine: Arc<Mutex<PobEngine>>,
     price_svc: Arc<PriceService>,
@@ -1355,6 +1434,7 @@ pub(crate) fn spawn_ui_action_worker(
     map_session: Arc<Mutex<DaemonMapSession>>,
     last_base_stats: Arc<Mutex<std::collections::HashMap<String, f64>>>,
     craft_tx: mpsc::Sender<CraftJob>,
+    profit_verify_tx: mpsc::Sender<ProfitVerifyJob>,
     doctor_tx: mpsc::Sender<u64>,
     action_rx: mpsc::Receiver<UiAction>,
     price_dispatcher: PriceDispatcher,
@@ -1953,6 +2033,25 @@ pub(crate) fn spawn_ui_action_worker(
                                     .to_string(),
                             });
                         }
+                    }
+                }
+                UiAction::VerifyCraftProfit {
+                    candidate_raw,
+                    slot,
+                    generation,
+                    profit_report,
+                    max_probes,
+                } => {
+                    if PROFIT_VERIFY_GEN.load(Ordering::Acquire) == generation
+                        && let Err(e) = profit_verify_tx.send(ProfitVerifyJob {
+                            generation,
+                            candidate_raw,
+                            slot,
+                            profit_report: *profit_report,
+                            max_probes,
+                        })
+                    {
+                        eprintln!("Error: profit-verify channel closed: {e}");
                     }
                 }
                 UiAction::SolveCraftPlan {

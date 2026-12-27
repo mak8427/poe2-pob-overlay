@@ -243,6 +243,11 @@ pub struct V3Prediction {
     pub q90_ln: f64,
     pub nat_q50_ln: f64,
     pub cat_sigma: f64,
+    /// Cross-model epistemic standard deviation (log-Exalt) across the active `POE2M4`
+    /// ensemble families (`TabM-HL`, `TabM-AutoMoE`, `CatBoost`, `LightGBM`, `XGBoost`).
+    /// Spikes when an input (e.g. a synthetic post-craft splice) lands in an out-of-distribution
+    /// region where model families disagree.
+    pub family_sigma: f64,
     pub lin_h_total: f64,
 }
 
@@ -1951,7 +1956,7 @@ impl Poe2M3Model {
             self.cat_sigma[N_CATS] as f64
         };
 
-        let (q50, q25, q75, q10, q90, nat_q50) = match &self.backend {
+        let (q50, q25, q75, q10, q90, nat_q50, family_sigma) = match &self.backend {
             ModelBackend::V4(v4) => {
                 let x306 = append_v4_interactions(&x);
                 self.predict_v4(v4, &x306, sigma, mode)
@@ -1965,7 +1970,15 @@ impl Poe2M3Model {
                     let nat = self.eval_booster(boosters[4], &x);
                     let half50 = (0.6745 * sigma).max(0.08);
                     let half80 = (1.2816 * sigma).max(half50);
-                    (nat, nat - half50, nat + half50, nat - half80, nat + half80, nat)
+                    (
+                        nat,
+                        nat - half50,
+                        nat + half50,
+                        nat - half80,
+                        nat + half80,
+                        nat,
+                        0.0,
+                    )
                 }
                 V3EvalMode::PointOnly | V3EvalMode::RawPointOnly => {
                     let mut ps = [0.0f64; 6];
@@ -1985,6 +1998,7 @@ impl Poe2M3Model {
                         q50 - half80,
                         q50 + half80,
                         ps[4],
+                        0.0,
                     )
                 }
                 V3EvalMode::Full => {
@@ -2002,7 +2016,7 @@ impl Poe2M3Model {
                     let q75 = (q75_r + self.cqr_50 as f64).max(q50 + 0.08);
                     let q10 = (q25_r - self.cqr_80 as f64).min(q25);
                     let q90 = (q75_r + self.cqr_80 as f64).max(q75);
-                    (q50, q25, q75, q10, q90, ps[4])
+                    (q50, q25, q75, q10, q90, ps[4], 0.0)
                 }
             },
         };
@@ -2016,6 +2030,7 @@ impl Poe2M3Model {
             q90_ln: q90,
             nat_q50_ln: nat_q50,
             cat_sigma: sigma,
+            family_sigma,
             lin_h_total: h_tot,
         }
     }
@@ -2913,13 +2928,16 @@ impl Poe2M3Model {
         x306: &[f32; N_GBDT_V4],
         sigma: f64,
         mode: V3EvalMode,
-    ) -> (f64, f64, f64, f64, f64, f64) {
+    ) -> (f64, f64, f64, f64, f64, f64, f64) {
         let n_grid = v4.grid.len();
         let need_raw = mode != V3EvalMode::NatOnly;
         let need_nat = mode != V3EvalMode::RawPointOnly;
         let mut cdf_raw = [0.0f32; MAX_V4_GRID];
         let mut cdf_nat = [0.0f32; MAX_V4_GRID];
         let mut m_cdf = [0.0f32; MAX_V4_GRID];
+        const MAX_SPREAD_MODELS: usize = 16;
+        let mut m_meds = [(0.0f64, 0.0f64); MAX_SPREAD_MODELS];
+        let mut n_meds = 0usize;
 
         for (m, model) in v4.models.iter().enumerate() {
             let rw = v4.raw_w[m];
@@ -2930,6 +2948,20 @@ impl Poe2M3Model {
                 continue;
             }
             self.eval_v4_model_cdf(v4, model, x306, &mut m_cdf);
+            let spread_w = if need_raw {
+                if use_raw { rw as f64 } else { 0.0 }
+            } else if use_nat {
+                nw as f64
+            } else {
+                0.0
+            };
+            if spread_w > 0.0 && n_meds < MAX_SPREAD_MODELS {
+                let mq = cdf_quantile(&m_cdf[..n_grid], &v4.grid, 0.50);
+                if mq.is_finite() {
+                    m_meds[n_meds] = (spread_w, mq);
+                    n_meds += 1;
+                }
+            }
             if use_raw && use_nat {
                 let tr = v4.raw_temp[m] as f64;
                 let wr = rw as f64;
@@ -2962,6 +2994,30 @@ impl Poe2M3Model {
             }
         }
 
+        let family_sigma = if n_meds >= 2 {
+            let w_sum: f64 = m_meds[..n_meds].iter().map(|(w, _)| *w).sum();
+            if w_sum > 0.0 {
+                let mean = m_meds[..n_meds]
+                    .iter()
+                    .map(|(w, q)| w * q)
+                    .sum::<f64>()
+                    / w_sum;
+                let var = m_meds[..n_meds]
+                    .iter()
+                    .map(|(w, q)| {
+                        let d = q - mean;
+                        w * d * d
+                    })
+                    .sum::<f64>()
+                    / w_sum;
+                var.max(0.0).sqrt()
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
         let nat_q50 = if need_nat {
             normalize_cdf_inplace(&mut cdf_nat[..n_grid]);
             cdf_quantile(&cdf_nat[..n_grid], &v4.grid, 0.50)
@@ -2980,14 +3036,26 @@ impl Poe2M3Model {
                     nat_q50 - half80,
                     nat_q50 + half80,
                     nat_q50,
+                    family_sigma,
                 )
             }
             V3EvalMode::RawPointOnly => {
                 normalize_cdf_inplace(&mut cdf_raw[..n_grid]);
+                let qr25 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.25);
                 let q50 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.50);
-                let half50 = (0.6745 * sigma).max(0.08);
-                let half80 = (1.2816 * sigma).max(half50);
-                (q50, q50 - half50, q50 + half50, q50 - half80, q50 + half80, q50)
+                let qr75 = cdf_quantile(&cdf_raw[..n_grid], &v4.grid, 0.75);
+                let q25 = (qr25.min(q50 - 0.10) - self.cqr_50 as f64).min(q50 - 0.08);
+                let q75 = (qr75.max(q50 + 0.10) + self.cqr_50 as f64).max(q50 + 0.08);
+                let half80 = (1.2816 * sigma).max((q75 - q50).max(q50 - q25));
+                (
+                    q50,
+                    q25,
+                    q75,
+                    (q50 - half80).min(q25),
+                    (q50 + half80).max(q75),
+                    q50,
+                    family_sigma,
+                )
             }
             V3EvalMode::PointOnly => {
                 normalize_cdf_inplace(&mut cdf_raw[..n_grid]);
@@ -3001,6 +3069,7 @@ impl Poe2M3Model {
                     q50 - half80,
                     q50 + half80,
                     nat_q50,
+                    family_sigma,
                 )
             }
             V3EvalMode::Full => {
@@ -3019,7 +3088,7 @@ impl Poe2M3Model {
                 let q75 = (q75_r + self.cqr_50 as f64).max(q50 + 0.08);
                 let q10 = (q10_r - self.cqr_80 as f64).min(q25);
                 let q90 = (q90_r + self.cqr_80 as f64).max(q75);
-                (q50, q25, q75, q10, q90, nat_q50)
+                (q50, q25, q75, q10, q90, nat_q50, family_sigma)
             }
         }
     }
@@ -7256,13 +7325,15 @@ Gain 22% of Damage as Extra Lightning Damage
             let mut x_bad = x306;
             x_bad[1] = f32::NAN;
             x_bad[2] = f32::INFINITY;
-            let (q50, q25, q75, q10, q90, nat) = m.predict_v4(v4, &x_bad, 1.0, V3EvalMode::Full);
+            let (q50, q25, q75, q10, q90, nat, fam_sig) =
+                m.predict_v4(v4, &x_bad, 1.0, V3EvalMode::Full);
             for (name, val) in [
                 ("q50", q50),
                 ("q25", q25),
                 ("q75", q75),
                 ("q10", q10),
                 ("q90", q90),
+                ("fam_sig", fam_sig),
                 ("nat", nat),
             ] {
                 assert!(val.is_finite(), "{name} became non-finite on NaN/Inf input: {val}");

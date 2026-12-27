@@ -24,10 +24,11 @@ use crate::craft::{
     CraftTargetSpec, CraftVsBuyVerdict, DeterministicCraftReport, EssenceGuaranteeView,
     EssenceTier, ItemRarity, McVerificationReport, ModPoolKind, NextMoveRecommendation,
     PoolEntryView, PreLockCheckItem, ProfitCraftVerdict, ProfitMoveRecommendation,
-    ResolvedCraftMod, SafetySeverity, SafetyWarning, SolveMode, VirtualBenchLogEntry,
-    VirtualBenchState, WalletState, WalletValuationMode, WeightProvenance, WeightTable,
-    WhittlingAssessment, assess_build_craft_worth, canonicalize_currency_name,
-    diff_craft_progress, evaluate_fracturing_orb, solver_price_material_ex,
+    ProfitVerificationState, ResolvedCraftMod, SafetySeverity, SafetyWarning, SolveMode,
+    VirtualBenchLogEntry, VirtualBenchState, WalletState, WalletValuationMode, WeightProvenance,
+    WeightTable, WhittlingAssessment, assess_build_craft_worth, canonicalize_currency_name,
+    diff_craft_progress, evaluate_fracturing_orb, has_verifiable_profit_candidates,
+    solver_price_material_ex,
 };
 use crate::craft::profit::{format_ex_compact, format_signed_ex};
 use crate::price::economy::EconomySnapshot;
@@ -243,6 +244,10 @@ pub(crate) struct CraftUiState {
     pub bench_pob_gen: u64,
     pub bench_pob_slot: Option<String>,
     pub bench_pob_delta: Option<BenchPobDelta>,
+
+    // ── Layer-3 Trade2 Profit Verification state ──
+    pub profit_verify_generation: u64,
+    pub profit_verified_for: Option<(String, String)>,
 }
 
 impl CraftUiState {
@@ -286,6 +291,8 @@ impl CraftUiState {
     pub(crate) fn invalidate_report(&mut self) {
         self.requested_generation = crate::next_craft_generation();
         self.plan_generation = crate::next_craft_plan_generation();
+        self.profit_verify_generation = crate::next_profit_verify_generation();
+        self.profit_verified_for = None;
         self.wallet_dirty = false;
         self.report = None;
         self.report_slot = None;
@@ -2554,12 +2561,44 @@ fn build_next_moves_section(
 
     if show_prov_pill {
         if move_goal == CraftMoveGoal::ForProfit {
-            let v3_pill = Label::new(Some("v3"));
-            v3_pill.add_css_class("prov-pill");
-            v3_pill.add_css_class("cal");
-            v3_pill.set_valign(Align::Center);
-            tips.attach(&v3_pill, explain_craft_move_goal(true));
-            hdr_row.append(&v3_pill);
+            let prep = &report.profit_report;
+            if prep.verification_in_progress {
+                let p = Label::new(Some("Trade2…"));
+                p.add_css_class("prov-pill");
+                p.add_css_class("cal");
+                p.set_valign(Align::Center);
+                tips.attach(&p, explain_craft_move_goal(true));
+                hdr_row.append(&p);
+            } else if has_verifiable_profit_candidates(prep) {
+                let vbtn = Button::with_label("Verify");
+                vbtn.add_css_class("craft-goal-pill");
+                vbtn.set_valign(Align::Center);
+                tips.attach(
+                    &vbtn,
+                    RichTooltip::new(
+                        "Verify Profit on Live Trade2",
+                        "pricing",
+                        "Queries live Trade2 listings for the top candidate post-craft item(s) to confirm or disprove offline v4 profit estimates.",
+                    )
+                    .badge("Trade2 Oracle")
+                    .note("Capped at 3 probes and reserves rate-limit headroom for the Price tab."),
+                );
+                let ui_c = ui.clone();
+                vbtn.connect_clicked(move |_| ui_c.maybe_request_profit_verification(true));
+                hdr_row.append(&vbtn);
+            } else {
+                let (lbl, cls) = if prep.probes_completed > 0 {
+                    ("Trade2", "det")
+                } else {
+                    ("v4", "cal")
+                };
+                let pill = Label::new(Some(lbl));
+                pill.add_css_class("prov-pill");
+                pill.add_css_class(cls);
+                pill.set_valign(Align::Center);
+                tips.attach(&pill, explain_craft_move_goal(true));
+                hdr_row.append(&pill);
+            }
         } else {
             let (prov_lbl, prov_cls, _) = provenance_ui_meta(report.weight_provenance);
             let prov_pill = Label::new(Some(prov_lbl));
@@ -2725,6 +2764,9 @@ fn build_next_moves_section(
             let prep = &report.profit_report;
             let (w_cls, w_prefix, w_badge, lbl_cls) = match prep.verdict {
                 ProfitCraftVerdict::Profitable => ("worth-good", "★ ", "+EV Craft", "diff-pos"),
+                ProfitCraftVerdict::NeedsVerify => {
+                    ("worth-warn", "⚠ ", "Verify on Trade2", "diff-warn")
+                }
                 ProfitCraftVerdict::Marginal => ("worth-warn", "~ ", "Thin Margin", "diff-warn"),
                 ProfitCraftVerdict::NegativeEv => ("worth-neg", "✕ ", "Negative EV", "diff-neg"),
                 ProfitCraftVerdict::Unavailable => ("worth-warn", "ℹ ", "Unavailable", "subtitle"),
@@ -2733,7 +2775,7 @@ fn build_next_moves_section(
             wbar.add_css_class("craft-worth-bar");
             wbar.add_css_class(w_cls);
             let summary_txt = if prep.verdict_summary.is_empty() {
-                "Offline v3 profit estimate unavailable for this item.".to_string()
+                "Offline v4 profit estimate unavailable for this item.".to_string()
             } else {
                 format!("{w_prefix}{}", prep.verdict_summary)
             };
@@ -2745,14 +2787,23 @@ fn build_next_moves_section(
             wl.add_css_class(lbl_cls);
             wbar.append(&wl);
 
+            let baseline_src = if prep.current_price_live {
+                "live Trade2"
+            } else {
+                "v4 offline model"
+            };
             let detail_tip = if prep.current_price_ex > 0.0 {
-                format!(
-                    "{}\n\nBaseline v3 resale value right now: ~{} (Q25–Q75 band {}–{}).",
+                let mut txt = format!(
+                    "{}\n\nBaseline resale value ({baseline_src}): ~{} (Q25–Q75 band {}–{}).",
                     prep.verdict_summary,
                     format_ex_compact(prep.current_price_ex, div_rate),
                     format_ex_compact(prep.current_q25_ex, div_rate),
                     format_ex_compact(prep.current_q75_ex, div_rate),
-                )
+                );
+                if let Some(ref note) = prep.verification_note {
+                    txt.push_str(&format!("\n{note}"));
+                }
+                txt
             } else {
                 prep.verdict_summary.clone()
             };
@@ -2790,20 +2841,35 @@ fn build_next_moves_section(
                 act_l.set_xalign(0.0);
                 act_l.set_hexpand(true);
                 act_l.set_ellipsize(EllipsizeMode::End);
-                act_l.set_max_width_chars(if detailed { 44 } else { 27 });
-                act_l.add_css_class(if idx == 0 && mv.net_profit_ex > 0.0 {
+                act_l.set_max_width_chars(if detailed { 42 } else { 25 });
+                act_l.add_css_class(if idx == 0 && mv.verdict == ProfitCraftVerdict::Profitable {
                     "tbl-new"
                 } else {
                     "advice-text"
                 });
                 top.append(&act_l);
 
+                let v_glyph = match mv.verification {
+                    ProfitVerificationState::TradeVerified => Some(("✓", "profit-pos")),
+                    ProfitVerificationState::TradeDisproved => Some(("✗", "profit-neg")),
+                    ProfitVerificationState::SuspiciousOod => Some(("⚠", "profit-warn")),
+                    ProfitVerificationState::Verifying => Some(("…", "subtitle")),
+                    ProfitVerificationState::TradeInconclusive => Some(("?", "profit-warn")),
+                    ProfitVerificationState::MlEstimate => None,
+                };
+                if let Some((glyph, g_cls)) = v_glyph {
+                    let gl = Label::new(Some(glyph));
+                    gl.add_css_class(g_cls);
+                    gl.set_valign(Align::Center);
+                    top.append(&gl);
+                }
+
                 let net_str = format_signed_ex(mv.net_profit_ex, div_rate);
                 let net_l = Label::new(Some(&net_str));
                 net_l.add_css_class("craft-move-hit");
                 net_l.add_css_class(match mv.verdict {
                     ProfitCraftVerdict::Profitable => "profit-pos",
-                    ProfitCraftVerdict::Marginal => "profit-warn",
+                    ProfitCraftVerdict::NeedsVerify | ProfitCraftVerdict::Marginal => "profit-warn",
                     _ => "profit-neg",
                 });
                 net_l.set_xalign(1.0);
@@ -2837,24 +2903,83 @@ fn build_next_moves_section(
                 let cur_ex = prep.current_price_ex;
                 let cur_q25 = prep.current_q25_ex;
                 let cur_q75 = prep.current_q75_ex;
+                let cur_live = prep.current_price_live;
                 let post_ex = mv.expected_post_price_ex;
+                let ml_post_ex = mv.ml_post_price_ex;
                 let cost_ex = mv.cost_ex;
                 let net_ex = mv.net_profit_ex;
                 let prob = mv.profit_prob;
                 let upside = mv.upside_price_ex;
-                let v_badge = match mv.verdict {
-                    ProfitCraftVerdict::Profitable => "+EV Craft",
-                    ProfitCraftVerdict::Marginal => "Thin Margin",
-                    ProfitCraftVerdict::NegativeEv => "Negative EV",
-                    ProfitCraftVerdict::Unavailable => "Unavailable",
+                let v_badge = match (mv.verdict, mv.verification) {
+                    (ProfitCraftVerdict::Profitable, ProfitVerificationState::TradeVerified) => {
+                        "✓ Trade2 +EV"
+                    }
+                    (ProfitCraftVerdict::Profitable, _) => "+EV (Est.)",
+                    (ProfitCraftVerdict::NeedsVerify, ProfitVerificationState::Verifying) => {
+                        "Checking Trade2…"
+                    }
+                    (ProfitCraftVerdict::NeedsVerify, _) => "⚠ Verify OOD",
+                    (_, ProfitVerificationState::TradeDisproved) => "✗ Trade2 Disproved",
+                    (ProfitCraftVerdict::Marginal, _) => "Thin Margin",
+                    (ProfitCraftVerdict::NegativeEv, _) => "Negative EV",
+                    (ProfitCraftVerdict::Unavailable, _) => "Unavailable",
                 };
                 let owned = mv.owned_all;
                 let sum_line = mv.summary.clone();
                 let risk = mv.risk_note.clone();
+                let ood_note = mv.ood_reason.clone();
+                let ver_label = match mv.verification {
+                    ProfitVerificationState::TradeVerified => {
+                        format!(
+                            "Trade2 Verified ({} comps, {} total listings)",
+                            mv.verified_comp_count.unwrap_or(0),
+                            mv.verified_total_matches.unwrap_or(0),
+                        )
+                    }
+                    ProfitVerificationState::TradeDisproved => {
+                        format!(
+                            "Trade2 Disproved ({} comps, {} total listings; offline ML was ~{})",
+                            mv.verified_comp_count.unwrap_or(0),
+                            mv.verified_total_matches.unwrap_or(0),
+                            format_ex_compact(ml_post_ex, div_rate),
+                        )
+                    }
+                    ProfitVerificationState::SuspiciousOod => {
+                        "Flagged OOD / No-Arbitrage — awaiting live Trade2 verification".to_string()
+                    }
+                    ProfitVerificationState::Verifying => {
+                        "Querying live Trade2 comps right now…".to_string()
+                    }
+                    ProfitVerificationState::TradeInconclusive => {
+                        "Live Trade2 returned too few comps — keeping unverified caution"
+                            .to_string()
+                    }
+                    ProfitVerificationState::MlEstimate => {
+                        if cur_live {
+                            "Offline v4 model (anchored to live Trade2 baseline)".to_string()
+                        } else {
+                            "Offline v4 model estimate".to_string()
+                        }
+                    }
+                };
                 tips.attach_dynamic(&row, move || {
                     Some(explain_profit_craft_move(
-                        &action, cur_ex, cur_q25, cur_q75, post_ex, cost_ex, net_ex, prob, upside,
-                        v_badge, owned, &sum_line, &risk,
+                        &action,
+                        cur_ex,
+                        cur_q25,
+                        cur_q75,
+                        post_ex,
+                        cost_ex,
+                        net_ex,
+                        prob,
+                        upside,
+                        v_badge,
+                        owned,
+                        &sum_line,
+                        &risk,
+                        cur_live,
+                        &ver_label,
+                        ood_note.as_deref(),
                     ))
                 });
                 list.append(&row);

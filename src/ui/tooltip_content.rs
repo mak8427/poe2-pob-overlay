@@ -4748,6 +4748,9 @@ pub(crate) fn explain_profit_craft_move(
     owned: bool,
     summary_line: &str,
     risk_note: &str,
+    current_is_live: bool,
+    verification_label: &str,
+    ood_note: Option<&str>,
 ) -> RichTooltip {
     let gain_ex = post_ex - current_ex;
     let sign = if net_ex >= 0.0 { "+" } else { "-" };
@@ -4760,8 +4763,13 @@ pub(crate) fn explain_profit_craft_move(
         prob_pct,
     );
 
+    let base_tag = if current_is_live {
+        "live Trade2"
+    } else {
+        "v4 offline"
+    };
     let math_block = format!(
-        "Current item value: **~{}** (band {}–{})\nExpected after craft: **~{}** ({gain_sign}{} value change)\nCurrency cost: **−{}**{}\nHigh-roll upside (p90): **~{}**",
+        "Current item value ({base_tag}): **~{}** (band {}–{})\nExpected after craft: **~{}** ({gain_sign}{} value change)\nCurrency cost: **−{}**{}\nHigh-roll upside (p90): **~{}**\nVerification: **{}**",
         fmt_ex_plain(current_ex),
         fmt_ex_plain(current_q25_ex),
         fmt_ex_plain(current_q75_ex),
@@ -4770,13 +4778,19 @@ pub(crate) fn explain_profit_craft_move(
         fmt_ex_plain(cost_ex),
         if owned { " (owned in stash)" } else { " (live Alva rate)" },
         fmt_ex_plain(upside_ex),
+        verification_label,
     );
 
     let mut tip = RichTooltip::new(action, "pricing", headline)
         .badge(verdict_badge)
-        .section("Expected Profit Math (v3 Offline Model)", math_block)
+        .section("Expected Profit Math", math_block)
         .keywords(&["craft_goal_profit", "craft_goal_build", "craft_wallet"]);
 
+    if let Some(ood) = ood_note
+        && !ood.trim().is_empty()
+    {
+        tip = tip.section("OOD & Trade2 Grounding", ood.trim());
+    }
     if !summary_line.trim().is_empty() {
         tip = tip.section("What Drives This Move", summary_line.trim());
     }
@@ -4784,7 +4798,7 @@ pub(crate) fn explain_profit_craft_move(
         tip = tip.section("Safety & Risk", risk_note.trim());
     }
     tip.note(
-        "Evaluated across market-wide PoE 2 demand (not just your own build). Always check live Trade2 listings before spending multiple Divines.",
+        "Evaluated across market-wide PoE 2 demand and grounded against live Trade2 listings when positive EV or out-of-distribution spikes are detected.",
     )
 }
 
@@ -8193,6 +8207,9 @@ mod tests {
                     true,
                     "High chance to hit Life or Resistance tiers.",
                     "Safe — fills open slot without removing existing mods.",
+                    true,
+                    "Trade2 Verified (12 comps, 85 total listings)",
+                    None,
                 ),
             ),
             (

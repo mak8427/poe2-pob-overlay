@@ -42,6 +42,7 @@ use crate::types::{ComparisonResult, GuideItemMatch, GuideProgress, PriceEstimat
 use crate::ui::{OverlayUi, UiAction};
 use crate::workers::{
     DaemonMapSession, DaemonWallet, spawn_craft_worker, spawn_doctor_worker,
+    spawn_profit_verify_worker,
     spawn_map_session_poller, spawn_price_worker, spawn_ui_action_worker,
 };
 use gtk4::Application;
@@ -67,6 +68,7 @@ pub(crate) const MAX_SOCKET_CONNS: usize = 16;
 pub(crate) static ACTIVE_SOCKET_CONNS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PRICE_GEN: AtomicU64 = AtomicU64::new(1);
 pub(crate) static CRAFT_REQ_GEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PROFIT_VERIFY_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CRAFT_PLAN_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BENCH_POB_GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DOCTOR_REQ_GEN: AtomicU64 = AtomicU64::new(0);
@@ -157,6 +159,10 @@ pub(crate) fn next_craft_generation() -> u64 {
     CRAFT_REQ_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
+pub(crate) fn next_profit_verify_generation() -> u64 {
+    PROFIT_VERIFY_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
 pub(crate) fn next_craft_plan_generation() -> u64 {
     CRAFT_PLAN_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
@@ -236,6 +242,12 @@ pub(crate) enum UiEvent {
     CraftReportError {
         generation: u64,
         message: String,
+    },
+    ProfitVerificationUpdate {
+        candidate_raw: String,
+        slot: String,
+        generation: u64,
+        profit_report: Box<crate::craft::ProfitCraftReport>,
     },
     CraftPlanReady {
         candidate_raw: String,
@@ -408,6 +420,12 @@ pub(crate) fn dispatch_ui(ev: UiEvent) {
                     ui.show_status_toast(&message, true);
                 }
             }
+            UiEvent::ProfitVerificationUpdate {
+                candidate_raw,
+                slot,
+                generation,
+                profit_report,
+            } => ui.show_profit_verification_update(candidate_raw, slot, generation, *profit_report),
             UiEvent::CraftPlanReady {
                 candidate_raw,
                 generation,
@@ -740,6 +758,8 @@ fn main() {
                 craft_svc.clone(),
                 wallet.clone(),
             );
+            let profit_verify_tx =
+                spawn_profit_verify_worker(engine.clone(), price_svc.clone());
             let doctor_tx =
                 spawn_doctor_worker(engine.clone(), price_svc.clone(), craft_svc.clone());
 
@@ -761,6 +781,7 @@ fn main() {
                 map_session,
                 last_base_stats.clone(),
                 craft_tx,
+                profit_verify_tx,
                 doctor_tx,
                 action_rx,
                 price_dispatcher.clone(),

@@ -118,6 +118,13 @@ pub enum UiAction {
         slot: String,
         generation: u64,
     },
+    VerifyCraftProfit {
+        candidate_raw: String,
+        slot: String,
+        generation: u64,
+        profit_report: Box<crate::craft::ProfitCraftReport>,
+        max_probes: usize,
+    },
     SolveCraftPlan {
         candidate_raw: String,
         slot: String,

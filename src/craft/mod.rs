@@ -39,7 +39,12 @@ pub use item_state::{
 };
 pub use profit::{
     BuildCraftAssessment, BuildCraftWorth, ProfitCraftReport, ProfitCraftVerdict,
-    ProfitMoveRecommendation, assess_build_craft_worth,
+    ProfitMoveRecommendation, ProfitVerificationState, ProfitVerifyProbe, assess_build_craft_worth,
+};
+pub(crate) use profit::{
+    TradeProbeOutcome, apply_trade_probe_result, has_verifiable_profit_candidates,
+    reanchor_profit_report_to_live_price, select_next_verify_probe_index,
+    sort_and_summarize_profit_report,
 };
 pub use rules::{
     AbyssalBoneTier, AbyssalLordOmen, ActionLegality, AnnulOmen, ChaosOmens, CraftAction,
@@ -254,6 +259,33 @@ pub fn analyze_item_with_pool_arc(
     sensitivities: &[StatSensitivity],
     guide_targets: &[String],
 ) -> DeterministicCraftReport {
+    analyze_item_with_pool_arc_and_live_price(
+        pool,
+        weights,
+        rules_cfg,
+        raw_text,
+        wallet,
+        economy,
+        sensitivities,
+        guide_targets,
+        None,
+    )
+}
+
+/// Lock-free item crafting report builder that additionally anchors `For Profit` baseline
+/// valuation to an already-fetched live Trade2 `(fair_ex, q25_ex, q75_ex)` when available.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_item_with_pool_arc_and_live_price(
+    pool: Option<&CraftPool>,
+    weights: Option<&WeightTable>,
+    rules_cfg: &RulesConfig,
+    raw_text: &str,
+    wallet: Option<&WalletState>,
+    economy: Option<&EconomySnapshot>,
+    sensitivities: &[StatSensitivity],
+    guide_targets: &[String],
+    live_current_price: Option<(f64, f64, f64)>,
+) -> DeterministicCraftReport {
     let item = CraftItemState::parse(raw_text, pool);
     let craftable = item.is_craftable();
     let status_label = if craftable {
@@ -339,7 +371,7 @@ pub fn analyze_item_with_pool_arc(
             rules_cfg,
             Some(&main_at_ilvl),
         );
-        let profit_rep = profit::recommend_profit_moves(
+        let profit_rep = profit::recommend_profit_moves_with_live_price(
             raw_text,
             p,
             &item,
@@ -348,6 +380,7 @@ pub fn analyze_item_with_pool_arc(
             economy,
             rules_cfg,
             &main_at_ilvl,
+            live_current_price,
         );
         let (pre_views, suf_views) =
             build_prefix_suffix_pool_views_from_slice(p, &item, &main_at_ilvl);

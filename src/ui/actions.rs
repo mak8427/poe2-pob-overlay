@@ -1053,6 +1053,125 @@ impl OverlayUi {
         };
         if changed {
             self.rerender_craft_panel();
+            if goal == CraftMoveGoal::ForProfit {
+                self.maybe_request_profit_verification(false);
+            }
+        }
+    }
+
+    /// Triggers Layer-3 iterative live Trade2 grounding for `Craft → Profit` when viewing Profit
+    /// mode and at least one candidate claims `+EV` / `NeedsVerify` (deduplicated per item unless
+    /// `force = true` from an explicit `Verify` button click).
+    pub(crate) fn maybe_request_profit_verification(&self, force: bool) {
+        let req = {
+            let st = self.state.borrow();
+            if !force && st.active_tab != ActiveTab::Craft {
+                return;
+            }
+            let Some(res) = st.current_result.as_ref() else {
+                return;
+            };
+            if res.price_only || res.waystone.is_some() || res.candidate_raw.is_empty() {
+                return;
+            }
+            let slot = st.active_slot_name();
+            let mut cs = st.craft_state.borrow_mut();
+            if !force && cs.move_goal != CraftMoveGoal::ForProfit {
+                return;
+            }
+            let Some(rep_rc) = cs.report_for(&res.candidate_raw, &slot) else {
+                return;
+            };
+            if !crate::craft::has_verifiable_profit_candidates(&rep_rc.profit_report) {
+                return;
+            }
+            let key = (res.candidate_raw.clone(), slot.clone());
+            if !force && cs.profit_verified_for.as_ref() == Some(&key) {
+                return;
+            }
+            let mut prep = rep_rc.profit_report.clone();
+            // Anchor to the latest live Price tab estimate if available on `res.price`.
+            if let Some(ref p) = res.price
+                && p.is_live_market_price()
+            {
+                let div = if p.divine_ex_rate > 1.0 {
+                    p.divine_ex_rate
+                } else {
+                    st.last_divine_ex_rate
+                };
+                crate::craft::reanchor_profit_report_to_live_price(
+                    &mut prep,
+                    p.fair_ex,
+                    p.quick_sell_ex,
+                    p.patient_ex,
+                    div,
+                );
+            }
+            if !crate::craft::has_verifiable_profit_candidates(&prep) {
+                return;
+            }
+            let generation = crate::next_profit_verify_generation();
+            cs.profit_verify_generation = generation;
+            cs.profit_verified_for = Some(key);
+            Some((
+                st.action_tx.clone(),
+                res.candidate_raw.clone(),
+                slot,
+                generation,
+                prep,
+            ))
+        };
+        if let Some((tx, candidate_raw, slot, generation, profit_report)) = req {
+            let _ = tx.send(UiAction::VerifyCraftProfit {
+                candidate_raw,
+                slot,
+                generation,
+                profit_report: Box::new(profit_report),
+                max_probes: 3,
+            });
+        }
+    }
+
+    pub fn show_profit_verification_update(
+        &self,
+        candidate_raw: String,
+        slot: String,
+        generation: u64,
+        profit_report: crate::craft::ProfitCraftReport,
+    ) {
+        let should_rerender = {
+            let mut st = self.state.borrow_mut();
+            let matches_current = st
+                .current_result
+                .as_ref()
+                .is_some_and(|r| !candidate_raw.is_empty() && r.candidate_raw == candidate_raw);
+            let active_slot = st.active_slot_name();
+            let mut cs = st.craft_state.borrow_mut();
+            let slot_matches = cs.report_slot.as_deref() == Some(slot.as_str());
+            if generation != cs.profit_verify_generation || !matches_current || active_slot != slot
+            {
+                false
+            } else if slot_matches
+                && let Some((ref stored_raw, ref mut rep_rc)) = cs.report
+                && *stored_raw == candidate_raw
+            {
+                Rc::make_mut(rep_rc).profit_report = profit_report;
+                let viewing_wallet = st.active_tab == ActiveTab::Craft
+                    && cs.expanded
+                    && cs.sub_tab == CraftSubTab::Wallet;
+                drop(cs);
+                if viewing_wallet {
+                    false
+                } else {
+                    Self::invalidate_tab_panel(&mut st, 5);
+                    st.active_tab == ActiveTab::Craft
+                }
+            } else {
+                false
+            }
+        };
+        if should_rerender {
+            self.render_body_only();
         }
     }
 
@@ -1113,6 +1232,8 @@ impl OverlayUi {
                 slot,
                 generation,
             });
+        } else {
+            self.maybe_request_profit_verification(false);
         }
     }
 
@@ -1337,9 +1458,30 @@ impl OverlayUi {
                 if !matches_current || active_slot != slot {
                     false
                 } else {
+                    let mut report = report;
+                    // Immediately anchor `For Profit` baseline to live Price tab estimate if it
+                    // already arrived before `CraftReportReady`.
+                    if let Some(ref cur_res) = st.current_result
+                        && let Some(ref p) = cur_res.price
+                        && p.is_live_market_price()
+                    {
+                        let div = if p.divine_ex_rate > 1.0 {
+                            p.divine_ex_rate
+                        } else {
+                            st.last_divine_ex_rate
+                        };
+                        crate::craft::reanchor_profit_report_to_live_price(
+                            &mut report.profit_report,
+                            p.fair_ex,
+                            p.quick_sell_ex,
+                            p.patient_ex,
+                            div,
+                        );
+                    }
                     cs.update_pinned_plan_diff(&candidate_raw, &report);
                     cs.report = Some((candidate_raw, Rc::new(report)));
                     cs.report_slot = Some(slot);
+                    cs.profit_verified_for = None;
                     let viewing_wallet = st.active_tab == ActiveTab::Craft
                         && cs.expanded
                         && cs.sub_tab == CraftSubTab::Wallet;
@@ -1359,6 +1501,7 @@ impl OverlayUi {
         if should_rerender {
             self.render_body_only();
         }
+        self.maybe_request_profit_verification(false);
     }
 
     /// Clears in-flight Craft loading state when `generation` matches (or is `0`) and re-renders
@@ -2002,6 +2145,37 @@ impl OverlayUi {
                     return;
                 };
 
+                // Re-anchor cached `Craft → Profit` report to live Trade2 price as soon as
+                // `PriceUpdate` finishes, eliminating stale offline baseline drift!
+                let mut craft_reanchored = false;
+                if let Some(ref p) = res.price
+                    && p.is_live_market_price()
+                {
+                    let div = if p.divine_ex_rate > 1.0 {
+                        p.divine_ex_rate
+                    } else {
+                        st.last_divine_ex_rate
+                    };
+                    let mut cs = st.craft_state.borrow_mut();
+                    if let Some((ref stored_raw, ref mut rep_rc)) = cs.report
+                        && *stored_raw == res.candidate_raw
+                    {
+                        let rep = Rc::make_mut(rep_rc);
+                        if crate::craft::reanchor_profit_report_to_live_price(
+                            &mut rep.profit_report,
+                            p.fair_ex,
+                            p.quick_sell_ex,
+                            p.patient_ex,
+                            div,
+                        ) {
+                            craft_reanchored = true;
+                        }
+                    }
+                }
+                if craft_reanchored {
+                    Self::invalidate_tab_panel(st, 5);
+                }
+
                 // SELL! eligibility always reflects the item's own build fit (`raw_eval`), never
                 // a `[VS]` diff and never a locked future upgrade (`🔒`).
                 let active_decision =
@@ -2033,6 +2207,7 @@ impl OverlayUi {
                     Self::invalidate_tab_panel(st, 4);
                     if st.active_tab == ActiveTab::Price
                         || (summary_changed && st.active_tab == ActiveTab::Summary)
+                        || (craft_reanchored && st.active_tab == ActiveTab::Craft)
                     {
                         PriceRerender::BodyOnly
                     } else {
@@ -2047,6 +2222,7 @@ impl OverlayUi {
             PriceRerender::BodyOnly => self.render_body_only(),
             PriceRerender::Full => self.render_selected(),
         }
+        self.maybe_request_profit_verification(false);
     }
 
     pub fn cancel_price_loading(&self, candidate_raw: &str, generation: u64) {

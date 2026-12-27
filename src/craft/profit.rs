@@ -53,20 +53,67 @@ use std::collections::{HashMap, HashSet};
 pub enum ProfitCraftVerdict {
     /// Expected resale value gain meaningfully exceeds orb cost + model uncertainty margin.
     Profitable,
+    /// Offline model claims `+EV`, but OOD / no-arbitrage guard flagged it — needs live Trade2
+    /// verification before trusting as profitable.
+    NeedsVerify,
     /// Slightly positive expected profit, but inside pricing-model uncertainty (~15–25% band).
     Marginal,
     /// Every legal single-step craft loses Exalts on average (do not craft to flip).
     NegativeEv,
-    /// Item cannot be priced by the offline `v3` model (Unique, Waystone, Relic, or locked).
+    /// Item cannot be priced by the offline `v4` model (Unique, Waystone, Relic, or locked).
     #[default]
     Unavailable,
+}
+
+/// Live Trade2 verification status for a single market-profit crafting recommendation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProfitVerificationState {
+    /// Offline `POE2M4` model estimate only (not yet verified against live Trade2).
+    #[default]
+    MlEstimate,
+    /// Flagged by OOD / no-arbitrage guard — awaits live Trade2 verification.
+    SuspiciousOod,
+    /// Currently querying live Trade2 comps for the synthesized post-craft item.
+    Verifying,
+    /// Confirmed against real live Trade2 listings.
+    TradeVerified,
+    /// Live Trade2 listings disproved the offline ML profit estimate.
+    TradeDisproved,
+    /// Live Trade2 returned too few comps or was skipped to preserve rate-limit headroom.
+    TradeInconclusive,
+}
+
+/// Concrete synthesized post-craft probe sent to Trade2 to ground-truth an offline ML profit move.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfitVerifyProbe {
+    /// Synthesized PoE 2 clipboard text representing the post-craft target state.
+    pub post_clipboard: String,
+    /// Newly crafted modifier line(s) forced-enabled as `>=` Trade2 filters.
+    pub forced_mod_lines: Vec<String>,
+    /// `false` for 1-outcome Magic Essences (direct replacement); `true` for multi-outcome
+    /// Perfect Essences or stochastic roll anchors (scales ML expectation by `trade / ml`).
+    pub is_anchor_ratio: bool,
+    /// True when the probe represents a deterministic Essence mod (vs a random-roll jackpot anchor).
+    pub is_deterministic_mod: bool,
+    /// Offline ML predicted price (Exalts) for THIS exact probed post-craft state.
+    pub ml_probe_price_ex: f64,
+    /// Probability `[0.0..=1.0]` of rolling the probed stratum (`1.0` for deterministic Essences,
+    /// `p_top_stratum` for stochastic Exalt/Bone/Whittling anchors) so Trade2 anchor upside never
+    /// inflates filler outcomes.
+    #[serde(default)]
+    pub probe_stratum_prob: f64,
+    /// Human-readable description of the probed outcome (e.g. `9% increased maximum Life`).
+    pub probe_label: String,
+    pub category: String,
+    pub base_name: String,
+    pub ilvl: u8,
 }
 
 /// Single ranked next-step move evaluated strictly by expected resale profit in Exalts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfitMoveRecommendation {
     pub action_label: String,
-    /// Expected resale value of the item AFTER this craft (`v3` model, live Exalts).
+    /// Expected resale value of the item AFTER this craft (calibrated Exalts).
     pub expected_post_price_ex: f64,
     /// Expected resale value change (`expected_post_price_ex - current_price_ex`).
     pub expected_value_gain_ex: f64,
@@ -86,20 +133,61 @@ pub struct ProfitMoveRecommendation {
     pub summary: String,
     pub risk_note: String,
     pub provenance: WeightProvenance,
+    /// Live Trade2 verification state (Layer 2 OOD gate + Layer 3 Trade2 oracle).
+    #[serde(default)]
+    pub verification: ProfitVerificationState,
+    /// Plain-English explanation when Layer 1/2 flagged this move as suspicious OOD / no-arbitrage.
+    #[serde(default)]
+    pub ood_reason: Option<String>,
+    /// Original offline ML post-craft estimate preserved for tooltips & ratio calibration.
+    #[serde(default)]
+    pub ml_post_price_ex: f64,
+    /// Cross-family epistemic spread (`std` in log-Exalt) of the post-craft `POE2M4` ensemble.
+    #[serde(default)]
+    pub post_family_sigma: f64,
+    /// Per-item `POE2M4` CDF interquartile width (`q75_ln - q25_ln`) of the post-craft state.
+    #[serde(default)]
+    pub post_iqr_ln: f64,
+    #[serde(default)]
+    pub verified_comp_count: Option<usize>,
+    #[serde(default)]
+    pub verified_total_matches: Option<u64>,
+    #[serde(default)]
+    pub verified_trade_url: Option<String>,
+    #[serde(default)]
+    pub verify_probe: Option<ProfitVerifyProbe>,
 }
 
 /// Complete market-profit analysis surfaced in the Craft tab's `For Profit` mode.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProfitCraftReport {
-    /// Offline `v3` baseline resale value of the item right now (live Exalts).
+    /// Baseline resale value of the item right now (live Trade2 when known, else offline `v4`).
     pub current_price_ex: f64,
     pub current_q25_ex: f64,
     pub current_q75_ex: f64,
     pub verdict: ProfitCraftVerdict,
     pub verdict_summary: String,
-    /// Top 5 legal moves sorted descending by `net_profit_ex` (including negative-EV moves so
-    /// the player can see *why* crafting loses Exalts when no profitable move exists).
+    /// Top 5 legal moves sorted descending by calibrated `net_profit_ex` (including negative-EV
+    /// moves so the player sees *why* crafting loses Exalts when no profitable move exists).
     pub moves: Vec<ProfitMoveRecommendation>,
+    /// True when `current_price_ex` is anchored to live Trade2 / economy instead of offline ML.
+    #[serde(default)]
+    pub current_price_live: bool,
+    /// Unanchored offline `v4` baseline price (Exalts) for exact live re-anchoring.
+    #[serde(default)]
+    pub ml_current_price_ex: f64,
+    #[serde(default)]
+    pub live_divine_ex: f64,
+    #[serde(default)]
+    pub item_ilvl: u8,
+    #[serde(default)]
+    pub verification_in_progress: bool,
+    #[serde(default)]
+    pub probes_completed: u8,
+    #[serde(default)]
+    pub probes_disproved: u8,
+    #[serde(default)]
+    pub verification_note: Option<String>,
 }
 
 /// Honest build-side worthiness verdict for `For My Build` mode.
@@ -122,7 +210,7 @@ pub struct BuildCraftAssessment {
     pub detail: String,
 }
 
-/// Computes `v3`-backed market-profit crafting recommendations for all legal single-step moves.
+/// Computes `v4`-backed market-profit crafting recommendations for all legal single-step moves.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn recommend_profit_moves(
     raw_text: &str,
@@ -133,6 +221,34 @@ pub(crate) fn recommend_profit_moves(
     economy: Option<&EconomySnapshot>,
     rules_cfg: &RulesConfig,
     precomputed_eligible: &[EligibleMod<'_>],
+) -> ProfitCraftReport {
+    recommend_profit_moves_with_live_price(
+        raw_text,
+        pool,
+        item,
+        weights,
+        wallet,
+        economy,
+        rules_cfg,
+        precomputed_eligible,
+        None,
+    )
+}
+
+/// Computes `v4`-backed market-profit crafting recommendations optionally anchored to an already
+/// fetched live Trade2 `(fair_ex, q25_ex, q75_ex)` baseline for the current item, applying
+/// Layer 1 epistemic LCB damping + Layer 2 no-arbitrage OOD gating + Layer 3 Trade2 probe synthesis.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recommend_profit_moves_with_live_price(
+    raw_text: &str,
+    pool: &CraftPool,
+    item: &CraftItemState,
+    weights: &WeightTable,
+    wallet: &WalletState,
+    economy: Option<&EconomySnapshot>,
+    rules_cfg: &RulesConfig,
+    precomputed_eligible: &[EligibleMod<'_>],
+    live_current_price: Option<(f64, f64, f64)>,
 ) -> ProfitCraftReport {
     if !item.is_craftable() {
         return ProfitCraftReport {
@@ -194,26 +310,52 @@ pub(crate) fn recommend_profit_moves(
         };
     };
 
+    let default_ref_div = crate::price::model_v3::model_v3()
+        .map(|m| m.ref_divine_ex as f64)
+        .filter(|&r| r.is_finite() && r > 1.0)
+        .unwrap_or(352.4);
     let live_div = economy
         .map(|e| e.divine_ex_rate)
         .filter(|&r| r.is_finite() && r > 1.0)
-        .unwrap_or(100.0);
+        .unwrap_or(default_ref_div);
 
     let Some(base_pred) = evaluate_v3_raw(&base_ext) else {
         return ProfitCraftReport {
             verdict: ProfitCraftVerdict::Unavailable,
-            verdict_summary: "Offline v3 pricing model could not price this base.".to_string(),
+            verdict_summary: "Offline v4 pricing model could not price this base.".to_string(),
             ..Default::default()
         };
     };
-    let (current_price_ex, current_q25_ex, current_q75_ex) = v3_pred_to_ex(base_pred, live_div);
-    if !current_price_ex.is_finite() || current_price_ex <= 0.0 {
+    let (ml_current_price_ex, ml_q25_ex, ml_q75_ex) = v3_pred_to_ex(base_pred, live_div);
+    if !ml_current_price_ex.is_finite() || ml_current_price_ex <= 0.0 {
         return ProfitCraftReport {
             verdict: ProfitCraftVerdict::Unavailable,
             verdict_summary: "Baseline market price unavailable.".to_string(),
             ..Default::default()
         };
     }
+
+    let (current_price_ex, current_q25_ex, current_q75_ex, current_price_live, base_cal_ln) =
+        if let Some((lf, lq25, lq75)) = live_current_price
+            && lf.is_finite()
+            && lf > 0.0
+        {
+            let q25 = if lq25.is_finite() && lq25 > 0.0 {
+                lq25.min(lf)
+            } else {
+                lf * 0.75
+            };
+            let q75 = if lq75.is_finite() && lq75 >= lf {
+                lq75
+            } else {
+                lf * 1.35
+            };
+            let cal_ln = (lf / ml_current_price_ex).ln();
+            (lf, q25, q75, true, cal_ln)
+        } else {
+            (ml_current_price_ex, ml_q25_ex, ml_q75_ex, false, 0.0)
+        };
+    let item_ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
 
     let price_cap = (current_price_ex * 25.0 + 500.0).min(25_000.0);
     let base_bucket = normalize_base_bucket(&item.item_type);
@@ -255,7 +397,10 @@ pub(crate) fn recommend_profit_moves(
             let open_magic = open_magic_slots(item);
             if !open_magic.is_empty() {
                 let magic_strata = build_side_strata(
+                    item,
                     &base_ext,
+                    base_pred,
+                    base_cal_ln,
                     None,
                     (open_magic.len() == 1).then_some(open_magic[0]),
                     &item_pool_mods,
@@ -302,7 +447,10 @@ pub(crate) fn recommend_profit_moves(
             let open_rare = open_rare_slots(item);
             if !open_rare.is_empty() {
                 let rare_strata = build_side_strata(
+                    item,
                     &base_ext,
+                    base_pred,
+                    base_cal_ln,
                     Some("Rare"),
                     (open_rare.len() == 1).then_some(open_rare[0]),
                     &item_pool_mods,
@@ -341,9 +489,11 @@ pub(crate) fn recommend_profit_moves(
                 }
             }
 
-            // 3. Top market-demand Magic Essences (exact v3 evaluation!)
+            // 3. Top market-demand Magic Essences (exact v4 evaluation + Trade2 probe!)
             evaluate_magic_essences_profit(
                 &base_ext,
+                base_pred,
+                base_cal_ln,
                 pool,
                 item,
                 &existing_groups,
@@ -363,7 +513,10 @@ pub(crate) fn recommend_profit_moves(
             let open_rare = open_rare_slots(item);
             let strata = if !open_rare.is_empty() {
                 Some(build_side_strata(
+                    item,
                     &base_ext,
+                    base_pred,
+                    base_cal_ln,
                     None,
                     (open_rare.len() == 1).then_some(open_rare[0]),
                     &item_pool_mods,
@@ -506,7 +659,10 @@ pub(crate) fn recommend_profit_moves(
                     None
                 };
                 let bone_strata = build_side_strata(
+                    item,
                     &base_ext,
+                    base_pred,
+                    base_cal_ln,
                     None,
                     bone_only_side,
                     &bone_pool,
@@ -643,7 +799,10 @@ pub(crate) fn recommend_profit_moves(
                             None
                         };
                         let whittle_strata = build_side_strata(
+                            item,
                             &post_rem_ext,
+                            base_pred,
+                            base_cal_ln,
                             None,
                             whittle_only_side,
                             &whittle_pool_mods,
@@ -674,9 +833,11 @@ pub(crate) fn recommend_profit_moves(
                 }
             }
 
-            // 4. Top market-demand Perfect Essences (exact v3 evaluation over removable mods)
+            // 4. Top market-demand Perfect Essences (exact v4 evaluation + Trade2 probe)
             evaluate_perfect_essences_profit(
                 &base_ext,
+                base_pred,
+                base_cal_ln,
                 pool,
                 item,
                 &existing_groups,
@@ -723,7 +884,10 @@ pub(crate) fn recommend_profit_moves(
                     None
                 };
                 let magic_strata = build_side_strata(
+                    item,
                     &base_ext,
+                    base_pred,
+                    base_cal_ln,
                     Some("Magic"),
                     magic_only_side,
                     &item_pool_mods,
@@ -772,7 +936,10 @@ pub(crate) fn recommend_profit_moves(
 
             if validate_action(item, &CraftAction::Alchemy, *rules_cfg).legal {
                 let rare_strata = build_side_strata(
+                    item,
                     &base_ext,
+                    base_pred,
+                    base_cal_ln,
                     Some("Rare"),
                     None,
                     &item_pool_mods,
@@ -782,6 +949,8 @@ pub(crate) fn recommend_profit_moves(
                 );
                 if let Some(rec) = evaluate_alchemy_profit(
                     &base_ext,
+                    base_pred,
+                    base_cal_ln,
                     item,
                     &item_pool_mods,
                     &group_max_lvl,
@@ -800,63 +969,29 @@ pub(crate) fn recommend_profit_moves(
         _ => {}
     }
 
-    // Sort descending by expected net profit in Exalts (tie-break: higher profit prob, lower cost).
-    moves.sort_by(|a, b| {
-        b.net_profit_ex
-            .total_cmp(&a.net_profit_ex)
-            .then_with(|| b.profit_prob.total_cmp(&a.profit_prob))
-            .then_with(|| a.cost_ex.total_cmp(&b.cost_ex))
-            .then_with(|| a.action_label.cmp(&b.action_label))
-    });
-    moves.truncate(5);
+    // Apply Layer 2 Economic No-Arbitrage & OOD Sanity Gate to every candidate move.
+    for mv in &mut moves {
+        apply_ood_and_no_arbitrage_gate(mv, current_price_ex, item_ilvl);
+    }
 
-    let (verdict, verdict_summary) = if let Some(best) = moves.first() {
-        let now_str = format_ex_compact(current_price_ex, live_div);
-        match best.verdict {
-            ProfitCraftVerdict::Profitable => (
-                ProfitCraftVerdict::Profitable,
-                format!(
-                    "+EV · Now ~{now_str} → {} ({} avg, {}%)",
-                    best.action_label,
-                    format_signed_ex(best.net_profit_ex, live_div),
-                    (best.profit_prob * 100.0).round() as u32
-                ),
-            ),
-            ProfitCraftVerdict::Marginal => (
-                ProfitCraftVerdict::Marginal,
-                format!(
-                    "Thin margin · Now ~{now_str} → {} ({} — in price noise)",
-                    best.action_label,
-                    format_signed_ex(best.net_profit_ex, live_div)
-                ),
-            ),
-            ProfitCraftVerdict::NegativeEv => (
-                ProfitCraftVerdict::NegativeEv,
-                format!(
-                    "Don't craft to sell · Now ~{now_str} — all lose Ex (best {})",
-                    format_signed_ex(best.net_profit_ex, live_div)
-                ),
-            ),
-            ProfitCraftVerdict::Unavailable => (
-                ProfitCraftVerdict::Unavailable,
-                "No evaluable market moves for this item.".to_string(),
-            ),
-        }
-    } else {
-        (
-            ProfitCraftVerdict::Unavailable,
-            "No legal affordable crafting moves for this item.".to_string(),
-        )
-    };
-
-    ProfitCraftReport {
+    let mut report = ProfitCraftReport {
         current_price_ex,
         current_q25_ex,
         current_q75_ex,
-        verdict,
-        verdict_summary,
+        verdict: ProfitCraftVerdict::Unavailable,
+        verdict_summary: String::new(),
         moves,
-    }
+        current_price_live,
+        ml_current_price_ex,
+        live_divine_ex: live_div,
+        item_ilvl,
+        verification_in_progress: false,
+        probes_completed: 0,
+        probes_disproved: 0,
+        verification_note: None,
+    };
+    sort_and_summarize_profit_report(&mut report, true);
+    report
 }
 
 /// Evaluates whether an item is actually worth spending orbs on for the player's own build
@@ -971,11 +1106,17 @@ struct MarketMod<'a> {
 
 #[derive(Clone)]
 struct SideStrata {
-    /// Post-craft `v3` resale price (Exalts) for each `(side, stratum)` representative.
+    /// Post-craft LCB-calibrated `v4` resale price (Exalts) for each `(side, stratum)` representative.
     /// Index 0..4 = Prefix strata 0..3; Index 4..8 = Suffix strata 0..3.
     prices: [Option<f64>; 8],
     /// Representative mod summary for tooltip context.
     samples: [Option<String>; 8],
+    /// Cross-family epistemic spread (`family_sigma`) per `(side, stratum)`.
+    sigmas: [f64; 8],
+    /// Per-item CDF IQR (`q75_ln - q25_ln`) per `(side, stratum)`.
+    iqrs: [f64; 8],
+    /// Synthesized Trade2 verification probe for each `(side, stratum)` representative.
+    probes: [Option<ProfitVerifyProbe>; 8],
 }
 
 fn build_market_mod<'a>(
@@ -1041,9 +1182,14 @@ fn compute_group_max_levels<'a>(mods: &[MarketMod<'a>]) -> GroupMaxLevels<'a> {
     map
 }
 
-/// Evaluates `v3` ONCE per `(side, stratum)` representative mod (<= 8 total calls, ~4 ms).
+/// Evaluates `v4` ONCE per `(side, stratum)` representative mod (<= 8 total calls, ~4 ms),
+/// applying Layer 1 epistemic LCB damping + live-price anchoring and synthesizing Trade2 probes.
+#[allow(clippy::too_many_arguments)]
 fn build_side_strata(
+    item: &CraftItemState,
     base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
     new_rarity: Option<&str>,
     only_side: Option<AffixSlot>,
     mods: &[MarketMod<'_>],
@@ -1053,6 +1199,9 @@ fn build_side_strata(
 ) -> SideStrata {
     let mut prices: [Option<f64>; 8] = [None; 8];
     let mut samples: [Option<String>; 8] = std::array::from_fn(|_| None);
+    let mut sigmas: [f64; 8] = [0.0; 8];
+    let mut iqrs: [f64; 8] = [0.0; 8];
+    let mut probes: [Option<ProfitVerifyProbe>; 8] = std::array::from_fn(|_| None);
 
     for side in [AffixSlot::Prefix, AffixSlot::Suffix] {
         if let Some(req) = only_side
@@ -1085,17 +1234,56 @@ fn build_side_strata(
             let sim_ext =
                 apply_mod_to_v3_extract(base_ext, new_rarity, rep.em.mod_entry, as_desecrated);
             if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::RawPointOnly) {
-                let (fair, _, _) = v3_pred_to_ex(pred, live_div);
+                let (fair, _, fam_sig, iqr) =
+                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap);
                 if fair.is_finite() && fair > 0.0 {
-                    prices[side_off + stratum] = Some(fair.min(price_cap));
-                    samples[side_off + stratum] =
-                        Some(short_mod_snippet(&rep.em.mod_entry.joined_stats()));
+                    let snippet = short_mod_snippet(&rep.em.mod_entry.joined_stats());
+                    let forced_lines: Vec<String> = rep
+                        .em
+                        .mod_entry
+                        .stats
+                        .iter()
+                        .map(|s| interpolate_stat_line(s, 0.5))
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    let probe = ProfitVerifyProbe {
+                        post_clipboard: render_post_craft_clipboard(item, &sim_ext),
+                        forced_mod_lines: forced_lines,
+                        is_anchor_ratio: true,
+                        is_deterministic_mod: false,
+                        ml_probe_price_ex: fair,
+                        probe_stratum_prob: 0.0,
+                        probe_label: snippet.clone(),
+                        category: sim_ext.category.clone(),
+                        base_name: item.base_name.clone(),
+                        ilvl: sim_ext.ilvl.clamp(0, 100) as u8,
+                    };
+                    prices[side_off + stratum] = Some(fair);
+                    samples[side_off + stratum] = Some(snippet);
+                    sigmas[side_off + stratum] = fam_sig;
+                    iqrs[side_off + stratum] = iqr;
+                    probes[side_off + stratum] = Some(probe);
                 }
             }
         }
     }
 
-    SideStrata { prices, samples }
+    SideStrata {
+        prices,
+        samples,
+        sigmas,
+        iqrs,
+        probes,
+    }
+}
+
+struct StratumRollOut {
+    dist: Vec<(f64, f64)>,
+    prov: WeightProvenance,
+    top_sample: Option<String>,
+    avg_sigma: f64,
+    avg_iqr: f64,
+    top_probe: Option<ProfitVerifyProbe>,
 }
 
 /// Computes exact probability distribution `[(prob, price_ex)]` over non-empty strata for an orb,
@@ -1106,7 +1294,7 @@ fn stratum_distribution_for_roll(
     strata: &SideStrata,
     allowed_slots: &[AffixSlot],
     floor: Option<u8>,
-) -> (Vec<(f64, f64)>, WeightProvenance, Option<String>) {
+) -> StratumRollOut {
     let allow_p = allowed_slots.contains(&AffixSlot::Prefix);
     let allow_s = allowed_slots.contains(&AffixSlot::Suffix);
 
@@ -1153,30 +1341,55 @@ fn stratum_distribution_for_roll(
     let both = side_tot[0] > 0.0 && side_tot[1] > 0.0;
     let mut dist: Vec<(f64, f64)> = Vec::with_capacity(8);
     let mut best_sample: Option<(f64, String)> = None;
+    let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
+    let mut avg_sigma = 0.0f64;
+    let mut avg_iqr = 0.0f64;
+    let mut p_tot = 0.0f64;
 
     for (s_idx, tot) in side_tot.iter().enumerate() {
         if *tot <= 0.0 {
             continue;
         }
         let side_prob = if both { 0.5 } else { 1.0 };
-        for stratum in 0..4usize {
-            let w = side_w[s_idx][stratum];
+        for (stratum, &w) in side_w[s_idx].iter().enumerate() {
             if w <= 0.0 {
                 continue;
             }
-            if let Some(px) = strata.prices[s_idx * 4 + stratum] {
+            let idx = s_idx * 4 + stratum;
+            if let Some(px) = strata.prices[idx] {
                 let p = side_prob * (w / *tot);
                 dist.push((p, px));
-                if let Some(ref samp) = strata.samples[s_idx * 4 + stratum]
+                avg_sigma += p * strata.sigmas[idx];
+                avg_iqr += p * strata.iqrs[idx];
+                p_tot += p;
+                if let Some(ref samp) = strata.samples[idx]
                     && best_sample.as_ref().is_none_or(|(bp, _)| px > *bp)
                 {
                     best_sample = Some((px, samp.clone()));
                 }
+                if let Some(ref pr) = strata.probes[idx]
+                    && best_probe.as_ref().is_none_or(|(bp, _)| px > *bp)
+                {
+                    let mut pr_with_p = pr.clone();
+                    pr_with_p.probe_stratum_prob = p;
+                    best_probe = Some((px, pr_with_p));
+                }
             }
         }
     }
+    if p_tot > 0.0 {
+        avg_sigma /= p_tot;
+        avg_iqr /= p_tot;
+    }
 
-    (dist, prov, best_sample.map(|(_, s)| s))
+    StratumRollOut {
+        dist,
+        prov,
+        top_sample: best_sample.map(|(_, s)| s),
+        avg_sigma,
+        avg_iqr,
+        top_probe: best_probe.map(|(_, pr)| pr),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1194,28 +1407,29 @@ fn evaluate_stratified_single_roll(
     live_div: f64,
     risk_note: &str,
 ) -> Option<ProfitMoveRecommendation> {
-    let (dist, prov, top_sample) =
-        stratum_distribution_for_roll(mods, group_max_lvl, strata, allowed_slots, floor);
-    if dist.is_empty() {
+    let roll = stratum_distribution_for_roll(mods, group_max_lvl, strata, allowed_slots, floor);
+    if roll.dist.is_empty() {
         return None;
     }
     let (cost_ex, cost_label, owned_all, missing_mats) =
         resolve_mats_cost(mats, wallet, economy, live_div)?;
 
-    let exp_post: f64 = dist.iter().map(|(p, px)| p * px).sum();
-    let profit_prob: f64 = dist
+    let exp_post: f64 = roll.dist.iter().map(|(p, px)| p * px).sum();
+    let profit_prob: f64 = roll
+        .dist
         .iter()
         .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
         .map(|(p, _)| *p)
         .sum::<f64>()
         .clamp(0.0, 1.0);
-    let upside = weighted_quantile_price(&dist, 0.90).max(exp_post);
+    let upside = weighted_quantile_price(&roll.dist, 0.90).max(exp_post);
 
     let gain = exp_post - current_price_ex;
     let net_profit = gain - cost_ex;
     let verdict = classify_profit_verdict(net_profit, profit_prob, current_price_ex, cost_ex);
 
-    let upside_hint = top_sample
+    let upside_hint = roll
+        .top_sample
         .map(|s| format!("; top roll e.g. {s} → ~{}", format_ex_compact(upside, live_div)))
         .unwrap_or_default();
     let summary = format!(
@@ -1243,7 +1457,16 @@ fn evaluate_stratified_single_roll(
         missing_mats,
         summary,
         risk_note: risk_note.to_string(),
-        provenance: prov,
+        provenance: roll.prov,
+        verification: ProfitVerificationState::MlEstimate,
+        ood_reason: None,
+        ml_post_price_ex: exp_post,
+        post_family_sigma: roll.avg_sigma,
+        post_iqr_ln: roll.avg_iqr,
+        verified_comp_count: None,
+        verified_total_matches: None,
+        verified_trade_url: None,
+        verify_probe: roll.top_probe,
     })
 }
 
@@ -1269,16 +1492,46 @@ fn evaluate_stratified_double_roll(
     if open_prefixes.saturating_add(open_suffixes) < 2 {
         return None;
     }
-    let (dist_p, prov_p, samp_p) = if open_prefixes > 0 {
-        stratum_distribution_for_roll(mods, group_max_lvl, strata, &[AffixSlot::Prefix], floor)
+    let rp = if open_prefixes > 0 {
+        Some(stratum_distribution_for_roll(
+            mods,
+            group_max_lvl,
+            strata,
+            &[AffixSlot::Prefix],
+            floor,
+        ))
     } else {
-        (Vec::new(), WeightProvenance::Deterministic, None)
+        None
     };
-    let (dist_s, prov_s, samp_s) = if open_suffixes > 0 {
-        stratum_distribution_for_roll(mods, group_max_lvl, strata, &[AffixSlot::Suffix], floor)
+    let rs = if open_suffixes > 0 {
+        Some(stratum_distribution_for_roll(
+            mods,
+            group_max_lvl,
+            strata,
+            &[AffixSlot::Suffix],
+            floor,
+        ))
     } else {
-        (Vec::new(), WeightProvenance::Deterministic, None)
+        None
     };
+    let dist_p = rp.as_ref().map(|r| r.dist.as_slice()).unwrap_or(&[]);
+    let dist_s = rs.as_ref().map(|r| r.dist.as_slice()).unwrap_or(&[]);
+    let prov_p = rp
+        .as_ref()
+        .map(|r| r.prov)
+        .unwrap_or(WeightProvenance::Deterministic);
+    let prov_s = rs
+        .as_ref()
+        .map(|r| r.prov)
+        .unwrap_or(WeightProvenance::Deterministic);
+    let samp_p = rp.as_ref().and_then(|r| r.top_sample.clone());
+    let samp_s = rs.as_ref().and_then(|r| r.top_sample.clone());
+    let probe_p = rp.as_ref().and_then(|r| r.top_probe.clone());
+    let probe_s = rs.as_ref().and_then(|r| r.top_probe.clone());
+    let sig_p = rp.as_ref().map(|r| r.avg_sigma).unwrap_or(0.0);
+    let sig_s = rs.as_ref().map(|r| r.avg_sigma).unwrap_or(0.0);
+    let iqr_p = rp.as_ref().map(|r| r.avg_iqr).unwrap_or(0.0);
+    let iqr_s = rs.as_ref().map(|r| r.avg_iqr).unwrap_or(0.0);
     let has_p = !dist_p.is_empty();
     let has_s = !dist_s.is_empty();
     if !has_p && !has_s {
@@ -1331,9 +1584,9 @@ fn evaluate_stratified_double_roll(
             }
         }
     };
-    push_pair_dist(w_pp, &dist_p, &dist_p);
-    push_pair_dist(w_ps, &dist_p, &dist_s);
-    push_pair_dist(w_ss, &dist_s, &dist_s);
+    push_pair_dist(w_pp, dist_p, dist_p);
+    push_pair_dist(w_ps, dist_p, dist_s);
+    push_pair_dist(w_ss, dist_s, dist_s);
 
     let prov = match (w_pp + w_ps > 0.0, w_ss + w_ps > 0.0) {
         (true, true) => prov_p.combine(prov_s),
@@ -1341,17 +1594,28 @@ fn evaluate_stratified_double_roll(
         (false, true) => prov_s,
         (false, false) => WeightProvenance::Deterministic,
     };
+    let max_p = dist_p.iter().map(|(_, x)| *x).fold(0.0, f64::max);
+    let max_s = dist_s.iter().map(|(_, x)| *x).fold(0.0, f64::max);
     let top_sample = match (
         (w_pp + w_ps > 0.0).then_some(samp_p).flatten(),
         (w_ss + w_ps > 0.0).then_some(samp_s).flatten(),
     ) {
         (Some(sp), Some(ss)) => {
-            let max_p = dist_p.iter().map(|(_, x)| *x).fold(0.0, f64::max);
-            let max_s = dist_s.iter().map(|(_, x)| *x).fold(0.0, f64::max);
             if max_p >= max_s { Some(sp) } else { Some(ss) }
         }
         (a, b) => a.or(b),
     };
+    let top_probe = match (
+        (w_pp + w_ps > 0.0).then_some(probe_p).flatten(),
+        (w_ss + w_ps > 0.0).then_some(probe_s).flatten(),
+    ) {
+        (Some(pp), Some(ps)) => {
+            if max_p >= max_s { Some(pp) } else { Some(ps) }
+        }
+        (a, b) => a.or(b),
+    };
+    let avg_sigma = sig_p.max(sig_s);
+    let avg_iqr = iqr_p.max(iqr_s);
 
     let exp_post: f64 = dist2.iter().map(|(p, px)| p * px).sum();
     let profit_prob: f64 = dist2
@@ -1394,6 +1658,15 @@ fn evaluate_stratified_double_roll(
         summary,
         risk_note: "Safe — adds 2 mods (fills 2 open slots)".to_string(),
         provenance: prov,
+        verification: ProfitVerificationState::MlEstimate,
+        ood_reason: None,
+        ml_post_price_ex: exp_post,
+        post_family_sigma: avg_sigma,
+        post_iqr_ln: avg_iqr,
+        verified_comp_count: None,
+        verified_total_matches: None,
+        verified_trade_url: None,
+        verify_probe: top_probe,
     })
 }
 
@@ -1403,6 +1676,8 @@ fn evaluate_stratified_double_roll(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_alchemy_profit(
     base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
     item: &CraftItemState,
     mods: &[MarketMod<'_>],
     group_max_lvl: &GroupMaxLevels<'_>,
@@ -1428,11 +1703,9 @@ fn evaluate_alchemy_profit(
         return None;
     }
 
-    let (dist_p, prov_p, samp_p) =
-        stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Prefix], None);
-    let (dist_s, prov_s, samp_s) =
-        stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Suffix], None);
-    if dist_p.is_empty() && dist_s.is_empty() {
+    let rp = stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Prefix], None);
+    let rs = stratum_distribution_for_roll(mods, group_max_lvl, rare_strata, &[AffixSlot::Suffix], None);
+    if rp.dist.is_empty() && rs.dist.is_empty() {
         return None;
     }
     let (cost_ex, cost_label, owned_all, missing_mats) =
@@ -1443,16 +1716,18 @@ fn evaluate_alchemy_profit(
     let mut rare_base_ext = base_ext.clone();
     rare_base_ext.rarity = "Rare".to_string();
     let rare_base_price = evaluate_v3_raw_mode(&rare_base_ext, V3EvalMode::RawPointOnly)
-        .map(|p| v3_pred_to_ex(p, live_div).0)
+        .map(|p| v3_pred_post_lcb(p, base_pred, live_div, base_cal_ln, price_cap).0)
         .filter(|&x| x.is_finite() && x > 0.0)
         .unwrap_or(current_price_ex)
         .min(price_cap);
 
-    let p_deltas: Vec<(f64, f64)> = dist_p
+    let p_deltas: Vec<(f64, f64)> = rp
+        .dist
         .iter()
         .map(|&(p, px)| (p, (px / rare_base_price).max(0.05).ln()))
         .collect();
-    let s_deltas: Vec<(f64, f64)> = dist_s
+    let s_deltas: Vec<(f64, f64)> = rs
+        .dist
         .iter()
         .map(|&(p, px)| (p, (px / rare_base_price).max(0.05).ln()))
         .collect();
@@ -1522,17 +1797,23 @@ fn evaluate_alchemy_profit(
         return None;
     }
 
-    let prov = match (!dist_p.is_empty(), !dist_s.is_empty()) {
-        (true, true) => prov_p.combine(prov_s),
-        (true, false) => prov_p,
-        (false, true) => prov_s,
+    let prov = match (!rp.dist.is_empty(), !rs.dist.is_empty()) {
+        (true, true) => rp.prov.combine(rs.prov),
+        (true, false) => rp.prov,
+        (false, true) => rs.prov,
         (false, false) => WeightProvenance::Deterministic,
     };
-    let top_sample = match (samp_p, samp_s) {
+    let max_p = rp.dist.iter().map(|(_, x)| *x).fold(0.0, f64::max);
+    let max_s = rs.dist.iter().map(|(_, x)| *x).fold(0.0, f64::max);
+    let top_sample = match (rp.top_sample, rs.top_sample) {
         (Some(sp), Some(ss)) => {
-            let max_p = dist_p.iter().map(|(_, x)| *x).fold(0.0, f64::max);
-            let max_s = dist_s.iter().map(|(_, x)| *x).fold(0.0, f64::max);
             if max_p >= max_s { Some(sp) } else { Some(ss) }
+        }
+        (a, b) => a.or(b),
+    };
+    let top_probe = match (rp.top_probe, rs.top_probe) {
+        (Some(pp), Some(ps)) => {
+            if max_p >= max_s { Some(pp) } else { Some(ps) }
         }
         (a, b) => a.or(b),
     };
@@ -1579,6 +1860,15 @@ fn evaluate_alchemy_profit(
         summary,
         risk_note: format!("Upgrades Normal base to {total_mods}-mod Rare"),
         provenance: prov,
+        verification: ProfitVerificationState::MlEstimate,
+        ood_reason: None,
+        ml_post_price_ex: exp_post,
+        post_family_sigma: rp.avg_sigma.max(rs.avg_sigma),
+        post_iqr_ln: rp.avg_iqr.max(rs.avg_iqr),
+        verified_comp_count: None,
+        verified_total_matches: None,
+        verified_trade_url: None,
+        verify_probe: top_probe,
     })
 }
 
@@ -1615,18 +1905,30 @@ fn evaluate_unveil_bone_profit(
         out
     };
 
-    let (dist_p, prov_p, samp_p) = if allowed_slots.contains(&AffixSlot::Prefix) {
-        stratum_distribution_for_roll(mods, group_max_lvl, strata, &[AffixSlot::Prefix], floor)
+    let rp = if allowed_slots.contains(&AffixSlot::Prefix) {
+        Some(stratum_distribution_for_roll(
+            mods,
+            group_max_lvl,
+            strata,
+            &[AffixSlot::Prefix],
+            floor,
+        ))
     } else {
-        (Vec::new(), WeightProvenance::Deterministic, None)
+        None
     };
-    let (dist_s, prov_s, samp_s) = if allowed_slots.contains(&AffixSlot::Suffix) {
-        stratum_distribution_for_roll(mods, group_max_lvl, strata, &[AffixSlot::Suffix], floor)
+    let rs = if allowed_slots.contains(&AffixSlot::Suffix) {
+        Some(stratum_distribution_for_roll(
+            mods,
+            group_max_lvl,
+            strata,
+            &[AffixSlot::Suffix],
+            floor,
+        ))
     } else {
-        (Vec::new(), WeightProvenance::Deterministic, None)
+        None
     };
-    let has_p = !dist_p.is_empty();
-    let has_s = !dist_s.is_empty();
+    let has_p = rp.as_ref().is_some_and(|r| !r.dist.is_empty());
+    let has_s = rs.as_ref().is_some_and(|r| !r.dist.is_empty());
     if !has_p && !has_s {
         return None;
     }
@@ -1634,12 +1936,14 @@ fn evaluate_unveil_bone_profit(
     let (cost_ex, cost_label, owned_all, missing_mats) =
         resolve_mats_cost(mats, wallet, economy, live_div)?;
 
-    let (max_dist, prov, top_sample) = match (has_p, has_s) {
+    let (max_dist, prov, top_sample, top_probe, avg_sigma, avg_iqr) = match (has_p, has_s) {
         (true, true) => {
-            let max_p_px = dist_p.iter().map(|(_, x)| *x).fold(0.0, f64::max);
-            let max_s_px = dist_s.iter().map(|(_, x)| *x).fold(0.0, f64::max);
-            let mp = max_of_k(dist_p);
-            let ms = max_of_k(dist_s);
+            let rp = rp.unwrap();
+            let rs = rs.unwrap();
+            let max_p_px = rp.dist.iter().map(|(_, x)| *x).fold(0.0, f64::max);
+            let max_s_px = rs.dist.iter().map(|(_, x)| *x).fold(0.0, f64::max);
+            let mp = max_of_k(rp.dist);
+            let ms = max_of_k(rs.dist);
             let mut blended = Vec::with_capacity(mp.len() + ms.len());
             for (p, px) in mp {
                 blended.push((0.5 * p, px));
@@ -1648,14 +1952,46 @@ fn evaluate_unveil_bone_profit(
                 blended.push((0.5 * p, px));
             }
             let best_samp = if max_p_px >= max_s_px {
-                samp_p.or(samp_s)
+                rp.top_sample.or(rs.top_sample)
             } else {
-                samp_s.or(samp_p)
+                rs.top_sample.or(rp.top_sample)
             };
-            (blended, prov_p.combine(prov_s), best_samp)
+            let best_probe = if max_p_px >= max_s_px {
+                rp.top_probe.or(rs.top_probe)
+            } else {
+                rs.top_probe.or(rp.top_probe)
+            };
+            (
+                blended,
+                rp.prov.combine(rs.prov),
+                best_samp,
+                best_probe,
+                rp.avg_sigma.max(rs.avg_sigma),
+                rp.avg_iqr.max(rs.avg_iqr),
+            )
         }
-        (true, false) => (max_of_k(dist_p), prov_p, samp_p),
-        (false, true) => (max_of_k(dist_s), prov_s, samp_s),
+        (true, false) => {
+            let rp = rp.unwrap();
+            (
+                max_of_k(rp.dist),
+                rp.prov,
+                rp.top_sample,
+                rp.top_probe,
+                rp.avg_sigma,
+                rp.avg_iqr,
+            )
+        }
+        (false, true) => {
+            let rs = rs.unwrap();
+            (
+                max_of_k(rs.dist),
+                rs.prov,
+                rs.top_sample,
+                rs.top_probe,
+                rs.avg_sigma,
+                rs.avg_iqr,
+            )
+        }
         (false, false) => return None,
     };
 
@@ -1700,6 +2036,15 @@ fn evaluate_unveil_bone_profit(
         summary,
         risk_note: "Safe — adds 1 Desecrated mod (pick best of 3 at Well of Souls)".to_string(),
         provenance: prov,
+        verification: ProfitVerificationState::MlEstimate,
+        ood_reason: None,
+        ml_post_price_ex: exp_post,
+        post_family_sigma: avg_sigma,
+        post_iqr_ln: avg_iqr,
+        verified_comp_count: None,
+        verified_total_matches: None,
+        verified_trade_url: None,
+        verify_probe: top_probe,
     })
 }
 
@@ -1723,10 +2068,12 @@ fn essence_market_tier_factor(
     }
 }
 
-/// Evaluates top market-demand Magic Essences using 100% exact `v3` post-craft simulation.
+/// Evaluates top market-demand Magic Essences using 100% exact `v4` post-craft simulation.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_magic_essences_profit(
     base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
     pool: &CraftPool,
     item: &CraftItemState,
     existing_groups: &HashSet<&str>,
@@ -1837,17 +2184,46 @@ fn evaluate_magic_essences_profit(
 
         let mut post_prices: Vec<(f64, f64)> = Vec::with_capacity(cand_mods.len());
         let mut max_upside = 0.0f64;
+        let mut sum_sigma = 0.0f64;
+        let mut sum_iqr = 0.0f64;
+        let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
         for cm in &cand_mods {
             let sim_ext = apply_mod_to_v3_extract(base_ext, Some("Rare"), cm, false);
-            if let Some(pred) = evaluate_v3_raw(&sim_ext) {
-                let (fair_post, _, q75_post) = v3_pred_to_ex(pred, live_div);
+            if let Some(pred) = evaluate_v3_raw_mode(&sim_ext, V3EvalMode::RawPointOnly) {
+                let (fair_post, q75_post, fam_sig, iqr) =
+                    v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap);
                 if fair_post.is_finite() && fair_post > 0.0 {
-                    let px = fair_post.min(price_cap);
-                    let up = q75_post.min(price_cap).max(px);
+                    let px = fair_post;
+                    let up = q75_post.max(px);
                     if up > max_upside {
                         max_upside = up;
                     }
                     post_prices.push((1.0, px));
+                    sum_sigma += fam_sig;
+                    sum_iqr += iqr;
+                    if best_probe.as_ref().is_none_or(|(bp, _)| px > *bp) {
+                        let forced_lines: Vec<String> = cm
+                            .stats
+                            .iter()
+                            .map(|s| interpolate_stat_line(s, 0.5))
+                            .filter(|s| !s.trim().is_empty())
+                            .collect();
+                        best_probe = Some((
+                            px,
+                            ProfitVerifyProbe {
+                                post_clipboard: render_post_craft_clipboard(item, &sim_ext),
+                                forced_mod_lines: forced_lines,
+                                is_anchor_ratio: cand_mods.len() > 1,
+                                is_deterministic_mod: true,
+                                ml_probe_price_ex: px,
+                                probe_stratum_prob: 1.0,
+                                probe_label: short_mod_snippet(&cm.joined_stats()),
+                                category: sim_ext.category.clone(),
+                                base_name: item.base_name.clone(),
+                                ilvl: sim_ext.ilvl.clamp(0, 100) as u8,
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -1856,6 +2232,8 @@ fn evaluate_magic_essences_profit(
         }
         let n_out = post_prices.len() as f64;
         let post_ex: f64 = post_prices.iter().map(|(_, px)| *px).sum::<f64>() / n_out;
+        let avg_sigma = sum_sigma / n_out;
+        let avg_iqr = sum_iqr / n_out;
         let upside_ex = max_upside.max(post_ex);
         let gain = post_ex - current_price_ex;
         let net_profit = gain - cost_ex;
@@ -1903,6 +2281,15 @@ fn evaluate_magic_essences_profit(
             summary,
             risk_note: "Safe — upgrades Magic to Rare (+1 guaranteed mod)".to_string(),
             provenance: WeightProvenance::Deterministic,
+            verification: ProfitVerificationState::MlEstimate,
+            ood_reason: None,
+            ml_post_price_ex: post_ex,
+            post_family_sigma: avg_sigma,
+            post_iqr_ln: avg_iqr,
+            verified_comp_count: None,
+            verified_total_matches: None,
+            verified_trade_url: None,
+            verify_probe: best_probe.map(|(_, p)| p),
         });
     }
 
@@ -1914,6 +2301,8 @@ fn evaluate_magic_essences_profit(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_perfect_essences_profit(
     base_ext: &V3RawExtract,
+    base_pred: V3Prediction,
+    base_cal_ln: f64,
     pool: &CraftPool,
     item: &CraftItemState,
     existing_groups: &HashSet<&str>,
@@ -2027,14 +2416,45 @@ fn evaluate_perfect_essences_profit(
 
         let n_total = applicable_exts.len() * cand_mods.len();
         let mut outcomes: Vec<(f64, f64)> = Vec::with_capacity(n_total);
+        let mut sum_sigma = 0.0f64;
+        let mut sum_iqr = 0.0f64;
+        let mut best_probe: Option<(f64, ProfitVerifyProbe)> = None;
         let p_each = 1.0 / (n_total as f64);
         for s_ext in &applicable_exts {
             for cm in &cand_mods {
                 let sim = apply_mod_to_v3_extract(s_ext, None, cm, false);
                 if let Some(pred) = evaluate_v3_raw_mode(&sim, V3EvalMode::RawPointOnly) {
-                    let (fair, _, _) = v3_pred_to_ex(pred, live_div);
+                    let (fair, _, fam_sig, iqr) =
+                        v3_pred_post_lcb(pred, base_pred, live_div, base_cal_ln, price_cap);
                     if fair.is_finite() && fair > 0.0 {
-                        outcomes.push((p_each, fair.min(price_cap)));
+                        outcomes.push((p_each, fair));
+                        sum_sigma += p_each * fam_sig;
+                        sum_iqr += p_each * iqr;
+                        // Probe the best-case removal outcome: if even the best removal sells cheap
+                        // on Trade2, the uniform average across all removals is strictly <= that!
+                        if best_probe.as_ref().is_none_or(|(bp, _)| fair > *bp) {
+                            let forced_lines: Vec<String> = cm
+                                .stats
+                                .iter()
+                                .map(|s| interpolate_stat_line(s, 0.5))
+                                .filter(|s| !s.trim().is_empty())
+                                .collect();
+                            best_probe = Some((
+                                fair,
+                                ProfitVerifyProbe {
+                                    post_clipboard: render_post_craft_clipboard(item, &sim),
+                                    forced_mod_lines: forced_lines,
+                                    is_anchor_ratio: n_total > 1,
+                                    is_deterministic_mod: true,
+                                    ml_probe_price_ex: fair,
+                                    probe_stratum_prob: 1.0,
+                                    probe_label: short_mod_snippet(&cm.joined_stats()),
+                                    category: sim.category.clone(),
+                                    base_name: item.base_name.clone(),
+                                    ilvl: sim.ilvl.clamp(0, 100) as u8,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -2044,6 +2464,8 @@ fn evaluate_perfect_essences_profit(
         }
         let p_sum: f64 = outcomes.iter().map(|(p, _)| *p).sum();
         let exp_post: f64 = outcomes.iter().map(|(p, px)| (p / p_sum) * px).sum();
+        let avg_sigma = sum_sigma / p_sum;
+        let avg_iqr = sum_iqr / p_sum;
         let profit_prob: f64 = outcomes
             .iter()
             .filter(|(_, px)| *px - current_price_ex - cost_ex > 0.0)
@@ -2112,6 +2534,15 @@ fn evaluate_perfect_essences_profit(
             summary,
             risk_note,
             provenance: WeightProvenance::Deterministic,
+            verification: ProfitVerificationState::MlEstimate,
+            ood_reason: None,
+            ml_post_price_ex: exp_post,
+            post_family_sigma: avg_sigma,
+            post_iqr_ln: avg_iqr,
+            verified_comp_count: None,
+            verified_total_matches: None,
+            verified_trade_url: None,
+            verify_probe: best_probe.map(|(_, p)| p),
         });
     }
 
@@ -2120,7 +2551,7 @@ fn evaluate_perfect_essences_profit(
 }
 
 // ---------------------------------------------------------------------------
-// V3 Extract Mutation, Cost & Formatting Helpers
+// Layer 1 (LCB), Layer 2 (No-Arbitrage OOD Gate) & Layer 3 (Trade2 Grounding)
 // ---------------------------------------------------------------------------
 
 fn v3_pred_to_ex(pred: V3Prediction, live_div: f64) -> (f64, f64, f64) {
@@ -2129,6 +2560,747 @@ fn v3_pred_to_ex(pred: V3Prediction, live_div: f64) -> (f64, f64, f64) {
     let q25_ln = (pred.q25_ln + shift).min(q50_ln).clamp(-10.0, 20.0);
     let q75_ln = (pred.q75_ln + shift).max(q50_ln).clamp(-10.0, 20.0);
     (q50_ln.exp(), q25_ln.exp(), q75_ln.exp())
+}
+
+/// Converts a simulated post-craft `V3Prediction` into a live-anchored, Layer-1 epistemic LCB
+/// Exalt estimate `(lcb_post_ex, lcb_q75_ex, family_sigma, iqr_ln)`.
+///
+/// Well-supported crafts with tight cross-family agreement (`family_sigma <= 0.55`, `iqr <= 1.65`)
+/// receive **zero** penalty; OOD splices where model families disagree or the CDF blows up have
+/// their positive hallucinated jump conservatively shrunk toward the baseline.
+fn v3_pred_post_lcb(
+    pred: V3Prediction,
+    base_pred: V3Prediction,
+    live_div: f64,
+    base_cal_ln: f64,
+    price_cap: f64,
+) -> (f64, f64, f64, f64) {
+    let shift = (live_div / pred.ref_divine_ex).ln() + base_cal_ln;
+    let raw_jump_ln = (pred.q50_ln - base_pred.q50_ln).max(0.0);
+    let fam_sig = if pred.family_sigma.is_finite() && pred.family_sigma >= 0.0 {
+        pred.family_sigma
+    } else {
+        0.0
+    };
+    let base_sig = if base_pred.family_sigma.is_finite() && base_pred.family_sigma >= 0.0 {
+        base_pred.family_sigma
+    } else {
+        0.0
+    };
+    let sigma_jump = (fam_sig - base_sig).max(0.0);
+    let iqr_ln = (pred.q75_ln - pred.q25_ln).max(0.0);
+
+    let excess_sigma = (fam_sig - 0.55).max(0.0) + 0.50 * sigma_jump;
+    let excess_iqr = (iqr_ln - 1.65).max(0.0);
+    let lcb_pen_ln = if raw_jump_ln > 0.0 {
+        (0.85 * excess_sigma + 0.25 * excess_iqr).min(raw_jump_ln)
+    } else {
+        0.0
+    };
+
+    let q50_ln = (pred.q50_ln + shift - lcb_pen_ln).clamp(-10.0, 20.0);
+    // Relative lift from the base state is bounded independently of any absolute base offset so
+    // an identity/filler craft (`pred.q50_ln == base_pred.q50_ln`) ALWAYS equals `current_price_ex`!
+    let base_anchored_ln = (base_pred.q50_ln + shift).clamp(-10.0, 20.0);
+    let clamped_rel = (q50_ln - base_anchored_ln).clamp(-6.0, 5.0);
+    let eff_q50_ln = (base_anchored_ln + clamped_rel).clamp(-10.0, 20.0);
+    let q75_ln = (pred.q75_ln + shift - 0.5 * lcb_pen_ln)
+        .max(eff_q50_ln)
+        .clamp(-10.0, 20.0);
+    (
+        eff_q50_ln.exp().min(price_cap),
+        q75_ln.exp().min(price_cap),
+        fam_sig,
+        iqr_ln,
+    )
+}
+
+/// Renders a clean, parse-valid PoE 2 clipboard text directly from `(item, sim_ext)` so Trade2
+/// queries match the exact post-craft item evaluated by `v4`.
+fn render_post_craft_clipboard(item: &CraftItemState, ext: &V3RawExtract) -> String {
+    let mut out = String::with_capacity(512);
+    let item_class = if !item.item_class.is_empty() {
+        item.item_class.as_str()
+    } else {
+        &item.item_type
+    };
+    out.push_str(&format!("Item Class: {item_class}\n"));
+    let rarity = if ext.rarity.is_empty() {
+        item.rarity.as_str()
+    } else {
+        ext.rarity.as_str()
+    };
+    out.push_str(&format!("Rarity: {rarity}\n"));
+    if rarity.eq_ignore_ascii_case("Rare") || rarity.eq_ignore_ascii_case("Unique") {
+        let title = if !item.item_name.is_empty()
+            && !item.item_name.eq_ignore_ascii_case(&item.base_name)
+        {
+            item.item_name.as_str()
+        } else {
+            "Crafted Item"
+        };
+        out.push_str(&format!("{title}\n"));
+    }
+    out.push_str(&format!("{}\n", item.base_name));
+
+    let mut props: Vec<String> = Vec::new();
+    if ext.quality > 0.5 {
+        props.push(format!("Quality: +{}% (augmented)", ext.quality.round() as u32));
+    }
+    if ext.armour > 0.5 {
+        props.push(format!("Armour: {}", ext.armour.round() as u32));
+    }
+    if ext.evasion > 0.5 {
+        props.push(format!("Evasion Rating: {}", ext.evasion.round() as u32));
+    }
+    if ext.prop_es > 0.5 {
+        props.push(format!("Energy Shield: {}", ext.prop_es.round() as u32));
+    }
+    if ext.block > 0.5 {
+        props.push(format!("Block chance: {}%", ext.block.round() as u32));
+    }
+    if ext.phys_avg > 0.5 {
+        let lo = (ext.phys_avg * 0.85).round().max(1.0) as u32;
+        let hi = (ext.phys_avg * 1.15).round().max(lo as f64) as u32;
+        props.push(format!("Physical Damage: {lo}-{hi}"));
+    }
+    if ext.ele_avg > 0.5 {
+        let lo = (ext.ele_avg * 0.85).round().max(1.0) as u32;
+        let hi = (ext.ele_avg * 1.15).round().max(lo as f64) as u32;
+        props.push(format!("Elemental Damage: {lo}-{hi}"));
+    }
+    if ext.chaos_avg > 0.5 {
+        let lo = (ext.chaos_avg * 0.85).round().max(1.0) as u32;
+        let hi = (ext.chaos_avg * 1.15).round().max(lo as f64) as u32;
+        props.push(format!("Chaos Damage: {lo}-{hi}"));
+    }
+    if ext.crit_base > 0.1 {
+        props.push(format!("Critical Hit Chance: {:.2}%", ext.crit_base));
+    }
+    if ext.aps > 0.1 {
+        props.push(format!("Attacks per Second: {:.2}", ext.aps));
+    }
+    if ext.prop_spirit > 0.5 {
+        props.push(format!("Spirit: {}", ext.prop_spirit.round() as u32));
+    }
+    if ext.sockets > 0 {
+        let socks = vec!["S"; (ext.sockets as usize).min(6)].join(" ");
+        props.push(format!("Sockets: {socks}"));
+    }
+    if !props.is_empty() {
+        out.push_str("--------\n");
+        for p in props {
+            out.push_str(&p);
+            out.push('\n');
+        }
+    }
+
+    let ilvl = if ext.ilvl > 0 {
+        ext.ilvl.clamp(1, 100) as u8
+    } else if item.ilvl > 0 {
+        item.ilvl
+    } else {
+        82
+    };
+    out.push_str("--------\n");
+    out.push_str(&format!("Item Level: {ilvl}\n"));
+
+    if !ext.ench_mods.is_empty() {
+        out.push_str("--------\n");
+        for m in &ext.ench_mods {
+            let clean = m.trim_end_matches("(enchant)").trim();
+            out.push_str(&format!("{clean} (enchant)\n"));
+        }
+    }
+    if !ext.rune_mods.is_empty() {
+        out.push_str("--------\n");
+        for m in &ext.rune_mods {
+            let clean = m.trim_end_matches("(rune)").trim();
+            out.push_str(&format!("{clean} (rune)\n"));
+        }
+    }
+    if !ext.imp_mods.is_empty() {
+        out.push_str("--------\n");
+        for m in &ext.imp_mods {
+            if m.starts_with("Grants Skill:") {
+                out.push_str(&format!("{m}\n"));
+            } else {
+                let clean = m.trim_end_matches("(implicit)").trim();
+                out.push_str(&format!("{clean} (implicit)\n"));
+            }
+        }
+    }
+
+    let has_explicits =
+        !ext.frac_mods.is_empty() || !ext.pure_exp_mods.is_empty() || !ext.desec_mods.is_empty();
+    if has_explicits {
+        out.push_str("--------\n");
+        for m in &ext.frac_mods {
+            let clean = m.trim_end_matches("(fractured)").trim();
+            out.push_str(&format!("{clean} (fractured)\n"));
+        }
+        for m in &ext.pure_exp_mods {
+            out.push_str(m.trim());
+            out.push('\n');
+        }
+        for m in &ext.desec_mods {
+            let clean = m.trim_end_matches("(desecrated)").trim();
+            out.push_str(&format!("{clean} (desecrated)\n"));
+        }
+    }
+    out
+}
+
+/// Layer 2 Economic No-Arbitrage & OOD Sanity Gate.
+///
+/// Catches "infinite money glitch" offline hallucinations (e.g. a 0.62 Ex Essence claiming
+/// +43 Ex on a 1 Ex iLv 32 base where training data has 0 low-iLv samples) and high epistemic
+/// cross-family disagreement, demoting unverified `Profitable` moves to `NeedsVerify` until
+/// confirmed by live Trade2 comps.
+fn apply_ood_and_no_arbitrage_gate(
+    mv: &mut ProfitMoveRecommendation,
+    current_price_ex: f64,
+    item_ilvl: u8,
+) {
+    if matches!(
+        mv.verification,
+        ProfitVerificationState::TradeVerified | ProfitVerificationState::TradeDisproved
+    ) {
+        return;
+    }
+    if mv.net_profit_ex <= 0.0 || !mv.net_profit_ex.is_finite() {
+        mv.ood_reason = None;
+        if mv.verification == ProfitVerificationState::SuspiciousOod {
+            mv.verification = ProfitVerificationState::MlEstimate;
+        }
+        return;
+    }
+
+    let eff_prob = mv.profit_prob.max(0.08);
+    let eff_input_ex = current_price_ex.max(0.5) + mv.cost_ex.max(0.1) / eff_prob;
+    let is_perfect_ess = mv.action_label.starts_with("Perfect Essence");
+    let is_det_mod = mv
+        .verify_probe
+        .as_ref()
+        .is_some_and(|p| p.is_deterministic_mod);
+    let arb_limit_ex = if is_det_mod && mv.profit_prob >= 0.75 {
+        // A deterministic click cannot sustainably print >35% of base value + 8x orb cost in
+        // free arbitrage on a liquid Trade2 market without being verified first!
+        (0.35 * current_price_ex.max(1.0) + 8.0 * mv.cost_ex.max(0.25) + 3.5).max(5.0)
+    } else if item_ilvl > 0 && item_ilvl < 65 {
+        (2.5 * eff_input_ex + 3.5).max(4.5)
+    } else {
+        (0.35 * current_price_ex.max(1.0) + 8.0 * (mv.cost_ex.max(0.25) / eff_prob) + 4.0)
+            .min(4.0 * eff_input_ex + 12.0)
+            .max(10.0)
+    };
+
+    let mut reason: Option<String> = None;
+    if mv.expected_value_gain_ex > arb_limit_ex {
+        reason = Some(format!(
+            "No-arbitrage check: offline model claims +{:.1} Ex from a {:.2} Ex click on a ~{:.1} Ex base — verifying on Trade2.",
+            mv.expected_value_gain_ex, mv.cost_ex, current_price_ex,
+        ));
+    } else if item_ilvl > 0
+        && item_ilvl < 60
+        && (is_perfect_ess || mv.expected_post_price_ex > current_price_ex * 4.5 + 4.0)
+        && mv.net_profit_ex >= 2.0
+    {
+        reason = Some(format!(
+            "Out-of-distribution check: endgame craft on an iLv {item_ilvl} base has sparse training support — verifying on Trade2.",
+        ));
+    } else if mv.post_family_sigma >= 1.05 || mv.post_iqr_ln >= 2.85 {
+        reason = Some(format!(
+            "High model uncertainty (family spread {:.2}, CDF width {:.2}) — needs live Trade2 confirmation.",
+            mv.post_family_sigma, mv.post_iqr_ln,
+        ));
+    }
+
+    if let Some(msg) = reason {
+        mv.verification = ProfitVerificationState::SuspiciousOod;
+        mv.ood_reason = Some(msg);
+        if mv.verdict == ProfitCraftVerdict::Profitable {
+            mv.verdict = ProfitCraftVerdict::NeedsVerify;
+        }
+    }
+}
+
+/// Re-sorts profit moves and refreshes `report.verdict` & `report.verdict_summary`.
+pub(crate) fn sort_and_summarize_profit_report(report: &mut ProfitCraftReport, truncate_to_5: bool) {
+    let tier_rank = |mv: &ProfitMoveRecommendation| -> u8 {
+        match (mv.verdict, mv.verification) {
+            (ProfitCraftVerdict::Profitable, ProfitVerificationState::TradeVerified) => 0,
+            (ProfitCraftVerdict::Profitable, _) => 1,
+            (ProfitCraftVerdict::NeedsVerify, _) => 2,
+            (ProfitCraftVerdict::Marginal, ProfitVerificationState::TradeVerified) => 3,
+            (ProfitCraftVerdict::Marginal, _) => 4,
+            (ProfitCraftVerdict::NegativeEv, _) => 5,
+            (ProfitCraftVerdict::Unavailable, _) => 6,
+        }
+    };
+    report.moves.sort_by(|a, b| {
+        tier_rank(a)
+            .cmp(&tier_rank(b))
+            .then_with(|| b.net_profit_ex.total_cmp(&a.net_profit_ex))
+            .then_with(|| b.profit_prob.total_cmp(&a.profit_prob))
+            .then_with(|| a.cost_ex.total_cmp(&b.cost_ex))
+            .then_with(|| a.action_label.cmp(&b.action_label))
+    });
+    if truncate_to_5 {
+        report.moves.truncate(5);
+    }
+
+    let live_div = if report.live_divine_ex > 1.0 {
+        report.live_divine_ex
+    } else {
+        352.4
+    };
+    let now_prefix = if report.current_price_live { "Now " } else { "Now ~" };
+    let now_str = format_ex_compact(report.current_price_ex, live_div);
+
+    let (verdict, verdict_summary) = if let Some(best) = report.moves.first() {
+        match best.verdict {
+            ProfitCraftVerdict::Profitable => {
+                let tag = if best.verification == ProfitVerificationState::TradeVerified {
+                    "✓ Trade2 +EV"
+                } else {
+                    "+EV (est.)"
+                };
+                (
+                    ProfitCraftVerdict::Profitable,
+                    format!(
+                        "{tag} · {now_prefix}{now_str} → {} ({} avg, {}%)",
+                        best.action_label,
+                        format_signed_ex(best.net_profit_ex, live_div),
+                        (best.profit_prob * 100.0).round() as u32
+                    ),
+                )
+            }
+            ProfitCraftVerdict::NeedsVerify => {
+                let status = if report.verification_in_progress
+                    || best.verification == ProfitVerificationState::Verifying
+                {
+                    "Checking Trade2…"
+                } else if best.verification == ProfitVerificationState::TradeInconclusive {
+                    "Unverified OOD (few comps)"
+                } else {
+                    "Needs Trade2 check"
+                };
+                (
+                    ProfitCraftVerdict::NeedsVerify,
+                    format!(
+                        "{status} · {now_prefix}{now_str} → {} ({} ML est.)",
+                        best.action_label,
+                        format_signed_ex(best.net_profit_ex, live_div),
+                    ),
+                )
+            }
+            ProfitCraftVerdict::Marginal => {
+                let tag = if best.verification == ProfitVerificationState::TradeVerified {
+                    "Thin margin (Trade2)"
+                } else {
+                    "Thin margin"
+                };
+                (
+                    ProfitCraftVerdict::Marginal,
+                    format!(
+                        "{tag} · {now_prefix}{now_str} → {} ({} — in price noise)",
+                        best.action_label,
+                        format_signed_ex(best.net_profit_ex, live_div)
+                    ),
+                )
+            }
+            ProfitCraftVerdict::NegativeEv => {
+                let suffix = if report.probes_disproved > 0 {
+                    " [Trade2-verified]"
+                } else {
+                    ""
+                };
+                (
+                    ProfitCraftVerdict::NegativeEv,
+                    format!(
+                        "Don't craft to sell{suffix} · {now_prefix}{now_str} — all lose Ex (best {})",
+                        format_signed_ex(best.net_profit_ex, live_div)
+                    ),
+                )
+            }
+            ProfitCraftVerdict::Unavailable => (
+                ProfitCraftVerdict::Unavailable,
+                "No evaluable market moves for this item.".to_string(),
+            ),
+        }
+    } else {
+        (
+            ProfitCraftVerdict::Unavailable,
+            "No legal affordable crafting moves for this item.".to_string(),
+        )
+    };
+    report.verdict = verdict;
+    report.verdict_summary = verdict_summary;
+}
+
+/// Instantly re-anchors an already-computed offline `ProfitCraftReport` when live `PriceUpdate`
+/// finishes after `CraftReportReady`, without re-running PoB or ML inference.
+pub(crate) fn reanchor_profit_report_to_live_price(
+    report: &mut ProfitCraftReport,
+    live_fair_ex: f64,
+    live_q25_ex: f64,
+    live_q75_ex: f64,
+    live_div: f64,
+) -> bool {
+    if !live_fair_ex.is_finite()
+        || live_fair_ex <= 0.0
+        || report.verdict == ProfitCraftVerdict::Unavailable
+        || report.moves.is_empty()
+    {
+        return false;
+    }
+    if report.current_price_live && (report.current_price_ex - live_fair_ex).abs() < 0.05 {
+        return false;
+    }
+
+    let old_cur = report.current_price_ex.max(0.05);
+    let scale = (live_fair_ex / old_cur).clamp(1e-4, 20.0);
+    report.current_price_ex = live_fair_ex;
+    report.current_q25_ex = if live_q25_ex.is_finite() && live_q25_ex > 0.0 {
+        live_q25_ex.min(live_fair_ex)
+    } else {
+        live_fair_ex * 0.75
+    };
+    report.current_q75_ex = if live_q75_ex.is_finite() && live_q75_ex >= live_fair_ex {
+        live_q75_ex
+    } else {
+        live_fair_ex * 1.35
+    };
+    report.current_price_live = true;
+    if live_div.is_finite() && live_div > 1.0 {
+        report.live_divine_ex = live_div;
+    }
+
+    let eff_div = if report.live_divine_ex > 1.0 {
+        report.live_divine_ex
+    } else {
+        352.4
+    };
+    for mv in &mut report.moves {
+        // Never overwrite moves already grounded by a direct Trade2 probe — only update their
+        // gain/net relative to the live baseline!
+        if matches!(
+            mv.verification,
+            ProfitVerificationState::TradeVerified | ProfitVerificationState::TradeDisproved
+        ) {
+            mv.expected_value_gain_ex = mv.expected_post_price_ex - live_fair_ex;
+            mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
+            mv.verdict = classify_profit_verdict(
+                mv.net_profit_ex,
+                mv.profit_prob,
+                live_fair_ex,
+                mv.cost_ex,
+            );
+            continue;
+        }
+        mv.expected_post_price_ex = (mv.expected_post_price_ex * scale).max(0.05);
+        mv.ml_post_price_ex = mv.expected_post_price_ex;
+        mv.upside_price_ex = (mv.upside_price_ex * scale).max(mv.expected_post_price_ex);
+        if let Some(ref mut pr) = mv.verify_probe {
+            pr.ml_probe_price_ex = (pr.ml_probe_price_ex * scale).max(0.05);
+        }
+        mv.expected_value_gain_ex = mv.expected_post_price_ex - live_fair_ex;
+        mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
+        mv.verdict = classify_profit_verdict(
+            mv.net_profit_ex,
+            mv.profit_prob,
+            live_fair_ex,
+            mv.cost_ex,
+        );
+        mv.summary = format!(
+            "Anchored to live {}: est. {} → {} ({} val, -{} cost = {} net)",
+            format_ex_compact(live_fair_ex, eff_div),
+            format_ex_compact(live_fair_ex, eff_div),
+            format_ex_compact(mv.expected_post_price_ex, eff_div),
+            format_signed_ex(mv.expected_value_gain_ex, eff_div),
+            format_ex_compact(mv.cost_ex, eff_div),
+            format_signed_ex(mv.net_profit_ex, eff_div),
+        );
+        apply_ood_and_no_arbitrage_gate(mv, live_fair_ex, report.item_ilvl);
+    }
+
+    sort_and_summarize_profit_report(report, false);
+    true
+}
+
+/// Outcome of a single live Trade2 verification probe for Layer 3 grounding.
+#[derive(Debug, Clone)]
+pub(crate) enum TradeProbeOutcome {
+    Verified {
+        fair_ex: f64,
+        q25_ex: f64,
+        q75_ex: f64,
+        comp_count: usize,
+        total_matches: u64,
+        trade_url: Option<String>,
+        live_weight: f64,
+    },
+    Inconclusive {
+        note: String,
+    },
+    RateLimited,
+}
+
+/// Returns true if the report has any positive-EV or OOD-flagged candidate eligible for live
+/// Trade2 verification.
+pub(crate) fn has_verifiable_profit_candidates(report: &ProfitCraftReport) -> bool {
+    select_next_verify_probe_index(report).is_some()
+}
+
+/// Picks the next highest-priority unverified positive/OOD move index for iterative Trade2
+/// grounding. Returns `None` once either a move is Trade2-confirmed `+EV` at rank 0 or no
+/// unverified positive candidates remain.
+pub(crate) fn select_next_verify_probe_index(report: &ProfitCraftReport) -> Option<usize> {
+    if report.verdict == ProfitCraftVerdict::Unavailable {
+        return None;
+    }
+    if let Some(top) = report.moves.first()
+        && top.verdict == ProfitCraftVerdict::Profitable
+        && top.verification == ProfitVerificationState::TradeVerified
+    {
+        return None;
+    }
+    report.moves.iter().position(|mv| {
+        mv.verify_probe.is_some()
+            && matches!(
+                mv.verification,
+                ProfitVerificationState::MlEstimate
+                    | ProfitVerificationState::SuspiciousOod
+                    | ProfitVerificationState::Verifying
+            )
+            && (mv.net_profit_ex > 0.0 || mv.verdict == ProfitCraftVerdict::NeedsVerify)
+    })
+}
+
+/// Applies one Trade2 verification probe outcome to `report.moves[idx]`, propagates any
+/// detected flat commodity floor across remaining unverified moves, re-sorts, and returns
+/// `Some(discrepancy_ratio)` when the ML estimate deviated by `>= 2.5x` (for Layer 4 logging).
+pub(crate) fn apply_trade_probe_result(
+    report: &mut ProfitCraftReport,
+    idx: usize,
+    outcome: TradeProbeOutcome,
+) -> Option<(f64, f64)> {
+    if idx >= report.moves.len() {
+        return None;
+    }
+    let live_div = if report.live_divine_ex > 1.0 {
+        report.live_divine_ex
+    } else {
+        352.4
+    };
+    let current_ex = report.current_price_ex.max(0.05);
+    let mut hard_neg_pair: Option<(f64, f64)> = None;
+    let mut commodity_floor_cap: Option<(f64, f64)> = None;
+
+    match outcome {
+        TradeProbeOutcome::Verified {
+            fair_ex,
+            q25_ex,
+            q75_ex,
+            comp_count,
+            total_matches,
+            trade_url,
+            live_weight,
+        } => {
+            report.probes_completed = report.probes_completed.saturating_add(1);
+            let mv = &mut report.moves[idx];
+            let probe = mv.verify_probe.clone();
+            let ml_probe_ex = probe
+                .as_ref()
+                .map(|p| p.ml_probe_price_ex)
+                .filter(|&x| x.is_finite() && x > 0.0)
+                .unwrap_or(mv.ml_post_price_ex.max(0.1));
+            let is_anchor_ratio = probe.as_ref().is_some_and(|p| p.is_anchor_ratio);
+            let is_det_mod = probe.as_ref().is_some_and(|p| p.is_deterministic_mod);
+            let old_ml_post = if mv.ml_post_price_ex > 0.0 {
+                mv.ml_post_price_ex
+            } else {
+                mv.expected_post_price_ex
+            };
+            mv.ml_post_price_ex = old_ml_post;
+
+            let probe_prob = probe
+                .as_ref()
+                .map(|p| p.probe_stratum_prob)
+                .filter(|&p| p.is_finite() && p > 0.0 && p <= 1.0)
+                .unwrap_or(if is_det_mod { 1.0 } else { 0.12 });
+            let ratio = (fair_ex / ml_probe_ex.max(0.05)).clamp(0.01, 4.0);
+            let new_post = if !is_anchor_ratio {
+                fair_ex.max(0.05)
+            } else if is_det_mod {
+                // Multi-removal Perfect Essence: probe was the best-case removal, so cap by `fair_ex`.
+                (old_ml_post * ratio).min(fair_ex * 1.10).max(0.05)
+            } else if fair_ex <= current_ex * 1.15 + 0.50 {
+                // Even the jackpot stochastic hit is trapped at the base price floor!
+                (current_ex + (old_ml_post - current_ex).max(0.0) * ratio.min(0.20))
+                    .min(fair_ex.max(current_ex))
+                    .max(0.05)
+            } else if fair_ex < ml_probe_ex {
+                // Trade2 disproved the jackpot downward: shrink the positive expected gain conservatively.
+                (current_ex + (old_ml_post - current_ex) * ratio).max(0.05)
+            } else {
+                // Trade2 confirmed the jackpot at/above ML: ONLY credit the probed stratum's true
+                // hit probability `probe_prob` so filler strata are never falsely multiplied!
+                let extra_ev = probe_prob * (fair_ex - ml_probe_ex).min(ml_probe_ex * 2.5);
+                (old_ml_post + extra_ev).max(0.05)
+            };
+
+            let new_gain = new_post - current_ex;
+            let new_net = new_gain - mv.cost_ex;
+            if is_det_mod && new_post <= current_ex + mv.cost_ex {
+                mv.profit_prob = if fair_ex <= current_ex + mv.cost_ex {
+                    0.0
+                } else {
+                    (mv.profit_prob * ratio).clamp(0.0, 0.5)
+                };
+            } else if ratio < 0.6 {
+                mv.profit_prob = (mv.profit_prob * ratio.sqrt()).clamp(0.0, 1.0);
+            }
+
+            mv.expected_post_price_ex = new_post;
+            mv.expected_value_gain_ex = new_gain;
+            mv.net_profit_ex = new_net;
+            mv.upside_price_ex = if is_det_mod {
+                q75_ex.max(fair_ex).max(new_post)
+            } else {
+                fair_ex.max(new_post)
+            };
+            mv.verified_comp_count = Some(comp_count);
+            mv.verified_total_matches = Some(total_matches);
+            mv.verified_trade_url = trade_url;
+            mv.ood_reason = None;
+
+            mv.verdict = classify_profit_verdict(new_net, mv.profit_prob, current_ex, mv.cost_ex);
+            let gap = (ml_probe_ex / fair_ex.max(0.05)).max(fair_ex / ml_probe_ex.max(0.05));
+            let was_disproved = mv.verdict == ProfitCraftVerdict::NegativeEv
+                || (old_ml_post > new_post * 1.8 && mv.verdict != ProfitCraftVerdict::Profitable);
+            if was_disproved {
+                mv.verification = ProfitVerificationState::TradeDisproved;
+                report.probes_disproved = report.probes_disproved.saturating_add(1);
+            } else {
+                mv.verification = ProfitVerificationState::TradeVerified;
+            }
+
+            let probe_lbl = probe
+                .as_ref()
+                .map(|p| p.probe_label.as_str())
+                .unwrap_or("post-craft");
+            let tag = if was_disproved {
+                "Trade2 disproved"
+            } else {
+                "Trade2 verified"
+            };
+            mv.summary = format!(
+                "{tag} ({comp_count} comps, {total_matches} listings for {probe_lbl}): ML ~{} → Trade2 ~{} ({} val, -{} cost = {} net)",
+                format_ex_compact(old_ml_post, live_div),
+                format_ex_compact(new_post, live_div),
+                format_signed_ex(new_gain, live_div),
+                format_ex_compact(mv.cost_ex, live_div),
+                format_signed_ex(new_net, live_div),
+            );
+            if let Some(q25) = (q25_ex.is_finite() && q25_ex > 0.0).then_some(q25_ex)
+                && was_disproved
+            {
+                mv.ood_reason = Some(format!(
+                    "Offline ML predicted ~{} (anchor ~{}), but live Trade2 shows ~{} (band {}–{}, {} comps).",
+                    format_ex_compact(old_ml_post, live_div),
+                    format_ex_compact(ml_probe_ex, live_div),
+                    format_ex_compact(fair_ex, live_div),
+                    format_ex_compact(q25, live_div),
+                    format_ex_compact(q75_ex.max(fair_ex), live_div),
+                    comp_count,
+                ));
+            }
+
+            if gap >= 2.5 && live_weight >= 0.15 && comp_count >= 2 {
+                hard_neg_pair = Some((ml_probe_ex, fair_ex));
+            }
+            // If Trade2 proved this base sits in a massive flat commodity floor (e.g. 200+
+            // listings at <= 2.5 Ex even WITH a strong crafted mod), flag & conservatively cap
+            // remaining unverified moves that claim > 2.5x above that floor!
+            if total_matches >= 200 && fair_ex <= 2.5 && fair_ex <= current_ex * 1.6 + 1.0 {
+                commodity_floor_cap = Some((fair_ex, ratio.clamp(0.05, 0.55)));
+            }
+        }
+        TradeProbeOutcome::Inconclusive { note } => {
+            report.probes_completed = report.probes_completed.saturating_add(1);
+            let mv = &mut report.moves[idx];
+            mv.verification = ProfitVerificationState::TradeInconclusive;
+            mv.ood_reason = Some(note);
+            if mv.verdict == ProfitCraftVerdict::Profitable {
+                mv.verdict = ProfitCraftVerdict::NeedsVerify;
+            }
+        }
+        TradeProbeOutcome::RateLimited => {
+            if report.moves[idx].verification == ProfitVerificationState::Verifying {
+                report.moves[idx].verification = if report.moves[idx].ood_reason.is_some() {
+                    ProfitVerificationState::SuspiciousOod
+                } else {
+                    ProfitVerificationState::MlEstimate
+                };
+            }
+            report.verification_note = Some(
+                "Trade2 rate-limit headroom reserved for Price tab — click Verify to retry."
+                    .to_string(),
+            );
+        }
+    }
+
+    // Propagate confirmed flat commodity floor to remaining unverified moves on the same base.
+    if let Some((floor_ex, damp_ratio)) = commodity_floor_cap {
+        for (i, mv) in report.moves.iter_mut().enumerate() {
+            if i == idx
+                || matches!(
+                    mv.verification,
+                    ProfitVerificationState::TradeVerified
+                        | ProfitVerificationState::TradeDisproved
+                )
+            {
+                continue;
+            }
+            if mv.net_profit_ex > 0.0 && mv.expected_post_price_ex > floor_ex * 2.5 {
+                let damped_post =
+                    (current_ex + (mv.expected_post_price_ex - current_ex) * damp_ratio).max(0.05);
+                mv.expected_post_price_ex = damped_post;
+                mv.expected_value_gain_ex = damped_post - current_ex;
+                mv.net_profit_ex = mv.expected_value_gain_ex - mv.cost_ex;
+                mv.verdict = classify_profit_verdict(
+                    mv.net_profit_ex,
+                    mv.profit_prob,
+                    current_ex,
+                    mv.cost_ex,
+                );
+                if mv.verdict == ProfitCraftVerdict::Profitable {
+                    mv.verdict = ProfitCraftVerdict::NeedsVerify;
+                    mv.verification = ProfitVerificationState::SuspiciousOod;
+                    mv.ood_reason = Some(format!(
+                        "Dampened after Trade2 confirmed this base sits in a ~{} commodity floor.",
+                        format_ex_compact(floor_ex, live_div),
+                    ));
+                }
+            }
+        }
+    }
+
+    if report.probes_completed > 0 && report.verification_note.is_none() {
+        report.verification_note = Some(if report.probes_disproved > 0 {
+            format!(
+                "Trade2 checked {} move(s), disproved {} OOD estimate(s).",
+                report.probes_completed, report.probes_disproved
+            )
+        } else {
+            format!("Trade2 verified ({} probe(s)).", report.probes_completed)
+        });
+    }
+
+    sort_and_summarize_profit_report(report, false);
+    hard_neg_pair
 }
 
 fn classify_profit_verdict(
@@ -3230,19 +4402,515 @@ Item Level: 82
         let strata = SideStrata {
             prices: [None, Some(50.0), None, Some(200.0), None, None, None, None],
             samples: std::array::from_fn(|_| None),
+            sigmas: [0.0; 8],
+            iqrs: [0.0; 8],
+            probes: std::array::from_fn(|_| None),
         };
-        let (dist, _, _) = stratum_distribution_for_roll(
+        let roll = stratum_distribution_for_roll(
             &market_mods,
             &gmax,
             &strata,
             &[AffixSlot::Prefix],
             Some(40),
         );
+        let dist = roll.dist;
         assert_eq!(
             dist.len(),
             2,
             "Veiled level-35 max-tier mod must survive Ancient Bone floor=40 despite Item level-80 mod in same group: {dist:?}"
         );
         assert!((dist[0].0 - 0.5).abs() < 1e-9 && (dist[1].0 - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ood_no_arbitrage_gate_and_iterative_trade2_disproof_pipeline() {
+        // 1. Layer 2 No-Arbitrage + OOD gate catches an "infinite money glitch" Perfect Essence
+        //    on a cheap iLv 32 chest (1 Ex -> 47 Ex from a 0.62 Ex click) and NEVER shows green +EV.
+        let mut fake_ess = ProfitMoveRecommendation {
+            action_label: "Perfect Essence of the Body".to_string(),
+            expected_post_price_ex: 46.7,
+            expected_value_gain_ex: 45.7,
+            cost_ex: 0.62,
+            cost_label: "0.62 Ex".to_string(),
+            net_profit_ex: 45.08,
+            profit_prob: 1.0,
+            upside_price_ex: 107.0,
+            verdict: ProfitCraftVerdict::Profitable,
+            owned_all: false,
+            missing_mats: vec!["Perfect Essence of the Body".to_string()],
+            summary: String::new(),
+            risk_note: "Risky — removes 1 random non-fractured mod (1-in-3)".to_string(),
+            provenance: WeightProvenance::Deterministic,
+            verification: ProfitVerificationState::MlEstimate,
+            ood_reason: None,
+            ml_post_price_ex: 46.7,
+            post_family_sigma: 0.85,
+            post_iqr_ln: 2.3,
+            verified_comp_count: None,
+            verified_total_matches: None,
+            verified_trade_url: None,
+            verify_probe: Some(ProfitVerifyProbe {
+                post_clipboard: "Item Class: Body Armours\nRarity: Rare\nTest\nVagabond Armour\n--------\nItem Level: 32\n--------\n9% increased maximum Life\n".to_string(),
+                forced_mod_lines: vec!["9% increased maximum Life".to_string()],
+                is_anchor_ratio: true,
+                is_deterministic_mod: true,
+                ml_probe_price_ex: 46.7,
+                probe_stratum_prob: 1.0,
+                probe_label: "9% increased maximum Life".to_string(),
+                category: "armour.chest".to_string(),
+                base_name: "Vagabond Armour".to_string(),
+                ilvl: 32,
+            }),
+        };
+        apply_ood_and_no_arbitrage_gate(&mut fake_ess, 1.0, 32);
+        assert_eq!(fake_ess.verdict, ProfitCraftVerdict::NeedsVerify);
+        assert_eq!(fake_ess.verification, ProfitVerificationState::SuspiciousOod);
+        assert!(fake_ess.ood_reason.is_some());
+
+        // 2. Layer 3 Iterative Trade2 Grounding: probe #1 disproves Perfect Essence of the Body
+        //    at a 1.5 Ex flat commodity floor (850 listings), propagates damping to #2, and flips
+        //    the overall verdict to NegativeEv once #2 is also disproved!
+        let mut fake_exalt = ProfitMoveRecommendation {
+            action_label: "Exalted Orb".to_string(),
+            expected_post_price_ex: 4.5,
+            expected_value_gain_ex: 3.5,
+            cost_ex: 1.0,
+            cost_label: "1 Ex".to_string(),
+            net_profit_ex: 2.5,
+            profit_prob: 0.65,
+            upside_price_ex: 8.0,
+            verdict: ProfitCraftVerdict::Profitable,
+            owned_all: true,
+            missing_mats: vec![],
+            summary: String::new(),
+            risk_note: "Safe".to_string(),
+            provenance: WeightProvenance::CalibratedEst,
+            verification: ProfitVerificationState::MlEstimate,
+            ood_reason: None,
+            ml_post_price_ex: 4.5,
+            post_family_sigma: 0.45,
+            post_iqr_ln: 1.5,
+            verified_comp_count: None,
+            verified_total_matches: None,
+            verified_trade_url: None,
+            verify_probe: Some(ProfitVerifyProbe {
+                post_clipboard: "Item Class: Body Armours\nRarity: Rare\nTest\nVagabond Armour\n--------\nItem Level: 32\n--------\n+25% to Fire Resistance\n".to_string(),
+                forced_mod_lines: vec!["+25% to Fire Resistance".to_string()],
+                is_anchor_ratio: true,
+                is_deterministic_mod: false,
+                ml_probe_price_ex: 8.0,
+                probe_stratum_prob: 0.12,
+                probe_label: "+25% to Fire Resistance".to_string(),
+                category: "armour.chest".to_string(),
+                base_name: "Vagabond Armour".to_string(),
+                ilvl: 32,
+            }),
+        };
+        apply_ood_and_no_arbitrage_gate(&mut fake_exalt, 1.0, 32);
+
+        let mut report = ProfitCraftReport {
+            current_price_ex: 1.0,
+            current_q25_ex: 0.9,
+            current_q75_ex: 1.2,
+            verdict: ProfitCraftVerdict::NeedsVerify,
+            verdict_summary: String::new(),
+            moves: vec![fake_ess, fake_exalt],
+            current_price_live: true,
+            ml_current_price_ex: 3.25,
+            live_divine_ex: 342.0,
+            item_ilvl: 32,
+            ..Default::default()
+        };
+        sort_and_summarize_profit_report(&mut report, false);
+
+        // Probe #1 (top ranked)
+        let idx1 = select_next_verify_probe_index(&report).expect("probe 1");
+        let disproof = apply_trade_probe_result(
+            &mut report,
+            idx1,
+            TradeProbeOutcome::Verified {
+                fair_ex: 1.5,
+                q25_ex: 1.0,
+                q75_ex: 2.0,
+                comp_count: 15,
+                total_matches: 850,
+                trade_url: Some("https://www.pathofexile.com/trade2/search/poe2/test".to_string()),
+                live_weight: 0.92,
+            },
+        );
+        assert!(
+            disproof.is_some(),
+            "30x Trade2 vs ML gap must trigger Layer 4 hard-negative logging"
+        );
+        // Probe #2 if anything still positive
+        if let Some(idx2) = select_next_verify_probe_index(&report) {
+            let _ = apply_trade_probe_result(
+                &mut report,
+                idx2,
+                TradeProbeOutcome::Verified {
+                    fair_ex: 1.2,
+                    q25_ex: 1.0,
+                    q75_ex: 1.5,
+                    comp_count: 18,
+                    total_matches: 4200,
+                    trade_url: None,
+                    live_weight: 0.95,
+                },
+            );
+        }
+        assert_eq!(report.verdict, ProfitCraftVerdict::NegativeEv);
+        assert!(report.probes_disproved >= 1);
+        assert!(report.verdict_summary.contains("Trade2-verified"));
+        assert!(select_next_verify_probe_index(&report).is_none());
+
+        // 3. Re-anchoring an unanchored offline report to live Trade2 baseline rescales cleanly.
+        let mut unanchored = ProfitCraftReport {
+            current_price_ex: 3.25,
+            current_q25_ex: 1.3,
+            current_q75_ex: 15.0,
+            verdict: ProfitCraftVerdict::Profitable,
+            verdict_summary: String::new(),
+            moves: vec![ProfitMoveRecommendation {
+                action_label: "Exalted Orb".to_string(),
+                expected_post_price_ex: 5.5,
+                expected_value_gain_ex: 2.25,
+                cost_ex: 1.0,
+                cost_label: "1 Ex".to_string(),
+                net_profit_ex: 1.25,
+                profit_prob: 0.60,
+                upside_price_ex: 9.0,
+                verdict: ProfitCraftVerdict::Profitable,
+                owned_all: true,
+                missing_mats: vec![],
+                summary: String::new(),
+                risk_note: "Safe".to_string(),
+                provenance: WeightProvenance::CalibratedEst,
+                verification: ProfitVerificationState::MlEstimate,
+                ood_reason: None,
+                ml_post_price_ex: 5.5,
+                post_family_sigma: 0.4,
+                post_iqr_ln: 1.4,
+                verified_comp_count: None,
+                verified_total_matches: None,
+                verified_trade_url: None,
+                verify_probe: None,
+            }],
+            current_price_live: false,
+            ml_current_price_ex: 3.25,
+            live_divine_ex: 342.0,
+            item_ilvl: 32,
+            ..Default::default()
+        };
+        assert!(reanchor_profit_report_to_live_price(
+            &mut unanchored,
+            1.0,
+            0.9,
+            1.1,
+            342.0
+        ));
+        assert!(unanchored.current_price_live);
+        assert!((unanchored.current_price_ex - 1.0).abs() < 1e-6);
+        assert_eq!(
+            unanchored.verdict,
+            ProfitCraftVerdict::NegativeEv,
+            "Re-anchoring from 3.25 Ex offline to 1.0 Ex live should turn 5.5/3.25*1.0 - 1.0 - 1.0 = -0.31 Ex into NegativeEv"
+        );
+
+        // 4. Stochastic probe upside MUST scale only by `probe_stratum_prob`, never multiplying
+        //    95% filler strata by the jackpot Trade2/ML ratio!
+        let mut stoch_rep = ProfitCraftReport {
+            current_price_ex: 10.0,
+            current_q25_ex: 8.0,
+            current_q75_ex: 14.0,
+            verdict: ProfitCraftVerdict::NeedsVerify,
+            verdict_summary: String::new(),
+            moves: vec![ProfitMoveRecommendation {
+                action_label: "Exalted Orb".to_string(),
+                expected_post_price_ex: 12.0,
+                expected_value_gain_ex: 2.0,
+                cost_ex: 1.0,
+                cost_label: "1 Ex".to_string(),
+                net_profit_ex: 1.0,
+                profit_prob: 0.20,
+                upside_price_ex: 50.0,
+                verdict: ProfitCraftVerdict::NeedsVerify,
+                owned_all: true,
+                missing_mats: vec![],
+                summary: String::new(),
+                risk_note: "Safe".to_string(),
+                provenance: WeightProvenance::CalibratedEst,
+                verification: ProfitVerificationState::SuspiciousOod,
+                ood_reason: Some("test".to_string()),
+                ml_post_price_ex: 12.0,
+                post_family_sigma: 0.4,
+                post_iqr_ln: 1.5,
+                verified_comp_count: None,
+                verified_total_matches: None,
+                verified_trade_url: None,
+                verify_probe: Some(ProfitVerifyProbe {
+                    post_clipboard: "Item Class: Body Armours\nRarity: Rare\nTest\nVile Robe\n--------\nItem Level: 82\n--------\n+60 to Spirit\n".to_string(),
+                    forced_mod_lines: vec!["+60 to Spirit".to_string()],
+                    is_anchor_ratio: true,
+                    is_deterministic_mod: false,
+                    ml_probe_price_ex: 50.0,
+                    probe_stratum_prob: 0.04,
+                    probe_label: "+60 to Spirit".to_string(),
+                    category: "armour.chest".to_string(),
+                    base_name: "Vile Robe".to_string(),
+                    ilvl: 82,
+                }),
+            }],
+            current_price_live: true,
+            ml_current_price_ex: 10.0,
+            live_divine_ex: 352.4,
+            item_ilvl: 82,
+            ..Default::default()
+        };
+        let _ = apply_trade_probe_result(
+            &mut stoch_rep,
+            0,
+            TradeProbeOutcome::Verified {
+                fair_ex: 300.0,
+                q25_ex: 220.0,
+                q75_ex: 380.0,
+                comp_count: 10,
+                total_matches: 40,
+                trade_url: None,
+                live_weight: 0.85,
+            },
+        );
+        // Capped extra_ev = 0.04 * min(250, 125) = +5.0 Ex -> post = 17.0 Ex (NOT 12 * 4 = 48 Ex!)
+        assert!(
+            stoch_rep.moves[0].expected_post_price_ex <= 18.0,
+            "Stochastic jackpot upside must only scale by probe_stratum_prob, got {:.2}",
+            stoch_rep.moves[0].expected_post_price_ex
+        );
+
+        // 5. `PriceEstimate::is_live_market_price` rejects `"offline-model"` & `"v3-offline"`.
+        let mut est = crate::types::PriceEstimate {
+            ok: true,
+            loading: false,
+            source: "offline-model".to_string(),
+            fair_ex: 10.0,
+            ..Default::default()
+        };
+        assert!(!est.is_live_market_price());
+        est.source = "trade2-comps".to_string();
+        assert!(est.is_live_market_price());
+    }
+
+    #[test]
+    #[ignore = "live Trade2 network diagnostic for Layers 1-3 OOD & Profit grounding"]
+    fn live_trade2_profit_grounding_benchmark() {
+        let cache = crate::config::cache_dir();
+        let mut pool_files: Vec<_> = std::fs::read_dir(&cache)
+            .expect("cache dir")
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                s.starts_with("craft_pool_") && s.ends_with(".json")
+            })
+            .collect();
+        pool_files.sort_by_key(|e| {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+        });
+        let pool_path = pool_files.pop().expect("cached craft_pool json").path();
+        let bytes = std::fs::read(&pool_path).expect("read craft_pool");
+        let export: crate::craft::CraftPoolExport =
+            serde_json::from_slice(&bytes).expect("parse craft_pool");
+        let pool = CraftPool::from_export(export);
+        let weights = WeightTable::load_default();
+        let wallet = WalletState::default();
+        let cfg = crate::config::PriceConfig::default();
+        let price_svc = crate::price::PriceService::new(&cfg);
+        let league = price_svc.effective_league("Conquerors of Wraeclast");
+        let eco = price_svc.cached_snapshot(&league);
+
+        let items = [
+            (
+                "Armageddon Salvation (iLv 32, exact screenshot item)",
+                "\
+Item Class: Body Armours
+Rarity: Rare
+Armageddon Salvation
+Vagabond Armour
+--------
+Quality: +9% (augmented)
+Armour: 111 (augmented)
+Evasion Rating: 95 (augmented)
+--------
+Requirements:
+Level: 17
+--------
+Item Level: 32
+--------
+23% increased Armour and Evasion (fractured)
++85 to maximum Life (fractured)
++16 to Strength
++11% to Fire Resistance
+1.1 Life Regeneration per second",
+            ),
+            (
+                "Endgame iLv 82 Vile Robe (2P/2S, strong T1 ES + Res, open P & S)",
+                "\
+Item Class: Body Armours
+Rarity: Rare
+Dusk Shroud
+Vile Robe
+--------
+Quality: +20% (augmented)
+Energy Shield: 620 (augmented)
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
++135 to maximum Energy Shield
+95% increased Energy Shield
++42% to Fire Resistance
++39% to Cold Resistance",
+            ),
+            (
+                "Endgame iLv 82 Magic Boots (35% Movement Speed — Regal / Greater Essence candidate)",
+                "\
+Item Class: Boots
+Rarity: Magic
+Sprinter's Sekhema Sandals
+--------
+Energy Shield: 112
+--------
+Item Level: 82
+--------
+35% increased Movement Speed",
+            ),
+        ];
+
+        for (label, raw) in items {
+            println!("\n==========================================================");
+            println!("ITEM: {label}");
+            let item = CraftItemState::parse(raw, Some(&pool));
+            let tag_refs = item.effective_tag_refs();
+            let ilvl = if item.ilvl > 0 { item.ilvl } else { 82 };
+            let elig = pool.eligible_mods_for_item(
+                &tag_refs,
+                ilvl,
+                &[ModPoolKind::Item, ModPoolKind::Veiled],
+                None,
+                true,
+            );
+            // Also show pure cold/offline Phase 1 (before live Price tab arrives)
+            let cold_rep = recommend_profit_moves_with_live_price(
+                raw,
+                &pool,
+                &item,
+                &weights,
+                &wallet,
+                eco.as_deref(),
+                &RulesConfig::default(),
+                &elig,
+                None,
+            );
+            println!(
+                "  [Cold Offline — No Live Price Yet] verdict={:?} | {}",
+                cold_rep.verdict, cold_rep.verdict_summary
+            );
+            let live_now = price_svc.price_item_live(
+                raw,
+                &league,
+                crate::types::PriceQueryOptions::default(),
+            );
+            println!(
+                "  Live Price tab: fair={:.2} Ex (band {:.2}-{:.2}, src={}, comps={}, total={})",
+                live_now.fair_ex,
+                live_now.quick_sell_ex,
+                live_now.patient_ex,
+                live_now.source,
+                live_now.comp_count,
+                live_now.total_matches
+            );
+            let live_tuple = live_now
+                .is_live_market_price()
+                .then_some((live_now.fair_ex, live_now.quick_sell_ex, live_now.patient_ex));
+
+            let mut rep = recommend_profit_moves_with_live_price(
+                raw,
+                &pool,
+                &item,
+                &weights,
+                &wallet,
+                eco.as_deref(),
+                &RulesConfig::default(),
+                &elig,
+                live_tuple,
+            );
+            println!(
+                "  [Phase 1 — Layers 1+2 Offline] verdict={:?} | {} (ml_now={:.2} Ex, cur={:.2} Ex, live={})",
+                rep.verdict,
+                rep.verdict_summary,
+                rep.ml_current_price_ex,
+                rep.current_price_ex,
+                rep.current_price_live
+            );
+            for (i, mv) in rep.moves.iter().enumerate() {
+                println!(
+                    "    #{}: {:32} | net={:+7.2} Ex | post={:6.2} (ml={:6.2}) | cost={:5.2} | sig={:.2} iqr={:.2} | {:?} / {:?}",
+                    i + 1,
+                    mv.action_label,
+                    mv.net_profit_ex,
+                    mv.expected_post_price_ex,
+                    mv.ml_post_price_ex,
+                    mv.cost_ex,
+                    mv.post_family_sigma,
+                    mv.post_iqr_ln,
+                    mv.verdict,
+                    mv.verification
+                );
+                if let Some(ref r) = mv.ood_reason {
+                    println!("        OOD: {r}");
+                }
+            }
+
+            let mut step = 0usize;
+            price_svc.verify_profit_report_iterative(
+                &mut rep,
+                &league,
+                3,
+                || false,
+                |snap| {
+                    step += 1;
+                    if !snap.verification_in_progress {
+                        println!(
+                            "  [Phase 2 — Layer 3 Trade2 Final (step {step})] verdict={:?} | {} (probes={}, disproved={})",
+                            snap.verdict,
+                            snap.verdict_summary,
+                            snap.probes_completed,
+                            snap.probes_disproved
+                        );
+                    }
+                },
+            );
+            for (i, mv) in rep.moves.iter().enumerate() {
+                println!(
+                    "    #{}: {:32} | net={:+7.2} Ex | post={:6.2} (ml={:6.2}) | cost={:5.2} | comps={:?}/{:?} | {:?} / {:?}",
+                    i + 1,
+                    mv.action_label,
+                    mv.net_profit_ex,
+                    mv.expected_post_price_ex,
+                    mv.ml_post_price_ex,
+                    mv.cost_ex,
+                    mv.verified_comp_count,
+                    mv.verified_total_matches,
+                    mv.verdict,
+                    mv.verification
+                );
+                println!("        {}", mv.summary);
+                if let Some(ref ood) = mv.ood_reason {
+                    println!("        NOTE: {ood}");
+                }
+            }
+        }
     }
 }

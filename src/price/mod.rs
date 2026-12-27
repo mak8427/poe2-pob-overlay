@@ -694,6 +694,394 @@ impl PriceService {
         }
     }
 
+    /// `<1 ms` in-memory lookup for a fresh live Trade2 valuation using the active default query
+    /// options from `PriceConfig` (used by `Craft → Profit` to anchor baseline resale value with
+    /// zero extra network requests).
+    pub fn try_cached_live_price_default(
+        &self,
+        raw_text: &str,
+        league: &str,
+    ) -> Option<PriceEstimate> {
+        let opts = {
+            let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            Self::default_query_options_for(&cfg)
+        };
+        self.try_cached_live_price(raw_text, league, &opts)
+    }
+
+    /// Returns true if the shared GGG Trade2 rate limiter has safe burst headroom for `needed`
+    /// background profit-verification probes without starving the primary `Price` tab.
+    pub fn has_profit_verify_headroom(&self, needed: usize) -> bool {
+        let now = Instant::now();
+        let mut lim = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        lim.has_burst_headroom_at("search", needed, now)
+            && lim.has_burst_headroom_at("fetch", needed, now)
+    }
+
+    /// Runs a single rate-limit-safe live Trade2 verification probe for a synthesized post-craft
+    /// item (`Craft → Profit` Layer 3 oracle). Reuses the 10-minute `live_cache` and forces the
+    /// newly crafted mod(s) as strict `AND` `>=` filters so Trade2 returns the real competitive
+    /// substitution ceiling.
+    pub(crate) fn verify_craft_probe_live(
+        &self,
+        probe: &crate::craft::ProfitVerifyProbe,
+        league: &str,
+    ) -> crate::craft::TradeProbeOutcome {
+        let raw_text = probe.post_clipboard.as_str();
+        if !Self::is_priceable_clipboard(raw_text) {
+            return crate::craft::TradeProbeOutcome::Inconclusive {
+                note: "Synthesized post-craft item could not be queried on Trade2.".to_string(),
+            };
+        }
+        let effective_league = self.resolve_league(league, true);
+        let hdr = parse_item_header(raw_text.trim_start_matches('\u{feff}'));
+        let target_features = ItemFeatures::from_clipboard_with_header(raw_text, &hdr);
+        if validate_live_trade_target(&hdr, &target_features).is_err() {
+            return crate::craft::TradeProbeOutcome::Inconclusive {
+                note: "Item category is not supported for live Trade2 comp probes.".to_string(),
+            };
+        }
+
+        let stats_idx = self.ensure_trade_stats();
+        let base_opts = PriceQueryOptions {
+            same_base: false,
+            instant_only: false,
+            match_corrupted: false,
+            min_roll_ratio: 0.80,
+            custom_filters: None,
+        };
+        let mut filters =
+            build_default_filters(raw_text, &hdr, &target_features, &stats_idx, &base_opts);
+
+        // Force-enable every newly crafted mod line as a strict anchor filter so Trade2 MUST
+        // match items with the crafted mod, capping total enabled filters at 3 so we measure
+        // the true competitive market ceiling rather than over-constraining to 0 listings.
+        let mut forced_ids: Vec<String> = Vec::new();
+        for mod_line in &probe.forced_mod_lines {
+            let clean = crate::item_text::clean_mod_line(mod_line);
+            if clean.trim().is_empty() {
+                continue;
+            }
+            let lookup = stats_idx
+                .lookup_mod_for_category(&clean, &target_features.category)
+                .or_else(|| stats_idx.lookup_mod_for_category(&clean, ""));
+            let Some((stat_id, label)) = lookup else {
+                continue;
+            };
+            if forced_ids.iter().any(|id| id == &stat_id) {
+                continue;
+            }
+            let rolled = crate::item_text::first_signed_num(&clean);
+            let min_val = rolled.and_then(|v| {
+                if v > 0.0 {
+                    let scaled = (v * 0.80).floor();
+                    Some(if v >= 2.0 { scaled.max(1.0) } else { v })
+                } else {
+                    None
+                }
+            });
+            forced_ids.push(stat_id.clone());
+            if let Some(existing) = filters.iter_mut().find(|f| f.id == stat_id) {
+                existing.enabled = true;
+                existing.is_anchor = true;
+                if existing.min_value.is_none() {
+                    existing.min_value = min_val;
+                }
+            } else {
+                filters.insert(
+                    0,
+                    PriceFilterSpec {
+                        id: stat_id,
+                        label,
+                        item_value: rolled.unwrap_or(1.0),
+                        min_value: min_val,
+                        enabled: true,
+                        is_anchor: true,
+                    },
+                );
+            }
+        }
+
+        if !forced_ids.is_empty() {
+            // Keep all forced crafted mod filters + at most 2 highest-priority existing filters
+            // (max 3 total enabled filters) to prevent 0-match over-filtering.
+            let max_extra = 3usize.saturating_sub(forced_ids.len()).max(1);
+            let mut extra_kept = 0usize;
+            for f in &mut filters {
+                if forced_ids.iter().any(|id| id == &f.id) {
+                    f.enabled = true;
+                    f.is_anchor = true;
+                } else if f.enabled {
+                    // Drop low-iLv / weak defense anchors when checking a crafted mod ceiling
+                    // so cheaper high-defense market substitutes are always visible!
+                    let is_low_ilvl_misc = f.id == "misc.ilvl" && probe.ilvl < 75;
+                    if is_low_ilvl_misc || extra_kept >= max_extra {
+                        f.enabled = false;
+                    } else {
+                        extra_kept += 1;
+                    }
+                }
+            }
+        }
+
+        let opts = PriceQueryOptions {
+            custom_filters: Some(filters),
+            ..base_opts
+        };
+
+        let cache_key = build_live_cache_key(&effective_league, raw_text, &opts);
+        if let Some(cached) = self.get_live_cache(&cache_key) {
+            if cached.ok && cached.source != SOURCE_OFFLINE_MODEL && cached.comp_count >= 2 {
+                return crate::craft::TradeProbeOutcome::Verified {
+                    fair_ex: cached.fair_ex,
+                    q25_ex: cached.quick_sell_ex,
+                    q75_ex: cached.patient_ex,
+                    comp_count: cached.comp_count,
+                    total_matches: cached.total_matches,
+                    trade_url: cached.trade_url,
+                    live_weight: 0.85,
+                };
+            }
+            return crate::craft::TradeProbeOutcome::Inconclusive {
+                note: "Cached Trade2 probe had too few comparable listings.".to_string(),
+            };
+        }
+
+        if !self.has_profit_verify_headroom(1) {
+            return crate::craft::TradeProbeOutcome::RateLimited;
+        }
+
+        let snap = self.ensure_economy_snapshot(&effective_league);
+        let rates = CurrencyRates {
+            divine_ex: if snap.currency_rates_live {
+                snap.divine_ex_rate
+            } else {
+                Self::offline_model_ref_divine_ex()
+            },
+            chaos_ex: snap.chaos_ex_rate,
+        };
+        let search_ctx = TradeSearchContext {
+            league: &effective_league,
+            rates_in_ex: &snap.rates_in_ex,
+            divine_ex: rates.divine_ex,
+            stats_idx: &stats_idx,
+            limiter: &self.rate_limiter,
+        };
+
+        match fetch_live_comps_with_prefilters(
+            raw_text,
+            &hdr,
+            &target_features,
+            &opts,
+            &search_ctx,
+            None,
+        ) {
+            Ok(live) => {
+                let est_params = EstimatorParams {
+                    query_total: Some(live.total_matches),
+                    ..EstimatorParams::default()
+                };
+                let est = estimate_market_price(&target_features, &live.listings, &rates, &est_params);
+                // Break circular OOD self-confirmation: when `estimator.rs` lowered `live_weight`
+                // because the offline ML prior was far higher than the real surviving Trade2 comps,
+                // use the pure anti-fixer inlier quantiles directly as the competitive ceiling!
+                let mut inlier_prices: Vec<f64> = est
+                    .comps
+                    .iter()
+                    .filter(|c| {
+                        c.rejected_reason.is_none()
+                            && c.price_ex.is_finite()
+                            && c.price_ex > 0.0
+                    })
+                    .map(|c| c.price_ex)
+                    .collect();
+                inlier_prices.sort_by(|a, b| a.total_cmp(b));
+                let emp_q = |p: f64| -> f64 {
+                    if inlier_prices.is_empty() {
+                        return 0.0;
+                    }
+                    let idx = ((inlier_prices.len() - 1) as f64 * p).round() as usize;
+                    inlier_prices[idx.min(inlier_prices.len() - 1)]
+                };
+                let use_empirical_ceiling = est.ok
+                    && est.live_weight < 0.15
+                    && inlier_prices.len() >= 3
+                    && live.total_matches >= 10
+                    && emp_q(0.50) > 0.0
+                    && emp_q(0.50) < probe.ml_probe_price_ex * 0.75;
+
+                if est.ok && ((est.live_weight >= 0.15 && est.comp_count >= 2) || use_empirical_ceiling)
+                {
+                    let (eff_fair, eff_q25, eff_q75, eff_w, eff_comps) = if use_empirical_ceiling {
+                        (
+                            emp_q(0.50),
+                            emp_q(0.25),
+                            emp_q(0.75),
+                            0.75,
+                            inlier_prices.len(),
+                        )
+                    } else {
+                        (
+                            est.fair_ex,
+                            est.quick_sell_ex,
+                            est.patient_ex,
+                            est.live_weight,
+                            est.comp_count,
+                        )
+                    };
+                    let cached_est = PriceEstimate {
+                        ok: true,
+                        loading: false,
+                        source: "trade2-comps".to_string(),
+                        league: effective_league,
+                        item_name: hdr.name,
+                        base_name: hdr.base,
+                        rarity: hdr.rarity,
+                        divine_ex_rate: rates.divine_ex,
+                        chaos_ex_rate: rates.chaos_ex,
+                        quick_sell_ex: eff_q25,
+                        fair_ex: eff_fair,
+                        patient_ex: eff_q75,
+                        confidence: est.confidence,
+                        confidence_pct: est.confidence_pct,
+                        total_matches: live.total_matches,
+                        comp_count: eff_comps,
+                        instant_count: est.instant_count,
+                        in_person_count: est.in_person_count,
+                        filtered_outliers: est.filtered_outliers,
+                        fixer_warning: est.fixer_warning,
+                        trade_url: Some(live.trade_url.clone()),
+                        relaxation_note: live.relaxation_note,
+                        active_filters: live.active_filters,
+                        options: opts,
+                        ..Default::default()
+                    };
+                    if snap.currency_rates_live {
+                        self.put_live_cache(cache_key, cached_est);
+                    }
+                    crate::craft::TradeProbeOutcome::Verified {
+                        fair_ex: eff_fair,
+                        q25_ex: eff_q25,
+                        q75_ex: eff_q75,
+                        comp_count: eff_comps,
+                        total_matches: live.total_matches,
+                        trade_url: Some(live.trade_url),
+                        live_weight: eff_w,
+                    }
+                } else {
+                    crate::craft::TradeProbeOutcome::Inconclusive {
+                        note: format!(
+                            "Trade2 found only {} comp(s) ({} total matches, live_w={:.2}) — keeping unverified caution.",
+                            est.comp_count, live.total_matches, est.live_weight
+                        ),
+                    }
+                }
+            }
+            Err(err) => {
+                if err.to_ascii_lowercase().contains("rate limit")
+                    || err.contains("429")
+                    || err.to_ascii_lowercase().contains("cooldown")
+                {
+                    crate::craft::TradeProbeOutcome::RateLimited
+                } else {
+                    crate::craft::TradeProbeOutcome::Inconclusive {
+                        note: format!("Trade2 check skipped: {err}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs the Layer-3 iterative `Propose (ML) → Verify (Trade2) → Re-rank/Fallback` loop on
+    /// `report` (capped at `max_probes`, rate-limit safe), emitting progressive updates after each
+    /// probe and logging `>= 2.5×` OOD discrepancies to `<cache_dir>/ood_craft_disproofs.jsonl`.
+    pub(crate) fn verify_profit_report_iterative<C, F>(
+        &self,
+        report: &mut crate::craft::ProfitCraftReport,
+        league: &str,
+        max_probes: usize,
+        mut should_cancel: C,
+        mut on_progress: F,
+    ) where
+        C: FnMut() -> bool,
+        F: FnMut(&crate::craft::ProfitCraftReport),
+    {
+        if max_probes == 0 || !crate::craft::has_verifiable_profit_candidates(report) {
+            return;
+        }
+        report.verification_in_progress = true;
+        let effective_league = self.effective_league(league);
+
+        for _ in 0..max_probes {
+            if should_cancel() {
+                break;
+            }
+            let Some(idx) = crate::craft::select_next_verify_probe_index(report) else {
+                break;
+            };
+            let Some(probe) = report.moves[idx].verify_probe.clone() else {
+                break;
+            };
+            let action_label = report.moves[idx].action_label.clone();
+            let fam_sigma = report.moves[idx].post_family_sigma;
+            let iqr_ln = report.moves[idx].post_iqr_ln;
+            report.moves[idx].verification = crate::craft::ProfitVerificationState::Verifying;
+            crate::craft::sort_and_summarize_profit_report(report, false);
+            on_progress(report);
+
+            // Re-find index in case sorting shifted order (usually idx stays stable)
+            let cur_idx = report
+                .moves
+                .iter()
+                .position(|m| m.action_label == action_label)
+                .unwrap_or(idx);
+
+            let outcome = self.verify_craft_probe_live(&probe, &effective_league);
+            if should_cancel() {
+                break;
+            }
+            let is_rate_limited = matches!(outcome, crate::craft::TradeProbeOutcome::RateLimited);
+            let outcome_meta = match &outcome {
+                crate::craft::TradeProbeOutcome::Verified {
+                    q25_ex,
+                    q75_ex,
+                    comp_count,
+                    total_matches,
+                    ..
+                } => Some((*q25_ex, *q75_ex, *comp_count, *total_matches)),
+                _ => None,
+            };
+
+            if let Some((ml_ex, trade_ex)) =
+                crate::craft::apply_trade_probe_result(report, cur_idx, outcome)
+                && let Some((q25_ex, q75_ex, comp_count, total_matches)) = outcome_meta
+            {
+                log_ood_craft_disproof(
+                    &effective_league,
+                    &action_label,
+                    &probe,
+                    ml_ex,
+                    trade_ex,
+                    q25_ex,
+                    q75_ex,
+                    comp_count,
+                    total_matches,
+                    fam_sigma,
+                    iqr_ln,
+                );
+            }
+            on_progress(report);
+
+            if is_rate_limited {
+                break;
+            }
+        }
+
+        report.verification_in_progress = false;
+        crate::craft::sort_and_summarize_profit_report(report, false);
+        on_progress(report);
+    }
+
     fn try_offline_model_estimate(
         raw_text: &str,
         hdr: &ItemHeader,
@@ -2649,6 +3037,65 @@ pub fn estimate_from_json_snapshot(input_json: &str) -> Result<String, String> {
     }
 
     serde_json::to_string(&outputs).map_err(|e| format!("Failed to serialize benchmark output: {e}"))
+}
+
+/// Appends an anonymized `>= 2.5×` OOD craft discrepancy to `<cache_dir>/ood_craft_disproofs.jsonl`
+/// (bounded to 2 MiB) so future model retraining (`v4.3`) can fold real Trade2 disproofs back in.
+#[allow(clippy::too_many_arguments)]
+fn log_ood_craft_disproof(
+    league: &str,
+    action: &str,
+    probe: &crate::craft::ProfitVerifyProbe,
+    ml_probe_ex: f64,
+    trade_fair_ex: f64,
+    trade_q25_ex: f64,
+    trade_q75_ex: f64,
+    comp_count: usize,
+    total_matches: u64,
+    family_sigma: f64,
+    iqr_ln: f64,
+) {
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    let dir = crate::config::cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("ood_craft_disproofs.jsonl");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        return;
+    }
+    let ts_epoch = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rec = serde_json::json!({
+        "ts_epoch": ts_epoch,
+        "league": league,
+        "action": action,
+        "probe_label": probe.probe_label,
+        "category": probe.category,
+        "base_name": probe.base_name,
+        "ilvl": probe.ilvl,
+        "forced_mod_lines": probe.forced_mod_lines,
+        "ml_probe_ex": ml_probe_ex,
+        "trade_fair_ex": trade_fair_ex,
+        "trade_q25_ex": trade_q25_ex,
+        "trade_q75_ex": trade_q75_ex,
+        "comp_count": comp_count,
+        "total_matches": total_matches,
+        "family_sigma": family_sigma,
+        "iqr_ln": iqr_ln,
+        "post_clipboard": probe.post_clipboard,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{rec}");
+    }
 }
 
 #[cfg(test)]

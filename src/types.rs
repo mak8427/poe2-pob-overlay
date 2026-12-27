@@ -761,6 +761,19 @@ pub struct PriceEstimate {
     pub ange_safety: Option<AngeSafetyInfo>,
 }
 
+impl PriceEstimate {
+    /// True when this estimate came from real live market data (`trade2-comps`, `cache`,
+    /// `poe.ninja`, `poe2scout`) rather than the offline `POE2M4` fallback (`"offline-model"`).
+    pub fn is_live_market_price(&self) -> bool {
+        self.ok
+            && !self.loading
+            && self.fair_ex.is_finite()
+            && self.fair_ex > 0.0
+            && self.source != "offline-model"
+            && self.source != "v3-offline"
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ComparisonResult {
     pub ok: bool,
